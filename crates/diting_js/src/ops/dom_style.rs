@@ -4,8 +4,7 @@
 use std::collections::HashMap;
 
 #[cfg(feature = "screenshot")]
-use diting_dom::DomTree;
-use diting_dom::NodeId;
+use diting_dom::{DomTree, NodeId};
 
 #[cfg(feature = "screenshot")]
 use super::cssom_value;
@@ -249,36 +248,14 @@ pub(super) fn compute_scroll_extent(
     Some((max_w, max_h))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn ext_sheet_put_impl(gs: &JsState, key: &str, value: &str) {
-    const MAX_EXT_SHEETS: usize = 2048;
-    const MAX_EXT_SHEET_BYTES: usize = 8 * 1024 * 1024;
-    const MAX_EXT_SHEETS_TOTAL_BYTES: usize = 64 * 1024 * 1024;
-    if let Some(rest) = key.strip_prefix("\u{0}link_unclaim:") {
-        if let Ok(raw) = rest.parse::<u32>() {
-            gs.sheet_link_claims.borrow_mut().remove(&NodeId::new(raw));
-        }
-        return;
-    }
-    if value.is_empty()
-        && (key.starts_with("\u{0}adopted_shadow:")
-            || key.starts_with("\u{0}style:")
-            || key.starts_with("\u{0}link:")
-            || key.starts_with("\u{0}link_en:"))
+    if diting_webidl::document::ext_sheet_put_raw(&gs.ext_sheets, &gs.sheet_link_claims, key, value)
     {
-        gs.ext_sheets.borrow_mut().remove(key);
-    } else if value.len() <= MAX_EXT_SHEET_BYTES {
-        let mut map = gs.ext_sheets.borrow_mut();
-        let existing_len = map.get(key).map_or(0, String::len);
-        let total_bytes: usize = map.values().map(String::len).sum();
-        let new_total = total_bytes.saturating_sub(existing_len) + value.len();
-        let within_count = existing_len > 0 || map.contains_key(key) || map.len() < MAX_EXT_SHEETS;
-        if within_count && new_total <= MAX_EXT_SHEETS_TOTAL_BYTES {
-            map.insert(key.to_string(), value.to_string());
+        #[cfg(feature = "screenshot")]
+        {
+            gs.drop_layout();
         }
-    }
-    #[cfg(feature = "screenshot")]
-    {
-        gs.drop_layout();
     }
 }
 

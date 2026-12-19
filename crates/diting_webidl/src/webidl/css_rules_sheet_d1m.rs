@@ -318,7 +318,7 @@ webidl_cb!(pub(super) fn cb_sheet_method(scope, args, mut rv) {
                 } else {
                     String::new()
                 };
-                let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.ext_sheet_put(&key, &payload));
+                crate::document::ext_sheet_put(scope, &key, &payload);
                 if is_edited && !is_disabled {
                     cache_store_sheet(scope, this, payload);
                 }
@@ -539,7 +539,7 @@ webidl_cb!(pub(super) fn cb_sheet_method(scope, args, mut rv) {
                             p
                         }
                     };
-                    let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.ext_sheet_put(&key, &payload));
+                    crate::document::ext_sheet_put(scope, &key, &payload);
                 } else {
                     sync_sheet_cascade_notify(scope, global, this);
                 }

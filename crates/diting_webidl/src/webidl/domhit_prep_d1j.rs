@@ -430,7 +430,7 @@ webidl_cb!(fn cb_sheet_fetch_settled(scope, global, args) {
                 .to_string(scope)
                 .map(|s| s.to_rust_string_lossy(scope))
                 .unwrap_or_default();
-            let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.ext_sheet_put(&abs, &body_s));
+            crate::document::ext_sheet_put(scope, &abs, &body_s);
             if let Some(map) = prop_obj(scope, global, "_extSheetsMap") {
                 map.set(scope, abs_v.into(), body);
             }
@@ -631,9 +631,7 @@ fn prepare_stylesheet_link(
                 if cache_as_sheet {
                     let abs_v = v8_str(scope, &abs);
                     let body = v8_str(scope, &decoded);
-                    let _ = crate::dom_host::with_dom_host_ref(scope, |h| {
-                        h.ext_sheet_put(&abs, &decoded)
-                    });
+                    crate::document::ext_sheet_put(scope, &abs, &decoded);
                     if let Some(map) = prop_obj(scope, global, "_extSheetsMap") {
                         map.set(scope, abs_v.into(), body.into());
                     }

@@ -159,8 +159,7 @@ fn hist_ensure_seed(
         return;
     }
     set_prop_bool(scope, hst, "seeded", true);
-    let (p, raw_t) =
-        crate::dom_host::with_dom_host_ref(scope, |h| h.history_pos_total()).unwrap_or((0, 1));
+    let (p, raw_t) = crate::document::history_pos_total(scope);
     let t = raw_t.max(p + 1);
     let Some(stack) = prop_arr(scope, hst, "stack") else {
         return;

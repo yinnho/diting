@@ -280,7 +280,7 @@ pub(super) fn mark_link_explicitly_enabled(
     }
     if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) {
         let k = format!("\u{0}link_en:{nid}");
-        let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.ext_sheet_put(&k, "1"));
+        crate::document::ext_sheet_put(scope, &k, "1");
     }
 }
 
@@ -301,7 +301,7 @@ pub(super) fn unclaim_link_nid(
 ) {
     if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) {
         let k = format!("\u{0}link_unclaim:{nid}");
-        let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.ext_sheet_put(&k, ""));
+        crate::document::ext_sheet_put(scope, &k, "");
     }
 }
 

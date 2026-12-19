@@ -50,16 +50,14 @@ fn push_script_ctx(
     nonce: &str,
     referrer: Option<&str>,
 ) {
-    let _ = crate::dom_host::with_dom_host_ref(scope, |h| {
-        h.push_script_ctx(base_url, nonce);
-        if let Some(rf) = referrer.filter(|r| !r.is_empty()) {
-            h.register_script_ctx(rf, base_url, nonce);
-        }
-    });
+    crate::document::push_script_ctx(scope, base_url, nonce);
+    if let Some(rf) = referrer.filter(|r| !r.is_empty()) {
+        crate::document::register_script_ctx(scope, rf, base_url, nonce);
+    }
 }
 
 fn pop_script_ctx(scope: &mut v8::PinScope<'_, '_>, _ops: Local<'_, v8::Object>) {
-    let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.pop_script_ctx());
+    crate::document::pop_script_ctx(scope);
 }
 
 fn doc_base_url_for_script(

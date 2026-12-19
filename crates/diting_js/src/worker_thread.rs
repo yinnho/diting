@@ -1018,6 +1018,7 @@ fn run_dedicated_worker_thread(
         module_loader.set_blob_partition_key(worker_blob_part);
         module_loader.set_blocked_urls(env.blocked_urls.clone());
         module_loader.set_csp_ref(state_rc.borrow().csp.clone());
+        module_loader.set_script_ctx_ref(state_rc.borrow().script_ctx.clone());
         if let Some(ref hc) = state_rc.borrow().http_client {
             module_loader.set_http_client(hc.clone());
         }
@@ -1038,6 +1039,8 @@ fn run_dedicated_worker_thread(
             let host_slot: WorkerHostSlot = sup.clone();
             ost.put(host_slot);
         }
+        diting_webidl::set_dom_core(&mut vm, Rc::clone(&state_rc.borrow().dom_core));
+        diting_webidl::set_realm_shared(&mut vm, state_rc.borrow().realm_shared_handles());
         vm.install_modules(module_loader);
 
         vm.with_scope(|scope| {

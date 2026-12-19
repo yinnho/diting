@@ -12,7 +12,7 @@ use diting_dom::diting_html5ever::{self, LocalName, Namespace, QualName};
 use diting_dom::tree::Node;
 use diting_dom::{AttachShadowError, DomTree, NodeData, NodeId, ShadowRootFlags, ShadowRootMode};
 
-use crate::dom_host::{DomAttrRow, DomHost, DomShadowRootMeta, DomWrapMeta};
+use crate::dom_host::{DomAttrRow, DomShadowRootMeta, DomWrapMeta};
 
 /// Zero-cost reference wrapper around [`DomTree`] exposing inherent direct DOM
 /// methods so callers need no extra trait import and pay zero vtable dispatch.
@@ -1208,19 +1208,6 @@ pub(crate) fn with_dom_tree<R>(
             d
         })?;
     Some(f(DirectDom(&dom)))
-}
-
-/// Single-TLS-lookup helper for rare paths that touch both direct [`DomTree`]
-/// and stateful [`DomHost`] in one call.
-#[inline]
-pub(crate) fn with_dom_tree_and_host<R>(
-    scope: &v8::PinScope<'_, '_>,
-    f: impl FnOnce(DirectDom<'_>, &dyn DomHost) -> R,
-) -> Option<R> {
-    let st = crate::realm_state::realm_from_scope(scope)?;
-    let dom = st.dom_tree.borrow().clone()?;
-    let host = st.dom_host.borrow().clone()?;
-    Some(f(DirectDom(&dom), host.as_ref()))
 }
 
 /// Run a direct [`DomTree`] state mutation and, if it returned `Some(connected)`,

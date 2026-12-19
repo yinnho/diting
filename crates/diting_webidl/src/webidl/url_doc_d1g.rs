@@ -611,7 +611,7 @@ fn ensure_doc_encoding(
                 return (enc, is_utf8);
             }
         }
-        let enc = crate::dom_host::with_dom_host_ref(scope, |h| h.document_encoding())
+        let enc = crate::document::document_encoding(scope)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "UTF-8".to_string());
         let is_utf8 = enc.eq_ignore_ascii_case("utf-8");
@@ -633,16 +633,14 @@ fn is_special_scheme(proto: &str) -> bool {
 }
 
 fn doc_base_str(scope: &mut v8::PinScope<'_, '_>, _global: Local<'_, v8::Object>) -> String {
-    if let Some(s) = crate::dom_host::with_dom_host_ref(scope, |h| {
-        let base = h.document_base_url();
+    if let Some(base) = crate::dom_host::with_dom_host_ref(scope, |h| h.document_base_url()) {
         if !base.is_empty() {
-            base
-        } else {
-            h.document_url()
+            return base;
         }
-    }) {
-        if !s.is_empty() {
-            return s;
+    }
+    if let Some(url) = crate::document::document_url(scope) {
+        if !url.is_empty() {
+            return url;
         }
     }
     "about:blank".to_string()
@@ -789,8 +787,7 @@ webidl_cb!(fn cb_doc_content_type(scope, global, args, mut rv) {
                 return;
             }
         }
-        let ct_s =
-            crate::dom_host::with_dom_host_ref(scope, |h| h.document_content_type()).unwrap_or_default();
+        let ct_s = crate::document::document_content_type(scope);
         let ct: Local<v8::Value> = v8_str(scope, &ct_s).into();
         set_prop(scope, cache, "ct", ct);
         rv.set(ct);

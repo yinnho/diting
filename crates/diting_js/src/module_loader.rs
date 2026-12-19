@@ -21,85 +21,6 @@ use fetch::check_dynamic_module_security;
 use fetch::{fetch_module_code, is_module_url_blocked};
 
 #[derive(Clone, Debug)]
-struct ActiveScriptMeta {
-    base_url: String,
-    nonce: Option<String>,
-}
-
-#[derive(Default)]
-struct ActiveScriptRegistry {
-    stack: Vec<ActiveScriptMeta>,
-    by_referrer: HashMap<String, ActiveScriptMeta>,
-    doc_base_override: Option<String>,
-}
-
-thread_local! {
-    static ACTIVE_SCRIPT_REGISTRIES: RefCell<HashMap<usize, ActiveScriptRegistry>> =
-        RefCell::new(HashMap::new());
-}
-
-fn import_map_key(import_map: &Rc<RefCell<ImportMap>>) -> usize {
-    Rc::as_ptr(import_map) as usize
-}
-
-pub fn script_ctx_push(import_map: &Rc<RefCell<ImportMap>>, base_url: &str, nonce: &str) {
-    let key = import_map_key(import_map);
-    let meta = ActiveScriptMeta {
-        base_url: base_url.to_string(),
-        nonce: (!nonce.is_empty()).then(|| nonce.to_string()),
-    };
-    ACTIVE_SCRIPT_REGISTRIES.with(|map| {
-        let mut regs = map.borrow_mut();
-        let reg = regs.entry(key).or_default();
-        if reg.stack.len() < 256 {
-            reg.stack.push(meta);
-        }
-    });
-}
-
-pub fn script_ctx_pop(import_map: &Rc<RefCell<ImportMap>>) {
-    let key = import_map_key(import_map);
-    ACTIVE_SCRIPT_REGISTRIES.with(|map| {
-        let mut regs = map.borrow_mut();
-        if let Some(reg) = regs.get_mut(&key) {
-            reg.stack.pop();
-        }
-    });
-}
-
-pub fn script_ctx_reg(
-    import_map: &Rc<RefCell<ImportMap>>,
-    referrer: &str,
-    base_url: &str,
-    nonce: &str,
-) {
-    if referrer.is_empty() {
-        return;
-    }
-    let key = import_map_key(import_map);
-    let meta = ActiveScriptMeta {
-        base_url: base_url.to_string(),
-        nonce: (!nonce.is_empty()).then(|| nonce.to_string()),
-    };
-    ACTIVE_SCRIPT_REGISTRIES.with(|map| {
-        let mut regs = map.borrow_mut();
-        let reg = regs.entry(key).or_default();
-        if reg.by_referrer.len() < 4096 {
-            reg.by_referrer.insert(referrer.to_string(), meta);
-        }
-    });
-}
-
-pub fn script_ctx_set_doc_base(import_map: &Rc<RefCell<ImportMap>>, doc_base: &str) {
-    let key = import_map_key(import_map);
-    ACTIVE_SCRIPT_REGISTRIES.with(|map| {
-        let mut regs = map.borrow_mut();
-        let reg = regs.entry(key).or_default();
-        reg.doc_base_override = (!doc_base.is_empty()).then(|| doc_base.to_string());
-    });
-}
-
-#[derive(Clone, Debug)]
 pub struct CachedModuleEntry {
     pub code: String,
     pub final_url: String,
@@ -245,15 +166,8 @@ pub struct DitingModuleLoader {
         RefCell<HashMap<String, VecDeque<Option<diting_webidl::worker_bridge::SharedBlobEntry>>>>,
     /// Active script nonces captured synchronously at `resolve()` time for `load_with_type`.
     pending_import_nonces: RefCell<HashMap<String, VecDeque<Option<String>>>>,
-}
-
-impl Drop for DitingModuleLoader {
-    fn drop(&mut self) {
-        let key = import_map_key(&self.import_map);
-        ACTIVE_SCRIPT_REGISTRIES.with(|map| {
-            map.borrow_mut().remove(&key);
-        });
-    }
+    /// Per-realm script execution context stack & referrer table shared with `JsState` & `WebidlRealmState`.
+    script_ctx: RefCell<Rc<RefCell<diting_webidl::ScriptCtxRegistry>>>,
 }
 
 impl DitingModuleLoader {
@@ -288,7 +202,14 @@ impl DitingModuleLoader {
             ))),
             blob_snapshots: RefCell::new(HashMap::new()),
             pending_import_nonces: RefCell::new(HashMap::new()),
+            script_ctx: RefCell::new(Rc::new(RefCell::new(
+                diting_webidl::ScriptCtxRegistry::default(),
+            ))),
         }
+    }
+
+    pub(crate) fn set_script_ctx_ref(&self, ctx: Rc<RefCell<diting_webidl::ScriptCtxRegistry>>) {
+        *self.script_ctx.borrow_mut() = ctx;
     }
 
     pub(crate) fn set_blocked_urls(&self, patterns: Vec<String>) {
@@ -451,15 +372,7 @@ impl DitingModuleLoader {
         if let Some(n) = from_q {
             return n;
         }
-        let key = import_map_key(&self.import_map);
-        ACTIVE_SCRIPT_REGISTRIES.with(|m| {
-            let regs = m.borrow();
-            let reg = regs.get(&key)?;
-            reg.by_referrer
-                .get(url)
-                .and_then(|meta| meta.nonce.clone())
-                .or_else(|| reg.stack.last().and_then(|meta| meta.nonce.clone()))
-        })
+        self.script_ctx.borrow().borrow().nonce_for_resolved(url)
     }
 }
 
@@ -829,35 +742,23 @@ impl ModuleLoader for DitingModuleLoader {
         // starts a graph; the document import map must not remap that root
         // URL.
         let eff_base = self.effective_base_url();
-        let reg_key = import_map_key(&self.import_map);
         if referrer == "." {
             let resolved =
                 resolve_import(specifier, &eff_base).map_err(|error| io_err(error.to_string()))?;
-            let nonce = ACTIVE_SCRIPT_REGISTRIES.with(|m| {
-                let regs = m.borrow();
-                let reg = regs.get(&reg_key)?;
-                reg.by_referrer
-                    .get(resolved.as_str())
-                    .and_then(|meta| meta.nonce.clone())
-                    .or_else(|| reg.stack.last().and_then(|meta| meta.nonce.clone()))
-            });
+            let nonce = self
+                .script_ctx
+                .borrow()
+                .borrow()
+                .nonce_for_resolved(resolved.as_str());
             if resolved.scheme() == "blob" {
                 self.snapshot_blob_url(resolved.as_str(), &eff_base);
             }
             self.record_import_nonce(resolved.as_str(), nonce.clone());
             if let Some(n) = nonce {
-                ACTIVE_SCRIPT_REGISTRIES.with(|m| {
-                    let mut regs = m.borrow_mut();
-                    let reg = regs.entry(reg_key).or_default();
-                    if reg.by_referrer.len() < 4096 {
-                        reg.by_referrer
-                            .entry(resolved.to_string())
-                            .or_insert_with(|| ActiveScriptMeta {
-                                base_url: resolved.to_string(),
-                                nonce: Some(n),
-                            });
-                    }
-                });
+                self.script_ctx
+                    .borrow()
+                    .borrow_mut()
+                    .record_nonce_if_absent(resolved.as_str(), n);
             }
             return Ok(resolved);
         }
@@ -868,34 +769,11 @@ impl ModuleLoader for DitingModuleLoader {
         // script `{ base_url, nonce }` registry before falling back to document
         // base URL so dynamic import() resolves against the referencing script
         // and propagates its CSP nonce.
-        let (base_str, active_nonce) = ACTIVE_SCRIPT_REGISTRIES.with(|m| {
-            let regs = m.borrow();
-            let reg = regs.get(&reg_key);
-            if referrer == "<inline-handler>" {
-                let doc_b = reg
-                    .and_then(|r| r.doc_base_override.clone())
-                    .unwrap_or_else(|| eff_base.clone());
-                return (doc_b, None);
-            }
-            if referrer.is_empty()
-                || referrer.starts_with('<')
-                || referrer == "about:blank"
-                || referrer == "undefined"
-            {
-                if let Some(top) = reg.and_then(|r| r.stack.last()) {
-                    return (top.base_url.clone(), top.nonce.clone());
-                }
-                let doc_b = reg
-                    .and_then(|r| r.doc_base_override.clone())
-                    .unwrap_or_else(|| eff_base.clone());
-                return (doc_b, None);
-            }
-            if let Some(meta) = reg.and_then(|r| r.by_referrer.get(referrer)) {
-                return (meta.base_url.clone(), meta.nonce.clone());
-            }
-            let stack_nonce = reg.and_then(|r| r.stack.last().and_then(|m| m.nonce.clone()));
-            (referrer.to_string(), stack_nonce)
-        });
+        let (base_str, active_nonce) = self
+            .script_ctx
+            .borrow()
+            .borrow()
+            .resolve_referrer(referrer, &eff_base);
 
         let base = ModuleSpecifier::parse(&base_str)
             .map_err(|e| io_err(format!("Invalid module referrer {}: {}", base_str, e)))?;
@@ -910,18 +788,10 @@ impl ModuleLoader for DitingModuleLoader {
         }
         self.record_import_nonce(resolved.as_str(), active_nonce.clone());
         if let Some(n) = active_nonce {
-            ACTIVE_SCRIPT_REGISTRIES.with(|m| {
-                let mut regs = m.borrow_mut();
-                let reg = regs.entry(reg_key).or_default();
-                if reg.by_referrer.len() < 4096 {
-                    reg.by_referrer
-                        .entry(resolved.to_string())
-                        .or_insert_with(|| ActiveScriptMeta {
-                            base_url: resolved.to_string(),
-                            nonce: Some(n),
-                        });
-                }
-            });
+            self.script_ctx
+                .borrow()
+                .borrow_mut()
+                .record_nonce_if_absent(resolved.as_str(), n);
         }
         Ok(resolved)
     }

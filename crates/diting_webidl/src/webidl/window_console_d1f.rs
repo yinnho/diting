@@ -111,7 +111,7 @@ fn current_url_str(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Objec
             }
         }
     }
-    crate::dom_host::with_dom_host_ref(scope, |h| h.document_url())
+    crate::document::document_url(scope)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "about:blank".to_string())
 }

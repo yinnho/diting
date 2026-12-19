@@ -265,7 +265,7 @@ fn adopted_put_shadow_host_text(
             let _ = last_shadow_map.set(scope, hk.into(), tv.into());
         }
         let key = format!("\0adopted_shadow:{hnid}");
-        let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.ext_sheet_put(&key, s_text));
+        crate::document::ext_sheet_put(scope, &key, s_text);
     }
 }
 
@@ -480,7 +480,7 @@ fn adopted_sync_global(
     }
     let tv = v8_str(scope, &text);
     set_prop(scope, state, "lastText", tv.into());
-    let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.ext_sheet_put("\0adopted", &text));
+    crate::document::ext_sheet_put(scope, "\0adopted", &text);
 }
 
 fn adopted_sync<'s>(
@@ -1019,9 +1019,7 @@ pub(super) unsafe extern "C" fn cb_adopted_set(info: *const FunctionCallbackInfo
                         }
                         let tv = v8_str(scope, &next_text);
                         set_prop(scope, state, "lastText", tv.into());
-                        let _ = crate::dom_host::with_dom_host_ref(scope, |h| {
-                            h.ext_sheet_put("\0adopted", &next_text);
-                        });
+                        crate::document::ext_sheet_put(scope, "\0adopted", &next_text);
                     }
                     ReturnValue::from_function_callback_info(info).set(list);
                     return;

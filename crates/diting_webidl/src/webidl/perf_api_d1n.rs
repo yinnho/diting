@@ -219,7 +219,7 @@ fn rust_resources<'s>(
     this: Local<'_, v8::Object>,
 ) -> Vec<Local<'s, v8::Object>> {
     let mut out = Vec::new();
-    let Some(records) = crate::dom_host::with_dom_host_ref(scope, |h| h.resource_timings()) else {
+    let Some(records) = crate::document::resource_timings(scope) else {
         return out;
     };
     if records.is_empty() {
@@ -724,7 +724,7 @@ webidl_cb!(fn cb_perf_method(scope, global, args, mut rv) {
             // clearResourceTimings()
             let empty = v8::Array::new(scope, 0);
             set_prop(scope, ps, "_resources", empty.into());
-            let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.clear_resource_timings());
+            crate::document::clear_resource_timings(scope);
         }
         10 => {
             // _recordResource(o)

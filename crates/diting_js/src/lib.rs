@@ -1,5 +1,4 @@
 pub mod async_glue;
-mod document;
 mod layout_policy;
 pub mod module_loader;
 pub mod ops;
@@ -16,7 +15,7 @@ pub use diting_css::{media_query_applies_with, CssMediaType, MediaOverrides};
 pub use diting_runtime::inspector::{InspectorCommand, NotificationSink};
 pub use diting_runtime::vm::LifecycleTarget;
 pub use diting_runtime::ModuleId;
-pub use document::{Document, NavActivation};
+pub use diting_webidl::{Document, NavActivation};
 pub use import_map::ImportMap;
 pub use layout_policy::LayoutPolicy;
 pub use runtime::{

@@ -583,8 +583,7 @@ pub(crate) fn has_any_anim_or_transition_source(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> bool {
-    if crate::dom_host::with_dom_host_ref(scope, |h| h.has_css_anim_or_transition()).unwrap_or(true)
-    {
+    if crate::document::has_css_anim_or_transition(scope) {
         return true;
     }
     let doc = crate::dom_wrapper::cached_main_doc_fast(scope)
@@ -648,9 +647,10 @@ pub(super) fn animation_css_gate(
 ) -> bool {
     let epoch = mutation_epoch(scope, global);
     if let Some((sheet_ep, has_inline)) =
-        crate::dom_direct::with_dom_tree_and_host(scope, |d, h| {
-            (h.stylesheet_epoch(), d.has_inline_style())
-        })
+        crate::document::stylesheet_epoch(scope)
+            .zip(crate::dom_direct::with_dom_tree_ref(scope, |d| {
+                d.has_inline_style()
+            }))
     {
         let possible = if has_inline {
             true
@@ -903,7 +903,7 @@ pub(super) fn anim_candidate_selector(
     // Fast path when DomHost is installed: validate cache in O(1) against
     // (stylesheet_epoch, cssom_gen, adopted_sig_fast) with ZERO querySelectorAll,
     // ZERO <style>.textContent copy, and ZERO cssRules traversal on normal DOM edits.
-    if let Some(sheet_ep) = with_dom_host(scope, |h| h.stylesheet_epoch()) {
+    if let Some(sheet_ep) = crate::document::stylesheet_epoch(scope) {
         let Some(doc) = prop_obj(scope, global, "document") else {
             let null_v: Local<v8::Value> = v8::null(scope).into();
             let neg1 = v8::Number::new(scope, -1.0);

@@ -16,6 +16,7 @@ use diting_runtime::vm::{
 };
 
 use crate::arena::NativeArena;
+use crate::document::{Document, RealmSharedHandles, ResourceTimingRecord, ScriptCtxRegistry};
 use crate::dom_core::DomCore;
 use crate::dom_host::DomHostHandle;
 use crate::dom_wrapper::DomWrapperTable;
@@ -35,6 +36,11 @@ pub struct WebidlRealmState {
     pub(crate) dom_tree: RefCell<Option<diting_dom::DomTree>>,
     pub(crate) dom_core: RefCell<Rc<DomCore>>,
     pub(crate) dom_host: RefCell<Option<DomHostHandle>>,
+    pub(crate) document: RefCell<Rc<Document>>,
+    pub(crate) current_script: RefCell<Rc<RefCell<u32>>>,
+    pub(crate) resource_timings: RefCell<Rc<RefCell<Vec<ResourceTimingRecord>>>>,
+    pub(crate) script_ctx: RefCell<Rc<RefCell<ScriptCtxRegistry>>>,
+    pub(crate) has_css_transitions: RefCell<Rc<Cell<bool>>>,
     pub(crate) dom_wrappers: Rc<RefCell<DomWrapperTable>>,
     pub(crate) headers: RefCell<NativeArena<HeadersState>>,
     pub(crate) headers_iters: RefCell<NativeArena<HeadersIterState>>,
@@ -60,10 +66,16 @@ impl Default for WebidlRealmState {
 
 impl WebidlRealmState {
     pub fn new() -> Self {
+        let shared = RealmSharedHandles::default();
         Self {
             dom_tree: RefCell::new(None),
             dom_core: RefCell::new(Rc::new(DomCore::new())),
             dom_host: RefCell::new(None),
+            document: RefCell::new(shared.document),
+            current_script: RefCell::new(shared.current_script),
+            resource_timings: RefCell::new(shared.resource_timings),
+            script_ctx: RefCell::new(shared.script_ctx),
+            has_css_transitions: RefCell::new(shared.has_css_transitions),
             dom_wrappers: Rc::new(RefCell::new(DomWrapperTable::new())),
             headers: RefCell::new(NativeArena::new()),
             headers_iters: RefCell::new(NativeArena::new()),
@@ -94,6 +106,18 @@ impl WebidlRealmState {
         *self.dom_tree.borrow_mut() = dom;
     }
 
+    pub fn set_document(&self, doc: Rc<Document>) {
+        *self.document.borrow_mut() = doc;
+    }
+
+    pub fn set_shared(&self, h: RealmSharedHandles) {
+        *self.document.borrow_mut() = h.document;
+        *self.current_script.borrow_mut() = h.current_script;
+        *self.resource_timings.borrow_mut() = h.resource_timings;
+        *self.script_ctx.borrow_mut() = h.script_ctx;
+        *self.has_css_transitions.borrow_mut() = h.has_css_transitions;
+    }
+
     fn clear_common(&self) {
         self.dom_wrappers.borrow_mut().clear();
         self.headers.borrow_mut().clear();
@@ -110,6 +134,7 @@ impl WebidlRealmState {
         self.dom_tree.borrow_mut().take();
         *self.dom_core.borrow_mut() = Rc::new(DomCore::new());
         self.dom_host.borrow_mut().take();
+        self.set_shared(RealmSharedHandles::default());
     }
 }
 
@@ -284,6 +309,21 @@ pub fn set_dom_tree_ref(vm: &Vm, dom: Option<diting_dom::DomTree>) {
     if let Some(att) = vm.realm_attachment() {
         if let Some(st) = downcast_rc(att) {
             st.set_dom_tree(dom);
+        }
+    }
+}
+
+/// Install all non-layout shared realm handles on `vm`.
+pub fn set_realm_shared(vm: &mut Vm, handles: RealmSharedHandles) {
+    let st = attach_realm_state(vm);
+    st.set_shared(handles);
+}
+
+/// Update the live [`Document`] handle on an already-attached `vm`.
+pub fn set_document_ref(vm: &Vm, doc: Rc<Document>) {
+    if let Some(att) = vm.realm_attachment() {
+        if let Some(st) = downcast_rc(att) {
+            st.set_document(doc);
         }
     }
 }

@@ -155,7 +155,7 @@ fn doc_content_type_str(
         .get(scope, k_det.into())
         .is_some_and(|v| v.boolean_value(scope));
     let url = if !is_det {
-        with_dom_host_ref(scope, |h| h.document_url()).unwrap_or_default()
+        crate::document::document_url(scope).unwrap_or_default()
     } else {
         get_prop(scope, this, "URL")
             .filter(|v| v.boolean_value(scope))
@@ -496,12 +496,12 @@ webidl_cb!(pub(super) fn cb_doc_get(scope, args, mut rv) {
                 rv.set(u);
                 return;
             }
-            let u = with_dom_host_ref(scope, |h| h.document_url()).unwrap_or_default();
+            let u = crate::document::document_url(scope).unwrap_or_default();
             rv.set(v8_str(scope, &u).into());
         }
         10 => {
             if !is_detached {
-                if let Some(u) = with_dom_host_ref(scope, |h| h.document_url()) {
+                if let Some(u) = crate::document::document_url(scope) {
                     rv.set(v8_str(scope, &u).into());
                     return;
                 }
@@ -524,7 +524,7 @@ webidl_cb!(pub(super) fn cb_doc_get(scope, args, mut rv) {
                 rv.set(v8_str(scope, "").into());
                 return;
             }
-            let r = with_dom_host_ref(scope, |h| h.document_referrer()).unwrap_or_default();
+            let r = crate::document::document_referrer(scope);
             rv.set(v8_str(scope, &r).into());
         }
         13 => {
@@ -605,7 +605,7 @@ webidl_cb!(pub(super) fn cb_doc_get(scope, args, mut rv) {
                 rv.set_null();
                 return;
             }
-            let nid = with_dom_host_ref(scope, |h| h.current_script_nid()).unwrap_or(0);
+            let nid = crate::document::current_script_nid(scope);
             if nid > 0 {
                 let nv = v8::Integer::new(scope, nid);
                 rv.set(wrap_elem(scope, global, nv.into()));
@@ -784,7 +784,7 @@ webidl_cb!(pub(super) fn cb_doc_set(scope, args) {
             }
             if !is_detached {
                 let title_s = vs.to_rust_string_lossy(scope);
-                let _ = with_dom_host_ref(scope, |h| h.set_document_title(&title_s));
+                crate::document::set_document_title(scope, &title_s);
             }
         }
         1 => {

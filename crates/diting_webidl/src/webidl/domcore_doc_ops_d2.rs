@@ -96,7 +96,7 @@ webidl_cb!(fn cb_doc_write(scope, global, args) {
     let Some(body) = prop_obj(scope, this, "body") else {
         return;
     };
-    let cur_script = with_dom_host_ref(scope, |h| h.current_script_nid()).unwrap_or(0);
+    let cur_script = crate::document::current_script_nid(scope);
     if cur_script == 0
         && !prop_bool(scope, this, "_writeStreamOpen")
         && call_method(scope, this, "open", &[]).is_none()
@@ -105,7 +105,7 @@ webidl_cb!(fn cb_doc_write(scope, global, args) {
     }
     let placements = with_dom_host_ref(scope, |h| h.document_write(&html)).unwrap_or_default();
 
-    let script_nid_i = with_dom_host_ref(scope, |h| h.current_script_nid()).unwrap_or(0);
+    let script_nid_i = crate::document::current_script_nid(scope);
     let script_nid = script_nid_i as f64;
     let mut after_opt: Option<Local<v8::Object>> = None;
     if script_nid_i != 0 {

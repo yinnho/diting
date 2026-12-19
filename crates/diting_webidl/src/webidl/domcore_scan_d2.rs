@@ -108,7 +108,7 @@ pub(super) fn sync_doc_base_uri(scope: &mut v8::PinScope<'_, '_>, global: Local<
         .filter(|v| v.is_string())
     {
         let base_s = doc_base.to_rust_string_lossy(scope);
-        let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.sync_script_doc_base(&base_s));
+        crate::document::sync_script_doc_base(scope, &base_s);
     }
 }
 

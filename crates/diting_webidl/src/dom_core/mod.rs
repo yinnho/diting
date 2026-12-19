@@ -13,6 +13,7 @@ pub(crate) mod scan;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use diting_dom::{DomTree, NodeId};
 
@@ -40,6 +41,8 @@ pub struct DomCore {
     pub mo_registry: RefCell<mo::MoRegistry>,
     pub has_mo: Cell<bool>,
     pub already_started_scripts: RefCell<HashSet<NodeId>>,
+    pub ext_sheets: Rc<RefCell<HashMap<String, String>>>,
+    pub sheet_link_claims: Rc<RefCell<HashMap<NodeId, String>>>,
 }
 
 impl Default for DomCore {
@@ -61,6 +64,8 @@ impl DomCore {
             mo_registry: RefCell::new(mo::MoRegistry::new()),
             has_mo: Cell::new(false),
             already_started_scripts: RefCell::new(HashSet::new()),
+            ext_sheets: Rc::new(RefCell::new(HashMap::new())),
+            sheet_link_claims: Rc::new(RefCell::new(HashMap::new())),
         }
     }
 

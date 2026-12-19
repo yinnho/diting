@@ -302,6 +302,7 @@ pub(super) fn add_css_transition_shared(
             delay,
             easing,
         });
+        gs.has_css_transitions.set(true);
         drop(list);
         gs.drop_paint_only();
     }

@@ -100,7 +100,12 @@ pub fn propagate_script_start_state(
     core.already_started_scripts.borrow_mut().extend(additions);
 }
 
-fn invalidate_style_elem_cssom(dom: &DomTree, host: Option<&dyn DomHost>, elem_nid: NodeId) {
+fn invalidate_style_elem_cssom(
+    core: &DomCore,
+    dom: &DomTree,
+    host: Option<&dyn DomHost>,
+    elem_nid: NodeId,
+) {
     let is_style = dom
         .with_node(elem_nid, |n| {
             n.as_element()
@@ -108,8 +113,12 @@ fn invalidate_style_elem_cssom(dom: &DomTree, host: Option<&dyn DomHost>, elem_n
         })
         .unwrap_or(false);
     if is_style {
+        core.bump_mutation_epoch();
+        core.ext_sheets
+            .borrow_mut()
+            .remove(&format!("\u{0}style:{}", elem_nid.raw()));
         if let Some(h) = host {
-            h.ext_sheet_put(&format!("\u{0}style:{}", elem_nid.raw()), "");
+            h.invalidate_layout(true);
         }
     }
 }
@@ -161,12 +170,12 @@ pub(crate) fn set_attribute(
 ) -> DomAttrWrite {
     core.bump_mutation_epoch();
     let node_id = NodeId::new(nid.max(0) as u32);
+    let ns_opt = (!ns.is_empty()).then_some(ns);
     if let Some(h) = host {
         if h.has_layout_observers() {
-            h.invalidate_set_attr_layout(nid, name, value, ns);
+            h.invalidate_attr_layout(nid, name, Some(value), ns_opt);
         }
     }
-    let ns_opt = (!ns.is_empty()).then_some(ns);
     let mut out = DomAttrWrite::default();
     let has_mo = core.has_mo.get();
     let has_ce = core.has_ce.get();
@@ -281,7 +290,7 @@ pub(crate) fn remove_attribute(
     let node_id = NodeId::new(nid.max(0) as u32);
     if let Some(h) = host {
         if h.has_layout_observers() {
-            h.invalidate_remove_attr_layout(nid, name, has_ns);
+            h.invalidate_attr_layout(nid, name, None, has_ns.then_some(ns));
         }
     }
     let ns_opt = (!ns.is_empty()).then_some(ns);
@@ -431,7 +440,7 @@ pub(crate) fn set_text_content(
     });
     dom.note_text_change(node_id);
     if let Some(parent) = dom.with_node(node_id, |n| n.parent).flatten() {
-        invalidate_style_elem_cssom(dom, host, parent);
+        invalidate_style_elem_cssom(core, dom, host, parent);
     }
     watching
         && old_text.is_some()
@@ -500,7 +509,7 @@ pub(crate) fn set_inner_html_impl(
     for child in children {
         dom.detach(child);
     }
-    invalidate_style_elem_cssom(dom, host, target);
+    invalidate_style_elem_cssom(core, dom, host, target);
     let is_html_elem = !is_contextual
         && dom
             .with_node(target, |node| match &node.data {
@@ -912,7 +921,7 @@ pub(crate) fn scan_append(
         })
         .unwrap_or((false, false));
     if parent_is_style {
-        invalidate_style_elem_cssom(dom, host, parent_id);
+        invalidate_style_elem_cssom(core, dom, host, parent_id);
     }
     if parent_conn {
         nd.merge(core.named_reg.borrow_mut().register_subtree(dom, child_id));
@@ -998,7 +1007,7 @@ pub(crate) fn scan_insert_before(
     let slot_before = snapshot_affected_shadow_slots(dom, &slot_roots);
     dom.insert_before(ref_id, new_id);
     let sc = diff_shadow_slots(dom, slot_before, &[parent, new_id]);
-    invalidate_style_elem_cssom(dom, host, parent);
+    invalidate_style_elem_cssom(core, dom, host, parent);
     if parent_conn {
         nd.merge(core.named_reg.borrow_mut().register_subtree(dom, new_id));
         if !moved_conn {
@@ -1073,7 +1082,7 @@ pub(crate) fn scan_remove(
     dom.remove_child(child_id);
     let sc = diff_shadow_slots(dom, slot_before, &slot_roots);
     if let Some(p) = parent_before {
-        invalidate_style_elem_cssom(dom, host, p);
+        invalidate_style_elem_cssom(core, dom, host, p);
     }
     let mo = watching
         && !batch

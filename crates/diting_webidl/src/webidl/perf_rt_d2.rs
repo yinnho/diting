@@ -932,12 +932,12 @@ webidl_cb!(
     }
 );
 
-/// Convert a typed Rust [`crate::dom_host::DomResourceTiming`] record into a
+/// Convert a typed Rust [`crate::document::ResourceTimingRecord`] record into a
 /// `PerformanceResourceTiming` internal `rec` object with full TAO, sizes,
 /// content-type/encoding, protocol, deliveryType, redirect, and Server-Timing fields.
 pub(super) fn build_rust_resource_rec<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    r: &crate::dom_host::DomResourceTiming,
+    r: &crate::document::ResourceTimingRecord,
     to: f64,
 ) -> Local<'s, v8::Object> {
     let rec = v8::Object::new(scope);
@@ -966,7 +966,7 @@ pub(super) fn build_rust_resource_rec<'s>(
     let init = if r.initiator.is_empty() {
         "other"
     } else {
-        r.initiator.as_str()
+        r.initiator
     };
     set_prop_str(scope, rec, "initiatorType", init);
 

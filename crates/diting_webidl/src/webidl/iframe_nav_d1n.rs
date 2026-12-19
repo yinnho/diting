@@ -61,7 +61,7 @@ fn page_origin(
             return loc_orig;
         }
     }
-    let du = crate::dom_host::with_dom_host_ref(scope, |h| h.document_url())
+    let du = crate::document::document_url(scope)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "about:blank".to_string());
     parse_url_obj(scope, global, &du, None)

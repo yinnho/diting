@@ -161,7 +161,7 @@ pub(crate) fn detach_style_sheet_obj(
     set_prop(scope, el, "_sheetObj", undef.into());
     if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) {
         let k = format!("\u{0}style:{nid}");
-        let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.ext_sheet_put(&k, ""));
+        crate::document::ext_sheet_put(scope, &k, "");
     }
 }
 
@@ -180,7 +180,7 @@ pub(super) fn detach_link_sheet_obj(
     set_prop(scope, el, "_sheetObj", undef.into());
     if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) {
         let k = format!("\u{0}link:{nid}");
-        let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.ext_sheet_put(&k, ""));
+        crate::document::ext_sheet_put(scope, &k, "");
     }
 }
 
@@ -436,7 +436,7 @@ fn ext_sheet_bodies_impl<'s>(
         return cached;
     }
     let map_obj = v8::Object::new(scope);
-    if let Some(entries) = crate::dom_host::with_dom_host_ref(scope, |h| h.ext_sheets()) {
+    if let Some(entries) = crate::document::ext_sheets(scope) {
         for (k, v) in entries {
             let ks = v8_str(scope, &k);
             let vs = v8_str(scope, &v);
@@ -583,8 +583,7 @@ webidl_cb!(fn cb_element_sheet(scope, global, args, mut rv) {
                     .is_some_and(|nid_v| {
                         let nid_s = nid_v.to_rust_string_lossy(scope);
                         let k = format!("\0style:{nid_s}");
-                        crate::dom_host::with_dom_host_ref(scope, |h| h.has_ext_sheet(&k))
-                            .unwrap_or(false)
+                        crate::document::has_ext_sheet(scope, &k)
                     });
                 if active {
                     rv.set(existing.into());
@@ -710,8 +709,7 @@ webidl_cb!(fn cb_element_sheet(scope, global, args, mut rv) {
                     .is_some_and(|nid_v| {
                         let nid_s = nid_v.to_rust_string_lossy(scope);
                         let k = format!("\0link:{nid_s}");
-                        crate::dom_host::with_dom_host_ref(scope, |h| h.has_ext_sheet(&k))
-                            .unwrap_or(false)
+                        crate::document::has_ext_sheet(scope, &k)
                     });
                 if active {
                     rv.set(existing.into());

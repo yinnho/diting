@@ -434,6 +434,7 @@ impl JsRuntime {
             origin_ctx.blobs.clone(),
         ));
         module_loader.set_csp_ref(state.borrow().csp.clone());
+        module_loader.set_script_ctx_ref(state.borrow().script_ctx.clone());
 
         let _tokio_context = enter_tokio_context();
 
@@ -480,6 +481,7 @@ impl JsRuntime {
             ost.put(host_slot);
         }
         diting_webidl::set_dom_core(&mut runtime, Rc::clone(&state.borrow().dom_core));
+        diting_webidl::set_realm_shared(&mut runtime, state.borrow().realm_shared_handles());
         diting_webidl::set_dom_host(
             &mut runtime,
             Rc::new(crate::ops::JsDomHost::new(state.clone())),

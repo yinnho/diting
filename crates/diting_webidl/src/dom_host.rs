@@ -224,28 +224,6 @@ pub struct DomMoBatch {
     pub records: Vec<DomMoRecord>,
 }
 
-/// Typed Rust-recorded resource timing entry (replaces `op_resource_timings_json`).
-#[derive(Clone, Debug, Default)]
-pub struct DomResourceTiming {
-    pub name: String,
-    pub initiator: String,
-    pub start_epoch_ms: f64,
-    pub duration_ms: f64,
-    pub status: u16,
-    pub body_size: usize,
-    pub encoded_body_size: Option<usize>,
-    pub render_blocking: bool,
-    pub content_type: String,
-    pub content_encoding: String,
-    pub next_hop_protocol: String,
-    pub from_cache: bool,
-    pub tao_passed: bool,
-    pub redirect_start_ms: f64,
-    pub redirect_end_ms: f64,
-    pub server_timing: String,
-    pub is_opaque_no_cors: bool,
-}
-
 /// Cascaded `display` / `white-space` / `text-transform` for `innerText`.
 #[derive(Clone, Debug, Default)]
 pub struct DomInnerTextStyle {
@@ -322,20 +300,11 @@ pub trait DomHost {
     fn set_scroll_axis(&self, nid: i32, is_root: bool, y_axis: bool, val: f64) -> bool;
     fn has_layout_observers(&self) -> bool;
     fn invalidate_layout(&self, connected: bool);
-    fn invalidate_set_attr_layout(&self, nid: i32, name: &str, value: &str, ns: &str);
-    fn invalidate_remove_attr_layout(&self, nid: i32, name: &str, has_ns: bool);
+    fn invalidate_attr_layout(&self, nid: i32, name: &str, value: Option<&str>, ns: Option<&str>);
     fn add_meta_csp(&self, content: &str);
     fn has_csp(&self) -> bool;
-    fn document_url(&self) -> String;
-    fn has_css_anim_or_transition(&self) -> bool {
-        true
-    }
 
-    // --- Typed stylesheet, viewport/media, transition, font & history bridges ---
-    fn ext_sheets(&self) -> Vec<(String, String)>;
-    fn ext_sheet_put(&self, key: &str, value: &str);
-    fn has_ext_sheet(&self, key: &str) -> bool;
-    fn clear_resource_timings(&self);
+    // --- Typed viewport/media, transition & font bridges ---
     fn set_viewport(&self, w: f32, h: f32);
     fn set_media_env(&self, features: Vec<(String, String)>, is_print: bool);
     #[allow(clippy::too_many_arguments)]
@@ -349,10 +318,6 @@ pub trait DomHost {
         delay_ms: f64,
         easing: &str,
     );
-    fn sync_script_doc_base(&self, base_url: &str);
-    fn history_pos_total(&self) -> (usize, usize);
-    fn history_urls(&self) -> Vec<String>;
-    fn nav_activation(&self) -> Option<DomNavActivation>;
     fn font_validate(&self, id: u64, payload: &str) -> bool;
     fn font_sync(&self, doc_nid: u32, payload: &str);
     fn font_css_rules(&self, doc_nid: u32) -> Vec<DomFontCssRule>;
@@ -372,7 +337,6 @@ pub trait DomHost {
     // --- Style & geometry fast paths (zero JSON) ---
     fn computed_style_prop(&self, nid: i32, arg2: &str) -> String;
     fn computed_style_entries(&self, nid: i32, arg2: &str) -> Option<Vec<(String, String)>>;
-    fn resource_timings(&self) -> Vec<DomResourceTiming>;
     fn io_style_props(&self, nid: i32) -> Option<DomIoStyleProps>;
     fn layout_rect(&self, nid: i32) -> Option<[f64; 4]>;
     fn client_offset_geom(&self, nid: i32, arg2: &str) -> Option<[f64; 6]>;
@@ -381,18 +345,12 @@ pub trait DomHost {
     fn implicit_root_viewport(&self) -> Option<(f64, f64)>;
     fn css_zoom(&self, nid: i32) -> f64;
     fn observer_geom_stamp(&self) -> String;
-    fn stylesheet_epoch(&self) -> u64;
     fn anim_candidate_selectors(&self) -> Option<(String, String)>;
 
-    // --- Document metadata & parser stream ---
-    fn document_referrer(&self) -> String;
+    // --- Document base URL & parser write stream ---
     fn document_base_url(&self) -> String;
-    fn document_encoding(&self) -> String;
-    fn document_content_type(&self) -> String;
-    fn set_document_title(&self, title: &str);
     fn document_write(&self, html: &str) -> Vec<(i32, i32)>;
     fn document_write_reset(&self);
-    fn current_script_nid(&self) -> i32;
 
     // --- Typed CSS custom & registered properties ---
     fn dom_custom_prop_for(&self, nid: i32, arg2: &str, name: &str) -> String;
@@ -400,12 +358,9 @@ pub trait DomHost {
     fn registered_prop_info(&self, name: &str) -> Option<(String, bool, String)>;
     fn registered_prop_names(&self) -> Vec<String>;
 
-    // --- Typed hot geometry, text & script-ctx bridges ---
+    // --- Typed hot geometry & innerText bridges ---
     fn local_geom(&self, nid: i32) -> Option<[f64; 10]>;
     fn inner_text(&self, nid: i32) -> Option<String>;
-    fn push_script_ctx(&self, base_url: &str, nonce: &str);
-    fn pop_script_ctx(&self);
-    fn register_script_ctx(&self, url: &str, base_url: &str, nonce: &str);
 }
 
 /// Shared trait-object handle stored on each realm's `RealmSlots` and mirrored

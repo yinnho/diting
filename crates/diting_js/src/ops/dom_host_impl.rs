@@ -5,7 +5,6 @@
 use diting_dom::NodeId;
 use diting_webidl::dom_host::{
     DomFallbackBoxGeom, DomFontCssRule, DomHost, DomInnerTextStyle, DomIoStyleProps,
-    DomNavActivation, DomResourceTiming,
 };
 #[cfg(feature = "screenshot")]
 use diting_webidl::dom_host::{DomFallbackFloat, DomFallbackWidth};
@@ -85,26 +84,27 @@ impl DomHost for JsDomHost {
         let _ = connected;
     }
 
-    fn invalidate_set_attr_layout(&self, nid: i32, name: &str, value: &str, ns: &str) {
+    fn invalidate_attr_layout(&self, nid: i32, name: &str, value: Option<&str>, ns: Option<&str>) {
         #[cfg(feature = "screenshot")]
         {
-            self.with_nid_or(nid, (), |gs, dom, id| {
-                super::dom::set_attr_layout_triage_ref(gs, dom, id, name, value, ns);
+            self.with_nid_or(nid, (), |gs, dom, id| match value {
+                Some(val) => {
+                    super::dom::set_attr_layout_triage_ref(
+                        gs,
+                        dom,
+                        id,
+                        name,
+                        val,
+                        ns.unwrap_or(""),
+                    );
+                }
+                None => {
+                    super::dom::remove_attr_layout_triage_ref(gs, dom, id, name, ns.is_some());
+                }
             });
         }
         #[cfg(not(feature = "screenshot"))]
         let _ = (nid, name, value, ns);
-    }
-
-    fn invalidate_remove_attr_layout(&self, nid: i32, name: &str, has_ns: bool) {
-        #[cfg(feature = "screenshot")]
-        {
-            self.with_nid_or(nid, (), |gs, dom, id| {
-                super::dom::remove_attr_layout_triage_ref(gs, dom, id, name, has_ns);
-            });
-        }
-        #[cfg(not(feature = "screenshot"))]
-        let _ = (nid, name, has_ns);
     }
 
     fn add_meta_csp(&self, content: &str) {
@@ -117,51 +117,6 @@ impl DomHost for JsDomHost {
 
     fn has_csp(&self) -> bool {
         !self.shared.borrow().csp.borrow().is_empty()
-    }
-
-    fn document_url(&self) -> String {
-        self.shared.borrow().document.url().to_string()
-    }
-
-    fn has_css_anim_or_transition(&self) -> bool {
-        self.with_dom_or(true, |gs, dom| {
-            if dom.stylesheet_elem_count() > 0
-                || dom.has_inline_style()
-                || dom.has_shadow_roots()
-                || !gs.ext_sheets.borrow().is_empty()
-            {
-                return true;
-            }
-            #[cfg(feature = "screenshot")]
-            if !gs.css_transitions.borrow().is_empty() {
-                return true;
-            }
-            false
-        })
-    }
-
-    fn ext_sheets(&self) -> Vec<(String, String)> {
-        self.shared
-            .borrow()
-            .ext_sheets
-            .borrow()
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect()
-    }
-
-    fn ext_sheet_put(&self, key: &str, value: &str) {
-        let gs = self.shared.borrow();
-        gs.dom_core.bump_mutation_epoch();
-        super::dom_style::ext_sheet_put_impl(&gs, key, value);
-    }
-
-    fn has_ext_sheet(&self, key: &str) -> bool {
-        self.shared.borrow().ext_sheets.borrow().contains_key(key)
-    }
-
-    fn clear_resource_timings(&self) {
-        self.shared.borrow().resource_timings.borrow_mut().clear();
     }
 
     fn set_viewport(&self, w: f32, h: f32) {
@@ -194,27 +149,6 @@ impl DomHost for JsDomHost {
             delay_ms,
             easing,
         );
-    }
-
-    fn sync_script_doc_base(&self, base_url: &str) {
-        let gs = self.shared.borrow();
-        crate::module_loader::script_ctx_set_doc_base(&gs.import_map, base_url);
-    }
-
-    fn history_pos_total(&self) -> (usize, usize) {
-        let gs = self.shared.borrow();
-        (
-            gs.document.history_pos().max(0) as usize,
-            gs.document.history_total().max(0) as usize,
-        )
-    }
-
-    fn history_urls(&self) -> Vec<String> {
-        self.shared.borrow().document.history_urls()
-    }
-
-    fn nav_activation(&self) -> Option<DomNavActivation> {
-        self.shared.borrow().document.nav_activation()
     }
 
     fn font_validate(&self, id: u64, payload: &str) -> bool {
@@ -455,32 +389,6 @@ impl DomHost for JsDomHost {
         }
     }
 
-    fn resource_timings(&self) -> Vec<DomResourceTiming> {
-        let gs = self.shared.borrow();
-        let list = gs.resource_timings.borrow();
-        list.iter()
-            .map(|r| DomResourceTiming {
-                name: r.name.clone(),
-                initiator: r.initiator.to_string(),
-                start_epoch_ms: r.start_epoch_ms,
-                duration_ms: r.duration_ms,
-                status: r.status,
-                body_size: r.body_size,
-                encoded_body_size: r.encoded_body_size,
-                render_blocking: r.render_blocking,
-                content_type: r.content_type.clone(),
-                content_encoding: r.content_encoding.clone(),
-                next_hop_protocol: r.next_hop_protocol.clone(),
-                from_cache: r.from_cache,
-                tao_passed: r.tao_passed,
-                redirect_start_ms: r.redirect_start_ms,
-                redirect_end_ms: r.redirect_end_ms,
-                server_timing: r.server_timing.clone(),
-                is_opaque_no_cors: r.is_opaque_no_cors,
-            })
-            .collect()
-    }
-
     fn io_style_props(&self, nid: i32) -> Option<DomIoStyleProps> {
         #[cfg(feature = "screenshot")]
         {
@@ -623,21 +531,6 @@ impl DomHost for JsDomHost {
         super::dom_style::observer_geom_stamp(&gs)
     }
 
-    fn stylesheet_epoch(&self) -> u64 {
-        let gs = self.shared.borrow();
-        let Some(dom) = &gs.dom else {
-            return 0;
-        };
-        // Pack (tree_slot: 21 bits, non-zero) | (ext_len: 12 bits) | (dom_ep: 20 bits)
-        // into 53 bits so every value is exact in IEEE-754 f64 (V8 Number),
-        // replacing the DomTree via set_dom() yields a distinct epoch, and
-        // async external stylesheet loads into ext_sheets invalidate cleanly.
-        let tree_slot = (dom.tree_id().wrapping_sub(1) % 0x001f_ffff) + 1;
-        let ext_len = (gs.ext_sheets.borrow().len() as u64) & 0x0fff;
-        let dom_ep = dom.stylesheet_epoch() & 0x000f_ffff;
-        (tree_slot << 32) | (ext_len << 20) | dom_ep
-    }
-
     fn anim_candidate_selectors(&self) -> Option<(String, String)> {
         #[cfg(feature = "screenshot")]
         {
@@ -651,29 +544,12 @@ impl DomHost for JsDomHost {
         }
     }
 
-    // --- Typed Document metadata / Write stream / Script ---
-    fn document_referrer(&self) -> String {
-        self.shared.borrow().document.referrer()
-    }
-
     fn document_base_url(&self) -> String {
         let gs = self.shared.borrow();
         match &gs.dom {
             Some(dom) => super::dom::document_base_url_impl(&gs, dom),
             None => gs.document.url(),
         }
-    }
-
-    fn document_encoding(&self) -> String {
-        self.shared.borrow().document.encoding()
-    }
-
-    fn document_content_type(&self) -> String {
-        self.shared.borrow().document.content_type()
-    }
-
-    fn set_document_title(&self, title: &str) {
-        self.shared.borrow().document.set_title(title);
     }
 
     fn document_write(&self, html: &str) -> Vec<(i32, i32)> {
@@ -701,12 +577,6 @@ impl DomHost for JsDomHost {
         gs.pending_write_nav.set(true);
         *gs.write_stream.borrow_mut() = None;
         gs.dom_core.bump_mutation_epoch();
-    }
-
-    fn current_script_nid(&self) -> i32 {
-        let gs = self.shared.borrow();
-        let slot = *gs.current_script.borrow();
-        slot as i32
     }
 
     // --- Typed CSS custom & registered properties ---
@@ -771,53 +641,43 @@ impl DomHost for JsDomHost {
             None
         }
     }
-
-    fn push_script_ctx(&self, base_url: &str, nonce: &str) {
-        let gs = self.shared.borrow();
-        crate::module_loader::script_ctx_push(&gs.import_map, base_url, nonce);
-    }
-
-    fn pop_script_ctx(&self) {
-        let gs = self.shared.borrow();
-        crate::module_loader::script_ctx_pop(&gs.import_map);
-    }
-
-    fn register_script_ctx(&self, url: &str, base_url: &str, nonce: &str) {
-        let gs = self.shared.borrow();
-        crate::module_loader::script_ctx_reg(&gs.import_map, url, base_url, nonce);
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::runtime::JsRuntime;
 
     #[test]
     fn js_dom_host_stylesheet_epoch_distinguishes_trees_and_ext_sheets() {
-        let state = std::rc::Rc::new(std::cell::RefCell::new(super::super::JsState::new()));
-        let host = JsDomHost::new(state.clone());
-        assert_eq!(host.stylesheet_epoch(), 0);
+        let mut rt = JsRuntime::new();
+        let read_ep = |rt: &mut JsRuntime| {
+            rt.runtime
+                .with_scope(|scope| diting_webidl::document::stylesheet_epoch(scope))
+                .unwrap_or(0)
+        };
+        assert_eq!(read_ep(&mut rt), 0);
 
         let dom1 = diting_dom::parse_html("<html><body><div id='a'></div></body></html>");
-        state.borrow_mut().dom = Some(dom1);
-        let ep1 = host.stylesheet_epoch();
+        rt.set_dom(dom1);
+        let ep1 = read_ep(&mut rt);
         assert_ne!(ep1, 0);
 
         // Adding an external stylesheet entry bumps stylesheet_epoch.
-        state.borrow().ext_sheets.borrow_mut().insert(
-            "https://example.com/a.css".to_string(),
-            ".a{color:red}".to_string(),
-        );
-        let ep_ext = host.stylesheet_epoch();
+        rt.with_state(|st| {
+            st.ext_sheets.borrow_mut().insert(
+                "https://example.com/a.css".to_string(),
+                ".a{color:red}".to_string(),
+            );
+        });
+        let ep_ext = read_ep(&mut rt);
         assert_ne!(ep_ext, ep1);
 
         // Replacing the DomTree with a fresh tree yields a distinct stylesheet_epoch.
         let dom2 =
             diting_dom::parse_html("<html><body><div style='color:blue'>hi</div></body></html>");
         assert!(dom2.has_inline_style());
-        state.borrow_mut().dom = Some(dom2);
-        let ep2 = host.stylesheet_epoch();
+        rt.set_dom(dom2);
+        let ep2 = read_ep(&mut rt);
         assert_ne!(ep2, ep1);
         assert_ne!(ep2, ep_ext);
     }

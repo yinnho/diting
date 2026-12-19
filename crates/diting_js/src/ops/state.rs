@@ -42,67 +42,7 @@ type GeometryCache =
 /// the resource clock (`start - performance.timeOrigin`, clamped ≥0 —
 /// pre-init fetches genuinely complete before timeOrigin). Nothing here
 /// is fabricated; requests we cannot time simply get no record.
-#[derive(Debug, Clone)]
-pub struct ResourceTimingRecord {
-    /// Absolute request URL (the entry's `name`).
-    pub name: String,
-    /// W3C initiatorType: "link" (stylesheet) / "css" (@import) / "script".
-    pub initiator: &'static str,
-    /// Fetch start as epoch milliseconds (SystemTime), not resource-clock.
-    pub start_epoch_ms: f64,
-    /// Wire duration in ms, measured with a monotonic `Instant`.
-    pub duration_ms: f64,
-    /// HTTP status (0 = the fetch failed before a response).
-    pub status: u16,
-    /// Decoded body byte count (`decodedBodySize`).
-    pub body_size: usize,
-    /// Parser/render-blocking posture for `renderBlockingStatus`.
-    pub render_blocking: bool,
-    /// Minimized MIME essence (`contentType`).
-    pub content_type: String,
-    /// Lowercased `Content-Encoding` token (`contentEncoding`).
-    pub content_encoding: String,
-    /// ALPN protocol token (`nextHopProtocol`), e.g. `"http/1.1"`.
-    pub next_hop_protocol: String,
-    /// Whether served from cache (`deliveryType = "cache"`, `transferSize = 0`).
-    pub from_cache: bool,
-    /// Timing-Allow-Origin check result across all redirect hops + final response.
-    pub tao_passed: bool,
-    /// Encoded wire payload size (`encodedBodySize`); defaults to `body_size`.
-    pub encoded_body_size: Option<usize>,
-    /// Redirect start epoch ms (`0.0` when no redirects or TAO fails).
-    pub redirect_start_ms: f64,
-    /// Redirect end epoch ms (`0.0` when no redirects or TAO fails).
-    pub redirect_end_ms: f64,
-    /// Raw `Server-Timing` header value.
-    pub server_timing: String,
-    /// True for cross-origin `no-cors` / opaque responses (`responseStatus = 0`, `contentType = ""`).
-    pub is_opaque_no_cors: bool,
-}
-
-impl Default for ResourceTimingRecord {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            initiator: "other",
-            start_epoch_ms: 0.0,
-            duration_ms: 0.0,
-            status: 0,
-            body_size: 0,
-            render_blocking: false,
-            content_type: String::new(),
-            content_encoding: String::new(),
-            next_hop_protocol: "http/1.1".to_string(),
-            from_cache: false,
-            tao_passed: true,
-            encoded_body_size: None,
-            redirect_start_ms: 0.0,
-            redirect_end_ms: 0.0,
-            server_timing: String::new(),
-            is_opaque_no_cors: false,
-        }
-    }
-}
+pub use diting_webidl::ResourceTimingRecord;
 
 /// (epoch, layout_rev, root_scroll_x/y, viewport_w/h, scroll_gen) key
 /// with the memoized sticky shifts — see the `sticky_shift_cache` field.
@@ -311,7 +251,7 @@ pub struct JsState {
     /// started flags: the fetch-or-skip decision is engine bookkeeping,
     /// not author-visible object state, and nid-keying survives wrapper
     /// re-creation exactly like the CE tables.
-    pub(crate) sheet_link_claims: RefCell<std::collections::HashMap<NodeId, String>>,
+    pub(crate) sheet_link_claims: Rc<RefCell<std::collections::HashMap<NodeId, String>>>,
     /// Scripts whose async IDL was set (the spec's force-async flag cleared).
     /// In-order execution applies when the async content attribute is absent
     /// AND the flag is cleared — the `s.async = false` lazy-loader idiom.
@@ -332,7 +272,12 @@ pub struct JsState {
     /// store lives here behind a typed facade instead of riding
     /// string-injected evals. Modules never touch it (spec: currentScript
     /// stays null inside module evaluation).
-    pub(crate) current_script: RefCell<u32>,
+    pub(crate) current_script: Rc<RefCell<u32>>,
+    /// Per-realm active script `(base_url, nonce)` stack & referrer table,
+    /// shared directly with `WebidlRealmState` and `DitingModuleLoader`.
+    pub(crate) script_ctx: Rc<RefCell<diting_webidl::ScriptCtxRegistry>>,
+    /// Mirrors `!css_transitions.is_empty()` for zero-vtable checks in `diting_webidl`.
+    pub(crate) has_css_transitions: Rc<std::cell::Cell<bool>>,
     /// Window-global import-map state shared by parser-discovered scripts,
     /// dynamically inserted import maps, and the module loader.
     pub(crate) import_map: Rc<RefCell<crate::import_map::ImportMap>>,
@@ -457,7 +402,7 @@ pub struct JsState {
     /// External stylesheet bodies fetched at navigation (absolute URL →
     /// decoded CSS text). Joined into the cascade by [`layout_run_all`]
     /// and served to the JS side as `document.styleSheets` rule content.
-    pub(crate) ext_sheets: std::cell::RefCell<std::collections::HashMap<String, String>>,
+    pub(crate) ext_sheets: Rc<std::cell::RefCell<std::collections::HashMap<String, String>>>,
     pub(crate) web_fonts: std::cell::RefCell<super::fonts::WebFontRegistry>,
     /// Document-scoped script preloads (`<link rel="preload" as="script">` and
     /// already-fetched parser `<script src>` responses) keyed by
@@ -488,7 +433,7 @@ pub struct JsState {
     /// `performance.getEntriesByType('resource')` (#126). Populated by the
     /// navigation pipeline (stylesheet + script fetches); the JS fetch/XHR
     /// shims add their own entries locally in the resource clock.
-    pub(crate) resource_timings: std::cell::RefCell<Vec<ResourceTimingRecord>>,
+    pub(crate) resource_timings: Rc<std::cell::RefCell<Vec<ResourceTimingRecord>>>,
     pub(crate) codecs: std::cell::RefCell<super::compression::CodecRegistry>,
     pub(crate) text_decoders:
         std::cell::RefCell<std::collections::HashMap<u32, diting_net::StreamTextDecoder>>,
@@ -967,7 +912,20 @@ impl JsState {
         self.has_layout_run_caches() || self.has_layout_parse_caches()
     }
 
+    pub(crate) fn realm_shared_handles(&self) -> diting_webidl::RealmSharedHandles {
+        diting_webidl::RealmSharedHandles {
+            document: Rc::clone(&self.document),
+            current_script: Rc::clone(&self.current_script),
+            resource_timings: Rc::clone(&self.resource_timings),
+            script_ctx: Rc::clone(&self.script_ctx),
+            has_css_transitions: Rc::clone(&self.has_css_transitions),
+        }
+    }
+
     pub fn new() -> Self {
+        let dom_core = Rc::new(diting_webidl::DomCore::new());
+        let ext_sheets = Rc::clone(&dom_core.ext_sheets);
+        let sheet_link_claims = Rc::clone(&dom_core.sheet_link_claims);
         JsState {
             dom: None,
             document: crate::Document::new(),
@@ -989,18 +947,20 @@ impl JsState {
             intercept_enabled: false,
             pending_console_calls: Vec::new(),
             pending_write_nav: std::cell::Cell::new(false),
-            dom_core: Rc::new(diting_webidl::DomCore::new()),
+            dom_core,
             dialog_accept: false,
             dialog_prompt_text: None,
             dialog_intercept: None,
             storage_partition: None,
             write_stream: std::cell::RefCell::new(None),
             xpath_snapshot_cache: std::cell::RefCell::new(None),
-            sheet_link_claims: RefCell::new(std::collections::HashMap::new()),
+            sheet_link_claims,
             script_async_cleared: RefCell::new(HashSet::new()),
             script_iorder: RefCell::new(std::collections::VecDeque::new()),
             script_iorder_ready: RefCell::new(HashSet::new()),
-            current_script: RefCell::new(0),
+            current_script: Rc::new(RefCell::new(0)),
+            script_ctx: Rc::new(RefCell::new(diting_webidl::ScriptCtxRegistry::default())),
+            has_css_transitions: Rc::new(std::cell::Cell::new(false)),
             import_map: Rc::new(RefCell::new(crate::import_map::ImportMap::default())),
 
             dynamic_script_fetches: std::cell::Cell::new(0),
@@ -1082,7 +1042,7 @@ impl JsState {
             // that arrives over <link> never reaches the cascade, so
             // getComputedStyle answers initial values and every rect-based
             // consumer (gBCR, elementFromPoint) sees unstyled geometry.
-            ext_sheets: std::cell::RefCell::new(std::collections::HashMap::new()),
+            ext_sheets,
             web_fonts: std::cell::RefCell::new(super::fonts::WebFontRegistry::new()),
             document_script_preloads: std::cell::RefCell::new(std::collections::HashMap::new()),
             registered_props: std::cell::RefCell::new(Vec::new()),
@@ -1092,7 +1052,7 @@ impl JsState {
             var_rules_cache: std::cell::RefCell::new(None),
             #[cfg(feature = "screenshot")]
             shadow_sheet_parse_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
-            resource_timings: std::cell::RefCell::new(Vec::new()),
+            resource_timings: Rc::new(std::cell::RefCell::new(Vec::new())),
             codecs: std::cell::RefCell::new(super::compression::CodecRegistry::default()),
             text_decoders: std::cell::RefCell::new(std::collections::HashMap::new()),
             preflight_cache: std::sync::Arc::new(std::sync::Mutex::new(

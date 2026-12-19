@@ -39,7 +39,7 @@ pub(super) fn hist_read_seed_urls(
     scope: &mut v8::PinScope<'_, '_>,
     _global: Local<'_, v8::Object>,
 ) -> Vec<String> {
-    crate::dom_host::with_dom_host_ref(scope, |h| h.history_urls()).unwrap_or_default()
+    crate::document::history_urls(scope)
 }
 
 pub(super) fn hist_dispatch_hashchange_raw(
@@ -145,7 +145,7 @@ pub(super) fn nav_ensure_activation<'s>(
     let mut from_url: Option<String> = None;
     let mut from_key: Option<String> = None;
     let mut from_index: i32 = -1;
-    if let Some(act) = crate::dom_host::with_dom_host_ref(scope, |h| h.nav_activation()).flatten() {
+    if let Some(act) = crate::document::nav_activation(scope) {
         if !act.navigation_type.is_empty() {
             nav_type = act.navigation_type;
         }

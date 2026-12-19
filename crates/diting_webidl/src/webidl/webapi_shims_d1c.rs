@@ -42,7 +42,7 @@ crate::webidl::v8_util::ext_refs!(=>
 
 webidl_cb!(fn cb_cookie_gate(scope, args) {
     let setting = args.get(0).boolean_value(scope);
-    let ok = crate::dom_host::with_dom_host_ref(scope, |h| h.document_url())
+    let ok = crate::document::document_url(scope)
         .and_then(|u| url::Url::parse(&u).ok())
         .is_some_and(|u| matches!(u.scheme(), "http" | "https"));
     if !ok {

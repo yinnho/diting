@@ -80,6 +80,7 @@ impl JsRuntime {
             st.image_order.borrow_mut().clear();
             st.css_transitions.borrow_mut().clear();
         }
+        st.has_css_transitions.set(false);
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -116,6 +117,7 @@ impl JsRuntime {
 
     pub fn attach_document(&self, document: std::rc::Rc<crate::Document>) {
         let doc_url = document.url();
+        diting_webidl::set_document_ref(&self.runtime, document.clone());
         self.state.borrow_mut().document = document;
         if !doc_url.is_empty() {
             self.module_loader.set_base_url(&doc_url);
@@ -702,20 +704,25 @@ impl JsRuntime {
     /// Push a script execution context `(base_url, nonce)` directly onto the
     /// Rust import-map context stack without compiling JS or entering V8.
     pub fn push_script_ctx(&self, base_url: &str, nonce: &str) {
-        let gs = self.state.borrow();
-        crate::module_loader::script_ctx_push(&gs.import_map, base_url, nonce);
+        self.state
+            .borrow()
+            .script_ctx
+            .borrow_mut()
+            .push(base_url, nonce);
     }
 
     /// Register a script URL's `(base_url, nonce)` context directly in Rust.
     pub fn register_script_ctx(&self, url: &str, base_url: &str, nonce: &str) {
-        let gs = self.state.borrow();
-        crate::module_loader::script_ctx_reg(&gs.import_map, url, base_url, nonce);
+        self.state
+            .borrow()
+            .script_ctx
+            .borrow_mut()
+            .register(url, base_url, nonce);
     }
 
     /// Pop the top script execution context directly in Rust without V8.
     pub fn pop_script_ctx(&self) {
-        let gs = self.state.borrow();
-        crate::module_loader::script_ctx_pop(&gs.import_map);
+        self.state.borrow().script_ctx.borrow_mut().pop();
     }
 
     /// Install parser script order globals (`__parserScriptOrder`,

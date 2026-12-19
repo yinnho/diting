@@ -20,7 +20,6 @@ use super::domcore_node_d2::{
 };
 use super::htmlelem_core_d2::def_own_hidden;
 use super::svg_values_d1q::{svg_dmth, svg_throw_dom, svg_throw_type};
-use crate::dom_host::with_dom_host;
 
 #[inline]
 pub(super) fn parser_script_filter<'s>(
@@ -1071,7 +1070,7 @@ webidl_cb!(pub(super) fn cb_resolve_inline_handler(scope, args, mut rv) {
         .filter(|v| v.is_string())
     {
         let base_s = doc_base.to_rust_string_lossy(scope);
-        let _ = with_dom_host(scope, |h| h.sync_script_doc_base(&base_s));
+        crate::document::sync_script_doc_base(scope, &base_s);
     }
     let mut compile_err: Option<Local<v8::Value>> = None;
     let fn_val = {

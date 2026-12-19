@@ -6,6 +6,7 @@
 //! on it safely in `[build-dependencies]` across all release targets.
 
 pub(crate) mod arena;
+pub mod document;
 pub mod dom_core;
 pub mod dom_direct;
 pub mod dom_host;
@@ -20,10 +21,14 @@ pub mod webmcp;
 pub mod worker_bridge;
 pub mod worker_wire;
 
+pub use document::{
+    ActiveScriptMeta, Document, NavActivation, RealmSharedHandles, ResourceTimingRecord,
+    ScriptCtxRegistry,
+};
 pub use dom_core::DomCore;
 pub use realm_state::{
-    attach_realm_state, set_dom_core, set_dom_core_ref, set_dom_host, set_dom_tree,
-    set_dom_tree_ref, WebidlRealmState,
+    attach_realm_state, set_document_ref, set_dom_core, set_dom_core_ref, set_dom_host,
+    set_dom_tree, set_dom_tree_ref, set_realm_shared, WebidlRealmState,
 };
 pub use vm_bridge::{SettleStateSnapshot, VmWebidlExt};
 

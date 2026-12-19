@@ -183,7 +183,7 @@ fn finish_empty_iframe_load(
 
 fn page_origin_str(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> String {
     v8::tc_scope!(let tc, scope);
-    let raw = crate::dom_host::with_dom_host_ref(tc, |h| h.document_url())
+    let raw = crate::document::document_url(tc)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "about:blank".to_string());
     let Some(url_ctor) = prop_fn(tc, global, "URL") else {
