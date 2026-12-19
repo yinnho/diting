@@ -605,9 +605,9 @@ fn cdp_set_persona_impl(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::
     set_prop(scope, global, "__vpH", sh80_v.into());
     set_prop(scope, global, "__vpOW", sw_v.into());
     set_prop(scope, global, "__vpOH", sh_v.into());
-    let s1_str = sw_v.to_rust_string_lossy(scope);
-    let s2_str = sh80_v.to_rust_string_lossy(scope);
-    let _ = super::v8_util::dom_raw_call(scope, "set_viewport", &s1_str, &s2_str);
+    let vp_w = sw_v.number_value(scope).unwrap_or(1920.0) as f32;
+    let vp_h = sh80_v.number_value(scope).unwrap_or(1000.0) as f32;
+    let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.set_viewport(vp_w, vp_h));
     let plat = call_global(scope, global, "_fpPlatform", &[])
         .unwrap_or_else(|| v8::undefined(scope).into());
     let cur_hw = get_prop(scope, global, "__diting_hw");
@@ -698,9 +698,9 @@ webidl_cb!(fn cb_cdp_emulation_dispatch(scope, global, args) {
                 "__diting_navSet",
                 &[mtp_k.into(), mtp_v.into()],
             );
-            let s1_str = w.to_rust_string_lossy(scope);
-            let s2_str = h.to_rust_string_lossy(scope);
-            let _ = super::v8_util::dom_raw_call(scope, "set_viewport", &s1_str, &s2_str);
+            let vp_w = w.number_value(scope).unwrap_or(1920.0) as f32;
+            let vp_h = h.number_value(scope).unwrap_or(1000.0) as f32;
+            let _ = crate::dom_host::with_dom_host_ref(scope, |host| host.set_viewport(vp_w, vp_h));
             cdp_dispatch_resize_and_mq_flush(scope, global);
         }
         1 => {
@@ -769,6 +769,7 @@ webidl_cb!(fn cb_cdp_emulation_dispatch(scope, global, args) {
                 }
             };
             let emu = v8::Object::new(scope);
+            let mut rust_features: Vec<(String, String)> = Vec::new();
             let mut count = 0usize;
             if let Some(pairs) = pairs_arr {
                 for i in 0..pairs.length() {
@@ -778,14 +779,17 @@ webidl_cb!(fn cb_cdp_emulation_dispatch(scope, global, args) {
                     if pair.length() < 2 {
                         continue;
                     }
-                    let name = pair
+                    let raw_name = pair
                         .get_index(scope, 0)
-                        .map(|v| v.to_rust_string_lossy(scope).to_lowercase())
+                        .map(|v| v.to_rust_string_lossy(scope))
                         .unwrap_or_default();
-                    let val = pair
+                    let raw_val = pair
                         .get_index(scope, 1)
-                        .map(|v| v.to_rust_string_lossy(scope).to_lowercase())
+                        .map(|v| v.to_rust_string_lossy(scope))
                         .unwrap_or_default();
+                    rust_features.push((raw_name.clone(), raw_val.clone()));
+                    let name = raw_name.to_lowercase();
+                    let val = raw_val.to_lowercase();
                     if name.is_empty() {
                         continue;
                     }
@@ -801,27 +805,13 @@ webidl_cb!(fn cb_cdp_emulation_dispatch(scope, global, args) {
                 v8::null(scope).into()
             };
             set_prop(scope, global, "__diting_mq_emulated", emu_v);
-            let mt_str = if mt.is_string() && mt.to_rust_string_lossy(scope) == "print" {
-                "print"
-            } else {
-                "screen"
-            };
+            let is_print = mt.is_string() && mt.to_rust_string_lossy(scope) == "print";
+            let mt_str = if is_print { "print" } else { "screen" };
             let mt_v = v8_str(scope, mt_str);
             set_prop(scope, global, "__diting_mq_media_type", mt_v.into());
-            let fj_str = if fj.is_null_or_undefined() {
-                String::new()
-            } else {
-                v8::tc_scope!(let tc, scope);
-                let s = fj
-                    .to_string(tc)
-                    .map(|s| s.to_rust_string_lossy(tc))
-                    .unwrap_or_default();
-                if tc.has_caught() {
-                    tc.reset();
-                }
-                s
-            };
-            let _ = super::v8_util::dom_raw_call(scope, "set_media_env", &fj_str, mt_str);
+            let _ = crate::dom_host::with_dom_host_ref(scope, |h| {
+                h.set_media_env(rust_features, is_print);
+            });
             let _ = call_global(scope, global, "__diting_mqRecompute", &[]);
             v8::tc_scope!(let tc, scope);
             let _ = call_global(tc, global, "__diting_mqFlush", &[]);

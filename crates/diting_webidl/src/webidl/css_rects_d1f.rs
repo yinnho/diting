@@ -19,8 +19,8 @@ crate::webidl::v8_util::ext_refs!(=>
 );
 
 use super::v8_util::{
-    as_arr, as_fn, as_map, as_obj, idx_f64, mark_native_val as mark_native, prop_bool, prop_f64,
-    prop_i32, prop_obj, prop_to_str, prop_u32, webidl_cb,
+    as_fn, as_map, as_obj, mark_native_val as mark_native, prop_bool, prop_f64, prop_i32, prop_obj,
+    prop_to_str, prop_u32, webidl_cb,
 };
 
 // ============================================================================
@@ -489,40 +489,13 @@ fn make_rect<'s>(
 
 fn ask_rects(
     scope: &mut v8::PinScope<'_, '_>,
-    _global: Local<'_, v8::Object>,
-    cmd: &str,
-    nid: Local<'_, v8::Value>,
-    arg: &str,
+    is_text: bool,
+    nid: i32,
+    from: u32,
+    to: u32,
 ) -> Option<Vec<[f64; 4]>> {
-    v8::tc_scope!(let tc, scope);
-    let nid_s = nid.to_string(tc)?.to_rust_string_lossy(tc);
-    let raw = super::v8_util::dom_raw_call(tc, cmd, &nid_s, arg)?;
-    if raw.is_empty() {
-        return None;
-    }
-    let s = v8_str(tc, &raw);
-    let parsed = v8::json::parse(tc, s);
-    if tc.has_caught() {
-        tc.reset();
-        return None;
-    }
-    let val = parsed?;
-    if let Some(arr) = as_arr(val) {
-        let mut out = Vec::with_capacity(arr.length() as usize);
-        for i in 0..arr.length() {
-            if let Some(rv) = arr.get_index(tc, i) {
-                if let Some(r) = as_arr(rv) {
-                    let x = idx_f64(tc, r, 0).unwrap_or(0.0);
-                    let y = idx_f64(tc, r, 1).unwrap_or(0.0);
-                    let w = idx_f64(tc, r, 2).unwrap_or(0.0);
-                    let h = idx_f64(tc, r, 3).unwrap_or(0.0);
-                    out.push([x, y, w, h]);
-                }
-            }
-        }
-        return Some(out);
-    }
-    None
+    crate::dom_host::with_dom_host_ref(scope, |h| h.text_elem_rects(is_text, nid, from, to))
+        .flatten()
 }
 
 fn to_client_rects<'s>(
@@ -587,17 +560,14 @@ webidl_cb!(fn cb_el_get_client_rects(scope, global, args, mut rv) {
             }
             cur = prop_obj(scope, p, "parentElement").filter(|next| !next.strict_equals(p.into()));
         }
-        if let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, this) {
-            if !nid.is_null_or_undefined() {
-                if let Some(lines) = ask_rects(scope, global, "elem_rects", nid, "") {
-                    if !lines.is_empty() {
-                        let fixed = nid.int32_value(scope).is_some_and(|id| {
-                            super::domcore_elem_box_d2::is_node_viewport_fixed(scope, global, id)
-                        });
-                        let rs = to_client_rects(scope, global, &lines, fixed);
-                        rv.set(make_rect_list(scope, global, &rs));
-                        return;
-                    }
+        if let Some(nid_i) = crate::dom_wrapper::dom_node_nid(scope, this) {
+            if let Some(lines) = ask_rects(scope, false, nid_i, 0, u32::MAX) {
+                if !lines.is_empty() {
+                    let fixed =
+                        super::domcore_elem_box_d2::is_node_viewport_fixed(scope, global, nid_i);
+                    let rs = to_client_rects(scope, global, &lines, fixed);
+                    rv.set(make_rect_list(scope, global, &rs));
+                    return;
                 }
             }
         }
@@ -740,12 +710,11 @@ fn walk_range_rects_depth<'s>(
         if collapsed && !is_sc {
             return;
         }
-        if let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, n) {
-            let arg = format!("{from},{to}");
-            if let Some(rects) = ask_rects(scope, global, "text_rects", nid, &arg) {
-                let fixed = nid.int32_value(scope).is_some_and(|id| {
-                    super::domcore_elem_box_d2::is_node_viewport_fixed(scope, global, id)
-                });
+        if let Some(nid_i) = crate::dom_wrapper::dom_node_nid(scope, n) {
+            if let Some(rects) = ask_rects(scope, true, nid_i, from.max(0) as u32, to.max(0) as u32)
+            {
+                let fixed =
+                    super::domcore_elem_box_d2::is_node_viewport_fixed(scope, global, nid_i);
                 out.extend(to_client_rects(scope, global, &rects, fixed));
             }
         }

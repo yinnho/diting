@@ -346,20 +346,18 @@ fn parse_pair(json_s: &str) -> Option<[f32; 2]> {
 }
 
 /// Hit-test `nid`'s own classic scrollbar at document-viewport point `(x, y)`
-/// (`arg2` = `"x,y@"` for main document or `"x,y@vw,vh"` for an iframe).
-/// Returns `"[axis,next]"` (`0` = scrollLeft, `1` = scrollTop, `2` = thumb/corner)
-/// or `"null"` when `(x, y)` does not land on an active bar of `nid`.
+/// (`ivp_s` = `""` for main document or `"vw,vh"` for an iframe).
+/// Returns `Some((axis, next))` (`0` = scrollLeft, `1` = scrollTop, `2` = thumb/corner)
+/// or `None` when `(x, y)` does not land on an active bar of `nid`.
 #[cfg(feature = "screenshot")]
-pub(crate) fn scrollbar_hit(gs: &super::JsState, dom: &DomTree, nid: NodeId, arg2: &str) -> String {
-    let Some((coords_s, ivp_s)) = arg2.split_once('@') else {
-        return "null".into();
-    };
-    let Some((xs, ys)) = coords_s.split_once(',') else {
-        return "null".into();
-    };
-    let (Ok(x), Ok(y)) = (xs.trim().parse::<f32>(), ys.trim().parse::<f32>()) else {
-        return "null".into();
-    };
+pub(crate) fn scrollbar_hit(
+    gs: &super::JsState,
+    dom: &DomTree,
+    nid: NodeId,
+    x: f32,
+    y: f32,
+    ivp_s: &str,
+) -> Option<(u8, f64)> {
     let mut root = nid;
     while let Some(p) = dom.get_node(root).and_then(|n| n.parent) {
         root = p;
@@ -370,49 +368,34 @@ pub(crate) fn scrollbar_hit(gs: &super::JsState, dom: &DomTree, nid: NodeId, arg
         super::layout_run::ensure_layout_run(gs, dom, epoch);
         let shifts = super::layout_run::sticky_shifts(gs, dom);
         let guard = gs.layout_cache.borrow();
-        let Some((_, run)) = guard.as_ref().filter(|(e, _)| *e == epoch) else {
-            return "null".into();
-        };
+        let (_, run) = guard.as_ref().filter(|(e, _)| *e == epoch)?;
         let html = dom
             .children(root)
             .into_iter()
             .find(|c| run.2.contains_key(c));
-        let Some(st) = run.2.get(&nid) else {
-            return "null".into();
-        };
-        let Some(u) = st.used_scrollbar else {
-            return "null".into();
-        };
+        let st = run.2.get(&nid)?;
+        let u = st.used_scrollbar?;
         if Some(nid) == html {
             let (vw, vh) = gs.viewport;
             drop(guard);
-            let Some([sw, sh]) = super::dom_style::scroll_extent_vals(gs, dom, Some(nid), "")
-            else {
-                return "null".into();
-            };
+            let [sw, sh] = super::dom_style::scroll_extent_vals(gs, dom, Some(nid), "")?;
             let scroll = [sw as f32, sh as f32];
             let off = [gs.scroll_offset.0, gs.scroll_offset.1];
-            return match hit_bar_geom(x, y, [0.0, 0.0, vw, vh], [0.0; 4], u, scroll, off, false) {
-                Some((ax, v)) => format!("[{ax},{v}]"),
-                None => "null".into(),
-            };
+            return hit_bar_geom(x, y, [0.0, 0.0, vw, vh], [0.0; 4], u, scroll, off, false)
+                .map(|(ax, v)| (ax, f64::from(v)));
         }
-        let Some(&[bx, by, bw, bh]) = run.0.get(&nid) else {
-            return "null".into();
-        };
+        let &[bx, by, bw, bh] = run.0.get(&nid)?;
         let (sx, sy) = if super::layout_run::is_in_viewport_fixed_subtree(dom, &run.2, nid) {
             (0.0, 0.0)
         } else {
             gs.scroll_offset
         };
         let sh = shifts.get(&nid).copied().unwrap_or([0.0, 0.0]);
-        let Some((sw, sh_ext)) = element_scroll_extent(dom, &run.0, &run.2, nid) else {
-            return "null".into();
-        };
+        let (sw, sh_ext) = element_scroll_extent(dom, &run.0, &run.2, nid)?;
         let off = dom.node_scroll(nid);
         let rtl = st.direction == Some(diting_css::TextDirection::Rtl);
         let border = border_px(st);
-        match hit_bar_geom(
+        hit_bar_geom(
             x,
             y,
             [bx + sh[0] - sx, by + sh[1] - sy, bw, bh],
@@ -421,33 +404,21 @@ pub(crate) fn scrollbar_hit(gs: &super::JsState, dom: &DomTree, nid: NodeId, arg
             [sw, sh_ext],
             off,
             rtl,
-        ) {
-            Some((ax, v)) => format!("[{ax},{v}]"),
-            None => "null".into(),
-        }
+        )
+        .map(|(ax, v)| (ax, f64::from(v)))
     } else {
         let (vw, vh) = super::layout_run::parse_iframe_viewport(ivp_s);
         let run = super::layout_run::iframe_layout_run(gs, dom, root, vw, vh);
         let html = root_html_node(dom, root, &run.2);
-        let Some(st) = run.2.get(&nid) else {
-            return "null".into();
-        };
-        let Some(u) = st.used_scrollbar else {
-            return "null".into();
-        };
+        let st = run.2.get(&nid)?;
+        let u = st.used_scrollbar?;
         if Some(nid) == html {
-            let Some(scroll) = parse_pair(&iframe_scroll_extent(gs, dom, nid, root, ivp_s)) else {
-                return "null".into();
-            };
+            let scroll = parse_pair(&iframe_scroll_extent(gs, dom, nid, root, ivp_s))?;
             let off = dom.node_scroll(nid);
-            return match hit_bar_geom(x, y, [0.0, 0.0, vw, vh], [0.0; 4], u, scroll, off, false) {
-                Some((ax, v)) => format!("[{ax},{v}]"),
-                None => "null".into(),
-            };
+            return hit_bar_geom(x, y, [0.0, 0.0, vw, vh], [0.0; 4], u, scroll, off, false)
+                .map(|(ax, v)| (ax, f64::from(v)));
         }
-        let Some(&[bx, by, bw, bh]) = run.0.get(&nid) else {
-            return "null".into();
-        };
+        let &[bx, by, bw, bh] = run.0.get(&nid)?;
         let (mut anc_sx, mut anc_sy) = (0.0f32, 0.0f32);
         let mut cur = dom.get_node(nid).and_then(|n| n.parent);
         while let Some(anc) = cur {
@@ -462,12 +433,10 @@ pub(crate) fn scrollbar_hit(gs: &super::JsState, dom: &DomTree, nid: NodeId, arg
             }
             cur = dom.get_node(anc).and_then(|n| n.parent);
         }
-        let Some((sw, sh_ext)) = element_scroll_extent(dom, &run.0, &run.2, nid) else {
-            return "null".into();
-        };
+        let (sw, sh_ext) = element_scroll_extent(dom, &run.0, &run.2, nid)?;
         let off = dom.node_scroll(nid);
         let rtl = st.direction == Some(diting_css::TextDirection::Rtl);
-        match hit_bar_geom(
+        hit_bar_geom(
             x,
             y,
             [bx - anc_sx, by - anc_sy, bw, bh],
@@ -476,9 +445,7 @@ pub(crate) fn scrollbar_hit(gs: &super::JsState, dom: &DomTree, nid: NodeId, arg
             [sw, sh_ext],
             off,
             rtl,
-        ) {
-            Some((ax, v)) => format!("[{ax},{v}]"),
-            None => "null".into(),
-        }
+        )
+        .map(|(ax, v)| (ax, f64::from(v)))
     }
 }

@@ -1059,41 +1059,20 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
         }
     } else {
         let allow_dsd = prop_bool(scope, global, "__diting_parseHtmlUnsafe");
-        let cmd = if allow_dsd {
-            "parse_detached_html_unsafe"
-        } else {
-            "parse_detached_html"
-        };
-        let root_nid_s = root_nid_i.to_string();
-        let meta_v = {
-            v8::tc_scope!(let tc, scope);
-            let meta_v = super::v8_util::dom_parse_v8(tc, cmd, &root_nid_s, &html);
-            if !tc.can_continue() {
-                return;
-            }
-            meta_v
-        };
-        let dt_v = if let Some(mo) = meta_v.and_then(as_obj) {
-            is_quirks = prop_bool(scope, mo, "quirks");
-            get_prop(scope, mo, "dt")
-        } else {
-            meta_v
-        };
-        if let Some(dt_arr) = dt_v.and_then(as_arr) {
-            if dt_arr.length() >= 3 {
+        if let Some(meta) = crate::dom_host::with_dom_host_ref(scope, |h| {
+            h.parse_detached_html(root_nid_i, &html, allow_dsd)
+        })
+        .flatten()
+        {
+            is_quirks = meta.quirks;
+            if let Some([dt0, dt1, dt2]) = meta.dt {
                 if let Some(impl_obj) = prop_obj(scope, global, "document")
                     .and_then(|d| get_prop(scope, d, "implementation"))
                     .and_then(as_obj)
                 {
-                    let n0 = dt_arr
-                        .get_index(scope, 0)
-                        .unwrap_or_else(|| v8_str(scope, "html").into());
-                    let n1 = dt_arr
-                        .get_index(scope, 1)
-                        .unwrap_or_else(|| v8_str(scope, "").into());
-                    let n2 = dt_arr
-                        .get_index(scope, 2)
-                        .unwrap_or_else(|| v8_str(scope, "").into());
+                    let n0: Local<v8::Value> = v8_str(scope, &dt0).into();
+                    let n1: Local<v8::Value> = v8_str(scope, &dt1).into();
+                    let n2: Local<v8::Value> = v8_str(scope, &dt2).into();
                     parsed_dt = call_method(scope, impl_obj, "createDocumentType", &[n0, n1, n2]);
                 }
             }

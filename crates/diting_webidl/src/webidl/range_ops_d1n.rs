@@ -436,20 +436,12 @@ webidl_cb!(pub(super) fn cb_range_method(scope, global, args, mut rv) {
                     }
                 });
                 let ctx_nid = ctx_el
-                    .and_then(|el| crate::dom_wrapper::dom_node_nid_opt(scope, el))
-                    .and_then(|v| v.int32_value(scope));
-                let target_s = if let Some(cnid) = ctx_nid {
-                    let fnid = nid.to_rust_string_lossy(scope);
-                    format!("{fnid}:{cnid}")
-                } else {
-                    nid.to_rust_string_lossy(scope)
-                };
-                let _ = super::v8_util::dom_raw_call(
-                    scope,
-                    "set_contextual_fragment",
-                    &target_s,
-                    &html,
-                );
+                    .and_then(|el| crate::dom_wrapper::dom_node_nid(scope, el));
+                if let Some(target_i) = nid.int32_value(scope) {
+                    let _ = crate::dom_host::with_dom_host_ref(scope, |h| {
+                        h.set_contextual_fragment(target_i, ctx_nid, &html)
+                    });
+                }
             }
             rv.set(frag.into());
         }

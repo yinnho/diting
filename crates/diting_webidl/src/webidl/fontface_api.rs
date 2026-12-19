@@ -112,8 +112,7 @@ pub(super) fn call_font_validate(
     id: u64,
     payload: &str,
 ) -> bool {
-    let id_s = id.to_string();
-    super::v8_util::dom_raw_call(scope, "font_validate", &id_s, payload).is_some_and(|s| s == "ok")
+    crate::dom_host::with_dom_host_ref(scope, |h| h.font_validate(id, payload)).unwrap_or(false)
 }
 
 fn current_base_url(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> String {

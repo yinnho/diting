@@ -7,12 +7,10 @@ use diting_ops::diting_op;
 use diting_runtime::op_glue::{EncodeError, ToV8Object};
 use diting_runtime::state::OpState;
 
-use super::dom_cmds::{dom_cmd_create, dom_cmd_mutate};
 #[cfg(feature = "screenshot")]
 use super::dom_style::{
     attr_write_is_layout_inert, hit_test_point_impl, style_write_is_paint_only,
 };
-use super::dom_style::{dom_cmd_geometry, dom_cmd_scroll_style, dom_cmd_sheets};
 use super::SharedState;
 
 pub(super) fn set_attribute_shared(
@@ -222,71 +220,124 @@ pub(super) fn op_hit_test_point(
     }
 }
 
-pub(super) fn op_dom_shared_catch(
-    shared: &SharedState,
-    cmd: String,
-    arg1: String,
-    arg2: String,
-) -> String {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        op_dom_inner(shared, cmd, arg1, arg2)
-    }))
-    .unwrap_or_else(|_| {
-        tracing::error!("op_dom panicked; returning null");
-        "null".to_string()
-    })
+/// Node-id args that fail to parse must NOT silently become node 0 (the
+/// document root) — a fake-receiver call would otherwise wipe the whole document.
+#[cfg(feature = "screenshot")]
+pub(crate) fn parse_nid(s: &str) -> Option<NodeId> {
+    s.parse::<u32>().ok().map(NodeId::new)
 }
 
-pub(super) fn op_dom_inner(gs_rc: &SharedState, cmd: String, arg1: String, arg2: String) -> String {
+#[cfg_attr(not(feature = "screenshot"), allow(unused_variables))]
+pub(super) fn set_viewport_shared(gs: &SharedState, w: f32, h: f32) {
     #[cfg(feature = "screenshot")]
-    drop_layout_on_write(gs_rc, &cmd, &arg1, &arg2);
-    let (arg1, arg2) = match dom_cmd_mut_state(gs_rc, &cmd, arg1, arg2) {
-        Ok(answer) => return answer,
-        Err(args) => args,
-    };
-    let gs = gs_rc.borrow();
-    // The history seed answers without a DOM tree and must survive the
-    // no-dom guard: bootstrap reads these to re-seed its history stack
-    // before any page script runs (obscura#1105).
-    if cmd == "history_pos" {
-        return gs.document.history_pos().to_string();
+    if w.is_finite() && w > 0.0 && h.is_finite() && h > 0.0 {
+        let mut gs = gs.borrow_mut();
+        gs.viewport = (w, h);
+        gs.drop_layout();
     }
-    if cmd == "history_total" {
-        return gs.document.history_total().to_string();
-    }
-    if cmd == "nav_activation" {
-        return gs.document.nav_activation();
-    }
-    if cmd == "history_urls" {
-        return gs.document.history_urls();
-    }
-    let dom = match &gs.dom {
-        Some(d) => d,
-        None => return "null".to_string(),
-    };
-
-    dom_cmd_mutate(&gs, dom, &cmd, arg1, arg2)
-        .or_else(|(arg1, arg2)| dom_cmd_create(&gs, dom, &cmd, arg1, arg2))
-        .or_else(|(arg1, arg2)| dom_cmd_sheets(&gs, dom, &cmd, arg1, arg2))
-        .or_else(|(arg1, arg2)| dom_cmd_geometry(&gs, dom, &cmd, arg1, arg2))
-        .or_else(|(arg1, arg2)| dom_cmd_scroll_style(&gs, dom, &cmd, arg1, arg2))
-        .unwrap_or_else(|_| "null".into())
 }
 
-/// Style/tree writes don't all bump the DomTree epoch (attribute-level
-/// mutations don't allocate nodes), so the memoized layout run must be
-/// dropped explicitly at the write commands — the bootstrap mirrors
-/// this set as _DOM_MUTATION_COMMANDS for its getComputedStyle
-/// snapshot epoch, and both sides see the same op_dom traffic through
-/// the same choke point.
-/// The set_attribute arm of drop_layout_on_write, factored for the typed op
-/// (Phase 5 刀11): same decision chain — style byte-identity skips all
-/// invalidation, transform/opacity-only style writes and class/id writes
-/// drop paint but keep the solve, inert attributes skip unless a loaded
-/// selector references the name, everything else drops layout. Runs
-/// pre-write: the identity/paint diffs read the OLD attribute still on the
-/// node. The value here is the clean typed argument — the legacy packed
-/// wire's trailing NUL-namespace tail never corrupts the style compare.
+#[cfg_attr(not(feature = "screenshot"), allow(unused_variables))]
+pub(super) fn set_media_env_shared(
+    gs: &SharedState,
+    features: Vec<(String, String)>,
+    is_print: bool,
+) {
+    #[cfg(feature = "screenshot")]
+    {
+        let media_type = if is_print {
+            diting_css::CssMediaType::Print
+        } else {
+            diting_css::CssMediaType::Screen
+        };
+        let mut gs = gs.borrow_mut();
+        gs.media_type = media_type;
+        gs.media_overrides.features = features;
+        gs.drop_layout();
+    }
+}
+
+#[cfg_attr(not(feature = "screenshot"), allow(unused_variables))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn add_css_transition_shared(
+    gs: &SharedState,
+    nid: i32,
+    prop: &str,
+    from_s: &str,
+    to_s: &str,
+    duration_ms: f64,
+    delay_ms: f64,
+    easing_s: &str,
+) {
+    #[cfg(feature = "screenshot")]
+    {
+        if nid < 0 {
+            return;
+        }
+        let nid = NodeId::new(nid as u32);
+        let prop = prop.to_ascii_lowercase();
+        let parse_val = |name: &str, s: &str| -> Option<diting_css::TransitionValue> {
+            match name {
+                "opacity" => s
+                    .trim()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|n| n.is_finite())
+                    .map(|n| diting_css::TransitionValue::Opacity(n.clamp(0.0, 1.0))),
+                "color" | "background-color" => diting_css::parse_color(s).map(|c| {
+                    diting_css::TransitionValue::Color([
+                        c.0 as f32, c.1 as f32, c.2 as f32, c.3 as f32,
+                    ])
+                }),
+                "transform" => {
+                    let s = s.trim();
+                    if s == "none" || s.is_empty() {
+                        Some(diting_css::TransitionValue::Transform(None))
+                    } else {
+                        diting_css::parse_transform(s)
+                            .map(|t| diting_css::TransitionValue::Transform(Some(t)))
+                    }
+                }
+                _ => None,
+            }
+        };
+        let (Some(from), Some(to)) = (parse_val(&prop, from_s), parse_val(&prop, to_s)) else {
+            return;
+        };
+        let duration = (duration_ms as f32) / 1000.0;
+        let delay = (delay_ms as f32) / 1000.0;
+        if !duration.is_finite()
+            || duration < 0.0
+            || !delay.is_finite()
+            || delay < 0.0
+            || duration + delay <= 0.0
+        {
+            return;
+        }
+        let easing = diting_css::parse_easing_token(easing_s)
+            .unwrap_or(diting_css::Easing::CubicBezier(0.25, 0.1, 0.25, 1.0));
+        let gs = gs.borrow_mut();
+        let mut list = gs.css_transitions.borrow_mut();
+        list.retain(|tr| !(tr.nid == nid.raw() as usize && tr.property == prop));
+        if list.len() >= 256 {
+            list.remove(0);
+        }
+        list.push(diting_css::CssTransition {
+            nid: nid.raw() as usize,
+            property: prop,
+            from,
+            to,
+            start: 0.0,
+            duration,
+            delay,
+            easing,
+        });
+        drop(list);
+        gs.drop_paint_only();
+    }
+}
+
+/// The set_attribute arm of layout invalidation triage (Phase 5 刀11).
 #[cfg(feature = "screenshot")]
 fn set_attr_layout_triage_ref(
     gsr: &super::state::JsState,
@@ -336,179 +387,4 @@ fn set_attr_layout_triage_ref(
             gsr.drop_layout();
         }
     }
-}
-
-#[cfg(feature = "screenshot")]
-pub(super) fn drop_layout_on_write(gs: &SharedState, cmd: &str, arg1: &str, _arg2: &str) {
-    if cmd == "set_contextual_fragment" {
-        let gsr = gs.borrow();
-        let connected = arg1
-            .split(':')
-            .next()
-            .and_then(|s| s.parse::<u32>().ok())
-            .map(NodeId::new)
-            .is_some_and(|nid| gsr.dom.as_ref().is_some_and(|d| d.is_connected(nid)));
-        if connected {
-            gsr.drop_layout();
-        } else {
-            gsr.drop_iframe_layout();
-        }
-        return;
-    }
-    if matches!(cmd, "set_focused" | "set_selection") {
-        gs.borrow().drop_layout();
-    }
-}
-
-/// `op_dom` commands that write shared state through a mutable borrow
-/// (viewport, media env, root scroll, CSS clock, transition registry), so
-/// they answer before the read-only borrow the families share.
-#[cfg_attr(not(feature = "screenshot"), allow(unused_variables))]
-pub(super) fn dom_cmd_mut_state(gs: &SharedState, cmd: &str, arg1: String, arg2: String) -> DomCmd {
-    // Persona viewport: needs a mutable borrow, so it runs before the main
-    // read-only `gs` alias below (same pattern as set_document_title).
-    #[cfg(feature = "screenshot")]
-    if cmd == "set_viewport" {
-        let w = arg1.parse::<f32>().unwrap_or(1920.0);
-        let h = arg2.parse::<f32>().unwrap_or(1000.0);
-        if w.is_finite() && w > 0.0 && h.is_finite() && h > 0.0 {
-            let mut gs = gs.borrow_mut();
-            gs.viewport = (w, h);
-            // Any rects memoized under the old ICB are stale now.
-            gs.drop_layout();
-        }
-        return Ok("ok".into());
-    }
-    // Emulated media environment from CDP `Emulation.setEmulatedMedia`
-    // (Playwright's page.emulateMedia). The bootstrap recomputes its
-    // matchMedia tables first and then pushes the same pairs here, so the
-    // cascade face and the script face flip together; @media arms re-parse
-    // on the next layout run.
-    #[cfg(feature = "screenshot")]
-    if cmd == "set_media_env" {
-        let features: Vec<(String, String)> = serde_json::from_str(&arg1).unwrap_or_default();
-        let media_type = if arg2.eq_ignore_ascii_case("print") {
-            diting_css::CssMediaType::Print
-        } else {
-            diting_css::CssMediaType::Screen
-        };
-        {
-            let mut gs = gs.borrow_mut();
-            gs.media_type = media_type;
-            gs.media_overrides.features = features;
-            gs.drop_layout();
-        }
-        return Ok("ok".into());
-    }
-    // Transition registry (JS face detects the trigger and hands us the
-    // before/after computed values). The a2 slot carries a JSON blob —
-    // _domRaw only forwards two args. start=0 on the video timeline: page
-    // scripts run once during settle, so a registered transition plays from
-    // the pump's t=0. Live screenshots keep css_time=None and the sampler
-    // no-ops (end state stands) — the settled-posture collapse.
-    #[cfg(feature = "screenshot")]
-    if cmd == "add_css_transition" {
-        let Some(nid) = arg1.parse::<u32>().ok().map(NodeId::new) else {
-            return Ok("ok".into());
-        };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&arg2) else {
-            return Ok("ok".into());
-        };
-        let Some(prop) = v
-            .get("prop")
-            .and_then(|x| x.as_str())
-            .map(|s| s.to_ascii_lowercase())
-        else {
-            return Ok("ok".into());
-        };
-        let parse_val = |name: &str, s: &str| -> Option<diting_css::TransitionValue> {
-            match name {
-                "opacity" => s
-                    .trim()
-                    .parse::<f32>()
-                    .ok()
-                    .filter(|n| n.is_finite())
-                    .map(|n| diting_css::TransitionValue::Opacity(n.clamp(0.0, 1.0))),
-                "color" | "background-color" => diting_css::parse_color(s).map(|c| {
-                    diting_css::TransitionValue::Color([
-                        c.0 as f32, c.1 as f32, c.2 as f32, c.3 as f32,
-                    ])
-                }),
-                // The computed snapshot is "none" or a `matrix(...)` string;
-                // `none` maps to the identity-side arm of lerp_transform so
-                // none↔matrix transitions still interpolate. A percentage
-                // translate has no used value at snapshot time (the computed
-                // table omits it) and fails to parse — no transition.
-                "transform" => {
-                    let s = s.trim();
-                    if s == "none" || s.is_empty() {
-                        Some(diting_css::TransitionValue::Transform(None))
-                    } else {
-                        diting_css::parse_transform(s)
-                            .map(|t| diting_css::TransitionValue::Transform(Some(t)))
-                    }
-                }
-                _ => None,
-            }
-        };
-        let (Some(from), Some(to)) = (
-            v.get("from")
-                .and_then(|x| x.as_str())
-                .and_then(|s| parse_val(&prop, s)),
-            v.get("to")
-                .and_then(|x| x.as_str())
-                .and_then(|s| parse_val(&prop, s)),
-        ) else {
-            return Ok("ok".into());
-        };
-        let duration = (v.get("duration").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32) / 1000.0;
-        let delay = (v.get("delay").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32) / 1000.0;
-        if !duration.is_finite()
-            || duration < 0.0
-            || !delay.is_finite()
-            || delay < 0.0
-            || duration + delay <= 0.0
-        {
-            return Ok("ok".into());
-        }
-        let easing = v
-            .get("easing")
-            .and_then(|x| x.as_str())
-            .and_then(diting_css::parse_easing_token)
-            .unwrap_or(diting_css::Easing::CubicBezier(0.25, 0.1, 0.25, 1.0));
-        let gs = gs.borrow_mut();
-        let mut list = gs.css_transitions.borrow_mut();
-        // A re-trigger on the same (node, property) replaces the pending
-        // entry; the cap bounds a page that spams writes every frame.
-        list.retain(|tr| !(tr.nid == nid.raw() as usize && tr.property == prop));
-        if list.len() >= 256 {
-            list.remove(0);
-        }
-        list.push(diting_css::CssTransition {
-            nid: nid.raw() as usize,
-            property: prop,
-            from,
-            to,
-            start: 0.0,
-            duration,
-            delay,
-            easing,
-        });
-        drop(list);
-        gs.drop_paint_only();
-        return Ok("ok".into());
-    }
-    Err((arg1, arg2))
-}
-
-/// One `op_dom` family's answer, or the args handed back: not this
-/// family's command, the dispatcher tries the next one.
-pub(crate) type DomCmd = Result<String, (String, String)>;
-
-/// Node-id args that fail to parse must NOT silently become node 0 (the
-/// document root) — a fake-receiver call like
-/// `Element.prototype.setHTMLUnsafe.call({})` would otherwise wipe the
-/// whole document. Mutating commands no-op on an invalid id.
-pub(crate) fn parse_nid(s: &str) -> Option<NodeId> {
-    s.parse::<u32>().ok().map(NodeId::new)
 }

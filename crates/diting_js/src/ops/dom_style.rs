@@ -3,15 +3,14 @@
 #[cfg(feature = "screenshot")]
 use std::collections::HashMap;
 
-use diting_dom::{DomTree, NodeId};
+#[cfg(feature = "screenshot")]
+use diting_dom::DomTree;
+use diting_dom::NodeId;
 
 #[cfg(feature = "screenshot")]
 use super::cssom_value;
 #[cfg(feature = "screenshot")]
 use super::dom::parse_nid;
-use super::dom::DomCmd;
-#[cfg(feature = "screenshot")]
-use super::dom_style_snap::inner_text_style_json;
 #[cfg(feature = "screenshot")]
 pub(super) use super::hit_test::hit_test_point_impl;
 #[cfg(feature = "screenshot")]
@@ -19,7 +18,6 @@ use super::layout_run::{
     ensure_layout_run, ensure_paint_layout_run, iframe_layout_run, is_element_scroller,
     is_in_viewport_fixed_subtree, is_viewport_fixed, parse_iframe_viewport, sticky_shifts,
 };
-use super::text_geom;
 use super::JsState;
 
 #[cfg(feature = "screenshot")]
@@ -251,105 +249,37 @@ pub(super) fn compute_scroll_extent(
     Some((max_w, max_h))
 }
 
-#[cfg(feature = "screenshot")]
-fn fmt_f32_array(vals: &[f32]) -> String {
-    use std::fmt::Write;
-    let mut s = String::with_capacity(vals.len() * 8 + 2);
-    s.push('[');
-    for (i, &v) in vals.iter().enumerate() {
-        if i > 0 {
-            s.push(',');
+pub(crate) fn ext_sheet_put_impl(gs: &JsState, key: &str, value: &str) {
+    const MAX_EXT_SHEETS: usize = 2048;
+    const MAX_EXT_SHEET_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_EXT_SHEETS_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+    if let Some(rest) = key.strip_prefix("\u{0}link_unclaim:") {
+        if let Ok(raw) = rest.parse::<u32>() {
+            gs.sheet_link_claims.borrow_mut().remove(&NodeId::new(raw));
         }
-        let _ = write!(s, "{}", if v.is_finite() { v } else { 0.0 });
+        return;
     }
-    s.push(']');
-    s
-}
-
-/// `op_dom` family: external stylesheets, resource timings, CSS rule parsing.
-pub(crate) fn dom_cmd_sheets(
-    gs: &JsState,
-    _dom: &DomTree,
-    cmd: &str,
-    arg1: String,
-    arg2: String,
-) -> DomCmd {
-    Ok(match cmd {
-        // External stylesheet bodies (absolute URL → CSS text) fetched at
-        // navigation. document.styleSheets reads this to build real
-        // CSSStyleSheet entries for <link rel=stylesheet> elements — the
-        // fetch itself lives in Page's navigation pipeline, this is the
-        // retention side.
-        "ext_sheets" => {
-            let map = gs.ext_sheets.borrow();
-            let mut obj = serde_json::Map::with_capacity(map.len());
-            for (k, v) in map.iter() {
-                obj.insert(k.clone(), serde_json::Value::String(v.clone()));
-            }
-            serde_json::Value::Object(obj).to_string()
+    if value.is_empty()
+        && (key.starts_with("\u{0}adopted_shadow:")
+            || key.starts_with("\u{0}style:")
+            || key.starts_with("\u{0}link:")
+            || key.starts_with("\u{0}link_en:"))
+    {
+        gs.ext_sheets.borrow_mut().remove(key);
+    } else if value.len() <= MAX_EXT_SHEET_BYTES {
+        let mut map = gs.ext_sheets.borrow_mut();
+        let existing_len = map.get(key).map_or(0, String::len);
+        let total_bytes: usize = map.values().map(String::len).sum();
+        let new_total = total_bytes.saturating_sub(existing_len) + value.len();
+        let within_count = existing_len > 0 || map.contains_key(key) || map.len() < MAX_EXT_SHEETS;
+        if within_count && new_total <= MAX_EXT_SHEETS_TOTAL_BYTES {
+            map.insert(key.to_string(), value.to_string());
         }
-        // clearResourceTimings(): the buffer spans BOTH faces (Rust-recorded
-        // subresources + JS-recorded fetch/XHR), so the clear crosses too.
-        "resource_timings_clear" => {
-            gs.resource_timings.borrow_mut().clear();
-            "true".to_string()
-        }
-        // Stylesheet body for a link that entered the live document (or
-        // re-href'd inside it) after navigation — fetched by the bootstrap's
-        // dynamic-link loader and parked here so both layout_run_all's
-        // cascade join and document.styleSheets see it. The layout cache
-        // must drop: a new sheet can flip any rule match, which the tree
-        // epoch cannot express (same reasoning as the attribute-write
-        // commands at the top of this dispatcher).
-        "ext_sheet_put" => {
-            const MAX_EXT_SHEETS: usize = 2048;
-            const MAX_EXT_SHEET_BYTES: usize = 8 * 1024 * 1024;
-            const MAX_EXT_SHEETS_TOTAL_BYTES: usize = 64 * 1024 * 1024;
-            if let Some(rest) = arg1.strip_prefix("\u{0}link_unclaim:") {
-                if let Ok(raw) = rest.parse::<u32>() {
-                    gs.sheet_link_claims.borrow_mut().remove(&NodeId::new(raw));
-                }
-                return Ok("null".to_string());
-            }
-            if arg2.is_empty()
-                && (arg1.starts_with("\u{0}adopted_shadow:")
-                    || arg1.starts_with("\u{0}style:")
-                    || arg1.starts_with("\u{0}link:")
-                    || arg1.starts_with("\u{0}link_en:"))
-            {
-                gs.ext_sheets.borrow_mut().remove(&arg1);
-            } else if arg2.len() <= MAX_EXT_SHEET_BYTES {
-                let mut map = gs.ext_sheets.borrow_mut();
-                let existing_len = map.get(&arg1).map_or(0, String::len);
-                let total_bytes: usize = map.values().map(String::len).sum();
-                let new_total = total_bytes.saturating_sub(existing_len) + arg2.len();
-                let within_count =
-                    existing_len > 0 || map.contains_key(&arg1) || map.len() < MAX_EXT_SHEETS;
-                if within_count && new_total <= MAX_EXT_SHEETS_TOTAL_BYTES {
-                    map.insert(arg1, arg2);
-                }
-            }
-            #[cfg(feature = "screenshot")]
-            {
-                gs.drop_layout();
-            }
-            "null".to_string()
-        }
-        "has_ext_sheet" => {
-            if gs.ext_sheets.borrow().contains_key(&arg1) {
-                "true".to_string()
-            } else {
-                "false".to_string()
-            }
-        }
-        _ => {
-            if let Some(res) = super::fonts::handle_font_dom_cmd(gs, _dom, cmd, &arg1, &arg2) {
-                res
-            } else {
-                return Err((arg1, arg2));
-            }
-        }
-    })
+    }
+    #[cfg(feature = "screenshot")]
+    {
+        gs.drop_layout();
+    }
 }
 
 #[cfg(feature = "screenshot")]
@@ -456,346 +386,224 @@ pub(super) fn local_geom_vals(gs: &JsState, dom: &DomTree, nid: NodeId) -> Optio
     })
 }
 
-/// `op_dom` family: layout geometry: rects, paint order, local geometry, event offsets.
-pub(crate) fn dom_cmd_geometry(
+#[cfg(feature = "screenshot")]
+pub(super) fn paint_order_vals(gs: &JsState, dom: &DomTree) -> Vec<i32> {
+    if !gs.layout_policy.uses_real_layout() {
+        return Vec::new();
+    }
+    let epoch = dom.layout_epoch();
+    ensure_layout_run(gs, dom, epoch);
+    gs.layout_cache
+        .borrow()
+        .as_ref()
+        .filter(|(e, _)| *e == epoch)
+        .map(|(_, (_, o, ..))| o.iter().map(|id| id.raw() as i32).collect())
+        .unwrap_or_default()
+}
+
+#[cfg(feature = "screenshot")]
+pub(super) fn iframe_layout_rect_vals(
     gs: &JsState,
     dom: &DomTree,
-    cmd: &str,
-    arg1: String,
-    arg2: String,
-) -> DomCmd {
-    Ok(match cmd {
-        "text_rects" | "elem_rects" => text_geom::run(gs, dom, cmd, &arg1, &arg2),
-        // Elements in paint order (ascending), from the same layout run as
-        // `layout_rect`. Backs elementFromPoint: document order is not paint
-        // order once positioned z-index siblings hoist out of it (obscura
-        // #738). Boxless inline wrappers are absent — the JS side ranks
-        // them with their nearest boxed ancestor.
-        #[cfg(feature = "screenshot")]
-        "paint_order" => {
-            if !gs.layout_policy.uses_real_layout() {
-                return Ok("[]".into());
-            }
-            let epoch = dom.layout_epoch();
-            ensure_layout_run(gs, dom, epoch);
-            let order = gs
-                .layout_cache
-                .borrow()
-                .as_ref()
-                .and_then(
-                    |(e, (_, o, ..))| {
-                        if *e == epoch {
-                            Some(o.clone())
-                        } else {
-                            None
-                        }
-                    },
-                );
-            let order = order.unwrap_or_default();
-            let mut s = String::with_capacity(order.len() * 8 + 2);
-            s.push('[');
-            for (i, id) in order.iter().enumerate() {
-                if i > 0 {
-                    s.push(',');
-                }
-                s.push_str(&id.raw().to_string());
-            }
-            s.push(']');
-            s
-        }
-        // getBoundingClientRect / getClientRects inside a fabricated iframe
-        // document (obscura #976): a sync-created contentDocument is an
-        // orphan Rust DOM subtree the main run's rect map never covers, so
-        // the main-document `layout_rect` answered all zeros. This sub-run
-        // answers in the IFRAME'S OWN viewport (the 300x150 default box the
-        // fabricated _IframeWindow publishes), matching Chrome — which
-        // measures iframe-doc elements against the iframe's viewport with no
-        // coordinate stitching into the host page. arg1 must belong to an
-        // orphan subtree; the walk reaching the document node means a
-        // main-document element was misrouted here (the JS side only calls
-        // this through the iframe-doc marker) and gets "null".
-        #[cfg(feature = "screenshot")]
-        "iframe_layout_rect" | "iframe_local_geom" => {
-            if !gs.layout_policy.uses_real_layout() {
-                return Ok("null".into());
-            }
-            let Some(nid) = parse_nid(&arg1) else {
-                return Ok("null".into());
-            };
-            let mut root = nid;
-            while let Some(p) = dom.get_node(root).and_then(|n| n.parent) {
-                root = p;
-            }
-            if root == dom.document() {
-                return Ok("null".into());
-            }
-            let (vw, vh) = parse_iframe_viewport(&arg2);
-            let run = iframe_layout_run(gs, dom, root, vw, vh);
-            if cmd == "iframe_layout_rect" {
-                match run.0.get(&nid) {
-                    Some(&[x, y, w, h]) => fmt_f32_array(&[x, y, w, h]),
-                    None => "[0,0,0,0]".into(),
-                }
-            } else {
-                match run.4.get(&nid) {
-                    Some(&([x, y, w, h], [a, b, c, d, e, f])) => {
-                        fmt_f32_array(&[x, y, w, h, a, b, c, d, e, f])
-                    }
-                    None => "null".into(),
-                }
-            }
-        }
-        // Pre-transform content-box + affine paint matrix + border/padding inset
-        // for an <iframe> host element in either the main document (arg2 == "")
-        // or a parent iframe document (arg2 == "pw,ph"):
-        // `[bx, by, cw, ch, a, b, c, d, ex, ey, shx, shy, bl_pl, bt_pt, fixed]`.
-        #[cfg(feature = "screenshot")]
-        "iframe_host_geom" => {
-            if !gs.layout_policy.uses_real_layout() {
-                return Ok("null".into());
-            }
-            let Some(nid) = parse_nid(&arg1) else {
-                return Ok("null".into());
-            };
-            let mut root = nid;
-            while let Some(p) = dom.get_node(root).and_then(|n| n.parent) {
-                root = p;
-            }
-            let in_main = root == dom.document();
-            let extract =
-                |run: &super::layout_run::LayoutRun, sh: [f32; 2], fixed: f32| -> String {
-                    let (box_rect, mat) = match run.4.get(&nid) {
-                        Some(&(r, m)) => (r, m),
-                        None => match run.0.get(&nid) {
-                            Some(&r) => (r, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
-                            None => return "null".into(),
-                        },
-                    };
-                    let [bx, by, bw, bh] = box_rect;
-                    let [bt, br, bb, bl] = run.2.get(&nid).map(border_sides_px).unwrap_or([0.0; 4]);
-                    let [pt, pr, pb, pl] =
-                        run.2.get(&nid).map(padding_sides_px).unwrap_or([0.0; 4]);
-                    let cw = (bw - bl - br - pl - pr).max(0.0);
-                    let ch = (bh - bt - bb - pt - pb).max(0.0);
-                    let [a, b, c, d, ex, ey] = mat;
-                    fmt_f32_array(&[
-                        bx,
-                        by,
-                        cw,
-                        ch,
-                        a,
-                        b,
-                        c,
-                        d,
-                        ex,
-                        ey,
-                        sh[0],
-                        sh[1],
-                        bl + pl,
-                        bt + pt,
-                        fixed,
-                    ])
-                };
-            if in_main {
-                let epoch = dom.layout_epoch();
-                ensure_layout_run(gs, dom, epoch);
-                let sh = *sticky_shifts(gs, dom).get(&nid).unwrap_or(&[0.0, 0.0]);
-                let guard = gs.layout_cache.borrow();
-                match guard.as_ref().filter(|(e, _)| *e == epoch) {
-                    Some((_, run)) => {
-                        let fixed = if is_in_viewport_fixed_subtree(dom, &run.2, nid) {
-                            1.0
-                        } else {
-                            0.0
-                        };
-                        extract(run, sh, fixed)
-                    }
-                    None => "null".into(),
-                }
-            } else {
-                let (pw, ph) = parse_iframe_viewport(&arg2);
-                let run = iframe_layout_run(gs, dom, root, pw, ph);
-                extract(&run, [0.0, 0.0], 0.0)
-            }
-        }
-        // offsetX/offsetY for a hit at a document-space point (arg2
-        // "docX,docY" — client + scroll) on element arg1 (blitz #663
-        // family): the point inverse-maps through the element's TOTAL
-        // accumulated map into its local space, minus the padding-edge
-        // origin. Singular or non-finite maps answer "null"; the JS side
-        // keeps its constructor defaults there.
-        #[cfg(feature = "screenshot")]
-        "event_offset" => {
-            if !gs.layout_policy.uses_real_layout() {
-                return Ok("null".into());
-            }
-            let nid = match parse_nid(&arg1) {
-                Some(id) => id,
-                None => return Ok("null".into()),
-            };
-            let Some((px, py)) = arg2.split_once(',').and_then(|(xs, ys)| {
-                let x = xs.trim().parse::<f32>().ok()?;
-                let y = ys.trim().parse::<f32>().ok()?;
-                Some((x, y))
-            }) else {
-                return Ok("null".into());
-            };
-            let epoch = dom.layout_epoch();
-            ensure_layout_run(gs, dom, epoch);
-            let guard = gs.layout_cache.borrow();
-            let Some((_, run)) = guard.as_ref().filter(|(e, _)| *e == epoch) else {
-                return Ok("null".into());
-            };
-            let Some(&([bx, by, _, _], [a, b, c, d, ex, ey])) = run.4.get(&nid) else {
-                return Ok("null".into());
-            };
-            let det = a * d - b * c;
-            if det.abs() < 1e-9 {
-                return Ok("null".into());
-            }
-            let lx = (d * (px - ex) - c * (py - ey)) / det;
-            let ly = (a * (py - ey) - b * (px - ex)) / det;
-            if !lx.is_finite() || !ly.is_finite() {
-                return Ok("null".into());
-            }
-            // Padding edge = border box origin + border + padding on each
-            // axis. Px dominates click targets; percent/calc sides answer
-            // 0 there (v1 boundary — those elements keep working, just
-            // without the sub-box nudge).
-            let edge = |len: &Option<diting_css::Length>| match len {
-                Some(diting_css::Length::Px(v)) => *v,
-                _ => 0.0,
-            };
-            if let Some(style) = run.2.get(&nid) {
-                let ox = lx - bx - edge(&style.border_width.left) - edge(&style.padding.left);
-                let oy = ly - by - edge(&style.border_width.top) - edge(&style.padding.top);
-                format!("[{},{}]", ox, oy)
-            } else {
-                format!("[{},{}]", lx - bx, ly - by)
-            }
-        }
-        #[cfg(feature = "screenshot")]
-        "is_viewport_fixed" => {
-            if !gs.layout_policy.uses_real_layout() {
-                return Ok("0".into());
-            }
-            let Some(nid) = parse_nid(&arg1) else {
-                return Ok("0".into());
-            };
-            let epoch = dom.layout_epoch();
-            ensure_layout_run(gs, dom, epoch);
-            let is_fixed = gs
-                .layout_cache
-                .borrow()
-                .as_ref()
-                .filter(|(e, _)| *e == epoch)
-                .is_some_and(|(_, run)| is_in_viewport_fixed_subtree(dom, &run.2, nid));
-            if is_fixed {
-                "1".into()
-            } else {
-                "0".into()
-            }
-        }
-        // CSSOM View §7.1 / §7.2 box metrics: `[clientTop, clientLeft, clientWidth,
-        // clientHeight, offsetTop, offsetLeft]` from pre-transform layout geometry.
-        #[cfg(feature = "screenshot")]
-        "scrollbar_hit" => {
-            if !gs.layout_policy.uses_real_layout() {
-                return Ok("null".into());
-            }
-            let Some(nid) = parse_nid(&arg1) else {
-                return Ok("null".into());
-            };
-            super::scrollbar_items::scrollbar_hit(gs, dom, nid, &arg2)
-        }
-        _ => return Err((arg1, arg2)),
+    nid: NodeId,
+    vw: f32,
+    vh: f32,
+) -> Option<[f64; 4]> {
+    if !gs.layout_policy.uses_real_layout() {
+        return None;
+    }
+    let mut root = nid;
+    while let Some(p) = dom.get_node(root).and_then(|n| n.parent) {
+        root = p;
+    }
+    if root == dom.document() {
+        return None;
+    }
+    let run = iframe_layout_run(gs, dom, root, vw, vh);
+    Some(match run.0.get(&nid) {
+        Some(&[x, y, w, h]) => [f64::from(x), f64::from(y), f64::from(w), f64::from(h)],
+        None => [0.0; 4],
     })
 }
 
-/// `op_dom` family: scroll containers, innerText, and mock-box hints.
-#[cfg_attr(not(feature = "screenshot"), allow(unused_variables))] // only the null stubs remain
-pub(crate) fn dom_cmd_scroll_style(
+#[cfg(feature = "screenshot")]
+pub(super) fn iframe_local_geom_vals(
     gs: &JsState,
     dom: &DomTree,
-    cmd: &str,
-    arg1: String,
-    arg2: String,
-) -> DomCmd {
-    Ok(match cmd {
-        // Sticky v2: gate for the bootstrap's scrollTop/scrollLeft setters —
-        // is this element a real scroll container the shift walk will
-        // honor? "1"/"0"; bare builds answer "null" (falls through to the
-        // catch-all below) and the JS side treats that as not-a-scroller.
-        #[cfg(feature = "screenshot")]
-        "is_scroll_container" => {
-            if !gs.layout_policy.uses_real_layout() {
-                return Ok("0".into());
-            }
-            let Some(nid) = parse_nid(&arg1) else {
-                return Ok("0".into());
-            };
-            let mut root = nid;
-            while let Some(p) = dom.get_node(root).and_then(|n| n.parent) {
-                root = p;
-            }
-            if root != dom.document() && !arg2.is_empty() {
-                let (vw, vh) = parse_iframe_viewport(&arg2);
-                let run = iframe_layout_run(gs, dom, root, vw, vh);
-                return Ok(if is_element_scroller(dom, &run.0, &run.2, nid) {
-                    "1".into()
-                } else {
-                    "0".into()
-                });
-            }
-            let epoch = dom.layout_epoch();
-            ensure_layout_run(gs, dom, epoch);
-            let guard = gs.layout_cache.borrow();
-            let Some((_, (rects, _, styles, _, _, _, _))) =
-                guard.as_ref().filter(|(e, _)| *e == epoch)
-            else {
-                return Ok("0".into());
-            };
-            if is_element_scroller(dom, rects, styles, nid) {
-                "1".into()
-            } else {
-                "0".into()
-            }
-        }
-        // innerText's cascade read. The walk only consults display,
-        // white-space, and text-transform; the full computed-style table
-        // is a hundred properties plus used geometry, and building it once
-        // per node held a GitHub-sized innerText past the fetch deadline.
-        #[cfg(feature = "screenshot")]
-        "inner_text_style" => {
-            let Some(nid) = parse_nid(&arg1) else {
-                return Ok("null".into());
-            };
-            inner_text_style_json(gs, dom, nid)
-        }
-        // Compact Mock-layout width sizing hint from the cached CSS cascade:
-        // returns an explicit CSS pixel width (e.g. "240"), "shrink" for
-        // inline-level / boxless / multi-item horizontal flex-bar items,
-        // "block" for viewport-spanning block containers, or "null".
-        #[cfg(feature = "screenshot")]
-        "mock_box_width" => {
-            let Some(nid) = parse_nid(&arg1) else {
-                return Ok("null".into());
-            };
-            super::mock_box::mock_box_width_hint(gs, dom, nid)
-        }
-        #[cfg(feature = "screenshot")]
-        "mock_offset_top" => {
-            let Some(nid) = parse_nid(&arg1) else {
-                return Ok("null".into());
-            };
-            super::mock_box::mock_offset_top(gs, dom, nid)
-        }
-        #[cfg(not(feature = "screenshot"))]
-        "inner_text_style" | "mock_box_width" | "mock_offset_top" | "paint_order"
-        | "event_offset" | "iframe_layout_rect" | "iframe_local_geom" | "iframe_host_geom"
-        | "scrollbar_hit" => "null".into(),
-        _ => return Err((arg1, arg2)),
+    nid: NodeId,
+    vw: f32,
+    vh: f32,
+) -> Option<[f64; 10]> {
+    if !gs.layout_policy.uses_real_layout() {
+        return None;
+    }
+    let mut root = nid;
+    while let Some(p) = dom.get_node(root).and_then(|n| n.parent) {
+        root = p;
+    }
+    if root == dom.document() {
+        return None;
+    }
+    let run = iframe_layout_run(gs, dom, root, vw, vh);
+    run.4.get(&nid).map(|&([x, y, w, h], [a, b, c, d, e, f])| {
+        [
+            f64::from(x),
+            f64::from(y),
+            f64::from(w),
+            f64::from(h),
+            f64::from(a),
+            f64::from(b),
+            f64::from(c),
+            f64::from(d),
+            f64::from(e),
+            f64::from(f),
+        ]
     })
+}
+
+#[cfg(feature = "screenshot")]
+pub(super) fn iframe_host_geom_vals(
+    gs: &JsState,
+    dom: &DomTree,
+    nid: NodeId,
+    parent_vp: &str,
+) -> Option<[f64; 15]> {
+    if !gs.layout_policy.uses_real_layout() {
+        return None;
+    }
+    let mut root = nid;
+    while let Some(p) = dom.get_node(root).and_then(|n| n.parent) {
+        root = p;
+    }
+    let extract =
+        |run: &super::layout_run::LayoutRun, sh: [f32; 2], fixed: f32| -> Option<[f64; 15]> {
+            let (box_rect, mat) = match run.4.get(&nid) {
+                Some(&(r, m)) => (r, m),
+                None => (*run.0.get(&nid)?, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+            };
+            let [bx, by, bw, bh] = box_rect;
+            let [bt, br, bb, bl] = run.2.get(&nid).map(border_sides_px).unwrap_or([0.0; 4]);
+            let [pt, pr, pb, pl] = run.2.get(&nid).map(padding_sides_px).unwrap_or([0.0; 4]);
+            let cw = (bw - bl - br - pl - pr).max(0.0);
+            let ch = (bh - bt - bb - pt - pb).max(0.0);
+            let [a, b, c, d, ex, ey] = mat;
+            let f = |v: f32| if v.is_finite() { f64::from(v) } else { 0.0 };
+            Some([
+                f(bx),
+                f(by),
+                f(cw),
+                f(ch),
+                f(a),
+                f(b),
+                f(c),
+                f(d),
+                f(ex),
+                f(ey),
+                f(sh[0]),
+                f(sh[1]),
+                f(bl + pl),
+                f(bt + pt),
+                f(fixed),
+            ])
+        };
+    if root == dom.document() {
+        let epoch = dom.layout_epoch();
+        ensure_layout_run(gs, dom, epoch);
+        let sh = *sticky_shifts(gs, dom).get(&nid).unwrap_or(&[0.0, 0.0]);
+        let guard = gs.layout_cache.borrow();
+        let (_, run) = guard.as_ref().filter(|(e, _)| *e == epoch)?;
+        let fixed = if is_in_viewport_fixed_subtree(dom, &run.2, nid) {
+            1.0
+        } else {
+            0.0
+        };
+        extract(run, sh, fixed)
+    } else {
+        let (pw, ph) = parse_iframe_viewport(parent_vp);
+        let run = iframe_layout_run(gs, dom, root, pw, ph);
+        extract(&run, [0.0, 0.0], 0.0)
+    }
+}
+
+#[cfg(feature = "screenshot")]
+pub(super) fn event_offset_vals(
+    gs: &JsState,
+    dom: &DomTree,
+    nid: NodeId,
+    px: f32,
+    py: f32,
+) -> Option<[f64; 2]> {
+    if !gs.layout_policy.uses_real_layout() {
+        return None;
+    }
+    let epoch = dom.layout_epoch();
+    ensure_layout_run(gs, dom, epoch);
+    let guard = gs.layout_cache.borrow();
+    let (_, run) = guard.as_ref().filter(|(e, _)| *e == epoch)?;
+    let &([bx, by, _, _], [a, b, c, d, ex, ey]) = run.4.get(&nid)?;
+    let det = a * d - b * c;
+    if det.abs() < 1e-9 {
+        return None;
+    }
+    let lx = (d * (px - ex) - c * (py - ey)) / det;
+    let ly = (a * (py - ey) - b * (px - ex)) / det;
+    if !lx.is_finite() || !ly.is_finite() {
+        return None;
+    }
+    let edge = |len: &Option<diting_css::Length>| match len {
+        Some(diting_css::Length::Px(v)) => *v,
+        _ => 0.0,
+    };
+    if let Some(style) = run.2.get(&nid) {
+        let ox = lx - bx - edge(&style.border_width.left) - edge(&style.padding.left);
+        let oy = ly - by - edge(&style.border_width.top) - edge(&style.padding.top);
+        Some([f64::from(ox), f64::from(oy)])
+    } else {
+        Some([f64::from(lx - bx), f64::from(ly - by)])
+    }
+}
+
+#[cfg(feature = "screenshot")]
+pub(super) fn is_viewport_fixed_val(gs: &JsState, dom: &DomTree, nid: NodeId) -> bool {
+    if !gs.layout_policy.uses_real_layout() {
+        return false;
+    }
+    let epoch = dom.layout_epoch();
+    ensure_layout_run(gs, dom, epoch);
+    gs.layout_cache
+        .borrow()
+        .as_ref()
+        .filter(|(e, _)| *e == epoch)
+        .is_some_and(|(_, run)| is_in_viewport_fixed_subtree(dom, &run.2, nid))
+}
+
+#[cfg(feature = "screenshot")]
+pub(super) fn is_scroll_container_val(
+    gs: &JsState,
+    dom: &DomTree,
+    nid: NodeId,
+    iframe_vp: &str,
+) -> bool {
+    if !gs.layout_policy.uses_real_layout() {
+        return false;
+    }
+    let mut root = nid;
+    while let Some(p) = dom.get_node(root).and_then(|n| n.parent) {
+        root = p;
+    }
+    if root != dom.document() && !iframe_vp.is_empty() {
+        let (vw, vh) = parse_iframe_viewport(iframe_vp);
+        let run = iframe_layout_run(gs, dom, root, vw, vh);
+        return is_element_scroller(dom, &run.0, &run.2, nid);
+    }
+    let epoch = dom.layout_epoch();
+    ensure_layout_run(gs, dom, epoch);
+    let guard = gs.layout_cache.borrow();
+    let Some((_, (rects, _, styles, _, _, _, _))) = guard.as_ref().filter(|(e, _)| *e == epoch)
+    else {
+        return false;
+    };
+    is_element_scroller(dom, rects, styles, nid)
 }
 
 #[cfg(feature = "screenshot")]

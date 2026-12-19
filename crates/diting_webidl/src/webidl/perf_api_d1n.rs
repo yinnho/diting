@@ -724,7 +724,7 @@ webidl_cb!(fn cb_perf_method(scope, global, args, mut rv) {
             // clearResourceTimings()
             let empty = v8::Array::new(scope, 0);
             set_prop(scope, ps, "_resources", empty.into());
-            let _ = super::v8_util::dom_raw_call(scope, "resource_timings_clear", "", "");
+            let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.clear_resource_timings());
         }
         10 => {
             // _recordResource(o)

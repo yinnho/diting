@@ -973,12 +973,10 @@ globalThis.__diting_pressActive = globalThis.__diting_pressActive || function(el
 // listed point's hit target — per-point targets are future polish.
 globalThis.__diting_scrollbarMouseDown = globalThis.__diting_scrollbarMouseDown || function(x, y) {
   try {
-    var rawFn = globalThis._domRaw || globalThis.__diting_domRaw;
-    if (!isFinite(x) || !isFinite(y) || typeof rawFn !== "function") return false;
+    var hitFn = globalThis.__diting_scrollbarHit;
+    if (!isFinite(x) || !isFinite(y) || typeof hitFn !== "function") return false;
     var doc = document, win = globalThis, lx = x, ly = y, ivpArg = "";
-    var applyHit = function(el, isRoot, winRef, raw) {
-      if (!raw || raw === "null") return false;
-      var h = typeof raw === "string" ? JSON.parse(raw) : raw;
+    var applyHit = function(el, isRoot, winRef, h) {
       if (!h || h.length < 2) return false;
       if (h[0] === 0) {
         if (isRoot && winRef && typeof winRef.scrollTo === "function") {
@@ -997,16 +995,14 @@ globalThis.__diting_scrollbarMouseDown = globalThis.__diting_scrollbarMouseDown 
     };
     for (var depth = 0; depth < 8; depth++) {
       var de = doc && doc.documentElement;
-      if (de && de._nid != null) {
-        var r0 = rawFn("scrollbar_hit", String(de._nid), lx + "," + ly + "@" + ivpArg);
+      if (de) {
+        var r0 = hitFn(de, lx, ly, ivpArg);
         if (applyHit(de, true, win, r0)) return true;
       }
       var el = (doc && doc.elementFromPoint) ? doc.elementFromPoint(lx, ly) : null;
       for (var cur = el; cur && cur !== de; cur = cur.parentElement) {
-        if (cur._nid != null) {
-          var r1 = rawFn("scrollbar_hit", String(cur._nid), lx + "," + ly + "@" + ivpArg);
-          if (applyHit(cur, false, win, r1)) return true;
-        }
+        var r1 = hitFn(cur, lx, ly, ivpArg);
+        if (applyHit(cur, false, win, r1)) return true;
       }
       if (!el || el.localName !== "iframe") break;
       var idoc = el._iframeDoc || null;

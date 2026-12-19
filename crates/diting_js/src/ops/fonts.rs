@@ -525,11 +525,11 @@ fn resolve_sources(src: &str, base_url: &str) -> (Vec<(&'static str, String)>, S
 }
 
 #[cfg(feature = "screenshot")]
-pub(crate) fn collect_css_font_face_rules_json(
+pub(crate) fn collect_css_font_face_rules_typed(
     gs: &JsState,
     dom: &DomTree,
     doc_nid: u32,
-) -> String {
+) -> Vec<diting_webidl::dom_host::DomFontCssRule> {
     let ext = gs.ext_sheets.borrow();
     let sheets = collect_doc_sheets(gs, dom, doc_nid, &ext);
     let mut reg = gs.web_fonts.borrow_mut();
@@ -541,87 +541,76 @@ pub(crate) fn collect_css_font_face_rules_json(
         for (rule_idx, entry) in parsed.iter().enumerate() {
             let rule = &entry.rule;
             let key = format!("{sheet_id}#{rule_idx}|{}|{}", rule.family, entry.sig);
-            let sources_json: Vec<serde_json::Value> = entry
+            let sources = entry
                 .resolved
                 .iter()
-                .map(|(kind, val)| serde_json::json!([kind, val]))
+                .map(|(kind, val)| ((*kind).to_string(), val.clone()))
                 .collect();
-            let mut obj = serde_json::Map::new();
-            obj.insert("key".into(), serde_json::Value::String(key));
-            obj.insert(
-                "family".into(),
-                serde_json::Value::String(rule.family.clone()),
-            );
-            obj.insert("src".into(), serde_json::Value::String(rule.src.clone()));
-            obj.insert(
-                "baseUrl".into(),
-                serde_json::Value::String(base_url.clone()),
-            );
-            obj.insert("sources".into(), serde_json::Value::Array(sources_json));
-            if let Some(ref v) = rule.style {
-                obj.insert("style".into(), serde_json::Value::String(v.clone()));
-            }
-            if let Some(ref v) = rule.weight {
-                obj.insert("weight".into(), serde_json::Value::String(v.clone()));
-            }
-            if let Some(ref v) = rule.stretch {
-                obj.insert("stretch".into(), serde_json::Value::String(v.clone()));
-            }
-            if let Some(ref v) = rule.unicode_range {
-                obj.insert("unicodeRange".into(), serde_json::Value::String(v.clone()));
-            }
-            if let Some(ref v) = rule.display {
-                obj.insert("display".into(), serde_json::Value::String(v.clone()));
-            }
-            if let Some(ref v) = rule.variant {
-                obj.insert("variant".into(), serde_json::Value::String(v.clone()));
-            }
-            if let Some(ref v) = rule.feature_settings {
-                obj.insert(
-                    "featureSettings".into(),
-                    serde_json::Value::String(v.clone()),
-                );
-            }
-            if let Some(ref v) = rule.variation_settings {
-                obj.insert(
-                    "variationSettings".into(),
-                    serde_json::Value::String(v.clone()),
-                );
-            }
-            if let Some(ref v) = rule.ascent_override {
-                obj.insert(
-                    "ascentOverride".into(),
-                    serde_json::Value::String(v.clone()),
-                );
-            }
-            if let Some(ref v) = rule.descent_override {
-                obj.insert(
-                    "descentOverride".into(),
-                    serde_json::Value::String(v.clone()),
-                );
-            }
-            if let Some(ref v) = rule.line_gap_override {
-                obj.insert(
-                    "lineGapOverride".into(),
-                    serde_json::Value::String(v.clone()),
-                );
-            }
-            if let Some(ref v) = rule.size_adjust {
-                obj.insert("sizeAdjust".into(), serde_json::Value::String(v.clone()));
-            }
-            out.push(serde_json::Value::Object(obj));
+            let mut descriptors = Vec::new();
+            let mut push_opt = |name: &'static str, v: &Option<String>| {
+                if let Some(s) = v {
+                    descriptors.push((name, s.clone()));
+                }
+            };
+            push_opt("style", &rule.style);
+            push_opt("weight", &rule.weight);
+            push_opt("stretch", &rule.stretch);
+            push_opt("unicodeRange", &rule.unicode_range);
+            push_opt("display", &rule.display);
+            push_opt("variant", &rule.variant);
+            push_opt("featureSettings", &rule.feature_settings);
+            push_opt("variationSettings", &rule.variation_settings);
+            push_opt("ascentOverride", &rule.ascent_override);
+            push_opt("descentOverride", &rule.descent_override);
+            push_opt("lineGapOverride", &rule.line_gap_override);
+            push_opt("sizeAdjust", &rule.size_adjust);
+            out.push(diting_webidl::dom_host::DomFontCssRule {
+                key,
+                family: rule.family.clone(),
+                base_url: base_url.clone(),
+                sources,
+                descriptors,
+            });
         }
     }
-    serde_json::Value::Array(out).to_string()
+    out
 }
 
 #[cfg(not(feature = "screenshot"))]
-pub(crate) fn collect_css_font_face_rules_json(
+pub(crate) fn collect_css_font_face_rules_typed(
     _gs: &JsState,
     _dom: &DomTree,
     _doc_nid: u32,
-) -> String {
-    "[]".to_string()
+) -> Vec<diting_webidl::dom_host::DomFontCssRule> {
+    Vec::new()
+}
+
+#[cfg(all(test, feature = "screenshot"))]
+fn collect_css_font_face_rules_json(gs: &JsState, dom: &DomTree, doc_nid: u32) -> String {
+    let rules = collect_css_font_face_rules_typed(gs, dom, doc_nid);
+    let out: Vec<serde_json::Value> = rules
+        .into_iter()
+        .map(|r| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("key".into(), serde_json::Value::String(r.key));
+            obj.insert("family".into(), serde_json::Value::String(r.family));
+            obj.insert("baseUrl".into(), serde_json::Value::String(r.base_url));
+            obj.insert(
+                "sources".into(),
+                serde_json::Value::Array(
+                    r.sources
+                        .into_iter()
+                        .map(|(k, v)| serde_json::json!([k, v]))
+                        .collect(),
+                ),
+            );
+            for (k, v) in r.descriptors {
+                obj.insert(k.into(), serde_json::Value::String(v));
+            }
+            serde_json::Value::Object(obj)
+        })
+        .collect();
+    serde_json::Value::Array(out).to_string()
 }
 
 #[cfg(feature = "screenshot")]
@@ -846,41 +835,19 @@ pub(crate) fn with_doc_web_fonts_keyed<R>(
     diting_layout::web_fonts::with_web_fonts(&active, f)
 }
 
-pub(crate) fn handle_font_dom_cmd(
-    gs: &JsState,
-    dom: &DomTree,
-    cmd: &str,
-    arg1: &str,
-    arg2: &str,
-) -> Option<String> {
-    match cmd {
-        "font_validate" => {
-            let id = arg1.parse::<u64>().unwrap_or(0);
-            let ok = gs.web_fonts.borrow_mut().validate_and_store(id, arg2);
-            Some(if ok {
-                "ok".to_string()
-            } else {
-                "err".to_string()
-            })
+pub(crate) fn font_validate_impl(gs: &JsState, id: u64, payload: &str) -> bool {
+    gs.web_fonts.borrow_mut().validate_and_store(id, payload)
+}
+
+pub(crate) fn font_sync_impl(gs: &JsState, doc_nid: u32, payload: &str) {
+    gs.web_fonts.borrow_mut().sync_doc_faces(doc_nid, payload);
+    #[cfg(feature = "screenshot")]
+    {
+        if doc_nid == 0 {
+            gs.drop_layout();
+        } else {
+            gs.drop_iframe_layout();
         }
-        "font_sync" => {
-            let doc_nid = arg1.parse::<u32>().unwrap_or(0);
-            gs.web_fonts.borrow_mut().sync_doc_faces(doc_nid, arg2);
-            #[cfg(feature = "screenshot")]
-            {
-                if doc_nid == 0 {
-                    gs.drop_layout();
-                } else {
-                    gs.drop_iframe_layout();
-                }
-            }
-            Some("ok".to_string())
-        }
-        "font_css_rules" => {
-            let doc_nid = arg1.parse::<u32>().unwrap_or(0);
-            Some(collect_css_font_face_rules_json(gs, dom, doc_nid))
-        }
-        _ => None,
     }
 }
 

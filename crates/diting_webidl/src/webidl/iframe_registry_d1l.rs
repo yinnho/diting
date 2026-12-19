@@ -668,9 +668,8 @@ pub fn install_iframe_registry(scope: &mut v8::PinScope<'_, '_>, global: Local<'
 }
 
 use super::v8_util::{
-    as_arr, as_map, as_obj, dom_raw_parse_arr as dom_raw_arr, idx_arr, idx_f64, idx_map, idx_obj,
-    idx_set, idx_str_lossy, prop_arr, prop_bool, prop_fn, prop_i32, prop_obj, prop_str_lossy,
-    webidl_cb,
+    as_arr, as_map, as_obj, idx_arr, idx_map, idx_obj, idx_set, idx_str_lossy, prop_arr, prop_bool,
+    prop_fn, prop_i32, prop_obj, prop_str_lossy, webidl_cb,
 };
 
 fn iframe_doc_of_el<'s>(
@@ -705,22 +704,18 @@ pub(super) fn iframe_vp_wh(
                 } else {
                     String::new()
                 };
-                v8::tc_scope!(let tc, scope);
-                if let Some(arr) = dom_raw_arr(
-                    tc,
-                    global,
-                    "iframe_host_geom",
-                    &nid.to_string(),
-                    &parent_arg,
-                ) {
-                    if arr.length() >= 4 {
-                        let cw = idx_f64(tc, arr, 2).unwrap_or(0.0);
-                        let ch = idx_f64(tc, arr, 3).unwrap_or(0.0);
-                        if cw > 0.0 && ch > 0.0 {
-                            return (cw.round(), ch.round());
-                        }
+                if let Some(g) = crate::dom_host::with_dom_host_ref(scope, |h| {
+                    h.iframe_host_geom(nid, &parent_arg)
+                })
+                .flatten()
+                {
+                    let cw = g[2];
+                    let ch = g[3];
+                    if cw > 0.0 && ch > 0.0 {
+                        return (cw.round(), ch.round());
                     }
                 } else {
+                    v8::tc_scope!(let tc, scope);
                     // Check if the iframe or any ancestor has `display: none`; per CSSOM View
                     // (`matchMedia-display-none-iframe.html`) a non-rendered iframe has a 0x0 viewport.
                     let mut cur_opt = Some(ifr);
@@ -788,24 +783,25 @@ fn query_box_arr<'s>(
         return Some((r[0], r[1], r[2], r[3]));
     }
     let (w, h) = iframe_vp_wh(tc, global, el, 0);
-    let op = if local {
-        "iframe_local_geom"
+    if local {
+        let g = crate::dom_host::with_dom_host_ref(tc, |host| {
+            host.iframe_local_geom(nid, w as f32, h as f32)
+        })
+        .flatten()?;
+        if !g[0].is_finite() {
+            return None;
+        }
+        Some((g[0], g[1], g[2], g[3]))
     } else {
-        "iframe_layout_rect"
-    };
-    let a2 = format!("{w},{h}");
-    let arr = dom_raw_arr(tc, global, op, &nid.to_string(), &a2)?;
-    if arr.length() < 4 {
-        return None;
+        let r = crate::dom_host::with_dom_host_ref(tc, |host| {
+            host.iframe_layout_rect(nid, w as f32, h as f32)
+        })
+        .flatten()?;
+        if !r[0].is_finite() {
+            return None;
+        }
+        Some((r[0], r[1], r[2], r[3]))
     }
-    let a0 = arr.get_index(tc, 0)?.number_value(tc)?;
-    if !a0.is_finite() {
-        return None;
-    }
-    let a1 = arr.get_index(tc, 1)?.number_value(tc)?;
-    let a2 = arr.get_index(tc, 2)?.number_value(tc)?;
-    let a3 = arr.get_index(tc, 3)?.number_value(tc)?;
-    Some((a0, a1, a2, a3))
 }
 
 webidl_cb!(fn cb_iframe_box_v2(scope, args, mut rv) {

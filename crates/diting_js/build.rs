@@ -75,14 +75,12 @@ fn main() {
     });
     let hooks: &[(&str, diting_runtime::SnapshotHook)] = &[("", |cs, global| {
         diting_webidl::webidl::install_bootstrap(cs, global);
-        diting_webidl::webidl::install_dom_op_tables(cs, global);
         diting_webidl::webidl::install_shallow_clone(cs, global);
         diting_webidl::webidl::install_mirror_select(cs, global);
         diting_webidl::webidl::apply_snapshot_sweeps(cs, global);
         diting_webidl::webidl::install_event_facade(cs, global);
         diting_webidl::webidl::install_document_membership(cs, global);
         diting_webidl::webidl::apply_window_flags(cs, global);
-        diting_webidl::webidl::install_dom_parse(cs, global);
         diting_webidl::webidl::install_scan_bridge(cs, global);
         diting_webidl::webidl::apply_window_identity(cs, global);
         diting_webidl::webidl::install_location_face(cs, global);

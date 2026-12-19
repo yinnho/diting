@@ -322,38 +322,6 @@ pub(super) fn clean_rect4(r: [f64; 4]) -> (f64, f64, f64, f64) {
     )
 }
 
-pub(super) fn parse_f64_array_str<const N: usize>(raw: &str, exact_len: bool) -> Option<[f64; N]> {
-    let inner = raw.trim().strip_prefix('[')?.strip_suffix(']')?;
-    let mut parts = inner.split(',');
-    let mut out = [0.0f64; N];
-    for dst in &mut out {
-        let v = parts.next()?.trim().parse::<f64>().ok()?;
-        if !v.is_finite() {
-            return None;
-        }
-        *dst = v;
-    }
-    (!exact_len || parts.next().is_none()).then_some(out)
-}
-
-pub(super) fn parse_rect4_str(raw: &str) -> Option<(f64, f64, f64, f64)> {
-    let inner = raw.trim().strip_prefix('[')?.strip_suffix(']')?;
-    let mut parts = inner.split(',');
-    let a0 = parts.next()?.trim().parse::<f64>().ok()?;
-    let a1 = parts.next()?.trim().parse::<f64>().ok()?;
-    let a2 = parts.next()?.trim().parse::<f64>().ok()?;
-    let a3 = parts.next()?.trim().parse::<f64>().ok()?;
-    if parts.next().is_some()
-        || !a0.is_finite()
-        || !a1.is_finite()
-        || !a2.is_finite()
-        || !a3.is_finite()
-    {
-        return None;
-    }
-    Some((a0, a1, a2, a3))
-}
-
 pub(super) fn has_element_child_fast(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -634,10 +602,14 @@ fn layout_box_impl<'s>(
         clean_rect4(r)
     } else {
         let (w, h) = iframe_viewport_wh(tc, global, el);
-        let raw = crate::dom_host::with_dom_host(tc, |host| {
-            host.dom_raw("iframe_layout_rect", &nid.to_string(), &format!("{w},{h}"))
-        })?;
-        parse_rect4_str(&raw)?
+        let r = crate::dom_host::with_dom_host_ref(tc, |host| {
+            host.iframe_layout_rect(nid, w as f32, h as f32)
+        })
+        .flatten()?;
+        if !r[0].is_finite() {
+            return None;
+        }
+        clean_rect4(r)
     };
     let out = v8::Object::new(tc);
     let x = v8::Number::new(tc, a0);
@@ -676,10 +648,14 @@ webidl_cb!(fn cb_local_box(scope, global, args, mut rv) {
             let idoc = iframe_doc_impl(tc, global, el);
             let a = if idoc.is_some() {
                 let (w, h) = iframe_viewport_wh(tc, global, el);
-                let raw = crate::dom_host::with_dom_host(tc, |host| {
-                    host.dom_raw("iframe_local_geom", &nid.to_string(), &format!("{w},{h}"))
-                })?;
-                parse_f64_array_str::<10>(&raw, true)?
+                let g = crate::dom_host::with_dom_host_ref(tc, |host| {
+                    host.iframe_local_geom(nid, w as f32, h as f32)
+                })
+                .flatten()?;
+                if !g[0].is_finite() {
+                    return None;
+                }
+                g
             } else {
                 let g = crate::dom_host::with_dom_host_ref(tc, |host| host.local_geom(nid))
                     .flatten()?;

@@ -162,9 +162,8 @@ pub(super) fn sync_ffs_native(
         .map(|d| doc_nid_of_doc(tc, d))
         .unwrap_or(0);
     if let Some(json_s) = v8::json::stringify(tc, out.into()) {
-        let nid_s = doc_nid.to_string();
         let payload = json_s.to_rust_string_lossy(tc);
-        let _ = super::v8_util::dom_raw_call(tc, "font_sync", &nid_s, &payload);
+        let _ = crate::dom_host::with_dom_host_ref(tc, |h| h.font_sync(doc_nid, &payload));
     }
     if tc.has_caught() {
         tc.reset();

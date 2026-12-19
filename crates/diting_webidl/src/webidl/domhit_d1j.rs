@@ -11,42 +11,21 @@ use super::dom_wrap_sel_d1h::mk_fn;
 use super::finalize_window::make_native_fn;
 use super::tail_dom_canvas::alloc_patch_slot;
 use super::v8_util::{
-    as_arr, as_obj, idx_f64, idx_i32, idx_obj, prop_arr, prop_bool, prop_f64, prop_fn, prop_obj,
-    prop_u32, read_slot_arr, webidl_cb,
+    as_arr, as_obj, idx_f64, idx_obj, prop_arr, prop_bool, prop_f64, prop_fn, prop_obj, prop_u32,
+    read_slot_arr, webidl_cb,
 };
-
-fn dom_raw_str(
-    scope: &mut v8::PinScope<'_, '_>,
-    _global: Local<'_, v8::Object>,
-    cmd: &str,
-    a: &str,
-    b: &str,
-) -> Option<String> {
-    super::v8_util::dom_raw_call(scope, cmd, a, b)
-}
 
 fn paint_ranks(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
 ) -> Option<HashMap<i32, i32>> {
-    let raw = dom_raw_str(scope, global, "paint_order", "", "")?;
-    if raw.is_empty() {
+    let order = crate::dom_host::with_dom_host_ref(scope, |h| h.paint_order())?;
+    if order.is_empty() {
         return None;
     }
-    let rs = v8_str(scope, &raw);
-    let arr = {
-        v8::tc_scope!(let tc, scope);
-        v8::json::parse(tc, rs).and_then(as_arr)
-    }?;
-    let len = arr.length();
-    if len == 0 {
-        return None;
-    }
-    let mut map = HashMap::with_capacity(len as usize);
-    for i in 0..len {
-        if let Some(id) = idx_i32(scope, arr, i) {
-            map.insert(id, i as i32);
-        }
+    let mut map = HashMap::with_capacity(order.len());
+    for (i, id) in order.into_iter().enumerate() {
+        map.insert(id, i as i32);
     }
     Some(map)
 }

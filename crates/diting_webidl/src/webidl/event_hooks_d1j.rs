@@ -829,36 +829,25 @@ webidl_cb!(fn cb_eh_origin(scope, args) {
         .or_else(|| get_prop(scope, global, "pageYOffset").filter(|v| v.boolean_value(scope)))
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0);
-    let ns = nid.to_string();
-    let pt = format!("{},{}", cx + sx, cy + sy);
-    let Some(raw_s) = super::v8_util::dom_raw_call(scope, "event_offset", &ns, &pt) else {
+    let Some([ox, oy]) = crate::dom_host::with_dom_host_ref(scope, |h| {
+        h.event_offset(nid, (cx + sx) as f32, (cy + sy) as f32)
+    })
+    .flatten() else {
         return;
     };
-    if raw_s.is_empty() || raw_s == "null" {
-        return;
-    }
-    v8::tc_scope!(let tc, scope);
-    let rs = v8_str(tc, &raw_s);
-    let Some(pair) = v8::json::parse(tc, rs).and_then(as_arr) else {
-        return;
-    };
-    if pair.length() == 2 {
-        let ox = idx_f64(tc, pair, 0).unwrap_or(f64::NAN);
-        let oy = idx_f64(tc, pair, 1).unwrap_or(f64::NAN);
-        if ox.is_finite() && oy.is_finite() {
-            let vox = v8::Number::new(tc, ox);
-            let voy = v8::Number::new(tc, oy);
-            if get_prop(tc, global, "__diting_uiOffset").is_some_and(|v| v.is_function()) {
-                let _ = call_global(
-                    tc,
-                    global,
-                    "__diting_uiOffset",
-                    &[ev.into(), vox.into(), voy.into()],
-                );
-            } else {
-                set_prop(tc, ev, "offsetX", vox.into());
-                set_prop(tc, ev, "offsetY", voy.into());
-            }
+    if ox.is_finite() && oy.is_finite() {
+        let vox = v8::Number::new(scope, ox);
+        let voy = v8::Number::new(scope, oy);
+        if get_prop(scope, global, "__diting_uiOffset").is_some_and(|v| v.is_function()) {
+            let _ = call_global(
+                scope,
+                global,
+                "__diting_uiOffset",
+                &[ev.into(), vox.into(), voy.into()],
+            );
+        } else {
+            set_prop(scope, ev, "offsetX", vox.into());
+            set_prop(scope, ev, "offsetY", voy.into());
         }
     }
 });

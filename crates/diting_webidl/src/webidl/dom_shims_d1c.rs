@@ -22,7 +22,7 @@ use super::value_families::push_hide_list;
 use v8::{Local, PropertyAttribute};
 
 crate::webidl::v8_util::ext_refs!(=>
-    cb_shallow_clone_node, cb_mirror_select_label, cb_node_in_document, cb_dom_parse,
+    cb_shallow_clone_node, cb_mirror_select_label, cb_node_in_document,
     cb_scan_op, cb_hover_active_bridge, cb_used_size, cb_filelist_ctor, cb_make_filelist,
     cb_filelist_len, cb_filelist_item, cb_filelist_iter, cb_input_parse_number,
     cb_input_format_number,
@@ -52,56 +52,6 @@ fn make_string_set<'s>(scope: &mut v8::PinScope<'s, '_>, items: &[&str]) -> Loca
 }
 
 use super::bootstrap_d2::bump_mutation_epoch;
-
-// ---------------------------------------------------------------------------
-// 1. dom_op_tables.js
-// ---------------------------------------------------------------------------
-
-pub fn install_dom_op_tables(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let mut_cmds = make_string_set(
-        scope,
-        &[
-            "set_contextual_fragment",
-            "document_write_reset",
-            "ext_sheet_put",
-            "set_media_env",
-            "set_viewport",
-        ],
-    );
-    let str_a1 = make_string_set(
-        scope,
-        &[
-            "create_document_fragment",
-            "document_node_id",
-            "document_title",
-            "set_document_title",
-            "document_referrer",
-            "document_url",
-            "document_base_url",
-            "document_encoding",
-            "document_content_type",
-            "document_referrer_policy",
-            "history_pos",
-            "history_total",
-            "nav_activation",
-            "history_urls",
-            "document_element",
-            "document_doctype",
-            "named_lookup",
-            "named_prime",
-            "ce_query",
-            "ce_registry_alloc",
-            "document_write",
-            "document_write_reset",
-            "set_contextual_fragment",
-            "add_css_transition",
-        ],
-    );
-    let num_a2 = make_string_set(scope, &[]);
-    install_hidden_val(scope, global, "_DOM_MUTATION_COMMANDS", mut_cmds.into());
-    install_hidden_val(scope, global, "_domStrA1", str_a1.into());
-    install_hidden_val(scope, global, "_domNumA2", num_a2.into());
-}
 
 // ---------------------------------------------------------------------------
 // 2. shallow_clone.js
@@ -389,45 +339,6 @@ pub fn install_document_membership(scope: &mut v8::PinScope<'_, '_>, global: Loc
     );
     let k = istr(scope, b"__diting_shadowHostNames");
     global.set(scope, k.into(), hosts.into());
-}
-
-// ---------------------------------------------------------------------------
-// 5. dom_parse.js
-// ---------------------------------------------------------------------------
-
-webidl_cb!(fn cb_dom_parse(scope, global, args, mut rv) {
-    let dk = istr(scope, b"_dom");
-    let Some(df) = global.get(scope, dk.into()).and_then(as_fn) else {
-        rv.set(v8::null(scope).into());
-        return;
-    };
-    let a0 = args.get(0);
-    let a1 = args.get(1);
-    let a2 = args.get(2);
-    v8::tc_scope!(let tc, scope);
-    let Some(raw) = df.call(tc, global.into(), &[a0, a1, a2]) else {
-        tc.reset();
-        rv.set(v8::null(tc).into());
-        return;
-    };
-    let Some(s) = raw.to_string(tc) else {
-        tc.reset();
-        rv.set(v8::null(tc).into());
-        return;
-    };
-    match v8::json::parse(tc, s) {
-        Some(parsed) => rv.set(parsed),
-        None => {
-            tc.reset();
-            rv.set(v8::null(tc).into());
-        }
-    }
-});
-
-pub fn install_dom_parse(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    if let Some(f) = make_native_fn(scope, cb_dom_parse, "_domParse", 3, None) {
-        install_hidden_val(scope, global, "_domParse", f.into());
-    }
 }
 
 // ---------------------------------------------------------------------------

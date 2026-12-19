@@ -397,6 +397,7 @@ fn is_prop_emitted(prop: &str, emitted_cond: u16) -> bool {
 }
 
 /// Append a JSON-escaped string literal (`"..."`) directly into `out`.
+#[cfg(all(test, feature = "screenshot"))]
 pub(super) fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
     let bytes = s.as_bytes();
@@ -431,6 +432,7 @@ pub(super) fn push_json_str(out: &mut String, s: &str) {
 }
 
 #[inline]
+#[cfg(all(test, feature = "screenshot"))]
 pub(super) fn push_json_kv(out: &mut String, first: &mut bool, key: &str, val: &str) {
     if *first {
         *first = false;

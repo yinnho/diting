@@ -163,7 +163,7 @@ pub(crate) fn detach_style_sheet_obj(
     set_prop(scope, el, "_sheetObj", undef.into());
     if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) {
         let k = format!("\u{0}style:{nid}");
-        let _ = super::v8_util::dom_raw_call(scope, "ext_sheet_put", &k, "");
+        let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.ext_sheet_put(&k, ""));
     }
 }
 
@@ -182,7 +182,7 @@ pub(super) fn detach_link_sheet_obj(
     set_prop(scope, el, "_sheetObj", undef.into());
     if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) {
         let k = format!("\u{0}link:{nid}");
-        let _ = super::v8_util::dom_raw_call(scope, "ext_sheet_put", &k, "");
+        let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.ext_sheet_put(&k, ""));
     }
 }
 
@@ -435,19 +435,14 @@ fn ext_sheet_bodies_impl<'s>(
     if let Some(cached) = prop_obj(scope, state, "extMap") {
         return cached;
     }
-    let map_obj = {
-        v8::tc_scope!(let tc, scope);
-        let parsed = super::v8_util::dom_raw_v8(tc, "ext_sheets", "", "")
-            .and_then(as_str)
-            .and_then(|s| v8::json::parse(tc, s))
-            .and_then(as_obj);
-        if tc.has_caught() {
-            tc.reset();
-            v8::Object::new(tc)
-        } else {
-            parsed.unwrap_or_else(|| v8::Object::new(tc))
+    let map_obj = v8::Object::new(scope);
+    if let Some(entries) = crate::dom_host::with_dom_host_ref(scope, |h| h.ext_sheets()) {
+        for (k, v) in entries {
+            let ks = v8_str(scope, &k);
+            let vs = v8_str(scope, &v);
+            let _ = map_obj.set(scope, ks.into(), vs.into());
         }
-    };
+    }
     set_prop(scope, state, "extMap", map_obj.into());
     map_obj
 }
@@ -588,8 +583,8 @@ webidl_cb!(fn cb_element_sheet(scope, global, args, mut rv) {
                     .is_some_and(|nid_v| {
                         let nid_s = nid_v.to_rust_string_lossy(scope);
                         let k = format!("\0style:{nid_s}");
-                        super::v8_util::dom_raw_call(scope, "has_ext_sheet", &k, "")
-                            .is_some_and(|s| s == "true")
+                        crate::dom_host::with_dom_host_ref(scope, |h| h.has_ext_sheet(&k))
+                            .unwrap_or(false)
                     });
                 if active {
                     rv.set(existing.into());
@@ -715,8 +710,8 @@ webidl_cb!(fn cb_element_sheet(scope, global, args, mut rv) {
                     .is_some_and(|nid_v| {
                         let nid_s = nid_v.to_rust_string_lossy(scope);
                         let k = format!("\0link:{nid_s}");
-                        super::v8_util::dom_raw_call(scope, "has_ext_sheet", &k, "")
-                            .is_some_and(|s| s == "true")
+                        crate::dom_host::with_dom_host_ref(scope, |h| h.has_ext_sheet(&k))
+                            .unwrap_or(false)
                     });
                 if active {
                     rv.set(existing.into());

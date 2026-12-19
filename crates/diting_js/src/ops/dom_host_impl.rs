@@ -7,8 +7,9 @@ use std::cell::Cell;
 
 use diting_dom::NodeId;
 use diting_webidl::dom_host::{
-    DomAttrWrite, DomBulkInsertResult, DomCeAttrRecord, DomHost, DomHtmlWrite, DomIoStyleProps,
-    DomMoBatch, DomMoObserve, DomMoRecord, DomNamedBatchItem, DomResourceTiming, DomScanPayload,
+    DomAttrWrite, DomBulkInsertResult, DomCeAttrRecord, DomDetachedHtmlResult, DomFontCssRule,
+    DomHost, DomHtmlWrite, DomInnerTextStyle, DomIoStyleProps, DomMoBatch, DomMoObserve,
+    DomMoRecord, DomNamedBatchItem, DomResourceTiming, DomScanPayload,
 };
 
 use super::SharedState;
@@ -213,13 +214,286 @@ impl DomHost for JsDomHost {
         })
     }
 
-    fn dom_raw(&self, cmd: &str, arg1: &str, arg2: &str) -> String {
-        super::dom::op_dom_shared_catch(
+    fn ext_sheets(&self) -> Vec<(String, String)> {
+        self.shared
+            .borrow()
+            .ext_sheets
+            .borrow()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    fn ext_sheet_put(&self, key: &str, value: &str) {
+        self.bump_mutation_epoch();
+        super::dom_style::ext_sheet_put_impl(&self.shared.borrow(), key, value);
+    }
+
+    fn has_ext_sheet(&self, key: &str) -> bool {
+        self.shared.borrow().ext_sheets.borrow().contains_key(key)
+    }
+
+    fn clear_resource_timings(&self) {
+        self.shared.borrow().resource_timings.borrow_mut().clear();
+    }
+
+    fn set_viewport(&self, w: f32, h: f32) {
+        self.bump_mutation_epoch();
+        super::dom::set_viewport_shared(&self.shared, w, h);
+    }
+
+    fn set_media_env(&self, features: Vec<(String, String)>, is_print: bool) {
+        self.bump_mutation_epoch();
+        super::dom::set_media_env_shared(&self.shared, features, is_print);
+    }
+
+    fn add_css_transition(
+        &self,
+        nid: i32,
+        prop: &str,
+        from: &str,
+        to: &str,
+        duration_ms: f64,
+        delay_ms: f64,
+        easing: &str,
+    ) {
+        super::dom::add_css_transition_shared(
             &self.shared,
-            cmd.to_string(),
-            arg1.to_string(),
-            arg2.to_string(),
+            nid,
+            prop,
+            from,
+            to,
+            duration_ms,
+            delay_ms,
+            easing,
+        );
+    }
+
+    fn sync_script_doc_base(&self, base_url: &str) {
+        let gs = self.shared.borrow();
+        crate::module_loader::script_ctx_set_doc_base(&gs.import_map, base_url);
+    }
+
+    fn history_pos_total(&self) -> (usize, usize) {
+        let gs = self.shared.borrow();
+        (
+            gs.document.history_pos().max(0) as usize,
+            gs.document.history_total().max(0) as usize,
         )
+    }
+
+    fn history_urls_json(&self) -> String {
+        self.shared.borrow().document.history_urls()
+    }
+
+    fn nav_activation_json(&self) -> String {
+        self.shared.borrow().document.nav_activation()
+    }
+
+    fn font_validate(&self, id: u64, payload: &str) -> bool {
+        super::fonts::font_validate_impl(&self.shared.borrow(), id, payload)
+    }
+
+    fn font_sync(&self, doc_nid: u32, payload: &str) {
+        super::fonts::font_sync_impl(&self.shared.borrow(), doc_nid, payload);
+    }
+
+    fn font_css_rules(&self, doc_nid: u32) -> Vec<DomFontCssRule> {
+        self.with_dom_or(Vec::new(), |gs, dom| {
+            super::fonts::collect_css_font_face_rules_typed(gs, dom, doc_nid)
+        })
+    }
+
+    fn paint_order(&self) -> Vec<i32> {
+        #[cfg(feature = "screenshot")]
+        {
+            self.with_dom_or(Vec::new(), super::dom_style::paint_order_vals)
+        }
+        #[cfg(not(feature = "screenshot"))]
+        {
+            Vec::new()
+        }
+    }
+
+    fn event_offset(&self, nid: i32, px: f32, py: f32) -> Option<[f64; 2]> {
+        #[cfg(feature = "screenshot")]
+        {
+            self.with_nid_or(nid, None, |gs, dom, id| {
+                super::dom_style::event_offset_vals(gs, dom, id, px, py)
+            })
+        }
+        #[cfg(not(feature = "screenshot"))]
+        {
+            let _ = (nid, px, py);
+            None
+        }
+    }
+
+    fn inner_text_style(&self, nid: i32) -> Option<DomInnerTextStyle> {
+        #[cfg(feature = "screenshot")]
+        {
+            self.with_nid_or(nid, None, super::dom_style_snap::inner_text_style_typed)
+        }
+        #[cfg(not(feature = "screenshot"))]
+        {
+            let _ = nid;
+            None
+        }
+    }
+
+    fn is_viewport_fixed(&self, nid: i32) -> bool {
+        #[cfg(feature = "screenshot")]
+        {
+            self.with_nid_or(nid, false, super::dom_style::is_viewport_fixed_val)
+        }
+        #[cfg(not(feature = "screenshot"))]
+        {
+            let _ = nid;
+            false
+        }
+    }
+
+    fn is_scroll_container(&self, nid: i32, iframe_vp: &str) -> bool {
+        #[cfg(feature = "screenshot")]
+        {
+            self.with_nid_or(nid, false, |gs, dom, id| {
+                super::dom_style::is_scroll_container_val(gs, dom, id, iframe_vp)
+            })
+        }
+        #[cfg(not(feature = "screenshot"))]
+        {
+            let _ = (nid, iframe_vp);
+            false
+        }
+    }
+
+    fn mock_box_width(&self, nid: i32) -> Option<String> {
+        #[cfg(feature = "screenshot")]
+        {
+            self.with_nid_or(nid, None, |gs, dom, id| {
+                let s = super::mock_box::mock_box_width_hint(gs, dom, id);
+                (s != "null" && !s.is_empty()).then_some(s)
+            })
+        }
+        #[cfg(not(feature = "screenshot"))]
+        {
+            let _ = nid;
+            None
+        }
+    }
+
+    fn mock_offset_top(&self, nid: i32) -> Option<f64> {
+        #[cfg(feature = "screenshot")]
+        {
+            self.with_nid_or(nid, None, |gs, dom, id| {
+                let s = super::mock_box::mock_offset_top(gs, dom, id);
+                s.trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .map(f64::round)
+            })
+        }
+        #[cfg(not(feature = "screenshot"))]
+        {
+            let _ = nid;
+            None
+        }
+    }
+
+    fn iframe_layout_rect(&self, nid: i32, w: f32, h: f32) -> Option<[f64; 4]> {
+        #[cfg(feature = "screenshot")]
+        {
+            self.with_nid_or(nid, None, |gs, dom, id| {
+                super::dom_style::iframe_layout_rect_vals(gs, dom, id, w, h)
+            })
+        }
+        #[cfg(not(feature = "screenshot"))]
+        {
+            let _ = (nid, w, h);
+            None
+        }
+    }
+
+    fn iframe_local_geom(&self, nid: i32, w: f32, h: f32) -> Option<[f64; 10]> {
+        #[cfg(feature = "screenshot")]
+        {
+            self.with_nid_or(nid, None, |gs, dom, id| {
+                super::dom_style::iframe_local_geom_vals(gs, dom, id, w, h)
+            })
+        }
+        #[cfg(not(feature = "screenshot"))]
+        {
+            let _ = (nid, w, h);
+            None
+        }
+    }
+
+    fn iframe_host_geom(&self, nid: i32, parent_vp: &str) -> Option<[f64; 15]> {
+        #[cfg(feature = "screenshot")]
+        {
+            self.with_nid_or(nid, None, |gs, dom, id| {
+                super::dom_style::iframe_host_geom_vals(gs, dom, id, parent_vp)
+            })
+        }
+        #[cfg(not(feature = "screenshot"))]
+        {
+            let _ = (nid, parent_vp);
+            None
+        }
+    }
+
+    fn scrollbar_hit(&self, nid: i32, x: f32, y: f32, ivp: &str) -> Option<(u8, f64)> {
+        #[cfg(feature = "screenshot")]
+        {
+            self.with_nid_or(nid, None, |gs, dom, id| {
+                if !gs.layout_policy.uses_real_layout() {
+                    return None;
+                }
+                super::scrollbar_items::scrollbar_hit(gs, dom, id, x, y, ivp)
+            })
+        }
+        #[cfg(not(feature = "screenshot"))]
+        {
+            let _ = (nid, x, y, ivp);
+            None
+        }
+    }
+
+    fn text_elem_rects(
+        &self,
+        is_text: bool,
+        nid: i32,
+        from: u32,
+        to: u32,
+    ) -> Option<Vec<[f64; 4]>> {
+        self.with_nid_or(nid, None, |gs, dom, id| {
+            super::text_geom::run_typed(gs, dom, is_text, id, from, to)
+        })
+    }
+
+    fn set_contextual_fragment(&self, target: i32, ctx: Option<i32>, html: &str) -> DomHtmlWrite {
+        self.bump_mutation_epoch();
+        self.with_nid_or(target, DomHtmlWrite::default(), |gs, dom, id| {
+            Self::drop_layout_for_nid(gs, dom, id);
+            let ctx_nid = ctx.filter(|&c| c >= 0).map(|c| NodeId::new(c as u32));
+            let (nd, sc) =
+                super::dom_cmds::set_inner_html_impl(gs, dom, id, html, false, Some(ctx_nid));
+            DomHtmlWrite { nd, sc }
+        })
+    }
+
+    fn parse_detached_html(
+        &self,
+        target: i32,
+        html: &str,
+        allow_dsd: bool,
+    ) -> Option<DomDetachedHtmlResult> {
+        self.with_nid_or(target, None, |gs, dom, id| {
+            Some(super::dom_cmds::parse_detached_html_impl(
+                gs, dom, id, html, allow_dsd,
+            ))
+        })
     }
 
     fn scan_append(&self, parent: i32, child: i32, batch: bool) -> DomScanPayload {

@@ -17,7 +17,7 @@ use super::fontface_api::{
     FF_DEFAULTS,
 };
 use super::v8_util::{
-    as_arr, as_fn, as_map, as_obj, as_set, as_str, idx_arr, idx_i32, idx_obj, istr, webidl_cb,
+    as_arr, as_fn, as_map, as_obj, as_set, idx_arr, idx_i32, idx_obj, istr, webidl_cb,
 };
 use super::value_families::{
     build_sub_iface, call_method, define_method_on, object_create, require_args, seal_iface,
@@ -116,21 +116,8 @@ fn refresh_css_faces(
     };
     let doc_nid = doc_nid_of_ffs(scope, ffs_st);
 
-    let rules_json = {
-        v8::tc_scope!(let tc, scope);
-        let a1 = doc_nid.to_string();
-        let raw = super::v8_util::dom_raw_v8(tc, "font_css_rules", &a1, "")
-            .and_then(as_str)
-            .and_then(|s| v8::json::parse(tc, s))
-            .and_then(as_arr);
-        if tc.has_caught() {
-            tc.reset();
-            None
-        } else {
-            raw
-        }
-    };
-    let Some(rules) = rules_json else {
+    let Some(rules) = crate::dom_host::with_dom_host_ref(scope, |h| h.font_css_rules(doc_nid))
+    else {
         return;
     };
 
@@ -139,20 +126,12 @@ fn refresh_css_faces(
         return;
     };
 
-    let new_list = v8::Array::new(scope, rules.length() as i32);
+    let new_list = v8::Array::new(scope, rules.len() as i32);
     let active_keys = v8::Set::new(scope);
-    let kk = istr(scope, b"key");
-    let fam_k = istr(scope, b"family");
-    let src_k = istr(scope, b"sources");
-    let base_k = istr(scope, b"baseUrl");
 
-    for i in 0..rules.length() {
-        let Some(rule) = idx_obj(scope, rules, i) else {
-            continue;
-        };
-        let Some(key_v) = rule.get(scope, kk.into()) else {
-            continue;
-        };
+    for (idx, rule) in rules.into_iter().enumerate() {
+        let i = idx as u32;
+        let key_v: Local<v8::Value> = v8::String::new(scope, &rule.key).unwrap().into();
         let _ = active_keys.add(scope, key_v);
         if let Some(existing) = css_map.get(scope, key_v) {
             if !existing.is_undefined() {
@@ -167,19 +146,15 @@ fn refresh_css_faces(
         let Some((loaded_v, resolve_v, reject_v)) = create_promise_resolvers(scope, global) else {
             continue;
         };
-        let fam = rule
-            .get(scope, fam_k.into())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
         let desc_obj = v8::Object::new(scope);
         for &(k, def_v) in FF_DEFAULTS {
             let ks = v8::String::new(scope, k).unwrap();
             let raw_val = rule
-                .get(scope, ks.into())
-                .filter(|v| !v.is_undefined() && !v.is_null())
-                .map(|v| v.to_rust_string_lossy(scope));
+                .descriptors
+                .iter()
+                .find(|(dk, _)| *dk == k)
+                .map(|(_, v)| v.as_str());
             let final_val = raw_val
-                .as_deref()
                 .and_then(|s| validate_ff_desc(k, s))
                 .unwrap_or_else(|| def_v.to_string());
             let _ = desc_obj.set(
@@ -188,12 +163,21 @@ fn refresh_css_faces(
                 v8::String::new(scope, &final_val).unwrap().into(),
             );
         }
-        let sources_v = rule
-            .get(scope, src_k.into())
-            .unwrap_or_else(|| v8::Array::new(scope, 0).into());
-        let base_v = rule
-            .get(scope, base_k.into())
-            .unwrap_or_else(|| istr(scope, b"about:blank").into());
+        let sources_arr = v8::Array::new(scope, rule.sources.len() as i32);
+        for (si, (kind, val)) in rule.sources.into_iter().enumerate() {
+            let pair = v8::Array::new(scope, 2);
+            let kv = v8::String::new(scope, &kind).unwrap();
+            let vv = v8::String::new(scope, &val).unwrap();
+            pair.set_index(scope, 0, kv.into());
+            pair.set_index(scope, 1, vv.into());
+            sources_arr.set_index(scope, si as u32, pair.into());
+        }
+        let sources_v: Local<v8::Value> = sources_arr.into();
+        let base_v: Local<v8::Value> = if rule.base_url.is_empty() {
+            istr(scope, b"about:blank").into()
+        } else {
+            v8::String::new(scope, &rule.base_url).unwrap().into()
+        };
         let face_id = alloc_face_id(scope, helpers);
         let owners = v8::Set::new(scope);
         let _ = owners.add(scope, ffs_st.into());
@@ -201,7 +185,10 @@ fn refresh_css_faces(
         let fst = v8::Object::new(scope);
         let pairs: [(&str, Local<v8::Value>); 11] = [
             ("id", v8::Number::new(scope, face_id as f64).into()),
-            ("family", v8::String::new(scope, &fam).unwrap().into()),
+            (
+                "family",
+                v8::String::new(scope, &rule.family).unwrap().into(),
+            ),
             ("desc", desc_obj.into()),
             ("status", istr(scope, b"unloaded").into()),
             ("loaded", loaded_v),

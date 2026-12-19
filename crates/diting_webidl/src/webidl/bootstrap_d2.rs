@@ -22,7 +22,7 @@ use super::svg_values_d1q::svg_throw_type;
 use super::v8_util::webidl_cb;
 
 crate::webidl::v8_util::ext_refs!(=>
-    cb_dom_raw, cb_dom_checked, cb_fn_to_string,
+    cb_scrollbar_hit, cb_iframe_host_geom, cb_is_scroll_container, cb_fn_to_string,
     cb_mark_native, cb_mark_native_proto, cb_def_fn, cb_hide_own_fn, cb_acc_fn, cb_acc_get,
     cb_acc_set, cb_acc_ro_fn, cb_acc_ro_get, cb_dom_deferred_fn, cb_window_has_instance,
     cb_report_error_or_reorder,
@@ -70,54 +70,85 @@ pub(crate) fn bump_mutation_epoch(
     });
 }
 
-fn dom_raw_exec<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    st: Local<'_, v8::Array>,
-    cmd: Local<'s, v8::Value>,
-    a1: Local<'s, v8::Value>,
-    a2: Local<'s, v8::Value>,
-) -> Option<Local<'s, v8::Value>> {
-    if let Some(mut_set) = get_prop(scope, global, "_DOM_MUTATION_COMMANDS")
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-    {
-        if mut_set.has(scope, cmd).unwrap_or(false)
-            && crate::dom_host::with_dom_host_ref(scope, |h| h.bump_mutation_epoch()).is_none()
-        {
-            let cur = st
-                .get_index(scope, 1)
-                .and_then(|v| v.number_value(scope))
-                .filter(|n| !n.is_nan())
-                .unwrap_or(0.0);
-            let nv = v8::Number::new(scope, cur + 1.0);
-            st.set_index(scope, 1, nv.into());
-        }
-    }
-    let s1 = if a1.is_null_or_undefined() {
-        String::new()
-    } else {
-        a1.to_string(scope)?.to_rust_string_lossy(scope)
-    };
-    let s2 = if a2.is_null_or_undefined() {
-        String::new()
-    } else {
-        a2.to_string(scope)?.to_rust_string_lossy(scope)
-    };
-    let cmd_s = cmd.to_string(scope)?.to_rust_string_lossy(scope);
-    let out = crate::dom_host::with_dom_host_ref(scope, |h| h.dom_raw(&cmd_s, &s1, &s2))?;
-    Some(v8_str(scope, &out).into())
-}
-
-webidl_cb!(fn cb_dom_raw(scope, args, mut rv) {
-    let Some(st) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+webidl_cb!(fn cb_scrollbar_hit(scope, args, mut rv) {
+    let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
+        rv.set_null();
         return;
     };
-    let global = scope.get_current_context().global(scope);
-    if let Some(res) = dom_raw_exec(scope, global, st, args.get(0), args.get(1), args.get(2)) {
-        rv.set(res);
+    let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) else {
+        rv.set_null();
+        return;
+    };
+    let x = args.get(1).number_value(scope).unwrap_or(f64::NAN) as f32;
+    let y = args.get(2).number_value(scope).unwrap_or(f64::NAN) as f32;
+    if !x.is_finite() || !y.is_finite() {
+        rv.set_null();
+        return;
     }
+    let ivp = if args.length() >= 4 && !args.get(3).is_null_or_undefined() {
+        args.get(3).to_rust_string_lossy(scope)
+    } else {
+        String::new()
+    };
+    if let Some((ax, next)) =
+        crate::dom_host::with_dom_host_ref(scope, |h| h.scrollbar_hit(nid, x, y, &ivp)).flatten()
+    {
+        let arr = v8::Array::new(scope, 2);
+        let a0 = v8::Integer::new(scope, i32::from(ax));
+        let a1 = v8::Number::new(scope, next);
+        arr.set_index(scope, 0, a0.into());
+        arr.set_index(scope, 1, a1.into());
+        rv.set(arr.into());
+    } else {
+        rv.set_null();
+    }
+});
+
+webidl_cb!(fn cb_iframe_host_geom(scope, args, mut rv) {
+    let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
+        rv.set_null();
+        return;
+    };
+    let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) else {
+        rv.set_null();
+        return;
+    };
+    let parent_vp = if args.length() >= 2 && !args.get(1).is_null_or_undefined() {
+        args.get(1).to_rust_string_lossy(scope)
+    } else {
+        String::new()
+    };
+    if let Some(g) =
+        crate::dom_host::with_dom_host_ref(scope, |h| h.iframe_host_geom(nid, &parent_vp)).flatten()
+    {
+        let arr = v8::Array::new(scope, 15);
+        for (i, v) in g.iter().enumerate() {
+            let nv = v8::Number::new(scope, *v);
+            arr.set_index(scope, i as u32, nv.into());
+        }
+        rv.set(arr.into());
+    } else {
+        rv.set_null();
+    }
+});
+
+webidl_cb!(fn cb_is_scroll_container(scope, args, mut rv) {
+    let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
+        rv.set_bool(false);
+        return;
+    };
+    let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) else {
+        rv.set_bool(false);
+        return;
+    };
+    let ivp = if args.length() >= 2 && !args.get(1).is_null_or_undefined() {
+        args.get(1).to_rust_string_lossy(scope)
+    } else {
+        String::new()
+    };
+    let res = crate::dom_host::with_dom_host_ref(scope, |h| h.is_scroll_container(nid, &ivp))
+        .unwrap_or(false);
+    rv.set_bool(res);
 });
 
 pub(crate) fn check_dom_numeric_arg_val(
@@ -147,39 +178,6 @@ fn check_dom_numeric_arg(
     }
     true
 }
-
-webidl_cb!(fn cb_dom_checked(scope, args, mut rv) {
-    let Some(st) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let global = scope.get_current_context().global(scope);
-    let cmd = args.get(0);
-    let a1 = args.get(1);
-    let a2 = args.get(2);
-    let empty_s = v8_str(scope, "");
-
-    let is_str_a1 = get_prop(scope, global, "_domStrA1")
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-        .and_then(|s| s.has(scope, cmd))
-        .unwrap_or(false);
-    if !is_str_a1 && !check_dom_numeric_arg(scope, a1, empty_s) {
-        return;
-    }
-
-    let is_num_a2 = get_prop(scope, global, "_domNumA2")
-        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-        .and_then(|s| s.has(scope, cmd))
-        .unwrap_or(false);
-    if is_num_a2 && !check_dom_numeric_arg(scope, a2, empty_s) {
-        return;
-    }
-
-    if let Some(res) = dom_raw_exec(scope, global, st, cmd, a1, a2) {
-        rv.set(res);
-    }
-});
 
 webidl_cb!(fn cb_fn_to_string(scope, args, mut rv) {
     let Some(st) =
@@ -787,14 +785,28 @@ pub fn install_bootstrap(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
         install_hidden_val(scope, global, "_markNativeProto", mnp.into());
     }
 
-    // _OPS, _ditingEpochNow, _ditingMutationEpoch, _domRaw, __diting_domRaw, _dom
+    // _OPS + typed CDP/input layout helpers (replacing legacy `_domRaw`/`_dom`)
     install_hidden_val(scope, global, "_OPS", ops);
-    if let Some(dr) = make_native_fn(scope, cb_dom_raw, "_domRaw", 3, Some(slot)) {
-        set_prop(scope, global, "__diting_domRaw", dr.into());
-        install_hidden_val(scope, global, "_domRaw", dr.into());
+    if let Some(sh) = make_native_fn(scope, cb_scrollbar_hit, "__diting_scrollbarHit", 4, None) {
+        install_hidden_val(scope, global, "__diting_scrollbarHit", sh.into());
     }
-    if let Some(dc) = make_native_fn(scope, cb_dom_checked, "_dom", 3, Some(slot)) {
-        install_hidden_val(scope, global, "_dom", dc.into());
+    if let Some(ig) = make_native_fn(
+        scope,
+        cb_iframe_host_geom,
+        "__diting_iframeHostGeom",
+        2,
+        None,
+    ) {
+        install_hidden_val(scope, global, "__diting_iframeHostGeom", ig.into());
+    }
+    if let Some(sc) = make_native_fn(
+        scope,
+        cb_is_scroll_container,
+        "__diting_isScrollContainer",
+        2,
+        None,
+    ) {
+        install_hidden_val(scope, global, "__diting_isScrollContainer", sc.into());
     }
 
     // __def, __hideOwn, __accPrivs, __acc, __accRo, _domDeferred, __ditingReorderProto

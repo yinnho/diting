@@ -1059,9 +1059,7 @@ webidl_cb!(pub(super) fn cb_resolve_inline_handler(scope, args, mut rv) {
         .filter(|v| v.is_string())
     {
         let base_s = doc_base.to_rust_string_lossy(scope);
-        let _ = with_dom_host(scope, |h| {
-            h.dom_raw("script_ctx_sync_doc_base", &base_s, "")
-        });
+        let _ = with_dom_host(scope, |h| h.sync_script_doc_base(&base_s));
     }
     let mut compile_err: Option<Local<v8::Value>> = None;
     let fn_val = {

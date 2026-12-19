@@ -151,32 +151,36 @@ fn collapse_html_spaces(s: &str) -> String {
     out
 }
 
+fn it_cascade_typed(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> Option<crate::dom_host::DomInnerTextStyle> {
+    let nid = crate::dom_wrapper::dom_node_nid(scope, el)?;
+    crate::dom_host::with_dom_host_ref(scope, |h| h.inner_text_style(nid)).flatten()
+}
+
 fn it_cascade_impl<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     _global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    v8::tc_scope!(let tc, scope);
-    let nid = crate::dom_wrapper::dom_node_nid_opt(tc, el)?;
-    let nid_i = nid.int32_value(tc).unwrap_or(0);
-    let ns = nid_i.to_string();
-    let raw_s = super::v8_util::dom_raw_call(tc, "inner_text_style", &ns, "")?;
-    if raw_s.is_empty() || raw_s == "null" {
-        return None;
+    let st = it_cascade_typed(scope, el)?;
+    let obj = v8::Object::new(scope);
+    if let Some(d) = st.display {
+        set_prop_str(scope, obj, "display", &d);
     }
-    let raw = v8_str(tc, &raw_s);
-    let parsed = v8::json::parse(tc, raw).and_then(as_obj);
-    if tc.has_caught() {
-        tc.reset();
-        None
-    } else {
-        parsed
+    if let Some(ws) = st.white_space {
+        set_prop_str(scope, obj, "white-space", &ws);
     }
+    if let Some(tt) = st.text_transform {
+        set_prop_str(scope, obj, "text-transform", &tt);
+    }
+    Some(obj)
 }
 
 fn inner_text_display_impl(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> Option<String> {
     if let Some(s) = prop_obj(scope, el, "style")
@@ -191,9 +195,9 @@ fn inner_text_display_impl(
             return Some("none".to_string());
         }
     }
-    if let Some(cs) = it_cascade_impl(scope, global, el) {
-        if let Some(d) = get_prop(scope, cs, "display").filter(|v| !v.is_null_or_undefined()) {
-            return Some(d.to_rust_string_lossy(scope));
+    if let Some(cs) = it_cascade_typed(scope, el) {
+        if let Some(d) = cs.display {
+            return Some(d);
         }
     }
     None
@@ -327,7 +331,6 @@ const MAX_INNER_TEXT_DEPTH: usize = 256;
 
 fn inner_text_collect_rec(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
     node_val: Local<'_, v8::Value>,
     out: Local<'_, v8::Array>,
     st: Local<'_, v8::Object>,
@@ -444,7 +447,7 @@ fn inner_text_collect_rec(
         }
         return;
     }
-    let cs = it_cascade_impl(scope, global, node);
+    let cs = it_cascade_typed(scope, node);
     let style_obj = prop_obj(scope, node, "style");
     let mut display: Option<String> = style_obj
         .and_then(|s| get_prop(scope, s, "display"))
@@ -459,10 +462,8 @@ fn inner_text_collect_rec(
         }
     }
     if display.is_none() {
-        if let Some(c) = cs {
-            if let Some(d) = get_prop(scope, c, "display").filter(|v| !v.is_null_or_undefined()) {
-                display = Some(d.to_rust_string_lossy(scope));
-            }
+        if let Some(d) = cs.as_ref().and_then(|c| c.display.clone()) {
+            display = Some(d);
         }
     }
     if display.as_deref() == Some("none") {
@@ -477,24 +478,18 @@ fn inner_text_collect_rec(
         };
     let sep = if cell { "\t" } else { "\n" };
 
-    let cs_vis = cs
-        .and_then(|c| get_prop(scope, c, "visibility"))
-        .filter(|v| !v.is_null_or_undefined())
-        .map(|v| v.to_rust_string_lossy(scope));
     let style_vis = style_obj
         .and_then(|s| get_prop(scope, s, "visibility"))
         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope));
-    let vis_declared = cs_vis.is_some() || style_vis.is_some();
-    let visibility = cs_vis
-        .or(style_vis)
-        .unwrap_or_else(|| "visible".to_string());
+    let vis_declared = style_vis.is_some();
+    let visibility = style_vis.unwrap_or_else(|| "visible".to_string());
 
     let ws = cs
-        .and_then(|c| get_prop(scope, c, "white-space"))
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
+        .as_ref()
+        .and_then(|c| c.white_space.as_ref())
         .filter(|s| !s.is_empty())
+        .cloned()
         .or_else(|| {
             style_obj
                 .and_then(|s| get_prop(scope, s, "whiteSpace"))
@@ -504,9 +499,8 @@ fn inner_text_collect_rec(
         .unwrap_or_default();
 
     let tt = cs
-        .and_then(|c| get_prop(scope, c, "text-transform"))
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
+        .as_ref()
+        .and_then(|c| c.text_transform.clone())
         .or_else(|| {
             style_obj
                 .and_then(|s| get_prop(scope, s, "textTransform"))
@@ -581,7 +575,7 @@ fn inner_text_collect_rec(
         let len = prop_u32(scope, klist, "length").unwrap_or(0);
         for i in 0..len {
             if let Some(child) = klist.get_index(scope, i) {
-                inner_text_collect_rec(scope, global, child, out, st, depth + 1);
+                inner_text_collect_rec(scope, child, out, st, depth + 1);
             }
         }
     }
@@ -611,14 +605,14 @@ webidl_cb!(fn cb_inner_text_display(scope, global, args, mut rv) {
     rv.set(out);
 });
 
-webidl_cb!(fn cb_inner_text_collect(scope, global, args) {
+webidl_cb!(fn cb_inner_text_collect(scope, args) {
     let (Ok(out), Ok(st)) = (
         Local::<v8::Array>::try_from(args.get(1)),
         Local::<v8::Object>::try_from(args.get(2)),
     ) else {
         return;
     };
-    inner_text_collect_rec(scope, global, args.get(0), out, st, 0);
+    inner_text_collect_rec(scope, args.get(0), out, st, 0);
 });
 
 pub fn install_inner_text(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {

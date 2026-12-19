@@ -361,9 +361,8 @@ pub use docmisc_api::install_docmisc_api;
 pub use document_gaps_d1k::install_document_gaps;
 pub use dom_patches_api::install_dom_patches_api;
 pub use dom_shims_d1c::{
-    install_computed_size, install_document_membership, install_dom_op_tables, install_dom_parse,
-    install_form_state, install_hover_bridges, install_html_input_conv, install_mirror_select,
-    install_scan_bridge, install_shallow_clone,
+    install_computed_size, install_document_membership, install_form_state, install_hover_bridges,
+    install_html_input_conv, install_mirror_select, install_scan_bridge, install_shallow_clone,
 };
 pub use dom_shims_d1d::{
     install_details_summary, install_domattr, install_event_facade, install_nodelist,

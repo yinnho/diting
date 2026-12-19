@@ -2,7 +2,6 @@
 
 use diting_dom::{DomTree, NodeData, NodeId};
 
-use super::dom::{parse_nid, DomCmd};
 use super::script_start::mark_script_subtree_started;
 use super::state::CeNodeState;
 use super::JsState;
@@ -291,85 +290,56 @@ pub(crate) fn set_inner_html_impl(
     (nd.touched, sc)
 }
 
-/// `op_dom` family: serialization and tree mutation (innerHTML, append/insert/remove, document.write).
-pub(crate) fn dom_cmd_mutate(
+/// Parse full detached HTML document into `target` (`DOMParser` / `Document.parseHTML*`).
+pub(crate) fn parse_detached_html_impl(
     gs: &JsState,
     dom: &DomTree,
-    cmd: &str,
-    arg1: String,
-    arg2: String,
-) -> DomCmd {
-    Ok(match cmd {
-        "set_contextual_fragment" => {
-            let (target_s, ctx_s) = arg1
-                .split_once(':')
-                .map_or((arg1.as_str(), None), |(t, c)| (t, Some(c)));
-            let target = match parse_nid(target_s) {
-                Some(id) => id,
-                None => return Ok("false".into()),
-            };
-            let contextual_ctx = Some(ctx_s.and_then(parse_nid));
-            let (nd, sc) = set_inner_html_impl(gs, dom, target, &arg2, false, contextual_ctx);
-            if nd.is_empty() && sc.is_empty() {
-                "true".into()
-            } else {
-                serde_json::to_string(&serde_json::json!({ "nd": nd, "sc": sc }))
-                    .unwrap_or_else(|_| "true".into())
+    target: NodeId,
+    html: &str,
+    allow_dsd: bool,
+) -> diting_webidl::dom_host::DomDetachedHtmlResult {
+    for child in dom.children(target) {
+        dom.detach(child);
+    }
+    let parsed = diting_dom::parse_html_with_options(html, false, allow_dsd);
+    let mut doctype_info: Option<[String; 3]> = None;
+    let mut parsed_html: Option<NodeId> = None;
+    for child in parsed.children(parsed.document()) {
+        parsed.with_node(child, |n| match &n.data {
+            NodeData::Doctype {
+                name,
+                public_id,
+                system_id,
+            } if doctype_info.is_none() => {
+                doctype_info = Some([name.clone(), public_id.clone(), system_id.clone()]);
             }
-        }
-        "parse_detached_html" | "parse_detached_html_unsafe" => {
-            let target = match parse_nid(&arg1) {
-                Some(id) => id,
-                None => return Ok("null".into()),
-            };
-            let allow_dsd = cmd == "parse_detached_html_unsafe";
-            for child in dom.children(target) {
-                dom.detach(child);
+            NodeData::Element { name, .. }
+                if parsed_html.is_none() && name.local.as_str().eq_ignore_ascii_case("html") =>
+            {
+                parsed_html = Some(child);
             }
-            let parsed = diting_dom::parse_html_with_options(&arg2, false, allow_dsd);
-            let mut doctype_info: Option<[String; 3]> = None;
-            let mut parsed_html: Option<NodeId> = None;
-            for child in parsed.children(parsed.document()) {
-                parsed.with_node(child, |n| match &n.data {
-                    NodeData::Doctype {
-                        name,
-                        public_id,
-                        system_id,
-                    } if doctype_info.is_none() => {
-                        doctype_info = Some([name.clone(), public_id.clone(), system_id.clone()]);
-                    }
-                    NodeData::Element { name, .. }
-                        if parsed_html.is_none()
-                            && name.local.as_str().eq_ignore_ascii_case("html") =>
-                    {
-                        parsed_html = Some(child);
-                    }
-                    _ => {}
-                });
+            _ => {}
+        });
+    }
+    if let Some(src_html) = parsed_html {
+        let src_attrs = parsed
+            .with_node(src_html, |n| match &n.data {
+                NodeData::Element { attrs, .. } => attrs.clone(),
+                _ => Vec::new(),
+            })
+            .unwrap_or_default();
+        dom.with_node_mut(target, |n| {
+            if let NodeData::Element { attrs, .. } = &mut n.data {
+                *attrs = src_attrs;
             }
-            if let Some(src_html) = parsed_html {
-                let src_attrs = parsed
-                    .with_node(src_html, |n| match &n.data {
-                        NodeData::Element { attrs, .. } => attrs.clone(),
-                        _ => Vec::new(),
-                    })
-                    .unwrap_or_default();
-                dom.with_node_mut(target, |n| {
-                    if let NodeData::Element { attrs, .. } = &mut n.data {
-                        *attrs = src_attrs;
-                    }
-                });
-                dom.import_children_from(target, &parsed, src_html);
-                mark_script_subtree_started(gs, target);
-            }
-            serde_json::to_string(&serde_json::json!({
-                "dt": doctype_info,
-                "quirks": parsed.is_quirks(),
-            }))
-            .unwrap_or("null".into())
-        }
-        _ => return Err((arg1, arg2)),
-    })
+        });
+        dom.import_children_from(target, &parsed, src_html);
+        mark_script_subtree_started(gs, target);
+    }
+    diting_webidl::dom_host::DomDetachedHtmlResult {
+        dt: doctype_info,
+        quirks: parsed.is_quirks(),
+    }
 }
 
 /// Attribute removal pipeline shared by the legacy string command and the
@@ -617,22 +587,6 @@ pub(crate) fn ce_mark_impl(
         );
     }
     gs.has_ce.set(!states.is_empty());
-}
-
-pub(crate) fn dom_cmd_create(
-    gs: &JsState,
-    _dom: &DomTree,
-    cmd: &str,
-    arg1: String,
-    arg2: String,
-) -> DomCmd {
-    Ok(match cmd {
-        "script_ctx_sync_doc_base" => {
-            crate::module_loader::script_ctx_set_doc_base(&gs.import_map, &arg1);
-            String::new()
-        }
-        _ => return Err((arg1, arg2)),
-    })
 }
 
 pub(crate) fn ce_upgrade_attrs_impl(

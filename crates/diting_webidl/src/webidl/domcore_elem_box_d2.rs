@@ -22,7 +22,7 @@ use super::domcore_node_d2::nid_i32;
 use super::finalize_window::alloc_patch_slot;
 use super::font_presence_d1l::{
     clean_f32_coord, clean_rect4, display_none_rust, font_box_wh, has_element_child_fast,
-    inline_px_rust, is_iframe_doc_fast, parse_rect4_str,
+    inline_px_rust, is_iframe_doc_fast,
 };
 use super::svg_values_d1q::{svg_dacc, svg_dmth};
 
@@ -96,10 +96,7 @@ pub(super) fn is_node_viewport_fixed(
     _global: Local<'_, v8::Object>,
     nid: i32,
 ) -> bool {
-    crate::dom_host::with_dom_host(scope, |h| {
-        h.dom_raw("is_viewport_fixed", &nid.to_string(), "") == "1"
-    })
-    .unwrap_or(false)
+    crate::dom_host::with_dom_host_ref(scope, |h| h.is_viewport_fixed(nid)).unwrap_or(false)
 }
 
 pub(super) fn root_scroll_xy(
@@ -292,14 +289,7 @@ fn query_mock_offset_top(
     el: Local<'_, v8::Object>,
 ) -> Option<f64> {
     let nid = nid_i32(scope, el)?;
-    let raw = crate::dom_host::with_dom_host(scope, |h| {
-        h.dom_raw("mock_offset_top", &nid.to_string(), "")
-    })?;
-    raw.trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite())
-        .map(|v| v.round())
+    crate::dom_host::with_dom_host_ref(scope, |h| h.mock_offset_top(nid)).flatten()
 }
 
 fn query_mock_box_info(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> MockBoxInfo {
@@ -310,9 +300,8 @@ fn query_mock_box_info(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Objec
     let Some(nid) = nid_i32(scope, el) else {
         return unknown;
     };
-    let Some(raw) = crate::dom_host::with_dom_host(scope, |h| {
-        h.dom_raw("mock_box_width", &nid.to_string(), "")
-    }) else {
+    let Some(raw) = crate::dom_host::with_dom_host_ref(scope, |h| h.mock_box_width(nid)).flatten()
+    else {
         return unknown;
     };
     let raw_s = raw.as_str();
@@ -505,10 +494,7 @@ pub(super) fn is_native_scroll_container(
         return false;
     };
     let a2_s = iframe_vp_arg(scope, global, el).to_rust_string_lossy(scope);
-    crate::dom_host::with_dom_host(scope, |h| {
-        h.dom_raw("is_scroll_container", &ni.to_string(), &a2_s) == "1"
-    })
-    .unwrap_or(false)
+    crate::dom_host::with_dom_host_ref(scope, |h| h.is_scroll_container(ni, &a2_s)).unwrap_or(false)
 }
 
 // mode: 0=offsetWidth, 1=offsetHeight, 2=offsetTop, 3=offsetLeft, 4=offsetParent,
@@ -719,13 +705,16 @@ webidl_cb!(fn cb_el_gbcr(scope, args, mut rv) {
                     }
                     return;
                 }
-                let ivp_arg_s = get_prop(scope, ivp, "arg")
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
-                let rect_opt = crate::dom_host::with_dom_host(scope, |h| {
-                    h.dom_raw("iframe_layout_rect", &nid.to_string(), &ivp_arg_s)
-                })
-                .and_then(|s| parse_rect4_str(&s));
+                let iw = get_prop(scope, ivp, "w")
+                    .and_then(|v| v.number_value(scope))
+                    .unwrap_or(300.0) as f32;
+                let ih = get_prop(scope, ivp, "h")
+                    .and_then(|v| v.number_value(scope))
+                    .unwrap_or(150.0) as f32;
+                let rect_opt =
+                    crate::dom_host::with_dom_host_ref(scope, |h| h.iframe_layout_rect(nid, iw, ih))
+                        .flatten()
+                        .map(clean_rect4);
                 if let Some((x, y, w, h)) = rect_opt {
                     if let Some(r) = new_dom_rect(scope, global, x, y, w, h) {
                         rv.set(r.into());
@@ -763,9 +752,7 @@ webidl_cb!(fn cb_el_gbcr(scope, args, mut rv) {
                 if sx.is_nan() { 0.0 } else { sx },
                 if sy.is_nan() { 0.0 } else { sy },
             );
-            if (sx != 0.0 || sy != 0.0)
-                && h.dom_raw("is_viewport_fixed", &nid.to_string(), "") != "1"
-            {
+            if (sx != 0.0 || sy != 0.0) && !h.is_viewport_fixed(nid) {
                 x -= sx;
                 y -= sy;
             }

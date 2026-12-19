@@ -390,18 +390,16 @@ async fn collect_visible_iframes(
   if (!list || !list.length) return [];
   var out = [];
   var sx = window.scrollX || 0, sy = window.scrollY || 0;
-  var rawFn = globalThis._domRaw || globalThis.__diting_domRaw || null;
+  var geomFn = globalThis.__diting_iframeHostGeom || null;
   for (var i = 0; i < list.length; i++) {{
     var f = list[i];
     var doc = null;
     try {{ doc = f.contentDocument; }} catch (_) {{}}
     if (!doc || !doc.documentElement) continue;
-    var nid = f._nid;
     var g = null;
-    if (nid !== undefined && nid !== null && typeof rawFn === 'function') {{
+    if (typeof geomFn === 'function') {{
       try {{
-        var raw = rawFn('iframe_host_geom', String(nid), '');
-        g = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        g = geomFn(f, '');
       }} catch (_) {{}}
     }}
     var x, y, cw, ch, scx;

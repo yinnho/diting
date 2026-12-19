@@ -16,8 +16,10 @@ use std::sync::Arc;
 #[cfg(feature = "screenshot")]
 use diting_dom::{DomTree, NodeId};
 
+#[cfg(all(test, feature = "screenshot"))]
+use self::unmodeled_var::push_json_kv;
 #[cfg(feature = "screenshot")]
-use self::unmodeled_var::{cond_prop_bit, populate_unmodeled_var_props, push_json_kv};
+use self::unmodeled_var::{cond_prop_bit, populate_unmodeled_var_props};
 #[cfg(feature = "screenshot")]
 use super::cssom_value::{self, cb_inline_for, computed_style_value};
 #[cfg(feature = "screenshot")]
@@ -1083,36 +1085,37 @@ pub(super) fn css_zoom_val(gs: &JsState, dom: &DomTree, nid: NodeId) -> f64 {
     }
 }
 
-/// `display` / `white-space` / `text-transform` for one element, as a small JSON object.
+/// `display` / `white-space` / `text-transform` for one element, as typed Rust fields.
 #[cfg(feature = "screenshot")]
-pub(super) fn inner_text_style_json(gs: &JsState, dom: &DomTree, nid: NodeId) -> String {
+pub(super) fn inner_text_style_typed(
+    gs: &JsState,
+    dom: &DomTree,
+    nid: NodeId,
+) -> Option<diting_webidl::dom_host::DomInnerTextStyle> {
     let cssom_tag = cssom_ua_tag(dom, nid);
     let epoch = dom.layout_epoch();
     ensure_styles_needed(gs, dom, epoch, Some(nid));
     let live_inline = gs.layout_burst_borrowed.get();
-    let serialize = |style: &diting_css::ComputedStyle| -> String {
-        let mut out = String::with_capacity(96);
-        out.push('{');
-        let mut first = true;
-        for prop in ["display", "white-space", "text-transform"] {
-            if prop == "display" && live_inline {
-                if let Some(d) = super::mock_box::inline_display_override(dom, nid) {
-                    push_json_kv(&mut out, &mut first, "display", &d);
-                    continue;
-                }
-            }
-            if let Some(v) = computed_style_value(style, prop, cssom_tag, None) {
-                push_json_kv(&mut out, &mut first, prop, &v);
-            }
+    let build = |style: &diting_css::ComputedStyle| -> diting_webidl::dom_host::DomInnerTextStyle {
+        let display = if live_inline {
+            super::mock_box::inline_display_override(dom, nid)
+                .or_else(|| computed_style_value(style, "display", cssom_tag, None))
+        } else {
+            computed_style_value(style, "display", cssom_tag, None)
+        };
+        let white_space = computed_style_value(style, "white-space", cssom_tag, None);
+        let text_transform = computed_style_value(style, "text-transform", cssom_tag, None);
+        diting_webidl::dom_host::DomInnerTextStyle {
+            display,
+            white_space,
+            text_transform,
         }
-        out.push('}');
-        out
     };
     let layout_guard = gs.layout_cache.borrow();
     if let Some((e, run)) = layout_guard.as_ref() {
         if *e == epoch {
             if let Some(style) = run.2.get(&nid) {
-                return serialize(style);
+                return Some(build(style));
             }
         }
     }
@@ -1121,11 +1124,11 @@ pub(super) fn inner_text_style_json(gs: &JsState, dom: &DomTree, nid: NodeId) ->
     if let Some((e, styles)) = style_guard.as_ref() {
         if *e == epoch {
             if let Some(style) = styles.get(&nid) {
-                return serialize(style);
+                return Some(build(style));
             }
         }
     }
-    "null".into()
+    None
 }
 
 #[cfg(all(test, feature = "screenshot"))]

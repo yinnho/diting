@@ -327,7 +327,7 @@ pub(super) fn transition_check_one(
                 .into_iter()
                 .map(|s| s.to_string())
                 .collect();
-            let nid_str = nid.to_rust_string_lossy(scope);
+            let nid_i = nid.int32_value(scope).unwrap_or(-1);
             for (idx, &p) in TRANS_WATCHED.iter().enumerate() {
                 let prev_v = prop_str_lossy(scope, prev, p).unwrap_or_default();
                 if now_vals[idx] == prev_v {
@@ -353,31 +353,17 @@ pub(super) fn transition_check_one(
                     .filter(|s| !s.is_empty())
                     .map(|s| s.as_str())
                     .unwrap_or("ease");
-                let payload = v8::Object::new(scope);
-                set_prop_str(scope, payload, "prop", p);
-                set_prop_str(scope, payload, "from", &prev_v);
-                set_prop_str(scope, payload, "to", &now_vals[idx]);
-                set_prop_f64(scope, payload, "duration", duration * 1000.0);
-                set_prop_f64(scope, payload, "delay", delay * 1000.0);
-                set_prop_str(scope, payload, "easing", easing);
-                let ok = {
-                    v8::tc_scope!(let tc, scope);
-                    if let Some(json) = v8::json::stringify(tc, payload.into()) {
-                        let json_s = json.to_rust_string_lossy(tc);
-                        let _ = super::v8_util::dom_raw_call(
-                            tc,
-                            "add_css_transition",
-                            &nid_str,
-                            &json_s,
-                        );
-                        !tc.has_caught()
-                    } else {
-                        false
-                    }
-                };
-                if !ok {
-                    continue;
-                }
+                let _ = crate::dom_host::with_dom_host_ref(scope, |h| {
+                    h.add_css_transition(
+                        nid_i,
+                        p,
+                        &prev_v,
+                        &now_vals[idx],
+                        duration * 1000.0,
+                        delay * 1000.0,
+                        easing,
+                    );
+                });
                 arm_transition_events(scope, global, state, el, p, duration, delay);
             }
         }

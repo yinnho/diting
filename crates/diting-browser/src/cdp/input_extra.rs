@@ -17,8 +17,7 @@ if (globalThis.__diting_cdpInputV2) return;
 globalThis.__diting_cdpInputV2 = true;
 
 function __mapIntoIframe(ifr, parentDoc, vx, vy) {
-  var nid = ifr && ifr._nid;
-  if (nid !== undefined && nid !== null && typeof _domRaw === 'function') {
+  if (ifr && typeof __diting_iframeHostGeom === 'function') {
     var parentArg = '';
     var sx = 0, sy = 0;
     if (parentDoc && parentDoc._iframeEl && typeof _ditingIframeViewport === 'function') {
@@ -31,8 +30,7 @@ function __mapIntoIframe(ifr, parentDoc, vx, vy) {
       sy = window.scrollY || 0;
     }
     try {
-      var raw = _domRaw('iframe_host_geom', String(nid), parentArg);
-      var g = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      var g = __diting_iframeHostGeom(ifr, parentArg);
       if (g && g.length >= 15) {
         var bx = g[0], by = g[1], cw = g[2], ch = g[3];
         var a = g[4], b = g[5], c = g[6], d = g[7], ex = g[8], ey = g[9];
@@ -171,14 +169,13 @@ globalThis.__diting_focusTextEntry = function(target) {
 function __isScrollableEl(cur, inIframe) {
   if (!cur || cur.nodeType !== 1) return false;
   if (cur.localName === 'html' || cur.localName === 'body') return false;
-  var nid = cur._nid;
-  if (nid !== undefined && nid !== null && typeof _domRaw === 'function') {
+  if (typeof __diting_isScrollContainer === 'function') {
     var a2 = '';
     if (inIframe && typeof _ditingIframeViewport === 'function') {
       var ivp = _ditingIframeViewport(cur);
       if (ivp && ivp.arg) a2 = ivp.arg;
     }
-    if (_domRaw('is_scroll_container', String(nid), a2) === '1') return true;
+    if (__diting_isScrollContainer(cur, a2)) return true;
   }
   var ov = (cur.style && (cur.style.overflow || cur.style.overflowY || cur.style.overflowX)) || '';
   if (ov === 'auto' || ov === 'scroll') return true;

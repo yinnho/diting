@@ -246,6 +246,31 @@ pub struct DomResourceTiming {
     pub is_opaque_no_cors: bool,
 }
 
+/// Cascaded `display` / `white-space` / `text-transform` for `innerText`.
+#[derive(Clone, Debug, Default)]
+pub struct DomInnerTextStyle {
+    pub display: Option<String>,
+    pub white_space: Option<String>,
+    pub text_transform: Option<String>,
+}
+
+/// Typed `@font-face` CSS rule descriptor entry returned directly to `FontFaceSet`.
+#[derive(Clone, Debug, Default)]
+pub struct DomFontCssRule {
+    pub key: String,
+    pub family: String,
+    pub base_url: String,
+    pub sources: Vec<(String, String)>,
+    pub descriptors: Vec<(&'static str, String)>,
+}
+
+/// Typed result of `DOMParser` / `Document.parseHTML*` detached HTML parsing.
+#[derive(Clone, Debug, Default)]
+pub struct DomDetachedHtmlResult {
+    pub dt: Option<[String; 3]>,
+    pub quirks: bool,
+}
+
 /// Direct Rust-side stateful DOM, layout, style, Custom Elements, and
 /// MutationObserver host installed on each browser realm.
 ///
@@ -278,7 +303,52 @@ pub trait DomHost {
     fn has_css_anim_or_transition(&self) -> bool {
         true
     }
-    fn dom_raw(&self, cmd: &str, arg1: &str, arg2: &str) -> String;
+
+    // --- Typed stylesheet, viewport/media, transition, font & history bridges ---
+    fn ext_sheets(&self) -> Vec<(String, String)>;
+    fn ext_sheet_put(&self, key: &str, value: &str);
+    fn has_ext_sheet(&self, key: &str) -> bool;
+    fn clear_resource_timings(&self);
+    fn set_viewport(&self, w: f32, h: f32);
+    fn set_media_env(&self, features: Vec<(String, String)>, is_print: bool);
+    #[allow(clippy::too_many_arguments)]
+    fn add_css_transition(
+        &self,
+        nid: i32,
+        prop: &str,
+        from: &str,
+        to: &str,
+        duration_ms: f64,
+        delay_ms: f64,
+        easing: &str,
+    );
+    fn sync_script_doc_base(&self, base_url: &str);
+    fn history_pos_total(&self) -> (usize, usize);
+    fn history_urls_json(&self) -> String;
+    fn nav_activation_json(&self) -> String;
+    fn font_validate(&self, id: u64, payload: &str) -> bool;
+    fn font_sync(&self, doc_nid: u32, payload: &str);
+    fn font_css_rules(&self, doc_nid: u32) -> Vec<DomFontCssRule>;
+    fn paint_order(&self) -> Vec<i32>;
+    fn event_offset(&self, nid: i32, px: f32, py: f32) -> Option<[f64; 2]>;
+    fn inner_text_style(&self, nid: i32) -> Option<DomInnerTextStyle>;
+    fn is_viewport_fixed(&self, nid: i32) -> bool;
+    fn is_scroll_container(&self, nid: i32, iframe_vp: &str) -> bool;
+    fn mock_box_width(&self, nid: i32) -> Option<String>;
+    fn mock_offset_top(&self, nid: i32) -> Option<f64>;
+    fn iframe_layout_rect(&self, nid: i32, w: f32, h: f32) -> Option<[f64; 4]>;
+    fn iframe_local_geom(&self, nid: i32, w: f32, h: f32) -> Option<[f64; 10]>;
+    fn iframe_host_geom(&self, nid: i32, parent_vp: &str) -> Option<[f64; 15]>;
+    fn scrollbar_hit(&self, nid: i32, x: f32, y: f32, ivp: &str) -> Option<(u8, f64)>;
+    fn text_elem_rects(&self, is_text: bool, nid: i32, from: u32, to: u32)
+        -> Option<Vec<[f64; 4]>>;
+    fn set_contextual_fragment(&self, target: i32, ctx: Option<i32>, html: &str) -> DomHtmlWrite;
+    fn parse_detached_html(
+        &self,
+        target: i32,
+        html: &str,
+        allow_dsd: bool,
+    ) -> Option<DomDetachedHtmlResult>;
 
     // --- Direct tree-mutation scans ---
     fn scan_append(&self, parent: i32, child: i32, batch: bool) -> DomScanPayload;

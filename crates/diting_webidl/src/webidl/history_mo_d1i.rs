@@ -160,14 +160,9 @@ fn hist_ensure_seed(
         return;
     }
     set_prop_bool(scope, hst, "seeded", true);
-    let raw_p = super::v8_util::dom_raw_call(scope, "history_pos", "", "").unwrap_or_default();
-    let raw_t = super::v8_util::dom_raw_call(scope, "history_total", "", "").unwrap_or_default();
-    let p = raw_p.trim().parse::<isize>().unwrap_or(0).max(0) as usize;
-    let t = raw_t
-        .trim()
-        .parse::<isize>()
-        .unwrap_or(1)
-        .max((p + 1) as isize) as usize;
+    let (p, raw_t) =
+        crate::dom_host::with_dom_host_ref(scope, |h| h.history_pos_total()).unwrap_or((0, 1));
+    let t = raw_t.max(p + 1);
     let Some(stack) = prop_arr(scope, hst, "stack") else {
         return;
     };

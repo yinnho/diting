@@ -40,8 +40,14 @@ pub(super) fn hist_read_seed_urls(
     scope: &mut v8::PinScope<'_, '_>,
     _global: Local<'_, v8::Object>,
 ) -> Vec<String> {
+    let raw =
+        crate::dom_host::with_dom_host_ref(scope, |h| h.history_urls_json()).unwrap_or_default();
+    if raw.is_empty() {
+        return Vec::new();
+    }
     v8::tc_scope!(let tc, scope);
-    let val = super::v8_util::dom_parse_v8(tc, "history_urls", "", "");
+    let raw_v8 = v8_str(tc, &raw);
+    let val = v8::json::parse(tc, raw_v8);
     let mut out = Vec::new();
     if let Some(v) = val.filter(|v| !v.is_null_or_undefined()) {
         let arr_opt = as_arr(v).or_else(|| {
@@ -169,10 +175,16 @@ pub(super) fn nav_ensure_activation<'s>(
     let mut from_key: Option<String> = None;
     let mut from_index: i32 = -1;
     {
+        let raw = crate::dom_host::with_dom_host_ref(scope, |h| h.nav_activation_json())
+            .unwrap_or_default();
         v8::tc_scope!(let tc, scope);
-        if let Some(v) = super::v8_util::dom_parse_v8(tc, "nav_activation", "", "")
-            .filter(|v| !v.is_null_or_undefined())
-        {
+        let parsed_val = (!raw.is_empty())
+            .then(|| {
+                let s = v8_str(tc, &raw);
+                v8::json::parse(tc, s)
+            })
+            .flatten();
+        if let Some(v) = parsed_val.filter(|v| !v.is_null_or_undefined()) {
             let parsed_opt = as_obj(v).or_else(|| {
                 v.is_string()
                     .then(|| v.to_string(tc))
