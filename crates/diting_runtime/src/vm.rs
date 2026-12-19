@@ -200,6 +200,31 @@ pub fn perform_current_microtask_checkpoint(scope: &mut v8::PinScope<'_, '_>) {
     scope.clear_kept_objects();
 }
 
+thread_local! {
+    static ALLOW_NEXT_CODEGEN_ONCE: Cell<bool> = const { Cell::new(false) };
+}
+
+struct NextCodegenOnceGuard;
+
+impl Drop for NextCodegenOnceGuard {
+    fn drop(&mut self) {
+        ALLOW_NEXT_CODEGEN_ONCE.with(|c| c.set(false));
+    }
+}
+
+/// Allow ONLY the single immediately-following host-initiated `eval` call
+/// (when there is no JS caller frame on the stack and `source` is a string),
+/// leaving inner `eval`/`new Function` calls inside the evaluated script under
+/// full CSP and Trusted Types enforcement.
+pub fn with_next_codegen_allowed_once<'s, 'i, R>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    f: impl FnOnce(&mut v8::PinScope<'s, 'i>) -> R,
+) -> R {
+    ALLOW_NEXT_CODEGEN_ONCE.with(|c| c.set(true));
+    let _guard = NextCodegenOnceGuard;
+    f(scope)
+}
+
 pub fn with_internal_codegen_allowed<'s, 'i, R>(
     scope: &mut v8::PinScope<'s, 'i>,
     f: impl FnOnce(&mut v8::PinScope<'s, 'i>) -> R,
@@ -252,6 +277,17 @@ pub(super) fn modify_code_generation_callback<'s>(
             codegen_allowed: true,
             modified_source: None,
         };
+    }
+    if ALLOW_NEXT_CODEGEN_ONCE.with(|c| c.get()) && source.is_string() {
+        let no_js_caller =
+            v8::StackTrace::current_stack_trace(scope, 1).is_none_or(|t| t.get_frame_count() == 0);
+        if no_js_caller {
+            ALLOW_NEXT_CODEGEN_ONCE.with(|c| c.set(false));
+            return v8::ModifyCodeGenerationFromStringsResult {
+                codegen_allowed: true,
+                modified_source: None,
+            };
+        }
     }
     if let Some(hook) = crate::hooks::runtime_hooks().and_then(|h| h.evaluate_codegen_from_strings)
     {
@@ -1102,6 +1138,25 @@ impl Vm {
         shared.enter_realm(ctx, &self.realm_slots, |iso, ctx, _| {
             v8::scope_with_context!(cs, iso, ctx);
             f(cs)
+        })
+    }
+
+    /// Like [`Self::with_scope`], but brackets the call with `ActiveJsGuard`
+    /// and drains any inspector interrupt queue on exit — matching
+    /// [`Self::execute_script`] for native-Rust script compilation/evaluation.
+    pub fn with_active_scope<R>(&mut self, f: impl FnOnce(&mut v8::PinScope<'_, '_>) -> R) -> R {
+        let _active = ActiveJsGuard::new(&self.active_js);
+        let ctx = self.context.as_ref().expect("Vm context is alive");
+        let mut shared = self.shared.borrow_mut();
+        shared.enter_realm(ctx, &self.realm_slots, |iso, ctx, inspector| {
+            let result = {
+                v8::scope_with_context!(cs, iso, ctx);
+                f(cs)
+            };
+            if let Some(bridge) = inspector {
+                bridge.drain_interrupt_queue();
+            }
+            result
         })
     }
 

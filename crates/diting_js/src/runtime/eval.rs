@@ -119,9 +119,35 @@ impl super::JsRuntime {
 
     pub fn evaluate(&mut self, expression: &str) -> Result<serde_json::Value, String> {
         self.recover_heap_limit();
-        let wrapped = Self::wrap_expression(expression);
-        let result = self.execute_script_retry_terminated("<eval>", wrapped)?;
-        self.v8_to_json(result)
+        let exec = self.runtime.with_active_scope(|scope| {
+            super::remote_inspect::eval_script_native(
+                scope,
+                expression,
+                super::EvalInput::Forgiving,
+            )
+        });
+        let exec = match exec {
+            super::remote_inspect::NativeExecOutcome::Terminated => {
+                tracing::warn!("cleared stray V8 termination flag before <eval>");
+                self.runtime.revive();
+                self.runtime.with_active_scope(|scope| {
+                    super::remote_inspect::eval_script_native(
+                        scope,
+                        expression,
+                        super::EvalInput::Forgiving,
+                    )
+                })
+            }
+            other => other,
+        };
+        match exec {
+            super::remote_inspect::NativeExecOutcome::Ok(v) => self.v8_to_json(v),
+            super::remote_inspect::NativeExecOutcome::Thrown(_) => Ok(serde_json::Value::Null),
+            super::remote_inspect::NativeExecOutcome::NotAFunction
+            | super::remote_inspect::NativeExecOutcome::Terminated => {
+                Err("JS error: execution terminated".to_string())
+            }
+        }
     }
 
     pub fn evaluate_with_timeout(
@@ -133,20 +159,24 @@ impl super::JsRuntime {
             return self.evaluate(expression);
         }
         self.heal_before_entry();
-        let wrapped = Self::wrap_expression(expression);
         let token = self.arm_watchdog(timeout);
-        let result = self.runtime.execute_script("<eval>", &wrapped);
+        let exec = self.runtime.with_active_scope(|scope| {
+            super::remote_inspect::eval_script_native(
+                scope,
+                expression,
+                super::EvalInput::Forgiving,
+            )
+        });
         let fired = self.disarm_watchdog(token);
-        match result {
-            Ok(v) if !fired => self.v8_to_json(v),
-            Ok(_) => Err("eval timed out".to_string()),
-            Err(e) => {
-                let msg = e.to_string();
-                if fired || msg.contains("execution terminated") {
-                    Err("eval timed out".to_string())
-                } else {
-                    Err(format!("JS error: {}", msg))
-                }
+        if fired || matches!(exec, super::remote_inspect::NativeExecOutcome::Terminated) {
+            return Err("eval timed out".to_string());
+        }
+        match exec {
+            super::remote_inspect::NativeExecOutcome::Ok(v) => self.v8_to_json(v),
+            super::remote_inspect::NativeExecOutcome::Thrown(_) => Ok(serde_json::Value::Null),
+            super::remote_inspect::NativeExecOutcome::NotAFunction
+            | super::remote_inspect::NativeExecOutcome::Terminated => {
+                Err("eval timed out".to_string())
             }
         }
     }

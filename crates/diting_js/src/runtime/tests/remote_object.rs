@@ -357,16 +357,22 @@ async fn test_object_ref_as_argument() {
 #[test]
 fn resolve_this_parses_numeric_node_ids_only() {
     let rt = setup_runtime("<html><body></body></html>");
-    let good = rt.resolve_this(Some("node-7"));
-    assert!(good.contains("var nid = 7"), "{good}");
-    // Anything after the digits must not ride along as script source.
+    assert_eq!(
+        rt.resolve_this(Some("node-7")),
+        super::super::remote_eval::ResolvedThis::NodeId(7)
+    );
+    // Anything after the digits must not be accepted as a node id.
     for bad in [
         "node-1; globalThis.__injected = true",
         "node-",
         "node-x",
         "node-1.5",
     ] {
-        assert_eq!(rt.resolve_this(Some(bad)), "globalThis", "{bad}");
+        assert_eq!(
+            rt.resolve_this(Some(bad)),
+            super::super::remote_eval::ResolvedThis::Global,
+            "{bad}"
+        );
     }
 }
 

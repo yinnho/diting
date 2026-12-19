@@ -32,17 +32,20 @@ use super::{
 /// parks + poison-drops it), and the Missing-absorb law is already
 /// pinned by the vm tests. Kept in sync with the Rust call in
 /// [`super::entry::deliver_batch`]: (id, ok, payload).
-const PRELUDE: &str = r#"
-"use strict";
+/// Kept deliberately minimal (A5-audited kernel ring-table prelude):
+/// - Fixed 4096-slot JS ring + overflow Map avoids per-op C++ `Global<PromiseResolver>`
+///   allocation/teardown churn and serializes cleanly into V8 heap snapshots with
+///   zero sidecar handle rehydration.
+/// - `const __diting_register` stays a lexical script-scope binding so it never
+///   creates a non-configurable enumerable property on `globalThis`.
+/// - `__diting_defer`, `__diting_op_sleep`, `__diting_setNextId`, and
+///   `__diting_tableCounts` are exercised directly by the `diting_runtime`
+///   integration test suite (`snapshot_restore`, `host_faces`, `async_glue`).
+const PRELUDE: &str = r#""use strict";
 const RING_SIZE = 4 * 1024;
 let nextPromiseId = 0;
-// slot = [resolve, reject, id] or null; the id rides along so a reused
-// slot is never mistaken for the evicted promise now living in the map.
 const promiseRing = new Array(RING_SIZE).fill(null);
 const promiseMap = new Map();
-
-// const, not a function declaration: a top-level declaration would mint a NON-configurable, enumerable window property
-// (visible to for-in / JSON / spread); a script-scope lexical stays reachable to every later script without being one.
 const __diting_register = function () {
   const id = nextPromiseId;
   nextPromiseId = (id + 1) & 0x7fffffff;
@@ -54,7 +57,6 @@ const __diting_register = function () {
   });
   return { id: id, promise: promise };
 };
-
 globalThis.__diting_lastResolved = null;
 globalThis.__diting_lastRejected = null;
 globalThis.__diting_settle = function (id, ok, payload) {
@@ -64,15 +66,12 @@ globalThis.__diting_settle = function (id, ok, payload) {
     promiseRing[idx] = null;
   } else {
     entry = promiseMap.get(id);
-    if (entry === undefined) return; // stale or unknown: absorb, keep delivering
+    if (entry === undefined) return;
     promiseMap.delete(id);
   }
   if (ok) entry[0](payload);
   else entry[1](new Error(payload));
 };
-// Driver probe: register a promise in the table, return its id. The .then
-// taps make settlement observable from Rust without extra plumbing — the
-// microtask drain flips the global, eval reads it.
 globalThis.__diting_defer = function () {
   const r = __diting_register();
   r.promise.then(
@@ -81,20 +80,11 @@ globalThis.__diting_defer = function () {
   );
   return r.id;
 };
-// The async op face: register a promise, hand the op to Rust
-// (__diting_spawn is a raw native callback installed from the Rust side),
-// return the promise. This is the op_sleep shape bootstrap.js runs page
-// timers on; here it drives AfterTicks futures inside the driver.
 globalThis.__diting_op_sleep = function (ticks, payload) {
   const r = __diting_register();
   globalThis.__diting_spawn(r.id, ticks, String(payload));
   return r.promise;
 };
-// The async-op stub (batch 10c): install wraps every async op's raw fn
-// in this trampoline — allocate the ring-table promise, prepend its id,
-// hand off to Rust, return the promise. deno_core's setUpAsyncStub law:
-// async wrappers never build promises on the Rust side, so no op callback
-// ever needs to call JS.
 globalThis.__diting_wrap_async = function (raw) {
   return function () {
     const r = __diting_register();
@@ -104,30 +94,18 @@ globalThis.__diting_wrap_async = function (raw) {
     return r.promise;
   };
 };
-// Rejection-handler registration (10d): the raw tracking lives in Rust
-// (promise_reject_callback + the RejectionSlot); the HANDLERS live in JS land
-// so a snapshot restore needs no handle rehydration — deno_core 0.411
-// serialized the registered Global into its snapshot sidecar instead
-// (runtime/snapshot.rs), the one face our container law rejects: bake the
-// binding, not the handle. The host's shell exposes these as
-// Deno.core.set{Unhandled,Handled}PromiseRejectionHandler while the shell
-// lives; the host's bootstrap registers its window-event handlers at bake
-// time and the closures ride the blob. Rust reads the handler globals live
-// each dispatch round (Vm::dispatch_rejections).
 globalThis.__diting_set_unhandled_rejection_handler = function (h) {
   globalThis.__ditingUnhandledRejectionHandler = h;
 };
 globalThis.__diting_set_handled_rejection_handler = function (h) {
   globalThis.__ditingHandledRejectionHandler = h;
 };
-// Test taps — deno exposes the same pair for wraparound testing.
 globalThis.__diting_setNextId = function (n) { nextPromiseId = n; };
 globalThis.__diting_tableCounts = function () {
   let ring = 0;
   for (let i = 0; i < RING_SIZE; i++) if (promiseRing[i] !== null) ring++;
   return ring + "," + promiseMap.size;
-};
-"#;
+};"#;
 
 /// Bake the JS face into a context: run the PRELUDE, install the raw
 /// `__diting_spawn` callback. Both the fresh-vm path ([`super::Vm::build`]) and

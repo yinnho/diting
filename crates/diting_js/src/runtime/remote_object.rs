@@ -71,12 +71,16 @@ fn position(place: &str) -> Option<(String, u32, u32)> {
     Some((parts.next()?.to_string(), line, column))
 }
 
+/// Name passed as `ScriptOrigin` when compiling user-evaluated scripts natively
+/// in Rust (`remote_inspect.rs`), normalized to `<anonymous>` in [`page_frames`].
+pub(super) const EVAL_SCRIPT_ORIGIN: &str = "<eval-script>";
+
 /// Whether a frame of that script is the page's. The engine runs its own
 /// scripts and the page's inline ones under names in angle brackets
 /// (`<anonymous>`, `<eval-remote>`), and the page's inline ones as
 /// `<script>`; a page's external script is named by its URL.
 fn page_script(script: &str) -> bool {
-    script == "<script>" || !script.starts_with('<')
+    script == "<script>" || script == EVAL_SCRIPT_ORIGIN || !script.starts_with('<')
 }
 
 /// A frame's function name without the `async ` V8 puts in front of it.
@@ -137,6 +141,8 @@ fn frame(line: &str) -> Option<StackFrame> {
                 None if nested && name == "eval" => format!("eval ({place})"),
                 None => format!("{async_}{place}"),
             };
+        } else if text.contains(EVAL_SCRIPT_ORIGIN) {
+            text = text.replace(EVAL_SCRIPT_ORIGIN, "<anonymous>");
         }
         return Some(StackFrame {
             text,
@@ -161,11 +167,33 @@ fn frame(line: &str) -> Option<StackFrame> {
             column: 0,
         });
     };
-    page_script(&script).then(|| StackFrame {
-        text: rest.to_string(),
-        script,
-        line,
-        column,
+    page_script(&script).then(|| {
+        if script == EVAL_SCRIPT_ORIGIN {
+            let (async_, plain_name) = split_async(rest);
+            let place = format!("<anonymous>:{line}:{column}");
+            let text = if name.is_empty() {
+                format!("{async_}{place}")
+            } else {
+                let fn_name = plain_name.split_once(" (").map_or(name, |(n, _)| n);
+                match compiled_name(fn_name) {
+                    Some(shown) => format!("{async_}{shown} ({place})"),
+                    None => format!("{async_}{place}"),
+                }
+            };
+            StackFrame {
+                text,
+                script: "<anonymous>".to_string(),
+                line,
+                column,
+            }
+        } else {
+            StackFrame {
+                text: rest.to_string(),
+                script,
+                line,
+                column,
+            }
+        }
     })
 }
 
@@ -269,76 +297,13 @@ impl super::JsRuntime {
             unserializable_value: None,
         }
     }
-
-    pub(super) fn info_from_meta(
-        meta: &serde_json::Value,
-        object_id: Option<String>,
-    ) -> RemoteObjectInfo {
-        let js_type = meta
-            .get("type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("undefined")
-            .to_string();
-        let subtype = meta
-            .get("subtype")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        let class_name = meta
-            .get("className")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let mut description = meta
-            .get("description")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        if subtype.as_deref() == Some("error") {
-            description = stack_description(
-                &description,
-                meta.get("stack").and_then(|v| v.as_str()).unwrap_or(""),
-            );
-        }
-
-        let unserializable_value = meta
-            .get("unserializableValue")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-
-        // Chrome's RemoteObject for a primitive carries the real JSON value
-        // (which meta_extract_js put in `value` for number/boolean/string),
-        // and `null` comes as a value too. A handle (objectId) is given only
-        // to an object, a function or a symbol — a number or `undefined`
-        // result is never something the client can call into (obscura#779),
-        // and neither is `null`.
-        let value = match (js_type.as_str(), subtype.as_deref()) {
-            ("number" | "boolean" | "string", _) => meta.get("value").cloned(),
-            ("object", Some("null")) => Some(serde_json::Value::Null),
-            _ => None,
-        };
-        let object_id = match (js_type.as_str(), subtype.as_deref()) {
-            ("object", Some("null")) => None,
-            ("object" | "function" | "symbol", _) => object_id,
-            _ => None,
-        };
-
-        RemoteObjectInfo {
-            js_type,
-            subtype,
-            class_name,
-            description,
-            object_id,
-            value,
-            unserializable_value,
-        }
-    }
 }
 
 /// An Error's description as Chrome writes it: its message line, then the
 /// page's own frames of its stack. `message` is `name: message` as the
 /// error says it now; a stack that is not V8's contributes frames, and
 /// nothing else.
-fn stack_description(message: &str, stack: &str) -> String {
+pub(super) fn stack_description(message: &str, stack: &str) -> String {
     let mut description = message.to_string();
     for frame in page_frames(stack) {
         description.push_str("\n    at ");

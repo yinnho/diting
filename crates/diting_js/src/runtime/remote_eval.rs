@@ -1,12 +1,16 @@
 //! Remote-object evaluation: `evaluate` and `callFunctionOn`.
 //!
-//! These stay methods on `JsRuntime`. This module runs the wrappers and
-//! names the runtime types their result is built from; the scripts are
-//! built in `eval_code`, the result shapes in `remote_object`.
+//! All metadata inspection, exception shaping, `returnByValue` walks, iframe
+//! binding swaps, argument building, and object-store operations run directly
+//! through V8's Rust API (`remote_inspect`) with zero embedded JS wrappers.
 
-use super::eval_code::not_function_flag;
-use super::remote_object::page_frames;
+use super::remote_inspect::{
+    attach_thenable_native, call_function_native, eval_script_native, inspect_v8_exception,
+    inspect_v8_meta, parse_unserializable_v8, v8_by_value, v8_local_to_json, ByValueError,
+    NativeExecOutcome,
+};
 use super::{JsRuntime, RemoteObjectInfo, StackFrame};
+use v8::Local;
 
 /// Budget for awaiting a script's promise before declaring an eval timeout.
 /// The session eval face exposes this per-call (`timeout_ms`); callers that
@@ -36,12 +40,20 @@ pub(super) fn take_realm_serial() -> u64 {
     REALM_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Typed receiver target resolved from an optional `objectId` string without
+/// ever splicing strings into JS source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ResolvedThis {
+    /// Held remote-object slot key inside `globalThis.__diting_objects`.
+    Held(String),
+    /// Live DOM node id (`node-<n>`).
+    NodeId(u64),
+    /// Realm global object (`globalThis`).
+    Global,
+}
+
 /// What an object id names, for a caller that takes ids from a wire
-/// protocol ([`JsRuntime::object_id_state`]). An id says which realm minted
-/// it — the field Chrome calls `injectedScriptId` — and the number it was
-/// there, so an id of a document gone never names an object of the one
-/// after it; and a protocol can tell a client which of three things is
-/// wrong with a dead handle, as Chrome does.
+/// protocol ([`JsRuntime::object_state_of`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectIdState {
     /// Minted in this realm, and not released.
@@ -57,9 +69,7 @@ pub enum ObjectIdState {
 }
 
 /// Outcome of [`JsRuntime::evaluate_remote_outcome`] / callFunctionOn: the
-/// remote object plus any thrown (or rejected) exception. Captured separately so callers can
-/// emit `Runtime.exceptionThrown` + `exceptionDetails` instead of collapsing a
-/// throw into a plain `undefined`/`null` result.
+/// remote object plus any thrown (or rejected) exception.
 #[derive(Debug, Clone)]
 pub struct EvalOutcome {
     /// What came back — the thrown value too, when something was thrown,
@@ -116,6 +126,47 @@ impl ExceptionInfo {
     }
 }
 
+fn get_obj_prop<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Object>,
+    name: &str,
+) -> Option<Local<'s, v8::Value>> {
+    let k = v8::String::new(scope, name)?;
+    obj.get(scope, k.into())
+}
+
+fn set_obj_prop(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    name: &str,
+    val: Local<'_, v8::Value>,
+) {
+    if let Some(k) = v8::String::new(scope, name) {
+        let _ = obj.set(scope, k.into(), val);
+    }
+}
+
+fn del_obj_prop(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>, name: &str) {
+    if let Some(k) = v8::String::new(scope, name) {
+        let _ = obj.delete(scope, k.into());
+    }
+}
+
+fn get_or_create_objects_table<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+) -> Option<Local<'s, v8::Object>> {
+    let global = scope.get_current_context().global(scope);
+    if let Some(obj) = get_obj_prop(scope, global, "__diting_objects")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        return Some(obj);
+    }
+    let null_v: Local<v8::Value> = v8::null(scope).into();
+    let table = v8::Object::with_prototype_and_properties(scope, null_v, &[], &[]);
+    set_obj_prop(scope, global, "__diting_objects", table.into());
+    Some(table)
+}
+
 impl JsRuntime {
     pub async fn evaluate_remote(
         &mut self,
@@ -145,9 +196,6 @@ impl JsRuntime {
                 if await_promise {
                     Err(format!("Promise rejected: {}", exc.description))
                 } else {
-                    // Pre-exceptionThrown behavior: a sync throw was swallowed
-                    // to `undefined` so callers couldn't distinguish it from a
-                    // genuine `undefined` return.
                     Ok(Self::undefined_info())
                 }
             }
@@ -157,16 +205,6 @@ impl JsRuntime {
     /// Like [`evaluate_remote`], but a thrown/rejected expression comes back
     /// as an `EvalOutcome` carrying the exception instead of being collapsed
     /// into `Err("Promise rejected: …")` (await) or `undefined` (sync).
-    ///
-    /// `Some(frame_nid)` scopes the eval to that iframe: the single-realm
-    /// engine shares one isolate across frames, so the main realm's global
-    /// bindings (document/window/self/frames/location) are swapped for the
-    /// iframe's content window for the duration of the call and restored on
-    /// every return path. Timers firing mid-await observe the frame's
-    /// globals (accepted v1 edge); globalThis/navigator/screen stay main.
-    ///
-    /// [`evaluate_remote`](Self::evaluate_remote) is Forgiving; a CDP
-    /// `Runtime.evaluate` is [`EvalInput::Script`].
     pub async fn evaluate_remote_outcome(
         &mut self,
         expression: &str,
@@ -204,46 +242,138 @@ impl JsRuntime {
     }
 
     /// Swap the main realm's global bindings for iframe `nid`'s content
-    /// window, returning false when the iframe has no reachable document
-    /// (nothing swapped in that case). `document` is an accessor whose
-    /// setter switches the active document instance; self/window/frames are
-    /// plain data props — assignment is the swap and restore mechanism for
-    /// those four. `location` is a non-configurable accessor whose setter
-    /// navigates, so it swaps through the `__diting_frame_location` slot its
-    /// getter honors (bootstrap.js). The iframe's doc/window are read from
-    /// the internal `_iframeDoc`/`_iframeWin` slots, not the public
-    /// `contentDocument`/`contentWindow` getters: those apply the web-facing
-    /// same-origin gate, while CDP clients are privileged and automate
-    /// cross-origin frames as a matter of course (Chrome does the same from
-    /// the inspector side). A detached iframe is refused: Chrome discards
-    /// the browsing context on removal, so its execution context is gone —
-    /// running script (let alone XHR, which the spec gates on a
-    /// fully-active document) from a retired frame is not a face (#256 /
-    /// moli#1328).
+    /// window natively via V8 API (zero JS compilation).
     fn frame_swap(&mut self, nid: u32) -> Result<bool, String> {
-        // document/window/self/frames live on the window-table accessors
-        // (interface_sweep.js fp-diff-1015): document/window are getter-only
-        // non-configurable, so the bare assignments below are silent no-ops
-        // for them — every binding that the __ditingWinSlot bag backs is
-        // swapped through the slot instead.
-        let code = format!(
-            "(function() {{ var el = globalThis._wrap && globalThis._wrap({nid}); if (!el || !el.isConnected) return 'not-ready'; var doc = el._iframeDoc || el.contentDocument; var win = el.contentWindow || el._iframeWin; if (!doc || !win) return 'not-ready'; var sl = globalThis.__ditingWinSlot; globalThis.__diting_frame_saved = [document, window, self, frames, sl ? {{d: sl.document, w: sl.window, s: sl.self, f: sl.frames}} : null]; if (sl) {{ sl.document = doc; sl.window = win; sl.self = win; sl.frames = win; }} document = doc; window = win; self = win; frames = win; Object.defineProperty(globalThis, '__diting_frame_location', {{ value: win.location, configurable: true, writable: true, enumerable: false }}); return 'ok'; }})()",
-        );
-        let v = self
-            .runtime
-            .execute_script("<frame-swap>", &code)
-            .map_err(|e| format!("JS error: {}", e))?;
-        Ok(self.v8_to_json(v)?.as_str() == Some("ok"))
+        Ok(self.runtime.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let global = tc.get_current_context().global(tc);
+            let Some(wrap_fn) = get_obj_prop(tc, global, "_wrap")
+                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            else {
+                return false;
+            };
+            let nid_v: Local<v8::Value> = v8::Integer::new_from_unsigned(tc, nid).into();
+            let Some(el) = wrap_fn
+                .call(tc, global.into(), &[nid_v])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            else {
+                return false;
+            };
+            let connected =
+                get_obj_prop(tc, el, "isConnected").is_some_and(|v| v.boolean_value(tc));
+            if !connected || tc.has_caught() {
+                tc.reset();
+                return false;
+            }
+            let doc = get_obj_prop(tc, el, "_iframeDoc")
+                .filter(|v| v.boolean_value(tc))
+                .or_else(|| {
+                    get_obj_prop(tc, el, "contentDocument").filter(|v| v.boolean_value(tc))
+                });
+            let win = get_obj_prop(tc, el, "contentWindow")
+                .filter(|v| v.boolean_value(tc))
+                .or_else(|| get_obj_prop(tc, el, "_iframeWin").filter(|v| v.boolean_value(tc)));
+            if tc.has_caught() {
+                tc.reset();
+                return false;
+            }
+            let (Some(doc), Some(win)) = (doc, win) else {
+                return false;
+            };
+            let Some(win_obj) = Local::<v8::Object>::try_from(win).ok() else {
+                return false;
+            };
+
+            let sl = get_obj_prop(tc, global, "__ditingWinSlot")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            let saved = v8::Array::new(tc, 5);
+            let undef: Local<v8::Value> = v8::undefined(tc).into();
+            for (idx, name) in ["document", "window", "self", "frames"].iter().enumerate() {
+                let v = get_obj_prop(tc, global, name).unwrap_or(undef);
+                let _ = saved.set_index(tc, idx as u32, v);
+            }
+            if let Some(sl_obj) = sl {
+                let sl_saved = v8::Object::new(tc);
+                for (short, full) in [
+                    ("d", "document"),
+                    ("w", "window"),
+                    ("s", "self"),
+                    ("f", "frames"),
+                ] {
+                    let v = get_obj_prop(tc, sl_obj, full).unwrap_or(undef);
+                    set_obj_prop(tc, sl_saved, short, v);
+                }
+                let _ = saved.set_index(tc, 4, sl_saved.into());
+                set_obj_prop(tc, sl_obj, "document", doc);
+                set_obj_prop(tc, sl_obj, "window", win);
+                set_obj_prop(tc, sl_obj, "self", win);
+                set_obj_prop(tc, sl_obj, "frames", win);
+            } else {
+                let _ = saved.set_index(tc, 4, v8::null(tc).into());
+            }
+            set_obj_prop(tc, global, "__diting_frame_saved", saved.into());
+            set_obj_prop(tc, global, "document", doc);
+            set_obj_prop(tc, global, "window", win);
+            set_obj_prop(tc, global, "self", win);
+            set_obj_prop(tc, global, "frames", win);
+            if let Some(loc_key) = v8::String::new(tc, "__diting_frame_location") {
+                let loc_val = get_obj_prop(tc, win_obj, "location").unwrap_or(undef);
+                let _ = global.define_own_property(
+                    tc,
+                    loc_key.into(),
+                    loc_val,
+                    v8::PropertyAttribute::DONT_ENUM,
+                );
+            }
+            if tc.has_caught() {
+                tc.reset();
+                return false;
+            }
+            true
+        }))
     }
 
-    /// Restore the globals stashed by [`frame_swap`]. A restore failure is
-    /// logged rather than propagated: the eval result matters more, and the
-    /// next navigation's fresh realm clears a stale swap anyway.
+    /// Restore the globals stashed by [`frame_swap`] natively via V8 API.
     fn frame_restore(&mut self) {
-        const RESTORE: &str = "(function() { var s = globalThis.__diting_frame_saved; if (!s) return; var sl = globalThis.__ditingWinSlot; if (s[4] && sl) { sl.document = s[4].d; sl.window = s[4].w; sl.self = s[4].s; sl.frames = s[4].f; } document = s[0]; window = s[1]; self = s[2]; frames = s[3]; delete globalThis.__diting_frame_saved; delete globalThis.__diting_frame_location; })()";
-        if let Err(e) = self.runtime.execute_script("<frame-restore>", RESTORE) {
-            tracing::warn!("frame restore failed: {}", e);
-        }
+        self.runtime.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let global = tc.get_current_context().global(tc);
+            let Some(saved) = get_obj_prop(tc, global, "__diting_frame_saved")
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            else {
+                return;
+            };
+            let sl = get_obj_prop(tc, global, "__ditingWinSlot")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            if let (Some(sl_obj), Some(s4)) = (
+                sl,
+                saved
+                    .get_index(tc, 4)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+            ) {
+                let undef: Local<v8::Value> = v8::undefined(tc).into();
+                for (short, full) in [
+                    ("d", "document"),
+                    ("w", "window"),
+                    ("s", "self"),
+                    ("f", "frames"),
+                ] {
+                    let v = get_obj_prop(tc, s4, short).unwrap_or(undef);
+                    set_obj_prop(tc, sl_obj, full, v);
+                }
+            }
+            let undef: Local<v8::Value> = v8::undefined(tc).into();
+            for (idx, name) in ["document", "window", "self", "frames"].iter().enumerate() {
+                let v = saved.get_index(tc, idx as u32).unwrap_or(undef);
+                set_obj_prop(tc, global, name, v);
+            }
+            del_obj_prop(tc, global, "__diting_frame_saved");
+            del_obj_prop(tc, global, "__diting_frame_location");
+            if tc.has_caught() {
+                tracing::warn!("frame restore threw in V8");
+                tc.reset();
+            }
+        });
     }
 
     async fn evaluate_remote_outcome_inner(
@@ -256,32 +386,18 @@ impl JsRuntime {
     ) -> Result<EvalOutcome, String> {
         self.object_counter += 1;
         let oid = self.make_oid(self.object_counter);
-        let done_counter = self.object_counter;
-        // Wrapper semantics (script-not-expression, sentinel protocol, the
-        // #114 sync-first await shape) live in eval_code::eval_meta_code.
-        let meta_code = Self::eval_meta_code(expression, &oid, done_counter, await_promise, input);
 
-        // Watchdog-bound: a runaway expression (`while(1){}`) pins the thread
-        // inside V8 where the caller's tokio timeouts cannot reach. The floor
-        // is 10s, but when the caller asked for a longer budget (#110: page JS
-        // legitimately synchronous longer than 10s — e.g. a gBCR that forces
-        // the 13s layout of #109) the script must not be beheaded at 10s while
-        // its settle half would have waited. A true spin is still terminated:
-        // at the caller's own budget, which they chose.
-        //
-        // NOT execute_script_retry_terminated: that helper clears the flag and
-        // retries once, which would just re-enter the spin - the watchdog
-        // becomes useless. Pre-clear any stray flag from an earlier watchdog
-        // instead, then run the plain one-shot execute.
         self.heal_before_entry();
         let eval_wd = self.arm_watchdog(Self::eval_watchdog_duration(await_budget_ms));
-        let result = self.runtime.execute_script("<eval-remote>", &meta_code);
+        let exec = self
+            .runtime
+            .with_active_scope(|scope| eval_script_native(scope, expression, input));
         let eval_fired = self.disarm_watchdog(eval_wd);
         if self.runtime.take_cdp_terminated() {
             self.runtime.revive();
             return Err("Execution was terminated".to_string());
         }
-        if eval_fired {
+        if eval_fired || matches!(exec, NativeExecOutcome::Terminated) {
             let secs = Self::eval_watchdog_duration(await_budget_ms).as_secs();
             let preview: String = expression.chars().take(80).collect();
             tracing::warn!(
@@ -291,57 +407,187 @@ impl JsRuntime {
             );
             return Err(format!("eval timed out: script ran longer than {}s", secs));
         }
-        result.map_err(|e| format!("JS error: {}", e))?;
 
-        if await_promise {
-            let __t0 = std::time::Instant::now();
-            // An unset sentinel means the budget expired with the promise
-            // still pending: the result slot was never assigned, so falling
-            // through would read `undefined` and surface as a silent
-            // `null` — indistinguishable from a genuine null return (the
-            // 0.4.1 taobao report's intermittent `result: null` mid
-            // batch-upload). Tell the truth instead: the script may still
-            // be running, callers must verify side effects before retry.
-            if !self.settled(done_counter, await_budget_ms).await {
-                let preview: String = expression.chars().take(80).collect();
-                tracing::warn!(
-                    "eval await exceeded {}ms budget (still pending): '{}'",
-                    await_budget_ms,
-                    preview
-                );
-                return Err(format!(
-                    "EVAL_TIMEOUT: expression did not settle within {}ms — the script may still be running; verify side effects before retry",
-                    await_budget_ms
-                ));
+        let val_global = match exec {
+            NativeExecOutcome::Ok(v) => v,
+            NativeExecOutcome::Thrown(exc) => {
+                return Ok(self.finalize_exception(&oid, exc, false));
             }
-            let __dt = __t0.elapsed();
-            if __dt > std::time::Duration::from_secs(1) {
-                let preview: String = expression
-                    .chars()
-                    .take(200)
-                    .map(|c| if c == '\n' || c == '\t' { ' ' } else { c })
-                    .collect();
-                tracing::debug!(
-                    "Runtime.evaluate awaitPromise took {}ms; expr={}",
-                    __dt.as_millis(),
-                    preview,
-                );
+            NativeExecOutcome::NotAFunction | NativeExecOutcome::Terminated => {
+                return Err("Execution was terminated".to_string());
             }
-        }
-
-        if self.wrapper_rejected()? {
-            return self.exception_outcome(&oid);
-        }
-        let info = if return_by_value {
-            self.stored_json_info(&oid)?
-        } else {
-            self.stored_meta_info(&oid)?
         };
-        self.hold(&oid, &info)?;
+
+        self.settle_and_finalize(
+            &oid,
+            val_global,
+            return_by_value,
+            await_promise,
+            await_budget_ms,
+            expression,
+            false,
+        )
+        .await
+    }
+
+    /// Resolve a potentially-thenable V8 result (when `await_promise` is set),
+    /// inspect metadata/exception natively in Rust, and pin handle-worthy
+    /// results into `globalThis.__diting_objects`.
+    #[allow(clippy::too_many_arguments)]
+    async fn settle_and_finalize(
+        &mut self,
+        oid: &str,
+        val_global: v8::Global<v8::Value>,
+        return_by_value: bool,
+        await_promise: bool,
+        await_budget_ms: u64,
+        label: &str,
+        is_call_fn: bool,
+    ) -> Result<EvalOutcome, String> {
+        let final_val = if await_promise {
+            let attach = self.runtime.with_scope(|scope| {
+                let local = Local::new(scope, &val_global);
+                attach_thenable_native(scope, local)
+            });
+            match attach {
+                Err(exc) => return Ok(self.finalize_exception(oid, exc, true)),
+                Ok(None) => val_global,
+                Ok(Some(box_arr)) => {
+                    let t0 = std::time::Instant::now();
+                    let settled = self
+                        .resolve_promises_until(
+                            |rt| {
+                                rt.runtime.with_scope(|s| {
+                                    let arr = Local::new(s, &box_arr);
+                                    arr.get_index(s, 0)
+                                        .and_then(|v| v.int32_value(s))
+                                        .unwrap_or(0)
+                                        != 0
+                                })
+                            },
+                            await_budget_ms,
+                        )
+                        .await;
+                    if !settled {
+                        let preview: String = label.chars().take(80).collect();
+                        if !is_call_fn {
+                            tracing::warn!(
+                                "eval await exceeded {}ms budget (still pending): '{}'",
+                                await_budget_ms,
+                                preview
+                            );
+                        }
+                        let what = if is_call_fn {
+                            "callFunctionOn"
+                        } else {
+                            "expression"
+                        };
+                        let who = if is_call_fn { "function" } else { "script" };
+                        return Err(format!(
+                            "EVAL_TIMEOUT: {what} did not settle within {await_budget_ms}ms — the {who} may still be running; verify side effects before retry"
+                        ));
+                    }
+                    let dt = t0.elapsed();
+                    if !is_call_fn && dt > std::time::Duration::from_secs(1) {
+                        let preview: String = label
+                            .chars()
+                            .take(200)
+                            .map(|c| if c == '\n' || c == '\t' { ' ' } else { c })
+                            .collect();
+                        tracing::debug!(
+                            "Runtime.evaluate awaitPromise took {}ms; expr={}",
+                            dt.as_millis(),
+                            preview,
+                        );
+                    }
+                    let (state, settled_val) = self.runtime.with_scope(|s| {
+                        let arr = Local::new(s, &box_arr);
+                        let st = arr
+                            .get_index(s, 0)
+                            .and_then(|v| v.int32_value(s))
+                            .unwrap_or(0);
+                        let v = arr
+                            .get_index(s, 1)
+                            .unwrap_or_else(|| v8::undefined(s).into());
+                        (st, v8::Global::new(s, v))
+                    });
+                    if state == 2 {
+                        return Ok(self.finalize_exception(oid, settled_val, true));
+                    }
+                    settled_val
+                }
+            }
+        } else {
+            val_global
+        };
+
+        let info = self.runtime.with_scope(|scope| {
+            let local = Local::new(scope, &final_val);
+            if return_by_value {
+                if local.is_undefined() {
+                    Self::undefined_info()
+                } else {
+                    let json = v8_local_to_json(scope, local);
+                    Self::info_from_json(&json)
+                }
+            } else {
+                inspect_v8_meta(scope, local, Some(oid.to_string()))
+            }
+        });
+        if info.object_id.is_some() {
+            self.pin_held_object(oid, final_val);
+        }
         Ok(EvalOutcome {
             info,
             exception: None,
         })
+    }
+
+    fn finalize_exception(
+        &mut self,
+        oid: &str,
+        exc_global: v8::Global<v8::Value>,
+        in_promise: bool,
+    ) -> EvalOutcome {
+        let outcome = self.runtime.with_scope(|scope| {
+            let local = Local::new(scope, &exc_global);
+            inspect_v8_exception(scope, local, in_promise, Some(oid.to_string()))
+        });
+        if outcome.info.object_id.is_some() {
+            self.pin_held_object(oid, exc_global);
+        }
+        outcome
+    }
+
+    /// Pin a handle-worthy V8 value into `globalThis.__diting_objects[oid]`
+    /// and record it in the bounded FIFO eviction store.
+    fn pin_held_object(&mut self, oid: &str, val: v8::Global<v8::Value>) {
+        let mut evicted = Vec::new();
+        while self.object_store.len() >= MAX_HELD_REMOTE_OBJECTS {
+            let Some(oldest) = self.object_store_fifo.pop_front() else {
+                break;
+            };
+            if self.object_store.remove(&oldest).is_some() {
+                evicted.push(oldest);
+            }
+        }
+        let id_owned = oid.to_string();
+        if self
+            .object_store
+            .insert(id_owned.clone(), id_owned.clone())
+            .is_none()
+        {
+            self.object_store_fifo.push_back(id_owned);
+        }
+        self.runtime.with_scope(|scope| {
+            if let Some(table) = get_or_create_objects_table(scope) {
+                for old in &evicted {
+                    del_obj_prop(scope, table, old);
+                }
+                let local = Local::new(scope, &val);
+                set_obj_prop(scope, table, oid, local);
+            }
+        });
     }
 
     #[cfg_attr(not(test), allow(dead_code))] // production uses evaluate_remote*; tests exercise callFunctionOn
@@ -381,155 +627,9 @@ impl JsRuntime {
         }
     }
 
-    /// Whether the wrapper's declaration came to no function
-    /// ([`call_fn_meta_code`](Self::call_fn_meta_code)): the flag it leaves,
-    /// read once.
-    fn declaration_is_not_function(&mut self, done_counter: u64) -> Result<bool, String> {
-        let flag = not_function_flag(done_counter);
-        let read = self
-            .runtime
-            .execute_script(
-                "<readNotFunction>",
-                &format!(
-                    "(function() {{ var f = globalThis.{flag}; delete globalThis.{flag}; return f === true; }})()"
-                ),
-            )
-            .map_err(|e| format!("JS error: {}", e))?;
-        Ok(self.v8_to_json(read)?.as_bool().unwrap_or(false))
-    }
-
-    /// Whether the wrapper's done sentinel turned true within the budget,
-    /// giving the event loop the turns to let it.
-    async fn settled(&mut self, done_counter: u64, await_budget_ms: u64) -> bool {
-        let sentinel = format!("globalThis.__diting_done_{done_counter} === true");
-        self.resolve_promises_until(
-            |rt| {
-                rt.runtime
-                    .execute_script("<done?>", &sentinel)
-                    .ok()
-                    .and_then(|v| rt.v8_to_json(v).ok())
-                    .and_then(|j| j.as_bool())
-                    .unwrap_or(false)
-            },
-            await_budget_ms,
-        )
-        .await
-    }
-
-    /// Whether the wrapper threw what it ran — the flag its `catch` sets.
-    fn wrapper_rejected(&mut self) -> Result<bool, String> {
-        let read = self
-            .runtime
-            .execute_script("<readRejected>", "globalThis.__diting_await_rejected")
-            .map_err(|e| format!("JS error: {}", e))?;
-        Ok(self.v8_to_json(read)?.as_bool().unwrap_or(false))
-    }
-
-    /// The JSON a wrapper left in `globalThis.__diting_await_meta`: what it
-    /// stored, or what its `catch` caught.
-    fn read_await_meta(&mut self) -> Result<serde_json::Value, String> {
-        let read = self
-            .runtime
-            .execute_script("<readMeta>", "globalThis.__diting_await_meta")
-            .map_err(|e| format!("JS error: {}", e))?;
-        Ok(match self.v8_to_json(read)? {
-            serde_json::Value::String(text) => {
-                serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text))
-            }
-            json => json,
-        })
-    }
-
-    /// What the wrapper stored, as its meta says it is.
-    fn stored_meta_info(&mut self, oid: &str) -> Result<RemoteObjectInfo, String> {
-        let meta = self.read_await_meta()?;
-        Ok(Self::info_from_meta(&meta, Some(oid.to_string())))
-    }
-
-    /// The value of what the wrapper stored, through JSON — the by-value of
-    /// the HTTP and session faces. (The CDP bridge takes a handle first and
-    /// reads its value with [`value_of`](Self::value_of), which is Chrome's
-    /// walk, not JSON's.)
-    fn stored_json_info(&mut self, oid: &str) -> Result<RemoteObjectInfo, String> {
-        if self.stored_value_is_undefined(oid)? {
-            return Ok(Self::undefined_info());
-        }
-        let read = self
-            .runtime
-            .execute_script("<readResult>", &Self::object_slot(oid))
-            .map_err(|e| format!("JS error: {}", e))?;
-        let json = self.v8_to_json(read)?;
-        Ok(Self::info_from_json(&json))
-    }
-
-    /// Keep what the wrapper stored in the object store when it is something
-    /// a client can call into — an object, a function, a symbol — and let
-    /// go of its slot when it is not (a number, a string, `undefined`): that
-    /// slot would otherwise stay for the page's lifetime, one per eval.
-    fn hold(&mut self, oid: &str, info: &RemoteObjectInfo) -> Result<(), String> {
-        match info.object_id.as_deref() {
-            Some(id) => {
-                while self.object_store.len() >= MAX_HELD_REMOTE_OBJECTS {
-                    let Some(oldest) = self.object_store_fifo.pop_front() else {
-                        break;
-                    };
-                    if self.object_store.remove(&oldest).is_some() {
-                        let code = format!("delete {};", Self::object_slot(&oldest));
-                        let _ = self.runtime.execute_script("<evict-oid>", &code);
-                    }
-                }
-                let id_owned = id.to_string();
-                if self
-                    .object_store
-                    .insert(id_owned.clone(), Self::object_slot(id))
-                    .is_none()
-                {
-                    self.object_store_fifo.push_back(id_owned);
-                }
-                Ok(())
-            }
-            None => self
-                .runtime
-                .execute_script("<release>", &format!("delete {};", Self::object_slot(oid)))
-                .map(|_| ())
-                .map_err(|e| format!("JS error: {}", e)),
-        }
-    }
-
-    /// What the wrapper's `catch` caught — the JSON of
-    /// [`exception_meta_extract_js`](Self::exception_meta_extract_js) — as
-    /// an `EvalOutcome` carrying it.
-    fn exception_outcome(&mut self, oid: &str) -> Result<EvalOutcome, String> {
-        let meta = self.read_await_meta()?;
-        let info = Self::info_from_meta(
-            meta.get("meta").unwrap_or(&serde_json::Value::Null),
-            Some(oid.to_string()),
-        );
-        self.hold(oid, &info)?;
-        let field = |name: &str| meta.get(name);
-        let in_promise = field("inPromise")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let exception = ExceptionInfo {
-            in_promise,
-            description: field("description")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            frames: page_frames(field("stack").and_then(|v| v.as_str()).unwrap_or("")),
-            is_error: field("error").and_then(|v| v.as_bool()).unwrap_or(false),
-        };
-        Ok(EvalOutcome {
-            info,
-            exception: Some(exception),
-        })
-    }
-
     /// Like [`call_function_on_remote`], but a throwing/rejecting function is
     /// reported as an `EvalOutcome` exception instead of being collapsed into
     /// `Err("Promise rejected: …")` or a bare `undefined`.
-    /// `frame_nid` scopes the call to an iframe via the same global-binding
-    /// swap as [`evaluate_remote_outcome`].
     pub async fn call_function_on_remote_outcome(
         &mut self,
         function_declaration: &str,
@@ -574,35 +674,47 @@ impl JsRuntime {
         return_by_value: bool,
         await_promise: bool,
     ) -> Result<EvalOutcome, String> {
-        let this_expr = self.resolve_this(object_id);
-        let (setup, args_list) = self.build_args(arguments)?;
+        let resolved_this = self.resolve_this(object_id);
+        let arg_globals = self.build_args_native(arguments)?;
 
         self.object_counter += 1;
         let oid = self.make_oid(self.object_counter);
-        let done_counter = self.object_counter;
-        let code = Self::call_fn_meta_code(
-            &setup,
-            function_declaration,
-            &this_expr,
-            &args_list,
-            &oid,
-            done_counter,
-            await_promise,
-        );
-        let name = if await_promise {
-            "<callFnAsync>"
-        } else {
-            "<callFnRemote>"
-        };
-        // Watchdog-bound like an evaluate: a declaration that spins
-        // (`function () { while (1) {} }`) pins the page's thread inside V8,
-        // where no caller's timeout reaches — and the call is never
-        // answered. The same wall and the same words as an evaluate's.
+
         self.heal_before_entry();
         let call_wd = self.arm_watchdog(Self::eval_watchdog_duration(DEFAULT_AWAIT_BUDGET_MS));
-        let result = self.runtime.execute_script(name, &code);
+        let exec = self.runtime.with_active_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            let this_val: Local<v8::Value> = match &resolved_this {
+                ResolvedThis::Held(key) => get_or_create_objects_table(scope)
+                    .and_then(|t| get_obj_prop(scope, t, key))
+                    .unwrap_or_else(|| global.into()),
+                ResolvedThis::NodeId(nid) => {
+                    v8::tc_scope!(let tc, scope);
+                    let res = get_obj_prop(tc, global, "_cacheLive")
+                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                        .and_then(|f| {
+                            let n = v8::Number::new(tc, *nid as f64);
+                            f.call(tc, global.into(), &[n.into()])
+                        });
+                    if tc.has_caught() {
+                        tc.reset();
+                        v8::null(tc).into()
+                    } else {
+                        res.unwrap_or_else(|| v8::null(tc).into())
+                    }
+                }
+                ResolvedThis::Global => global.into(),
+            };
+            let local_args: Vec<Local<v8::Value>> =
+                arg_globals.iter().map(|g| Local::new(scope, g)).collect();
+            call_function_native(scope, function_declaration, this_val, &local_args)
+        });
         let call_fired = self.disarm_watchdog(call_wd);
-        if call_fired {
+        if self.runtime.take_cdp_terminated() {
+            self.runtime.revive();
+            return Err("Execution was terminated".to_string());
+        }
+        if call_fired || matches!(exec, NativeExecOutcome::Terminated) {
             let secs = Self::eval_watchdog_duration(DEFAULT_AWAIT_BUDGET_MS).as_secs();
             let preview: String = function_declaration.chars().take(80).collect();
             tracing::warn!(
@@ -612,38 +724,28 @@ impl JsRuntime {
             );
             return Err(format!("eval timed out: script ran longer than {}s", secs));
         }
-        result.map_err(|e| format!("JS error: {}", e))?;
-        // The declaration came to no function and was not called: nothing
-        // will settle, so it is asked of before anything waits.
-        if self.declaration_is_not_function(done_counter)? {
-            return Err(NOT_A_FUNCTION.to_string());
-        }
 
-        if await_promise {
-            // Same contract as evaluate_remote_outcome: an unsettled budget
-            // must not fall through to an empty result slot (silent null).
-            if !self.settled(done_counter, DEFAULT_AWAIT_BUDGET_MS).await {
-                return Err(format!(
-                    "EVAL_TIMEOUT: callFunctionOn did not settle within {}ms — the function may still be running; verify side effects before retry",
-                    DEFAULT_AWAIT_BUDGET_MS
-                ));
+        let val_global = match exec {
+            NativeExecOutcome::Ok(v) => v,
+            NativeExecOutcome::NotAFunction => return Err(NOT_A_FUNCTION.to_string()),
+            NativeExecOutcome::Thrown(exc) => {
+                return Ok(self.finalize_exception(&oid, exc, false));
             }
-        }
-
-        if self.wrapper_rejected()? {
-            return self.exception_outcome(&oid);
-        }
-        let info = if return_by_value {
-            self.stored_json_info(&oid)?
-        } else {
-            self.stored_meta_info(&oid)?
+            NativeExecOutcome::Terminated => return Err("Execution was terminated".to_string()),
         };
-        self.hold(&oid, &info)?;
-        Ok(EvalOutcome {
-            info,
-            exception: None,
-        })
+
+        self.settle_and_finalize(
+            &oid,
+            val_global,
+            return_by_value,
+            await_promise,
+            DEFAULT_AWAIT_BUDGET_MS,
+            function_declaration,
+            true,
+        )
+        .await
     }
+
     #[cfg_attr(not(test), allow(dead_code))] // exercised via tests; CDP consumer pending
     pub async fn call_function_on(
         &mut self,
@@ -661,65 +763,56 @@ impl JsRuntime {
         )
         .await
     }
+
     #[cfg_attr(not(test), allow(dead_code))] // tests: release_object_with_adversarial_id_is_inert
     pub fn release_object(&mut self, object_id: &str) {
         let object_id = Self::id_key(object_id);
         if self.object_store.remove(object_id).is_some() {
             self.object_store_fifo.retain(|k| k != object_id);
-            let code = format!("delete {};", Self::object_slot(object_id));
-            let _ = self.runtime.execute_script("<release>", &code);
+            let oid = object_id.to_string();
+            self.runtime.with_scope(|scope| {
+                if let Some(table) = get_or_create_objects_table(scope) {
+                    del_obj_prop(scope, table, &oid);
+                }
+            });
         }
     }
 
     /// An id as the engine spells it. Chrome's number reader steps over the
-    /// blanks before an id and stops at the first one after it: a blank in
-    /// front of one is not part of it, and one behind it is no id.
+    /// blanks before an id and stops at the first one after it.
     fn id_key(object_id: &str) -> &str {
         object_id.trim_start()
     }
 
     /// The value of a held object the way `returnByValue` brings one back
-    /// in Chrome ([`Self::by_value_js`]) — for a caller that took the handle
-    /// first and asks for the value after. What keeps a value from coming
-    /// back is an error in Chrome's words for the two it names, and
-    /// "Internal error" for a getter that threw.
+    /// in Chrome — walked natively in Rust via V8 C++ APIs.
     pub fn value_of(&mut self, object_id: &str) -> Result<serde_json::Value, String> {
         let object_id = Self::id_key(object_id);
-        let code = Self::by_value_js(&Self::object_slot(object_id));
-        let read = self
-            .runtime
-            .execute_script("<readValue>", &code)
-            .map_err(|e| format!("JS error: {}", e))?;
-        let text = match self.v8_to_json(read)? {
-            serde_json::Value::String(text) => text,
-            _ => return Err(format!("object {object_id}: no value came back")),
-        };
-        match text.as_str() {
-            "c" => Err("Object reference chain is too long".into()),
-            "p" => Err("Object couldn't be returned by value".into()),
-            "x" => Err("Internal error".into()),
-            "n" => Err(format!("object {object_id} is not held")),
-            json => match json.strip_prefix('v') {
-                Some(json) => serde_json::from_str(json)
-                    .map_err(|e| format!("object {object_id}: value is not JSON: {e}")),
-                None => Err(format!("object {object_id}: no value came back")),
-            },
+        let oid = object_id.to_string();
+        let res = self.runtime.with_scope(|scope| {
+            let Some(table) = get_or_create_objects_table(scope) else {
+                return Err(ByValueError::NotHeld);
+            };
+            let Some(val) = get_obj_prop(scope, table, &oid) else {
+                return Err(ByValueError::NotHeld);
+            };
+            v8_by_value(scope, val)
+        });
+        match res {
+            Ok(v) => Ok(v),
+            Err(ByValueError::Ring) => Err("Object reference chain is too long".into()),
+            Err(ByValueError::Plain) => Err("Object couldn't be returned by value".into()),
+            Err(ByValueError::Throw) => Err("Internal error".into()),
+            Err(ByValueError::NotHeld) => Err(format!("object {object_id} is not held")),
         }
     }
 
-    /// Which realm this runtime is, as its handle ids say — the face
-    /// compares a wire id's realm part against this before asking
-    /// [`Self::object_state_of`].
+    /// Which realm this runtime is, as its handle ids say.
     pub fn realm_id(&self) -> i64 {
         self.realm as i64
     }
 
-    /// Which of the three an engine handle is ([`ObjectIdState`]) — the
-    /// realm-and-number pair behind a wire id, already read by the
-    /// caller. `Unparseable` is the face's word for a spelling it could
-    /// not read; the engine only ever says Held, Gone or Released. A
-    /// realm of this runtime's is read before its number: an id of a
-    /// realm that is gone is `Gone` whatever its number says.
+    /// Which of the three an engine handle is ([`ObjectIdState`]).
     pub fn object_state_of(&mut self, realm: i64, number: i64) -> ObjectIdState {
         if realm != self.realm as i64 {
             return ObjectIdState::Gone;
@@ -736,19 +829,18 @@ impl JsRuntime {
         if !self.object_store.contains_key(object_id) {
             return false;
         }
-        let lit = serde_json::to_string(object_id).unwrap_or_else(|_| "\"\"".to_string());
-        let held = self.runtime.execute_script(
-            "<held?>",
-            &format!("({lit} in (globalThis.__diting_objects || {{}}))"),
-        );
-        held.ok()
-            .and_then(|value| self.v8_to_json(value).ok())
-            .and_then(|value| value.as_bool())
-            .unwrap_or(false)
+        let oid = object_id.to_string();
+        self.runtime.with_scope(|scope| {
+            let Some(table) = get_or_create_objects_table(scope) else {
+                return false;
+            };
+            let Some(key) = v8::String::new(scope, &oid) else {
+                return false;
+            };
+            table.has(scope, key.into()).unwrap_or(false)
+        })
     }
 
-    /// An id says its realm and its number: `{"injectedScriptId":<realm>,
-    /// "id":<n>}`, and is spelled no other way.
     fn make_oid(&self, counter: u64) -> String {
         Self::oid(self.realm as i64, counter as i64)
     }
@@ -757,88 +849,70 @@ impl JsRuntime {
         format!("{{\"injectedScriptId\":{realm},\"id\":{counter}}}")
     }
 
-    pub(super) fn resolve_this(&self, object_id: Option<&str>) -> String {
+    pub(super) fn resolve_this(&self, object_id: Option<&str>) -> ResolvedThis {
         match object_id.map(Self::id_key) {
             Some(oid) => {
-                if let Some(retrieval) = self.object_store.get(oid) {
-                    retrieval.clone()
+                if self.object_store.contains_key(oid) {
+                    ResolvedThis::Held(oid.to_string())
                 } else if let Some(nid) = oid
                     .strip_prefix("node-")
                     .and_then(|s| s.parse::<u64>().ok())
                 {
-                    format!(
-                        "(function() {{ \
-                            var nid = {nid}; \
-                            return typeof globalThis._cacheLive === 'function' ? globalThis._cacheLive(nid) : null; \
-                        }})()"
-                    )
+                    ResolvedThis::NodeId(nid)
                 } else {
-                    "globalThis".to_string()
+                    ResolvedThis::Global
                 }
             }
-            None => "globalThis".to_string(),
+            None => ResolvedThis::Global,
         }
     }
 
-    /// The call's arguments: the lines that bind them and the list the call
-    /// takes. One key of an argument says what it is, as V8 reads one
-    /// (`InjectedScript::resolveCallArgument`): its `objectId` if it has one,
-    /// else its `value` — so a `value` or an `objectId` beside an
-    /// `unserializableValue` is what goes in, and that script does not run
-    /// at all. A `value` is its JSON, an `objectId` is its slot — `undefined`
-    /// when the store does not have it, which is why a caller that takes ids
-    /// from a wire protocol asks [`object_id_state`](Self::object_id_state)
-    /// first. An `unserializableValue` is a script of its own, run here
-    /// before the call the way V8 runs it: a text that will not run is
-    /// Chrome's [word for it](BAD_CALL_ARGUMENT), not a page error.
-    /// Its value waits in a slot of its own, which the binding line empties.
-    fn build_args(&mut self, arguments: &[serde_json::Value]) -> Result<(String, String), String> {
-        let mut setup_lines = Vec::new();
-        let mut arg_names = Vec::new();
+    /// Resolve `Runtime.callFunctionOn` arguments natively into V8 handles.
+    fn build_args_native(
+        &mut self,
+        arguments: &[serde_json::Value],
+    ) -> Result<Vec<v8::Global<v8::Value>>, String> {
+        let mut out = Vec::with_capacity(arguments.len());
+        let held_keys: Vec<Option<String>> = arguments
+            .iter()
+            .map(|arg| {
+                arg.get("objectId")
+                    .and_then(|v| v.as_str())
+                    .map(Self::id_key)
+                    .filter(|oid| self.object_store.contains_key(*oid))
+                    .map(ToString::to_string)
+            })
+            .collect();
 
-        for (i, arg) in arguments.iter().enumerate() {
-            let arg_name = format!("__arg{}", i);
-            if let Some(oid) = arg.get("objectId").and_then(|v| v.as_str()) {
-                if let Some(retrieval) = self.object_store.get(Self::id_key(oid)) {
-                    setup_lines.push(format!("var {} = {};", arg_name, retrieval));
+        self.runtime.with_scope(|scope| {
+            let table = get_or_create_objects_table(scope);
+            for (arg, held_oid) in arguments.iter().zip(held_keys.iter()) {
+                let val: Local<v8::Value> = if arg
+                    .get("objectId")
+                    .and_then(|v| v.as_str())
+                    .is_some()
+                {
+                    if let (Some(tbl), Some(oid)) = (table, held_oid.as_deref()) {
+                        get_obj_prop(scope, tbl, oid).unwrap_or_else(|| v8::undefined(scope).into())
+                    } else {
+                        v8::undefined(scope).into()
+                    }
+                } else if let Some(value) = arg.get("value") {
+                    let json_str =
+                        serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
+                    let Some(s) = v8::String::new(scope, &json_str) else {
+                        return Err(BAD_CALL_ARGUMENT.to_string());
+                    };
+                    v8::json::parse(scope, s).unwrap_or_else(|| v8::undefined(scope).into())
+                } else if let Some(text) = arg.get("unserializableValue").and_then(|v| v.as_str()) {
+                    parse_unserializable_v8(scope, text)
+                        .ok_or_else(|| BAD_CALL_ARGUMENT.to_string())?
                 } else {
-                    setup_lines.push(format!("var {} = undefined;", arg_name));
-                }
-            } else if let Some(value) = arg.get("value") {
-                let json_str =
-                    serde_json::to_string(value).unwrap_or_else(|_| "undefined".to_string());
-                setup_lines.push(format!("var {} = {};", arg_name, json_str));
-            } else if let Some(text) = arg.get("unserializableValue").and_then(|v| v.as_str()) {
-                self.object_counter += 1;
-                let slot = Self::object_slot(&self.make_oid(self.object_counter));
-                let code = Self::call_argument_code(text, &slot)
-                    .ok_or_else(|| BAD_CALL_ARGUMENT.to_string())?;
-                self.runtime
-                    .execute_script("<callArgument>", &code)
-                    .map_err(|_| BAD_CALL_ARGUMENT.to_string())?;
-                setup_lines.push(format!(
-                    "var {arg_name} = (function() {{ var value = {slot}; delete {slot}; return value; }})();"
-                ));
-            } else {
-                setup_lines.push(format!("var {} = undefined;", arg_name));
+                    v8::undefined(scope).into()
+                };
+                out.push(v8::Global::new(scope, val));
             }
-            arg_names.push(arg_name);
-        }
-
-        Ok((setup_lines.join("\n"), arg_names.join(", ")))
-    }
-
-    /// `v8_to_json` cannot tell a stored `undefined` from a missing value —
-    /// both come back as JSON null — so the byValue read-backs ask the
-    /// runtime for the stored value's typeof first (obscura#779).
-    fn stored_value_is_undefined(&mut self, oid: &str) -> Result<bool, String> {
-        let probe = self
-            .runtime
-            .execute_script(
-                "<typeofResult>",
-                &format!("typeof {} === 'undefined'", Self::object_slot(oid)),
-            )
-            .map_err(|e| format!("JS error: {}", e))?;
-        Ok(self.v8_to_json(probe)?.as_bool().unwrap_or(false))
+            Ok(out)
+        })
     }
 }

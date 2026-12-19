@@ -38,9 +38,8 @@ pub use shared_scope::{
 };
 pub use watchdog::{is_zombie_thread, set_zombie_thread_for_test, spawn_watchdog, WatchdogToken};
 
-// The eval/callFunctionOn wrapper-source builders (the eval trampoline,
-// object slots, meta extraction, the #114 await-settle wrappers).
-mod eval_code;
+// Native V8 remote-object inspection, serialization, and eval/call helpers.
+mod remote_inspect;
 // Expression evaluation and the V8-value-to-JSON conversion.
 mod eval;
 pub use eval::{RuntimeReadiness, SettleTimerProbe};

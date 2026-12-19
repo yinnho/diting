@@ -959,12 +959,8 @@ fn run_dedicated_worker_thread(
             diting_runtime::snapshot::ensure_script_consts(
                 crate::snapshot_sources::SNAPSHOT_SRC_ASCII,
             );
-            diting_webidl::webidl::register_embedder_registry(
-                &crate::webapi::tables_gen::REGISTRY,
-            );
-            diting_webidl::webidl::register_window_order(
-                crate::webapi::finalize_gen::WINDOW_ORDER,
-            );
+            diting_webidl::webidl::register_embedder_registry(&crate::webapi::tables_gen::REGISTRY);
+            diting_webidl::webidl::register_window_order(crate::webapi::finalize_gen::WINDOW_ORDER);
             diting_webidl::webidl::register_extras_host(crate::webapi::extras_gen::EXTRAS_HOST);
             diting_webidl::webidl::register_font_metrics_host(
                 diting_webidl::webidl::FontMetricsHost {
@@ -1059,12 +1055,33 @@ fn run_dedicated_worker_thread(
         });
 
         if !spec.parent_is_secure_context {
-            let _ = vm.execute_script(
-                "<anonymous>",
-                "delete globalThis.SubtleCrypto; delete globalThis.CryptoKey; \
-                 if (globalThis.crypto) delete globalThis.crypto.subtle; \
-                 if (globalThis.Crypto && globalThis.Crypto.prototype) delete globalThis.Crypto.prototype.subtle;",
-            );
+            vm.with_scope(|scope| {
+                let g = scope.get_current_context().global(scope);
+                let del = |s: &mut v8::PinScope<'_, '_>, obj: v8::Local<v8::Object>, name: &str| {
+                    if let Some(k) = v8::String::new(s, name) {
+                        let _ = obj.delete(s, k.into());
+                    }
+                };
+                del(scope, g, "SubtleCrypto");
+                del(scope, g, "CryptoKey");
+                if let Some(crypto) = v8::String::new(scope, "crypto")
+                    .and_then(|k| g.get(scope, k.into()))
+                    .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+                {
+                    del(scope, crypto, "subtle");
+                }
+                if let Some(proto) = v8::String::new(scope, "Crypto")
+                    .and_then(|k| g.get(scope, k.into()))
+                    .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|c| {
+                        v8::String::new(scope, "prototype")
+                            .and_then(|k| c.get(scope, k.into()))
+                            .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+                    })
+                {
+                    del(scope, proto, "subtle");
+                }
+            });
         }
         if env.navigator_lang.is_some() || env.timezone.is_some() || env.locale.is_some() {
             let env_js = build_env_override_script(
@@ -1078,7 +1095,8 @@ fn run_dedicated_worker_thread(
         let _heap_guard = install_worker_heap_guard(&mut vm, isolate_handle.clone());
         let mut runtime = SerializedDropRuntime::new(vm);
         let mut profiler_running = false;
-        if WORKER_CPU_PROFILER_ACTIVE.load(Ordering::SeqCst) && start_worker_v8_profiler(&mut runtime)
+        if WORKER_CPU_PROFILER_ACTIVE.load(Ordering::SeqCst)
+            && start_worker_v8_profiler(&mut runtime)
         {
             profiler_running = true;
             ACTIVE_PROFILED_WORKERS.fetch_add(1, Ordering::SeqCst);
@@ -1256,121 +1274,116 @@ fn run_dedicated_worker_thread(
         let mut notified: Pin<Box<tokio::sync::futures::Notified<'_>>> =
             Box::pin(worker_notify.notified());
 
-        std::future::poll_fn(|cx| {
-            loop {
-                if ctrl.terminated.load(Ordering::SeqCst) || ctrl.closing.load(Ordering::SeqCst) {
-                    return Poll::Ready(());
-                }
+        std::future::poll_fn(|cx| loop {
+            if ctrl.terminated.load(Ordering::SeqCst) || ctrl.closing.load(Ordering::SeqCst) {
+                return Poll::Ready(());
+            }
 
-                while matches!(notified.as_mut().poll(cx), Poll::Ready(())) {
-                    notified.set(worker_notify.notified());
-                }
+            while matches!(notified.as_mut().poll(cx), Poll::Ready(())) {
+                notified.set(worker_notify.notified());
+            }
 
-                let mut did_inbound = false;
-                while let Ok(cmd) = cmd_rx.try_recv() {
-                    if !matches!(cmd, WorkerInboundCmd::Terminate) {
-                        let cmd_bytes = cmd.approx_bytes();
-                        ctrl.worker_busy.store(true, Ordering::SeqCst);
-                        ctrl.pending_cmds.fetch_sub(1, Ordering::SeqCst);
-                        diting_webidl::worker_bridge::release_bytes(
-                            &ctrl.inbound_bytes,
-                            cmd_bytes,
-                        );
+            let mut did_inbound = false;
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                if !matches!(cmd, WorkerInboundCmd::Terminate) {
+                    let cmd_bytes = cmd.approx_bytes();
+                    ctrl.worker_busy.store(true, Ordering::SeqCst);
+                    ctrl.pending_cmds.fetch_sub(1, Ordering::SeqCst);
+                    diting_webidl::worker_bridge::release_bytes(&ctrl.inbound_bytes, cmd_bytes);
+                }
+                match cmd {
+                    WorkerInboundCmd::Terminate => {
+                        return Poll::Ready(());
                     }
-                    match cmd {
-                        WorkerInboundCmd::Terminate => {
+                    WorkerInboundCmd::PostMessage(payload) => {
+                        if ctrl.terminated.load(Ordering::SeqCst)
+                            || ctrl.closing.load(Ordering::SeqCst)
+                        {
                             return Poll::Ready(());
                         }
-                        WorkerInboundCmd::PostMessage(payload) => {
-                            if ctrl.terminated.load(Ordering::SeqCst)
-                                || ctrl.closing.load(Ordering::SeqCst)
-                            {
-                                return Poll::Ready(());
-                            }
-                            did_inbound = true;
-                            active_js.store(true, Ordering::SeqCst);
-                            runtime.with_scope(|scope| {
-                                dispatch_dedicated_worker_inbound_message(scope, payload);
-                            });
-                            active_js.store(false, Ordering::SeqCst);
-                            if cdp_terminated.swap(false, Ordering::SeqCst) {
-                                runtime.revive();
-                            }
+                        did_inbound = true;
+                        active_js.store(true, Ordering::SeqCst);
+                        runtime.with_scope(|scope| {
+                            dispatch_dedicated_worker_inbound_message(scope, payload);
+                        });
+                        active_js.store(false, Ordering::SeqCst);
+                        if cdp_terminated.swap(false, Ordering::SeqCst) {
+                            runtime.revive();
                         }
-                        WorkerInboundCmd::CdpEval {
-                            expr,
-                            is_call,
-                            args_json,
-                            await_promise,
-                            reply,
-                        } => {
-                            did_inbound = true;
-                            active_js.store(true, Ordering::SeqCst);
-                            let eval_res = runtime.with_scope(|scope| {
-                                start_dedicated_worker_cdp_eval(
-                                    scope,
-                                    &expr,
-                                    is_call,
-                                    &args_json,
-                                    await_promise,
-                                )
-                            });
-                            active_js.store(false, Ordering::SeqCst);
-                            if cdp_terminated.swap(false, Ordering::SeqCst) {
-                                runtime.revive();
-                            }
-                            match eval_res {
-                                Ok(Ok(json_str)) => reply(Ok(json_str)),
-                                Ok(Err(promise)) => {
-                                    pending_cdp_evals.push(PendingCdpEval {
-                                        promise,
-                                        reply: Some(reply),
-                                    });
-                                }
-                                Err(err_msg) => reply(Err(err_msg)),
-                            }
+                    }
+                    WorkerInboundCmd::CdpEval {
+                        expr,
+                        is_call,
+                        args_json,
+                        await_promise,
+                        reply,
+                    } => {
+                        did_inbound = true;
+                        active_js.store(true, Ordering::SeqCst);
+                        let eval_res = runtime.with_scope(|scope| {
+                            start_dedicated_worker_cdp_eval(
+                                scope,
+                                &expr,
+                                is_call,
+                                &args_json,
+                                await_promise,
+                            )
+                        });
+                        active_js.store(false, Ordering::SeqCst);
+                        if cdp_terminated.swap(false, Ordering::SeqCst) {
+                            runtime.revive();
                         }
-                        WorkerInboundCmd::UpdateEnv {
-                            navigator_lang,
-                            timezone,
-                            locale,
-                        } => {
-                            let env_js = build_env_override_script(
-                                navigator_lang.as_deref(),
-                                timezone.as_deref(),
-                                locale.as_deref(),
-                            );
-                            let _ = runtime.execute_script("<worker-env>", &env_js);
+                        match eval_res {
+                            Ok(Ok(json_str)) => reply(Ok(json_str)),
+                            Ok(Err(promise)) => {
+                                pending_cdp_evals.push(PendingCdpEval {
+                                    promise,
+                                    reply: Some(reply),
+                                });
+                            }
+                            Err(err_msg) => reply(Err(err_msg)),
                         }
-                        WorkerInboundCmd::SetCpuProfiler {
-                            active,
-                            harvest_reply,
-                        } => {
-                            if active {
-                                if !profiler_running && start_worker_v8_profiler(&mut runtime) {
-                                    profiler_running = true;
-                                    ACTIVE_PROFILED_WORKERS.fetch_add(1, Ordering::SeqCst);
-                                }
-                                if let Some(reply) = harvest_reply {
-                                    reply(None);
-                                }
+                    }
+                    WorkerInboundCmd::UpdateEnv {
+                        navigator_lang,
+                        timezone,
+                        locale,
+                    } => {
+                        let env_js = build_env_override_script(
+                            navigator_lang.as_deref(),
+                            timezone.as_deref(),
+                            locale.as_deref(),
+                        );
+                        let _ = runtime.execute_script("<worker-env>", &env_js);
+                    }
+                    WorkerInboundCmd::SetCpuProfiler {
+                        active,
+                        harvest_reply,
+                    } => {
+                        if active {
+                            if !profiler_running && start_worker_v8_profiler(&mut runtime) {
+                                profiler_running = true;
+                                ACTIVE_PROFILED_WORKERS.fetch_add(1, Ordering::SeqCst);
+                            }
+                            if let Some(reply) = harvest_reply {
+                                reply(None);
+                            }
+                        } else {
+                            let out = if profiler_running {
+                                let res = stop_worker_v8_profiler(&mut runtime);
+                                profiler_running = false;
+                                dec_active_profiled_workers();
+                                res
                             } else {
-                                let out = if profiler_running {
-                                    let res = stop_worker_v8_profiler(&mut runtime);
-                                    profiler_running = false;
-                                    dec_active_profiled_workers();
-                                    res
-                                } else {
-                                    None
-                                };
-                                match harvest_reply {
-                                    Some(reply) => reply(out),
-                                    None => {
-                                        if let Some(p_json) = out {
-                                            if let Ok(mut h) = HARVESTED_WORKER_PROFILES.lock() {
-                                                if h.len() < MAX_HARVESTED_PROFILES {
-                                                    h.push(p_json);
-                                                }
+                                None
+                            };
+                            match harvest_reply {
+                                Some(reply) => reply(out),
+                                None => {
+                                    if let Some(p_json) = out {
+                                        if let Ok(mut h) = HARVESTED_WORKER_PROFILES.lock() {
+                                            if h.len() < MAX_HARVESTED_PROFILES {
+                                                h.push(p_json);
                                             }
                                         }
                                     }
@@ -1379,57 +1392,60 @@ fn run_dedicated_worker_thread(
                         }
                     }
                 }
+            }
 
-                if ctrl.terminated.load(Ordering::SeqCst) || ctrl.closing.load(Ordering::SeqCst) {
-                    return Poll::Ready(());
-                }
+            if ctrl.terminated.load(Ordering::SeqCst) || ctrl.closing.load(Ordering::SeqCst) {
+                return Poll::Ready(());
+            }
 
-                active_js.store(true, Ordering::SeqCst);
-                let bridged = runtime.with_scope(poll_realm_worker_bridges);
-                let poll_res = runtime.poll_event_loop(cx);
-                active_js.store(false, Ordering::SeqCst);
+            active_js.store(true, Ordering::SeqCst);
+            let bridged = runtime.with_scope(poll_realm_worker_bridges);
+            let poll_res = runtime.poll_event_loop(cx);
+            active_js.store(false, Ordering::SeqCst);
 
-                if cdp_terminated.swap(false, Ordering::SeqCst) {
+            if cdp_terminated.swap(false, Ordering::SeqCst) {
+                runtime.revive();
+                stale_term.store(false, Ordering::SeqCst);
+            }
+
+            check_pending_cdp_evals(&mut runtime, &mut pending_cdp_evals);
+            sup.telemetry_meta.ingest_from_state(
+                &spec.wid,
+                &sup.telemetry,
+                &mut state_rc.borrow_mut(),
+            );
+
+            if ctrl.terminated.load(Ordering::SeqCst) || ctrl.closing.load(Ordering::SeqCst) {
+                return Poll::Ready(());
+            }
+
+            match poll_res {
+                Err(LoopError::Terminated) => {
+                    if ctrl.terminated.load(Ordering::SeqCst) {
+                        return Poll::Ready(());
+                    }
                     runtime.revive();
                     stale_term.store(false, Ordering::SeqCst);
                 }
-
-                check_pending_cdp_evals(&mut runtime, &mut pending_cdp_evals);
-                sup.telemetry_meta
-                    .ingest_from_state(&spec.wid, &sup.telemetry, &mut state_rc.borrow_mut());
-
-                if ctrl.terminated.load(Ordering::SeqCst) || ctrl.closing.load(Ordering::SeqCst) {
-                    return Poll::Ready(());
-                }
-
-                match poll_res {
-                    Err(LoopError::Terminated) => {
-                        if ctrl.terminated.load(Ordering::SeqCst) {
-                            return Poll::Ready(());
-                        }
-                        runtime.revive();
-                        stale_term.store(false, Ordering::SeqCst);
+                Err(_) => {}
+                Ok(activity) => {
+                    if did_inbound || bridged > 0 || activity.delivered {
+                        continue;
                     }
-                    Err(_) => {}
-                    Ok(activity) => {
-                        if did_inbound || bridged > 0 || activity.delivered {
-                            continue;
+                    let quiescent = pending_cdp_evals.is_empty()
+                        && (activity.idle() || is_worker_turn_quiescent(&mut runtime));
+                    if quiescent {
+                        let was_busy = ctrl.worker_busy.swap(false, Ordering::SeqCst);
+                        if was_busy {
+                            sup.parent_notify.notify_one();
                         }
-                        let quiescent = pending_cdp_evals.is_empty()
-                            && (activity.idle() || is_worker_turn_quiescent(&mut runtime));
-                        if quiescent {
-                            let was_busy = ctrl.worker_busy.swap(false, Ordering::SeqCst);
-                            if was_busy {
-                                sup.parent_notify.notify_one();
-                            }
-                        } else {
-                            ctrl.worker_busy.store(true, Ordering::SeqCst);
-                        }
+                    } else {
+                        ctrl.worker_busy.store(true, Ordering::SeqCst);
                     }
                 }
-
-                return Poll::Pending;
             }
+
+            return Poll::Pending;
         })
         .await;
 
