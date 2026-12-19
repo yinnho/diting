@@ -12,6 +12,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+pub use diting_webidl::dom_host::DomNavActivation as NavActivation;
+
 struct Facts {
     url: String,
     title: String,
@@ -31,8 +33,8 @@ struct Facts {
     content_type: String,
     history_pos: i32,
     history_total: i32,
-    nav_activation: String,
-    history_urls: String,
+    nav_activation: Option<NavActivation>,
+    history_urls: Vec<String>,
 }
 
 /// Document identity shared by the page and the committed realm.
@@ -55,8 +57,8 @@ impl Document {
                 content_type: String::new(),
                 history_pos: 0,
                 history_total: 1,
-                nav_activation: String::new(),
-                history_urls: String::new(),
+                nav_activation: None,
+                history_urls: Vec::new(),
             }),
         })
     }
@@ -123,19 +125,19 @@ impl Document {
         facts.history_total = total;
     }
 
-    pub fn nav_activation(&self) -> String {
+    pub fn nav_activation(&self) -> Option<NavActivation> {
         self.facts.borrow().nav_activation.clone()
     }
 
-    pub fn set_nav_activation(&self, json: &str) {
-        self.facts.borrow_mut().nav_activation = json.to_string();
+    pub fn set_nav_activation(&self, act: Option<NavActivation>) {
+        self.facts.borrow_mut().nav_activation = act;
     }
 
-    pub fn history_urls(&self) -> String {
+    pub fn history_urls(&self) -> Vec<String> {
         self.facts.borrow().history_urls.clone()
     }
 
-    pub fn set_history_urls(&self, json: &str) {
-        self.facts.borrow_mut().history_urls = json.to_string();
+    pub fn set_history_urls(&self, urls: Vec<String>) {
+        self.facts.borrow_mut().history_urls = urls;
     }
 }

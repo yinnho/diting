@@ -255,11 +255,8 @@ webidl_cb!(pub(super) fn cb_el_scroll_pos_get(scope, global, args, mut rv) {
         nid.int32_value(scope)
             .and_then(|ni| {
                 crate::dom_host::with_dom_host(scope, |h| {
-                    if is_x {
-                        h.scroll_x(ni, is_main_vp)
-                    } else {
-                        h.scroll_y(ni, is_main_vp)
-                    }
+                    let (x, y) = h.scroll_pos(ni, is_main_vp);
+                    if is_x { x } else { y }
                 })
             })
             .filter(|n| n.is_finite())

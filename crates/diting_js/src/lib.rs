@@ -16,7 +16,7 @@ pub use diting_css::{media_query_applies_with, CssMediaType, MediaOverrides};
 pub use diting_runtime::inspector::{InspectorCommand, NotificationSink};
 pub use diting_runtime::vm::LifecycleTarget;
 pub use diting_runtime::ModuleId;
-pub use document::Document;
+pub use document::{Document, NavActivation};
 pub use import_map::ImportMap;
 pub use layout_policy::LayoutPolicy;
 pub use runtime::{

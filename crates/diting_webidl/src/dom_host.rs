@@ -271,6 +271,44 @@ pub struct DomDetachedHtmlResult {
     pub quirks: bool,
 }
 
+/// Typed `NavigationActivation` payload passed from the host navigation commit
+/// to the new realm without JSON serialization.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DomNavActivation {
+    pub navigation_type: String,
+    pub from_url: Option<String>,
+    pub from_key: Option<String>,
+    pub from_index: Option<i32>,
+}
+
+/// Fallback box width classification when no full Taffy layout rect exists.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum DomFallbackWidth {
+    #[default]
+    Unknown,
+    Shrink,
+    Block,
+    Explicit(f64),
+}
+
+/// Fallback float alignment & sibling offset when no full Taffy layout rect exists.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum DomFallbackFloat {
+    #[default]
+    None,
+    Left(f64),
+    Right(f64),
+}
+
+/// Combined typed fallback geometry (width classification, float alignment, and
+/// offsetTop estimate) for unlaid-out elements.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DomFallbackBoxGeom {
+    pub width: DomFallbackWidth,
+    pub float_align: DomFallbackFloat,
+    pub offset_top: Option<f64>,
+}
+
 /// Direct Rust-side Layout, Style, Document, Font, and Stylesheet host bridge
 /// installed on each browser realm.
 ///
@@ -280,8 +318,7 @@ pub struct DomDetachedHtmlResult {
 /// [`crate::dom_direct`] and [`crate::dom_core::DomCore`].
 pub trait DomHost {
     // --- Stateful scroll, layout invalidation, & CSP hooks ---
-    fn scroll_x(&self, nid: i32, is_root: bool) -> f64;
-    fn scroll_y(&self, nid: i32, is_root: bool) -> f64;
+    fn scroll_pos(&self, nid: i32, is_root: bool) -> (f64, f64);
     fn set_scroll_axis(&self, nid: i32, is_root: bool, y_axis: bool, val: f64) -> bool;
     fn has_layout_observers(&self) -> bool;
     fn invalidate_layout(&self, connected: bool);
@@ -314,8 +351,8 @@ pub trait DomHost {
     );
     fn sync_script_doc_base(&self, base_url: &str);
     fn history_pos_total(&self) -> (usize, usize);
-    fn history_urls_json(&self) -> String;
-    fn nav_activation_json(&self) -> String;
+    fn history_urls(&self) -> Vec<String>;
+    fn nav_activation(&self) -> Option<DomNavActivation>;
     fn font_validate(&self, id: u64, payload: &str) -> bool;
     fn font_sync(&self, doc_nid: u32, payload: &str);
     fn font_css_rules(&self, doc_nid: u32) -> Vec<DomFontCssRule>;
@@ -324,8 +361,7 @@ pub trait DomHost {
     fn inner_text_style(&self, nid: i32) -> Option<DomInnerTextStyle>;
     fn is_viewport_fixed(&self, nid: i32) -> bool;
     fn is_scroll_container(&self, nid: i32, iframe_vp: &str) -> bool;
-    fn mock_box_width(&self, nid: i32) -> Option<String>;
-    fn mock_offset_top(&self, nid: i32) -> Option<f64>;
+    fn fallback_box_geom(&self, nid: i32, need_offset_top: bool) -> DomFallbackBoxGeom;
     fn iframe_layout_rect(&self, nid: i32, w: f32, h: f32) -> Option<[f64; 4]>;
     fn iframe_local_geom(&self, nid: i32, w: f32, h: f32) -> Option<[f64; 10]>;
     fn iframe_host_geom(&self, nid: i32, parent_vp: &str) -> Option<[f64; 15]>;
@@ -359,8 +395,6 @@ pub trait DomHost {
     fn current_script_nid(&self) -> i32;
 
     // --- Typed CSS custom & registered properties ---
-    fn dom_custom_prop(&self, nid: i32, name: &str) -> String;
-    fn dom_custom_props_all(&self, nid: i32) -> Vec<(String, String)>;
     fn dom_custom_prop_for(&self, nid: i32, arg2: &str, name: &str) -> String;
     fn dom_custom_props_all_for(&self, nid: i32, arg2: &str) -> Vec<(String, String)>;
     fn registered_prop_info(&self, name: &str) -> Option<(String, bool, String)>;

@@ -10,8 +10,7 @@ use super::nav_core_d1j::{
     nav_uuid,
 };
 use super::v8_util::{
-    as_arr, as_fn, as_obj, idx_fn, idx_obj, idx_str, prop_arr, prop_bool, prop_fn, prop_i32,
-    prop_obj, prop_str, set_prop_i32,
+    as_fn, idx_fn, idx_obj, prop_arr, prop_bool, prop_fn, prop_obj, prop_str, set_prop_i32,
 };
 
 /// Returns true if a session-history stack entry should be visible in
@@ -40,35 +39,7 @@ pub(super) fn hist_read_seed_urls(
     scope: &mut v8::PinScope<'_, '_>,
     _global: Local<'_, v8::Object>,
 ) -> Vec<String> {
-    let raw =
-        crate::dom_host::with_dom_host_ref(scope, |h| h.history_urls_json()).unwrap_or_default();
-    if raw.is_empty() {
-        return Vec::new();
-    }
-    v8::tc_scope!(let tc, scope);
-    let raw_v8 = v8_str(tc, &raw);
-    let val = v8::json::parse(tc, raw_v8);
-    let mut out = Vec::new();
-    if let Some(v) = val.filter(|v| !v.is_null_or_undefined()) {
-        let arr_opt = as_arr(v).or_else(|| {
-            v.is_string()
-                .then(|| v.to_string(tc))
-                .flatten()
-                .and_then(|s| v8::json::parse(tc, s))
-                .and_then(as_arr)
-        });
-        if let Some(arr) = arr_opt {
-            for i in 0..arr.length() {
-                let s = idx_str(tc, arr, i).unwrap_or_default();
-                out.push(s);
-            }
-        }
-    }
-    if tc.has_caught() {
-        tc.reset();
-        return Vec::new();
-    }
-    out
+    crate::dom_host::with_dom_host_ref(scope, |h| h.history_urls()).unwrap_or_default()
 }
 
 pub(super) fn hist_dispatch_hashchange_raw(
@@ -174,47 +145,18 @@ pub(super) fn nav_ensure_activation<'s>(
     let mut from_url: Option<String> = None;
     let mut from_key: Option<String> = None;
     let mut from_index: i32 = -1;
-    {
-        let raw = crate::dom_host::with_dom_host_ref(scope, |h| h.nav_activation_json())
-            .unwrap_or_default();
-        v8::tc_scope!(let tc, scope);
-        let parsed_val = (!raw.is_empty())
-            .then(|| {
-                let s = v8_str(tc, &raw);
-                v8::json::parse(tc, s)
-            })
-            .flatten();
-        if let Some(v) = parsed_val.filter(|v| !v.is_null_or_undefined()) {
-            let parsed_opt = as_obj(v).or_else(|| {
-                v.is_string()
-                    .then(|| v.to_string(tc))
-                    .flatten()
-                    .and_then(|s| v8::json::parse(tc, s))
-                    .and_then(as_obj)
-            });
-            if let Some(parsed) = parsed_opt {
-                if let Some(nt) = prop_str(tc, parsed, "navigationType") {
-                    if !nt.is_empty() {
-                        nav_type = nt;
-                    }
-                }
-                if let Some(fu) = prop_str(tc, parsed, "fromUrl") {
-                    if !fu.is_empty() {
-                        from_url = Some(fu);
-                    }
-                }
-                if let Some(fk) = prop_str(tc, parsed, "fromKey") {
-                    if !fk.is_empty() {
-                        from_key = Some(fk);
-                    }
-                }
-                if let Some(fi) = prop_i32(tc, parsed, "fromIndex") {
-                    from_index = fi;
-                }
-            }
+    if let Some(act) = crate::dom_host::with_dom_host_ref(scope, |h| h.nav_activation()).flatten() {
+        if !act.navigation_type.is_empty() {
+            nav_type = act.navigation_type;
         }
-        if tc.has_caught() {
-            tc.reset();
+        if let Some(fu) = act.from_url.filter(|s| !s.is_empty()) {
+            from_url = Some(fu);
+        }
+        if let Some(fk) = act.from_key.filter(|s| !s.is_empty()) {
+            from_key = Some(fk);
+        }
+        if let Some(fi) = act.from_index {
+            from_index = fi;
         }
     }
     let entry_v = nav_current_entry(scope, global, slot, state);

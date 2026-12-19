@@ -111,8 +111,7 @@ pub(super) fn root_scroll_xy(
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
     crate::dom_host::with_dom_host(scope, |h| {
-        let x = h.scroll_x(rnid_i, true);
-        let y = h.scroll_y(rnid_i, true);
+        let (x, y) = h.scroll_pos(rnid_i, true);
         (
             if x.is_nan() { 0.0 } else { x },
             if y.is_nan() { 0.0 } else { y },
@@ -264,19 +263,7 @@ pub(super) fn win_dim(
         .unwrap_or(def)
 }
 
-enum MockBoxWidth {
-    Explicit(f64),
-    Shrink,
-    Block,
-    Unknown,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum MockFloatAlign {
-    None,
-    Left(f64),
-    Right(f64),
-}
+use crate::dom_host::{DomFallbackFloat as MockFloatAlign, DomFallbackWidth as MockBoxWidth};
 
 struct MockBoxInfo {
     width: MockBoxWidth,
@@ -288,7 +275,8 @@ fn query_mock_offset_top(
     el: Local<'_, v8::Object>,
 ) -> Option<f64> {
     let nid = nid_i32(scope, el)?;
-    crate::dom_host::with_dom_host_ref(scope, |h| h.mock_offset_top(nid)).flatten()
+    crate::dom_host::with_dom_host_ref(scope, |h| h.fallback_box_geom(nid, true).offset_top)
+        .flatten()
 }
 
 fn query_mock_box_info(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> MockBoxInfo {
@@ -299,38 +287,14 @@ fn query_mock_box_info(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Objec
     let Some(nid) = nid_i32(scope, el) else {
         return unknown;
     };
-    let Some(raw) = crate::dom_host::with_dom_host_ref(scope, |h| h.mock_box_width(nid)).flatten()
+    let Some(geom) = crate::dom_host::with_dom_host_ref(scope, |h| h.fallback_box_geom(nid, false))
     else {
         return unknown;
     };
-    let raw_s = raw.as_str();
-    let (base, float_align) = if let Some((b, rest)) = raw_s.rsplit_once(":fl") {
-        let off = rest
-            .strip_prefix('+')
-            .and_then(|n| n.parse::<f64>().ok())
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or(0.0);
-        (b, MockFloatAlign::Left(off))
-    } else if let Some((b, rest)) = raw_s.rsplit_once(":fr") {
-        let off = rest
-            .strip_prefix('+')
-            .and_then(|n| n.parse::<f64>().ok())
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or(0.0);
-        (b, MockFloatAlign::Right(off))
-    } else {
-        (raw_s, MockFloatAlign::None)
-    };
-    let width = match base {
-        "shrink" => MockBoxWidth::Shrink,
-        "block" => MockBoxWidth::Block,
-        "null" => MockBoxWidth::Unknown,
-        num => match num.parse::<f64>() {
-            Ok(px) if px >= 0.0 && px.is_finite() => MockBoxWidth::Explicit(px),
-            _ => MockBoxWidth::Unknown,
-        },
-    };
-    MockBoxInfo { width, float_align }
+    MockBoxInfo {
+        width: geom.width,
+        float_align: geom.float_align,
+    }
 }
 
 fn is_mock_block_container_tag_checked(
@@ -746,7 +710,7 @@ webidl_cb!(fn cb_el_gbcr(scope, args, mut rv) {
     if let Some(nid) = nid_opt {
         if let Some((x, y, w, h)) = crate::dom_host::with_dom_host(scope, |h| {
             let (mut x, mut y, w, bh) = clean_rect4(h.layout_rect(nid)?);
-            let (sx, sy) = (h.scroll_x(0, true), h.scroll_y(0, true));
+            let (sx, sy) = h.scroll_pos(0, true);
             let (sx, sy) = (
                 if sx.is_nan() { 0.0 } else { sx },
                 if sy.is_nan() { 0.0 } else { sy },

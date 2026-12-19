@@ -290,9 +290,9 @@ pub struct Page {
     /// Pushed on every successful navigation; truncated on goBack -> new nav.
     pub history: Vec<String>,
     pub history_index: usize,
-    /// Serialized `NavigationActivation` payload staged by `navigate_single`
+    /// Typed `NavigationActivation` payload staged by `navigate_single`
     /// for the next committed realm (`init_js` consumes it).
-    pub(super) pending_nav_activation: Option<String>,
+    pub(super) pending_nav_activation: Option<diting_js::NavActivation>,
     /// When `Page.resetNavigationHistory` ran, records the JS history stack
     /// length at the time of reset so `sync_virtual_url` doesn't immediately
     /// restore pre-reset entries while the URL has not changed.

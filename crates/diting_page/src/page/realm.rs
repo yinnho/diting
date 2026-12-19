@@ -137,11 +137,9 @@ impl Page {
                 (js_idx + 1, js_idx + 2)
             };
             doc.set_history(pos as i32, total as i32);
-            if let Ok(urls_json) = serde_json::to_string(js_slice) {
-                doc.set_history_urls(&urls_json);
-            }
+            doc.set_history_urls(js_slice.to_vec());
             if let Some(act) = self.pending_nav_activation.take() {
-                doc.set_nav_activation(&act);
+                doc.set_nav_activation(Some(act));
             }
         }
         self.document = doc.clone();

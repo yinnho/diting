@@ -4,8 +4,11 @@
 
 use diting_dom::NodeId;
 use diting_webidl::dom_host::{
-    DomFontCssRule, DomHost, DomInnerTextStyle, DomIoStyleProps, DomResourceTiming,
+    DomFallbackBoxGeom, DomFontCssRule, DomHost, DomInnerTextStyle, DomIoStyleProps,
+    DomNavActivation, DomResourceTiming,
 };
+#[cfg(feature = "screenshot")]
+use diting_webidl::dom_host::{DomFallbackFloat, DomFallbackWidth};
 
 use super::SharedState;
 
@@ -46,12 +49,11 @@ impl JsDomHost {
 }
 
 impl DomHost for JsDomHost {
-    fn scroll_x(&self, nid: i32, is_root: bool) -> f64 {
-        super::dom::get_scroll_axis_shared(&self.shared, nid, is_root, false)
-    }
-
-    fn scroll_y(&self, nid: i32, is_root: bool) -> f64 {
-        super::dom::get_scroll_axis_shared(&self.shared, nid, is_root, true)
+    fn scroll_pos(&self, nid: i32, is_root: bool) -> (f64, f64) {
+        (
+            super::dom::get_scroll_axis_shared(&self.shared, nid, is_root, false),
+            super::dom::get_scroll_axis_shared(&self.shared, nid, is_root, true),
+        )
     }
 
     fn set_scroll_axis(&self, nid: i32, is_root: bool, y_axis: bool, val: f64) -> bool {
@@ -207,11 +209,11 @@ impl DomHost for JsDomHost {
         )
     }
 
-    fn history_urls_json(&self) -> String {
+    fn history_urls(&self) -> Vec<String> {
         self.shared.borrow().document.history_urls()
     }
 
-    fn nav_activation_json(&self) -> String {
+    fn nav_activation(&self) -> Option<DomNavActivation> {
         self.shared.borrow().document.nav_activation()
     }
 
@@ -292,37 +294,65 @@ impl DomHost for JsDomHost {
         }
     }
 
-    fn mock_box_width(&self, nid: i32) -> Option<String> {
+    fn fallback_box_geom(&self, nid: i32, need_offset_top: bool) -> DomFallbackBoxGeom {
         #[cfg(feature = "screenshot")]
         {
-            self.with_nid_or(nid, None, |gs, dom, id| {
-                let s = super::mock_box::mock_box_width_hint(gs, dom, id);
-                (s != "null" && !s.is_empty()).then_some(s)
+            self.with_nid_or(nid, DomFallbackBoxGeom::default(), |gs, dom, id| {
+                if need_offset_top {
+                    let s = super::mock_box::mock_offset_top(gs, dom, id);
+                    let offset_top = s
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .map(f64::round);
+                    return DomFallbackBoxGeom {
+                        offset_top,
+                        ..Default::default()
+                    };
+                }
+                let raw = super::mock_box::mock_box_width_hint(gs, dom, id);
+                if raw == "null" || raw.is_empty() {
+                    return DomFallbackBoxGeom::default();
+                }
+                let raw_s = raw.as_str();
+                let (base, float_align) = if let Some((b, rest)) = raw_s.rsplit_once(":fl") {
+                    let off = rest
+                        .strip_prefix('+')
+                        .and_then(|n| n.parse::<f64>().ok())
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .unwrap_or(0.0);
+                    (b, DomFallbackFloat::Left(off))
+                } else if let Some((b, rest)) = raw_s.rsplit_once(":fr") {
+                    let off = rest
+                        .strip_prefix('+')
+                        .and_then(|n| n.parse::<f64>().ok())
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .unwrap_or(0.0);
+                    (b, DomFallbackFloat::Right(off))
+                } else {
+                    (raw_s, DomFallbackFloat::None)
+                };
+                let width = match base {
+                    "shrink" => DomFallbackWidth::Shrink,
+                    "block" => DomFallbackWidth::Block,
+                    "null" => DomFallbackWidth::Unknown,
+                    num => match num.parse::<f64>() {
+                        Ok(px) if px >= 0.0 && px.is_finite() => DomFallbackWidth::Explicit(px),
+                        _ => DomFallbackWidth::Unknown,
+                    },
+                };
+                DomFallbackBoxGeom {
+                    width,
+                    float_align,
+                    offset_top: None,
+                }
             })
         }
         #[cfg(not(feature = "screenshot"))]
         {
-            let _ = nid;
-            None
-        }
-    }
-
-    fn mock_offset_top(&self, nid: i32) -> Option<f64> {
-        #[cfg(feature = "screenshot")]
-        {
-            self.with_nid_or(nid, None, |gs, dom, id| {
-                let s = super::mock_box::mock_offset_top(gs, dom, id);
-                s.trim()
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|v| v.is_finite())
-                    .map(f64::round)
-            })
-        }
-        #[cfg(not(feature = "screenshot"))]
-        {
-            let _ = nid;
-            None
+            let _ = (nid, need_offset_top);
+            DomFallbackBoxGeom::default()
         }
     }
 
@@ -680,14 +710,6 @@ impl DomHost for JsDomHost {
     }
 
     // --- Typed CSS custom & registered properties ---
-    fn dom_custom_prop(&self, nid: i32, name: &str) -> String {
-        self.dom_custom_prop_for(nid, "", name)
-    }
-
-    fn dom_custom_props_all(&self, nid: i32) -> Vec<(String, String)> {
-        self.dom_custom_props_all_for(nid, "")
-    }
-
     fn dom_custom_prop_for(&self, nid: i32, arg2: &str, name: &str) -> String {
         #[cfg(feature = "screenshot")]
         {

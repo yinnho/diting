@@ -760,12 +760,12 @@ impl Page {
             .as_ref()
             .filter(|prev| prev.origin() == response.url.origin())
             .map(|u| u.to_string());
-        let act_json = serde_json::json!({
-            "navigationType": nav_type,
-            "fromUrl": from_url_str,
-        })
-        .to_string();
-        self.pending_nav_activation = Some(act_json);
+        self.pending_nav_activation = Some(diting_js::NavActivation {
+            navigation_type: nav_type.to_string(),
+            from_url: from_url_str,
+            from_key: None,
+            from_index: None,
+        });
         self.url = Some(response.url.clone());
         self.dom = Some(dom);
         self.commit_navigation_history(method);

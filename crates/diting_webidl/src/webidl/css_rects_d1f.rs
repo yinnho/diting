@@ -434,8 +434,7 @@ fn get_scroll_xy(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>
         .filter(|v| !v.is_null_or_undefined())
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
-    crate::dom_host::with_dom_host_ref(scope, |h| (h.scroll_x(nid, true), h.scroll_y(nid, true)))
-        .unwrap_or((0.0, 0.0))
+    crate::dom_host::with_dom_host_ref(scope, |h| h.scroll_pos(nid, true)).unwrap_or((0.0, 0.0))
 }
 
 fn make_rect<'s>(
