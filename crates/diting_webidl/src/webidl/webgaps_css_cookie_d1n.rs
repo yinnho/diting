@@ -4,12 +4,10 @@
 
 use super::audio_nodes_d1n::def_acc_on;
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::finalize_window::{
-    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set,
-};
+use super::finalize_window::make_native_fn;
 use super::webgaps_core_d1n::install_webgaps_core;
 use super::webgaps_rtc_d1n::install_webgaps_rtc;
-use super::webrtc_media_d1n::{lift_slot, mk_op, read_op_arr};
+use super::webrtc_media_d1n::lift_slot;
 use v8::{Local, PropertyAttribute};
 
 crate::webidl::v8_util::ext_refs!(=>
@@ -19,24 +17,11 @@ crate::webidl::v8_util::ext_refs!(=>
 
 use super::convert::throw_type_error as throw_type_err;
 
-fn new_weak_set<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    let ctor = prop_fn(scope, global, "WeakSet")?;
-    ctor.new_instance(scope, &[])
-}
-
-fn ws_has(
-    scope: &mut v8::PinScope<'_, '_>,
-    ws: Local<'_, v8::Object>,
-    v: Local<'_, v8::Value>,
-) -> bool {
-    if v.is_null_or_undefined() || (!v.is_object() && !v.is_function()) {
-        return false;
-    }
-    call_method(scope, ws, "has", &[v]).is_some_and(|r| r.boolean_value(scope))
-}
+const PRIV_HL_BRAND: &[u8] = b"diting#hl_brand";
+const PRIV_HL_REG_BRAND: &[u8] = b"diting#hl_reg_brand";
+const PRIV_HL_SET: &[u8] = b"diting#hl_set";
+const PRIV_HL_PRIO: &[u8] = b"diting#hl_prio";
+const PRIV_HL_REG_MAP: &[u8] = b"diting#hl_reg_map";
 
 fn is_abstract_range(
     scope: &mut v8::PinScope<'_, '_>,
@@ -66,33 +51,23 @@ fn is_highlight(
     vo.instance_of(scope, hc).unwrap_or(false)
 }
 
-fn hset<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    hls_wm: Local<'_, v8::Object>,
-    obj: Local<'_, v8::Value>,
-) -> Local<'s, v8::Set> {
-    if let Some(s) = wm_get(scope, hls_wm, obj).and_then(as_set) {
+fn hset<'s>(scope: &mut v8::PinScope<'s, '_>, obj: Local<'s, v8::Value>) -> Local<'s, v8::Set> {
+    if let Some(s) = priv_get_val(scope, obj, PRIV_HL_SET).and_then(as_set) {
         return s;
     }
     let s = v8::Set::new(scope);
-    wm_set(scope, hls_wm, obj, s.into());
+    priv_set_val(scope, obj, PRIV_HL_SET, s.into());
     s
 }
 
-fn rmap<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    reg_wm: Local<'_, v8::Object>,
-    obj: Local<'_, v8::Value>,
-) -> Local<'s, v8::Map> {
-    if let Some(m) = wm_get(scope, reg_wm, obj).and_then(as_map) {
+fn rmap<'s>(scope: &mut v8::PinScope<'s, '_>, obj: Local<'s, v8::Value>) -> Local<'s, v8::Map> {
+    if let Some(m) = priv_get_val(scope, obj, PRIV_HL_REG_MAP).and_then(as_map) {
         return m;
     }
     let m = v8::Map::new(scope);
-    wm_set(scope, reg_wm, obj, m.into());
+    priv_set_val(scope, obj, PRIV_HL_REG_MAP, m.into());
     m
 }
-
-// st layout: [0]=RBRAND(WeakSet), [1]=HBRAND(WeakSet), [2]=REGM(WeakMap), [3]=HLS(WeakMap), [4]=HPRIO(WeakMap)
 
 webidl_cb!(fn cb_hl_ctor(scope, args, mut rv) {
     if args.new_target().is_undefined() {
@@ -102,9 +77,6 @@ webidl_cb!(fn cb_hl_ctor(scope, args, mut rv) {
         );
         return;
     }
-    let Some(st) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
     let global = scope.get_current_context().global(scope);
     for i in 0..args.length() {
         if !is_abstract_range(scope, global, args.get(i)) {
@@ -118,11 +90,9 @@ webidl_cb!(fn cb_hl_ctor(scope, args, mut rv) {
             return;
         }
     }
-    let (Some(refl), Some(obj_ctor), Some(hbrand), Some(hls_wm)) = (
+    let (Some(refl), Some(obj_ctor)) = (
         prop_obj(scope, global, "Reflect"),
         get_prop(scope, global, "Object"),
-        idx_obj(scope, st, 1),
-        idx_obj(scope, st, 3),
     ) else {
         return;
     };
@@ -136,8 +106,9 @@ webidl_cb!(fn cb_hl_ctor(scope, args, mut rv) {
     .and_then(as_obj) else {
         return;
     };
-    let _ = call_method(scope, hbrand, "add", &[o.into()]);
-    let s = hset(scope, hls_wm, o.into());
+    let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+    priv_set(scope, o, PRIV_HL_BRAND, tv);
+    let s = hset(scope, o.into());
     for i in 0..args.length() {
         let _ = s.add(scope, args.get(i));
     }
@@ -160,9 +131,7 @@ webidl_cb!(fn cb_hl_foreach_step(scope, args) {
 });
 
 webidl_cb!(fn cb_hl_member(scope, args, mut rv) {
-    let Some((st, op)) = read_op_arr(scope, args.data()) else {
-        return;
-    };
+    let op = args.data().int32_value(scope).unwrap_or(-1);
     let arity_meth = match op {
         0 => Some("add"),
         1 => Some("has"),
@@ -175,15 +144,8 @@ webidl_cb!(fn cb_hl_member(scope, args, mut rv) {
             return;
         }
     }
-    let (Some(hbrand), Some(hls_wm), Some(hprio_wm)) = (
-        idx_obj(scope, st, 1),
-        idx_obj(scope, st, 3),
-        idx_obj(scope, st, 4),
-    ) else {
-        return;
-    };
     let this_v: Local<v8::Value> = args.this().into();
-    if !ws_has(scope, hbrand, this_v) {
+    if !priv_has_val(scope, this_v, PRIV_HL_BRAND) {
         throw_type_err(scope, "Illegal invocation");
         return;
     }
@@ -197,7 +159,7 @@ webidl_cb!(fn cb_hl_member(scope, args, mut rv) {
                 );
                 return;
             }
-            let s = hset(scope, hls_wm, this_v);
+            let s = hset(scope, this_v);
             let _ = s.add(scope, args.get(0));
             rv.set(this_v);
         }
@@ -209,7 +171,7 @@ webidl_cb!(fn cb_hl_member(scope, args, mut rv) {
                 );
                 return;
             }
-            let s = hset(scope, hls_wm, this_v);
+            let s = hset(scope, this_v);
             let has = s.has(scope, args.get(0)).unwrap_or(false);
             rv.set(v8::Boolean::new(scope, has).into());
         }
@@ -221,15 +183,15 @@ webidl_cb!(fn cb_hl_member(scope, args, mut rv) {
                 );
                 return;
             }
-            let s = hset(scope, hls_wm, this_v);
+            let s = hset(scope, this_v);
             let del = s.delete(scope, args.get(0)).unwrap_or(false);
             rv.set(v8::Boolean::new(scope, del).into());
         }
         3 => {
-            hset(scope, hls_wm, this_v).clear();
+            hset(scope, this_v).clear();
         }
         4..=6 => {
-            let s = hset(scope, hls_wm, this_v);
+            let s = hset(scope, this_v);
             let mname = match op {
                 4 => "keys",
                 5 => "values",
@@ -240,7 +202,7 @@ webidl_cb!(fn cb_hl_member(scope, args, mut rv) {
             }
         }
         7 => {
-            let s = hset(scope, hls_wm, this_v);
+            let s = hset(scope, this_v);
             let cfg = v8::Array::new(scope, 3);
             cfg.set_index(scope, 0, args.get(0));
             cfg.set_index(scope, 1, args.get(1));
@@ -250,11 +212,11 @@ webidl_cb!(fn cb_hl_member(scope, args, mut rv) {
             }
         }
         8 => {
-            let sz = hset(scope, hls_wm, this_v).size() as u32;
+            let sz = hset(scope, this_v).size() as u32;
             rv.set(v8::Integer::new_from_unsigned(scope, sz).into());
         }
         9 => {
-            let p = wm_get(scope, hprio_wm, this_v)
+            let p = priv_get_val(scope, this_v, PRIV_HL_PRIO)
                 .filter(|v| !v.is_null_or_undefined())
                 .unwrap_or_else(|| v8::Integer::new(scope, 0).into());
             rv.set(p);
@@ -264,7 +226,7 @@ webidl_cb!(fn cb_hl_member(scope, args, mut rv) {
                 return;
             };
             let iv = v8::Integer::new(scope, i);
-            wm_set(scope, hprio_wm, this_v, iv.into());
+            priv_set_val(scope, this_v, PRIV_HL_PRIO, iv.into());
         }
         11 => rv.set(v8_str(scope, "highlight").into()),
         12 => {} // type setter no-op
@@ -287,16 +249,11 @@ webidl_cb!(fn cb_reg_foreach_step(scope, args) {
 });
 
 webidl_cb!(fn cb_reg_member(scope, args, mut rv) {
-    let Some((st, op)) = read_op_arr(scope, args.data()) else {
-        return;
-    };
-    let (Some(rbrand), Some(reg_wm)) = (idx_obj(scope, st, 0), idx_obj(scope, st, 2)) else {
-        return;
-    };
+    let op = args.data().int32_value(scope).unwrap_or(-1);
     let this_v: Local<v8::Value> = args.this().into();
     // Note: in `web_api_gaps.js:560`, `rEntries` doesn't check RBRAND before calling rmap(this).entries(),
     // while `rmeth` and `rSize` DO check RBRAND! Match exact semantics:
-    if op != 9 && !ws_has(scope, rbrand, this_v) {
+    if op != 9 && !priv_has_val(scope, this_v, PRIV_HL_REG_BRAND) {
         throw_type_err(scope, "Illegal invocation");
         return;
     }
@@ -330,7 +287,7 @@ webidl_cb!(fn cb_reg_member(scope, args, mut rv) {
             }
             let ks = args.get(0).to_rust_string_lossy(scope);
             let kv = v8_str(scope, &ks);
-            let m = rmap(scope, reg_wm, this_v);
+            let m = rmap(scope, this_v);
             let _ = m.set(scope, kv.into(), args.get(1));
             rv.set(this_v);
         }
@@ -340,7 +297,7 @@ webidl_cb!(fn cb_reg_member(scope, args, mut rv) {
             }
             let ks = args.get(0).to_rust_string_lossy(scope);
             let kv = v8_str(scope, &ks);
-            let m = rmap(scope, reg_wm, this_v);
+            let m = rmap(scope, this_v);
             if let Some(v) = m.get(scope, kv.into()) {
                 rv.set(v);
             }
@@ -351,7 +308,7 @@ webidl_cb!(fn cb_reg_member(scope, args, mut rv) {
             }
             let ks = args.get(0).to_rust_string_lossy(scope);
             let kv = v8_str(scope, &ks);
-            let m = rmap(scope, reg_wm, this_v);
+            let m = rmap(scope, this_v);
             let has = m.has(scope, kv.into()).unwrap_or(false);
             rv.set(v8::Boolean::new(scope, has).into());
         }
@@ -361,15 +318,15 @@ webidl_cb!(fn cb_reg_member(scope, args, mut rv) {
             }
             let ks = args.get(0).to_rust_string_lossy(scope);
             let kv = v8_str(scope, &ks);
-            let m = rmap(scope, reg_wm, this_v);
+            let m = rmap(scope, this_v);
             let del = m.delete(scope, kv.into()).unwrap_or(false);
             rv.set(v8::Boolean::new(scope, del).into());
         }
         4 => {
-            rmap(scope, reg_wm, this_v).clear();
+            rmap(scope, this_v).clear();
         }
         5 | 6 | 9 => {
-            let m = rmap(scope, reg_wm, this_v);
+            let m = rmap(scope, this_v);
             let mname = match op {
                 5 => "keys",
                 6 => "values",
@@ -383,7 +340,7 @@ webidl_cb!(fn cb_reg_member(scope, args, mut rv) {
             if !req_n(scope, "forEach", 1) {
                 return;
             }
-            let m = rmap(scope, reg_wm, this_v);
+            let m = rmap(scope, this_v);
             let cfg = v8::Array::new(scope, 3);
             cfg.set_index(scope, 0, args.get(0));
             cfg.set_index(scope, 1, args.get(1));
@@ -400,7 +357,7 @@ webidl_cb!(fn cb_reg_member(scope, args, mut rv) {
             rv.set(v8::Array::new(scope, 0).into());
         }
         10 => {
-            let sz = rmap(scope, reg_wm, this_v).size() as u32;
+            let sz = rmap(scope, this_v).size() as u32;
             rv.set(v8::Integer::new_from_unsigned(scope, sz).into());
         }
         _ => {}
@@ -441,8 +398,8 @@ webidl_cb!(fn cb_css_style_val_tostr(scope, args, mut rv) {
 // ---- CookieStore ----
 
 use super::v8_util::{
-    as_arr, as_fn, as_map, as_obj, as_set, idx_fn, idx_obj, promise_resolve, prop_bool, prop_fn,
-    prop_obj, set_prop_str, webidl_cb,
+    as_arr, as_fn, as_map, as_obj, as_set, idx_fn, priv_get_val, priv_has_val, priv_set,
+    priv_set_val, promise_resolve, prop_bool, prop_fn, prop_obj, set_prop_str, webidl_cb,
 };
 
 use super::v8_util::promise_reject;
@@ -801,39 +758,14 @@ fn install_css_highlights_and_cookiestore(
     global: Local<'_, v8::Object>,
 ) {
     if prop_bool(scope, global, "CSS") {
-        if let (
-            Some(rbrand),
-            Some(hbrand),
-            Some(regm),
-            Some(hls),
-            Some(hprio),
-            Some(orig_h),
-            Some(oc),
-            Some(refl),
-        ) = (
-            new_weak_set(scope, global),
-            new_weak_set(scope, global),
-            new_weak_map(scope, global),
-            new_weak_map(scope, global),
-            new_weak_map(scope, global),
+        if let (Some(orig_h), Some(oc), Some(refl)) = (
             prop_obj(scope, global, "Highlight"),
             prop_obj(scope, global, "Object"),
             prop_obj(scope, global, "Reflect"),
         ) {
-            let st = v8::Array::new(scope, 5);
-            st.set_index(scope, 0, rbrand.into());
-            st.set_index(scope, 1, hbrand.into());
-            st.set_index(scope, 2, regm.into());
-            st.set_index(scope, 3, hls.into());
-            st.set_index(scope, 4, hprio.into());
-            let slot = alloc_patch_slot(scope, global, st.into());
-
             if let (Some(hp), Some(w_ctor)) = (
                 prop_obj(scope, orig_h, "prototype"),
-                v8::Function::builder_raw(cb_hl_ctor)
-                    .data(slot)
-                    .length(0)
-                    .build(scope),
+                v8::Function::builder_raw(cb_hl_ctor).length(0).build(scope),
             ) {
                 let nk = v8_str(scope, "name");
                 let nv = v8_str(scope, "Highlight");
@@ -905,7 +837,7 @@ fn install_css_highlights_and_cookiestore(
                     ("entries", 0, 6),
                     ("forEach", 1, 7),
                 ] {
-                    let os = mk_op(scope, global, slot, op);
+                    let os: Local<v8::Value> = v8::Integer::new(scope, op).into();
                     if let Some(f) = make_native_fn(scope, cb_hl_member, name, nreq, Some(os)) {
                         let _ = call_global(scope, global, "_markNative", &[f.into()]);
                         set_prop(scope, hp, name, f.into());
@@ -916,11 +848,11 @@ fn install_css_highlights_and_cookiestore(
                     ("priority", 9, Some(10)),
                     ("type", 11, Some(12)),
                 ] {
-                    let gos = mk_op(scope, global, slot, gop);
+                    let gos: Local<v8::Value> = v8::Integer::new(scope, gop).into();
                     if let Some(gf) = make_native_fn(scope, cb_hl_member, name, 0, Some(gos)) {
                         let _ = call_global(scope, global, "_markNative", &[gf.into()]);
                         let sf = sop.and_then(|so| {
-                            let sos = mk_op(scope, global, slot, so);
+                            let sos: Local<v8::Value> = v8::Integer::new(scope, so).into();
                             let f = make_native_fn(scope, cb_hl_member, name, 1, Some(sos))?;
                             let _ = call_global(scope, global, "_markNative", &[f.into()]);
                             Some(f)
@@ -955,13 +887,13 @@ fn install_css_highlights_and_cookiestore(
                     ("forEach", 1, 7),
                     ("highlightsFromPoint", 2, 8),
                 ] {
-                    let os = mk_op(scope, global, slot, op);
+                    let os: Local<v8::Value> = v8::Integer::new(scope, op).into();
                     if let Some(f) = make_native_fn(scope, cb_reg_member, name, nreq, Some(os)) {
                         let _ = call_global(scope, global, "_markNative", &[f.into()]);
                         set_prop(scope, rp, name, f.into());
                     }
                 }
-                let eos = mk_op(scope, global, slot, 9);
+                let eos: Local<v8::Value> = v8::Integer::new(scope, 9).into();
                 if let Some(ef) = make_native_fn(scope, cb_reg_member, "entries", 0, Some(eos)) {
                     let _ = call_global(scope, global, "_markNative", &[ef.into()]);
                     set_prop(scope, rp, "entries", ef.into());
@@ -973,7 +905,7 @@ fn install_css_highlights_and_cookiestore(
                         PropertyAttribute::DONT_ENUM,
                     );
                 }
-                let sos = mk_op(scope, global, slot, 10);
+                let sos: Local<v8::Value> = v8::Integer::new(scope, 10).into();
                 if let Some(gf) = make_native_fn(scope, cb_reg_member, "size", 0, Some(sos)) {
                     let _ = call_global(scope, global, "_markNative", &[gf.into()]);
                     def_acc_on(scope, global, rp, "size", gf, None);
@@ -983,8 +915,9 @@ fn install_css_highlights_and_cookiestore(
                     prop_obj(scope, global, "CSS"),
                     call_method(scope, oc, "create", &[rp.into()]).and_then(as_obj),
                 ) {
-                    let _ = call_method(scope, rbrand, "add", &[reg_inst.into()]);
-                    let _ = rmap(scope, regm, reg_inst.into());
+                    let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+                    priv_set(scope, reg_inst, PRIV_HL_REG_BRAND, tv);
+                    let _ = rmap(scope, reg_inst.into());
                     set_prop(scope, css, "highlights", reg_inst.into());
                     if let Some(wp) = prop_obj(scope, global, "Worklet")
                         .and_then(|c| get_prop(scope, c, "prototype"))

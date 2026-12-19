@@ -15,8 +15,7 @@ use super::computed_style_d1q::{
 use super::computed_style_norm_d1q::{cb_cs_px_set, cb_cs_readonly_throw, parse_canonical_uint};
 use super::computed_style_tables_d1q::COMPUTED_PROPS_KEBAB;
 use super::crypto_keys_d1p::{set_bool, set_str};
-use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{make_native_fn, new_weak_map, RawCb};
+use super::finalize_window::{make_native_fn, RawCb};
 use super::v8_util::{as_arr, as_obj, as_set, idx_obj, prop_obj, prop_u32, webidl_cb};
 
 pub(super) fn collect_custom_props(
@@ -426,15 +425,6 @@ webidl_cb!(pub(super) fn cb_get_computed_style(scope, args, mut rv) {
 });
 
 pub fn install_computed_style(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let st = v8::Array::new(scope, 2);
-    if let Some(wm0) = new_weak_map(scope, global) {
-        st.set_index(scope, 0, wm0.into());
-    }
-    if let Some(wm1) = new_weak_map(scope, global) {
-        st.set_index(scope, 1, wm1.into());
-    }
-    install_hidden_val(scope, global, "__diting_cs_st", st.into());
-
     if let Some(fn_v) = make_native_fn(scope, cb_get_computed_style, "getComputedStyle", 1, None) {
         set_prop(scope, global, "getComputedStyle", fn_v.into());
     }

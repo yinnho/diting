@@ -6,9 +6,7 @@
 
 use super::convert::{fail, illegal_invocation as illegal};
 use super::finalize::{obj_helpers, ObjHelpers};
-use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, wm_get, wm_set,
-};
+use super::finalize_window::{alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot};
 use super::value_families::{build_iface, build_sub_iface, define_method_on, seal_iface};
 use v8::{Local, Name, PropertyAttribute};
 
@@ -25,15 +23,18 @@ crate::webidl::v8_util::ext_refs!(=>
 
 // sctx layout (stored in globalThis.__diting_patch_slots):
 //   [0] css_val_proto (Object with constructor.name='CSSStyleValue' + toString)
-//   [1] val_slots (WeakMap: cssVal -> string)
-//   [2] inst_data (WeakMap: mapObj -> { el, map: Map })
-//   [3] attr_cache (WeakMap: el -> StylePropertyMap)
-//   [4] comp_cache (WeakMap: el -> StylePropertyMapReadOnly)
-//   [5] ro_proto (StylePropertyMapReadOnly.prototype)
-//   [6] mp_proto (StylePropertyMap.prototype)
+//   [1] ro_proto (StylePropertyMapReadOnly.prototype)
+//   [2] mp_proto (StylePropertyMap.prototype)
+//
+// Per-object private slots (v8::Private, zero JS WeakMap):
+//   "diting#css_val"  -> string on CSSStyleValue
+//   "diting#sm_data"  -> { el, map, computed } on StylePropertyMap*
+//   "diting#sm_attr"  -> cached StylePropertyMap on Element
+//   "diting#sm_comp"  -> cached StylePropertyMapReadOnly on Element
 
 use super::v8_util::{
-    as_arr, as_fn, as_map, as_obj, ctx_obj, idx_arr, idx_i32, idx_str_lossy, istr, webidl_cb,
+    as_arr, as_fn, as_map, as_obj, ctx_obj, idx_str_lossy, istr, priv_get, priv_get_val_obj,
+    priv_set, webidl_cb,
 };
 
 use super::v8_util::object_create;
@@ -199,9 +200,8 @@ fn mk_typed_val<'s>(
         }
     }
     let proto = ctx_obj(scope, sctx, 0)?;
-    let val_slots = ctx_obj(scope, sctx, 1)?;
     let obj = object_create(scope, proto)?;
-    wm_set(scope, val_slots, obj.into(), s);
+    priv_set(scope, obj, b"diting#css_val", s);
     Some(obj.into())
 }
 
@@ -257,11 +257,9 @@ fn get_computed_prop<'s>(
 
 fn get_inst_data<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    sctx: Local<v8::Array>,
-    this: Local<v8::Value>,
+    this: Local<'s, v8::Value>,
 ) -> Option<(Option<Local<'s, v8::Object>>, Local<'s, v8::Map>, bool)> {
-    let inst_wm = ctx_obj(scope, sctx, 2)?;
-    let d = wm_get(scope, inst_wm, this).and_then(as_obj);
+    let d = priv_get_val_obj(scope, this, b"diting#sm_data");
     let Some(d) = d else {
         illegal(scope);
         return None;
@@ -341,13 +339,10 @@ fn parse_decls<'s>(scope: &mut v8::PinScope<'s, '_>, text: &str) -> Local<'s, v8
 pub(crate) fn stylemap_for_element<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     sctx: Local<v8::Array>,
-    el: Local<v8::Object>,
+    el: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Value>> {
-    let attr_cache = ctx_obj(scope, sctx, 3)?;
-    if let Some(m) = wm_get(scope, attr_cache, el.into()) {
-        if !m.is_undefined() {
-            return Some(m);
-        }
+    if let Some(m) = priv_get(scope, el, b"diting#sm_attr") {
+        return Some(m);
     }
     let gk = istr(scope, b"getAttribute");
     let style_text = el
@@ -366,33 +361,29 @@ pub(crate) fn stylemap_for_element<'s>(
         })
         .unwrap_or_default();
     let map = parse_decls(scope, &style_text);
-    let mp_proto = ctx_obj(scope, sctx, 6)?;
+    let mp_proto = ctx_obj(scope, sctx, 2)?;
     let m = object_create(scope, mp_proto)?;
     let slot = v8::Object::new(scope);
     let ek = istr(scope, b"el");
     let mk = istr(scope, b"map");
     slot.set(scope, ek.into(), el.into());
     slot.set(scope, mk.into(), map.into());
-    let inst_wm = ctx_obj(scope, sctx, 2)?;
-    wm_set(scope, inst_wm, m.into(), slot.into());
-    wm_set(scope, attr_cache, el.into(), m.into());
+    priv_set(scope, m, b"diting#sm_data", slot.into());
+    priv_set(scope, el, b"diting#sm_attr", m.into());
     Some(m.into())
 }
 
 pub(crate) fn stylemap_computed_for<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     sctx: Local<v8::Array>,
-    el: Local<v8::Object>,
+    el: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Value>> {
-    let comp_cache = ctx_obj(scope, sctx, 4)?;
-    if let Some(m) = wm_get(scope, comp_cache, el.into()) {
-        if !m.is_undefined() {
-            return Some(m);
-        }
+    if let Some(m) = priv_get(scope, el, b"diting#sm_comp") {
+        return Some(m);
     }
     let map = v8::Map::new(scope);
     fill_computed_map(scope, el, map);
-    let ro_proto = ctx_obj(scope, sctx, 5)?;
+    let ro_proto = ctx_obj(scope, sctx, 1)?;
     let m = object_create(scope, ro_proto)?;
     let slot = v8::Object::new(scope);
     let ek = istr(scope, b"el");
@@ -402,9 +393,8 @@ pub(crate) fn stylemap_computed_for<'s>(
     slot.set(scope, ek.into(), el.into());
     slot.set(scope, mk.into(), map.into());
     slot.set(scope, ck.into(), tv.into());
-    let inst_wm = ctx_obj(scope, sctx, 2)?;
-    wm_set(scope, inst_wm, m.into(), slot.into());
-    wm_set(scope, comp_cache, el.into(), m.into());
+    priv_set(scope, m, b"diting#sm_data", slot.into());
+    priv_set(scope, el, b"diting#sm_comp", m.into());
     Some(m.into())
 }
 
@@ -413,24 +403,15 @@ pub(crate) fn stylemap_computed_for<'s>(
 // ---------------------------------------------------------------------------
 
 webidl_cb!(fn cb_css_val_to_string(scope, args, mut rv) {
-    let Some(sctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let Some(val_slots) = ctx_obj(scope, sctx, 1) else {
-        return;
-    };
-    let v =
-        wm_get(scope, val_slots, args.this().into()).unwrap_or_else(|| v8::undefined(scope).into());
+    let v = priv_get(scope, args.this(), b"diting#css_val")
+        .unwrap_or_else(|| v8::undefined(scope).into());
     if let Some(s) = v.to_string(scope) {
         rv.set(s.into());
     }
 });
 
 webidl_cb!(fn cb_ro_size(scope, args, mut rv) {
-    let Some(sctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let Some((el, map, is_computed)) = get_inst_data(scope, sctx, args.this().into()) else {
+    let Some((el, map, is_computed)) = get_inst_data(scope, args.this().into()) else {
         return;
     };
     if is_computed {
@@ -446,7 +427,7 @@ webidl_cb!(fn cb_ro_get(scope, args, mut rv) {
     let Some(sctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let Some((el, map, is_computed)) = get_inst_data(scope, sctx, args.this().into()) else {
+    let Some((el, map, is_computed)) = get_inst_data(scope, args.this().into()) else {
         return;
     };
     let Some(k) = norm_key(scope, map, args.get(0)) else {
@@ -471,7 +452,7 @@ webidl_cb!(fn cb_ro_get_all(scope, args, mut rv) {
     let Some(sctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let Some((el, map, is_computed)) = get_inst_data(scope, sctx, args.this().into()) else {
+    let Some((el, map, is_computed)) = get_inst_data(scope, args.this().into()) else {
         return;
     };
     let Some(k) = norm_key(scope, map, args.get(0)) else {
@@ -498,10 +479,7 @@ webidl_cb!(fn cb_ro_get_all(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_ro_has(scope, args, mut rv) {
-    let Some(sctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let Some((el, map, is_computed)) = get_inst_data(scope, sctx, args.this().into()) else {
+    let Some((el, map, is_computed)) = get_inst_data(scope, args.this().into()) else {
         return;
     };
     let Some(k) = norm_key(scope, map, args.get(0)) else {
@@ -521,7 +499,7 @@ webidl_cb!(fn cb_ro_entries(scope, args, mut rv) {
     let Some(sctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let Some((el, map, is_computed)) = get_inst_data(scope, sctx, args.this().into()) else {
+    let Some((el, map, is_computed)) = get_inst_data(scope, args.this().into()) else {
         return;
     };
     if is_computed {
@@ -554,7 +532,7 @@ webidl_cb!(fn cb_ro_for_each(scope, args) {
     let Some(sctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let Some((el, map, is_computed)) = get_inst_data(scope, sctx, args.this().into()) else {
+    let Some((el, map, is_computed)) = get_inst_data(scope, args.this().into()) else {
         return;
     };
     if is_computed {
@@ -588,10 +566,7 @@ webidl_cb!(fn cb_ro_for_each(scope, args) {
 });
 
 webidl_cb!(fn cb_ro_keys(scope, args, mut rv) {
-    let Some(sctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let Some((el, map, is_computed)) = get_inst_data(scope, sctx, args.this().into()) else {
+    let Some((el, map, is_computed)) = get_inst_data(scope, args.this().into()) else {
         return;
     };
     if is_computed {
@@ -614,7 +589,7 @@ webidl_cb!(fn cb_ro_values(scope, args, mut rv) {
     let Some(sctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let Some((el, map, is_computed)) = get_inst_data(scope, sctx, args.this().into()) else {
+    let Some((el, map, is_computed)) = get_inst_data(scope, args.this().into()) else {
         return;
     };
     if is_computed {
@@ -641,14 +616,8 @@ webidl_cb!(fn cb_ro_values(scope, args, mut rv) {
 
 // op: 0=append, 1=clear, 2=delete, 3=set
 webidl_cb!(fn cb_mp_mutate(scope, args, mut rv) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let op = idx_i32(scope, pair, 0).unwrap_or(0);
-    let Some(sctx) = idx_arr(scope, pair, 1) else {
-        return;
-    };
-    let Some((el, map, _is_computed)) = get_inst_data(scope, sctx, args.this().into()) else {
+    let op = args.data().int32_value(scope).unwrap_or(0);
+    let Some((el, map, _is_computed)) = get_inst_data(scope, args.this().into()) else {
         return;
     };
     match op {
@@ -678,15 +647,6 @@ webidl_cb!(fn cb_mp_mutate(scope, args, mut rv) {
     }
 });
 
-fn new_weakmap<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    let k = istr(scope, b"WeakMap");
-    let ctor = as_fn(global.get(scope, k.into())?)?;
-    ctor.new_instance(scope, &[])
-}
-
 /// Install `StylePropertyMapReadOnly` and `StylePropertyMap` and return the
 /// shared `sctx` slot array for `htmlelement_api`.
 pub(crate) fn install_stylemap_api<'s>(
@@ -694,7 +654,7 @@ pub(crate) fn install_stylemap_api<'s>(
     global: Local<v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
     let h: ObjHelpers = obj_helpers(scope, global)?;
-    let sctx = v8::Array::new(scope, 7);
+    let sctx = v8::Array::new(scope, 3);
     let sctx_slot = alloc_patch_slot(scope, global, sctx.into());
 
     // Private CSSStyleValue face (constructor.name === 'CSSStyleValue')
@@ -708,8 +668,7 @@ pub(crate) fn install_stylemap_api<'s>(
         css_val_ctor.into(),
         PropertyAttribute::DONT_ENUM,
     );
-    if let Some(ts_fn) = make_native_fn(scope, cb_css_val_to_string, "toString", 0, Some(sctx_slot))
-    {
+    if let Some(ts_fn) = make_native_fn(scope, cb_css_val_to_string, "toString", 0, None) {
         let tk = istr(scope, b"toString");
         let _ = css_val_proto.define_own_property(
             scope,
@@ -718,11 +677,6 @@ pub(crate) fn install_stylemap_api<'s>(
             PropertyAttribute::DONT_ENUM,
         );
     }
-
-    let val_slots = new_weakmap(scope, global)?;
-    let inst_data = new_weakmap(scope, global)?;
-    let attr_cache = new_weakmap(scope, global)?;
-    let comp_cache = new_weakmap(scope, global)?;
 
     let _cb_d_0: v8::Local<v8::Value> =
         super::v8_util::istr(scope, b"StylePropertyMapReadOnly").into();
@@ -746,21 +700,17 @@ pub(crate) fn install_stylemap_api<'s>(
     )?;
 
     sctx.set_index(scope, 0, css_val_proto.into());
-    sctx.set_index(scope, 1, val_slots.into());
-    sctx.set_index(scope, 2, inst_data.into());
-    sctx.set_index(scope, 3, attr_cache.into());
-    sctx.set_index(scope, 4, comp_cache.into());
-    sctx.set_index(scope, 5, ro_proto.into());
-    sctx.set_index(scope, 6, mp_proto.into());
+    sctx.set_index(scope, 1, ro_proto.into());
+    sctx.set_index(scope, 2, mp_proto.into());
 
     // StylePropertyMapReadOnly.prototype: size, get, getAll, has, entries, forEach, keys, values
-    if let Some(g) = make_native_fn(scope, cb_ro_size, "get size", 0, Some(sctx_slot)) {
+    if let Some(g) = make_native_fn(scope, cb_ro_size, "get size", 0, None) {
         let k: Local<Name> = istr(scope, b"size").into();
         define_accessor(scope, &h, ro_proto, k, Some(g), None, true, true);
     }
     define_method_on(scope, ro_proto, "get", 1, cb_ro_get, Some(sctx_slot));
     define_method_on(scope, ro_proto, "getAll", 1, cb_ro_get_all, Some(sctx_slot));
-    define_method_on(scope, ro_proto, "has", 1, cb_ro_has, Some(sctx_slot));
+    define_method_on(scope, ro_proto, "has", 1, cb_ro_has, None);
     define_method_on(
         scope,
         ro_proto,
@@ -777,7 +727,7 @@ pub(crate) fn install_stylemap_api<'s>(
         cb_ro_for_each,
         Some(sctx_slot),
     );
-    define_method_on(scope, ro_proto, "keys", 0, cb_ro_keys, Some(sctx_slot));
+    define_method_on(scope, ro_proto, "keys", 0, cb_ro_keys, None);
     define_method_on(scope, ro_proto, "values", 0, cb_ro_values, Some(sctx_slot));
     let ent_k = istr(scope, b"entries");
     if let Some(ent_fn) = ro_proto.get(scope, ent_k.into()) {
@@ -798,12 +748,8 @@ pub(crate) fn install_stylemap_api<'s>(
         (2, "delete", 1),
         (3, "set", 2),
     ] {
-        let p = v8::Array::new(scope, 2);
         let op_v: Local<v8::Value> = v8::Integer::new(scope, op).into();
-        p.set_index(scope, 0, op_v);
-        p.set_index(scope, 1, sctx.into());
-        let p_slot = alloc_patch_slot(scope, global, p.into());
-        define_method_on(scope, mp_proto, name, len, cb_mp_mutate, Some(p_slot));
+        define_method_on(scope, mp_proto, name, len, cb_mp_mutate, Some(op_v));
     }
     seal_iface(scope, mp_ctor, mp_proto);
 

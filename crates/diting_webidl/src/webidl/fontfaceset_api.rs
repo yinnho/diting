@@ -4,9 +4,7 @@ use super::convert::{
     dom_string, fail, illegal_invocation, new_dom_exception, throw_dom_exception,
 };
 use super::finalize::{get_proto, ObjHelpers};
-use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, wm_get, wm_set,
-};
+use super::finalize_window::{define_accessor, make_native_fn};
 use super::fontface_api::match_css::{
     match_faces_css_fonts_4, parse_font_query, parse_stretch_range, parse_style_range,
     parse_unicode_ranges, parse_weight_range, strip_outer_quotes, validate_ff_desc, FaceCandidate,
@@ -14,55 +12,29 @@ use super::fontface_api::match_css::{
 };
 use super::fontface_api::{
     alloc_face_id, call_sync_ffs, create_promise_resolvers, rejected_illegal, rejected_promise,
-    FF_DEFAULTS,
+    FF_DEFAULTS, PRIV_FF_ST,
 };
 use super::v8_util::{
-    as_arr, as_fn, as_map, as_obj, as_set, idx_arr, idx_i32, idx_obj, istr, webidl_cb,
+    as_arr, as_fn, as_map, as_obj, as_set, idx_arr, idx_i32, idx_obj, istr, priv_get, priv_get_obj,
+    priv_get_val_obj, priv_has_val, priv_set, webidl_cb,
 };
 use super::value_families::{
     build_sub_iface, call_method, define_method_on, object_create, require_args, seal_iface,
 };
 use v8::{Local, Name, PropertyAttribute};
 
+const PRIV_FFS_ST: &[u8] = b"diting#ffs_st";
+const PRIV_DOC_FFS: &[u8] = b"diting#doc_ffs";
+
 // ---------------------------------------------------------------------------
 // FontFaceSet helpers
 // ---------------------------------------------------------------------------
 
-fn read_dual<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    slot_val: Local<'_, v8::Value>,
-) -> Option<(
-    Local<'s, v8::Object>,
-    Local<'s, v8::Object>,
-    Local<'s, v8::Array>,
-)> {
-    let data = read_patch_slot(scope, slot_val).and_then(as_arr)?;
-    let wm = idx_obj(scope, data, 0)?;
-    let face_wm = idx_obj(scope, data, 1)?;
-    let cfg = idx_arr(scope, data, 2)?;
-    Some((wm, face_wm, cfg))
-}
-
-fn cfg_helpers<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    cfg: Local<'_, v8::Array>,
-) -> Option<Local<'s, v8::Object>> {
-    idx_obj(scope, cfg, 1)
-}
-
-fn cfg_ff_proto<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    cfg: Local<'_, v8::Array>,
-) -> Option<Local<'s, v8::Object>> {
-    idx_obj(scope, cfg, 2)
-}
-
 fn ffs_state<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    wm: Local<'_, v8::Object>,
-    this: Local<'_, v8::Object>,
+    this: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    wm_get(scope, wm, this.into()).and_then(as_obj)
+    priv_get_obj(scope, this, PRIV_FFS_ST)
 }
 
 fn ffs_faces_set<'s>(
@@ -88,15 +60,8 @@ fn doc_nid_of_ffs(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Object>) -
         .unwrap_or(0)
 }
 
-fn is_font_face(
-    scope: &mut v8::PinScope<'_, '_>,
-    face_wm: Local<v8::Object>,
-    v: Local<v8::Value>,
-) -> bool {
-    v.is_object()
-        && !v.is_null()
-        && !v.is_function()
-        && wm_get(scope, face_wm, v).is_some_and(|x| !x.is_undefined())
+fn is_font_face(scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Value>) -> bool {
+    v.is_object() && !v.is_null() && !v.is_function() && priv_has_val(scope, v, PRIV_FF_ST)
 }
 
 /// Project live CSS `@font-face` rules for the owning document into `ffs_st.cssList`,
@@ -105,13 +70,8 @@ fn refresh_css_faces(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     ffs_st: Local<'_, v8::Object>,
-    face_wm: Local<'_, v8::Object>,
-    cfg: Local<'_, v8::Array>,
 ) {
-    let Some(helpers) = cfg_helpers(scope, cfg) else {
-        return;
-    };
-    let Some(ffp) = cfg_ff_proto(scope, cfg) else {
+    let Some((_, ffp)) = get_proto(scope, global, "FontFace") else {
         return;
     };
     let doc_nid = doc_nid_of_ffs(scope, ffs_st);
@@ -178,7 +138,7 @@ fn refresh_css_faces(
         } else {
             v8::String::new(scope, &rule.base_url).unwrap().into()
         };
-        let face_id = alloc_face_id(scope, helpers);
+        let face_id = alloc_face_id(scope);
         let owners = v8::Set::new(scope);
         let _ = owners.add(scope, ffs_st.into());
 
@@ -203,7 +163,7 @@ fn refresh_css_faces(
             let ks = v8::String::new(scope, k).unwrap();
             let _ = fst.set(scope, ks.into(), v);
         }
-        wm_set(scope, face_wm, face_obj.into(), fst.into());
+        priv_set(scope, face_obj, PRIV_FF_ST, fst.into());
         let _ = css_map.set(scope, key_v, face_obj.into());
         new_list.set_index(scope, i, face_obj.into());
     }
@@ -228,10 +188,8 @@ fn all_faces_array<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     ffs_st: Local<'_, v8::Object>,
-    face_wm: Local<'_, v8::Object>,
-    cfg: Local<'_, v8::Array>,
 ) -> Local<'s, v8::Array> {
-    refresh_css_faces(scope, global, ffs_st, face_wm, cfg);
+    refresh_css_faces(scope, global, ffs_st);
     let clk = istr(scope, b"cssList");
     let css_arr = ffs_st.get(scope, clk.into()).and_then(as_arr);
     let man_arr = ffs_faces_set(scope, ffs_st).map(|s| s.as_array(scope));
@@ -264,12 +222,10 @@ fn matching_faces<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     ffs_st: Local<'_, v8::Object>,
-    face_wm: Local<'_, v8::Object>,
-    cfg: Local<'_, v8::Array>,
     query: &FontQuery,
     text: &str,
 ) -> Vec<Local<'s, v8::Value>> {
-    let arr = all_faces_array(scope, global, ffs_st, face_wm, cfg);
+    let arr = all_faces_array(scope, global, ffs_st);
     let fk = istr(scope, b"family");
     let dk = istr(scope, b"desc");
     let wk = istr(scope, b"weight");
@@ -284,7 +240,7 @@ fn matching_faces<'s>(
         let Some(f) = arr.get_index(scope, i) else {
             continue;
         };
-        let Some(fst) = wm_get(scope, face_wm, f).and_then(as_obj) else {
+        let Some(fst) = priv_get_val_obj(scope, f, PRIV_FF_ST) else {
             continue;
         };
         let fam_raw = fst
@@ -323,13 +279,7 @@ fn matching_faces<'s>(
 // ---------------------------------------------------------------------------
 
 webidl_cb!(pub(super) fn cb_ffs_ready_get(scope, args, mut rv) {
-    let Some((wm, _, _)) = read_dual(scope, args.data()) else {
-        if let Some(p) = rejected_illegal(scope) {
-            rv.set(p);
-        }
-        return;
-    };
-    let Some(st) = ffs_state(scope, wm, args.this()) else {
+    let Some(st) = ffs_state(scope, args.this()) else {
         if let Some(p) = rejected_illegal(scope) {
             rv.set(p);
         }
@@ -342,20 +292,16 @@ webidl_cb!(pub(super) fn cb_ffs_ready_get(scope, args, mut rv) {
 });
 
 webidl_cb!(pub(super) fn cb_ffs_status_get(scope, args, mut rv) {
-    let Some((wm, face_wm, cfg)) = read_dual(scope, args.data()) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = ffs_state(scope, wm, args.this()) else {
+    let Some(st) = ffs_state(scope, args.this()) else {
         illegal_invocation(scope);
         return;
     };
     let global = scope.get_current_context().global(scope);
-    let arr = all_faces_array(scope, global, st, face_wm, cfg);
+    let arr = all_faces_array(scope, global, st);
     let sk = istr(scope, b"status");
     for i in 0..arr.length() {
         if let Some(f) = arr.get_index(scope, i) {
-            if let Some(fst) = wm_get(scope, face_wm, f).and_then(as_obj) {
+            if let Some(fst) = priv_get_val_obj(scope, f, PRIV_FF_ST) {
                 if fst
                     .get(scope, sk.into())
                     .is_some_and(|v| v.to_rust_string_lossy(scope) == "loading")
@@ -370,25 +316,17 @@ webidl_cb!(pub(super) fn cb_ffs_status_get(scope, args, mut rv) {
 });
 
 webidl_cb!(pub(super) fn cb_ffs_size_get(scope, args, mut rv) {
-    let Some((wm, face_wm, cfg)) = read_dual(scope, args.data()) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = ffs_state(scope, wm, args.this()) else {
+    let Some(st) = ffs_state(scope, args.this()) else {
         illegal_invocation(scope);
         return;
     };
     let global = scope.get_current_context().global(scope);
-    let arr = all_faces_array(scope, global, st, face_wm, cfg);
+    let arr = all_faces_array(scope, global, st);
     rv.set(v8::Integer::new_from_unsigned(scope, arr.length()).into());
 });
 
 webidl_cb!(pub(super) fn cb_ffs_check(scope, args, mut rv) {
-    let Some((wm, face_wm, cfg)) = read_dual(scope, args.data()) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = ffs_state(scope, wm, args.this()) else {
+    let Some(st) = ffs_state(scope, args.this()) else {
         illegal_invocation(scope);
         return;
     };
@@ -417,8 +355,8 @@ webidl_cb!(pub(super) fn cb_ffs_check(scope, args, mut rv) {
     };
     let global = scope.get_current_context().global(scope);
     let sk = istr(scope, b"status");
-    for f in matching_faces(scope, global, st, face_wm, cfg, &query, &text_s) {
-        if let Some(fst) = wm_get(scope, face_wm, f).and_then(as_obj) {
+    for f in matching_faces(scope, global, st, &query, &text_s) {
+        if let Some(fst) = priv_get_val_obj(scope, f, PRIV_FF_ST) {
             if fst
                 .get(scope, sk.into())
                 .is_none_or(|v| v.to_rust_string_lossy(scope) != "loaded")
@@ -494,14 +432,8 @@ webidl_cb!(pub(super) fn cb_ffs_load_return_hit(scope, args, mut rv) {
 });
 
 webidl_cb!(pub(super) fn cb_ffs_load(scope, args, mut rv) {
-    let Some((wm, face_wm, cfg)) = read_dual(scope, args.data()) else {
-        if let Some(p) = rejected_illegal(scope) {
-            rv.set(p);
-        }
-        return;
-    };
     let this = args.this();
-    let Some(st) = ffs_state(scope, wm, this) else {
+    let Some(st) = ffs_state(scope, this) else {
         if let Some(p) = rejected_illegal(scope) {
             rv.set(p);
         }
@@ -553,7 +485,7 @@ webidl_cb!(pub(super) fn cb_ffs_load(scope, args, mut rv) {
         return;
     };
     let global = scope.get_current_context().global(scope);
-    let hit = matching_faces(scope, global, st, face_wm, cfg, &query, &text_s);
+    let hit = matching_faces(scope, global, st, &query, &text_s);
     let hit_len = hit.len();
     let hit_arr = v8::Array::new(scope, hit_len as i32);
     let prom_arr = v8::Array::new(scope, hit_len as i32);
@@ -603,12 +535,8 @@ webidl_cb!(pub(super) fn cb_ffs_load(scope, args, mut rv) {
 });
 
 webidl_cb!(pub(super) fn cb_ffs_add(scope, args, mut rv) {
-    let Some((wm, face_wm, cfg)) = read_dual(scope, args.data()) else {
-        illegal_invocation(scope);
-        return;
-    };
     let this = args.this();
-    let Some(st) = ffs_state(scope, wm, this) else {
+    let Some(st) = ffs_state(scope, this) else {
         illegal_invocation(scope);
         return;
     };
@@ -617,11 +545,11 @@ webidl_cb!(pub(super) fn cb_ffs_add(scope, args, mut rv) {
         return;
     }
     let f = args.get(0);
-    if !is_font_face(scope, face_wm, f) {
+    if !is_font_face(scope, f) {
         fail(scope, "parameter 1 is not of type 'FontFace'.", Some(PRE));
         return;
     }
-    if let Some(fst) = wm_get(scope, face_wm, f).and_then(as_obj) {
+    if let Some(fst) = priv_get_val_obj(scope, f, PRIV_FF_ST) {
         let ckk = istr(scope, b"cssKey");
         if fst
             .get(scope, ckk.into())
@@ -642,18 +570,12 @@ webidl_cb!(pub(super) fn cb_ffs_add(scope, args, mut rv) {
     if let Some(faces) = ffs_faces_set(scope, st) {
         let _ = faces.add(scope, f);
     }
-    if let Some(helpers) = cfg_helpers(scope, cfg) {
-        call_sync_ffs(scope, helpers, st);
-    }
+    call_sync_ffs(scope, st);
     rv.set(this.into());
 });
 
 webidl_cb!(pub(super) fn cb_ffs_clear(scope, args) {
-    let Some((wm, face_wm, cfg)) = read_dual(scope, args.data()) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = ffs_state(scope, wm, args.this()) else {
+    let Some(st) = ffs_state(scope, args.this()) else {
         illegal_invocation(scope);
         return;
     };
@@ -662,7 +584,7 @@ webidl_cb!(pub(super) fn cb_ffs_clear(scope, args) {
         let ok = istr(scope, b"owners");
         for i in 0..arr.length() {
             if let Some(f) = arr.get_index(scope, i) {
-                if let Some(fst) = wm_get(scope, face_wm, f).and_then(as_obj) {
+                if let Some(fst) = priv_get_val_obj(scope, f, PRIV_FF_ST) {
                     if let Some(owners) = fst.get(scope, ok.into()).and_then(as_set) {
                         let _ = owners.delete(scope, st.into());
                     }
@@ -671,17 +593,11 @@ webidl_cb!(pub(super) fn cb_ffs_clear(scope, args) {
         }
         faces.clear();
     }
-    if let Some(helpers) = cfg_helpers(scope, cfg) {
-        call_sync_ffs(scope, helpers, st);
-    }
+    call_sync_ffs(scope, st);
 });
 
 webidl_cb!(pub(super) fn cb_ffs_delete(scope, args, mut rv) {
-    let Some((wm, face_wm, cfg)) = read_dual(scope, args.data()) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = ffs_state(scope, wm, args.this()) else {
+    let Some(st) = ffs_state(scope, args.this()) else {
         illegal_invocation(scope);
         return;
     };
@@ -690,7 +606,7 @@ webidl_cb!(pub(super) fn cb_ffs_delete(scope, args, mut rv) {
         return;
     }
     let f = args.get(0);
-    if !is_font_face(scope, face_wm, f) {
+    if !is_font_face(scope, f) {
         fail(scope, "parameter 1 is not of type 'FontFace'.", Some(PRE));
         return;
     }
@@ -698,30 +614,24 @@ webidl_cb!(pub(super) fn cb_ffs_delete(scope, args, mut rv) {
         .and_then(|faces| faces.delete(scope, f))
         .unwrap_or(false);
     if deleted {
-        if let Some(fst) = wm_get(scope, face_wm, f).and_then(as_obj) {
+        if let Some(fst) = priv_get_val_obj(scope, f, PRIV_FF_ST) {
             let ok = istr(scope, b"owners");
             if let Some(owners) = fst.get(scope, ok.into()).and_then(as_set) {
                 let _ = owners.delete(scope, st.into());
             }
         }
-        if let Some(helpers) = cfg_helpers(scope, cfg) {
-            call_sync_ffs(scope, helpers, st);
-        }
+        call_sync_ffs(scope, st);
     }
     rv.set(v8::Boolean::new(scope, deleted).into());
 });
 
 webidl_cb!(pub(super) fn cb_ffs_entries(scope, args, mut rv) {
-    let Some((wm, face_wm, cfg)) = read_dual(scope, args.data()) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = ffs_state(scope, wm, args.this()) else {
+    let Some(st) = ffs_state(scope, args.this()) else {
         illegal_invocation(scope);
         return;
     };
     let global = scope.get_current_context().global(scope);
-    let arr = all_faces_array(scope, global, st, face_wm, cfg);
+    let arr = all_faces_array(scope, global, st);
     let pairs = v8::Array::new(scope, arr.length() as i32);
     for i in 0..arr.length() {
         if let Some(f) = arr.get_index(scope, i) {
@@ -740,12 +650,8 @@ webidl_cb!(pub(super) fn cb_ffs_entries(scope, args, mut rv) {
 });
 
 webidl_cb!(pub(super) fn cb_ffs_foreach(scope, args) {
-    let Some((wm, face_wm, cfg)) = read_dual(scope, args.data()) else {
-        illegal_invocation(scope);
-        return;
-    };
     let this = args.this();
-    let Some(st) = ffs_state(scope, wm, this) else {
+    let Some(st) = ffs_state(scope, this) else {
         illegal_invocation(scope);
         return;
     };
@@ -763,7 +669,7 @@ webidl_cb!(pub(super) fn cb_ffs_foreach(scope, args) {
     };
     let this_arg = args.get(1);
     let global = scope.get_current_context().global(scope);
-    let arr = all_faces_array(scope, global, st, face_wm, cfg);
+    let arr = all_faces_array(scope, global, st);
     for i in 0..arr.length() {
         if let Some(f) = arr.get_index(scope, i) {
             if cb.call(scope, this_arg, &[f, f, this.into()]).is_none() {
@@ -774,11 +680,7 @@ webidl_cb!(pub(super) fn cb_ffs_foreach(scope, args) {
 });
 
 webidl_cb!(pub(super) fn cb_ffs_has(scope, args, mut rv) {
-    let Some((wm, face_wm, cfg)) = read_dual(scope, args.data()) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = ffs_state(scope, wm, args.this()) else {
+    let Some(st) = ffs_state(scope, args.this()) else {
         illegal_invocation(scope);
         return;
     };
@@ -787,12 +689,12 @@ webidl_cb!(pub(super) fn cb_ffs_has(scope, args, mut rv) {
         return;
     }
     let f = args.get(0);
-    if !is_font_face(scope, face_wm, f) {
+    if !is_font_face(scope, f) {
         fail(scope, "parameter 1 is not of type 'FontFace'.", Some(PRE));
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let arr = all_faces_array(scope, global, st, face_wm, cfg);
+    let arr = all_faces_array(scope, global, st);
     let mut has = false;
     for i in 0..arr.length() {
         if arr.get_index(scope, i).is_some_and(|v| v.strict_equals(f)) {
@@ -804,16 +706,12 @@ webidl_cb!(pub(super) fn cb_ffs_has(scope, args, mut rv) {
 });
 
 webidl_cb!(pub(super) fn cb_ffs_keys(scope, args, mut rv) {
-    let Some((wm, face_wm, cfg)) = read_dual(scope, args.data()) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = ffs_state(scope, wm, args.this()) else {
+    let Some(st) = ffs_state(scope, args.this()) else {
         illegal_invocation(scope);
         return;
     };
     let global = scope.get_current_context().global(scope);
-    let arr = all_faces_array(scope, global, st, face_wm, cfg);
+    let arr = all_faces_array(scope, global, st);
     let sym = v8::Symbol::get_iterator(scope);
     if let Some(it_fn) = arr.get(scope, sym.into()).and_then(as_fn) {
         if let Some(it) = it_fn.call(scope, arr.into(), &[]) {
@@ -823,16 +721,12 @@ webidl_cb!(pub(super) fn cb_ffs_keys(scope, args, mut rv) {
 });
 
 webidl_cb!(pub(super) fn cb_ffs_values(scope, args, mut rv) {
-    let Some((wm, face_wm, cfg)) = read_dual(scope, args.data()) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = ffs_state(scope, wm, args.this()) else {
+    let Some(st) = ffs_state(scope, args.this()) else {
         illegal_invocation(scope);
         return;
     };
     let global = scope.get_current_context().global(scope);
-    let arr = all_faces_array(scope, global, st, face_wm, cfg);
+    let arr = all_faces_array(scope, global, st);
     let sym = v8::Symbol::get_iterator(scope);
     if let Some(it_fn) = arr.get(scope, sym.into()).and_then(as_fn) {
         if let Some(it) = it_fn.call(scope, arr.into(), &[]) {
@@ -842,18 +736,6 @@ webidl_cb!(pub(super) fn cb_ffs_values(scope, args, mut rv) {
 });
 
 webidl_cb!(pub(super) fn cb_doc_fonts_get(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let (Some(fp), Some(state_wm), Some(insts_wm)) = (
-        idx_obj(scope, data, 0),
-        idx_obj(scope, data, 1),
-        idx_obj(scope, data, 2),
-    ) else {
-        illegal_invocation(scope);
-        return;
-    };
     let this = args.this();
     let global = scope.get_current_context().global(scope);
     let is_doc =
@@ -864,12 +746,13 @@ webidl_cb!(pub(super) fn cb_doc_fonts_get(scope, args, mut rv) {
         illegal_invocation(scope);
         return;
     }
-    if let Some(existing) = wm_get(scope, insts_wm, this.into()) {
-        if !existing.is_undefined() {
-            rv.set(existing);
-            return;
-        }
+    if let Some(existing) = priv_get(scope, this, PRIV_DOC_FFS) {
+        rv.set(existing);
+        return;
     }
+    let Some((_, fp)) = get_proto(scope, global, "FontFaceSet") else {
+        return;
+    };
     let Some(o) = object_create(scope, fp) else {
         return;
     };
@@ -896,8 +779,8 @@ webidl_cb!(pub(super) fn cb_doc_fonts_get(scope, args, mut rv) {
         let ks = v8::String::new(scope, k).unwrap();
         let _ = st.set(scope, ks.into(), v);
     }
-    wm_set(scope, state_wm, o.into(), st.into());
-    wm_set(scope, insts_wm, this.into(), o.into());
+    priv_set(scope, o, PRIV_FFS_ST, st.into());
+    priv_set(scope, this, PRIV_DOC_FFS, o.into());
     rv.set(o.into());
 });
 
@@ -905,18 +788,8 @@ pub(super) fn install_fontfaceset(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
     h: &ObjHelpers<'_>,
-    cfg: Local<v8::Array>,
-    face_wm: Local<v8::Object>,
-    state_wm: Local<v8::Object>,
-    insts_wm: Local<v8::Object>,
 ) {
     // --- FontFaceSet ---
-    let dual = v8::Array::new(scope, 3);
-    dual.set_index(scope, 0, state_wm.into());
-    dual.set_index(scope, 1, face_wm.into());
-    dual.set_index(scope, 2, cfg.into());
-    let dual_slot = alloc_patch_slot(scope, global, dual.into());
-
     let _cb_d_0: v8::Local<v8::Value> = super::v8_util::istr(scope, b"FontFaceSet").into();
     if let Some((ctor_obj, fp)) = build_sub_iface(
         scope,
@@ -927,37 +800,35 @@ pub(super) fn install_fontfaceset(
         super::v8_util::cb_illegal_ctor_named,
         Some(_cb_d_0),
     ) {
-        super::v8_util::install_wm_event_handlers(
+        super::v8_util::install_priv_event_handlers(
             scope,
-            global,
             h,
             fp,
-            state_wm,
+            "diting#ffs_st",
             &["loading", "loadingdone", "loadingerror"],
         );
-        if let Some(rg) = make_native_fn(scope, cb_ffs_ready_get, "get ready", 0, Some(dual_slot)) {
+        if let Some(rg) = make_native_fn(scope, cb_ffs_ready_get, "get ready", 0, None) {
             let rk: Local<Name> = istr(scope, b"ready").into();
             define_accessor(scope, h, fp, rk, Some(rg), None, true, true);
         }
-        if let Some(sg) = make_native_fn(scope, cb_ffs_status_get, "get status", 0, Some(dual_slot))
-        {
+        if let Some(sg) = make_native_fn(scope, cb_ffs_status_get, "get status", 0, None) {
             let sk: Local<Name> = istr(scope, b"status").into();
             define_accessor(scope, h, fp, sk, Some(sg), None, true, true);
         }
-        if let Some(zg) = make_native_fn(scope, cb_ffs_size_get, "get size", 0, Some(dual_slot)) {
+        if let Some(zg) = make_native_fn(scope, cb_ffs_size_get, "get size", 0, None) {
             let zk: Local<Name> = istr(scope, b"size").into();
             define_accessor(scope, h, fp, zk, Some(zg), None, true, true);
         }
-        define_method_on(scope, fp, "check", 1, cb_ffs_check, Some(dual_slot));
-        define_method_on(scope, fp, "load", 1, cb_ffs_load, Some(dual_slot));
-        define_method_on(scope, fp, "add", 1, cb_ffs_add, Some(dual_slot));
-        define_method_on(scope, fp, "clear", 0, cb_ffs_clear, Some(dual_slot));
-        define_method_on(scope, fp, "delete", 1, cb_ffs_delete, Some(dual_slot));
-        define_method_on(scope, fp, "entries", 0, cb_ffs_entries, Some(dual_slot));
-        define_method_on(scope, fp, "forEach", 1, cb_ffs_foreach, Some(dual_slot));
-        define_method_on(scope, fp, "has", 1, cb_ffs_has, Some(dual_slot));
-        define_method_on(scope, fp, "keys", 0, cb_ffs_keys, Some(dual_slot));
-        if let Some(vf) = make_native_fn(scope, cb_ffs_values, "values", 0, Some(dual_slot)) {
+        define_method_on(scope, fp, "check", 1, cb_ffs_check, None);
+        define_method_on(scope, fp, "load", 1, cb_ffs_load, None);
+        define_method_on(scope, fp, "add", 1, cb_ffs_add, None);
+        define_method_on(scope, fp, "clear", 0, cb_ffs_clear, None);
+        define_method_on(scope, fp, "delete", 1, cb_ffs_delete, None);
+        define_method_on(scope, fp, "entries", 0, cb_ffs_entries, None);
+        define_method_on(scope, fp, "forEach", 1, cb_ffs_foreach, None);
+        define_method_on(scope, fp, "has", 1, cb_ffs_has, None);
+        define_method_on(scope, fp, "keys", 0, cb_ffs_keys, None);
+        if let Some(vf) = make_native_fn(scope, cb_ffs_values, "values", 0, None) {
             let vk = istr(scope, b"values");
             let _ = fp.define_own_property(scope, vk.into(), vf.into(), PropertyAttribute::NONE);
             let sym: Local<Name> = v8::Symbol::get_iterator(scope).into();
@@ -967,12 +838,7 @@ pub(super) fn install_fontfaceset(
 
         // Document.prototype.fonts
         if let Some((_, doc_proto)) = get_proto(scope, global, "Document") {
-            let trip = v8::Array::new(scope, 3);
-            trip.set_index(scope, 0, fp.into());
-            trip.set_index(scope, 1, state_wm.into());
-            trip.set_index(scope, 2, insts_wm.into());
-            let dslot = alloc_patch_slot(scope, global, trip.into());
-            if let Some(gf) = make_native_fn(scope, cb_doc_fonts_get, "get fonts", 0, Some(dslot)) {
+            if let Some(gf) = make_native_fn(scope, cb_doc_fonts_get, "get fonts", 0, None) {
                 let fk: Local<Name> = istr(scope, b"fonts").into();
                 define_accessor(scope, h, doc_proto, fk, Some(gf), None, true, true);
             }

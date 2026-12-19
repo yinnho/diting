@@ -1,5 +1,5 @@
-//! Phase D1q: Native `Window.getComputedStyle` with element + pseudo `WeakMap` snapshot
-//! caches and `v8::Proxy`-backed `CSSStyleDeclaration` surface.
+//! Phase D1q: Native `Window.getComputedStyle` with per-realm Rust FIFO snapshot
+//! cache (`WebidlRealmState::cs_cache`) and `v8::Proxy`-backed `CSSStyleDeclaration` surface.
 //!
 //! Replaces `computed_style.js`.
 
@@ -26,10 +26,9 @@ use super::computed_style_proxy_d1q::{
     cb_cs_px_own_keys, cb_get_computed_style,
 };
 use super::computed_style_tables_d1q::default_kebab;
-use super::finalize_window::{wm_get, wm_set};
 use super::v8_util::{
-    as_arr, as_fn, as_map, as_obj, idx_arr, idx_obj, idx_str, idx_u32, prop_arr, prop_bool,
-    prop_fn, prop_obj, set_prop_str, webidl_cb,
+    as_arr, as_map, as_obj, idx_obj, idx_str, priv_get, priv_set, prop_bool, prop_fn, prop_obj,
+    set_prop_str, webidl_cb,
 };
 
 crate::webidl::v8_util::ext_refs!(=>
@@ -204,73 +203,153 @@ pub(super) fn is_empty_computed_style(
 }
 
 /// Hard cap on per-realm cached `getComputedStyle` snapshots retained in
-/// `global.__diting_cs_st` (FIFO eviction ring prevents V8 wrapper retention
+/// `WebidlRealmState::cs_cache` (FIFO eviction ring prevents V8 wrapper retention
 /// from accumulating hundreds/thousands of snapshots on long-lived pages).
-const CS_CACHE_CAP: u32 = 64;
+const CS_CACHE_CAP: usize = 64;
 
-fn wm_insert_bounded(
-    scope: &mut v8::PinScope<'_, '_>,
-    st_arr: Local<'_, v8::Array>,
-    wm: Local<'_, v8::Object>,
-    slots: (u32, u32),
-    key: Local<'_, v8::Value>,
-    val: Local<'_, v8::Value>,
-) {
-    let (ring_slot, head_slot) = slots;
-    let ring = match idx_arr(scope, st_arr, ring_slot) {
-        Some(r) => r,
-        None => {
-            let r = v8::Array::new(scope, CS_CACHE_CAP as i32);
-            st_arr.set_index(scope, ring_slot, r.into());
-            r
-        }
-    };
-    let head = idx_u32(scope, st_arr, head_slot).unwrap_or(0) % CS_CACHE_CAP;
-    if let Some(old_key) = ring
-        .get_index(scope, head)
-        .filter(|v| !v.is_null_or_undefined() && !v.strict_equals(key))
-    {
-        let dk = v8::String::new_from_one_byte(scope, b"delete", v8::NewStringType::Internalized)
-            .unwrap();
-        if let Some(dfn) = wm.get(scope, dk.into()).and_then(as_fn) {
-            v8::tc_scope!(let tc, scope);
-            let _ = dfn.call(tc, wm.into(), &[old_key]);
-            if tc.has_caught() {
-                tc.reset();
-            }
+struct CsRing {
+    entries: Vec<(u32, v8::Global<v8::Object>)>,
+    head: usize,
+}
+
+impl CsRing {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            head: 0,
         }
     }
-    ring.set_index(scope, head, key);
-    let next = v8::Integer::new_from_unsigned(scope, (head + 1) % CS_CACHE_CAP);
-    st_arr.set_index(scope, head_slot, next.into());
-    wm_set(scope, wm, key, val);
+
+    fn get(&self, nid: u32) -> Option<&v8::Global<v8::Object>> {
+        self.entries.iter().find(|(k, _)| *k == nid).map(|(_, g)| g)
+    }
+
+    fn insert(&mut self, nid: u32, snap: v8::Global<v8::Object>) {
+        if let Some(slot) = self.entries.iter_mut().find(|(k, _)| *k == nid) {
+            slot.1 = snap;
+            return;
+        }
+        if self.entries.len() < CS_CACHE_CAP {
+            self.entries.push((nid, snap));
+        } else {
+            self.entries[self.head] = (nid, snap);
+            self.head = (self.head + 1) % CS_CACHE_CAP;
+        }
+    }
+
+    fn has(&self, nid: u32) -> bool {
+        self.entries.iter().any(|(k, _)| *k == nid)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.head = 0;
+    }
+}
+
+/// Per-realm bounded FIFO cache for `getComputedStyle` snapshots (owned by
+/// `WebidlRealmState` and cleared on realm teardown before V8 Context disposal).
+pub(crate) struct ComputedStyleCache {
+    elem: CsRing,
+    pseudo: CsRing,
+}
+
+impl ComputedStyleCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            elem: CsRing::new(),
+            pseudo: CsRing::new(),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.elem.clear();
+        self.pseudo.clear();
+    }
+
+    pub(crate) fn has_elem_nid(&self, nid: u32) -> bool {
+        self.elem.has(nid)
+    }
+}
+
+/// Inspect whether the active realm's `getComputedStyle` snapshot cache retains
+/// an entry for element `nid` (used by eviction-cap tests).
+pub fn cs_cache_has_elem_nid(scope: &v8::PinScope<'_, '_>, nid: u32) -> bool {
+    crate::realm_state::realm_from_scope(scope)
+        .is_some_and(|st| st.cs_cache.borrow().has_elem_nid(nid))
 }
 
 pub(super) fn get_snapshot_obj<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     el: Local<'_, v8::Value>,
     pseudo_name: Option<&str>,
 ) -> Local<'s, v8::Object> {
-    if !((!el.is_null() && el.is_object()) || el.is_function()) {
+    let Some(el_obj) = as_obj(el).filter(|_| !el.is_null()) else {
         return new_empty_snapshot(scope);
+    };
+    if let Some(nid) =
+        crate::dom_wrapper::dom_node_nid(scope, el_obj).and_then(|n| u32::try_from(n).ok())
+    {
+        if let Some(realm) = crate::realm_state::realm_from_scope(scope) {
+            if let Some(pn) = pseudo_name {
+                let per_pseudo_opt = realm
+                    .cs_cache
+                    .borrow()
+                    .pseudo
+                    .get(nid)
+                    .map(|g| v8::Local::new(scope, g))
+                    .and_then(as_map);
+                let per_pseudo = match per_pseudo_opt {
+                    Some(m) => m,
+                    None => {
+                        let m = v8::Map::new(scope);
+                        let m_obj: Local<v8::Object> = m.into();
+                        realm
+                            .cs_cache
+                            .borrow_mut()
+                            .pseudo
+                            .insert(nid, v8::Global::new(scope, m_obj));
+                        m
+                    }
+                };
+                let pk = v8_str(scope, pn);
+                if let Some(hit) = per_pseudo
+                    .get(scope, pk.into())
+                    .filter(|v| !v.is_undefined())
+                    .and_then(as_obj)
+                {
+                    return hit;
+                }
+                let snap = new_empty_snapshot(scope);
+                let _ = per_pseudo.set(scope, pk.into(), snap.into());
+                return snap;
+            }
+            if let Some(hit) = realm
+                .cs_cache
+                .borrow()
+                .elem
+                .get(nid)
+                .map(|g| v8::Local::new(scope, g))
+            {
+                return hit;
+            }
+            let snap = new_empty_snapshot(scope);
+            realm
+                .cs_cache
+                .borrow_mut()
+                .elem
+                .insert(nid, v8::Global::new(scope, snap));
+            return snap;
+        }
     }
-    let Some(st) = prop_arr(scope, global, "__diting_cs_st") else {
-        return new_empty_snapshot(scope);
-    };
-    let wm_idx = u32::from(pseudo_name.is_some());
-    let Some(wm) = idx_obj(scope, st, wm_idx) else {
-        return new_empty_snapshot(scope);
-    };
+    // Non-DOM fallback objects (no `nid` or unattached bare Vm): private slot on `el_obj`.
     if let Some(pn) = pseudo_name {
-        let per_pseudo = match wm_get(scope, wm, el)
-            .filter(|v| !v.is_undefined())
-            .and_then(as_map)
-        {
+        let per_pseudo = match priv_get(scope, el_obj, b"diting#cs_psnap").and_then(as_map) {
             Some(m) => m,
             None => {
                 let m = v8::Map::new(scope);
-                wm_insert_bounded(scope, st, wm, (4, 5), el, m.into());
+                priv_set(scope, el_obj, b"diting#cs_psnap", m.into());
                 m
             }
         };
@@ -286,14 +365,11 @@ pub(super) fn get_snapshot_obj<'s>(
         let _ = per_pseudo.set(scope, pk.into(), snap.into());
         return snap;
     }
-    if let Some(hit) = wm_get(scope, wm, el)
-        .filter(|v| !v.is_undefined())
-        .and_then(as_obj)
-    {
+    if let Some(hit) = priv_get(scope, el_obj, b"diting#cs_snap").and_then(as_obj) {
         return hit;
     }
     let snap = new_empty_snapshot(scope);
-    wm_insert_bounded(scope, st, wm, (2, 3), el, snap.into());
+    priv_set(scope, el_obj, b"diting#cs_snap", snap.into());
     snap
 }
 

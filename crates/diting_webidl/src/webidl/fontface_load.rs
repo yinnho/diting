@@ -3,64 +3,45 @@
 
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::convert::new_dom_exception;
-use super::finalize_window::{make_native_fn, wm_get};
-use super::fontface_api::call_font_validate;
+use super::finalize_window::make_native_fn;
+use super::fontface_api::{call_font_validate, PRIV_FF_ST};
 use super::v8_util::{
-    as_arr, as_obj, as_set, idx_arr, idx_i32, idx_obj, idx_str_lossy, idx_u32, istr, prop_f64,
-    prop_fn, prop_obj, webidl_cb,
+    as_arr, as_obj, as_set, idx_arr, idx_i32, idx_obj, idx_str_lossy, idx_u32, istr,
+    priv_get_val_obj, prop_f64, prop_fn, prop_obj, webidl_cb,
 };
 use super::value_families::call_method;
+use std::sync::atomic::{AtomicU64, Ordering};
 use v8::Local;
 
-// `helpers` array stored in `cfg[1]`:
-// [0] seq (i32 counter starting at 1)
-// [1] face_wm (WeakMap<FontFace, state>)
-const H_SEQ: u32 = 0;
-const H_FACE_WM: u32 = 1;
-
 // Async loader state array `ast`:
-// [0] helpers (Array)
-// [1] face (FontFace Object)
-// [2] st (FontFace state Object)
-// [3] sources (Array of [kind, raw])
-// [4] idx (u32 current index)
-// [5] resolved_url (String)
-// [6] sw_resp (Response Object | undefined)
-// [7] sw_b64 (String | undefined)
-const AST_HELPERS: u32 = 0;
-const AST_FACE: u32 = 1;
-const AST_ST: u32 = 2;
-const AST_SOURCES: u32 = 3;
-const AST_IDX: u32 = 4;
-const AST_URL: u32 = 5;
-const AST_SW_RESP: u32 = 6;
-const AST_SW_B64: u32 = 7;
+// [0] face (FontFace Object)
+// [1] st (FontFace state Object)
+// [2] sources (Array of [kind, raw])
+// [3] idx (u32 current index)
+// [4] resolved_url (String)
+// [5] sw_resp (Response Object | undefined)
+// [6] sw_b64 (String | undefined)
+const AST_FACE: u32 = 0;
+const AST_ST: u32 = 1;
+const AST_SOURCES: u32 = 2;
+const AST_IDX: u32 = 3;
+const AST_URL: u32 = 4;
+const AST_SW_RESP: u32 = 5;
+const AST_SW_B64: u32 = 6;
+
+static FALLBACK_FACE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 crate::webidl::v8_util::ext_refs!(pub(super) EXTERNAL_REFS =>
     cb_ff_async_step, cb_ff_hdr_collect,
 );
 
-pub(super) fn new_font_helpers<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    face_wm: Local<'_, v8::Object>,
-) -> Local<'s, v8::Object> {
-    let arr = v8::Array::new(scope, 2);
-    arr.set_index(scope, H_SEQ, v8::Integer::new(scope, 1).into());
-    arr.set_index(scope, H_FACE_WM, face_wm.into());
-    arr.into()
-}
-
-pub(super) fn next_face_id(
-    scope: &mut v8::PinScope<'_, '_>,
-    helpers: Local<'_, v8::Object>,
-) -> u64 {
-    let Some(arr) = as_arr(helpers) else {
-        return 1;
-    };
-    let seq = idx_i32(scope, arr, H_SEQ).unwrap_or(1);
-    let next_v = v8::Integer::new(scope, seq.saturating_add(1));
-    arr.set_index(scope, H_SEQ, next_v.into());
-    seq.max(1) as u64
+pub(super) fn next_face_id(scope: &v8::PinScope<'_, '_>) -> u64 {
+    if let Some(realm) = crate::realm_state::realm_from_scope(scope) {
+        let cur = realm.font_face_seq.get().max(1);
+        realm.font_face_seq.set(cur.saturating_add(1));
+        return cur;
+    }
+    FALLBACK_FACE_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
 fn doc_nid_of_doc(scope: &mut v8::PinScope<'_, '_>, doc_val: Local<'_, v8::Value>) -> u32 {
@@ -77,24 +58,14 @@ fn doc_nid_of_doc(scope: &mut v8::PinScope<'_, '_>, doc_val: Local<'_, v8::Value
         .unwrap_or(0)
 }
 
-pub(super) fn sync_ffs_native(
-    scope: &mut v8::PinScope<'_, '_>,
-    helpers: Local<'_, v8::Object>,
-    ffs_st: Local<'_, v8::Object>,
-) {
+pub(super) fn sync_ffs_native(scope: &mut v8::PinScope<'_, '_>, ffs_st: Local<'_, v8::Object>) {
     v8::tc_scope!(let tc, scope);
-    let Some(h_arr) = as_arr(helpers) else {
-        return;
-    };
-    let Some(face_wm) = idx_obj(tc, h_arr, H_FACE_WM) else {
-        return;
-    };
     let out = v8::Array::new(tc, 0);
     let mut out_len = 0u32;
 
     let mut push_face =
         |tc: &mut v8::PinScope<'_, '_>, f: Local<'_, v8::Value>, is_manual: bool| {
-            let Some(fst) = wm_get(tc, face_wm, f).and_then(as_obj) else {
+            let Some(fst) = priv_get_val_obj(tc, f, PRIV_FF_ST) else {
                 return;
             };
             let status = get_prop(tc, fst, "status")
@@ -170,18 +141,14 @@ pub(super) fn sync_ffs_native(
     }
 }
 
-pub(super) fn sync_owners_native(
-    scope: &mut v8::PinScope<'_, '_>,
-    helpers: Local<'_, v8::Object>,
-    st: Local<'_, v8::Object>,
-) {
+pub(super) fn sync_owners_native(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Object>) {
     v8::tc_scope!(let tc, scope);
     if let Some(owners_v) = get_prop(tc, st, "owners") {
         if let Some(set) = as_set(owners_v) {
             let arr = set.as_array(tc);
             for i in 0..arr.length() {
                 if let Some(ffs_st) = idx_obj(tc, arr, i) {
-                    sync_ffs_native(tc, helpers, ffs_st);
+                    sync_ffs_native(tc, ffs_st);
                 }
             }
         }
@@ -193,13 +160,12 @@ pub(super) fn sync_owners_native(
 
 fn finish_loaded(
     scope: &mut v8::PinScope<'_, '_>,
-    helpers: Local<'_, v8::Object>,
     face: Local<'_, v8::Object>,
     st: Local<'_, v8::Object>,
 ) {
     let lv = istr(scope, b"loaded");
     set_prop(scope, st, "status", lv.into());
-    sync_owners_native(scope, helpers, st);
+    sync_owners_native(scope, st);
     if let Some(res_fn) = prop_fn(scope, st, "resolve") {
         let undef: Local<v8::Value> = v8::undefined(scope).into();
         let _ = res_fn.call(scope, undef, &[face.into()]);
@@ -324,8 +290,7 @@ fn advance_source_loop(
     ast: Local<'_, v8::Array>,
     start_idx: u32,
 ) {
-    let (Some(helpers), Some(face), Some(st), Some(sources)) = (
-        idx_obj(scope, ast, AST_HELPERS),
+    let (Some(face), Some(st), Some(sources)) = (
         idx_obj(scope, ast, AST_FACE),
         idx_obj(scope, ast, AST_ST),
         idx_arr(scope, ast, AST_SOURCES),
@@ -343,7 +308,7 @@ fn advance_source_loop(
         if kind == "local" {
             let payload = format!("local:{raw}");
             if call_font_validate(scope, global, face_id, &payload) {
-                finish_loaded(scope, helpers, face, st);
+                finish_loaded(scope, face, st);
                 return;
             }
             continue;
@@ -353,7 +318,7 @@ fn advance_source_loop(
         }
         if raw.starts_with("data:") {
             if call_font_validate(scope, global, face_id, &raw) {
-                finish_loaded(scope, helpers, face, st);
+                finish_loaded(scope, face, st);
                 return;
             }
             continue;
@@ -442,14 +407,12 @@ fn advance_source_loop(
 pub(super) fn start_async_font_load(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
-    helpers: Local<'_, v8::Object>,
     face: Local<'_, v8::Object>,
     st: Local<'_, v8::Object>,
     sources: Local<'_, v8::Array>,
     start_idx: u32,
 ) {
-    let ast = v8::Array::new(scope, 8);
-    ast.set_index(scope, AST_HELPERS, helpers.into());
+    let ast = v8::Array::new(scope, 7);
     ast.set_index(scope, AST_FACE, face.into());
     ast.set_index(scope, AST_ST, st.into());
     ast.set_index(scope, AST_SOURCES, sources.into());
@@ -487,8 +450,7 @@ webidl_cb!(fn cb_ff_async_step(scope, global, args) {
         return;
     };
     let phase = idx_i32(scope, cfg, 1).unwrap_or(-1);
-    let (Some(helpers), Some(face), Some(st)) = (
-        idx_obj(scope, ast, AST_HELPERS),
+    let (Some(face), Some(st)) = (
         idx_obj(scope, ast, AST_FACE),
         idx_obj(scope, ast, AST_ST),
     ) else {
@@ -578,7 +540,7 @@ webidl_cb!(fn cb_ff_async_step(scope, global, args) {
                 if (200.0..300.0).contains(&status)
                     && call_font_validate(scope, global, face_id, &sw_b64)
                 {
-                    finish_loaded(scope, helpers, face, st);
+                    finish_loaded(scope, face, st);
                     return;
                 }
                 advance_source_loop(scope, global, ast, cur_idx + 1);
@@ -609,7 +571,7 @@ webidl_cb!(fn cb_ff_async_step(scope, global, args) {
             if (200.0..300.0).contains(&status) {
                 if let Some(b64) = idx_str_lossy(scope, ast, AST_SW_B64) {
                     if call_font_validate(scope, global, face_id, &b64) {
-                        finish_loaded(scope, helpers, face, st);
+                        finish_loaded(scope, face, st);
                         return;
                     }
                 }
@@ -637,7 +599,7 @@ webidl_cb!(fn cb_ff_async_step(scope, global, args) {
                         if b64_v.is_string() {
                             let b64 = b64_v.to_rust_string_lossy(scope);
                             if call_font_validate(scope, global, face_id, &b64) {
-                                finish_loaded(scope, helpers, face, st);
+                                finish_loaded(scope, face, st);
                                 return;
                             }
                         }
@@ -676,7 +638,7 @@ webidl_cb!(fn cb_ff_async_step(scope, global, args) {
         6 => {
             let b64 = array_buffer_to_base64(args.get(0));
             if call_font_validate(scope, global, face_id, &b64) {
-                finish_loaded(scope, helpers, face, st);
+                finish_loaded(scope, face, st);
                 return;
             }
             advance_source_loop(scope, global, ast, cur_idx + 1);

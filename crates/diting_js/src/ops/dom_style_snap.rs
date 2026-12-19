@@ -1275,11 +1275,6 @@ mod tests {
                     const missing = csLast.getPropertyValue('--nope');
                     const lenBefore = csLast.length;
                     const names = Array.from(csLast);
-                    const wm = globalThis.__diting_cs_st[0];
-                    let retained = 0;
-                    for (const el of els) {
-                        if (wm.has(el)) retained++;
-                    }
                     return {
                         brand,
                         szBracket,
@@ -1287,9 +1282,8 @@ mod tests {
                         hasBrandInList: names.includes('--brand'),
                         hasSzInList: names.includes('--sz'),
                         lenMatches: lenBefore === names.length,
-                        retained,
-                        oldestEvicted: !wm.has(els[0]),
-                        newestKept: wm.has(els[89]),
+                        noLegacyGlobal: globalThis.__diting_cs_st === undefined,
+                        nids: els.map(el => globalThis._nodeId(el)),
                     };
                 })()"#,
             )
@@ -1300,9 +1294,22 @@ mod tests {
         assert_eq!(val["hasBrandInList"], true);
         assert_eq!(val["hasSzInList"], true);
         assert_eq!(val["lenMatches"], true);
-        assert_eq!(val["retained"], 64);
-        assert_eq!(val["oldestEvicted"], true);
-        assert_eq!(val["newestKept"], true);
+        assert_eq!(val["noLegacyGlobal"], true);
+        let nids: Vec<u32> = val["nids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect();
+        let retained = nids
+            .iter()
+            .filter(|&&n| rt.cs_cache_has_elem_nid(n))
+            .count();
+        let oldest_evicted = !rt.cs_cache_has_elem_nid(nids[0]);
+        let newest_kept = rt.cs_cache_has_elem_nid(nids[89]);
+        assert_eq!(retained, 64);
+        assert!(oldest_evicted);
+        assert!(newest_kept);
     }
 
     #[test]

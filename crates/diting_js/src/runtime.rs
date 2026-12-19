@@ -749,6 +749,13 @@ impl JsRuntime {
         (table.len(), table.total_bytes())
     }
 
+    #[cfg(test)]
+    pub(crate) fn cs_cache_has_elem_nid(&mut self, nid: u32) -> bool {
+        self.runtime.with_scope(|scope| {
+            diting_webidl::webidl::computed_style_d1q::cs_cache_has_elem_nid(scope, nid)
+        })
+    }
+
     /// Attach the native V8 Inspector to this realm's isolate and return the
     /// pause bypass channel + paused state flag.
     pub fn attach_inspector(

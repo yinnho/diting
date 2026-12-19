@@ -285,6 +285,132 @@ pub(crate) fn prop_bool(
     get_prop(scope, obj, name).is_some_and(|v| v.boolean_value(scope))
 }
 
+/// Internalized `v8::Private` key for hidden per-object slots (invisible to JS,
+/// zero ephemeron WeakMap overhead, zero `alloc_patch_slot`).
+#[inline]
+pub(crate) fn priv_key_bytes<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    name: &[u8],
+) -> Local<'s, v8::Private> {
+    let k = istr(scope, name);
+    v8::Private::for_api(scope, Some(k))
+}
+
+#[inline]
+fn priv_unwrapped<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    if obj.is_proxy() {
+        super::dispatch::unwrap_platform_proxy(scope, obj)
+    } else {
+        None
+    }
+}
+
+/// Read hidden `v8::Private` slot `name` on `obj` (`None` if absent or `undefined`).
+#[inline]
+pub(crate) fn priv_get<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Object>,
+    name: &[u8],
+) -> Option<Local<'s, v8::Value>> {
+    let pk = priv_key_bytes(scope, name);
+    let v = if let Some(t) = priv_unwrapped(scope, obj) {
+        t.get_private(scope, pk)
+    } else {
+        obj.get_private(scope, pk)
+    };
+    v.filter(|v| !v.is_undefined())
+}
+
+/// Read hidden `v8::Private` slot `name` on `obj` as a `v8::Object`.
+#[inline]
+pub(crate) fn priv_get_obj<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Object>,
+    name: &[u8],
+) -> Option<Local<'s, v8::Object>> {
+    priv_get(scope, obj, name).and_then(as_obj)
+}
+
+/// Read hidden `v8::Private` slot `name` on an arbitrary JS value (`None` for primitives/null).
+#[inline]
+pub(crate) fn priv_get_val<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    val: Local<'_, v8::Value>,
+    name: &[u8],
+) -> Option<Local<'s, v8::Value>> {
+    let obj = Local::<v8::Object>::try_from(val).ok()?;
+    priv_get(scope, obj, name)
+}
+
+/// Read hidden `v8::Private` slot `name` on an arbitrary JS value as a `v8::Object`.
+#[inline]
+pub(crate) fn priv_get_val_obj<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    val: Local<'_, v8::Value>,
+    name: &[u8],
+) -> Option<Local<'s, v8::Object>> {
+    priv_get_val(scope, val, name).and_then(as_obj)
+}
+
+/// Set hidden `v8::Private` slot `name` on `obj`.
+#[inline]
+pub(crate) fn priv_set(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    name: &[u8],
+    val: Local<'_, v8::Value>,
+) {
+    let pk = priv_key_bytes(scope, name);
+    if let Some(t) = priv_unwrapped(scope, obj) {
+        let _ = t.set_private(scope, pk, val);
+    } else {
+        let _ = obj.set_private(scope, pk, val);
+    }
+}
+
+/// Set hidden `v8::Private` slot `name` on an arbitrary JS value (no-op for primitives/null).
+#[inline]
+pub(crate) fn priv_set_val(
+    scope: &mut v8::PinScope<'_, '_>,
+    target: Local<'_, v8::Value>,
+    name: &[u8],
+    val: Local<'_, v8::Value>,
+) {
+    if let Ok(obj) = Local::<v8::Object>::try_from(target) {
+        priv_set(scope, obj, name, val);
+    }
+}
+
+/// Test whether `obj` carries hidden `v8::Private` slot `name`.
+#[inline]
+pub(crate) fn priv_has(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    name: &[u8],
+) -> bool {
+    let pk = priv_key_bytes(scope, name);
+    if let Some(t) = priv_unwrapped(scope, obj) {
+        t.has_private(scope, pk).unwrap_or(false)
+    } else {
+        obj.has_private(scope, pk).unwrap_or(false)
+    }
+}
+
+/// Test whether an arbitrary JS value carries hidden `v8::Private` slot `name`.
+#[inline]
+pub(crate) fn priv_has_val(
+    scope: &mut v8::PinScope<'_, '_>,
+    val: Local<'_, v8::Value>,
+    name: &[u8],
+) -> bool {
+    Local::<v8::Object>::try_from(val)
+        .ok()
+        .is_some_and(|obj| priv_has(scope, obj, name))
+}
+
 /// Read element `idx` from an array/object as a `v8::Object`.
 #[inline]
 pub(crate) fn idx_obj<'s, 'a>(
@@ -629,6 +755,38 @@ pub(super) fn install_wm_event_handlers(
             &format!("set {prop}"),
             1,
             Some(slot),
+        );
+        let fk: Local<v8::Name> = v8::String::new(scope, &prop).unwrap().into();
+        super::finalize_window::define_accessor(scope, h, proto, fk, gf, sf, true, true);
+    }
+}
+
+/// Install `v8::Private`-backed `on<ev>` event-handler accessors backed by
+/// `state.h[i]` with zero JS `WeakMap` and zero `alloc_patch_slot`.
+pub(super) fn install_priv_event_handlers(
+    scope: &mut v8::PinScope<'_, '_>,
+    h: &super::finalize::ObjHelpers<'_>,
+    proto: Local<'_, v8::Object>,
+    priv_name: &str,
+    events: &[&str],
+) {
+    for (i, ev) in events.iter().enumerate() {
+        let tag = format!("{priv_name}\0{i}");
+        let data: Local<v8::Value> = v8::String::new(scope, &tag).unwrap().into();
+        let prop = format!("on{ev}");
+        let gf = make_native_fn(
+            scope,
+            cb_priv_handler_get,
+            &format!("get {prop}"),
+            0,
+            Some(data),
+        );
+        let sf = make_native_fn(
+            scope,
+            cb_priv_handler_set,
+            &format!("set {prop}"),
+            1,
+            Some(data),
         );
         let fk: Local<v8::Name> = v8::String::new(scope, &prop).unwrap().into();
         super::finalize_window::define_accessor(scope, h, proto, fk, gf, sf, true, true);
@@ -1040,7 +1198,7 @@ pub(crate) use ext_refs;
 ext_refs!(=>
     cb_noop, cb_ret_null, cb_ret_false, cb_ret_true, cb_ret_zero, cb_ret_neg_one,
     cb_ret_empty_str, cb_ret_empty_arr, cb_ret_data, cb_illegal_ctor_named,
-    cb_wm_handler_get, cb_wm_handler_set,
+    cb_wm_handler_get, cb_wm_handler_set, cb_priv_handler_get, cb_priv_handler_set,
 );
 
 webidl_cb!(
@@ -1122,6 +1280,56 @@ webidl_cb!(pub(crate) fn cb_wm_handler_set(scope, args) {
     };
     let idx = idx_u32(scope, data, 1).unwrap_or(0);
     let Some(st) = wm_get_obj(scope, wm, args.this().into()) else {
+        super::convert::illegal_invocation(scope);
+        return;
+    };
+    let kh = istr(scope, b"h");
+    if let Some(arr) = st.get(scope, kh.into()).and_then(as_arr) {
+        let v = args.get(0);
+        let next: Local<v8::Value> = if v.is_function() {
+            v
+        } else {
+            v8::null(scope).into()
+        };
+        arr.set_index(scope, idx, next);
+    }
+});
+
+fn parse_priv_handler_tag(
+    scope: &mut v8::PinScope<'_, '_>,
+    data: Local<'_, v8::Value>,
+) -> Option<(String, u32)> {
+    let s = data.to_rust_string_lossy(scope);
+    let (k, idx_s) = s.split_once('\0')?;
+    let idx = idx_s.parse::<u32>().ok()?;
+    Some((k.to_string(), idx))
+}
+
+webidl_cb!(pub(crate) fn cb_priv_handler_get(scope, args, mut rv) {
+    let Some((k, idx)) = parse_priv_handler_tag(scope, args.data()) else {
+        super::convert::illegal_invocation(scope);
+        return;
+    };
+    let Some(st) = priv_get_obj(scope, args.this(), k.as_bytes()) else {
+        super::convert::illegal_invocation(scope);
+        return;
+    };
+    let kh = istr(scope, b"h");
+    if let Some(val) = st
+        .get(scope, kh.into())
+        .and_then(as_arr)
+        .and_then(|a| a.get_index(scope, idx))
+    {
+        rv.set(val);
+    }
+});
+
+webidl_cb!(pub(crate) fn cb_priv_handler_set(scope, args) {
+    let Some((k, idx)) = parse_priv_handler_tag(scope, args.data()) else {
+        super::convert::illegal_invocation(scope);
+        return;
+    };
+    let Some(st) = priv_get_obj(scope, args.this(), k.as_bytes()) else {
         super::convert::illegal_invocation(scope);
         return;
     };

@@ -7,7 +7,7 @@
 //! `DomHost`, and worker/worklet registries.
 
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use diting_runtime::vm::{
@@ -20,6 +20,7 @@ use crate::dom_core::DomCore;
 use crate::dom_host::DomHostHandle;
 use crate::dom_wrapper::DomWrapperTable;
 use crate::webidl::blob_form_d1e::BlobState;
+use crate::webidl::computed_style_d1q::ComputedStyleCache;
 use crate::webidl::css_decl_d1h::CssDeclState;
 use crate::webidl::dom_tokens_life_d1g::DomTokenListState;
 use crate::webidl::form_data_d1e::{FormDataIterState, FormDataState};
@@ -45,6 +46,8 @@ pub struct WebidlRealmState {
     pub(crate) form_datas: RefCell<NativeArena<FormDataState>>,
     pub(crate) form_data_iters: RefCell<NativeArena<FormDataIterState>>,
     pub(crate) css_decls: RefCell<NativeArena<CssDeclState>>,
+    pub(crate) cs_cache: RefCell<ComputedStyleCache>,
+    pub(crate) font_face_seq: Cell<u64>,
     pub(crate) worker_modules: RefCell<Option<Rc<RefCell<WorkerModuleRegistry>>>>,
     pub(crate) worklets: RefCell<Option<Rc<RefCell<WorkletRegistry>>>>,
 }
@@ -72,6 +75,8 @@ impl WebidlRealmState {
             form_datas: RefCell::new(NativeArena::new()),
             form_data_iters: RefCell::new(NativeArena::new()),
             css_decls: RefCell::new(NativeArena::new()),
+            cs_cache: RefCell::new(ComputedStyleCache::new()),
+            font_face_seq: Cell::new(1),
             worker_modules: RefCell::new(None),
             worklets: RefCell::new(None),
         }
@@ -101,6 +106,7 @@ impl WebidlRealmState {
         self.form_datas.borrow_mut().clear();
         self.form_data_iters.borrow_mut().clear();
         self.css_decls.borrow_mut().clear();
+        self.cs_cache.borrow_mut().clear();
         self.dom_tree.borrow_mut().take();
         *self.dom_core.borrow_mut() = Rc::new(DomCore::new());
         self.dom_host.borrow_mut().take();
