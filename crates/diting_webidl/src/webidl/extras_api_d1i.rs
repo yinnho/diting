@@ -11,8 +11,8 @@ use v8::{self, Local};
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
 use super::dom_wrap_sel_d1h::mk_fn;
-use super::finalize_window::{wm_get, wm_set, RawCb};
-use super::tail_dom_canvas::{alloc_patch_slot, new_wm, read_patch_slot};
+use super::finalize_window::RawCb;
+use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
 
 /// One Chrome-captured blank canvas data URL entry.
 #[derive(Clone, Copy)]
@@ -109,9 +109,15 @@ crate::webidl::v8_util::ext_refs!(=>
 );
 
 use super::v8_util::{
-    as_fn, as_map, as_obj, prop_bool, prop_fn, prop_i32, prop_map, prop_obj, prop_u32,
-    read_slot_obj, set_prop_i32, set_prop_str, webidl_cb,
+    as_fn, as_map, as_obj, priv_get, priv_get_obj, priv_set, prop_bool, prop_fn, prop_i32,
+    prop_obj, prop_u32, read_slot_obj, set_prop_i32, set_prop_str, webidl_cb,
 };
+
+const PRIV_GL_EXT_CACHE: &[u8] = b"diting#gl_ext_cache";
+const PRIV_GL_EXT_BASE: &[u8] = b"diting#gl_ext_base";
+const PRIV_SVG_ANIM_VIEW: &[u8] = b"diting#svg_anim_view";
+const PRIV_SVG_FILTER_CACHE: &[u8] = b"diting#svg_filter_cache";
+const PRIV_SVG_FILTER_PLAIN: &[u8] = b"diting#svg_filter_plain";
 
 // ============================================================================
 // 1. canvas_face.js
@@ -382,7 +388,7 @@ fn gl_ext_proto_for<'s>(
 
 webidl_cb!(fn cb_gl_ext_get(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(state) = read_slot_obj(scope, global, slot) else {
+    let Some(protos) = read_slot_obj(scope, global, slot).and_then(as_map) else {
         rv.set(v8::null(scope).into());
         return;
     };
@@ -399,12 +405,14 @@ webidl_cb!(fn cb_gl_ext_get(scope, global, args, mut rv) {
         return;
     };
     let key = args.get(1);
-    let keyed = !key.is_null() && (key.is_object() || key.is_function());
-    let caches = prop_obj(scope, state, "caches");
-    let links = prop_obj(scope, state, "links");
+    let key_obj = if !key.is_null() && (key.is_object() || key.is_function()) {
+        as_obj(key)
+    } else {
+        None
+    };
     let mut ctx_map: Option<Local<v8::Map>> = None;
-    if keyed {
-        if let Some(cm) = caches.and_then(|c| wm_get(scope, c, key)).and_then(as_map) {
+    if let Some(ko) = key_obj {
+        if let Some(cm) = priv_get(scope, ko, PRIV_GL_EXT_CACHE).and_then(as_map) {
             let nk = v8_str(scope, &name_str);
             if cm.has(scope, nk.into()).unwrap_or(false) {
                 if let Some(hit) = cm.get(scope, nk.into()) {
@@ -415,61 +423,41 @@ webidl_cb!(fn cb_gl_ext_get(scope, global, args, mut rv) {
             ctx_map = Some(cm);
         }
     }
-    let Some(protos) = prop_map(scope, state, "protos") else {
-        rv.set(v8::null(scope).into());
-        return;
-    };
     let proto = gl_ext_proto_for(scope, global, protos, ext_idx, spec);
     let ext = v8::Object::new(scope);
     let _ = ext.set_prototype(scope, proto.into());
-    if keyed {
+    if let Some(ko) = key_obj {
         let cm = match ctx_map {
             Some(m) => m,
             None => {
                 let m = v8::Map::new(scope);
-                if let Some(c) = caches {
-                    wm_set(scope, c, key, m.into());
-                }
+                priv_set(scope, ko, PRIV_GL_EXT_CACHE, m.into());
                 m
             }
         };
         let nk = v8_str(scope, &name_str);
         let _ = cm.set(scope, nk.into(), ext.into());
-        if let Some(l) = links {
-            wm_set(scope, l, ext.into(), key);
-        }
+        priv_set(scope, ext, PRIV_GL_EXT_BASE, key);
     }
     rv.set(ext.into());
 });
 
-webidl_cb!(fn cb_gl_ext_base_of(scope, global, args, mut rv) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let out = read_slot_obj(scope, global, slot)
-        .and_then(|st| get_prop(scope, st, "links"))
-        .and_then(as_obj)
-        .and_then(|links| wm_get(scope, links, args.get(0)))
+webidl_cb!(fn cb_gl_ext_base_of(scope, args, mut rv) {
+    let out = as_obj(args.get(0))
+        .and_then(|o| priv_get(scope, o, PRIV_GL_EXT_BASE))
         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
         .unwrap_or_else(|| v8::null(scope).into());
     rv.set(out);
 });
 
 pub fn install_webgl_ext(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let Some(caches) = new_wm(scope, global) else {
-        return;
-    };
-    let Some(links) = new_wm(scope, global) else {
-        return;
-    };
     let protos = v8::Map::new(scope);
-    let state = v8::Object::new(scope);
-    set_prop(scope, state, "protos", protos.into());
-    set_prop(scope, state, "caches", caches.into());
-    set_prop(scope, state, "links", links.into());
-    let slot = alloc_patch_slot(scope, global, state.into());
+    let slot = alloc_patch_slot(scope, global, protos.into());
     let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
 
     let f_ext = mk_fn(scope, cb_gl_ext_get, "__diting_glExt", 2, slot_v);
-    let f_base = mk_fn(scope, cb_gl_ext_base_of, "__diting_glExtBaseOf", 1, slot_v);
+    let f_base = mk_fn(scope, cb_gl_ext_base_of, "__diting_glExtBaseOf", 1, undef);
     for (name, f) in [("__diting_glExt", f_ext), ("__diting_glExtBaseOf", f_base)] {
         let k = v8_str(scope, name);
         let mut d = v8::PropertyDescriptor::new_from_value_writable(f.into(), true);
@@ -517,12 +505,8 @@ fn split_svg_list(s: &str) -> Vec<&str> {
         .collect()
 }
 
-webidl_cb!(fn cb_svg_int_get(scope, global, args, mut rv) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(st) = read_slot_obj(scope, global, slot)
-        .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .and_then(as_obj)
-    else {
+webidl_cb!(fn cb_svg_int_get(scope, args, mut rv) {
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_SVG_ANIM_VIEW) else {
         return;
     };
     let def = prop_i32(scope, st, "def").unwrap_or(0);
@@ -551,12 +535,8 @@ webidl_cb!(fn cb_svg_int_get(scope, global, args, mut rv) {
     rv.set(v8::Integer::new(scope, out).into());
 });
 
-webidl_cb!(fn cb_svg_int_set(scope, global, args) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(st) = read_slot_obj(scope, global, slot)
-        .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .and_then(as_obj)
-    else {
+webidl_cb!(fn cb_svg_int_set(scope, args) {
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_SVG_ANIM_VIEW) else {
         return;
     };
     let n = args.get(0).number_value(scope).unwrap_or(0.0);
@@ -596,12 +576,8 @@ webidl_cb!(fn cb_svg_int_set(scope, global, args) {
     }
 });
 
-webidl_cb!(fn cb_svg_bool_get(scope, global, args, mut rv) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(st) = read_slot_obj(scope, global, slot)
-        .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .and_then(as_obj)
-    else {
+webidl_cb!(fn cb_svg_bool_get(scope, args, mut rv) {
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_SVG_ANIM_VIEW) else {
         return;
     };
     let def = prop_bool(scope, st, "def");
@@ -620,12 +596,8 @@ webidl_cb!(fn cb_svg_bool_get(scope, global, args, mut rv) {
     rv.set(v8::Boolean::new(scope, out).into());
 });
 
-webidl_cb!(fn cb_svg_bool_set(scope, global, args) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(st) = read_slot_obj(scope, global, slot)
-        .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .and_then(as_obj)
-    else {
+webidl_cb!(fn cb_svg_bool_set(scope, args) {
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_SVG_ANIM_VIEW) else {
         return;
     };
     let Some(el) = prop_obj(scope, st, "el") else {
@@ -661,7 +633,6 @@ fn check_svg_brand(
 fn svg_make_view<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    state: Local<'_, v8::Object>,
     el: Local<'s, v8::Object>,
     mem: &SvgFilterMember,
 ) -> Option<Local<'s, v8::Value>> {
@@ -715,19 +686,17 @@ fn svg_make_view<'s>(
             if let Some(p) = proto {
                 let _ = obj.set_prototype(scope, p);
             }
-            if let Some(wm) = prop_obj(scope, state, "viewWm") {
-                let vs = v8::Object::new(scope);
-                let dv = v8::Integer::new(scope, def);
-                let pv: Local<v8::Value> = match pair_idx {
-                    Some(i) => v8::Integer::new(scope, i32::from(i)).into(),
-                    None => v8::null(scope).into(),
-                };
-                set_prop(scope, vs, "el", el.into());
-                set_prop(scope, vs, "attr", ak.into());
-                set_prop(scope, vs, "def", dv.into());
-                set_prop(scope, vs, "pi", pv);
-                wm_set(scope, wm, obj.into(), vs.into());
-            }
+            let vs = v8::Object::new(scope);
+            let dv = v8::Integer::new(scope, def);
+            let pv: Local<v8::Value> = match pair_idx {
+                Some(i) => v8::Integer::new(scope, i32::from(i)).into(),
+                None => v8::null(scope).into(),
+            };
+            set_prop(scope, vs, "el", el.into());
+            set_prop(scope, vs, "attr", ak.into());
+            set_prop(scope, vs, "def", dv.into());
+            set_prop(scope, vs, "pi", pv);
+            priv_set(scope, obj, PRIV_SVG_ANIM_VIEW, vs.into());
             Some(obj.into())
         }
         SvgFilterKind::Bool { def } => {
@@ -737,14 +706,12 @@ fn svg_make_view<'s>(
             if let Some(p) = proto {
                 let _ = obj.set_prototype(scope, p);
             }
-            if let Some(wm) = prop_obj(scope, state, "viewWm") {
-                let vs = v8::Object::new(scope);
-                let dv = v8::Boolean::new(scope, def);
-                set_prop(scope, vs, "el", el.into());
-                set_prop(scope, vs, "attr", ak.into());
-                set_prop(scope, vs, "def", dv.into());
-                wm_set(scope, wm, obj.into(), vs.into());
-            }
+            let vs = v8::Object::new(scope);
+            let dv = v8::Boolean::new(scope, def);
+            set_prop(scope, vs, "el", el.into());
+            set_prop(scope, vs, "attr", ak.into());
+            set_prop(scope, vs, "def", dv.into());
+            priv_set(scope, obj, PRIV_SVG_ANIM_VIEW, vs.into());
             Some(obj.into())
         }
         SvgFilterKind::NumList => call_global(
@@ -790,11 +757,9 @@ fn svg_make_view<'s>(
     }
 }
 
-// Packing: (state_slot << 14) | (iface_idx << 6) | member_idx
-// Supports up to 256 interfaces, 64 members per interface, 131k patch slots!
+// Packing: (iface_idx << 6) | member_idx
 webidl_cb!(fn cb_svg_filter_get(scope, global, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
-    let state_slot = packed >> 14;
     let iface_idx = ((packed >> 6) & 0xFF) as usize;
     let mem_idx = (packed & 0x3F) as usize;
     let host = &crate::webapi::extras_gen::EXTRAS_HOST;
@@ -808,17 +773,11 @@ webidl_cb!(fn cb_svg_filter_get(scope, global, args, mut rv) {
     if !check_svg_brand(scope, global, ispec.iface, this) {
         return;
     }
-    let Some(state) = read_slot_obj(scope, global, state_slot) else {
-        return;
-    };
-    let Some(cache_wm) = prop_obj(scope, state, "cacheWm") else {
-        return;
-    };
-    let bag = match wm_get(scope, cache_wm, this.into()).and_then(as_obj) {
+    let bag = match priv_get_obj(scope, this, PRIV_SVG_FILTER_CACHE) {
         Some(b) => b,
         None => {
             let b = v8::Object::new(scope);
-            wm_set(scope, cache_wm, this.into(), b.into());
+            priv_set(scope, this, PRIV_SVG_FILTER_CACHE, b.into());
             b
         }
     };
@@ -828,7 +787,7 @@ webidl_cb!(fn cb_svg_filter_get(scope, global, args, mut rv) {
             return;
         }
     }
-    if let Some(val) = svg_make_view(scope, global, state, this, mem) {
+    if let Some(val) = svg_make_view(scope, global, this, mem) {
         set_prop(scope, bag, mem.name, val);
         rv.set(val);
     }
@@ -836,7 +795,6 @@ webidl_cb!(fn cb_svg_filter_get(scope, global, args, mut rv) {
 
 webidl_cb!(fn cb_svg_filter_plain_get(scope, global, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
-    let state_slot = packed >> 14;
     let iface_idx = ((packed >> 6) & 0xFF) as usize;
     let mem_idx = (packed & 0x3F) as usize;
     let host = &crate::webapi::extras_gen::EXTRAS_HOST;
@@ -850,11 +808,7 @@ webidl_cb!(fn cb_svg_filter_plain_get(scope, global, args, mut rv) {
     if !check_svg_brand(scope, global, ispec.iface, this) {
         return;
     }
-    if let Some(ov) = read_slot_obj(scope, global, state_slot)
-        .and_then(|st| get_prop(scope, st, "plainWm"))
-        .and_then(as_obj)
-        .and_then(|wm| wm_get(scope, wm, this.into()))
-        .and_then(as_obj)
+    if let Some(ov) = priv_get_obj(scope, this, PRIV_SVG_FILTER_PLAIN)
         .and_then(|bag| get_prop(scope, bag, mem.name))
     {
         if !ov.is_undefined() {
@@ -892,7 +846,6 @@ webidl_cb!(fn cb_svg_filter_plain_get(scope, global, args, mut rv) {
 
 webidl_cb!(fn cb_svg_filter_plain_set(scope, global, args) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
-    let state_slot = packed >> 14;
     let iface_idx = ((packed >> 6) & 0xFF) as usize;
     let mem_idx = (packed & 0x3F) as usize;
     let host = &crate::webapi::extras_gen::EXTRAS_HOST;
@@ -925,20 +878,15 @@ webidl_cb!(fn cb_svg_filter_plain_set(scope, global, args) {
         SvgFilterKind::PlainNum { .. } => {
             let n = val.number_value(scope).unwrap_or(0.0);
             let nv = v8::Number::new(scope, if n.is_finite() { n } else { 0.0 });
-            if let Some(pwm) = read_slot_obj(scope, global, state_slot)
-                .and_then(|st| get_prop(scope, st, "plainWm"))
-                .and_then(as_obj)
-            {
-                let bag = match wm_get(scope, pwm, this.into()).and_then(as_obj) {
-                    Some(b) => b,
-                    None => {
-                        let b = v8::Object::new(scope);
-                        wm_set(scope, pwm, this.into(), b.into());
-                        b
-                    }
-                };
-                set_prop(scope, bag, mem.name, nv.into());
-            }
+            let bag = match priv_get_obj(scope, this, PRIV_SVG_FILTER_PLAIN) {
+                Some(b) => b,
+                None => {
+                    let b = v8::Object::new(scope);
+                    priv_set(scope, this, PRIV_SVG_FILTER_PLAIN, b.into());
+                    b
+                }
+            };
+            set_prop(scope, bag, mem.name, nv.into());
         }
         _ => {}
     }
@@ -972,18 +920,7 @@ fn def_marked_acc<'s>(
 
 pub fn install_svg_filters(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let host = &crate::webapi::extras_gen::EXTRAS_HOST;
-    let Some(view_wm) = new_wm(scope, global) else {
-        return;
-    };
-    let Some(cache_wm) = new_wm(scope, global) else {
-        return;
-    };
-    let Some(plain_wm) = new_wm(scope, global) else {
-        return;
-    };
-
-    let view_slot = alloc_patch_slot(scope, global, view_wm.into());
-    let view_slot_v: Local<v8::Value> = v8::Integer::new(scope, view_slot).into();
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
 
     // Install SVGAnimatedInteger & SVGAnimatedBoolean baseVal/animVal accessors
     if let Some(ip) = prop_obj(scope, global, "SVGAnimatedInteger")
@@ -997,17 +934,9 @@ pub fn install_svg_filters(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
             "baseVal",
             cb_svg_int_get,
             Some(cb_svg_int_set),
-            view_slot_v,
+            undef,
         );
-        def_marked_acc(
-            scope,
-            global,
-            ip,
-            "animVal",
-            cb_svg_int_get,
-            None,
-            view_slot_v,
-        );
+        def_marked_acc(scope, global, ip, "animVal", cb_svg_int_get, None, undef);
     }
     if let Some(bp) = prop_obj(scope, global, "SVGAnimatedBoolean")
         .and_then(|c| get_prop(scope, c, "prototype"))
@@ -1020,24 +949,10 @@ pub fn install_svg_filters(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
             "baseVal",
             cb_svg_bool_get,
             Some(cb_svg_bool_set),
-            view_slot_v,
+            undef,
         );
-        def_marked_acc(
-            scope,
-            global,
-            bp,
-            "animVal",
-            cb_svg_bool_get,
-            None,
-            view_slot_v,
-        );
+        def_marked_acc(scope, global, bp, "animVal", cb_svg_bool_get, None, undef);
     }
-
-    let state = v8::Object::new(scope);
-    set_prop(scope, state, "viewWm", view_wm.into());
-    set_prop(scope, state, "cacheWm", cache_wm.into());
-    set_prop(scope, state, "plainWm", plain_wm.into());
-    let state_slot = alloc_patch_slot(scope, global, state.into());
 
     let obj_ctor = prop_obj(scope, global, "Object");
 
@@ -1080,8 +995,7 @@ pub fn install_svg_filters(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
         // Define reflectors in Chrome order
         for (mi, mem) in ispec.members.iter().enumerate() {
             let packed: Local<v8::Value> =
-                v8::Integer::new(scope, (state_slot << 14) | ((ii as i32) << 6) | (mi as i32))
-                    .into();
+                v8::Integer::new(scope, ((ii as i32) << 6) | (mi as i32)).into();
             match mem.kind {
                 SvgFilterKind::PlainStr { .. }
                 | SvgFilterKind::PlainBool { .. }

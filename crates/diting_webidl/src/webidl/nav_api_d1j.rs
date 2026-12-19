@@ -15,7 +15,7 @@ use super::nav_core_d1j::{
     nav_meta_of, nav_mk_entry, nav_push_or_replace, nav_res_obj, nav_run_clean,
     nav_schedule_async_traverse, NavDestInfo,
 };
-use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
+use super::tail_dom_canvas::alloc_patch_slot;
 use super::v8_util::{
     as_arr, as_obj, idx_fn, idx_i32, idx_obj, prop_arr, prop_bool, prop_fn, prop_i32, prop_obj,
     prop_str_lossy, prop_u32, set_prop_bool, webidl_cb,
@@ -758,14 +758,11 @@ pub fn install_navigation(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
         .unwrap_or_else(|| v8::undefined(scope).into());
 
     let state = v8::Array::new(scope, 19);
-    let wm0 = new_wm(scope, global).unwrap();
-    let wm1 = new_wm(scope, global).unwrap();
-    let wm2 = new_wm(scope, global).unwrap();
     let zero = v8::Integer::new(scope, 0);
     let nv = v8::null(scope);
-    state.set_index(scope, 0, wm0.into());
-    state.set_index(scope, 1, wm1.into());
-    state.set_index(scope, 2, wm2.into());
+    state.set_index(scope, 0, nv.into());
+    state.set_index(scope, 1, nv.into());
+    state.set_index(scope, 2, nv.into());
     state.set_index(scope, 3, nav.into());
     state.set_index(scope, 4, zero.into());
     state.set_index(scope, 5, zero.into());

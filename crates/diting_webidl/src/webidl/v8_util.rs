@@ -715,40 +715,6 @@ pub(crate) fn wrap_proto_method(
     let _ = call_global(scope, global, "_markNative", &[wrapped.into()]);
 }
 
-/// Install WeakMap-backed `on<ev>` event-handler accessors backed by `state.h[i]`.
-pub(super) fn install_wm_event_handlers(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    h: &super::finalize::ObjHelpers<'_>,
-    proto: Local<'_, v8::Object>,
-    wm: Local<'_, v8::Object>,
-    events: &[&str],
-) {
-    for (i, ev) in events.iter().enumerate() {
-        let pair = v8::Array::new(scope, 2);
-        pair.set_index(scope, 0, wm.into());
-        pair.set_index(scope, 1, v8::Integer::new(scope, i as i32).into());
-        let slot = raw_alloc_patch_slot(scope, global, pair.into());
-        let prop = format!("on{ev}");
-        let gf = make_native_fn(
-            scope,
-            cb_wm_handler_get,
-            &format!("get {prop}"),
-            0,
-            Some(slot),
-        );
-        let sf = make_native_fn(
-            scope,
-            cb_wm_handler_set,
-            &format!("set {prop}"),
-            1,
-            Some(slot),
-        );
-        let fk: Local<v8::Name> = v8::String::new(scope, &prop).unwrap().into();
-        super::finalize_window::define_accessor(scope, h, proto, fk, gf, sf, true, true);
-    }
-}
-
 /// Install `v8::Private`-backed `on<ev>` event-handler accessors backed by
 /// `state.h[i]` with zero JS `WeakMap` and zero `alloc_patch_slot`.
 pub(super) fn install_priv_event_handlers(
@@ -1266,7 +1232,7 @@ pub(crate) use ext_refs;
 ext_refs!(=>
     cb_noop, cb_ret_null, cb_ret_false, cb_ret_true, cb_ret_zero, cb_ret_neg_one,
     cb_ret_empty_str, cb_ret_empty_arr, cb_ret_data, cb_illegal_ctor_named,
-    cb_wm_handler_get, cb_wm_handler_set, cb_priv_handler_get, cb_priv_handler_set,
+    cb_priv_handler_get, cb_priv_handler_set,
 );
 
 webidl_cb!(
@@ -1311,56 +1277,6 @@ webidl_cb!(pub(crate) fn cb_illegal_ctor_named(scope, args) {
         scope,
         &format!("Failed to construct '{name}': Illegal constructor"),
     );
-});
-
-webidl_cb!(pub(crate) fn cb_wm_handler_get(scope, args, mut rv) {
-    let Some(data) = raw_read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        super::convert::illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        super::convert::illegal_invocation(scope);
-        return;
-    };
-    let idx = idx_u32(scope, data, 1).unwrap_or(0);
-    let Some(st) = wm_get_obj(scope, wm, args.this().into()) else {
-        super::convert::illegal_invocation(scope);
-        return;
-    };
-    let kh = istr(scope, b"h");
-    if let Some(val) = st
-        .get(scope, kh.into())
-        .and_then(as_arr)
-        .and_then(|a| a.get_index(scope, idx))
-    {
-        rv.set(val);
-    }
-});
-
-webidl_cb!(pub(crate) fn cb_wm_handler_set(scope, args) {
-    let Some(data) = raw_read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        super::convert::illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        super::convert::illegal_invocation(scope);
-        return;
-    };
-    let idx = idx_u32(scope, data, 1).unwrap_or(0);
-    let Some(st) = wm_get_obj(scope, wm, args.this().into()) else {
-        super::convert::illegal_invocation(scope);
-        return;
-    };
-    let kh = istr(scope, b"h");
-    if let Some(arr) = st.get(scope, kh.into()).and_then(as_arr) {
-        let v = args.get(0);
-        let next: Local<v8::Value> = if v.is_function() {
-            v
-        } else {
-            v8::null(scope).into()
-        };
-        arr.set_index(scope, idx, next);
-    }
 });
 
 fn parse_priv_handler_tag(

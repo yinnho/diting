@@ -3,17 +3,19 @@
 
 use super::convert::{illegal_invocation, new_dom_exception};
 use super::finalize::obj_helpers;
-use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set,
-};
+use super::finalize_window::{define_accessor, make_native_fn};
 use super::notification_api::call_event_state_trusted;
-use super::v8_util::{as_arr, as_fn, as_obj, idx_i32, idx_obj, istr, webidl_cb};
+use super::v8_util::{
+    as_arr, as_fn, as_obj, istr, priv_get_obj, priv_get_val_obj, priv_set_val, webidl_cb,
+};
 use super::value_families::{
     build_sub_iface, call_method, define_method_on, is_instance_of_global, reflect_construct,
     require_new, seal_iface,
 };
 use v8::{Local, Name, PropertyAttribute, ReturnValue};
+
+const PRIV_IDLE_DET: &[u8] = b"diting#idle_det";
+const PRIV_IDLE_WIN: &[u8] = b"diting#idle_win";
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_idle_ctor, cb_idle_user_state_get, cb_idle_screen_state_get, cb_idle_onchange_get,
@@ -22,10 +24,9 @@ crate::webidl::v8_util::ext_refs!(=>
 
 fn get_or_create_win_entry<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    win_wm: Local<'_, v8::Object>,
     win: Local<'_, v8::Value>,
 ) -> Local<'s, v8::Object> {
-    if let Some(existing) = wm_get(scope, win_wm, win).and_then(as_obj) {
+    if let Some(existing) = priv_get_val_obj(scope, win, PRIV_IDLE_WIN) {
         return existing;
     }
     let entry = v8::Object::new(scope);
@@ -34,7 +35,7 @@ fn get_or_create_win_entry<'s>(
     let arr = v8::Array::new(scope, 0);
     let _ = entry.set(scope, ko.into(), v8::null(scope).into());
     let _ = entry.set(scope, kd.into(), arr.into());
-    wm_set(scope, win_wm, win, entry.into());
+    priv_set_val(scope, win, PRIV_IDLE_WIN, entry.into());
     entry
 }
 
@@ -62,7 +63,6 @@ fn fire_change_event(
 fn notify_detectors(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
-    wm: Local<v8::Object>,
     win_entry: Local<v8::Object>,
     user_state: &str,
     screen_state: &str,
@@ -83,7 +83,7 @@ fn notify_detectors(
         let Some(det) = as_obj(det_v) else {
             continue;
         };
-        let Some(st) = wm_get(scope, wm, det_v).and_then(as_obj) else {
+        let Some(st) = priv_get_obj(scope, det, PRIV_IDLE_DET) else {
             continue;
         };
         let started = st
@@ -132,9 +132,6 @@ webidl_cb!(fn cb_idle_ctor(scope, args, mut rv) {
     if !require_new(scope, &args, "Failed to construct 'IdleDetector'") {
         return;
     }
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        return;
-    };
     let global = scope.get_current_context().global(scope);
     let Some(self_v) = reflect_construct(scope, global, "EventTarget", &[], args.new_target())
     else {
@@ -160,16 +157,12 @@ webidl_cb!(fn cb_idle_ctor(scope, args, mut rv) {
         let key = v8::String::new(scope, k).unwrap();
         let _ = st.set(scope, key.into(), v);
     }
-    wm_set(scope, wm, self_v, st.into());
+    priv_set_val(scope, self_v, PRIV_IDLE_DET, st.into());
     rv.set(self_v);
 });
 
 webidl_cb!(fn cb_idle_user_state_get(scope, args, mut rv) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_IDLE_DET) else {
         illegal_invocation(scope);
         return;
     };
@@ -181,11 +174,7 @@ webidl_cb!(fn cb_idle_user_state_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_idle_screen_state_get(scope, args, mut rv) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_IDLE_DET) else {
         illegal_invocation(scope);
         return;
     };
@@ -197,11 +186,7 @@ webidl_cb!(fn cb_idle_screen_state_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_idle_onchange_get(scope, args, mut rv) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_IDLE_DET) else {
         illegal_invocation(scope);
         return;
     };
@@ -213,11 +198,7 @@ webidl_cb!(fn cb_idle_onchange_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_idle_onchange_set(scope, args) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_IDLE_DET) else {
         illegal_invocation(scope);
         return;
     };
@@ -242,16 +223,8 @@ webidl_cb!(fn cb_idle_abort(scope, args) {
 });
 
 webidl_cb!(fn cb_idle_start(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        reject_type_error(scope, "Illegal invocation", &mut rv);
-        return;
-    };
-    let (Some(wm), Some(win_wm)) = (idx_obj(scope, data, 0), idx_obj(scope, data, 1)) else {
-        reject_type_error(scope, "Illegal invocation", &mut rv);
-        return;
-    };
     let this = args.this();
-    let Some(st) = wm_get(scope, wm, this.into()).and_then(as_obj) else {
+    let Some(st) = priv_get_obj(scope, this, PRIV_IDLE_DET) else {
         reject_type_error(scope, "Illegal invocation", &mut rv);
         return;
     };
@@ -365,7 +338,7 @@ webidl_cb!(fn cb_idle_start(scope, args, mut rv) {
         .filter(|v| v.is_object() && !v.is_null())
         .unwrap_or_else(|| global.into());
 
-    let win_entry = get_or_create_win_entry(scope, win_wm, owner_win);
+    let win_entry = get_or_create_win_entry(scope, owner_win);
     let kd = istr(scope, b"detectors");
     if let Some(detectors) = win_entry.get(scope, kd.into()).and_then(as_arr) {
         let mut found = false;
@@ -431,20 +404,14 @@ webidl_cb!(fn cb_idle_req_perm(scope, global, _, mut rv) {
 });
 
 webidl_cb!(fn cb_idle_override_op(scope, args) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let (Some(wm), Some(win_wm)) = (idx_obj(scope, data, 0), idx_obj(scope, data, 1)) else {
-        return;
-    };
-    let is_clear = idx_i32(scope, data, 2).unwrap_or(0) != 0;
+    let is_clear = args.data().int32_value(scope).unwrap_or(0) != 0;
     let global = scope.get_current_context().global(scope);
-    let win_entry = get_or_create_win_entry(scope, win_wm, global.into());
+    let win_entry = get_or_create_win_entry(scope, global.into());
     let ko = istr(scope, b"override");
 
     if is_clear {
         let _ = win_entry.set(scope, ko.into(), v8::null(scope).into());
-        notify_detectors(scope, global, wm, win_entry, "active", "unlocked");
+        notify_detectors(scope, global, win_entry, "active", "unlocked");
     } else {
         let user_s = if args.get(0).boolean_value(scope) {
             "active"
@@ -464,7 +431,7 @@ webidl_cb!(fn cb_idle_override_op(scope, args) {
         let _ = ov.set(scope, ku.into(), uv);
         let _ = ov.set(scope, ks.into(), sv);
         let _ = win_entry.set(scope, ko.into(), ov.into());
-        notify_detectors(scope, global, wm, win_entry, user_s, screen_s);
+        notify_detectors(scope, global, win_entry, user_s, screen_s);
     }
 });
 
@@ -472,16 +439,6 @@ pub fn install_idle_detector(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     let Some(h) = obj_helpers(scope, global) else {
         return;
     };
-    let (Some(wm), Some(win_wm)) = (new_weak_map(scope, global), new_weak_map(scope, global))
-    else {
-        return;
-    };
-    let wm_slot = alloc_patch_slot(scope, global, wm.into());
-
-    let start_data = v8::Array::new(scope, 2);
-    start_data.set_index(scope, 0, wm.into());
-    start_data.set_index(scope, 1, win_wm.into());
-    let start_slot = alloc_patch_slot(scope, global, start_data.into());
 
     if let Some((ctor_obj, proto)) = build_sub_iface(
         scope,
@@ -490,46 +447,24 @@ pub fn install_idle_detector(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         0,
         "EventTarget",
         cb_idle_ctor,
-        Some(wm_slot),
+        None,
     ) {
-        if let Some(gf) = make_native_fn(
-            scope,
-            cb_idle_user_state_get,
-            "get userState",
-            0,
-            Some(wm_slot),
-        ) {
+        if let Some(gf) = make_native_fn(scope, cb_idle_user_state_get, "get userState", 0, None) {
             let k: Local<Name> = istr(scope, b"userState").into();
             define_accessor(scope, &h, proto, k, Some(gf), None, true, true);
         }
-        if let Some(gf) = make_native_fn(
-            scope,
-            cb_idle_screen_state_get,
-            "get screenState",
-            0,
-            Some(wm_slot),
-        ) {
+        if let Some(gf) =
+            make_native_fn(scope, cb_idle_screen_state_get, "get screenState", 0, None)
+        {
             let k: Local<Name> = istr(scope, b"screenState").into();
             define_accessor(scope, &h, proto, k, Some(gf), None, true, true);
         }
-        let og = make_native_fn(
-            scope,
-            cb_idle_onchange_get,
-            "get onchange",
-            0,
-            Some(wm_slot),
-        );
-        let os = make_native_fn(
-            scope,
-            cb_idle_onchange_set,
-            "set onchange",
-            1,
-            Some(wm_slot),
-        );
+        let og = make_native_fn(scope, cb_idle_onchange_get, "get onchange", 0, None);
+        let os = make_native_fn(scope, cb_idle_onchange_set, "set onchange", 1, None);
         let ok: Local<Name> = istr(scope, b"onchange").into();
         define_accessor(scope, &h, proto, ok, og, os, true, true);
 
-        define_method_on(scope, proto, "start", 0, cb_idle_start, Some(start_slot));
+        define_method_on(scope, proto, "start", 0, cb_idle_start, None);
         seal_iface(scope, ctor_obj, proto);
 
         if let Some(rf) = make_native_fn(scope, cb_idle_req_perm, "requestPermission", 0, None) {
@@ -543,12 +478,8 @@ pub fn install_idle_detector(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         (0, "__diting_setIdleOverride", 2),
         (1, "__diting_clearIdleOverride", 0),
     ] {
-        let op_data = v8::Array::new(scope, 3);
-        op_data.set_index(scope, 0, wm.into());
-        op_data.set_index(scope, 1, win_wm.into());
-        op_data.set_index(scope, 2, v8::Integer::new(scope, is_clear).into());
-        let op_slot = alloc_patch_slot(scope, global, op_data.into());
-        if let Some(f) = make_native_fn(scope, cb_idle_override_op, name, arity, Some(op_slot)) {
+        let iv: Local<v8::Value> = v8::Integer::new(scope, is_clear).into();
+        if let Some(f) = make_native_fn(scope, cb_idle_override_op, name, arity, Some(iv)) {
             let k = v8::String::new(scope, name).unwrap();
             let _ =
                 global.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);

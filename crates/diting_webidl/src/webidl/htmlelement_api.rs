@@ -7,9 +7,7 @@
 
 use super::convert::{dom_string, fail, throw_dom_exception};
 use super::finalize::ObjHelpers;
-use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, wm_get, wm_set,
-};
+use super::finalize_window::{alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot};
 pub use super::htmlelement_install::install_htmlelement_api;
 use super::stylemap_api::{stylemap_computed_for, stylemap_for_element};
 use super::value_families::{is_instance_of_global, require_args};
@@ -244,16 +242,19 @@ webidl_cb!(pub(super) fn cb_const_get(scope, args, mut rv) {
     rv.set(v);
 });
 
+// ---- Private slots on Element/HTMLElement/SVGElement
+const PRIV_HT_NONCE: &[u8] = b"diting#ht_nonce";
+const PRIV_HT_PART: &[u8] = b"diting#ht_part";
+const PRIV_HT_FOCUS_GROUP: &[u8] = b"diting#ht_focus_group";
+const PRIV_HT_ARIA_ACTIONS: &[u8] = b"diting#ht_aria_actions";
+
 // ---- htctx layout:
-//   [0] nonce_slots (WeakMap)
-//   [1] part_cache (WeakMap)
-//   [2] focus_group_cache (WeakMap)
-//   [3] aria_actions (WeakMap)
-//   [4] stylemap_sctx (Array)
-//   [5] native_matches (Function | undefined)
+//   [0] stylemap_sctx (Array)
+//   [1] native_matches (Function | undefined)
 
 use super::v8_util::{
-    as_arr, as_fn, as_obj, ctx_obj, idx_arr, idx_bool, idx_fn, idx_i32, istr, webidl_cb,
+    as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_fn, idx_i32, istr, priv_get, priv_get_obj,
+    priv_set, webidl_cb,
 };
 
 fn call_m<'s>(
@@ -372,13 +373,10 @@ match tag {
             rv.set(v8::Boolean::new(scope, b).into());
         }
         3 => {
-            let Some(aa_wm) = ctx_obj(scope, htctx, 3) else {
-                return;
-            };
             let Some(attr) = get_attr_opt(scope, el, "aria-actions") else {
                 return;
             };
-            if let Some(s) = wm_get(scope, aa_wm, el.into()).and_then(as_obj) {
+            if let Some(s) = priv_get_obj(scope, el, PRIV_HT_ARIA_ACTIONS) {
                 let mk = istr(scope, b"mode");
                 let wk = istr(scope, b"written");
                 let lk = istr(scope, b"list");
@@ -454,26 +452,18 @@ match tag {
             rv.set(fr);
         }
         4 => {
-            let Some(cache) = ctx_obj(scope, htctx, 2) else {
+            if let Some(p) = priv_get(scope, el, PRIV_HT_FOCUS_GROUP) {
+                rv.set(p);
                 return;
-            };
-            if let Some(p) = wm_get(scope, cache, el.into()) {
-                if !p.is_undefined() {
-                    rv.set(p);
-                    return;
-                }
             }
             if let Some(p) = new_dom_token_list(scope, el, "focusgroup", true) {
-                wm_set(scope, cache, el.into(), p);
+                priv_set(scope, el, PRIV_HT_FOCUS_GROUP, p);
                 rv.set(p);
             }
         }
         5 => {
-            let Some(wm) = ctx_obj(scope, htctx, 0) else {
-                return;
-            };
-            let v = wm_get(scope, wm, el.into())
-                .filter(|v| !v.is_undefined() && !v.is_null())
+            let v = priv_get(scope, el, PRIV_HT_NONCE)
+                .filter(|v| !v.is_null())
                 .unwrap_or_else(|| v8::String::empty(scope).into());
             rv.set(v);
         }
@@ -510,22 +500,17 @@ match tag {
         }
         9 => rv.set(v8::null(scope).into()),
         10 => {
-            let Some(cache) = ctx_obj(scope, htctx, 1) else {
+            if let Some(p) = priv_get(scope, el, PRIV_HT_PART) {
+                rv.set(p);
                 return;
-            };
-            if let Some(p) = wm_get(scope, cache, el.into()) {
-                if !p.is_undefined() {
-                    rv.set(p);
-                    return;
-                }
             }
             if let Some(p) = new_dom_token_list(scope, el, "part", false) {
-                wm_set(scope, cache, el.into(), p);
+                priv_set(scope, el, PRIV_HT_PART, p);
                 rv.set(p);
             }
         }
         11 => {
-            let Some(sctx) = idx_arr(scope, htctx, 4) else {
+            let Some(sctx) = idx_arr(scope, htctx, 0) else {
                 return;
             };
             if let Some(m) = stylemap_for_element(scope, sctx, el) {
@@ -545,7 +530,7 @@ webidl_cb!(pub(super) fn cb_ht_set(scope, args) {
         return;
     };
     let tag = idx_i32(scope, pair, 0).unwrap_or(-1);
-    let Some(htctx) = idx_arr(scope, pair, 1) else {
+    let Some(_htctx) = idx_arr(scope, pair, 1) else {
         return;
     };
     let el = args.this();
@@ -564,9 +549,6 @@ webidl_cb!(pub(super) fn cb_ht_set(scope, args) {
             set_attr_s(scope, el, "autocorrect", if b { "on" } else { "off" });
         }
         3 => {
-            let Some(aa_wm) = ctx_obj(scope, htctx, 3) else {
-                return;
-            };
             let pre = "Failed to set the 'ariaActionsElements' property on 'Element'";
             if v.is_null_or_undefined() {
                 let s = v8::Object::new(scope);
@@ -578,7 +560,7 @@ webidl_cb!(pub(super) fn cb_ht_set(scope, args) {
                 s.set(scope, mk.into(), mv.into());
                 s.set(scope, lk.into(), nv.into());
                 s.set(scope, wk.into(), nv.into());
-                wm_set(scope, aa_wm, el.into(), s.into());
+                priv_set(scope, el, PRIV_HT_ARIA_ACTIONS, s.into());
                 remove_attr_s(scope, el, "aria-actions");
                 return;
             }
@@ -656,7 +638,7 @@ webidl_cb!(pub(super) fn cb_ht_set(scope, args) {
             s.set(scope, mk.into(), mv.into());
             s.set(scope, lk.into(), list.into());
             s.set(scope, wk.into(), wv.into());
-            wm_set(scope, aa_wm, el.into(), s.into());
+            priv_set(scope, el, PRIV_HT_ARIA_ACTIONS, s.into());
         }
         4 => {
             let Some(s) = v.to_string(scope) else {
@@ -666,9 +648,6 @@ webidl_cb!(pub(super) fn cb_ht_set(scope, args) {
             set_attr_s(scope, el, "focusgroup", &rs);
         }
         5 => {
-            let Some(wm) = ctx_obj(scope, htctx, 0) else {
-                return;
-            };
             let Some(s) = dom_string(
                 scope,
                 v,
@@ -677,7 +656,7 @@ webidl_cb!(pub(super) fn cb_ht_set(scope, args) {
                 return;
             };
             let sv = v8::String::new(scope, &s).unwrap();
-            wm_set(scope, wm, el.into(), sv.into());
+            priv_set(scope, el, PRIV_HT_NONCE, sv.into());
         }
         6 => {
             let pre = "Failed to set the 'contentEditable' property on 'HTMLElement'";
@@ -909,7 +888,7 @@ match tag {
             ) {
                 return;
             }
-            let res = if let Some(nf) = idx_fn(scope, htctx, 5) {
+            let res = if let Some(nf) = idx_fn(scope, htctx, 1) {
                 nf.call(scope, el.into(), &[args.get(0)])
             } else {
                 call_m(scope, el, "matches", &[args.get(0)])
@@ -919,7 +898,7 @@ match tag {
             }
         }
         3 => {
-            let Some(sctx) = idx_arr(scope, htctx, 4) else {
+            let Some(sctx) = idx_arr(scope, htctx, 0) else {
                 return;
             };
             if let Some(m) = stylemap_computed_for(scope, sctx, el) {

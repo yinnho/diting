@@ -5,15 +5,14 @@ use super::convert::{
     unrestricted_double, unsigned_short,
 };
 use super::finalize::ObjHelpers;
-use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set,
-};
+use super::finalize_window::{define_accessor, make_native_fn};
 use super::value_families::{
-    build_iface, define_method_on, define_wm_getter, parse_optional_dict, push_hide_list,
-    require_args, require_new, seal_iface,
+    build_iface, define_method_on, define_priv_getter, parse_optional_dict, require_args,
+    require_new, seal_iface, PRIV_ARR_RTC_ICE, PRIV_RTC_ICE,
 };
-use v8::{Local, Name, PropertyAttribute};
+use v8::{Local, Name};
+
+pub(super) const PRIV_CUE_STATE: &[u8] = b"diting#cue_state";
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_rtcice_ctor, cb_rtcice_tojson, cb_vttcue_ctor, cb_vttcue_get, cb_vttcue_set,
@@ -37,7 +36,9 @@ struct ParsedIceCandidate {
     related_port: Option<u32>,
 }
 
-use super::v8_util::{as_arr, as_obj, idx_obj, idx_u32, is_ascii_digits, istr, webidl_cb};
+use super::v8_util::{
+    as_arr, as_obj, is_ascii_digits, istr, priv_get, priv_get_obj, priv_set, webidl_cb,
+};
 
 fn parse_u64_digits(s: &str) -> Option<u64> {
     let trimmed = s.trim_start_matches('0');
@@ -188,9 +189,6 @@ webidl_cb!(fn cb_rtcice_ctor(scope, args) {
     if !require_new(scope, &args, CTX) {
         return;
     }
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        return;
-    };
     let Some(init_opt) = parse_optional_dict(scope, args.get(0), "RTCIceCandidateInit", CTX) else {
         return;
     };
@@ -313,15 +311,11 @@ webidl_cb!(fn cb_rtcice_ctor(scope, args) {
     vals.set_index(scope, 13, v_ufrag);
     vals.set_index(scope, 14, null_v); // relayProtocol
     vals.set_index(scope, 15, null_v); // url
-    wm_set(scope, wm, args.this().into(), vals.into());
+    priv_set(scope, args.this(), PRIV_RTC_ICE, vals.into());
 });
 
 webidl_cb!(fn cb_rtcice_tojson(scope, args, mut rv) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(vals) = wm_get(scope, wm, args.this().into()).and_then(as_arr) else {
+    let Some(vals) = priv_get(scope, args.this(), PRIV_RTC_ICE).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
@@ -369,10 +363,9 @@ const VTT_ALIGN: &[&str] = &["start", "center", "end", "left", "right"];
 
 fn vtt_state<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    wm: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    wm_get(scope, wm, this.into()).and_then(as_obj)
+    priv_get_obj(scope, this, PRIV_CUE_STATE)
 }
 
 enum AutoOrDouble {
@@ -424,9 +417,6 @@ webidl_cb!(fn cb_vttcue_ctor(scope, args) {
     if !require_new(scope, &args, CTX) || !require_args(scope, args.length(), 3, CTX) {
         return;
     }
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        return;
-    };
     let Some(start) = double(scope, args.get(0), CTX) else {
         return;
     };
@@ -441,7 +431,7 @@ webidl_cb!(fn cb_vttcue_ctor(scope, args) {
         return;
     }
 
-    // Plain JS object stored in `globalThis.__diting_cueState` so `text_cue.js`
+    // Plain JS object stored in private slot `PRIV_CUE_STATE` so `webapi_takeovers.rs`
     // (`TextTrackCue` prototype) reads/writes `id`/`startTime`/`endTime`/`pauseOnExit`.
     let st = v8::Object::new(scope);
     let empty: Local<v8::Value> = v8::String::empty(scope).into();
@@ -464,24 +454,16 @@ webidl_cb!(fn cb_vttcue_ctor(scope, args) {
         let ks = v8::String::new(scope, k).unwrap();
         let _ = st.set(scope, ks.into(), v);
     }
-    wm_set(scope, wm, args.this().into(), st.into());
+    priv_set(scope, args.this(), PRIV_CUE_STATE, st.into());
 });
 
 webidl_cb!(fn cb_vttcue_get(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let idx = idx_u32(scope, data, 1).unwrap_or(0) as usize;
+    let idx = args.data().uint32_value(scope).unwrap_or(u32::MAX) as usize;
     let Some(prop) = VTTCUE_PROPS.get(idx) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(st) = vtt_state(scope, wm, args.this()) else {
+    let Some(st) = vtt_state(scope, args.this()) else {
         illegal_invocation(scope);
         return;
     };
@@ -492,20 +474,12 @@ webidl_cb!(fn cb_vttcue_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_vttcue_set(scope, args) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let idx = idx_u32(scope, data, 1).unwrap_or(0) as usize;
+    let idx = args.data().uint32_value(scope).unwrap_or(u32::MAX) as usize;
     let Some(&prop) = VTTCUE_PROPS.get(idx) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(st) = vtt_state(scope, wm, args.this()) else {
+    let Some(st) = vtt_state(scope, args.this()) else {
         illegal_invocation(scope);
         return;
     };
@@ -633,11 +607,7 @@ fn decode_vtt_entities(s: &str) -> String {
 use super::blob_form_d1e::call_method;
 
 webidl_cb!(fn cb_vttcue_html(scope, args, mut rv) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = vtt_state(scope, wm, args.this()) else {
+    let Some(st) = vtt_state(scope, args.this()) else {
         illegal_invocation(scope);
         return;
     };
@@ -749,58 +719,28 @@ pub(super) fn install_media_rtc_values(
     h: &ObjHelpers<'_>,
 ) {
     // Group C2: RTCIceCandidate
-    if let Some(wm) = new_weak_map(scope, global) {
-        let slot = alloc_patch_slot(scope, global, wm.into());
-        if let Some((ctor_obj, proto)) = build_iface(
-            scope,
-            global,
-            "RTCIceCandidate",
-            0,
-            cb_rtcice_ctor,
-            Some(slot),
-        ) {
-            for (i, &name) in RTCICE_GETTERS.iter().enumerate() {
-                define_wm_getter(scope, global, h, proto, wm, name, i as i32);
-            }
-            let tj_slot = alloc_patch_slot(scope, global, wm.into());
-            define_method_on(scope, proto, "toJSON", 0, cb_rtcice_tojson, Some(tj_slot));
-            seal_iface(scope, ctor_obj, proto);
+    if let Some((ctor_obj, proto)) =
+        build_iface(scope, global, "RTCIceCandidate", 0, cb_rtcice_ctor, None)
+    {
+        for (i, &name) in RTCICE_GETTERS.iter().enumerate() {
+            define_priv_getter(scope, h, proto, PRIV_ARR_RTC_ICE, name, i as i32);
         }
+        define_method_on(scope, proto, "toJSON", 0, cb_rtcice_tojson, None);
+        seal_iface(scope, ctor_obj, proto);
     }
 
-    // Group C3: VTTCue + __diting_cueState
-    if let Some(wm) = new_weak_map(scope, global) {
-        let ck = istr(scope, b"__diting_cueState");
-        let _ =
-            global.define_own_property(scope, ck.into(), wm.into(), PropertyAttribute::DONT_ENUM);
-        push_hide_list(scope, global, "__diting_cueState");
-
-        let slot = alloc_patch_slot(scope, global, wm.into());
-        if let Some((ctor_obj, proto)) =
-            build_iface(scope, global, "VTTCue", 3, cb_vttcue_ctor, Some(slot))
-        {
-            for (i, &prop) in VTTCUE_PROPS.iter().enumerate() {
-                let pair = v8::Array::new(scope, 2);
-                pair.set_index(scope, 0, wm.into());
-                pair.set_index(scope, 1, v8::Integer::new(scope, i as i32).into());
-                let pslot = alloc_patch_slot(scope, global, pair.into());
-                let gname = format!("get {prop}");
-                let sname = format!("set {prop}");
-                let gf = make_native_fn(scope, cb_vttcue_get, &gname, 0, Some(pslot));
-                let sf = make_native_fn(scope, cb_vttcue_set, &sname, 1, Some(pslot));
-                let fk: Local<Name> = v8::String::new(scope, prop).unwrap().into();
-                define_accessor(scope, h, proto, fk, gf, sf, true, true);
-            }
-            let html_slot = alloc_patch_slot(scope, global, wm.into());
-            define_method_on(
-                scope,
-                proto,
-                "getCueAsHTML",
-                0,
-                cb_vttcue_html,
-                Some(html_slot),
-            );
-            seal_iface(scope, ctor_obj, proto);
+    // Group C3: VTTCue
+    if let Some((ctor_obj, proto)) = build_iface(scope, global, "VTTCue", 3, cb_vttcue_ctor, None) {
+        for (i, &prop) in VTTCUE_PROPS.iter().enumerate() {
+            let idx_v: Local<v8::Value> = v8::Integer::new(scope, i as i32).into();
+            let gname = format!("get {prop}");
+            let sname = format!("set {prop}");
+            let gf = make_native_fn(scope, cb_vttcue_get, &gname, 0, Some(idx_v));
+            let sf = make_native_fn(scope, cb_vttcue_set, &sname, 1, Some(idx_v));
+            let fk: Local<Name> = v8::String::new(scope, prop).unwrap().into();
+            define_accessor(scope, h, proto, fk, gf, sf, true, true);
         }
+        define_method_on(scope, proto, "getCueAsHTML", 0, cb_vttcue_html, None);
+        seal_iface(scope, ctor_obj, proto);
     }
 }

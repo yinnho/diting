@@ -15,7 +15,7 @@ use super::stylemap_api::install_stylemap_api;
 use super::value_families::define_method_on;
 use v8::{Local, Name, PropertyAttribute};
 
-use super::v8_util::{as_fn, istr, new_wm};
+use super::v8_util::{as_fn, istr};
 
 use super::v8_util::get_proto;
 
@@ -154,25 +154,13 @@ pub fn install_htmlelement_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     let frag = get_proto(scope, global, "DocumentFragment");
     let svg = get_proto(scope, global, "SVGElement");
 
-    let (Some(wm_nonce), Some(wm_part), Some(wm_fg), Some(wm_aa)) = (
-        new_wm(scope, global),
-        new_wm(scope, global),
-        new_wm(scope, global),
-        new_wm(scope, global),
-    ) else {
-        return;
-    };
-    let htctx = v8::Array::new(scope, 6);
-    htctx.set_index(scope, 0, wm_nonce.into());
-    htctx.set_index(scope, 1, wm_part.into());
-    htctx.set_index(scope, 2, wm_fg.into());
-    htctx.set_index(scope, 3, wm_aa.into());
-    htctx.set_index(scope, 4, sctx.into());
+    let htctx = v8::Array::new(scope, 2);
+    htctx.set_index(scope, 0, sctx.into());
     let mk = istr(scope, b"matches");
     let nat_m = el
         .get(scope, mk.into())
         .unwrap_or_else(|| v8::undefined(scope).into());
-    htctx.set_index(scope, 5, nat_m);
+    htctx.set_index(scope, 1, nat_m);
 
     // ---- HTMLElement.prototype in Chrome own order (HT.order)
     let mut seq: Vec<HtSeat<'_>> = vec![

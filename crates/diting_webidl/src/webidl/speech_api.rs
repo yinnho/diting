@@ -5,22 +5,24 @@ use super::convert::{
     throw_dom_exception, unsigned_long,
 };
 use super::finalize::obj_helpers;
-use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set,
-};
+use super::finalize_window::{define_accessor, make_native_fn};
 use super::notification_api::call_event_state_trusted;
 use super::speech_types::{
     cb_cce_ctor, cb_cce_get, cb_sg_ctor, cb_sg_src_get, cb_sg_src_set, cb_sg_weight_get,
     cb_sg_weight_set, cb_sgl_add_str, cb_sgl_add_uri, cb_sgl_ctor, cb_sgl_item, cb_sgl_len_get,
     cb_sre_ctor, cb_sre_get, cb_sree_ctor, cb_sree_get, rejected_promise, resolved_promise,
+    PRIV_SGL,
 };
-use super::v8_util::{as_arr, as_fn, as_obj, idx_obj, idx_u32, istr, webidl_cb};
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_obj, istr, priv_get_obj, priv_has_val, priv_set_val, webidl_cb,
+};
 use super::value_families::{
     build_iface, build_sub_iface, call_method, define_method_on, reflect_construct, require_args,
     require_new, seal_iface,
 };
 use v8::{FunctionCallbackArguments, Local, Name, PropertyAttribute};
+
+const PRIV_SR: &[u8] = b"diting#speech_rec";
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_sg_ctor, cb_sg_src_get, cb_sg_src_set, cb_sg_weight_get, cb_sg_weight_set, cb_sgl_ctor,
@@ -65,9 +67,6 @@ webidl_cb!(fn cb_sr_ctor(scope, args, mut rv) {
     if !require_new(scope, &args, PRE) {
         return;
     }
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        return;
-    };
     let global = scope.get_current_context().global(scope);
     let Some(r) = reflect_construct(scope, global, "EventTarget", &[], args.new_target()) else {
         return;
@@ -103,25 +102,17 @@ webidl_cb!(fn cb_sr_ctor(scope, args, mut rv) {
         let ks = v8::String::new(scope, k).unwrap();
         let _ = st.set(scope, ks.into(), v);
     }
-    wm_set(scope, wm, r, st.into());
+    priv_set_val(scope, r, PRIV_SR, st.into());
     rv.set(r);
 });
 
 webidl_cb!(fn cb_sr_prop_get(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let idx = idx_u32(scope, data, 1).unwrap_or(0) as usize;
+    let idx = args.data().uint32_value(scope).unwrap_or(0) as usize;
     let Some(&prop) = SR_PROPS.get(idx) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_SR) else {
         illegal_invocation(scope);
         return;
     };
@@ -132,20 +123,12 @@ webidl_cb!(fn cb_sr_prop_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_sr_prop_set(scope, args) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let idx = idx_u32(scope, data, 1).unwrap_or(0) as usize;
+    let idx = args.data().uint32_value(scope).unwrap_or(0) as usize;
     let Some(&prop) = SR_PROPS.get(idx) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_SR) else {
         illegal_invocation(scope);
         return;
     };
@@ -154,13 +137,7 @@ webidl_cb!(fn cb_sr_prop_set(scope, args) {
     let k = v8::String::new(scope, prop).unwrap();
     match prop {
         "grammars" => {
-            let Some(list_wm) = idx_obj(scope, data, 2) else {
-                return;
-            };
-            if !v.is_object()
-                || v.is_null()
-                || v.is_function()
-                || wm_get(scope, list_wm, v).is_none_or(|x| x.is_undefined())
+            if !v.is_object() || v.is_null() || v.is_function() || !priv_has_val(scope, v, PRIV_SGL)
             {
                 fail(
                     scope,
@@ -283,12 +260,8 @@ webidl_cb!(fn cb_sr_fire_end(scope, args) {
 });
 
 webidl_cb!(fn cb_sr_start(scope, args) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
     let this = args.this();
-    let Some(st) = wm_get(scope, wm, this.into()).and_then(as_obj) else {
+    let Some(st) = priv_get_obj(scope, this, PRIV_SR) else {
         illegal_invocation(scope);
         return;
     };
@@ -323,12 +296,8 @@ webidl_cb!(fn cb_sr_start(scope, args) {
 });
 
 webidl_cb!(fn cb_sr_stop_or_abort(scope, args) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
     let this = args.this();
-    let Some(st) = wm_get(scope, wm, this.into()).and_then(as_obj) else {
+    let Some(st) = priv_get_obj(scope, this, PRIV_SR) else {
         illegal_invocation(scope);
         return;
     };
@@ -493,28 +462,15 @@ pub fn install_speech_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
     let Some(h) = obj_helpers(scope, global) else {
         return;
     };
-    let (Some(grammar_wm), Some(list_wm), Some(err_wm), Some(res_wm), Some(rec_wm), Some(cce_wm)) = (
-        new_weak_map(scope, global),
-        new_weak_map(scope, global),
-        new_weak_map(scope, global),
-        new_weak_map(scope, global),
-        new_weak_map(scope, global),
-        new_weak_map(scope, global),
-    ) else {
-        return;
-    };
 
     // SpeechGrammar
-    let g_slot = alloc_patch_slot(scope, global, grammar_wm.into());
-    if let Some((ctor, gp)) =
-        build_iface(scope, global, "SpeechGrammar", 0, cb_sg_ctor, Some(g_slot))
-    {
-        let sg = make_native_fn(scope, cb_sg_src_get, "get src", 0, Some(g_slot));
-        let ss = make_native_fn(scope, cb_sg_src_set, "set src", 1, Some(g_slot));
+    if let Some((ctor, gp)) = build_iface(scope, global, "SpeechGrammar", 0, cb_sg_ctor, None) {
+        let sg = make_native_fn(scope, cb_sg_src_get, "get src", 0, None);
+        let ss = make_native_fn(scope, cb_sg_src_set, "set src", 1, None);
         let sk: Local<Name> = istr(scope, b"src").into();
         define_accessor(scope, &h, gp, sk, sg, ss, true, true);
-        let wg = make_native_fn(scope, cb_sg_weight_get, "get weight", 0, Some(g_slot));
-        let ws = make_native_fn(scope, cb_sg_weight_set, "set weight", 1, Some(g_slot));
+        let wg = make_native_fn(scope, cb_sg_weight_get, "get weight", 0, None);
+        let ws = make_native_fn(scope, cb_sg_weight_set, "set weight", 1, None);
         let wk: Local<Name> = istr(scope, b"weight").into();
         define_accessor(scope, &h, gp, wk, wg, ws, true, true);
         seal_iface(scope, ctor, gp);
@@ -522,32 +478,20 @@ pub fn install_speech_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
     }
 
     // SpeechGrammarList
-    let l_slot = alloc_patch_slot(scope, global, list_wm.into());
-    let lg_pair = v8::Array::new(scope, 2);
-    lg_pair.set_index(scope, 0, list_wm.into());
-    lg_pair.set_index(scope, 1, grammar_wm.into());
-    let lg_slot = alloc_patch_slot(scope, global, lg_pair.into());
-    if let Some((ctor, lp)) = build_iface(
-        scope,
-        global,
-        "SpeechGrammarList",
-        0,
-        cb_sgl_ctor,
-        Some(l_slot),
-    ) {
-        if let Some(gf) = make_native_fn(scope, cb_sgl_len_get, "get length", 0, Some(l_slot)) {
+    if let Some((ctor, lp)) = build_iface(scope, global, "SpeechGrammarList", 0, cb_sgl_ctor, None)
+    {
+        if let Some(gf) = make_native_fn(scope, cb_sgl_len_get, "get length", 0, None) {
             let lk: Local<Name> = istr(scope, b"length").into();
             define_accessor(scope, &h, lp, lk, Some(gf), None, true, true);
         }
-        define_method_on(scope, lp, "addFromString", 1, cb_sgl_add_str, Some(lg_slot));
-        define_method_on(scope, lp, "addFromUri", 1, cb_sgl_add_uri, Some(lg_slot));
-        define_method_on(scope, lp, "item", 1, cb_sgl_item, Some(l_slot));
+        define_method_on(scope, lp, "addFromString", 1, cb_sgl_add_str, None);
+        define_method_on(scope, lp, "addFromUri", 1, cb_sgl_add_uri, None);
+        define_method_on(scope, lp, "item", 1, cb_sgl_item, None);
         seal_iface(scope, ctor, lp);
         alias_global(scope, global, "webkitSpeechGrammarList", ctor);
     }
 
     // SpeechRecognitionErrorEvent
-    let e_slot = alloc_patch_slot(scope, global, err_wm.into());
     if let Some((ctor, eep)) = build_sub_iface(
         scope,
         global,
@@ -555,14 +499,11 @@ pub fn install_speech_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
         1,
         "Event",
         cb_sree_ctor,
-        Some(e_slot),
+        None,
     ) {
         for (i, m) in ["error", "message"].iter().enumerate() {
-            let p = v8::Array::new(scope, 2);
-            p.set_index(scope, 0, err_wm.into());
-            p.set_index(scope, 1, v8::Integer::new(scope, i as i32).into());
-            let sl = alloc_patch_slot(scope, global, p.into());
-            if let Some(gf) = make_native_fn(scope, cb_sree_get, &format!("get {m}"), 0, Some(sl)) {
+            let iv: Local<v8::Value> = v8::Integer::new(scope, i as i32).into();
+            if let Some(gf) = make_native_fn(scope, cb_sree_get, &format!("get {m}"), 0, Some(iv)) {
                 let fk: Local<Name> = v8::String::new(scope, m).unwrap().into();
                 define_accessor(scope, &h, eep, fk, Some(gf), None, true, true);
             }
@@ -572,7 +513,6 @@ pub fn install_speech_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
     }
 
     // SpeechRecognitionEvent
-    let res_slot = alloc_patch_slot(scope, global, res_wm.into());
     if let Some((ctor, rep)) = build_sub_iface(
         scope,
         global,
@@ -580,14 +520,11 @@ pub fn install_speech_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
         1,
         "Event",
         cb_sre_ctor,
-        Some(res_slot),
+        None,
     ) {
         for (i, m) in ["resultIndex", "results"].iter().enumerate() {
-            let p = v8::Array::new(scope, 2);
-            p.set_index(scope, 0, res_wm.into());
-            p.set_index(scope, 1, v8::Integer::new(scope, i as i32).into());
-            let sl = alloc_patch_slot(scope, global, p.into());
-            if let Some(gf) = make_native_fn(scope, cb_sre_get, &format!("get {m}"), 0, Some(sl)) {
+            let iv: Local<v8::Value> = v8::Integer::new(scope, i as i32).into();
+            if let Some(gf) = make_native_fn(scope, cb_sre_get, &format!("get {m}"), 0, Some(iv)) {
                 let fk: Local<Name> = v8::String::new(scope, m).unwrap().into();
                 define_accessor(scope, &h, rep, fk, Some(gf), None, true, true);
             }
@@ -597,7 +534,6 @@ pub fn install_speech_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
     }
 
     // SpeechRecognition
-    let rec_slot = alloc_patch_slot(scope, global, rec_wm.into());
     if let Some((ctor, rp)) = build_sub_iface(
         scope,
         global,
@@ -605,32 +541,30 @@ pub fn install_speech_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
         0,
         "EventTarget",
         cb_sr_ctor,
-        Some(rec_slot),
+        None,
     ) {
         for (i, &prop) in SR_PROPS[..5].iter().enumerate() {
-            let arr = v8::Array::new(scope, 3);
-            arr.set_index(scope, 0, rec_wm.into());
-            arr.set_index(scope, 1, v8::Integer::new(scope, i as i32).into());
-            arr.set_index(scope, 2, list_wm.into());
-            let sl = alloc_patch_slot(scope, global, arr.into());
-            let g = make_native_fn(scope, cb_sr_prop_get, &format!("get {prop}"), 0, Some(sl));
-            let s = make_native_fn(scope, cb_sr_prop_set, &format!("set {prop}"), 1, Some(sl));
+            let iv: Local<v8::Value> = v8::Integer::new(scope, i as i32).into();
+            let g = make_native_fn(scope, cb_sr_prop_get, &format!("get {prop}"), 0, Some(iv));
+            let s = make_native_fn(scope, cb_sr_prop_set, &format!("set {prop}"), 1, Some(iv));
             let fk: Local<Name> = v8::String::new(scope, prop).unwrap().into();
             define_accessor(scope, &h, rp, fk, g, s, true, true);
         }
-        super::v8_util::install_wm_event_handlers(scope, global, &h, rp, rec_wm, SR_HANDLERS);
-        define_method_on(scope, rp, "abort", 0, cb_sr_stop_or_abort, Some(rec_slot));
-        define_method_on(scope, rp, "start", 0, cb_sr_start, Some(rec_slot));
-        define_method_on(scope, rp, "stop", 0, cb_sr_stop_or_abort, Some(rec_slot));
+        super::v8_util::install_priv_event_handlers(
+            scope,
+            &h,
+            rp,
+            "diting#speech_rec",
+            SR_HANDLERS,
+        );
+        define_method_on(scope, rp, "abort", 0, cb_sr_stop_or_abort, None);
+        define_method_on(scope, rp, "start", 0, cb_sr_start, None);
+        define_method_on(scope, rp, "stop", 0, cb_sr_stop_or_abort, None);
         for (offset, &prop) in SR_PROPS[5..].iter().enumerate() {
             let idx = 5 + offset;
-            let arr = v8::Array::new(scope, 3);
-            arr.set_index(scope, 0, rec_wm.into());
-            arr.set_index(scope, 1, v8::Integer::new(scope, idx as i32).into());
-            arr.set_index(scope, 2, list_wm.into());
-            let sl = alloc_patch_slot(scope, global, arr.into());
-            let g = make_native_fn(scope, cb_sr_prop_get, &format!("get {prop}"), 0, Some(sl));
-            let s = make_native_fn(scope, cb_sr_prop_set, &format!("set {prop}"), 1, Some(sl));
+            let iv: Local<v8::Value> = v8::Integer::new(scope, idx as i32).into();
+            let g = make_native_fn(scope, cb_sr_prop_get, &format!("get {prop}"), 0, Some(iv));
+            let s = make_native_fn(scope, cb_sr_prop_set, &format!("set {prop}"), 1, Some(iv));
             let fk: Local<Name> = v8::String::new(scope, prop).unwrap().into();
             define_accessor(scope, &h, rp, fk, g, s, true, true);
         }
@@ -648,7 +582,6 @@ pub fn install_speech_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
     }
 
     // ClipboardChangeEvent
-    let cce_slot = alloc_patch_slot(scope, global, cce_wm.into());
     if let Some((ctor, cp)) = build_sub_iface(
         scope,
         global,
@@ -656,14 +589,11 @@ pub fn install_speech_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
         0,
         "Event",
         cb_cce_ctor,
-        Some(cce_slot),
+        None,
     ) {
         for (i, m) in ["types", "changeId"].iter().enumerate() {
-            let p = v8::Array::new(scope, 2);
-            p.set_index(scope, 0, cce_wm.into());
-            p.set_index(scope, 1, v8::Integer::new(scope, i as i32).into());
-            let sl = alloc_patch_slot(scope, global, p.into());
-            if let Some(gf) = make_native_fn(scope, cb_cce_get, &format!("get {m}"), 0, Some(sl)) {
+            let iv: Local<v8::Value> = v8::Integer::new(scope, i as i32).into();
+            if let Some(gf) = make_native_fn(scope, cb_cce_get, &format!("get {m}"), 0, Some(iv)) {
                 let fk: Local<Name> = v8::String::new(scope, m).unwrap().into();
                 define_accessor(scope, &h, cp, fk, Some(gf), None, true, true);
             }

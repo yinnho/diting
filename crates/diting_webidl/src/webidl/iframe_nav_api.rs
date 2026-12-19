@@ -5,9 +5,7 @@ use v8::{self, Local};
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_fn};
-use super::finalize_window::{wm_get, wm_set};
-use super::nav_core_d1j::nav_meta_in_slot;
-use super::tail_dom_canvas::new_wm;
+use super::nav_core_d1j::{nav_meta_for, PRIV_NAV_WRAPPER};
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_fnav_prop, cb_fnav_on_get, cb_fnav_on_set, cb_fnav_method, cb_fnav_entry_prop,
@@ -18,8 +16,8 @@ crate::webidl::v8_util::ext_refs!(=>
 // 0: win (Object)
 // 1: hst (Object: { win, stack, idx, sr })
 // 2: nav (Object)
-// 3: meta WeakMap (stackEntry -> { key, id, state })
-// 4: wrappers WeakMap (stackEntry -> NavigationHistoryEntry)
+// 3: unused (null; meta stored on stackEntry via PRIV_NAV_META)
+// 4: unused (null; wrapper stored on stackEntry via PRIV_NAV_WRAPPER)
 // 5: oncurrententrychange (Value)
 // 6: activation (Object | null)
 // 7: iframe_el (Object | null)
@@ -31,17 +29,17 @@ fn bump_joint_history(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Ob
 
 use super::history_mo_d1i::hist_schedule_macrotask as fnav_schedule_macrotask;
 use super::v8_util::{
-    as_arr, as_fn, as_obj, idx_arr, idx_fn, idx_i32, idx_obj, idx_str_lossy, prop_arr, prop_fn,
-    prop_i32, prop_obj, prop_str_lossy, prop_u32, set_prop_i32, webidl_cb,
+    as_arr, as_fn, as_obj, idx_arr, idx_fn, idx_i32, idx_obj, idx_str_lossy, priv_get, priv_set,
+    prop_arr, prop_fn, prop_i32, prop_obj, prop_str_lossy, prop_u32, set_prop_i32, webidl_cb,
 };
 
 fn fnav_meta_of<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    st: Local<'s, v8::Array>,
+    _st: Local<'s, v8::Array>,
     entry: Local<'s, v8::Object>,
 ) -> Local<'s, v8::Object> {
-    nav_meta_in_slot(scope, global, st, 3, entry)
+    nav_meta_for(scope, global, entry)
 }
 
 fn fnav_mk_entry<'s>(
@@ -53,10 +51,7 @@ fn fnav_mk_entry<'s>(
     let Some(entry) = as_obj(stack_val) else {
         return v8::null(scope).into();
     };
-    let Some(wrappers) = idx_obj(scope, st, 4) else {
-        return v8::null(scope).into();
-    };
-    if let Some(w) = wm_get(scope, wrappers, entry.into()).filter(|v| !v.is_undefined()) {
+    if let Some(w) = priv_get(scope, entry, PRIV_NAV_WRAPPER) {
         return w;
     }
     let w = prop_fn(scope, global, "EventTarget")
@@ -85,7 +80,7 @@ fn fnav_mk_entry<'s>(
     gsd.set_index(scope, 1, entry.into());
     let gs_fn = mk_fn(scope, cb_fnav_entry_get_state, "getState", 0, gsd.into());
     set_prop(scope, w, "getState", gs_fn.into());
-    wm_set(scope, wrappers, entry.into(), w.into());
+    priv_set(scope, entry, PRIV_NAV_WRAPPER, w.into());
     w.into()
 }
 
@@ -790,14 +785,12 @@ pub(super) fn make_frame_navigation<'s>(
         return nav;
     };
     let st = v8::Array::new(scope, 8);
-    let wm0 = new_wm(scope, global).unwrap();
-    let wm1 = new_wm(scope, global).unwrap();
     let nv = v8::null(scope);
     st.set_index(scope, 0, win.into());
     st.set_index(scope, 1, hst.into());
     st.set_index(scope, 2, nav.into());
-    st.set_index(scope, 3, wm0.into());
-    st.set_index(scope, 4, wm1.into());
+    st.set_index(scope, 3, nv.into());
+    st.set_index(scope, 4, nv.into());
     st.set_index(scope, 5, nv.into());
     st.set_index(scope, 6, nv.into());
     st.set_index(scope, 7, owner_el);

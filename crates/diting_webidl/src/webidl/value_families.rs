@@ -16,13 +16,34 @@ use super::convert::{
 };
 use super::finalize::{obj_helpers, ObjHelpers};
 use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set, RawCb,
+    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
 };
 use super::v8_util::{
-    as_arr, as_fn, as_obj, idx_obj, idx_u32, istr, priv_get_obj, priv_set, webidl_cb,
+    as_arr, as_fn, as_obj, idx_obj, idx_u32, istr, priv_get, priv_get_obj, priv_set, webidl_cb,
     PRIV_TOM_STATE,
 };
+
+const PRIV_RECT_LIST: &[u8] = b"diting#dom_rect_list";
+const PRIV_SHEET_LIST: &[u8] = b"diting#style_sheet_list";
+const PRIV_MUT_REC: &[u8] = b"diting#mutation_record";
+const PRIV_INPUT_DEV: &[u8] = b"diting#input_device_caps";
+const PRIV_SPEECH_PHRASE: &[u8] = b"diting#speech_phrase";
+const PRIV_TEXT_FORMAT: &[u8] = b"diting#text_format";
+pub(super) const PRIV_RTC_ICE: &[u8] = b"diting#rtc_ice_candidate";
+
+pub(super) const PRIV_ARR_MUT_REC: i32 = 0;
+pub(super) const PRIV_ARR_INPUT_DEV: i32 = 1;
+pub(super) const PRIV_ARR_SPEECH_PHRASE: i32 = 2;
+pub(super) const PRIV_ARR_TEXT_FORMAT: i32 = 3;
+pub(super) const PRIV_ARR_RTC_ICE: i32 = 4;
+
+const PRIV_ARR_KEYS: &[&[u8]] = &[
+    PRIV_MUT_REC,
+    PRIV_INPUT_DEV,
+    PRIV_SPEECH_PHRASE,
+    PRIV_TEXT_FORMAT,
+    PRIV_RTC_ICE,
+];
 use v8::{FunctionCallbackArguments, Local, Name, PropertyAttribute};
 
 crate::webidl::v8_util::ext_refs!(=>
@@ -195,21 +216,17 @@ pub(super) fn define_method_on<'s>(
     }
 }
 
-pub(super) fn define_wm_getter(
+pub(super) fn define_priv_getter(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
     h: &ObjHelpers<'_>,
     proto: Local<v8::Object>,
-    wm: Local<v8::Object>,
+    priv_kind: i32,
     name: &str,
     idx: i32,
 ) {
-    let pair = v8::Array::new(scope, 2);
-    pair.set_index(scope, 0, wm.into());
-    pair.set_index(scope, 1, v8::Integer::new(scope, idx).into());
-    let slot = alloc_patch_slot(scope, global, pair.into());
+    let packed: Local<v8::Value> = v8::Integer::new(scope, (priv_kind << 8) | idx).into();
     let gname = format!("get {name}");
-    if let Some(gf) = make_native_fn(scope, cb_wm_array_get, &gname, 0, Some(slot)) {
+    if let Some(gf) = make_native_fn(scope, cb_wm_array_get, &gname, 0, Some(packed)) {
         let fk: Local<Name> = v8::String::new(scope, name).unwrap().into();
         define_accessor(scope, h, proto, fk, Some(gf), None, true, true);
     }
@@ -295,20 +312,18 @@ pub(super) fn is_instance_of_global(
 }
 
 // ---------------------------------------------------------------------------
-// Generic WeakMap array getter & brand predicate
+// Generic private-slot array getter & brand predicate
 // ---------------------------------------------------------------------------
 
 webidl_cb!(fn cb_wm_array_get(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let packed = args.data().int32_value(scope).unwrap_or(-1);
+    let kind = (packed >> 8) as usize;
+    let idx = (packed & 0xFF) as u32;
+    let Some(&pk) = PRIV_ARR_KEYS.get(kind) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let idx = idx_u32(scope, data, 1).unwrap_or(0);
-    let Some(vals) = wm_get(scope, wm, args.this().into()).and_then(as_arr) else {
+    let Some(vals) = priv_get(scope, args.this(), pk).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
@@ -323,13 +338,12 @@ webidl_cb!(fn cb_wm_has_fn(scope, args, mut rv) {
         rv.set(v8::Boolean::new(scope, false).into());
         return;
     }
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
+    let kind = args.data().int32_value(scope).unwrap_or(-1) as usize;
+    let Some(&pk) = PRIV_ARR_KEYS.get(kind) else {
         rv.set(v8::Boolean::new(scope, false).into());
         return;
     };
-    let found = wm_get(scope, wm, target)
-        .map(|v| !v.is_undefined())
-        .unwrap_or(false);
+    let found = as_obj(target).is_some_and(|o| priv_get(scope, o, pk).is_some());
     rv.set(v8::Boolean::new(scope, found).into());
 });
 
@@ -338,6 +352,14 @@ webidl_cb!(fn cb_wm_has_fn(scope, args, mut rv) {
 // ---------------------------------------------------------------------------
 
 const ILLEGAL_CTOR_NAMES: &[&str] = &["DOMRectList", "StyleSheetList", "MutationRecord"];
+
+fn list_priv_key(tag: u32) -> Option<&'static [u8]> {
+    match tag {
+        0 => Some(PRIV_RECT_LIST),
+        1 => Some(PRIV_SHEET_LIST),
+        _ => None,
+    }
+}
 
 webidl_cb!(fn cb_list_illegal_ctor(scope, args) {
     let idx = args.data().uint32_value(scope).unwrap_or(0) as usize;
@@ -350,40 +372,29 @@ webidl_cb!(fn cb_list_illegal_ctor(scope, args) {
 });
 
 webidl_cb!(fn cb_list_len_get(scope, args, mut rv) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
+    let tag = args.data().uint32_value(scope).unwrap_or(u32::MAX);
+    let Some(pk) = list_priv_key(tag) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(val) = wm_get(scope, wm, args.this().into()) else {
+    let Some(val) = priv_get(scope, args.this(), pk) else {
         illegal_invocation(scope);
         return;
     };
-    if val.is_undefined() {
-        illegal_invocation(scope);
-        return;
-    }
     rv.set(val);
 });
 
 webidl_cb!(fn cb_list_item(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let tag = args.data().uint32_value(scope).unwrap_or(u32::MAX);
+    let Some(pk) = list_priv_key(tag) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(wm) = idx_obj(scope, data, 0) else {
+    let iface = ILLEGAL_CTOR_NAMES.get(tag as usize).copied().unwrap_or("List");
+    let Some(n_val) = priv_get(scope, args.this(), pk) else {
         illegal_invocation(scope);
         return;
     };
-    let idx = idx_u32(scope, data, 1).unwrap_or(0) as usize;
-    let iface = ILLEGAL_CTOR_NAMES.get(idx).copied().unwrap_or("List");
-    let Some(n_val) = wm_get(scope, wm, args.this().into()) else {
-        illegal_invocation(scope);
-        return;
-    };
-    if n_val.is_undefined() {
-        illegal_invocation(scope);
-        return;
-    }
     let n = n_val.uint32_value(scope).unwrap_or(0);
     let ctx = format!("Failed to execute 'item' on '{iface}'");
     if !require_args(scope, args.length(), 1, &ctx) {
@@ -406,7 +417,10 @@ webidl_cb!(fn cb_list_make(scope, args, mut rv) {
     let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let (Some(proto), Some(wm)) = (idx_obj(scope, data, 0), idx_obj(scope, data, 1)) else {
+    let Some(proto) = idx_obj(scope, data, 0) else {
+        return;
+    };
+    let Some(pk) = idx_u32(scope, data, 1).and_then(list_priv_key) else {
         return;
     };
     let Some(out) = object_create(scope, proto) else {
@@ -426,7 +440,7 @@ webidl_cb!(fn cb_list_make(scope, args, mut rv) {
         }
     }
     let len_v: Local<v8::Value> = v8::Integer::new_from_unsigned(scope, len).into();
-    wm_set(scope, wm, out.into(), len_v);
+    priv_set(scope, out, pk, len_v);
     rv.set(out.into());
 });
 
@@ -443,10 +457,7 @@ const MUTATION_RECORD_FIELDS: &[&str] = &[
 ];
 
 webidl_cb!(fn cb_mutrec_make(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let (Some(proto), Some(wm)) = (idx_obj(scope, data, 0), idx_obj(scope, data, 1)) else {
+    let Some(proto) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
         return;
     };
     let Some(out) = object_create(scope, proto) else {
@@ -471,7 +482,7 @@ webidl_cb!(fn cb_mutrec_make(scope, args, mut rv) {
         };
         vals.set_index(scope, i as u32, val);
     }
-    wm_set(scope, wm, out.into(), vals.into());
+    priv_set(scope, out, PRIV_MUT_REC, vals.into());
     rv.set(out.into());
 });
 
@@ -483,25 +494,17 @@ fn install_indexed_list(
     name: &str,
     factory_name: &str,
 ) {
-    let Some(wm) = new_weak_map(scope, global) else {
-        return;
-    };
     let tag_v: Local<v8::Value> = v8::Integer::new(scope, tag).into();
     let Some((ctor_obj, proto)) =
         build_iface(scope, global, name, 0, cb_list_illegal_ctor, Some(tag_v))
     else {
         return;
     };
-    let wm_slot = alloc_patch_slot(scope, global, wm.into());
-    if let Some(gf) = make_native_fn(scope, cb_list_len_get, "get length", 0, Some(wm_slot)) {
+    if let Some(gf) = make_native_fn(scope, cb_list_len_get, "get length", 0, Some(tag_v)) {
         let lk: Local<Name> = istr(scope, b"length").into();
         define_accessor(scope, h, proto, lk, Some(gf), None, true, true);
     }
-    let item_data = v8::Array::new(scope, 2);
-    item_data.set_index(scope, 0, wm.into());
-    item_data.set_index(scope, 1, v8::Integer::new(scope, tag).into());
-    let item_slot = alloc_patch_slot(scope, global, item_data.into());
-    define_method_on(scope, proto, "item", 1, cb_list_item, Some(item_slot));
+    define_method_on(scope, proto, "item", 1, cb_list_item, Some(tag_v));
 
     let ak = istr(scope, b"Array");
     let pk = istr(scope, b"prototype");
@@ -521,7 +524,7 @@ fn install_indexed_list(
 
     let mk_data = v8::Array::new(scope, 2);
     mk_data.set_index(scope, 0, proto.into());
-    mk_data.set_index(scope, 1, wm.into());
+    mk_data.set_index(scope, 1, tag_v);
     let mk_slot = alloc_patch_slot(scope, global, mk_data.into());
     if let Some(mk_fn) = make_native_fn(scope, cb_list_make, factory_name, 1, Some(mk_slot)) {
         let fk = v8::String::new(scope, factory_name).unwrap();
@@ -540,9 +543,6 @@ fn install_mutation_record(
     global: Local<v8::Object>,
     h: &ObjHelpers<'_>,
 ) {
-    let Some(wm) = new_weak_map(scope, global) else {
-        return;
-    };
     let tag_v: Local<v8::Value> = v8::Integer::new(scope, 2).into();
     let Some((ctor_obj, proto)) = build_iface(
         scope,
@@ -555,14 +555,11 @@ fn install_mutation_record(
         return;
     };
     for (i, &field) in MUTATION_RECORD_FIELDS.iter().enumerate() {
-        define_wm_getter(scope, global, h, proto, wm, field, i as i32);
+        define_priv_getter(scope, h, proto, PRIV_ARR_MUT_REC, field, i as i32);
     }
     seal_iface(scope, ctor_obj, proto);
 
-    let mk_data = v8::Array::new(scope, 2);
-    mk_data.set_index(scope, 0, proto.into());
-    mk_data.set_index(scope, 1, wm.into());
-    let mk_slot = alloc_patch_slot(scope, global, mk_data.into());
+    let mk_slot = alloc_patch_slot(scope, global, proto.into());
     if let Some(mk_fn) = make_native_fn(
         scope,
         cb_mutrec_make,
@@ -590,9 +587,6 @@ webidl_cb!(fn cb_inputdevice_ctor(scope, args) {
     if !require_new(scope, &args, CTX) {
         return;
     }
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        return;
-    };
     let Some(init_opt) =
         parse_optional_dict(scope, args.get(0), "InputDeviceCapabilitiesInit", CTX)
     else {
@@ -609,7 +603,7 @@ webidl_cb!(fn cb_inputdevice_ctor(scope, args) {
     };
     let vals = v8::Array::new(scope, 1);
     vals.set_index(scope, 0, v8::Boolean::new(scope, fires).into());
-    wm_set(scope, wm, args.this().into(), vals.into());
+    priv_set(scope, args.this(), PRIV_INPUT_DEV, vals.into());
 });
 
 webidl_cb!(fn cb_csskeyword_ctor(scope, args) {
@@ -674,9 +668,6 @@ webidl_cb!(fn cb_phrase_ctor(scope, args) {
     if !require_new(scope, &args, CTX) || !require_args(scope, args.length(), 1, CTX) {
         return;
     }
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        return;
-    };
     let Some(text) = dom_string(scope, args.get(0), CTX) else {
         return;
     };
@@ -701,7 +692,7 @@ webidl_cb!(fn cb_phrase_ctor(scope, args) {
     let vals = v8::Array::new(scope, 2);
     vals.set_index(scope, 0, v8::String::new(scope, &text).unwrap().into());
     vals.set_index(scope, 1, v8::Number::new(scope, f64::from(boost)).into());
-    wm_set(scope, wm, args.this().into(), vals.into());
+    priv_set(scope, args.this(), PRIV_SPEECH_PHRASE, vals.into());
 });
 
 const UNDERLINE_STYLES: &[&str] = &["none", "solid", "dotted", "dashed", "wavy"];
@@ -712,9 +703,6 @@ webidl_cb!(fn cb_textformat_ctor(scope, args) {
     if !require_new(scope, &args, CTX) {
         return;
     }
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        return;
-    };
     let Some(init_opt) = parse_optional_dict(scope, args.get(0), "TextFormatInit", CTX) else {
         return;
     };
@@ -782,7 +770,7 @@ webidl_cb!(fn cb_textformat_ctor(scope, args) {
     vals.set_index(scope, 1, v8::Number::new(scope, range_end).into());
     vals.set_index(scope, 2, v8::String::new(scope, style).unwrap().into());
     vals.set_index(scope, 3, v8::String::new(scope, thick).unwrap().into());
-    wm_set(scope, wm, args.this().into(), vals.into());
+    priv_set(scope, args.this(), PRIV_TEXT_FORMAT, vals.into());
 });
 
 // ---------------------------------------------------------------------------
@@ -894,19 +882,16 @@ pub fn install_value_families(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
     install_mutation_record(scope, global, &h);
 
     // Group B1: InputDeviceCapabilities
-    if let Some(wm) = new_weak_map(scope, global) {
-        let slot = alloc_patch_slot(scope, global, wm.into());
-        if let Some((ctor_obj, proto)) = build_iface(
-            scope,
-            global,
-            "InputDeviceCapabilities",
-            0,
-            cb_inputdevice_ctor,
-            Some(slot),
-        ) {
-            define_wm_getter(scope, global, &h, proto, wm, "firesTouchEvents", 0);
-            seal_iface(scope, ctor_obj, proto);
-        }
+    if let Some((ctor_obj, proto)) = build_iface(
+        scope,
+        global,
+        "InputDeviceCapabilities",
+        0,
+        cb_inputdevice_ctor,
+        None,
+    ) {
+        define_priv_getter(scope, &h, proto, PRIV_ARR_INPUT_DEV, "firesTouchEvents", 0);
+        seal_iface(scope, ctor_obj, proto);
     }
 
     // Group B2: CSSKeywordValue
@@ -926,73 +911,61 @@ pub fn install_value_families(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
     }
 
     // Group B3: SpeechRecognitionPhrase + __diting_isSpeechPhrase
-    if let Some(wm) = new_weak_map(scope, global) {
-        let slot = alloc_patch_slot(scope, global, wm.into());
-        if let Some((ctor_obj, proto)) = build_iface(
-            scope,
-            global,
-            "SpeechRecognitionPhrase",
-            1,
-            cb_phrase_ctor,
-            Some(slot),
-        ) {
-            define_wm_getter(scope, global, &h, proto, wm, "phrase", 0);
-            define_wm_getter(scope, global, &h, proto, wm, "boost", 1);
-            seal_iface(scope, ctor_obj, proto);
-        }
-        let has_slot = alloc_patch_slot(scope, global, wm.into());
-        if let Some(fn_v) = make_native_fn(
-            scope,
-            cb_wm_has_fn,
-            "__diting_isSpeechPhrase",
-            1,
-            Some(has_slot),
-        ) {
-            let k = istr(scope, b"__diting_isSpeechPhrase");
-            let _ = global.define_own_property(
-                scope,
-                k.into(),
-                fn_v.into(),
-                PropertyAttribute::DONT_ENUM,
-            );
-            push_hide_list(scope, global, "__diting_isSpeechPhrase");
-        }
+    if let Some((ctor_obj, proto)) = build_iface(
+        scope,
+        global,
+        "SpeechRecognitionPhrase",
+        1,
+        cb_phrase_ctor,
+        None,
+    ) {
+        define_priv_getter(scope, &h, proto, PRIV_ARR_SPEECH_PHRASE, "phrase", 0);
+        define_priv_getter(scope, &h, proto, PRIV_ARR_SPEECH_PHRASE, "boost", 1);
+        seal_iface(scope, ctor_obj, proto);
+    }
+    let phrase_kind: Local<v8::Value> = v8::Integer::new(scope, PRIV_ARR_SPEECH_PHRASE).into();
+    if let Some(fn_v) = make_native_fn(
+        scope,
+        cb_wm_has_fn,
+        "__diting_isSpeechPhrase",
+        1,
+        Some(phrase_kind),
+    ) {
+        let k = istr(scope, b"__diting_isSpeechPhrase");
+        let _ =
+            global.define_own_property(scope, k.into(), fn_v.into(), PropertyAttribute::DONT_ENUM);
+        push_hide_list(scope, global, "__diting_isSpeechPhrase");
     }
 
     // Group B4: TextFormat + __diting_isTextFormat
-    if let Some(wm) = new_weak_map(scope, global) {
-        let slot = alloc_patch_slot(scope, global, wm.into());
-        if let Some((ctor_obj, proto)) = build_iface(
+    if let Some((ctor_obj, proto)) =
+        build_iface(scope, global, "TextFormat", 0, cb_textformat_ctor, None)
+    {
+        define_priv_getter(scope, &h, proto, PRIV_ARR_TEXT_FORMAT, "rangeStart", 0);
+        define_priv_getter(scope, &h, proto, PRIV_ARR_TEXT_FORMAT, "rangeEnd", 1);
+        define_priv_getter(scope, &h, proto, PRIV_ARR_TEXT_FORMAT, "underlineStyle", 2);
+        define_priv_getter(
             scope,
-            global,
-            "TextFormat",
-            0,
-            cb_textformat_ctor,
-            Some(slot),
-        ) {
-            define_wm_getter(scope, global, &h, proto, wm, "rangeStart", 0);
-            define_wm_getter(scope, global, &h, proto, wm, "rangeEnd", 1);
-            define_wm_getter(scope, global, &h, proto, wm, "underlineStyle", 2);
-            define_wm_getter(scope, global, &h, proto, wm, "underlineThickness", 3);
-            seal_iface(scope, ctor_obj, proto);
-        }
-        let has_slot = alloc_patch_slot(scope, global, wm.into());
-        if let Some(fn_v) = make_native_fn(
-            scope,
-            cb_wm_has_fn,
-            "__diting_isTextFormat",
-            1,
-            Some(has_slot),
-        ) {
-            let k = istr(scope, b"__diting_isTextFormat");
-            let _ = global.define_own_property(
-                scope,
-                k.into(),
-                fn_v.into(),
-                PropertyAttribute::DONT_ENUM,
-            );
-            push_hide_list(scope, global, "__diting_isTextFormat");
-        }
+            &h,
+            proto,
+            PRIV_ARR_TEXT_FORMAT,
+            "underlineThickness",
+            3,
+        );
+        seal_iface(scope, ctor_obj, proto);
+    }
+    let tf_kind: Local<v8::Value> = v8::Integer::new(scope, PRIV_ARR_TEXT_FORMAT).into();
+    if let Some(fn_v) = make_native_fn(
+        scope,
+        cb_wm_has_fn,
+        "__diting_isTextFormat",
+        1,
+        Some(tf_kind),
+    ) {
+        let k = istr(scope, b"__diting_isTextFormat");
+        let _ =
+            global.define_own_property(scope, k.into(), fn_v.into(), PropertyAttribute::DONT_ENUM);
+        push_hide_list(scope, global, "__diting_isTextFormat");
     }
 
     // Group C1: CSSUnitValue

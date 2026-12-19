@@ -3,17 +3,19 @@
 
 use super::convert::{dom_string, double, enum_str, fail, illegal_invocation, throw_dom_exception};
 use super::finalize::{obj_helpers, ObjHelpers};
-use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set,
-};
+use super::finalize_window::{define_accessor, make_native_fn};
 use super::notification_api::call_event_state_trusted;
-use super::v8_util::{as_arr, as_fn, as_obj, idx_i32, idx_obj, idx_u32, istr, webidl_cb};
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_obj, istr, priv_get, priv_get_obj, priv_set_val, webidl_cb,
+};
 use super::value_families::{
     build_sub_iface, call_method, define_method_on, is_instance_of_global, parse_optional_dict,
     reflect_construct, require_args, require_new, seal_iface,
 };
 use v8::{Local, Name};
+
+const PRIV_SENSOR: &[u8] = b"diting#sensor";
+const PRIV_SENSOR_ERR_EV: &[u8] = b"diting#sensor_err_ev";
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_sensor_illegal_ctor, cb_sensor_concrete_ctor, cb_sensor_const_get, cb_sensor_start,
@@ -47,14 +49,8 @@ webidl_cb!(fn cb_sensor_illegal_ctor(scope, args) {
 });
 
 webidl_cb!(fn cb_sensor_concrete_ctor(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let idx = idx_u32(scope, data, 0).unwrap_or(0) as usize;
+    let idx = args.data().uint32_value(scope).unwrap_or(0) as usize;
     let Some(&(name, _, kind)) = SENSOR_CONCRETE.get(idx) else {
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 1) else {
         return;
     };
     let ctx = format!("Failed to construct '{name}'");
@@ -106,27 +102,16 @@ webidl_cb!(fn cb_sensor_concrete_ctor(scope, args, mut rv) {
     let _ = st.set(scope, kh.into(), handlers.into());
     let _ = st.set(scope, kt.into(), v8::null(scope).into());
     let _ = st.set(scope, kk.into(), v8::Integer::new(scope, kind).into());
-    wm_set(scope, wm, self_v, st.into());
+    priv_set_val(scope, self_v, PRIV_SENSOR, st.into());
     rv.set(self_v);
 });
 
 webidl_cb!(fn cb_sensor_const_get(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    if wm_get(scope, wm, args.this().into())
-        .and_then(as_obj)
-        .is_none()
-    {
+    if priv_get_obj(scope, args.this(), PRIV_SENSOR).is_none() {
         illegal_invocation(scope);
         return;
     }
-    let mode = idx_i32(scope, data, 1).unwrap_or(0);
+    let mode = args.data().int32_value(scope).unwrap_or(0);
     if mode == 0 {
         rv.set(v8::Boolean::new(scope, false).into());
     } else {
@@ -166,12 +151,8 @@ webidl_cb!(fn cb_sensor_fire_error(scope, args) {
 });
 
 webidl_cb!(fn cb_sensor_start(scope, args) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
     let this = args.this();
-    let Some(st) = wm_get(scope, wm, this.into()).and_then(as_obj) else {
+    let Some(st) = priv_get_obj(scope, this, PRIV_SENSOR) else {
         illegal_invocation(scope);
         return;
     };
@@ -199,11 +180,7 @@ webidl_cb!(fn cb_sensor_start(scope, args) {
 });
 
 webidl_cb!(fn cb_sensor_stop(scope, args) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_SENSOR) else {
         illegal_invocation(scope);
         return;
     };
@@ -219,11 +196,10 @@ webidl_cb!(fn cb_sensor_stop(scope, args) {
 
 fn check_sensor_kind(
     scope: &mut v8::PinScope<'_, '_>,
-    wm: Local<v8::Object>,
     this: Local<v8::Object>,
     want_kind: i32,
 ) -> bool {
-    let Some(st) = wm_get(scope, wm, this.into()).and_then(as_obj) else {
+    let Some(st) = priv_get_obj(scope, this, PRIV_SENSOR) else {
         illegal_invocation(scope);
         return false;
     };
@@ -240,27 +216,15 @@ fn check_sensor_kind(
 }
 
 webidl_cb!(fn cb_sensor_kind_null_get(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let want = idx_i32(scope, data, 1).unwrap_or(0);
-    if !check_sensor_kind(scope, wm, args.this(), want) {
+    let want = args.data().int32_value(scope).unwrap_or(0);
+    if !check_sensor_kind(scope, args.this(), want) {
         return;
     }
     rv.set(v8::null(scope).into());
 });
 
 webidl_cb!(fn cb_orient_populate_matrix(scope, args) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    if !check_sensor_kind(scope, wm, args.this(), 3) {
+    if !check_sensor_kind(scope, args.this(), 3) {
         return;
     }
     const PRE: &str = "Failed to execute 'populateMatrix' on 'OrientationSensor'";
@@ -305,9 +269,6 @@ webidl_cb!(fn cb_sensor_err_ev_ctor(scope, args, mut rv) {
     if !require_new(scope, &args, PRE) || !require_args(scope, args.length(), 2, PRE) {
         return;
     }
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        return;
-    };
     let Some(type_s) = dom_string(scope, args.get(0), PRE) else {
         return;
     };
@@ -346,23 +307,15 @@ webidl_cb!(fn cb_sensor_err_ev_ctor(scope, args, mut rv) {
         );
         return;
     }
-    wm_set(scope, wm, ev, err);
+    priv_set_val(scope, ev, PRIV_SENSOR_ERR_EV, err);
     rv.set(ev);
 });
 
 webidl_cb!(fn cb_sensor_err_ev_get(scope, args, mut rv) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
+    let Some(err) = priv_get(scope, args.this(), PRIV_SENSOR_ERR_EV) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(err) = wm_get(scope, wm, args.this().into()) else {
-        illegal_invocation(scope);
-        return;
-    };
-    if err.is_undefined() {
-        illegal_invocation(scope);
-        return;
-    }
     rv.set(err);
 });
 
@@ -372,19 +325,14 @@ webidl_cb!(fn cb_sensor_err_ev_get(scope, args, mut rv) {
 
 fn install_xyz_getters(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
     h: &ObjHelpers<'_>,
     proto: Local<v8::Object>,
-    wm: Local<v8::Object>,
     kind: i32,
 ) {
-    let pair = v8::Array::new(scope, 2);
-    pair.set_index(scope, 0, wm.into());
-    pair.set_index(scope, 1, v8::Integer::new(scope, kind).into());
-    let slot = alloc_patch_slot(scope, global, pair.into());
+    let kv: Local<v8::Value> = v8::Integer::new(scope, kind).into();
     for axis in ["x", "y", "z"] {
         let gname = format!("get {axis}");
-        if let Some(gf) = make_native_fn(scope, cb_sensor_kind_null_get, &gname, 0, Some(slot)) {
+        if let Some(gf) = make_native_fn(scope, cb_sensor_kind_null_get, &gname, 0, Some(kv)) {
             let k: Local<Name> = v8::String::new(scope, axis).unwrap().into();
             define_accessor(scope, h, proto, k, Some(gf), None, true, true);
         }
@@ -396,139 +344,112 @@ pub fn install_sensor_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
         return;
     };
     // --- Generic Sensor family ---
-    if let (Some(wm), Some(ev_wm)) = (new_weak_map(scope, global), new_weak_map(scope, global)) {
-        // Sensor (abstract)
-        let zero: Local<v8::Value> = v8::Integer::new(scope, 0).into();
-        if let Some((ctor_obj, sp)) = build_sub_iface(
-            scope,
-            global,
-            "Sensor",
-            0,
-            "EventTarget",
-            cb_sensor_illegal_ctor,
-            Some(zero),
-        ) {
-            let bool_pair = v8::Array::new(scope, 2);
-            bool_pair.set_index(scope, 0, wm.into());
-            bool_pair.set_index(scope, 1, v8::Integer::new(scope, 0).into());
-            let bool_slot = alloc_patch_slot(scope, global, bool_pair.into());
-            for name in ["activated", "hasReading"] {
-                if let Some(gf) = make_native_fn(
-                    scope,
-                    cb_sensor_const_get,
-                    &format!("get {name}"),
-                    0,
-                    Some(bool_slot),
-                ) {
-                    let fk: Local<Name> = v8::String::new(scope, name).unwrap().into();
-                    define_accessor(scope, &h, sp, fk, Some(gf), None, true, true);
-                }
-            }
-            let null_pair = v8::Array::new(scope, 2);
-            null_pair.set_index(scope, 0, wm.into());
-            null_pair.set_index(scope, 1, v8::Integer::new(scope, 1).into());
-            let null_slot = alloc_patch_slot(scope, global, null_pair.into());
+    let zero: Local<v8::Value> = v8::Integer::new(scope, 0).into();
+    let one: Local<v8::Value> = v8::Integer::new(scope, 1).into();
+    // Sensor (abstract)
+    if let Some((ctor_obj, sp)) = build_sub_iface(
+        scope,
+        global,
+        "Sensor",
+        0,
+        "EventTarget",
+        cb_sensor_illegal_ctor,
+        Some(zero),
+    ) {
+        for name in ["activated", "hasReading"] {
             if let Some(gf) = make_native_fn(
                 scope,
                 cb_sensor_const_get,
-                "get timestamp",
+                &format!("get {name}"),
                 0,
-                Some(null_slot),
+                Some(zero),
             ) {
-                let fk: Local<Name> = istr(scope, b"timestamp").into();
+                let fk: Local<Name> = v8::String::new(scope, name).unwrap().into();
                 define_accessor(scope, &h, sp, fk, Some(gf), None, true, true);
             }
-            super::v8_util::install_wm_event_handlers(
-                scope,
-                global,
-                &h,
-                sp,
-                wm,
-                &["error", "reading", "activate"],
-            );
-            let wm_slot = alloc_patch_slot(scope, global, wm.into());
-            define_method_on(scope, sp, "start", 0, cb_sensor_start, Some(wm_slot));
-            define_method_on(scope, sp, "stop", 0, cb_sensor_stop, Some(wm_slot));
-            seal_iface(scope, ctor_obj, sp);
         }
-
-        // OrientationSensor (abstract)
-        let one: Local<v8::Value> = v8::Integer::new(scope, 1).into();
-        if let Some((ctor_obj, op)) = build_sub_iface(
+        if let Some(gf) = make_native_fn(scope, cb_sensor_const_get, "get timestamp", 0, Some(one))
+        {
+            let fk: Local<Name> = istr(scope, b"timestamp").into();
+            define_accessor(scope, &h, sp, fk, Some(gf), None, true, true);
+        }
+        super::v8_util::install_priv_event_handlers(
             scope,
-            global,
-            "OrientationSensor",
+            &h,
+            sp,
+            "diting#sensor",
+            &["error", "reading", "activate"],
+        );
+        define_method_on(scope, sp, "start", 0, cb_sensor_start, None);
+        define_method_on(scope, sp, "stop", 0, cb_sensor_stop, None);
+        seal_iface(scope, ctor_obj, sp);
+    }
+
+    // OrientationSensor (abstract)
+    if let Some((ctor_obj, op)) = build_sub_iface(
+        scope,
+        global,
+        "OrientationSensor",
+        0,
+        "Sensor",
+        cb_sensor_illegal_ctor,
+        Some(one),
+    ) {
+        let three: Local<v8::Value> = v8::Integer::new(scope, 3).into();
+        if let Some(gf) = make_native_fn(
+            scope,
+            cb_sensor_kind_null_get,
+            "get quaternion",
             0,
-            "Sensor",
-            cb_sensor_illegal_ctor,
-            Some(one),
+            Some(three),
         ) {
-            let pair = v8::Array::new(scope, 2);
-            pair.set_index(scope, 0, wm.into());
-            pair.set_index(scope, 1, v8::Integer::new(scope, 3).into());
-            let qslot = alloc_patch_slot(scope, global, pair.into());
-            if let Some(gf) = make_native_fn(
-                scope,
-                cb_sensor_kind_null_get,
-                "get quaternion",
-                0,
-                Some(qslot),
-            ) {
-                let fk: Local<Name> = istr(scope, b"quaternion").into();
-                define_accessor(scope, &h, op, fk, Some(gf), None, true, true);
-            }
-            let wm_slot = alloc_patch_slot(scope, global, wm.into());
-            define_method_on(
-                scope,
-                op,
-                "populateMatrix",
-                1,
-                cb_orient_populate_matrix,
-                Some(wm_slot),
-            );
-            seal_iface(scope, ctor_obj, op);
+            let fk: Local<Name> = istr(scope, b"quaternion").into();
+            define_accessor(scope, &h, op, fk, Some(gf), None, true, true);
         }
+        define_method_on(
+            scope,
+            op,
+            "populateMatrix",
+            1,
+            cb_orient_populate_matrix,
+            None,
+        );
+        seal_iface(scope, ctor_obj, op);
+    }
 
-        // Concrete sensors
-        for (idx, &(name, parent, kind)) in SENSOR_CONCRETE.iter().enumerate() {
-            let pair = v8::Array::new(scope, 2);
-            pair.set_index(scope, 0, v8::Integer::new(scope, idx as i32).into());
-            pair.set_index(scope, 1, wm.into());
-            let slot = alloc_patch_slot(scope, global, pair.into());
-            if let Some((ctor_obj, proto)) = build_sub_iface(
-                scope,
-                global,
-                name,
-                0,
-                parent,
-                cb_sensor_concrete_ctor,
-                Some(slot),
-            ) {
-                if name == "Accelerometer" || name == "Gyroscope" {
-                    install_xyz_getters(scope, global, &h, proto, wm, kind);
-                }
-                seal_iface(scope, ctor_obj, proto);
-            }
-        }
-
-        // SensorErrorEvent
-        let ev_slot = alloc_patch_slot(scope, global, ev_wm.into());
-        if let Some((ctor_obj, ep)) = build_sub_iface(
+    // Concrete sensors
+    for (idx, &(name, parent, kind)) in SENSOR_CONCRETE.iter().enumerate() {
+        let iv: Local<v8::Value> = v8::Integer::new(scope, idx as i32).into();
+        if let Some((ctor_obj, proto)) = build_sub_iface(
             scope,
             global,
-            "SensorErrorEvent",
-            2,
-            "Event",
-            cb_sensor_err_ev_ctor,
-            Some(ev_slot),
+            name,
+            0,
+            parent,
+            cb_sensor_concrete_ctor,
+            Some(iv),
         ) {
-            if let Some(gf) =
-                make_native_fn(scope, cb_sensor_err_ev_get, "get error", 0, Some(ev_slot))
-            {
-                let fk: Local<Name> = istr(scope, b"error").into();
-                define_accessor(scope, &h, ep, fk, Some(gf), None, true, true);
+            if name == "Accelerometer" || name == "Gyroscope" {
+                install_xyz_getters(scope, &h, proto, kind);
             }
-            seal_iface(scope, ctor_obj, ep);
+            seal_iface(scope, ctor_obj, proto);
         }
+    }
+
+    // SensorErrorEvent
+    if let Some((ctor_obj, ep)) = build_sub_iface(
+        scope,
+        global,
+        "SensorErrorEvent",
+        2,
+        "Event",
+        cb_sensor_err_ev_ctor,
+        None,
+    ) {
+        if let Some(gf) = make_native_fn(scope, cb_sensor_err_ev_get, "get error", 0, None) {
+            let fk: Local<Name> = istr(scope, b"error").into();
+            define_accessor(scope, &h, ep, fk, Some(gf), None, true, true);
+        }
+        seal_iface(scope, ctor_obj, ep);
     }
 }

@@ -7,12 +7,16 @@ use v8::{self, Local};
 use super::blob_form_d1e::{collect_iterable, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
-use super::finalize_window::{wm_get, wm_set};
-use super::tail_dom_canvas::{alloc_patch_slot, define_method_on, new_wm};
+use super::tail_dom_canvas::{alloc_patch_slot, define_method_on};
 use super::v8_util::{
-    as_arr, as_obj, define_hidden_live_accessor, idx_obj, pack_data, prop_fn, prop_obj, prop_u32,
-    read_slot_obj, unpack_op, unpack_slot, webidl_cb,
+    as_arr, as_obj, define_hidden_live_accessor, idx_obj, pack_data, priv_get, priv_get_obj,
+    priv_set, prop_fn, prop_obj, prop_u32, read_slot_obj, unpack_op, unpack_slot, webidl_cb,
 };
+
+const PRIV_PLUGIN: &[u8] = b"diting#plugin";
+const PRIV_MIME: &[u8] = b"diting#mime";
+const PRIV_PLUGIN_ARR: &[u8] = b"diting#plugin_arr";
+const PRIV_MIME_ARR: &[u8] = b"diting#mime_arr";
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_plugin_ctor, cb_wm_prop_get, cb_plugin_item, cb_plugin_named_item, cb_mime_ctor,
@@ -48,11 +52,7 @@ fn set_to_string_tag_data(
 // 1. plugins.js
 // ============================================================================
 
-webidl_cb!(fn cb_plugin_ctor(scope, global, args) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(wm) = read_slot_obj(scope, global, slot) else {
-        return;
-    };
+webidl_cb!(fn cb_plugin_ctor(scope, args) {
     let this = args.this();
     let st = v8::Object::new(scope);
     set_prop(scope, st, "name", args.get(0));
@@ -78,30 +78,26 @@ webidl_cb!(fn cb_plugin_ctor(scope, global, args) {
     }
     let lv = v8::Integer::new_from_unsigned(scope, n);
     set_prop(scope, st, "length", lv.into());
-    wm_set(scope, wm, this.into(), st.into());
+    priv_set(scope, this, PRIV_PLUGIN, st.into());
 });
 
-const WM_PROPS: &[&str] = &[
-    "name",
-    "filename",
-    "description",
-    "length",
-    "type",
-    "suffixes",
-    "enabledPlugin",
+const PRIV_PROPS: &[(&[u8], &str)] = &[
+    (PRIV_PLUGIN, "name"),
+    (PRIV_PLUGIN, "filename"),
+    (PRIV_PLUGIN, "description"),
+    (PRIV_PLUGIN, "length"),
+    (PRIV_MIME, "type"),
+    (PRIV_MIME, "description"),
+    (PRIV_MIME, "suffixes"),
+    (PRIV_MIME, "enabledPlugin"),
 ];
 
-webidl_cb!(fn cb_wm_prop_get(scope, global, args, mut rv) {
-    let packed = args.data().int32_value(scope).unwrap_or(-1);
-    let slot = unpack_slot(packed);
-    let Some(&prop) = WM_PROPS.get(unpack_op(packed) as usize) else {
+webidl_cb!(fn cb_wm_prop_get(scope, args, mut rv) {
+    let idx = args.data().int32_value(scope).unwrap_or(-1) as usize;
+    let Some(&(priv_k, prop)) = PRIV_PROPS.get(idx) else {
         return;
     };
-    if let Some(val) = read_slot_obj(scope, global, slot)
-        .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .and_then(as_obj)
-        .and_then(|st| get_prop(scope, st, prop))
-    {
+    if let Some(val) = priv_get_obj(scope, args.this(), priv_k).and_then(|st| get_prop(scope, st, prop)) {
         rv.set(val);
     }
 });
@@ -135,25 +131,21 @@ webidl_cb!(fn cb_plugin_named_item(scope, args, mut rv) {
     rv.set(v8::null(scope).into());
 });
 
-webidl_cb!(fn cb_mime_ctor(scope, global, args) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(wm) = read_slot_obj(scope, global, slot) else {
-        return;
-    };
+webidl_cb!(fn cb_mime_ctor(scope, args) {
     let st = v8::Object::new(scope);
     set_prop(scope, st, "type", args.get(0));
     set_prop(scope, st, "description", args.get(1));
     set_prop(scope, st, "suffixes", args.get(2));
     set_prop(scope, st, "enabledPlugin", args.get(3));
-    wm_set(scope, wm, args.this().into(), st.into());
+    priv_set(scope, args.this(), PRIV_MIME, st.into());
 });
 
-webidl_cb!(fn cb_named_arr_ctor(scope, global, args) {
-    let packed = args.data().int32_value(scope).unwrap_or(-1);
-    let slot = unpack_slot(packed);
-    let key_prop = if unpack_op(packed) == 0 { "name" } else { "type" };
-    let Some(wm) = read_slot_obj(scope, global, slot) else {
-        return;
+webidl_cb!(fn cb_named_arr_ctor(scope, args) {
+    let is_mime = args.data().int32_value(scope).unwrap_or(0) != 0;
+    let (priv_k, key_prop) = if is_mime {
+        (PRIV_MIME_ARR, "type")
+    } else {
+        (PRIV_PLUGIN_ARR, "name")
     };
     let this = args.this();
     let n = args.length();
@@ -175,28 +167,31 @@ webidl_cb!(fn cb_named_arr_ctor(scope, global, args) {
             }
         }
     }
-    wm_set(scope, wm, this.into(), arr.into());
+    priv_set(scope, this, priv_k, arr.into());
 });
 
-webidl_cb!(fn cb_arr_length_get(scope, global, args, mut rv) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let len = read_slot_obj(scope, global, slot)
-        .and_then(|wm| wm_get(scope, wm, args.this().into()))
+webidl_cb!(fn cb_arr_length_get(scope, args, mut rv) {
+    let priv_k = if args.data().int32_value(scope).unwrap_or(0) != 0 {
+        PRIV_MIME_ARR
+    } else {
+        PRIV_PLUGIN_ARR
+    };
+    let len = priv_get(scope, args.this(), priv_k)
         .and_then(as_arr)
         .map(|a| a.length())
         .unwrap_or(0);
     rv.set(v8::Integer::new_from_unsigned(scope, len).into());
 });
 
-webidl_cb!(fn cb_arr_named_item(scope, global, args, mut rv) {
-    let packed = args.data().int32_value(scope).unwrap_or(-1);
-    let slot = unpack_slot(packed);
-    let key_prop = if unpack_op(packed) == 0 { "name" } else { "type" };
+webidl_cb!(fn cb_arr_named_item(scope, args, mut rv) {
+    let is_mime = args.data().int32_value(scope).unwrap_or(0) != 0;
+    let (priv_k, key_prop) = if is_mime {
+        (PRIV_MIME_ARR, "type")
+    } else {
+        (PRIV_PLUGIN_ARR, "name")
+    };
     let needle = args.get(0);
-    if let Some(arr) = read_slot_obj(scope, global, slot)
-        .and_then(|wm| wm_get(scope, wm, args.this().into()))
-        .and_then(as_arr)
-    {
+    if let Some(arr) = priv_get(scope, args.this(), priv_k).and_then(as_arr) {
         for i in 0..arr.length() {
             if let Some(item) = idx_obj(scope, arr, i) {
                 if let Some(kv) = get_prop(scope, item, key_prop) {
@@ -274,12 +269,9 @@ webidl_cb!(fn cb_build_pdf_persona(scope, global, args) {
     let Some(plugins_inst) = pla_ctor.new_instance(scope, &plugins_vec) else {
         return;
     };
-    if let (Some(mime_wm), Some(p0)) = (
-        prop_obj(scope, state, "mimeWm"),
-        plugins_inst.get_index(scope, 0),
-    ) {
+    if let Some(p0) = plugins_inst.get_index(scope, 0) {
         for mt in [mt_app, mt_text] {
-            if let Some(st) = wm_get(scope, mime_wm, mt.into()).and_then(as_obj) {
+            if let Some(st) = priv_get_obj(scope, mt, PRIV_MIME) {
                 set_prop(scope, st, "enabledPlugin", p0);
             }
         }
@@ -305,38 +297,18 @@ webidl_cb!(fn cb_state_prop_set(scope, global, args) {
 });
 
 pub fn install_plugins(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let Some(plugin_wm) = new_wm(scope, global) else {
-        return;
-    };
-    let Some(mime_wm) = new_wm(scope, global) else {
-        return;
-    };
-    let Some(plugin_arr_wm) = new_wm(scope, global) else {
-        return;
-    };
-    let Some(mime_arr_wm) = new_wm(scope, global) else {
-        return;
-    };
-
-    let p_idx = alloc_patch_slot(scope, global, plugin_wm.into());
-    let m_idx = alloc_patch_slot(scope, global, mime_wm.into());
-    let pa_idx = alloc_patch_slot(scope, global, plugin_arr_wm.into());
-    let ma_idx = alloc_patch_slot(scope, global, mime_arr_wm.into());
-    let p_v: Local<v8::Value> = v8::Integer::new(scope, p_idx).into();
-    let m_v: Local<v8::Value> = v8::Integer::new(scope, m_idx).into();
-    let pa_v: Local<v8::Value> = v8::Integer::new(scope, pa_idx).into();
-    let ma_v: Local<v8::Value> = v8::Integer::new(scope, ma_idx).into();
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
 
     // Plugin
-    let plugin_ctor = mk_ctor(scope, cb_plugin_ctor, "Plugin", 4, p_v);
+    let plugin_ctor = mk_ctor(scope, cb_plugin_ctor, "Plugin", 4, undef);
     if let Some(pr) = prop_obj(scope, plugin_ctor.into(), "prototype") {
-        for (prop, op) in [
+        for (prop, idx) in [
             ("name", 0),
             ("filename", 1),
             ("description", 2),
             ("length", 3),
         ] {
-            let dv: Local<v8::Value> = v8::Integer::new(scope, pack_data(p_idx, op)).into();
+            let dv: Local<v8::Value> = v8::Integer::new(scope, idx).into();
             def_acc_data(scope, pr, prop, cb_wm_prop_get, None, Some(dv));
         }
         define_method_on(scope, pr, "item", cb_plugin_item, 1, None);
@@ -346,15 +318,15 @@ pub fn install_plugins(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Objec
     set_prop(scope, global, "Plugin", plugin_ctor.into());
 
     // MimeType
-    let mime_ctor = mk_ctor(scope, cb_mime_ctor, "MimeType", 4, m_v);
+    let mime_ctor = mk_ctor(scope, cb_mime_ctor, "MimeType", 4, undef);
     if let Some(pr) = prop_obj(scope, mime_ctor.into(), "prototype") {
-        for (prop, op) in [
+        for (prop, idx) in [
             ("type", 4),
-            ("description", 2),
-            ("suffixes", 5),
-            ("enabledPlugin", 6),
+            ("description", 5),
+            ("suffixes", 6),
+            ("enabledPlugin", 7),
         ] {
-            let dv: Local<v8::Value> = v8::Integer::new(scope, pack_data(m_idx, op)).into();
+            let dv: Local<v8::Value> = v8::Integer::new(scope, idx).into();
             def_acc_data(scope, pr, prop, cb_wm_prop_get, None, Some(dv));
         }
         set_to_string_tag_data(scope, pr, "MimeType");
@@ -362,16 +334,13 @@ pub fn install_plugins(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Objec
     set_prop(scope, global, "MimeType", mime_ctor.into());
 
     // PluginArray & MimeTypeArray
-    for (name, idx, raw_v, op, add_refresh) in [
-        ("PluginArray", pa_idx, pa_v, 0, true),
-        ("MimeTypeArray", ma_idx, ma_v, 1, false),
-    ] {
-        let packed_v: Local<v8::Value> = v8::Integer::new(scope, pack_data(idx, op)).into();
-        let ctor = mk_ctor(scope, cb_named_arr_ctor, name, 0, packed_v);
+    for (name, op, add_refresh) in [("PluginArray", 0, true), ("MimeTypeArray", 1, false)] {
+        let op_v: Local<v8::Value> = v8::Integer::new(scope, op).into();
+        let ctor = mk_ctor(scope, cb_named_arr_ctor, name, 0, op_v);
         if let Some(pr) = prop_obj(scope, ctor.into(), "prototype") {
-            def_acc_data(scope, pr, "length", cb_arr_length_get, None, Some(raw_v));
+            def_acc_data(scope, pr, "length", cb_arr_length_get, None, Some(op_v));
             define_method_on(scope, pr, "item", cb_plugin_item, 1, None);
-            define_method_on(scope, pr, "namedItem", cb_arr_named_item, 1, Some(packed_v));
+            define_method_on(scope, pr, "namedItem", cb_arr_named_item, 1, Some(op_v));
             if add_refresh {
                 define_method_on(scope, pr, "refresh", super::v8_util::cb_noop, 0, None);
             }
@@ -384,7 +353,6 @@ pub fn install_plugins(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Objec
     let null_v = v8::null(scope);
     set_prop(scope, state, "plugins", null_v.into());
     set_prop(scope, state, "mimes", null_v.into());
-    set_prop(scope, state, "mimeWm", mime_wm.into());
     let state_idx = alloc_patch_slot(scope, global, state.into());
     let state_v: Local<v8::Value> = v8::Integer::new(scope, state_idx).into();
 

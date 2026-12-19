@@ -3,11 +3,16 @@
 use super::convert::{
     dom_string, fail, float, illegal_invocation, sequence, unsigned_long, usv_string,
 };
-use super::finalize_window::{read_patch_slot, wm_get, wm_set};
 use super::value_families::{
     call_method, parse_optional_dict, reflect_construct, require_args, require_new,
 };
-use v8::{FunctionCallbackInfo, Local, PropertyAttribute};
+use v8::{Local, PropertyAttribute};
+
+pub(super) const PRIV_SG: &[u8] = b"diting#speech_grammar";
+pub(super) const PRIV_SGL: &[u8] = b"diting#speech_grammar_list";
+const PRIV_SREE: &[u8] = b"diting#speech_rec_err_ev";
+const PRIV_SRE: &[u8] = b"diting#speech_rec_ev";
+const PRIV_CCE: &[u8] = b"diting#clipboard_change_ev";
 
 fn abs_url_fallback(
     scope: &mut v8::PinScope<'_, '_>,
@@ -50,7 +55,7 @@ fn abs_url_fallback(
 }
 
 pub(super) use super::v8_util::rejected_promise;
-use super::v8_util::{as_arr, as_fn, as_obj, idx_arr, idx_obj, idx_u32, istr, webidl_cb};
+use super::v8_util::{as_arr, as_fn, as_obj, idx_arr, istr, priv_get, priv_set_val, webidl_cb};
 
 pub(super) fn resolved_promise<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -70,9 +75,6 @@ webidl_cb!(pub(super) fn cb_sg_ctor(scope, args, mut rv) {
     if !require_new(scope, &args, PRE) {
         return;
     }
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        return;
-    };
     let global = scope.get_current_context().global(scope);
     let Some(obj) = reflect_construct(scope, global, "Object", &[], args.new_target()) else {
         return;
@@ -80,16 +82,12 @@ webidl_cb!(pub(super) fn cb_sg_ctor(scope, args, mut rv) {
     let st = v8::Array::new(scope, 2);
     st.set_index(scope, 0, v8::String::empty(scope).into());
     st.set_index(scope, 1, v8::Number::new(scope, 1.0).into());
-    wm_set(scope, wm, obj, st.into());
+    priv_set_val(scope, obj, PRIV_SG, st.into());
     rv.set(obj);
 });
 
 webidl_cb!(pub(super) fn cb_sg_src_get(scope, args, mut rv) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_arr) else {
+    let Some(st) = priv_get(scope, args.this(), PRIV_SG).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
@@ -99,11 +97,7 @@ webidl_cb!(pub(super) fn cb_sg_src_get(scope, args, mut rv) {
 });
 
 webidl_cb!(pub(super) fn cb_sg_src_set(scope, args) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_arr) else {
+    let Some(st) = priv_get(scope, args.this(), PRIV_SG).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
@@ -120,11 +114,7 @@ webidl_cb!(pub(super) fn cb_sg_src_set(scope, args) {
 });
 
 webidl_cb!(pub(super) fn cb_sg_weight_get(scope, args, mut rv) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_arr) else {
+    let Some(st) = priv_get(scope, args.this(), PRIV_SG).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
@@ -134,11 +124,7 @@ webidl_cb!(pub(super) fn cb_sg_weight_get(scope, args, mut rv) {
 });
 
 webidl_cb!(pub(super) fn cb_sg_weight_set(scope, args) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_arr) else {
+    let Some(st) = priv_get(scope, args.this(), PRIV_SG).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
@@ -157,24 +143,17 @@ webidl_cb!(pub(super) fn cb_sgl_ctor(scope, args, mut rv) {
     if !require_new(scope, &args, PRE) {
         return;
     }
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        return;
-    };
     let global = scope.get_current_context().global(scope);
     let Some(obj) = reflect_construct(scope, global, "Object", &[], args.new_target()) else {
         return;
     };
     let empty: Local<v8::Value> = v8::Array::new(scope, 0).into();
-    wm_set(scope, wm, obj, empty);
+    priv_set_val(scope, obj, PRIV_SGL, empty);
     rv.set(obj);
 });
 
 webidl_cb!(pub(super) fn cb_sgl_len_get(scope, args, mut rv) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(items) = wm_get(scope, wm, args.this().into()).and_then(as_arr) else {
+    let Some(items) = priv_get(scope, args.this(), PRIV_SGL).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
@@ -186,7 +165,6 @@ fn push_grammar_item(
     global: Local<v8::Object>,
     list_obj: Local<v8::Object>,
     items: Local<v8::Array>,
-    grammar_wm: Local<v8::Object>,
     src: &str,
     weight: f32,
 ) {
@@ -197,7 +175,7 @@ fn push_grammar_item(
     let Some(g) = g_ctor.new_instance(scope, &[]) else {
         return;
     };
-    if let Some(st) = wm_get(scope, grammar_wm, g.into()).and_then(as_arr) {
+    if let Some(st) = priv_get(scope, g, PRIV_SG).and_then(as_arr) {
         st.set_index(scope, 0, v8::String::new(scope, src).unwrap().into());
         st.set_index(scope, 1, v8::Number::new(scope, f64::from(weight)).into());
     }
@@ -209,17 +187,8 @@ fn push_grammar_item(
 }
 
 webidl_cb!(pub(super) fn cb_sgl_add_str(scope, args) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let (Some(list_wm), Some(grammar_wm)) = (idx_obj(scope, data, 0), idx_obj(scope, data, 1))
-    else {
-        illegal_invocation(scope);
-        return;
-    };
     let this = args.this();
-    let Some(items) = wm_get(scope, list_wm, this.into()).and_then(as_arr) else {
+    let Some(items) = priv_get(scope, this, PRIV_SGL).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
@@ -254,24 +223,14 @@ webidl_cb!(pub(super) fn cb_sgl_add_str(scope, args) {
         global,
         this,
         items,
-        grammar_wm,
         &format!("data:application/xml,{encoded}"),
         w,
     );
 });
 
 webidl_cb!(pub(super) fn cb_sgl_add_uri(scope, args) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let (Some(list_wm), Some(grammar_wm)) = (idx_obj(scope, data, 0), idx_obj(scope, data, 1))
-    else {
-        illegal_invocation(scope);
-        return;
-    };
     let this = args.this();
-    let Some(items) = wm_get(scope, list_wm, this.into()).and_then(as_arr) else {
+    let Some(items) = priv_get(scope, this, PRIV_SGL).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
@@ -292,15 +251,11 @@ webidl_cb!(pub(super) fn cb_sgl_add_uri(scope, args) {
     };
     let global = scope.get_current_context().global(scope);
     let resolved = abs_url_fallback(scope, global, &s);
-    push_grammar_item(scope, global, this, items, grammar_wm, &resolved, w);
+    push_grammar_item(scope, global, this, items, &resolved, w);
 });
 
 webidl_cb!(pub(super) fn cb_sgl_item(scope, args, mut rv) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(items) = wm_get(scope, wm, args.this().into()).and_then(as_arr) else {
+    let Some(items) = priv_get(scope, args.this(), PRIV_SGL).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
@@ -330,9 +285,6 @@ webidl_cb!(pub(super) fn cb_sree_ctor(scope, args, mut rv) {
     if !require_new(scope, &args, PRE) || !require_args(scope, args.length(), 1, PRE) {
         return;
     }
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        return;
-    };
     let Some(t) = dom_string(scope, args.get(0), PRE) else {
         return;
     };
@@ -382,21 +334,13 @@ webidl_cb!(pub(super) fn cb_sree_ctor(scope, args, mut rv) {
     let vals = v8::Array::new(scope, 2);
     vals.set_index(scope, 0, v8::String::new(scope, &err_s).unwrap().into());
     vals.set_index(scope, 1, v8::String::new(scope, &msg_s).unwrap().into());
-    wm_set(scope, wm, ev, vals.into());
+    priv_set_val(scope, ev, PRIV_SREE, vals.into());
     rv.set(ev);
 });
 
 webidl_cb!(pub(super) fn cb_sree_get(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let idx = idx_u32(scope, data, 1).unwrap_or(0);
-    let Some(vals) = wm_get(scope, wm, args.this().into()).and_then(as_arr) else {
+    let idx = args.data().uint32_value(scope).unwrap_or(0);
+    let Some(vals) = priv_get(scope, args.this(), PRIV_SREE).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
@@ -410,9 +354,6 @@ webidl_cb!(pub(super) fn cb_sre_ctor(scope, args, mut rv) {
     if !require_new(scope, &args, PRE) || !require_args(scope, args.length(), 1, PRE) {
         return;
     }
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        return;
-    };
     let Some(t) = dom_string(scope, args.get(0), PRE) else {
         return;
     };
@@ -463,13 +404,20 @@ webidl_cb!(pub(super) fn cb_sre_ctor(scope, args, mut rv) {
     let vals = v8::Array::new(scope, 2);
     vals.set_index(scope, 0, v8::Number::new(scope, result_index).into());
     vals.set_index(scope, 1, v8::null(scope).into());
-    wm_set(scope, wm, ev, vals.into());
+    priv_set_val(scope, ev, PRIV_SRE, vals.into());
     rv.set(ev);
 });
 
-pub(super) unsafe extern "C" fn cb_sre_get(info: *const FunctionCallbackInfo) {
-    cb_sree_get(info);
-}
+webidl_cb!(pub(super) fn cb_sre_get(scope, args, mut rv) {
+    let idx = args.data().uint32_value(scope).unwrap_or(0);
+    let Some(vals) = priv_get(scope, args.this(), PRIV_SRE).and_then(as_arr) else {
+        illegal_invocation(scope);
+        return;
+    };
+    if let Some(v) = vals.get_index(scope, idx) {
+        rv.set(v);
+    }
+});
 
 // ---------------------------------------------------------------------------
 // ClipboardChangeEvent
@@ -480,9 +428,6 @@ webidl_cb!(pub(super) fn cb_cce_ctor(scope, args, mut rv) {
     if !require_new(scope, &args, PRE) {
         return;
     }
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        return;
-    };
     let Some(opt) = parse_optional_dict(scope, args.get(0), "ClipboardChangeEventInit", PRE) else {
         return;
     };
@@ -580,21 +525,13 @@ webidl_cb!(pub(super) fn cb_cce_ctor(scope, args, mut rv) {
     let pair = v8::Array::new(scope, 2);
     pair.set_index(scope, 0, types_arr.into());
     pair.set_index(scope, 1, change_id);
-    wm_set(scope, wm, ev, pair.into());
+    priv_set_val(scope, ev, PRIV_CCE, pair.into());
     rv.set(ev);
 });
 
 webidl_cb!(pub(super) fn cb_cce_get(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let idx = idx_u32(scope, data, 1).unwrap_or(0);
-    let Some(pair) = wm_get(scope, wm, args.this().into()).and_then(as_arr) else {
+    let idx = args.data().uint32_value(scope).unwrap_or(0);
+    let Some(pair) = priv_get(scope, args.this(), PRIV_CCE).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };

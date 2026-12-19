@@ -10,9 +10,7 @@
 
 use super::convert::{fail, illegal_invocation as illegal};
 use super::finalize::obj_helpers;
-use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, wm_get, wm_set,
-};
+use super::finalize_window::{alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot};
 use super::htmlelement_api::{get_own_desc, has_own};
 use super::value_families::{
     define_method_on, is_instance_of_global, reflect_construct, require_args, require_new,
@@ -26,8 +24,20 @@ crate::webidl::v8_util::ext_refs!(=>
 );
 
 use super::v8_util::{
-    as_arr, as_fn, as_map, as_obj, idx_fn, idx_i32, idx_obj, idx_str_lossy, istr, new_wm, webidl_cb,
+    as_arr, as_fn, as_map, as_obj, idx_fn, idx_i32, istr, priv_delete, priv_get, priv_get_obj,
+    priv_set, webidl_cb,
 };
+
+const PRIV_VCS: &[u8] = b"diting#vcs";
+const PRIV_IDB_VCE: &[u8] = b"diting#idb_vce";
+const PRIV_INTEREST_FOR: &[u8] = b"diting#interest_for";
+const VCS_PROPS: &[&str] = &["primaries", "transfer", "matrix", "fullRange"];
+const INTEREST_IFACES: &[&str] = &[
+    "HTMLAnchorElement",
+    "HTMLAreaElement",
+    "HTMLButtonElement",
+    "SVGAElement",
+];
 
 use super::v8_util::get_proto;
 
@@ -238,9 +248,6 @@ pub fn install_native_clone_hooks(scope: &mut v8::PinScope<'_, '_>, global: Loca
 // ---------------------------------------------------------------------------
 
 webidl_cb!(fn cb_vcs_ctor(scope, args) {
-    let Some(store) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        return;
-    };
     let d = v8::Object::new(scope);
     let nul: Local<v8::Value> = v8::null(scope).into();
     for k in ["fullRange", "matrix", "primaries", "transfer"] {
@@ -264,34 +271,26 @@ webidl_cb!(fn cb_vcs_ctor(scope, args) {
             }
         }
     }
-    let this = args.this();
-    wm_set(scope, store, this.into(), d.into());
+    priv_set(scope, args.this(), PRIV_VCS, d.into());
 });
 
 webidl_cb!(fn cb_vcs_get(scope, args, mut rv) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let idx = args.data().uint32_value(scope).unwrap_or(u32::MAX) as usize;
+    let Some(&prop) = VCS_PROPS.get(idx) else {
         return;
     };
-    let Some(prop) = pair.get_index(scope, 0) else {
-        return;
-    };
-    let Some(store) = idx_obj(scope, pair, 1) else {
-        return;
-    };
-    let Some(d) = wm_get(scope, store, args.this().into()).and_then(as_obj) else {
+    let Some(d) = priv_get_obj(scope, args.this(), PRIV_VCS) else {
         illegal(scope);
         return;
     };
-    if let Some(v) = d.get(scope, prop) {
+    let pk = v8::String::new(scope, prop).unwrap();
+    if let Some(v) = d.get(scope, pk.into()) {
         rv.set(v);
     }
 });
 
 webidl_cb!(fn cb_vcs_to_json(scope, args, mut rv) {
-    let Some(store) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        return;
-    };
-    let Some(d) = wm_get(scope, store, args.this().into()).and_then(as_obj) else {
+    let Some(d) = priv_get_obj(scope, args.this(), PRIV_VCS) else {
         illegal(scope);
         return;
     };
@@ -312,11 +311,7 @@ pub fn install_video_color_space(scope: &mut v8::PinScope<'_, '_>, global: Local
     let Some(proto) = get_proto(scope, global, "VideoColorSpace") else {
         return;
     };
-    let Some(store) = new_wm(scope, global) else {
-        return;
-    };
-    let sslot = alloc_patch_slot(scope, global, store.into());
-    let Some(ctor) = make_ctor_fn(scope, cb_vcs_ctor, "VideoColorSpace", 0, Some(sslot)) else {
+    let Some(ctor) = make_ctor_fn(scope, cb_vcs_ctor, "VideoColorSpace", 0, None) else {
         return;
     };
     let pk = istr(scope, b"prototype");
@@ -328,17 +323,13 @@ pub fn install_video_color_space(scope: &mut v8::PinScope<'_, '_>, global: Local
             | PropertyAttribute::DONT_ENUM
             | PropertyAttribute::DONT_DELETE,
     );
-    for k in ["primaries", "transfer", "matrix", "fullRange"] {
-        let pair = v8::Array::new(scope, 2);
-        let ks = v8::String::new(scope, k).unwrap();
-        pair.set_index(scope, 0, ks.into());
-        pair.set_index(scope, 1, store.into());
-        let pslot = alloc_patch_slot(scope, global, pair.into());
-        let g = make_native_fn(scope, cb_vcs_get, &format!("get {k}"), 0, Some(pslot));
-        let kn: Local<Name> = ks.into();
+    for (i, &k) in VCS_PROPS.iter().enumerate() {
+        let idx_v: Local<v8::Value> = v8::Integer::new(scope, i as i32).into();
+        let g = make_native_fn(scope, cb_vcs_get, &format!("get {k}"), 0, Some(idx_v));
+        let kn: Local<Name> = v8::String::new(scope, k).unwrap().into();
         define_accessor(scope, &h, proto, kn, g, None, true, true);
     }
-    define_method_on(scope, proto, "toJSON", 0, cb_vcs_to_json, Some(sslot));
+    define_method_on(scope, proto, "toJSON", 0, cb_vcs_to_json, None);
     let ck = istr(scope, b"VideoColorSpace");
     let _ = global.define_own_property(scope, ck.into(), ctor.into(), PropertyAttribute::DONT_ENUM);
 }
@@ -368,9 +359,6 @@ webidl_cb!(fn cb_idb_ev_ctor(scope, args, mut rv) {
     if !require_args(scope, args.length(), 1, pre) {
         return;
     }
-    let Some(store) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        return;
-    };
     let global = scope.get_current_context().global(scope);
     let Some(ev) = reflect_construct(
         scope,
@@ -424,20 +412,16 @@ webidl_cb!(fn cb_idb_ev_ctor(scope, args, mut rv) {
     };
     slot.set(scope, ok.into(), ov);
     slot.set(scope, nk.into(), nv);
-    wm_set(scope, store, ev, slot.into());
+    if let Some(ev_obj) = as_obj(ev) {
+        priv_set(scope, ev_obj, PRIV_IDB_VCE, slot.into());
+    }
     rv.set(ev);
 });
 
 // 0=oldVersion, 1=newVersion, 2=dataLoss, 3=dataLossMessage
 webidl_cb!(fn cb_idb_ev_get(scope, args, mut rv) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let tag = idx_i32(scope, pair, 0).unwrap_or(-1);
-    let Some(store) = idx_obj(scope, pair, 1) else {
-        return;
-    };
-    let Some(s) = wm_get(scope, store, args.this().into()).and_then(as_obj) else {
+    let tag = args.data().int32_value(scope).unwrap_or(-1);
+    let Some(s) = priv_get_obj(scope, args.this(), PRIV_IDB_VCE) else {
         illegal(scope);
         return;
     };
@@ -474,17 +458,7 @@ pub fn install_idb_version_change_event(
     let Some(ev_ctor) = global.get(scope, ek.into()).and_then(as_fn) else {
         return;
     };
-    let Some(store) = new_wm(scope, global) else {
-        return;
-    };
-    let sslot = alloc_patch_slot(scope, global, store.into());
-    let Some(ctor) = make_ctor_fn(
-        scope,
-        cb_idb_ev_ctor,
-        "IDBVersionChangeEvent",
-        1,
-        Some(sslot),
-    ) else {
+    let Some(ctor) = make_ctor_fn(scope, cb_idb_ev_ctor, "IDBVersionChangeEvent", 1, None) else {
         return;
     };
     let pk = istr(scope, b"prototype");
@@ -505,12 +479,8 @@ pub fn install_idb_version_change_event(
         ("dataLoss", 2),
         ("dataLossMessage", 3),
     ] {
-        let pair = v8::Array::new(scope, 2);
         let tv: Local<v8::Value> = v8::Integer::new(scope, tag).into();
-        pair.set_index(scope, 0, tv);
-        pair.set_index(scope, 1, store.into());
-        let pslot = alloc_patch_slot(scope, global, pair.into());
-        let g = make_native_fn(scope, cb_idb_ev_get, &format!("get {name}"), 0, Some(pslot));
+        let g = make_native_fn(scope, cb_idb_ev_get, &format!("get {name}"), 0, Some(tv));
         let k: Local<Name> = v8::String::new(scope, name).unwrap().into();
         define_accessor(scope, &h, proto, k, g, None, true, true);
     }
@@ -522,22 +492,18 @@ pub fn install_idb_version_change_event(
 // 5. interest_for.js (interestForElement)
 // ---------------------------------------------------------------------------
 
-// data: [iname_str, assoc_wm]
 webidl_cb!(fn cb_interest_get(scope, args, mut rv) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let iname = idx_str_lossy(scope, pair, 0).unwrap_or_default();
-    let Some(assoc) = idx_obj(scope, pair, 1) else {
+    let idx = args.data().uint32_value(scope).unwrap_or(u32::MAX) as usize;
+    let Some(&iname) = INTEREST_IFACES.get(idx) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
     let this = args.this();
-    if !is_instance_of_global(scope, global, this.into(), &iname) {
+    if !is_instance_of_global(scope, global, this.into(), iname) {
         illegal(scope);
         return;
     }
-let gak = istr(scope, b"getAttribute");
+    let gak = istr(scope, b"getAttribute");
     let attr_v = this.get(scope, gak.into()).and_then(as_fn).and_then(|f| {
         let ak = istr(scope, b"interestfor");
         f.call(scope, this.into(), &[ak.into()])
@@ -552,8 +518,8 @@ let gak = istr(scope, b"getAttribute");
     }
     let id = av.to_rust_string_lossy(scope);
     if id.is_empty() {
-        if let Some(a) = wm_get(scope, assoc, this.into()) {
-            if !a.is_null_or_undefined() {
+        if let Some(a) = priv_get(scope, this, PRIV_INTEREST_FOR) {
+            if !a.is_null() {
                 rv.set(a);
                 return;
             }
@@ -583,26 +549,20 @@ let gak = istr(scope, b"getAttribute");
 });
 
 webidl_cb!(fn cb_interest_set(scope, args) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let iname = idx_str_lossy(scope, pair, 0).unwrap_or_default();
-    let Some(assoc) = idx_obj(scope, pair, 1) else {
+    let idx = args.data().uint32_value(scope).unwrap_or(u32::MAX) as usize;
+    let Some(&iname) = INTEREST_IFACES.get(idx) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
     let this = args.this();
-    if !is_instance_of_global(scope, global, this.into(), &iname) {
+    if !is_instance_of_global(scope, global, this.into(), iname) {
         illegal(scope);
         return;
     }
     let v = args.get(0);
     let ak = istr(scope, b"interestfor");
     if v.is_null_or_undefined() {
-        let dk = istr(scope, b"delete");
-        if let Some(df) = assoc.get(scope, dk.into()).and_then(as_fn) {
-            let _ = df.call(scope, assoc.into(), &[this.into()]);
-        }
+        priv_delete(scope, this, PRIV_INTEREST_FOR);
         let rak = istr(scope, b"removeAttribute");
         if let Some(rf) = this.get(scope, rak.into()).and_then(as_fn) {
             let _ = rf.call(scope, this.into(), &[ak.into()]);
@@ -619,7 +579,7 @@ webidl_cb!(fn cb_interest_set(scope, args) {
         );
         return;
     }
-    wm_set(scope, assoc, this.into(), v);
+    priv_set(scope, this, PRIV_INTEREST_FOR, v);
     let sak = istr(scope, b"setAttribute");
     if let Some(sf) = this.get(scope, sak.into()).and_then(as_fn) {
         let ev = v8::String::empty(scope);
@@ -631,39 +591,27 @@ pub fn install_interest_for(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     let Some(h) = obj_helpers(scope, global) else {
         return;
     };
-    let Some(assoc) = new_wm(scope, global) else {
-        return;
-    };
-    for iname in [
-        "HTMLAnchorElement",
-        "HTMLAreaElement",
-        "HTMLButtonElement",
-        "SVGAElement",
-    ] {
+    for (i, &iname) in INTEREST_IFACES.iter().enumerate() {
         let Some(proto) = get_proto(scope, global, iname) else {
             continue;
         };
         if has_own(scope, proto, "interestForElement") {
             continue;
         }
-        let pair = v8::Array::new(scope, 2);
-        let ns = v8::String::new(scope, iname).unwrap();
-        pair.set_index(scope, 0, ns.into());
-        pair.set_index(scope, 1, assoc.into());
-        let slot = alloc_patch_slot(scope, global, pair.into());
+        let idx_v: Local<v8::Value> = v8::Integer::new(scope, i as i32).into();
         let g = make_native_fn(
             scope,
             cb_interest_get,
             "get interestForElement",
             0,
-            Some(slot),
+            Some(idx_v),
         );
         let s = make_native_fn(
             scope,
             cb_interest_set,
             "set interestForElement",
             1,
-            Some(slot),
+            Some(idx_v),
         );
         let k: Local<Name> = istr(scope, b"interestForElement").into();
         define_accessor(scope, &h, proto, k, g, s, true, true);
@@ -678,14 +626,8 @@ fn cue_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     this: Local<v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    if !this.is_object() {
-        illegal(scope);
-        return None;
-    }
-    let global = scope.get_current_context().global(scope);
-    let k = istr(scope, b"__diting_cueState");
-    let wm = global.get(scope, k.into()).and_then(as_obj);
-    let s = wm.and_then(|w| wm_get(scope, w, this)).and_then(as_obj);
+    let s =
+        as_obj(this).and_then(|o| priv_get_obj(scope, o, super::media_rtc_values::PRIV_CUE_STATE));
     if s.is_none() {
         illegal(scope);
     }

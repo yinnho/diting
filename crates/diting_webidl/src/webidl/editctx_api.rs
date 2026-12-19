@@ -3,16 +3,21 @@
 
 use super::convert::{dom_string, fail, illegal_invocation, throw_dom_exception, unsigned_long};
 use super::finalize::{get_proto, obj_helpers};
-use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set,
+use super::finalize_window::{define_accessor, make_native_fn};
+use super::v8_util::{
+    as_arr, as_fn, as_obj, as_str, istr, priv_delete, priv_get, priv_get_obj, priv_get_val,
+    priv_has_val, priv_set, priv_set_val, webidl_cb,
 };
-use super::v8_util::{as_arr, as_fn, as_obj, as_str, idx_i32, idx_obj, idx_u32, istr, webidl_cb};
 use super::value_families::{
     build_sub_iface, call_method, define_method_on, is_instance_of_global, parse_optional_dict,
     reflect_construct, require_args, require_new, seal_iface,
 };
 use v8::{Local, Name};
+
+const PRIV_EDITCTX: &[u8] = b"diting#editctx";
+const PRIV_EDITCTX_OWNER: &[u8] = b"diting#editctx_owner";
+const PRIV_HTML_EDITCTX: &[u8] = b"diting#html_editctx";
+const PRIV_TFUE: &[u8] = b"diting#tfue";
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_editctx_ctor, cb_editctx_field_get, cb_editctx_attached, cb_editctx_char_bounds,
@@ -20,10 +25,6 @@ crate::webidl::v8_util::ext_refs!(=>
     cb_editctx_update_text, cb_html_editctx_get, cb_html_editctx_set, cb_tfue_ctor,
     cb_tfue_get_formats,
 );
-
-fn wm_delete(scope: &mut v8::PinScope<'_, '_>, wm: Local<v8::Object>, key: Local<v8::Value>) {
-    let _ = call_method(scope, wm, "delete", &[key]);
-}
 
 // ---------------------------------------------------------------------------
 // EditContext + HTMLElement.prototype.editContext + TextFormatUpdateEvent
@@ -58,9 +59,6 @@ webidl_cb!(fn cb_editctx_ctor(scope, args, mut rv) {
     if !require_new(scope, &args, PRE) {
         return;
     }
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        return;
-    };
     let Some(opt) = parse_optional_dict(scope, args.get(0), "EditContextInit", PRE) else {
         return;
     };
@@ -143,25 +141,17 @@ webidl_cb!(fn cb_editctx_ctor(scope, args, mut rv) {
         let ks = v8::String::new(scope, k).unwrap();
         let _ = st.set(scope, ks.into(), v);
     }
-    wm_set(scope, wm, self_v, st.into());
+    priv_set_val(scope, self_v, PRIV_EDITCTX, st.into());
     rv.set(self_v);
 });
 
 webidl_cb!(fn cb_editctx_field_get(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let idx = idx_u32(scope, data, 1).unwrap_or(0) as usize;
+    let idx = args.data().uint32_value(scope).unwrap_or(0) as usize;
     let Some(&name) = EDITCTX_FIELDS.get(idx) else {
         illegal_invocation(scope);
         return;
     };
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_EDITCTX) else {
         illegal_invocation(scope);
         return;
     };
@@ -172,34 +162,20 @@ webidl_cb!(fn cb_editctx_field_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_editctx_attached(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let (Some(wm), Some(owner_wm)) = (idx_obj(scope, data, 0), idx_obj(scope, data, 1)) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let this_v: Local<v8::Value> = args.this().into();
-    if wm_get(scope, wm, this_v).and_then(as_obj).is_none() {
+    let this = args.this();
+    if priv_get_obj(scope, this, PRIV_EDITCTX).is_none() {
         illegal_invocation(scope);
         return;
     }
     let out = v8::Array::new(scope, 0);
-    if let Some(el) = wm_get(scope, owner_wm, this_v) {
-        if !el.is_undefined() {
-            out.set_index(scope, 0, el);
-        }
+    if let Some(el) = priv_get(scope, this, PRIV_EDITCTX_OWNER) {
+        out.set_index(scope, 0, el);
     }
     rv.set(out.into());
 });
 
 webidl_cb!(fn cb_editctx_char_bounds(scope, args, mut rv) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_EDITCTX) else {
         illegal_invocation(scope);
         return;
     };
@@ -219,11 +195,7 @@ webidl_cb!(fn cb_editctx_char_bounds(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_editctx_update_char_bounds(scope, args) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_EDITCTX) else {
         illegal_invocation(scope);
         return;
     };
@@ -255,23 +227,12 @@ webidl_cb!(fn cb_editctx_update_char_bounds(scope, args) {
 });
 
 webidl_cb!(fn cb_editctx_update_bounds_rect(scope, args) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let method = if idx_i32(scope, data, 1).unwrap_or(0) == 0 {
+    let method = if args.data().int32_value(scope).unwrap_or(0) == 0 {
         "updateControlBounds"
     } else {
         "updateSelectionBounds"
     };
-    if wm_get(scope, wm, args.this().into())
-        .and_then(as_obj)
-        .is_none()
-    {
+    if priv_get_obj(scope, args.this(), PRIV_EDITCTX).is_none() {
         illegal_invocation(scope);
         return;
     }
@@ -286,11 +247,7 @@ webidl_cb!(fn cb_editctx_update_bounds_rect(scope, args) {
 });
 
 webidl_cb!(fn cb_editctx_update_selection(scope, args) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_EDITCTX) else {
         illegal_invocation(scope);
         return;
     };
@@ -325,11 +282,7 @@ webidl_cb!(fn cb_editctx_update_selection(scope, args) {
 });
 
 webidl_cb!(fn cb_editctx_update_text(scope, args) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_EDITCTX) else {
         illegal_invocation(scope);
         return;
     };
@@ -390,35 +343,17 @@ fn is_allowed_editctx_tag(name: &str) -> bool {
 }
 
 webidl_cb!(fn cb_html_editctx_get(scope, args, mut rv) {
-    let Some(edit_of) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        rv.set(v8::null(scope).into());
-        return;
-    };
-    let val = wm_get(scope, edit_of, args.this().into())
-        .filter(|v| !v.is_undefined())
+    let val = priv_get(scope, args.this(), PRIV_HTML_EDITCTX)
         .unwrap_or_else(|| v8::null(scope).into());
     rv.set(val);
 });
 
 webidl_cb!(fn cb_html_editctx_set(scope, args) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let (Some(wm), Some(owner_wm), Some(edit_of)) = (
-        idx_obj(scope, data, 0),
-        idx_obj(scope, data, 1),
-        idx_obj(scope, data, 2),
-    ) else {
-        return;
-    };
     const PRE: &str = "Failed to set the 'editContext' property on 'HTMLElement'";
     let v = args.get(0);
     let next = if v.is_null_or_undefined() {
         None
-    } else if v.is_object()
-        && !v.is_function()
-        && wm_get(scope, wm, v).is_some_and(|x| !x.is_undefined())
-    {
+    } else if v.is_object() && !v.is_function() && priv_has_val(scope, v, PRIV_EDITCTX) {
         Some(v)
     } else {
         fail(
@@ -452,8 +387,8 @@ webidl_cb!(fn cb_html_editctx_set(scope, args) {
             );
             return;
         }
-        if let Some(cur) = wm_get(scope, owner_wm, ec) {
-            if !cur.is_undefined() && !cur.strict_equals(this_v) {
+        if let Some(cur) = priv_get_val(scope, ec, PRIV_EDITCTX_OWNER) {
+            if !cur.strict_equals(this_v) {
                 throw_dom_exception(
                     scope,
                     &format!(
@@ -465,16 +400,14 @@ webidl_cb!(fn cb_html_editctx_set(scope, args) {
             }
         }
     }
-    if let Some(old) = wm_get(scope, edit_of, this_v) {
-        if !old.is_undefined() {
-            wm_delete(scope, owner_wm, old);
-        }
+    if let Some(old) = priv_get(scope, this, PRIV_HTML_EDITCTX).and_then(as_obj) {
+        priv_delete(scope, old, PRIV_EDITCTX_OWNER);
     }
     match next {
-        None => wm_delete(scope, edit_of, this_v),
+        None => priv_delete(scope, this, PRIV_HTML_EDITCTX),
         Some(ec) => {
-            wm_set(scope, edit_of, this_v, ec);
-            wm_set(scope, owner_wm, ec, this_v);
+            priv_set(scope, this, PRIV_HTML_EDITCTX, ec);
+            priv_set_val(scope, ec, PRIV_EDITCTX_OWNER, this_v);
         }
     }
 });
@@ -484,9 +417,6 @@ webidl_cb!(fn cb_tfue_ctor(scope, args, mut rv) {
     if !require_new(scope, &args, PRE) || !require_args(scope, args.length(), 1, PRE) {
         return;
     }
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        return;
-    };
     let global = scope.get_current_context().global(scope);
     let init = args.get(1);
     let Some(ev) = reflect_construct(
@@ -529,16 +459,12 @@ webidl_cb!(fn cb_tfue_ctor(scope, args, mut rv) {
             }
         }
     }
-    wm_set(scope, wm, ev, formats.into());
+    priv_set_val(scope, ev, PRIV_TFUE, formats.into());
     rv.set(ev);
 });
 
 webidl_cb!(fn cb_tfue_get_formats(scope, args, mut rv) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(arr) = wm_get(scope, wm, args.this().into()).and_then(as_arr) else {
+    let Some(arr) = priv_get(scope, args.this(), PRIV_TFUE).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
@@ -556,154 +482,99 @@ pub fn install_editctx_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
         return;
     };
     // --- EditContext + HTMLElement.prototype.editContext + TextFormatUpdateEvent ---
-    if let (Some(wm), Some(owner_wm), Some(edit_of), Some(ev_wm)) = (
-        new_weak_map(scope, global),
-        new_weak_map(scope, global),
-        new_weak_map(scope, global),
-        new_weak_map(scope, global),
+    if let Some((ctor_obj, ep)) = build_sub_iface(
+        scope,
+        global,
+        "EditContext",
+        0,
+        "EventTarget",
+        cb_editctx_ctor,
+        None,
     ) {
-        let wm_slot = alloc_patch_slot(scope, global, wm.into());
-        if let Some((ctor_obj, ep)) = build_sub_iface(
-            scope,
-            global,
-            "EditContext",
-            0,
-            "EventTarget",
-            cb_editctx_ctor,
-            Some(wm_slot),
-        ) {
-            for (i, &field) in EDITCTX_FIELDS.iter().enumerate() {
-                let pair = v8::Array::new(scope, 2);
-                pair.set_index(scope, 0, wm.into());
-                pair.set_index(scope, 1, v8::Integer::new(scope, i as i32).into());
-                let slot = alloc_patch_slot(scope, global, pair.into());
-                if let Some(gf) = make_native_fn(
-                    scope,
-                    cb_editctx_field_get,
-                    &format!("get {field}"),
-                    0,
-                    Some(slot),
-                ) {
-                    let fk: Local<Name> = v8::String::new(scope, field).unwrap().into();
-                    define_accessor(scope, &h, ep, fk, Some(gf), None, true, true);
-                }
+        for (i, &field) in EDITCTX_FIELDS.iter().enumerate() {
+            let iv: Local<v8::Value> = v8::Integer::new(scope, i as i32).into();
+            if let Some(gf) = make_native_fn(
+                scope,
+                cb_editctx_field_get,
+                &format!("get {field}"),
+                0,
+                Some(iv),
+            ) {
+                let fk: Local<Name> = v8::String::new(scope, field).unwrap().into();
+                define_accessor(scope, &h, ep, fk, Some(gf), None, true, true);
             }
-            super::v8_util::install_wm_event_handlers(scope, global, &h, ep, wm, EDITCTX_HANDLERS);
-            let att_pair = v8::Array::new(scope, 2);
-            att_pair.set_index(scope, 0, wm.into());
-            att_pair.set_index(scope, 1, owner_wm.into());
-            let att_slot = alloc_patch_slot(scope, global, att_pair.into());
-            define_method_on(
-                scope,
-                ep,
-                "attachedElements",
-                0,
-                cb_editctx_attached,
-                Some(att_slot),
-            );
-            define_method_on(
-                scope,
-                ep,
-                "characterBounds",
-                0,
-                cb_editctx_char_bounds,
-                Some(wm_slot),
-            );
-            define_method_on(
-                scope,
-                ep,
-                "updateCharacterBounds",
-                2,
-                cb_editctx_update_char_bounds,
-                Some(wm_slot),
-            );
-            let ctrl_pair = v8::Array::new(scope, 2);
-            ctrl_pair.set_index(scope, 0, wm.into());
-            ctrl_pair.set_index(scope, 1, v8::Integer::new(scope, 0).into());
-            let ctrl_slot = alloc_patch_slot(scope, global, ctrl_pair.into());
-            define_method_on(
-                scope,
-                ep,
-                "updateControlBounds",
-                1,
-                cb_editctx_update_bounds_rect,
-                Some(ctrl_slot),
-            );
-            define_method_on(
-                scope,
-                ep,
-                "updateSelection",
-                2,
-                cb_editctx_update_selection,
-                Some(wm_slot),
-            );
-            let sel_pair = v8::Array::new(scope, 2);
-            sel_pair.set_index(scope, 0, wm.into());
-            sel_pair.set_index(scope, 1, v8::Integer::new(scope, 1).into());
-            let sel_slot = alloc_patch_slot(scope, global, sel_pair.into());
-            define_method_on(
-                scope,
-                ep,
-                "updateSelectionBounds",
-                1,
-                cb_editctx_update_bounds_rect,
-                Some(sel_slot),
-            );
-            define_method_on(
-                scope,
-                ep,
-                "updateText",
-                3,
-                cb_editctx_update_text,
-                Some(wm_slot),
-            );
-            seal_iface(scope, ctor_obj, ep);
         }
-
-        if let Some((_, html_proto)) = get_proto(scope, global, "HTMLElement") {
-            let get_slot = alloc_patch_slot(scope, global, edit_of.into());
-            let set_trip = v8::Array::new(scope, 3);
-            set_trip.set_index(scope, 0, wm.into());
-            set_trip.set_index(scope, 1, owner_wm.into());
-            set_trip.set_index(scope, 2, edit_of.into());
-            let set_slot = alloc_patch_slot(scope, global, set_trip.into());
-            let gf = make_native_fn(
-                scope,
-                cb_html_editctx_get,
-                "get editContext",
-                0,
-                Some(get_slot),
-            );
-            let sf = make_native_fn(
-                scope,
-                cb_html_editctx_set,
-                "set editContext",
-                1,
-                Some(set_slot),
-            );
-            let fk: Local<Name> = istr(scope, b"editContext").into();
-            define_accessor(scope, &h, html_proto, fk, gf, sf, true, true);
-        }
-
-        let ev_slot = alloc_patch_slot(scope, global, ev_wm.into());
-        if let Some((ctor_obj, tp)) = build_sub_iface(
+        super::v8_util::install_priv_event_handlers(
             scope,
-            global,
-            "TextFormatUpdateEvent",
+            &h,
+            ep,
+            "diting#editctx",
+            EDITCTX_HANDLERS,
+        );
+        define_method_on(scope, ep, "attachedElements", 0, cb_editctx_attached, None);
+        define_method_on(
+            scope,
+            ep,
+            "characterBounds",
+            0,
+            cb_editctx_char_bounds,
+            None,
+        );
+        define_method_on(
+            scope,
+            ep,
+            "updateCharacterBounds",
+            2,
+            cb_editctx_update_char_bounds,
+            None,
+        );
+        let d0: Local<v8::Value> = v8::Integer::new(scope, 0).into();
+        define_method_on(
+            scope,
+            ep,
+            "updateControlBounds",
             1,
-            "Event",
-            cb_tfue_ctor,
-            Some(ev_slot),
-        ) {
-            define_method_on(
-                scope,
-                tp,
-                "getTextFormats",
-                0,
-                cb_tfue_get_formats,
-                Some(ev_slot),
-            );
-            seal_iface(scope, ctor_obj, tp);
-        }
+            cb_editctx_update_bounds_rect,
+            Some(d0),
+        );
+        define_method_on(
+            scope,
+            ep,
+            "updateSelection",
+            2,
+            cb_editctx_update_selection,
+            None,
+        );
+        let d1: Local<v8::Value> = v8::Integer::new(scope, 1).into();
+        define_method_on(
+            scope,
+            ep,
+            "updateSelectionBounds",
+            1,
+            cb_editctx_update_bounds_rect,
+            Some(d1),
+        );
+        define_method_on(scope, ep, "updateText", 3, cb_editctx_update_text, None);
+        seal_iface(scope, ctor_obj, ep);
+    }
+
+    if let Some((_, html_proto)) = get_proto(scope, global, "HTMLElement") {
+        let gf = make_native_fn(scope, cb_html_editctx_get, "get editContext", 0, None);
+        let sf = make_native_fn(scope, cb_html_editctx_set, "set editContext", 1, None);
+        let fk: Local<Name> = istr(scope, b"editContext").into();
+        define_accessor(scope, &h, html_proto, fk, gf, sf, true, true);
+    }
+
+    if let Some((ctor_obj, tp)) = build_sub_iface(
+        scope,
+        global,
+        "TextFormatUpdateEvent",
+        1,
+        "Event",
+        cb_tfue_ctor,
+        None,
+    ) {
+        define_method_on(scope, tp, "getTextFormats", 0, cb_tfue_get_formats, None);
+        seal_iface(scope, ctor_obj, tp);
     }
 }

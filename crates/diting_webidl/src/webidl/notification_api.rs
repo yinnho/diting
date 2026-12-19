@@ -6,13 +6,10 @@ use super::convert::{
     unsigned_long_long, usv_string,
 };
 use super::finalize::obj_helpers;
-use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set,
-};
+use super::finalize_window::{alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot};
 use super::v8_util::{
-    as_arr, as_fn, as_map, as_obj, as_set, idx_arr, idx_fn, idx_obj, idx_str_lossy, idx_u32, istr,
-    webidl_cb,
+    as_arr, as_fn, as_map, as_obj, as_set, idx_fn, idx_str_lossy, install_priv_event_handlers,
+    istr, priv_get_obj, priv_set, webidl_cb,
 };
 use super::value_families::{
     build_sub_iface, call_method, define_method_on, parse_optional_dict, reflect_construct,
@@ -180,6 +177,7 @@ fn find_uncloneable<'s>(
 // Notification
 // ---------------------------------------------------------------------------
 
+const PRIV_NOTIF: &[u8] = b"diting#notif";
 const NOTIF_HANDLERS: &[&str] = &["click", "show", "error", "close"];
 const NOTIF_FIELDS: &[&str] = &[
     "title",
@@ -221,10 +219,7 @@ webidl_cb!(fn cb_notif_ctor(scope, args, mut rv) {
     if !require_new(scope, &args, PRE) || !require_args(scope, args.length(), 1, PRE) {
         return;
     }
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let (Some(wm), Some(perm_box)) = (idx_obj(scope, data, 0), idx_arr(scope, data, 1)) else {
+    let Some(perm_box) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
     let Some(title) = dom_string(scope, args.get(0), PRE) else {
@@ -544,7 +539,9 @@ webidl_cb!(fn cb_notif_ctor(scope, args, mut rv) {
     let _ = st.set(scope, kh.into(), handlers.into());
     let _ = st.set(scope, kf.into(), fields.into());
     let _ = st.set(scope, kc.into(), v8::Boolean::new(scope, false).into());
-    wm_set(scope, wm, self_v, st.into());
+    if let Some(self_obj) = as_obj(self_v) {
+        priv_set(scope, self_obj, PRIV_NOTIF, st.into());
+    }
 
     let perm = idx_str_lossy(scope, perm_box, 0).unwrap_or_else(|| "default".to_string());
     if perm != "granted" {
@@ -561,16 +558,8 @@ webidl_cb!(fn cb_notif_ctor(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_notif_field_get(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let idx = idx_u32(scope, data, 1).unwrap_or(0);
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+    let idx = args.data().uint32_value(scope).unwrap_or(0);
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_NOTIF) else {
         illegal_invocation(scope);
         return;
     };
@@ -585,11 +574,7 @@ webidl_cb!(fn cb_notif_field_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_notif_close(scope, args) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(st) = wm_get(scope, wm, args.this().into()).and_then(as_obj) else {
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_NOTIF) else {
         illegal_invocation(scope);
         return;
     };
@@ -667,82 +652,67 @@ pub fn install_notification_api(scope: &mut v8::PinScope<'_, '_>, global: Local<
         return;
     };
     // --- Notification ---
-    if let Some(wm) = new_weak_map(scope, global) {
-        let perm_box = v8::Array::new(scope, 1);
-        perm_box.set_index(scope, 0, istr(scope, b"default").into());
+    let perm_box = v8::Array::new(scope, 1);
+    perm_box.set_index(scope, 0, istr(scope, b"default").into());
+    let perm_slot = alloc_patch_slot(scope, global, perm_box.into());
 
-        let ctor_data = v8::Array::new(scope, 2);
-        ctor_data.set_index(scope, 0, wm.into());
-        ctor_data.set_index(scope, 1, perm_box.into());
-        let ctor_slot = alloc_patch_slot(scope, global, ctor_data.into());
+    if let Some((ctor_obj, proto)) = build_sub_iface(
+        scope,
+        global,
+        "Notification",
+        1,
+        "EventTarget",
+        cb_notif_ctor,
+        Some(perm_slot),
+    ) {
+        install_priv_event_handlers(scope, &h, proto, "diting#notif", NOTIF_HANDLERS);
+        for (i, &field) in NOTIF_FIELDS.iter().enumerate() {
+            let idx_v: Local<v8::Value> = v8::Integer::new(scope, i as i32).into();
+            if let Some(gf) = make_native_fn(
+                scope,
+                cb_notif_field_get,
+                &format!("get {field}"),
+                0,
+                Some(idx_v),
+            ) {
+                let fk: Local<Name> = v8::String::new(scope, field).unwrap().into();
+                define_accessor(scope, &h, proto, fk, Some(gf), None, true, true);
+            }
+        }
+        define_method_on(scope, proto, "close", 0, cb_notif_close, None);
+        seal_iface(scope, ctor_obj, proto);
 
-        if let Some((ctor_obj, proto)) = build_sub_iface(
+        if let Some(gf) = make_native_fn(
             scope,
-            global,
-            "Notification",
-            1,
-            "EventTarget",
-            cb_notif_ctor,
-            Some(ctor_slot),
+            cb_notif_perm_get,
+            "get permission",
+            0,
+            Some(perm_slot),
         ) {
-            super::v8_util::install_wm_event_handlers(scope, global, &h, proto, wm, NOTIF_HANDLERS);
-            for (i, &field) in NOTIF_FIELDS.iter().enumerate() {
-                let pair = v8::Array::new(scope, 2);
-                pair.set_index(scope, 0, wm.into());
-                pair.set_index(scope, 1, v8::Integer::new(scope, i as i32).into());
-                let slot = alloc_patch_slot(scope, global, pair.into());
-                if let Some(gf) = make_native_fn(
-                    scope,
-                    cb_notif_field_get,
-                    &format!("get {field}"),
-                    0,
-                    Some(slot),
-                ) {
-                    let fk: Local<Name> = v8::String::new(scope, field).unwrap().into();
-                    define_accessor(scope, &h, proto, fk, Some(gf), None, true, true);
-                }
-            }
-            let wm_slot = alloc_patch_slot(scope, global, wm.into());
-            define_method_on(scope, proto, "close", 0, cb_notif_close, Some(wm_slot));
-            seal_iface(scope, ctor_obj, proto);
-
-            let perm_slot = alloc_patch_slot(scope, global, perm_box.into());
-            if let Some(gf) = make_native_fn(
-                scope,
-                cb_notif_perm_get,
-                "get permission",
-                0,
-                Some(perm_slot),
-            ) {
-                let pk: Local<Name> = istr(scope, b"permission").into();
-                define_accessor(scope, &h, ctor_obj, pk, Some(gf), None, true, true);
-            }
-            let _cb_d_0: v8::Local<v8::Value> = v8::Integer::new(scope, 2).into();
-            if let Some(gf) = make_native_fn(
-                scope,
-                super::v8_util::cb_ret_data,
-                "get maxActions",
-                0,
-                Some(_cb_d_0),
-            ) {
-                let mk: Local<Name> = istr(scope, b"maxActions").into();
-                define_accessor(scope, &h, ctor_obj, mk, Some(gf), None, true, true);
-            }
-            if let Some(rf) = make_native_fn(
-                scope,
-                cb_notif_req_perm,
-                "requestPermission",
-                0,
-                Some(perm_slot),
-            ) {
-                let rk = istr(scope, b"requestPermission");
-                let _ = ctor_obj.define_own_property(
-                    scope,
-                    rk.into(),
-                    rf.into(),
-                    PropertyAttribute::NONE,
-                );
-            }
+            let pk: Local<Name> = istr(scope, b"permission").into();
+            define_accessor(scope, &h, ctor_obj, pk, Some(gf), None, true, true);
+        }
+        let _cb_d_0: v8::Local<v8::Value> = v8::Integer::new(scope, 2).into();
+        if let Some(gf) = make_native_fn(
+            scope,
+            super::v8_util::cb_ret_data,
+            "get maxActions",
+            0,
+            Some(_cb_d_0),
+        ) {
+            let mk: Local<Name> = istr(scope, b"maxActions").into();
+            define_accessor(scope, &h, ctor_obj, mk, Some(gf), None, true, true);
+        }
+        if let Some(rf) = make_native_fn(
+            scope,
+            cb_notif_req_perm,
+            "requestPermission",
+            0,
+            Some(perm_slot),
+        ) {
+            let rk = istr(scope, b"requestPermission");
+            let _ =
+                ctor_obj.define_own_property(scope, rk.into(), rf.into(), PropertyAttribute::NONE);
         }
     }
 }

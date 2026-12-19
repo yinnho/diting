@@ -8,12 +8,16 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::convert::throw_dom_exception;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_fn};
 use super::event_hooks_d1j::read_arr;
-use super::finalize_window::{wm_get, wm_set};
 use super::nav_api_d1j::cb_nav_entries;
 use super::v8_util::{
-    as_arr, as_obj, idx_arr, idx_bool, idx_fn, idx_i32, idx_obj, idx_str_lossy, prop_arr,
-    prop_bool, prop_fn, prop_obj, prop_str_lossy, prop_u32, webidl_cb,
+    as_arr, as_obj, idx_arr, idx_bool, idx_fn, idx_i32, idx_obj, idx_str_lossy, priv_get,
+    priv_get_obj, priv_set, prop_arr, prop_bool, prop_fn, prop_obj, prop_str_lossy, prop_u32,
+    webidl_cb,
 };
+
+pub(super) const PRIV_NAV_META: &[u8] = b"diting#nav_meta";
+pub(super) const PRIV_NAV_WRAPPER: &[u8] = b"diting#nav_wrapper";
+pub(super) const PRIV_NAV_ENTRY_STACK: &[u8] = b"diting#nav_entry_stack";
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_nav_entry_prop, cb_nav_entry_get_state, cb_nav_runtime_helper,
@@ -23,9 +27,9 @@ crate::webidl::v8_util::ext_refs!(=>
 // navigation.js: Navigation API
 // =========================================================================
 // State slot layout (Array len 19):
-//  0: meta WeakMap (stackEntry -> {key, id, state})
-//  1: wrappers WeakMap (stackEntry -> NavigationHistoryEntry)
-//  2: entryToStack WeakMap (NavigationHistoryEntry -> stackEntry)
+//  0: unused (null; meta stored on stackEntry via PRIV_NAV_META)
+//  1: unused (null; wrapper stored on stackEntry via PRIV_NAV_WRAPPER)
+//  2: unused (null; stackEntry stored on NavigationHistoryEntry via PRIV_NAV_ENTRY_STACK)
 //  3: nav instance
 //  4: navListeners (i32)
 //  5: navEntryListeners (i32)
@@ -66,18 +70,13 @@ pub(super) fn nav_history<'s>(
     call_global(scope, global, "__diting_history", &[]).and_then(as_obj)
 }
 
-pub(super) fn nav_meta_in_slot<'s>(
+pub(super) fn nav_meta_for<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    state: Local<'s, v8::Array>,
-    wm_idx: u32,
     entry: Local<'s, v8::Object>,
 ) -> Local<'s, v8::Object> {
-    let wm_opt = idx_obj(scope, state, wm_idx);
-    if let Some(wm) = wm_opt {
-        if let Some(m) = wm_get(scope, wm, entry.into()).and_then(as_obj) {
-            return m;
-        }
+    if let Some(m) = priv_get_obj(scope, entry, PRIV_NAV_META) {
+        return m;
     }
     let m = v8::Object::new(scope);
     let k_s = nav_uuid(scope, global);
@@ -88,19 +87,17 @@ pub(super) fn nav_meta_in_slot<'s>(
     set_prop(scope, m, "key", k.into());
     set_prop(scope, m, "id", id.into());
     set_prop(scope, m, "state", undef.into());
-    if let Some(wm) = wm_opt {
-        wm_set(scope, wm, entry.into(), m.into());
-    }
+    priv_set(scope, entry, PRIV_NAV_META, m.into());
     m
 }
 
 pub(super) fn nav_meta_of<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    state: Local<'s, v8::Array>,
+    _state: Local<'s, v8::Array>,
     entry: Local<'s, v8::Object>,
 ) -> Local<'s, v8::Object> {
-    nav_meta_in_slot(scope, global, state, 0, entry)
+    nav_meta_for(scope, global, entry)
 }
 
 pub(super) fn nav_loc_href(
@@ -147,10 +144,7 @@ pub(super) fn nav_mk_entry<'s>(
     let Some(entry) = as_obj(stack_val) else {
         return v8::null(scope).into();
     };
-    let Some(wrappers) = idx_obj(scope, state, 1) else {
-        return v8::null(scope).into();
-    };
-    if let Some(w) = wm_get(scope, wrappers, entry.into()).filter(|v| !v.is_undefined()) {
+    if let Some(w) = priv_get(scope, entry, PRIV_NAV_WRAPPER) {
         return w;
     }
     let et_ctor = idx_fn(scope, state, 15).or_else(|| prop_fn(scope, global, "EventTarget"));
@@ -190,10 +184,8 @@ pub(super) fn nav_mk_entry<'s>(
             &[w.into(), gsk.into(), desc.into()],
         );
     }
-    wm_set(scope, wrappers, entry.into(), w.into());
-    if let Some(e2s) = idx_obj(scope, state, 2) {
-        wm_set(scope, e2s, w.into(), entry.into());
-    }
+    priv_set(scope, entry, PRIV_NAV_WRAPPER, w.into());
+    priv_set(scope, w, PRIV_NAV_ENTRY_STACK, entry.into());
     w.into()
 }
 
@@ -218,15 +210,9 @@ pub(super) fn nav_current_entry<'s>(
 
 webidl_cb!(fn cb_nav_entry_prop(scope, args, mut rv) {
     let packed = args.data().int32_value(scope).unwrap_or(0);
-    let (slot, kind) = (packed >> 3, packed & 7);
+    let kind = packed & 7;
     let global = scope.get_current_context().global(scope);
-    let Some(state) = read_arr(scope, global, slot) else {
-        return;
-    };
-    let Some(e2s) = idx_obj(scope, state, 2) else {
-        return;
-    };
-    let Some(entry) = wm_get(scope, e2s, args.this().into()).and_then(as_obj) else {
+    let Some(entry) = priv_get_obj(scope, args.this(), PRIV_NAV_ENTRY_STACK) else {
         return;
     };
     match kind {
@@ -239,13 +225,13 @@ webidl_cb!(fn cb_nav_entry_prop(scope, args, mut rv) {
             }
         }
         1 => {
-            let m = nav_meta_of(scope, global, state, entry);
+            let m = nav_meta_for(scope, global, entry);
             if let Some(k) = get_prop(scope, m, "key") {
                 rv.set(k);
             }
         }
         2 => {
-            let m = nav_meta_of(scope, global, state, entry);
+            let m = nav_meta_for(scope, global, entry);
             if let Some(id) = get_prop(scope, m, "id") {
                 rv.set(id);
             }
@@ -285,18 +271,11 @@ webidl_cb!(fn cb_nav_entry_prop(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_nav_entry_get_state(scope, args, mut rv) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
-    let Some(state) = read_arr(scope, global, slot) else {
+    let Some(entry) = priv_get_obj(scope, args.this(), PRIV_NAV_ENTRY_STACK) else {
         return;
     };
-    let Some(e2s) = idx_obj(scope, state, 2) else {
-        return;
-    };
-    let Some(entry) = wm_get(scope, e2s, args.this().into()).and_then(as_obj) else {
-        return;
-    };
-    let m = nav_meta_of(scope, global, state, entry);
+    let m = nav_meta_for(scope, global, entry);
     let s = get_prop(scope, m, "state").unwrap_or_else(|| v8::undefined(scope).into());
     if s.is_undefined() {
         rv.set(v8::undefined(scope).into());
@@ -310,24 +289,11 @@ pub(crate) fn read_nav_entry_state<'s>(
     global: Local<'_, v8::Object>,
     entry_obj: Local<'_, v8::Value>,
 ) -> Local<'s, v8::Value> {
-    let k = v8_str(scope, "__diting_nav_state_slot");
-    let sym = v8::Private::for_api(scope, Some(k));
-    let Some(slot) = global
-        .get_private(scope, sym)
-        .and_then(|v| v.int32_value(scope))
+    let Some(entry) = as_obj(entry_obj).and_then(|o| priv_get_obj(scope, o, PRIV_NAV_ENTRY_STACK))
     else {
         return v8::undefined(scope).into();
     };
-    let Some(state) = read_arr(scope, global, slot) else {
-        return v8::undefined(scope).into();
-    };
-    let Some(e2s) = idx_obj(scope, state, 2) else {
-        return v8::undefined(scope).into();
-    };
-    let Some(entry) = wm_get(scope, e2s, entry_obj).and_then(as_obj) else {
-        return v8::undefined(scope).into();
-    };
-    let m = nav_meta_of(scope, global, state, entry);
+    let m = nav_meta_for(scope, global, entry);
     let s = get_prop(scope, m, "state").unwrap_or_else(|| v8::undefined(scope).into());
     if s.is_undefined() {
         v8::undefined(scope).into()
