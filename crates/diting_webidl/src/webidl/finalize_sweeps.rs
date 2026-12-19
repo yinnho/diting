@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use v8::{Local, Name, PropertyAttribute};
 
 crate::webidl::v8_util::ext_refs!(=>
-    cb_detached_et_wrap, cb_win_slot_get, cb_win_slot_set, cb_win_doc_get, cb_install_all,
+    cb_win_slot_get, cb_win_slot_set, cb_win_doc_get, cb_install_all,
     cb_doc_all_get, cb_all_length_get, cb_all_item, cb_all_named_item,
 );
 
@@ -52,39 +52,14 @@ fn is_html_or_svg_element(s: &str) -> bool {
     mid.bytes().all(|c| c.is_ascii_alphabetic())
 }
 
-webidl_cb!(fn cb_detached_et_wrap(scope, args, mut rv) {
-    let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
-        return;
-    };
-    let global = scope.get_current_context().global(scope);
-    let this_v: Local<v8::Value> = args.this().into();
-    let recv: Local<v8::Value> = if this_v.is_null_or_undefined() {
-        global.into()
-    } else {
-        this_v
-    };
-    let argc = args.length();
-    let mut argv: Vec<Local<v8::Value>> = Vec::with_capacity(argc as usize);
-    for i in 0..argc {
-        argv.push(args.get(i));
-    }
-    if let Some(res) = orig.call(scope, recv, &argv) {
-        rv.set(res);
-    }
-});
-
 fn run_name_sweep(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let Some(h) = obj_helpers(scope, global) else {
         return;
     };
     let k_val = istr(scope, b"value");
     let k_name = istr(scope, b"name");
-    let k_len = istr(scope, b"length");
-    let k_writ = istr(scope, b"writable");
-    let k_enum = istr(scope, b"enumerable");
     let k_conf = istr(scope, b"configurable");
     let v_true: Local<v8::Value> = v8::Boolean::new(scope, true).into();
-    let v_false: Local<v8::Value> = v8::Boolean::new(scope, false).into();
 
     let sweep = |scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>| {
         let names = own_prop_names(scope, &h, obj);
@@ -121,102 +96,6 @@ fn run_name_sweep(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     sweep(scope, global);
     if let Some((_, wp)) = get_proto(scope, global, "Window") {
         sweep(scope, wp);
-    }
-
-    // Track already-wrapped EventTarget methods via a hidden WeakSet so re-running
-    // at interface_sweep does not double-wrap.
-    let fixed_k = istr(scope, b"__diting_et_fixed");
-    let fixed_ws = match global.get(scope, fixed_k.into()).and_then(as_obj) {
-        Some(ws) => Some(ws),
-        None => {
-            let wsk = istr(scope, b"WeakSet");
-            let ws = global
-                .get(scope, wsk.into())
-                .and_then(as_fn)
-                .and_then(|ctor| ctor.new_instance(scope, &[]));
-            if let Some(ws) = ws {
-                let _ = global.define_own_property(
-                    scope,
-                    fixed_k.into(),
-                    ws.into(),
-                    PropertyAttribute::DONT_ENUM,
-                );
-            }
-            ws
-        }
-    };
-    let ws_has_fn = fixed_ws.and_then(|ws| {
-        let hk = istr(scope, b"has");
-        ws.get(scope, hk.into()).and_then(as_fn)
-    });
-    let ws_add_fn = fixed_ws.and_then(|ws| {
-        let ak = istr(scope, b"add");
-        ws.get(scope, ak.into()).and_then(as_fn)
-    });
-
-    let mut wrapped_cache: Vec<(Local<v8::Function>, Local<v8::Function>)> = Vec::new();
-    for cname in ["Document", "Element", "Window", "EventTarget"] {
-        let Some((_, proto)) = get_proto(scope, global, cname) else {
-            continue;
-        };
-        for m in ["addEventListener", "removeEventListener", "dispatchEvent"] {
-            let mk: Local<Name> = v8::String::new(scope, m).unwrap().into();
-            let Some(d) = get_own_desc(scope, &h, proto, mk) else {
-                continue;
-            };
-            let Some(orig) = d.get(scope, k_val.into()).and_then(as_fn) else {
-                continue;
-            };
-            if let (Some(ws), Some(has_f)) = (fixed_ws, ws_has_fn) {
-                let already = has_f
-                    .call(scope, ws.into(), &[orig.into()])
-                    .map(|v| v.boolean_value(scope))
-                    .unwrap_or(false);
-                if already {
-                    continue;
-                }
-            }
-            let w = if let Some((_, cached)) = wrapped_cache
-                .iter()
-                .find(|(k, _)| k.strict_equals(orig.into()))
-            {
-                *cached
-            } else {
-                let orig_len = orig
-                    .get(scope, k_len.into())
-                    .and_then(|v| v.int32_value(scope))
-                    .unwrap_or(0);
-                let slot_idx = alloc_patch_slot(scope, global, orig.into());
-                let Some(w) =
-                    make_native_fn(scope, cb_detached_et_wrap, m, orig_len, Some(slot_idx))
-                else {
-                    continue;
-                };
-                if let (Some(ws), Some(add_f)) = (fixed_ws, ws_add_fn) {
-                    let _ = add_f.call(scope, ws.into(), &[w.into()]);
-                }
-                wrapped_cache.push((orig, w));
-                w
-            };
-            let wr = d
-                .get(scope, k_writ.into())
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(true);
-            let en = d
-                .get(scope, k_enum.into())
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(true);
-            let co = is_configurable(scope, d);
-            let nd = v8::Object::new(scope);
-            nd.set(scope, k_val.into(), w.into());
-            nd.set(scope, k_writ.into(), if wr { v_true } else { v_false });
-            nd.set(scope, k_enum.into(), if en { v_true } else { v_false });
-            nd.set(scope, k_conf.into(), if co { v_true } else { v_false });
-            v8::tc_scope!(let tc, scope);
-            let _ = h
-                .def
-                .call(tc, h.object.into(), &[proto.into(), mk.into(), nd.into()]);
-        }
     }
 }
 

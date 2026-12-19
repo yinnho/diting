@@ -4,16 +4,18 @@
 //! - `url_face.js`
 //! - `domdocurl.js`
 
-use v8::{self, Local, Name, PropertyAttribute};
+use v8::{self, Local, PropertyAttribute};
+
+use crate::arena::{get_arena_handle, set_arena_handle, ArenaHandle};
+use crate::realm_state::{ensure_realm_from_scope, realm_from_scope};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
 use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{make_native_fn, wm_get, wm_set};
+use super::finalize_window::make_native_fn;
 use super::tail_chrome157::make_ctor;
-use super::tail_dom_canvas::{
-    alloc_patch_slot, define_accessor, define_method_on, new_wm, read_patch_slot,
-};
+use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
+use super::url_core::UrlComponents;
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_url_parse_op, cb_url_set_op, cb_url_resolve_op, cb_url_ctor, cb_url_href_get,
@@ -25,7 +27,7 @@ crate::webidl::v8_util::ext_refs!(=>
 );
 
 use super::v8_util::{
-    as_obj, mark_native_val as mark_native, prop_bool, prop_fn, prop_obj, prop_to_str,
+    as_obj, istr, mark_native_val as mark_native, prop_bool, prop_fn, prop_obj, prop_to_str,
     read_slot_obj, webidl_cb,
 };
 
@@ -104,58 +106,81 @@ webidl_cb!(fn cb_url_resolve_op(scope, global, args, mut rv) {
     }
 });
 
-fn url_state<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    wm_slot: i32,
-    this: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    let wm = read_slot_obj(scope, global, wm_slot)?;
-    let v = wm_get(scope, wm, this.into())?;
-    as_obj(v)
+fn url_handle_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = istr(scope, b"diting:url_h");
+    v8::Private::for_api(scope, Some(k))
 }
 
-fn url_set_state(
+fn url_sp_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = istr(scope, b"diting:url_sp");
+    v8::Private::for_api(scope, Some(k))
+}
+
+fn url_handle(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    wm_slot: i32,
     this: Local<'_, v8::Object>,
-    c: Local<'_, v8::Object>,
+) -> Option<ArenaHandle> {
+    let pk = url_handle_priv(scope);
+    get_arena_handle(scope, this, pk)
+}
+
+fn url_alloc_state(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    c: UrlComponents,
 ) {
-    if let Some(wm) = read_slot_obj(scope, global, wm_slot) {
-        let st = v8::Object::new(scope);
-        let nv = v8::null(scope);
-        set_prop(scope, st, "c", c.into());
-        set_prop(scope, st, "sp", nv.into());
-        wm_set(scope, wm, this.into(), st.into());
+    if let Some(realm) = ensure_realm_from_scope(scope) {
+        let handle = realm.urls.borrow_mut().alloc(scope, this, c);
+        let pk = url_handle_priv(scope);
+        set_arena_handle(scope, this, pk, handle);
     }
 }
 
-fn url_refresh_sp(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Object>) {
-    if let Some(sp_v) = get_prop(scope, st, "sp") {
-        if let Some(sp) = as_obj(sp_v) {
-            if get_prop(scope, sp, "_setFromString").is_some_and(|v| v.is_function()) {
-                if let Some(search) =
-                    prop_obj(scope, st, "c").and_then(|c| get_prop(scope, c, "search"))
-                {
-                    let _ = call_method(scope, sp, "_setFromString", &[search]);
-                }
-            }
+fn with_url<R>(
+    scope: &v8::PinScope<'_, '_>,
+    h: ArenaHandle,
+    f: impl FnOnce(&UrlComponents) -> R,
+) -> Option<R> {
+    let realm = realm_from_scope(scope)?;
+    let arena = realm.urls.borrow();
+    arena.get(h).map(f)
+}
+
+fn with_url_mut<R>(
+    scope: &v8::PinScope<'_, '_>,
+    h: ArenaHandle,
+    f: impl FnOnce(&mut UrlComponents) -> R,
+) -> Option<R> {
+    let realm = realm_from_scope(scope)?;
+    let mut arena = realm.urls.borrow_mut();
+    arena.get_mut(h).map(f)
+}
+
+fn url_refresh_sp(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>, h: ArenaHandle) {
+    let sp_pk = url_sp_priv(scope);
+    if let Some(sp) = this.get_private(scope, sp_pk).and_then(as_obj) {
+        if get_prop(scope, sp, "_setFromString").is_some_and(|v| v.is_function()) {
+            let search = with_url(scope, h, |c| c.search.clone()).unwrap_or_default();
+            let sv = v8_str(scope, &search);
+            let _ = call_method(scope, sp, "_setFromString", &[sv.into()]);
         }
     }
 }
 
 fn url_apply_part(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    st: Local<'_, v8::Object>,
+    h: ArenaHandle,
     part: &str,
     val: Local<'_, v8::Value>,
 ) {
-    if let Some(href) = prop_obj(scope, st, "c").and_then(|c| get_prop(scope, c, "href")) {
-        if let Some(new_c) = url_set_op(scope, global, href, part, val) {
-            set_prop(scope, st, "c", new_c.into());
-        }
+    let Some(val_s) = val.to_string(scope).map(|s| s.to_rust_string_lossy(scope)) else {
+        return;
+    };
+    let Some(href) = with_url(scope, h, |c| c.href.clone()) else {
+        return;
+    };
+    if let Some(new_c) = super::url_core::set_url_part(&href, part, &val_s) {
+        let _ = with_url_mut(scope, h, |c| *c = new_c);
     }
 }
 
@@ -174,7 +199,6 @@ webidl_cb!(fn cb_url_ctor(scope, args, mut rv) {
         );
         return;
     }
-    let global = scope.get_current_context().global(scope);
     let url_arg = args.get(0);
     let Some(url_str) = super::convert::usv_string(scope, url_arg, "Failed to construct 'URL'")
     else {
@@ -198,27 +222,24 @@ webidl_cb!(fn cb_url_ctor(scope, args, mut rv) {
         throw_type_error(scope, "Failed to construct 'URL': Invalid URL");
         return;
     };
-    let c = super::url_core::components_to_v8(scope, &parsed);
     let this = args.this();
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    url_set_state(scope, global, wm_slot, this, c);
+    url_alloc_state(scope, this, parsed);
     rv.set(this.into());
 });
 
-webidl_cb!(fn cb_url_href_get(scope, global, args, mut rv) {
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(st) = url_state(scope, global, wm_slot, args.this()) else {
+webidl_cb!(fn cb_url_href_get(scope, args, mut rv) {
+    let Some(h) = url_handle(scope, args.this()) else {
         throw_type_error(scope, "Illegal invocation");
         return;
     };
-    if let Some(href) = prop_obj(scope, st, "c").and_then(|c| get_prop(scope, c, "href")) {
-        rv.set(href);
+    if let Some(href) = with_url(scope, h, |c| c.href.clone()) {
+        rv.set(v8_str(scope, &href).into());
     }
 });
 
-webidl_cb!(fn cb_url_href_set(scope, global, args) {
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(st) = url_state(scope, global, wm_slot, args.this()) else {
+webidl_cb!(fn cb_url_href_set(scope, args) {
+    let this = args.this();
+    let Some(h) = url_handle(scope, this) else {
         throw_type_error(scope, "Illegal invocation");
         return;
     };
@@ -236,95 +257,97 @@ webidl_cb!(fn cb_url_href_set(scope, global, args) {
         );
         return;
     };
-    let new_c = super::url_core::components_to_v8(scope, &parsed);
-    set_prop(scope, st, "c", new_c.into());
-    url_refresh_sp(scope, st);
+    let _ = with_url_mut(scope, h, |c| *c = parsed);
+    url_refresh_sp(scope, this, h);
 });
 
 const URL_RW_PARTS: [&str; 9] = [
     "protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash",
 ];
 
-// data = (wm_slot << 4) | idx
-webidl_cb!(fn cb_url_part_get(scope, global, args, mut rv) {
-    let packed = args.data().int32_value(scope).unwrap_or(0);
-    let idx = (packed & 0xF) as usize;
-    let wm_slot = packed >> 4;
-    let Some(&prop) = URL_RW_PARTS.get(idx) else {
-        return;
-    };
-    let Some(st) = url_state(scope, global, wm_slot, args.this()) else {
+// data = part index (0..9)
+webidl_cb!(fn cb_url_part_get(scope, args, mut rv) {
+    let idx = args.data().int32_value(scope).unwrap_or(-1) as usize;
+    let Some(h) = url_handle(scope, args.this()) else {
         throw_type_error(scope, "Illegal invocation");
         return;
     };
-    if let Some(v) = prop_obj(scope, st, "c").and_then(|c| get_prop(scope, c, prop)) {
-        rv.set(v);
+    let val = with_url(scope, h, |c| match idx {
+        0 => Some(c.protocol.clone()),
+        1 => Some(c.username.clone()),
+        2 => Some(c.password.clone()),
+        3 => Some(c.host.clone()),
+        4 => Some(c.hostname.clone()),
+        5 => Some(c.port.clone()),
+        6 => Some(c.pathname.clone()),
+        7 => Some(c.search.clone()),
+        8 => Some(c.hash.clone()),
+        _ => None,
+    })
+    .flatten();
+    if let Some(s) = val {
+        rv.set(v8_str(scope, &s).into());
     }
 });
 
-webidl_cb!(fn cb_url_part_set(scope, global, args) {
-    let packed = args.data().int32_value(scope).unwrap_or(0);
-    let idx = (packed & 0xF) as usize;
-    let wm_slot = packed >> 4;
+webidl_cb!(fn cb_url_part_set(scope, args) {
+    let idx = args.data().int32_value(scope).unwrap_or(-1) as usize;
     let Some(&prop) = URL_RW_PARTS.get(idx) else {
         return;
     };
-    let Some(st) = url_state(scope, global, wm_slot, args.this()) else {
+    let Some(h) = url_handle(scope, args.this()) else {
         throw_type_error(scope, "Illegal invocation");
         return;
     };
-    url_apply_part(scope, global, st, prop, args.get(0));
+    url_apply_part(scope, h, prop, args.get(0));
 });
 
-webidl_cb!(fn cb_url_search_set(scope, global, args) {
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(st) = url_state(scope, global, wm_slot, args.this()) else {
+webidl_cb!(fn cb_url_search_set(scope, args) {
+    let this = args.this();
+    let Some(h) = url_handle(scope, this) else {
         throw_type_error(scope, "Illegal invocation");
         return;
     };
-    url_apply_part(scope, global, st, "search", args.get(0));
-    url_refresh_sp(scope, st);
+    url_apply_part(scope, h, "search", args.get(0));
+    url_refresh_sp(scope, this, h);
 });
 
-webidl_cb!(fn cb_url_origin_get(scope, global, args, mut rv) {
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(st) = url_state(scope, global, wm_slot, args.this()) else {
+webidl_cb!(fn cb_url_origin_get(scope, args, mut rv) {
+    let Some(h) = url_handle(scope, args.this()) else {
         throw_type_error(scope, "Illegal invocation");
         return;
     };
-    if let Some(v) = prop_obj(scope, st, "c").and_then(|c| get_prop(scope, c, "origin")) {
-        rv.set(v);
+    if let Some(origin) = with_url(scope, h, |c| c.origin.clone()) {
+        rv.set(v8_str(scope, &origin).into());
     }
 });
 
 webidl_cb!(fn cb_url_search_params_get(scope, global, args, mut rv) {
     let this = args.this();
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(st) = url_state(scope, global, wm_slot, this) else {
+    let Some(h) = url_handle(scope, this) else {
         throw_type_error(scope, "Illegal invocation");
         return;
     };
-    if let Some(existing) = get_prop(scope, st, "sp") {
-        if existing.boolean_value(scope) {
+    let sp_pk = url_sp_priv(scope);
+    if let Some(existing) = this.get_private(scope, sp_pk) {
+        if existing.is_object() {
             rv.set(existing);
             return;
         }
     }
-    let search = prop_obj(scope, st, "c")
-        .and_then(|c| get_prop(scope, c, "search"))
-        .unwrap_or_else(|| v8_str(scope, "").into());
+    let search = with_url(scope, h, |c| c.search.clone()).unwrap_or_default();
+    let search_v: Local<v8::Value> = v8_str(scope, &search).into();
     if let Some(usp_ctor) = prop_fn(scope, global, "URLSearchParams") {
-        if let Some(sp) = usp_ctor.new_instance(scope, &[search]) {
+        if let Some(sp) = usp_ctor.new_instance(scope, &[search_v]) {
             set_prop(scope, sp, "_url", this.into());
-            set_prop(scope, st, "sp", sp.into());
+            let _ = this.set_private(scope, sp_pk, sp.into());
             rv.set(sp.into());
         }
     }
 });
 
-webidl_cb!(fn cb_url_internal_set(scope, global, args) {
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(st) = url_state(scope, global, wm_slot, args.this()) else {
+webidl_cb!(fn cb_url_internal_set(scope, args) {
+    let Some(h) = url_handle(scope, args.this()) else {
         return;
     };
     let part = args
@@ -332,19 +355,18 @@ webidl_cb!(fn cb_url_internal_set(scope, global, args) {
         .to_string(scope)
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    url_apply_part(scope, global, st, &part, args.get(1));
+    url_apply_part(scope, h, &part, args.get(1));
 });
 
-webidl_cb!(fn cb_url_refresh_sp(scope, global, args) {
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    if let Some(st) = url_state(scope, global, wm_slot, args.this()) {
-        url_refresh_sp(scope, st);
+webidl_cb!(fn cb_url_refresh_sp(scope, args) {
+    let this = args.this();
+    if let Some(h) = url_handle(scope, this) {
+        url_refresh_sp(scope, this, h);
     }
 });
 
-webidl_cb!(fn cb_url_update_search(scope, global, args) {
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(st) = url_state(scope, global, wm_slot, args.this()) else {
+webidl_cb!(fn cb_url_update_search(scope, args) {
+    let Some(h) = url_handle(scope, args.this()) else {
         return;
     };
     let qs_arg = args.get(0);
@@ -357,7 +379,7 @@ webidl_cb!(fn cb_url_update_search(scope, global, args) {
     } else {
         v8_str(scope, "")
     };
-    url_apply_part(scope, global, st, "search", qs.into());
+    url_apply_part(scope, h, "search", qs.into());
 });
 
 webidl_cb!(fn cb_url_static_create_obj_url(scope, global, _, mut rv) {
@@ -369,7 +391,7 @@ webidl_cb!(fn cb_url_static_create_obj_url(scope, global, _, mut rv) {
     rv.set(v8_str(scope, &tag).into());
 });
 
-// data = (wm_slot << 12) | proto_slot
+// data = proto_slot
 webidl_cb!(fn cb_url_static_parse(scope, args, mut rv) {
     if args.length() < 1 {
         throw_type_error(
@@ -378,19 +400,30 @@ webidl_cb!(fn cb_url_static_parse(scope, args, mut rv) {
         );
         return;
     }
-    let global = scope.get_current_context().global(scope);
-    let Some(c) = url_parse_op(scope, global, args.get(0), args.get(1)) else {
+    let Some(url_s) = args.get(0).to_string(scope) else {
+        return;
+    };
+    let base_arg = args.get(1);
+    let base_s = if base_arg.is_undefined() {
+        String::new()
+    } else {
+        let Some(bs) = base_arg.to_string(scope) else {
+            return;
+        };
+        bs.to_rust_string_lossy(scope)
+    };
+    let Some(parsed) = super::url_core::parse_url(&url_s.to_rust_string_lossy(scope), &base_s)
+    else {
         rv.set_null();
         return;
     };
-    let packed = args.data().int32_value(scope).unwrap_or(0);
-    let proto_slot = packed & 0xFFF;
-    let wm_slot = packed >> 12;
+    let global = scope.get_current_context().global(scope);
+    let proto_slot = args.data().int32_value(scope).unwrap_or(-1);
     let u = v8::Object::new(scope);
     if let Some(proto) = read_patch_slot(scope, global, proto_slot) {
         let _ = u.set_prototype(scope, proto);
     }
-    url_set_state(scope, global, wm_slot, u, c);
+    url_alloc_state(scope, u, parsed);
     rv.set(u.into());
 });
 
@@ -435,13 +468,7 @@ pub fn install_url_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obje
         return;
     }
 
-    let Some(wm) = new_wm(scope, global) else {
-        return;
-    };
-    let wm_slot = alloc_patch_slot(scope, global, wm.into());
-    let wm_smi = v8::Integer::new(scope, wm_slot);
-
-    let Some(ctor) = make_ctor(scope, cb_url_ctor, "URL", 1, Some(wm_smi.into())) else {
+    let Some(ctor) = make_ctor(scope, cb_url_ctor, "URL", 1, None) else {
         return;
     };
     let proto = prop_obj(scope, ctor.into(), "prototype").unwrap();
@@ -458,99 +485,86 @@ pub fn install_url_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obje
     }
     let proto_slot = alloc_patch_slot(scope, global, proto.into());
 
-    // href
-    {
-        let g = make_native_fn(scope, cb_url_href_get, "get href", 0, Some(wm_smi.into()));
-        let s = make_native_fn(scope, cb_url_href_set, "set href", 1, Some(wm_smi.into()));
-        let k: Local<Name> = v8_str(scope, "href").into();
-        define_accessor(scope, proto, k, g, s);
-    }
-    // protocol, username, password, host, hostname, port, pathname, search, hash
-    for (idx, &prop) in URL_RW_PARTS.iter().enumerate() {
-        let packed = (wm_slot << 4) | (idx as i32);
-        let d = v8::Integer::new(scope, packed);
-        let gn = format!("get {prop}");
-        let sn = format!("set {prop}");
-        let g = make_native_fn(scope, cb_url_part_get, &gn, 0, Some(d.into()));
-        let s = if prop == "search" {
-            make_native_fn(scope, cb_url_search_set, &sn, 1, Some(wm_smi.into()))
-        } else {
-            make_native_fn(scope, cb_url_part_set, &sn, 1, Some(d.into()))
-        };
-        let k: Local<Name> = v8_str(scope, prop).into();
-        define_accessor(scope, proto, k, g, s);
-    }
-    // origin (read-only)
-    {
-        let g = make_native_fn(
-            scope,
-            cb_url_origin_get,
-            "get origin",
-            0,
-            Some(wm_smi.into()),
-        );
-        let k: Local<Name> = v8_str(scope, "origin").into();
-        define_accessor(scope, proto, k, g, None);
-    }
-    // searchParams (read-only)
-    {
-        let g = make_native_fn(
-            scope,
-            cb_url_search_params_get,
-            "get searchParams",
-            0,
-            Some(wm_smi.into()),
-        );
-        let k: Local<Name> = v8_str(scope, "searchParams").into();
-        define_accessor(scope, proto, k, g, None);
-    }
-    define_method_on(
+    crate::webidl_accessors!(
         scope,
         proto,
-        "_set",
-        cb_url_internal_set,
-        2,
-        Some(wm_smi.into()),
+        [
+            ("href", get = cb_url_href_get, set = cb_url_href_set),
+            (
+                "protocol",
+                get = cb_url_part_get,
+                set = cb_url_part_set,
+                data = 0
+            ),
+            (
+                "username",
+                get = cb_url_part_get,
+                set = cb_url_part_set,
+                data = 1
+            ),
+            (
+                "password",
+                get = cb_url_part_get,
+                set = cb_url_part_set,
+                data = 2
+            ),
+            (
+                "host",
+                get = cb_url_part_get,
+                set = cb_url_part_set,
+                data = 3
+            ),
+            (
+                "hostname",
+                get = cb_url_part_get,
+                set = cb_url_part_set,
+                data = 4
+            ),
+            (
+                "port",
+                get = cb_url_part_get,
+                set = cb_url_part_set,
+                data = 5
+            ),
+            (
+                "pathname",
+                get = cb_url_part_get,
+                set = cb_url_part_set,
+                data = 6
+            ),
+            (
+                "search",
+                get = cb_url_part_get,
+                set = cb_url_search_set,
+                data = 7
+            ),
+            (
+                "hash",
+                get = cb_url_part_get,
+                set = cb_url_part_set,
+                data = 8
+            ),
+            ("origin", get = cb_url_origin_get),
+            ("searchParams", get = cb_url_search_params_get),
+        ]
     );
-    define_method_on(
+    crate::webidl_methods!(
         scope,
         proto,
-        "_refreshSP",
-        cb_url_refresh_sp,
-        0,
-        Some(wm_smi.into()),
-    );
-    define_method_on(
-        scope,
-        proto,
-        "_updateSearch",
-        cb_url_update_search,
-        1,
-        Some(wm_smi.into()),
-    );
-    define_method_on(
-        scope,
-        proto,
-        "toString",
-        cb_url_href_get,
-        0,
-        Some(wm_smi.into()),
-    );
-    define_method_on(
-        scope,
-        proto,
-        "toJSON",
-        cb_url_href_get,
-        0,
-        Some(wm_smi.into()),
+        [
+            ("_set", cb_url_internal_set, 2),
+            ("_refreshSP", cb_url_refresh_sp, 0),
+            ("_updateSearch", cb_url_update_search, 1),
+            ("toString", cb_url_href_get, 0),
+            ("toJSON", cb_url_href_get, 0),
+        ]
     );
 
     // Statics in Chrome SORDER: canParse, parse, createObjectURL, revokeObjectURL
     if let Some(f) = make_native_fn(scope, cb_url_static_can_parse, "canParse", 1, None) {
         set_prop(scope, ctor.into(), "canParse", f.into());
     }
-    let parse_packed = (wm_slot << 12) | (proto_slot & 0xFFF);
-    let parse_smi = v8::Integer::new(scope, parse_packed);
+    let parse_smi = v8::Integer::new(scope, proto_slot);
     if let Some(f) = make_native_fn(
         scope,
         cb_url_static_parse,

@@ -20,10 +20,26 @@ crate::webidl::v8_util::ext_refs!(=>
 );
 
 pub(super) fn node_type(scope: &mut v8::PinScope<'_, '_>, n: Local<'_, v8::Object>) -> i32 {
+    if let Some(brand) = crate::dom_wrapper::dom_node_brand(scope, n) {
+        let t = crate::dom_wrapper::dom_brand_to_node_type(brand);
+        if t > 0 {
+            return t;
+        }
+    }
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, n).filter(|&id| id >= 0) {
+        if let Some(t) = crate::dom_direct::with_dom_tree_ref(scope, |d| d.node_type(nid)) {
+            if t > 0 {
+                return t;
+            }
+        }
+    }
     prop_i32(scope, n, "nodeType").unwrap_or(0)
 }
 
 pub(super) fn node_nid(scope: &mut v8::PinScope<'_, '_>, n: Local<'_, v8::Object>) -> i64 {
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, n) {
+        return i64::from(nid);
+    }
     get_prop(scope, n, "_nid")
         .filter(|v| v.is_number())
         .and_then(|v| v.integer_value(scope))
@@ -33,12 +49,26 @@ pub(super) fn node_nid(scope: &mut v8::PinScope<'_, '_>, n: Local<'_, v8::Object
 pub(super) fn rng_node_length(scope: &mut v8::PinScope<'_, '_>, n: Local<'_, v8::Object>) -> u32 {
     let t = node_type(scope, n);
     if t == 3 || t == 4 || t == 8 || t == 7 {
+        if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, n).filter(|&id| id >= 0) {
+            if let Some(len) = crate::dom_direct::with_dom_tree_ref(scope, |d| {
+                d.text_content(nid).encode_utf16().count() as u32
+            }) {
+                return len;
+            }
+        }
         let data = get_prop(scope, n, "data")
             .filter(|v| v.boolean_value(scope))
             .or_else(|| get_prop(scope, n, "nodeValue").filter(|v| v.boolean_value(scope)));
         return data
             .map(|v| v.to_rust_string_lossy(scope).encode_utf16().count() as u32)
             .unwrap_or(0);
+    }
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, n).filter(|&id| id >= 0) {
+        if let Some(cnt) = crate::dom_direct::with_dom_tree_ref(scope, |d| d.child_count(nid)) {
+            if cnt >= 0 {
+                return cnt as u32;
+            }
+        }
     }
     prop_obj(scope, n, "childNodes")
         .and_then(|cn| get_prop(scope, cn, "length"))

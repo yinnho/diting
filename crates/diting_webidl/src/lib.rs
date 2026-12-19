@@ -5,6 +5,7 @@
 //! `diting_net` / `diting_env` dependencies) so `diting_js/build.rs` can depend
 //! on it safely in `[build-dependencies]` across all release targets.
 
+pub(crate) mod arena;
 pub mod dom_direct;
 pub mod dom_host;
 pub mod dom_wrapper;

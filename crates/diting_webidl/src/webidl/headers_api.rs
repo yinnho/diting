@@ -1,9 +1,14 @@
-//! Native WebIDL `Headers` and `Headers Iterator` (Phase C3c-3).
-//! Replaces `platform/headers.impl.js`.
+//! Native WebIDL `Headers` and `Headers Iterator` backed by `NativeArena<T>`
+//! (Wave 9B: zero `WeakMap`s, zero nested V8 array marshaling, declarative
+//! method binding via `webidl_methods!`).
+
+use crate::arena::{get_arena_handle, set_arena_handle, ArenaHandle};
+use crate::realm_state::{ensure_realm_from_scope, realm_from_scope};
 
 use super::convert::{dom_string, fail, illegal_invocation};
 use super::finalize::obj_helpers;
-use super::finalize_window::{alloc_patch_slot, new_weak_map, read_patch_slot, wm_get, wm_set};
+use super::finalize_window::{alloc_patch_slot, read_patch_slot};
+use super::v8_util::{as_arr, as_fn, as_obj, ctx_obj, idx_arr, idx_i32, istr, webidl_cb};
 use super::value_families::{
     build_iface, call_method, define_method_on, object_create, reflect_construct, require_args,
     require_new, seal_iface,
@@ -16,14 +21,52 @@ crate::webidl::v8_util::ext_refs!(=>
     cb_headers_iter_next_or_foreach,
 );
 
-// headers_ctx layout (5 slots):
-// 0: lists WeakMap (Headers -> Array of [lowercase_name, value] pairs)
-// 1: guards WeakMap (Headers -> guard string)
-// 2: iterState WeakMap (iter -> { list, index, kind, done })
-// 3: HP (Headers.prototype)
-// 4: IterProto
+// hctx layout (2 slots, zero WeakMaps):
+// 0: HP (Headers.prototype)
+// 1: IterProto (Headers Iterator prototype)
+const HCTX_HP: u32 = 0;
+const HCTX_ITER_PROTO: u32 = 1;
 
 const ENUM_PRE: &str = "Failed to construct 'Headers'";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum HeaderGuard {
+    #[default]
+    None,
+    Immutable,
+    Request,
+    RequestNoCors,
+    Response,
+}
+
+impl HeaderGuard {
+    fn from_str(s: &str) -> Self {
+        match s {
+            "immutable" => Self::Immutable,
+            "request" => Self::Request,
+            "request-no-cors" => Self::RequestNoCors,
+            "response" => Self::Response,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Native Rust backing state for a `Headers` instance.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct HeadersState {
+    /// `(lowercase_name, normalized_value, original_casing_name)`
+    pub(crate) entries: Vec<(String, String, String)>,
+    pub(crate) guard: HeaderGuard,
+}
+
+/// Native Rust backing state for a `Headers Iterator` instance.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HeadersIterState {
+    pub(crate) headers: ArenaHandle,
+    pub(crate) index: usize,
+    pub(crate) kind: u8,
+    pub(crate) done: bool,
+}
 
 const FORBIDDEN_REQ: &[&str] = &[
     "accept-charset",
@@ -83,13 +126,15 @@ fn byte_string_hdr(
     pre: &str,
 ) -> Option<String> {
     let s = dom_string(scope, v, pre)?;
-    if s.chars().any(|c| (c as u32) > 255) {
-        fail(
-            scope,
-            "String contains non ISO-8859-1 code point.",
-            Some(pre),
-        );
-        return None;
+    for ch in s.chars() {
+        if (ch as u32) > 0xFF {
+            fail(
+                scope,
+                "String contains non ISO-8859-1 code point.",
+                Some(pre),
+            );
+            return None;
+        }
     }
     Some(s)
 }
@@ -103,12 +148,12 @@ fn check_name(scope: &mut v8::PinScope<'_, '_>, n: &str, pre: &str) -> Option<St
 }
 
 fn check_value(scope: &mut v8::PinScope<'_, '_>, v: &str, pre: &str) -> Option<String> {
-    let s = normalize_header_value(v);
-    if s.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+    let norm = normalize_header_value(v);
+    if norm.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
         fail(scope, "Invalid value", Some(pre));
         return None;
     }
-    Some(s.to_string())
+    Some(norm.to_string())
 }
 
 fn is_forbidden_req(n: &str, v: &str) -> bool {
@@ -119,21 +164,20 @@ fn is_forbidden_req(n: &str, v: &str) -> bool {
         n,
         "x-http-method" | "x-http-method-override" | "x-method-override"
     ) {
-        return v.split(',').any(|part| {
-            let m = part.trim_matches(|c| matches!(c, '\t' | '\n' | '\r' | ' '));
-            m.eq_ignore_ascii_case("CONNECT")
-                || m.eq_ignore_ascii_case("TRACE")
-                || m.eq_ignore_ascii_case("TRACK")
-        });
+        for part in v.split(',') {
+            let m = part.trim().to_ascii_uppercase();
+            if matches!(m.as_str(), "CONNECT" | "TRACE" | "TRACK") {
+                return true;
+            }
+        }
     }
     false
 }
 
 fn has_cors_unsafe_byte(v: &str) -> bool {
     v.bytes().any(|b| {
-        b <= 0x08
-            || (0x0a..=0x1f).contains(&b)
-            || b == 0x7f
+        (b < 0x20 && b != 0x09)
+            || b == 0x7F
             || matches!(
                 b,
                 b'"' | b'('
@@ -156,20 +200,17 @@ pub(super) fn is_cors_safelisted_ct(v: &str) -> bool {
     if v.len() > 128 || has_cors_unsafe_byte(v) {
         return false;
     }
-    let lo = v.to_ascii_lowercase();
-    for prefix in [
-        "application/x-www-form-urlencoded",
-        "multipart/form-data",
-        "text/plain",
-    ] {
-        if let Some(rest) = lo.strip_prefix(prefix) {
-            let trimmed = rest.trim_start();
-            if trimmed.is_empty() || trimmed.starts_with(';') {
-                return true;
-            }
-        }
-    }
-    false
+    let trimmed = v.trim();
+    let essence = trimmed
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        essence.as_str(),
+        "application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain"
+    )
 }
 
 fn is_no_cors_safelisted(n: &str, v: &str) -> bool {
@@ -182,44 +223,43 @@ fn is_no_cors_safelisted(n: &str, v: &str) -> bool {
             b.is_ascii_alphanumeric() || matches!(b, b' ' | b'*' | b',' | b'-' | b'.' | b';' | b'=')
         }),
         "content-type" => is_cors_safelisted_ct(v),
+        "range" => v.starts_with("bytes=") && !has_cors_unsafe_byte(v),
         _ => false,
     }
 }
 
-fn is_blocked(guard: &str, n: &str, v: &str) -> bool {
+fn is_blocked(guard: HeaderGuard, n: &str, v: &str) -> bool {
     match guard {
-        "request" => is_forbidden_req(n, v),
-        "request-no-cors" => is_forbidden_req(n, v) || !is_no_cors_safelisted(n, v),
-        "response" => n == "set-cookie" || n == "set-cookie2",
+        HeaderGuard::Request => is_forbidden_req(n, v),
+        HeaderGuard::RequestNoCors => !is_no_cors_safelisted(n, v),
+        HeaderGuard::Response => n == "set-cookie" || n == "set-cookie2",
         _ => false,
     }
 }
 
-fn is_delete_blocked(guard: &str, n: &str) -> bool {
+fn is_delete_blocked(guard: HeaderGuard, n: &str) -> bool {
     match guard {
-        "request" => is_forbidden_req(n, ""),
-        "request-no-cors" => !matches!(
+        HeaderGuard::Request => is_forbidden_req(n, ""),
+        HeaderGuard::RequestNoCors => !matches!(
             n,
             "accept" | "accept-language" | "content-language" | "content-type" | "range"
         ),
-        "response" => n == "set-cookie" || n == "set-cookie2",
+        HeaderGuard::Response => n == "set-cookie" || n == "set-cookie2",
         _ => false,
     }
 }
 
-fn append_guarded(
-    scope: &mut v8::PinScope<'_, '_>,
-    list: Local<v8::Array>,
-    guard: &str,
+fn append_guarded_vec(
+    entries: &mut Vec<(String, String, String)>,
+    guard: HeaderGuard,
     n: &str,
     v: &str,
     orig: &str,
 ) {
-    if guard == "request-no-cors" {
-        let entries = read_list(scope, list);
+    if guard == HeaderGuard::RequestNoCors {
         let mut combined = String::new();
         let mut found = false;
-        for (en, ev) in &entries {
+        for (en, ev, _) in entries.iter() {
             if en == n {
                 if found {
                     combined.push_str(", ");
@@ -235,134 +275,132 @@ fn append_guarded(
         if is_blocked(guard, n, &combined) {
             return;
         }
-        list_push(scope, list, n, v, orig);
+        entries.push((n.to_string(), v.to_string(), orig.to_string()));
         return;
     }
     if !is_blocked(guard, n, v) {
-        list_push(scope, list, n, v, orig);
-    }
-}
-
-use super::v8_util::{
-    as_arr, as_fn, as_obj, ctx_obj, idx_arr, idx_i32, idx_str, idx_str_lossy, istr, webidl_cb,
-};
-
-fn list_push(
-    scope: &mut v8::PinScope<'_, '_>,
-    list: Local<v8::Array>,
-    n: &str,
-    v: &str,
-    orig: &str,
-) {
-    let pair = v8::Array::new(scope, 3);
-    pair.set_index(scope, 0, v8::String::new(scope, n).unwrap().into());
-    pair.set_index(scope, 1, v8::String::new(scope, v).unwrap().into());
-    pair.set_index(scope, 2, v8::String::new(scope, orig).unwrap().into());
-    let len = list.length();
-    list.set_index(scope, len, pair.into());
-}
-
-fn read_list_full(
-    scope: &mut v8::PinScope<'_, '_>,
-    list: Local<v8::Array>,
-) -> Vec<(String, String, String)> {
-    let len = list.length();
-    let mut out = Vec::with_capacity((len as usize).min(4_096));
-    for i in 0..len {
-        let Some(p) = idx_arr(scope, list, i) else {
-            continue;
-        };
-        let n = idx_str_lossy(scope, p, 0).unwrap_or_default();
-        let v = idx_str_lossy(scope, p, 1).unwrap_or_default();
-        let orig = idx_str(scope, p, 2).unwrap_or_else(|| n.clone());
-        out.push((n, v, orig));
-    }
-    out
-}
-
-fn read_list(scope: &mut v8::PinScope<'_, '_>, list: Local<v8::Array>) -> Vec<(String, String)> {
-    read_list_full(scope, list)
-        .into_iter()
-        .map(|(n, v, _)| (n, v))
-        .collect()
-}
-
-fn write_list_full(
-    scope: &mut v8::PinScope<'_, '_>,
-    list: Local<v8::Array>,
-    entries: &[(String, String, String)],
-) {
-    let lk = istr(scope, b"length");
-    let len_v: Local<v8::Value> =
-        v8::Integer::new_from_unsigned(scope, entries.len() as u32).into();
-    list.set(scope, lk.into(), len_v);
-    for (i, (n, v, orig)) in entries.iter().enumerate() {
-        let pair = v8::Array::new(scope, 3);
-        pair.set_index(scope, 0, v8::String::new(scope, n).unwrap().into());
-        pair.set_index(scope, 1, v8::String::new(scope, v).unwrap().into());
-        pair.set_index(scope, 2, v8::String::new(scope, orig).unwrap().into());
-        list.set_index(scope, i as u32, pair.into());
+        entries.push((n.to_string(), v.to_string(), orig.to_string()));
     }
 }
 
 fn headers_ctx_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
-    let k = v8::String::new_from_one_byte(
-        scope,
-        b"diting:headers_ctx",
-        v8::NewStringType::Internalized,
-    )
-    .unwrap();
+    let k = istr(scope, b"diting:headers_ctx");
     v8::Private::for_api(scope, Some(k))
+}
+
+fn headers_handle_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = istr(scope, b"diting:hdr_h");
+    v8::Private::for_api(scope, Some(k))
+}
+
+fn headers_iter_handle_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = istr(scope, b"diting:hdr_iter_h");
+    v8::Private::for_api(scope, Some(k))
+}
+
+fn headers_iter_owner_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = istr(scope, b"diting:hdr_iter_owner");
+    v8::Private::for_api(scope, Some(k))
+}
+
+fn alloc_headers_state(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    state: HeadersState,
+) -> Option<ArenaHandle> {
+    let realm = ensure_realm_from_scope(scope)?;
+    let handle = realm.headers.borrow_mut().alloc(scope, obj, state);
+    let pk = headers_handle_priv(scope);
+    set_arena_handle(scope, obj, pk, handle);
+    Some(handle)
+}
+
+fn read_headers_handle(
+    scope: &mut v8::PinScope<'_, '_>,
+    val: Local<'_, v8::Value>,
+) -> Option<ArenaHandle> {
+    let obj = as_obj(val)?;
+    let pk = headers_handle_priv(scope);
+    get_arena_handle(scope, obj, pk)
+}
+
+fn require_headers_handle(
+    scope: &mut v8::PinScope<'_, '_>,
+    val: Local<'_, v8::Value>,
+) -> Option<ArenaHandle> {
+    if let Some(h) = read_headers_handle(scope, val) {
+        return Some(h);
+    }
+    illegal_invocation(scope);
+    None
+}
+
+fn with_headers<R>(
+    scope: &v8::PinScope<'_, '_>,
+    h: ArenaHandle,
+    f: impl FnOnce(&HeadersState) -> R,
+) -> Option<R> {
+    let realm = realm_from_scope(scope)?;
+    let arena = realm.headers.borrow();
+    arena.get(h).map(f)
+}
+
+fn with_headers_mut<R>(
+    scope: &v8::PinScope<'_, '_>,
+    h: ArenaHandle,
+    f: impl FnOnce(&mut HeadersState) -> R,
+) -> Option<R> {
+    let realm = realm_from_scope(scope)?;
+    let mut arena = realm.headers.borrow_mut();
+    arena.get_mut(h).map(f)
 }
 
 /// Extract combined `(first_seen_original_name, value)` pairs from a native
 /// `Headers` instance for wire transmission (preserving HTTP/1.1 casing).
 pub(super) fn headers_wire_entries(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     h: Local<'_, v8::Object>,
 ) -> Option<Vec<(String, String)>> {
-    let key = headers_ctx_priv_key(scope);
-    let ctx = global.get_private(scope, key).and_then(as_arr)?;
-    let list = ctx_obj(scope, ctx, 0)
-        .and_then(|wm| wm_get(scope, wm, h.into()))
-        .and_then(as_arr)?;
-    let raw = read_list_full(scope, list);
-    let mut order: Vec<String> = Vec::new();
-    let mut orig_by_lower: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
-    let mut vals_by_lower: std::collections::HashMap<String, Vec<String>> =
-        std::collections::HashMap::new();
-    for (lower, val, orig) in raw {
-        if !orig_by_lower.contains_key(&lower) {
-            order.push(lower.clone());
-            orig_by_lower.insert(lower.clone(), orig);
+    let handle = read_headers_handle(scope, h.into())?;
+    with_headers(scope, handle, |st| {
+        let mut order: Vec<&str> = Vec::new();
+        let mut orig_by_lower: std::collections::HashMap<&str, &str> =
+            std::collections::HashMap::new();
+        let mut vals_by_lower: std::collections::HashMap<&str, Vec<&str>> =
+            std::collections::HashMap::new();
+        for (lower, val, orig) in &st.entries {
+            if !orig_by_lower.contains_key(lower.as_str()) {
+                order.push(lower.as_str());
+                orig_by_lower.insert(lower.as_str(), orig.as_str());
+            }
+            vals_by_lower
+                .entry(lower.as_str())
+                .or_default()
+                .push(val.as_str());
         }
-        vals_by_lower.entry(lower).or_default().push(val);
-    }
-    let mut out = Vec::with_capacity(order.len());
-    for lower in order {
-        let orig = orig_by_lower
-            .remove(&lower)
-            .unwrap_or_else(|| lower.clone());
-        let vals = vals_by_lower.remove(&lower).unwrap_or_default();
-        out.push((orig, vals.join(", ")));
-    }
-    Some(out)
+        let mut out = Vec::with_capacity(order.len());
+        for lower in order {
+            let orig = orig_by_lower.get(lower).copied().unwrap_or(lower);
+            let vals = vals_by_lower.remove(lower).unwrap_or_default();
+            out.push((orig.to_string(), vals.join(", ")));
+        }
+        out
+    })
 }
 
-fn sorted_view(entries: &[(String, String)]) -> Vec<(String, String)> {
+fn sorted_view_full(entries: &[(String, String, String)]) -> Vec<(String, String)> {
     let mut names: Vec<&str> = Vec::new();
-    for (n, _) in entries {
+    for (n, _, _) in entries {
         if !names.contains(&n.as_str()) {
             names.push(n.as_str());
         }
     }
     names.sort_unstable();
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(entries.len());
     for n in names {
         if n == "set-cookie" {
-            for (en, ev) in entries {
+            for (en, ev, _) in entries {
                 if en == n {
                     out.push((en.clone(), ev.clone()));
                 }
@@ -370,7 +408,7 @@ fn sorted_view(entries: &[(String, String)]) -> Vec<(String, String)> {
         } else {
             let mut joined = String::new();
             let mut first = true;
-            for (en, ev) in entries {
+            for (en, ev, _) in entries {
                 if en == n {
                     if !first {
                         joined.push_str(", ");
@@ -385,58 +423,12 @@ fn sorted_view(entries: &[(String, String)]) -> Vec<(String, String)> {
     out
 }
 
-fn guard_of(
-    scope: &mut v8::PinScope<'_, '_>,
-    ctx: Local<v8::Array>,
-    h: Local<v8::Value>,
-) -> String {
-    ctx_obj(scope, ctx, 1)
-        .and_then(|wm| wm_get(scope, wm, h))
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_else(|| "none".to_string())
-}
-
-fn check_not_immutable(
-    scope: &mut v8::PinScope<'_, '_>,
-    ctx: Local<v8::Array>,
-    h: Local<v8::Value>,
-    method: &str,
-) -> bool {
-    if guard_of(scope, ctx, h) == "immutable" {
-        fail(
-            scope,
-            "Headers are immutable",
-            Some(&format!("Failed to execute '{method}' on 'Headers'")),
-        );
-        return false;
-    }
-    true
-}
-
-fn get_list<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    ctx: Local<'_, v8::Array>,
-    this: Local<'_, v8::Value>,
-) -> Option<Local<'s, v8::Array>> {
-    if this.is_object() {
-        if let Some(arr) = ctx_obj(scope, ctx, 0)
-            .and_then(|wm| wm_get(scope, wm, this))
-            .and_then(as_arr)
-        {
-            return Some(arr);
-        }
-    }
-    illegal_invocation(scope);
-    None
-}
-
 fn fill_headers(
     scope: &mut v8::PinScope<'_, '_>,
-    list: Local<v8::Array>,
+    entries: &mut Vec<(String, String, String)>,
     init: Local<v8::Value>,
     pre: &str,
-    guard: &str,
+    guard: HeaderGuard,
 ) -> bool {
     if init.is_undefined() {
         return true;
@@ -454,19 +446,20 @@ fn fill_headers(
     let global = scope.get_current_context().global(scope);
     let sym_iter: Local<v8::Value> = v8::Symbol::get_iterator(scope).into();
     // If `init` is a native `Headers` instance with unpatched `[Symbol.iterator]`,
-    // copy directly from its backing list so original header name casing survives.
-    let hctx_pk = headers_ctx_priv_key(scope);
-    if let Some(ctx) = global.get_private(scope, hctx_pk).and_then(as_arr) {
-        if let Some(src_list) = ctx_obj(scope, ctx, 0)
-            .and_then(|wm| wm_get(scope, wm, init))
+    // copy directly from its Rust arena entries so original header casing survives.
+    if let Some(src_h) = read_headers_handle(scope, init) {
+        let hctx_pk = headers_ctx_priv_key(scope);
+        let default_iter = global
+            .get_private(scope, hctx_pk)
             .and_then(as_arr)
-        {
-            let default_iter = ctx_obj(scope, ctx, 3).and_then(|hp| hp.get(scope, sym_iter));
-            let cur_iter = init_obj.get(scope, sym_iter);
-            if let (Some(di), Some(ci)) = (default_iter, cur_iter) {
-                if di.strict_equals(ci) {
-                    for (n, v, orig) in read_list_full(scope, src_list) {
-                        append_guarded(scope, list, guard, &n, &v, &orig);
+            .and_then(|ctx| ctx_obj(scope, ctx, HCTX_HP))
+            .and_then(|hp| hp.get(scope, sym_iter));
+        let cur_iter = init_obj.get(scope, sym_iter);
+        if let (Some(di), Some(ci)) = (default_iter, cur_iter) {
+            if di.strict_equals(ci) {
+                if let Some(src_entries) = with_headers(scope, src_h, |st| st.entries.clone()) {
+                    for (n, v, orig) in src_entries {
+                        append_guarded_vec(entries, guard, &n, &v, &orig);
                     }
                     return true;
                 }
@@ -539,9 +532,6 @@ fn fill_headers(
                 );
                 return false;
             }
-            // A header entry tuple must have 2 elements; cap iteration so an
-            // infinite inner iterator stops cleanly while any finite wrong-length
-            // tuple still throws TypeError("Invalid value") per WebIDL.
             let Some(p) = super::blob_form_d1e::collect_iterable_capped(scope, pair, 1024) else {
                 return false;
             };
@@ -561,13 +551,12 @@ fn fill_headers(
             let Some(v) = check_value(scope, &vs, pre) else {
                 return false;
             };
-            append_guarded(scope, list, guard, &n, &v, &ns);
+            append_guarded_vec(entries, guard, &n, &v, &ns);
         }
         return true;
     }
 
     // Record path: Reflect.ownKeys(init) + enumerable check
-    let global = scope.get_current_context().global(scope);
     let rk = istr(scope, b"Reflect");
     let Some(refl) = global.get(scope, rk.into()).and_then(as_obj) else {
         return false;
@@ -608,13 +597,13 @@ fn fill_headers(
         let Some(v) = check_value(scope, &vs, pre) else {
             return false;
         };
-        append_guarded(scope, list, guard, &n, &v, &ns);
+        append_guarded_vec(entries, guard, &n, &v, &ns);
     }
     true
 }
 
 // ---------------------------------------------------------------------------
-// Internal Rust API for fetchapi_api.rs
+// Internal Rust API for fetchapi_api.rs & request_api.rs
 // ---------------------------------------------------------------------------
 
 pub(super) fn headers_make<'s>(
@@ -624,64 +613,71 @@ pub(super) fn headers_make<'s>(
     guard: &str,
     pre: &str,
 ) -> Option<Local<'s, v8::Object>> {
-    let list = v8::Array::new(scope, 0);
-    if !fill_headers(scope, list, init, pre, guard) {
+    let g = HeaderGuard::from_str(guard);
+    let mut entries = Vec::new();
+    if !fill_headers(scope, &mut entries, init, pre, g) {
         return None;
     }
-    let hp = ctx_obj(scope, hctx, 3)?;
+    let hp = ctx_obj(scope, hctx, HCTX_HP)?;
     let h = object_create(scope, hp)?;
-    let lists_wm = ctx_obj(scope, hctx, 0)?;
-    let guards_wm = ctx_obj(scope, hctx, 1)?;
-    wm_set(scope, lists_wm, h.into(), list.into());
-    let g_js: Local<v8::Value> = v8::String::new(scope, guard).unwrap().into();
-    wm_set(scope, guards_wm, h.into(), g_js);
+    alloc_headers_state(scope, h, HeadersState { entries, guard: g })?;
     Some(h)
 }
 
 pub(super) fn headers_has_raw(
     scope: &mut v8::PinScope<'_, '_>,
-    hctx: Local<v8::Array>,
+    _hctx: Local<v8::Array>,
     h: Local<v8::Object>,
     name: &str,
 ) -> bool {
-    let Some(list) = ctx_obj(scope, hctx, 0)
-        .and_then(|wm| wm_get(scope, wm, h.into()))
-        .and_then(as_arr)
-    else {
+    let Some(handle) = read_headers_handle(scope, h.into()) else {
         return false;
     };
-    read_list(scope, list).iter().any(|(n, _)| n == name)
+    with_headers(scope, handle, |st| {
+        st.entries.iter().any(|(n, _, _)| n == name)
+    })
+    .unwrap_or(false)
 }
 
 pub(super) fn headers_get_raw(
     scope: &mut v8::PinScope<'_, '_>,
-    hctx: Local<v8::Array>,
+    _hctx: Local<v8::Array>,
     h: Local<v8::Object>,
     name: &str,
 ) -> Option<String> {
-    let list = ctx_obj(scope, hctx, 0)
-        .and_then(|wm| wm_get(scope, wm, h.into()))
-        .and_then(as_arr)?;
-    let vals: Vec<String> = read_list(scope, list)
-        .into_iter()
-        .filter(|(n, _)| n == name)
-        .map(|(_, v)| v)
-        .collect();
-    (!vals.is_empty()).then(|| vals.join(", "))
+    let handle = read_headers_handle(scope, h.into())?;
+    with_headers(scope, handle, |st| {
+        let mut out = String::new();
+        let mut found = false;
+        for (n, v, _) in &st.entries {
+            if n == name {
+                if found {
+                    out.push_str(", ");
+                }
+                out.push_str(v);
+                found = true;
+            }
+        }
+        found.then_some(out)
+    })
+    .flatten()
 }
 
 pub(super) fn headers_add_raw(
     scope: &mut v8::PinScope<'_, '_>,
-    hctx: Local<v8::Array>,
+    _hctx: Local<v8::Array>,
     h: Local<v8::Object>,
     name: &str,
     value: &str,
 ) {
-    if let Some(list) = ctx_obj(scope, hctx, 0)
-        .and_then(|wm| wm_get(scope, wm, h.into()))
-        .and_then(as_arr)
-    {
-        list_push(scope, list, &name.to_ascii_lowercase(), value, name);
+    if let Some(handle) = read_headers_handle(scope, h.into()) {
+        let _ = with_headers_mut(scope, handle, |st| {
+            st.entries.push((
+                name.to_ascii_lowercase(),
+                value.to_string(),
+                name.to_string(),
+            ));
+        });
     }
 }
 
@@ -691,35 +687,34 @@ pub(super) fn headers_copy<'s>(
     h: Local<'_, v8::Object>,
     guard: Option<&str>,
 ) -> Option<Local<'s, v8::Object>> {
-    let src_list = ctx_obj(scope, hctx, 0)
-        .and_then(|wm| wm_get(scope, wm, h.into()))
-        .and_then(as_arr)?;
-    let entries = read_list_full(scope, src_list);
-    let dst_list = v8::Array::new(scope, 0);
-    let g_str = match guard {
-        Some(g) => g.to_string(),
-        None => guard_of(scope, hctx, h.into()),
-    };
-    if guard.is_some() {
-        for (n, v, orig) in &entries {
-            append_guarded(scope, dst_list, &g_str, n, v, orig);
+    let src_h = read_headers_handle(scope, h.into())?;
+    let (src_entries, src_guard) = with_headers(scope, src_h, |st| (st.entries.clone(), st.guard))?;
+    let dst_guard = guard.map(HeaderGuard::from_str).unwrap_or(src_guard);
+    let dst_entries = if guard.is_some() {
+        let mut out = Vec::with_capacity(src_entries.len());
+        for (n, v, orig) in &src_entries {
+            append_guarded_vec(&mut out, dst_guard, n, v, orig);
         }
+        out
     } else {
-        write_list_full(scope, dst_list, &entries);
-    }
-    let hp = ctx_obj(scope, hctx, 3)?;
+        src_entries
+    };
+    let hp = ctx_obj(scope, hctx, HCTX_HP)?;
     let c = object_create(scope, hp)?;
-    let lists_wm = ctx_obj(scope, hctx, 0)?;
-    let guards_wm = ctx_obj(scope, hctx, 1)?;
-    wm_set(scope, lists_wm, c.into(), dst_list.into());
-    let g_js: Local<v8::Value> = v8::String::new(scope, &g_str).unwrap().into();
-    wm_set(scope, guards_wm, c.into(), g_js);
+    alloc_headers_state(
+        scope,
+        c,
+        HeadersState {
+            entries: dst_entries,
+            guard: dst_guard,
+        },
+    )?;
     Some(c)
 }
 
 pub(super) fn headers_add_lenient(
     scope: &mut v8::PinScope<'_, '_>,
-    hctx: Local<v8::Array>,
+    _hctx: Local<v8::Array>,
     h: Local<v8::Object>,
     name: &str,
     value: &str,
@@ -732,22 +727,27 @@ pub(super) fn headers_add_lenient(
     if v.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
         return;
     }
-    let g = guard_of(scope, hctx, h.into());
-    if is_blocked(&g, &n, v) {
+    let Some(handle) = read_headers_handle(scope, h.into()) else {
         return;
-    }
-    headers_add_raw(scope, hctx, h, &n, v);
+    };
+    let _ = with_headers_mut(scope, handle, |st| {
+        if !is_blocked(st.guard, &n, v) {
+            st.entries.push((n.clone(), v.to_string(), n));
+        }
+    });
 }
 
 pub(super) fn headers_set_guard(
     scope: &mut v8::PinScope<'_, '_>,
-    hctx: Local<v8::Array>,
+    _hctx: Local<v8::Array>,
     h: Local<v8::Object>,
     guard: &str,
 ) {
-    if let Some(guards_wm) = ctx_obj(scope, hctx, 1) {
-        let g_js: Local<v8::Value> = v8::String::new(scope, guard).unwrap().into();
-        wm_set(scope, guards_wm, h.into(), g_js);
+    if let Some(handle) = read_headers_handle(scope, h.into()) {
+        let g = HeaderGuard::from_str(guard);
+        let _ = with_headers_mut(scope, handle, |st| {
+            st.guard = g;
+        });
     }
 }
 
@@ -759,29 +759,29 @@ webidl_cb!(fn cb_headers_ctor(scope, args, mut rv) {
     if !require_new(scope, &args, ENUM_PRE) {
         return;
     }
-    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let list = v8::Array::new(scope, 0);
-    if !fill_headers(scope, list, args.get(0), ENUM_PRE, "none") {
+    let mut entries = Vec::new();
+    if !fill_headers(scope, &mut entries, args.get(0), ENUM_PRE, HeaderGuard::None) {
         return;
     }
     let global = scope.get_current_context().global(scope);
     let Some(h) = reflect_construct(scope, global, "Object", &[], args.new_target()) else {
         return;
     };
-    if let Some(wm) = ctx_obj(scope, ctx, 0) {
-        wm_set(scope, wm, h, list.into());
+    if let Some(ho) = as_obj(h) {
+        let _ = alloc_headers_state(
+            scope,
+            ho,
+            HeadersState {
+                entries,
+                guard: HeaderGuard::None,
+            },
+        );
     }
     rv.set(h);
 });
 
 webidl_cb!(fn cb_headers_append(scope, args) {
-    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let this_v: Local<v8::Value> = args.this().into();
-    let Some(list) = get_list(scope, ctx, this_v) else {
+    let Some(handle) = require_headers_handle(scope, args.this().into()) else {
         return;
     };
     let pre = "Failed to execute 'append' on 'Headers'";
@@ -800,19 +800,21 @@ webidl_cb!(fn cb_headers_append(scope, args) {
     let Some(v) = check_value(scope, &vs, pre) else {
         return;
     };
-    if !check_not_immutable(scope, ctx, this_v, "append") {
-        return;
+    let immutable = with_headers_mut(scope, handle, |st| {
+        if st.guard == HeaderGuard::Immutable {
+            return true;
+        }
+        append_guarded_vec(&mut st.entries, st.guard, &n, &v, &ns);
+        false
+    })
+    .unwrap_or(false);
+    if immutable {
+        fail(scope, "Headers are immutable", Some(pre));
     }
-    let g = guard_of(scope, ctx, this_v);
-    append_guarded(scope, list, &g, &n, &v, &ns);
 });
 
 webidl_cb!(fn cb_headers_delete(scope, args) {
-    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let this_v: Local<v8::Value> = args.this().into();
-    let Some(list) = get_list(scope, ctx, this_v) else {
+    let Some(handle) = require_headers_handle(scope, args.this().into()) else {
         return;
     };
     let pre = "Failed to execute 'delete' on 'Headers'";
@@ -825,23 +827,23 @@ webidl_cb!(fn cb_headers_delete(scope, args) {
     let Some(n) = check_name(scope, &ns, pre) else {
         return;
     };
-    if !check_not_immutable(scope, ctx, this_v, "delete") {
-        return;
+    let immutable = with_headers_mut(scope, handle, |st| {
+        if st.guard == HeaderGuard::Immutable {
+            return true;
+        }
+        if !is_delete_blocked(st.guard, &n) {
+            st.entries.retain(|(en, _, _)| en != &n);
+        }
+        false
+    })
+    .unwrap_or(false);
+    if immutable {
+        fail(scope, "Headers are immutable", Some(pre));
     }
-    let g = guard_of(scope, ctx, this_v);
-    if is_delete_blocked(&g, &n) {
-        return;
-    }
-    let mut entries = read_list_full(scope, list);
-    entries.retain(|(en, _, _)| en != &n);
-    write_list_full(scope, list, &entries);
 });
 
 webidl_cb!(fn cb_headers_get(scope, args, mut rv) {
-    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let Some(list) = get_list(scope, ctx, args.this().into()) else {
+    let Some(handle) = require_headers_handle(scope, args.this().into()) else {
         return;
     };
     let pre = "Failed to execute 'get' on 'Headers'";
@@ -854,42 +856,48 @@ webidl_cb!(fn cb_headers_get(scope, args, mut rv) {
     let Some(n) = check_name(scope, &ns, pre) else {
         return;
     };
-    let vs: Vec<String> = read_list(scope, list)
-        .into_iter()
-        .filter(|(en, _)| en == &n)
-        .map(|(_, v)| v)
-        .collect();
-    if vs.is_empty() {
-        rv.set(v8::null(scope).into());
-    } else {
-        let joined = vs.join(", ");
-        rv.set(v8::String::new(scope, &joined).unwrap().into());
+    let joined = with_headers(scope, handle, |st| {
+        let mut out = String::new();
+        let mut found = false;
+        for (en, v, _) in &st.entries {
+            if en == &n {
+                if found {
+                    out.push_str(", ");
+                }
+                out.push_str(v);
+                found = true;
+            }
+        }
+        found.then_some(out)
+    })
+    .flatten();
+    match joined {
+        None => rv.set(v8::null(scope).into()),
+        Some(s) => rv.set(v8::String::new(scope, &s).unwrap().into()),
     }
 });
 
 webidl_cb!(fn cb_headers_get_set_cookie(scope, args, mut rv) {
-    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(handle) = require_headers_handle(scope, args.this().into()) else {
         return;
     };
-    let Some(list) = get_list(scope, ctx, args.this().into()) else {
-        return;
-    };
-    let out = v8::Array::new(scope, 0);
-    let mut idx = 0u32;
-    for (n, v) in read_list(scope, list) {
-        if n == "set-cookie" {
-            out.set_index(scope, idx, v8::String::new(scope, &v).unwrap().into());
-            idx += 1;
-        }
+    let cookies: Vec<String> = with_headers(scope, handle, |st| {
+        st.entries
+            .iter()
+            .filter(|(n, _, _)| n == "set-cookie")
+            .map(|(_, v, _)| v.clone())
+            .collect()
+    })
+    .unwrap_or_default();
+    let out = v8::Array::new(scope, cookies.len() as i32);
+    for (idx, v) in cookies.iter().enumerate() {
+        out.set_index(scope, idx as u32, v8::String::new(scope, v).unwrap().into());
     }
     rv.set(out.into());
 });
 
 webidl_cb!(fn cb_headers_has(scope, args, mut rv) {
-    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let Some(list) = get_list(scope, ctx, args.this().into()) else {
+    let Some(handle) = require_headers_handle(scope, args.this().into()) else {
         return;
     };
     let pre = "Failed to execute 'has' on 'Headers'";
@@ -902,16 +910,15 @@ webidl_cb!(fn cb_headers_has(scope, args, mut rv) {
     let Some(n) = check_name(scope, &ns, pre) else {
         return;
     };
-    let found = read_list(scope, list).iter().any(|(en, _)| en == &n);
+    let found = with_headers(scope, handle, |st| {
+        st.entries.iter().any(|(en, _, _)| en == &n)
+    })
+    .unwrap_or(false);
     rv.set(v8::Boolean::new(scope, found).into());
 });
 
 webidl_cb!(fn cb_headers_set(scope, args) {
-    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let this_v: Local<v8::Value> = args.this().into();
-    let Some(list) = get_list(scope, ctx, this_v) else {
+    let Some(handle) = require_headers_handle(scope, args.this().into()) else {
         return;
     };
     let pre = "Failed to execute 'set' on 'Headers'";
@@ -930,26 +937,30 @@ webidl_cb!(fn cb_headers_set(scope, args) {
     let Some(v) = check_value(scope, &vs, pre) else {
         return;
     };
-    if !check_not_immutable(scope, ctx, this_v, "set") {
-        return;
-    }
-    let g = guard_of(scope, ctx, this_v);
-    if is_blocked(&g, &n, &v) {
-        return;
-    }
-    let mut entries = read_list_full(scope, list);
-    if let Some(first) = entries.iter().position(|(en, _, _)| en == &n) {
-        entries[first].1 = v;
-        let mut i = entries.len();
-        while i > first + 1 {
-            i -= 1;
-            if entries[i].0 == n {
-                entries.remove(i);
-            }
+    let immutable = with_headers_mut(scope, handle, |st| {
+        if st.guard == HeaderGuard::Immutable {
+            return true;
         }
-        write_list_full(scope, list, &entries);
-    } else {
-        list_push(scope, list, &n, &v, &ns);
+        if is_blocked(st.guard, &n, &v) {
+            return false;
+        }
+        if let Some(first) = st.entries.iter().position(|(en, _, _)| en == &n) {
+            st.entries[first].1 = v;
+            let mut i = st.entries.len();
+            while i > first + 1 {
+                i -= 1;
+                if st.entries[i].0 == n {
+                    st.entries.remove(i);
+                }
+            }
+        } else {
+            st.entries.push((n, v, ns));
+        }
+        false
+    })
+    .unwrap_or(false);
+    if immutable {
+        fail(scope, "Headers are immutable", Some(pre));
     }
 });
 
@@ -959,51 +970,49 @@ webidl_cb!(
         let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
             return;
         };
-        let tag = idx_i32(scope, pair, 0).unwrap_or(0);
+        let tag = idx_i32(scope, pair, 0).unwrap_or(0) as u8;
         let Some(ctx) = idx_arr(scope, pair, 1) else {
             return;
         };
-        let Some(list) = get_list(scope, ctx, args.this().into()) else {
+        let this_v: Local<v8::Value> = args.this().into();
+        let Some(headers_h) = require_headers_handle(scope, this_v) else {
             return;
         };
-        let Some(iter_proto) = ctx_obj(scope, ctx, 4) else {
+        let Some(iter_proto) = ctx_obj(scope, ctx, HCTX_ITER_PROTO) else {
             return;
         };
         let Some(it) = object_create(scope, iter_proto) else {
             return;
         };
-        let st = v8::Object::new(scope);
-        let lk = istr(scope, b"list");
-        let ik = istr(scope, b"index");
-        let kk = istr(scope, b"kind");
-        let dk = istr(scope, b"done");
-        st.set(scope, lk.into(), list.into());
-        let zero: Local<v8::Value> = v8::Integer::new(scope, 0).into();
-        let kind_v: Local<v8::Value> = v8::Integer::new(scope, tag).into();
-        let fv: Local<v8::Value> = v8::Boolean::new(scope, false).into();
-        st.set(scope, ik.into(), zero);
-        st.set(scope, kk.into(), kind_v);
-        st.set(scope, dk.into(), fv);
-        if let Some(wm) = ctx_obj(scope, ctx, 2) {
-            wm_set(scope, wm, it.into(), st.into());
-        }
+        let Some(realm) = ensure_realm_from_scope(scope) else {
+            return;
+        };
+        let iter_h = realm.headers_iters.borrow_mut().alloc(
+            scope,
+            it,
+            HeadersIterState {
+                headers: headers_h,
+                index: 0,
+                kind: tag,
+                done: false,
+            },
+        );
+        let pk = headers_iter_handle_priv(scope);
+        set_arena_handle(scope, it, pk, iter_h);
+        // Keep the owning Headers JS object GC-reachable for the iterator's lifetime.
+        let owner_pk = headers_iter_owner_priv(scope);
+        let _ = it.set_private(scope, owner_pk, this_v);
         rv.set(it.into());
     }
 );
 
 webidl_cb!(
-    /// Tag 0: Headers Iterator.prototype.next, Tag 1: Headers.prototype.forEach.
+    /// data = 0: Headers Iterator.prototype.next, data = 1: Headers.prototype.forEach.
     fn cb_headers_iter_next_or_foreach(scope, args, mut rv) {
-        let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-            return;
-        };
-        let tag = idx_i32(scope, pair, 0).unwrap_or(0);
-        let Some(ctx) = idx_arr(scope, pair, 1) else {
-            return;
-        };
+        let tag = args.data().int32_value(scope).unwrap_or(0);
 
         if tag == 1 {
-            let Some(list) = get_list(scope, ctx, args.this().into()) else {
+            let Some(handle) = require_headers_handle(scope, args.this().into()) else {
                 return;
             };
             let pre = "Failed to execute 'forEach' on 'Headers'";
@@ -1018,14 +1027,16 @@ webidl_cb!(
             let this_arg = args.get(1);
             let mut i = 0usize;
             loop {
-                let entries = read_list(scope, list);
-                let view = sorted_view(&entries);
-                if i >= view.len() {
+                let next_pair = with_headers(scope, handle, |st| {
+                    let view = sorted_view_full(&st.entries);
+                    view.get(i).cloned()
+                })
+                .flatten();
+                let Some((n, v)) = next_pair else {
                     break;
-                }
-                let (ref n, ref v) = view[i];
-                let v_js: Local<v8::Value> = v8::String::new(scope, v).unwrap().into();
-                let n_js: Local<v8::Value> = v8::String::new(scope, n).unwrap().into();
+                };
+                let v_js: Local<v8::Value> = v8::String::new(scope, &v).unwrap().into();
+                let n_js: Local<v8::Value> = v8::String::new(scope, &n).unwrap().into();
                 if cb
                     .call(scope, this_arg, &[v_js, n_js, args.this().into()])
                     .is_none()
@@ -1039,13 +1050,8 @@ webidl_cb!(
 
         // Iterator next()
         let this_v: Local<v8::Value> = args.this().into();
-        let Some(s) = this_v
-            .is_object()
-            .then(|| ctx_obj(scope, ctx, 2))
-            .flatten()
-            .and_then(|wm| wm_get(scope, wm, this_v))
-            .and_then(as_obj)
-        else {
+        let iter_pk = headers_iter_handle_priv(scope);
+        let Some(iter_h) = as_obj(this_v).and_then(|o| get_arena_handle(scope, o, iter_pk)) else {
             illegal_invocation(scope);
             return;
         };
@@ -1064,54 +1070,54 @@ webidl_cb!(
             o.set(sc, dk.into(), bv);
             o
         }
-        if s.get(scope, dk.into())
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(false)
-        {
-            let u: Local<v8::Value> = v8::undefined(scope).into();
-            let o = make_res(scope, vk, dk, u, true);
-            rv.set(o.into());
-            return;
-        }
-        let lk = istr(scope, b"list");
-        let ik = istr(scope, b"index");
-        let kk = istr(scope, b"kind");
-        let Some(list) = s.get(scope, lk.into()).and_then(as_arr) else {
+        let Some(realm) = realm_from_scope(scope) else {
             return;
         };
-        let idx = s
-            .get(scope, ik.into())
-            .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0) as usize;
-        let entries = read_list(scope, list);
-        let view = sorted_view(&entries);
-        if idx >= view.len() {
-            let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
-            s.set(scope, dk.into(), tv);
-            let u: Local<v8::Value> = v8::undefined(scope).into();
-            let o = make_res(scope, vk, dk, u, true);
-            rv.set(o.into());
-            return;
-        }
-        let next_i: Local<v8::Value> = v8::Integer::new_from_unsigned(scope, (idx + 1) as u32).into();
-        s.set(scope, ik.into(), next_i);
-        let kind = s
-            .get(scope, kk.into())
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0);
-        let (ref n, ref v) = view[idx];
-        let out_val: Local<v8::Value> = match kind {
-            1 => v8::String::new(scope, n).unwrap().into(),
-            2 => v8::String::new(scope, v).unwrap().into(),
-            _ => {
-                let pair = v8::Array::new(scope, 2);
-                pair.set_index(scope, 0, v8::String::new(scope, n).unwrap().into());
-                pair.set_index(scope, 1, v8::String::new(scope, v).unwrap().into());
-                pair.into()
+        let step = {
+            let mut iters = realm.headers_iters.borrow_mut();
+            let Some(it) = iters.get_mut(iter_h) else {
+                return;
+            };
+            if it.done {
+                None
+            } else {
+                let hdrs = realm.headers.borrow();
+                let view = hdrs
+                    .get(it.headers)
+                    .map(|st| sorted_view_full(&st.entries))
+                    .unwrap_or_default();
+                if it.index >= view.len() {
+                    it.done = true;
+                    None
+                } else {
+                    let pair = view[it.index].clone();
+                    let kind = it.kind;
+                    it.index += 1;
+                    Some((kind, pair))
+                }
             }
         };
-        let o = make_res(scope, vk, dk, out_val, false);
-        rv.set(o.into());
+        match step {
+            None => {
+                let u: Local<v8::Value> = v8::undefined(scope).into();
+                let o = make_res(scope, vk, dk, u, true);
+                rv.set(o.into());
+            }
+            Some((kind, (n, v))) => {
+                let out_val: Local<v8::Value> = match kind {
+                    1 => v8::String::new(scope, &n).unwrap().into(),
+                    2 => v8::String::new(scope, &v).unwrap().into(),
+                    _ => {
+                        let pair = v8::Array::new(scope, 2);
+                        pair.set_index(scope, 0, v8::String::new(scope, &n).unwrap().into());
+                        pair.set_index(scope, 1, v8::String::new(scope, &v).unwrap().into());
+                        pair.into()
+                    }
+                };
+                let o = make_res(scope, vk, dk, out_val, false);
+                rv.set(o.into());
+            }
+        }
     }
 );
 
@@ -1124,20 +1130,13 @@ pub(super) fn install_headers_api<'s>(
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
     let _ = obj_helpers(scope, global)?;
-    let lists_wm = new_weak_map(scope, global)?;
-    let guards_wm = new_weak_map(scope, global)?;
-    let iter_wm = new_weak_map(scope, global)?;
 
-    let ctx = v8::Array::new(scope, 5);
-    ctx.set_index(scope, 0, lists_wm.into());
-    ctx.set_index(scope, 1, guards_wm.into());
-    ctx.set_index(scope, 2, iter_wm.into());
-    let ctx_slot = alloc_patch_slot(scope, global, ctx.into());
+    let ctx = v8::Array::new(scope, 2);
     let hkey = headers_ctx_priv_key(scope);
     let _ = global.set_private(scope, hkey, ctx.into());
 
-    let (hdr_ctor, hp) = build_iface(scope, global, "Headers", 0, cb_headers_ctor, Some(ctx_slot))?;
-    ctx.set_index(scope, 3, hp.into());
+    let (hdr_ctor, hp) = build_iface(scope, global, "Headers", 0, cb_headers_ctor, None)?;
+    ctx.set_index(scope, HCTX_HP, hp.into());
 
     // Build IterProto inheriting from %IteratorPrototype%
     let empty_arr = v8::Array::new(scope, 0);
@@ -1155,41 +1154,26 @@ pub(super) fn install_headers_api<'s>(
         Some(base) => object_create(scope, base)?,
         None => v8::Object::new(scope),
     };
-    let next_pair = v8::Array::new(scope, 2);
-    next_pair.set_index(scope, 0, v8::Integer::new(scope, 0).into());
-    next_pair.set_index(scope, 1, ctx.into());
-    let next_slot = alloc_patch_slot(scope, global, next_pair.into());
-    define_method_on(
+    crate::webidl_methods!(
         scope,
         iter_proto,
-        "next",
-        0,
-        cb_headers_iter_next_or_foreach,
-        Some(next_slot),
+        [("next", cb_headers_iter_next_or_foreach, 0, 0),]
     );
-    let tag_sym: Local<Name> = v8::Symbol::get_to_string_tag(scope).into();
-    let tag_s: Local<v8::Value> = istr(scope, b"Headers Iterator").into();
-    let _ = iter_proto.define_own_property(
-        scope,
-        tag_sym,
-        tag_s,
-        PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
-    );
-    ctx.set_index(scope, 4, iter_proto.into());
+    super::bind::install_to_string_tag(scope, iter_proto, "Headers Iterator");
+    ctx.set_index(scope, HCTX_ITER_PROTO, iter_proto.into());
 
-    define_method_on(scope, hp, "append", 2, cb_headers_append, Some(ctx_slot));
-    define_method_on(scope, hp, "delete", 1, cb_headers_delete, Some(ctx_slot));
-    define_method_on(scope, hp, "get", 1, cb_headers_get, Some(ctx_slot));
-    define_method_on(
+    crate::webidl_methods!(
         scope,
         hp,
-        "getSetCookie",
-        0,
-        cb_headers_get_set_cookie,
-        Some(ctx_slot),
+        [
+            ("append", cb_headers_append, 2),
+            ("delete", cb_headers_delete, 1),
+            ("get", cb_headers_get, 1),
+            ("getSetCookie", cb_headers_get_set_cookie, 0),
+            ("has", cb_headers_has, 1),
+            ("set", cb_headers_set, 2),
+        ]
     );
-    define_method_on(scope, hp, "has", 1, cb_headers_has, Some(ctx_slot));
-    define_method_on(scope, hp, "set", 2, cb_headers_set, Some(ctx_slot));
 
     let def_iter = |sc: &mut v8::PinScope<'_, '_>, name: &str, tag: i32| {
         let p = v8::Array::new(sc, 2);
@@ -1199,20 +1183,11 @@ pub(super) fn install_headers_api<'s>(
         define_method_on(sc, hp, name, 0, cb_headers_iter_make, Some(sl));
     };
     def_iter(scope, "entries", 0);
-    {
-        let p = v8::Array::new(scope, 2);
-        p.set_index(scope, 0, v8::Integer::new(scope, 1).into());
-        p.set_index(scope, 1, ctx.into());
-        let sl = alloc_patch_slot(scope, global, p.into());
-        define_method_on(
-            scope,
-            hp,
-            "forEach",
-            1,
-            cb_headers_iter_next_or_foreach,
-            Some(sl),
-        );
-    }
+    crate::webidl_methods!(
+        scope,
+        hp,
+        [("forEach", cb_headers_iter_next_or_foreach, 1, 1),]
+    );
     def_iter(scope, "keys", 1);
     def_iter(scope, "values", 2);
     seal_iface(scope, hdr_ctor, hp);
