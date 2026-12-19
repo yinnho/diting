@@ -60,6 +60,7 @@ pub(super) fn plain_text_document(body: &str) -> DomTree {
 /// `${`; that left U+2028 / U+2029 (the JS-specific line terminators)
 /// and other control characters as breakout vectors. Done at the
 /// callsite means future tweaks come back to one function.
+#[cfg(test)]
 pub(super) fn escape_for_js_template_literal(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {

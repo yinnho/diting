@@ -65,6 +65,7 @@ mod persona;
 mod module_eval;
 // Native V8 parser subresource boot & paint-demanded CSS background-image loader.
 mod css_bg_load;
+mod rendered_text;
 mod subresource_boot;
 
 mod snapshot_blob {

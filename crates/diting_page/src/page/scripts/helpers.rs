@@ -350,16 +350,7 @@ impl Page {
                 marker_file
             };
             if let Some(js) = &mut self.js {
-                let f = serde_json::to_string(eff_file).unwrap_or_else(|_| "\"\"".into());
-                let _ = js.execute_script(
-                    "<module-cached-err>",
-                    &format!(
-                        "(function(){{var e=globalThis.__diting_modErrs&&__diting_modErrs[{err_id}];\
-                         if(e!==undefined&&globalThis.__diting_reportUncaughtError){{\
-                           __diting_reportUncaughtError(e,{f});\
-                         }}}})();"
-                    ),
-                );
+                js.report_cached_module_error(err_id, eff_file);
             }
             if is_external {
                 self.dispatch_parser_script_event_sync(nid, "load");
@@ -368,12 +359,7 @@ impl Page {
         }
         if err.contains("SyntaxError") {
             if let Some(js) = &mut self.js {
-                let m = serde_json::to_string(err).unwrap_or_else(|_| "\"SyntaxError\"".into());
-                let f = serde_json::to_string(filename).unwrap_or_else(|_| "\"\"".into());
-                let _ = js.execute_script(
-                    "<module-syntax-err>",
-                    &format!("globalThis.__diting_reportUncaughtError&&__diting_reportUncaughtError(new SyntaxError({m}),{f});"),
-                );
+                js.report_syntax_error(err, filename);
             }
             if is_external {
                 self.dispatch_parser_script_event_sync(nid, "load");

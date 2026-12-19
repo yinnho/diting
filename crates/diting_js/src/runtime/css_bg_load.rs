@@ -633,4 +633,148 @@ impl JsRuntime {
 
         (decoded, root_bg_url)
     }
+
+    /// Scan live computed styles for used `font-family` names and unseen CSS
+    /// `background-image: url(...)` URLs, load matching unloaded `document.fonts`
+    /// faces natively via V8 APIs, and return the newly discovered background URLs.
+    pub async fn probe_and_load_demanded_fonts_and_bg_urls(&mut self) -> Vec<String> {
+        self.recover_heap_limit();
+        let (bg_urls, pending_box) = self.runtime.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let global = tc.get_current_context().global(tc);
+            let Some(doc) = get_obj(tc, global, "document") else {
+                return (Vec::new(), None);
+            };
+            let loc = get_obj(tc, global, "location");
+            let base_str = get_str_opt(tc, doc, "baseURI")
+                .filter(|s| !s.is_empty())
+                .or_else(|| loc.and_then(|l| get_str_opt(tc, l, "href")))
+                .unwrap_or_else(|| "about:blank".to_string());
+            let base = url::Url::parse(&base_str).ok();
+            let gcs = get_fn(tc, global, "getComputedStyle");
+
+            let mut used_families: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut bg_urls: Vec<String> = Vec::new();
+            let star_v = s_val(tc, "*");
+            if let (Some(gcs), Some(els)) = (
+                gcs,
+                call_method(tc, doc, "querySelectorAll", &[star_v.into()])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
+            ) {
+                let len = get_prop(tc, els, "length")
+                    .and_then(|v| v.uint32_value(tc))
+                    .unwrap_or(0);
+                for i in 0..len {
+                    let Some(el) = els
+                        .get_index(tc, i)
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    else {
+                        continue;
+                    };
+                    let cs_opt = gcs
+                        .call(tc, global.into(), &[el.into()])
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                    if tc.has_caught() {
+                        tc.reset();
+                        continue;
+                    }
+                    let Some(cs) = cs_opt else {
+                        continue;
+                    };
+                    if let Some(ff) = get_str_opt(tc, cs, "fontFamily") {
+                        for part in ff.split(',') {
+                            let name = part
+                                .trim()
+                                .trim_matches(|c| c == '\'' || c == '"')
+                                .to_ascii_lowercase();
+                            if !name.is_empty() {
+                                used_families.insert(name);
+                            }
+                        }
+                    }
+                    if let Some(bg) = get_str_opt(tc, cs, "backgroundImage") {
+                        for abs in extract_css_bg_urls(&bg, base.as_ref()) {
+                            if self.css_bg_seen.insert(abs.clone()) {
+                                bg_urls.push(abs);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut pending_box: Option<v8::Global<v8::Array>> = None;
+            if !used_families.is_empty() {
+                if let (Some(fonts), Some(arr_ctor), Some(promise_ctor)) = (
+                    get_obj(tc, doc, "fonts"),
+                    get_obj(tc, global, "Array"),
+                    get_obj(tc, global, "Promise"),
+                ) {
+                    if let Some(face_arr) = call_method(tc, arr_ctor, "from", &[fonts.into()])
+                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                    {
+                        let loads = v8::Array::new(tc, 0);
+                        let mut load_count = 0u32;
+                        for i in 0..face_arr.length() {
+                            let Some(face) = face_arr
+                                .get_index(tc, i)
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            else {
+                                continue;
+                            };
+                            let status = get_str_opt(tc, face, "status").unwrap_or_default();
+                            if status != "unloaded" {
+                                continue;
+                            }
+                            let fam = get_str_opt(tc, face, "family")
+                                .unwrap_or_default()
+                                .trim()
+                                .trim_matches(|c| c == '\'' || c == '"')
+                                .to_ascii_lowercase();
+                            if !fam.is_empty() && used_families.contains(&fam) {
+                                if let Some(p) = call_method(tc, face, "load", &[]) {
+                                    loads.set_index(tc, load_count, p);
+                                    load_count += 1;
+                                }
+                                if tc.has_caught() {
+                                    tc.reset();
+                                }
+                            }
+                        }
+                        if load_count > 0 {
+                            if let Some(all_p) =
+                                call_method(tc, promise_ctor, "allSettled", &[loads.into()])
+                            {
+                                if let Ok(Some(box_arr)) = attach_thenable_native(tc, all_p) {
+                                    pending_box = Some(box_arr);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+            (bg_urls, pending_box)
+        });
+
+        if let Some(box_arr) = pending_box {
+            let _ = self
+                .resolve_promises_until(
+                    |rt| {
+                        rt.runtime.with_scope(|s| {
+                            let arr = Local::new(s, &box_arr);
+                            arr.get_index(s, 0)
+                                .and_then(|v| v.int32_value(s))
+                                .unwrap_or(0)
+                                != 0
+                        })
+                    },
+                    DEFAULT_AWAIT_BUDGET_MS,
+                )
+                .await;
+        }
+        bg_urls
+    }
 }

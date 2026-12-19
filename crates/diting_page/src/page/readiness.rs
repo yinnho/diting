@@ -14,7 +14,6 @@ use url::Url;
 
 use crate::lifecycle::WaitUntil;
 
-use super::navigate::escape_for_js_template_literal;
 use super::Page;
 
 const EMPTY_TEXT_GRACE_MS: u64 = 6_000;
@@ -393,95 +392,6 @@ fn normalize_rendered_line(line: &str) -> String {
     out
 }
 
-const RENDERED_BODY_AND_FRAMES_TEXT_JS: &str = r#"(function(){
-function veilText(root){
-  var out=[];
-  function walk(n){
-    if(!n)return;
-    if(n.nodeType===3){out.push(n.data||'');return;}
-    if(n.nodeType!==1)return;
-    var tag=(n.tagName||'').toLowerCase();
-    if(tag==='script'||tag==='style'||tag==='noscript'||tag==='template'||tag==='svg')return;
-    if(n.hasAttribute('hidden')&&(n.getAttribute('hidden')||'').toLowerCase()!=='until-found')return;
-    if(tag==='dialog'&&!n.hasAttribute('open'))return;
-    if(n.hasAttribute('popover'))return;
-    var ah=n.getAttribute('aria-hidden');
-    if(ah&&ah.toLowerCase()==='true')return;
-    var cs=window.getComputedStyle?window.getComputedStyle(n):null;
-    if(cs&&cs.display==='none')return;
-    var blk=cs?cs.display!=='inline':true;
-    if(blk)out.push('\n');
-    for(var c=n.firstChild;c;c=c.nextSibling)walk(c);
-    if(blk)out.push('\n');
-  }
-  walk(root);
-  return out.join('');
-}
-var b=document.body?document.body.innerText:'';
-function collectFrames(root){
-  var out=[],rq=[root],seen=new Set();
-  while(rq.length&&seen.size<64){
-    var r=rq.shift();
-    if(!r||!r.querySelectorAll||seen.has(r))continue;
-    seen.add(r);
-    try{
-      var fs=r.querySelectorAll('iframe, frame');
-      for(var i=0;i<fs.length;i++)out.push(fs[i]);
-      var all=r.querySelectorAll('*');
-      for(var j=0;j<all.length&&j<3000;j++){
-        var sr=all[j]._shadowRoot||all[j].shadowRoot;
-        if(sr&&!seen.has(sr))rq.push(sr);
-      }
-    }catch(e){}
-  }
-  return out;
-}
-function addFrames(doc,depth){
-  if(!doc||depth>3)return;
-  var frames=collectFrames(doc);
-  var n=frames.length<16?frames.length:16;
-  for(var i=0;i<n;i++){
-    var child=null;
-    try{child=frames[i]._iframeDoc;}catch(e){}
-    if(!child)continue;
-    if(child.body){
-      var a=child.body.innerText||'';
-      var probe=a.trim().slice(0,80);
-      if(probe&&b.indexOf(probe)<0)b+='\n'+a;
-    }
-    addFrames(child,depth+1);
-  }
-}
-addFrames(document,0);
-var landmarks=document.querySelectorAll('main, article');
-var lm=landmarks.length<4?landmarks.length:4;
-for(var j=0;j<lm;j++){
-  var lt=landmarks[j].innerText||'';
-  if(!lt.trim()&&window.getComputedStyle){
-    var lcs=window.getComputedStyle(landmarks[j]);
-    if(lcs&&lcs.display!=='none'&&lcs.visibility==='hidden')lt=veilText(landmarks[j]);
-  }
-  var lprobe=lt.trim().slice(0,80);
-  if(lprobe&&b.indexOf(lprobe)<0)b+='\n'+lt;
-}
-if(b.replace(/\s+/g,' ').trim().length<200&&document.body&&window.getComputedStyle){
-  var blocks=document.body.querySelectorAll('div, section, main, article');
-  var bm=blocks.length<16?blocks.length:16;
-  for(var k=0;k<bm;k++){
-    var el=blocks[k];
-    if(el.closest&&el.closest('nav, header, footer, aside, [role="navigation"], [role="menu"], [role="tooltip"]'))continue;
-    var bcs=window.getComputedStyle(el);
-    if(!bcs||bcs.display==='none'||bcs.visibility!=='hidden')continue;
-    var vt=veilText(el);
-    var vprobe=vt.trim().slice(0,80);
-    if(vprobe&&b.indexOf(vprobe)<0)b+='\n'+vt;
-  }
-}
-var title=(document.title||'').trim();
-if(title&&b.indexOf(title)<0)b=title+'\n'+b;
-return b;
-})()"#;
-
 impl Page {
     /// Inspect the live DOM for an active HTML `<meta http-equiv="refresh">`
     /// redirect directive outside `<noscript>` / `<template>`.
@@ -764,16 +674,10 @@ impl Page {
     /// `<slot>` projection, and loaded `<iframe>` subdocuments) without any
     /// site- or framework-specific class/ID selectors.
     pub fn export_rendered_text(&mut self, selector: Option<&str>) -> String {
-        let js_expr = match selector {
-            Some(sel) => {
-                let escaped = escape_for_js_template_literal(sel);
-                format!(
-                    "(function(){{var el=document.querySelector(`{escaped}`);return el?el.innerText:'';}})()"
-                )
-            }
-            None => RENDERED_BODY_AND_FRAMES_TEXT_JS.to_string(),
+        let raw = match &mut self.js {
+            Some(js) => js.export_rendered_text_raw(selector),
+            None => String::new(),
         };
-        let raw = self.evaluate(&js_expr).as_str().unwrap_or("").to_string();
         let _ = Url::parse("about:blank");
         collapse_rendered_whitespace(&raw)
     }

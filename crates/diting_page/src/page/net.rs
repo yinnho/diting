@@ -1246,70 +1246,10 @@ impl Page {
     /// script-initiated loads.
     #[cfg(feature = "screenshot")]
     pub async fn load_demanded_css_resources(&mut self) {
-        if self.js.is_none() {
+        let Some(js) = &mut self.js else {
             return;
-        }
-        const PROBE_AND_LOAD_JS: &str = r#"(async () => {
-  if (typeof document === 'undefined' || !document) return [];
-  const usedFamilies = new Set();
-  const bgUrls = [];
-  const seenBg = globalThis.__diting_css_bg_seen || (globalThis.__diting_css_bg_seen = new Set());
-  const urlRe = /url\(\s*(?:"([^"]+)"|'([^']+)'|([^)"'\s]+))\s*\)/gi;
-  const base = document.baseURI || (typeof location !== 'undefined' && location.href) || 'about:blank';
-  const els = document.querySelectorAll('*');
-  for (let i = 0; i < els.length; i++) {
-    const cs = getComputedStyle(els[i]);
-    if (!cs) continue;
-    const ff = cs.fontFamily;
-    if (ff) {
-      const parts = ff.split(',');
-      for (let j = 0; j < parts.length; j++) {
-        const name = parts[j].trim().replace(/^['"]|['"]$/g, '').toLowerCase();
-        if (name) usedFamilies.add(name);
-      }
-    }
-    const bg = cs.backgroundImage;
-    if (bg && bg !== 'none' && bg.indexOf('url(') !== -1) {
-      urlRe.lastIndex = 0;
-      let m;
-      while ((m = urlRe.exec(bg)) !== null) {
-        const raw = m[1] || m[2] || m[3] || '';
-        if (!raw || raw.startsWith('data:') || raw.startsWith('blob:')) continue;
-        try {
-          const abs = new URL(raw, base).href;
-          if ((abs.startsWith('http://') || abs.startsWith('https://')) && !seenBg.has(abs)) {
-            seenBg.add(abs);
-            bgUrls.push(abs);
-          }
-        } catch (_) {}
-      }
-    }
-  }
-  if (document.fonts) {
-    const loads = [];
-    for (const face of document.fonts) {
-      if (face.status !== 'unloaded') continue;
-      const fam = String(face.family || '').trim().replace(/^['"]|['"]$/g, '').toLowerCase();
-      if (fam && usedFamilies.has(fam)) {
-        loads.push(face.load());
-      }
-    }
-    if (loads.length > 0) {
-      await Promise.allSettled(loads);
-    }
-  }
-  return bgUrls;
-})()"#;
-        let info = self.evaluate_remote(PROBE_AND_LOAD_JS, true, true).await;
-        let urls: Vec<String> = info
-            .value
-            .and_then(|v| v.as_array().cloned())
-            .map(|arr| {
-                arr.into_iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
+        };
+        let urls = js.probe_and_load_demanded_fonts_and_bg_urls().await;
         if !urls.is_empty() {
             self.fetch_css_background_images(urls).await;
         }

@@ -99,7 +99,7 @@ pub(super) fn call_method<'s>(
 }
 
 #[inline]
-fn el_get_attr(
+pub(super) fn el_get_attr(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
     attr: &str,
@@ -113,7 +113,11 @@ fn el_get_attr(
 }
 
 #[inline]
-fn el_has_attr(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>, attr: &str) -> bool {
+pub(super) fn el_has_attr(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    attr: &str,
+) -> bool {
     let av = s_val(scope, attr);
     call_method(scope, el, "hasAttribute", &[av.into()]).is_some_and(|v| v.boolean_value(scope))
 }
