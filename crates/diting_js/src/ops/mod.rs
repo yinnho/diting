@@ -47,6 +47,7 @@ mod fetch_walk;
 mod fonts;
 pub(crate) mod http_cache;
 mod props;
+mod security_types;
 mod text_geom;
 mod webmcp;
 

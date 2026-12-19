@@ -238,8 +238,8 @@ fn collect_iframe_csp_policies(
     if parts.is_empty() && is_local {
         if let Some(ops) = prop_obj(scope, global, "_OPS") {
             if let Some(ser) = call_method(scope, ops, "op_csp_get_serialized", &[])
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
+                .and_then(as_obj)
+                .and_then(|obj| prop_str(scope, obj, "csp"))
             {
                 let t = ser.trim();
                 if !t.is_empty() {
@@ -309,24 +309,14 @@ pub(super) fn check_ws_iframe_csp(
     let b_v = v8_str(scope, &iframe_url);
     let k_v = v8_str(scope, "connect");
     let t_v = v8_str(scope, ws_url);
-    let raw = call_method(
+    let Some(arr) = call_method(
         scope,
         ops,
         "op_csp_check_policy",
         &[p_v.into(), b_v.into(), k_v.into(), t_v.into()],
     )
-    .filter(|v| v.is_string())
-    .map(|v| v.to_rust_string_lossy(scope))
-    .unwrap_or_default();
-    if raw.is_empty() {
-        return Some(true);
-    }
-    let rs = v8_str(scope, &raw);
-    let parsed = {
-        v8::tc_scope!(let tc, scope);
-        v8::json::parse(tc, rs).and_then(as_arr)
-    };
-    let Some(arr) = parsed.filter(|a| a.length() > 0) else {
+    .and_then(as_arr)
+    .filter(|a| a.length() > 0) else {
         return Some(true);
     };
     for i in 0..arr.length() {

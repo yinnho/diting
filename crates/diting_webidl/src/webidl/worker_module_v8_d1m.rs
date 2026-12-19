@@ -1014,11 +1014,16 @@ fn ensure_module_graph_opts<'s>(
                     .filter(|u| matches!(u.scheme(), "http" | "https"))
                     .map(|u| u.origin().ascii_serialization())
                     .unwrap_or_else(|| "null".to_string());
-                let hdrs_json = match mod_type {
-                    RequestedModuleType::Json => r#"{"Accept":"application/json,*/*;q=0.5"}"#,
-                    RequestedModuleType::Text => r#"{"Accept":"text/plain,*/*;q=0.5"}"#,
-                    _ => "{}",
-                };
+                let hdrs = v8::Object::new(scope);
+                match mod_type {
+                    RequestedModuleType::Json => {
+                        set_prop_str(scope, hdrs, "Accept", "application/json,*/*;q=0.5");
+                    }
+                    RequestedModuleType::Text => {
+                        set_prop_str(scope, hdrs, "Accept", "text/plain,*/*;q=0.5");
+                    }
+                    _ => {}
+                }
                 let ref_pack = if !ref_pol.is_empty() {
                     format!("{ref_pol}\0{root_url}")
                 } else {
@@ -1026,7 +1031,6 @@ fn ensure_module_graph_opts<'s>(
                 };
                 let ck = v8_str(scope, doc_csp_kind);
                 let cr = v8_str(scope, &creds);
-                let hj = v8_str(scope, hdrs_json);
                 let og = v8_str(scope, &page_origin);
                 let rp = v8_str(scope, &ref_pack);
                 if let Some(fp) = call_method(
@@ -1037,7 +1041,7 @@ fn ensure_module_graph_opts<'s>(
                         uv.into(),
                         ck.into(),
                         cr.into(),
-                        hj.into(),
+                        hdrs.into(),
                         og.into(),
                         rp.into(),
                     ],

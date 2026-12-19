@@ -465,15 +465,21 @@ fn ensure_worklet_module<'s>(
     let Some(ops) = ops_obj(scope, global) else {
         return reject_abort(scope, global, "Worklet fetch unavailable.");
     };
-    let hdrs_json = match mod_type {
-        RequestedModuleType::Json => r#"{"Accept":"application/json,*/*;q=0.5"}"#,
-        RequestedModuleType::Text => r#"{"Accept":"text/plain,*/*;q=0.5"}"#,
-        _ => "{}",
-    };
+    let hdrs = v8::Object::new(scope);
+    match mod_type {
+        RequestedModuleType::Json => {
+            let av = v8_str(scope, "application/json,*/*;q=0.5");
+            set_prop(scope, hdrs, "Accept", av.into());
+        }
+        RequestedModuleType::Text => {
+            let av = v8_str(scope, "text/plain,*/*;q=0.5");
+            set_prop(scope, hdrs, "Accept", av.into());
+        }
+        _ => {}
+    }
     let uv = v8_str(scope, req_url);
     let ck = v8_str(scope, csp_kind);
     let cr = v8_str(scope, &creds);
-    let hj = v8_str(scope, hdrs_json);
     let og = v8_str(scope, &page_origin);
     let rp = v8_str(scope, "\0about:client");
     let Some(fp) = call_method(
@@ -484,7 +490,7 @@ fn ensure_worklet_module<'s>(
             uv.into(),
             ck.into(),
             cr.into(),
-            hj.into(),
+            hdrs.into(),
             og.into(),
             rp.into(),
         ],
@@ -972,17 +978,7 @@ webidl_cb!(fn cb_worklet_step(scope, global, args, mut rv) {
                     job.in_flight.remove(&(req_url.clone(), mod_type));
                 }
             }
-            let raw_s = args.get(0).to_rust_string_lossy(scope);
-            let parsed_obj = {
-                v8::tc_scope!(let tc, scope);
-                let sv = v8_str(tc, &raw_s);
-                let p = v8::json::parse(tc, sv).and_then(as_obj);
-                if tc.has_caught() {
-                    tc.reset();
-                }
-                p
-            };
-            let Some(res) = parsed_obj else {
+            let Some(res) = as_obj(args.get(0)) else {
                 if let Some(p) = reject_abort(scope, global, "Invalid worklet fetch response.") {
                     rv.set(p);
                 }

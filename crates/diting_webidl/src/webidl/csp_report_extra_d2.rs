@@ -893,7 +893,7 @@ webidl_cb!(fn cb_nav_server_timing_get(scope, args, mut rv) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let raw_json = prop_obj(scope, global, "_OPS")
+    let Some(items) = prop_obj(scope, global, "_OPS")
         .and_then(|ops| {
             let k = v8_str(scope, "__doc_server_timing__");
             let emp = v8_str(scope, "");
@@ -904,19 +904,8 @@ webidl_cb!(fn cb_nav_server_timing_get(scope, args, mut rv) {
                 &[k.into(), emp.into()],
             )
         })
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    if raw_json.is_empty() {
-        rv.set(orig_val);
-        return;
-    }
-    let parsed_arr = {
-        v8::tc_scope!(let tc, scope);
-        let jv = v8_str(tc, &raw_json);
-        v8::json::parse(tc, jv).and_then(as_arr)
-    };
-    let Some(items) = parsed_arr else {
+        .and_then(as_arr)
+    else {
         rv.set(orig_val);
         return;
     };

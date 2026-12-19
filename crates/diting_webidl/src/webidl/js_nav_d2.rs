@@ -97,6 +97,8 @@ fn stamp_inherited_csp(
 ) {
     if let Some(ser) = ops_obj(scope, global)
         .and_then(|ops| call_method(scope, ops, "op_csp_get_serialized", &[]))
+        .and_then(as_obj)
+        .and_then(|obj| get_prop(scope, obj, "csp"))
         .filter(|v| v.is_string() && !v.to_rust_string_lossy(scope).is_empty())
     {
         let k = v8_str(scope, "__diting_inheritedCsp");
@@ -163,6 +165,8 @@ fn eval_in_blank_popup(
     let console_g = get_prop(scope, global, "console").map(|v| v8::Global::new(scope, v));
     let inherited_csp_g = ops_obj(scope, global)
         .and_then(|ops| call_method(scope, ops, "op_csp_get_serialized", &[]))
+        .and_then(as_obj)
+        .and_then(|obj| get_prop(scope, obj, "csp"))
         .filter(|v| v.is_string() && !v.to_rust_string_lossy(scope).is_empty())
         .map(|v| v8::Global::new(scope, v));
 
@@ -790,13 +794,14 @@ webidl_cb!(
                         .filter(|v| v.is_string())
                         .map(|v| v.to_rust_string_lossy(scope))
                         .unwrap_or_else(|| "null".to_string());
-                    let anc_json = format!(r#"["{}"]"#, page_origin.replace('"', ""));
+                    let anc_arr = v8::Array::new(scope, 1);
+                    let po_v = v8_str(scope, &page_origin);
+                    anc_arr.set_index(scope, 0, po_v.into());
                     let uv = v8_str(scope, &url_s);
                     let rv_ro = v8_str(scope, &csp_ro);
                     let rv_ep = v8_str(scope, &rep_ep);
                     let rv_to = v8_str(scope, &rep_to);
                     let st_v = v8::Integer::new_from_unsigned(scope, status);
-                    let av = v8_str(scope, &anc_json);
                     let _ = call_method(
                         scope,
                         ops,
@@ -807,7 +812,7 @@ webidl_cb!(
                             rv_ep.into(),
                             rv_to.into(),
                             st_v.into(),
-                            av.into(),
+                            anc_arr.into(),
                         ],
                     );
                 }

@@ -210,12 +210,12 @@ pub(super) fn op_check_el(
     .is_some_and(|v| v.boolean_value(scope))
 }
 
-pub(super) fn call_policy_op(
-    scope: &mut v8::PinScope<'_, '_>,
+pub(super) fn call_policy_op_val<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
     ops: Local<'_, v8::Object>,
     arg0: Local<'_, v8::Value>,
     kind: &str,
-) -> Option<String> {
+) -> Option<Local<'s, v8::Value>> {
     let chk = prop_fn(scope, ops, "op_csp_check_policy")?;
     let (emp, kv) = (v8_str(scope, ""), v8_str(scope, kind));
     chk.call(
@@ -224,8 +224,17 @@ pub(super) fn call_policy_op(
         &[arg0, emp.into(), kv.into(), emp.into()],
     )
     .filter(|v| v.boolean_value(scope))
-    .and_then(|v| v.to_string(scope))
-    .map(|s| s.to_rust_string_lossy(scope))
+}
+
+pub(super) fn call_policy_op(
+    scope: &mut v8::PinScope<'_, '_>,
+    ops: Local<'_, v8::Object>,
+    arg0: Local<'_, v8::Value>,
+    kind: &str,
+) -> Option<String> {
+    call_policy_op_val(scope, ops, arg0, kind)
+        .and_then(|v| v.to_string(scope))
+        .map(|s| s.to_rust_string_lossy(scope))
 }
 
 pub(super) fn dispatch_simple_event(
@@ -639,10 +648,7 @@ webidl_cb!(fn cb_op_fetch_url_wrap(scope, global, args, mut rv) {
             let (k, e) = (v8_str(scope, "__doc_integrity_policy__"), v8_str(scope, ""));
             if let Some(d) = ro_fn
                 .call(scope, ops.into(), &[k.into(), e.into()])
-                .filter(|v| v.boolean_value(scope))
-                .and_then(|v| v.to_string(scope))
-                .map(|s| s.to_rust_string_lossy(scope))
-                .and_then(|raw| parse_json_obj(scope, &raw))
+                .and_then(as_obj)
             {
                 ip_enf = truthy_str(scope, d, "enforce");
                 ip_ro = truthy_str(scope, d, "reportOnly");
@@ -662,9 +668,9 @@ webidl_cb!(fn cb_op_fetch_url_wrap(scope, global, args, mut rv) {
             let has_cors = prop_bool(scope, em, "hasCors");
             set_prop_bool(scope, req, "hasCors", has_cors);
             set_prop_str(scope, req, "integrity", &integrity);
-            if let Some(res) = v8::json::stringify(scope, req.into())
-                .and_then(|rj| call_policy_op(scope, ops, rj.into(), "__integrity_policy_check__"))
-                .and_then(|raw| parse_json_obj(scope, &raw))
+            if let Some(res) =
+                call_policy_op_val(scope, ops, req.into(), "__integrity_policy_check__")
+                    .and_then(as_obj)
             {
                 if prop_bool(scope, res, "enfViolated") {
                     let v = IntegrityViol {
@@ -1180,8 +1186,7 @@ pub(crate) fn record_pending_iframe_csp(
                 set_prop_str(scope, pobj, "parentReq", &parent_req);
                 set_prop_str(scope, pobj, "childAttr", &child_attr);
                 set_prop_str(scope, pobj, "targetUrl", &resolved);
-                let pv = v8::json::stringify(scope, pobj.into())?;
-                call_policy_op(scope, ops, pv.into(), "__csp_validate_required__")
+                call_policy_op(scope, ops, pobj.into(), "__csp_validate_required__")
             })
             .unwrap_or_default()
     };

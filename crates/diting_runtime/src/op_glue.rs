@@ -455,6 +455,253 @@ pub trait ToV8Object {
     ) -> Result<v8::Local<'a, v8::Value>, EncodeError>;
 }
 
+impl<T: ToV8Object> ToV8Object for Vec<T> {
+    fn to_v8_object<'a, 'i>(
+        self,
+        scope: &mut v8::PinScope<'a, 'i>,
+    ) -> Result<v8::Local<'a, v8::Value>, EncodeError> {
+        let arr = v8::Array::new(scope, self.len() as i32);
+        for (i, item) in self.into_iter().enumerate() {
+            let v = item.to_v8_object(scope)?;
+            let _ = arr.set_index(scope, i as u32, v);
+        }
+        Ok(arr.into())
+    }
+}
+
+impl<T: ToV8Object> ToV8Object for Option<T> {
+    fn to_v8_object<'a, 'i>(
+        self,
+        scope: &mut v8::PinScope<'a, 'i>,
+    ) -> Result<v8::Local<'a, v8::Value>, EncodeError> {
+        match self {
+            Some(v) => v.to_v8_object(scope),
+            None => Ok(v8::null(scope).into()),
+        }
+    }
+}
+
+/// Decode a JS argument directly from a V8 value into a typed Rust value
+/// (`#[from_v8]` in `#[diting_op]`), bypassing JSON serialization.
+pub trait FromV8Arg: Sized {
+    fn from_v8_arg(scope: &mut v8::PinScope<'_, '_>, val: v8::Local<'_, v8::Value>) -> Self;
+}
+
+pub fn v8_val_to_string_vec(
+    scope: &mut v8::PinScope<'_, '_>,
+    val: v8::Local<'_, v8::Value>,
+) -> Vec<String> {
+    let Ok(arr) = v8::Local::<v8::Array>::try_from(val) else {
+        return Vec::new();
+    };
+    let len = arr.length();
+    let mut out = Vec::with_capacity(len as usize);
+    for i in 0..len {
+        if let Some(v) = arr.get_index(scope, i) {
+            out.push(to_string(scope, &v));
+        }
+    }
+    out
+}
+
+pub fn v8_val_to_string_map(
+    scope: &mut v8::PinScope<'_, '_>,
+    val: v8::Local<'_, v8::Value>,
+) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let Ok(obj) = v8::Local::<v8::Object>::try_from(val) else {
+        return out;
+    };
+    if obj.is_null_or_undefined() {
+        return out;
+    }
+    let Some(keys) = obj.get_own_property_names(scope, v8::GetPropertyNamesArgs::default()) else {
+        return out;
+    };
+    for i in 0..keys.length() {
+        let Some(k) = keys.get_index(scope, i) else {
+            continue;
+        };
+        let Some(v) = obj.get(scope, k) else {
+            continue;
+        };
+        if v.is_undefined() {
+            continue;
+        }
+        let ks = to_string(scope, &k);
+        let vs = to_string(scope, &v);
+        out.insert(ks, vs);
+    }
+    out
+}
+
+impl FromV8Arg for Vec<String> {
+    fn from_v8_arg(scope: &mut v8::PinScope<'_, '_>, val: v8::Local<'_, v8::Value>) -> Self {
+        v8_val_to_string_vec(scope, val)
+    }
+}
+
+impl FromV8Arg for std::collections::HashMap<String, String> {
+    fn from_v8_arg(scope: &mut v8::PinScope<'_, '_>, val: v8::Local<'_, v8::Value>) -> Self {
+        v8_val_to_string_map(scope, val)
+    }
+}
+
+#[inline]
+pub fn v8_set_val(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: v8::Local<'_, v8::Object>,
+    key: &str,
+    val: v8::Local<'_, v8::Value>,
+) {
+    if let Some(k) = v8::String::new(scope, key) {
+        let _ = obj.set(scope, k.into(), val);
+    }
+}
+
+#[inline]
+pub fn v8_set_str(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: v8::Local<'_, v8::Object>,
+    key: &str,
+    val: &str,
+) {
+    if let (Some(k), Some(v)) = (v8::String::new(scope, key), v8::String::new(scope, val)) {
+        let _ = obj.set(scope, k.into(), v.into());
+    }
+}
+
+#[inline]
+pub fn v8_set_bool(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: v8::Local<'_, v8::Object>,
+    key: &str,
+    val: bool,
+) {
+    let v = v8::Boolean::new(scope, val);
+    v8_set_val(scope, obj, key, v.into());
+}
+
+#[inline]
+pub fn v8_set_u32(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: v8::Local<'_, v8::Object>,
+    key: &str,
+    val: u32,
+) {
+    let v = v8::Integer::new_from_unsigned(scope, val);
+    v8_set_val(scope, obj, key, v.into());
+}
+
+#[inline]
+pub fn v8_set_i32(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: v8::Local<'_, v8::Object>,
+    key: &str,
+    val: i32,
+) {
+    let v = v8::Integer::new(scope, val);
+    v8_set_val(scope, obj, key, v.into());
+}
+
+#[inline]
+pub fn v8_set_f64(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: v8::Local<'_, v8::Object>,
+    key: &str,
+    val: f64,
+) {
+    let v = v8::Number::new(scope, val);
+    v8_set_val(scope, obj, key, v.into());
+}
+
+pub fn v8_str_array<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    items: &[String],
+) -> v8::Local<'a, v8::Array> {
+    let arr = v8::Array::new(scope, items.len() as i32);
+    for (i, s) in items.iter().enumerate() {
+        if let Some(vs) = v8::String::new(scope, s) {
+            let _ = arr.set_index(scope, i as u32, vs.into());
+        }
+    }
+    arr
+}
+
+pub fn v8_str_map_obj<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    map: &std::collections::HashMap<String, String>,
+) -> v8::Local<'a, v8::Object> {
+    let obj = v8::Object::new(scope);
+    for (k, v) in map {
+        v8_set_str(scope, obj, k, v);
+    }
+    obj
+}
+
+pub fn v8_obj_get_opt_str(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: v8::Local<'_, v8::Object>,
+    key: &str,
+) -> Option<String> {
+    let k = v8::String::new(scope, key)?;
+    let v = obj.get(scope, k.into())?;
+    if v.is_null_or_undefined() {
+        return None;
+    }
+    Some(to_string(scope, &v))
+}
+
+pub fn v8_obj_get_str(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: v8::Local<'_, v8::Object>,
+    key: &str,
+) -> String {
+    v8_obj_get_opt_str(scope, obj, key).unwrap_or_default()
+}
+
+pub fn v8_obj_get_bool(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: v8::Local<'_, v8::Object>,
+    key: &str,
+) -> Option<bool> {
+    let k = v8::String::new(scope, key)?;
+    let v = obj.get(scope, k.into())?;
+    if v.is_null_or_undefined() {
+        return None;
+    }
+    Some(v.boolean_value(scope))
+}
+
+pub fn v8_obj_get_u64(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: v8::Local<'_, v8::Object>,
+    key: &str,
+) -> Option<u64> {
+    let k = v8::String::new(scope, key)?;
+    let v = obj.get(scope, k.into())?;
+    if v.is_null_or_undefined() {
+        return None;
+    }
+    v.number_value(scope)
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .map(|n| n as u64)
+}
+
+pub fn v8_obj_get_map(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: v8::Local<'_, v8::Object>,
+    key: &str,
+) -> std::collections::HashMap<String, String> {
+    let Some(k) = v8::String::new(scope, key) else {
+        return std::collections::HashMap::new();
+    };
+    let Some(v) = obj.get(scope, k.into()) else {
+        return std::collections::HashMap::new();
+    };
+    v8_val_to_string_map(scope, v)
+}
+
 impl<'a, T: ToV8Object> RustToV8Fallible<'a> for RustToV8Marker<ObjectMarker, T> {
     #[inline(always)]
     fn to_v8_fallible<'i>(

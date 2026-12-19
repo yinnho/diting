@@ -74,8 +74,9 @@ pub use modules::{
 pub use settle::{SettleQueue, Stats};
 pub use snapshot::{SnapshotError, SIDECAR_VERSION};
 pub use vm::{
-    create_snapshot, create_snapshot_with_hooks, spawn_async_op, AsyncOpOutcome, LoopActivity,
-    LoopError, RealmAttachment, SharedIsolate, SnapshotHook, Triplet, Vm,
+    create_snapshot, create_snapshot_with_hooks, spawn_async_op, spawn_async_op_v8, AsyncOpOutcome,
+    AsyncV8Value, LoopActivity, LoopError, RealmAttachment, SharedIsolate, SnapshotHook, Triplet,
+    Vm,
 };
 
 /// Live-isolate count (the foreground registry's length) — the realm

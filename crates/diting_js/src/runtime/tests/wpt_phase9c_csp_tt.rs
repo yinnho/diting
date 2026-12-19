@@ -752,7 +752,7 @@ async fn frame_ancestors_reports_and_sri_base64_polish() {
     rt.evaluate(&format!(
         r#"(() => {{
             const frameUrl = 'http://127.0.0.1:{port}/framed.html';
-            const anc = JSON.stringify(['http://127.0.0.1:{port}']);
+            const anc = ['http://127.0.0.1:{port}'];
             _OPS.op_csp_report_frame_ancestors(
                 frameUrl,
                 "frame-ancestors 'none'; report-uri /report-ro",

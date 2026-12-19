@@ -281,9 +281,14 @@ pub(super) fn deliver_batch(
         for t in batch {
             let id = v8::Integer::new(tc, t.promise_id);
             let ok = v8::Boolean::new(tc, t.ok);
-            let payload = v8::String::new(tc, &t.payload).expect("settle payload fits a V8 string");
+            let payload: v8::Local<v8::Value> = match &t.v8_payload {
+                Some(v) => v.to_v8(tc),
+                None => v8::String::new(tc, &t.payload)
+                    .expect("settle payload fits a V8 string")
+                    .into(),
+            };
             let recv: v8::Local<v8::Value> = v8::undefined(tc).into();
-            let args: [v8::Local<v8::Value>; 3] = [id.into(), ok.into(), payload.into()];
+            let args: [v8::Local<v8::Value>; 3] = [id.into(), ok.into(), payload];
             if f.call(tc, recv, &args).is_none() {
                 failure = Some(tc_to_loop_error!(tc));
                 break;

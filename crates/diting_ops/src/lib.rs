@@ -77,6 +77,8 @@ enum ArgKind {
     SmiU32,
     I32,
     F64,
+    /// `#[from_v8] T` — decoded directly from V8 value via `FromV8Arg`
+    FromV8,
     /// `&OpState`
     StateRef,
     /// `&mut OpState`
@@ -101,6 +103,8 @@ enum RetKind {
     ResultBool,
     /// `Result<i32, JsErrorBox>`
     ResultI32,
+    /// `T` with `#[object]` (infallible `ToV8Object`)
+    Object,
     /// `Result<T, JsErrorBox>` with `#[object]`
     ResultObject,
 }
@@ -189,6 +193,7 @@ fn expand(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
         let mut is_string = false;
         let mut is_buffer = false;
         let mut is_smi = false;
+        let mut is_from_v8 = false;
         for a in &pt.attrs {
             let p = a.path();
             if p.is_ident("string") {
@@ -197,21 +202,27 @@ fn expand(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
                 is_buffer = true;
             } else if p.is_ident("smi") {
                 is_smi = true;
+            } else if p.is_ident("from_v8") {
+                is_from_v8 = true;
             } else {
                 return Err(at(
                     &name,
-                    "arg attributes in the matrix: #[string], #[buffer], #[smi]",
+                    "arg attributes in the matrix: #[string], #[buffer], #[smi], #[from_v8]",
                 ));
             }
         }
 
-        let kind = classify_arg(pt.ty.as_ref(), is_string, is_buffer, is_smi).ok_or_else(|| {
-            at(
-                &name,
-                "args in the matrix: #[string] &str|String, #[buffer] &[u8], \
-                 bool, u32, u16, #[smi] u32, i32, f64, &OpState, &mut OpState",
-            )
-        })?;
+        let kind = if is_from_v8 && !is_string && !is_buffer && !is_smi {
+            ArgKind::FromV8
+        } else {
+            classify_arg(pt.ty.as_ref(), is_string, is_buffer, is_smi).ok_or_else(|| {
+                at(
+                    &name,
+                    "args in the matrix: #[string] &str|String, #[buffer] &[u8], \
+                     #[from_v8] T, bool, u32, u16, #[smi] u32, i32, f64, &OpState, &mut OpState",
+                )
+            })?
+        };
         kinds.push(kind);
     }
 
@@ -223,11 +234,12 @@ fn expand(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
     // (canvas_store / history_jump_to shapes, confirmed against op2).
     let needs_scope = kinds
         .iter()
-        .any(|k| matches!(k, ArgKind::Str | ArgKind::StrOwn))
+        .any(|k| matches!(k, ArgKind::Str | ArgKind::StrOwn | ArgKind::FromV8))
         || matches!(
             ret_kind,
             RetKind::Str
                 | RetKind::BufferVec
+                | RetKind::Object
                 | RetKind::ResultStr
                 | RetKind::ResultBuffer
                 | RetKind::ResultBool
@@ -434,6 +446,10 @@ fn decode_js_arg(ident: &Ident, kind: &ArgKind, idx: Literal) -> proc_macro2::To
             option_decode(ident, idx, "to_i32_option", "expected i32", true)
         }
         ArgKind::F64 => option_decode(ident, idx, "to_f64_option", "expected f64", false),
+        ArgKind::FromV8 => quote! {
+            let #ident = args.get(#idx as i32);
+            let #ident = ::diting_runtime::op_glue::FromV8Arg::from_v8_arg(&mut scope, #ident);
+        },
         ArgKind::StateRef | ArgKind::StateMut => quote! {},
     }
 }
@@ -477,6 +493,25 @@ fn return_encode(kind: RetKind) -> proc_macro2::TokenStream {
         RetKind::Str | RetKind::BufferVec => quote! {
             match ::diting_runtime::op_glue::RustToV8Fallible::to_v8_fallible(
                 result,
+                &mut scope,
+            ) {
+                ::core::result::Result::Ok(v) => rv.set(v),
+                ::core::result::Result::Err(rv_err) => {
+                    ::diting_runtime::op_glue::throw_encode_error(
+                        &mut scope,
+                        &rv_err,
+                    );
+                    return 1;
+                }
+            };
+            return 0;
+        },
+        RetKind::Object => quote! {
+            match ::diting_runtime::op_glue::RustToV8Fallible::to_v8_fallible(
+                ::diting_runtime::op_glue::RustToV8Marker::<
+                    ::diting_runtime::op_glue::ObjectMarker,
+                    _,
+                >::from(result),
                 &mut scope,
             ) {
                 ::core::result::Result::Ok(v) => rv.set(v),
@@ -658,18 +693,17 @@ fn classify_return(
         ReturnType::Default => unreachable!(),
     };
     if ret_object {
-        // Result<T, JsErrorBox> with #[object]
-        let ab = generic_path(ty, "Result")?;
-        if ab.args.len() != 2 {
-            return None;
+        // Result<T, JsErrorBox> or plain T with #[object]
+        if let Some(ab) = generic_path(ty, "Result") {
+            if ab.args.len() == 2 {
+                if let syn::GenericArgument::Type(err) = &ab.args[1] {
+                    if js_error_box(err) {
+                        return Some(RetKind::ResultObject);
+                    }
+                }
+            }
         }
-        let syn::GenericArgument::Type(err) = &ab.args[1] else {
-            return None;
-        };
-        if !js_error_box(err) {
-            return None;
-        }
-        return Some(RetKind::ResultObject);
+        return Some(RetKind::Object);
     }
     if let Type::Path(p) = ty {
         if is_ident(&p.path, "bool") && !ret_string && !ret_buffer {

@@ -47,27 +47,15 @@ fn snapshot_doc_csp_for_local_url(
     let Some(ops) = prop_obj(scope, global, "_OPS") else {
         return;
     };
-    let Some(raw_s) = call_method(scope, ops, "op_csp_get_serialized", &[])
-        .filter(|v| v.is_string())
-        .and_then(|v| v.to_string(scope))
+    let Some(parsed) = call_method(scope, ops, "op_csp_get_serialized", &[]).and_then(as_obj)
     else {
         return;
     };
-    if raw_s.length() == 0 {
-        return;
-    }
-    v8::tc_scope!(let tc, scope);
-    let Some(parsed) = v8::json::parse(tc, raw_s).and_then(as_obj) else {
-        if tc.has_caught() {
-            tc.reset();
-        }
-        return;
-    };
     let read_s = |s: &mut v8::PinScope<'_, '_>, k: &str| prop_str(s, parsed, k).unwrap_or_default();
-    let csp = read_s(tc, "csp");
-    let csp_ro = read_s(tc, "cspRo");
-    let ep = read_s(tc, "ep");
-    let rt = read_s(tc, "rt");
+    let csp = read_s(scope, "csp");
+    let csp_ro = read_s(scope, "cspRo");
+    let ep = read_s(scope, "ep");
+    let rt = read_s(scope, "rt");
     if csp.is_empty() && csp_ro.is_empty() {
         return;
     }
@@ -101,20 +89,8 @@ fn inherit_doc_csp_if_local_worker(
     let Some(ops) = prop_obj(scope, global, "_OPS") else {
         return;
     };
-    let Some(raw_s) = call_method(scope, ops, "op_csp_get_serialized", &[])
-        .filter(|v| v.is_string())
-        .and_then(|v| v.to_string(scope))
+    let Some(parsed) = call_method(scope, ops, "op_csp_get_serialized", &[]).and_then(as_obj)
     else {
-        return;
-    };
-    if raw_s.length() == 0 {
-        return;
-    }
-    v8::tc_scope!(let tc, scope);
-    let Some(parsed) = v8::json::parse(tc, raw_s).and_then(as_obj) else {
-        if tc.has_caught() {
-            tc.reset();
-        }
         return;
     };
     for (src_k, dst_k) in [
@@ -123,10 +99,10 @@ fn inherit_doc_csp_if_local_worker(
         ("ep", "_respReportingEndpoints"),
         ("rt", "_respReportTo"),
     ] {
-        if let Some(v) = get_prop(tc, parsed, src_k)
-            .filter(|v| v.is_string() && !v.to_rust_string_lossy(tc).is_empty())
+        if let Some(v) = get_prop(scope, parsed, src_k)
+            .filter(|v| v.is_string() && !v.to_rust_string_lossy(scope).is_empty())
         {
-            set_prop(tc, owner, dst_k, v);
+            set_prop(scope, owner, dst_k, v);
         }
     }
 }
@@ -206,8 +182,8 @@ pub(super) fn check_doc_worker_csp(
             "op_csp_check_policy",
             &[cv.into(), base_v.into(), kind_v.into(), url_v.into()],
         )
-        .filter(|v| v.is_string())
-        .is_some_and(|v| !v.to_rust_string_lossy(scope).is_empty())
+        .and_then(as_arr)
+        .is_some_and(|a| a.length() > 0)
         {
             return false;
         }

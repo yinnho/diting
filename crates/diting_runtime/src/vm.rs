@@ -26,10 +26,12 @@ use crate::modules::{ModuleId, ModuleLoader};
 use crate::settle::SettleQueue;
 use crate::snapshot::SnapshotError;
 
+mod async_op;
 mod bake;
 pub mod code_cache;
 mod entry;
 mod shared_isolate;
+pub use async_op::{spawn_async_op, spawn_async_op_v8, AsyncOpOutcome, AsyncV8Value, Triplet};
 use bake::install_faces;
 pub use bake::{create_snapshot, create_snapshot_with_hooks, SnapshotHook};
 pub use code_cache::{stats as code_cache_stats, CodeCacheStats};
@@ -72,16 +74,6 @@ pub(crate) fn ensure_v8() {
         v8::V8::initialize_platform(crate::foreground::platform());
         v8::V8::initialize();
     });
-}
-
-/// One completed async-op result on its way to a JS promise.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Triplet {
-    pub promise_id: i32,
-    pub ok: bool,
-    /// Serialized payload. Resolve hands it to JS as a string; reject wraps
-    /// it in an Error. Richer value shapes arrive with the real op faces.
-    pub payload: String,
 }
 
 /// Why a delivery round failed. Both shapes park the batch; the difference
@@ -404,48 +396,9 @@ pub(crate) unsafe extern "C" fn spawn_callback(info: *const v8::FunctionCallback
     if let Some(realm) = active_realm_slots(isolate) {
         realm.driver.borrow_mut().spawn(AfterTicks {
             ticks,
-            triplet: Triplet {
-                promise_id: id as i32,
-                ok: true,
-                payload,
-            },
+            triplet: Triplet::new(id as i32, true, payload),
         });
     }
-}
-
-/// The normalized completion of an async op body: `Ok` resolves the
-/// promise with the payload string, `Err` rejects it with the message.
-/// The `#[string]` / `JsErrorBox` return faces of the async four collapse
-/// to this at their hand-written glue.
-pub type AsyncOpOutcome = Result<String, String>;
-
-/// Park an async op future on the currently active realm's [`OpDriver`]
-/// against a promise id already allocated in the JS ring table.
-///
-/// Returns false when the isolate has no active realm (not our shell).
-pub fn spawn_async_op(
-    isolate: &v8::Isolate,
-    promise_id: i32,
-    fut: impl Future<Output = AsyncOpOutcome> + 'static,
-) -> bool {
-    let Some(realm) = active_realm_slots(isolate) else {
-        return false;
-    };
-    realm.driver.borrow_mut().spawn(async move {
-        match fut.await {
-            Ok(payload) => Triplet {
-                promise_id,
-                ok: true,
-                payload,
-            },
-            Err(message) => Triplet {
-                promise_id,
-                ok: false,
-                payload: message,
-            },
-        }
-    });
-    true
 }
 
 /// Panic-unwind-safe RAII guard around `v8::Isolate::enter()` / `exit()`.
@@ -1396,11 +1349,7 @@ mod tests {
             "null"
         );
 
-        vm.settle(Triplet {
-            promise_id: id,
-            ok: true,
-            payload: "hello".into(),
-        });
+        vm.settle(Triplet::new(id, true, "hello".into()));
         assert!(vm.poll().unwrap(), "one round delivered the batch");
         assert_eq!(
             vm.eval_string("globalThis.__diting_lastResolved").unwrap(),
@@ -1423,11 +1372,7 @@ mod tests {
             .unwrap();
 
         // Op completes Rust-side; delivery has not been attempted yet.
-        vm.settle(Triplet {
-            promise_id: id,
-            ok: true,
-            payload: "survived".into(),
-        });
+        vm.settle(Triplet::new(id, true, "survived".into()));
 
         // Watchdog fires. Same thread, deterministic: nothing is executing,
         // so the flag arms and bites the NEXT JS call — the delivery itself.
@@ -1477,16 +1422,8 @@ mod tests {
             .parse()
             .unwrap();
 
-        vm.settle(Triplet {
-            promise_id: a,
-            ok: true,
-            payload: "first".into(),
-        });
-        vm.settle(Triplet {
-            promise_id: b,
-            ok: true,
-            payload: "second".into(),
-        });
+        vm.settle(Triplet::new(a, true, "first".into()));
+        vm.settle(Triplet::new(b, true, "second".into()));
 
         vm.terminate();
         assert!(matches!(vm.poll(), Err(LoopError::Terminated)));
@@ -1516,18 +1453,10 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        vm.settle(Triplet {
-            promise_id: id,
-            ok: true,
-            payload: "once".into(),
-        });
+        vm.settle(Triplet::new(id, true, "once".into()));
         assert!(vm.poll().unwrap());
         // Re-feed the same triplet — the parked-batch replay shape.
-        vm.settle(Triplet {
-            promise_id: id,
-            ok: true,
-            payload: "again".into(),
-        });
+        vm.settle(Triplet::new(id, true, "again".into()));
         assert!(vm.poll().unwrap(), "absorb is not an error");
         assert_eq!(
             vm.eval_string("globalThis.__diting_lastResolved").unwrap(),
@@ -1545,16 +1474,8 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        vm.settle(Triplet {
-            promise_id: 999_001,
-            ok: true,
-            payload: "gone".into(),
-        });
-        vm.settle(Triplet {
-            promise_id: id,
-            ok: true,
-            payload: "kept".into(),
-        });
+        vm.settle(Triplet::new(999_001, true, "gone".into()));
+        vm.settle(Triplet::new(id, true, "kept".into()));
         assert!(vm.poll().unwrap());
         assert_eq!(
             vm.eval_string("globalThis.__diting_lastResolved").unwrap(),
@@ -1572,11 +1493,7 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        vm.settle(Triplet {
-            promise_id: id,
-            ok: false,
-            payload: "boom".into(),
-        });
+        vm.settle(Triplet::new(id, false, "boom".into()));
         assert!(vm.poll().unwrap());
         assert_eq!(
             vm.eval_string("globalThis.__diting_lastRejected").unwrap(),
@@ -1795,11 +1712,7 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        vm.settle(Triplet {
-            promise_id: id,
-            ok: true,
-            payload: "real".into(),
-        });
+        vm.settle(Triplet::new(id, true, "real".into()));
         vm.poll().unwrap();
         assert_eq!(
             vm.eval_string("globalThis.count").unwrap(),

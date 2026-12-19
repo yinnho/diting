@@ -162,23 +162,138 @@ fn validate_xpath_complexity(expr: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+use diting_runtime::op_glue::{
+    v8_set_bool, v8_set_f64, v8_set_str, v8_set_u32, v8_set_val, v8_str_array, EncodeError,
+    ToV8Object,
+};
+
+pub(super) enum XPathPrefixesReply {
+    Ok(Vec<String>),
+    Err(String),
+}
+
+impl ToV8Object for XPathPrefixesReply {
+    fn to_v8_object<'a, 'i>(
+        self,
+        scope: &mut v8::PinScope<'a, 'i>,
+    ) -> Result<v8::Local<'a, v8::Value>, EncodeError> {
+        let obj = v8::Object::new(scope);
+        match self {
+            Self::Ok(pfs) => {
+                let arr = v8_str_array(scope, &pfs);
+                v8_set_val(scope, obj, "ok", arr.into());
+            }
+            Self::Err(msg) => v8_set_str(scope, obj, "err", &msg),
+        }
+        Ok(obj.into())
+    }
+}
+
+pub(super) enum XPathNodeRef {
+    StandaloneAttr,
+    Node(u32),
+    Attr(u32, String),
+}
+
+pub(super) enum XPathEvalReply {
+    Boolean(bool),
+    Number(f64),
+    String(String),
+    Nodes(Vec<XPathNodeRef>),
+    Err {
+        kind: &'static str,
+        detail: Option<String>,
+    },
+}
+
+impl XPathEvalReply {
+    fn err(kind: &'static str) -> Self {
+        Self::Err { kind, detail: None }
+    }
+
+    fn err_detail(kind: &'static str, detail: String) -> Self {
+        Self::Err {
+            kind,
+            detail: Some(detail),
+        }
+    }
+}
+
+impl ToV8Object for XPathEvalReply {
+    fn to_v8_object<'a, 'i>(
+        self,
+        scope: &mut v8::PinScope<'a, 'i>,
+    ) -> Result<v8::Local<'a, v8::Value>, EncodeError> {
+        let obj = v8::Object::new(scope);
+        match self {
+            Self::Err { kind, detail } => {
+                v8_set_str(scope, obj, "err", kind);
+                if let Some(d) = detail {
+                    v8_set_str(scope, obj, "detail", &d);
+                }
+            }
+            other => {
+                let ok = v8::Object::new(scope);
+                match other {
+                    Self::Boolean(v) => {
+                        v8_set_str(scope, ok, "kind", "boolean");
+                        v8_set_bool(scope, ok, "v", v);
+                    }
+                    Self::Number(v) => {
+                        v8_set_str(scope, ok, "kind", "number");
+                        v8_set_f64(scope, ok, "v", v);
+                    }
+                    Self::String(v) => {
+                        v8_set_str(scope, ok, "kind", "string");
+                        v8_set_str(scope, ok, "v", &v);
+                    }
+                    Self::Nodes(nodes) => {
+                        v8_set_str(scope, ok, "kind", "nodes");
+                        let arr = v8::Array::new(scope, nodes.len() as i32);
+                        for (i, n) in nodes.into_iter().enumerate() {
+                            let item = v8::Object::new(scope);
+                            match n {
+                                XPathNodeRef::StandaloneAttr => {
+                                    v8_set_bool(scope, item, "standalone_attr", true);
+                                }
+                                XPathNodeRef::Node(nid) => {
+                                    v8_set_u32(scope, item, "nid", nid);
+                                }
+                                XPathNodeRef::Attr(owner, q) => {
+                                    v8_set_u32(scope, item, "attr", owner);
+                                    v8_set_str(scope, item, "name", &q);
+                                }
+                            }
+                            let _ = arr.set_index(scope, i as u32, item.into());
+                        }
+                        v8_set_val(scope, ok, "nodes", arr.into());
+                    }
+                    Self::Err { .. } => unreachable!(),
+                }
+                v8_set_val(scope, obj, "ok", ok.into());
+            }
+        }
+        Ok(obj.into())
+    }
+}
+
 #[diting_op]
-#[string]
-pub(super) fn op_xpath_prefixes(state: &OpState, #[string] expr: String) -> String {
+#[object]
+pub(super) fn op_xpath_prefixes(state: &OpState, #[string] expr: String) -> XPathPrefixesReply {
     let _ = state;
     if let Err(detail) = validate_xpath_complexity(&expr) {
-        return serde_json::json!({ "err": detail }).to_string();
+        return XPathPrefixesReply::Err(detail.to_string());
     }
     std::panic::catch_unwind(move || {
         let c = Collecting {
             seen: std::rc::Rc::new(RefCell::new(Vec::new())),
         };
         match parse(&expr, Some(c.clone()), true) {
-            Ok(_) => serde_json::json!({ "ok": c.seen.borrow().clone() }).to_string(),
-            Err(e) => serde_json::json!({ "err": format!("{e:?}") }).to_string(),
+            Ok(_) => XPathPrefixesReply::Ok(c.seen.borrow().clone()),
+            Err(e) => XPathPrefixesReply::Err(format!("{e:?}")),
         }
     })
-    .unwrap_or_else(|_| serde_json::json!({ "err": "panic" }).to_string())
+    .unwrap_or_else(|_| XPathPrefixesReply::Err("panic".to_string()))
 }
 
 #[derive(Clone)]
@@ -192,36 +307,35 @@ impl NamespaceResolver for MapResolver {
 }
 
 #[diting_op]
-#[string]
+#[object]
 pub(super) fn op_xpath_eval(
     state: &OpState,
     #[string] expr: String,
     ctx_nid: i32,
-    #[string] resolutions: String,
+    #[from_v8] map: HashMap<String, String>,
     #[string] attr_name: String,
-) -> String {
+) -> XPathEvalReply {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        op_xpath_eval_inner(state, &expr, ctx_nid, &resolutions, &attr_name)
+        op_xpath_eval_inner(state, &expr, ctx_nid, map, &attr_name)
     }))
-    .unwrap_or_else(|_| serde_json::json!({ "err": "panic" }).to_string())
+    .unwrap_or_else(|_| XPathEvalReply::err("panic"))
 }
 
 fn op_xpath_eval_inner(
     state: &OpState,
     expr: &str,
     ctx_nid: i32,
-    resolutions: &str,
+    map: HashMap<String, String>,
     attr_name: &str,
-) -> String {
+) -> XPathEvalReply {
     if let Err(detail) = validate_xpath_complexity(expr) {
-        return serde_json::json!({ "err": "syntax", "detail": detail }).to_string();
+        return XPathEvalReply::err_detail("syntax", detail.to_string());
     }
     let gs = state.borrow::<SharedState>().clone();
     let gs = gs.borrow();
     let Some(dom) = &gs.dom else {
-        return serde_json::json!({ "err": "no-dom" }).to_string();
+        return XPathEvalReply::err("no-dom");
     };
-    let map: HashMap<String, String> = serde_json::from_str(resolutions).unwrap_or_default();
     let resolver = if map.is_empty() {
         None
     } else {
@@ -230,10 +344,10 @@ fn op_xpath_eval_inner(
     let expr_parsed = match parse(expr, resolver, true) {
         Ok(e) => e,
         Err(diting_xpath::ParserError::FailedToResolveNamespacePrefix) => {
-            return serde_json::json!({ "err": "namespace" }).to_string();
+            return XPathEvalReply::err("namespace");
         }
         Err(e) => {
-            return serde_json::json!({ "err": "syntax", "detail": format!("{e:?}") }).to_string();
+            return XPathEvalReply::err_detail("syntax", format!("{e:?}"));
         }
     };
     if ctx_nid == -2 {
@@ -252,13 +366,13 @@ fn op_xpath_eval_inner(
             |ids| {
                 ids.into_iter()
                     .filter(|&i| i == aid)
-                    .map(|_| serde_json::json!({ "standalone_attr": true }))
+                    .map(|_| XPathNodeRef::StandaloneAttr)
                     .collect()
             },
         );
     }
     if ctx_nid < 0 {
-        return serde_json::json!({ "err": "no-context" }).to_string();
+        return XPathEvalReply::err("no-context");
     }
     let context = NodeId::new(ctx_nid as u32);
     // Snapshot cache: keyed on the tree's content-mutation epoch plus the
@@ -280,7 +394,7 @@ fn op_xpath_eval_inner(
         Some(b) => b,
         None => {
             let Some(b) = build_snapshot(dom, context) else {
-                return serde_json::json!({ "err": "no-context" }).to_string();
+                return XPathEvalReply::err("no-context");
             };
             let b = std::rc::Rc::new(b);
             *gs.xpath_snapshot_cache.borrow_mut() = Some((epoch, root, b.clone()));
@@ -297,7 +411,7 @@ fn op_xpath_eval_inner(
             .copied()
     };
     let Some(ctx_snap) = ctx_snap else {
-        return serde_json::json!({ "err": "no-context" }).to_string();
+        return XPathEvalReply::err("no-context");
     };
     format_xpath_result(
         evaluate_parsed_snapshot_xpath(&built.snapshot, &expr_parsed, ctx_snap),
@@ -305,10 +419,8 @@ fn op_xpath_eval_inner(
             ids.iter()
                 .filter_map(|i| built.back.get(*i).cloned().flatten())
                 .map(|r| match r {
-                    BackRef::Node(n) => serde_json::json!({ "nid": n.raw() }),
-                    BackRef::Attr(owner, q) => {
-                        serde_json::json!({ "attr": owner.raw(), "name": q })
-                    }
+                    BackRef::Node(n) => XPathNodeRef::Node(n.raw()),
+                    BackRef::Attr(owner, q) => XPathNodeRef::Attr(owner.raw(), q),
                 })
                 .collect()
         },
@@ -317,31 +429,13 @@ fn op_xpath_eval_inner(
 
 fn format_xpath_result(
     res: Result<SnapshotValue, diting_xpath::SnapshotXPathEvaluationError>,
-    map_nodes: impl FnOnce(Vec<usize>) -> Vec<serde_json::Value>,
-) -> String {
+    map_nodes: impl FnOnce(Vec<usize>) -> Vec<XPathNodeRef>,
+) -> XPathEvalReply {
     match res {
-        Ok(SnapshotValue::Boolean(v)) => {
-            serde_json::json!({ "ok": { "kind": "boolean", "v": v } }).to_string()
-        }
-        Ok(SnapshotValue::Number(v)) => {
-            // serde_json drops non-finite doubles to null; sentinel-string them
-            // (the probe's own "#NaN" spelling) so JS can revive the exact value.
-            let sv = if v.is_nan() {
-                serde_json::json!("#NaN")
-            } else if v.is_infinite() {
-                serde_json::json!(if v > 0.0 { "#Infinity" } else { "#-Infinity" })
-            } else {
-                serde_json::json!(v)
-            };
-            serde_json::json!({ "ok": { "kind": "number", "v": sv } }).to_string()
-        }
-        Ok(SnapshotValue::String(v)) => {
-            serde_json::json!({ "ok": { "kind": "string", "v": v } }).to_string()
-        }
-        Ok(SnapshotValue::Nodes(ids)) => {
-            let nodes = map_nodes(ids);
-            serde_json::json!({ "ok": { "kind": "nodes", "nodes": nodes } }).to_string()
-        }
+        Ok(SnapshotValue::Boolean(v)) => XPathEvalReply::Boolean(v),
+        Ok(SnapshotValue::Number(v)) => XPathEvalReply::Number(v),
+        Ok(SnapshotValue::String(v)) => XPathEvalReply::String(v),
+        Ok(SnapshotValue::Nodes(ids)) => XPathEvalReply::Nodes(map_nodes(ids)),
         Err(e) => {
             // Chrome distinguishes type conversion failures ("Type conversion
             // failed while evaluating the expression.") from syntax errors;
@@ -356,7 +450,7 @@ fn format_xpath_result(
             } else {
                 "eval"
             };
-            serde_json::json!({ "err": kind, "detail": format!("{e:?}") }).to_string()
+            XPathEvalReply::err_detail(kind, format!("{e:?}"))
         }
     }
 }

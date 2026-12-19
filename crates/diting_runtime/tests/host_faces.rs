@@ -164,11 +164,7 @@ fn poll_event_loop_passes_the_caller_waker_to_op_bodies() {
     vm.spawn_op(ParkOnWaker {
         go: go.clone(),
         held: held.clone(),
-        triplet: Some(Triplet {
-            promise_id: 0,
-            ok: true,
-            payload: String::new(),
-        }),
+        triplet: Some(Triplet::new(0, true, String::new())),
     });
 
     // First pass: the body parks, holding OUR waker — not the driver's

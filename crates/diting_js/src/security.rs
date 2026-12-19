@@ -5,6 +5,7 @@
 //!   `style-src`, `style-src-elem`, `connect-src`, `frame-ancestors`, `<meta>` delivery rules)
 //! - `X-Frame-Options` (`DENY`, `SAMEORIGIN`) for `<iframe>` framing checks
 
+pub mod frame_report;
 pub mod sri_extra;
 pub mod subsumption;
 

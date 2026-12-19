@@ -11,9 +11,9 @@ use std::rc::Rc;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use diting_ops::diting_op;
-use diting_runtime::op_glue::{to_i32_option, to_string};
+use diting_runtime::op_glue::{to_i32_option, to_string, v8_val_to_string_map};
 use diting_runtime::op_reg::{OpCtx, OpDecl};
-use diting_runtime::spawn_async_op;
+use diting_runtime::spawn_async_op_v8;
 use diting_runtime::state::OpState;
 use url::Url;
 
@@ -22,10 +22,17 @@ use super::fetch_client::select_request_client;
 use super::fetch_gate::validate_fetch_url;
 use super::fetch_ops::{FetchCredentials, FETCH_REDIRECT_LIMIT};
 use super::referrer::fetch_referer;
+use super::security_types::{
+    CspDocRoReply, CspFetchReply, CspPolicyReply, CspPolicyViolationItem, CspSerializedObj,
+    CspViolationObj, DocRoTargetInput, PolicyCheckInput, ReportHashPost, ServerTimingEntry,
+};
 use super::SharedState;
+use crate::security::frame_report::{
+    build_frame_ancestors_report_posts, resolve_report_to_endpoint,
+};
 use crate::security::{
-    check_x_frame_options, has_valid_sri_metadata, sri_extra, strip_url_for_report,
-    verify_subresource_integrity, CspPolicyList, CspViolation, ViolationCtx,
+    check_x_frame_options, has_valid_sri_metadata, sri_extra, verify_subresource_integrity,
+    CspPolicyList, CspViolation, ViolationCtx,
 };
 
 const MAX_CSP_META_BYTES: usize = 64 * 1024;
@@ -131,22 +138,21 @@ pub(super) fn op_csp_add_header(
 }
 
 #[diting_op]
-#[string]
-pub(super) fn op_csp_get_serialized(state: &OpState) -> String {
+#[object]
+pub(super) fn op_csp_get_serialized(state: &OpState) -> Option<CspSerializedObj> {
     let shared = state.borrow::<SharedState>().clone();
     let gs = shared.borrow();
     let csp = gs.csp.borrow();
     if csp.is_empty() {
-        return String::new();
+        return None;
     }
     let (ep, rt) = csp.reporting_headers();
-    serde_json::json!({
-        "csp": csp.serialized_enforced(),
-        "cspRo": csp.serialized_report_only(),
-        "ep": ep,
-        "rt": rt,
+    Some(CspSerializedObj {
+        csp: csp.serialized_enforced(),
+        csp_ro: csp.serialized_report_only(),
+        ep: ep.to_string(),
+        rt: rt.to_string(),
     })
-    .to_string()
 }
 
 #[diting_op]
@@ -271,40 +277,18 @@ pub(super) fn op_csp_check_element(
 }
 
 #[diting_op]
-#[string]
-pub(super) fn op_csp_take_violations(state: &OpState) -> String {
+#[object]
+pub(super) fn op_csp_take_violations(state: &OpState) -> Vec<CspViolationObj> {
     let shared = state.borrow::<SharedState>().clone();
     let gs = shared.borrow();
-    let violations = gs.csp.borrow_mut().take_violations();
-    if violations.is_empty() {
-        return String::new();
-    }
-    let items: Vec<serde_json::Value> = violations
+    let out = gs
+        .csp
+        .borrow_mut()
+        .take_violations()
         .into_iter()
-        .map(|v| {
-            serde_json::json!({
-                "documentURI": v.document_uri,
-                "referrer": v.referrer,
-                "blockedURI": v.blocked_uri,
-                "violatedDirective": v.violated_directive,
-                "effectiveDirective": v.effective_directive,
-                "originalPolicy": v.original_policy,
-                "disposition": v.disposition,
-                "statusCode": v.status_code,
-                "sourceFile": v.source_file,
-                "lineNumber": v.line_number,
-                "columnNumber": v.column_number,
-                "sample": v.sample,
-                "urlHash": v.url_hash,
-                "evalHash": v.eval_hash,
-                "reportUris": v.report_uris,
-                "reportTo": v.report_to.unwrap_or_default(),
-                "reportingEndpoints": v.reporting_endpoints,
-                "reportToHeader": v.report_to_header,
-            })
-        })
+        .map(CspViolationObj)
         .collect();
-    serde_json::Value::Array(items).to_string()
+    out
 }
 
 /// Bitmask: bit 0 = needs eval gate, bit 1 = require-trusted-types-for 'script'
@@ -405,31 +389,23 @@ fn decode_b64_fast(s: &str) -> Result<Vec<u8>, base64::DecodeError> {
     }
 }
 
-fn decode_opt_body_bytes(v: &serde_json::Value) -> Vec<u8> {
-    match v
-        .get("bodyBase64")
-        .and_then(|x| x.as_str())
-        .filter(|s| !s.is_empty())
-    {
-        Some(b64) => decode_b64_fast(b64).unwrap_or_default(),
-        None => v
-            .get("body")
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .as_bytes()
-            .to_vec(),
+fn decode_opt_body_bytes(body_base64: &str, body: &str) -> Vec<u8> {
+    if !body_base64.is_empty() {
+        decode_b64_fast(body_base64).unwrap_or_default()
+    } else {
+        body.as_bytes().to_vec()
     }
 }
 
 #[diting_op]
-#[string]
+#[object]
 pub(super) fn op_csp_check_policy(
     state: &OpState,
-    #[string] policy_header: String,
+    #[from_v8] policy_input: PolicyCheckInput,
     #[string] base_url: String,
     #[string] kind: String,
     #[string] target_url: String,
-) -> String {
+) -> CspPolicyReply {
     if kind == "__skip_connect_push__" || kind == "__skip_connect_pop__" {
         let push = kind == "__skip_connect_push__";
         if let Some(sh) = state.try_borrow::<SharedState>() {
@@ -444,107 +420,107 @@ pub(super) fn op_csp_check_policy(
                 });
             });
         }
-        return String::new();
+        return CspPolicyReply::Empty;
     }
     if kind == "__sri_accept_signature__" {
-        return sri_extra::build_accept_signature_header(&policy_header);
+        let s = match &policy_input {
+            PolicyCheckInput::Str(s) => s.as_str(),
+            PolicyCheckInput::Obj(_) => "",
+        };
+        return CspPolicyReply::Str(sri_extra::build_accept_signature_header(s));
     }
     if kind == "__sri_has_valid_metadata__" {
-        return if has_valid_sri_metadata(&policy_header) {
-            "1".to_string()
+        let s = match &policy_input {
+            PolicyCheckInput::Str(s) => s.as_str(),
+            PolicyCheckInput::Obj(_) => "",
+        };
+        return if has_valid_sri_metadata(s) {
+            CspPolicyReply::Str("1".to_string())
         } else {
-            String::new()
+            CspPolicyReply::Empty
         };
     }
     if kind == "__sri_check_response__" {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&policy_header) else {
-            return String::new();
+        let PolicyCheckInput::Obj(v) = policy_input else {
+            return CspPolicyReply::Empty;
         };
-        let mut headers: HashMap<String, String> = HashMap::new();
-        if let Some(obj) = v.get("headers").and_then(|h| h.as_object()) {
-            for (k, hv) in obj {
-                if let Some(s) = hv.as_str() {
-                    headers.insert(k.to_ascii_lowercase(), s.to_string());
-                }
-            }
-        }
-        let body_bytes = decode_opt_body_bytes(&v);
-        let status = v.get("status").and_then(|x| x.as_u64()).unwrap_or(200) as u16;
-        let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("");
-        let integrity = v.get("integrity").and_then(|x| x.as_str()).unwrap_or("");
-        let is_cors_ok = v
-            .get("isCorsOrSameOrigin")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(true);
+        let body_bytes = decode_opt_body_bytes(&v.body_base64, &v.body);
         return match sri_extra::verify_http_message_signatures(
-            &headers,
+            &v.headers,
             &body_bytes,
-            status,
-            url,
-            integrity,
-            is_cors_ok,
+            v.status,
+            &v.url,
+            &v.integrity,
+            v.is_cors_or_same_origin,
         ) {
-            Ok(()) => String::new(),
-            Err(e) => e,
+            Ok(()) => CspPolicyReply::Empty,
+            Err(e) => CspPolicyReply::Str(e),
         };
     }
     if kind == "__csp_validate_required__" {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&policy_header) else {
-            return crate::security::subsumption::validate_required_csp(&policy_header)
-                .unwrap_or_default();
+        let out = match policy_input {
+            PolicyCheckInput::Str(raw) => {
+                crate::security::subsumption::validate_required_csp(&raw).unwrap_or_default()
+            }
+            PolicyCheckInput::Obj(v) => {
+                let target_url = Url::parse(&v.target_url).ok();
+                crate::security::subsumption::cascade_required_csp(
+                    &v.parent_req,
+                    &v.child_attr,
+                    target_url.as_ref(),
+                )
+                .unwrap_or_default()
+            }
         };
-        let parent_req = v.get("parentReq").and_then(|x| x.as_str()).unwrap_or("");
-        let child_attr = v.get("childAttr").and_then(|x| x.as_str()).unwrap_or("");
-        let target_url = v
-            .get("targetUrl")
-            .and_then(|x| x.as_str())
-            .and_then(|s| Url::parse(s).ok());
-        return crate::security::subsumption::cascade_required_csp(
-            parent_req,
-            child_attr,
-            target_url.as_ref(),
-        )
-        .unwrap_or_default();
+        return if out.is_empty() {
+            CspPolicyReply::Empty
+        } else {
+            CspPolicyReply::Str(out)
+        };
     }
     if kind == "__csp_embedded_check__" {
-        return crate::security::subsumption::eval_embedded_enforcement_json(&policy_header);
+        let PolicyCheckInput::Str(raw) = policy_input else {
+            return CspPolicyReply::Str("ALLOW".to_string());
+        };
+        return CspPolicyReply::Str(
+            crate::security::subsumption::eval_embedded_enforcement_json(&raw),
+        );
     }
     if kind == "__csp_check_iframe__" {
-        return crate::security::subsumption::check_iframe_csp_json(&policy_header);
+        let PolicyCheckInput::Str(raw) = policy_input else {
+            return CspPolicyReply::Empty;
+        };
+        return CspPolicyReply::Str(crate::security::subsumption::check_iframe_csp_json(&raw));
     }
     if kind == "__integrity_policy_check__" {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&policy_header) else {
-            return String::new();
+        let PolicyCheckInput::Obj(v) = policy_input else {
+            return CspPolicyReply::Empty;
         };
-        let enforce = v.get("enforce").and_then(|x| x.as_str()).unwrap_or("");
-        let report_only = v.get("reportOnly").and_then(|x| x.as_str()).unwrap_or("");
-        let dest = v.get("dest").and_then(|x| x.as_str()).unwrap_or("");
-        let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("");
-        let has_cors = v.get("hasCors").and_then(|x| x.as_bool()).unwrap_or(false);
-        let integrity = v.get("integrity").and_then(|x| x.as_str()).unwrap_or("");
-        let has_valid = has_valid_sri_metadata(integrity);
+        let has_valid = has_valid_sri_metadata(&v.integrity);
         let (blocked, enf_eps, ro_eps, enf_v, ro_v) = sri_extra::evaluate_integrity_policies(
-            enforce,
-            report_only,
-            dest,
-            url,
-            has_cors,
+            &v.enforce,
+            &v.report_only,
+            &v.dest,
+            &v.url,
+            v.has_cors,
             has_valid,
         );
         if !blocked && !enf_v && !ro_v {
-            return String::new();
+            return CspPolicyReply::Empty;
         }
-        return serde_json::json!({
-            "blocked": blocked,
-            "enfViolated": enf_v,
-            "roViolated": ro_v,
-            "enfEndpoints": enf_eps,
-            "roEndpoints": ro_eps,
-        })
-        .to_string();
+        return CspPolicyReply::IntegrityPolicy {
+            blocked,
+            enf_violated: enf_v,
+            ro_violated: ro_v,
+            enf_endpoints: enf_eps,
+            ro_endpoints: ro_eps,
+        };
     }
+    let PolicyCheckInput::Str(policy_header) = policy_input else {
+        return CspPolicyReply::Empty;
+    };
     if policy_header.trim().is_empty() {
-        return String::new();
+        return CspPolicyReply::Empty;
     }
     let mut csp = CspPolicyList::default();
     csp.add_header_value(&policy_header);
@@ -556,7 +532,7 @@ pub(super) fn op_csp_check_policy(
         if csp.tt_sink_flags().0 {
             flags |= 2;
         }
-        return flags.to_string();
+        return CspPolicyReply::Str(flags.to_string());
     }
     if matches!(
         kind.as_str(),
@@ -591,31 +567,30 @@ pub(super) fn op_csp_check_policy(
         }
         let violations = csp.take_violations();
         if violations.is_empty() {
-            return String::new();
+            return CspPolicyReply::Empty;
         }
-        let items: Vec<serde_json::Value> = violations
-            .into_iter()
-            .map(|v| {
-                serde_json::json!({
-                    "effectiveDirective": v.effective_directive,
-                    "violatedDirective": v.violated_directive,
-                    "originalPolicy": v.original_policy,
-                    "blockedURI": v.blocked_uri,
-                    "sample": v.sample,
-                    "urlHash": v.url_hash,
-                    "evalHash": v.eval_hash,
-                    "sourceFile": v.source_file,
-                    "lineNumber": v.line_number,
-                    "columnNumber": v.column_number,
-                    "reportTo": v.report_to.unwrap_or_default(),
-                    "reportUris": v.report_uris,
+        return CspPolicyReply::Violations(
+            violations
+                .into_iter()
+                .map(|v| CspPolicyViolationItem {
+                    effective_directive: v.effective_directive,
+                    violated_directive: v.violated_directive,
+                    original_policy: v.original_policy,
+                    blocked_uri: Some(v.blocked_uri),
+                    sample: Some(v.sample),
+                    url_hash: Some(v.url_hash),
+                    eval_hash: Some(v.eval_hash),
+                    source_file: Some(v.source_file),
+                    line_number: Some(v.line_number),
+                    column_number: Some(v.column_number),
+                    report_to: v.report_to.unwrap_or_default(),
+                    report_uris: v.report_uris,
                 })
-            })
-            .collect();
-        return serde_json::Value::Array(items).to_string();
+                .collect(),
+        );
     }
     let Ok(target) = Url::parse(&target_url) else {
-        return String::new();
+        return CspPolicyReply::Empty;
     };
     let doc_url = Url::parse(&base_url).ok();
     let (base_kind, is_redirect) = match kind.strip_suffix(":redirect") {
@@ -627,25 +602,31 @@ pub(super) fn op_csp_check_policy(
         let _ = csp.check_url_and_record(ctx, base_kind, &target, None, true);
         let violations = csp.take_violations();
         if violations.is_empty() {
-            return String::new();
+            return CspPolicyReply::Empty;
         }
-        let items: Vec<serde_json::Value> = violations
-            .into_iter()
-            .map(|v| {
-                serde_json::json!({
-                    "effectiveDirective": v.effective_directive,
-                    "violatedDirective": v.violated_directive,
-                    "originalPolicy": v.original_policy,
-                    "reportTo": v.report_to.unwrap_or_default(),
-                    "reportUris": v.report_uris,
+        return CspPolicyReply::Violations(
+            violations
+                .into_iter()
+                .map(|v| CspPolicyViolationItem {
+                    effective_directive: v.effective_directive,
+                    violated_directive: v.violated_directive,
+                    original_policy: v.original_policy,
+                    blocked_uri: None,
+                    sample: None,
+                    url_hash: None,
+                    eval_hash: None,
+                    source_file: None,
+                    line_number: None,
+                    column_number: None,
+                    report_to: v.report_to.unwrap_or_default(),
+                    report_uris: v.report_uris,
                 })
-            })
-            .collect();
-        return serde_json::Value::Array(items).to_string();
+                .collect(),
+        );
     }
     let violations = csp.check_policy_violations(doc_url.as_ref(), base_kind, &target);
     if violations.is_empty() {
-        return String::new();
+        return CspPolicyReply::Empty;
     }
     let url_hash = if matches!(
         base_kind,
@@ -659,42 +640,49 @@ pub(super) fn op_csp_check_policy(
     } else {
         String::new()
     };
-    let items: Vec<serde_json::Value> = violations
-        .into_iter()
-        .map(|v| {
-            serde_json::json!({
-                "effectiveDirective": v.effective_directive,
-                "violatedDirective": v.violated_directive,
-                "originalPolicy": v.original_policy,
-                "urlHash": url_hash,
-                "reportTo": v.report_to.unwrap_or_default(),
-                "reportUris": v.report_uris,
+    CspPolicyReply::Violations(
+        violations
+            .into_iter()
+            .map(|v| CspPolicyViolationItem {
+                effective_directive: v.effective_directive,
+                violated_directive: v.violated_directive,
+                original_policy: v.original_policy,
+                blocked_uri: None,
+                sample: None,
+                url_hash: Some(url_hash.clone()),
+                eval_hash: None,
+                source_file: None,
+                line_number: None,
+                column_number: None,
+                report_to: v.report_to.unwrap_or_default(),
+                report_uris: v.report_uris,
             })
-        })
-        .collect();
-    serde_json::Value::Array(items).to_string()
+            .collect(),
+    )
 }
 
 #[diting_op]
-#[string]
+#[object]
 pub(super) fn op_csp_doc_report_only_check(
     state: &OpState,
     #[string] kind: String,
-    #[string] target_url: String,
-) -> String {
+    #[from_v8] target_input: DocRoTargetInput,
+) -> CspDocRoReply {
     let shared = state.borrow::<SharedState>().clone();
     let gs = shared.borrow();
     if kind == "__record_script_meta__" {
-        let mut parts = target_url.splitn(3, '\0');
-        let resolved = parts.next().unwrap_or("").to_string();
-        let integrity = parts.next().unwrap_or("").to_string();
-        let raw_src = parts.next().unwrap_or("").to_string();
-        if !resolved.is_empty() {
-            gs.csp
-                .borrow_mut()
-                .record_script_meta(resolved, integrity, raw_src);
+        if let DocRoTargetInput::Str(target_url) = target_input {
+            let mut parts = target_url.splitn(3, '\0');
+            let resolved = parts.next().unwrap_or("").to_string();
+            let integrity = parts.next().unwrap_or("").to_string();
+            let raw_src = parts.next().unwrap_or("").to_string();
+            if !resolved.is_empty() {
+                gs.csp
+                    .borrow_mut()
+                    .record_script_meta(resolved, integrity, raw_src);
+            }
         }
-        return String::new();
+        return CspDocRoReply::Empty;
     }
     if kind == "__doc_sec_flags__" {
         let csp = gs.csp.borrow();
@@ -703,40 +691,41 @@ pub(super) fn op_csp_doc_report_only_check(
             u8::from(!csp.is_empty() || !gs.csp_report_only_headers.borrow().0.trim().is_empty())
                 | (u8::from(!csp.report_hash_targets().is_empty()) << 1)
                 | (u8::from(!e.is_empty() || !r.is_empty()) << 2);
-        return if f == 0 { String::new() } else { f.to_string() };
+        return if f == 0 {
+            CspDocRoReply::Empty
+        } else {
+            CspDocRoReply::Str(f.to_string())
+        };
     }
     if kind == "__doc_integrity_policy__" {
         let csp = gs.csp.borrow();
         let (enforce, report_only) = csp.integrity_policy_headers();
         if enforce.is_empty() && report_only.is_empty() {
-            return String::new();
+            return CspDocRoReply::Empty;
         }
         let (ep, rt) = csp.reporting_headers();
         let doc_url = gs.document.url();
-        return serde_json::json!({
-            "enforce": enforce,
-            "reportOnly": report_only,
-            "ep": ep,
-            "rt": rt,
-            "docUrl": doc_url,
-        })
-        .to_string();
+        return CspDocRoReply::IntegrityPolicy {
+            enforce: enforce.to_string(),
+            report_only: report_only.to_string(),
+            ep: ep.to_string(),
+            rt: rt.to_string(),
+            doc_url,
+        };
     }
     if kind == "__doc_report_hash__" {
         let csp = gs.csp.borrow();
         let targets = csp.report_hash_targets();
         if targets.is_empty() {
-            return String::new();
+            return CspDocRoReply::Empty;
         }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&target_url) else {
-            return String::new();
+        let DocRoTargetInput::Obj(v) = target_input else {
+            return CspDocRoReply::Empty;
         };
-        let sub_url = v.get("url").and_then(|x| x.as_str()).unwrap_or("");
-        let is_opaque = v.get("isOpaque").and_then(|x| x.as_bool()).unwrap_or(false);
-        let body_bytes = if is_opaque {
+        let body_bytes = if v.is_opaque {
             Vec::new()
         } else {
-            decode_opt_body_bytes(&v)
+            decode_opt_body_bytes(&v.body_base64, &v.body)
         };
         let (ep_hdr, rt_hdr) = csp.reporting_headers();
         let doc_url_str = gs.document.url();
@@ -744,11 +733,11 @@ pub(super) fn op_csp_doc_report_only_check(
         let mut posts = Vec::new();
         for (algo, ep_name) in targets {
             let Some(ep_url) =
-                resolve_frame_report_to_endpoint(&ep_name, ep_hdr, rt_hdr, doc_url.as_ref())
+                resolve_report_to_endpoint(&ep_name, ep_hdr, rt_hdr, doc_url.as_ref())
             else {
                 continue;
             };
-            let hash_str = if is_opaque {
+            let hash_str = if v.is_opaque {
                 String::new()
             } else {
                 format!(
@@ -757,31 +746,40 @@ pub(super) fn op_csp_doc_report_only_check(
                     BASE64.encode(algo.digest(&body_bytes))
                 )
             };
-            posts.push(serde_json::json!({
-                "endpoint": ep_url,
-                "docUrl": doc_url_str,
-                "subresourceUrl": sub_url,
-                "hash": hash_str,
-            }));
+            posts.push(ReportHashPost {
+                endpoint: ep_url,
+                doc_url: doc_url_str.clone(),
+                subresource_url: v.url.clone(),
+                hash: hash_str,
+            });
         }
-        if posts.is_empty() {
-            return String::new();
-        }
-        return serde_json::Value::Array(posts).to_string();
+        return if posts.is_empty() {
+            CspDocRoReply::Empty
+        } else {
+            CspDocRoReply::ReportHashPosts(posts)
+        };
     }
     if kind == "__doc_server_timing__" {
         let raw = gs.csp.borrow().server_timing().to_string();
         if raw.trim().is_empty() {
-            return String::new();
+            return CspDocRoReply::Empty;
         }
-        return parse_server_timing_json(&raw);
+        let entries = parse_server_timing_entries(&raw);
+        return if entries.is_empty() {
+            CspDocRoReply::Empty
+        } else {
+            CspDocRoReply::ServerTiming(entries)
+        };
     }
+    let DocRoTargetInput::Str(target_url) = target_input else {
+        return CspDocRoReply::Empty;
+    };
     let (csp_ro, reporting_endpoints, report_to) = gs.csp_report_only_headers.borrow().clone();
     if csp_ro.trim().is_empty() {
-        return String::new();
+        return CspDocRoReply::Empty;
     }
     let Ok(target) = Url::parse(&target_url) else {
-        return String::new();
+        return CspDocRoReply::Empty;
     };
     let doc_url_str = gs.document.url();
     let doc_url = Url::parse(&doc_url_str).ok();
@@ -789,31 +787,35 @@ pub(super) fn op_csp_doc_report_only_check(
     csp.add_header_value(&csp_ro);
     let violations = csp.check_policy_violations(doc_url.as_ref(), &kind, &target);
     if violations.is_empty() {
-        return String::new();
+        return CspDocRoReply::Empty;
     }
-    let items: Vec<serde_json::Value> = violations
+    let items = violations
         .into_iter()
-        .map(|v| {
-            serde_json::json!({
-                "effectiveDirective": v.effective_directive,
-                "violatedDirective": v.violated_directive,
-                "originalPolicy": v.original_policy,
-                "reportTo": v.report_to.unwrap_or_default(),
-                "reportUris": v.report_uris,
-            })
+        .map(|v| CspPolicyViolationItem {
+            effective_directive: v.effective_directive,
+            violated_directive: v.violated_directive,
+            original_policy: v.original_policy,
+            blocked_uri: None,
+            sample: None,
+            url_hash: None,
+            eval_hash: None,
+            source_file: None,
+            line_number: None,
+            column_number: None,
+            report_to: v.report_to.unwrap_or_default(),
+            report_uris: v.report_uris,
         })
         .collect();
-    serde_json::json!({
-        "docUrl": doc_url_str,
-        "reportingEndpoints": reporting_endpoints,
-        "reportTo": report_to,
-        "violations": items,
-    })
-    .to_string()
+    CspDocRoReply::DocRoViolations {
+        doc_url: doc_url_str,
+        reporting_endpoints,
+        report_to,
+        violations: items,
+    }
 }
 
-fn parse_server_timing_json(raw: &str) -> String {
-    let mut entries: Vec<serde_json::Value> = Vec::new();
+fn parse_server_timing_entries(raw: &str) -> Vec<ServerTimingEntry> {
+    let mut entries: Vec<ServerTimingEntry> = Vec::new();
     let bytes = raw.as_bytes();
     let mut i = 0usize;
     let len = bytes.len();
@@ -905,70 +907,14 @@ fn parse_server_timing_json(raw: &str) -> String {
             }
         }
         if !name.is_empty() {
-            entries.push(serde_json::json!({
-                "name": name,
-                "duration": duration,
-                "description": description,
-            }));
+            entries.push(ServerTimingEntry {
+                name: name.to_string(),
+                duration,
+                description,
+            });
         }
     }
-    if entries.is_empty() {
-        String::new()
-    } else {
-        serde_json::Value::Array(entries).to_string()
-    }
-}
-
-fn resolve_frame_report_to_endpoint(
-    ep_name: &str,
-    reporting_endpoints: &str,
-    report_to_hdr: &str,
-    base_url: Option<&Url>,
-) -> Option<String> {
-    if ep_name.is_empty() {
-        return None;
-    }
-    let resolve = |raw: &str| -> Option<String> {
-        let u = Url::parse(raw)
-            .ok()
-            .or_else(|| base_url.and_then(|b| b.join(raw).ok()))?;
-        matches!(u.scheme(), "http" | "https").then(|| u.to_string())
-    };
-    for part in reporting_endpoints.split(',') {
-        if let Some((k, rest)) = part.trim().split_once('=') {
-            if k.trim() == ep_name {
-                if let Some(after_q) = rest.trim().strip_prefix('"') {
-                    if let Some(end_q) = after_q.find('"') {
-                        if let Some(u) = resolve(&after_q[..end_q]) {
-                            return Some(u);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if !report_to_hdr.trim().is_empty() {
-        let wrapped = format!("[{report_to_hdr}]");
-        if let Ok(serde_json::Value::Array(groups)) = serde_json::from_str(&wrapped) {
-            for grp in groups {
-                if grp.get("group").and_then(|v| v.as_str()) != Some(ep_name) {
-                    continue;
-                }
-                if let Some(url_s) = grp
-                    .get("endpoints")
-                    .and_then(|v| v.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|e| e.get("url"))
-                    .and_then(|v| v.as_str())
-                {
-                    if let Some(u) = resolve(url_s) {
-                        return Some(u);
-                    }
-                }
-            }
-        }
-    }
-    None
+    entries
 }
 
 /// Deliver `frame-ancestors` CSP reports asynchronously WITHOUT parent cookies
@@ -991,68 +937,15 @@ fn deliver_frame_ancestors_reports(
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
-    let doc_uri = frame_url
-        .map(strip_url_for_report)
-        .unwrap_or_else(|| frame_url_str.to_string());
-    let mut posts: Vec<(String, &'static str, String)> = Vec::new();
-    for v in violations {
-        if let Some(ep_name) = v.report_to.as_deref().filter(|s| !s.is_empty()) {
-            if let Some(ep_url) = resolve_frame_report_to_endpoint(
-                ep_name,
-                reporting_endpoints,
-                report_to_hdr,
-                frame_url,
-            ) {
-                let payload = serde_json::json!([{
-                    "age": 0,
-                    "type": "csp-violation",
-                    "url": doc_uri,
-                    "user_agent": "",
-                    "body": {
-                        "documentURL": doc_uri,
-                        "referrer": "",
-                        "blockedURL": doc_uri,
-                        "effectiveDirective": "frame-ancestors",
-                        "originalPolicy": v.original_policy,
-                        "sourceFile": serde_json::Value::Null,
-                        "sample": "",
-                        "disposition": disposition,
-                        "statusCode": status_code,
-                        "lineNumber": serde_json::Value::Null,
-                        "columnNumber": serde_json::Value::Null,
-                    }
-                }])
-                .to_string();
-                posts.push((ep_url, "application/reports+json", payload));
-                continue;
-            }
-        }
-        if v.report_uris.is_empty() {
-            continue;
-        }
-        let payload = serde_json::json!({
-            "csp-report": {
-                "document-uri": doc_uri,
-                "referrer": "",
-                "violated-directive": "frame-ancestors",
-                "effective-directive": "frame-ancestors",
-                "original-policy": v.original_policy,
-                "disposition": disposition,
-                "blocked-uri": doc_uri,
-                "status-code": status_code,
-                "script-sample": "",
-            }
-        })
-        .to_string();
-        for raw in &v.report_uris {
-            let resolved = Url::parse(raw)
-                .ok()
-                .or_else(|| frame_url.and_then(|b| b.join(raw).ok()));
-            if let Some(u) = resolved.filter(|u| matches!(u.scheme(), "http" | "https")) {
-                posts.push((u.to_string(), "application/csp-report", payload.clone()));
-            }
-        }
-    }
+    let posts = build_frame_ancestors_report_posts(
+        frame_url,
+        frame_url_str,
+        status_code,
+        disposition,
+        reporting_endpoints,
+        report_to_hdr,
+        violations,
+    );
     let origin_hdr = frame_url
         .filter(|u| matches!(u.scheme(), "http" | "https"))
         .map(|u| u.origin().ascii_serialization())
@@ -1107,7 +1000,7 @@ pub(super) fn op_csp_report_frame_ancestors(
     #[string] reporting_endpoints: String,
     #[string] report_to_hdr: String,
     status_code: u32,
-    #[string] ancestors_json: String,
+    #[from_v8] ancestors: Vec<String>,
 ) {
     let status = (status_code & 0xFFFF) as u16;
     if !frame_url.is_empty()
@@ -1125,7 +1018,6 @@ pub(super) fn op_csp_report_frame_ancestors(
         return;
     }
     let frame_u = Url::parse(&frame_url).ok();
-    let ancestors: Vec<String> = serde_json::from_str(&ancestors_json).unwrap_or_default();
     let mut csp_ro = CspPolicyList::default();
     csp_ro.add_header_value(&csp_ro_header);
     let violations = csp_ro.check_frame_ancestors_violations(frame_u.as_ref(), &ancestors);
@@ -1152,10 +1044,9 @@ pub(super) fn op_csp_allows_framing(
     #[string] csp_header: String,
     #[string] xfo_header: String,
     #[string] frame_url: String,
-    #[string] ancestors_json: String,
+    #[from_v8] ancestors: Vec<String>,
 ) -> bool {
     let frame_u = Url::parse(&frame_url).ok();
-    let ancestors: Vec<String> = serde_json::from_str(&ancestors_json).unwrap_or_default();
     let meta = state
         .borrow::<SharedState>()
         .borrow()
@@ -1203,25 +1094,24 @@ async fn op_csp_fetch_url_body(
     url: String,
     csp_kind: String,
     credentials: String,
-    headers_json: String,
+    extra_headers: HashMap<String, String>,
     origin: String,
     referrer_pack: String,
-) -> Result<String, String> {
-    let fail_json = |csp_blocked: bool, status: u16, err: &str, final_url: &str| {
-        Ok(serde_json::json!({
-            "ok": false,
-            "cspBlocked": csp_blocked,
-            "status": status,
-            "url": final_url,
-            "contentType": "",
-            "bodyBase64": "",
-            "headers": {},
-            "error": err,
+) -> Result<CspFetchReply, String> {
+    let fail_reply = |csp_blocked: bool, status: u16, err: &str, final_url: &str| {
+        Ok(CspFetchReply {
+            ok: false,
+            csp_blocked,
+            status,
+            url: final_url.to_string(),
+            content_type: String::new(),
+            body_base64: String::new(),
+            headers: HashMap::new(),
+            error: err.to_string(),
         })
-        .to_string())
     };
     let Ok(mut current_url) = Url::parse(&url) else {
-        return fail_json(false, 0, "Invalid URL", &url);
+        return fail_reply(false, 0, "Invalid URL", &url);
     };
     let (doc_url_str, doc_referrer, http_client, proxy_url, cookie_jar, blocked_urls) = {
         let st = state.borrow();
@@ -1241,7 +1131,7 @@ async fn op_csp_fetch_url_body(
                     .borrow_mut()
                     .check_url_and_record(ctx, &csp_kind, &current_url, None, false);
             if !allowed {
-                return fail_json(
+                return fail_reply(
                     true,
                     0,
                     "Blocked by Content Security Policy",
@@ -1269,8 +1159,6 @@ async fn op_csp_fetch_url_body(
     let mut ref_segs = referrer_pack.split('\0');
     let ref_policy = ref_segs.next().unwrap_or("").to_string();
     let ref_init = ref_segs.next().unwrap_or("about:client").to_string();
-    let extra_headers: HashMap<String, String> =
-        serde_json::from_str(&headers_json).unwrap_or_default();
 
     let mut effective_origin = page_origin.clone();
     let mut cors_tainted = effective_origin == "null"
@@ -1283,13 +1171,13 @@ async fn op_csp_fetch_url_body(
                 .iter()
                 .any(|pat| diting_net::url_pattern_matches(pat, current_url.as_str()))
         {
-            return fail_json(false, 0, "Request URL blocked", current_url.as_str());
+            return fail_reply(false, 0, "Request URL blocked", current_url.as_str());
         }
         let client = match &http_client {
             Some(hc) => hc.request_client(current_url.as_str()).await,
             None => match select_request_client(current_url.as_str(), proxy_url.as_deref()).await {
                 Ok(c) => c,
-                Err(e) => return fail_json(false, 0, &e, current_url.as_str()),
+                Err(e) => return fail_reply(false, 0, &e, current_url.as_str()),
             },
         };
         let mut req = client.get(current_url.as_str());
@@ -1330,7 +1218,7 @@ async fn op_csp_fetch_url_body(
         let resp = match req.send().await {
             Ok(r) => r,
             Err(e) => {
-                return fail_json(
+                return fail_reply(
                     false,
                     0,
                     &format!("Network error: {e}"),
@@ -1346,13 +1234,13 @@ async fn op_csp_fetch_url_body(
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             if let Some(loc) = resp_headers.get("location").filter(|s| !s.is_empty()) {
                 if cors_tainted && !cors_response_allows(creds, &effective_origin, &acao, &acac) {
-                    return fail_json(false, 0, "CORS error on redirect", current_url.as_str());
+                    return fail_reply(false, 0, "CORS error on redirect", current_url.as_str());
                 }
                 let Ok(next_url) = current_url.join(loc) else {
-                    return fail_json(false, 0, "Invalid redirect Location", current_url.as_str());
+                    return fail_reply(false, 0, "Invalid redirect Location", current_url.as_str());
                 };
                 if !next_url.username().is_empty() || next_url.password().is_some() {
-                    return fail_json(
+                    return fail_reply(
                         false,
                         0,
                         "CORS redirect contains credentials",
@@ -1375,7 +1263,7 @@ async fn op_csp_fetch_url_body(
                         }
                     };
                     if !allowed {
-                        return fail_json(
+                        return fail_reply(
                             true,
                             0,
                             "Redirect blocked by Content Security Policy",
@@ -1396,7 +1284,7 @@ async fn op_csp_fetch_url_body(
         }
 
         if cors_tainted && !cors_response_allows(creds, &effective_origin, &acao, &acac) {
-            return fail_json(false, 0, "CORS error", current_url.as_str());
+            return fail_reply(false, 0, "CORS error", current_url.as_str());
         }
         let ct = resp_headers
             .get("content-type")
@@ -1405,7 +1293,7 @@ async fn op_csp_fetch_url_body(
         let bytes = match resp.bytes().await {
             Ok(b) => b.to_vec(),
             Err(e) => {
-                return fail_json(
+                return fail_reply(
                     false,
                     status,
                     &format!("Body read error: {e}"),
@@ -1413,19 +1301,18 @@ async fn op_csp_fetch_url_body(
                 )
             }
         };
-        return Ok(serde_json::json!({
-            "ok": (200..=299).contains(&status),
-            "cspBlocked": false,
-            "status": status,
-            "url": current_url.as_str(),
-            "contentType": ct,
-            "bodyBase64": BASE64.encode(&bytes),
-            "headers": resp_headers,
-            "error": "",
-        })
-        .to_string());
+        return Ok(CspFetchReply {
+            ok: (200..=299).contains(&status),
+            csp_blocked: false,
+            status,
+            url: current_url.to_string(),
+            content_type: ct,
+            body_base64: BASE64.encode(&bytes),
+            headers: resp_headers,
+            error: String::new(),
+        });
     }
-    fail_json(false, 0, "Too many redirects", current_url.as_str())
+    fail_reply(false, 0, "Too many redirects", current_url.as_str())
 }
 
 fn op_csp_fetch_url_impl(info: *const v8::FunctionCallbackInfo) -> usize {
@@ -1440,7 +1327,7 @@ fn op_csp_fetch_url_impl(info: *const v8::FunctionCallbackInfo) -> usize {
     let url = to_string(&mut scope, &args.get(1));
     let csp_kind = to_string(&mut scope, &args.get(2));
     let credentials = to_string(&mut scope, &args.get(3));
-    let headers_json = to_string(&mut scope, &args.get(4));
+    let extra_headers = v8_val_to_string_map(&mut scope, args.get(4));
     let origin = to_string(&mut scope, &args.get(5));
     let referrer_pack = to_string(&mut scope, &args.get(6));
     let opctx = unsafe {
@@ -1453,13 +1340,13 @@ fn op_csp_fetch_url_impl(info: *const v8::FunctionCallbackInfo) -> usize {
             url,
             csp_kind,
             credentials,
-            headers_json,
+            extra_headers,
             origin,
             referrer_pack,
         )
         .await
     };
-    spawn_async_op(isolate, promise_id, fut);
+    spawn_async_op_v8(isolate, promise_id, fut);
     0
 }
 

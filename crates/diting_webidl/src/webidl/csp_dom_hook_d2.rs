@@ -514,17 +514,8 @@ fn check_style_attr_on_el(
                 }
                 let ser_csp = prop_fn(scope, ops, "op_csp_get_serialized")
                     .and_then(|f| f.call(scope, ops.into(), &[]))
-                    .map(|v| val_or_empty_str(scope, v))
-                    .map(|raw| {
-                        let t = raw.trim();
-                        if t.is_empty() {
-                            String::new()
-                        } else if let Some(obj) = parse_json_obj(scope, t) {
-                            truthy_str(scope, obj, "csp").trim().to_string()
-                        } else {
-                            t.to_string()
-                        }
-                    })
+                    .and_then(as_obj)
+                    .map(|obj| truthy_str(scope, obj, "csp").trim().to_string())
                     .unwrap_or_default();
                 if !mc.is_empty() && ser_csp == mc {
                     set_prop_bool(scope, el, "_ditingStyleAttrChecked", true);

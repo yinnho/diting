@@ -63,27 +63,14 @@ fn check_policy_and_emit(
     let bv = v8_str(scope, req.base_arg);
     let kv = v8_str(scope, req.kind);
     let tv = v8_str(scope, req.target_arg);
-    let Some(raw_s) = call_method(
+    if let Some(list) = call_method(
         scope,
         ops,
         "op_csp_check_policy",
         &[pv.into(), bv.into(), kv.into(), tv.into()],
     )
-    .filter(|v| v.boolean_value(scope))
-    .and_then(|v| v.to_string(scope)) else {
-        return false;
-    };
-    let list_opt = {
-        v8::tc_scope!(let tc, scope);
-        let parsed = v8::json::parse(tc, raw_s).and_then(as_arr);
-        if tc.has_caught() {
-            tc.reset();
-            None
-        } else {
-            parsed
-        }
-    };
-    if let Some(list) = list_opt {
+    .and_then(as_arr)
+    {
         if list.length() > 0 {
             emit_violations(
                 scope,
@@ -616,22 +603,10 @@ webidl_cb!(fn cb_fetch_probe_ok(scope, global, args) {
     let orig_err = pack
         .get_index(scope, 2)
         .unwrap_or_else(|| v8::undefined(scope).into());
-    if let Some(raw_s) = args.get(0).to_string(scope) {
-        let info_opt = {
-            v8::tc_scope!(let tc, scope);
-            let p = v8::json::parse(tc, raw_s).and_then(as_obj);
-            if tc.has_caught() {
-                tc.reset();
-                None
-            } else {
-                p
-            }
-        };
-        if let Some(info) = info_opt {
-            if let Some(url) = str_prop_nonempty(scope, info, "url") {
-                if url != req_url {
-                    let _ = invoke_fetch_csp_check(scope, global, ctx_opt, &url, &req_url);
-                }
+    if let Some(info) = as_obj(args.get(0)) {
+        if let Some(url) = str_prop_nonempty(scope, info, "url") {
+            if url != req_url {
+                let _ = invoke_fetch_csp_check(scope, global, ctx_opt, &url, &req_url);
             }
         }
     }
@@ -664,7 +639,7 @@ webidl_cb!(fn cb_fetch_redirect_err(scope, global, args, mut rv) {
                     let uv = v8_str(scope, &req_url);
                     let empty = v8_str(scope, "");
                     let cred = v8_str(scope, "same-origin");
-                    let hdr = v8_str(scope, "{}");
+                    let hdr = v8::Object::new(scope);
                     let worig = v8_str(scope, &worker_origin);
                     let ref_v = v8_str(scope, "\0about:client");
                     if let Some(res) = op_fn.call(

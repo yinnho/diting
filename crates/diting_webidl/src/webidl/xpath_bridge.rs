@@ -522,8 +522,7 @@ pub(crate) fn resolve_map<'s>(
     let ops_k = istr(scope, b"_OPS");
     let ops = as_obj(global.get(scope, ops_k.into())?)?;
     let src_js: Local<v8::Value> = v8::String::new(scope, src).unwrap().into();
-    let raw_s = call_method(scope, ops, "op_xpath_prefixes", &[src_js])?.to_string(scope)?;
-    let scanned = as_obj(v8::json::parse(scope, raw_s)?)?;
+    let scanned = as_obj(call_method(scope, ops, "op_xpath_prefixes", &[src_js])?)?;
     let err_k = istr(scope, b"err");
     if scanned
         .get(scope, err_k.into())
@@ -628,7 +627,6 @@ pub(crate) fn run_native<'s>(
     resolver: Option<Local<'_, v8::Value>>,
 ) -> Option<Local<'s, v8::Value>> {
     let map = resolve_map(scope, src, resolver, pre)?;
-    let map_json = v8::json::stringify(scope, map.into())?;
 
     let raw_nid = crate::dom_wrapper::dom_node_nid_val(scope, node);
     let (cnid, aname): (Local<v8::Value>, String) = if !raw_nid.is_null_or_undefined() {
@@ -669,14 +667,12 @@ pub(crate) fn run_native<'s>(
     let ops = as_obj(global.get(scope, ops_k.into())?)?;
     let src_js: Local<v8::Value> = v8::String::new(scope, src).unwrap().into();
     let aname_js: Local<v8::Value> = v8::String::new(scope, &aname).unwrap().into();
-    let raw_s = call_method(
+    let parsed = as_obj(call_method(
         scope,
         ops,
         "op_xpath_eval",
-        &[src_js, cnid, map_json.into(), aname_js],
-    )?
-    .to_string(scope)?;
-    let parsed = as_obj(v8::json::parse(scope, raw_s)?)?;
+        &[src_js, cnid, map.into(), aname_js],
+    )?)?;
     let err_k = istr(scope, b"err");
     if let Some(ev) = parsed
         .get(scope, err_k.into())
@@ -698,16 +694,7 @@ pub(crate) fn run_native<'s>(
     let out = match kind.as_str() {
         "number" => {
             let v = ok.get(scope, vk.into())?;
-            let n = if v.is_string() {
-                match v.to_rust_string_lossy(scope).as_str() {
-                    "#NaN" => f64::NAN,
-                    "#Infinity" => f64::INFINITY,
-                    _ => f64::NEG_INFINITY,
-                }
-            } else {
-                v.number_value(scope).unwrap_or(f64::NAN)
-            };
-            XPathOut::Number(n)
+            XPathOut::Number(v.number_value(scope).unwrap_or(f64::NAN))
         }
         "string" => XPathOut::String(
             ok.get(scope, vk.into())

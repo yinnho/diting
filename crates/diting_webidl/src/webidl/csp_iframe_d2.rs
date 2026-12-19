@@ -18,8 +18,8 @@ use v8::{Local, Name, PropertyAttribute};
 use super::dom_hook::{copy_str_fields, num_or_default, send_iframe_net_report};
 use super::fetch_hook::{
     cb_eval_iframe_csp_action, def_hidden_rw, dispatch_simple_event, elem_attr_str,
-    eval_iframe_csp_action, extract_raw_meta_csp, is_http_url, mk_rt_fn, nonce_of, parse_json_obj,
-    qsa_objs, resolve_url_str, truthy_str,
+    eval_iframe_csp_action, extract_raw_meta_csp, is_http_url, mk_rt_fn, nonce_of, qsa_objs,
+    resolve_url_str, truthy_str,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -820,24 +820,17 @@ fn setup_iframe_csp_on_srcdoc<'s>(
             if rt.is_empty() {
                 rt = truthy_str(tc, pc, "rt");
             }
-        } else if let Some(top_raw) = prop_fn(tc, ops, "op_csp_get_serialized")
+        } else if let Some(to) = prop_fn(tc, ops, "op_csp_get_serialized")
             .and_then(|f| f.call(tc, ops.into(), &[]))
-            .filter(|v| v.boolean_value(tc))
-            .and_then(|v| v.to_string(tc))
-            .map(|s| s.to_rust_string_lossy(tc))
-            .filter(|s| !s.is_empty())
+            .and_then(as_obj)
         {
-            if let Some(to) = parse_json_obj(tc, &top_raw) {
-                join_comma(&mut csp, &truthy_str(tc, to, "csp"));
-                join_comma(&mut csp_ro, &truthy_str(tc, to, "cspRo"));
-                if ep.is_empty() {
-                    ep = truthy_str(tc, to, "ep");
-                }
-                if rt.is_empty() {
-                    rt = truthy_str(tc, to, "rt");
-                }
-            } else {
-                join_comma(&mut csp, &top_raw);
+            join_comma(&mut csp, &truthy_str(tc, to, "csp"));
+            join_comma(&mut csp_ro, &truthy_str(tc, to, "cspRo"));
+            if ep.is_empty() {
+                ep = truthy_str(tc, to, "ep");
+            }
+            if rt.is_empty() {
+                rt = truthy_str(tc, to, "rt");
             }
         }
         let active_req = truthy_str(tc, el, "__diting_activeRequiredCsp");

@@ -189,11 +189,7 @@ mod tests {
         let mut q = SettleQueue::new();
         d.spawn(AfterTicks {
             ticks: 2,
-            triplet: Triplet {
-                promise_id: 1,
-                ok: true,
-                payload: "x".into(),
-            },
+            triplet: Triplet::new(1, true, "x".into()),
         });
 
         assert_eq!(d.drive(&mut q), 0, "first pass: one tick short");
@@ -221,19 +217,11 @@ mod tests {
         let mut q = SettleQueue::new();
         d.spawn(AfterTicks {
             ticks: 3,
-            triplet: Triplet {
-                promise_id: 20,
-                ok: true,
-                payload: "slow".into(),
-            },
+            triplet: Triplet::new(20, true, "slow".into()),
         });
         d.spawn(AfterTicks {
             ticks: 1,
-            triplet: Triplet {
-                promise_id: 10,
-                ok: true,
-                payload: "fast".into(),
-            },
+            triplet: Triplet::new(10, true, "fast".into()),
         });
 
         d.drive(&mut q);

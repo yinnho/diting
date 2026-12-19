@@ -381,17 +381,7 @@ webidl_cb!(
                 if let Some(realm) = reg.borrow_mut().realms.get_mut(&realm_id) {
                     realm.in_flight.remove(&(req_url.clone(), mod_type));
                 }
-                let raw_s = args.get(0).to_rust_string_lossy(scope);
-                let parsed_obj = {
-                    v8::tc_scope!(let tc, scope);
-                    let sv = v8_str(tc, &raw_s);
-                    let p = v8::json::parse(tc, sv).and_then(as_obj);
-                    if tc.has_caught() {
-                        tc.reset();
-                    }
-                    p
-                };
-                let Some(res) = parsed_obj else {
+                let Some(res) = as_obj(args.get(0)) else {
                     let msg = v8_str(scope, &format!("Failed to fetch module script: {req_url}"));
                     scope.throw_exception(v8::Exception::type_error(scope, msg));
                     return;

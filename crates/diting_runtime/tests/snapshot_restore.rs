@@ -59,11 +59,7 @@ fn dormant_shell_restores_and_drives() {
         .parse()
         .unwrap();
     assert_eq!(id, 0, "the baked id counter restarts where it was baked");
-    vm.settle(Triplet {
-        promise_id: id,
-        ok: true,
-        payload: "restored".into(),
-    });
+    vm.settle(Triplet::new(id, true, "restored".into()));
     assert!(vm.poll().unwrap());
     assert_eq!(
         vm.eval_string("globalThis.__diting_lastResolved").unwrap(),
@@ -133,11 +129,7 @@ fn one_blob_powers_two_independent_vms() {
     assert_eq!(idb, 0);
 
     // Diverge them: settle only in a; b's promise must stay pending.
-    a.settle(Triplet {
-        promise_id: ida,
-        ok: true,
-        payload: "mine".into(),
-    });
+    a.settle(Triplet::new(ida, true, "mine".into()));
     assert!(a.poll().unwrap());
     b.poll().unwrap(); // drives nothing — b's queue is empty
     assert_eq!(

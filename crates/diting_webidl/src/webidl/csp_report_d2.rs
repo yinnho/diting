@@ -624,19 +624,12 @@ fn flush_csp_violations_inner(
         }
         return;
     };
-    let raw_s = raw_v.to_rust_string_lossy(tc);
-    if raw_s.is_empty() {
-        return;
-    }
-    let Some(parsed) = v8::String::new(tc, &raw_s)
-        .and_then(|s| v8::json::parse(tc, s))
-        .and_then(as_arr)
-    else {
-        if tc.has_caught() {
-            tc.reset();
-        }
+    let Some(parsed) = as_arr(raw_v) else {
         return;
     };
+    if parsed.length() == 0 {
+        return;
+    }
     let spv_target = target_override
         .or(next_tgt)
         .or_else(|| prop_obj(tc, global, "document"))
@@ -1161,6 +1154,8 @@ webidl_cb!(fn cb_csp_load_iframe_src(scope, global, args) {
         if let Some(el) = as_obj(el_val) {
             if let Some(ser) = prop_obj(scope, global, "_OPS")
                 .and_then(|ops| call_method(scope, ops, "op_csp_get_serialized", &[]))
+                .and_then(as_obj)
+                .and_then(|obj| get_prop(scope, obj, "csp"))
                 .filter(|v| v.is_string() && !v.to_rust_string_lossy(scope).is_empty())
             {
                 let k = v8_str(scope, "__diting_inheritedCsp");

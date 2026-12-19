@@ -339,13 +339,9 @@ fn finish_post_response<'s>(
         set_prop_str(scope, req, "url", &fin_url);
         set_prop_str(scope, req, "integrity", &integrity);
         set_prop_bool(scope, req, "isCorsOrSameOrigin", !is_opaque);
-        if let Some(req_json) = v8::json::stringify(scope, req.into()) {
-            if let Some(sri_err) =
-                call_policy_op(scope, ops, req_json.into(), "__sri_check_response__")
-            {
-                if let Some(bj) = blocked_resp_json(scope, &sri_err) {
-                    return bj;
-                }
+        if let Some(sri_err) = call_policy_op(scope, ops, req.into(), "__sri_check_response__") {
+            if let Some(bj) = blocked_resp_json(scope, &sri_err) {
+                return bj;
             }
         }
     }
@@ -403,48 +399,41 @@ fn finish_post_response<'s>(
                 set_prop_str(scope, req, "bodyBase64", &b64_v);
                 set_prop_str(scope, req, "body", &body_v);
                 set_prop_bool(scope, req, "isOpaque", is_opaque);
-                if let Some(req_json) = v8::json::stringify(scope, req.into()) {
-                    let k = v8_str(scope, "__doc_report_hash__");
-                    if let Some(rh_raw) = ro_fn
-                        .call(scope, ops.into(), &[k.into(), req_json.into()])
-                        .filter(|v| v.boolean_value(scope))
-                        .and_then(|v| v.to_string(scope))
-                        .map(|s| s.to_rust_string_lossy(scope))
-                    {
-                        v8::tc_scope!(let tc, scope);
-                        let rv_s = v8_str(tc, &rh_raw);
-                        if let Some(posts) = v8::json::parse(tc, rv_s).and_then(as_arr) {
-                            let ua = prop_obj(tc, global, "navigator")
-                                .map(|n| truthy_str(tc, n, "userAgent"))
-                                .unwrap_or_default();
-                            for i in 0..posts.length() {
-                                let Some(item) = idx_obj(tc, posts, i) else {
-                                    continue;
-                                };
-                                let ep = truthy_str(tc, item, "endpoint");
-                                let du = truthy_str(tc, item, "docUrl");
-                                let body = v8::Object::new(tc);
-                                set_prop_str(tc, body, "documentURL", &du);
-                                let sub_u = truthy_str(tc, item, "subresourceUrl");
-                                let hash_s = truthy_str(tc, item, "hash");
-                                set_prop_str(tc, body, "subresourceURL", &sub_u);
-                                set_prop_str(tc, body, "hash", &hash_s);
-                                set_prop_str(tc, body, "type", "subresource");
-                                set_prop_str(tc, body, "destination", "script");
-                                let entry = v8::Object::new(tc);
-                                set_prop_i32(tc, entry, "age", 0);
-                                set_prop_str(tc, entry, "type", "csp-hash");
-                                set_prop_str(tc, entry, "url", &du);
-                                set_prop_str(tc, entry, "user_agent", &ua);
-                                set_prop(tc, entry, "body", body.into());
-                                let arr = v8::Array::new(tc, 1);
-                                arr.set_index(tc, 0, entry.into());
-                                post_json_report(tc, global, &ep, arr.into());
-                            }
-                        }
-                        if tc.has_caught() {
-                            tc.reset();
-                        }
+                let k = v8_str(scope, "__doc_report_hash__");
+                if let Some(posts) = ro_fn
+                    .call(scope, ops.into(), &[k.into(), req.into()])
+                    .and_then(as_arr)
+                {
+                    v8::tc_scope!(let tc, scope);
+                    let ua = prop_obj(tc, global, "navigator")
+                        .map(|n| truthy_str(tc, n, "userAgent"))
+                        .unwrap_or_default();
+                    for i in 0..posts.length() {
+                        let Some(item) = idx_obj(tc, posts, i) else {
+                            continue;
+                        };
+                        let ep = truthy_str(tc, item, "endpoint");
+                        let du = truthy_str(tc, item, "docUrl");
+                        let body = v8::Object::new(tc);
+                        set_prop_str(tc, body, "documentURL", &du);
+                        let sub_u = truthy_str(tc, item, "subresourceUrl");
+                        let hash_s = truthy_str(tc, item, "hash");
+                        set_prop_str(tc, body, "subresourceURL", &sub_u);
+                        set_prop_str(tc, body, "hash", &hash_s);
+                        set_prop_str(tc, body, "type", "subresource");
+                        set_prop_str(tc, body, "destination", "script");
+                        let entry = v8::Object::new(tc);
+                        set_prop_i32(tc, entry, "age", 0);
+                        set_prop_str(tc, entry, "type", "csp-hash");
+                        set_prop_str(tc, entry, "url", &du);
+                        set_prop_str(tc, entry, "user_agent", &ua);
+                        set_prop(tc, entry, "body", body.into());
+                        let arr = v8::Array::new(tc, 1);
+                        arr.set_index(tc, 0, entry.into());
+                        post_json_report(tc, global, &ep, arr.into());
+                    }
+                    if tc.has_caught() {
+                        tc.reset();
                     }
                 }
             }

@@ -198,11 +198,11 @@ fn page_origin_str(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Objec
         .unwrap_or_default()
 }
 
-fn iframe_ancestor_origins_json(
-    scope: &mut v8::PinScope<'_, '_>,
+fn iframe_ancestor_origins<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
-) -> String {
+) -> Local<'s, v8::Array> {
     let mut origins: Vec<String> = Vec::new();
     let mut cur_win = prop_obj(scope, el, "_parentWin");
     for _ in 0..32 {
@@ -228,9 +228,7 @@ fn iframe_ancestor_origins_json(
         let ov = v8_str(scope, orig);
         arr.set_index(scope, idx as u32, ov.into());
     }
-    v8::json::stringify(scope, arr.into())
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_else(|| "[]".to_string())
+    arr
 }
 
 fn wrap_text_plain_as_html(raw: &str) -> String {
@@ -843,18 +841,17 @@ webidl_cb!(pub(super) fn cb_iframe_fetch_ok(scope, global, args) {
             }
         }
         if !csp_hdr.is_empty() || !xfo_hdr.is_empty() {
-            let anc_json = iframe_ancestor_origins_json(scope, global, el);
+            let anc_arr = iframe_ancestor_origins(scope, global, el);
             let allowed = prop_obj(scope, global, "_OPS")
                 .and_then(|ops| {
                     let c_v = v8_str(scope, &csp_hdr);
                     let x_v = v8_str(scope, &xfo_hdr);
                     let u_v = v8_str(scope, &fin_url);
-                    let a_v = v8_str(scope, &anc_json);
                     call_method(
                         scope,
                         ops,
                         "op_csp_allows_framing",
-                        &[c_v.into(), x_v.into(), u_v.into(), a_v.into()],
+                        &[c_v.into(), x_v.into(), u_v.into(), anc_arr.into()],
                     )
                 })
                 .is_none_or(|v| v.boolean_value(scope));
