@@ -116,41 +116,72 @@ pub fn parse_easing_token(tok: &str) -> Option<Easing> {
     }
 }
 
-/// `transition` shorthand: `<property> <duration> <easing> <delay> <behavior>`
-/// in any order, times by position (first time = duration >= 0, second = delay
-/// which may be negative). `transition-property: none` disables the entry
-/// (returns None). Comma lists collapse to the first entry.
-pub(crate) fn parse_transition_shorthand(v: &str) -> Option<TransitionSpec> {
-    let mut duration: Option<f32> = None;
-    let mut delay = 0.0f32;
-    let mut delay_set = false;
-    let mut easing: Option<Easing> = None;
-    let mut property: Option<String> = None;
-    let mut behavior_allow_discrete = false;
-    let first_entry = crate::split_top_level_commas(v)
-        .into_iter()
-        .next()
-        .unwrap_or_default();
-    for tok in paren_aware_tokens(&first_entry) {
-        let low = tok.to_ascii_lowercase();
+/// Shared duration / delay / easing accumulator for the first comma entry of
+/// both `transition` and `animation` shorthands.
+#[derive(Default)]
+pub(crate) struct TimedShorthand {
+    duration: Option<f32>,
+    delay: f32,
+    delay_set: bool,
+    easing: Option<Easing>,
+}
+
+impl TimedShorthand {
+    pub(crate) fn first_entry_tokens(v: &str) -> Vec<String> {
+        let first_entry = crate::split_top_level_commas(v)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        paren_aware_tokens(&first_entry)
+    }
+
+    /// Try to consume `tok` (with pre-lowercased `low`) as a time or easing
+    /// token. Returns `Err(())` when a negative duration invalidates the rule.
+    pub(crate) fn try_consume(&mut self, tok: &str, low: &str) -> Result<bool, ()> {
         let secs = low
             .strip_suffix("ms")
             .and_then(|n| n.css_f32().map(|n| n / 1000.0))
             .or_else(|| low.strip_suffix('s').and_then(|n| n.css_f32()));
         if let Some(s) = secs.filter(|s| s.is_finite()) {
-            if duration.is_none() {
+            if self.duration.is_none() {
                 if s < 0.0 {
-                    return None;
+                    return Err(());
                 }
-                duration = Some(s);
-            } else if !delay_set {
-                delay = s;
-                delay_set = true;
+                self.duration = Some(s);
+            } else if !self.delay_set {
+                self.delay = s;
+                self.delay_set = true;
             }
-            continue;
+            return Ok(true);
         }
-        if let Some(e) = parse_easing_token(&tok) {
-            easing = Some(e);
+        if let Some(e) = parse_easing_token(tok) {
+            self.easing = Some(e);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn finish(self) -> (f32, f32, Easing) {
+        (
+            self.duration.unwrap_or(0.0),
+            self.delay,
+            self.easing
+                .unwrap_or(Easing::CubicBezier(0.25, 0.1, 0.25, 1.0)),
+        )
+    }
+}
+
+/// `transition` shorthand: `<property> <duration> <easing> <delay> <behavior>`
+/// in any order, times by position (first time = duration >= 0, second = delay
+/// which may be negative). `transition-property: none` disables the entry
+/// (returns None). Comma lists collapse to the first entry.
+pub(crate) fn parse_transition_shorthand(v: &str) -> Option<TransitionSpec> {
+    let mut timed = TimedShorthand::default();
+    let mut property: Option<String> = None;
+    let mut behavior_allow_discrete = false;
+    for tok in TimedShorthand::first_entry_tokens(v) {
+        let low = tok.to_ascii_lowercase();
+        if timed.try_consume(&tok, &low).ok()? {
             continue;
         }
         if low == "allow-discrete" {
@@ -178,11 +209,12 @@ pub(crate) fn parse_transition_shorthand(v: &str) -> Option<TransitionSpec> {
             }
         }
     }
+    let (duration, delay, easing) = timed.finish();
     Some(TransitionSpec {
         property,
-        duration: duration.unwrap_or(0.0),
+        duration,
         delay,
-        easing: easing.unwrap_or(Easing::CubicBezier(0.25, 0.1, 0.25, 1.0)),
+        easing,
         behavior_allow_discrete,
     })
 }
@@ -421,25 +453,31 @@ pub(crate) fn mul_len(a: Length, s: f32) -> Length {
     }
 }
 
-/// Angle in CSS units: deg (the default suffix real sheets write), rad,
-/// turn, grad. Bare nonzero numbers are invalid CSS (Chrome rejects).
-pub(crate) fn parse_angle_deg(s: &str) -> Option<f32> {
-    let s = s.trim();
-    let (n, scale) = if let Some(n) = s.strip_suffix("deg") {
+/// Angle with explicit CSS unit (`deg`, `rad`, `turn`, `grad`, ASCII
+/// case-insensitive). Rejects unitless values (including bare `"0"`).
+pub(crate) fn parse_angle_unit_deg(s: &str) -> Option<f32> {
+    let t = s.trim().to_ascii_lowercase();
+    let (n, scale) = if let Some(n) = t.strip_suffix("deg") {
         (n, 1.0f32)
-    } else if let Some(n) = s.strip_suffix("rad") {
+    } else if let Some(n) = t.strip_suffix("rad") {
         (n, 180.0 / std::f32::consts::PI)
-    } else if let Some(n) = s.strip_suffix("turn") {
+    } else if let Some(n) = t.strip_suffix("turn") {
         (n, 360.0)
-    } else if let Some(n) = s.strip_suffix("grad") {
-        (n, 0.9)
-    } else if s == "0" {
-        ("0", 1.0)
     } else {
-        return None;
+        let n = t.strip_suffix("grad")?;
+        (n, 0.9)
     };
     let deg = n.trim().css_f32()? * scale;
     deg.is_finite().then_some(deg)
+}
+
+/// Angle in CSS units: deg (the default suffix real sheets write), rad,
+/// turn, grad, or bare `"0"`. Bare nonzero numbers are invalid CSS (Chrome rejects).
+pub(crate) fn parse_angle_deg(s: &str) -> Option<f32> {
+    if s.trim() == "0" {
+        return Some(0.0);
+    }
+    parse_angle_unit_deg(s)
 }
 
 /// `translate: <x> [y [z]]` — CSS Transforms L2 individual property (#140).

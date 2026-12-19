@@ -7,9 +7,15 @@
 //! and `XMLHttpRequest` within a session.
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
+
+use diting_net::cache_policy::{
+    compute_expires_at, has_conditional_request_header, merge_not_modified_headers,
+    parse_response_cache_policy, request_requires_validation, VaryState,
+};
 
 use super::fetch_ops::fetch_ops_preload::header_present;
+pub(crate) use diting_net::cache_policy::get_header_ci as find_header_ci;
 
 const MAX_CACHE_ENTRIES: usize = 256;
 const MAX_CACHE_TOTAL_BYTES: usize = 4 * 1024 * 1024;
@@ -32,47 +38,20 @@ pub(crate) struct HttpCacheEntry {
     pub(crate) content_encoding: String,
     pub(crate) etag: Option<String>,
     pub(crate) last_modified: Option<String>,
-    pub(crate) vary: Option<String>,
-    pub(crate) vary_req_headers: HashMap<String, String>,
-    pub(crate) stored_at: Instant,
-    pub(crate) fresh_until: Option<Instant>,
-    pub(crate) must_revalidate_always: bool,
+    vary: VaryState,
+    stored_at: Instant,
+    fresh_until: Option<Instant>,
     pub(crate) tao_passed: bool,
     pub(crate) next_hop_protocol: String,
 }
 
 impl HttpCacheEntry {
     pub(crate) fn is_fresh(&self) -> bool {
-        if self.must_revalidate_always {
-            return false;
-        }
         self.fresh_until.is_some_and(|until| Instant::now() < until)
     }
 
     pub(crate) fn vary_matches(&self, req_headers: &HashMap<String, String>) -> bool {
-        let Some(ref vary) = self.vary else {
-            return true;
-        };
-        for raw_field in vary.split(',') {
-            let field = raw_field.trim();
-            if field.is_empty() {
-                continue;
-            }
-            if field == "*" {
-                return false;
-            }
-            let lower = field.to_ascii_lowercase();
-            let stored = self
-                .vary_req_headers
-                .get(&lower)
-                .map(String::as_str)
-                .unwrap_or("");
-            let current = find_header_ci(req_headers, &lower).unwrap_or("");
-            if stored != current {
-                return false;
-            }
-        }
-        true
+        self.vary.matches(Some(req_headers), true)
     }
 }
 
@@ -146,7 +125,12 @@ impl HttpCache {
             keep
         });
         self.total_bytes = retained_bytes;
-        while self.total_bytes > max_total_bytes {
+        self.evict_oldest_until(usize::MAX, max_total_bytes);
+        self.entries.shrink_to_fit();
+    }
+
+    fn evict_oldest_until(&mut self, max_entries: usize, max_total_bytes: usize) {
+        while self.entries.len() >= max_entries || self.total_bytes > max_total_bytes {
             let Some(oldest_key) = self
                 .entries
                 .iter()
@@ -159,7 +143,6 @@ impl HttpCache {
                 self.total_bytes = self.total_bytes.saturating_sub(evicted.body.len());
             }
         }
-        self.entries.shrink_to_fit();
     }
 
     pub(crate) fn lookup(
@@ -210,7 +193,8 @@ impl HttpCache {
             },
             _ => match cached {
                 Some(entry) => {
-                    if !entry.vary_matches(req_headers) || request_forces_revalidation(req_headers)
+                    if !entry.vary_matches(req_headers)
+                        || request_requires_validation(Some(req_headers))
                     {
                         CacheLookup::Revalidate {
                             entry: entry.clone(),
@@ -256,12 +240,14 @@ impl HttpCache {
             return;
         }
         let now = Instant::now();
-        let (fresh_until, must_revalidate_always) = compute_fresh_until(resp_headers, now);
-        let vary = resp_headers
-            .get("vary")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let vary_req_headers = collect_vary_req_headers(vary.as_deref(), req_headers);
+        let policy = parse_response_cache_policy(resp_headers, false);
+        let fresh_until = compute_expires_at(
+            &policy,
+            now,
+            diting_env::http_date::unix_now_secs(),
+            None,
+            false,
+        );
         let entry = HttpCacheEntry {
             status,
             status_text: status_text.to_string(),
@@ -269,13 +255,11 @@ impl HttpCache {
             body: body.to_vec(),
             encoded_body_size,
             content_encoding: content_encoding.to_string(),
-            etag: resp_headers.get("etag").cloned(),
-            last_modified: resp_headers.get("last-modified").cloned(),
-            vary,
-            vary_req_headers,
+            etag: find_header_ci(resp_headers, "etag").map(str::to_string),
+            last_modified: find_header_ci(resp_headers, "last-modified").map(str::to_string),
+            vary: VaryState::from_headers(resp_headers, Some(req_headers)),
             stored_at: now,
             fresh_until,
-            must_revalidate_always,
             tao_passed,
             next_hop_protocol: next_hop_protocol.to_string(),
         };
@@ -294,27 +278,25 @@ impl HttpCache {
         next_hop_protocol: &str,
     ) -> HttpCacheEntry {
         let mut merged = base.clone();
-        for (k, v) in resp_headers {
-            merged.headers.insert(k.clone(), v.clone());
-        }
+        merged.headers = merge_not_modified_headers(&merged.headers, resp_headers);
         let now = Instant::now();
-        let (fresh_until, must_revalidate_always) = compute_fresh_until(&merged.headers, now);
-        merged.etag = merged.headers.get("etag").cloned();
-        merged.last_modified = merged.headers.get("last-modified").cloned();
-        merged.vary = merged
-            .headers
-            .get("vary")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        merged.vary_req_headers = collect_vary_req_headers(merged.vary.as_deref(), req_headers);
+        let policy = parse_response_cache_policy(&merged.headers, false);
+        merged.etag = find_header_ci(&merged.headers, "etag").map(str::to_string);
+        merged.last_modified = find_header_ci(&merged.headers, "last-modified").map(str::to_string);
+        merged.vary = VaryState::from_headers(&merged.headers, Some(req_headers));
         merged.stored_at = now;
-        merged.fresh_until = fresh_until;
-        merged.must_revalidate_always = must_revalidate_always;
+        merged.fresh_until = compute_expires_at(
+            &policy,
+            now,
+            diting_env::http_date::unix_now_secs(),
+            None,
+            false,
+        );
         merged.tao_passed = tao_passed;
         if !next_hop_protocol.is_empty() {
             merged.next_hop_protocol = next_hop_protocol.to_string();
         }
-        if !response_has_no_store(&merged.headers) {
+        if policy.store {
             self.insert_entry((origin.to_string(), url.to_string()), merged.clone());
         }
         merged
@@ -325,44 +307,13 @@ impl HttpCache {
         if let Some(old) = self.entries.remove(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(old.body.len());
         }
-        while self.entries.len() >= MAX_CACHE_ENTRIES
-            || self.total_bytes.saturating_add(new_len) > self.max_total_bytes
-        {
-            let Some(oldest_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.stored_at)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            if let Some(evicted) = self.entries.remove(&oldest_key) {
-                self.total_bytes = self.total_bytes.saturating_sub(evicted.body.len());
-            }
-        }
+        self.evict_oldest_until(
+            MAX_CACHE_ENTRIES,
+            self.max_total_bytes.saturating_sub(new_len),
+        );
         self.total_bytes = self.total_bytes.saturating_add(new_len);
         self.entries.insert(key, entry);
     }
-}
-
-pub(crate) fn find_header_ci<'a>(
-    headers: &'a HashMap<String, String>,
-    lower_name: &str,
-) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(lower_name))
-        .map(|(_, v)| v.as_str())
-}
-
-pub(crate) fn has_author_conditional_header(headers: &HashMap<String, String>) -> bool {
-    headers.keys().any(|k| {
-        k.eq_ignore_ascii_case("if-modified-since")
-            || k.eq_ignore_ascii_case("if-none-match")
-            || k.eq_ignore_ascii_case("if-unmodified-since")
-            || k.eq_ignore_ascii_case("if-match")
-            || k.eq_ignore_ascii_case("if-range")
-    })
 }
 
 pub(crate) fn effective_cache_mode<'a>(
@@ -374,7 +325,7 @@ pub(crate) fn effective_cache_mode<'a>(
     } else {
         raw_mode
     };
-    if mode == "default" && has_author_conditional_header(custom_headers) {
+    if mode == "default" && has_conditional_request_header(custom_headers) {
         "no-store"
     } else {
         mode
@@ -417,64 +368,6 @@ pub(crate) fn apply_request_cache_headers(
     }
 }
 
-struct ParsedCacheControl {
-    no_store: bool,
-    no_cache: bool,
-    max_age: Option<u64>,
-}
-
-fn parse_cache_control(raw: &str) -> ParsedCacheControl {
-    let mut out = ParsedCacheControl {
-        no_store: false,
-        no_cache: false,
-        max_age: None,
-    };
-    for part in raw.split(',') {
-        let tok = part.trim();
-        if tok.is_empty() {
-            continue;
-        }
-        let (name, val) = match tok.split_once('=') {
-            Some((n, v)) => (n.trim(), Some(v.trim().trim_matches('"'))),
-            None => (tok, None),
-        };
-        if name.eq_ignore_ascii_case("no-store") {
-            out.no_store = true;
-        } else if name.eq_ignore_ascii_case("no-cache") {
-            out.no_cache = true;
-        } else if name.eq_ignore_ascii_case("max-age") {
-            if let Some(v) = val.and_then(|s| s.parse::<u64>().ok()) {
-                out.max_age = Some(v);
-            }
-        }
-    }
-    out
-}
-
-fn response_has_no_store(resp_headers: &HashMap<String, String>) -> bool {
-    resp_headers
-        .get("cache-control")
-        .is_some_and(|cc| parse_cache_control(cc).no_store)
-}
-
-fn request_forces_revalidation(req_headers: &HashMap<String, String>) -> bool {
-    if let Some(cc) = find_header_ci(req_headers, "cache-control") {
-        let parsed = parse_cache_control(cc);
-        if parsed.no_cache || parsed.max_age == Some(0) {
-            return true;
-        }
-    }
-    if let Some(pragma) = find_header_ci(req_headers, "pragma") {
-        if pragma
-            .split(',')
-            .any(|p| p.trim().eq_ignore_ascii_case("no-cache"))
-        {
-            return true;
-        }
-    }
-    false
-}
-
 pub(crate) fn should_store_response(
     effective_mode: &str,
     method: &str,
@@ -484,170 +377,19 @@ pub(crate) fn should_store_response(
     if effective_mode == "no-store" || !method.eq_ignore_ascii_case("GET") {
         return false;
     }
-    if response_has_no_store(resp_headers) {
+    if !parse_response_cache_policy(resp_headers, false).store {
         return false;
     }
     let cacheable_status = status == 200
-        || (matches!(status, 301 | 302 | 307 | 308) && resp_headers.contains_key("location"));
+        || (matches!(status, 301 | 302 | 307 | 308)
+            && find_header_ci(resp_headers, "location").is_some());
     if !cacheable_status {
         return false;
     }
-    resp_headers.contains_key("cache-control")
-        || resp_headers.contains_key("expires")
-        || resp_headers.contains_key("etag")
-        || resp_headers.contains_key("last-modified")
-}
-
-fn collect_vary_req_headers(
-    vary: Option<&str>,
-    req_headers: &HashMap<String, String>,
-) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    let Some(v) = vary else {
-        return out;
-    };
-    for raw in v.split(',') {
-        let f = raw.trim();
-        if f.is_empty() || f == "*" {
-            continue;
-        }
-        let lower = f.to_ascii_lowercase();
-        if let Some(val) = find_header_ci(req_headers, &lower) {
-            out.insert(lower, val.to_string());
-        }
-    }
-    out
-}
-
-fn compute_fresh_until(
-    resp_headers: &HashMap<String, String>,
-    now: Instant,
-) -> (Option<Instant>, bool) {
-    let age_secs = resp_headers
-        .get("age")
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(0);
-    if let Some(cc_raw) = resp_headers.get("cache-control") {
-        let cc = parse_cache_control(cc_raw);
-        if cc.no_cache {
-            return (None, true);
-        }
-        if let Some(max_age) = cc.max_age {
-            let rem = max_age.saturating_sub(age_secs);
-            if rem > 0 {
-                return (Some(now + Duration::from_secs(rem)), false);
-            }
-            return (None, false);
-        }
-    }
-    if let Some(exp_raw) = resp_headers.get("expires") {
-        if let Some(exp_unix) = parse_http_date_unix(exp_raw) {
-            let base_unix = resp_headers
-                .get("date")
-                .and_then(|d| parse_http_date_unix(d))
-                .unwrap_or_else(now_unix_secs);
-            let lifetime = exp_unix
-                .saturating_sub(base_unix)
-                .saturating_sub(age_secs as i64);
-            if lifetime > 0 {
-                return (Some(now + Duration::from_secs(lifetime as u64)), false);
-            }
-        }
-    }
-    (None, false)
-}
-
-fn now_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
-
-fn parse_month(m: &str) -> Option<u32> {
-    match m.to_ascii_lowercase().as_str() {
-        "jan" => Some(1),
-        "feb" => Some(2),
-        "mar" => Some(3),
-        "apr" => Some(4),
-        "may" => Some(5),
-        "jun" => Some(6),
-        "jul" => Some(7),
-        "aug" => Some(8),
-        "sep" => Some(9),
-        "oct" => Some(10),
-        "nov" => Some(11),
-        "dec" => Some(12),
-        _ => None,
-    }
-}
-
-fn parse_hms(s: &str) -> Option<(u32, u32, u32)> {
-    let mut it = s.split(':');
-    let h: u32 = it.next()?.parse().ok()?;
-    let m: u32 = it.next()?.parse().ok()?;
-    let sec: u32 = it.next()?.parse().ok()?;
-    if h < 24 && m < 60 && sec <= 60 {
-        Some((h, m, sec))
-    } else {
-        None
-    }
-}
-
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = year - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let m = i64::from(month);
-    let d = i64::from(day);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-/// Parse RFC 7231 HTTP-date (IMF-fixdate, RFC 850, or asctime) into Unix seconds.
-pub(crate) fn parse_http_date_unix(raw: &str) -> Option<i64> {
-    let s = raw.trim();
-    let tokens: Vec<&str> = s.split_whitespace().collect();
-    let (year, month, day, h, m, sec) = if tokens.len() >= 5 && tokens[0].ends_with(',') {
-        // IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT"
-        // or RFC 850: "Sunday, 06-Nov-94 08:49:37 GMT"
-        if tokens[1].contains('-') {
-            let mut dparts = tokens[1].split('-');
-            let day: u32 = dparts.next()?.parse().ok()?;
-            let month = parse_month(dparts.next()?)?;
-            let yy: i64 = dparts.next()?.parse().ok()?;
-            let year = if yy < 70 {
-                2000 + yy
-            } else if yy < 100 {
-                1900 + yy
-            } else {
-                yy
-            };
-            let (h, m, sec) = parse_hms(tokens[2])?;
-            (year, month, day, h, m, sec)
-        } else {
-            let day: u32 = tokens[1].parse().ok()?;
-            let month = parse_month(tokens[2])?;
-            let year: i64 = tokens[3].parse().ok()?;
-            let (h, m, sec) = parse_hms(tokens[4])?;
-            (year, month, day, h, m, sec)
-        }
-    } else if tokens.len() >= 5 {
-        // asctime: "Sun Nov  6 08:49:37 1994"
-        let month = parse_month(tokens[1])?;
-        let day: u32 = tokens[2].parse().ok()?;
-        let (h, m, sec) = parse_hms(tokens[3])?;
-        let year: i64 = tokens[4].parse().ok()?;
-        (year, month, day, h, m, sec)
-    } else {
-        return None;
-    };
-    if !(1..=31).contains(&day) || !(1970..=9999).contains(&year) {
-        return None;
-    }
-    let days = days_from_civil(year, month, day);
-    Some(days * 86_400 + i64::from(h) * 3600 + i64::from(m) * 60 + i64::from(sec))
+    find_header_ci(resp_headers, "cache-control").is_some()
+        || find_header_ci(resp_headers, "expires").is_some()
+        || find_header_ci(resp_headers, "etag").is_some()
+        || find_header_ci(resp_headers, "last-modified").is_some()
 }
 
 #[cfg(test)]

@@ -8,7 +8,7 @@ mod color;
 mod color_modern;
 pub use color::{
     canonicalize_specified_color, is_system_color_keyword, parse_color, parse_linear_gradient,
-    LinearGradient,
+    rgb_css, LinearGradient,
 };
 pub use color_modern::computed_image_text;
 pub use color_modern::ModernColor;

@@ -20,6 +20,113 @@ use super::super::rule_deps::{RuleDepTables, RuleDepTablesBuilder};
 use super::super::{DitingSelector, DomElement};
 use crate::tree::{DomTree, DomTreeInner, NodeId};
 
+/// Rightmost-compound rule buckets shared by `RuleIndex`, `SubBuckets`,
+/// `IndexedSelectorSet` (`query.rs`), and shadow-root probing (`shadow_match.rs`).
+#[derive(Default)]
+pub(in crate::selector) struct RuleBuckets {
+    pub(in crate::selector) by_id: HashMap<String, Vec<u32>>,
+    pub(in crate::selector) by_class: HashMap<String, Vec<u32>>,
+    pub(in crate::selector) by_attr: HashMap<String, Vec<u32>>,
+    pub(in crate::selector) by_tag: HashMap<String, Vec<u32>>,
+    pub(in crate::selector) unkeyed: Vec<u32>,
+}
+
+impl RuleBuckets {
+    pub(in crate::selector) fn insert_id(&mut self, id: &str, ri_u32: u32, quirks: bool) {
+        insert_bucket(&mut self.by_id, id, ri_u32);
+        if quirks && id.bytes().any(|b| b.is_ascii_uppercase()) {
+            insert_bucket(&mut self.by_id, &id.to_ascii_lowercase(), ri_u32);
+        }
+    }
+
+    pub(in crate::selector) fn insert_class(&mut self, class: &str, ri_u32: u32, quirks: bool) {
+        insert_bucket(&mut self.by_class, class, ri_u32);
+        if quirks && class.bytes().any(|b| b.is_ascii_uppercase()) {
+            insert_bucket(&mut self.by_class, &class.to_ascii_lowercase(), ri_u32);
+        }
+    }
+
+    pub(in crate::selector) fn insert_attr(&mut self, attr: &str, ri_u32: u32) {
+        insert_bucket(&mut self.by_attr, attr, ri_u32);
+    }
+
+    pub(in crate::selector) fn insert_tag(&mut self, tag: &str, ri_u32: u32) {
+        insert_bucket(&mut self.by_tag, tag, ri_u32);
+    }
+
+    pub(in crate::selector) fn compact(&mut self) {
+        compact_buckets(&mut self.by_id);
+        compact_buckets(&mut self.by_class);
+        compact_buckets(&mut self.by_attr);
+        compact_buckets(&mut self.by_tag);
+        self.unkeyed.dedup();
+        self.unkeyed.shrink_to_fit();
+    }
+
+    /// Probe an element node against these buckets, appending candidate rule
+    /// indices to `candidates`. Returns `true` if `candidates` may be unsorted
+    /// or contain duplicates and therefore needs `sort_unstable` + `dedup`.
+    pub(in crate::selector) fn probe_element(
+        &self,
+        node: &crate::tree::Node,
+        local: &str,
+        quirks: bool,
+        candidates: &mut Vec<usize>,
+    ) -> bool {
+        let mut need_sort = false;
+        if !self.unkeyed.is_empty() {
+            candidates.extend(self.unkeyed.iter().map(|&r| r as usize));
+        }
+        let mut probe = |bucket: &HashMap<String, Vec<u32>>, key: &str| {
+            if let Some(rules) = bucket.get(key) {
+                if !rules.is_empty() {
+                    if !need_sort {
+                        if let Some(&last) = candidates.last() {
+                            if (rules[0] as usize) <= last {
+                                need_sort = true;
+                            }
+                        }
+                    }
+                    candidates.extend(rules.iter().map(|&r| r as usize));
+                }
+            }
+        };
+        if local.bytes().any(|b| b.is_ascii_uppercase()) {
+            probe(&self.by_tag, &local.to_ascii_lowercase());
+        } else {
+            probe(&self.by_tag, local);
+        }
+        if !self.by_attr.is_empty() {
+            if let Some(attrs) = node.attrs() {
+                for attr in attrs {
+                    let aname = attr.name.local.as_str();
+                    if aname.bytes().any(|b| b.is_ascii_uppercase()) {
+                        probe(&self.by_attr, &aname.to_ascii_lowercase());
+                    } else {
+                        probe(&self.by_attr, aname);
+                    }
+                }
+            }
+        }
+        if let Some(id) = node.get_attribute("id") {
+            probe(&self.by_id, id);
+            if quirks && id.bytes().any(|b| b.is_ascii_uppercase()) {
+                probe(&self.by_id, &id.to_ascii_lowercase());
+            }
+        }
+        if let Some(class) = node.get_attribute("class") {
+            // ASCII whitespace only, same as has_class (takumi #2400).
+            for c in class.split_ascii_whitespace() {
+                probe(&self.by_class, c);
+                if quirks && c.bytes().any(|b| b.is_ascii_uppercase()) {
+                    probe(&self.by_class, &c.to_ascii_lowercase());
+                }
+            }
+        }
+        need_sort
+    }
+}
+
 fn insert_bucket(map: &mut HashMap<String, Vec<u32>>, key: &str, ri_u32: u32) {
     if let Some(v) = map.get_mut(key) {
         if v.last() != Some(&ri_u32) {
@@ -30,17 +137,7 @@ fn insert_bucket(map: &mut HashMap<String, Vec<u32>>, key: &str, ri_u32: u32) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn bucket_rule(
-    rule: &CompiledRule,
-    ri_u32: u32,
-    quirks: bool,
-    by_id: &mut HashMap<String, Vec<u32>>,
-    by_class: &mut HashMap<String, Vec<u32>>,
-    by_attr: &mut HashMap<String, Vec<u32>>,
-    by_tag: &mut HashMap<String, Vec<u32>>,
-    unkeyed: &mut Vec<u32>,
-) {
+fn bucket_rule(rule: &CompiledRule, ri_u32: u32, quirks: bool, buckets: &mut RuleBuckets) {
     let mut bucketed = false;
     let mut has_any_sel = false;
     let mut has_unkeyed = false;
@@ -48,25 +145,19 @@ fn bucket_rule(
         has_any_sel = true;
         match key {
             Some(RuleKey::Id(id)) => {
-                insert_bucket(by_id, id, ri_u32);
-                if quirks && id.bytes().any(|b| b.is_ascii_uppercase()) {
-                    insert_bucket(by_id, &id.to_ascii_lowercase(), ri_u32);
-                }
+                buckets.insert_id(id, ri_u32, quirks);
                 bucketed = true;
             }
             Some(RuleKey::Class(class)) => {
-                insert_bucket(by_class, class, ri_u32);
-                if quirks && class.bytes().any(|b| b.is_ascii_uppercase()) {
-                    insert_bucket(by_class, &class.to_ascii_lowercase(), ri_u32);
-                }
+                buckets.insert_class(class, ri_u32, quirks);
                 bucketed = true;
             }
             Some(RuleKey::Attr(attr)) => {
-                insert_bucket(by_attr, attr.as_ref(), ri_u32);
+                buckets.insert_attr(attr.as_ref(), ri_u32);
                 bucketed = true;
             }
             Some(RuleKey::Tag(tag)) => {
-                insert_bucket(by_tag, tag, ri_u32);
+                buckets.insert_tag(tag, ri_u32);
                 bucketed = true;
             }
             None => {
@@ -75,7 +166,7 @@ fn bucket_rule(
         }
     });
     if !has_any_sel || has_unkeyed || !bucketed {
-        unkeyed.push(ri_u32);
+        buckets.unkeyed.push(ri_u32);
     }
 }
 
@@ -114,11 +205,7 @@ fn is_in_shadow_tree(inner: &DomTreeInner, node: NodeId) -> bool {
 pub(super) struct ProbeIndex<'a> {
     rules: &'a [CompiledRule],
     rule_hashes: &'a [RuleAncestorHashes],
-    by_id: &'a HashMap<String, Vec<u32>>,
-    by_class: &'a HashMap<String, Vec<u32>>,
-    by_attr: &'a HashMap<String, Vec<u32>>,
-    by_tag: &'a HashMap<String, Vec<u32>>,
-    unkeyed: &'a [u32],
+    buckets: &'a RuleBuckets,
     quirks: bool,
     has_part_rules: bool,
 }
@@ -128,11 +215,7 @@ impl RuleIndex {
         ProbeIndex {
             rules: &self.rules,
             rule_hashes: &self.rule_hashes,
-            by_id: &self.by_id,
-            by_class: &self.by_class,
-            by_attr: &self.by_attr,
-            by_tag: &self.by_tag,
-            unkeyed: &self.unkeyed,
+            buckets: &self.buckets,
             quirks: self.quirks,
             has_part_rules: self.has_part_rules,
         }
@@ -140,11 +223,7 @@ impl RuleIndex {
 }
 
 pub(super) struct SubBuckets {
-    by_id: HashMap<String, Vec<u32>>,
-    by_class: HashMap<String, Vec<u32>>,
-    by_attr: HashMap<String, Vec<u32>>,
-    by_tag: HashMap<String, Vec<u32>>,
-    unkeyed: Vec<u32>,
+    buckets: RuleBuckets,
     pub(super) has_part_rules: bool,
 }
 
@@ -152,32 +231,15 @@ impl SubBuckets {
     /// Build temporary rightmost-compound buckets over a strictly ascending,
     /// deduplicated slice of rule indices into `parent.rules`.
     pub(super) fn build(parent: &RuleIndex, subset: &[usize]) -> Self {
-        let mut by_id = HashMap::new();
-        let mut by_class = HashMap::new();
-        let mut by_attr = HashMap::new();
-        let mut by_tag = HashMap::new();
-        let mut unkeyed = Vec::new();
+        let mut buckets = RuleBuckets::default();
         for &ri in subset {
             let ri_u32 = u32::try_from(ri).expect("CSS rule index exceeds u32::MAX");
-            bucket_rule(
-                &parent.rules[ri],
-                ri_u32,
-                parent.quirks,
-                &mut by_id,
-                &mut by_class,
-                &mut by_attr,
-                &mut by_tag,
-                &mut unkeyed,
-            );
+            bucket_rule(&parent.rules[ri], ri_u32, parent.quirks, &mut buckets);
         }
         let has_part_rules =
             parent.has_part_rules && subset.iter().any(|&ri| rule_has_part(&parent.rules[ri]));
         Self {
-            by_id,
-            by_class,
-            by_attr,
-            by_tag,
-            unkeyed,
+            buckets,
             has_part_rules,
         }
     }
@@ -186,11 +248,7 @@ impl SubBuckets {
         ProbeIndex {
             rules: &parent.rules,
             rule_hashes: &parent.rule_hashes,
-            by_id: &self.by_id,
-            by_class: &self.by_class,
-            by_attr: &self.by_attr,
-            by_tag: &self.by_tag,
-            unkeyed: &self.unkeyed,
+            buckets: &self.buckets,
             quirks: parent.quirks,
             has_part_rules: self.has_part_rules,
         }
@@ -263,14 +321,7 @@ impl DomTree {
         mut rules: Vec<CompiledRule>,
         deps: RuleDepTables,
     ) -> RuleIndex {
-        let mut by_id: HashMap<String, Vec<u32>> = HashMap::new();
-        let mut by_class: HashMap<String, Vec<u32>> = HashMap::new();
-        let mut by_attr: HashMap<String, Vec<u32>> = HashMap::new();
-        let mut by_tag: HashMap<String, Vec<u32>> = HashMap::new();
-        // Rules where no sub-selector has an id/class/tag key (universal,
-        // attr-only, pseudo-only compounds) stay candidates for every
-        // element.
-        let mut unkeyed: Vec<u32> = Vec::new();
+        let mut buckets = RuleBuckets::default();
         // In quirks mode class/id matching is ASCII-case-insensitive, so a
         // probe must reach rules keyed in the other case: bucket and probe
         // both spellings there. Over-bucketing is always safe (the matcher
@@ -279,23 +330,9 @@ impl DomTree {
         let quirks = quirks_mode == QuirksMode::Quirks;
         for (ri, rule) in rules.iter().enumerate() {
             let ri_u32 = u32::try_from(ri).expect("CSS rule index exceeds u32::MAX");
-            bucket_rule(
-                rule,
-                ri_u32,
-                quirks,
-                &mut by_id,
-                &mut by_class,
-                &mut by_attr,
-                &mut by_tag,
-                &mut unkeyed,
-            );
+            bucket_rule(rule, ri_u32, quirks, &mut buckets);
         }
-        compact_buckets(&mut by_id);
-        compact_buckets(&mut by_class);
-        compact_buckets(&mut by_attr);
-        compact_buckets(&mut by_tag);
-        unkeyed.dedup();
-        unkeyed.shrink_to_fit();
+        buckets.compact();
         let hashes_for = |list: Option<&SelectorList<DitingSelector>>| -> Vec<AncestorHashes> {
             list.map(|l| {
                 l.slice()
@@ -322,11 +359,7 @@ impl DomTree {
             specificity,
             rules,
             rule_hashes,
-            by_id,
-            by_class,
-            by_attr,
-            by_tag,
-            unkeyed,
+            buckets,
             quirks,
             has_part_rules,
             deps,
@@ -414,59 +447,12 @@ impl DomTree {
                         if in_shadow && !index.has_part_rules {
                             None
                         } else {
-                            if !index.unkeyed.is_empty() {
-                                candidates.extend(index.unkeyed.iter().map(|&r| r as usize));
-                            }
-                            let mut probe = |bucket: &HashMap<String, Vec<u32>>, key: &str| {
-                                if let Some(rules) = bucket.get(key) {
-                                    if !rules.is_empty() {
-                                        if !need_sort {
-                                            if let Some(&last) = candidates.last() {
-                                                if (rules[0] as usize) <= last {
-                                                    need_sort = true;
-                                                }
-                                            }
-                                        }
-                                        candidates.extend(rules.iter().map(|&r| r as usize));
-                                    }
-                                }
-                            };
-                            // Tag selectors bucket under the parser's lower_name; HTML tags
-                            // are already lowercase, so avoid allocating unless uppercase
-                            // bytes appear (e.g. foreign SVG camelCase tags).
-                            let local = name.local.as_str();
-                            if local.bytes().any(|b| b.is_ascii_uppercase()) {
-                                probe(index.by_tag, &local.to_ascii_lowercase());
-                            } else {
-                                probe(index.by_tag, local);
-                            }
-                            if !index.by_attr.is_empty() {
-                                if let Some(attrs) = n.attrs() {
-                                    for attr in attrs {
-                                        let aname = attr.name.local.as_str();
-                                        if aname.bytes().any(|b| b.is_ascii_uppercase()) {
-                                            probe(index.by_attr, &aname.to_ascii_lowercase());
-                                        } else {
-                                            probe(index.by_attr, aname);
-                                        }
-                                    }
-                                }
-                            }
-                            if let Some(id) = n.get_attribute("id") {
-                                probe(index.by_id, id);
-                                if index.quirks {
-                                    probe(index.by_id, &id.to_ascii_lowercase());
-                                }
-                            }
-                            if let Some(class) = n.get_attribute("class") {
-                                // ASCII whitespace only, same as has_class (takumi #2400).
-                                for c in class.split_ascii_whitespace() {
-                                    probe(index.by_class, c);
-                                    if index.quirks {
-                                        probe(index.by_class, &c.to_ascii_lowercase());
-                                    }
-                                }
-                            }
+                            need_sort = index.buckets.probe_element(
+                                n,
+                                name.local.as_str(),
+                                index.quirks,
+                                &mut candidates,
+                            );
                             let parent_elem = n.parent.filter(|&p| {
                                 inner.generations.get(p.index()).copied() == Some(p.generation())
                                     && inner
@@ -620,11 +606,7 @@ pub(crate) struct RuleIndex {
     pub(in crate::selector) rules: Vec<CompiledRule>,
     pub(in crate::selector) rule_hashes: Vec<RuleAncestorHashes>,
     pub(in crate::selector) specificity: Vec<Option<u32>>,
-    pub(in crate::selector) by_id: HashMap<String, Vec<u32>>,
-    pub(in crate::selector) by_class: HashMap<String, Vec<u32>>,
-    pub(in crate::selector) by_attr: HashMap<String, Vec<u32>>,
-    pub(in crate::selector) by_tag: HashMap<String, Vec<u32>>,
-    pub(in crate::selector) unkeyed: Vec<u32>,
+    pub(in crate::selector) buckets: RuleBuckets,
     pub(in crate::selector) quirks: bool,
     pub(in crate::selector) has_part_rules: bool,
     /// Rule-scoped invalidation tables (see [`RuleDeps`]): lowercased

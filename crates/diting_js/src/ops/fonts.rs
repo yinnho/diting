@@ -376,55 +376,6 @@ fn contains_font_face_ci(css: &str) -> bool {
         .any(|w| w.eq_ignore_ascii_case(b"@font-face"))
 }
 
-/// Collect light-tree `<style>` and `<link>` elements in exact document
-/// pre-order via a single `DomReadView` borrow (avoiding full selector matching).
-#[cfg(feature = "screenshot")]
-fn collect_doc_style_link_nodes(dom: &DomTree) -> Vec<NodeId> {
-    let view = dom.read_view();
-    let cap = view.node_slot_count();
-    let mut out = Vec::new();
-    let mut stack = Vec::new();
-    let doc = view.document();
-    let mut c = view.get(doc).and_then(|n| n.last_child);
-    let mut steps = 0usize;
-    while let Some(cid) = c {
-        steps += 1;
-        if steps > cap {
-            break;
-        }
-        stack.push(cid);
-        c = view.get(cid).and_then(|n| n.prev_sibling);
-    }
-    let mut visited = 0usize;
-    while let Some(nid) = stack.pop() {
-        visited += 1;
-        if visited > cap {
-            break;
-        }
-        let Some(node) = view.get(nid) else {
-            continue;
-        };
-        if let Some(el) = node.as_element() {
-            if el.local.as_str().eq_ignore_ascii_case("style")
-                || el.local.as_str().eq_ignore_ascii_case("link")
-            {
-                out.push(nid);
-            }
-        }
-        let mut child = node.last_child;
-        let mut sibs = 0usize;
-        while let Some(cid) = child {
-            sibs += 1;
-            if sibs > cap {
-                break;
-            }
-            stack.push(cid);
-            child = view.get(cid).and_then(|n| n.prev_sibling);
-        }
-    }
-    out
-}
-
 #[cfg(feature = "screenshot")]
 fn collect_doc_sheets<'a>(
     gs: &JsState,
@@ -439,7 +390,7 @@ fn collect_doc_sheets<'a>(
             .map(|u| u.to_string())
             .unwrap_or_else(|| doc_url.clone());
         let base_parsed = Url::parse(&base_str).ok();
-        let els = collect_doc_style_link_nodes(dom);
+        let els = super::layout_run::sheet_cache::collect_style_and_link_elements(dom);
         for el in els {
             let meta = dom.with_node(el, |n| {
                 let tag = n.as_element()?.local.to_ascii_lowercase();

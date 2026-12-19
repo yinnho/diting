@@ -247,45 +247,15 @@ fn op_xpath_eval_inner(
         let mut b = diting_xpath::SnapshotBuilder::new();
         let aid = b.append_standalone_attribute(loc, aval, pfx, None);
         let snap = b.finish(aid);
-        return match evaluate_parsed_snapshot_xpath(&snap, &expr_parsed, aid) {
-            Ok(SnapshotValue::Boolean(v)) => {
-                serde_json::json!({ "ok": { "kind": "boolean", "v": v } }).to_string()
-            }
-            Ok(SnapshotValue::Number(v)) => {
-                let sv = if v.is_nan() {
-                    serde_json::json!("#NaN")
-                } else if v.is_infinite() {
-                    serde_json::json!(if v > 0.0 { "#Infinity" } else { "#-Infinity" })
-                } else {
-                    serde_json::json!(v)
-                };
-                serde_json::json!({ "ok": { "kind": "number", "v": sv } }).to_string()
-            }
-            Ok(SnapshotValue::String(v)) => {
-                serde_json::json!({ "ok": { "kind": "string", "v": v } }).to_string()
-            }
-            Ok(SnapshotValue::Nodes(ids)) => {
-                let nodes: Vec<serde_json::Value> = ids
-                    .into_iter()
+        return format_xpath_result(
+            evaluate_parsed_snapshot_xpath(&snap, &expr_parsed, aid),
+            |ids| {
+                ids.into_iter()
                     .filter(|&i| i == aid)
                     .map(|_| serde_json::json!({ "standalone_attr": true }))
-                    .collect();
-                serde_json::json!({ "ok": { "kind": "nodes", "nodes": nodes } }).to_string()
-            }
-            Err(e) => {
-                let kind = if matches!(
-                    e,
-                    diting_xpath::SnapshotXPathEvaluationError::Evaluation(
-                        diting_xpath::Error::NotANodeset
-                    )
-                ) {
-                    "typeconv"
-                } else {
-                    "eval"
-                };
-                serde_json::json!({ "err": kind, "detail": format!("{e:?}") }).to_string()
-            }
-        };
+                    .collect()
+            },
+        );
     }
     if ctx_nid < 0 {
         return serde_json::json!({ "err": "no-context" }).to_string();
@@ -329,7 +299,27 @@ fn op_xpath_eval_inner(
     let Some(ctx_snap) = ctx_snap else {
         return serde_json::json!({ "err": "no-context" }).to_string();
     };
-    match evaluate_parsed_snapshot_xpath(&built.snapshot, &expr_parsed, ctx_snap) {
+    format_xpath_result(
+        evaluate_parsed_snapshot_xpath(&built.snapshot, &expr_parsed, ctx_snap),
+        |ids| {
+            ids.iter()
+                .filter_map(|i| built.back.get(*i).cloned().flatten())
+                .map(|r| match r {
+                    BackRef::Node(n) => serde_json::json!({ "nid": n.raw() }),
+                    BackRef::Attr(owner, q) => {
+                        serde_json::json!({ "attr": owner.raw(), "name": q })
+                    }
+                })
+                .collect()
+        },
+    )
+}
+
+fn format_xpath_result(
+    res: Result<SnapshotValue, diting_xpath::SnapshotXPathEvaluationError>,
+    map_nodes: impl FnOnce(Vec<usize>) -> Vec<serde_json::Value>,
+) -> String {
+    match res {
         Ok(SnapshotValue::Boolean(v)) => {
             serde_json::json!({ "ok": { "kind": "boolean", "v": v } }).to_string()
         }
@@ -349,16 +339,7 @@ fn op_xpath_eval_inner(
             serde_json::json!({ "ok": { "kind": "string", "v": v } }).to_string()
         }
         Ok(SnapshotValue::Nodes(ids)) => {
-            let nodes: Vec<serde_json::Value> = ids
-                .iter()
-                .filter_map(|i| built.back.get(*i).cloned().flatten())
-                .map(|r| match r {
-                    BackRef::Node(n) => serde_json::json!({ "nid": n.raw() }),
-                    BackRef::Attr(owner, q) => {
-                        serde_json::json!({ "attr": owner.raw(), "name": q })
-                    }
-                })
-                .collect();
+            let nodes = map_nodes(ids);
             serde_json::json!({ "ok": { "kind": "nodes", "nodes": nodes } }).to_string()
         }
         Err(e) => {

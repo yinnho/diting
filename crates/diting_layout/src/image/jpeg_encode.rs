@@ -844,34 +844,11 @@ fn fdct(samples: &[u8; 64], coeffs: &mut [i32; 64]) {
         coeffs[y0 + 6] = (z1 - t13 * FIX_1_847759065) >> (CONST_BITS - PASS1_BITS) as usize;
 
         // Odd part
-        let t12 = t0 + t2;
-        let t13 = t1 + t3;
-
-        let mut z1 = (t12 + t13) * FIX_1_175875602;
-        // Add fudge factor here for final descale
-        z1 += 1 << (CONST_BITS - PASS1_BITS - 1) as usize;
-
-        let mut t12 = t12 * (-FIX_0_390180644);
-        let mut t13 = t13 * (-FIX_1_961570560);
-        t12 += z1;
-        t13 += z1;
-
-        let z1 = (t0 + t3) * (-FIX_0_899976223);
-        let mut t0 = t0 * FIX_1_501321110;
-        let mut t3 = t3 * FIX_0_298631336;
-        t0 += z1 + t12;
-        t3 += z1 + t13;
-
-        let z1 = (t1 + t2) * (-FIX_2_562915447);
-        let mut t1 = t1 * FIX_3_072711026;
-        let mut t2 = t2 * FIX_2_053119869;
-        t1 += z1 + t13;
-        t2 += z1 + t12;
-
-        coeffs[y0 + 1] = t0 >> (CONST_BITS - PASS1_BITS) as usize;
-        coeffs[y0 + 3] = t1 >> (CONST_BITS - PASS1_BITS) as usize;
-        coeffs[y0 + 5] = t2 >> (CONST_BITS - PASS1_BITS) as usize;
-        coeffs[y0 + 7] = t3 >> (CONST_BITS - PASS1_BITS) as usize;
+        let (o0, o1, o2, o3) = fdct_odd_part(t0, t1, t2, t3);
+        coeffs[y0 + 1] = o0 >> (CONST_BITS - PASS1_BITS) as usize;
+        coeffs[y0 + 3] = o1 >> (CONST_BITS - PASS1_BITS) as usize;
+        coeffs[y0 + 5] = o2 >> (CONST_BITS - PASS1_BITS) as usize;
+        coeffs[y0 + 7] = o3 >> (CONST_BITS - PASS1_BITS) as usize;
     }
 
     // Pass 2: process columns
@@ -906,33 +883,27 @@ fn fdct(samples: &[u8; 64], coeffs: &mut [i32; 64]) {
         coeffs[x + 8 * 6] = (z1 - t13 * FIX_1_847759065) >> (CONST_BITS + PASS1_BITS) as usize;
 
         // Odd part
-        let t12 = t0 + t2;
-        let t13 = t1 + t3;
-
-        let mut z1 = (t12 + t13) * FIX_1_175875602;
-        // Add fudge factor here for final descale
-        z1 += 1 << (CONST_BITS - PASS1_BITS - 1) as usize;
-
-        let mut t12 = t12 * (-FIX_0_390180644);
-        let mut t13 = t13 * (-FIX_1_961570560);
-        t12 += z1;
-        t13 += z1;
-
-        let z1 = (t0 + t3) * (-FIX_0_899976223);
-        let mut t0 = t0 * FIX_1_501321110;
-        let mut t3 = t3 * FIX_0_298631336;
-        t0 += z1 + t12;
-        t3 += z1 + t13;
-
-        let z1 = (t1 + t2) * (-FIX_2_562915447);
-        let mut t1 = t1 * FIX_3_072711026;
-        let mut t2 = t2 * FIX_2_053119869;
-        t1 += z1 + t13;
-        t2 += z1 + t12;
-
-        coeffs[x + 8] = t0 >> (CONST_BITS + PASS1_BITS) as usize;
-        coeffs[x + 8 * 3] = t1 >> (CONST_BITS + PASS1_BITS) as usize;
-        coeffs[x + 8 * 5] = t2 >> (CONST_BITS + PASS1_BITS) as usize;
-        coeffs[x + 8 * 7] = t3 >> (CONST_BITS + PASS1_BITS) as usize;
+        let (o0, o1, o2, o3) = fdct_odd_part(t0, t1, t2, t3);
+        coeffs[x + 8] = o0 >> (CONST_BITS + PASS1_BITS) as usize;
+        coeffs[x + 8 * 3] = o1 >> (CONST_BITS + PASS1_BITS) as usize;
+        coeffs[x + 8 * 5] = o2 >> (CONST_BITS + PASS1_BITS) as usize;
+        coeffs[x + 8 * 7] = o3 >> (CONST_BITS + PASS1_BITS) as usize;
     }
+}
+
+#[inline]
+fn fdct_odd_part(t0: i32, t1: i32, t2: i32, t3: i32) -> (i32, i32, i32, i32) {
+    let t12 = t0 + t2;
+    let t13 = t1 + t3;
+    let mut z1 = (t12 + t13) * FIX_1_175875602;
+    z1 += 1 << (CONST_BITS - PASS1_BITS - 1) as usize;
+    let t12 = t12 * (-FIX_0_390180644) + z1;
+    let t13 = t13 * (-FIX_1_961570560) + z1;
+    let z1 = (t0 + t3) * (-FIX_0_899976223);
+    let o0 = t0 * FIX_1_501321110 + z1 + t12;
+    let o3 = t3 * FIX_0_298631336 + z1 + t13;
+    let z1 = (t1 + t2) * (-FIX_2_562915447);
+    let o1 = t1 * FIX_3_072711026 + z1 + t13;
+    let o2 = t2 * FIX_2_053119869 + z1 + t12;
+    (o0, o1, o2, o3)
 }

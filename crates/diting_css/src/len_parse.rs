@@ -292,7 +292,11 @@ fn push_math(nodes: &mut Vec<MathNode>, tok: &str, fonts: &FontCtx, depth: u32) 
             _ => "clamp",
         };
         let inner = paren_fn_inner(tok, name)?;
-        let src = split_top_commas(inner);
+        let src: Vec<&str> = diting_dom::split_top_level_commas_raw(inner)
+            .into_iter()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .collect();
         if src.is_empty() || src.len() > 8 || (op == 3 && src.len() != 3) {
             return None;
         }
@@ -405,26 +409,6 @@ fn term_css((percent, px): (f32, f32)) -> String {
     } else {
         track_calc_css(percent, px)
     }
-}
-
-fn split_top_commas(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut depth = 0i32;
-    let mut start = 0usize;
-    for (i, c) in s.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            ',' if depth == 0 => {
-                out.push(s[start..i].trim());
-                start = i + c.len_utf8();
-            }
-            _ => {}
-        }
-    }
-    out.push(s[start..].trim());
-    out.retain(|p| !p.is_empty());
-    out
 }
 
 /// `+` and `-` that join terms need whitespace. A sign after `(` is fine.

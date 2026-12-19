@@ -5,17 +5,18 @@
 
 use std::collections::HashMap;
 
-use diting_wire::header::{HeaderMap, HeaderName, HeaderValue, USER_AGENT};
+use base64::Engine as _;
 use diting_wire::Method;
 use url::Url;
 
-use super::metadata::{metadata_for, FetchMetadata, ResourceType};
+use super::metadata::ResourceType;
 use super::observer::{
-    CallbackRegistry, InterceptResolution, InterceptedRequest, RequestInfo,
-    INTERCEPT_RESOLUTION_TIMEOUT_MS,
+    CallbackRegistry, InterceptResolution, InterceptedRequest, INTERCEPT_RESOLUTION_TIMEOUT_MS,
 };
-use super::{fetch_file_url, validate_url, HttpClient, InFlightDecrement, NetError, Response};
-use crate::chrome_headers::derive_client_hints;
+use super::{
+    fetch_file_url, fire_response_callbacks, map_body_read_error, record_redirect_hop_request,
+    validate_url, HttpClient, InFlightDecrement, NetError, Response,
+};
 use crate::RedirectHop;
 
 /// Map a CDP `Fetch.failRequest` `errorReason` string to a typed [`NetError`].
@@ -51,30 +52,6 @@ pub fn map_intercept_fail(reason: &str) -> NetError {
         },
         other => NetError::Network(format!("request blocked by client, reason: {other}")),
     }
-}
-
-fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
 }
 
 async fn send_pause(
@@ -116,12 +93,7 @@ impl HttpClient {
         referrer: Option<&str>,
         doc_intercept_id: &str,
     ) -> Result<Response, NetError> {
-        if self.is_offline() && url.scheme() != "file" && url.scheme() != "data" {
-            return Err(NetError::Transport {
-                kind: crate::NetFailure::InternetDisconnected,
-                message: "net::ERR_INTERNET_DISCONNECTED".to_string(),
-            });
-        }
+        self.check_offline(url)?;
         validate_url(url, self.allow_private_network)?;
         let Some(tx) = callbacks.intercept_tx() else {
             return self
@@ -147,11 +119,6 @@ impl HttpClient {
             slot.clear();
         }
         let initiator = referrer.and_then(|s| Url::parse(s).ok());
-        let FetchMetadata {
-            dest: fetch_dest,
-            mode: fetch_mode,
-            default_accept,
-        } = metadata_for(ResourceType::Document);
 
         for _redirect_count in 0..20 {
             let mut override_headers: Option<HashMap<String, String>> = None;
@@ -159,22 +126,22 @@ impl HttpClient {
                 .iter()
                 .any(|u| !crate::site::is_same_site(u, &current_url));
             let (_, pre_via_proxy) = self.get_client_for(&current_url).await;
-            let (pre_hdr_map, _) = self
-                .build_doc_hop_headers(
+            let (pre_hdr_map, _, _) = self
+                .build_hop_headers(
                     &current_url,
                     &method,
                     body.is_some(),
                     content_type.as_deref(),
+                    ResourceType::Document,
                     initiator.as_ref(),
                     referrer,
                     pre_via_proxy,
-                    default_accept,
-                    fetch_dest,
-                    fetch_mode,
                     None,
                     None,
                     redirect_crossed_origin,
                     redirect_crossed_site,
+                    false,
+                    false,
                 )
                 .await;
             let pause_headers = crate::pipeline::snapshot_wire_headers(&pre_hdr_map);
@@ -261,22 +228,22 @@ impl HttpClient {
                 hop_via_proxy,
             ) = loop {
                 let (client, via_proxy) = self.get_client_for(&current_url).await;
-                let (headers, cookie_ctx) = self
-                    .build_doc_hop_headers(
+                let (headers, cookie_ctx, _) = self
+                    .build_hop_headers(
                         &current_url,
                         &method,
                         body.is_some(),
                         content_type.as_deref(),
+                        ResourceType::Document,
                         initiator.as_ref(),
                         referrer,
                         via_proxy,
-                        default_accept,
-                        fetch_dest,
-                        fetch_mode,
                         override_headers.as_ref(),
                         auth_header.as_deref(),
                         redirect_crossed_origin,
                         redirect_crossed_site,
+                        false,
+                        false,
                     )
                     .await;
 
@@ -332,21 +299,7 @@ impl HttpClient {
                         crate::pipeline::response_body_byte_limit(),
                     )
                     .await
-                    .map_err(|err| match err {
-                        crate::pipeline::BodyReadError::TooLarge { limit } => NetError::Network(
-                            format!("Response body exceeded maximum allowed size ({limit} bytes)"),
-                        ),
-                        crate::pipeline::BodyReadError::ExcessiveContentEncoding {
-                            layers,
-                            max,
-                        } => NetError::Network(format!(
-                            "Response Content-Encoding exceeded maximum allowed layers ({layers} > {max})"
-                        )),
-                        crate::pipeline::BodyReadError::Transport(e) => NetError::Transport {
-                            kind: crate::classify_transport(&e),
-                            message: format!("Failed to read body: {e}"),
-                        },
-                    })?
+                    .map_err(|err| map_body_read_error(err, &current_url, status, &resp_headers))?
                 };
 
                 if status.as_u16() == 401 && auth_rounds < 5 {
@@ -377,7 +330,9 @@ impl HttpClient {
                             cancel: false,
                         }) => {
                             let cred = format!("{u}:{}", password.unwrap_or_default());
-                            auth_header = Some(format!("Basic {}", base64_encode(cred.as_bytes())));
+                            let encoded =
+                                base64::engine::general_purpose::STANDARD.encode(cred.as_bytes());
+                            auth_header = Some(format!("Basic {encoded}"));
                             continue;
                         }
                         Some(InterceptResolution::Fail { reason }) => {
@@ -431,14 +386,12 @@ impl HttpClient {
                 &mut redirects,
                 &mut redirect_hops,
             )? {
-                if let Some(hop) = redirect_hops.last_mut() {
-                    hop.request_method = Some(method.as_str().to_string());
-                    hop.request_headers = Some(wire_headers.clone());
-                    hop.request_post_data = body
-                        .as_deref()
-                        .filter(|b| !b.is_empty())
-                        .map(|b| String::from_utf8_lossy(b).into_owned());
-                }
+                record_redirect_hop_request(
+                    &mut redirect_hops,
+                    &method,
+                    &wire_headers,
+                    body.as_deref(),
+                );
                 if current_url.origin() != redirect.next_url.origin() {
                     redirect_crossed_origin = true;
                 }
@@ -529,177 +482,10 @@ impl HttpClient {
                 from_cache: false,
                 via_proxy: hop_via_proxy,
             };
-            if callbacks.has_response_callbacks().await {
-                let info = RequestInfo {
-                    url: response.url.clone(),
-                    method: method.as_str().to_string(),
-                    headers: response.headers.clone(),
-                    resource_type: ResourceType::Document,
-                };
-                callbacks.fire_response(&info, &response).await;
-            }
+            fire_response_callbacks(callbacks, &method, ResourceType::Document, &response).await;
             return Ok(response);
         }
 
         Err(NetError::TooManyRedirects(current_url.to_string()))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn build_doc_hop_headers(
-        &self,
-        current_url: &Url,
-        method: &Method,
-        has_body: bool,
-        content_type: Option<&str>,
-        initiator: Option<&Url>,
-        referrer: Option<&str>,
-        via_proxy: bool,
-        default_accept: &'static str,
-        fetch_dest: &'static str,
-        fetch_mode: &'static str,
-        override_headers: Option<&HashMap<String, String>>,
-        auth_header: Option<&str>,
-        redirect_crossed_origin: bool,
-        redirect_crossed_site: bool,
-    ) -> (HeaderMap, crate::cookies::SendContext) {
-        let ua = self.user_agent.read().await.clone();
-        let (sec_ch_ua, platform) = derive_client_hints(&ua);
-        let lang = crate::pipeline::effective_accept_language(
-            current_url.as_str(),
-            via_proxy,
-            &self.lang_pinned,
-            &self.accept_language,
-        )
-        .await;
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            USER_AGENT,
-            HeaderValue::from_str(&ua).unwrap_or_else(|_| {
-                HeaderValue::from_static(diting_env::chrome_target::UA_DEFAULT)
-            }),
-        );
-        headers.insert(
-            diting_wire::header::ACCEPT,
-            HeaderValue::from_static(default_accept),
-        );
-        headers.insert(
-            diting_wire::header::ACCEPT_LANGUAGE,
-            HeaderValue::from_str(&lang).unwrap_or_else(|_| {
-                HeaderValue::from_static(diting_env::locale::FALLBACK_ACCEPT_LANGUAGE)
-            }),
-        );
-        if let Ok(v) = HeaderValue::from_str(&sec_ch_ua) {
-            headers.insert(HeaderName::from_static("sec-ch-ua"), v);
-        }
-        headers.insert(
-            HeaderName::from_static("sec-ch-ua-mobile"),
-            HeaderValue::from_static("?0"),
-        );
-        if let Ok(v) = HeaderValue::from_str(&platform) {
-            headers.insert(HeaderName::from_static("sec-ch-ua-platform"), v);
-        }
-        headers.insert(
-            HeaderName::from_static("sec-fetch-dest"),
-            HeaderValue::from_static(fetch_dest),
-        );
-        headers.insert(
-            HeaderName::from_static("sec-fetch-mode"),
-            HeaderValue::from_static(fetch_mode),
-        );
-        let sfs = if redirect_crossed_site {
-            "cross-site"
-        } else {
-            crate::site::sec_fetch_site(initiator, current_url)
-        };
-        headers.insert(
-            HeaderName::from_static("sec-fetch-site"),
-            HeaderValue::from_str(sfs).unwrap(),
-        );
-        headers.insert(
-            HeaderName::from_static("sec-fetch-user"),
-            HeaderValue::from_static("?1"),
-        );
-        headers.insert(
-            HeaderName::from_static("upgrade-insecure-requests"),
-            HeaderValue::from_static("1"),
-        );
-        if let Some(src) = referrer {
-            if let Ok(source) = Url::parse(src) {
-                let ref_value = Self::navigation_referrer(&source, current_url);
-                if !ref_value.is_empty() {
-                    if let Ok(v) = HeaderValue::from_str(&ref_value) {
-                        headers.insert(diting_wire::header::REFERER, v);
-                    }
-                }
-                if *method != Method::GET
-                    && *method != Method::HEAD
-                    && !headers.contains_key(diting_wire::header::ORIGIN)
-                {
-                    let origin_value = source.origin().ascii_serialization();
-                    if let Ok(v) = HeaderValue::from_str(&origin_value) {
-                        headers.insert(diting_wire::header::ORIGIN, v);
-                    }
-                }
-            }
-        }
-        let cross_site = redirect_crossed_site
-            || initiator
-                .map(|i| !crate::site::is_same_site(i, current_url))
-                .unwrap_or(false);
-        let cookie_ctx = crate::cookies::SendContext::navigation(
-            cross_site,
-            *method == Method::GET || *method == Method::HEAD,
-        );
-        let cookie_header = self
-            .cookie_jar
-            .get_cookie_header_for(current_url, &cookie_ctx);
-        if let Some(val) = crate::cookies::cookie_header_value(&cookie_header) {
-            headers.insert(diting_wire::header::COOKIE, val);
-        }
-        for (k, v) in self.extra_headers.read().await.iter() {
-            let Some(wire_k) = super::metadata::extra_header_wire_name(k, true) else {
-                continue;
-            };
-            if redirect_crossed_origin && crate::pipeline::is_cross_origin_sensitive_header(wire_k)
-            {
-                continue;
-            }
-            if let (Ok(name), Ok(val)) = (
-                HeaderName::from_bytes(wire_k.as_bytes()),
-                HeaderValue::from_str(v),
-            ) {
-                headers.insert(name, val);
-            }
-        }
-        if let Some(ov) = override_headers {
-            for (k, v) in ov {
-                if let (Ok(name), Ok(val)) = (
-                    HeaderName::from_bytes(k.as_bytes()),
-                    HeaderValue::from_str(v),
-                ) {
-                    headers.insert(name, val);
-                }
-            }
-        }
-        if has_body && *method == Method::POST {
-            let ct = content_type
-                .and_then(|s| HeaderValue::from_str(s).ok())
-                .unwrap_or_else(|| HeaderValue::from_static("application/x-www-form-urlencoded"));
-            headers.insert(diting_wire::header::CONTENT_TYPE, ct);
-        }
-        if let Some(auth) = auth_header {
-            if let Ok(val) = HeaderValue::from_str(auth) {
-                headers.insert(diting_wire::header::AUTHORIZATION, val);
-            }
-        }
-        (headers, cookie_ctx)
-    }
-
-    fn record_failed_redirects(&self, redirect_hops: Vec<RedirectHop>) {
-        if !redirect_hops.is_empty() {
-            if let Ok(mut slot) = self.last_failed_redirects.lock() {
-                *slot = redirect_hops;
-            }
-        }
     }
 }

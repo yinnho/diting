@@ -16,11 +16,14 @@
 use std::collections::{BTreeMap, HashMap};
 
 use super::graph::{
-    anchor, arrowhead, default_sides, label_point, label_rect, plan_route, polyline_d,
-    solve_columns, ColConstraint, Feedback, PlacedRoute, PlannedRoute, Pt, Rect, RouteError,
-    RouteKind, RouteRepair, RouteRequest, RouteScene, Side, COLUMN_COUNT, PX,
+    anchor, default_sides, label_point, label_rect, plan_route, solve_columns, ColConstraint,
+    Feedback, PlannedRoute, Pt, Rect, RouteError, RouteKind, RouteRepair, RouteRequest, RouteScene,
+    Side, COLUMN_COUNT, PX,
 };
-use super::sigil;
+use super::grid::{
+    audit_composition, cmp_edge_key, edge_name, index_by_id, placed_routes, workflow_ladder,
+    Bounds, PlacedEdge, KIND_LEGEND_CATALOG, LEGEND_SWATCH_TEXT_GAP, LEGEND_SWATCH_W, LEGEND_UNITS,
+};
 use super::spec::{
     text_units, workflow_node_height, Lane, NodeGroup, Phase, WorkflowEdge, WorkflowNode,
     WorkflowSpec,
@@ -94,16 +97,12 @@ const BASE_CONTENT_PAD: i32 = 80;
 const GROUP_TOP_OVER_LABEL: i32 = 110;
 const GROUP_TOP_CLEAR: i32 = 90;
 const GROUP_BOTTOM_MARGIN: i32 = 10;
-/// Legend: item gap 7px, swatch 14×9, swatch→text 3px, row 16px, title 48px.
+/// Legend: item gap 7px, row 16px, title 48px.
 const LEGEND_ITEM_GAP: i32 = 70;
-const LEGEND_SWATCH_W: i32 = 140;
-const LEGEND_SWATCH_H: i32 = 90;
-const LEGEND_SWATCH_TEXT_GAP: i32 = 30;
 const LEGEND_ROW_H: i32 = 160;
 const LEGEND_TITLE_W: i32 = 480;
 const LEGEND_X: i32 = 200;
 const LEGEND_Y_PAD: i32 = 440;
-const LEGEND_UNITS: i32 = 62;
 /// Canvas: lanes margin 40+16 px, bottom auto pad 124px, viewBox margins 16/18.
 const CANVAS_RIGHT_PAD: i32 = 160;
 const AUTO_HEIGHT_PAD: i32 = 1240;
@@ -118,17 +117,6 @@ const PHASE_BAND_Y: i32 = 270;
 const PHASE_BAND_H: i32 = 160;
 /// With phases present, the top corridor rides above the band.
 const TOP_BAND_CLEARANCE: i32 = 40;
-
-/// Legend catalog order (archify's workflow catalog, not the kind registry).
-const LEGEND_CATALOG: [(&str, &str); 7] = [
-    ("frontend", "Frontend"),
-    ("backend", "Backend"),
-    ("security", "Security"),
-    ("messagebus", "Message bus"),
-    ("database", "Database"),
-    ("cloud", "Cloud"),
-    ("external", "External"),
-];
 
 #[derive(Debug)]
 pub struct RenderedWorkflow {
@@ -177,23 +165,22 @@ fn canon<'a>(spec: &'a WorkflowSpec) -> Canon<'a> {
     });
     let mut edges: Vec<&WorkflowEdge> = spec.edges.iter().collect();
     edges.sort_by(|a, b| {
-        a.id.as_deref()
-            .unwrap_or("")
-            .cmp(b.id.as_deref().unwrap_or(""))
-            .then(a.from.cmp(&b.from))
-            .then(a.to.cmp(&b.to))
-            .then(
-                a.label
-                    .as_deref()
-                    .unwrap_or("")
-                    .cmp(b.label.as_deref().unwrap_or("")),
-            )
-            .then(
-                a.route
-                    .as_deref()
-                    .unwrap_or("")
-                    .cmp(b.route.as_deref().unwrap_or("")),
-            )
+        cmp_edge_key(
+            a.id.as_deref(),
+            &a.from,
+            &a.to,
+            a.label.as_deref(),
+            b.id.as_deref(),
+            &b.from,
+            &b.to,
+            b.label.as_deref(),
+        )
+        .then(
+            a.route
+                .as_deref()
+                .unwrap_or("")
+                .cmp(b.route.as_deref().unwrap_or("")),
+        )
     });
     let mut phases: Vec<&Phase> = spec.phases.iter().collect();
     phases.sort_by(|a, b| {
@@ -211,11 +198,7 @@ fn canon<'a>(spec: &'a WorkflowSpec) -> Canon<'a> {
             .then(a.to_col.cmp(&b.to_col))
             .then(a.id.cmp(&b.id))
     });
-    let node_index: HashMap<&'a str, usize> = nodes
-        .iter()
-        .enumerate()
-        .map(|(i, n)| (n.id.as_str(), i))
-        .collect();
+    let node_index = index_by_id(&nodes, |n| n.id.as_str());
     Canon {
         title: spec.title.trim(),
         lanes: &spec.lanes,
@@ -321,7 +304,7 @@ fn compile_once(
         .collect();
 
     // Legend: kinds present, in catalog order, packed into rows.
-    let legend_entries: Vec<(usize, i32)> = LEGEND_CATALOG
+    let legend_entries: Vec<(usize, i32)> = KIND_LEGEND_CATALOG
         .iter()
         .enumerate()
         .filter(|(_, (kind, _))| doc.nodes.iter().any(|n| n.kind == *kind))
@@ -352,7 +335,7 @@ fn compile_once(
         + legend_extra_height;
 
     // Route every edge in canonical order, accumulating the placed world.
-    let mut placed: Vec<(usize, usize, Vec<Pt>, Option<Rect>)> = Vec::new();
+    let mut placed: Vec<PlacedEdge> = Vec::new();
     let mut repairs: Vec<RouteRepair> = Vec::new();
     let ports = port_spread(doc, &laid);
     for (ei, edge) in doc.edges.iter().enumerate() {
@@ -366,17 +349,7 @@ fn compile_once(
             .expect("validated: to resolves");
         let from_lane = doc.lane_index[doc.nodes[from_idx].lane.as_str()];
         let to_lane = doc.lane_index[doc.nodes[to_idx].lane.as_str()];
-        let scene_placed: Vec<PlacedRoute> = placed
-            .iter()
-            .map(|(pf, pt, points, label)| PlacedRoute {
-                points: points.clone(),
-                label: *label,
-                shares_endpoint: *pf == from_idx
-                    || *pf == to_idx
-                    || *pt == from_idx
-                    || *pt == to_idx,
-            })
-            .collect();
+        let scene_placed = placed_routes(&placed, from_idx, to_idx);
         let scene = RouteScene {
             nodes: &laid.rects,
             obstacles: &band_rects,
@@ -437,7 +410,7 @@ fn compile_once(
                 return Err(CompileError::Problems(vec![format!(
                     "edge \"{}\" has no feasible automatic route (families tried: {}) — \
                      spread its endpoints across columns or shorten its label",
-                    edge_name(edge),
+                    edge_name(edge.id.as_deref(), &edge.from, &edge.to),
                     families.join(", ")
                 )]))
             }
@@ -449,7 +422,7 @@ fn compile_once(
                 // the receipt, never silently applied.
                 let mut repaired: Option<(&'static str, PlannedRoute)> = None;
                 let mut pending_feedback: Option<Feedback> = None;
-                for sub in repair_ladder(authored_route) {
+                for sub in workflow_ladder(authored_route) {
                     req.route = if *sub == "auto" {
                         RouteKind::Auto
                     } else {
@@ -471,7 +444,7 @@ fn compile_once(
                 match repaired {
                     Some((sub, planned)) => {
                         repairs.push(RouteRepair {
-                            edge: edge_name(edge),
+                            edge: edge_name(edge.id.as_deref(), &edge.from, &edge.to),
                             requested: preset.to_string(),
                             substituted: sub.to_string(),
                         });
@@ -486,7 +459,7 @@ fn compile_once(
                                 "edge \"{}\" requests route \"{}\" but no side pair honors it \
                                  and no semantic substitute fits — split its endpoints across \
                                  lanes or column offsets",
-                                edge_name(edge),
+                                edge_name(edge.id.as_deref(), &edge.from, &edge.to),
                                 preset
                             )]))
                         }
@@ -516,18 +489,6 @@ fn compile_once(
     // are the composition containers (lanes are the routing substrate, not
     // a frame — channels ride along their gaps by design); readability
     // tracks the primary node-label font, mirroring the emission's call.
-    let routes: Vec<super::checks::AuditRoute> = doc
-        .edges
-        .iter()
-        .zip(&placed)
-        .map(|(edge, (_, _, points, label))| super::checks::AuditRoute {
-            name: edge_name(edge),
-            from: edge.from.clone(),
-            to: edge.to.clone(),
-            points: points.clone(),
-            label: *label,
-        })
-        .collect();
     let mut frames: Vec<super::checks::AuditFrame> = doc
         .phases
         .iter()
@@ -550,14 +511,19 @@ fn compile_once(
         .iter()
         .map(|n| fitted_font(&n.label, NODE_W - LABEL_RESERVE, LABEL_PREFERRED, LABEL_MIN))
         .min();
-    let composition = super::checks::audit(&super::checks::AuditScene {
-        routes: &routes,
-        frames: &frames,
-        readability: min_label_font.map(|f| super::checks::Readability {
-            view_box_w: view_box[0],
-            min_label_font: f,
+    let composition = audit_composition(
+        doc.edges.iter().map(|e| {
+            (
+                edge_name(e.id.as_deref(), &e.from, &e.to),
+                e.from.clone(),
+                e.to.clone(),
+            )
         }),
-    });
+        &placed,
+        &frames,
+        min_label_font,
+        view_box[0],
+    );
 
     Ok(RenderedWorkflow {
         svg,
@@ -584,27 +550,6 @@ fn group_rect(doc: &Canon, group: &NodeGroup, laid: &Laid) -> Rect {
         y: fy,
         w: gw,
         h: gh,
-    }
-}
-
-fn edge_name(edge: &WorkflowEdge) -> String {
-    edge.id
-        .clone()
-        .unwrap_or_else(|| format!("{}->{}", edge.from, edge.to))
-}
-
-/// Semantic substitution ladder for an infeasible preset: keep the edge's
-/// reading (backward flow stays a detour, a dive stays low) while dropping
-/// the exact shape that cannot be honored. First verified substitute wins.
-fn repair_ladder(route: &str) -> &'static [&'static str] {
-    match route {
-        "straight" => &["auto"],
-        "return-left" => &["up-channel", "bottom-channel"],
-        "outside-right" => &["auto"],
-        "drop" => &["bottom-channel", "up-channel"],
-        "bottom-channel" => &["up-channel"],
-        "up-channel" => &["bottom-channel"],
-        _ => &[],
     }
 }
 
@@ -1035,113 +980,43 @@ fn port_spread(doc: &Canon, laid: &Laid) -> HashMap<usize, (Pt, Pt)> {
 fn measured_bounds(
     doc: &Canon,
     laid: &Laid,
-    placed: &[(usize, usize, Vec<Pt>, Option<Rect>)],
+    placed: &[PlacedEdge],
     legend_rows: &[Vec<(i32, i32, usize)>],
     legend_y: i32,
 ) -> (i32, i32, i32, i32) {
-    let mut left = LANE_X;
-    let mut top = 270;
-    let mut right = LANE_X + laid.lane_w;
-    let mut bottom = legend_y + 180;
-    let include = |x: i32, y: i32, l: &mut i32, t: &mut i32, r: &mut i32, b: &mut i32| {
-        *l = (*l).min(x);
-        *t = (*t).min(y);
-        *r = (*r).max(x);
-        *b = (*b).max(y);
-    };
-    for rect in &laid.rects {
-        include(rect.x, rect.y, &mut left, &mut top, &mut right, &mut bottom);
-        include(
-            rect.right(),
-            rect.bottom(),
-            &mut left,
-            &mut top,
-            &mut right,
-            &mut bottom,
-        );
-    }
-    for (_, _, points, label) in placed {
-        for &p in points {
-            include(p.0, p.1, &mut left, &mut top, &mut right, &mut bottom);
-        }
-        if let Some(lr) = label {
-            include(lr.x, lr.y, &mut left, &mut top, &mut right, &mut bottom);
-            include(
-                lr.right(),
-                lr.bottom(),
-                &mut left,
-                &mut top,
-                &mut right,
-                &mut bottom,
-            );
-        }
-    }
+    let mut b = Bounds::seeded(LANE_X, 270, LANE_X + laid.lane_w, legend_y + 180);
+    b.include_rects(&laid.rects);
+    b.include_placed(placed);
     for phase in &doc.phases {
         let (x, width) = phase_span(phase, &laid.col_xs);
-        include(
-            x,
-            PHASE_BAND_Y,
-            &mut left,
-            &mut top,
-            &mut right,
-            &mut bottom,
-        );
-        include(
-            x + width,
-            PHASE_BAND_Y + PHASE_BAND_H,
-            &mut left,
-            &mut top,
-            &mut right,
-            &mut bottom,
-        );
+        b.include_pt(x, PHASE_BAND_Y);
+        b.include_pt(x + width, PHASE_BAND_Y + PHASE_BAND_H);
     }
     for group in &doc.groups {
         let lane = doc.lane_index[group.lane.as_str()];
         let (gx, gw) = group_bounds(doc, group, &laid.col_xs);
         let fy = laid.lane_tops[lane] + LANE_TITLE_H + GROUP_FRAME_TOP_INSET;
         let fb = laid.lane_tops[lane] + laid.lane_heights[lane] - GROUP_FRAME_BOTTOM_INSET;
-        include(gx, fy, &mut left, &mut top, &mut right, &mut bottom);
-        include(gx + gw, fb, &mut left, &mut top, &mut right, &mut bottom);
+        b.include_pt(gx, fy);
+        b.include_pt(gx + gw, fb);
         // The label mask rides the frame's top-left corner.
-        include(
+        b.include_pt(
             gx + GROUP_LABEL_X_INSET,
             fy + GROUP_LABEL_BASELINE_OFFSET - 100,
-            &mut left,
-            &mut top,
-            &mut right,
-            &mut bottom,
         );
-        include(
+        b.include_pt(
             gx + GROUP_LABEL_X_INSET + text_units(&group.label) as i32 * GROUP_LABEL_UNITS,
             fy + GROUP_LABEL_BASELINE_OFFSET + 40,
-            &mut left,
-            &mut top,
-            &mut right,
-            &mut bottom,
         );
     }
     for (row, entries) in legend_rows.iter().enumerate() {
         let baseline = legend_y - (legend_rows.len() as i32 - 1 - row as i32) * LEGEND_ROW_H;
         for &(x, w, _) in entries {
-            include(
-                x,
-                baseline - 100,
-                &mut left,
-                &mut top,
-                &mut right,
-                &mut bottom,
-            );
-            include(
-                x + w,
-                baseline + 40,
-                &mut left,
-                &mut top,
-                &mut right,
-                &mut bottom,
-            );
+            b.include_pt(x, baseline - 100);
+            b.include_pt(x + w, baseline + 40);
         }
     }
-    (left, top, right, bottom)
+    b.tuple()
 }
 
 /// Pack legend entries into rows that fit `width`; each entry lands as

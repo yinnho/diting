@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use url::Url;
 
-use super::sri_extra::{default_port_for_scheme, has_invalid_directive_bytes, is_valid_scheme};
+use super::sri_extra::{default_port_for_scheme, has_invalid_directive_bytes};
 use super::{
     parse_source_expr, HashAlgo, HostPattern, PortPattern, SourceExpr, TrustedTypesDirective,
 };
@@ -845,12 +845,6 @@ pub fn cascade_required_csp(
             }
         }
     }
-}
-
-/// Check if an arbitrary scheme string is valid (helper re-export usage).
-#[allow(dead_code)]
-fn _check_scheme(s: &str) -> bool {
-    is_valid_scheme(s)
 }
 
 /// Evaluate a per-iframe CSP policy set (`csp` HTTP header, `cspRo` RO header,

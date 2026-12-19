@@ -15,6 +15,7 @@ use diting_selectors::parser::{AncestorHashes, ParseRelative};
 use diting_selectors::{Element, SelectorList};
 
 use super::bloom::AncestorBloom;
+use super::match_index::RuleBuckets;
 use super::rule_compile::{rightmost_key, selector_crosses_shadow, RuleKey};
 use super::{DitingSelector, DitingSelectorParser, DomElement};
 use crate::tree::{DomTree, NodeId};
@@ -87,12 +88,8 @@ struct IndexedRule {
 
 struct IndexedSelectorSet {
     rules: Vec<Option<IndexedRule>>,
-    by_id: HashMap<String, Vec<u32>>,
-    by_class: HashMap<String, Vec<u32>>,
-    by_attr: HashMap<String, Vec<u32>>,
-    by_tag: HashMap<String, Vec<u32>>,
+    buckets: RuleBuckets,
     root_only: Vec<u32>,
-    unkeyed: Vec<u32>,
     quirks: bool,
 }
 
@@ -102,24 +99,6 @@ enum BucketKey<'a> {
     Attr(Cow<'a, str>),
     Tag(&'a str),
     Root,
-}
-
-fn insert_bucket_u32(map: &mut HashMap<String, Vec<u32>>, key: &str, ri: u32) {
-    if let Some(v) = map.get_mut(key) {
-        if v.last() != Some(&ri) {
-            v.push(ri);
-        }
-    } else {
-        map.insert(key.to_string(), vec![ri]);
-    }
-}
-
-fn compact_buckets_u32(map: &mut HashMap<String, Vec<u32>>) {
-    for v in map.values_mut() {
-        v.dedup();
-        v.shrink_to_fit();
-    }
-    map.shrink_to_fit();
 }
 
 fn collect_selector_bucket_keys<'a>(
@@ -173,12 +152,8 @@ impl IndexedSelectorSet {
     fn build(rule_selectors: &[&str], quirks_mode: QuirksMode) -> Self {
         let quirks = quirks_mode == QuirksMode::Quirks;
         let mut rules = Vec::with_capacity(rule_selectors.len());
-        let mut by_id: HashMap<String, Vec<u32>> = HashMap::new();
-        let mut by_class: HashMap<String, Vec<u32>> = HashMap::new();
-        let mut by_attr: HashMap<String, Vec<u32>> = HashMap::new();
-        let mut by_tag: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut buckets = RuleBuckets::default();
         let mut root_only: Vec<u32> = Vec::new();
-        let mut unkeyed: Vec<u32> = Vec::new();
 
         for (ri, &sel) in rule_selectors.iter().enumerate() {
             let parsed_list = match parse_selector_uncached(sel) {
@@ -203,32 +178,14 @@ impl IndexedSelectorSet {
                     }
                 }
                 if !all_keyed || keys_buf.is_empty() {
-                    unkeyed.push(ri_u32);
+                    buckets.unkeyed.push(ri_u32);
                 } else {
                     for key in &keys_buf {
                         match key {
-                            BucketKey::Id(id) => {
-                                insert_bucket_u32(&mut by_id, id, ri_u32);
-                                if quirks && id.bytes().any(|b| b.is_ascii_uppercase()) {
-                                    insert_bucket_u32(&mut by_id, &id.to_ascii_lowercase(), ri_u32);
-                                }
-                            }
-                            BucketKey::Class(class) => {
-                                insert_bucket_u32(&mut by_class, class, ri_u32);
-                                if quirks && class.bytes().any(|b| b.is_ascii_uppercase()) {
-                                    insert_bucket_u32(
-                                        &mut by_class,
-                                        &class.to_ascii_lowercase(),
-                                        ri_u32,
-                                    );
-                                }
-                            }
-                            BucketKey::Attr(attr) => {
-                                insert_bucket_u32(&mut by_attr, attr.as_ref(), ri_u32);
-                            }
-                            BucketKey::Tag(tag) => {
-                                insert_bucket_u32(&mut by_tag, tag, ri_u32);
-                            }
+                            BucketKey::Id(id) => buckets.insert_id(id, ri_u32, quirks),
+                            BucketKey::Class(class) => buckets.insert_class(class, ri_u32, quirks),
+                            BucketKey::Attr(attr) => buckets.insert_attr(attr.as_ref(), ri_u32),
+                            BucketKey::Tag(tag) => buckets.insert_tag(tag, ri_u32),
                             BucketKey::Root => {
                                 if root_only.last() != Some(&ri_u32) {
                                     root_only.push(ri_u32);
@@ -246,21 +203,13 @@ impl IndexedSelectorSet {
             rules.push(Some(IndexedRule { list, hashes }));
         }
 
-        compact_buckets_u32(&mut by_id);
-        compact_buckets_u32(&mut by_class);
-        compact_buckets_u32(&mut by_attr);
-        compact_buckets_u32(&mut by_tag);
+        buckets.compact();
         root_only.shrink_to_fit();
-        unkeyed.shrink_to_fit();
         rules.shrink_to_fit();
         Self {
             rules,
-            by_id,
-            by_class,
-            by_attr,
-            by_tag,
+            buckets,
             root_only,
-            unkeyed,
             quirks,
         }
     }
@@ -396,6 +345,19 @@ pub(crate) fn parse_selector_arc(
     Ok(cached)
 }
 
+fn parse_dom_query_selector(
+    selector: &str,
+) -> Result<Option<Arc<SelectorList<DitingSelector>>>, String> {
+    match parse_selector_arc(selector) {
+        Ok(list) => Ok(Some(list)),
+        Err(err) => match super::selector_pseudo::filter_dom_query_pseudo_elements(selector) {
+            Some(Some(filtered)) => Ok(Some(parse_selector_arc(&filtered)?)),
+            Some(None) => Ok(None),
+            None => Err(err),
+        },
+    }
+}
+
 pub fn parse_selector(selector: &str) -> Result<SelectorList<DitingSelector>, String> {
     Ok((*parse_selector_arc(selector)?).clone())
 }
@@ -497,13 +459,8 @@ impl DomTree {
                 }
             }
         }
-        let selector_list = match parse_selector_arc(selector) {
-            Ok(list) => list,
-            Err(err) => match super::selector_pseudo::filter_dom_query_pseudo_elements(selector) {
-                Some(Some(filtered)) => parse_selector_arc(&filtered)?,
-                Some(None) => return Ok(None),
-                None => return Err(err),
-            },
+        let Some(selector_list) = parse_dom_query_selector(selector)? else {
+            return Ok(None);
         };
         let mut caches = diting_selectors::context::SelectorCaches::default();
         let mut context = MatchingContext::new(
@@ -565,13 +522,8 @@ impl DomTree {
         root: NodeId,
         selector: &str,
     ) -> Result<Vec<NodeId>, String> {
-        let selector_list = match parse_selector_arc(selector) {
-            Ok(list) => list,
-            Err(err) => match super::selector_pseudo::filter_dom_query_pseudo_elements(selector) {
-                Some(Some(filtered)) => parse_selector_arc(&filtered)?,
-                Some(None) => return Ok(Vec::new()),
-                None => return Err(err),
-            },
+        let Some(selector_list) = parse_dom_query_selector(selector)? else {
+            return Ok(Vec::new());
         };
         let mut caches = diting_selectors::context::SelectorCaches::default();
         let mut context = MatchingContext::new(
@@ -628,13 +580,8 @@ impl DomTree {
         {
             return Ok(false);
         }
-        let selector_list = match parse_selector_arc(selector) {
-            Ok(list) => list,
-            Err(err) => match super::selector_pseudo::filter_dom_query_pseudo_elements(selector) {
-                Some(Some(filtered)) => parse_selector_arc(&filtered)?,
-                Some(None) => return Ok(false),
-                None => return Err(err),
-            },
+        let Some(selector_list) = parse_dom_query_selector(selector)? else {
+            return Ok(false);
         };
         let mut caches = diting_selectors::context::SelectorCaches::default();
         let mut context = MatchingContext::new(
@@ -712,55 +659,10 @@ impl DomTree {
         let mut need_sort = false;
         let raw_parent = self.with_node(nid, |n| {
             let name = n.as_element()?;
-            if !index.unkeyed.is_empty() {
-                candidates.extend(index.unkeyed.iter().map(|&r| r as usize));
-            }
-            let mut probe = |bucket: &HashMap<String, Vec<u32>>, key: &str| {
-                if let Some(rules) = bucket.get(key) {
-                    if !rules.is_empty() {
-                        if !need_sort {
-                            if let Some(&last) = candidates.last() {
-                                if (rules[0] as usize) <= last {
-                                    need_sort = true;
-                                }
-                            }
-                        }
-                        candidates.extend(rules.iter().map(|&r| r as usize));
-                    }
-                }
-            };
-            let local = name.local.as_str();
-            if local.bytes().any(|b| b.is_ascii_uppercase()) {
-                probe(&index.by_tag, &local.to_ascii_lowercase());
-            } else {
-                probe(&index.by_tag, local);
-            }
-            if !index.by_attr.is_empty() {
-                if let Some(attrs) = n.attrs() {
-                    for attr in attrs {
-                        let aname = attr.name.local.as_str();
-                        if aname.bytes().any(|b| b.is_ascii_uppercase()) {
-                            probe(&index.by_attr, &aname.to_ascii_lowercase());
-                        } else {
-                            probe(&index.by_attr, aname);
-                        }
-                    }
-                }
-            }
-            if let Some(id) = n.get_attribute("id") {
-                probe(&index.by_id, id);
-                if index.quirks && id.bytes().any(|b| b.is_ascii_uppercase()) {
-                    probe(&index.by_id, &id.to_ascii_lowercase());
-                }
-            }
-            if let Some(class) = n.get_attribute("class") {
-                for c in class.split_ascii_whitespace() {
-                    probe(&index.by_class, c);
-                    if index.quirks && c.bytes().any(|b| b.is_ascii_uppercase()) {
-                        probe(&index.by_class, &c.to_ascii_lowercase());
-                    }
-                }
-            }
+            need_sort =
+                index
+                    .buckets
+                    .probe_element(n, name.local.as_str(), index.quirks, &mut candidates);
             Some(n.parent)
         });
         let Some(Some(raw_parent)) = raw_parent else {
@@ -848,13 +750,8 @@ impl DomTree {
     /// `:has()` (`el.closest(':has(> :scope)')` must find the receiver's
     /// parent chain).
     pub fn closest_selector(&self, nid: NodeId, selector: &str) -> Result<Option<NodeId>, String> {
-        let selector_list = match parse_selector_arc(selector) {
-            Ok(list) => list,
-            Err(err) => match super::selector_pseudo::filter_dom_query_pseudo_elements(selector) {
-                Some(Some(filtered)) => parse_selector_arc(&filtered)?,
-                Some(None) => return Ok(None),
-                None => return Err(err),
-            },
+        let Some(selector_list) = parse_dom_query_selector(selector)? else {
+            return Ok(None);
         };
         let mut caches = diting_selectors::context::SelectorCaches::default();
         let mut context = MatchingContext::new(

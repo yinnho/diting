@@ -17,6 +17,7 @@ pub mod dataflow;
 #[cfg(test)]
 mod gate;
 pub mod graph;
+mod grid;
 pub mod lifecycle;
 pub mod motion;
 pub mod sequence;

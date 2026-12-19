@@ -25,21 +25,9 @@ pub(crate) struct Spliced {
 }
 
 #[cfg(feature = "screenshot")]
-fn border_px(st: &diting_css::ComputedStyle) -> [f32; 4] {
-    if st.border_style.is_none() {
-        return [0.0; 4];
-    }
-    let side = |l: Option<diting_css::Length>| match l {
-        Some(diting_css::Length::Px(v)) => v.max(0.0),
-        _ => 0.0,
-    };
-    [
-        side(st.border_width.top),
-        side(st.border_width.right),
-        side(st.border_width.bottom),
-        side(st.border_width.left),
-    ]
-}
+use super::dom_style::{
+    border_sides_px as border_px, compute_client_offset_box, compute_scroll_extent, root_html_node,
+};
 
 /// `scrollWidth`/`scrollHeight` of one scroll container: its box unioned
 /// with every descendant's border box, except that a nested clipping box
@@ -218,58 +206,13 @@ pub(crate) fn iframe_client_offset_geom(
         .get(&nid)
         .map(|(r, _)| *r)
         .or_else(|| run.0.get(&nid).copied());
-    let Some([bx, by, bw, bh]) = box_rect else {
+    let Some(rect) = box_rect else {
         return "[0,0,0,0,0,0]".into();
     };
-    let style = run.2.get(&nid);
-    let (ct, cl, cw, ch) = match style {
-        Some(st) if super::dom_style::is_non_replaced_inline(dom, nid, st) => (0, 0, 0, 0),
-        Some(st) => {
-            let [bt, br, bb, bl] = border_px(st);
-            let [ut, ur, ub, ul] = st
-                .used_scrollbar
-                .map_or([0.0; 4], |u| [u.top, u.right, u.bottom, u.left]);
-            (
-                (bt + ut).round() as i32,
-                (bl + ul).round() as i32,
-                (bw - bl - br - ul - ur).max(0.0).round() as i32,
-                (bh - bt - bb - ut - ub).max(0.0).round() as i32,
-            )
-        }
-        None => (0, 0, bw.max(0.0).round() as i32, bh.max(0.0).round() as i32),
-    };
-    let mut ox = 0.0f32;
-    let mut oy = 0.0f32;
-    if let Some(op_nid) = super::dom::parse_nid(op_arg) {
-        let is_body = dom
-            .with_node(op_nid, |n| {
-                n.as_element()
-                    .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("body"))
-            })
-            .unwrap_or(false);
-        let op_pos = run.2.get(&op_nid).and_then(|s| s.position);
-        let is_static_body =
-            is_body && matches!(op_pos, None | Some(diting_css::PositionMode::Static));
-        if !is_static_body {
-            if let Some([px, py, _, _]) = run
-                .4
-                .get(&op_nid)
-                .map(|(r, _)| *r)
-                .or_else(|| run.0.get(&op_nid).copied())
-            {
-                if is_body {
-                    ox = px;
-                    oy = py;
-                } else {
-                    let [pbt, _, _, pbl] = run.2.get(&op_nid).map(border_px).unwrap_or([0.0; 4]);
-                    ox = px + pbl;
-                    oy = py + pbt;
-                }
-            }
-        }
-    }
-    let ot = (by - oy).round() as i32;
-    let ol = (bx - ox).round() as i32;
+    let [ct, cl, cw, ch, ot, ol] =
+        compute_client_offset_box(dom, nid, rect, &run.0, &run.2, &run.4, op_arg, 1.0, &|_| {
+            [0.0, 0.0]
+        });
     format!("[{ct},{cl},{cw},{ch},{ot},{ol}]")
 }
 
@@ -283,64 +226,13 @@ pub(crate) fn iframe_scroll_extent(
 ) -> String {
     let (vw, vh) = super::layout_run::parse_iframe_viewport(ivp_arg);
     let run = super::layout_run::iframe_layout_run(gs, dom, root, vw, vh);
-    let Some(&[ox, oy, ow, oh]) = run.0.get(&nid) else {
+    let Some((max_w, max_h)) =
+        compute_scroll_extent(dom, nid, root, &run.0, &run.2, (vw, vh), || {
+            diting_layout::paint::text_ink_extent(&run.3)
+        })
+    else {
         return "null".into();
     };
-    let is_root = dom
-        .with_node(nid, |n| {
-            n.as_element()
-                .map(|e| matches!(e.local.to_ascii_lowercase().as_str(), "html" | "body"))
-        })
-        .flatten()
-        .unwrap_or(false);
-    let [bt, br, bb, bl] = if !is_root {
-        run.2.get(&nid).map(border_px).unwrap_or([0.0; 4])
-    } else {
-        [0.0; 4]
-    };
-    let reserved = run
-        .2
-        .get(&nid)
-        .and_then(|st| st.used_scrollbar)
-        .filter(|_| !is_root)
-        .unwrap_or_default();
-    let origin_x = ox + bl + reserved.left;
-    let origin_y = oy + bt + reserved.top;
-    let mut max_w = (ow - bl - br - reserved.left - reserved.right).max(0.0);
-    let mut max_h = (oh - bt - bb - reserved.top - reserved.bottom).max(0.0);
-    let mut stack = dom.children(nid);
-    while let Some(cur) = stack.pop() {
-        if super::layout_run::is_viewport_fixed(dom, &run.2, cur, nid) {
-            continue;
-        }
-        stack.extend(dom.children(cur));
-        if let Some(&[x, y, w, h]) = run.0.get(&cur) {
-            max_w = max_w.max((x + w - origin_x).max(0.0));
-            max_h = max_h.max((y + h - origin_y).max(0.0));
-        }
-    }
-    if is_root {
-        let html = if run.2.contains_key(&root) {
-            Some(root)
-        } else {
-            dom.children(root)
-                .into_iter()
-                .find(|c| run.2.contains_key(c))
-        };
-        let (mut min_w, mut min_h) = (vw, vh);
-        if let Some(u) = html
-            .and_then(|h| run.2.get(&h))
-            .and_then(|st| st.used_scrollbar)
-        {
-            min_w = (min_w - u.left - u.right).max(0.0);
-            min_h = (min_h - u.top - u.bottom).max(0.0);
-        }
-        max_w = max_w.max(min_w);
-        max_h = max_h.max(min_h);
-        let (ink_w, ink_h) = diting_layout::paint::text_ink_extent(&run.3);
-        max_w = max_w.max(ink_w);
-        max_h = max_h.max(ink_h);
-    }
     format!("[{max_w},{max_h}]")
 }
 
@@ -536,13 +428,7 @@ pub(crate) fn scrollbar_hit(gs: &super::JsState, dom: &DomTree, nid: NodeId, arg
     } else {
         let (vw, vh) = super::layout_run::parse_iframe_viewport(ivp_s);
         let run = super::layout_run::iframe_layout_run(gs, dom, root, vw, vh);
-        let html = if run.2.contains_key(&root) {
-            Some(root)
-        } else {
-            dom.children(root)
-                .into_iter()
-                .find(|c| run.2.contains_key(c))
-        };
+        let html = root_html_node(dom, root, &run.2);
         let Some(st) = run.2.get(&nid) else {
             return "null".into();
         };

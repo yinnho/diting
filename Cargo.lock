@@ -923,6 +923,7 @@ dependencies = [
 name = "diting_net"
 version = "0.16.4"
 dependencies = [
+ "base64 0.23.1",
  "diting_env",
  "diting_profiles",
  "diting_wire",

@@ -23,13 +23,13 @@ use super::fetch_intercept::{
 use super::fetch_ops::fetch_ops_preload::{
     attach_hop_headers_to_req, build_stream_walk_json, build_terminal_walk_json,
     check_manual_redirect_gate, decode_and_encode_walk_body, decode_buffered_wire_body,
-    has_non_identity_encoding, lookup_shared_http_cache, parse_referrer_policy_header,
-    populate_browser_hop_headers, read_live_response_body, store_terminal_fetch_caches,
-    tao_hop_allows, InFlightEntryGuard,
+    has_non_identity_encoding, lookup_shared_http_cache, populate_browser_hop_headers,
+    read_live_response_body, store_terminal_fetch_caches, tao_hop_allows, InFlightEntryGuard,
 };
 use super::http_cache::{
     apply_request_cache_headers, effective_cache_mode, CacheLookup, HttpCacheEntry,
 };
+use super::referrer::last_valid_referrer_token;
 use super::{select_request_client, FetchCredentials, FETCH_REDIRECT_LIMIT};
 use url::Url;
 
@@ -820,7 +820,7 @@ pub(crate) async fn fetch_url_walk(
         // Fetch §4.4 step 13: apply the redirect response's Referrer-Policy
         // header (if any valid token is present) to subsequent hops.
         if let Some(rp_hdr) = hop_resp_headers.get("referrer-policy") {
-            if let Some(new_pol) = parse_referrer_policy_header(rp_hdr) {
+            if let Some(new_pol) = last_valid_referrer_token(rp_hdr) {
                 referrer_policy = new_pol;
             }
         }

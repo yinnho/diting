@@ -17,11 +17,13 @@
 
 use std::collections::HashMap;
 
-use super::graph::{
-    arrowhead, label_point, label_rect, plan_grid_edge, polyline_d, Corridors, PlacedRoute, Pt,
-    Rect, RouteError, RouteKind, RouteRepair, RouteRequest, RouteScene, Side, COLUMN_COUNT, PX,
+use super::graph::{Rect, RouteRepair, PX};
+use super::grid::{
+    audit_composition, cmp_edge_key, edge_name, grid_col_xs, index_by_id, open_svg,
+    push_edge_label_box, push_edge_path, push_node_box, required_label_width, route_grid_edges,
+    Bounds, GridEdgeSpec, GridRouteConfig, NodeStyle, PlacedEdge, LABEL_MIN, LABEL_PREFERRED,
+    LEGEND_ITEM_GAP, LEGEND_SWATCH_TEXT_GAP, LEGEND_UNITS, LEGEND_X, SUB_MIN, SUB_PREFERRED,
 };
-use super::sigil;
 use super::spec::{text_units, DataflowFlow, DataflowNode, DataflowSpec};
 use super::svgutil::{esc, fitted_font};
 use super::theme::{variant_style, Theme};
@@ -52,21 +54,10 @@ const CANVAS_MARGIN: i32 = 160;
 const TOP_CLEAR: i32 = 240;
 const BOTTOM_CLEAR: i32 = 260;
 const SIDE_CLEAR: i32 = 200;
-/// Flow label: w = max(34, units·4.9 + 12) px; a classification adds a line.
-const LABEL_WIDTH_FACTOR: i32 = 49;
-const LABEL_WIDTH_PAD: i32 = 120;
+/// Flow label minimum width: 34px.
 const LABEL_WIDTH_MIN: i32 = 340;
-/// Fonts (tenths): node label 10/8, sublabel 7/6, tag 7/6; flow label 8,
-/// classification 6. 0.6px advance per text unit per px of font size.
-const LABEL_PREFERRED: i32 = 100;
-const LABEL_MIN: i32 = 80;
-const SUB_PREFERRED: i32 = 70;
-const SUB_MIN: i32 = 60;
-/// Legend: 20px line swatch, 3px to the text, 24px between items.
-const LEGEND_SWATCH_W: i32 = 200;
-const LEGEND_SWATCH_TEXT_GAP: i32 = 30;
-const LEGEND_ITEM_GAP: i32 = 240;
-const LEGEND_X: i32 = 160;
+/// Legend: 20px line swatch.
+const LEGEND_LINE_SWATCH_W: i32 = 200;
 
 /// Legend catalog: flow variants present, in variant order.
 const LEGEND_CATALOG: [(&str, &str); 4] = [
@@ -113,18 +104,18 @@ fn canon<'a>(spec: &'a DataflowSpec) -> Canon<'a> {
     });
     let mut flows: Vec<&DataflowFlow> = spec.flows.iter().collect();
     flows.sort_by(|a, b| {
-        a.id.as_deref()
-            .unwrap_or("")
-            .cmp(b.id.as_deref().unwrap_or(""))
-            .then(a.from.cmp(&b.from))
-            .then(a.to.cmp(&b.to))
-            .then(a.label.cmp(&b.label))
+        cmp_edge_key(
+            a.id.as_deref(),
+            &a.from,
+            &a.to,
+            Some(a.label.as_str()),
+            b.id.as_deref(),
+            &b.from,
+            &b.to,
+            Some(b.label.as_str()),
+        )
     });
-    let node_index: HashMap<&'a str, usize> = nodes
-        .iter()
-        .enumerate()
-        .map(|(i, n)| (n.id.as_str(), i))
-        .collect();
+    let node_index = index_by_id(&nodes, |n| n.id.as_str());
     Canon {
         title: spec.title.trim(),
         stages: &spec.stages,
@@ -144,91 +135,33 @@ pub fn render_dataflow(
     let doc = canon(spec);
     let laid = layout(&doc);
 
-    let mut placed: Vec<(usize, usize, Vec<Pt>, Option<Rect>)> = Vec::new();
-    let mut repairs: Vec<RouteRepair> = Vec::new();
-    for flow in &doc.flows {
-        let &from_idx = doc
-            .node_index
-            .get(flow.from.as_str())
-            .expect("validated: from resolves");
-        let &to_idx = doc
-            .node_index
-            .get(flow.to.as_str())
-            .expect("validated: to resolves");
-        let scene_placed: Vec<PlacedRoute> = placed
-            .iter()
-            .map(|(pf, pt, points, label)| PlacedRoute {
-                points: points.clone(),
-                label: *label,
-                shares_endpoint: *pf == from_idx
-                    || *pf == to_idx
-                    || *pt == from_idx
-                    || *pt == to_idx,
-            })
-            .collect();
-        let scene = RouteScene {
-            nodes: &laid.rects,
-            obstacles: &[],
-            placed: &scene_placed,
-            canvas: (laid.content_w, laid.content_h),
-        };
-        let label_w = flow_label_width(&flow.label, flow.classification.as_deref());
-        let (from, to) = (&laid.rects[from_idx], &laid.rects[to_idx]);
-        let req = RouteRequest {
-            from_idx,
-            to_idx,
-            from,
-            to,
-            from_col: doc.nodes[from_idx].stage,
-            to_col: doc.nodes[to_idx].stage,
-            forward: doc.nodes[to_idx].stage > doc.nodes[from_idx].stage,
-            cross_lane: false,
-            lane_gap: 200,
-            label_width: Some(label_w),
-            from_side_authored: flow.from_side.as_deref().and_then(Side::parse),
-            to_side_authored: flow.to_side.as_deref().and_then(Side::parse),
-            route: match flow.route.as_deref() {
-                Some(r) if r != "auto" => RouteKind::Preset(r),
-                _ => RouteKind::Auto,
-            },
-            corridors: Corridors {
-                lane_gap_y: (from.cy() + to.cy()) / 2,
-                top_y: from.y.min(to.y) - TOP_CLEAR,
-                bottom_y: from.bottom().max(to.bottom()) + BOTTOM_CLEAR,
-                outside_left_x: from.x.min(to.x) - SIDE_CLEAR,
-                outside_right_x: from.right().max(to.right()) + SIDE_CLEAR,
-            },
-            col_xs: stage_col_xs(),
-            primary_ports: None,
-        };
-        match plan_grid_edge(req, &scene, ladder) {
-            Ok((planned, substituted)) => {
-                if let Some((requested, sub)) = substituted {
-                    repairs.push(RouteRepair {
-                        edge: flow_name(flow),
-                        requested: requested.to_string(),
-                        substituted: sub.to_string(),
-                    });
-                }
-                let label = label_rect(label_w, label_point(&planned.points));
-                placed.push((from_idx, to_idx, planned.points, Some(label)));
-            }
-            Err(RouteError::PresetConflict { preset }) => {
-                return Err(vec![format!(
-                    "flow \"{}\" requests route \"{preset}\" but no verified substitute fits \
-                     — spread its endpoints across stages or rows, or loosen the route",
-                    flow_name(flow)
-                )])
-            }
-            Err(_) => {
-                return Err(vec![format!(
-                    "flow \"{}\" has no feasible route between its endpoints — spread them \
-                     across stages or rows, or shorten the label",
-                    flow_name(flow)
-                )])
-            }
-        }
-    }
+    let cfg = GridRouteConfig {
+        rects: &laid.rects,
+        canvas: (laid.content_w, laid.content_h),
+        node_index: &doc.node_index,
+        col_xs: grid_col_xs(LEFT_X, COL_GAP),
+        clears: (TOP_CLEAR, BOTTOM_CLEAR, SIDE_CLEAR),
+        kind_word: "flow",
+        preset_hint: "spread its endpoints across stages or rows, or loosen the route",
+        infeasible_hint: "its endpoints — spread them across stages or rows, or shorten the label",
+    };
+    let (placed, repairs) = route_grid_edges(
+        doc.flows.iter().map(|f| GridEdgeSpec {
+            name: edge_name(f.id.as_deref(), &f.from, &f.to),
+            from: &f.from,
+            to: &f.to,
+            from_side: f.from_side.as_deref(),
+            to_side: f.to_side.as_deref(),
+            route: f.route.as_deref(),
+            label_w: Some(required_label_width(
+                &f.label,
+                f.classification.as_deref(),
+                LABEL_WIDTH_MIN,
+            )),
+        }),
+        &cfg,
+        |idx| doc.nodes[idx].stage,
+    )?;
 
     let bounds = measured_bounds(&laid, &placed);
     if bounds.0 < 0 || bounds.1 < 0 {
@@ -259,18 +192,6 @@ pub fn render_dataflow(
     // Composition audit: stage frames are the containers a flow may cross
     // perpendicularly but never borrow as a corridor. Readability mirrors
     // the emission's fitted-font call for the primary node label.
-    let routes: Vec<super::checks::AuditRoute> = doc
-        .flows
-        .iter()
-        .zip(&placed)
-        .map(|(flow, (_, _, points, label))| super::checks::AuditRoute {
-            name: flow_name(flow),
-            from: flow.from.clone(),
-            to: flow.to.clone(),
-            points: points.clone(),
-            label: *label,
-        })
-        .collect();
     let frames: Vec<super::checks::AuditFrame> = (0..doc.stages.len())
         .map(|i| super::checks::AuditFrame {
             kind: "stage",
@@ -284,14 +205,19 @@ pub fn render_dataflow(
         .iter()
         .map(|n| fitted_font(&n.label, NODE_W - 160, LABEL_PREFERRED, LABEL_MIN))
         .min();
-    let composition = super::checks::audit(&super::checks::AuditScene {
-        routes: &routes,
-        frames: &frames,
-        readability: min_label_font.map(|f| super::checks::Readability {
-            view_box_w: view_box[0],
-            min_label_font: f,
+    let composition = audit_composition(
+        doc.flows.iter().map(|f| {
+            (
+                edge_name(f.id.as_deref(), &f.from, &f.to),
+                f.from.clone(),
+                f.to.clone(),
+            )
         }),
-    });
+        &placed,
+        &frames,
+        min_label_font,
+        view_box[0],
+    );
 
     Ok(RenderedDataflow {
         svg,
@@ -303,30 +229,6 @@ pub fn render_dataflow(
         repairs,
         composition,
     })
-}
-
-/// Semantic substitution ladder for an infeasible preset: keep the flow's
-/// reading (a rise stays a channel, a dive stays low) while dropping the
-/// exact shape that cannot be honored. First verified substitute wins.
-fn ladder(route: &str) -> &'static [&'static str] {
-    match route {
-        "straight" => &["auto"],
-        "vertical-channel" => &["bottom-channel", "top-channel", "auto"],
-        "bottom-channel" => &["top-channel"],
-        "top-channel" => &["bottom-channel"],
-        _ => &[],
-    }
-}
-
-fn flow_name(flow: &DataflowFlow) -> String {
-    flow.id
-        .clone()
-        .unwrap_or_else(|| format!("{}->{}", flow.from, flow.to))
-}
-
-fn flow_label_width(label: &str, classification: Option<&str>) -> i32 {
-    let units = text_units(label).max(classification.map_or(0, text_units));
-    (units as i32 * LABEL_WIDTH_FACTOR + LABEL_WIDTH_PAD).max(LABEL_WIDTH_MIN)
 }
 
 // ---------------------------------------------------------------------------
@@ -346,14 +248,6 @@ fn stage_frame(i: usize, laid: &Laid) -> Rect {
         w: STAGE_FRAME_PAD * 2,
         h: laid.frame_bottom - STAGE_Y,
     }
-}
-
-fn stage_col_xs() -> [i32; COLUMN_COUNT] {
-    let mut xs = [0i32; COLUMN_COUNT];
-    for (i, x) in xs.iter_mut().enumerate() {
-        *x = stage_x(i);
-    }
-    xs
 }
 
 struct Laid {
@@ -395,50 +289,18 @@ fn layout(doc: &Canon) -> Laid {
 }
 
 /// (left, top, right, bottom) over every drawn thing.
-fn measured_bounds(
-    laid: &Laid,
-    placed: &[(usize, usize, Vec<Pt>, Option<Rect>)],
-) -> (i32, i32, i32, i32) {
-    let mut left = LEFT_X - STAGE_FRAME_PAD;
-    let mut top = STAGE_Y;
-    let mut right = laid.content_w - CANVAS_MARGIN;
+fn measured_bounds(laid: &Laid, placed: &[PlacedEdge]) -> (i32, i32, i32, i32) {
     // The frames are drawn content: seed with their edges, not the canvas
     // floor (the viewBox add of CANVAS_MARGIN would double-count it).
-    let mut bottom = laid.frame_bottom;
-    let include = |x: i32, y: i32, l: &mut i32, t: &mut i32, r: &mut i32, b: &mut i32| {
-        *l = (*l).min(x);
-        *t = (*t).min(y);
-        *r = (*r).max(x);
-        *b = (*b).max(y);
-    };
-    for rect in &laid.rects {
-        include(rect.x, rect.y, &mut left, &mut top, &mut right, &mut bottom);
-        include(
-            rect.right(),
-            rect.bottom(),
-            &mut left,
-            &mut top,
-            &mut right,
-            &mut bottom,
-        );
-    }
-    for (_, _, points, label) in placed {
-        for &p in points {
-            include(p.0, p.1, &mut left, &mut top, &mut right, &mut bottom);
-        }
-        if let Some(lr) = label {
-            include(lr.x, lr.y, &mut left, &mut top, &mut right, &mut bottom);
-            include(
-                lr.right(),
-                lr.bottom(),
-                &mut left,
-                &mut top,
-                &mut right,
-                &mut bottom,
-            );
-        }
-    }
-    (left, top, right, bottom)
+    let mut b = Bounds::seeded(
+        LEFT_X - STAGE_FRAME_PAD,
+        STAGE_Y,
+        laid.content_w - CANVAS_MARGIN,
+        laid.frame_bottom,
+    );
+    b.include_rects(&laid.rects);
+    b.include_placed(placed);
+    b.tuple()
 }
 
 // ---------------------------------------------------------------------------
@@ -448,18 +310,12 @@ fn measured_bounds(
 fn emit_svg(
     doc: &Canon,
     laid: &Laid,
-    placed: &[(usize, usize, Vec<Pt>, Option<Rect>)],
+    placed: &[PlacedEdge],
     view_box: [i32; 2],
     legend: &[usize],
     theme: &'static Theme,
 ) -> String {
-    let mut s = String::with_capacity(8192);
-    s.push_str(&format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {} {}\" role=\"img\" aria-label=\"{}\">",
-        tx(view_box[0]),
-        tx(view_box[1]),
-        esc(doc.title)
-    ));
+    let mut s = open_svg(view_box, doc.title);
 
     // Stage frames + titles (behind everything: frames contain their nodes,
     // so flows paint over the frame, never around it).
@@ -490,104 +346,57 @@ fn emit_svg(
         let (_, _, points, _) = &placed[i];
         let (stroke, stroke_w, dash, _) =
             variant_style(theme, flow.variant.as_deref().unwrap_or("default"));
-        let dash_attr = dash.map_or(String::new(), |d| format!(" stroke-dasharray=\"{d}\""));
-        s.push_str(&format!(
-            "<path data-from=\"{}\" data-to=\"{}\" d=\"{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"{}\"{}/>",
-            esc(&flow.from),
-            esc(&flow.to),
-            polyline_d(points),
-            stroke,
-            tx(stroke_w),
-            dash_attr
-        ));
-        s.push_str(&arrowhead(points, stroke));
+        push_edge_path(&mut s, &flow.from, &flow.to, points, stroke, stroke_w, dash);
     }
 
     // Nodes.
+    const STYLE: NodeStyle = NodeStyle {
+        rx: 6,
+        sigil_right: false,
+        label_reserve: 160,
+        label_y_off: 210,
+        label_fonts: (LABEL_PREFERRED, LABEL_MIN),
+        sub_y_off: 370,
+        sub_fonts: (SUB_PREFERRED, SUB_MIN),
+        tag_bottom_off: 110,
+        tag_fonts: (SUB_PREFERRED, SUB_MIN),
+    };
     for (i, node) in doc.nodes.iter().enumerate() {
-        let rect = &laid.rects[i];
-        let node_colors = theme.node(&node.kind);
-        s.push_str(&format!("<g data-node-id=\"{}\">", esc(&node.id)));
-        s.push_str(&format!(
-            "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"6\" fill=\"{}\" stroke=\"{}\" stroke-width=\"1.5\"/>",
-            tx(rect.x),
-            tx(rect.y),
-            tx(rect.w),
-            tx(rect.h),
-            node_colors.fill,
-            node_colors.stroke
-        ));
-        s.push_str(&sigil::sigil(&node.kind, rect.x + 60, rect.y + 60, theme));
-        let label_font = fitted_font(&node.label, NODE_W - 160, LABEL_PREFERRED, LABEL_MIN);
-        s.push_str(&format!(
-            "<text x=\"{}\" y=\"{}\" font-size=\"{}\" font-weight=\"600\" fill=\"{}\" text-anchor=\"middle\">{}</text>",
-            tx(rect.cx()),
-            tx(rect.y + 210),
-            tx(label_font),
-            theme.ink,
-            esc(&node.label)
-        ));
-        if let Some(sub) = node.sublabel.as_deref().filter(|s| !s.trim().is_empty()) {
-            let sub_font = fitted_font(sub, NODE_W, SUB_PREFERRED, SUB_MIN);
-            s.push_str(&format!(
-                "<text x=\"{}\" y=\"{}\" font-size=\"{}\" fill=\"{}\" text-anchor=\"middle\">{}</text>",
-                tx(rect.cx()),
-                tx(rect.y + 370),
-                tx(sub_font),
-                theme.ink_muted,
-                esc(sub)
-            ));
-        }
-        if let Some(tag) = node.tag.as_deref().filter(|t| !t.trim().is_empty()) {
-            let tag_font = fitted_font(tag, NODE_W, SUB_PREFERRED, SUB_MIN);
-            s.push_str(&format!(
-                "<text x=\"{}\" y=\"{}\" font-size=\"{}\" fill=\"{}\" text-anchor=\"middle\">{}</text>",
-                tx(rect.cx()),
-                tx(rect.y + NODE_H - 110),
-                tx(tag_font),
-                node_colors.text,
-                esc(tag)
-            ));
-        }
-        s.push_str("</g>");
+        let colors = theme.node(&node.kind);
+        push_node_box(
+            &mut s,
+            &STYLE,
+            &node.id,
+            &node.kind,
+            &laid.rects[i],
+            colors.fill,
+            colors.stroke,
+            "",
+            None,
+            &node.label,
+            node.sublabel.as_deref(),
+            node.tag.as_deref(),
+            colors.text,
+            theme,
+        );
     }
 
     // Flow labels (on top: white mask + label, classification beneath).
     for (i, flow) in doc.flows.iter().enumerate() {
-        let (_, _, points, _) = &placed[i];
-        let at = label_point(points);
-        let w = flow_label_width(&flow.label, flow.classification.as_deref());
-        let has_class = flow
-            .classification
-            .as_deref()
-            .is_some_and(|c| !c.trim().is_empty());
+        let w = required_label_width(&flow.label, flow.classification.as_deref(), LABEL_WIDTH_MIN);
         let (_, _, _, label_fill) =
             variant_style(theme, flow.variant.as_deref().unwrap_or("default"));
-        let h = if has_class { 300 } else { 160 };
-        let class_line = has_class.then(|| {
-            format!(
-                "<text x=\"{}\" y=\"{}\" font-size=\"6\" fill=\"{}\" text-anchor=\"middle\">{}</text>",
-                tx(at.0),
-                tx(at.1 + 180),
-                theme.ink_muted,
-                esc(flow.classification.as_deref().unwrap_or(""))
-            )
-        });
-        s.push_str(&format!(
-            "<g data-from=\"{}\" data-to=\"{}\"><rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"3\" fill=\"{}\"/><text x=\"{}\" y=\"{}\" font-size=\"8\" fill=\"{}\" text-anchor=\"middle\">{}</text>{}</g>",
-            esc(&flow.from),
-            esc(&flow.to),
-            tx(at.0 - w / 2),
-            tx(at.1 - 110),
-            tx(w),
-            tx(h),
-            theme.panel_alt,
-            tx(at.0),
-            tx(at.1 + 30),
+        push_edge_label_box(
+            &mut s,
+            &flow.from,
+            &flow.to,
+            &placed[i].2,
+            w,
+            Some(&flow.label),
+            flow.classification.as_deref(),
             label_fill,
-            esc(&flow.label),
-            class_line.as_deref().unwrap_or("")
-        ));
+            theme,
+        );
     }
 
     // Legend: flow variants present, as line swatches.
@@ -601,19 +410,19 @@ fn emit_svg(
                 "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{}\" stroke-width=\"{}\"{}/><text x=\"{}\" y=\"{}\" font-size=\"7\" fill=\"{}\">{}</text>",
                 tx(x),
                 tx(laid.legend_baseline - 30),
-                tx(x + LEGEND_SWATCH_W),
+                tx(x + LEGEND_LINE_SWATCH_W),
                 tx(laid.legend_baseline - 30),
                 stroke,
                 tx(width),
                 dash_attr,
-                tx(x + LEGEND_SWATCH_W + LEGEND_SWATCH_TEXT_GAP),
+                tx(x + LEGEND_LINE_SWATCH_W + LEGEND_SWATCH_TEXT_GAP),
                 tx(laid.legend_baseline),
                 theme.ink_soft,
                 esc(label)
             ));
-            x += LEGEND_SWATCH_W
+            x += LEGEND_LINE_SWATCH_W
                 + LEGEND_SWATCH_TEXT_GAP
-                + text_units(label) as i32 * 62
+                + text_units(label) as i32 * LEGEND_UNITS
                 + LEGEND_ITEM_GAP;
         }
     }

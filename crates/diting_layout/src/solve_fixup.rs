@@ -566,16 +566,7 @@ pub(crate) fn continue_floats(
                 }
             }
             if changed {
-                let re = taffy_tree.compute_layout_with_block_measure(
-                    icb_node,
-                    available,
-                    |inputs, id, ctx, style, block| {
-                        float_lines::measure_node(fonts, inputs, id, ctx, style, block)
-                    },
-                );
-                if re.is_err() {
-                    return Err(SolveAborted);
-                }
+                re_solve_taffy(taffy_tree, fonts, icb_node, available)?;
             }
         }
     }
@@ -589,6 +580,43 @@ pub(crate) fn continue_floats(
     Ok(())
 }
 
+fn re_solve_taffy(
+    taffy_tree: &mut TaffyTree<TextLeaf>,
+    fonts: &FontBook,
+    icb_node: diting_taffy::tree::NodeId,
+    available: Size<AvailableSpace>,
+) -> Result<(), SolveAborted> {
+    taffy_tree
+        .compute_layout_with_block_measure(icb_node, available, |inputs, id, ctx, style, block| {
+            float_lines::measure_node(fonts, inputs, id, ctx, style, block)
+        })
+        .map_err(|_| SolveAborted)
+}
+
+fn horiz_pb(s: &ComputedStyle) -> f32 {
+    side_px(s.padding.left)
+        + side_px(s.padding.right)
+        + if s.border_style.is_some() {
+            side_px(s.border_width.left) + side_px(s.border_width.right)
+        } else {
+            0.0
+        }
+}
+
+fn parent_content_width(
+    taffy_tree: &TaffyTree<TextLeaf>,
+    tnid: diting_taffy::tree::NodeId,
+    repaired: &HashMap<diting_taffy::tree::NodeId, f32>,
+) -> Option<f32> {
+    taffy_tree.parent(tnid).and_then(|p| {
+        if let Some(w) = repaired.get(&p) {
+            return Some(*w);
+        }
+        let l = taffy_tree.layout(p).ok()?;
+        Some(l.size.width - l.padding.left - l.padding.right - l.border.left - l.border.right)
+    })
+}
+
 /// calc() width repair of `layout_solve_rooted` (moved out verbatim):
 /// resolved shallow-first so a calc width inside a calc-width parent
 /// cascades; returns the repaired nodes for the #245 pass.
@@ -600,24 +628,8 @@ pub(crate) fn repair_calc_widths(
     icb_node: diting_taffy::tree::NodeId,
     available: Size<AvailableSpace>,
 ) -> Result<HashMap<diting_taffy::tree::NodeId, f32>, SolveAborted> {
-    // Sorted shallow-first, a calc width inside a calc-width parent cascades
-    // through the `repaired` map (also read by the #245 pass below) without
-    // another round-trip. height and margin/padding/inset keep the
-    // percent-only placeholder (documented approximation).
     let mut repaired: HashMap<diting_taffy::tree::NodeId, f32> = HashMap::new();
     {
-        // A content-box percent width with padding/border is also repaired:
-        // the box is pct * containing-block + the px edges (taffy resolves a
-        // percent size as the border box), which is what Chrome lays out.
-        let edges_px = |s: &diting_css::ComputedStyle| {
-            side_px(s.padding.left)
-                + side_px(s.padding.right)
-                + if s.border_style.is_some() {
-                    side_px(s.border_width.left) + side_px(s.border_width.right)
-                } else {
-                    0.0
-                }
-        };
         let is_pct =
             |l: Option<diting_css::Length>| matches!(l, Some(diting_css::Length::Percent(_)));
         let has_calc_width = |s: &diting_css::ComputedStyle| {
@@ -626,7 +638,7 @@ pub(crate) fn repair_calc_widths(
                 || matches!(s.max_width, Some(diting_css::Length::Calc { .. }))
                 || ((is_pct(s.width) || is_pct(s.min_width) || is_pct(s.max_width))
                     && !matches!(s.box_sizing, Some(diting_css::BoxSizing::BorderBox))
-                    && edges_px(s) > 0.0)
+                    && horiz_pb(s) > 0.0)
         };
         let mut fixups: Vec<(diting_taffy::tree::NodeId, NodeId)> = node_map
             .iter()
@@ -641,35 +653,10 @@ pub(crate) fn repair_calc_widths(
                     continue;
                 };
                 float_fixups |= st.float_side.is_some();
-                // Containing block = the taffy parent's settled content box,
-                // or the arithmetic repair when the parent itself was a
-                // calc-width fixup.
-                let Some(cbw) = taffy_tree.parent(tnid).and_then(|p| {
-                    if let Some(w) = repaired.get(&p) {
-                        return Some(*w);
-                    }
-                    let l = taffy_tree.layout(p).ok()?;
-                    Some(
-                        l.size.width
-                            - l.padding.left
-                            - l.padding.right
-                            - l.border.left
-                            - l.border.right,
-                    )
-                }) else {
+                let Some(cbw) = parent_content_width(taffy_tree, tnid, &repaired) else {
                     continue;
                 };
-                // content-box → taffy border-box carry-over, same as
-                // to_taffy_style's px arms — skipped under authored
-                // `box-sizing: border-box`, where the calc result already
-                // measures to the border edge.
-                let pb = side_px(st.padding.left)
-                    + side_px(st.padding.right)
-                    + if st.border_style.is_some() {
-                        side_px(st.border_width.left) + side_px(st.border_width.right)
-                    } else {
-                        0.0
-                    };
+                let pb = horiz_pb(st);
                 let border_box = matches!(st.box_sizing, Some(diting_css::BoxSizing::BorderBox));
                 let infl = if border_box { 0.0 } else { pb };
                 let Some(mut ts) = taffy_tree.style(tnid).ok().cloned() else {
@@ -688,9 +675,6 @@ pub(crate) fn repair_calc_widths(
                 if let Some((percent, px)) = as_calc(st.width) {
                     let content = calc_px(st.width_expr.as_deref(), percent, px);
                     ts.size.width = Dimension::length(content + infl);
-                    // Children resolve percents against this element's CONTENT
-                    // box — under border-box the calc result is the border
-                    // box, so strip padding+border for the child basis.
                     repaired.insert(
                         tnid,
                         if border_box {
@@ -710,28 +694,10 @@ pub(crate) fn repair_calc_widths(
                 }
                 let _ = taffy_tree.set_style(tnid, ts);
             }
-            // A repaired size changes the collision geometry floats see,
-            // but taffy's cache key is (style, constraints) — a sibling
-            // text leaf beside a repaired float keeps its cache entry
-            // (wrapped against the float's OLD extent) through the
-            // re-solve, and its stale float_lines slots would cross the
-            // repaired float. Non-float fixups need no bust: their
-            // descendants re-measure through the parent-width cache miss,
-            // and block siblings do not interact. Bust the subtree only
-            // when a float was among the fixups.
             if float_fixups {
                 bust_subtree_cache(icb_node, taffy_tree);
             }
-            let re = taffy_tree.compute_layout_with_block_measure(
-                icb_node,
-                available,
-                |inputs, id, ctx, style, block| {
-                    float_lines::measure_node(fonts, inputs, id, ctx, style, block)
-                },
-            );
-            if re.is_err() {
-                return Err(SolveAborted);
-            }
+            re_solve_taffy(taffy_tree, fonts, icb_node, available)?;
         }
     }
     Ok(repaired)
@@ -805,22 +771,7 @@ pub(crate) fn repair_box_sizes(
                     continue;
                 };
                 float_fixups |= st.float_side.is_some();
-                // Percent padding resolves against the CB's inline size —
-                // the parent's settled content box, or either repair pass's
-                // arithmetic basis while the taffy layout is still stale.
-                let Some(cbw) = taffy_tree.parent(tnid).and_then(|p| {
-                    if let Some(w) = repaired.get(&p) {
-                        return Some(*w);
-                    }
-                    let l = taffy_tree.layout(p).ok()?;
-                    Some(
-                        l.size.width
-                            - l.padding.left
-                            - l.padding.right
-                            - l.border.left
-                            - l.border.right,
-                    )
-                }) else {
+                let Some(cbw) = parent_content_width(taffy_tree, tnid, repaired) else {
                     continue;
                 };
                 let (pt, pr, pb, pl) = (
@@ -866,21 +817,10 @@ pub(crate) fn repair_box_sizes(
                 }
                 let _ = taffy_tree.set_style(tnid, ts);
             }
-            // Same stale-sibling hazard as the calc repair above: a repaired
-            // float's new extent is invisible to its siblings' cache keys.
             if float_fixups {
                 bust_subtree_cache(icb_node, taffy_tree);
             }
-            let re = taffy_tree.compute_layout_with_block_measure(
-                icb_node,
-                available,
-                |inputs, id, ctx, style, block| {
-                    float_lines::measure_node(fonts, inputs, id, ctx, style, block)
-                },
-            );
-            if re.is_err() {
-                return Err(SolveAborted);
-            }
+            re_solve_taffy(taffy_tree, fonts, icb_node, available)?;
         }
     }
     Ok(())
@@ -1215,13 +1155,7 @@ pub(crate) fn repair_wrap_host_intrinsics(
                 // figure-idiom pins allow ±1px.
                 let max_c = (floats_sum + text_max).ceil();
                 let content = min_c.max(avail).min(max_c);
-                let pb = side_px(st.padding.left)
-                    + side_px(st.padding.right)
-                    + if st.border_style.is_some() {
-                        side_px(st.border_width.left) + side_px(st.border_width.right)
-                    } else {
-                        0.0
-                    };
+                let pb = horiz_pb(st);
                 let border_box = matches!(st.box_sizing, Some(diting_css::BoxSizing::BorderBox));
                 let infl = if border_box { 0.0 } else { pb };
                 sized.insert(tnid, content + infl);
@@ -1233,16 +1167,7 @@ pub(crate) fn repair_wrap_host_intrinsics(
             if float_fixups {
                 bust_subtree_cache(icb_node, taffy_tree);
             }
-            let re = taffy_tree.compute_layout_with_block_measure(
-                icb_node,
-                available,
-                |inputs, id, ctx, style, block| {
-                    float_lines::measure_node(fonts, inputs, id, ctx, style, block)
-                },
-            );
-            if re.is_err() {
-                return Err(SolveAborted);
-            }
+            re_solve_taffy(taffy_tree, fonts, icb_node, available)?;
         }
     }
     Ok(())

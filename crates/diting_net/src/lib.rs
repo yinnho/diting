@@ -17,6 +17,7 @@ pub mod wreq_client;
 /// (diting_js's fetch/XHR walk and module loader).
 pub use diting_wire as wire;
 
+pub use client::cache_policy;
 pub use client::{
     env_allows_private_network, CallbackRegistry, HttpCache, HttpClient, InFlightScripted,
     InterceptResolution, InterceptedRequest, NetError, RedirectHop, RequestCallback, RequestInfo,

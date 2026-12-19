@@ -121,6 +121,36 @@ fn grid_story(nodes: Vec<(String, String)>, edges: Vec<(String, String, bool)>) 
     }
 }
 
+fn sorted_grid_story<'a, N, E, K: Ord>(
+    nodes: &'a [N],
+    key: impl Fn(&'a N) -> K,
+    node_info: impl Fn(&'a N) -> (&'a str, &'a str, Option<&'a str>),
+    edges: &'a [E],
+    edge_info: impl Fn(&'a E) -> (&'a str, &'a str, Option<&'a str>),
+) -> Story {
+    let mut sorted: Vec<&N> = nodes.iter().collect();
+    sorted.sort_by_key(|n| key(n));
+    let beats_in = sorted
+        .into_iter()
+        .map(|n| {
+            let (id, label, sub) = node_info(n);
+            (id.to_string(), caption(label, sub))
+        })
+        .collect();
+    let edges = edges
+        .iter()
+        .map(|e| {
+            let (from, to, var) = edge_info(e);
+            (
+                from.to_string(),
+                to.to_string(),
+                matches!(var, Some("dashed") | Some("return")),
+            )
+        })
+        .collect();
+    grid_story(beats_in, edges)
+}
+
 pub fn workflow(spec: &WorkflowSpec) -> Story {
     let lane_index: HashMap<&str, usize> = spec
         .lanes
@@ -131,59 +161,29 @@ pub fn workflow(spec: &WorkflowSpec) -> Story {
     // Story order reads left to right across columns, top lane first — the
     // narrative direction, deliberately coarser than the adapter's canonical
     // (lane, col) paint order.
-    let mut nodes: Vec<_> = spec.nodes.iter().collect();
-    nodes.sort_by(|a, b| {
-        a.col
-            .cmp(&b.col)
-            .then(
-                lane_index
-                    .get(a.lane.as_str())
-                    .cmp(&lane_index.get(b.lane.as_str())),
-            )
-            .then(a.id.cmp(&b.id))
-    });
-    let beats_in = nodes
-        .into_iter()
-        .map(|n| (n.id.clone(), caption(&n.label, n.sublabel.as_deref())))
-        .collect();
-    let edges = spec
-        .edges
-        .iter()
-        .map(|e| {
+    sorted_grid_story(
+        &spec.nodes,
+        |n| {
             (
-                e.from.clone(),
-                e.to.clone(),
-                matches!(e.variant.as_deref(), Some("dashed") | Some("return")),
+                n.col,
+                lane_index.get(n.lane.as_str()).copied(),
+                n.id.as_str(),
             )
-        })
-        .collect();
-    grid_story(beats_in, edges)
+        },
+        |n| (&n.id, &n.label, n.sublabel.as_deref()),
+        &spec.edges,
+        |e| (&e.from, &e.to, e.variant.as_deref()),
+    )
 }
 
 pub fn dataflow(spec: &DataflowSpec) -> Story {
-    let mut nodes: Vec<_> = spec.nodes.iter().collect();
-    nodes.sort_by(|a, b| {
-        a.stage
-            .cmp(&b.stage)
-            .then(a.row.cmp(&b.row))
-            .then(a.id.cmp(&b.id))
-    });
-    let beats_in = nodes
-        .into_iter()
-        .map(|n| (n.id.clone(), caption(&n.label, n.sublabel.as_deref())))
-        .collect();
-    let edges = spec
-        .flows
-        .iter()
-        .map(|f| {
-            (
-                f.from.clone(),
-                f.to.clone(),
-                matches!(f.variant.as_deref(), Some("dashed") | Some("return")),
-            )
-        })
-        .collect();
-    grid_story(beats_in, edges)
+    sorted_grid_story(
+        &spec.nodes,
+        |n| (n.stage, n.row, n.id.as_str()),
+        |n| (&n.id, &n.label, n.sublabel.as_deref()),
+        &spec.flows,
+        |f| (&f.from, &f.to, f.variant.as_deref()),
+    )
 }
 
 pub fn lifecycle(spec: &LifecycleSpec) -> Story {
@@ -193,59 +193,29 @@ pub fn lifecycle(spec: &LifecycleSpec) -> Story {
         .enumerate()
         .map(|(i, l)| (l.id.as_str(), i))
         .collect();
-    let mut nodes: Vec<_> = spec.states.iter().collect();
-    nodes.sort_by(|a, b| {
-        a.col
-            .cmp(&b.col)
-            .then(
-                lane_index
-                    .get(a.lane.as_str())
-                    .cmp(&lane_index.get(b.lane.as_str())),
-            )
-            .then(a.id.cmp(&b.id))
-    });
-    let beats_in = nodes
-        .into_iter()
-        .map(|s| (s.id.clone(), caption(&s.label, s.sublabel.as_deref())))
-        .collect();
-    let edges = spec
-        .transitions
-        .iter()
-        .map(|t| {
+    sorted_grid_story(
+        &spec.states,
+        |s| {
             (
-                t.from.clone(),
-                t.to.clone(),
-                matches!(t.variant.as_deref(), Some("dashed") | Some("return")),
+                s.col,
+                lane_index.get(s.lane.as_str()).copied(),
+                s.id.as_str(),
             )
-        })
-        .collect();
-    grid_story(beats_in, edges)
+        },
+        |s| (&s.id, &s.label, s.sublabel.as_deref()),
+        &spec.transitions,
+        |t| (&t.from, &t.to, t.variant.as_deref()),
+    )
 }
 
 pub fn architecture(spec: &ArchitectureSpec) -> Story {
-    let mut nodes: Vec<_> = spec.components.iter().collect();
-    nodes.sort_by(|a, b| {
-        a.row
-            .cmp(&b.row)
-            .then(a.col.cmp(&b.col))
-            .then(a.id.cmp(&b.id))
-    });
-    let beats_in = nodes
-        .into_iter()
-        .map(|c| (c.id.clone(), caption(&c.label, c.sublabel.as_deref())))
-        .collect();
-    let edges = spec
-        .connections
-        .iter()
-        .map(|c| {
-            (
-                c.from.clone(),
-                c.to.clone(),
-                matches!(c.variant.as_deref(), Some("dashed") | Some("return")),
-            )
-        })
-        .collect();
-    grid_story(beats_in, edges)
+    sorted_grid_story(
+        &spec.components,
+        |c| (c.row, c.col, c.id.as_str()),
+        |c| (&c.id, &c.label, c.sublabel.as_deref()),
+        &spec.connections,
+        |c| (&c.from, &c.to, c.variant.as_deref()),
+    )
 }
 
 pub fn sequence(spec: &SequenceSpec) -> Story {

@@ -762,11 +762,9 @@ pub(crate) async fn run_post_walk_intercept(
     started_unix: f64,
 ) -> Option<String> {
     let timeout_ms = INTERCEPT_RESOLUTION_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed);
-    // 1. 401 HTTP Basic Auth challenge (`Fetch.authRequired`), up to 5 rounds.
-    for _ in 0..5 {
-        let Some(ev) = outcome.network.as_ref().filter(|e| e.status == 401) else {
-            break;
-        };
+    let send_stage_pause = |ev: &super::fetch_walk::FetchNetworkEvent,
+                            response_status: u16,
+                            response_body: Option<Vec<u8>>| {
         let (resolve_tx, resolve_rx) = tokio::sync::oneshot::channel();
         let mut pause_hdrs = ev.request_headers.clone();
         if let Some(wid) = worker_wid {
@@ -781,14 +779,21 @@ pub(crate) async fn run_post_walk_intercept(
             request_id: intercept_row_id.unwrap_or_default().to_string(),
             initial_url: Some(ev.url.clone()),
             redirect_hops: ev.redirects.clone(),
-            response_status: Some(401),
+            response_status: Some(response_status),
             response_headers: Some(ev.response_headers.clone()),
-            response_body: None,
+            response_body,
             resolver: resolve_tx,
         };
-        if tx.send(req).is_err() {
+        tx.send(req).ok().map(|()| resolve_rx)
+    };
+    // 1. 401 HTTP Basic Auth challenge (`Fetch.authRequired`), up to 5 rounds.
+    for _ in 0..5 {
+        let Some(ev) = outcome.network.as_ref().filter(|e| e.status == 401) else {
             break;
-        }
+        };
+        let Some(resolve_rx) = send_stage_pause(ev, 401, None) else {
+            break;
+        };
         match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), resolve_rx).await {
             Ok(Ok(InterceptResolution::Auth {
                 username: Some(user),
@@ -818,26 +823,7 @@ pub(crate) async fn run_post_walk_intercept(
         } else {
             Vec::new()
         };
-        let (resolve_tx, resolve_rx) = tokio::sync::oneshot::channel();
-        let mut pause_hdrs = ev.request_headers.clone();
-        if let Some(wid) = worker_wid {
-            pause_hdrs.insert("__diting_worker_wid".to_string(), wid.to_string());
-        }
-        let req = InterceptedRequest {
-            url: ev.final_url.clone(),
-            method: ev.method.clone(),
-            headers: pause_hdrs,
-            post_data: None,
-            resource_type: fetch_rt.to_string(),
-            request_id: intercept_row_id.unwrap_or_default().to_string(),
-            initial_url: Some(ev.url.clone()),
-            redirect_hops: ev.redirects.clone(),
-            response_status: Some(ev.status),
-            response_headers: Some(ev.response_headers.clone()),
-            response_body: Some(raw_body),
-            resolver: resolve_tx,
-        };
-        if tx.send(req).is_ok() {
+        if let Some(resolve_rx) = send_stage_pause(ev, ev.status, Some(raw_body)) {
             match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), resolve_rx)
                 .await
             {

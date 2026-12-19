@@ -14,11 +14,18 @@ fn skip_subtree(kind: NodeKind<'_>) -> bool {
     )
 }
 
-pub(crate) fn needed<D: Dom + ?Sized>(
+enum Visit {
+    Continue,
+    SkipChildren,
+    Found,
+}
+
+fn any_descendant_element<D: Dom + ?Sized>(
     dom: &D,
     root: D::NodeId,
     depth: usize,
     limit: usize,
+    mut visit: impl FnMut(D::NodeId, &str, usize) -> Visit,
 ) -> bool {
     let mut stack = vec![(dom.children(root), depth + 1)];
     while let Some((mut children, depth)) = stack.pop() {
@@ -34,48 +41,61 @@ pub(crate) fn needed<D: Dom + ?Sized>(
             continue;
         }
         if let NodeKind::Element(tag) = kind {
-            if tag == "tr"
-                && crate::table::is_empty_colspan_or_aux_thead_row(dom, node, depth, limit, false)
-            {
-                continue;
-            }
-            if matches!(
-                tag,
-                "table"
-                    | "pre"
-                    | "blockquote"
-                    | "ul"
-                    | "ol"
-                    | "li"
-                    | "hr"
-                    | "h1"
-                    | "h2"
-                    | "h3"
-                    | "h4"
-                    | "h5"
-                    | "h6"
-            ) {
-                return true;
-            }
-            if matches!(tag, "td" | "th")
-                && ["rowspan", "colspan"].iter().any(|attr| {
-                    dom.attribute(node, attr).is_some_and(|value| {
-                        crate::table::needs_span_fallback(
-                            dom,
-                            node,
-                            attr,
-                            value,
-                            limit.saturating_sub(depth),
-                        )
-                    })
-                })
-            {
-                return true;
+            match visit(node, tag, depth) {
+                Visit::Found => return true,
+                Visit::SkipChildren => continue,
+                Visit::Continue => {}
             }
         }
         stack.push((dom.children(node), depth + 1));
     }
     false
+}
+
+pub(crate) fn needed<D: Dom + ?Sized>(
+    dom: &D,
+    root: D::NodeId,
+    depth: usize,
+    limit: usize,
+) -> bool {
+    any_descendant_element(dom, root, depth, limit, |node, tag, d| {
+        if tag == "tr"
+            && crate::table::is_empty_colspan_or_aux_thead_row(dom, node, d, limit, false)
+        {
+            return Visit::SkipChildren;
+        }
+        if matches!(
+            tag,
+            "table"
+                | "pre"
+                | "blockquote"
+                | "ul"
+                | "ol"
+                | "li"
+                | "hr"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+        ) || (matches!(tag, "td" | "th")
+            && ["rowspan", "colspan"].iter().any(|attr| {
+                dom.attribute(node, attr).is_some_and(|value| {
+                    crate::table::needs_span_fallback(
+                        dom,
+                        node,
+                        attr,
+                        value,
+                        limit.saturating_sub(d),
+                    )
+                })
+            }))
+        {
+            return Visit::Found;
+        }
+        Visit::Continue
+    })
 }
 
 pub(crate) fn requires_table_structure<D: Dom + ?Sized>(
@@ -94,32 +114,15 @@ pub(crate) fn requires_table_structure<D: Dom + ?Sized>(
     }) {
         return true;
     }
-    let mut stack = vec![(dom.children(root), depth + 1)];
-    while let Some((mut children, depth)) = stack.pop() {
-        if depth >= limit {
-            continue;
+    any_descendant_element(dom, root, depth, limit, |node, tag, d| {
+        if tag == "table"
+            || (tag == "tr"
+                && crate::table::is_empty_colspan_or_aux_thead_row(dom, node, d, limit, false))
+        {
+            return Visit::SkipChildren;
         }
-        let Some(node) = children.next() else {
-            continue;
-        };
-        stack.push((children, depth));
-        let kind = dom.node_kind(node);
-        if skip_subtree(kind) {
-            continue;
-        }
-        if let NodeKind::Element(tag) = kind {
-            if tag == "table" {
-                continue;
-            }
-            if tag == "tr"
-                && crate::table::is_empty_colspan_or_aux_thead_row(dom, node, depth, limit, false)
-            {
-                continue;
-            }
-            if matches!(tag, "th" | "thead" | "caption") {
-                return true;
-            }
-            if matches!(tag, "td" | "th")
+        if matches!(tag, "th" | "thead" | "caption")
+            || (matches!(tag, "td" | "th")
                 && (dom
                     .attribute(node, "scope")
                     .is_some_and(|value| !value.trim().is_empty())
@@ -129,14 +132,12 @@ pub(crate) fn requires_table_structure<D: Dom + ?Sized>(
                     || ["rowspan", "colspan"].into_iter().any(|name| {
                         dom.attribute(node, name)
                             .is_some_and(|value| crate::table::has_cell_span(name, value))
-                    }))
-            {
-                return true;
-            }
+                    })))
+        {
+            return Visit::Found;
         }
-        stack.push((dom.children(node), depth + 1));
-    }
-    false
+        Visit::Continue
+    })
 }
 
 pub(crate) fn has_cells<D: Dom + ?Sized>(
@@ -145,25 +146,13 @@ pub(crate) fn has_cells<D: Dom + ?Sized>(
     depth: usize,
     limit: usize,
 ) -> bool {
-    let mut stack = vec![(dom.children(root), depth + 1)];
-    while let Some((mut children, depth)) = stack.pop() {
-        if depth >= limit {
-            continue;
+    any_descendant_element(dom, root, depth, limit, |_, tag, _| {
+        if matches!(tag, "th" | "td") {
+            Visit::Found
+        } else {
+            Visit::Continue
         }
-        let Some(node) = children.next() else {
-            continue;
-        };
-        stack.push((children, depth));
-        let kind = dom.node_kind(node);
-        if skip_subtree(kind) {
-            continue;
-        }
-        if matches!(kind, NodeKind::Element("th" | "td")) {
-            return true;
-        }
-        stack.push((dom.children(node), depth + 1));
-    }
-    false
+    })
 }
 
 #[derive(Clone, Copy)]

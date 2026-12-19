@@ -777,7 +777,7 @@ pub(crate) fn apply_box_model(
             set_side(&mut style.padding, name, len(v));
             true
         }
-        "border" => {
+        "border" | "border-top" | "border-right" | "border-bottom" | "border-left" => {
             // <border-width> || <border-style> || <color>, any order. Parse
             // everything first and only then apply: an unparseable token
             // drops the WHOLE declaration (CSS invalid-declaration recovery),
@@ -812,61 +812,15 @@ pub(crate) fn apply_box_model(
                 }
             }
             if let Some(l) = width {
-                style.border_width = Sides {
-                    top: Some(l),
-                    right: Some(l),
-                    bottom: Some(l),
-                    left: Some(l),
-                };
-            }
-            match line {
-                Some(Some(bs)) => style.border_style = Some(bs),
-                Some(None) => style.border_style = None,
-                None => {}
-            }
-            if let Some(c) = color {
-                style.border_color = Some(c);
-                style.border_color_modern = color_modern;
-            }
-            width.is_some() || line.is_some() || color.is_some()
-        }
-        // Per-side shorthands (`border-top: 2px solid red`, …): same
-        // triple grammar as `border`, width applied to the named side only.
-        // border_style/border_color stay uniform-for-all-sides in this model
-        // (documented approximation), so a side shorthand's style/color
-        // applies globally.
-        "border-top" | "border-right" | "border-bottom" | "border-left" => {
-            let mut width: Option<Length> = None;
-            let mut line: Option<Option<BorderStyle>> = None;
-            let mut color: Option<Color> = None;
-            let mut color_modern: Option<ModernColor> = None;
-            for tok in split_sides(v) {
-                let w = len(tok).or(match tok {
-                    "thin" => Some(Length::Px(1.0)),
-                    "medium" => Some(Length::Px(3.0)),
-                    "thick" => Some(Length::Px(5.0)),
-                    _ => None,
-                });
-                if let Some(l) = w {
-                    width = Some(l);
-                    continue;
-                }
-                match border_style_kw(tok) {
-                    BorderStyleKw::Line(bs) => line = Some(Some(bs)),
-                    BorderStyleKw::NoBorder => line = Some(None),
-                    BorderStyleKw::NotAStyle => {
-                        match color::parse_color_with_scheme(tok, scheme_dark_of(style)) {
-                            Some((c, m)) => {
-                                color = Some(c);
-                                color_modern = m;
-                            }
-                            None => return Some(false),
-                        }
-                    }
-                }
-            }
-            if let Some(l) = width {
                 match name {
+                    "border" => {
+                        style.border_width = Sides {
+                            top: Some(l),
+                            right: Some(l),
+                            bottom: Some(l),
+                            left: Some(l),
+                        };
+                    }
                     "border-top" => style.border_width.top = Some(l),
                     "border-right" => style.border_width.right = Some(l),
                     "border-bottom" => style.border_width.bottom = Some(l),

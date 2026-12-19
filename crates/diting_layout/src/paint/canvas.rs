@@ -337,6 +337,34 @@ impl Canvas {
         }
     }
 
+    fn fill_affine_pixels(
+        &mut self,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        mut sample: impl FnMut(f64, f64) -> Option<[u8; 4]>,
+    ) {
+        let Some(m) = self.xf() else { return };
+        let Some(inv) = mat_inv(m) else { return };
+        let (bx0, by0, bx1, by1) = mapped_bounds(m, x, y, w, h);
+        let (ax0, ay0, ax1, ay1) = self.allowed();
+        for gy in by0.max(ay0).max(0)..by1.min(ay1).min(self.height as i64) {
+            for gx in bx0.max(ax0).max(0)..bx1.min(ax1).min(self.width as i64) {
+                let (cx, cy) = (gx as f64 + 0.5, gy as f64 + 0.5);
+                let (lx, ly) = mat_apply(inv, cx, cy);
+                let Some(color) = sample(lx, ly) else {
+                    continue;
+                };
+                if !self.clip_accepts(cx, cy) {
+                    continue;
+                }
+                let i = (gy as usize * self.width + gx as usize) * 4;
+                over(&mut self.data[i..i + 4], color);
+            }
+        }
+    }
+
     /// Source-over fill of a rounded LOCAL rect through the current
     /// bracket: each canvas pixel in the mapped bbox inverse-maps into
     /// local space and takes the same zone/ellipse corner test the
@@ -351,24 +379,9 @@ impl Canvas {
         radii: [(f32, f32); 4],
         color: [u8; 4],
     ) {
-        let Some(m) = self.xf() else { return };
-        let Some(inv) = mat_inv(m) else { return };
-        let (bx0, by0, bx1, by1) = mapped_bounds(m, x, y, w, h);
-        let (ax0, ay0, ax1, ay1) = self.allowed();
-        for gy in by0.max(ay0).max(0)..by1.min(ay1).min(self.height as i64) {
-            for gx in bx0.max(ax0).max(0)..bx1.min(ax1).min(self.width as i64) {
-                let (cx, cy) = (gx as f64 + 0.5, gy as f64 + 0.5);
-                let (lx, ly) = mat_apply(inv, cx, cy);
-                if !rounded_contains(x, y, w, h, radii, lx, ly) {
-                    continue;
-                }
-                if !self.clip_accepts(cx, cy) {
-                    continue;
-                }
-                let i = (gy as usize * self.width + gx as usize) * 4;
-                over(&mut self.data[i..i + 4], color);
-            }
-        }
+        self.fill_affine_pixels(x, y, w, h, |lx, ly| {
+            rounded_contains(x, y, w, h, radii, lx, ly).then_some(color)
+        });
     }
 
     /// Gradient fill through the current bracket: stop positions project in
@@ -389,30 +402,17 @@ impl Canvas {
         if w <= 0.0 || h <= 0.0 || stops.len() < 2 {
             return;
         }
-        let Some(m) = self.xf() else { return };
-        let Some(inv) = mat_inv(m) else { return };
         let rad = css_deg.to_radians() as f64;
         let (dux, duy) = (rad.sin(), -rad.cos());
         let len = (w * dux.abs() + h * duy.abs()).max(1.0);
         let (ccx, ccy) = (x + w / 2.0, y + h / 2.0);
-        let (bx0, by0, bx1, by1) = mapped_bounds(m, x, y, w, h);
-        let (ax0, ay0, ax1, ay1) = self.allowed();
-        for gy in by0.max(ay0).max(0)..by1.min(ay1).min(self.height as i64) {
-            for gx in bx0.max(ax0).max(0)..bx1.min(ax1).min(self.width as i64) {
-                let (cx, cy) = (gx as f64 + 0.5, gy as f64 + 0.5);
-                let (lx, ly) = mat_apply(inv, cx, cy);
-                if !rounded_contains(x, y, w, h, radii, lx, ly) {
-                    continue;
-                }
-                if !self.clip_accepts(cx, cy) {
-                    continue;
-                }
-                let t = (((lx - ccx) * dux + (ly - ccy) * duy) / len + 0.5).clamp(0.0, 1.0) as f32;
-                let color = gradient_stop_color(stops, t);
-                let i = (gy as usize * self.width + gx as usize) * 4;
-                over(&mut self.data[i..i + 4], color);
+        self.fill_affine_pixels(x, y, w, h, |lx, ly| {
+            if !rounded_contains(x, y, w, h, radii, lx, ly) {
+                return None;
             }
-        }
+            let t = (((lx - ccx) * dux + (ly - ccy) * duy) / len + 0.5).clamp(0.0, 1.0) as f32;
+            Some(gradient_stop_color(stops, t))
+        });
     }
 
     /// Border through the current bracket: pixels inside the outer local
@@ -430,24 +430,9 @@ impl Canvas {
         radii: [(f32, f32); 4],
         color: [u8; 4],
     ) {
-        let Some(m) = self.xf() else { return };
-        let Some(inv) = mat_inv(m) else { return };
-        let (bx0, by0, bx1, by1) = mapped_bounds(m, x, y, w, h);
-        let (ax0, ay0, ax1, ay1) = self.allowed();
-        for gy in by0.max(ay0).max(0)..by1.min(ay1).min(self.height as i64) {
-            for gx in bx0.max(ax0).max(0)..bx1.min(ax1).min(self.width as i64) {
-                let (cx, cy) = (gx as f64 + 0.5, gy as f64 + 0.5);
-                let (lx, ly) = mat_apply(inv, cx, cy);
-                if !border_ring_contains(x, y, w, h, widths, radii, lx, ly) {
-                    continue;
-                }
-                if !self.clip_accepts(cx, cy) {
-                    continue;
-                }
-                let i = (gy as usize * self.width + gx as usize) * 4;
-                over(&mut self.data[i..i + 4], color);
-            }
-        }
+        self.fill_affine_pixels(x, y, w, h, |lx, ly| {
+            border_ring_contains(x, y, w, h, widths, radii, lx, ly).then_some(color)
+        });
     }
 
     /// Axis-aligned rounded border ring: the same outer-minus-inner test

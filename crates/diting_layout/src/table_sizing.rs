@@ -21,7 +21,7 @@ use crate::solve_fixup::SolveAborted;
 use crate::style_map::side_px;
 use crate::table::{CellSlot, SpanCell, TableBuildMeta, TableSpans};
 use crate::text::FontBook;
-use crate::text_run::{leaf_descent, measure_text_leaf, run_tokens, shift_pad, TextLeaf};
+use crate::text_run::TextLeaf;
 
 /// The `vertical-align` slot (declaration or legacy `valign` attribute,
 /// already merged in the cascade) as the cell-content justify rule.
@@ -94,68 +94,25 @@ pub(super) fn size_table(
     };
     // A lifted (rowspan) cell sits in no row wrapper: measure it standalone
     // at the given width availability.
-    let measure_cell =
-        |taffy_tree: &mut TaffyTree<TextLeaf>,
-         node: diting_taffy::tree::NodeId,
-         width: AvailableSpace|
-         -> (f32, f32) {
-            let space = diting_taffy::geometry::Size {
-                width,
-                height: AvailableSpace::MaxContent,
-            };
-            taffy_tree.disable_rounding();
-            let _ =
-                taffy_tree.compute_layout_with_measure(node, space, |inputs, _id, ctx, style| {
-                    match ctx {
-                        Some(TextLeaf::Run {
-                            text,
-                            font_size,
-                            bold,
-                            line_height,
-                            baseline_shift,
-                            mono,
-                            word_spacing,
-                            ws,
-                            tokens,
-                            small_caps,
-                            han,
-                            line_clamp,
-                            ..
-                        }) => {
-                            let pad =
-                                shift_pad(*baseline_shift, leaf_descent(fonts, *font_size, *bold));
-                            let shaped = run_tokens(
-                                text,
-                                *font_size,
-                                *bold,
-                                fonts,
-                                *mono,
-                                *word_spacing,
-                                *ws,
-                                tokens,
-                                *small_caps,
-                                *han,
-                            );
-                            measure_text_leaf(&shaped, *line_height, pad, &inputs, *ws, *line_clamp)
-                        }
-                        Some(TextLeaf::Word { .. })
-                        | Some(TextLeaf::Replaced { .. })
-                        | Some(TextLeaf::Pseudo { .. })
-                        | None => diting_taffy::compute_leaf_layout(
-                            inputs,
-                            style,
-                            |_, _| 0.0,
-                            |_, _| Size::ZERO,
-                        ),
-                    }
-                });
-            let out = taffy_tree
-                .layout(node)
-                .map(|l| (l.size.width, l.size.height))
-                .unwrap_or((0.0, 0.0));
-            taffy_tree.enable_rounding();
-            out
+    let measure_cell = |taffy_tree: &mut TaffyTree<TextLeaf>,
+                        node: diting_taffy::tree::NodeId,
+                        width: AvailableSpace|
+     -> (f32, f32) {
+        let space = diting_taffy::geometry::Size {
+            width,
+            height: AvailableSpace::MaxContent,
         };
+        taffy_tree.disable_rounding();
+        let _ = taffy_tree.compute_layout_with_measure(node, space, |inputs, _id, ctx, style| {
+            crate::style_map::measure_leaf_unfloated(fonts, inputs, ctx, style)
+        });
+        let out = taffy_tree
+            .layout(node)
+            .map(|l| (l.size.width, l.size.height))
+            .unwrap_or((0.0, 0.0));
+        taffy_tree.enable_rounding();
+        out
+    };
     // Column attribution in two passes: single-column cells land wholly in
     // their column; spanning cells then distribute their DEFICIT equally
     // across the spanned columns (the simple spec algorithm — a group

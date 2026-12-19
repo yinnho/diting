@@ -82,61 +82,7 @@ fn pieces(body: &str) -> Option<Vec<(String, Option<String>)>> {
     nested.then_some(out)
 }
 
-pub(crate) fn split_top_commas(s: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut cur = String::new();
-    let (mut paren, mut bracket) = (0i32, 0i32);
-    let mut quote: Option<char> = None;
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        if let Some(q) = quote {
-            cur.push(c);
-            if c == '\\' {
-                if let Some(esc) = chars.next() {
-                    cur.push(esc);
-                }
-            } else if c == q {
-                quote = None;
-            }
-            continue;
-        }
-        if c == '\\' {
-            cur.push(c);
-            if let Some(esc) = chars.next() {
-                cur.push(esc);
-            }
-            continue;
-        }
-        match c {
-            '"' | '\'' => {
-                quote = Some(c);
-                cur.push(c);
-            }
-            '(' => {
-                paren += 1;
-                cur.push(c);
-            }
-            ')' => {
-                paren = (paren - 1).max(0);
-                cur.push(c);
-            }
-            '[' => {
-                bracket += 1;
-                cur.push(c);
-            }
-            ']' => {
-                bracket = (bracket - 1).max(0);
-                cur.push(c);
-            }
-            ',' if paren == 0 && bracket == 0 => {
-                parts.push(std::mem::take(&mut cur));
-            }
-            _ => cur.push(c),
-        }
-    }
-    parts.push(cur);
-    parts
-}
+use diting_dom::split_top_level_commas_raw as split_top_commas;
 
 /// Cap a single resolved nested selector so exponential `& & { & & { ... } }`
 /// nesting cannot blow memory up from a tiny stylesheet.

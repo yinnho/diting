@@ -389,28 +389,12 @@ impl DomTree {
                     }
                 }
                 NodeData::Text { contents } => {
-                    let scripting_enabled = self.is_scripting_enabled();
-                    let parent_is_raw = node
-                        .parent
-                        .and_then(|pid| {
-                            self.with_node(pid, |p| {
-                                p.as_element()
-                                    .map(|name| {
-                                        name.ns.as_str() == "http://www.w3.org/1999/xhtml"
-                                            && is_raw_text_element(
-                                                name.local.as_str(),
-                                                scripting_enabled,
-                                            )
-                                    })
-                                    .unwrap_or(false)
-                            })
-                        })
-                        .unwrap_or(false);
-                    let hit_cap = if parent_is_raw {
-                        push_str_capped(contents, &mut buf, opts.max_bytes)
-                    } else {
-                        escape_text_capped(contents, &mut buf, opts.max_bytes)
-                    };
+                    let hit_cap =
+                        if self.parent_is_raw_text(node.parent, self.is_scripting_enabled()) {
+                            push_str_capped(contents, &mut buf, opts.max_bytes)
+                        } else {
+                            escape_text_capped(contents, &mut buf, opts.max_bytes)
+                        };
                     if hit_cap {
                         truncated = true;
                         break;
@@ -520,7 +504,7 @@ fn inline_display_none(style: &str) -> bool {
     inline_display_is_none(style) == Some(true)
 }
 
-use crate::serialize::{is_raw_text_element, is_void_element};
+use crate::serialize::is_void_element;
 
 /// Append UTF-8 characters from `s` into `buf` without exceeding `max_bytes`.
 /// Returns `true` if `s` was truncated (did not fit completely).

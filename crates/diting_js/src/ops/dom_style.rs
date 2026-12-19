@@ -103,6 +103,155 @@ pub(super) fn is_non_replaced_inline(
 }
 
 #[cfg(feature = "screenshot")]
+pub(super) fn root_html_node(
+    dom: &DomTree,
+    root: NodeId,
+    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+) -> Option<NodeId> {
+    if styles.contains_key(&root) {
+        Some(root)
+    } else {
+        dom.children(root)
+            .into_iter()
+            .find(|c| styles.contains_key(c))
+    }
+}
+
+#[cfg(feature = "screenshot")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compute_client_offset_box(
+    dom: &DomTree,
+    nid: NodeId,
+    box_rect: [f32; 4],
+    rects: &HashMap<NodeId, [f32; 4]>,
+    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    local_geom: &HashMap<NodeId, ([f32; 4], [f32; 6])>,
+    op_arg: &str,
+    inv_z: f32,
+    shift_of: &dyn Fn(NodeId) -> [f32; 2],
+) -> [i32; 6] {
+    let [bx, by, bw, bh] = box_rect;
+    let sh = shift_of(nid);
+    let (lx, ly) = (bx + sh[0], by + sh[1]);
+    let (ct, cl, cw, ch) = match styles.get(&nid) {
+        Some(st) if is_non_replaced_inline(dom, nid, st) => (0, 0, 0, 0),
+        Some(st) => {
+            let [bt, br, bb, bl] = border_sides_px(st);
+            let [ut, ur, ub, ul] = st
+                .used_scrollbar
+                .map_or([0.0; 4], |u| [u.top, u.right, u.bottom, u.left]);
+            (
+                ((bt + ut) * inv_z).round() as i32,
+                ((bl + ul) * inv_z).round() as i32,
+                ((bw - bl - br - ul - ur).max(0.0) * inv_z).round() as i32,
+                ((bh - bt - bb - ut - ub).max(0.0) * inv_z).round() as i32,
+            )
+        }
+        None => (
+            0,
+            0,
+            (bw.max(0.0) * inv_z).round() as i32,
+            (bh.max(0.0) * inv_z).round() as i32,
+        ),
+    };
+    let mut ox = 0.0f32;
+    let mut oy = 0.0f32;
+    if let Some(op_nid) = parse_nid(op_arg) {
+        let is_body = dom
+            .with_node(op_nid, |n| {
+                n.as_element()
+                    .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("body"))
+            })
+            .unwrap_or(false);
+        let op_pos = styles.get(&op_nid).and_then(|s| s.position);
+        let is_static_body =
+            is_body && matches!(op_pos, None | Some(diting_css::PositionMode::Static));
+        if !is_static_body {
+            if let Some([px, py, _, _]) = local_geom
+                .get(&op_nid)
+                .map(|(r, _)| *r)
+                .or_else(|| rects.get(&op_nid).copied())
+            {
+                let psh = shift_of(op_nid);
+                if is_body {
+                    ox = px + psh[0];
+                    oy = py + psh[1];
+                } else {
+                    let [pbt, _, _, pbl] =
+                        styles.get(&op_nid).map(border_sides_px).unwrap_or([0.0; 4]);
+                    ox = px + psh[0] + pbl;
+                    oy = py + psh[1] + pbt;
+                }
+            }
+        }
+    }
+    let ot = ((ly - oy) * inv_z).round() as i32;
+    let ol = ((lx - ox) * inv_z).round() as i32;
+    [ct, cl, cw, ch, ot, ol]
+}
+
+#[cfg(feature = "screenshot")]
+pub(super) fn compute_scroll_extent(
+    dom: &DomTree,
+    nid: NodeId,
+    root: NodeId,
+    rects: &HashMap<NodeId, [f32; 4]>,
+    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    viewport: (f32, f32),
+    ink_extent: impl FnOnce() -> (f32, f32),
+) -> Option<(f32, f32)> {
+    let &[ox, oy, ow, oh] = rects.get(&nid)?;
+    let is_root = dom
+        .with_node(nid, |n| {
+            n.as_element()
+                .map(|e| matches!(e.local.to_ascii_lowercase().as_str(), "html" | "body"))
+        })
+        .flatten()
+        .unwrap_or(false);
+    let [bt, br, bb, bl] = if !is_root {
+        styles.get(&nid).map(border_sides_px).unwrap_or([0.0; 4])
+    } else {
+        [0.0; 4]
+    };
+    let reserved = styles
+        .get(&nid)
+        .and_then(|st| st.used_scrollbar)
+        .filter(|_| !is_root)
+        .unwrap_or_default();
+    let origin_x = ox + bl + reserved.left;
+    let origin_y = oy + bt + reserved.top;
+    let mut max_w = (ow - bl - br - reserved.left - reserved.right).max(0.0);
+    let mut max_h = (oh - bt - bb - reserved.top - reserved.bottom).max(0.0);
+    let mut stack = dom.children(nid);
+    while let Some(cur) = stack.pop() {
+        if is_viewport_fixed(dom, styles, cur, nid) {
+            continue;
+        }
+        stack.extend(dom.children(cur));
+        if let Some(&[x, y, w, h]) = rects.get(&cur) {
+            max_w = max_w.max((x + w - origin_x).max(0.0));
+            max_h = max_h.max((y + h - origin_y).max(0.0));
+        }
+    }
+    if is_root {
+        let (mut min_w, mut min_h) = viewport;
+        if let Some(u) = root_html_node(dom, root, styles)
+            .and_then(|h| styles.get(&h))
+            .and_then(|st| st.used_scrollbar)
+        {
+            min_w = (min_w - u.left - u.right).max(0.0);
+            min_h = (min_h - u.top - u.bottom).max(0.0);
+        }
+        max_w = max_w.max(min_w);
+        max_h = max_h.max(min_h);
+        let (ink_w, ink_h) = ink_extent();
+        max_w = max_w.max(ink_w);
+        max_h = max_h.max(ink_h);
+    }
+    Some((max_w, max_h))
+}
+
+#[cfg(feature = "screenshot")]
 fn fmt_f32_array(vals: &[f32]) -> String {
     use std::fmt::Write;
     let mut s = String::with_capacity(vals.len() * 8 + 2);
@@ -366,13 +515,12 @@ pub(crate) fn dom_cmd_geometry(
         // main-document element was misrouted here (the JS side only calls
         // this through the iframe-doc marker) and gets "null".
         #[cfg(feature = "screenshot")]
-        "iframe_layout_rect" => {
+        "iframe_layout_rect" | "iframe_local_geom" => {
             if !gs.layout_policy.uses_real_layout() {
                 return Ok("null".into());
             }
-            let nid = match parse_nid(&arg1) {
-                Some(id) => id,
-                None => return Ok("null".into()),
+            let Some(nid) = parse_nid(&arg1) else {
+                return Ok("null".into());
             };
             let mut root = nid;
             while let Some(p) = dom.get_node(root).and_then(|n| n.parent) {
@@ -383,40 +531,18 @@ pub(crate) fn dom_cmd_geometry(
             }
             let (vw, vh) = parse_iframe_viewport(&arg2);
             let run = iframe_layout_run(gs, dom, root, vw, vh);
-            match run.0.get(&nid) {
-                Some(&[x, y, w, h]) => fmt_f32_array(&[x, y, w, h]),
-                // A fresh run without the nid = boxless element in the iframe
-                // doc (display:none, …) — the same all-zero DOMRect contract
-                // the main-document `layout_rect` serves.
-                None => "[0,0,0,0]".into(),
-            }
-        }
-        // The event-coordinate surface (offsetX/Y inverse mapping, exact
-        // hit shapes) inside a fabricated iframe document — same 10-tuple
-        // wire format as `local_geom`, served from the iframe-subtree run.
-        #[cfg(feature = "screenshot")]
-        "iframe_local_geom" => {
-            if !gs.layout_policy.uses_real_layout() {
-                return Ok("null".into());
-            }
-            let nid = match parse_nid(&arg1) {
-                Some(id) => id,
-                None => return Ok("null".into()),
-            };
-            let mut root = nid;
-            while let Some(p) = dom.get_node(root).and_then(|n| n.parent) {
-                root = p;
-            }
-            if root == dom.document() {
-                return Ok("null".into());
-            }
-            let (vw, vh) = parse_iframe_viewport(&arg2);
-            let run = iframe_layout_run(gs, dom, root, vw, vh);
-            match run.4.get(&nid) {
-                Some(&([x, y, w, h], [a, b, c, d, e, f])) => {
-                    fmt_f32_array(&[x, y, w, h, a, b, c, d, e, f])
+            if cmd == "iframe_layout_rect" {
+                match run.0.get(&nid) {
+                    Some(&[x, y, w, h]) => fmt_f32_array(&[x, y, w, h]),
+                    None => "[0,0,0,0]".into(),
                 }
-                None => "null".into(),
+            } else {
+                match run.4.get(&nid) {
+                    Some(&([x, y, w, h], [a, b, c, d, e, f])) => {
+                        fmt_f32_array(&[x, y, w, h, a, b, c, d, e, f])
+                    }
+                    None => "null".into(),
+                }
             }
         }
         // Pre-transform content-box + affine paint matrix + border/padding inset
@@ -758,8 +884,6 @@ pub(super) fn client_offset_geom_vals(
         }
         sh
     };
-    let sh = unscrolled_shift(nid);
-    let (lx, ly) = (bx + sh[0], by + sh[1]);
     let style = run.2.get(&nid);
     let zoom = style
         .map(|s| s.zoom_accum)
@@ -770,61 +894,17 @@ pub(super) fn client_offset_geom_vals(
     } else {
         1.0
     };
-    let (ct, cl, cw, ch) = match style {
-        Some(st) if is_non_replaced_inline(dom, nid, st) => (0, 0, 0, 0),
-        Some(st) => {
-            let [bt, br, bb, bl] = border_sides_px(st);
-            let [ut, ur, ub, ul] = st
-                .used_scrollbar
-                .map_or([0.0; 4], |u| [u.top, u.right, u.bottom, u.left]);
-            (
-                ((bt + ut) * inv_z).round() as i32,
-                ((bl + ul) * inv_z).round() as i32,
-                ((bw - bl - br - ul - ur).max(0.0) * inv_z).round() as i32,
-                ((bh - bt - bb - ut - ub).max(0.0) * inv_z).round() as i32,
-            )
-        }
-        None => (
-            0,
-            0,
-            (bw.max(0.0) * inv_z).round() as i32,
-            (bh.max(0.0) * inv_z).round() as i32,
-        ),
-    };
-    let mut ox = 0.0f32;
-    let mut oy = 0.0f32;
-    if let Some(op_nid) = parse_nid(arg2) {
-        let is_body = dom
-            .with_node(op_nid, |n| {
-                n.as_element()
-                    .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("body"))
-            })
-            .unwrap_or(false);
-        let op_pos = run.2.get(&op_nid).and_then(|s| s.position);
-        let is_static_body =
-            is_body && matches!(op_pos, None | Some(diting_css::PositionMode::Static));
-        if !is_static_body {
-            if let Some([px, py, _, _]) = run
-                .4
-                .get(&op_nid)
-                .map(|(r, _)| *r)
-                .or_else(|| run.0.get(&op_nid).copied())
-            {
-                let psh = unscrolled_shift(op_nid);
-                if is_body {
-                    ox = px + psh[0];
-                    oy = py + psh[1];
-                } else {
-                    let [pbt, _, _, pbl] =
-                        run.2.get(&op_nid).map(border_sides_px).unwrap_or([0.0; 4]);
-                    ox = px + psh[0] + pbl;
-                    oy = py + psh[1] + pbt;
-                }
-            }
-        }
-    }
-    let ot = ((ly - oy) * inv_z).round() as i32;
-    let ol = ((lx - ox) * inv_z).round() as i32;
+    let [ct, cl, cw, ch, ot, ol] = compute_client_offset_box(
+        dom,
+        nid,
+        [bx, by, bw, bh],
+        &run.0,
+        &run.2,
+        &run.4,
+        arg2,
+        inv_z,
+        &unscrolled_shift,
+    );
     Some([
         f64::from(ct),
         f64::from(cl),
@@ -858,58 +938,10 @@ pub(super) fn scroll_extent_vals(
     ensure_layout_run(gs, dom, epoch);
     let guard = gs.layout_cache.borrow();
     let (_, (rects, _, styles, _items, _, _, _)) = guard.as_ref().filter(|(e, _)| *e == epoch)?;
-    let &[ox, oy, ow, oh] = rects.get(&nid)?;
-    let is_root = dom
-        .with_node(nid, |n| {
-            n.as_element()
-                .map(|e| matches!(e.local.to_ascii_lowercase().as_str(), "html" | "body"))
-        })
-        .flatten()
-        .unwrap_or(false);
-    let [bt, br, bb, bl] = if !is_root {
-        styles.get(&nid).map(border_sides_px).unwrap_or([0.0; 4])
-    } else {
-        [0.0; 4]
-    };
-    let reserved = styles
-        .get(&nid)
-        .and_then(|st| st.used_scrollbar)
-        .filter(|_| !is_root)
-        .unwrap_or_default();
-    let origin_x = ox + bl + reserved.left;
-    let origin_y = oy + bt + reserved.top;
-    let mut max_w = (ow - bl - br - reserved.left - reserved.right).max(0.0);
-    let mut max_h = (oh - bt - bb - reserved.top - reserved.bottom).max(0.0);
-    let mut stack = dom.children(nid);
-    while let Some(cur) = stack.pop() {
-        if is_viewport_fixed(dom, styles, cur, nid) {
-            continue;
-        }
-        stack.extend(dom.children(cur));
-        if let Some(&[x, y, w, h]) = rects.get(&cur) {
-            max_w = max_w.max((x + w - origin_x).max(0.0));
-            max_h = max_h.max((y + h - origin_y).max(0.0));
-        }
-    }
-    if is_root {
-        let (mut vw, mut vh) = gs.viewport;
-        let html = dom
-            .children(dom.document())
-            .into_iter()
-            .find(|c| styles.contains_key(c));
-        if let Some(u) = html
-            .and_then(|h| styles.get(&h))
-            .and_then(|st| st.used_scrollbar)
-        {
-            vw = (vw - u.left - u.right).max(0.0);
-            vh = (vh - u.top - u.bottom).max(0.0);
-        }
-        max_w = max_w.max(vw);
-        max_h = max_h.max(vh);
-        let (ink_w, ink_h) = gs.layout_text_ink_extent.get();
-        max_w = max_w.max(ink_w);
-        max_h = max_h.max(ink_h);
-    }
+    let (max_w, max_h) =
+        compute_scroll_extent(dom, nid, dom.document(), rects, styles, gs.viewport, || {
+            gs.layout_text_ink_extent.get()
+        })?;
     Some([f64::from(max_w), f64::from(max_h)])
 }
 
@@ -945,15 +977,8 @@ pub(super) fn viewport_bars_vals(
             f64::from(u.bottom),
         ]
     };
-    let html_of = |styles: &HashMap<NodeId, diting_css::ComputedStyle>| {
-        if styles.contains_key(&root) {
-            Some(root)
-        } else {
-            dom.children(root)
-                .into_iter()
-                .find(|c| styles.contains_key(c))
-        }
-    };
+    let html_of =
+        |styles: &HashMap<NodeId, diting_css::ComputedStyle>| root_html_node(dom, root, styles);
     if root != dom.document() && !arg2.is_empty() {
         let (vw, vh) = parse_iframe_viewport(arg2);
         let run = iframe_layout_run(gs, dom, root, vw, vh);

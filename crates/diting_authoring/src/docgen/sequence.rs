@@ -14,7 +14,7 @@
 use super::sigil;
 use super::spec::{text_units, SequenceSpec};
 use super::svgutil::{esc, fitted_font, TEXT_WIDTH_FACTOR};
-use super::theme::Theme;
+use super::theme::{variant_style_with, Theme};
 
 // Tenths of a pixel. PX = /10.
 const TOP_Y: i32 = 720;
@@ -73,13 +73,7 @@ fn variant_style(
     theme: &Theme,
     variant: &str,
 ) -> (&'static str, i32, Option<&'static str>, &'static str) {
-    match variant {
-        "emphasis" => (theme.ink, 18, None, theme.ink),
-        "security" => (theme.danger, 14, None, theme.danger),
-        "dashed" => (theme.skip, 14, Some("6 4"), theme.skip),
-        "return" => (theme.ink_muted, 14, Some("3 5"), theme.ink_muted),
-        _ => (theme.ink_soft, 14, None, theme.edge_label),
-    }
+    variant_style_with(theme, variant, 18, 14, true, theme.edge_label)
 }
 
 /// Format tenths as a compact decimal: integer when whole, one place when

@@ -9,7 +9,7 @@ use diting_selectors::matching::{
 use diting_selectors::parser::SelectorList;
 
 use super::bloom::AncestorBloom;
-use super::match_index::{matched_selector_specificity, RuleMatchSets};
+use super::match_index::{matched_selector_specificity, RuleIndex, RuleMatchSets};
 use super::rule_compile::selector_has_slotted;
 use super::{DitingSelector, DomElement};
 use crate::tree::{DomTree, NodeId};
@@ -93,35 +93,16 @@ impl DomTree {
                 );
                 ctx.with_shadow_host(Some(host_el), |ctx| {
                     ctx.with_featureless(true, |ctx| {
-                        for &ri in &host_rules {
-                            let rule = &index.rules[ri];
-                            if let Some(list) = rule.plain.as_ref() {
-                                if let Some(spec) =
-                                    matched_shadow_specificity(list, host_el, ctx, false)
-                                {
-                                    record_hit(hits.entry(ri).or_default(), host_id.index(), spec);
-                                }
-                            }
-                            if let Some(routing) = rule.routing.as_ref() {
-                                for (slot, list_opt) in
-                                    [routing.before.as_ref(), routing.after.as_ref()]
-                                        .into_iter()
-                                        .enumerate()
-                                {
-                                    if let Some(list) = list_opt {
-                                        if let Some(spec) =
-                                            matched_shadow_specificity(list, host_el, ctx, false)
-                                        {
-                                            record_hit(
-                                                &mut pseudo_hits.entry(ri).or_default()[slot],
-                                                host_id.index(),
-                                                spec,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        probe_shadow_rules(
+                            &index,
+                            &host_rules,
+                            host_id,
+                            host_el,
+                            ctx,
+                            false,
+                            &mut hits,
+                            &mut pseudo_hits,
+                        );
                     });
                 });
             }
@@ -131,46 +112,15 @@ impl DomTree {
             let mut candidates: Vec<usize> = Vec::new();
             for desc_id in self.descendants(sr) {
                 candidates.clear();
+                let mut need_sort = false;
                 let raw_parent = self.with_node(desc_id, |n| {
                     let name = n.as_element()?;
-                    candidates.extend(index.unkeyed.iter().map(|&r| r as usize));
-                    let mut probe = |bucket: &HashMap<String, Vec<u32>>, key: &str| {
-                        if let Some(rules) = bucket.get(key) {
-                            candidates.extend(rules.iter().map(|&r| r as usize));
-                        }
-                    };
-                    let local = name.local.as_str();
-                    if local.bytes().any(|b| b.is_ascii_uppercase()) {
-                        probe(&index.by_tag, &local.to_ascii_lowercase());
-                    } else {
-                        probe(&index.by_tag, local);
-                    }
-                    if !index.by_attr.is_empty() {
-                        if let Some(attrs) = n.attrs() {
-                            for attr in attrs {
-                                let aname = attr.name.local.as_str();
-                                if aname.bytes().any(|b| b.is_ascii_uppercase()) {
-                                    probe(&index.by_attr, &aname.to_ascii_lowercase());
-                                } else {
-                                    probe(&index.by_attr, aname);
-                                }
-                            }
-                        }
-                    }
-                    if let Some(id) = n.get_attribute("id") {
-                        probe(&index.by_id, id);
-                        if index.quirks {
-                            probe(&index.by_id, &id.to_ascii_lowercase());
-                        }
-                    }
-                    if let Some(class) = n.get_attribute("class") {
-                        for c in class.split_ascii_whitespace() {
-                            probe(&index.by_class, c);
-                            if index.quirks {
-                                probe(&index.by_class, &c.to_ascii_lowercase());
-                            }
-                        }
-                    }
+                    need_sort = index.buckets.probe_element(
+                        n,
+                        name.local.as_str(),
+                        index.quirks,
+                        &mut candidates,
+                    );
                     Some(n.parent)
                 });
                 let Some(Some(raw_parent)) = raw_parent else {
@@ -179,8 +129,10 @@ impl DomTree {
                 if candidates.is_empty() {
                     continue;
                 }
-                candidates.sort_unstable();
-                candidates.dedup();
+                if need_sort {
+                    candidates.sort_unstable();
+                    candidates.dedup();
+                }
                 let parent_elem = raw_parent
                     .filter(|&p| self.with_node(p, |pn| pn.is_element()).unwrap_or(false));
                 anc_bloom.sync_to_parent(self, parent_elem);
@@ -254,33 +206,16 @@ impl DomTree {
                     MatchingForInvalidation::No,
                 );
                 ctx.with_shadow_host(Some(host_el), |ctx| {
-                    for &ri in &slotted_rules {
-                        let rule = &index.rules[ri];
-                        if let Some(list) = rule.plain.as_ref() {
-                            if let Some(spec) = matched_shadow_specificity(list, sl_el, ctx, true) {
-                                record_hit(hits.entry(ri).or_default(), sl_id.index(), spec);
-                            }
-                        }
-                        if let Some(routing) = rule.routing.as_ref() {
-                            for (slot, list_opt) in
-                                [routing.before.as_ref(), routing.after.as_ref()]
-                                    .into_iter()
-                                    .enumerate()
-                            {
-                                if let Some(list) = list_opt {
-                                    if let Some(spec) =
-                                        matched_shadow_specificity(list, sl_el, ctx, true)
-                                    {
-                                        record_hit(
-                                            &mut pseudo_hits.entry(ri).or_default()[slot],
-                                            sl_id.index(),
-                                            spec,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    probe_shadow_rules(
+                        &index,
+                        &slotted_rules,
+                        sl_id,
+                        sl_el,
+                        ctx,
+                        true,
+                        &mut hits,
+                        &mut pseudo_hits,
+                    );
                 });
             }
         }
@@ -296,6 +231,44 @@ impl DomTree {
             hits,
             specificity: index.specificity,
             pseudo_hits,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_shadow_rules(
+    index: &RuleIndex,
+    rule_indices: &[usize],
+    node_id: NodeId,
+    element: DomElement<'_>,
+    ctx: &mut MatchingContext<DitingSelector>,
+    slotted_only: bool,
+    hits: &mut HashMap<usize, Vec<(usize, u32)>>,
+    pseudo_hits: &mut HashMap<usize, [Vec<(usize, u32)>; 2]>,
+) {
+    for &ri in rule_indices {
+        let rule = &index.rules[ri];
+        if let Some(list) = rule.plain.as_ref() {
+            if let Some(spec) = matched_shadow_specificity(list, element, ctx, slotted_only) {
+                record_hit(hits.entry(ri).or_default(), node_id.index(), spec);
+            }
+        }
+        if let Some(routing) = rule.routing.as_ref() {
+            for (slot, list_opt) in [routing.before.as_ref(), routing.after.as_ref()]
+                .into_iter()
+                .enumerate()
+            {
+                if let Some(list) = list_opt {
+                    if let Some(spec) = matched_shadow_specificity(list, element, ctx, slotted_only)
+                    {
+                        record_hit(
+                            &mut pseudo_hits.entry(ri).or_default()[slot],
+                            node_id.index(),
+                            spec,
+                        );
+                    }
+                }
+            }
         }
     }
 }

@@ -9,6 +9,31 @@ use std::collections::HashSet;
 
 use super::{DomTree, NodeId};
 
+fn link_child_at_end(
+    inner: &mut super::DomTreeInner,
+    parent_id: NodeId,
+    child_id: NodeId,
+    old_last: Option<NodeId>,
+) {
+    if let Some(Some(child)) = inner.nodes.get_mut(child_id.index()) {
+        child.parent = Some(parent_id);
+        child.prev_sibling = old_last;
+        child.next_sibling = None;
+    }
+    if let Some(old_last_id) = old_last {
+        if let Some(Some(old_last_node)) = inner.nodes.get_mut(old_last_id.index()) {
+            old_last_node.next_sibling = Some(child_id);
+        }
+    }
+    if let Some(Some(parent)) = inner.nodes.get_mut(parent_id.index()) {
+        if parent.first_child.is_none() {
+            parent.first_child = Some(child_id);
+        }
+        parent.last_child = Some(child_id);
+        parent.child_count = parent.child_count.saturating_add(1);
+    }
+}
+
 impl DomTree {
     pub fn append_child(&self, parent_id: NodeId, child_id: NodeId) {
         // Per DOM spec, appending a node to itself is a HierarchyRequestError;
@@ -57,25 +82,7 @@ impl DomTree {
             .and_then(|n| n.as_ref())
             .and_then(|n| n.last_child);
 
-        if let Some(Some(child)) = inner.nodes.get_mut(child_id.index()) {
-            child.parent = Some(parent_id);
-            child.prev_sibling = old_last;
-            child.next_sibling = None;
-        }
-
-        if let Some(old_last_id) = old_last {
-            if let Some(Some(old_last_node)) = inner.nodes.get_mut(old_last_id.index()) {
-                old_last_node.next_sibling = Some(child_id);
-            }
-        }
-
-        if let Some(Some(parent)) = inner.nodes.get_mut(parent_id.index()) {
-            if parent.first_child.is_none() {
-                parent.first_child = Some(child_id);
-            }
-            parent.last_child = Some(child_id);
-            parent.child_count = parent.child_count.saturating_add(1);
-        }
+        link_child_at_end(&mut inner, parent_id, child_id, old_last);
 
         // Incremental match stamp (#111): the moved subtree re-probes and
         // structural rules re-match. The detach above already stamped the
@@ -625,23 +632,7 @@ impl DomTree {
             old_last
         };
 
-        if let Some(Some(child)) = inner.nodes.get_mut(child_id.index()) {
-            child.parent = Some(parent_id);
-            child.prev_sibling = target_last;
-            child.next_sibling = None;
-        }
-        if let Some(old_last_id) = target_last {
-            if let Some(Some(old_last_node)) = inner.nodes.get_mut(old_last_id.index()) {
-                old_last_node.next_sibling = Some(child_id);
-            }
-        }
-        if let Some(Some(parent)) = inner.nodes.get_mut(parent_id.index()) {
-            if parent.first_child.is_none() {
-                parent.first_child = Some(child_id);
-            }
-            parent.last_child = Some(child_id);
-            parent.child_count = parent.child_count.saturating_add(1);
-        }
+        link_child_at_end(&mut inner, parent_id, child_id, target_last);
         if inner.match_cache.is_some() {
             if let Some(op) = old_parent {
                 inner.match_dirty.parent_zone(op);

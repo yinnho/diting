@@ -861,19 +861,8 @@ impl JsState {
             || self.attr_selector_names.borrow().is_some()
     }
 
-    /// Drop the memoized layout run and stamp the invalidation revision.
-    /// Every cache-drop site must go through here — a bare cache drop hides
-    /// the invalidation from epoch-keyed consumers like the screencast
-    /// pump's damage signature.
     #[cfg(feature = "screenshot")]
-    pub(crate) fn drop_layout(&self) {
-        // On large trees inside an active adaptive burst cooldown window,
-        // mark the memoized layout entry stale (`u64::MAX`) instead of wiping
-        // it to `None`, so rapid style/class writes interleaved with
-        // offsetHeight/clientWidth reads (e.g. Tabulator's cell-sizing loop)
-        // can reuse the recent LayoutRun without re-flushing taffy on every
-        // cell. Small trees (<= 600 nodes) and post-cooldown writes drop
-        // immediately as before.
+    fn invalidate_layout_caches_for_burst(&self) {
         let keep_for_burst = self.dom.as_ref().is_some_and(|d| d.len() > 600)
             && self
                 .last_layout_solve_at
@@ -895,13 +884,17 @@ impl JsState {
             *self.style_cache.borrow_mut() = None;
             self.layout_burst_borrowed.set(false);
         }
-        *self.geometry_cache.borrow_mut() = None;
-        // A style/class write inside a fabricated iframe document doesn't
-        // bump the tree epoch, so the (epoch, root) key can't see it — the
-        // shared drop points are the only reliable invalidation.
         *self.iframe_layout_cache.borrow_mut() = None;
-        // Sticky shifts key on (epoch, layout_rev, scroll, viewport); the
-        // rev bump below kills the entry either way — clear for tidiness.
+    }
+
+    /// Drop the memoized layout run and stamp the invalidation revision.
+    /// Every cache-drop site must go through here — a bare cache drop hides
+    /// the invalidation from epoch-keyed consumers like the screencast
+    /// pump's damage signature.
+    #[cfg(feature = "screenshot")]
+    pub(crate) fn drop_layout(&self) {
+        self.invalidate_layout_caches_for_burst();
+        *self.geometry_cache.borrow_mut() = None;
         *self.sticky_shift_cache.borrow_mut() = None;
         self.layout_rev.set(self.layout_rev.get().wrapping_add(1));
     }
@@ -914,28 +907,7 @@ impl JsState {
     /// key on it.
     #[cfg(feature = "screenshot")]
     pub(crate) fn drop_paint_only(&self) {
-        let keep_for_burst = self.dom.as_ref().is_some_and(|d| d.len() > 600)
-            && self
-                .last_layout_solve_at
-                .get()
-                .is_some_and(|(t, cooldown, _)| t.elapsed() < cooldown);
-        if keep_for_burst {
-            if let Some((ref mut e, _)) = *self.layout_cache.borrow_mut() {
-                *e = u64::MAX;
-                self.layout_burst_borrowed.set(true);
-            }
-            if let Some((ref mut e, _)) = *self.style_cache.borrow_mut() {
-                *e = u64::MAX;
-                self.layout_burst_borrowed.set(true);
-            }
-        } else {
-            *self.layout_cache.borrow_mut() = None;
-            self.layout_paint_ready.set(false);
-            self.layout_text_ink_extent.set((0.0, 0.0));
-            *self.style_cache.borrow_mut() = None;
-            self.layout_burst_borrowed.set(false);
-        }
-        *self.iframe_layout_cache.borrow_mut() = None;
+        self.invalidate_layout_caches_for_burst();
         self.layout_rev.set(self.layout_rev.get().wrapping_add(1));
     }
 

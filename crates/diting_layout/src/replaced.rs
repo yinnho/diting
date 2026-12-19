@@ -9,9 +9,7 @@ use diting_css::{
     ComputedStyle, Display as CssDisplay, ObjectFit, ObjectPositionPart, PositionMode,
 };
 use diting_dom::tree::{DomTree, NodeId};
-use diting_taffy::prelude::{
-    Dimension, LengthPercentage, LengthPercentageAuto, Position, Size, Style,
-};
+use diting_taffy::prelude::{Dimension, LengthPercentage, Position, Size, Style};
 
 use crate::flow_tree::FlowTree as TaffyTree;
 use crate::image::{self, DecodedImage};
@@ -567,54 +565,19 @@ pub(crate) fn build_replaced_leaf(
         position,
         ..Default::default()
     };
-    // Inset/clamp unset values are CSS `auto` (same mapping as
-    // to_taffy_style's local lpa_auto).
-    let lpa_auto = |v: Option<diting_css::Length>| match v {
-        Some(diting_css::Length::Px(px)) => LengthPercentageAuto::length(px),
-        Some(diting_css::Length::Percent(p)) => LengthPercentageAuto::percent(p / 100.0),
-        Some(diting_css::Length::Calc { percent, .. }) => {
-            LengthPercentageAuto::percent(percent / 100.0)
-        }
-        Some(
-            diting_css::Length::Auto
-            | diting_css::Length::MinContent
-            | diting_css::Length::MaxContent
-            | diting_css::Length::FitContent,
-        )
-        | None => LengthPercentageAuto::auto(),
-    };
-    let lpa_zero = |v: Option<diting_css::Length>| match v {
-        Some(diting_css::Length::Px(px)) => LengthPercentageAuto::length(px),
-        Some(diting_css::Length::Percent(p)) => LengthPercentageAuto::percent(p / 100.0),
-        Some(diting_css::Length::Calc { percent, .. }) => {
-            LengthPercentageAuto::percent(percent / 100.0)
-        }
-        Some(diting_css::Length::Auto) => LengthPercentageAuto::auto(),
-        _ => LengthPercentageAuto::length(0.0),
-    };
     if style.margin.top.is_some()
         || style.margin.right.is_some()
         || style.margin.bottom.is_some()
         || style.margin.left.is_some()
     {
-        s.margin = diting_taffy::geometry::Rect {
-            top: lpa_zero(style.margin.top),
-            right: lpa_zero(style.margin.right),
-            bottom: lpa_zero(style.margin.bottom),
-            left: lpa_zero(style.margin.left),
-        };
+        s.margin = crate::style_map::margin_rect(&style);
     }
     if style.top.is_some()
         || style.right.is_some()
         || style.bottom.is_some()
         || style.left.is_some()
     {
-        s.inset = diting_taffy::geometry::Rect {
-            top: lpa_auto(style.top),
-            right: lpa_auto(style.right),
-            bottom: lpa_auto(style.bottom),
-            left: lpa_auto(style.left),
-        };
+        s.inset = crate::style_map::inset_rect(&style);
     }
     // UA/author border lays out on replaced boxes too (batch 7a): the
     // iframe's UA `2px inset` makes a width=600 attr box come out 604.
@@ -651,24 +614,16 @@ pub(crate) fn build_replaced_leaf(
         (ratio_transfer && nat_w > 0.0 && nat_h > 0.0).then(|| nat_w / (nat_h + strut_descent));
     // min-width / max-width / min-height / max-height clamp replaced boxes
     // just like normal boxes (e.g. `<svg width="-80" style="min-width:80px">`).
-    let clamp_dim = |v: Option<diting_css::Length>, extra_b: f32| match v {
-        Some(diting_css::Length::Px(px)) => LengthPercentageAuto::length(px + extra_b),
-        Some(diting_css::Length::Percent(p)) => LengthPercentageAuto::percent(p / 100.0),
-        Some(diting_css::Length::Calc { percent, .. }) => {
-            LengthPercentageAuto::percent(percent / 100.0)
-        }
-        _ => LengthPercentageAuto::auto(),
-    };
     let border_box = matches!(style.box_sizing, Some(diting_css::BoxSizing::BorderBox));
     let bx_extra = if bline && !border_box { bl + br } else { 0.0 };
     let by_extra = if bline && !border_box { bt + bb } else { 0.0 };
     s.min_size = Size {
-        width: clamp_dim(style.min_width, bx_extra),
-        height: clamp_dim(style.min_height, by_extra),
+        width: crate::style_map::lpa_clamp(style.min_width, bx_extra),
+        height: crate::style_map::lpa_clamp(style.min_height, by_extra),
     };
     s.max_size = Size {
-        width: clamp_dim(style.max_width, bx_extra),
-        height: clamp_dim(style.max_height, by_extra),
+        width: crate::style_map::lpa_clamp(style.max_width, bx_extra),
+        height: crate::style_map::lpa_clamp(style.max_height, by_extra),
     };
     // The strut descent (inline atoms only — block-level callers pass 0)
     // extends the LEAF below the element box so the line box spans the

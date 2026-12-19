@@ -39,7 +39,6 @@ mod raster;
 
 pub(crate) use geom::{parse_svg_attr_len, SvgAttrLen};
 pub use measure::{build_path_measure, PathMeasure};
-use measure::{lex_path, Tok};
 use raster::{fill_even_odd, polyline_length, stroke_polyline};
 
 /// A compiled svg: the viewBox (None = user units map 1:1 from the element
@@ -1080,137 +1079,36 @@ struct Subpath {
 /// into 12 segments, C into 16; arcs degrade to lines). Relative commands
 /// resolve against the current point; H/V against the respective axis.
 fn parse_path(d: &str, m: &[f32; 6]) -> Vec<Subpath> {
-    let toks = lex_path(d);
-    let take = |i: &mut usize| -> Option<f32> {
-        if let Some(Tok::Num(v)) = toks.get(*i) {
-            *i += 1;
-            Some(*v)
-        } else {
-            None
-        }
-    };
     let mut subpaths: Vec<Subpath> = Vec::new();
-    let mut cur = (0.0f32, 0.0f32);
-    let mut start = cur;
-    let mut cmd = ' ';
-    let mut i = 0usize;
-    while i < toks.len() {
-        if let Tok::Cmd(c) = toks[i] {
-            cmd = c;
-            i += 1;
-            if cmd == 'Z' || cmd == 'z' {
-                if let Some(s) = subpaths.last_mut() {
-                    s.closed = true;
-                }
-                cur = start;
-            }
-            continue;
+    measure::walk_path(d, |cmd| match cmd {
+        measure::PathCmd::Move(p) => subpaths.push(Subpath {
+            pts: vec![apply(m, p)],
+            closed: false,
+        }),
+        measure::PathCmd::Line(_, p) => push_pt(&mut subpaths, apply(m, p)),
+        measure::PathCmd::Cubic {
+            p0,
+            c1,
+            c2,
+            p1,
+            from_quad,
+        } => {
+            flatten_bezier(
+                &mut subpaths,
+                p0,
+                c1,
+                c2,
+                p1,
+                if from_quad { 12 } else { 16 },
+                m,
+            );
         }
-        if cmd == 'Z' || cmd == 'z' {
-            break; // numbers after a lone Z: malformed, stop
+        measure::PathCmd::Close(_, _) => {
+            if let Some(s) = subpaths.last_mut() {
+                s.closed = true;
+            }
         }
-        let rel = cmd.is_ascii_lowercase();
-        match cmd.to_ascii_uppercase() {
-            'M' => {
-                let (Some(x), Some(y)) = (take(&mut i), take(&mut i)) else {
-                    break;
-                };
-                cur = if rel { (cur.0 + x, cur.1 + y) } else { (x, y) };
-                start = cur;
-                subpaths.push(Subpath {
-                    pts: vec![apply(m, cur)],
-                    closed: false,
-                });
-                // Subsequent implicit pairs are LineTos.
-                cmd = if rel { 'l' } else { 'L' };
-            }
-            'L' => {
-                let (Some(x), Some(y)) = (take(&mut i), take(&mut i)) else {
-                    break;
-                };
-                cur = if rel { (cur.0 + x, cur.1 + y) } else { (x, y) };
-                push_pt(&mut subpaths, apply(m, cur));
-            }
-            'H' => {
-                let Some(x) = take(&mut i) else { break };
-                cur.0 = if rel { cur.0 + x } else { x };
-                push_pt(&mut subpaths, apply(m, cur));
-            }
-            'V' => {
-                let Some(y) = take(&mut i) else { break };
-                cur.1 = if rel { cur.1 + y } else { y };
-                push_pt(&mut subpaths, apply(m, cur));
-            }
-            'Q' => {
-                let (Some(qx), Some(qy), Some(x), Some(y)) =
-                    (take(&mut i), take(&mut i), take(&mut i), take(&mut i))
-                else {
-                    break;
-                };
-                let q = if rel {
-                    (cur.0 + qx, cur.1 + qy)
-                } else {
-                    (qx, qy)
-                };
-                let end = if rel { (cur.0 + x, cur.1 + y) } else { (x, y) };
-                // Exact quadratic→cubic control lift: C1 = P0+⅔(Q−P0),
-                // C2 = P1+⅔(Q−P1) — NOT the control point itself.
-                let c1 = (
-                    cur.0 + (2.0 / 3.0) * (q.0 - cur.0),
-                    cur.1 + (2.0 / 3.0) * (q.1 - cur.1),
-                );
-                let c2 = (
-                    end.0 + (2.0 / 3.0) * (q.0 - end.0),
-                    end.1 + (2.0 / 3.0) * (q.1 - end.1),
-                );
-                flatten_bezier(&mut subpaths, cur, c1, c2, end, 12, m);
-                cur = end;
-            }
-            'C' => {
-                let (Some(x1), Some(y1), Some(x2), Some(y2), Some(x3), Some(y3)) = (
-                    take(&mut i),
-                    take(&mut i),
-                    take(&mut i),
-                    take(&mut i),
-                    take(&mut i),
-                    take(&mut i),
-                ) else {
-                    break;
-                };
-                let c1 = if rel {
-                    (cur.0 + x1, cur.1 + y1)
-                } else {
-                    (x1, y1)
-                };
-                let c2 = if rel {
-                    (cur.0 + x2, cur.1 + y2)
-                } else {
-                    (x2, y2)
-                };
-                let end = if rel {
-                    (cur.0 + x3, cur.1 + y3)
-                } else {
-                    (x3, y3)
-                };
-                flatten_bezier(&mut subpaths, cur, c1, c2, end, 16, m);
-                cur = end;
-            }
-            'A' => {
-                // Arc: seven params, all dropped except the endpoint.
-                for _ in 0..5 {
-                    if take(&mut i).is_none() {
-                        break;
-                    }
-                }
-                let (Some(x), Some(y)) = (take(&mut i), take(&mut i)) else {
-                    break;
-                };
-                cur = if rel { (cur.0 + x, cur.1 + y) } else { (x, y) };
-                push_pt(&mut subpaths, apply(m, cur));
-            }
-            _ => break,
-        }
-    }
+    });
     subpaths.retain(|s| s.pts.len() >= 2);
     subpaths
 }

@@ -896,7 +896,6 @@ pub struct CspPolicyList {
     integrity_policy: String,
     integrity_policy_ro: String,
     server_timing: String,
-    doc_status_code: u16,
     pending_violations: Vec<QueuedCspViolation>,
     created_tt_policies: Vec<String>,
     /// Optional per-script `(integrity, raw_src)` metadata keyed by resolved URL
@@ -914,9 +913,6 @@ impl CspPolicyList {
     pub fn is_empty(&self) -> bool {
         self.policies.is_empty() && self.report_only_policies.is_empty()
     }
-    pub fn has_enforced(&self) -> bool {
-        !self.policies.is_empty()
-    }
     pub fn has_frame_ancestors(&self) -> bool {
         self.policies
             .iter()
@@ -925,9 +921,6 @@ impl CspPolicyList {
     pub fn upgrades_insecure_requests(&self) -> bool {
         self.policies.iter().any(|p| p.upgrade_insecure_requests)
     }
-    pub fn set_doc_status_code(&mut self, status: u16) {
-        self.doc_status_code = status;
-    }
     pub fn set_server_timing(&mut self, header: String) {
         self.server_timing = header;
     }
@@ -935,9 +928,6 @@ impl CspPolicyList {
         &self.server_timing
     }
     pub fn doc_status_code(&self, doc_url: Option<&Url>) -> u16 {
-        if self.doc_status_code != 0 {
-            return self.doc_status_code;
-        }
         if matches!(doc_url.map(|u| u.scheme()), Some("http" | "https")) {
             200
         } else {
@@ -1424,9 +1414,6 @@ impl CspPolicyList {
     }
     pub fn allows_connect(&self, doc: Option<&Url>, u: &Url) -> bool {
         self.allows_url_kind("connect", doc, u, None)
-    }
-    pub fn allows_worker(&self, doc: Option<&Url>, u: &Url) -> bool {
-        self.allows_url_kind("worker", doc, u, None)
     }
     pub fn allows_base_uri(&self, doc: Option<&Url>, u: &Url) -> bool {
         self.allows_url_kind("base-uri", doc, u, None)

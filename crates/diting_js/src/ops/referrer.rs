@@ -74,7 +74,7 @@ pub(crate) fn resolve_document_referrer_policy(state: &OpState) -> String {
 /// established (Chrome serializes without it; servers parse the header as a
 /// URL either way).
 pub fn fetch_referer(policy: &str, referrer_init: &str, document: &Url, target: &Url) -> String {
-    let referrer = if referrer_init.is_empty() {
+    let referrer = if referrer_init.is_empty() || referrer_init == "no-referrer" {
         return String::new();
     } else if referrer_init == "about:client" {
         document.clone()
@@ -103,6 +103,13 @@ pub fn fetch_referer(policy: &str, referrer_init: &str, document: &Url, target: 
         "no-referrer" => String::new(),
         "unsafe-url" => full(&referrer),
         "origin" => origin,
+        "same-origin" => {
+            if same_origin {
+                full(&referrer)
+            } else {
+                String::new()
+            }
+        }
         "strict-origin" => {
             if downgrade {
                 String::new()

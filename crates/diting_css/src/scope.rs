@@ -5,7 +5,7 @@
 //! `:scope` becomes `:is(root)`, and a `to (limit)` lower bound excludes the
 //! limit elements and everything under them inside the root.
 
-use super::nesting::split_top_commas;
+use diting_dom::split_top_level_commas_raw as split_top_commas;
 
 /// The first balanced `( … )` group of `s` and what follows it, respecting
 /// quoted strings and backslash escapes.

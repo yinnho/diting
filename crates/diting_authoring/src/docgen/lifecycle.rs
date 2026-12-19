@@ -18,17 +18,19 @@
 
 use std::collections::HashMap;
 
-use super::graph::{
-    arrowhead, label_point, label_rect, plan_grid_edge, polyline_d, Corridors, PlacedRoute, Pt,
-    Rect, RouteError, RouteKind, RouteRepair, RouteRequest, RouteScene, Side, COLUMN_COUNT, PX,
+use super::graph::{Rect, RouteRepair, PX};
+use super::grid::{
+    audit_composition, cmp_edge_key, edge_name, grid_col_xs, index_by_id, open_svg,
+    opt_label_width, push_edge_label_box, push_edge_path, push_node_box, push_node_legend_row,
+    route_grid_edges, Bounds, GridEdgeSpec, GridRouteConfig, NodeStyle, PlacedEdge, LABEL_MIN,
+    LABEL_PREFERRED, SUB_MIN, SUB_PREFERRED,
 };
-use super::sigil;
 use super::spec::{
-    lifecycle_band, text_units, LifecycleBand, LifecycleLane, LifecycleSpec, LifecycleState,
+    lifecycle_band, LifecycleBand, LifecycleLane, LifecycleSpec, LifecycleState,
     LifecycleTransition,
 };
 use super::svgutil::{esc, fitted_font};
-use super::theme::Theme;
+use super::theme::{variant_style_with, Theme};
 use super::tx;
 
 // ---------------------------------------------------------------------------
@@ -51,22 +53,8 @@ const PHASE_SPINE_MIN_TAIL: i32 = 500;
 const TOP_CLEAR: i32 = 280;
 const BOTTOM_CLEAR: i32 = 340;
 const SIDE_CLEAR: i32 = 360;
-/// Transition label: w = max(32, units·4.9 + 12) px; a note adds a line.
-const LABEL_WIDTH_FACTOR: i32 = 49;
-const LABEL_WIDTH_PAD: i32 = 120;
+/// Transition label minimum width: 32px.
 const LABEL_WIDTH_MIN: i32 = 320;
-/// Fonts (tenths): state label 10/8, sublabel/step/tag 7/6; transition
-/// label 8, note 6. 0.6px advance per text unit per px of font size.
-const LABEL_PREFERRED: i32 = 100;
-const LABEL_MIN: i32 = 80;
-const SUB_PREFERRED: i32 = 70;
-const SUB_MIN: i32 = 60;
-/// Legend: 14×9 swatch, 3px to the text, 24px between items.
-const LEGEND_SWATCH_W: i32 = 140;
-const LEGEND_SWATCH_H: i32 = 90;
-const LEGEND_SWATCH_TEXT_GAP: i32 = 30;
-const LEGEND_ITEM_GAP: i32 = 240;
-const LEGEND_X: i32 = 160;
 /// Canvas: rails inset 72px each side; the width floor keeps the full
 /// phase grid reachable; the height floor keeps the outcome band plus the
 /// legend reserve.
@@ -131,29 +119,24 @@ fn canon<'a>(spec: &'a LifecycleSpec) -> Canon<'a> {
     });
     let mut transitions: Vec<&LifecycleTransition> = spec.transitions.iter().collect();
     transitions.sort_by(|a, b| {
-        a.id.as_deref()
-            .unwrap_or("")
-            .cmp(b.id.as_deref().unwrap_or(""))
-            .then(a.from.cmp(&b.from))
-            .then(a.to.cmp(&b.to))
-            .then(
-                a.label
-                    .as_deref()
-                    .unwrap_or("")
-                    .cmp(b.label.as_deref().unwrap_or("")),
-            )
-            .then(
-                a.note
-                    .as_deref()
-                    .unwrap_or("")
-                    .cmp(b.note.as_deref().unwrap_or("")),
-            )
+        cmp_edge_key(
+            a.id.as_deref(),
+            &a.from,
+            &a.to,
+            a.label.as_deref(),
+            b.id.as_deref(),
+            &b.from,
+            &b.to,
+            b.label.as_deref(),
+        )
+        .then(
+            a.note
+                .as_deref()
+                .unwrap_or("")
+                .cmp(b.note.as_deref().unwrap_or("")),
+        )
     });
-    let state_index: HashMap<&'a str, usize> = states
-        .iter()
-        .enumerate()
-        .map(|(i, s)| (s.id.as_str(), i))
-        .collect();
+    let state_index = index_by_id(&states, |s| s.id.as_str());
     Canon {
         title: spec.title.trim(),
         lanes: &spec.lanes,
@@ -181,92 +164,29 @@ pub fn render_lifecycle(
     let doc = canon(spec);
     let mut laid = layout(&doc);
 
-    let mut placed: Vec<(usize, usize, Vec<Pt>, Option<Rect>)> = Vec::new();
-    let mut repairs: Vec<RouteRepair> = Vec::new();
-    for transition in &doc.transitions {
-        let &from_idx = doc
-            .state_index
-            .get(transition.from.as_str())
-            .expect("validated: from resolves");
-        let &to_idx = doc
-            .state_index
-            .get(transition.to.as_str())
-            .expect("validated: to resolves");
-        let scene_placed: Vec<PlacedRoute> = placed
-            .iter()
-            .map(|(pf, pt, points, label)| PlacedRoute {
-                points: points.clone(),
-                label: *label,
-                shares_endpoint: *pf == from_idx
-                    || *pf == to_idx
-                    || *pt == from_idx
-                    || *pt == to_idx,
-            })
-            .collect();
-        let scene = RouteScene {
-            nodes: &laid.rects,
-            obstacles: &[],
-            placed: &scene_placed,
-            canvas: (laid.content_w, laid.content_h),
-        };
-        let label_w =
-            transition_label_width(transition.label.as_deref(), transition.note.as_deref());
-        let (from, to) = (&laid.rects[from_idx], &laid.rects[to_idx]);
-        let req = RouteRequest {
-            from_idx,
-            to_idx,
-            from,
-            to,
-            from_col: doc.states[from_idx].col,
-            to_col: doc.states[to_idx].col,
-            forward: doc.states[to_idx].col > doc.states[from_idx].col,
-            cross_lane: false,
-            lane_gap: 200,
-            label_width: label_w,
-            from_side_authored: transition.from_side.as_deref().and_then(Side::parse),
-            to_side_authored: transition.to_side.as_deref().and_then(Side::parse),
-            route: match transition.route.as_deref() {
-                Some(r) if r != "auto" => RouteKind::Preset(r),
-                _ => RouteKind::Auto,
-            },
-            corridors: Corridors {
-                lane_gap_y: (from.cy() + to.cy()) / 2,
-                top_y: from.y.min(to.y) - TOP_CLEAR,
-                bottom_y: from.bottom().max(to.bottom()) + BOTTOM_CLEAR,
-                outside_left_x: from.x.min(to.x) - SIDE_CLEAR,
-                outside_right_x: from.right().max(to.right()) + SIDE_CLEAR,
-            },
-            col_xs: grid_col_xs(),
-            primary_ports: None,
-        };
-        match plan_grid_edge(req, &scene, ladder) {
-            Ok((planned, substituted)) => {
-                if let Some((requested, sub)) = substituted {
-                    repairs.push(RouteRepair {
-                        edge: transition_name(transition),
-                        requested: requested.to_string(),
-                        substituted: sub.to_string(),
-                    });
-                }
-                let label = label_w.map(|w| label_rect(w, label_point(&planned.points)));
-                placed.push((from_idx, to_idx, planned.points, label));
-            }
-            Err(RouteError::PresetConflict { preset }) => {
-                return Err(vec![format!(
-                    "transition \"{}\" requests route \"{preset}\" but no verified substitute \
-                     fits — move its states to another column or band, or loosen the route",
-                    transition_name(transition)
-                )])
-            }
-            Err(_) => {
-                return Err(vec![format!(
-                    "transition \"{}\" has no feasible route between its states — spread them \
-                     across columns or bands, or shorten the label",
-                    transition_name(transition)
-                )])
-            }
-        }
-    }
+    let cfg = GridRouteConfig {
+        rects: &laid.rects,
+        canvas: (laid.content_w, laid.content_h),
+        node_index: &doc.state_index,
+        col_xs: grid_col_xs(EVENT_X0, COL_PITCH),
+        clears: (TOP_CLEAR, BOTTOM_CLEAR, SIDE_CLEAR),
+        kind_word: "transition",
+        preset_hint: "move its states to another column or band, or loosen the route",
+        infeasible_hint: "its states — spread them across columns or bands, or shorten the label",
+    };
+    let (placed, repairs) = route_grid_edges(
+        doc.transitions.iter().map(|t| GridEdgeSpec {
+            name: edge_name(t.id.as_deref(), &t.from, &t.to),
+            from: &t.from,
+            to: &t.to,
+            from_side: t.from_side.as_deref(),
+            to_side: t.to_side.as_deref(),
+            route: t.route.as_deref(),
+            label_w: opt_label_width(t.label.as_deref(), t.note.as_deref(), LABEL_WIDTH_MIN),
+        }),
+        &cfg,
+        |idx| doc.states[idx].col,
+    )?;
 
     let bounds = measured_bounds(&laid, &placed);
     if bounds.0 < 0 || bounds.1 < 0 {
@@ -296,34 +216,25 @@ pub fn render_lifecycle(
     // containers, so this family supplies routes but no frames.
     // Readability mirrors the emission's fitted-font call for the primary
     // state label.
-    let routes: Vec<super::checks::AuditRoute> = doc
-        .transitions
-        .iter()
-        .zip(&placed)
-        .map(
-            |(transition, (_, _, points, label))| super::checks::AuditRoute {
-                name: transition_name(transition),
-                from: transition.from.clone(),
-                to: transition.to.clone(),
-                points: points.clone(),
-                label: *label,
-            },
-        )
-        .collect();
     let min_label_font = doc
         .states
         .iter()
         .zip(&laid.rects)
         .map(|(s, rect)| fitted_font(&s.label, rect.w - 160, LABEL_PREFERRED, LABEL_MIN))
         .min();
-    let composition = super::checks::audit(&super::checks::AuditScene {
-        routes: &routes,
-        frames: &[],
-        readability: min_label_font.map(|f| super::checks::Readability {
-            view_box_w: view_box[0],
-            min_label_font: f,
+    let composition = audit_composition(
+        doc.transitions.iter().map(|t| {
+            (
+                edge_name(t.id.as_deref(), &t.from, &t.to),
+                t.from.clone(),
+                t.to.clone(),
+            )
         }),
-    });
+        &placed,
+        &[],
+        min_label_font,
+        view_box[0],
+    );
 
     Ok(RenderedLifecycle {
         svg,
@@ -337,50 +248,9 @@ pub fn render_lifecycle(
     })
 }
 
-/// Semantic substitution ladder for an infeasible preset: keep the
-/// transition's reading (a dive stays low, a sideways exit stays sideways)
-/// while dropping the exact shape that cannot be honored. First verified
-/// substitute wins.
-fn ladder(route: &str) -> &'static [&'static str] {
-    match route {
-        "straight" => &["auto"],
-        "drop" => &["bottom-channel", "top-channel"],
-        "bottom-channel" => &["top-channel"],
-        "top-channel" => &["bottom-channel"],
-        "left-channel" => &["right-channel", "auto"],
-        "right-channel" => &["left-channel", "auto"],
-        _ => &[],
-    }
-}
-
-fn transition_name(transition: &LifecycleTransition) -> String {
-    transition
-        .id
-        .clone()
-        .unwrap_or_else(|| format!("{}->{}", transition.from, transition.to))
-}
-
-fn transition_label_width(label: Option<&str>, note: Option<&str>) -> Option<i32> {
-    let has_label = label.is_some_and(|l| !l.trim().is_empty());
-    let has_note = note.is_some_and(|n| !n.trim().is_empty());
-    if !has_label && !has_note {
-        return None;
-    }
-    let units = text_units(label.unwrap_or("")).max(text_units(note.unwrap_or("")));
-    Some((units as i32 * LABEL_WIDTH_FACTOR + LABEL_WIDTH_PAD).max(LABEL_WIDTH_MIN))
-}
-
 // ---------------------------------------------------------------------------
 // fixed-band layout
 // ---------------------------------------------------------------------------
-
-fn grid_col_xs() -> [i32; COLUMN_COUNT] {
-    let mut xs = [0i32; COLUMN_COUNT];
-    for (i, x) in xs.iter_mut().enumerate() {
-        *x = EVENT_X0 + i as i32 * COL_PITCH;
-    }
-    xs
-}
 
 struct Laid {
     rects: Vec<Rect>,
@@ -479,51 +349,14 @@ fn layout(doc: &Canon) -> Laid {
 
 /// (left, top, right, bottom) over states and placed routes/labels; rails
 /// are decoration inside the canvas and never extend it.
-fn measured_bounds(
-    laid: &Laid,
-    placed: &[(usize, usize, Vec<Pt>, Option<Rect>)],
-) -> (i32, i32, i32, i32) {
-    let mut left = RAIL_X;
-    let mut top = i32::MAX;
-    let mut right = i32::MIN;
-    let mut bottom = i32::MIN;
-    let include = |x: i32, y: i32, l: &mut i32, t: &mut i32, r: &mut i32, b: &mut i32| {
-        *l = (*l).min(x);
-        *t = (*t).min(y);
-        *r = (*r).max(x);
-        *b = (*b).max(y);
-    };
-    for rect in &laid.rects {
-        include(rect.x, rect.y, &mut left, &mut top, &mut right, &mut bottom);
-        include(
-            rect.right(),
-            rect.bottom(),
-            &mut left,
-            &mut top,
-            &mut right,
-            &mut bottom,
-        );
-    }
-    for (_, _, points, label) in placed {
-        for &p in points {
-            include(p.0, p.1, &mut left, &mut top, &mut right, &mut bottom);
-        }
-        if let Some(lr) = label {
-            include(lr.x, lr.y, &mut left, &mut top, &mut right, &mut bottom);
-            include(
-                lr.right(),
-                lr.bottom(),
-                &mut left,
-                &mut top,
-                &mut right,
-                &mut bottom,
-            );
-        }
-    }
-    if top == i32::MAX {
-        (left, RAIL_YS[0], right, RAIL_YS[2])
+fn measured_bounds(laid: &Laid, placed: &[PlacedEdge]) -> (i32, i32, i32, i32) {
+    let mut b = Bounds::seeded(RAIL_X, i32::MAX, i32::MIN, i32::MIN);
+    b.include_rects(&laid.rects);
+    b.include_placed(placed);
+    if b.top == i32::MAX {
+        (b.left, RAIL_YS[0], b.right, RAIL_YS[2])
     } else {
-        (left, top, right, bottom)
+        b.tuple()
     }
 }
 
@@ -550,36 +383,22 @@ fn state_palette(theme: &Theme, kind: &str) -> (&'static str, &'static str) {
     (colors.fill, colors.stroke)
 }
 
-/// (stroke, width, dash, label fill) per transition variant — emphasis
-/// rides heavier (2px vs 1.1px) exactly like the reference. Sizes and dash
-/// patterns are this adapter's typography; colors come from the theme.
-fn variant_style(
+fn lifecycle_variant_style(
     theme: &Theme,
     variant: &str,
 ) -> (&'static str, i32, Option<&'static str>, &'static str) {
-    match variant {
-        "emphasis" => (theme.ink, 20, None, theme.ink),
-        "security" => (theme.danger, 11, None, theme.danger),
-        "dashed" => (theme.skip, 11, Some("6 4"), theme.skip),
-        _ => (theme.ink_soft, 11, None, theme.ink_soft),
-    }
+    variant_style_with(theme, variant, 20, 11, false, theme.ink_soft)
 }
 
 fn emit_svg(
     doc: &Canon,
     laid: &Laid,
-    placed: &[(usize, usize, Vec<Pt>, Option<Rect>)],
+    placed: &[PlacedEdge],
     view_box: [i32; 2],
     legend: &[usize],
     theme: &'static Theme,
 ) -> String {
-    let mut s = String::with_capacity(8192);
-    s.push_str(&format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {} {}\" role=\"img\" aria-label=\"{}\">",
-        tx(view_box[0]),
-        tx(view_box[1]),
-        esc(doc.title)
-    ));
+    let mut s = open_svg(view_box, doc.title);
 
     // Band rails + titles (dashed guides, behind everything).
     for (bi, &rail_y) in RAIL_YS.iter().enumerate() {
@@ -618,174 +437,96 @@ fn emit_svg(
     for (i, transition) in doc.transitions.iter().enumerate() {
         let (_, _, points, _) = &placed[i];
         let (stroke, stroke_w, dash, _) =
-            variant_style(theme, transition.variant.as_deref().unwrap_or("default"));
-        let dash_attr = dash.map_or(String::new(), |d| format!(" stroke-dasharray=\"{d}\""));
-        s.push_str(&format!(
-            "<path data-from=\"{}\" data-to=\"{}\" d=\"{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"{}\"{}/>",
-            esc(&transition.from),
-            esc(&transition.to),
-            polyline_d(points),
+            lifecycle_variant_style(theme, transition.variant.as_deref().unwrap_or("default"));
+        push_edge_path(
+            &mut s,
+            &transition.from,
+            &transition.to,
+            points,
             stroke,
-            tx(stroke_w),
-            dash_attr
-        ));
-        s.push_str(&arrowhead(points, stroke));
+            stroke_w,
+            dash,
+        );
     }
 
     // States.
+    const STYLE: NodeStyle = NodeStyle {
+        rx: 7,
+        // Top-right: the step number owns the top-left in this family.
+        sigil_right: true,
+        label_reserve: 160,
+        label_y_off: 340,
+        label_fonts: (LABEL_PREFERRED, LABEL_MIN),
+        sub_y_off: 450,
+        sub_fonts: (SUB_PREFERRED, SUB_MIN),
+        tag_bottom_off: 100,
+        tag_fonts: (SUB_PREFERRED, SUB_MIN),
+    };
     for (i, state) in doc.states.iter().enumerate() {
-        let rect = &laid.rects[i];
         let (fill, stroke) = state_palette(theme, &state.kind);
-        let external = state.kind == "external";
-        let dash_attr = if external {
+        let dash = if state.kind == "external" {
             " stroke-dasharray=\"4 3\""
         } else {
             ""
         };
-        s.push_str(&format!("<g data-node-id=\"{}\">", esc(&state.id)));
-        s.push_str(&format!(
-            "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"7\" fill=\"{}\" stroke=\"{}\" stroke-width=\"1.5\"{}/>",
-            tx(rect.x),
-            tx(rect.y),
-            tx(rect.w),
-            tx(rect.h),
+        push_node_box(
+            &mut s,
+            &STYLE,
+            &state.id,
+            &state.kind,
+            &laid.rects[i],
             fill,
             stroke,
-            dash_attr
-        ));
-        // Top-right: the step number owns the top-left in this family.
-        s.push_str(&sigil::sigil(
-            &state.kind,
-            rect.x + rect.w - 170,
-            rect.y + 60,
+            dash,
+            state.step.as_deref(),
+            &state.label,
+            state.sublabel.as_deref(),
+            state.tag.as_deref(),
+            theme.ink_muted,
             theme,
-        ));
-        if let Some(step) = state.step.as_deref().filter(|s| !s.trim().is_empty()) {
-            s.push_str(&format!(
-                "<text x=\"{}\" y=\"{}\" font-size=\"7\" font-weight=\"700\" fill=\"{}\">{}</text>",
-                tx(rect.x + 100),
-                tx(rect.y + 140),
-                theme.ink_muted,
-                esc(step)
-            ));
-        }
-        let label_font = fitted_font(&state.label, rect.w - 160, LABEL_PREFERRED, LABEL_MIN);
-        s.push_str(&format!(
-            "<text x=\"{}\" y=\"{}\" font-size=\"{}\" font-weight=\"600\" fill=\"{}\" text-anchor=\"middle\">{}</text>",
-            tx(rect.cx()),
-            tx(rect.y + 340),
-            tx(label_font),
-            theme.ink,
-            esc(&state.label)
-        ));
-        if let Some(sub) = state.sublabel.as_deref().filter(|s| !s.trim().is_empty()) {
-            let sub_font = fitted_font(sub, rect.w, SUB_PREFERRED, SUB_MIN);
-            s.push_str(&format!(
-                "<text x=\"{}\" y=\"{}\" font-size=\"{}\" fill=\"{}\" text-anchor=\"middle\">{}</text>",
-                tx(rect.cx()),
-                tx(rect.y + 450),
-                tx(sub_font),
-                theme.ink_muted,
-                esc(sub)
-            ));
-        }
-        if let Some(tag) = state.tag.as_deref().filter(|t| !t.trim().is_empty()) {
-            let tag_font = fitted_font(tag, rect.w, SUB_PREFERRED, SUB_MIN);
-            s.push_str(&format!(
-                "<text x=\"{}\" y=\"{}\" font-size=\"{}\" fill=\"{}\" text-anchor=\"middle\">{}</text>",
-                tx(rect.cx()),
-                tx(rect.y + rect.h - 100),
-                tx(tag_font),
-                theme.ink_muted,
-                esc(tag)
-            ));
-        }
-        s.push_str("</g>");
+        );
     }
 
     // Transition labels (on top: white mask + label, note beneath).
     for (i, transition) in doc.transitions.iter().enumerate() {
-        let Some(w) =
-            transition_label_width(transition.label.as_deref(), transition.note.as_deref())
-        else {
+        let Some(w) = opt_label_width(
+            transition.label.as_deref(),
+            transition.note.as_deref(),
+            LABEL_WIDTH_MIN,
+        ) else {
             continue;
         };
-        let (_, _, points, _) = &placed[i];
-        let at = label_point(points);
-        let has_label = transition
-            .label
-            .as_deref()
-            .is_some_and(|l| !l.trim().is_empty());
-        let has_note = transition
-            .note
-            .as_deref()
-            .is_some_and(|n| !n.trim().is_empty());
         let (_, _, _, label_fill) =
-            variant_style(theme, transition.variant.as_deref().unwrap_or("default"));
-        let h = if has_note { 300 } else { 160 };
-        let label_line = has_label.then(|| {
-            format!(
-                "<text x=\"{}\" y=\"{}\" font-size=\"8\" fill=\"{}\" text-anchor=\"middle\">{}</text>",
-                tx(at.0),
-                tx(at.1 + 30),
-                label_fill,
-                esc(transition.label.as_deref().unwrap_or(""))
-            )
-        });
-        let note_line = has_note.then(|| {
-            format!(
-                "<text x=\"{}\" y=\"{}\" font-size=\"6\" fill=\"{}\" text-anchor=\"middle\">{}</text>",
-                tx(at.0),
-                tx(at.1 + 180),
-                theme.ink_muted,
-                esc(transition.note.as_deref().unwrap_or(""))
-            )
-        });
-        s.push_str(&format!(
-            "<g data-from=\"{}\" data-to=\"{}\"><rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"3\" fill=\"{}\"/>{}{}</g>",
-            esc(&transition.from),
-            esc(&transition.to),
-            tx(at.0 - w / 2),
-            tx(at.1 - 110),
-            tx(w),
-            tx(h),
-            theme.panel_alt,
-            label_line.as_deref().unwrap_or(""),
-            note_line.as_deref().unwrap_or("")
-        ));
+            lifecycle_variant_style(theme, transition.variant.as_deref().unwrap_or("default"));
+        push_edge_label_box(
+            &mut s,
+            &transition.from,
+            &transition.to,
+            &placed[i].2,
+            w,
+            transition.label.as_deref(),
+            transition.note.as_deref(),
+            label_fill,
+            theme,
+        );
     }
 
     // Legend: state kinds present, as node swatches.
-    if !legend.is_empty() {
-        let mut x = LEGEND_X;
-        for &idx in legend {
+    push_node_legend_row(
+        &mut s,
+        laid.legend_baseline,
+        legend.iter().map(|&idx| {
             let (kind, label) = LEGEND_CATALOG[idx];
             let (fill, stroke) = state_palette(theme, kind);
-            let dash_attr = if kind == "external" {
+            let dash = if kind == "external" {
                 " stroke-dasharray=\"4 3\""
             } else {
                 ""
             };
-            s.push_str(&format!(
-                "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"2\" fill=\"{}\" stroke=\"{}\" stroke-width=\"1\"{}/><text x=\"{}\" y=\"{}\" font-size=\"7\" fill=\"{}\">{}</text>",
-                tx(x),
-                tx(laid.legend_baseline - 80),
-                tx(LEGEND_SWATCH_W),
-                tx(LEGEND_SWATCH_H),
-                fill,
-                stroke,
-                dash_attr,
-                tx(x + LEGEND_SWATCH_W + LEGEND_SWATCH_TEXT_GAP),
-                tx(laid.legend_baseline),
-                theme.ink_soft,
-                esc(label)
-            ));
-            x += LEGEND_SWATCH_W
-                + LEGEND_SWATCH_TEXT_GAP
-                + text_units(label) as i32 * 62
-                + LEGEND_ITEM_GAP;
-        }
-    }
+            (fill, stroke, dash, label)
+        }),
+        theme,
+    );
     s.push_str("</svg>");
     s
 }

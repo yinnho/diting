@@ -5,7 +5,7 @@
 
 use crate::len_parse::CssF32;
 use crate::split_declarations;
-use crate::transition::{paren_aware_tokens, AnimationSpec, Easing};
+use crate::transition::{AnimationSpec, TimedShorthand};
 
 /// One `@keyframes` stop (`from` = 0, `to` = 1, `NN%` = NN/100) with raw
 /// declarations. Values stay raw strings because `var()` in stop values
@@ -106,38 +106,14 @@ pub(crate) fn parse_keyframes_body(inner: &str) -> Option<Keyframes> {
 /// easing; `forwards`/`both` set fill; the remaining identifier is the name.
 /// `none` as the first non-keyword token means no animation at all.
 pub(crate) fn parse_animation_shorthand(v: &str) -> Option<AnimationSpec> {
-    let mut duration: Option<f32> = None;
-    let mut delay = 0.0f32;
-    let mut delay_set = false;
-    let mut easing: Option<Easing> = None;
+    let mut timed = TimedShorthand::default();
     let mut fill_forwards = false;
     let mut iterations = 1.0f32;
     let mut paused = false;
     let mut name: Option<String> = None;
-    let first_entry = crate::split_top_level_commas(v)
-        .into_iter()
-        .next()
-        .unwrap_or_default();
-    for tok in paren_aware_tokens(&first_entry) {
+    for tok in TimedShorthand::first_entry_tokens(v) {
         let low = tok.to_ascii_lowercase();
-        let secs = low
-            .strip_suffix("ms")
-            .and_then(|n| n.css_f32().map(|n| n / 1000.0))
-            .or_else(|| low.strip_suffix('s').and_then(|n| n.css_f32()));
-        if let Some(s) = secs.filter(|s| s.is_finite()) {
-            if duration.is_none() {
-                if s < 0.0 {
-                    return None;
-                }
-                duration = Some(s);
-            } else if !delay_set {
-                delay = s;
-                delay_set = true;
-            }
-            continue;
-        }
-        if let Some(e) = crate::transition::parse_easing_token(&tok) {
-            easing = Some(e);
+        if timed.try_consume(&tok, &low).ok()? {
             continue;
         }
         match low.as_str() {
@@ -175,11 +151,12 @@ pub(crate) fn parse_animation_shorthand(v: &str) -> Option<AnimationSpec> {
         }
     }
     let name = name?;
+    let (duration, delay, easing) = timed.finish();
     Some(AnimationSpec {
         name,
-        duration: duration.unwrap_or(0.0),
+        duration,
         delay,
-        easing: easing.unwrap_or(Easing::CubicBezier(0.25, 0.1, 0.25, 1.0)),
+        easing,
         fill_forwards,
         iterations,
         paused,

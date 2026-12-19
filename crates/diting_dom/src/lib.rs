@@ -23,42 +23,51 @@ pub use xml_parse::parse_xml;
 #[cfg(test)]
 mod tests;
 
-/// Split on commas outside any parenthesis or quoted string — `rgb(1, 2, 3)`
-/// stays one piece, `counters(x, ", ")` keeps its separator whole. Also the
-/// selector-side splitter for the match index's pseudo-element routing.
-pub fn split_top_level_commas(value: &str) -> Vec<String> {
+/// Split `value` on top-level commas outside `(...)`, `[...]`, quoted strings
+/// (`"..."` / `'...'`), and `\`-escaped characters, preserving raw untrimmed
+/// slices (including empty segments).
+pub fn split_top_level_commas_raw(value: &str) -> Vec<&str> {
     let mut parts = Vec::new();
-    let mut depth = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut quote: Option<char> = None;
     let mut start = 0usize;
-    let mut quote: Option<u8> = None;
-    let bytes = value.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            i += 1;
+    let mut chars = value.char_indices();
+    while let Some((i, c)) = chars.next() {
+        if c == '\\' {
+            let _ = chars.next();
             continue;
         }
-        match b {
-            b'"' | b'\'' => quote = Some(b),
-            b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
-            b',' if depth == 0 => {
-                parts.push(value[start..i].trim().to_string());
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            ',' if paren == 0 && bracket == 0 => {
+                parts.push(&value[start..i]);
                 start = i + 1;
             }
             _ => {}
         }
-        i += 1;
     }
-    parts.push(value[start..].trim().to_string());
-    parts.retain(|p| !p.is_empty());
+    parts.push(&value[start..]);
     parts
+}
+
+/// Split on commas outside any parenthesis, bracket, or quoted string —
+/// `rgb(1, 2, 3)` stays one piece, `counters(x, ", ")` keeps its separator
+/// whole. Trims each piece and drops empty entries.
+pub fn split_top_level_commas(value: &str) -> Vec<String> {
+    split_top_level_commas_raw(value)
+        .into_iter()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect()
 }

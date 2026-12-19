@@ -226,37 +226,12 @@ impl GzipStreamDecoder {
                     self.phase = GzipPhase::Body;
                 }
                 GzipPhase::Body => {
-                    let mut tmp = [0u8; 16 * 1024];
-                    loop {
-                        let before_in = self.dec.total_in();
-                        let before_out = self.dec.total_out();
-                        let status = match self.dec.decompress(
-                            &input[pos..],
-                            &mut tmp,
-                            FlushDecompress::Sync,
-                        ) {
-                            Ok(s) => s,
-                            Err(_) => return StepOutcome::Err,
-                        };
-                        let consumed = (self.dec.total_in() - before_in) as usize;
-                        let produced = (self.dec.total_out() - before_out) as usize;
-                        pos += consumed;
-                        if produced > 0 {
-                            *total_out = total_out.saturating_add(produced as u64);
-                            if *total_out > MAX_CODEC_OUT {
-                                return StepOutcome::Err;
-                            }
-                            self.body_crc.update(&tmp[..produced]);
-                            out.extend_from_slice(&tmp[..produced]);
-                        }
-                        if status == Status::StreamEnd {
-                            self.phase = GzipPhase::Trailer;
-                            break;
-                        }
-                        if consumed == 0 && produced == 0 {
-                            break;
-                        }
-                    }
+                    let Some(consumed) =
+                        self.pump_body(&input[pos..], FlushDecompress::Sync, total_out, &mut out)
+                    else {
+                        return StepOutcome::Err;
+                    };
+                    pos += consumed;
                 }
                 GzipPhase::Trailer => {
                     let need = 8 - self.buf.len();
@@ -284,31 +259,12 @@ impl GzipStreamDecoder {
         }
 
         if finish {
-            if matches!(self.phase, GzipPhase::Body) {
-                let mut tmp = [0u8; 16 * 1024];
-                loop {
-                    let before_out = self.dec.total_out();
-                    let status = match self.dec.decompress(&[], &mut tmp, FlushDecompress::Finish) {
-                        Ok(s) => s,
-                        Err(_) => return StepOutcome::Err,
-                    };
-                    let produced = (self.dec.total_out() - before_out) as usize;
-                    if produced > 0 {
-                        *total_out = total_out.saturating_add(produced as u64);
-                        if *total_out > MAX_CODEC_OUT {
-                            return StepOutcome::Err;
-                        }
-                        self.body_crc.update(&tmp[..produced]);
-                        out.extend_from_slice(&tmp[..produced]);
-                    }
-                    if status == Status::StreamEnd {
-                        self.phase = GzipPhase::Trailer;
-                        break;
-                    }
-                    if produced == 0 {
-                        break;
-                    }
-                }
+            if matches!(self.phase, GzipPhase::Body)
+                && self
+                    .pump_body(&[], FlushDecompress::Finish, total_out, &mut out)
+                    .is_none()
+            {
+                return StepOutcome::Err;
             }
             if !matches!(self.phase, GzipPhase::Done) {
                 return StepOutcome::Err;
@@ -316,6 +272,41 @@ impl GzipStreamDecoder {
         }
 
         StepOutcome::Ok(out)
+    }
+
+    fn pump_body(
+        &mut self,
+        input: &[u8],
+        flush: FlushDecompress,
+        total_out: &mut u64,
+        out: &mut Vec<u8>,
+    ) -> Option<usize> {
+        let mut tmp = [0u8; 16 * 1024];
+        let mut pos = 0usize;
+        loop {
+            let before_in = self.dec.total_in();
+            let before_out = self.dec.total_out();
+            let status = self.dec.decompress(&input[pos..], &mut tmp, flush).ok()?;
+            let consumed = (self.dec.total_in() - before_in) as usize;
+            let produced = (self.dec.total_out() - before_out) as usize;
+            pos += consumed;
+            if produced > 0 {
+                *total_out = total_out.saturating_add(produced as u64);
+                if *total_out > MAX_CODEC_OUT {
+                    return None;
+                }
+                self.body_crc.update(&tmp[..produced]);
+                out.extend_from_slice(&tmp[..produced]);
+            }
+            if status == Status::StreamEnd {
+                self.phase = GzipPhase::Trailer;
+                break;
+            }
+            if consumed == 0 && produced == 0 {
+                break;
+            }
+        }
+        Some(pos)
     }
 }
 

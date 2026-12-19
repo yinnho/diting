@@ -12,6 +12,15 @@ use super::{
     RequestInfo, ResourceType, Response,
 };
 
+pub(super) enum ScriptedCachePrep {
+    Fresh(Box<Response>),
+    Fetch {
+        is_cacheable_get: bool,
+        conditional_headers: Option<HashMap<String, String>>,
+        revalidate_cached: Option<Box<Response>>,
+    },
+}
+
 impl HttpClient {
     /// The stealth-context arm of the `fetch*` entry points: same request on
     /// the emulating transport — per-class Fetch-Metadata, Chrome header
@@ -31,12 +40,7 @@ impl HttpClient {
         callbacks: Option<&CallbackRegistry>,
         referrer: Option<&str>,
     ) -> Result<Response, NetError> {
-        if self.is_offline() && url.scheme() != "file" && url.scheme() != "data" {
-            return Err(NetError::Transport {
-                kind: crate::NetFailure::InternetDisconnected,
-                message: "net::ERR_INTERNET_DISCONNECTED".to_string(),
-            });
-        }
+        self.check_offline(url)?;
         if self.rides_stealth && url.scheme() != "file" {
             return self
                 .fetch_via_stealth(
@@ -247,7 +251,7 @@ impl HttpClient {
     /// The stealth transport with this client's current identity (UA,
     /// Accept-Language, extra headers) copied in — they can change after
     /// the transport was built.
-    async fn synced_stealth_transport(&self) -> &Arc<crate::StealthHttpClient> {
+    pub(super) async fn synced_stealth_transport(&self) -> &Arc<crate::StealthHttpClient> {
         let stealth = self.stealth_transport().await;
         // Fast read-only checks avoid taking 3 exclusive write locks on every
         // concurrent stealth request when identity/headers are unchanged.
@@ -365,6 +369,96 @@ impl HttpClient {
         .await
     }
 
+    /// Shared pre-hop cache lookup/revalidation preparation for scripted stealth
+    /// fetches.
+    pub(super) async fn prepare_scripted_stealth_cache(
+        &self,
+        method: &Method,
+        url: &Url,
+        initiator_url: Option<&str>,
+        body: Option<&[u8]>,
+        request_headers: Option<&HashMap<String, String>>,
+        include_cookies: bool,
+    ) -> ScriptedCachePrep {
+        let is_cacheable_get = *method == Method::GET
+            && body.is_none()
+            && url.username().is_empty()
+            && url.password().is_none();
+        if !is_cacheable_get {
+            return ScriptedCachePrep::Fetch {
+                is_cacheable_get: false,
+                conditional_headers: None,
+                revalidate_cached: None,
+            };
+        }
+        let lookup_hdrs = self
+            .stealth_cache_lookup_headers(
+                url,
+                request_headers,
+                ResourceType::Fetch,
+                None,
+                None,
+                initiator_url,
+                include_cookies,
+            )
+            .await;
+        match self.cache_lookup(url.as_str(), Some(&lookup_hdrs), ResourceType::Fetch) {
+            super::cache::CacheLookup::Fresh(cached) => ScriptedCachePrep::Fresh(Box::new(cached)),
+            super::cache::CacheLookup::Revalidate { cached, validators } => {
+                let mut merged = request_headers.cloned().unwrap_or_default();
+                for (v_name, v_val) in validators {
+                    if !merged.keys().any(|k| k.eq_ignore_ascii_case(v_name)) {
+                        merged.insert(v_name.to_string(), v_val);
+                    }
+                }
+                ScriptedCachePrep::Fetch {
+                    is_cacheable_get: true,
+                    conditional_headers: Some(merged),
+                    revalidate_cached: Some(Box::new(cached)),
+                }
+            }
+            super::cache::CacheLookup::Miss => ScriptedCachePrep::Fetch {
+                is_cacheable_get: true,
+                conditional_headers: None,
+                revalidate_cached: None,
+            },
+        }
+    }
+
+    /// Shared post-hop 304 fulfillment / cache storage for scripted stealth
+    /// fetches. Returns `true` when `resp` was replaced by a revalidated 304 hit.
+    pub(super) fn finish_scripted_stealth_cache(
+        &self,
+        url: &Url,
+        is_cacheable_get: bool,
+        allow_store: bool,
+        revalidate_cached: Option<Box<Response>>,
+        resp: &mut Response,
+    ) -> bool {
+        if resp.status == 304 && resp.redirected_from.is_empty() {
+            if let Some(cached) = revalidate_cached {
+                let wire_req = resp.request_headers.clone();
+                *resp = self.cache_fulfill_not_modified(
+                    url.as_str(),
+                    Some(&resp.request_headers),
+                    *cached,
+                    &resp.headers,
+                    wire_req,
+                    ResourceType::Fetch,
+                );
+                return true;
+            }
+        } else if is_cacheable_get && allow_store {
+            self.cache_store(
+                url.as_str(),
+                Some(&resp.request_headers),
+                resp,
+                ResourceType::Fetch,
+            );
+        }
+        false
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn scripted_stealth_hop_inner(
         &self,
@@ -377,48 +471,27 @@ impl HttpClient {
         include_cookies: bool,
         follow_redirects: bool,
     ) -> Option<Result<Response, NetError>> {
-        if !self.rides_stealth {
+        if !self.rides_stealth || validate_url(url, self.allow_private_network).is_err() {
             return None;
         }
-        if validate_url(url, self.allow_private_network).is_err() {
-            // A gate rejection is a policy answer, not a transport
-            // failure — hand the URL to the plain path so the existing
-            // gate error surfaces keep their shape.
-            return None;
-        }
-        let is_cacheable_get = *method == Method::GET
-            && body.is_none()
-            && url.username().is_empty()
-            && url.password().is_none();
-        let mut conditional_headers: Option<HashMap<String, String>> = None;
-        let mut revalidate_cached: Option<Response> = None;
-        if is_cacheable_get {
-            let lookup_hdrs = self
-                .stealth_cache_lookup_headers(
-                    url,
-                    request_headers,
-                    ResourceType::Fetch,
-                    None,
-                    None,
-                    initiator_url,
-                    include_cookies,
-                )
-                .await;
-            match self.cache_lookup(url.as_str(), Some(&lookup_hdrs), ResourceType::Fetch) {
-                super::cache::CacheLookup::Fresh(cached) => return Some(Ok(cached)),
-                super::cache::CacheLookup::Revalidate { cached, validators } => {
-                    let mut merged = request_headers.cloned().unwrap_or_default();
-                    for (v_name, v_val) in validators {
-                        if !merged.keys().any(|k| k.eq_ignore_ascii_case(v_name)) {
-                            merged.insert(v_name.to_string(), v_val);
-                        }
-                    }
-                    conditional_headers = Some(merged);
-                    revalidate_cached = Some(cached);
-                }
-                super::cache::CacheLookup::Miss => {}
-            }
-        }
+        let (is_cacheable_get, conditional_headers, revalidate_cached) = match self
+            .prepare_scripted_stealth_cache(
+                method,
+                url,
+                initiator_url,
+                body,
+                request_headers,
+                include_cookies,
+            )
+            .await
+        {
+            ScriptedCachePrep::Fresh(cached) => return Some(Ok(*cached)),
+            ScriptedCachePrep::Fetch {
+                is_cacheable_get,
+                conditional_headers,
+                revalidate_cached,
+            } => (is_cacheable_get, conditional_headers, revalidate_cached),
+        };
         let eff_req_headers = conditional_headers.as_ref().or(request_headers);
         let stealth = self.synced_stealth_transport().await;
         let mut res = if follow_redirects {
@@ -449,28 +522,15 @@ impl HttpClient {
                 .await
         };
         if let Ok(resp) = &mut res {
-            if resp.status == 304 && resp.redirected_from.is_empty() {
-                if let Some(cached) = revalidate_cached.take() {
-                    let wire_req = resp.request_headers.clone();
-                    *resp = self.cache_fulfill_not_modified(
-                        url.as_str(),
-                        Some(&resp.request_headers),
-                        cached,
-                        &resp.headers,
-                        wire_req,
-                        ResourceType::Fetch,
-                    );
-                }
-            } else if is_cacheable_get
-                && (follow_redirects || !matches!(resp.status, 301 | 302 | 303 | 307 | 308))
-            {
-                self.cache_store(
-                    url.as_str(),
-                    Some(&resp.request_headers),
-                    resp,
-                    ResourceType::Fetch,
-                );
-            }
+            let allow_store =
+                follow_redirects || !matches!(resp.status, 301 | 302 | 303 | 307 | 308);
+            self.finish_scripted_stealth_cache(
+                url,
+                is_cacheable_get,
+                allow_store,
+                revalidate_cached,
+                resp,
+            );
         }
         Some(res)
     }

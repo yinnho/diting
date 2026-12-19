@@ -79,19 +79,7 @@ pub(crate) fn parse_stretch_keyword(s: &str) -> Option<f32> {
 }
 
 pub(crate) fn parse_angle_deg(s: &str) -> Option<f32> {
-    let t = s.trim().to_ascii_lowercase();
-    let (v, scale) = if let Some(n) = t.strip_suffix("deg") {
-        (n.trim().parse::<f32>().ok()?, 1.0)
-    } else if let Some(n) = t.strip_suffix("rad") {
-        (n.trim().parse::<f32>().ok()?, 180.0 / std::f32::consts::PI)
-    } else if let Some(n) = t.strip_suffix("grad") {
-        (n.trim().parse::<f32>().ok()?, 0.9)
-    } else {
-        let n = t.strip_suffix("turn")?;
-        (n.trim().parse::<f32>().ok()?, 360.0)
-    };
-    let deg = v * scale;
-    (deg.is_finite() && (-90.0..=90.0).contains(&deg)).then_some(deg)
+    crate::transition::parse_angle_unit_deg(s).filter(|deg| (-90.0..=90.0).contains(deg))
 }
 
 pub(crate) fn parse_font_style_val(v: &str) -> Option<FontStyle> {

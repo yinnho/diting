@@ -18,14 +18,14 @@
 
 use std::collections::HashMap;
 
-use super::graph::{
-    arrowhead, label_point, label_rect, plan_grid_edge, polyline_d, Corridors, PlacedRoute, Pt,
-    Rect, RouteError, RouteKind, RouteRepair, RouteRequest, RouteScene, Side, COLUMN_COUNT,
+use super::graph::{Rect, RouteRepair};
+use super::grid::{
+    audit_composition, cmp_edge_key, edge_name, grid_col_xs, index_by_id, open_svg,
+    opt_label_width, push_edge_label_box, push_edge_path, push_node_box, push_node_legend_row,
+    route_grid_edges, Bounds, GridEdgeSpec, GridRouteConfig, NodeStyle, PlacedEdge,
+    KIND_LEGEND_CATALOG, LABEL_MIN, LABEL_PREFERRED, SUB_MIN, SUB_PREFERRED,
 };
-use super::sigil;
-use super::spec::{
-    text_units, ArchBoundary, ArchComponent, ArchConnection, ArchLayout, ArchitectureSpec,
-};
+use super::spec::{ArchBoundary, ArchComponent, ArchConnection, ArchLayout, ArchitectureSpec};
 use super::svgutil::{esc, fitted_font};
 use super::theme::{variant_style, Theme};
 use super::tx;
@@ -50,35 +50,10 @@ const BOUNDARY_BOTTOM_EXTRA: i32 = 200;
 const TOP_CLEAR: i32 = 280;
 const BOTTOM_CLEAR: i32 = 340;
 const SIDE_CLEAR: i32 = 360;
-/// Connection label: w = max(32, units·4.9 + 12) px, single line.
-const LABEL_WIDTH_FACTOR: i32 = 49;
-const LABEL_WIDTH_PAD: i32 = 120;
+/// Connection label minimum width: 32px.
 const LABEL_WIDTH_MIN: i32 = 320;
-/// Fonts (tenths): component label 10/8, sublabel/tag 7/6; connection
-/// label 8. 0.6px advance per text unit per px of font size.
-const LABEL_PREFERRED: i32 = 100;
-const LABEL_MIN: i32 = 80;
-const SUB_PREFERRED: i32 = 70;
-const SUB_MIN: i32 = 60;
-/// Legend: 14×9 swatch, 3px to the text, 24px between items.
-const LEGEND_SWATCH_W: i32 = 140;
-const LEGEND_SWATCH_H: i32 = 90;
-const LEGEND_SWATCH_TEXT_GAP: i32 = 30;
-const LEGEND_ITEM_GAP: i32 = 240;
-const LEGEND_X: i32 = 160;
 const CANVAS_MARGIN: i32 = 400;
 const LEGEND_DROP: i32 = 440;
-
-/// Legend catalog: component kinds present, in catalog order.
-const LEGEND_CATALOG: [(&str, &str); 7] = [
-    ("frontend", "Frontend"),
-    ("backend", "Backend"),
-    ("security", "Security"),
-    ("messagebus", "Message bus"),
-    ("database", "Database"),
-    ("cloud", "Cloud"),
-    ("external", "External"),
-];
 
 #[derive(Debug)]
 pub struct RenderedArchitecture {
@@ -116,23 +91,18 @@ fn canon<'a>(spec: &'a ArchitectureSpec) -> Canon<'a> {
     });
     let mut connections: Vec<&ArchConnection> = spec.connections.iter().collect();
     connections.sort_by(|a, b| {
-        a.id.as_deref()
-            .unwrap_or("")
-            .cmp(b.id.as_deref().unwrap_or(""))
-            .then(a.from.cmp(&b.from))
-            .then(a.to.cmp(&b.to))
-            .then(
-                a.label
-                    .as_deref()
-                    .unwrap_or("")
-                    .cmp(b.label.as_deref().unwrap_or("")),
-            )
+        cmp_edge_key(
+            a.id.as_deref(),
+            &a.from,
+            &a.to,
+            a.label.as_deref(),
+            b.id.as_deref(),
+            &b.from,
+            &b.to,
+            b.label.as_deref(),
+        )
     });
-    let component_index: HashMap<&'a str, usize> = components
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (c.id.as_str(), i))
-        .collect();
+    let component_index = index_by_id(&components, |c| c.id.as_str());
     Canon {
         title: spec.title.trim(),
         components,
@@ -152,101 +122,29 @@ pub fn render_architecture(
     let doc = canon(spec);
     let laid = layout(&doc, &spec.layout);
 
-    let mut placed: Vec<(usize, usize, Vec<Pt>, Option<Rect>)> = Vec::new();
-    let mut repairs: Vec<RouteRepair> = Vec::new();
-    for connection in &doc.connections {
-        let &from_idx = doc
-            .component_index
-            .get(connection.from.as_str())
-            .expect("validated: from resolves");
-        let &to_idx = doc
-            .component_index
-            .get(connection.to.as_str())
-            .expect("validated: to resolves");
-        let scene_placed: Vec<PlacedRoute> = placed
-            .iter()
-            .map(|(pf, pt, points, label)| PlacedRoute {
-                points: points.clone(),
-                label: *label,
-                shares_endpoint: *pf == from_idx
-                    || *pf == to_idx
-                    || *pt == from_idx
-                    || *pt == to_idx,
-            })
-            .collect();
-        let scene = RouteScene {
-            nodes: &laid.rects,
-            // Boundaries are background frames, not obstacles: crossing a
-            // region reads as traversing it, which is the point.
-            obstacles: &[],
-            placed: &scene_placed,
-            canvas: (laid.content_w, laid.content_h),
-        };
-        let label_w = connection
-            .label
-            .as_deref()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| {
-                (text_units(l) as i32 * LABEL_WIDTH_FACTOR + LABEL_WIDTH_PAD).max(LABEL_WIDTH_MIN)
-            });
-        let (from, to) = (&laid.rects[from_idx], &laid.rects[to_idx]);
-        let req = RouteRequest {
-            from_idx,
-            to_idx,
-            from,
-            to,
-            // col_xs is diagnostics-only (feedback is terminal here), so
-            // clamp into the lattice view.
-            from_col: doc.components[from_idx].col.min(5),
-            to_col: doc.components[to_idx].col.min(5),
-            forward: doc.components[to_idx].col > doc.components[from_idx].col,
-            cross_lane: false,
-            lane_gap: 200,
-            label_width: label_w,
-            from_side_authored: connection.from_side.as_deref().and_then(Side::parse),
-            to_side_authored: connection.to_side.as_deref().and_then(Side::parse),
-            route: match connection.route.as_deref() {
-                Some(r) if r != "auto" => RouteKind::Preset(r),
-                _ => RouteKind::Auto,
-            },
-            corridors: Corridors {
-                lane_gap_y: (from.cy() + to.cy()) / 2,
-                top_y: from.y.min(to.y) - TOP_CLEAR,
-                bottom_y: from.bottom().max(to.bottom()) + BOTTOM_CLEAR,
-                outside_left_x: from.x.min(to.x) - SIDE_CLEAR,
-                outside_right_x: from.right().max(to.right()) + SIDE_CLEAR,
-            },
-            col_xs: grid_col_xs(laid.pitch_x),
-            primary_ports: None,
-        };
-        match plan_grid_edge(req, &scene, ladder) {
-            Ok((planned, substituted)) => {
-                if let Some((requested, sub)) = substituted {
-                    repairs.push(RouteRepair {
-                        edge: connection_name(connection),
-                        requested: requested.to_string(),
-                        substituted: sub.to_string(),
-                    });
-                }
-                let label = label_w.map(|w| label_rect(w, label_point(&planned.points)));
-                placed.push((from_idx, to_idx, planned.points, label));
-            }
-            Err(RouteError::PresetConflict { preset }) => {
-                return Err(vec![format!(
-                    "connection \"{}\" requests route \"{preset}\" but no verified substitute \
-                     fits — move its components to other cells, or loosen the route",
-                    connection_name(connection)
-                )])
-            }
-            Err(_) => {
-                return Err(vec![format!(
-                    "connection \"{}\" has no feasible route between its components — spread \
-                     them across cells, or shorten the label",
-                    connection_name(connection)
-                )])
-            }
-        }
-    }
+    let cfg = GridRouteConfig {
+        rects: &laid.rects,
+        canvas: (laid.content_w, laid.content_h),
+        node_index: &doc.component_index,
+        col_xs: grid_col_xs(ORIGIN_X, laid.pitch_x),
+        clears: (TOP_CLEAR, BOTTOM_CLEAR, SIDE_CLEAR),
+        kind_word: "connection",
+        preset_hint: "move its components to other cells, or loosen the route",
+        infeasible_hint: "its components — spread them across cells, or shorten the label",
+    };
+    let (placed, repairs) = route_grid_edges(
+        doc.connections.iter().map(|c| GridEdgeSpec {
+            name: edge_name(c.id.as_deref(), &c.from, &c.to),
+            from: &c.from,
+            to: &c.to,
+            from_side: c.from_side.as_deref(),
+            to_side: c.to_side.as_deref(),
+            route: c.route.as_deref(),
+            label_w: opt_label_width(c.label.as_deref(), None, LABEL_WIDTH_MIN),
+        }),
+        &cfg,
+        |idx| doc.components[idx].col.min(5),
+    )?;
 
     let bounds = measured_bounds(&laid, &placed);
     if bounds.0 < 0 || bounds.1 < 0 {
@@ -261,7 +159,7 @@ pub fn render_architecture(
         laid.content_h.max(bounds.3 + CANVAS_MARGIN),
     ];
 
-    let legend: Vec<usize> = LEGEND_CATALOG
+    let legend: Vec<usize> = KIND_LEGEND_CATALOG
         .iter()
         .enumerate()
         .filter(|(_, (kind, _))| doc.components.iter().any(|c| c.kind == *kind))
@@ -275,20 +173,6 @@ pub fn render_architecture(
     // mirrors the emission's fitted-font call for the primary component
     // label (boundary captions are auxiliary, like the reference's context
     // text, and are deliberately outside the node-text floor).
-    let routes: Vec<super::checks::AuditRoute> = doc
-        .connections
-        .iter()
-        .zip(&placed)
-        .map(
-            |(connection, (_, _, points, label))| super::checks::AuditRoute {
-                name: connection_name(connection),
-                from: connection.from.clone(),
-                to: connection.to.clone(),
-                points: points.clone(),
-                label: *label,
-            },
-        )
-        .collect();
     let frames: Vec<super::checks::AuditFrame> = laid
         .boundaries
         .iter()
@@ -305,14 +189,19 @@ pub fn render_architecture(
         .zip(&laid.rects)
         .map(|(c, rect)| fitted_font(&c.label, rect.w - 160, LABEL_PREFERRED, LABEL_MIN))
         .min();
-    let composition = super::checks::audit(&super::checks::AuditScene {
-        routes: &routes,
-        frames: &frames,
-        readability: min_label_font.map(|f| super::checks::Readability {
-            view_box_w: view_box[0],
-            min_label_font: f,
+    let composition = audit_composition(
+        doc.connections.iter().map(|c| {
+            (
+                edge_name(c.id.as_deref(), &c.from, &c.to),
+                c.from.clone(),
+                c.to.clone(),
+            )
         }),
-    });
+        &placed,
+        &frames,
+        min_label_font,
+        view_box[0],
+    );
 
     Ok(RenderedArchitecture {
         svg,
@@ -326,36 +215,9 @@ pub fn render_architecture(
     })
 }
 
-/// Semantic substitution ladder for an infeasible preset: keep the
-/// connection's reading (an L stays an L, just turned) while dropping the
-/// exact shape that cannot be honored. First verified substitute wins.
-fn ladder(route: &str) -> &'static [&'static str] {
-    match route {
-        "straight" => &["auto"],
-        "orthogonal-h" => &["auto", "orthogonal-v"],
-        "orthogonal-v" => &["auto", "orthogonal-h"],
-        _ => &[],
-    }
-}
-
-fn connection_name(connection: &ArchConnection) -> String {
-    connection
-        .id
-        .clone()
-        .unwrap_or_else(|| format!("{}->{}", connection.from, connection.to))
-}
-
 // ---------------------------------------------------------------------------
 // grid layout
 // ---------------------------------------------------------------------------
-
-fn grid_col_xs(pitch_x: i32) -> [i32; COLUMN_COUNT] {
-    let mut xs = [0i32; COLUMN_COUNT];
-    for (i, x) in xs.iter_mut().enumerate() {
-        *x = ORIGIN_X + i as i32 * pitch_x;
-    }
-    xs
-}
 
 struct LaidBoundary {
     rect: Rect,
@@ -407,30 +269,23 @@ fn layout(doc: &Canon, spec_layout: &Option<ArchLayout>) -> Laid {
     // Boundary frames wrap their members, label room included.
     let mut boundaries: Vec<LaidBoundary> = Vec::new();
     for boundary in doc.boundaries {
-        let mut min_x = i32::MAX;
-        let mut min_y = i32::MAX;
-        let mut max_x = i32::MIN;
-        let mut max_y = i32::MIN;
+        let mut b = Bounds::empty();
         for id in &boundary.wraps {
             if let Some(&idx) = doc.component_index.get(id.as_str()) {
-                let r = &rects[idx];
-                min_x = min_x.min(r.x);
-                min_y = min_y.min(r.y);
-                max_x = max_x.max(r.right());
-                max_y = max_y.max(r.bottom());
+                b.include_rect(&rects[idx]);
             }
         }
-        if min_x == i32::MAX {
+        if b.left == i32::MAX {
             continue; // validated away; skip defensively
         }
         let pad = boundary.pad.unwrap_or(BOUNDARY_PAD / 10) * 10;
         let top_pad = pad.max(BOUNDARY_TOP_PAD_MIN);
         boundaries.push(LaidBoundary {
             rect: Rect {
-                x: min_x - pad,
-                y: min_y - top_pad,
-                w: max_x - min_x + 2 * pad,
-                h: max_y - min_y + top_pad + BOUNDARY_BOTTOM_EXTRA,
+                x: b.left - pad,
+                y: b.top - top_pad,
+                w: b.right - b.left + 2 * pad,
+                h: b.bottom - b.top + top_pad + BOUNDARY_BOTTOM_EXTRA,
             },
             label: boundary.label.trim().to_string(),
             security: boundary.kind == "security-group",
@@ -471,69 +326,17 @@ fn layout(doc: &Canon, spec_layout: &Option<ArchLayout>) -> Laid {
 
 /// (left, top, right, bottom) over components, boundaries, and placed
 /// routes/labels.
-fn measured_bounds(
-    laid: &Laid,
-    placed: &[(usize, usize, Vec<Pt>, Option<Rect>)],
-) -> (i32, i32, i32, i32) {
-    let mut left = i32::MAX;
-    let mut top = i32::MAX;
-    let mut right = i32::MIN;
-    let mut bottom = i32::MIN;
-    let include = |x: i32, y: i32, l: &mut i32, t: &mut i32, r: &mut i32, b: &mut i32| {
-        *l = (*l).min(x);
-        *t = (*t).min(y);
-        *r = (*r).max(x);
-        *b = (*b).max(y);
-    };
-    for rect in &laid.rects {
-        include(rect.x, rect.y, &mut left, &mut top, &mut right, &mut bottom);
-        include(
-            rect.right(),
-            rect.bottom(),
-            &mut left,
-            &mut top,
-            &mut right,
-            &mut bottom,
-        );
-    }
+fn measured_bounds(laid: &Laid, placed: &[PlacedEdge]) -> (i32, i32, i32, i32) {
+    let mut b = Bounds::empty();
+    b.include_rects(&laid.rects);
     for boundary in &laid.boundaries {
-        include(
-            boundary.rect.x,
-            boundary.rect.y,
-            &mut left,
-            &mut top,
-            &mut right,
-            &mut bottom,
-        );
-        include(
-            boundary.rect.right(),
-            boundary.rect.bottom(),
-            &mut left,
-            &mut top,
-            &mut right,
-            &mut bottom,
-        );
+        b.include_rect(&boundary.rect);
     }
-    for (_, _, points, label) in placed {
-        for &p in points {
-            include(p.0, p.1, &mut left, &mut top, &mut right, &mut bottom);
-        }
-        if let Some(lr) = label {
-            include(lr.x, lr.y, &mut left, &mut top, &mut right, &mut bottom);
-            include(
-                lr.right(),
-                lr.bottom(),
-                &mut left,
-                &mut top,
-                &mut right,
-                &mut bottom,
-            );
-        }
-    }
-    if left == i32::MAX {
+    b.include_placed(placed);
+    if b.left == i32::MAX {
         (ORIGIN_X, ORIGIN_Y, ORIGIN_X, ORIGIN_Y)
     } else {
-        (left, top, right, bottom)
+        b.tuple()
     }
 }
 
@@ -544,18 +347,12 @@ fn measured_bounds(
 fn emit_svg(
     doc: &Canon,
     laid: &Laid,
-    placed: &[(usize, usize, Vec<Pt>, Option<Rect>)],
+    placed: &[PlacedEdge],
     view_box: [i32; 2],
     legend: &[usize],
     theme: &'static Theme,
 ) -> String {
-    let mut s = String::with_capacity(8192);
-    s.push_str(&format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {} {}\" role=\"img\" aria-label=\"{}\">",
-        tx(view_box[0]),
-        tx(view_box[1]),
-        esc(doc.title)
-    ));
+    let mut s = open_svg(view_box, doc.title);
 
     // Boundary frames (behind everything: connections cross them freely).
     for boundary in &laid.boundaries {
@@ -587,101 +384,67 @@ fn emit_svg(
         let (_, _, points, _) = &placed[i];
         let (stroke, stroke_w, dash, _) =
             variant_style(theme, connection.variant.as_deref().unwrap_or("default"));
-        let dash_attr = dash.map_or(String::new(), |d| format!(" stroke-dasharray=\"{d}\""));
-        s.push_str(&format!(
-            "<path data-from=\"{}\" data-to=\"{}\" d=\"{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"{}\"{}/>",
-            esc(&connection.from),
-            esc(&connection.to),
-            polyline_d(points),
+        push_edge_path(
+            &mut s,
+            &connection.from,
+            &connection.to,
+            points,
             stroke,
-            tx(stroke_w),
-            dash_attr
-        ));
-        s.push_str(&arrowhead(points, stroke));
+            stroke_w,
+            dash,
+        );
     }
 
     // Components.
+    const STYLE: NodeStyle = NodeStyle {
+        rx: 6,
+        sigil_right: false,
+        label_reserve: 160,
+        label_y_off: 340,
+        label_fonts: (LABEL_PREFERRED, LABEL_MIN),
+        sub_y_off: 450,
+        sub_fonts: (SUB_PREFERRED, SUB_MIN),
+        tag_bottom_off: 100,
+        tag_fonts: (SUB_PREFERRED, SUB_MIN),
+    };
     for (i, component) in doc.components.iter().enumerate() {
-        let rect = &laid.rects[i];
-        let component_colors = theme.node(&component.kind);
-        s.push_str(&format!("<g data-node-id=\"{}\">", esc(&component.id)));
-        s.push_str(&format!(
-            "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"6\" fill=\"{}\" stroke=\"{}\" stroke-width=\"1.5\"/>",
-            tx(rect.x),
-            tx(rect.y),
-            tx(rect.w),
-            tx(rect.h),
-            component_colors.fill,
-            component_colors.stroke
-        ));
-        s.push_str(&sigil::sigil(
+        let colors = theme.node(&component.kind);
+        push_node_box(
+            &mut s,
+            &STYLE,
+            &component.id,
             &component.kind,
-            rect.x + 60,
-            rect.y + 60,
+            &laid.rects[i],
+            colors.fill,
+            colors.stroke,
+            "",
+            None,
+            &component.label,
+            component.sublabel.as_deref(),
+            component.tag.as_deref(),
+            colors.text,
             theme,
-        ));
-        let label_font = fitted_font(&component.label, rect.w - 160, LABEL_PREFERRED, LABEL_MIN);
-        s.push_str(&format!(
-            "<text x=\"{}\" y=\"{}\" font-size=\"{}\" font-weight=\"600\" fill=\"{}\" text-anchor=\"middle\">{}</text>",
-            tx(rect.cx()),
-            tx(rect.y + 340),
-            tx(label_font),
-            theme.ink,
-            esc(&component.label)
-        ));
-        if let Some(sub) = component
-            .sublabel
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            let sub_font = fitted_font(sub, rect.w, SUB_PREFERRED, SUB_MIN);
-            s.push_str(&format!(
-                "<text x=\"{}\" y=\"{}\" font-size=\"{}\" fill=\"{}\" text-anchor=\"middle\">{}</text>",
-                tx(rect.cx()),
-                tx(rect.y + 450),
-                tx(sub_font),
-                theme.ink_muted,
-                esc(sub)
-            ));
-        }
-        if let Some(tag) = component.tag.as_deref().filter(|t| !t.trim().is_empty()) {
-            let tag_font = fitted_font(tag, rect.w, SUB_PREFERRED, SUB_MIN);
-            s.push_str(&format!(
-                "<text x=\"{}\" y=\"{}\" font-size=\"{}\" fill=\"{}\" text-anchor=\"middle\">{}</text>",
-                tx(rect.cx()),
-                tx(rect.y + rect.h - 100),
-                tx(tag_font),
-                component_colors.text,
-                esc(tag)
-            ));
-        }
-        s.push_str("</g>");
+        );
     }
 
     // Connection labels (on top: white mask + label).
     for (i, connection) in doc.connections.iter().enumerate() {
-        let Some(label) = connection.label.as_deref().filter(|l| !l.trim().is_empty()) else {
+        let Some(w) = opt_label_width(connection.label.as_deref(), None, LABEL_WIDTH_MIN) else {
             continue;
         };
-        let (_, _, points, _) = &placed[i];
-        let at = label_point(points);
-        let w =
-            (text_units(label) as i32 * LABEL_WIDTH_FACTOR + LABEL_WIDTH_PAD).max(LABEL_WIDTH_MIN);
         let (_, _, _, label_fill) =
             variant_style(theme, connection.variant.as_deref().unwrap_or("default"));
-        s.push_str(&format!(
-            "<g data-from=\"{}\" data-to=\"{}\"><rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"16\" rx=\"3\" fill=\"{}\"/><text x=\"{}\" y=\"{}\" font-size=\"8\" fill=\"{}\" text-anchor=\"middle\">{}</text></g>",
-            esc(&connection.from),
-            esc(&connection.to),
-            tx(at.0 - w / 2),
-            tx(at.1 - 110),
-            tx(w),
-            theme.panel_alt,
-            tx(at.0),
-            tx(at.1 + 30),
+        push_edge_label_box(
+            &mut s,
+            &connection.from,
+            &connection.to,
+            &placed[i].2,
+            w,
+            connection.label.as_deref(),
+            None,
             label_fill,
-            esc(label)
-        ));
+            theme,
+        );
     }
 
     // Boundary labels last, so lines never strike them out.
@@ -700,30 +463,16 @@ fn emit_svg(
     }
 
     // Legend: component kinds present, as node swatches.
-    if !legend.is_empty() {
-        let mut x = LEGEND_X;
-        for &idx in legend {
-            let (kind, label) = LEGEND_CATALOG[idx];
+    push_node_legend_row(
+        &mut s,
+        laid.legend_baseline,
+        legend.iter().map(|&idx| {
+            let (kind, label) = KIND_LEGEND_CATALOG[idx];
             let swatch = theme.node(kind);
-            s.push_str(&format!(
-                "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"2\" fill=\"{}\" stroke=\"{}\" stroke-width=\"1\"/><text x=\"{}\" y=\"{}\" font-size=\"7\" fill=\"{}\">{}</text>",
-                tx(x),
-                tx(laid.legend_baseline - 80),
-                tx(LEGEND_SWATCH_W),
-                tx(LEGEND_SWATCH_H),
-                swatch.fill,
-                swatch.stroke,
-                tx(x + LEGEND_SWATCH_W + LEGEND_SWATCH_TEXT_GAP),
-                tx(laid.legend_baseline),
-                theme.ink_soft,
-                esc(label)
-            ));
-            x += LEGEND_SWATCH_W
-                + LEGEND_SWATCH_TEXT_GAP
-                + text_units(label) as i32 * 62
-                + LEGEND_ITEM_GAP;
-        }
-    }
+            (swatch.fill, swatch.stroke, "", label)
+        }),
+        theme,
+    );
     s.push_str("</svg>");
     s
 }

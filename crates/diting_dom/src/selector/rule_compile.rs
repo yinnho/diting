@@ -135,42 +135,7 @@ fn strip_valid_unboxed_pseudo_element(part: &str) -> Option<&str> {
             }
         }
     }
-    // Find the last top-level `::` outside quotes/brackets/parens.
-    let bytes = part.as_bytes();
-    let mut quote: Option<u8> = None;
-    let mut paren = 0i32;
-    let mut bracket = 0i32;
-    let mut last_dc: Option<usize> = None;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' {
-            i += 2;
-            continue;
-        }
-        if let Some(q) = quote {
-            if b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'"' | b'\'' => quote = Some(b),
-            b'(' => paren += 1,
-            b')' => paren = (paren - 1).max(0),
-            b'[' => bracket += 1,
-            b']' => bracket = (bracket - 1).max(0),
-            b':' if paren == 0 && bracket == 0 && i + 1 < bytes.len() && bytes[i + 1] == b':' => {
-                last_dc = Some(i);
-                i += 2;
-                continue;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    let dc = last_dc?;
+    let dc = super::selector_pseudo::find_last_top_level_double_colon(part)?;
     let suffix = lower.get(dc + 2..)?.trim();
     if suffix.is_empty() {
         return None;

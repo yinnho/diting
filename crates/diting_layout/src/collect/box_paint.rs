@@ -13,9 +13,112 @@ use crate::svg;
 use crate::text_run::{color_context, font_context, form_control_run};
 use crate::Rect;
 
-/// Background pass of `element_box` (moved out verbatim): color, layered
-/// images/gradients, `background-clip: text` (which hands its gradient to
-/// the descendant text through `text_gradient`).
+/// Shared surface paint for both element boxes and pseudo-element boxes:
+/// backdrop-filter, outer box-shadows, background-color, linear-gradient
+/// (with optional `background-clip: text` handoff), and inset box-shadows.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_box_surface(
+    out: &mut Out,
+    st: Option<&ComputedStyle>,
+    bg: Option<diting_css::Color>,
+    alpha: f32,
+    bg_rect: Rect,
+    child_xf: Xf,
+    radii: [(f32, f32); 4],
+    rect: Rect,
+    text_gradient: Option<&mut Option<(TextGradient, [f32; 6])>>,
+) {
+    if !(alpha > 0.0 && rect.width > 0.0 && rect.height > 0.0) {
+        return;
+    }
+    if let Some(blur) = st.and_then(|s| s.backdrop_blur).filter(|b| *b > 0.0) {
+        out.items.push(PaintItem::BackdropFilter {
+            rect: bg_rect,
+            radii,
+            blur,
+        });
+    }
+    if let Some(shadows) = st.and_then(|s| s.box_shadow.as_ref()) {
+        for sh in shadows.iter().rev().filter(|sh| !sh.inset) {
+            out.items.push(PaintItem::BoxShadow {
+                rect: bg_rect,
+                color: with_alpha([sh.color.0, sh.color.1, sh.color.2, sh.color.3], alpha),
+                radii,
+                dx: sh.dx,
+                dy: sh.dy,
+                blur: sh.blur,
+                spread: sh.spread,
+                inset: false,
+            });
+        }
+    }
+    if let Some(c) = bg.filter(|c| c.3 != 0) {
+        let color = with_alpha([c.0, c.1, c.2, c.3], alpha);
+        if radii.iter().all(|r| *r == radii[0]) {
+            out.items.push(PaintItem::Bg {
+                rect: bg_rect,
+                color,
+                radius: radii[0].0,
+            });
+        } else {
+            out.items.push(PaintItem::BgCorner {
+                rect: bg_rect,
+                color,
+                radii,
+            });
+        }
+    }
+    if let Some(g) = st
+        .and_then(|s| s.background_image.as_deref())
+        .and_then(diting_css::parse_linear_gradient)
+    {
+        if let Some(tg_slot) = text_gradient.filter(|_| st.is_some_and(|s| s.background_clip_text))
+        {
+            *tg_slot = Some((
+                TextGradient {
+                    area: bg_rect,
+                    stops: g
+                        .stops
+                        .iter()
+                        .map(|(p, c)| (*p, [c.0, c.1, c.2, c.3]))
+                        .collect(),
+                    css_deg: g.css_deg,
+                    clone_per_line: st.is_some_and(|s| s.box_decoration_clone),
+                    clone_lines: Vec::new(),
+                },
+                child_xf.to_array(),
+            ));
+        } else {
+            let stops = g
+                .stops
+                .iter()
+                .map(|(p, c)| (*p, with_alpha([c.0, c.1, c.2, c.3], alpha)))
+                .collect();
+            out.items.push(PaintItem::BgGradient {
+                rect: bg_rect,
+                stops,
+                css_deg: g.css_deg,
+                radii,
+            });
+        }
+    }
+    if let Some(shadows) = st.and_then(|s| s.box_shadow.as_ref()) {
+        for sh in shadows.iter().rev().filter(|sh| sh.inset) {
+            out.items.push(PaintItem::BoxShadow {
+                rect: bg_rect,
+                color: with_alpha([sh.color.0, sh.color.1, sh.color.2, sh.color.3], alpha),
+                radii,
+                dx: sh.dx,
+                dy: sh.dy,
+                blur: sh.blur,
+                spread: sh.spread,
+                inset: true,
+            });
+        }
+    }
+}
+
+/// Background pass of `element_box`: delegates to [`paint_box_surface`].
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_background(
     cx: &Ctx,
@@ -29,120 +132,69 @@ pub(super) fn paint_background(
     rect: Rect,
     text_gradient: &mut Option<(TextGradient, [f32; 6])>,
 ) {
-    let Ctx { styles, .. } = *cx;
-    if alpha > 0.0 && rect.width > 0.0 && rect.height > 0.0 {
-        // backdrop-filter filters everything beneath this element,
-        // so it must emit BEFORE any of the element's own ink
-        // (shadows, background, border) — first item in the block.
-        if let Some(blur) = styles
-            .get(dom_id)
-            .and_then(|s| s.backdrop_blur)
-            .filter(|b| *b > 0.0)
-        {
-            out.items.push(PaintItem::BackdropFilter {
-                rect: bg_rect,
-                radii,
-                blur,
-            });
-        }
-        // box-shadow below everything: CSS stacks shadows under the
-        // background, first-declared layer on top, so emit reversed.
-        if let Some(shadows) = styles.get(dom_id).and_then(|s| s.box_shadow.as_ref()) {
-            for sh in shadows.iter().rev().filter(|sh| !sh.inset) {
-                out.items.push(PaintItem::BoxShadow {
-                    rect: bg_rect,
-                    color: with_alpha([sh.color.0, sh.color.1, sh.color.2, sh.color.3], alpha),
-                    radii,
-                    dx: sh.dx,
-                    dy: sh.dy,
-                    blur: sh.blur,
-                    spread: sh.spread,
-                    inset: false,
-                });
-            }
-        }
-        // background-color: the bottom CSS layer.
-        if let Some(c) = bg.filter(|c| c.3 != 0) {
-            let color = with_alpha([c.0, c.1, c.2, c.3], alpha);
-            let uniform = radii.iter().all(|r| *r == radii[0]);
-            if uniform {
-                out.items.push(PaintItem::Bg {
-                    rect: bg_rect,
-                    color,
-                    radius: radii[0].0,
-                });
-            } else {
-                out.items.push(PaintItem::BgCorner {
-                    rect: bg_rect,
-                    color,
-                    radii,
-                });
-            }
-        }
-        // background-image above it: v1 takes a parseable
-        // linear-gradient for the whole box (url() images stay
-        // unpainted — they are the Image item's job, not a fill).
-        if let Some(g) = styles
-            .get(dom_id)
-            .and_then(|s| s.background_image.as_deref())
-            .and_then(diting_css::parse_linear_gradient)
-        {
-            if styles.get(dom_id).is_some_and(|s| s.background_clip_text) {
-                // background-clip: text: the gradient never fills
-                // the box (the opaque-block-covering-the-text bug) —
-                // it becomes the subtree's glyph fill, threaded down
-                // like alpha; the xf array guards the space (see the
-                // attach filter below).
-                *text_gradient = Some((
-                    TextGradient {
-                        area: bg_rect,
-                        stops: g
-                            .stops
-                            .iter()
-                            .map(|(p, c)| (*p, [c.0, c.1, c.2, c.3]))
-                            .collect(),
-                        css_deg: g.css_deg,
-                        clone_per_line: styles.get(dom_id).is_some_and(|s| s.box_decoration_clone),
-                        clone_lines: Vec::new(),
-                    },
-                    child_xf.to_array(),
-                ));
-            } else {
-                let stops = g
-                    .stops
-                    .iter()
-                    .map(|(p, c)| (*p, with_alpha([c.0, c.1, c.2, c.3], alpha)))
-                    .collect();
-                out.items.push(PaintItem::BgGradient {
-                    rect: bg_rect,
-                    stops,
-                    css_deg: g.css_deg,
-                    radii,
-                });
-            }
-        }
-        // inset layers above the background (and gradient) but
-        // under the border, same reversed first-on-top order —
-        // Chrome's inner-shadow phase sits between the two.
-        if let Some(shadows) = styles.get(dom_id).and_then(|s| s.box_shadow.as_ref()) {
-            for sh in shadows.iter().rev().filter(|sh| sh.inset) {
-                out.items.push(PaintItem::BoxShadow {
-                    rect: bg_rect,
-                    color: with_alpha([sh.color.0, sh.color.1, sh.color.2, sh.color.3], alpha),
-                    radii,
-                    dx: sh.dx,
-                    dy: sh.dy,
-                    blur: sh.blur,
-                    spread: sh.spread,
-                    inset: true,
-                });
+    paint_box_surface(
+        out,
+        cx.styles.get(dom_id),
+        bg,
+        alpha,
+        bg_rect,
+        child_xf,
+        radii,
+        rect,
+        Some(text_gradient),
+    );
+}
+
+/// Shared border emission for element boxes and pseudo-element boxes.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_border_style(
+    out: &mut Out,
+    style: &ComputedStyle,
+    alpha: f32,
+    bg_rect: Rect,
+    child_xf: Xf,
+    prebake: bool,
+    radii: [(f32, f32); 4],
+    halve: Option<&[bool; 4]>,
+) {
+    if style.border_style.is_none() {
+        return;
+    }
+    let (kx, ky) = if prebake {
+        (child_xf.a, child_xf.d)
+    } else {
+        (1.0, 1.0)
+    };
+    let mut widths = [
+        side_px(style.border_width.top) * ky,
+        side_px(style.border_width.right) * kx,
+        side_px(style.border_width.bottom) * ky,
+        side_px(style.border_width.left) * kx,
+    ];
+    if let Some(h) = halve {
+        for (i, w) in widths.iter_mut().enumerate() {
+            if h[i] {
+                *w /= 2.0;
             }
         }
     }
+    if widths.iter().any(|w| *w > 0.0) {
+        let color = style
+            .border_color
+            .or(style.color)
+            .map(|c| with_alpha([c.0, c.1, c.2, c.3], alpha))
+            .unwrap_or([0, 0, 0, 255]);
+        out.items.push(PaintItem::Border {
+            rect: bg_rect,
+            widths,
+            color,
+            radii,
+        });
+    }
 }
 
-/// Border pass of `element_box` (moved out verbatim): per-side widths,
-/// styles and colors, rounded by the box radii.
+/// Border pass of `element_box`: per-side widths, styles and colors, rounded
+/// by the box radii.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_border(
     cx: &Ctx,
@@ -155,51 +207,17 @@ pub(super) fn paint_border(
     radii: [(f32, f32); 4],
     st: Option<&ComputedStyle>,
 ) {
-    let Ctx {
-        collapsed_edges, ..
-    } = *cx;
-    if let Some(style) = st.filter(|s| s.border_style.is_some()) {
-        // Top/bottom are horizontal strips (vertical thickness rides
-        // d), left/right vertical strips (a) — the affine maps each
-        // edge's thickness with its own axis; a bracket keeps the
-        // widths local.
-        let (kx, ky) = if prebake {
-            (child_xf.a, child_xf.d)
-        } else {
-            (1.0, 1.0)
-        };
-        // Collapsed table cell borders (spans batch): an edge on a
-        // shared grid line paints at HALF width so two adjacent 2px
-        // borders read as one 2px line centered on the line —
-        // Chrome's resolved-border rendering for equal widths.
-        // Index-based marks from build_table (top/right/bottom/left).
-        let halve = collapsed_edges.get(dom_id);
-        let mut widths = [
-            side_px(style.border_width.top) * ky,
-            side_px(style.border_width.right) * kx,
-            side_px(style.border_width.bottom) * ky,
-            side_px(style.border_width.left) * kx,
-        ];
-        if let Some(h) = halve {
-            for (i, w) in widths.iter_mut().enumerate() {
-                if h[i] {
-                    *w /= 2.0;
-                }
-            }
-        }
-        if widths.iter().any(|w| *w > 0.0) {
-            let color = style
-                .border_color
-                .or(style.color)
-                .map(|c| with_alpha([c.0, c.1, c.2, c.3], alpha))
-                .unwrap_or([0, 0, 0, 255]);
-            out.items.push(PaintItem::Border {
-                rect: bg_rect,
-                widths,
-                color,
-                radii,
-            });
-        }
+    if let Some(style) = st {
+        paint_border_style(
+            out,
+            style,
+            alpha,
+            bg_rect,
+            child_xf,
+            prebake,
+            radii,
+            cx.collapsed_edges.get(dom_id),
+        );
     }
 }
 

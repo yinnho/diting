@@ -184,176 +184,19 @@ pub(super) fn layout_run_all(
     // so geometry agrees with what scripts read off `window` (and the ICB
     // has a definite size for fixed-box inset resolution — obscura#675).
     let (viewport_width, viewport_height) = gs.viewport;
-    let env_sig = format!(
-        "{:?}|{:?}|{:?}",
-        gs.viewport, gs.media_type, gs.media_overrides
-    );
+    let env_sig = sheet_cache::env_signature(gs);
     let (css_key, light_css_key, font_hint_key, css_bytes, shadow_groups, cache_hit, t_css, parsed) = {
         use std::hash::{Hash, Hasher};
         let ext = gs.ext_sheets.borrow();
         let ext_map: &HashMap<String, String> = &ext;
-        let mut pieces: Vec<sheet_cache::CssPiece<'_>> = Vec::new();
-        let mut css_bytes = 0usize;
-        let mut font_meta_h = std::collections::hash_map::DefaultHasher::new();
-        let mut font_hint_exact = true;
-
-        // Sheets join in DOCUMENT order: an earlier <link> loses
-        // equal-specificity ties to a later <style>, like Chrome's cascade.
-        // External sheet bodies come from the navigation-time fetch table
-        // (JsState::ext_sheets); a <link> whose fetch failed (or was blocked)
-        // contributes nothing, matching a browser that leaves the sheet empty
-        // rather than dropping the page's other styling.
-        //
-        // Avoid eagerly concatenating multi-MB stylesheets on cache hits:
-        // borrow external sheet slices directly from `ext_sheets`, hash the
-        // slices incrementally against `sheet_parse_cache`, and on a miss
-        // reuse per-sheet cached parses for unchanged large bundles.
-        let els = sheet_cache::collect_style_and_link_elements(dom);
-        let mut doc_base: Option<Option<Url>> = None;
-        if !els.is_empty() {
-            let mut preferred_title: Option<String> = None;
-            for el in els {
-                let meta = dom.with_node(el, |n| {
-                    let tag = n.as_element()?.local.to_ascii_lowercase();
-                    if &*tag == "link" && n.get_attribute("disabled").is_some() {
-                        return None;
-                    }
-                    Some((
-                        tag,
-                        n.get_attribute("rel").map(|v| v.to_ascii_lowercase()),
-                        n.get_attribute("href").map(|v| v.to_string()),
-                        n.get_attribute("media")
-                            .map(str::trim)
-                            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("all"))
-                            .map(|m| m.to_string()),
-                        n.get_attribute("nonce").map(|v| v.to_string()),
-                        n.get_attribute("title")
-                            .filter(|t| !t.is_empty())
-                            .map(|t| t.to_string()),
-                    ))
-                });
-                let Some((tag, rel, href, media, nonce, title)) = meta.flatten() else {
-                    continue;
-                };
-                match &*tag {
-                    "style" => {
-                        let edited = ext_map
-                            .get(&format!("\u{0}style:{}", el.raw()))
-                            .and_then(|v| v.strip_prefix('\u{2}'));
-                        if let Some(ref t) = title {
-                            if preferred_title.is_none() {
-                                preferred_title = Some(t.clone());
-                            } else if preferred_title.as_deref() != Some(t.as_str())
-                                && edited.is_none()
-                            {
-                                font_hint_exact = false;
-                                continue;
-                            }
-                        }
-                        // A sheet edited through CSSOM (insertRule on style.sheet — how
-                        // CSS-in-JS libraries style) overrides the element's text.
-                        match edited {
-                            Some(ed) => {
-                                el.raw().hash(&mut font_meta_h);
-                                sheet_cache::push_sheet(
-                                    &mut pieces,
-                                    &mut css_bytes,
-                                    std::borrow::Cow::Borrowed(ed),
-                                    media,
-                                );
-                            }
-                            None => {
-                                let raw_css = dom.text_content(el);
-                                let csp_ok = {
-                                    let csp = gs.csp.borrow();
-                                    csp.is_empty()
-                                        || csp.allows_inline_style(&raw_css, nonce.as_deref())
-                                };
-                                if csp_ok {
-                                    el.raw().hash(&mut font_meta_h);
-                                    sheet_cache::push_sheet(
-                                        &mut pieces,
-                                        &mut css_bytes,
-                                        std::borrow::Cow::Owned(raw_css),
-                                        media,
-                                    );
-                                } else {
-                                    font_hint_exact = false;
-                                }
-                            }
-                        }
-                    }
-                    "link" => {
-                        let has_sheet = rel
-                            .as_deref()
-                            .is_some_and(|r| r.split_ascii_whitespace().any(|t| t == "stylesheet"));
-                        if !has_sheet {
-                            continue;
-                        }
-                        let is_alt = rel
-                            .as_deref()
-                            .is_some_and(|r| r.split_ascii_whitespace().any(|t| t == "alternate"));
-                        let explicitly_enabled = ext_map
-                            .get(&format!("\u{0}link_en:{}", el.raw()))
-                            .is_some_and(|v| v == "1");
-                        if !is_alt && !explicitly_enabled {
-                            if let Some(ref t) = title {
-                                if preferred_title.is_none() {
-                                    preferred_title = Some(t.clone());
-                                } else if preferred_title.as_deref() != Some(t.as_str()) {
-                                    font_hint_exact = false;
-                                    continue;
-                                }
-                            }
-                        } else if is_alt && !explicitly_enabled {
-                            continue;
-                        } else if is_alt {
-                            font_hint_exact = false;
-                        }
-                        if let Some(edited) = ext_map
-                            .get(&format!("\u{0}link:{}", el.raw()))
-                            .and_then(|v| v.strip_prefix('\u{2}'))
-                        {
-                            font_hint_exact = false;
-                            sheet_cache::push_sheet(
-                                &mut pieces,
-                                &mut css_bytes,
-                                std::borrow::Cow::Borrowed(edited),
-                                media,
-                            );
-                            continue;
-                        }
-                        let Some(href) = href.filter(|h| !h.is_empty()) else {
-                            continue;
-                        };
-                        let base = doc_base
-                            .get_or_insert_with(|| {
-                                let doc_url = gs.document.url();
-                                sheet_base_url(dom, &doc_url)
-                            })
-                            .as_ref();
-                        let abs = base.and_then(|b| b.join(&href).ok()).map(|u| u.to_string());
-                        let Some(abs) = abs else { continue };
-                        if let Some(body) = ext_map.get(&abs) {
-                            el.raw().hash(&mut font_meta_h);
-                            abs.hash(&mut font_meta_h);
-                            sheet_cache::push_sheet(
-                                &mut pieces,
-                                &mut css_bytes,
-                                std::borrow::Cow::Borrowed(body.as_str()),
-                                media,
-                            );
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
+        let sheet_cache::CollectedLightSheets {
+            pieces,
+            css_bytes,
+            mut font_meta_h,
+            font_hint_exact,
+            mut doc_base,
+        } = sheet_cache::collect_light_sheets(gs, dom, ext_map);
         let mut adopted_shadow_by_host: HashMap<u32, String> = HashMap::new();
-        if let Some(adopted) = ext_map.get("\u{0}adopted") {
-            css_bytes += adopted.len();
-            pieces.push(sheet_cache::CssPiece::Raw(adopted.as_str()));
-        }
         for (k, v) in ext_map.iter() {
             if let Some(rest) = k.strip_prefix("\u{0}adopted_shadow:") {
                 if let Ok(hnid) = rest.parse::<u32>() {
@@ -368,14 +211,7 @@ pub(super) fn layout_run_all(
 
         // Hash the sheet slices once in exact concatenated byte order.
         let css_content_hash = sheet_cache::hash_css_pieces(&pieces, css_bytes);
-        // Identity of the collected css bytes PLUS everything else that shapes
-        // the parsed rules (media emulation re-filters @media arms with the
-        // bytes unchanged, viewport re-folds vw/vh): unchanged key + tracked
-        // DOM mutations lets the rule match sets sync incrementally instead of
-        // re-matching the whole sheet (#111 — kissy's mount loop re-ran the
-        // 17k-rule match six times in one React commit).
         let css_key = {
-            use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             css_content_hash.hash(&mut hasher);
             css_bytes.hash(&mut hasher);
@@ -384,15 +220,12 @@ pub(super) fn layout_run_all(
             env_sig.hash(&mut hasher);
             hasher.finish()
         };
-        let light_css_key = {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            css_content_hash.hash(&mut hasher);
-            css_bytes.hash(&mut hasher);
-            reg_props_snap.hash(&mut hasher);
-            env_sig.hash(&mut hasher);
-            hasher.finish()
-        };
+        let light_css_key = sheet_cache::light_css_cache_key(
+            css_content_hash,
+            css_bytes,
+            &reg_props_snap,
+            &env_sig,
+        );
         let cached: Option<super::state::ParsedSheets> = {
             let mut cache = gs.sheet_parse_cache.borrow_mut();
             if cache.as_ref().is_some_and(|(k, _)| *k == light_css_key) {
@@ -820,23 +653,82 @@ pub(super) fn layout_run_all(
         );
     }
     (
-        (
-            rects
-                .into_iter()
-                .map(|(id, r)| (id, [r.x, r.y, r.width, r.height]))
-                .collect(),
+        pack_layout_run(
+            rects,
             paint_order,
             styles_map,
             items,
-            local_geom
-                .into_iter()
-                .map(|(id, (r, m))| (id, ([r.x, r.y, r.width, r.height], m)))
-                .collect(),
+            local_geom,
             sticky_spans,
             scroller_spans,
         ),
         ink_extent,
     )
+}
+
+#[cfg(feature = "screenshot")]
+fn pack_layout_run(
+    rects: HashMap<NodeId, diting_layout::Rect>,
+    paint_order: Vec<NodeId>,
+    styles_map: HashMap<NodeId, diting_css::ComputedStyle>,
+    items: Vec<diting_layout::PaintItem>,
+    local_geom: HashMap<NodeId, (diting_layout::Rect, [f32; 6])>,
+    sticky_spans: Vec<diting_layout::StickySpan>,
+    scroller_spans: Vec<diting_layout::StickySpan>,
+) -> LayoutRun {
+    (
+        rects
+            .into_iter()
+            .map(|(id, r)| (id, [r.x, r.y, r.width, r.height]))
+            .collect(),
+        paint_order,
+        styles_map,
+        items,
+        local_geom
+            .into_iter()
+            .map(|(id, (r, m))| (id, ([r.x, r.y, r.width, r.height], m)))
+            .collect(),
+        sticky_spans,
+        scroller_spans,
+    )
+}
+
+#[cfg(feature = "screenshot")]
+const LAYOUT_BURST_FREEZE_NODES: usize = 600;
+
+#[cfg(feature = "screenshot")]
+fn compute_burst_cooldown(
+    prev: Option<(std::time::Instant, std::time::Duration, u32)>,
+    solve_start: std::time::Instant,
+    solve_elapsed: std::time::Duration,
+) -> (std::time::Duration, u32) {
+    const LAYOUT_BURST_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+    const LAYOUT_BURST_THRESHOLD: u32 = 2;
+    let gap_since_prev = prev.map(|(t, _, _)| solve_start.saturating_duration_since(t));
+    let burst_count = match (prev, gap_since_prev) {
+        (Some((_, prev_cooldown, count)), Some(gap))
+            if gap.saturating_sub(prev_cooldown) < LAYOUT_BURST_WINDOW =>
+        {
+            count.saturating_add(1)
+        }
+        _ => 1,
+    };
+    let cooldown = if burst_count >= LAYOUT_BURST_THRESHOLD {
+        solve_elapsed.saturating_mul(8).clamp(
+            std::time::Duration::from_millis(80),
+            std::time::Duration::from_millis(1200),
+        )
+    } else {
+        std::time::Duration::ZERO
+    };
+    (cooldown, burst_count)
+}
+
+#[cfg(feature = "screenshot")]
+fn clear_layout_cache_slot(gs: &JsState) {
+    *gs.layout_cache.borrow_mut() = None;
+    gs.layout_paint_ready.set(false);
+    gs.layout_text_ink_extent.set((0.0, 0.0));
 }
 
 /// Deterministic 128-bit digest of the paint-stripped cascade, sorted by node
@@ -885,10 +777,6 @@ pub(crate) fn ensure_styles_needed(
     epoch: u64,
     needed_style: Option<NodeId>,
 ) {
-    const LAYOUT_BURST_FREEZE_NODES: usize = 600;
-    const LAYOUT_BURST_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
-    const LAYOUT_BURST_THRESHOLD: u32 = 2;
-
     let prev = gs.last_layout_solve_at.get();
     let in_cooldown = dom.len() > LAYOUT_BURST_FREEZE_NODES
         && prev.is_some_and(|(t, cooldown, _)| t.elapsed() < cooldown);
@@ -938,30 +826,11 @@ pub(crate) fn ensure_styles_needed(
             .as_ref()
             .is_some_and(|(e, _)| *e != epoch)
     {
-        *gs.layout_cache.borrow_mut() = None;
-        gs.layout_paint_ready.set(false);
-        gs.layout_text_ink_extent.set((0.0, 0.0));
+        clear_layout_cache_slot(gs);
     }
     let solve_start = std::time::Instant::now();
-    let gap_since_prev = prev.map(|(t, _, _)| solve_start.saturating_duration_since(t));
     let (run, _) = layout_run_all(gs, dom, LayoutMode::StyleOnly);
-    let solve_elapsed = solve_start.elapsed();
-    let burst_count = match (prev, gap_since_prev) {
-        (Some((_, prev_cooldown, count)), Some(gap))
-            if gap.saturating_sub(prev_cooldown) < LAYOUT_BURST_WINDOW =>
-        {
-            count.saturating_add(1)
-        }
-        _ => 1,
-    };
-    let cooldown = if burst_count >= LAYOUT_BURST_THRESHOLD {
-        solve_elapsed.saturating_mul(8).clamp(
-            std::time::Duration::from_millis(80),
-            std::time::Duration::from_millis(1200),
-        )
-    } else {
-        std::time::Duration::ZERO
-    };
+    let (cooldown, burst_count) = compute_burst_cooldown(prev, solve_start, solve_start.elapsed());
     if !real_layout {
         gs.mock_cascade_done.set(true);
         gs.last_layout_solve_at
@@ -978,9 +847,6 @@ pub(crate) fn ensure_layout_run_needed(
     epoch: u64,
     needed_style: Option<NodeId>,
 ) {
-    const LAYOUT_BURST_FREEZE_NODES: usize = 600;
-    const LAYOUT_BURST_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
-    const LAYOUT_BURST_THRESHOLD: u32 = 2;
     if !gs.layout_policy.uses_real_layout() {
         ensure_styles_needed(gs, dom, epoch, needed_style);
         return;
@@ -991,15 +857,6 @@ pub(crate) fn ensure_layout_run_needed(
     let epoch_matches = gs.layout_cache.borrow().as_ref().map(|(e, _)| *e == epoch) == Some(true);
     let stale = !epoch_matches || (gs.layout_burst_borrowed.get() && !in_cooldown);
     if stale {
-        // Adaptive burst throttle on large trees under OnDemand layout:
-        // virtual-DOM table libraries and SPA boot lifecycles insert nodes in a
-        // tight loop and read `offsetHeight`/`clientHeight` after each write.
-        // Cooldown scales with the previous solve cost (8x, clamped to
-        // 80ms..1200ms). Any run re-stamped during cooldown sets
-        // `layout_burst_borrowed`, so the first read after cooldown expires
-        // re-solves fresh against the settled DOM rather than keeping the
-        // pre-mutation boxes forever. Small documents (<= 600 nodes, including
-        // all unit/WPT tests) always solve per epoch.
         if in_cooldown {
             let taken = gs.layout_cache.borrow_mut().take();
             if let Some((_, run)) = taken {
@@ -1009,11 +866,7 @@ pub(crate) fn ensure_layout_run_needed(
                 return;
             }
         }
-        // Drop stale layout/style caches (and any epoch-stale geometry cache)
-        // BEFORE running `layout_run_all` to eliminate 2x rebuild peak memory.
-        *gs.layout_cache.borrow_mut() = None;
-        gs.layout_paint_ready.set(false);
-        gs.layout_text_ink_extent.set((0.0, 0.0));
+        clear_layout_cache_slot(gs);
         *gs.style_cache.borrow_mut() = None;
         if gs
             .geometry_cache
@@ -1024,33 +877,13 @@ pub(crate) fn ensure_layout_run_needed(
             *gs.geometry_cache.borrow_mut() = None;
         }
         let solve_start = std::time::Instant::now();
-        let gap_since_prev = prev.map(|(t, _, _)| solve_start.saturating_duration_since(t));
         let (run, ink) = layout_run_all(gs, dom, LayoutMode::GeometryOnly);
-        let solve_elapsed = solve_start.elapsed();
-        let burst_count = match (prev, gap_since_prev) {
-            (Some((_, prev_cooldown, count)), Some(gap))
-                if gap.saturating_sub(prev_cooldown) < LAYOUT_BURST_WINDOW =>
-            {
-                count.saturating_add(1)
-            }
-            _ => 1,
-        };
-        let cooldown = if burst_count >= LAYOUT_BURST_THRESHOLD {
-            solve_elapsed.saturating_mul(8).clamp(
-                std::time::Duration::from_millis(80),
-                std::time::Duration::from_millis(1200),
-            )
-        } else {
-            std::time::Duration::ZERO
-        };
+        let (cooldown, burst_count) =
+            compute_burst_cooldown(prev, solve_start, solve_start.elapsed());
         gs.layout_burst_borrowed.set(false);
         *gs.layout_cache.borrow_mut() = Some((epoch, run));
         gs.layout_paint_ready.set(false);
         gs.layout_text_ink_extent.set(ink);
-        // Full `LayoutRun` already carries the cascaded `ComputedStyle` map
-        // (`run.2`) and every reader checks `layout_cache` before falling back
-        // to `style_cache` — drop any redundant style-only map so two full
-        // `HashMap<NodeId, ComputedStyle>` copies never coexist.
         *gs.style_cache.borrow_mut() = None;
         gs.last_layout_solve_at
             .set(Some((std::time::Instant::now(), cooldown, burst_count)));
@@ -1112,18 +945,12 @@ pub(crate) fn ensure_paint_layout_run(gs: &JsState, dom: &DomTree, epoch: u64) {
                     )
                 });
             let ink = diting_layout::paint::text_ink_extent(&items);
-            let upgraded: LayoutRun = (
-                rects
-                    .into_iter()
-                    .map(|(id, r)| (id, [r.x, r.y, r.width, r.height]))
-                    .collect(),
+            let upgraded = pack_layout_run(
+                rects,
                 paint_order,
                 styles_map,
                 items,
-                local_geom
-                    .into_iter()
-                    .map(|(id, (r, m))| (id, ([r.x, r.y, r.width, r.height], m)))
-                    .collect(),
+                local_geom,
                 sticky_spans,
                 scroller_spans,
             );
@@ -1134,9 +961,7 @@ pub(crate) fn ensure_paint_layout_run(gs: &JsState, dom: &DomTree, epoch: u64) {
         }
     }
     // Full paint-enabled solve + collect; drop stale caches first.
-    *gs.layout_cache.borrow_mut() = None;
-    gs.layout_paint_ready.set(false);
-    gs.layout_text_ink_extent.set((0.0, 0.0));
+    clear_layout_cache_slot(gs);
     *gs.style_cache.borrow_mut() = None;
     if !geom_fresh {
         *gs.geometry_cache.borrow_mut() = None;

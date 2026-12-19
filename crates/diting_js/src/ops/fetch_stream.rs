@@ -650,45 +650,24 @@ async fn finalize_completed_stream(
     let total_len = stream.received_bytes.load(Ordering::Acquire);
     if let (Some(cache_arc), Some(meta)) = (&stream.http_cache, &stream.cache_meta) {
         if bytes.len() == total_len {
-            if let Ok(mut cache) = cache_arc.lock() {
-                cache.store(
-                    &meta.origin,
-                    &meta.url,
-                    &stream.method,
-                    &meta.effective_mode,
-                    stream.status,
-                    &meta.status_text,
-                    &stream.response_headers,
-                    &meta.req_headers,
-                    &bytes,
-                    total_len,
-                    &meta.content_encoding,
-                    meta.tao_passed,
-                    &meta.next_hop_protocol,
-                );
-            }
-            if meta.effective_mode != "no-store"
-                && stream.method.eq_ignore_ascii_case("GET")
-                && !matches!(stream.status, 301 | 302 | 303 | 307 | 308)
-                && meta.content_encoding.is_empty()
-            {
-                if let (Some(hc), Ok(parsed_u)) =
-                    (meta.http_client.as_ref(), url::Url::parse(&meta.url))
-                {
-                    let net_resp = diting_net::Response {
-                        url: parsed_u,
-                        status: stream.status,
-                        headers: stream.response_headers.clone(),
-                        body: bytes.clone(),
-                        redirected_from: Vec::new(),
-                        redirect_hops: Vec::new(),
-                        request_headers: stream.request_headers.clone(),
-                        from_cache: false,
-                        via_proxy: false,
-                    };
-                    hc.fetch_cache_store(&meta.url, Some(&stream.request_headers), &net_resp);
-                }
-            }
+            super::fetch_ops::fetch_ops_preload::store_terminal_fetch_caches(
+                cache_arc,
+                meta.http_client.as_deref(),
+                &meta.origin,
+                &meta.url,
+                &stream.method,
+                &meta.effective_mode,
+                stream.status,
+                &meta.status_text,
+                &stream.response_headers,
+                &meta.req_headers,
+                &stream.request_headers,
+                &bytes,
+                total_len,
+                &meta.content_encoding,
+                meta.tao_passed,
+                &meta.next_hop_protocol,
+            );
         }
     }
     if !stream.recorded.swap(true, Ordering::AcqRel) {

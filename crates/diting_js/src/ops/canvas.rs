@@ -208,12 +208,14 @@ const MAX_CANVAS_STORE_TOTAL_BYTES: usize = 128 * 1024 * 1024;
 #[cfg(feature = "screenshot")]
 const MAX_CANVAS_TEXT_CHARS: usize = 1_024;
 
-/// Encode a `width × height` RGBA8 buffer as a real PNG (filter-0 scanlines,
-/// RGBA, 8-bit, non-interlaced). Decodable by any decoder — verified
-/// round-trip in tests via the dev-dependency `png` crate.
-pub(crate) fn canvas_png_encode(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+fn validate_canvas_rgba(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    dim_kind: &str,
+) -> Result<(), String> {
     if width == 0 || height == 0 || width > MAX_CANVAS_DIM || height > MAX_CANVAS_DIM {
-        return Err(format!("invalid canvas dimensions: {width}x{height}"));
+        return Err(format!("invalid {dim_kind} dimensions: {width}x{height}"));
     }
     let Some(pixels) = (width as usize).checked_mul(height as usize) else {
         return Err(format!("canvas dimensions overflow: {width}x{height}"));
@@ -232,6 +234,14 @@ pub(crate) fn canvas_png_encode(width: u32, height: u32, rgba: &[u8]) -> Result<
             len = rgba.len()
         ));
     }
+    Ok(())
+}
+
+/// Encode a `width × height` RGBA8 buffer as a real PNG (filter-0 scanlines,
+/// RGBA, 8-bit, non-interlaced). Decodable by any decoder — verified
+/// round-trip in tests via the dev-dependency `png` crate.
+pub(crate) fn canvas_png_encode(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    validate_canvas_rgba(width, height, rgba, "canvas")?;
     // Filter-0 scanlines.
     let stride = width as usize * 4;
     let mut raw = Vec::with_capacity((stride + 1) * height as usize);
@@ -582,26 +592,7 @@ pub(crate) fn canvas_jpeg_encode(
     rgba: &[u8],
     quality: f64,
 ) -> Result<Vec<u8>, String> {
-    if width == 0 || height == 0 || width > MAX_CANVAS_DIM || height > MAX_CANVAS_DIM {
-        return Err(format!("invalid jpeg dimensions: {width}x{height}"));
-    }
-    let Some(pixels) = (width as usize).checked_mul(height as usize) else {
-        return Err(format!("canvas dimensions overflow: {width}x{height}"));
-    };
-    if pixels > MAX_CANVAS_PIXELS {
-        return Err(format!(
-            "canvas pixel count exceeds limit: {width}x{height}"
-        ));
-    }
-    let Some(expect) = pixels.checked_mul(4) else {
-        return Err(format!("canvas dimensions overflow: {width}x{height}"));
-    };
-    if rgba.len() != expect {
-        return Err(format!(
-            "canvas buffer is {len} bytes, expected {expect} for {width}x{height}",
-            len = rgba.len()
-        ));
-    }
+    validate_canvas_rgba(width, height, rgba, "jpeg")?;
     // Out-of-range/non-number quality is IGNORED per spec → default 0.92.
     let q100 = if quality.is_finite() && (0.0..=1.0).contains(&quality) {
         (quality * 100.0).round() as u32

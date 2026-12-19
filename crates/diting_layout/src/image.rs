@@ -439,7 +439,6 @@ impl PersistentImageCache {
 ///   network.
 pub struct ImageCache<'a> {
     network_bytes: Option<&'a HashMap<String, std::sync::Arc<Vec<u8>>>>,
-    dimensions_only: bool,
     cache: RefCell<HashMap<String, Arc<DecodedImage>>>,
     dims_cache: RefCell<HashMap<String, Option<(u32, u32)>>>,
 }
@@ -448,7 +447,6 @@ impl Default for ImageCache<'_> {
     fn default() -> Self {
         Self {
             network_bytes: None,
-            dimensions_only: false,
             cache: RefCell::new(HashMap::new()),
             dims_cache: RefCell::new(HashMap::new()),
         }
@@ -461,27 +459,9 @@ impl<'a> ImageCache<'a> {
     pub fn with_network(bytes: &'a HashMap<String, std::sync::Arc<Vec<u8>>>) -> Self {
         Self {
             network_bytes: Some(bytes),
-            dimensions_only: false,
             cache: RefCell::new(HashMap::new()),
             dims_cache: RefCell::new(HashMap::new()),
         }
-    }
-
-    /// A header-only cache for `GeometryOnly` solves: reads only image
-    /// dimensions without decoding RGBA8 pixel buffers.
-    pub fn with_network_dimensions_only(
-        bytes: &'a HashMap<String, std::sync::Arc<Vec<u8>>>,
-    ) -> Self {
-        Self {
-            network_bytes: Some(bytes),
-            dimensions_only: true,
-            cache: RefCell::new(HashMap::new()),
-            dims_cache: RefCell::new(HashMap::new()),
-        }
-    }
-
-    pub fn is_dimensions_only(&self) -> bool {
-        self.dimensions_only
     }
 
     /// Header-only `(width, height)` lookup without RGBA8 pixel decode.
@@ -499,10 +479,6 @@ impl<'a> ImageCache<'a> {
 
     /// Decode (or recall from cache) the image behind an `<img src>`.
     pub fn resolve(&self, src: &str) -> Option<Arc<DecodedImage>> {
-        if self.dimensions_only {
-            let (w, h) = self.resolve_dimensions(src)?;
-            return Some(Arc::new(DecodedImage::dimensions_only(w, h)));
-        }
         if let Some(hit) = self.cache.borrow().get(src) {
             return Some(Arc::clone(hit));
         }
@@ -529,12 +505,6 @@ impl<'a> ImageCache<'a> {
     /// Arcs. A src that fails to decode simply stays uncached — the caller
     /// keeps the placeholder path, same as a serial miss.
     pub fn prefetch(&self, srcs: &[String]) {
-        if self.dimensions_only {
-            for src in srcs {
-                let _ = self.resolve_dimensions(src);
-            }
-            return;
-        }
         let todo: Vec<&String> = {
             let cached = self.cache.borrow();
             srcs.iter().filter(|s| !cached.contains_key(*s)).collect()

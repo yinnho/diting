@@ -14,7 +14,6 @@ use crate::layout_solve::map_rect_arr;
 use crate::paint_items::{PaintItem, TextGradient};
 use crate::pseudo::pseudo_leaf_style;
 use crate::sticky::{establishes_stacking_context, StickySpan};
-use crate::style_map::side_px;
 use crate::text::FontBook;
 use crate::text_run::{clamp_corner_radii, TextLeaf};
 use crate::text_src;
@@ -382,112 +381,18 @@ fn collect_depth(
                     clamp_corner_radii(rs, bg_rect.width, bg_rect.height)
                 })
                 .unwrap_or([(0.0, 0.0); 4]);
-            if alpha > 0.0 && rect.width > 0.0 && rect.height > 0.0 {
-                if let Some(blur) = ps.backdrop_blur.filter(|b| *b > 0.0) {
-                    out.items.push(PaintItem::BackdropFilter {
-                        rect: bg_rect,
-                        radii,
-                        blur,
-                    });
-                }
-                if let Some(shadows) = ps.box_shadow.as_ref() {
-                    for sh in shadows.iter().rev().filter(|sh| !sh.inset) {
-                        out.items.push(PaintItem::BoxShadow {
-                            rect: bg_rect,
-                            color: with_alpha(
-                                [sh.color.0, sh.color.1, sh.color.2, sh.color.3],
-                                alpha,
-                            ),
-                            radii,
-                            dx: sh.dx,
-                            dy: sh.dy,
-                            blur: sh.blur,
-                            spread: sh.spread,
-                            inset: false,
-                        });
-                    }
-                }
-                if let Some(c) = ps.background_color.filter(|c| c.3 != 0) {
-                    let color = with_alpha([c.0, c.1, c.2, c.3], alpha);
-                    let uniform = radii.iter().all(|r| *r == radii[0]);
-                    if uniform {
-                        out.items.push(PaintItem::Bg {
-                            rect: bg_rect,
-                            color,
-                            radius: radii[0].0,
-                        });
-                    } else {
-                        out.items.push(PaintItem::BgCorner {
-                            rect: bg_rect,
-                            color,
-                            radii,
-                        });
-                    }
-                }
-                // An EMPTY box has no glyphs — background-clip:text
-                // degrades to painting the box (Chrome never generates
-                // the pseudo without content text to fill).
-                if let Some(g) = ps
-                    .background_image
-                    .as_deref()
-                    .and_then(diting_css::parse_linear_gradient)
-                {
-                    let stops = g
-                        .stops
-                        .iter()
-                        .map(|(p, c)| (*p, with_alpha([c.0, c.1, c.2, c.3], alpha)))
-                        .collect();
-                    out.items.push(PaintItem::BgGradient {
-                        rect: bg_rect,
-                        stops,
-                        css_deg: g.css_deg,
-                        radii,
-                    });
-                }
-                if let Some(shadows) = ps.box_shadow.as_ref() {
-                    for sh in shadows.iter().rev().filter(|sh| sh.inset) {
-                        out.items.push(PaintItem::BoxShadow {
-                            rect: bg_rect,
-                            color: with_alpha(
-                                [sh.color.0, sh.color.1, sh.color.2, sh.color.3],
-                                alpha,
-                            ),
-                            radii,
-                            dx: sh.dx,
-                            dy: sh.dy,
-                            blur: sh.blur,
-                            spread: sh.spread,
-                            inset: true,
-                        });
-                    }
-                }
-            }
-            // Border outside the alpha/size guard, same stance as the
-            // element path; currentColor falls back to the pseudo's
-            // inherited color.
-            if ps.border_style.is_some() {
-                let style = ps;
-                let (kx, ky) = if prebake { (xf.a, xf.d) } else { (1.0, 1.0) };
-                let widths = [
-                    side_px(style.border_width.top) * ky,
-                    side_px(style.border_width.right) * kx,
-                    side_px(style.border_width.bottom) * ky,
-                    side_px(style.border_width.left) * kx,
-                ];
-                if widths.iter().any(|w| *w > 0.0) {
-                    let color = style
-                        .border_color
-                        .or(style.color)
-                        .map(|c| with_alpha([c.0, c.1, c.2, c.3], alpha))
-                        .unwrap_or([0, 0, 0, 255]);
-                    out.items.push(PaintItem::Border {
-                        rect: bg_rect,
-                        widths,
-                        color,
-                        radii,
-                    });
-                }
-            }
+            box_paint::paint_box_surface(
+                out,
+                Some(ps),
+                ps.background_color,
+                alpha,
+                bg_rect,
+                xf,
+                radii,
+                rect,
+                None,
+            );
+            box_paint::paint_border_style(out, ps, alpha, bg_rect, xf, prebake, radii, None);
         }
     }
     if cx.collect_paint {

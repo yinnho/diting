@@ -633,11 +633,24 @@ pub fn variant_style(
     theme: &Theme,
     variant: &str,
 ) -> (&'static str, i32, Option<&'static str>, &'static str) {
+    variant_style_with(theme, variant, 18, 14, false, theme.ink_soft)
+}
+
+/// Parameterized edge/message variant style shared across all five adapters.
+pub(super) fn variant_style_with(
+    theme: &Theme,
+    variant: &str,
+    emphasis_w: i32,
+    base_w: i32,
+    allow_return: bool,
+    default_label: &'static str,
+) -> (&'static str, i32, Option<&'static str>, &'static str) {
     match variant {
-        "emphasis" => (theme.ink, 18, None, theme.ink),
-        "security" => (theme.danger, 14, None, theme.danger),
-        "dashed" => (theme.skip, 14, Some("6 4"), theme.skip),
-        _ => (theme.ink_soft, 14, None, theme.ink_soft),
+        "emphasis" => (theme.ink, emphasis_w, None, theme.ink),
+        "security" => (theme.danger, base_w, None, theme.danger),
+        "dashed" => (theme.skip, base_w, Some("6 4"), theme.skip),
+        "return" if allow_return => (theme.ink_muted, base_w, Some("3 5"), theme.ink_muted),
+        _ => (theme.ink_soft, base_w, None, default_label),
     }
 }
 

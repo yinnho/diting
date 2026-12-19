@@ -118,48 +118,26 @@ pub(super) fn gather_fetch_parts(
         let gs = gs.borrow();
         gs.intercept_enabled && gs.intercept_tx.is_some()
     };
-    if let Ok(parsed_url) = url::Url::parse(url) {
-        if let Err(e) = validate_fetch_url(&parsed_url) {
-            if !(intercept_active && is_unsafe_port_only_error(&parsed_url, &e)) {
-                let rid = record_failed_fetch(
-                    state,
-                    &FetchFailure {
-                        url: url.to_string(),
-                        method: method.to_string(),
-                        reason: e.clone(),
-                        kind: gate_failure(&parsed_url),
-                        final_url: url.to_string(),
-                        redirects: Vec::new(),
-                        started,
-                    },
-                );
-                super::fetch_stream::tag_row_worker_wid(state, &rid, req_wid.as_deref());
-                return Err(serde_json::json!({
-                    "status": 0,
-                    "body": "",
-                    "url": url,
-                    "headers": {},
-                    "blocked": true,
-                    "error": e,
-                })
-                .to_string());
+    let blocked_err = match url::Url::parse(url) {
+        Ok(parsed_url) => match validate_fetch_url(&parsed_url) {
+            Err(e) if !(intercept_active && is_unsafe_port_only_error(&parsed_url, &e)) => {
+                Some((e, gate_failure(&parsed_url)))
             }
-        }
-    } else {
-        // Fail closed (#252): an unparseable URL used to skip the gate
-        // entirely — harmless while the client re-parsed the same string with
-        // the same url crate, a hole the moment a transport disagrees. The
-        // JS fetch entry throws Chrome's TypeError face before the op call,
-        // so this is the backstop for direct op callers (module loader,
-        // XHR's shared closure).
-        let reason = "invalid URL (failed to parse)".to_string();
+            _ => None,
+        },
+        Err(_) => Some((
+            "invalid URL (failed to parse)".to_string(),
+            diting_net::NetFailure::Other,
+        )),
+    };
+    if let Some((reason, kind)) = blocked_err {
         let rid = record_failed_fetch(
             state,
             &FetchFailure {
                 url: url.to_string(),
                 method: method.to_string(),
                 reason: reason.clone(),
-                kind: diting_net::NetFailure::Other,
+                kind,
                 final_url: url.to_string(),
                 redirects: Vec::new(),
                 started,
@@ -992,10 +970,11 @@ fn preload_resource_type(
     }
 }
 
-/// The seven Referrer Policy tokens ("" is the "unset" marker, not a policy).
-pub(crate) const REFERRER_POLICY_TOKENS: [&str; 7] = [
+/// The eight Referrer Policy tokens ("" is the "unset" marker, not a policy).
+pub(crate) const REFERRER_POLICY_TOKENS: [&str; 8] = [
     "no-referrer",
     "no-referrer-when-downgrade",
+    "same-origin",
     "origin",
     "origin-when-cross-origin",
     "strict-origin",

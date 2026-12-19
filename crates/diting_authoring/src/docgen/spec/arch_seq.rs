@@ -6,8 +6,8 @@
 use serde::Deserialize;
 
 use super::{
-    check_sides_and_variant, valid_id, MAX_DIAGRAM_EDGES, MAX_DIAGRAM_NODES, MESSAGE_VARIANTS,
-    PARTICIPANT_KINDS,
+    check_kind_and_label, check_relation, check_unique_id, RelationLabel, MAX_DIAGRAM_EDGES,
+    MAX_DIAGRAM_NODES, MESSAGE_VARIANTS, PARTICIPANT_KINDS, RELATION_VARIANTS,
 };
 
 // ---------------------------------------------------------------------------
@@ -146,26 +146,20 @@ pub fn validate_architecture(spec: &ArchitectureSpec) -> Vec<String> {
     let mut component_ids = std::collections::HashSet::new();
     let mut cells: std::collections::HashMap<(u8, u8), &str> = std::collections::HashMap::new();
     for component in &spec.components {
-        if !valid_id(&component.id) {
-            problems.push(format!(
-                "component id \"{}\" must match [a-zA-Z][a-zA-Z0-9_-]*",
-                component.id
-            ));
-        }
-        if !component_ids.insert(component.id.as_str()) {
-            problems.push(format!("component id \"{}\" is used twice", component.id));
-        }
-        if !PARTICIPANT_KINDS.contains(&component.kind.as_str()) {
-            problems.push(format!(
-                "component \"{}\" has unknown type \"{}\" (one of: {})",
-                component.id,
-                component.kind,
-                PARTICIPANT_KINDS.join(", ")
-            ));
-        }
-        if component.label.trim().is_empty() {
-            problems.push(format!("component \"{}\" must have a label", component.id));
-        }
+        check_unique_id(
+            &mut problems,
+            "component",
+            &component.id,
+            &mut component_ids,
+        );
+        check_kind_and_label(
+            &mut problems,
+            "component",
+            &component.id,
+            &component.kind,
+            &PARTICIPANT_KINDS,
+            &component.label,
+        );
         if component.col >= cols {
             problems.push(format!(
                 "component \"{}\" col {} exceeds layout.cols {cols} (valid: 0..={})",
@@ -217,42 +211,21 @@ pub fn validate_architecture(spec: &ArchitectureSpec) -> Vec<String> {
     }
 
     for connection in &spec.connections {
-        let name = connection
-            .id
-            .clone()
-            .unwrap_or_else(|| format!("{}->{}", connection.from, connection.to));
-        if !component_ids.contains(connection.from.as_str()) {
-            problems.push(format!(
-                "connection \"{name}\" starts at unknown component \"{}\"",
-                connection.from
-            ));
-        }
-        if !component_ids.contains(connection.to.as_str()) {
-            problems.push(format!(
-                "connection \"{name}\" ends at unknown component \"{}\"",
-                connection.to
-            ));
-        }
-        if let Some(label) = &connection.label {
-            if label.trim().is_empty() {
-                problems.push(format!("connection \"{name}\" has an empty label",));
-            }
-        }
-        if let Some(route) = &connection.route {
-            if !ARCHITECTURE_ROUTES.contains(&route.as_str()) {
-                problems.push(format!(
-                    "connection \"{name}\" has unknown route \"{route}\" (one of: {})",
-                    ARCHITECTURE_ROUTES.join(", ")
-                ));
-            }
-        }
-        check_sides_and_variant(
+        check_relation(
             &mut problems,
             "connection",
-            &name,
+            "component",
+            &component_ids,
+            connection.id.as_deref(),
+            &connection.from,
+            &connection.to,
+            RelationLabel::Optional(connection.label.as_deref()),
+            connection.route.as_deref(),
+            &ARCHITECTURE_ROUTES,
             &connection.from_side,
             &connection.to_side,
             connection.variant.as_deref(),
+            &RELATION_VARIANTS,
         );
     }
     problems
@@ -321,26 +294,15 @@ pub fn validate_sequence(spec: &SequenceSpec) -> Vec<String> {
 
     let mut seen = std::collections::HashSet::new();
     for p in &spec.participants {
-        if !valid_id(&p.id) {
-            problems.push(format!(
-                "participant id \"{}\" must match [a-zA-Z][a-zA-Z0-9_-]*",
-                p.id
-            ));
-        }
-        if !seen.insert(p.id.as_str()) {
-            problems.push(format!("participant id \"{}\" is used twice", p.id));
-        }
-        if !PARTICIPANT_KINDS.contains(&p.kind.as_str()) {
-            problems.push(format!(
-                "participant \"{}\" has unknown type \"{}\" (one of: {})",
-                p.id,
-                p.kind,
-                PARTICIPANT_KINDS.join(", ")
-            ));
-        }
-        if p.label.trim().is_empty() {
-            problems.push(format!("participant \"{}\" must have a label", p.id));
-        }
+        check_unique_id(&mut problems, "participant", &p.id, &mut seen);
+        check_kind_and_label(
+            &mut problems,
+            "participant",
+            &p.id,
+            &p.kind,
+            &PARTICIPANT_KINDS,
+            &p.label,
+        );
     }
 
     for m in &spec.messages {

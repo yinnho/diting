@@ -242,24 +242,7 @@ impl DomTree {
                     }
                 }
                 NodeData::Text { contents } => {
-                    let parent_is_raw = node
-                        .parent
-                        .and_then(|pid| {
-                            self.with_node(pid, |p| {
-                                p.as_element()
-                                    .map(|name| {
-                                        name.ns.as_str() == "http://www.w3.org/1999/xhtml"
-                                            && is_raw_text_element(
-                                                name.local.as_str(),
-                                                scripting_enabled,
-                                            )
-                                    })
-                                    .unwrap_or(false)
-                            })
-                        })
-                        .unwrap_or(false);
-
-                    if parent_is_raw {
+                    if self.parent_is_raw_text(node.parent, scripting_enabled) {
                         buf.push_str(contents);
                     } else {
                         escape_text(contents, buf);
@@ -281,6 +264,23 @@ impl DomTree {
                 }
             }
         }
+    }
+
+    pub(crate) fn parent_is_raw_text(
+        &self,
+        parent: Option<NodeId>,
+        scripting_enabled: bool,
+    ) -> bool {
+        parent
+            .and_then(|pid| {
+                self.with_node(pid, |p| {
+                    p.as_element().is_some_and(|name| {
+                        name.ns.as_str() == "http://www.w3.org/1999/xhtml"
+                            && is_raw_text_element(name.local.as_str(), scripting_enabled)
+                    })
+                })
+            })
+            .unwrap_or(false)
     }
 
     fn serialize_xml_node(

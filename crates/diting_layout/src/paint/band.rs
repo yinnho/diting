@@ -11,7 +11,7 @@ use super::canvas::Canvas;
 use super::est_width;
 use super::text_deco::{paint_text_decorations, recolor_gradient_text};
 use crate::forms::{paint_form_control, paint_form_widget};
-use crate::paint_items::PaintItem;
+use crate::paint_items::{FormRun, FormWidget, PaintItem};
 use crate::text::{HanSlot, TextRaster, Token};
 use crate::FontBook;
 use crate::Rect;
@@ -369,91 +369,24 @@ pub fn execute_band(items: &[PaintItem], fonts: &FontBook, out: &mut Canvas, dx:
                 form_rtl,
             } => {
                 if out.xf().is_some() {
-                    // Rasterize the placeholder + alt into a transparent
-                    // LOCAL scratch at raw metrics (the bracket maps the
-                    // tile; alt text must not bake the scale in), then blit
-                    // it through the map.
-                    let (w, h) = (rect.width.round() as i64, rect.height.round() as i64);
-                    if w <= 0 || h <= 0 {
+                    let Some((mut scratch, w, h)) = affine_scratch_canvas(out, rect) else {
                         continue;
-                    }
-                    let (bx0, by0, bx1, by1) = out.mapped_xf_bounds(
-                        rect.x as f64,
-                        rect.y as f64,
-                        rect.width as f64,
-                        rect.height as f64,
+                    };
+                    paint_replaced_content(
+                        &mut scratch,
+                        0,
+                        0,
+                        w as i64,
+                        h as i64,
+                        alt.as_ref(),
+                        *fill_placeholder,
+                        *widget,
+                        *form,
+                        fonts,
+                        *alpha,
+                        *caret,
+                        *form_rtl,
                     );
-                    if bx1 <= 0 || by1 <= 0 || bx0 >= out.width as i64 || by0 >= out.height as i64 {
-                        continue;
-                    }
-                    let (w, h) = (w as usize, h as usize);
-                    if !super::canvas::canvas_fits_budget(w, h) {
-                        // Over the scratch budget: skip the element rather
-                        // than allocate (or blit from) a degenerate tile.
-                        continue;
-                    }
-                    let mut scratch = Canvas::new_transparent(w, h);
-                    if let Some(widget) = widget {
-                        paint_form_widget(
-                            &mut scratch,
-                            0,
-                            0,
-                            w as i64,
-                            h as i64,
-                            *widget,
-                            fonts,
-                            *alpha,
-                        );
-                    } else if let Some(form) = form {
-                        paint_form_control(
-                            &mut scratch,
-                            0,
-                            0,
-                            w as i64,
-                            h as i64,
-                            alt.as_ref(),
-                            *form,
-                            *fill_placeholder,
-                            fonts,
-                            *alpha,
-                            *caret,
-                            *form_rtl,
-                        );
-                    } else {
-                        if *fill_placeholder {
-                            scratch.fill_rect(
-                                0,
-                                0,
-                                w as i64,
-                                h as i64,
-                                alpha_color([224, 224, 224, 255], *alpha),
-                            );
-                        }
-                        if let Some((text, font_size, bold, line_height, color)) = alt {
-                            if !text.trim().is_empty() {
-                                // Ink clips to the box (batch 6e), now in the
-                                // scratch's own coordinates.
-                                scratch.push_clip(0, 0, w as i64, h as i64);
-                                let r = fonts.rasterize_wrapped(
-                                    text,
-                                    *font_size,
-                                    *bold,
-                                    alpha_color(*color, *alpha),
-                                    w as f32,
-                                    *line_height,
-                                    false,
-                                    0.0,
-                                    None,
-                                    WhiteSpace::Normal,
-                                    false,
-                                    None,
-                                    None,
-                                );
-                                scratch.blit_text(&r, 0, r.top.round() as i64);
-                                scratch.pop_clip();
-                            }
-                        }
-                    }
                     out.blit_rgba_affine(&scratch.data, w, h, rect.x as f64, rect.y as f64);
                 } else {
                     if rect.y + rect.height <= dy || rect.y >= dy + out.height as f32 {
@@ -461,58 +394,21 @@ pub fn execute_band(items: &[PaintItem], fonts: &FontBook, out: &mut Canvas, dx:
                     }
                     let (x, y) = ((rect.x - dx).round() as i64, (rect.y - dy).round() as i64);
                     let (w, h) = (rect.width.round() as i64, rect.height.round() as i64);
-                    if let Some(widget) = widget {
-                        if w > 0 && h > 0 {
-                            paint_form_widget(out, x, y, w, h, *widget, fonts, *alpha);
-                        }
-                    } else if let Some(form) = form {
-                        paint_form_control(
-                            out,
-                            x,
-                            y,
-                            w,
-                            h,
-                            alt.as_ref(),
-                            *form,
-                            *fill_placeholder,
-                            fonts,
-                            *alpha,
-                            *caret,
-                            *form_rtl,
-                        );
-                    } else {
-                        if *fill_placeholder && w > 0 && h > 0 {
-                            out.fill_rect(x, y, w, h, alpha_color([224, 224, 224, 255], *alpha));
-                        }
-                        if let Some((text, font_size, bold, line_height, color)) = alt {
-                            if !text.trim().is_empty() {
-                                // The alt run wraps at the box width; the tile's
-                                // `top` offsets ink above the box top exactly like
-                                // any other text tile (cramped-CJK leading). The
-                                // ink clips to the box (batch 6e): a broken-image
-                                // alt that wraps past the bottom is cut there,
-                                // like every browser.
-                                out.push_clip(x, y, x.saturating_add(w), y.saturating_add(h));
-                                let r = fonts.rasterize_wrapped(
-                                    text,
-                                    *font_size,
-                                    *bold,
-                                    alpha_color(*color, *alpha),
-                                    w.max(0) as f32,
-                                    *line_height,
-                                    false,
-                                    0.0,
-                                    None,
-                                    WhiteSpace::Normal,
-                                    false,
-                                    None,
-                                    None,
-                                );
-                                out.blit_text(&r, x, (y as f32 + r.top).round() as i64);
-                                out.pop_clip();
-                            }
-                        }
-                    }
+                    paint_replaced_content(
+                        out,
+                        x,
+                        y,
+                        w,
+                        h,
+                        alt.as_ref(),
+                        *fill_placeholder,
+                        *widget,
+                        *form,
+                        fonts,
+                        *alpha,
+                        *caret,
+                        *form_rtl,
+                    );
                 }
             }
             PaintItem::Svg {
@@ -521,29 +417,9 @@ pub fn execute_band(items: &[PaintItem], fonts: &FontBook, out: &mut Canvas, dx:
                 alpha,
             } => {
                 if out.xf().is_some() {
-                    let (w, h) = (rect.width.round() as i64, rect.height.round() as i64);
-                    if w <= 0 || h <= 0 {
+                    let Some((mut scratch, w, h)) = affine_scratch_canvas(out, rect) else {
                         continue;
-                    }
-                    let (bx0, by0, bx1, by1) = out.mapped_xf_bounds(
-                        rect.x as f64,
-                        rect.y as f64,
-                        rect.width as f64,
-                        rect.height as f64,
-                    );
-                    if bx1 <= 0 || by1 <= 0 || bx0 >= out.width as i64 || by0 >= out.height as i64 {
-                        continue;
-                    }
-                    // Rasterize the subtree into a transparent LOCAL scratch
-                    // (dx/dy = the local origin lands it at (0, 0)), then
-                    // blit through the bracket.
-                    let (w, h) = (w as usize, h as usize);
-                    if !super::canvas::canvas_fits_budget(w, h) {
-                        // Over the scratch budget: skip the element rather
-                        // than allocate (or blit from) a degenerate tile.
-                        continue;
-                    }
-                    let mut scratch = Canvas::new_transparent(w, h);
+                    };
                     crate::svg::paint_svg(
                         render,
                         rect,
@@ -1060,4 +936,89 @@ pub(crate) fn box_blur_alpha(
         }
     }
     out
+}
+
+fn affine_scratch_canvas(out: &Canvas, rect: &Rect) -> Option<(Canvas, usize, usize)> {
+    let (w, h) = (rect.width.round() as i64, rect.height.round() as i64);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let (bx0, by0, bx1, by1) = out.mapped_xf_bounds(
+        rect.x as f64,
+        rect.y as f64,
+        rect.width as f64,
+        rect.height as f64,
+    );
+    if bx1 <= 0 || by1 <= 0 || bx0 >= out.width as i64 || by0 >= out.height as i64 {
+        return None;
+    }
+    let (w, h) = (w as usize, h as usize);
+    if !super::canvas::canvas_fits_budget(w, h) {
+        return None;
+    }
+    Some((Canvas::new_transparent(w, h), w, h))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_replaced_content(
+    canvas: &mut Canvas,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    alt: Option<&(String, f32, bool, f32, [u8; 4])>,
+    fill_placeholder: bool,
+    widget: Option<FormWidget>,
+    form: Option<FormRun>,
+    fonts: &FontBook,
+    alpha: f32,
+    caret: Option<(usize, [u8; 4])>,
+    form_rtl: bool,
+) {
+    if let Some(widget) = widget {
+        if w > 0 && h > 0 {
+            paint_form_widget(canvas, x, y, w, h, widget, fonts, alpha);
+        }
+    } else if let Some(form) = form {
+        paint_form_control(
+            canvas,
+            x,
+            y,
+            w,
+            h,
+            alt,
+            form,
+            fill_placeholder,
+            fonts,
+            alpha,
+            caret,
+            form_rtl,
+        );
+    } else {
+        if fill_placeholder && w > 0 && h > 0 {
+            canvas.fill_rect(x, y, w, h, alpha_color([224, 224, 224, 255], alpha));
+        }
+        if let Some((text, font_size, bold, line_height, color)) = alt {
+            if !text.trim().is_empty() {
+                canvas.push_clip(x, y, x.saturating_add(w), y.saturating_add(h));
+                let r = fonts.rasterize_wrapped(
+                    text,
+                    *font_size,
+                    *bold,
+                    alpha_color(*color, alpha),
+                    w.max(0) as f32,
+                    *line_height,
+                    false,
+                    0.0,
+                    None,
+                    WhiteSpace::Normal,
+                    false,
+                    None,
+                    None,
+                );
+                canvas.blit_text(&r, x, (y as f32 + r.top).round() as i64);
+                canvas.pop_clip();
+            }
+        }
+    }
 }

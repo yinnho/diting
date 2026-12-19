@@ -25,6 +25,12 @@ use diting_dom::{DomTree, NodeId};
 
 #[cfg(feature = "screenshot")]
 use super::super::state::{ParsedSheets, RegisteredPropEntry};
+#[cfg(feature = "screenshot")]
+use super::super::JsState;
+#[cfg(feature = "screenshot")]
+use super::sheet_base_url;
+#[cfg(feature = "screenshot")]
+use url::Url;
 
 #[cfg(feature = "screenshot")]
 const MIN_CACHEABLE_BYTES: usize = 1024;
@@ -105,7 +111,9 @@ pub(in crate::ops) fn collect_style_and_link_elements(dom: &DomTree) -> Vec<Node
             continue;
         };
         if let Some(el) = node.as_element() {
-            if matches!(el.local.as_str(), "style" | "link") {
+            if el.local.as_str().eq_ignore_ascii_case("style")
+                || el.local.as_str().eq_ignore_ascii_case("link")
+            {
                 out.push(nid);
             }
         }
@@ -121,6 +129,187 @@ pub(in crate::ops) fn collect_style_and_link_elements(dom: &DomTree) -> Vec<Node
         }
     }
     out
+}
+
+#[cfg(feature = "screenshot")]
+pub(in crate::ops) struct CollectedLightSheets<'a> {
+    pub pieces: Vec<CssPiece<'a>>,
+    pub css_bytes: usize,
+    pub font_meta_h: std::collections::hash_map::DefaultHasher,
+    pub font_hint_exact: bool,
+    pub doc_base: Option<Option<Url>>,
+}
+
+#[cfg(feature = "screenshot")]
+pub(in crate::ops) fn env_signature(gs: &JsState) -> String {
+    format!(
+        "{:?}|{:?}|{:?}",
+        gs.viewport, gs.media_type, gs.media_overrides
+    )
+}
+
+#[cfg(feature = "screenshot")]
+pub(in crate::ops) fn light_css_cache_key(
+    css_content_hash: u64,
+    css_bytes: usize,
+    reg_props_snap: &[RegisteredPropEntry],
+    env_sig: &str,
+) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    css_content_hash.hash(&mut hasher);
+    css_bytes.hash(&mut hasher);
+    reg_props_snap.hash(&mut hasher);
+    env_sig.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Collect active light-tree `<style>`, `<link rel="stylesheet">`, and
+/// `document.adoptedStyleSheets` slices in document order into `CssPiece`s,
+/// also computing the font-hint fingerprint used by `layout_run_all`.
+#[cfg(feature = "screenshot")]
+pub(in crate::ops) fn collect_light_sheets<'a>(
+    gs: &JsState,
+    dom: &DomTree,
+    ext_map: &'a HashMap<String, String>,
+) -> CollectedLightSheets<'a> {
+    let mut pieces: Vec<CssPiece<'a>> = Vec::new();
+    let mut css_bytes = 0usize;
+    let mut font_meta_h = std::collections::hash_map::DefaultHasher::new();
+    let mut font_hint_exact = true;
+    let els = collect_style_and_link_elements(dom);
+    let mut doc_base: Option<Option<Url>> = None;
+    if !els.is_empty() {
+        let mut preferred_title: Option<String> = None;
+        for el in els {
+            let meta = dom.with_node(el, |n| {
+                let tag = n.as_element()?.local.to_ascii_lowercase();
+                if &*tag == "link" && n.get_attribute("disabled").is_some() {
+                    return None;
+                }
+                Some((
+                    tag,
+                    n.get_attribute("rel").map(|v| v.to_ascii_lowercase()),
+                    n.get_attribute("href").map(|v| v.to_string()),
+                    n.get_attribute("media")
+                        .map(str::trim)
+                        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("all"))
+                        .map(|m| m.to_string()),
+                    n.get_attribute("nonce").map(|v| v.to_string()),
+                    n.get_attribute("title")
+                        .filter(|t| !t.is_empty())
+                        .map(|t| t.to_string()),
+                ))
+            });
+            let Some((tag, rel, href, media, nonce, title)) = meta.flatten() else {
+                continue;
+            };
+            match &*tag {
+                "style" => {
+                    let edited = ext_map
+                        .get(&format!("\u{0}style:{}", el.raw()))
+                        .and_then(|v| v.strip_prefix('\u{2}'));
+                    if let Some(ref t) = title {
+                        if preferred_title.is_none() {
+                            preferred_title = Some(t.clone());
+                        } else if preferred_title.as_deref() != Some(t.as_str()) && edited.is_none()
+                        {
+                            font_hint_exact = false;
+                            continue;
+                        }
+                    }
+                    match edited {
+                        Some(ed) => {
+                            el.raw().hash(&mut font_meta_h);
+                            push_sheet(&mut pieces, &mut css_bytes, Cow::Borrowed(ed), media);
+                        }
+                        None => {
+                            let raw_css = dom.text_content(el);
+                            let csp_ok = {
+                                let csp = gs.csp.borrow();
+                                csp.is_empty()
+                                    || csp.allows_inline_style(&raw_css, nonce.as_deref())
+                            };
+                            if csp_ok {
+                                el.raw().hash(&mut font_meta_h);
+                                push_sheet(&mut pieces, &mut css_bytes, Cow::Owned(raw_css), media);
+                            } else {
+                                font_hint_exact = false;
+                            }
+                        }
+                    }
+                }
+                "link" => {
+                    let has_sheet = rel
+                        .as_deref()
+                        .is_some_and(|r| r.split_ascii_whitespace().any(|t| t == "stylesheet"));
+                    if !has_sheet {
+                        continue;
+                    }
+                    let is_alt = rel
+                        .as_deref()
+                        .is_some_and(|r| r.split_ascii_whitespace().any(|t| t == "alternate"));
+                    let explicitly_enabled = ext_map
+                        .get(&format!("\u{0}link_en:{}", el.raw()))
+                        .is_some_and(|v| v == "1");
+                    if !is_alt && !explicitly_enabled {
+                        if let Some(ref t) = title {
+                            if preferred_title.is_none() {
+                                preferred_title = Some(t.clone());
+                            } else if preferred_title.as_deref() != Some(t.as_str()) {
+                                font_hint_exact = false;
+                                continue;
+                            }
+                        }
+                    } else if is_alt && !explicitly_enabled {
+                        continue;
+                    } else if is_alt {
+                        font_hint_exact = false;
+                    }
+                    if let Some(edited) = ext_map
+                        .get(&format!("\u{0}link:{}", el.raw()))
+                        .and_then(|v| v.strip_prefix('\u{2}'))
+                    {
+                        font_hint_exact = false;
+                        push_sheet(&mut pieces, &mut css_bytes, Cow::Borrowed(edited), media);
+                        continue;
+                    }
+                    let Some(href) = href.filter(|h| !h.is_empty()) else {
+                        continue;
+                    };
+                    let base = doc_base
+                        .get_or_insert_with(|| {
+                            let doc_url = gs.document.url();
+                            sheet_base_url(dom, &doc_url)
+                        })
+                        .as_ref();
+                    let abs = base.and_then(|b| b.join(&href).ok()).map(|u| u.to_string());
+                    let Some(abs) = abs else { continue };
+                    if let Some(body) = ext_map.get(&abs) {
+                        el.raw().hash(&mut font_meta_h);
+                        abs.hash(&mut font_meta_h);
+                        push_sheet(
+                            &mut pieces,
+                            &mut css_bytes,
+                            Cow::Borrowed(body.as_str()),
+                            media,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(adopted) = ext_map.get("\u{0}adopted") {
+        css_bytes += adopted.len();
+        pieces.push(CssPiece::Raw(adopted.as_str()));
+    }
+    CollectedLightSheets {
+        pieces,
+        css_bytes,
+        font_meta_h,
+        font_hint_exact,
+        doc_base,
+    }
 }
 
 /// Hash the sheet slices in exact concatenated byte order so `sheet_parse_cache`

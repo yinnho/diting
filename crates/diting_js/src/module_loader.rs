@@ -679,10 +679,6 @@ fn validate_and_synthesize_module_source(
     }
 }
 
-fn percent_decode(payload: &str) -> Vec<u8> {
-    diting_env::percent_decode_bytes(payload)
-}
-
 /// Decode a data: URL payload flagged `;base64`. Matches the Chromium shape
 /// the classic-script decoder already implements: ASCII whitespace stripped,
 /// stray `=` before the tail rejected, missing padding tolerated, and a
@@ -751,7 +747,7 @@ fn data_module_source(
     let bytes = if base64 {
         decode_base64_payload(payload)?
     } else {
-        percent_decode(payload)
+        diting_env::percent_decode_bytes(payload)
     };
     if bytes.len() > limit {
         return Err(io_err(format!(

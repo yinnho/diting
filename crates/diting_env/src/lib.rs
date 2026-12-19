@@ -6,6 +6,8 @@ pub mod chrome_target;
 // Engine runtime knobs (DITING_* env), owned by the engine since the
 // workspace split; the product re-exports them from `config`.
 pub mod env_knobs;
+// Shared HTTP-date parsing/formatting and O(1) civil calendar conversions.
+pub mod http_date;
 // Single-source-of-truth browser locale / Accept-Language resolution.
 pub mod locale;
 // Priority-ordered proxy routing rules (user-configured domain/wildcard rules).

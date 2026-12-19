@@ -661,109 +661,6 @@ pub(crate) fn check_manual_redirect_gate(
     None
 }
 
-/// Parse a `Referrer-Policy` HTTP header value per Referrer Policy §8.1,
-/// returning the last valid policy token (including `"same-origin"`).
-pub(crate) fn parse_referrer_policy_header(hdr: &str) -> Option<String> {
-    let mut last: Option<&str> = None;
-    for tok in hdr.split(',') {
-        let t = tok.trim().to_ascii_lowercase();
-        if matches!(
-            t.as_str(),
-            "no-referrer"
-                | "no-referrer-when-downgrade"
-                | "same-origin"
-                | "origin"
-                | "strict-origin"
-                | "origin-when-cross-origin"
-                | "strict-origin-when-cross-origin"
-                | "unsafe-url"
-        ) {
-            last = Some(match t.as_str() {
-                "no-referrer" => "no-referrer",
-                "no-referrer-when-downgrade" => "no-referrer-when-downgrade",
-                "same-origin" => "same-origin",
-                "origin" => "origin",
-                "strict-origin" => "strict-origin",
-                "origin-when-cross-origin" => "origin-when-cross-origin",
-                "strict-origin-when-cross-origin" => "strict-origin-when-cross-origin",
-                _ => "unsafe-url",
-            });
-        }
-    }
-    last.map(str::to_string)
-}
-
-/// Spec-complete Referer derivation for scripted fetch() / redirect hops,
-/// including `"same-origin"` (which omits the Referer on cross-origin hops).
-pub(crate) fn compute_hop_referer(
-    policy: &str,
-    referrer_init: &str,
-    document: &Url,
-    target: &Url,
-) -> String {
-    let referrer = if referrer_init.is_empty() || referrer_init == "no-referrer" {
-        return String::new();
-    } else if referrer_init == "about:client" {
-        document.clone()
-    } else {
-        match Url::parse(referrer_init) {
-            Ok(u) if matches!(u.scheme(), "http" | "https") => u,
-            _ => return String::new(),
-        }
-    };
-    let full = |u: &Url| -> String {
-        let mut u = u.clone();
-        u.set_fragment(None);
-        let _ = u.set_username("");
-        let _ = u.set_password(None);
-        u.to_string()
-    };
-    let origin = format!("{}/", referrer.origin().ascii_serialization());
-    let same_origin = referrer.origin() == target.origin();
-    let downgrade = referrer.scheme() == "https" && target.scheme() != "https";
-    let eff = if policy.is_empty() {
-        "strict-origin-when-cross-origin"
-    } else {
-        policy
-    };
-    match eff {
-        "no-referrer" => String::new(),
-        "unsafe-url" => full(&referrer),
-        "origin" => origin,
-        "same-origin" => {
-            if same_origin {
-                full(&referrer)
-            } else {
-                String::new()
-            }
-        }
-        "strict-origin" => {
-            if downgrade {
-                String::new()
-            } else {
-                origin
-            }
-        }
-        "no-referrer-when-downgrade" => {
-            if downgrade {
-                String::new()
-            } else {
-                full(&referrer)
-            }
-        }
-        "origin-when-cross-origin" | "strict-origin-when-cross-origin" => {
-            if same_origin {
-                full(&referrer)
-            } else if downgrade && eff == "strict-origin-when-cross-origin" {
-                String::new()
-            } else {
-                origin
-            }
-        }
-        _ => String::new(),
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn populate_browser_hop_headers(
     hop_headers: &mut HashMap<String, String>,
@@ -840,7 +737,12 @@ pub(crate) async fn populate_browser_hop_headers(
     {
         if let Ok(target) = Url::parse(current_url) {
             let doc = Url::parse(document_url).unwrap_or_else(|_| target.clone());
-            let ref_val = compute_hop_referer(referrer_policy, referrer_init, &doc, &target);
+            let ref_val = super::super::referrer::fetch_referer(
+                referrer_policy,
+                referrer_init,
+                &doc,
+                &target,
+            );
             if !ref_val.is_empty() {
                 hop_headers.insert("referer".into(), ref_val);
             }

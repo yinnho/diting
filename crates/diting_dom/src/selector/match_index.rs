@@ -13,9 +13,9 @@ use std::sync::Arc;
 
 mod probe;
 
-pub(super) use probe::matched_selector_specificity;
 pub(crate) use probe::RuleIndex;
 pub use probe::RuleMatchSets;
+pub(super) use probe::{matched_selector_specificity, RuleBuckets};
 
 use super::rule_compile::{compile_rule, compile_rule_for_probe, CompiledRule};
 use super::rule_deps::RuleDepTablesBuilder;
@@ -1136,15 +1136,21 @@ mod tests {
         );
         let sels = ["#hero", ".card", "[data-x]", "span", "*", ".active span"];
         let idx = tree.compile_rule_index(&sels);
-        assert_eq!(std::mem::size_of_val(&idx.by_id["hero"][0]), 4);
-        assert_eq!(idx.by_id["hero"].as_slice(), &[0u32]);
-        assert_eq!(idx.by_id["hero"].capacity(), idx.by_id["hero"].len());
-        assert_eq!(idx.by_class["card"].as_slice(), &[1u32]);
-        assert_eq!(idx.by_class["card"].capacity(), idx.by_class["card"].len());
-        assert_eq!(idx.by_attr["data-x"].as_slice(), &[2u32]);
-        assert_eq!(idx.by_tag["span"].as_slice(), &[3u32, 5u32]);
-        assert_eq!(idx.unkeyed.as_slice(), &[4u32]);
-        assert_eq!(idx.unkeyed.capacity(), idx.unkeyed.len());
+        assert_eq!(std::mem::size_of_val(&idx.buckets.by_id["hero"][0]), 4);
+        assert_eq!(idx.buckets.by_id["hero"].as_slice(), &[0u32]);
+        assert_eq!(
+            idx.buckets.by_id["hero"].capacity(),
+            idx.buckets.by_id["hero"].len()
+        );
+        assert_eq!(idx.buckets.by_class["card"].as_slice(), &[1u32]);
+        assert_eq!(
+            idx.buckets.by_class["card"].capacity(),
+            idx.buckets.by_class["card"].len()
+        );
+        assert_eq!(idx.buckets.by_attr["data-x"].as_slice(), &[2u32]);
+        assert_eq!(idx.buckets.by_tag["span"].as_slice(), &[3u32, 5u32]);
+        assert_eq!(idx.buckets.unkeyed.as_slice(), &[4u32]);
+        assert_eq!(idx.buckets.unkeyed.capacity(), idx.buckets.unkeyed.len());
         assert_eq!(idx.deps.dep_class_desc["active"].as_ref(), &[5u32]);
 
         let sets = tree.rule_match_sets(&sels);

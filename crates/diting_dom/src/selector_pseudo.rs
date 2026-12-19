@@ -533,38 +533,7 @@ pub(super) fn is_default_control(el: &DomElement<'_>) -> bool {
     }
 }
 
-/// Split a selector list on top-level commas, respecting quotes and parens/brackets.
-fn split_top_level_commas(s: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth = 0i32;
-    let mut quote: Option<char> = None;
-    let mut start = 0usize;
-    let mut chars = s.char_indices();
-    while let Some((i, c)) = chars.next() {
-        if c == '\\' {
-            let _ = chars.next();
-            continue;
-        }
-        if let Some(q) = quote {
-            if c == q {
-                quote = None;
-            }
-            continue;
-        }
-        match c {
-            '"' | '\'' => quote = Some(c),
-            '(' | '[' => depth += 1,
-            ')' | ']' => depth = (depth - 1).max(0),
-            ',' if depth == 0 => {
-                parts.push(&s[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    parts.push(&s[start..]);
-    parts
-}
+use crate::split_top_level_commas_raw as split_top_level_commas;
 
 /// Find the index of the matching `)` for an opening `(` right before `s`.
 fn find_matching_paren(s: &str) -> Option<usize> {
@@ -843,10 +812,9 @@ const CSSOM_PSEUDO_ELEMENTS: &[&str] = &[
     "::view-transition",
 ];
 
-/// Parse a trailing `::-webkit-<ident>` or `::-moz-<ident>` pseudo-element
-/// (optionally followed by user-action pseudo-classes like `:hover` / `:active`),
-/// returning `(base_slice, canonical_serialized_suffix)`.
-pub(crate) fn split_prefixed_pseudo_element(part: &str) -> Option<(&str, String)> {
+/// Locate the last top-level `::` in `part` outside quotes, `(...)`, `[...]`,
+/// and `\`-escapes.
+pub(crate) fn find_last_top_level_double_colon(part: &str) -> Option<usize> {
     let bytes = part.as_bytes();
     let mut quote: Option<u8> = None;
     let mut paren = 0i32;
@@ -881,7 +849,14 @@ pub(crate) fn split_prefixed_pseudo_element(part: &str) -> Option<(&str, String)
         }
         i += 1;
     }
-    let dc = last_dc?;
+    last_dc
+}
+
+/// Parse a trailing `::-webkit-<ident>` or `::-moz-<ident>` pseudo-element
+/// (optionally followed by user-action pseudo-classes like `:hover` / `:active`),
+/// returning `(base_slice, canonical_serialized_suffix)`.
+pub(crate) fn split_prefixed_pseudo_element(part: &str) -> Option<(&str, String)> {
+    let dc = find_last_top_level_double_colon(part)?;
     let after = &part[dc + 2..];
     let mut input = diting_cssparser::Parser::new(after);
     let ident = input.expect_ident().ok()?.as_ref().to_ascii_lowercase();

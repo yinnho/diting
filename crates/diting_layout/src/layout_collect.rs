@@ -124,6 +124,66 @@ pub fn layout_collect(
     layout_collect_with_images(tree, styles, fonts, solved, viewport_width, None)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_collect_pass(
+    tree: &DomTree,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    fonts: &FontBook,
+    solved: &SolvedGeometry,
+    images: &HashMap<NodeId, DecodedImage>,
+    icb_node: diting_taffy::tree::NodeId,
+    viewport_width: f32,
+    collect_paint: bool,
+    rects: &mut HashMap<NodeId, Rect>,
+    local_geom: &mut HashMap<NodeId, (Rect, [f32; 6])>,
+    abs_by_node: &mut HashMap<diting_taffy::tree::NodeId, Rect>,
+    local_by_node: &mut HashMap<diting_taffy::tree::NodeId, (Rect, [f32; 6])>,
+    node_first_item: &mut HashMap<diting_taffy::tree::NodeId, usize>,
+    sticky_spans: &mut Vec<StickySpan>,
+    scroller_spans: &mut Vec<StickySpan>,
+    items: &mut Vec<PaintItem>,
+    paint_order: &mut Vec<NodeId>,
+) -> (f32, f32) {
+    let mut root_escapes: Vec<ZEscape> = Vec::new();
+    let cx = collect::Ctx {
+        tree,
+        taffy_tree: &solved.taffy_tree,
+        node_map: &solved.node_map,
+        styles,
+        fonts,
+        images,
+        static_pos: &solved.static_pos,
+        baseline_shifts: &solved.baseline_shifts,
+        collapsed_edges: &solved.collapsed_edges,
+        viewport_width,
+        collect_paint,
+    };
+    let mut out = collect::Out {
+        rects,
+        local_geom,
+        abs_by_node,
+        local_by_node,
+        node_first_item,
+        sticky_spans,
+        scroller_spans,
+        items,
+        paint_order,
+        text_ink_extent: (0.0, 0.0),
+    };
+    collect(
+        &cx,
+        &mut out,
+        &mut root_escapes,
+        icb_node,
+        (0.0, 0.0),
+        Xf::IDENTITY,
+        1.0,
+        None,
+    );
+    debug_assert!(root_escapes.is_empty());
+    out.text_ink_extent
+}
+
 /// Geometry-only collect over a [`SolvedGeometry`]: populates border-box rects,
 /// z-sorted paint order, local event-coordinate geometry, and bare-text ink
 /// extent WITHOUT building `Vec<PaintItem>`, compiling SVGs, or splicing inline
@@ -149,64 +209,40 @@ pub fn layout_collect_geometry(
     let Some(icb_node) = solved.icb_node else {
         return (rects, paint_order, local_geom, (0.0, 0.0));
     };
-    let SolvedGeometry {
-        taffy_tree,
-        node_map,
-        images,
-        static_pos,
-        baseline_shifts,
-        flattened,
-        collapsed_edges,
-        ..
-    } = solved;
-    let mut abs_by_node: HashMap<diting_taffy::tree::NodeId, Rect> = HashMap::new();
-    let mut local_by_node: HashMap<diting_taffy::tree::NodeId, (Rect, [f32; 6])> = HashMap::new();
-    let mut node_first_item: HashMap<diting_taffy::tree::NodeId, usize> = HashMap::new();
-    let mut sticky_spans: Vec<StickySpan> = Vec::new();
-    let mut scroller_spans: Vec<StickySpan> = Vec::new();
-    let mut items: Vec<PaintItem> = Vec::new();
-    let mut root_escapes: Vec<ZEscape> = Vec::new();
-    let text_ink_extent = {
-        let cx = collect::Ctx {
-            tree,
-            taffy_tree,
-            node_map,
-            styles,
-            fonts,
-            images,
-            static_pos,
-            baseline_shifts,
-            collapsed_edges,
-            viewport_width,
-            collect_paint: false,
-        };
-        let mut out = collect::Out {
-            rects: &mut rects,
-            local_geom: &mut local_geom,
-            abs_by_node: &mut abs_by_node,
-            local_by_node: &mut local_by_node,
-            node_first_item: &mut node_first_item,
-            sticky_spans: &mut sticky_spans,
-            scroller_spans: &mut scroller_spans,
-            items: &mut items,
-            paint_order: &mut paint_order,
-            text_ink_extent: (0.0, 0.0),
-        };
-        collect(
-            &cx,
-            &mut out,
-            &mut root_escapes,
-            icb_node,
-            (0.0, 0.0),
-            Xf::IDENTITY,
-            1.0,
-            None,
-        );
-        out.text_ink_extent
-    };
-    debug_assert!(root_escapes.is_empty());
+    let mut abs_by_node = HashMap::new();
+    let mut local_by_node = HashMap::new();
+    let mut node_first_item = HashMap::new();
+    let mut sticky_spans = Vec::new();
+    let mut scroller_spans = Vec::new();
+    let mut items = Vec::new();
+    let text_ink_extent = run_collect_pass(
+        tree,
+        styles,
+        fonts,
+        solved,
+        &solved.images,
+        icb_node,
+        viewport_width,
+        false,
+        &mut rects,
+        &mut local_geom,
+        &mut abs_by_node,
+        &mut local_by_node,
+        &mut node_first_item,
+        &mut sticky_spans,
+        &mut scroller_spans,
+        &mut items,
+        &mut paint_order,
+    );
     debug_assert!(items.is_empty());
-    union_flattened_rects(tree, styles, fonts, flattened, &abs_by_node, &mut rects);
+    union_flattened_rects(
+        tree,
+        styles,
+        fonts,
+        &solved.flattened,
+        &abs_by_node,
+        &mut rects,
+    );
     (rects, paint_order, local_geom, text_ink_extent)
 }
 
@@ -306,71 +342,42 @@ pub fn layout_collect_with_images(
     let _float_lines_armed = float_lines::arm_slots(&solved.float_lines);
     let SolvedGeometry {
         taffy_tree,
-        node_map,
-        images,
-        static_pos,
-        baseline_shifts,
         run_wrappers,
         flattened,
-        collapsed_edges,
         ..
     } = solved;
-    // Host-supplied bitmaps (#210) shadow the solve's img map by nid. The
-    // merged map is owned here and lives to the end of the walk.
     let merged_images: Option<HashMap<NodeId, DecodedImage>> = extra_images.map(|extra| {
         let mut m: HashMap<NodeId, DecodedImage> =
-            images.iter().map(|(k, v)| (*k, v.clone())).collect();
+            solved.images.iter().map(|(k, v)| (*k, v.clone())).collect();
         for (k, v) in extra.iter() {
             m.insert(*k, v.clone());
         }
         m
     });
-    let images: &HashMap<NodeId, DecodedImage> = merged_images.as_ref().unwrap_or(images);
+    let images: &HashMap<NodeId, DecodedImage> = merged_images.as_ref().unwrap_or(&solved.images);
 
     let mut abs_by_node: HashMap<diting_taffy::tree::NodeId, Rect> = HashMap::new();
     let mut local_by_node: HashMap<diting_taffy::tree::NodeId, (Rect, [f32; 6])> = HashMap::new();
     let mut node_first_item: HashMap<diting_taffy::tree::NodeId, usize> = HashMap::new();
-    // The ICB is not in node_map → always a barrier, so the deferred band
-    // never survives the walk — asserted rather than assumed.
-    let mut root_escapes: Vec<ZEscape> = Vec::new();
-    {
-        let cx = collect::Ctx {
-            tree,
-            taffy_tree,
-            node_map,
-            styles,
-            fonts,
-            images,
-            static_pos,
-            baseline_shifts,
-            collapsed_edges,
-            viewport_width,
-            collect_paint: true,
-        };
-        let mut out = collect::Out {
-            rects: &mut rects,
-            local_geom: &mut local_geom,
-            abs_by_node: &mut abs_by_node,
-            local_by_node: &mut local_by_node,
-            node_first_item: &mut node_first_item,
-            sticky_spans: &mut sticky_spans,
-            scroller_spans: &mut scroller_spans,
-            items: &mut items,
-            paint_order: &mut paint_order,
-            text_ink_extent: (0.0, 0.0),
-        };
-        collect(
-            &cx,
-            &mut out,
-            &mut root_escapes,
-            icb_node,
-            (0.0, 0.0),
-            Xf::IDENTITY,
-            1.0,
-            None,
-        );
-    }
-    debug_assert!(root_escapes.is_empty());
+    let _ = run_collect_pass(
+        tree,
+        styles,
+        fonts,
+        solved,
+        images,
+        icb_node,
+        viewport_width,
+        true,
+        &mut rects,
+        &mut local_geom,
+        &mut abs_by_node,
+        &mut local_by_node,
+        &mut node_first_item,
+        &mut sticky_spans,
+        &mut scroller_spans,
+        &mut items,
+        &mut paint_order,
+    );
     // Flattened inline wrappers (span/label/a/… — obscura#722 lineage) own no
     // taffy box: the run hoisted their children. getBoundingClientRect still
     // owes them a rect, so union the hoisted kids' absolute boxes into one

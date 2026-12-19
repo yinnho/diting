@@ -20,18 +20,6 @@ impl Page {
             self.suspended_console.drain(..excess);
         }
     }
-    /// #276 idle shrink: full-GC the live realm at an idle command boundary
-    /// (`DITING_REALM_SHRINK`).
-    /// For parked sessions on garbage-heavy pages — a merchant console
-    /// churning for minutes — this returns accumulated garbage to the pool
-    /// without waiting for the next navigation's realm rebuild. Safe here
-    /// by construction: no script is executing (command boundary, pump
-    /// slice done) and the call rides the session thread that owns the
-    /// isolate.
-    pub fn shrink_js_heap(&mut self) {
-        self.shrink_js_heap_with_gc(true);
-    }
-
     /// Trim idle page/JS caches, optionally skipping V8's isolate-wide STW GC
     /// when a shared worker recently ran one for a sibling context.
     pub fn shrink_js_heap_with_gc(&mut self, run_gc: bool) {

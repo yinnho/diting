@@ -323,11 +323,26 @@ impl PathMeasure {
     }
 }
 
-/// `d` attribute → measurement segments (identity transform — getTotalLength
-/// is defined in user units, before viewBox/element transforms). Mirrors
-/// [`parse_path`]'s command handling; Q lifts to the exact equivalent cubic,
-/// arcs degrade to endpoint lines, Z closes with a straight line.
-fn parse_path_measure(d: &str) -> Vec<MeasSeg> {
+/// Parsed SVG path command stream shared by [`super::parse_path`] (paint) and
+/// [`parse_path_measure`] (geometry measurement). `Q` is lifted to its exact
+/// equivalent cubic (`from_quad: true` lets the flattener keep 12 vs 16 steps).
+pub(super) enum PathCmd {
+    Move((f32, f32)),
+    Line((f32, f32), (f32, f32)),
+    Cubic {
+        p0: (f32, f32),
+        c1: (f32, f32),
+        c2: (f32, f32),
+        p1: (f32, f32),
+        from_quad: bool,
+    },
+    Close((f32, f32), (f32, f32)),
+}
+
+/// Walk SVG path `d` commands (relative commands resolved against current
+/// point, implicit M-tail pairs promoted to L, Q lifted to exact cubic, arcs
+/// degraded to endpoint lines).
+pub(super) fn walk_path(d: &str, mut emit: impl FnMut(PathCmd)) {
     let toks = lex_path(d);
     let take = |i: &mut usize| -> Option<f32> {
         if let Some(Tok::Num(v)) = toks.get(*i) {
@@ -335,12 +350,6 @@ fn parse_path_measure(d: &str) -> Vec<MeasSeg> {
             Some(*v)
         } else {
             None
-        }
-    };
-    let mut segs: Vec<MeasSeg> = Vec::new();
-    let line = |segs: &mut Vec<MeasSeg>, a: (f32, f32), b: (f32, f32)| {
-        if a != b {
-            segs.push(MeasSeg::Line([a.0, a.1, b.0, b.1]));
         }
     };
     let mut cur = (0.0f32, 0.0f32);
@@ -352,7 +361,7 @@ fn parse_path_measure(d: &str) -> Vec<MeasSeg> {
             cmd = c;
             i += 1;
             if cmd == 'Z' || cmd == 'z' {
-                line(&mut segs, cur, start);
+                emit(PathCmd::Close(cur, start));
                 cur = start;
             }
             continue;
@@ -361,15 +370,22 @@ fn parse_path_measure(d: &str) -> Vec<MeasSeg> {
             break; // numbers after a lone Z: malformed, stop
         }
         let rel = cmd.is_ascii_lowercase();
+        let resolve = |cur: (f32, f32), x: f32, y: f32| {
+            if rel {
+                (cur.0 + x, cur.1 + y)
+            } else {
+                (x, y)
+            }
+        };
         match cmd.to_ascii_uppercase() {
             'M' => {
                 let (Some(x), Some(y)) = (take(&mut i), take(&mut i)) else {
                     break;
                 };
-                // Moveto draws nothing — it just relocates (subsequent
-                // implicit pairs become LineTos via the cmd swap below).
-                cur = if rel { (cur.0 + x, cur.1 + y) } else { (x, y) };
+                cur = resolve(cur, x, y);
                 start = cur;
+                emit(PathCmd::Move(cur));
+                // Subsequent implicit pairs are LineTos.
                 cmd = if rel { 'l' } else { 'L' };
             }
             'L' => {
@@ -377,20 +393,20 @@ fn parse_path_measure(d: &str) -> Vec<MeasSeg> {
                     break;
                 };
                 let prev = cur;
-                cur = if rel { (cur.0 + x, cur.1 + y) } else { (x, y) };
-                line(&mut segs, prev, cur);
+                cur = resolve(cur, x, y);
+                emit(PathCmd::Line(prev, cur));
             }
             'H' => {
                 let Some(x) = take(&mut i) else { break };
                 let prev = cur;
                 cur.0 = if rel { cur.0 + x } else { x };
-                line(&mut segs, prev, cur);
+                emit(PathCmd::Line(prev, cur));
             }
             'V' => {
                 let Some(y) = take(&mut i) else { break };
                 let prev = cur;
                 cur.1 = if rel { cur.1 + y } else { y };
-                line(&mut segs, prev, cur);
+                emit(PathCmd::Line(prev, cur));
             }
             'Q' => {
                 let (Some(qx), Some(qy), Some(x), Some(y)) =
@@ -398,13 +414,9 @@ fn parse_path_measure(d: &str) -> Vec<MeasSeg> {
                 else {
                     break;
                 };
-                let q = if rel {
-                    (cur.0 + qx, cur.1 + qy)
-                } else {
-                    (qx, qy)
-                };
-                let end = if rel { (cur.0 + x, cur.1 + y) } else { (x, y) };
-                // Exact quadratic→cubic control lift (same as parse_path).
+                let q = resolve(cur, qx, qy);
+                let end = resolve(cur, x, y);
+                // Exact quadratic→cubic control lift: C1 = P0+⅔(Q−P0), C2 = P1+⅔(Q−P1).
                 let c1 = (
                     cur.0 + (2.0 / 3.0) * (q.0 - cur.0),
                     cur.1 + (2.0 / 3.0) * (q.1 - cur.1),
@@ -413,9 +425,13 @@ fn parse_path_measure(d: &str) -> Vec<MeasSeg> {
                     end.0 + (2.0 / 3.0) * (q.0 - end.0),
                     end.1 + (2.0 / 3.0) * (q.1 - end.1),
                 );
-                segs.push(MeasSeg::Cubic([
-                    cur.0, cur.1, c1.0, c1.1, c2.0, c2.1, end.0, end.1,
-                ]));
+                emit(PathCmd::Cubic {
+                    p0: cur,
+                    c1,
+                    c2,
+                    p1: end,
+                    from_quad: true,
+                });
                 cur = end;
             }
             'C' => {
@@ -429,29 +445,20 @@ fn parse_path_measure(d: &str) -> Vec<MeasSeg> {
                 ) else {
                     break;
                 };
-                let c1 = if rel {
-                    (cur.0 + x1, cur.1 + y1)
-                } else {
-                    (x1, y1)
-                };
-                let c2 = if rel {
-                    (cur.0 + x2, cur.1 + y2)
-                } else {
-                    (x2, y2)
-                };
-                let end = if rel {
-                    (cur.0 + x3, cur.1 + y3)
-                } else {
-                    (x3, y3)
-                };
-                segs.push(MeasSeg::Cubic([
-                    cur.0, cur.1, c1.0, c1.1, c2.0, c2.1, end.0, end.1,
-                ]));
+                let c1 = resolve(cur, x1, y1);
+                let c2 = resolve(cur, x2, y2);
+                let end = resolve(cur, x3, y3);
+                emit(PathCmd::Cubic {
+                    p0: cur,
+                    c1,
+                    c2,
+                    p1: end,
+                    from_quad: false,
+                });
                 cur = end;
             }
             'A' => {
-                // Seven params, all dropped except the endpoint (the paint
-                // model's arc posture).
+                // Arc: seven params, all dropped except the endpoint.
                 for _ in 0..5 {
                     if take(&mut i).is_none() {
                         break;
@@ -461,12 +468,31 @@ fn parse_path_measure(d: &str) -> Vec<MeasSeg> {
                     break;
                 };
                 let prev = cur;
-                cur = if rel { (cur.0 + x, cur.1 + y) } else { (x, y) };
-                line(&mut segs, prev, cur);
+                cur = resolve(cur, x, y);
+                emit(PathCmd::Line(prev, cur));
             }
             _ => break,
         }
     }
+}
+
+/// `d` attribute → measurement segments (identity transform — getTotalLength
+/// is defined in user units, before viewBox/element transforms).
+fn parse_path_measure(d: &str) -> Vec<MeasSeg> {
+    let mut segs: Vec<MeasSeg> = Vec::new();
+    walk_path(d, |cmd| match cmd {
+        PathCmd::Move(_) => {}
+        PathCmd::Line(a, b) | PathCmd::Close(a, b) => {
+            if a != b {
+                segs.push(MeasSeg::Line([a.0, a.1, b.0, b.1]));
+            }
+        }
+        PathCmd::Cubic { p0, c1, c2, p1, .. } => {
+            segs.push(MeasSeg::Cubic([
+                p0.0, p0.1, c1.0, c1.1, c2.0, c2.1, p1.0, p1.1,
+            ]));
+        }
+    });
     segs
 }
 

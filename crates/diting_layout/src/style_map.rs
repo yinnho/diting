@@ -23,6 +23,69 @@ use crate::flow_tree::FlowTree as TaffyTree;
 use crate::text::FontBook;
 use crate::text_run::{leaf_descent, measure_text_leaf, run_tokens, shift_pad, TextLeaf};
 
+/// Map a CSS `Length` into taffy `LengthPercentage` (unset/keywords → `0`).
+pub(crate) fn lp_zero(v: Option<diting_css::Length>) -> LengthPercentage {
+    match v {
+        Some(diting_css::Length::Px(px)) => LengthPercentage::length(px),
+        Some(diting_css::Length::Percent(p)) => LengthPercentage::percent(p / 100.0),
+        Some(diting_css::Length::Calc { percent, .. }) => {
+            LengthPercentage::percent(percent / 100.0)
+        }
+        _ => LengthPercentage::length(0.0),
+    }
+}
+
+/// Margin mapping: `Auto` stays auto, unset/sizing keywords fall back to `0`.
+pub(crate) fn lpa_zero(v: Option<diting_css::Length>) -> LengthPercentageAuto {
+    match v {
+        Some(diting_css::Length::Px(px)) => LengthPercentageAuto::length(px),
+        Some(diting_css::Length::Percent(p)) => LengthPercentageAuto::percent(p / 100.0),
+        Some(diting_css::Length::Calc { percent, .. }) => {
+            LengthPercentageAuto::percent(percent / 100.0)
+        }
+        Some(diting_css::Length::Auto) => LengthPercentageAuto::auto(),
+        _ => LengthPercentageAuto::length(0.0),
+    }
+}
+
+/// Inset/clamp mapping: unset and keywords map to CSS `auto`; px values add `extra_px`.
+pub(crate) fn lpa_clamp(v: Option<diting_css::Length>, extra_px: f32) -> LengthPercentageAuto {
+    match v {
+        Some(diting_css::Length::Px(px)) => LengthPercentageAuto::length(px + extra_px),
+        Some(diting_css::Length::Percent(p)) => LengthPercentageAuto::percent(p / 100.0),
+        Some(diting_css::Length::Calc { percent, .. }) => {
+            LengthPercentageAuto::percent(percent / 100.0)
+        }
+        _ => LengthPercentageAuto::auto(),
+    }
+}
+
+pub(crate) fn lpa_auto(v: Option<diting_css::Length>) -> LengthPercentageAuto {
+    lpa_clamp(v, 0.0)
+}
+
+pub(crate) fn margin_rect(
+    style: &ComputedStyle,
+) -> diting_taffy::geometry::Rect<LengthPercentageAuto> {
+    diting_taffy::geometry::Rect {
+        top: lpa_zero(style.margin.top),
+        right: lpa_zero(style.margin.right),
+        bottom: lpa_zero(style.margin.bottom),
+        left: lpa_zero(style.margin.left),
+    }
+}
+
+pub(crate) fn inset_rect(
+    style: &ComputedStyle,
+) -> diting_taffy::geometry::Rect<LengthPercentageAuto> {
+    diting_taffy::geometry::Rect {
+        top: lpa_auto(style.top),
+        right: lpa_auto(style.right),
+        bottom: lpa_auto(style.bottom),
+        left: lpa_auto(style.left),
+    }
+}
+
 /// Map a computed style onto a taffy style. Mirrors upstream `to_taffy_style`
 /// for the modeled subset, including the block→flex-column promotion that
 /// stands in for text alignment in a block formatting context.
@@ -94,79 +157,14 @@ pub(crate) fn to_taffy_style(style: &ComputedStyle, pct_h_resolves: bool) -> Sty
         s.flex_wrap = FlexWrap::Wrap;
         s.align_items = AlignItems::FLEX_START;
     }
-    // Length mapping (batch 2e): px → resolved length, % → taffy percent
-    // (0..1 fraction). taffy's percent semantics match CSS — margins and
-    // paddings resolve against the containing-block width, insets per-axis
-    // — so percents pass straight through and resolve at layout time.
-    let lp = |v: Option<diting_css::Length>| match v {
-        Some(diting_css::Length::Px(px)) => LengthPercentage::length(px),
-        Some(diting_css::Length::Percent(p)) => LengthPercentage::percent(p / 100.0),
-        // Mixed calc keeps its percent part here; the px part is only
-        // repaired back for width/min/max (see the calc repair pass) —
-        // padding/border slots keep the percent-only approximation.
-        Some(diting_css::Length::Calc { percent, .. }) => {
-            LengthPercentage::percent(percent / 100.0)
-        }
-        // Auto can only reach margins (parser rejects it elsewhere) - a
-        // padding/border slot never holds it, but treat it as 0 defensively.
-        // Sizing keywords are width-family only: unreachable here, same 0.
-        Some(
-            diting_css::Length::Auto
-            | diting_css::Length::MinContent
-            | diting_css::Length::MaxContent
-            | diting_css::Length::FitContent,
-        ) => LengthPercentage::length(0.0),
-        None => LengthPercentage::length(0.0),
-    };
-    // Margin has an auto variant; unset margins are CSS `0`, not auto.
-    // `Length::Auto` (margin:auto) maps to taffy's auto — its block
-    // algorithm implements the in-flow expansion (§10.3.3 centering) and
-    // the abspos resolution (§abs-non-replaced-width).
-    let lpa_zero = |v: Option<diting_css::Length>| match v {
-        Some(diting_css::Length::Px(px)) => LengthPercentageAuto::length(px),
-        Some(diting_css::Length::Percent(p)) => LengthPercentageAuto::percent(p / 100.0),
-        // Mixed calc margins keep the percent part; the px part is not
-        // repaired in this slot (see the calc repair pass).
-        Some(diting_css::Length::Calc { percent, .. }) => {
-            LengthPercentageAuto::percent(percent / 100.0)
-        }
-        Some(diting_css::Length::Auto) => LengthPercentageAuto::auto(),
-        // Sizing keywords are width-family only: unreachable in a margin.
-        Some(
-            diting_css::Length::MinContent
-            | diting_css::Length::MaxContent
-            | diting_css::Length::FitContent,
-        ) => LengthPercentageAuto::length(0.0),
-        None => LengthPercentageAuto::length(0.0),
-    };
-    // Inset/clamp unset values are CSS `auto`.
-    let lpa_auto = |v: Option<diting_css::Length>| match v {
-        Some(diting_css::Length::Px(px)) => LengthPercentageAuto::length(px),
-        Some(diting_css::Length::Percent(p)) => LengthPercentageAuto::percent(p / 100.0),
-        Some(diting_css::Length::Calc { percent, .. }) => {
-            LengthPercentageAuto::percent(percent / 100.0)
-        }
-        Some(
-            diting_css::Length::Auto
-            | diting_css::Length::MinContent
-            | diting_css::Length::MaxContent
-            | diting_css::Length::FitContent,
-        ) => LengthPercentageAuto::auto(),
-        None => LengthPercentageAuto::auto(),
-    };
     // diting_taffy::geometry::Rect spelled in full — this module's own Rect shadows
     // the prelude name.
-    s.margin = diting_taffy::geometry::Rect {
-        top: lpa_zero(style.margin.top),
-        right: lpa_zero(style.margin.right),
-        bottom: lpa_zero(style.margin.bottom),
-        left: lpa_zero(style.margin.left),
-    };
+    s.margin = margin_rect(style);
     s.padding = diting_taffy::geometry::Rect {
-        top: lp(style.padding.top),
-        right: lp(style.padding.right),
-        bottom: lp(style.padding.bottom),
-        left: lp(style.padding.left),
+        top: lp_zero(style.padding.top),
+        right: lp_zero(style.padding.right),
+        bottom: lp_zero(style.padding.bottom),
+        left: lp_zero(style.padding.left),
     };
     // Border widths (batch 4b): taffy insets the content box by them, like
     // blitz does. A `none`/unset style computes the widths to 0.
@@ -352,23 +350,9 @@ pub(crate) fn to_taffy_style(style: &ComputedStyle, pct_h_resolves: bool) -> Sty
             | diting_css::Length::FitContent => Dimension::auto(),
         };
     }
-    let gap_len = |v: Option<diting_css::Length>| match v {
-        None => LengthPercentage::length(0.0),
-        Some(diting_css::Length::Px(px)) => LengthPercentage::length(px),
-        Some(diting_css::Length::Percent(p)) => LengthPercentage::percent(p / 100.0),
-        Some(diting_css::Length::Calc { percent, .. }) => {
-            LengthPercentage::percent(percent / 100.0)
-        }
-        Some(
-            diting_css::Length::Auto
-            | diting_css::Length::MinContent
-            | diting_css::Length::MaxContent
-            | diting_css::Length::FitContent,
-        ) => LengthPercentage::length(0.0),
-    };
     s.gap = Size {
-        width: gap_len(style.column_gap),
-        height: gap_len(style.row_gap),
+        width: lp_zero(style.column_gap),
+        height: lp_zero(style.row_gap),
     };
     if display == CssDisplay::Table {
         // `border-collapse: collapse` means shared borders — realized as
@@ -484,94 +468,28 @@ pub(crate) fn to_taffy_style(style: &ComputedStyle, pct_h_resolves: bool) -> Sty
             || style.bottom.is_some()
             || style.left.is_some())
     {
-        s.inset = diting_taffy::geometry::Rect {
-            top: lpa_auto(style.top),
-            right: lpa_auto(style.right),
-            bottom: lpa_auto(style.bottom),
-            left: lpa_auto(style.left),
-        };
+        s.inset = inset_rect(style);
     }
     // Clamps follow the same box-sizing edge as the main sizes: border-box
     // min/max measure to the border edge (no carry-over), content-box adds
     // padding + border (px only; % passes through in both modes).
+    let extra_x = if border_box {
+        0.0
+    } else {
+        side_px(style.padding.left) + side_px(style.padding.right) + bl + br
+    };
+    let extra_y = if border_box {
+        0.0
+    } else {
+        side_px(style.padding.top) + side_px(style.padding.bottom) + bt + bb
+    };
     s.min_size = Size {
-        width: match style.min_width {
-            Some(diting_css::Length::Px(w)) => LengthPercentageAuto::length(if border_box {
-                w
-            } else {
-                w + side_px(style.padding.left) + side_px(style.padding.right) + bl + br
-            }),
-            Some(diting_css::Length::Percent(p)) => LengthPercentageAuto::percent(p / 100.0),
-            // Percent-only placeholder; repaired post-layout like width.
-            Some(diting_css::Length::Calc { percent, .. }) => {
-                LengthPercentageAuto::percent(percent / 100.0)
-            }
-            // Sizing keywords ride in as auto here too; fit-content replaces
-            // this slot with the measured min-content floor at build time.
-            Some(
-                diting_css::Length::Auto
-                | diting_css::Length::MinContent
-                | diting_css::Length::MaxContent
-                | diting_css::Length::FitContent,
-            )
-            | None => LengthPercentageAuto::auto(),
-        },
-        height: match style.min_height {
-            Some(diting_css::Length::Px(h)) => LengthPercentageAuto::length(if border_box {
-                h
-            } else {
-                h + side_px(style.padding.top) + side_px(style.padding.bottom) + bt + bb
-            }),
-            Some(diting_css::Length::Percent(p)) => LengthPercentageAuto::percent(p / 100.0),
-            Some(diting_css::Length::Calc { percent, .. }) => {
-                LengthPercentageAuto::percent(percent / 100.0)
-            }
-            Some(
-                diting_css::Length::Auto
-                | diting_css::Length::MinContent
-                | diting_css::Length::MaxContent
-                | diting_css::Length::FitContent,
-            )
-            | None => LengthPercentageAuto::auto(),
-        },
+        width: lpa_clamp(style.min_width, extra_x),
+        height: lpa_clamp(style.min_height, extra_y),
     };
     s.max_size = Size {
-        width: match style.max_width {
-            Some(diting_css::Length::Px(w)) => LengthPercentageAuto::length(if border_box {
-                w
-            } else {
-                w + side_px(style.padding.left) + side_px(style.padding.right) + bl + br
-            }),
-            Some(diting_css::Length::Percent(p)) => LengthPercentageAuto::percent(p / 100.0),
-            Some(diting_css::Length::Calc { percent, .. }) => {
-                LengthPercentageAuto::percent(percent / 100.0)
-            }
-            Some(
-                diting_css::Length::Auto
-                | diting_css::Length::MinContent
-                | diting_css::Length::MaxContent
-                | diting_css::Length::FitContent,
-            )
-            | None => LengthPercentageAuto::auto(),
-        },
-        height: match style.max_height {
-            Some(diting_css::Length::Px(h)) => LengthPercentageAuto::length(if border_box {
-                h
-            } else {
-                h + side_px(style.padding.top) + side_px(style.padding.bottom) + bt + bb
-            }),
-            Some(diting_css::Length::Percent(p)) => LengthPercentageAuto::percent(p / 100.0),
-            Some(diting_css::Length::Calc { percent, .. }) => {
-                LengthPercentageAuto::percent(percent / 100.0)
-            }
-            Some(
-                diting_css::Length::Auto
-                | diting_css::Length::MinContent
-                | diting_css::Length::MaxContent
-                | diting_css::Length::FitContent,
-            )
-            | None => LengthPercentageAuto::auto(),
-        },
+        width: lpa_clamp(style.max_width, extra_x),
+        height: lpa_clamp(style.max_height, extra_y),
     };
     if let Some(ar) = style.aspect_ratio {
         if ar.is_finite() && ar > 0.0 {
@@ -619,6 +537,52 @@ pub(crate) fn to_taffy_style(style: &ComputedStyle, pct_h_resolves: bool) -> Sty
 /// min-size floor and a 100%-of-containing-block max-size clamp, so taffy
 /// applies the CSS `fit-content(stretch, max-content)` clamp inside its own
 /// size resolution (indefinite containing block → plain max-content).
+/// Direct unfloated leaf measurement shared by intrinsic keyword sizing
+/// (`resolve_sizing_keywords`) and table cell pre-measurement (`table_sizing`).
+pub(crate) fn measure_leaf_unfloated(
+    fonts: &FontBook,
+    inputs: diting_taffy::LayoutInput,
+    ctx: Option<&mut TextLeaf>,
+    style: &Style,
+) -> diting_taffy::LayoutOutput {
+    match ctx {
+        Some(TextLeaf::Run {
+            text,
+            font_size,
+            bold,
+            line_height,
+            baseline_shift,
+            mono,
+            word_spacing,
+            ws,
+            tokens,
+            small_caps,
+            han,
+            line_clamp,
+            ..
+        }) => {
+            let pad = shift_pad(*baseline_shift, leaf_descent(fonts, *font_size, *bold));
+            let shaped = run_tokens(
+                text,
+                *font_size,
+                *bold,
+                fonts,
+                *mono,
+                *word_spacing,
+                *ws,
+                tokens,
+                *small_caps,
+                *han,
+            );
+            measure_text_leaf(&shaped, *line_height, pad, &inputs, *ws, *line_clamp)
+        }
+        Some(TextLeaf::Word { .. })
+        | Some(TextLeaf::Replaced { .. })
+        | Some(TextLeaf::Pseudo { .. })
+        | None => diting_taffy::compute_leaf_layout(inputs, style, |_, _| 0.0, |_, _| Size::ZERO),
+    }
+}
+
 pub(crate) fn resolve_sizing_keywords(
     taffy_tree: &mut TaffyTree<TextLeaf>,
     node: diting_taffy::tree::NodeId,
@@ -635,59 +599,16 @@ pub(crate) fn resolve_sizing_keywords(
     };
     // Same measured-leaf dispatch as the root pass: plain compute_layout
     // would zero the TextLeaf runs (no measure fn attached).
-    let measured =
-        |taffy_tree: &mut TaffyTree<TextLeaf>, w: AvailableSpace| -> f32 {
-            let space = diting_taffy::geometry::Size {
-                width: w,
-                height: AvailableSpace::MaxContent,
-            };
-            let _ =
-                taffy_tree.compute_layout_with_measure(node, space, |inputs, _id, ctx, style| {
-                    match ctx {
-                        Some(TextLeaf::Run {
-                            text,
-                            font_size,
-                            bold,
-                            line_height,
-                            baseline_shift,
-                            mono,
-                            word_spacing,
-                            ws,
-                            tokens,
-                            small_caps,
-                            han,
-                            line_clamp,
-                            ..
-                        }) => {
-                            let pad =
-                                shift_pad(*baseline_shift, leaf_descent(fonts, *font_size, *bold));
-                            let shaped = run_tokens(
-                                text,
-                                *font_size,
-                                *bold,
-                                fonts,
-                                *mono,
-                                *word_spacing,
-                                *ws,
-                                tokens,
-                                *small_caps,
-                                *han,
-                            );
-                            measure_text_leaf(&shaped, *line_height, pad, &inputs, *ws, *line_clamp)
-                        }
-                        Some(TextLeaf::Word { .. })
-                        | Some(TextLeaf::Replaced { .. })
-                        | Some(TextLeaf::Pseudo { .. })
-                        | None => diting_taffy::compute_leaf_layout(
-                            inputs,
-                            style,
-                            |_, _| 0.0,
-                            |_, _| Size::ZERO,
-                        ),
-                    }
-                });
-            taffy_tree.layout(node).map(|l| l.size.width).unwrap_or(0.0)
+    let measured = |taffy_tree: &mut TaffyTree<TextLeaf>, w: AvailableSpace| -> f32 {
+        let space = diting_taffy::geometry::Size {
+            width: w,
+            height: AvailableSpace::MaxContent,
         };
+        let _ = taffy_tree.compute_layout_with_measure(node, space, |inputs, _id, ctx, style| {
+            measure_leaf_unfloated(fonts, inputs, ctx, style)
+        });
+        taffy_tree.layout(node).map(|l| l.size.width).unwrap_or(0.0)
+    };
     let w_min = measured(taffy_tree, AvailableSpace::MinContent);
     let w_max = if matches!(style.width, Some(diting_css::Length::MinContent)) {
         w_min

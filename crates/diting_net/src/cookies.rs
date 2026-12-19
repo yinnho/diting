@@ -3,15 +3,14 @@ use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use url::Url;
 
 mod parse;
-pub(crate) use parse::parse_http_date;
-#[cfg(test)]
-use parse::MAX_COOKIE_ATTR_BYTES;
 use parse::{
     cookie_prefix_ok, domain_matches, has_cookie_ctl, is_trustworthy_origin,
     nameless_prefix_forbidden, normalize_same_site, parse_cookie_attrs, path_matches,
     resolve_cookie_domain, trim_cookie_ows, ParsedCookieAttrs,
 };
 pub use parse::{default_cookie_path, http_date};
+#[cfg(test)]
+use parse::{parse_http_date, MAX_COOKIE_ATTR_BYTES};
 
 /// Maximum outbound `Cookie:` header length serialized by a single request
 /// (prevents a compromised subdomain from triggering permanent HTTP 431 DoS).

@@ -332,15 +332,7 @@ pub fn validate_workflow(spec: &WorkflowSpec) -> Vec<String> {
 
     let mut lanes = std::collections::HashSet::new();
     for lane in &spec.lanes {
-        if !valid_id(&lane.id) {
-            problems.push(format!(
-                "lane id \"{}\" must match [a-zA-Z][a-zA-Z0-9_-]*",
-                lane.id
-            ));
-        }
-        if !lanes.insert(lane.id.as_str()) {
-            problems.push(format!("lane id \"{}\" is used twice", lane.id));
-        }
+        check_unique_id(&mut problems, "lane", &lane.id, &mut lanes);
         if lane.label.trim().is_empty() {
             problems.push(format!("lane \"{}\" must have a label", lane.id));
         }
@@ -356,15 +348,7 @@ pub fn validate_workflow(spec: &WorkflowSpec) -> Vec<String> {
 
     let mut node_ids = std::collections::HashSet::new();
     for node in &spec.nodes {
-        if !valid_id(&node.id) {
-            problems.push(format!(
-                "node id \"{}\" must match [a-zA-Z][a-zA-Z0-9_-]*",
-                node.id
-            ));
-        }
-        if !node_ids.insert(node.id.as_str()) {
-            problems.push(format!("node id \"{}\" is used twice", node.id));
-        }
+        check_unique_id(&mut problems, "node", &node.id, &mut node_ids);
         if !lanes.contains(node.lane.as_str()) {
             problems.push(format!(
                 "node \"{}\" sits in unknown lane \"{}\"",
@@ -377,25 +361,15 @@ pub fn validate_workflow(spec: &WorkflowSpec) -> Vec<String> {
                 node.id, node.col
             ));
         }
-        if !PARTICIPANT_KINDS.contains(&node.kind.as_str()) {
-            problems.push(format!(
-                "node \"{}\" has unknown type \"{}\" (one of: {})",
-                node.id,
-                node.kind,
-                PARTICIPANT_KINDS.join(", ")
-            ));
-        }
-        if node.label.trim().is_empty() {
-            problems.push(format!("node \"{}\" must have a label", node.id));
-        }
-        if let Some(yo) = node.y_offset {
-            if !(-MAX_Y_OFFSET..=MAX_Y_OFFSET).contains(&yo) {
-                problems.push(format!(
-                    "node \"{}\" yOffset {yo} out of range (-{MAX_Y_OFFSET}..={MAX_Y_OFFSET})",
-                    node.id
-                ));
-            }
-        }
+        check_kind_and_label(
+            &mut problems,
+            "node",
+            &node.id,
+            &node.kind,
+            &PARTICIPANT_KINDS,
+            &node.label,
+        );
+        check_y_offset(&mut problems, &node.id, node.y_offset);
     }
 
     // Same-lane same-column collisions only (cross-column separation is the
@@ -415,48 +389,22 @@ pub fn validate_workflow(spec: &WorkflowSpec) -> Vec<String> {
     }
 
     for edge in &spec.edges {
-        let name = edge
-            .id
-            .clone()
-            .unwrap_or_else(|| format!("{}->{}", edge.from, edge.to));
-        if !node_ids.contains(edge.from.as_str()) {
-            problems.push(format!(
-                "edge \"{name}\" starts at unknown node \"{}\"",
-                edge.from
-            ));
-        }
-        if !node_ids.contains(edge.to.as_str()) {
-            problems.push(format!(
-                "edge \"{name}\" ends at unknown node \"{}\"",
-                edge.to
-            ));
-        }
-        if let Some(route) = &edge.route {
-            if !EDGE_ROUTES.contains(&route.as_str()) {
-                problems.push(format!(
-                    "edge \"{name}\" has unknown route \"{route}\" (one of: {})",
-                    EDGE_ROUTES.join(", ")
-                ));
-            }
-        }
-        for (field, side) in [("fromSide", &edge.from_side), ("toSide", &edge.to_side)] {
-            if let Some(side) = side {
-                if !ENDPOINT_SIDES.contains(&side.as_str()) {
-                    problems.push(format!(
-                        "edge \"{name}\" has unknown {field} \"{side}\" (one of: {})",
-                        ENDPOINT_SIDES.join(", ")
-                    ));
-                }
-            }
-        }
-        if let Some(v) = &edge.variant {
-            if !MESSAGE_VARIANTS.contains(&v.as_str()) {
-                problems.push(format!(
-                    "edge \"{name}\" has unknown variant \"{v}\" (one of: {})",
-                    MESSAGE_VARIANTS.join(", ")
-                ));
-            }
-        }
+        check_relation(
+            &mut problems,
+            "edge",
+            "node",
+            &node_ids,
+            edge.id.as_deref(),
+            &edge.from,
+            &edge.to,
+            RelationLabel::Unchecked,
+            edge.route.as_deref(),
+            &EDGE_ROUTES,
+            &edge.from_side,
+            &edge.to_side,
+            edge.variant.as_deref(),
+            &MESSAGE_VARIANTS,
+        );
     }
 
     let mut phase_ids = std::collections::HashSet::new();
@@ -658,15 +606,7 @@ pub fn validate_dataflow(spec: &DataflowSpec) -> Vec<String> {
 
     let mut node_ids = std::collections::HashSet::new();
     for node in &spec.nodes {
-        if !valid_id(&node.id) {
-            problems.push(format!(
-                "node id \"{}\" must match [a-zA-Z][a-zA-Z0-9_-]*",
-                node.id
-            ));
-        }
-        if !node_ids.insert(node.id.as_str()) {
-            problems.push(format!("node id \"{}\" is used twice", node.id));
-        }
+        check_unique_id(&mut problems, "node", &node.id, &mut node_ids);
         if node.stage as usize >= spec.stages.len() {
             problems.push(format!(
                 "node \"{}\" uses invalid stage {} — valid stages are 0..={}",
@@ -681,25 +621,15 @@ pub fn validate_dataflow(spec: &DataflowSpec) -> Vec<String> {
                 node.id, node.row
             ));
         }
-        if !PARTICIPANT_KINDS.contains(&node.kind.as_str()) {
-            problems.push(format!(
-                "node \"{}\" has unknown type \"{}\" (one of: {})",
-                node.id,
-                node.kind,
-                PARTICIPANT_KINDS.join(", ")
-            ));
-        }
-        if node.label.trim().is_empty() {
-            problems.push(format!("node \"{}\" must have a label", node.id));
-        }
-        if let Some(yo) = node.y_offset {
-            if !(-MAX_Y_OFFSET..=MAX_Y_OFFSET).contains(&yo) {
-                problems.push(format!(
-                    "node \"{}\" yOffset {yo} out of range (-{MAX_Y_OFFSET}..={MAX_Y_OFFSET})",
-                    node.id
-                ));
-            }
-        }
+        check_kind_and_label(
+            &mut problems,
+            "node",
+            &node.id,
+            &node.kind,
+            &PARTICIPANT_KINDS,
+            &node.label,
+        );
+        check_y_offset(&mut problems, &node.id, node.y_offset);
     }
 
     // Same-cell collisions: the lattice pitch is 114px against 58px nodes,
@@ -722,40 +652,21 @@ pub fn validate_dataflow(spec: &DataflowSpec) -> Vec<String> {
     }
 
     for flow in &spec.flows {
-        let name = flow
-            .id
-            .clone()
-            .unwrap_or_else(|| format!("{}->{}", flow.from, flow.to));
-        if !node_ids.contains(flow.from.as_str()) {
-            problems.push(format!(
-                "flow \"{name}\" starts at unknown node \"{}\"",
-                flow.from
-            ));
-        }
-        if !node_ids.contains(flow.to.as_str()) {
-            problems.push(format!(
-                "flow \"{name}\" ends at unknown node \"{}\"",
-                flow.to
-            ));
-        }
-        if flow.label.trim().is_empty() {
-            problems.push(format!("flow \"{name}\" must have a label",));
-        }
-        if let Some(route) = &flow.route {
-            if !DATAFLOW_ROUTES.contains(&route.as_str()) {
-                problems.push(format!(
-                    "flow \"{name}\" has unknown route \"{route}\" (one of: {})",
-                    DATAFLOW_ROUTES.join(", ")
-                ));
-            }
-        }
-        check_sides_and_variant(
+        check_relation(
             &mut problems,
             "flow",
-            &name,
+            "node",
+            &node_ids,
+            flow.id.as_deref(),
+            &flow.from,
+            &flow.to,
+            RelationLabel::Required(&flow.label),
+            flow.route.as_deref(),
+            &DATAFLOW_ROUTES,
             &flow.from_side,
             &flow.to_side,
             flow.variant.as_deref(),
+            &RELATION_VARIANTS,
         );
     }
     problems
@@ -912,15 +823,7 @@ pub fn validate_lifecycle(spec: &LifecycleSpec) -> Vec<String> {
 
     let mut lanes = std::collections::HashSet::new();
     for lane in &spec.lanes {
-        if !valid_id(&lane.id) {
-            problems.push(format!(
-                "lane id \"{}\" must match [a-zA-Z][a-zA-Z0-9_-]*",
-                lane.id
-            ));
-        }
-        if !lanes.insert(lane.id.as_str()) {
-            problems.push(format!("lane id \"{}\" is used twice", lane.id));
-        }
+        check_unique_id(&mut problems, "lane", &lane.id, &mut lanes);
         if lane.label.trim().is_empty() {
             problems.push(format!("lane \"{}\" must have a label", lane.id));
         }
@@ -928,15 +831,7 @@ pub fn validate_lifecycle(spec: &LifecycleSpec) -> Vec<String> {
 
     let mut state_ids = std::collections::HashSet::new();
     for state in &spec.states {
-        if !valid_id(&state.id) {
-            problems.push(format!(
-                "state id \"{}\" must match [a-zA-Z][a-zA-Z0-9_-]*",
-                state.id
-            ));
-        }
-        if !state_ids.insert(state.id.as_str()) {
-            problems.push(format!("state id \"{}\" is used twice", state.id));
-        }
+        check_unique_id(&mut problems, "state", &state.id, &mut state_ids);
         if !lanes.contains(state.lane.as_str()) {
             problems.push(format!(
                 "state \"{}\" sits in unknown lane \"{}\"",
@@ -969,17 +864,14 @@ pub fn validate_lifecycle(spec: &LifecycleSpec) -> Vec<String> {
                 state.y_offset.unwrap_or(0)
             ));
         }
-        if !STATE_TYPES.contains(&state.kind.as_str()) {
-            problems.push(format!(
-                "state \"{}\" has unknown type \"{}\" (one of: {})",
-                state.id,
-                state.kind,
-                STATE_TYPES.join(", ")
-            ));
-        }
-        if state.label.trim().is_empty() {
-            problems.push(format!("state \"{}\" must have a label", state.id));
-        }
+        check_kind_and_label(
+            &mut problems,
+            "state",
+            &state.id,
+            &state.kind,
+            &STATE_TYPES,
+            &state.label,
+        );
     }
 
     // Event lanes share one band, so the overlap check runs across lanes:
@@ -1002,56 +894,127 @@ pub fn validate_lifecycle(spec: &LifecycleSpec) -> Vec<String> {
     }
 
     for transition in &spec.transitions {
-        let name = transition
-            .id
-            .clone()
-            .unwrap_or_else(|| format!("{}->{}", transition.from, transition.to));
-        if !state_ids.contains(transition.from.as_str()) {
-            problems.push(format!(
-                "transition \"{name}\" starts at unknown state \"{}\"",
-                transition.from
-            ));
-        }
-        if !state_ids.contains(transition.to.as_str()) {
-            problems.push(format!(
-                "transition \"{name}\" ends at unknown state \"{}\"",
-                transition.to
-            ));
-        }
-        if let Some(label) = &transition.label {
-            if label.trim().is_empty() {
-                problems.push(format!("transition \"{name}\" has an empty label",));
-            }
-        }
-        if let Some(route) = &transition.route {
-            if !LIFECYCLE_ROUTES.contains(&route.as_str()) {
-                problems.push(format!(
-                    "transition \"{name}\" has unknown route \"{route}\" (one of: {})",
-                    LIFECYCLE_ROUTES.join(", ")
-                ));
-            }
-        }
-        check_sides_and_variant(
+        check_relation(
             &mut problems,
             "transition",
-            &name,
+            "state",
+            &state_ids,
+            transition.id.as_deref(),
+            &transition.from,
+            &transition.to,
+            RelationLabel::Optional(transition.label.as_deref()),
+            transition.route.as_deref(),
+            &LIFECYCLE_ROUTES,
             &transition.from_side,
             &transition.to_side,
             transition.variant.as_deref(),
+            &RELATION_VARIANTS,
         );
     }
     problems
 }
 
-/// Endpoint sides + relation variant, shared by the three relation families.
-pub(super) fn check_sides_and_variant(
+pub(super) enum RelationLabel<'a> {
+    Unchecked,
+    Required(&'a str),
+    Optional(Option<&'a str>),
+}
+
+pub(super) fn check_unique_id<'a>(
+    problems: &mut Vec<String>,
+    kind: &str,
+    id: &'a str,
+    seen: &mut std::collections::HashSet<&'a str>,
+) {
+    if !valid_id(id) {
+        problems.push(format!(
+            "{kind} id \"{id}\" must match [a-zA-Z][a-zA-Z0-9_-]*"
+        ));
+    }
+    if !seen.insert(id) {
+        problems.push(format!("{kind} id \"{id}\" is used twice"));
+    }
+}
+
+pub(super) fn check_kind_and_label(
+    problems: &mut Vec<String>,
+    kind: &str,
+    id: &str,
+    ty: &str,
+    allowed: &[&str],
+    label: &str,
+) {
+    if !allowed.contains(&ty) {
+        problems.push(format!(
+            "{kind} \"{id}\" has unknown type \"{ty}\" (one of: {})",
+            allowed.join(", ")
+        ));
+    }
+    if label.trim().is_empty() {
+        problems.push(format!("{kind} \"{id}\" must have a label"));
+    }
+}
+
+fn check_y_offset(problems: &mut Vec<String>, id: &str, y_offset: Option<i32>) {
+    if let Some(yo) = y_offset {
+        if !(-MAX_Y_OFFSET..=MAX_Y_OFFSET).contains(&yo) {
+            problems.push(format!(
+                "node \"{id}\" yOffset {yo} out of range (-{MAX_Y_OFFSET}..={MAX_Y_OFFSET})"
+            ));
+        }
+    }
+}
+
+/// Relation endpoints, label, route, endpoint sides, and variant — shared by
+/// workflow, dataflow, lifecycle, and architecture validators.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn check_relation(
     problems: &mut Vec<String>,
     relation: &str,
-    name: &str,
+    node_word: &str,
+    node_ids: &std::collections::HashSet<&str>,
+    id: Option<&str>,
+    from: &str,
+    to: &str,
+    label: RelationLabel<'_>,
+    route: Option<&str>,
+    allowed_routes: &[&str],
     from_side: &Option<String>,
     to_side: &Option<String>,
     variant: Option<&str>,
+    allowed_variants: &[&str],
 ) {
+    let name = id
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{from}->{to}"));
+    if !node_ids.contains(from) {
+        problems.push(format!(
+            "{relation} \"{name}\" starts at unknown {node_word} \"{from}\""
+        ));
+    }
+    if !node_ids.contains(to) {
+        problems.push(format!(
+            "{relation} \"{name}\" ends at unknown {node_word} \"{to}\""
+        ));
+    }
+    match label {
+        RelationLabel::Unchecked => {}
+        RelationLabel::Required(l) if l.trim().is_empty() => {
+            problems.push(format!("{relation} \"{name}\" must have a label"));
+        }
+        RelationLabel::Optional(Some(l)) if l.trim().is_empty() => {
+            problems.push(format!("{relation} \"{name}\" has an empty label"));
+        }
+        _ => {}
+    }
+    if let Some(r) = route {
+        if !allowed_routes.contains(&r) {
+            problems.push(format!(
+                "{relation} \"{name}\" has unknown route \"{r}\" (one of: {})",
+                allowed_routes.join(", ")
+            ));
+        }
+    }
     for (field, side) in [("fromSide", from_side), ("toSide", to_side)] {
         if let Some(side) = side {
             if !ENDPOINT_SIDES.contains(&side.as_str()) {
@@ -1063,10 +1026,10 @@ pub(super) fn check_sides_and_variant(
         }
     }
     if let Some(v) = variant {
-        if !RELATION_VARIANTS.contains(&v) {
+        if !allowed_variants.contains(&v) {
             problems.push(format!(
                 "{relation} \"{name}\" has unknown variant \"{v}\" (one of: {})",
-                RELATION_VARIANTS.join(", ")
+                allowed_variants.join(", ")
             ));
         }
     }

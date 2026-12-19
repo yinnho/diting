@@ -183,10 +183,10 @@ pub(crate) fn strip_important_slice(value: &str) -> (&str, bool) {
     (value, false)
 }
 
-/// Find the first top-level `:` in a single declaration chunk (outside quotes,
-/// backslash escapes, comments, and `()` / `[]` / `{}`).
-fn find_top_level_colon(chunk: &str) -> Option<usize> {
-    let bytes = chunk.as_bytes();
+/// Scan top-level occurrences of `needle` outside quotes, backslash escapes,
+/// CSS comments, and `()` / `[]` / `{}`. Stops early when `on_hit` returns `true`.
+fn scan_top_level_byte(input: &str, needle: u8, mut on_hit: impl FnMut(usize) -> bool) {
+    let bytes = input.as_bytes();
     let mut quote: Option<u8> = None;
     let mut depth = 0i32;
     let mut i = 0usize;
@@ -196,7 +196,7 @@ fn find_top_level_colon(chunk: &str) -> Option<usize> {
             if b == b'\\' {
                 i += 1;
                 if i < bytes.len() {
-                    i += chunk[i..].chars().next().map_or(1, char::len_utf8);
+                    i += input[i..].chars().next().map_or(1, char::len_utf8);
                 }
                 continue;
             }
@@ -217,7 +217,7 @@ fn find_top_level_colon(chunk: &str) -> Option<usize> {
         if b == b'\\' {
             i += 1;
             if i < bytes.len() {
-                i += chunk[i..].chars().next().map_or(1, char::len_utf8);
+                i += input[i..].chars().next().map_or(1, char::len_utf8);
             }
             continue;
         }
@@ -225,12 +225,22 @@ fn find_top_level_colon(chunk: &str) -> Option<usize> {
             b'"' | b'\'' => quote = Some(b),
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => depth = (depth - 1).max(0),
-            b':' if depth == 0 => return Some(i),
+            x if x == needle && depth == 0 && on_hit(i) => return,
             _ => {}
         }
         i += 1;
     }
-    None
+}
+
+/// Find the first top-level `:` in a single declaration chunk (outside quotes,
+/// backslash escapes, comments, and `()` / `[]` / `{}`).
+fn find_top_level_colon(chunk: &str) -> Option<usize> {
+    let mut found = None;
+    scan_top_level_byte(chunk, b':', |idx| {
+        found = Some(idx);
+        true
+    });
+    found
 }
 
 /// Parse a CSS declaration block once into a compact [`ParsedDeclBlock`].
@@ -344,54 +354,12 @@ pub fn parse_declaration_block(css: &str) -> ParsedDeclBlock {
         });
     };
 
-    let bytes = css.as_bytes();
-    let mut depth = 0i32;
-    let mut quote: Option<u8> = None;
     let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' {
-                i += 1;
-                if i < bytes.len() {
-                    i += css[i..].chars().next().map_or(1, char::len_utf8);
-                }
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            continue;
-        }
-        if b == b'\\' {
-            i += 1;
-            if i < bytes.len() {
-                i += css[i..].chars().next().map_or(1, char::len_utf8);
-            }
-            continue;
-        }
-        match b {
-            b'"' | b'\'' => quote = Some(b),
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth = (depth - 1).max(0),
-            b';' if depth == 0 => {
-                push_chunk(&css[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
+    scan_top_level_byte(css, b';', |i| {
+        push_chunk(&css[start..i]);
+        start = i + 1;
+        false
+    });
     if start < css.len() {
         push_chunk(&css[start..]);
     }
