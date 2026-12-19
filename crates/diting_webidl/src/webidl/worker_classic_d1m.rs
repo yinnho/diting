@@ -191,7 +191,6 @@ pub(super) fn scan_classic_script_decls(src: &str) -> (Vec<String>, Vec<String>,
 // ============================================================================
 
 use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
-use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::make_native_fn;
 use super::worker_d1m::{call_method, mk_step_fn, swap_win_slot_self, unpack_step_data};
 use super::worker_scope_d1m::{is_main_only, mask_main_thread_globals};
@@ -713,88 +712,203 @@ pub(super) fn attach_worker_timers(
     ctx.set_index(scope, 4, ow);
     let run_cb = mk_step_fn(scope, cb_worker_timer_bridge, "", 2, 0, ctx.into());
 
-    let factory = match prop_fn(scope, global, "__diting_attachWorkerTimers") {
-        Some(f) => f,
-        None => {
-            let Some(fc) = prop_fn(scope, global, "Function") else {
-                return;
-            };
-            let src = r#"
-                const origST = globalThis.setTimeout;
-                const origSI = globalThis.setInterval;
-                const origCT = globalThis.clearTimeout;
-                const origCI = globalThis.clearInterval;
-                let nextTimerId = 0;
-                const timerIdMap = new Map();
-                if (typeof origST === 'function') {
-                    surf.setTimeout = function setTimeout(handler, timeout) {
-                        if (arguments.length < 1) {
-                            throw new TypeError("Failed to execute 'setTimeout' on 'WorkerGlobalScope': 1 argument required, but only 0 present.");
-                        }
-                        const extra = Array.prototype.slice.call(arguments, 2);
-                        const isFn = typeof handler === 'function';
-                        const code = isFn ? null : String(handler);
-                        const wid = ++nextTimerId;
-                        const hid = origST.call(globalThis, function() {
-                            timerIdMap.delete(wid);
-                            runCb(isFn ? handler : code, extra);
-                        }, timeout);
-                        timerIdMap.set(wid, hid);
-                        return wid;
-                    };
-                }
-                if (typeof origSI === 'function') {
-                    surf.setInterval = function setInterval(handler, timeout) {
-                        if (arguments.length < 1) {
-                            throw new TypeError("Failed to execute 'setInterval' on 'WorkerGlobalScope': 1 argument required, but only 0 present.");
-                        }
-                        const extra = Array.prototype.slice.call(arguments, 2);
-                        const isFn = typeof handler === 'function';
-                        const code = isFn ? null : String(handler);
-                        const wid = ++nextTimerId;
-                        const hid = origSI.call(globalThis, function() {
-                            runCb(isFn ? handler : code, extra);
-                        }, timeout);
-                        timerIdMap.set(wid, hid);
-                        return wid;
-                    };
-                }
-                if (typeof origCT === 'function') {
-                    surf.clearTimeout = function clearTimeout(id) {
-                        const hid = timerIdMap.get(id);
-                        if (hid !== undefined) {
-                            timerIdMap.delete(id);
-                            origCT.call(globalThis, hid);
-                        }
-                    };
-                }
-                if (typeof origCI === 'function') {
-                    surf.clearInterval = function clearInterval(id) {
-                        const hid = timerIdMap.get(id);
-                        if (hid !== undefined) {
-                            timerIdMap.delete(id);
-                            origCI.call(globalThis, hid);
-                        }
-                    };
-                }
-            "#;
-            let params: [Local<v8::Value>; 3] = [
-                v8_str(scope, "surf").into(),
-                v8_str(scope, "runCb").into(),
-                v8_str(scope, src).into(),
-            ];
-            let Some(f) = diting_runtime::vm::with_internal_codegen_allowed(scope, |s| {
-                fc.new_instance(s, &params)
-                    .and_then(|o| as_fn(Local::<v8::Value>::from(o)))
-            }) else {
-                return;
-            };
-            install_hidden_val(scope, global, "__diting_attachWorkerTimers", f.into());
-            f
+    // Timer state array: [0] nextTimerId (i32), [1] timerIdMap (v8::Map), [2] runCb
+    let tstate = v8::Array::new(scope, 3);
+    let z = v8::Integer::new(scope, 0);
+    let tmap = v8::Map::new(scope);
+    let _ = tstate.set_index(scope, 0, z.into());
+    let _ = tstate.set_index(scope, 1, tmap.into());
+    let _ = tstate.set_index(scope, 2, run_cb.into());
+
+    if let Some(orig_st) = prop_fn(scope, global, "setTimeout") {
+        let pack = v8::Array::new(scope, 3);
+        let is_iv = v8::Boolean::new(scope, false);
+        let _ = pack.set_index(scope, 0, tstate.into());
+        let _ = pack.set_index(scope, 1, orig_st.into());
+        let _ = pack.set_index(scope, 2, is_iv.into());
+        let f = super::dom_wrap_sel_d1h::mk_fn(
+            scope,
+            cb_worker_schedule_timer,
+            "setTimeout",
+            2,
+            pack.into(),
+        );
+        set_prop(scope, surf, "setTimeout", f.into());
+    }
+    if let Some(orig_si) = prop_fn(scope, global, "setInterval") {
+        let pack = v8::Array::new(scope, 3);
+        let is_iv = v8::Boolean::new(scope, true);
+        let _ = pack.set_index(scope, 0, tstate.into());
+        let _ = pack.set_index(scope, 1, orig_si.into());
+        let _ = pack.set_index(scope, 2, is_iv.into());
+        let f = super::dom_wrap_sel_d1h::mk_fn(
+            scope,
+            cb_worker_schedule_timer,
+            "setInterval",
+            2,
+            pack.into(),
+        );
+        set_prop(scope, surf, "setInterval", f.into());
+    }
+    if let Some(orig_ct) = prop_fn(scope, global, "clearTimeout") {
+        let pack = v8::Array::new(scope, 2);
+        let _ = pack.set_index(scope, 0, tstate.into());
+        let _ = pack.set_index(scope, 1, orig_ct.into());
+        let f = super::dom_wrap_sel_d1h::mk_fn(
+            scope,
+            cb_worker_clear_timer,
+            "clearTimeout",
+            1,
+            pack.into(),
+        );
+        set_prop(scope, surf, "clearTimeout", f.into());
+    }
+    if let Some(orig_ci) = prop_fn(scope, global, "clearInterval") {
+        let pack = v8::Array::new(scope, 2);
+        let _ = pack.set_index(scope, 0, tstate.into());
+        let _ = pack.set_index(scope, 1, orig_ci.into());
+        let f = super::dom_wrap_sel_d1h::mk_fn(
+            scope,
+            cb_worker_clear_timer,
+            "clearInterval",
+            1,
+            pack.into(),
+        );
+        set_prop(scope, surf, "clearInterval", f.into());
+    }
+}
+
+webidl_cb!(fn cb_worker_timer_fire(scope, global, args) {
+    let Some(pack) = as_arr(args.data()) else {
+        return;
+    };
+    let Some(tstate) = pack.get_index(scope, 0).and_then(as_arr) else {
+        return;
+    };
+    let is_interval = pack
+        .get_index(scope, 1)
+        .is_some_and(|v| v.boolean_value(scope));
+    if !is_interval {
+        if let (Some(wid_v), Some(tmap)) = (
+            pack.get_index(scope, 2),
+            tstate
+                .get_index(scope, 1)
+                .and_then(|v| Local::<v8::Map>::try_from(v).ok()),
+        ) {
+            let _ = tmap.delete(scope, wid_v);
+        }
+    }
+    let Some(run_cb) = tstate.get_index(scope, 2).and_then(as_fn) else {
+        return;
+    };
+    let target = pack
+        .get_index(scope, 3)
+        .unwrap_or_else(|| v8::undefined(scope).into());
+    let extra = pack
+        .get_index(scope, 4)
+        .unwrap_or_else(|| v8::Array::new(scope, 0).into());
+    let _ = run_cb.call(scope, global.into(), &[target, extra]);
+});
+
+webidl_cb!(fn cb_worker_schedule_timer(scope, global, args, mut rv) {
+    let Some(pack) = as_arr(args.data()) else {
+        return;
+    };
+    let Some(tstate) = pack.get_index(scope, 0).and_then(as_arr) else {
+        return;
+    };
+    let Some(orig_fn) = pack.get_index(scope, 1).and_then(as_fn) else {
+        return;
+    };
+    let is_interval = pack
+        .get_index(scope, 2)
+        .is_some_and(|v| v.boolean_value(scope));
+    if args.length() < 1 {
+        let name = if is_interval {
+            "setInterval"
+        } else {
+            "setTimeout"
+        };
+        let m = v8_str(
+            scope,
+            &format!(
+                "Failed to execute '{name}' on 'WorkerGlobalScope': 1 argument required, but only 0 present."
+            ),
+        );
+        let te = v8::Exception::type_error(scope, m);
+        scope.throw_exception(te);
+        return;
+    }
+    let handler = args.get(0);
+    let timeout = args.get(1);
+    let extra_len = (args.length() - 2).max(0);
+    let extra = v8::Array::new(scope, extra_len);
+    for i in 0..extra_len {
+        let _ = extra.set_index(scope, i as u32, args.get(i + 2));
+    }
+    let target: Local<v8::Value> = if handler.is_function() {
+        handler
+    } else {
+        match handler.to_string(scope) {
+            Some(s) => s.into(),
+            None => return,
         }
     };
-    let _ = factory.call(scope, global.into(), &[surf.into(), run_cb.into()]);
-}
+    let wid = tstate
+        .get_index(scope, 0)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0)
+        + 1;
+    let wid_v = v8::Integer::new(scope, wid);
+    let _ = tstate.set_index(scope, 0, wid_v.into());
+
+    let fire_pack = v8::Array::new(scope, 5);
+    let iv_b = v8::Boolean::new(scope, is_interval);
+    let _ = fire_pack.set_index(scope, 0, tstate.into());
+    let _ = fire_pack.set_index(scope, 1, iv_b.into());
+    let _ = fire_pack.set_index(scope, 2, wid_v.into());
+    let _ = fire_pack.set_index(scope, 3, target);
+    let _ = fire_pack.set_index(scope, 4, extra.into());
+    let fire_fn = super::dom_wrap_sel_d1h::mk_fn(
+        scope,
+        cb_worker_timer_fire,
+        "",
+        0,
+        fire_pack.into(),
+    );
+    if let Some(hid) = orig_fn.call(scope, global.into(), &[fire_fn.into(), timeout]) {
+        if let Some(tmap) = tstate
+            .get_index(scope, 1)
+            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+        {
+            let _ = tmap.set(scope, wid_v.into(), hid);
+        }
+    }
+    rv.set(wid_v.into());
+});
+
+webidl_cb!(fn cb_worker_clear_timer(scope, global, args) {
+    let Some(pack) = as_arr(args.data()) else {
+        return;
+    };
+    let Some(tstate) = pack.get_index(scope, 0).and_then(as_arr) else {
+        return;
+    };
+    let Some(orig_clear) = pack.get_index(scope, 1).and_then(as_fn) else {
+        return;
+    };
+    let Some(tmap) = tstate
+        .get_index(scope, 1)
+        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+    else {
+        return;
+    };
+    let id_v = args.get(0);
+    if let Some(hid) = tmap.get(scope, id_v).filter(|v| !v.is_undefined()) {
+        let _ = tmap.delete(scope, id_v);
+        let _ = orig_clear.call(scope, global.into(), &[hid]);
+    }
+});
 
 webidl_cb!(pub(super) fn cb_worker_timer_bridge(scope, args) {
     let Some((_op, payload)) = unpack_step_data(scope, args.data()) else {

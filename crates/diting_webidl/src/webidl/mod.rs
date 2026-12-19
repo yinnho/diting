@@ -299,6 +299,7 @@ pub mod worker_module_d1m;
 pub mod worker_module_eval_d1m;
 pub mod worker_module_v8_d1m;
 pub mod worker_net_d1m;
+mod worker_net_hooks_d1m;
 pub mod worker_port_bc_d1r;
 pub mod worker_scope_d1m;
 pub mod worker_threaded_d1r;
