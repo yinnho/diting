@@ -83,7 +83,7 @@ webidl_cb!(fn cb_el_local_name_get(scope, args, mut rv) {
         return;
     }
     let raw = nid_i32(scope, this)
-        .and_then(|nid| crate::dom_host::with_dom_host_ref(scope, |h| h.raw_tag_name(nid)))
+        .and_then(|nid| crate::dom_direct::with_dom_tree_ref(scope, |h| h.raw_tag_name(nid)))
         .unwrap_or_default();
     let ln = match raw.split_once(':') {
         Some((_, right)) => right,
@@ -104,7 +104,7 @@ webidl_cb!(fn cb_el_id_get(scope, args, mut rv) {
     let this = args.this();
     if let Some(nid) = nid_i32(scope, this) {
         if let Some(attr) =
-            crate::dom_host::with_dom_host_ref(scope, |h| h.get_attribute(nid, "id"))
+            crate::dom_direct::with_dom_tree_ref(scope, |h| h.get_attribute(nid, "id"))
         {
             rv.set(match attr {
                 Some(s) => v8_text_str(scope, &s).into(),
@@ -136,7 +136,7 @@ webidl_cb!(fn cb_el_class_name_get(scope, args, mut rv) {
     let this = args.this();
     if let Some(nid) = nid_i32(scope, this) {
         if let Some(attr) =
-            crate::dom_host::with_dom_host_ref(scope, |h| h.get_attribute(nid, "class"))
+            crate::dom_direct::with_dom_tree_ref(scope, |h| h.get_attribute(nid, "class"))
         {
             rv.set(match attr {
                 Some(s) => v8_text_str(scope, &s).into(),
@@ -279,7 +279,7 @@ webidl_cb!(fn cb_el_ns_uri_get(scope, args, mut rv) {
         return;
     }
     if let Some(nid) = nid_i32(scope, this) {
-        if let Some(ns_opt) = crate::dom_host::with_dom_host_ref(scope, |h| h.namespace_uri(nid)) {
+        if let Some(ns_opt) = crate::dom_direct::with_dom_tree_ref(scope, |h| h.namespace_uri(nid)) {
             match ns_opt {
                 Some(s) if s.is_empty() => rv.set_null(),
                 Some(s) => rv.set(v8_str(scope, &s).into()),
@@ -300,7 +300,7 @@ pub(crate) fn get_element_inner_html_native<'s>(
         super::convert::illegal_invocation(scope);
         return None;
     };
-    let s = crate::dom_host::with_dom_host_ref(scope, |h| h.inner_html(nid_i))?;
+    let s = crate::dom_direct::with_dom_tree_ref(scope, |h| h.inner_html(nid_i))?;
     Some(v8_str(scope, &s).into())
 }
 
@@ -365,7 +365,7 @@ pub(crate) fn get_node_html_with_options_native<'s>(
             }
         }
     }
-    let s = crate::dom_host::with_dom_host_ref(scope, |h| {
+    let s = crate::dom_direct::with_dom_tree_ref(scope, |h| {
         h.get_html(nid_i, serializable, &explicit_nids)
     })?;
     Some(v8_str(scope, &s).into())
@@ -409,7 +409,7 @@ pub(crate) fn set_element_html_native_with_cmd(
     let nid: Local<v8::Value> = v8::Integer::new(scope, nid_i).into();
     let allow_dsd = cmd_name == "set_html_unsafe";
     let html_rust = html_s.to_rust_string_lossy(scope);
-    let is_tpl = crate::dom_host::with_dom_host_ref(scope, |h| {
+    let is_tpl = crate::dom_direct::with_dom_tree_ref(scope, |h| {
         h.tag_name_for_doc(nid_i, true) == "TEMPLATE"
     })
     .unwrap_or(false);
@@ -427,8 +427,8 @@ pub(crate) fn set_element_html_native_with_cmd(
     }
     let has_mo = get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope));
     let old_children = if has_mo {
-        let ids =
-            crate::dom_host::with_dom_host_ref(scope, |h| h.child_nids(nid_i)).unwrap_or_default();
+        let ids = crate::dom_direct::with_dom_tree_ref(scope, |h| h.child_nids(nid_i))
+            .unwrap_or_default();
         nids_to_v8_array(scope, &ids)
     } else {
         v8::Array::new(scope, 0)
@@ -567,8 +567,8 @@ pub(crate) fn set_element_html_native_with_cmd(
         );
     }
     if get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope)) {
-        let new_ids =
-            crate::dom_host::with_dom_host_ref(scope, |h| h.child_nids(nid_i)).unwrap_or_default();
+        let new_ids = crate::dom_direct::with_dom_tree_ref(scope, |h| h.child_nids(nid_i))
+            .unwrap_or_default();
         let new_children = nids_to_v8_array(scope, &new_ids);
         let cl = v8_str(scope, "childList");
         let _ = call_global(
@@ -605,7 +605,7 @@ webidl_cb!(fn cb_el_outer_html_get(scope, args, mut rv) {
         super::convert::illegal_invocation(scope);
         return;
     };
-    let s = crate::dom_host::with_dom_host_ref(scope, |h| h.outer_html(nid_i)).unwrap_or_default();
+    let s = crate::dom_direct::with_dom_tree_ref(scope, |h| h.outer_html(nid_i)).unwrap_or_default();
     rv.set(v8_str(scope, &s).into());
 });
 
@@ -819,7 +819,7 @@ pub(crate) fn elem_nav_op(
     mode: i32,
 ) -> Option<i32> {
     let nid_i = nid_i32(scope, el)?;
-    crate::dom_host::with_dom_host_ref(scope, |h| h.element_nav(nid_i, mode))
+    crate::dom_direct::with_dom_tree_ref(scope, |h| h.element_nav(nid_i, mode))
 }
 
 webidl_cb!(fn cb_el_child_elem_count_get(scope, global, args, mut rv) {

@@ -259,7 +259,7 @@ webidl_cb!(pub(super) fn cb_shadow_root_get(scope, args, mut rv) {
             return;
         };
         let Some(meta) =
-            crate::dom_host::with_dom_host_ref(scope, |h| h.shadow_root_meta(host_nid)).flatten()
+            crate::dom_direct::with_dom_tree_ref(scope, |h| h.shadow_root_meta(host_nid)).flatten()
         else {
             rv.set_null();
             return;

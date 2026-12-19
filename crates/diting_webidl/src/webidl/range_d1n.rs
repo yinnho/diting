@@ -46,28 +46,15 @@ pub(super) fn rng_node_length(scope: &mut v8::PinScope<'_, '_>, n: Local<'_, v8:
         .unwrap_or(0)
 }
 
-fn call_op_dom_i32(
-    scope: &mut v8::PinScope<'_, '_>,
-    _global: Local<'_, v8::Object>,
-    cmd: &str,
-    a: i64,
-    b: &str,
-) -> Option<i64> {
-    let a_s = a.to_string();
-    super::v8_util::dom_raw_call(scope, cmd, &a_s, b)?
-        .trim()
-        .parse::<i64>()
-        .ok()
-}
-
 pub(super) fn rng_node_index(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     n: Local<'_, v8::Object>,
 ) -> u32 {
     let nid = node_nid(scope, n);
     if nid >= 0 {
-        if let Some(idx) = call_op_dom_i32(scope, global, "node_index", nid, "") {
+        if let Some(idx) = crate::dom_direct::with_dom_tree_ref(scope, |d| d.node_index(nid as i32))
+        {
             if idx >= 0 {
                 return idx as u32;
             }
@@ -120,7 +107,7 @@ pub(super) fn rng_root_nid(
     if nid < 0 {
         return None;
     }
-    crate::dom_host::with_dom_host_ref(scope, |h| i64::from(h.node_root(nid)))
+    crate::dom_direct::with_dom_tree_ref(scope, |h| i64::from(h.node_root(nid)))
 }
 
 pub(super) fn rng_ancestor_nids(
@@ -139,7 +126,7 @@ pub(super) fn rng_ancestor_nids(
     set
 }
 
-fn nid_chain_host(h: &dyn crate::dom_host::DomHost, start: i32) -> Vec<i32> {
+fn nid_chain_host(h: crate::dom_direct::DirectDom<'_>, start: i32) -> Vec<i32> {
     let mut chain = Vec::with_capacity(16);
     let mut cur = start;
     for _ in 0..4096 {
@@ -154,7 +141,7 @@ fn nid_chain_host(h: &dyn crate::dom_host::DomHost, start: i32) -> Vec<i32> {
 }
 
 fn child_index_host(
-    h: &dyn crate::dom_host::DomHost,
+    h: crate::dom_direct::DirectDom<'_>,
     parent_nid: i32,
     child_nid: i32,
 ) -> Option<u32> {
@@ -186,7 +173,7 @@ pub(super) fn rng_cmp_same_tree(
     let nid_a = node_nid(scope, na) as i32;
     let nid_b = node_nid(scope, nb) as i32;
     if nid_a >= 0 && nid_b >= 0 && nid_a != nid_b {
-        if let Some(res) = crate::dom_host::with_dom_host_ref(scope, |h| {
+        if let Some(res) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
             let ca = nid_chain_host(h, nid_a);
             let cb = nid_chain_host(h, nid_b);
             if ca.last() != cb.last() {
@@ -265,7 +252,7 @@ pub(super) fn rng_order(
     let (Some(na_i), Some(nb_i)) = (na.int32_value(scope), nb.int32_value(scope)) else {
         return 0;
     };
-    crate::dom_host::with_dom_host_ref(scope, |h| h.compare_order(na_i, nb_i)).unwrap_or(0)
+    crate::dom_direct::with_dom_tree_ref(scope, |h| h.compare_order(na_i, nb_i)).unwrap_or(0)
 }
 
 fn rng_cmp_slow(

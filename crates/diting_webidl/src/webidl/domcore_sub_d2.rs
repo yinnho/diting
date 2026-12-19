@@ -47,7 +47,7 @@ webidl_cb!(fn cb_doc_frag_ctor(scope, args) {
         );
         return;
     }
-    let Some(nid_i) = crate::dom_host::with_dom_host(scope, |h| h.create_document_fragment())
+    let Some(nid_i) = crate::dom_direct::with_dom_tree(scope, |h| h.create_document_fragment())
     else {
         return;
     };
@@ -302,7 +302,7 @@ webidl_cb!(fn cb_sr_get(scope, args, mut rv) {
                 super::convert::illegal_invocation(scope);
                 return;
             };
-            let s = with_dom_host_ref(scope, |h| h.inner_html(nid_i)).unwrap_or_default();
+            let s = crate::dom_direct::with_dom_tree_ref(scope, |h| h.inner_html(nid_i)).unwrap_or_default();
             rv.set(v8_str(scope, &s).into());
         }
         3 => {

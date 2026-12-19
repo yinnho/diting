@@ -14,11 +14,13 @@ publish = false
 [dependencies]
 diting_runtime = { path = "../diting_runtime" }
 diting_dom = { path = "../diting_dom" }
+diting_css = { path = "../diting_css" }
 diting_urlpattern = { path = "../diting_urlpattern" }
 v8 = { version = "=152.2.0", default-features = false, features = ["simdutf"] }
 deno_error = "0.7"
 url = "2"
 regex = "1"
+base64 = "0.23"
 
 # Mirror `diting_runtime`'s V8 pointer-compression target cfg so the workspace
 # compiles a single unified `librusty_v8` archive.

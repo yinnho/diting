@@ -203,7 +203,9 @@ pub(crate) fn probe_pre_insert_nids(
     }
     let p = dom_node_nid(scope, parent).filter(|&i| i >= 0)?;
     let n = dom_node_nid(scope, node).filter(|&i| i >= 0)?;
-    if let Some(res) = with_dom_host_ref(scope, |h| h.probe_pre_insert(p, n)).flatten() {
+    if let Some(res) =
+        crate::dom_direct::with_dom_tree_ref(scope, |h| h.probe_pre_insert(p, n)).flatten()
+    {
         return Some(res);
     }
     super::reflect::probe_dom_pre_insert(scope, p as u32, n as u32)
@@ -226,9 +228,10 @@ pub(crate) fn is_host_including_inclusive_ancestor(
             if p_i == n_i {
                 return true;
             }
-            if let Some((is_anc, _)) = with_dom_host_ref(scope, |h| h.probe_pre_insert(p_i, n_i))
-                .flatten()
-                .or_else(|| super::reflect::probe_dom_pre_insert(scope, p_i as u32, n_i as u32))
+            if let Some((is_anc, _)) =
+                crate::dom_direct::with_dom_tree_ref(scope, |h| h.probe_pre_insert(p_i, n_i))
+                    .flatten()
+                    .or_else(|| super::reflect::probe_dom_pre_insert(scope, p_i as u32, n_i as u32))
             {
                 return is_anc;
             }
@@ -430,7 +433,7 @@ pub(crate) fn pre_remove_for_move_or_insert(
     }
     let old_p_opt = if let Some(cnid_i) = cnid.is_int32().then(|| cnid.int32_value(scope)).flatten()
     {
-        crate::dom_host::with_dom_host_ref(scope, |h| h.parent_node(cnid_i))
+        crate::dom_direct::with_dom_tree_ref(scope, |h| h.parent_node(cnid_i))
             .filter(|&pid| pid >= 0)
             .and_then(|pid| {
                 let pv = v8::Integer::new(scope, pid);

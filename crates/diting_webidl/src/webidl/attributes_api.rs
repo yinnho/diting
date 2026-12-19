@@ -94,14 +94,14 @@ fn attr_rows(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>) -> Vec<Att
     let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) else {
         return Vec::new();
     };
-    crate::dom_host::with_dom_host(scope, |h| h.attributes_info(nid)).unwrap_or_default()
+    crate::dom_direct::with_dom_tree(scope, |h| h.attributes_info(nid)).unwrap_or_default()
 }
 
 fn attr_count_fast(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>) -> usize {
     let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) else {
         return 0;
     };
-    crate::dom_host::with_dom_host(scope, |h| h.attribute_count(nid)).unwrap_or(0)
+    crate::dom_direct::with_dom_tree(scope, |h| h.attribute_count(nid)).unwrap_or(0)
 }
 
 fn attr_at_fast(
@@ -110,7 +110,7 @@ fn attr_at_fast(
     idx: usize,
 ) -> Option<AttrRow> {
     let nid = crate::dom_wrapper::dom_node_nid(scope, el)?;
-    crate::dom_host::with_dom_host(scope, |h| h.attribute_at(nid, idx)).flatten()
+    crate::dom_direct::with_dom_tree(scope, |h| h.attribute_at(nid, idx)).flatten()
 }
 
 fn attr_by_qname_fast(
@@ -119,7 +119,7 @@ fn attr_by_qname_fast(
     qname: &str,
 ) -> Option<AttrRow> {
     let nid = crate::dom_wrapper::dom_node_nid(scope, el)?;
-    crate::dom_host::with_dom_host(scope, |h| h.attribute_by_qname(nid, qname)).flatten()
+    crate::dom_direct::with_dom_tree(scope, |h| h.attribute_by_qname(nid, qname)).flatten()
 }
 
 fn row_key(ns: Option<&str>, local: &str) -> String {

@@ -929,7 +929,7 @@ fn collect_subtree_nids(
     let Some(root_nid) = super::domcore_node_d2::nid_i32(scope, node).filter(|&id| id >= 0) else {
         return;
     };
-    let ran = crate::dom_host::with_dom_host_ref(scope, |h| {
+    let ran = crate::dom_direct::with_dom_tree_ref(scope, |h| {
         let mut stack = vec![root_nid];
         while let Some(nid) = stack.pop() {
             if out.len() >= 16_384 {

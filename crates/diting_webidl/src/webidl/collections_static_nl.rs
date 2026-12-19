@@ -118,7 +118,7 @@ unsafe extern "C" fn fast_nl_len_get(
     if let Some(owner_nid) = super::live_collections::native_child_nodes_owner_nid_fast(recv) {
         let addr = unsafe { (&*options).isolate_unchecked() as *const v8::Isolate as usize };
         if let Some(cnt) =
-            crate::dom_host::with_dom_host_by_addr(addr, |h| h.child_count(owner_nid))
+            crate::dom_direct::with_dom_tree_by_addr(addr, |h| h.child_count(owner_nid))
         {
             return cnt.max(0) as u32;
         }

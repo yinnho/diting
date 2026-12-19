@@ -443,7 +443,7 @@ webidl_cb!(fn cb_nonce_get_wrap(scope, args, mut rv) {
         return;
     }
     if let Some(nid_i) = nid_val(scope, this).int32_value(scope) {
-        if let Some(raw_s) = crate::dom_host::with_dom_host_ref(scope, |h| {
+        if let Some(raw_s) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
             h.get_attribute(nid_i, "nonce")
         })
         .flatten()
@@ -486,7 +486,7 @@ webidl_cb!(fn cb_clone_node_nonce_wrap(scope, args, mut rv) {
             set_crypto_nonce_slot(scope, cloned_obj, n.into());
         } else if prop_i32(scope, this, "nodeType") == Some(1) {
             if let Some(nid_i) = nid_val(scope, this).int32_value(scope) {
-                if let Some(raw_s) = crate::dom_host::with_dom_host_ref(scope, |h| {
+                if let Some(raw_s) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
                     h.get_attribute(nid_i, "nonce")
                 })
                 .flatten()

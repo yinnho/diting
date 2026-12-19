@@ -69,6 +69,7 @@ impl JsRuntime {
 
     pub fn set_dom(&self, dom: DomTree) {
         self.module_loader.clear_cache();
+        diting_webidl::set_dom_tree_ref(&self.runtime, Some(dom.clone()));
         let mut st = self.state.borrow_mut();
         st.dom = Some(dom);
         *st.xpath_snapshot_cache.borrow_mut() = None;
@@ -83,6 +84,7 @@ impl JsRuntime {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn take_dom(&self) -> Option<DomTree> {
+        diting_webidl::set_dom_tree_ref(&self.runtime, None);
         self.state.borrow_mut().dom.take()
     }
 

@@ -60,7 +60,7 @@ crate::webidl::v8_util::ext_refs!(=>
 // ============================================================================
 
 use super::v8_util::{istr, read_slot_obj, webidl_cb};
-use crate::dom_host::{with_dom_host_ref, DomWrapMeta};
+use crate::dom_host::DomWrapMeta;
 use crate::dom_wrapper::{
     alloc_dom_node_from_ctor, alloc_dom_node_from_template, build_dom_obj_template,
     cached_html_tag_template, dom_brand_with_tag, dom_node_nid_val, known_html_tag_id,
@@ -427,7 +427,7 @@ fn element_class_for_impl<'s>(
     nid: Local<'s, v8::Value>,
 ) -> Local<'s, v8::Value> {
     if let Some(nid_i32) = nid.int32_value(scope).filter(|&n| n >= 0) {
-        if let Some(meta) = with_dom_host_ref(scope, |h| h.wrap_meta(nid_i32)) {
+        if let Some(meta) = crate::dom_direct::with_dom_tree_ref(scope, |h| h.wrap_meta(nid_i32)) {
             return element_class_for_meta(scope, global, state, &meta);
         }
     }
@@ -584,7 +584,7 @@ fn wrap_impl<'s>(
     if let Some(hit) = wrapper_get_fast(scope, nid_i32) {
         return hit.into();
     }
-    let Some(meta) = with_dom_host_ref(scope, |h| h.wrap_meta(nid_i32)) else {
+    let Some(meta) = crate::dom_direct::with_dom_tree_ref(scope, |h| h.wrap_meta(nid_i32)) else {
         return v8::undefined(scope).into();
     };
     let node_obj: Option<Local<'s, v8::Object>> = match meta.node_type {
@@ -603,18 +603,22 @@ fn wrap_impl<'s>(
         8 => mint_comment(scope, global, nid_i32),
         9 => mint_html_doc(scope, global, nid_i32),
         7 => {
-            let nm = with_dom_host_ref(scope, |h| h.node_name(nid_i32)).unwrap_or_default();
+            let nm = crate::dom_direct::with_dom_tree_ref(scope, |h| h.node_name(nid_i32))
+                .unwrap_or_default();
             let nm_v = v8_str(scope, &nm);
             mint_pi(scope, global, nid_i32, nm_v.into())
         }
         11 => {
-            let host_nid = with_dom_host_ref(scope, |h| h.shadow_host_of(nid_i32)).unwrap_or(-1);
+            let host_nid =
+                crate::dom_direct::with_dom_tree_ref(scope, |h| h.shadow_host_of(nid_i32))
+                    .unwrap_or(-1);
             if host_nid >= 0 {
                 let host_v = v8::Integer::new(scope, host_nid);
                 let host_obj = wrap_impl(scope, global, state, host_v.into());
-                let meta = with_dom_host_ref(scope, |h| h.shadow_root_meta(host_nid))
-                    .flatten()
-                    .unwrap_or_default();
+                let meta =
+                    crate::dom_direct::with_dom_tree_ref(scope, |h| h.shadow_root_meta(host_nid))
+                        .flatten()
+                        .unwrap_or_default();
                 mint_shadow_root(
                     scope,
                     global,
@@ -641,9 +645,10 @@ fn wrap_impl<'s>(
             }
         }
         10 => {
-            let (nm_s, pub_raw, sys_raw) = with_dom_host_ref(scope, |h| h.doctype_info(nid_i32))
-                .flatten()
-                .unwrap_or_default();
+            let (nm_s, pub_raw, sys_raw) =
+                crate::dom_direct::with_dom_tree_ref(scope, |h| h.doctype_info(nid_i32))
+                    .flatten()
+                    .unwrap_or_default();
             let nm = v8_str(scope, &nm_s);
             let pub_s = v8_str(scope, &pub_raw);
             let sys_s = v8_str(scope, &sys_raw);
@@ -860,7 +865,7 @@ webidl_cb!(fn cb_wrap_el(scope, global, args, mut rv) {
         rv.set(hit.into());
         return;
     }
-    if let Some(meta) = with_dom_host_ref(scope, |h| h.wrap_meta(nid_i32)) {
+    if let Some(meta) = crate::dom_direct::with_dom_tree_ref(scope, |h| h.wrap_meta(nid_i32)) {
         if let Some(n) = wrap_elem_from_meta(scope, global, state, nid_i32, &meta) {
             wrapper_birth(scope, nid_i32, n);
             rv.set(n.into());
@@ -882,7 +887,7 @@ webidl_cb!(fn cb_doc_get(scope, global, args, mut rv) {
     }
     let doc_res: Option<Local<v8::Value>> = {
         v8::tc_scope!(let tc, scope);
-        let nid = with_dom_host_ref(tc, |h| h.document_node_id()).unwrap_or(-1);
+        let nid = crate::dom_direct::with_dom_tree_ref(tc, |h| h.document_node_id()).unwrap_or(-1);
         if nid < 0 {
             None
         } else {

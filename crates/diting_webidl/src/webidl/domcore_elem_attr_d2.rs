@@ -24,8 +24,9 @@ fn is_elem_connected_fast(
     nid_opt: Option<i32>,
     host_conn: Option<bool>,
 ) -> bool {
-    let conn = host_conn
-        .or_else(|| nid_opt.and_then(|nid| with_dom_host_ref(scope, |h| h.is_connected(nid))));
+    let conn = host_conn.or_else(|| {
+        nid_opt.and_then(|nid| crate::dom_direct::with_dom_tree_ref(scope, |h| h.is_connected(nid)))
+    });
     if let Some(c) = conn {
         if c {
             return true;
@@ -101,7 +102,7 @@ fn get_element_attr_impl<'s>(
             None => return Some(v8::null(scope).into()),
         },
     };
-    let Some((val_opt, is_nonce, host_conn)) = with_dom_host_ref(scope, |h| {
+    let Some((val_opt, is_nonce, host_conn)) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
         let val = h.get_attribute(nid, &n_rust).or_else(|| {
             if n_rust.bytes().any(|b| b.is_ascii_uppercase())
                 && (is_html_brand || h.wrap_meta(nid).is_html_ns)
@@ -281,7 +282,9 @@ fn normalize_html_attr_name_cow<'s, 'b>(
         return Some((None, Cow::Owned(raw.to_ascii_lowercase())));
     }
     if let Some(nid) = nid_opt {
-        if with_dom_host_ref(scope, |h| h.wrap_meta(nid).is_html_ns).unwrap_or(false) {
+        if crate::dom_direct::with_dom_tree_ref(scope, |h| h.wrap_meta(nid).is_html_ns)
+            .unwrap_or(false)
+        {
             return Some((None, Cow::Owned(raw.to_ascii_lowercase())));
         }
         return Some((Some(raw_s), raw));
@@ -309,7 +312,7 @@ fn normalized_input_type(
     el: Local<'_, v8::Object>,
 ) -> Option<String> {
     let nid = nid_i32(scope, el).filter(|&n| n >= 0)?;
-    with_dom_host_ref(scope, |h| {
+    crate::dom_direct::with_dom_tree_ref(scope, |h| {
         let raw_tag = h.raw_tag_name(nid);
         let ln = raw_tag.split_once(':').map(|(_, r)| r).unwrap_or(&raw_tag);
         if ln != "input" {
@@ -429,7 +432,7 @@ fn set_element_attr_impl(
     if n_s == "href" {
         let is_base_conn = nid_opt
             .and_then(|nid| {
-                with_dom_host_ref(scope, |h| {
+                crate::dom_direct::with_dom_tree_ref(scope, |h| {
                     h.raw_tag_name(nid).eq_ignore_ascii_case("base") && h.is_connected(nid)
                 })
             })
@@ -452,7 +455,11 @@ fn set_element_attr_impl(
     };
     let details_had_open = n_s == "open"
         && nid_opt
-            .and_then(|nid| with_dom_host_ref(scope, |h| h.get_attribute(nid, "open").is_some()))
+            .and_then(|nid| {
+                crate::dom_direct::with_dom_tree_ref(scope, |h| {
+                    h.get_attribute(nid, "open").is_some()
+                })
+            })
             .unwrap_or(false);
     let Some(w) = nid_opt.and_then(|nid| {
         let mut val_buf = [MaybeUninit::<u8>::uninit(); 256];
@@ -837,11 +844,17 @@ pub(crate) fn remove_element_attr_native(
     };
     let details_had_open = n_s == "open"
         && nid_opt
-            .and_then(|nid| with_dom_host_ref(scope, |h| h.get_attribute(nid, "open").is_some()))
+            .and_then(|nid| {
+                crate::dom_direct::with_dom_tree_ref(scope, |h| {
+                    h.get_attribute(nid, "open").is_some()
+                })
+            })
             .unwrap_or(false);
     let had_on_attr = n_s.starts_with("on")
         && nid_opt
-            .and_then(|nid| with_dom_host_ref(scope, |h| h.get_attribute(nid, n_s).is_some()))
+            .and_then(|nid| {
+                crate::dom_direct::with_dom_tree_ref(scope, |h| h.get_attribute(nid, n_s).is_some())
+            })
             .unwrap_or(false);
     let Some(w) = nid_opt
         .and_then(|nid| with_dom_host_ref(scope, |h| h.remove_attribute(nid, n_s, false, "")))
@@ -933,7 +946,7 @@ webidl_cb!(pub(super) fn cb_el_rm_attr_ns(scope, args) {
     let had_on_attr = ns_arg.is_null_or_undefined()
         && ln.starts_with("on")
         && nid_opt
-            .and_then(|nid| with_dom_host_ref(scope, |h| h.get_attribute(nid, &n_rust).is_some()))
+            .and_then(|nid| crate::dom_direct::with_dom_tree_ref(scope, |h| h.get_attribute(nid, &n_rust).is_some()))
             .unwrap_or(false);
     let Some(w) = nid_opt.and_then(|nid| {
         let ns_rust = if ns_arg.is_null_or_undefined() {
@@ -972,7 +985,7 @@ webidl_cb!(pub(super) fn cb_el_get_attr_names(scope, args, mut rv) {
         super::convert::illegal_invocation(scope);
         return;
     };
-    let names = with_dom_host_ref(scope, |h| h.attribute_names(nid_i)).unwrap_or_default();
+    let names = crate::dom_direct::with_dom_tree_ref(scope, |h| h.attribute_names(nid_i)).unwrap_or_default();
     let out = v8::Array::new(scope, names.len() as i32);
     for (i, n) in names.iter().enumerate() {
         let s = v8_str(scope, n);
@@ -999,7 +1012,7 @@ unsafe fn fast_el_has_attr_slow(
         Some((n, b)) if n >= 0 => Some((n, (b & DOM_BRAND_HTML) != 0)),
         _ => nid_i32(scope, recv).filter(|&n| n >= 0).map(|n| (n, false)),
     } {
-        if let Some(has) = with_dom_host_ref(scope, |h| {
+        if let Some(has) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
             if h.has_attribute(nid, &n_rust) {
                 return true;
             }
@@ -1031,7 +1044,7 @@ unsafe extern "C" fn fast_el_has_attr(
                 let addr =
                     unsafe { (&*options).isolate_unchecked() as *const v8::Isolate as usize };
                 if let Some(has) =
-                    crate::dom_host::with_dom_host_by_addr(addr, |h| h.has_attribute(nid, n_s))
+                    crate::dom_direct::with_dom_tree_by_addr(addr, |h| h.has_attribute(nid, n_s))
                 {
                     return has;
                 }
@@ -1073,7 +1086,7 @@ webidl_cb!(pub(super) fn cb_el_has_attr(scope, args, mut rv) {
         Some((n, b)) if n >= 0 => Some((n, (b & DOM_BRAND_HTML) != 0)),
         _ => nid_i32(scope, this).filter(|&n| n >= 0).map(|n| (n, false)),
     } {
-        if let Some(has) = with_dom_host_ref(scope, |h| {
+        if let Some(has) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
             if h.has_attribute(nid, &n_rust) {
                 return true;
             }
@@ -1097,7 +1110,7 @@ webidl_cb!(pub(super) fn cb_el_has_attr(scope, args, mut rv) {
 
 webidl_cb!(pub(super) fn cb_el_has_attrs(scope, args, mut rv) {
     if let Some(nid) = nid_i32(scope, args.this()).filter(|&n| n >= 0) {
-        let non_empty = with_dom_host_ref(scope, |h| h.attribute_count(nid) > 0).unwrap_or(false);
+        let non_empty = crate::dom_direct::with_dom_tree_ref(scope, |h| h.attribute_count(nid) > 0).unwrap_or(false);
         rv.set_bool(non_empty);
         return;
     }

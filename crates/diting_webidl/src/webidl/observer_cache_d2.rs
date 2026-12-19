@@ -311,7 +311,7 @@ pub(crate) fn is_node_in_other_doc(
     node: Local<'_, v8::Object>,
 ) -> bool {
     if let Some(nid) = nid_i32(scope, node) {
-        if crate::dom_host::with_dom_host(scope, |h| h.is_connected(nid)) == Some(true) {
+        if crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(nid)) == Some(true) {
             return false;
         }
     }

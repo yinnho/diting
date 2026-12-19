@@ -516,7 +516,7 @@ pub(super) fn css_decl_pull(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8
     if let Some((nid, _)) = crate::dom_wrapper::dom_node_nid_and_brand(scope, owner) {
         if nid >= 0 {
             if let Some(attr_opt) =
-                crate::dom_host::with_dom_host_ref(scope, |h| h.get_attribute(nid, "style"))
+                crate::dom_direct::with_dom_tree_ref(scope, |h| h.get_attribute(nid, "style"))
             {
                 let unchanged = match (&attr_opt, last_v) {
                     (None, None) => true,

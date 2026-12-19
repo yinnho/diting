@@ -1093,11 +1093,11 @@ fn replace_html_child_outer_html(
         return;
     };
     let parent_nid_i32 =
-        crate::dom_host::with_dom_host_ref(scope, |h| h.parent_node(ref_id)).unwrap_or(-1);
+        crate::dom_direct::with_dom_tree_ref(scope, |h| h.parent_node(ref_id)).unwrap_or(-1);
     if parent_nid_i32 < 0 {
         return;
     }
-    let Some(eid) = crate::dom_host::with_dom_host_ref(scope, |h| {
+    let Some(eid) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
         h.create_element("html", "http://www.w3.org/1999/xhtml")
     })
     .filter(|&id| id >= 0) else {
@@ -1109,7 +1109,7 @@ fn replace_html_child_outer_html(
     {
         return;
     }
-    if let Some(child_ids) = crate::dom_host::with_dom_host_ref(scope, |h| h.child_nids(eid)) {
+    if let Some(child_ids) = crate::dom_direct::with_dom_tree_ref(scope, |h| h.child_nids(eid)) {
         let p_nid_v: Local<v8::Value> = v8::Integer::new(scope, parent_nid_i32).into();
         for cid in child_ids {
             let cid_v: Local<v8::Value> = v8::Integer::new(scope, cid).into();

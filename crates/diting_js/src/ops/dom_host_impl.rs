@@ -5,11 +5,10 @@
 
 use std::cell::Cell;
 
-use diting_dom::{NodeData, NodeId, ShadowRootMode};
+use diting_dom::NodeId;
 use diting_webidl::dom_host::{
-    DomAttrRow, DomAttrWrite, DomBulkInsertResult, DomCeAttrRecord, DomHost, DomHtmlWrite,
-    DomIoStyleProps, DomMoBatch, DomMoObserve, DomMoRecord, DomNamedBatchItem, DomScanPayload,
-    DomShadowRootMeta, DomWrapMeta,
+    DomAttrWrite, DomBulkInsertResult, DomCeAttrRecord, DomHost, DomHtmlWrite, DomIoStyleProps,
+    DomMoBatch, DomMoObserve, DomMoRecord, DomNamedBatchItem, DomScanPayload,
 };
 
 use super::SharedState;
@@ -54,32 +53,6 @@ impl JsDomHost {
     }
 
     #[inline]
-    fn with_node_or<R>(
-        &self,
-        nid: i32,
-        default: R,
-        f: impl FnOnce(&diting_dom::tree::Node) -> R,
-    ) -> R {
-        if nid < 0 {
-            return default;
-        }
-        let gs = self.shared.borrow();
-        gs.dom
-            .as_ref()
-            .and_then(|dom| dom.with_node(NodeId::new(nid as u32), f))
-            .unwrap_or(default)
-    }
-
-    #[inline]
-    fn node_edge(
-        &self,
-        nid: i32,
-        f: impl FnOnce(&diting_dom::tree::Node) -> Option<NodeId>,
-    ) -> i32 {
-        self.with_node_or(nid, -1, |n| f(n).map_or(-1, |id| id.raw() as i32))
-    }
-
-    #[inline]
     fn drop_layout_for_nid(gs: &super::JsState, dom: &diting_dom::DomTree, id: NodeId) {
         #[cfg(feature = "screenshot")]
         if dom.is_connected(id) {
@@ -116,22 +89,6 @@ fn convert_scan_payload(p: super::dom_scan::ScanPayload) -> DomScanPayload {
     }
 }
 
-fn build_attr_row(ns_s: &str, prefix: Option<&str>, local: &str, value: &str) -> DomAttrRow {
-    let ns = (!ns_s.is_empty()).then(|| ns_s.to_string());
-    let prefix = prefix.filter(|p| !p.is_empty()).map(str::to_string);
-    let qname = match &prefix {
-        Some(p) => format!("{p}:{local}"),
-        None => local.to_string(),
-    };
-    DomAttrRow {
-        ns,
-        prefix,
-        local: local.to_string(),
-        qname,
-        value: value.to_string(),
-    }
-}
-
 fn convert_attr_write(w: super::dom_cmds::SetAttrWrite) -> DomAttrWrite {
     DomAttrWrite {
         nd: w.nd,
@@ -149,73 +106,7 @@ fn convert_attr_write(w: super::dom_cmds::SetAttrWrite) -> DomAttrWrite {
     }
 }
 
-#[inline]
-fn query_root(dom: &diting_dom::DomTree, nid: i32) -> NodeId {
-    if nid < 0 {
-        dom.document()
-    } else {
-        NodeId::new(nid as u32)
-    }
-}
-
 impl DomHost for JsDomHost {
-    fn node_type(&self, nid: i32) -> i32 {
-        self.with_node_or(nid, 0, |n| match &n.data {
-            NodeData::Document => 9,
-            NodeData::DocumentFragment => 11,
-            NodeData::Element { .. } => 1,
-            NodeData::Text { .. } => 3,
-            NodeData::Comment { .. } => 8,
-            NodeData::Doctype { .. } => 10,
-            NodeData::ProcessingInstruction { .. } => 7,
-        })
-    }
-
-    fn parent_node(&self, nid: i32) -> i32 {
-        self.node_edge(nid, |n| n.parent)
-    }
-
-    fn first_child(&self, nid: i32) -> i32 {
-        self.node_edge(nid, |n| n.first_child)
-    }
-
-    fn last_child(&self, nid: i32) -> i32 {
-        self.node_edge(nid, |n| n.last_child)
-    }
-
-    fn next_sibling(&self, nid: i32) -> i32 {
-        self.node_edge(nid, |n| n.next_sibling)
-    }
-
-    fn prev_sibling(&self, nid: i32) -> i32 {
-        self.node_edge(nid, |n| n.prev_sibling)
-    }
-
-    fn is_connected(&self, nid: i32) -> bool {
-        self.with_nid_or(nid, false, |_, dom, id| dom.is_connected(id))
-    }
-
-    fn child_count(&self, nid: i32) -> i32 {
-        self.with_node_or(nid, 0, |n| n.child_count as i32)
-    }
-
-    fn child_nids(&self, nid: i32) -> Vec<i32> {
-        self.with_nid_or(nid, Vec::new(), |_, dom, id| {
-            let view = dom.read_view();
-            let cap = view.node_slot_count();
-            let mut out = Vec::new();
-            let mut cur = view.get(id).and_then(|n| n.first_child);
-            while let Some(cid) = cur {
-                out.push(cid.raw() as i32);
-                if out.len() > cap {
-                    break;
-                }
-                cur = view.get(cid).and_then(|n| n.next_sibling);
-            }
-            out
-        })
-    }
-
     fn scroll_x(&self, nid: i32, is_root: bool) -> f64 {
         super::dom::get_scroll_axis_shared(&self.shared, nid, is_root, false)
     }
@@ -233,260 +124,12 @@ impl DomHost for JsDomHost {
             .set(self.js_mutation_epoch.get().wrapping_add(1));
     }
 
-    fn dom_mutation_epoch(&self) -> u64 {
-        self.with_dom_or(0, |_, dom| dom.mutation_epoch())
-    }
-
     fn has_mutation_observers(&self) -> bool {
         super::dom_cmds_scan::mo_watching(&self.shared.borrow())
     }
 
-    fn probe_pre_insert(&self, parent: i32, node: i32) -> Option<(bool, u8)> {
-        if parent < 0 || node < 0 {
-            return None;
-        }
-        let gs = self.shared.borrow();
-        let dom = gs.dom.as_ref()?;
-        let p = NodeId::new(parent as u32);
-        let n = NodeId::new(node as u32);
-        let view = dom.read_view();
-        view.get(p)?;
-        let n_node = view.get(n)?;
-        let node_type = match &n_node.data {
-            NodeData::Element { .. } => 1u8,
-            NodeData::Text { .. } => 3,
-            NodeData::ProcessingInstruction { .. } => 7,
-            NodeData::Comment { .. } => 8,
-            NodeData::Document => 9,
-            NodeData::Doctype { .. } => 10,
-            NodeData::DocumentFragment => 11,
-        };
-        let is_ancestor = if p == n {
-            true
-        } else if !view.has_shadow_roots() {
-            // Fast non-shadow upward walk without a second RefCell borrow.
-            let cap = view.node_slot_count();
-            let mut cur = view.get(p).and_then(|pn| pn.parent);
-            let mut steps = 0usize;
-            let mut found = false;
-            while let Some(id) = cur {
-                if id == n {
-                    found = true;
-                    break;
-                }
-                steps += 1;
-                if steps > cap {
-                    break;
-                }
-                cur = view.get(id).and_then(|x| x.parent);
-            }
-            found
-        } else {
-            drop(view);
-            dom.is_host_including_inclusive_ancestor(p, n)
-        };
-        Some((is_ancestor, node_type))
-    }
-
-    fn raw_tag_name(&self, nid: i32) -> String {
-        self.with_node_or(nid, String::new(), |n| {
-            n.as_element()
-                .map(|name| name.local.as_str().to_string())
-                .unwrap_or_default()
-        })
-    }
-
-    fn node_name(&self, nid: i32) -> String {
-        self.with_node_or(nid, String::new(), |n| match &n.data {
-            NodeData::Document => "#document".to_string(),
-            NodeData::DocumentFragment => "#document-fragment".to_string(),
-            NodeData::Element { name, .. } => {
-                if name.ns == diting_html5ever::ns!(html) {
-                    name.local.as_str().to_ascii_uppercase()
-                } else {
-                    name.local.as_str().to_string()
-                }
-            }
-            NodeData::Text { .. } => "#text".to_string(),
-            NodeData::Comment { .. } => "#comment".to_string(),
-            NodeData::Doctype { name, .. } => name.clone(),
-            NodeData::ProcessingInstruction { target, .. } => target.clone(),
-        })
-    }
-
-    fn namespace_uri(&self, nid: i32) -> Option<String> {
-        self.with_node_or(nid, None, |n| {
-            n.as_element().map(|name| name.ns.as_str().to_string())
-        })
-    }
-
-    fn tag_name_for_doc(&self, nid: i32, doc_is_html: bool) -> String {
-        self.with_node_or(nid, String::new(), |n| {
-            let Some(name) = n.as_element() else {
-                return String::new();
-            };
-            if doc_is_html && name.ns == diting_html5ever::ns!(html) {
-                name.local.as_str().to_ascii_uppercase()
-            } else {
-                name.local.as_str().to_string()
-            }
-        })
-    }
-
-    fn wrap_meta(&self, nid: i32) -> DomWrapMeta {
-        self.with_node_or(nid, DomWrapMeta::default(), |n| match &n.data {
-            NodeData::Element { name, .. } => DomWrapMeta {
-                node_type: 1,
-                is_html_ns: name.ns == diting_html5ever::ns!(html),
-                is_svg_ns: name.ns == diting_html5ever::ns!(svg),
-                is_mathml_ns: name.ns == diting_html5ever::ns!(mathml),
-                raw_tag: name.local.as_str().to_string(),
-            },
-            NodeData::Text { .. } => DomWrapMeta {
-                node_type: 3,
-                ..DomWrapMeta::default()
-            },
-            NodeData::Comment { .. } => DomWrapMeta {
-                node_type: 8,
-                ..DomWrapMeta::default()
-            },
-            NodeData::Document => DomWrapMeta {
-                node_type: 9,
-                ..DomWrapMeta::default()
-            },
-            NodeData::DocumentFragment => DomWrapMeta {
-                node_type: 11,
-                ..DomWrapMeta::default()
-            },
-            NodeData::Doctype { .. } => DomWrapMeta {
-                node_type: 10,
-                ..DomWrapMeta::default()
-            },
-            NodeData::ProcessingInstruction { .. } => DomWrapMeta {
-                node_type: 7,
-                ..DomWrapMeta::default()
-            },
-        })
-    }
-
-    fn get_attribute(&self, nid: i32, name: &str) -> Option<String> {
-        self.with_node_or(nid, None, |n| n.get_attribute(name).map(str::to_string))
-    }
-
-    fn has_attribute(&self, nid: i32, name: &str) -> bool {
-        self.with_node_or(nid, false, |n| n.get_attribute(name).is_some())
-    }
-
-    fn attributes_info(&self, nid: i32) -> Vec<DomAttrRow> {
-        self.with_node_or(nid, Vec::new(), |n| {
-            n.attrs()
-                .map(|a| {
-                    a.iter()
-                        .map(|x| {
-                            build_attr_row(
-                                x.name.ns.as_str(),
-                                x.name.prefix.as_deref(),
-                                x.name.local.as_str(),
-                                &x.value,
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        })
-    }
-
-    fn attribute_count(&self, nid: i32) -> usize {
-        self.with_node_or(nid, 0, |n| n.attrs().map_or(0, |a| a.len()))
-    }
-
-    fn attribute_at(&self, nid: i32, idx: usize) -> Option<DomAttrRow> {
-        self.with_node_or(nid, None, |n| {
-            n.attrs().and_then(|a| a.get(idx)).map(|x| {
-                build_attr_row(
-                    x.name.ns.as_str(),
-                    x.name.prefix.as_deref(),
-                    x.name.local.as_str(),
-                    &x.value,
-                )
-            })
-        })
-    }
-
-    fn attribute_by_qname(&self, nid: i32, qname: &str) -> Option<DomAttrRow> {
-        self.with_node_or(nid, None, |n| {
-            n.attrs().and_then(|a| {
-                a.iter().find_map(|x| {
-                    let matches = match x.name.prefix.as_deref().filter(|p| !p.is_empty()) {
-                        Some(p) => {
-                            qname.len() == p.len() + 1 + x.name.local.len()
-                                && qname.starts_with(p)
-                                && qname.as_bytes()[p.len()] == b':'
-                                && qname[p.len() + 1..] == *x.name.local
-                        }
-                        None => qname == &*x.name.local,
-                    };
-                    matches.then(|| {
-                        build_attr_row(
-                            x.name.ns.as_str(),
-                            x.name.prefix.as_deref(),
-                            x.name.local.as_str(),
-                            &x.value,
-                        )
-                    })
-                })
-            })
-        })
-    }
-
-    fn text_content(&self, nid: i32) -> String {
-        self.with_nid_or(nid, String::new(), |_, dom, id| dom.text_content(id))
-    }
-
-    fn get_element_by_id(&self, id: &str) -> i32 {
-        self.with_dom_or(-1, |_, dom| {
-            dom.get_element_by_id(id).map_or(-1, |n| n.raw() as i32)
-        })
-    }
-
     fn document_url(&self) -> String {
         self.shared.borrow().document.url().to_string()
-    }
-
-    fn document_is_quirks(&self) -> bool {
-        self.with_dom_or(false, |_, dom| dom.is_quirks())
-    }
-
-    fn create_element(&self, name: &str, ns: &str) -> i32 {
-        super::dom::create_element_shared(&self.shared, name, ns)
-    }
-
-    fn create_known_html_element(&self, tag_id: u8) -> i32 {
-        super::dom::create_known_html_element_shared(&self.shared, tag_id)
-    }
-
-    fn create_text_node(&self, data: &str) -> i32 {
-        self.with_dom_or(-1, |_, dom| {
-            dom.new_node(NodeData::Text {
-                contents: data.to_string(),
-            })
-            .raw() as i32
-        })
-    }
-
-    fn create_comment_node(&self, data: &str) -> i32 {
-        self.with_dom_or(-1, |_, dom| {
-            dom.new_node(NodeData::Comment {
-                contents: data.to_string(),
-            })
-            .raw() as i32
-        })
-    }
-
-    fn create_document_fragment(&self) -> i32 {
-        self.with_dom_or(-1, |_, dom| {
-            dom.new_node(NodeData::DocumentFragment).raw() as i32
-        })
     }
 
     fn set_attribute(&self, nid: i32, name: &str, value: &str, ns: &str) -> DomAttrWrite {
@@ -561,19 +204,6 @@ impl DomHost for JsDomHost {
         )
     }
 
-    fn free_subtree(&self, root: i32) -> bool {
-        self.with_nid_or(root, false, |_, dom, nid| {
-            let Some(node) = dom.get_node(nid) else {
-                return false;
-            };
-            if node.parent.is_some() || nid == dom.document() || dom.is_shadow_root(nid) {
-                return false;
-            }
-            dom.remove(nid);
-            true
-        })
-    }
-
     fn scan_append(&self, parent: i32, child: i32, batch: bool) -> DomScanPayload {
         self.bump_mutation_epoch();
         convert_scan_payload(super::dom_cmds_scan::scan_append_shared(
@@ -627,46 +257,6 @@ impl DomHost for JsDomHost {
             self.bump_mutation_epoch();
         }
         ok
-    }
-
-    fn matches_selector(&self, nid: i32, selector: &str) -> Result<bool, String> {
-        let gs = self.shared.borrow();
-        let Some(dom) = &gs.dom else {
-            return Ok(false);
-        };
-        dom.matches_selector(NodeId::new(nid.max(0) as u32), selector)
-            .map_err(|e| e.to_string())
-    }
-
-    fn query_selector(&self, root: i32, selector: &str) -> Result<i32, String> {
-        let gs = self.shared.borrow();
-        let Some(dom) = &gs.dom else {
-            return Ok(-1);
-        };
-        dom.query_selector_from(query_root(dom, root), selector)
-            .map(|opt| opt.map(|id| id.raw() as i32).unwrap_or(-1))
-            .map_err(|e| e.to_string())
-    }
-
-    fn query_selector_all(&self, root: i32, selector: &str) -> Result<Vec<i32>, String> {
-        let gs = self.shared.borrow();
-        let Some(dom) = &gs.dom else {
-            return Ok(Vec::new());
-        };
-        let ids = dom
-            .query_selector_all_from(query_root(dom, root), selector)
-            .map_err(|e| e.to_string())?;
-        Ok(ids.iter().map(|id| id.raw() as i32).collect())
-    }
-
-    fn closest_selector(&self, nid: i32, selector: &str) -> Result<i32, String> {
-        let gs = self.shared.borrow();
-        let Some(dom) = &gs.dom else {
-            return Ok(-1);
-        };
-        dom.closest_selector(NodeId::new(nid.max(0) as u32), selector)
-            .map(|opt| opt.map(|id| id.raw() as i32).unwrap_or(-1))
-            .map_err(|e| e.to_string())
     }
 
     fn computed_style_prop(&self, nid: i32, arg2: &str) -> String {
@@ -854,13 +444,6 @@ impl DomHost for JsDomHost {
         (tree_slot << 32) | (ext_len << 20) | dom_ep
     }
 
-    fn has_inline_style(&self) -> bool {
-        let gs = self.shared.borrow();
-        gs.dom
-            .as_ref()
-            .is_some_and(diting_dom::DomTree::has_inline_style)
-    }
-
     fn anim_candidate_selectors(&self) -> Option<(String, String)> {
         #[cfg(feature = "screenshot")]
         {
@@ -875,49 +458,6 @@ impl DomHost for JsDomHost {
     }
 
     // --- Typed Shadow / Tree / Subtree / Order queries (Wave 5C-1) ---
-    fn shadow_root_of(&self, nid: i32) -> i32 {
-        self.with_nid_or(nid, -1, |_, dom, id| {
-            dom.shadow_root(id).map_or(-1, |r| r.raw() as i32)
-        })
-    }
-
-    fn shadow_root_meta(&self, host_nid: i32) -> Option<DomShadowRootMeta> {
-        self.with_nid_or(host_nid, None, |_, dom, id| {
-            let root = dom.shadow_root(id)?;
-            let is_closed = matches!(
-                dom.shadow_root_info(root).map(|i| i.mode),
-                Some(ShadowRootMode::Closed)
-            );
-            let flags = dom.shadow_root_flags(root);
-            Some(DomShadowRootMeta {
-                root_nid: root.raw() as i32,
-                is_closed,
-                delegates_focus: flags.delegates_focus,
-                clonable: flags.clonable,
-                serializable: flags.serializable,
-                manual_slots: flags.manual_slots,
-            })
-        })
-    }
-
-    fn shadow_host_of(&self, nid: i32) -> i32 {
-        self.with_nid_or(nid, -1, |_, dom, id| {
-            dom.shadow_root_info(id).map_or(-1, |i| i.host.raw() as i32)
-        })
-    }
-
-    fn tree_scope_root(&self, nid: i32) -> i32 {
-        self.with_nid_or(nid, -1, |_, dom, id| {
-            dom.tree_scope_root(id).map_or(-1, |r| r.raw() as i32)
-        })
-    }
-
-    fn shadow_including_root(&self, nid: i32) -> i32 {
-        self.with_nid_or(nid, -1, |_, dom, id| {
-            dom.shadow_including_root(id).map_or(-1, |r| r.raw() as i32)
-        })
-    }
-
     fn shadow_including_elements(&self, root_nid: i32, filter: &str) -> Vec<i32> {
         self.with_dom_or(Vec::new(), |_, dom| {
             let root = if root_nid < 0 {
@@ -932,94 +472,7 @@ impl DomHost for JsDomHost {
         })
     }
 
-    fn node_root(&self, nid: i32) -> i32 {
-        self.with_nid_or(nid, nid.max(0), |_, dom, mut cur| {
-            while let Some(p) = dom.get_node(cur).and_then(|x| x.parent) {
-                cur = p;
-            }
-            cur.raw() as i32
-        })
-    }
-
-    fn compare_order(&self, a: i32, b: i32) -> i32 {
-        self.with_dom_or(0, |_, dom| {
-            let na = NodeId::new(a.max(0) as u32);
-            let nb = NodeId::new(b.max(0) as u32);
-            super::node_order::compare_node_order(dom, na, nb)
-        })
-    }
-
-    fn next_in_subtree(&self, nid: i32, root: i32) -> i32 {
-        if nid < 0 || root < 0 {
-            return -1;
-        }
-        self.with_dom_or(-1, |_, dom| {
-            dom.next_in_subtree(NodeId::new(root as u32), NodeId::new(nid as u32))
-                .map_or(-1, |id| id.raw() as i32)
-        })
-    }
-
-    fn prev_in_subtree(&self, nid: i32, root: i32) -> i32 {
-        if nid < 0 || root < 0 {
-            return -1;
-        }
-        self.with_dom_or(-1, |_, dom| {
-            dom.prev_in_subtree(NodeId::new(root as u32), NodeId::new(nid as u32))
-                .map_or(-1, |id| id.raw() as i32)
-        })
-    }
-
-    fn next_after_subtree(&self, nid: i32, root: i32) -> i32 {
-        if nid < 0 || root < 0 {
-            return -1;
-        }
-        self.with_dom_or(-1, |_, dom| {
-            dom.next_after_subtree(NodeId::new(root as u32), NodeId::new(nid as u32))
-                .map_or(-1, |id| id.raw() as i32)
-        })
-    }
-
-    fn element_children(&self, nid: i32) -> Vec<i32> {
-        self.with_nid_or(nid, Vec::new(), |_, dom, id| {
-            dom.children(id)
-                .into_iter()
-                .filter(|cid| dom.get_node(*cid).is_some_and(|n| n.is_element()))
-                .map(|cid| cid.raw() as i32)
-                .collect()
-        })
-    }
-
-    fn element_nav(&self, nid: i32, kind: i32) -> i32 {
-        let default = if matches!(kind, 0 | 3) { 0 } else { -1 };
-        self.with_nid_or(nid, default, |_, dom, id| match kind {
-            0 => dom.child_element_count(id) as i32,
-            1 => dom.first_element_child(id).map_or(-1, |n| n.raw() as i32),
-            2 => dom.last_element_child(id).map_or(-1, |n| n.raw() as i32),
-            3 => i32::from(dom.has_element_child(id)),
-            4 => dom.next_element_sibling(id).map_or(-1, |n| n.raw() as i32),
-            5 => dom.prev_element_sibling(id).map_or(-1, |n| n.raw() as i32),
-            _ => default,
-        })
-    }
-
     // --- Typed Attributes / Cloning / Template / Doctype / HTML ---
-    fn attribute_names(&self, nid: i32) -> Vec<String> {
-        self.with_node_or(nid, Vec::new(), |n| {
-            n.attrs()
-                .map(|a| {
-                    a.iter()
-                        .map(
-                            |x| match x.name.prefix.as_deref().filter(|p| !p.is_empty()) {
-                                Some(prefix) => format!("{prefix}:{}", x.name.local.as_str()),
-                                None => x.name.local.as_str().to_string(),
-                            },
-                        )
-                        .collect()
-                })
-                .unwrap_or_default()
-        })
-    }
-
     fn clone_node(&self, nid: i32, deep: bool) -> i32 {
         self.with_nid_or(nid, -1, |gs, dom, source| {
             match dom.clone_node(source, deep) {
@@ -1034,47 +487,6 @@ impl DomHost for JsDomHost {
                 }
                 None => -1,
             }
-        })
-    }
-
-    fn template_contents(&self, nid: i32) -> i32 {
-        self.with_nid_or(nid, -1, |_, dom, id| {
-            dom.template_contents(id).map_or(-1, |c| c.raw() as i32)
-        })
-    }
-
-    fn doctype_info(&self, nid: i32) -> Option<(String, String, String)> {
-        self.with_node_or(nid, None, |n| match &n.data {
-            NodeData::Doctype {
-                name,
-                public_id,
-                system_id,
-            } => Some((name.clone(), public_id.clone(), system_id.clone())),
-            _ => None,
-        })
-    }
-
-    fn inner_html(&self, nid: i32) -> String {
-        self.with_nid_or(nid, String::new(), |_, dom, id| dom.inner_html(id))
-    }
-
-    fn outer_html(&self, nid: i32) -> String {
-        self.with_nid_or(nid, String::new(), |_, dom, id| dom.outer_html(id))
-    }
-
-    fn get_html(
-        &self,
-        nid: i32,
-        serializable_shadow_roots: bool,
-        shadow_root_nids: &[i32],
-    ) -> String {
-        self.with_nid_or(nid, String::new(), |_, dom, id| {
-            let explicit: Vec<NodeId> = shadow_root_nids
-                .iter()
-                .filter(|&&n| n >= 0)
-                .map(|&n| NodeId::new(n as u32))
-                .collect();
-            dom.get_html(id, serializable_shadow_roots, &explicit)
         })
     }
 
@@ -1094,29 +506,6 @@ impl DomHost for JsDomHost {
     }
 
     // --- Typed Document metadata / Write stream / Script / State ---
-    fn create_document(&self) -> i32 {
-        self.with_dom_or(-1, |_, dom| dom.new_node(NodeData::Document).raw() as i32)
-    }
-
-    fn document_node_id(&self) -> i32 {
-        self.with_dom_or(-1, |_, dom| dom.document().raw() as i32)
-    }
-
-    fn document_element(&self) -> i32 {
-        self.with_dom_or(-1, |_, dom| {
-            for cid in dom.children(dom.document()) {
-                if let Some(n) = dom.get_node(cid) {
-                    if n.as_element()
-                        .is_some_and(|name| name.local.as_str() == "html")
-                    {
-                        return cid.raw() as i32;
-                    }
-                }
-            }
-            -1
-        })
-    }
-
     fn document_referrer(&self) -> String {
         self.shared.borrow().document.referrer()
     }
@@ -1488,13 +877,11 @@ mod tests {
         let state = std::rc::Rc::new(std::cell::RefCell::new(super::super::JsState::new()));
         let host = JsDomHost::new(state.clone());
         assert_eq!(host.stylesheet_epoch(), 0);
-        assert!(!host.has_inline_style());
 
         let dom1 = diting_dom::parse_html("<html><body><div id='a'></div></body></html>");
         state.borrow_mut().dom = Some(dom1);
         let ep1 = host.stylesheet_epoch();
         assert_ne!(ep1, 0);
-        assert!(!host.has_inline_style());
 
         // Adding an external stylesheet entry bumps stylesheet_epoch.
         state.borrow().ext_sheets.borrow_mut().insert(
@@ -1507,11 +894,11 @@ mod tests {
         // Replacing the DomTree with a fresh tree yields a distinct stylesheet_epoch.
         let dom2 =
             diting_dom::parse_html("<html><body><div style='color:blue'>hi</div></body></html>");
+        assert!(dom2.has_inline_style());
         state.borrow_mut().dom = Some(dom2);
         let ep2 = host.stylesheet_epoch();
         assert_ne!(ep2, ep1);
         assert_ne!(ep2, ep_ext);
-        assert!(host.has_inline_style());
     }
 
     #[tokio::test(flavor = "current_thread")]

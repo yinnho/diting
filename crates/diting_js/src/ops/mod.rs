@@ -48,7 +48,6 @@ mod fonts;
 pub(crate) mod http_cache;
 mod mo;
 mod named_reg;
-mod node_order;
 mod props;
 mod text_geom;
 mod webmcp;
@@ -130,8 +129,6 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         svg::op_svg_path_point(),
         dom::op_shadow_attach(),
         dom::op_ancestor_local_name(),
-        dom::op_create_processing_instruction(),
-        dom::op_create_doctype(),
         dom::op_get_live_value(),
         dom::op_get_live_checked(),
         dom::op_set_live_checked(),

@@ -53,7 +53,7 @@ webidl_cb!(pub(super) fn cb_document_ctor(scope, args) {
     }
     let global = scope.get_current_context().global(scope);
     let this = args.this();
-    let Some(nid_i) = with_dom_host_ref(scope, |h| h.create_document()) else {
+    let Some(nid_i) = crate::dom_direct::with_dom_tree_ref(scope, |h| h.create_document()) else {
         return;
     };
     crate::dom_wrapper::write_dom_fields(
@@ -398,7 +398,7 @@ webidl_cb!(pub(super) fn cb_doc_get(scope, args, mut rv) {
                 rv.set_null();
                 return;
             }
-            if let Some(nid) = with_dom_host_ref(scope, |h| h.document_element()) {
+            if let Some(nid) = crate::dom_direct::with_dom_tree_ref(scope, |h| h.document_element()) {
                 rv.set(wrap_nid_fast(scope, global, nid));
                 return;
             }
@@ -573,7 +573,7 @@ webidl_cb!(pub(super) fn cb_doc_get(scope, args, mut rv) {
             }
             let is_html = doc_content_type_str(scope, global, this) == "text/html";
             let quirks =
-                is_html && with_dom_host_ref(scope, |h| h.document_is_quirks()).unwrap_or(false);
+                is_html && crate::dom_direct::with_dom_tree_ref(scope, |h| h.document_is_quirks()).unwrap_or(false);
             rv.set(v8_str(scope, if quirks { "BackCompat" } else { "CSS1Compat" }).into());
         }
         19 => {
@@ -970,7 +970,7 @@ webidl_cb!(pub(super) fn cb_doc_query_mth(scope, args, mut rv) {
                 }
                 return;
             }
-            if let Some(found_nid) = with_dom_host_ref(scope, |h| h.get_element_by_id(&id_str)) {
+            if let Some(found_nid) = crate::dom_direct::with_dom_tree_ref(scope, |h| h.get_element_by_id(&id_str)) {
                 rv.set(wrap_nid_fast(scope, global, found_nid));
             } else {
                 rv.set_null();
@@ -1118,9 +1118,9 @@ pub(crate) fn doc_create_elem_with_str<'s>(
                 if let Some((_, true, Some(tmpl))) =
                     cached_main_doc_create_fast(scope, doc_nid, fast_tag_id)
                 {
-                    if let Some(nid_i32) =
-                        with_dom_host_ref(scope, |h| h.create_known_html_element(fast_tag_id))
-                    {
+                    if let Some(nid_i32) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+                        h.create_known_html_element(fast_tag_id)
+                    }) {
                         let brand_flags =
                             dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, fast_tag_id);
                         if let Some(el) =
@@ -1156,7 +1156,8 @@ pub(crate) fn doc_create_elem_with_str<'s>(
             (Cow::Borrowed(raw), ts, is_tpl)
         };
     let ns_str = if use_html_ns { HTML_NS } else { "" };
-    let nid_i32 = with_dom_host_ref(scope, |h| h.create_element(&tag_str, ns_str))?;
+    let nid_i32 =
+        crate::dom_direct::with_dom_tree_ref(scope, |h| h.create_element(&tag_str, ns_str))?;
     let el_v = if use_html_ns {
         wrap_new_html_elem_direct(scope, global, nid_i32, &tag_str, lv)
     } else {
@@ -1219,7 +1220,8 @@ pub(crate) fn doc_create_elem_ns_direct<'s>(
     } else {
         v8_str(scope, &lname)
     };
-    let nid_i32 = with_dom_host_ref(scope, |h| h.create_element(&name_rust, ns_str))?;
+    let nid_i32 =
+        crate::dom_direct::with_dom_tree_ref(scope, |h| h.create_element(&name_rust, ns_str))?;
     let has_prefix = pfx_opt.is_some() || name_rust.contains(':');
     let el_v = if is_html_ns {
         wrap_new_html_elem_direct_ex(scope, global, nid_i32, &lname, lnv, has_prefix)

@@ -9,7 +9,7 @@ use std::rc::Rc;
 use v8::Local;
 
 use super::{html_tag_pair, istr, HTML_TAG_FORM, HTML_TAG_SELECT, KNOWN_HTML_TAGS};
-use crate::dom_host::{with_dom_host_ref, DomHost};
+use crate::dom_direct::{with_dom_tree_ref, DirectDom};
 
 /// Dense vector cap (`1 << 20` = 1,048,576 slots). Nodes beyond this slot index
 /// or with negative nids fall back to `overflow: HashMap<i32, WrapperSlot>`.
@@ -361,7 +361,7 @@ impl DomWrapperTable {
         }
     }
 
-    pub(crate) fn has_live_in_subtree(&mut self, host: &dyn DomHost, root: i32) -> bool {
+    pub(crate) fn has_live_in_subtree(&mut self, dom: DirectDom<'_>, root: i32) -> bool {
         let mut stack = vec![root];
         let mut seen = HashSet::new();
         while let Some(n) = stack.pop() {
@@ -371,13 +371,13 @@ impl DomWrapperTable {
             if self.is_live(n) {
                 return true;
             }
-            let mut c = host.first_child(n);
+            let mut c = dom.first_child(n);
             while c >= 0 {
                 if c == n {
                     break;
                 }
                 stack.push(c);
-                c = host.next_sibling(c);
+                c = dom.next_sibling(c);
             }
         }
         false
@@ -919,18 +919,18 @@ pub(crate) fn wrapper_birth(
     if should_drain {
         drain_pending_gc(scope);
     }
-    let ancestor_is_weak = with_dom_host_ref(scope, |host| {
-        if host.is_connected(nid) {
+    let ancestor_is_weak = with_dom_tree_ref(scope, |dom| {
+        if dom.is_connected(nid) {
             return false;
         }
         let tbl = table.borrow();
-        let mut cur = host.parent_node(nid);
+        let mut cur = dom.parent_node(nid);
         let mut hops = 0usize;
         while cur >= 0 && hops < 256 {
             if tbl.is_weak(cur) {
                 return true;
             }
-            cur = host.parent_node(cur);
+            cur = dom.parent_node(cur);
             hops += 1;
         }
         false
@@ -1010,9 +1010,10 @@ pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealm
     if pending.is_empty() {
         return;
     }
-    let Some(host) = state.dom_host.borrow().clone() else {
+    let Some(dom_tree) = state.dom_tree.borrow().clone() else {
         return;
     };
+    let dom = DirectDom(&dom_tree);
     let mut checked_roots: HashSet<i32> = HashSet::new();
     for nid in pending {
         if nid < 0 {
@@ -1023,7 +1024,7 @@ pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealm
         }
         let mut root = nid;
         for _ in 0..100_000 {
-            let p = host.parent_node(root);
+            let p = dom.parent_node(root);
             if p < 0 {
                 break;
             }
@@ -1032,15 +1033,15 @@ pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealm
         if !checked_roots.insert(root) {
             continue;
         }
-        if host.is_connected(root) {
+        if dom.is_connected(root) {
             continue;
         }
         let any_live = state
             .dom_wrappers
             .borrow_mut()
-            .has_live_in_subtree(host.as_ref(), root);
+            .has_live_in_subtree(dom, root);
         if !any_live {
-            let _ = host.free_subtree(root);
+            let _ = dom.free_subtree(root);
         }
     }
 }

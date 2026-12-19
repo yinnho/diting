@@ -91,7 +91,7 @@ pub(super) fn host_or_op_is_connected(
     nid: Local<'_, v8::Value>,
 ) -> Option<bool> {
     let nid_i = nid.int32_value(scope)?;
-    crate::dom_host::with_dom_host_ref(scope, |h| h.is_connected(nid_i))
+    crate::dom_direct::with_dom_tree_ref(scope, |h| h.is_connected(nid_i))
 }
 
 /// Allocate a normal (non-internalized) V8 string for arbitrary DOM text or
@@ -173,7 +173,7 @@ pub(crate) fn elem_tag_name_v8_fast<'s>(
             }
             if fstate == Some(FOREIGN_DOC_DETACHED) {
                 if let Some(nid) = nid_i32(scope, this) {
-                    if crate::dom_host::with_dom_host_ref(scope, |h| h.is_connected(nid))
+                    if crate::dom_direct::with_dom_tree_ref(scope, |h| h.is_connected(nid))
                         == Some(true)
                     {
                         let doc_is_html = main_doc_is_html_fast(scope, global);
@@ -219,35 +219,37 @@ pub(crate) fn elem_tag_name_fast(
             None
         };
         if let Some(doc_is_html) = doc_is_html {
-            return crate::dom_host::with_dom_host_ref(scope, |h| {
+            return crate::dom_direct::with_dom_tree_ref(scope, |h| {
                 h.tag_name_for_doc(nid, doc_is_html)
             });
         }
         // Check DomHost is active before touching `global.document`.
         crate::dom_host::with_dom_host_ref(scope, |_| ())?;
         let doc_is_html = main_doc_is_html_fast(scope, global);
-        return crate::dom_host::with_dom_host_ref(scope, |h| h.tag_name_for_doc(nid, doc_is_html));
+        return crate::dom_direct::with_dom_tree_ref(scope, |h| {
+            h.tag_name_for_doc(nid, doc_is_html)
+        });
     }
     if fstate == Some(FOREIGN_DOC_DETACHED) {
         if let Some((_, mh)) = crate::dom_wrapper::cached_realm_doc_flags(scope) {
             if mh >= 0 {
                 let main_html = mh != 0;
-                let direct = crate::dom_host::with_dom_host_ref(scope, |h| {
+                let direct = crate::dom_direct::with_dom_tree_ref(scope, |h| {
                     h.is_connected(nid)
                         .then(|| h.tag_name_for_doc(nid, main_html))
                 })?;
                 if let Some(tag) = direct {
                     return Some(tag);
                 }
-            } else if crate::dom_host::with_dom_host_ref(scope, |h| h.is_connected(nid))? {
+            } else if crate::dom_direct::with_dom_tree_ref(scope, |h| h.is_connected(nid))? {
                 let doc_is_html = main_doc_is_html_fast(scope, global);
-                return crate::dom_host::with_dom_host_ref(scope, |h| {
+                return crate::dom_direct::with_dom_tree_ref(scope, |h| {
                     h.tag_name_for_doc(nid, doc_is_html)
                 });
             }
-        } else if crate::dom_host::with_dom_host_ref(scope, |h| h.is_connected(nid))? {
+        } else if crate::dom_direct::with_dom_tree_ref(scope, |h| h.is_connected(nid))? {
             let doc_is_html = main_doc_is_html_fast(scope, global);
-            return crate::dom_host::with_dom_host_ref(scope, |h| {
+            return crate::dom_direct::with_dom_tree_ref(scope, |h| {
                 h.tag_name_for_doc(nid, doc_is_html)
             });
         }
@@ -258,7 +260,7 @@ pub(crate) fn elem_tag_name_fast(
         Some(od) => super::super::live_collections::is_html_document(scope, od),
         None => main_doc_is_html_fast(scope, global),
     };
-    crate::dom_host::with_dom_host_ref(scope, |h| h.tag_name_for_doc(nid, doc_is_html))
+    crate::dom_direct::with_dom_tree_ref(scope, |h| h.tag_name_for_doc(nid, doc_is_html))
 }
 
 #[inline]
@@ -274,7 +276,7 @@ pub(super) fn host_or_prop_node_type(
     }
     if let Some(nid) = nid_i32(scope, this).filter(|&n| n >= 0) {
         if let Some(nt) =
-            crate::dom_host::with_dom_host_ref(scope, |h| h.node_type(nid)).filter(|&nt| nt != 0)
+            crate::dom_direct::with_dom_tree_ref(scope, |h| h.node_type(nid)).filter(|&nt| nt != 0)
         {
             return nt;
         }
@@ -400,7 +402,7 @@ pub(super) fn resolve_foreign_owner_doc<'s>(
     if start_nid.is_number() && !has_own_prop_bytes(scope, start, b"_isIframeDocRoot") {
         if let Some(start_i) = start_nid.int32_value(scope) {
             if let Some(mut pn) =
-                crate::dom_host::with_dom_host_ref(scope, |h| h.parent_node(start_i))
+                crate::dom_direct::with_dom_tree_ref(scope, |h| h.parent_node(start_i))
             {
                 if pn < 0 {
                     return None;
@@ -418,7 +420,7 @@ pub(super) fn resolve_foreign_owner_doc<'s>(
                         }
                     }
                     let Some(next_pn) =
-                        crate::dom_host::with_dom_host_ref(scope, |h| h.parent_node(pn))
+                        crate::dom_direct::with_dom_tree_ref(scope, |h| h.parent_node(pn))
                     else {
                         break;
                     };
@@ -516,7 +518,7 @@ pub(super) fn node_type_get_impl(
         }
     }
     let nt = nid_i32(scope, this)
-        .and_then(|nid_i| crate::dom_host::with_dom_host_ref(scope, |h| h.node_type(nid_i)))
+        .and_then(|nid_i| crate::dom_direct::with_dom_tree_ref(scope, |h| h.node_type(nid_i)))
         .unwrap_or(0);
     rv.set_int32(nt);
 }
@@ -563,7 +565,7 @@ pub(super) fn node_name_get_impl_lazy(
         }
     }
     if let Some(nid) = nid_i32(scope, this) {
-        if let Some(res) = crate::dom_host::with_dom_host_ref(scope, |h| {
+        if let Some(res) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
             if h.node_type(nid) == 1 {
                 None
             } else {
@@ -632,7 +634,7 @@ pub(super) fn node_is_connected_get_impl(
         return;
     }
     if let Some(nid_i) = nid.int32_value(scope) {
-        if let Some((connected, top_is_frag)) = crate::dom_host::with_dom_host_ref(scope, |h| {
+        if let Some((connected, top_is_frag)) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
             if h.is_connected(nid_i) {
                 return (true, false);
             }
@@ -680,7 +682,8 @@ pub(super) fn node_text_content_get_impl_lazy(
         }
         if nt != 0 {
             if let Some(nid) = nid_i32(scope, this).filter(|&n| n >= 0) {
-                if let Some(s) = crate::dom_host::with_dom_host_ref(scope, |h| h.text_content(nid))
+                if let Some(s) =
+                    crate::dom_direct::with_dom_tree_ref(scope, |h| h.text_content(nid))
                 {
                     rv.set(v8_text_str(scope, &s).into());
                     return;
@@ -689,7 +692,7 @@ pub(super) fn node_text_content_get_impl_lazy(
         }
     }
     if let Some(nid) = nid_i32(scope, this).filter(|&n| n >= 0) {
-        if let Some(res) = crate::dom_host::with_dom_host_ref(scope, |h| {
+        if let Some(res) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
             let nt = h.node_type(nid);
             if nt == 0 {
                 None
@@ -743,7 +746,7 @@ pub(super) fn node_value_get_impl_lazy(
         }
     }
     if let Some(nid) = nid_i32(scope, this).filter(|&n| n >= 0) {
-        if let Some(res) = crate::dom_host::with_dom_host_ref(scope, |h| {
+        if let Some(res) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
             let nt = h.node_type(nid);
             if nt == 0 {
                 None
@@ -809,7 +812,7 @@ pub(super) fn node_parent_node_get_elem_fast(
         node_parent_node_get_impl_lazy(scope, this, rv);
         return;
     }
-    if let Some(p) = crate::dom_host::with_dom_host_ref(scope, |h| h.parent_node(nid_i)) {
+    if let Some(p) = crate::dom_direct::with_dom_tree_ref(scope, |h| h.parent_node(nid_i)) {
         if p >= 0 {
             rv.set(wrap_node_lazy(scope, p));
         } else {
@@ -852,7 +855,7 @@ pub(super) fn node_parent_node_get_impl_lazy(
         }
     }
     if let Some(nid_i) = nid_i32(scope, this) {
-        if let Some(p) = crate::dom_host::with_dom_host_ref(scope, |h| h.parent_node(nid_i)) {
+        if let Some(p) = crate::dom_direct::with_dom_tree_ref(scope, |h| h.parent_node(nid_i)) {
             if p >= 0 {
                 rv.set(wrap_node_lazy(scope, p));
             } else {
@@ -892,7 +895,7 @@ pub(super) fn node_parent_elem_get_impl_lazy(
     };
     if !maybe_iframe_root {
         if let Some(nid) = nid_i32(scope, this) {
-            if let Some(p) = crate::dom_host::with_dom_host_ref(scope, |h| {
+            if let Some(p) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
                 let p = h.parent_node(nid);
                 if p >= 0 && h.node_type(p) == 1 {
                     p
@@ -950,7 +953,7 @@ pub(super) fn node_rel_get_impl_nid(
     mode: i32,
     rv: &mut ReturnValue<v8::Value>,
 ) {
-    if let Some(rn) = crate::dom_host::with_dom_host_ref(scope, |h| match mode {
+    if let Some(rn) = crate::dom_direct::with_dom_tree_ref(scope, |h| match mode {
         0 => h.first_child(nid_i),
         1 => h.last_child(nid_i),
         2 => h.next_sibling(nid_i),
@@ -1000,8 +1003,8 @@ pub(super) fn node_has_child_nodes_impl(
     rv: &mut ReturnValue<v8::Value>,
 ) {
     if let Some(nid) = nid_i32(scope, this).filter(|&n| n >= 0) {
-        let ok =
-            crate::dom_host::with_dom_host_ref(scope, |h| h.first_child(nid) >= 0).unwrap_or(false);
+        let ok = crate::dom_direct::with_dom_tree_ref(scope, |h| h.first_child(nid) >= 0)
+            .unwrap_or(false);
         rv.set_bool(ok);
         return;
     }

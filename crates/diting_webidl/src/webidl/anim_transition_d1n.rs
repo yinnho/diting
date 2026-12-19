@@ -665,7 +665,9 @@ pub(super) fn animation_css_gate(
 ) -> bool {
     let epoch = mutation_epoch(scope, global);
     if let Some((sheet_ep, has_inline)) =
-        with_dom_host(scope, |h| (h.stylesheet_epoch(), h.has_inline_style()))
+        crate::dom_direct::with_dom_tree_and_host(scope, |d, h| {
+            (h.stylesheet_epoch(), d.has_inline_style())
+        })
     {
         let possible = if has_inline {
             true
@@ -823,7 +825,7 @@ pub(super) fn doc_has_inline_style(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> bool {
-    if let Some(has) = with_dom_host(scope, |h| h.has_inline_style()) {
+    if let Some(has) = crate::dom_direct::with_dom_tree(scope, |h| h.has_inline_style()) {
         return has;
     }
     v8::tc_scope!(let tc, scope);
@@ -1044,7 +1046,7 @@ pub(super) fn anim_cannot_animate(
     let Some(sel) = anim_candidate_selector(scope, global, state, trans) else {
         return false;
     };
-    if with_dom_host(scope, |h| h.has_inline_style()).unwrap_or(true) {
+    if crate::dom_direct::with_dom_tree(scope, |h| h.has_inline_style()).unwrap_or(true) {
         let sk = v8_str(scope, "style");
         if let Some(inline) = call_method(scope, el, "getAttribute", &[sk.into()])
             .filter(|v| !v.is_null_or_undefined())

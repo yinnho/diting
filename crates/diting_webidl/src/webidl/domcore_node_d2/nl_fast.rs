@@ -146,7 +146,7 @@ unsafe fn fast_nl_node_type_get_slow(
             }
         }
         return nid_i32(scope, recv)
-            .and_then(|nid_i| crate::dom_host::with_dom_host_ref(scope, |h| h.node_type(nid_i)))
+            .and_then(|nid_i| crate::dom_direct::with_dom_tree_ref(scope, |h| h.node_type(nid_i)))
             .unwrap_or(0);
     }
     if let Some(gf) = super::super::v8_util::as_fn(entry) {
@@ -201,25 +201,27 @@ unsafe fn fast_nl_is_connected_get_slow(
             return false;
         }
         if let Some(nid_i) = nid.int32_value(scope) {
-            if let Some((connected, top_is_frag)) = crate::dom_host::with_dom_host_ref(scope, |h| {
-                if h.is_connected(nid_i) {
-                    return (true, false);
-                }
-                let mut cur = nid_i;
-                let mut top_type = h.node_type(cur);
-                for _ in 0..256 {
-                    if top_type == 9 {
+            if let Some((connected, top_is_frag)) =
+                crate::dom_direct::with_dom_tree_ref(scope, |h| {
+                    if h.is_connected(nid_i) {
                         return (true, false);
                     }
-                    let next = h.parent_node(cur);
-                    if next < 0 {
-                        break;
+                    let mut cur = nid_i;
+                    let mut top_type = h.node_type(cur);
+                    for _ in 0..256 {
+                        if top_type == 9 {
+                            return (true, false);
+                        }
+                        let next = h.parent_node(cur);
+                        if next < 0 {
+                            break;
+                        }
+                        cur = next;
+                        top_type = h.node_type(cur);
                     }
-                    cur = next;
-                    top_type = h.node_type(cur);
-                }
-                (false, top_type == 11)
-            }) {
+                    (false, top_type == 11)
+                })
+            {
                 return connected
                     || ((top_is_frag
                         || foreign_doc_state(scope, global) != Some(FOREIGN_DOC_NONE))
@@ -245,7 +247,7 @@ unsafe extern "C" fn fast_nl_is_connected_get(
         if (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
             let addr = unsafe { (&*options).isolate_unchecked() as *const v8::Isolate as usize };
             if crate::dom_wrapper::foreign_doc_state_by_addr(addr) == Some(0) {
-                if let Some(res) = crate::dom_host::with_dom_host_by_addr(addr, |h| {
+                if let Some(res) = crate::dom_direct::with_dom_tree_by_addr(addr, |h| {
                     if h.is_connected(nid) {
                         Some(true)
                     } else if h.parent_node(nid) < 0 {
@@ -345,8 +347,8 @@ pub(crate) unsafe extern "C" fn cb_nl_next_sibling_get(info: *const v8::Function
     if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) {
         if (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
             let addr = (&*scope as &v8::Isolate) as *const v8::Isolate as usize;
-            let rn = crate::dom_host::with_dom_host_by_addr(addr, |h| h.next_sibling(nid))
-                .or_else(|| crate::dom_host::with_dom_host_ref(scope, |h| h.next_sibling(nid)))
+            let rn = crate::dom_direct::with_dom_tree_by_addr(addr, |h| h.next_sibling(nid))
+                .or_else(|| crate::dom_direct::with_dom_tree_ref(scope, |h| h.next_sibling(nid)))
                 .unwrap_or(-1);
             if rn < 0 {
                 rv.set_null();
@@ -419,7 +421,7 @@ pub(crate) unsafe extern "C" fn cb_nl_is_connected_get(info: *const v8::Function
                 Some((0, _))
             )
         {
-            if let Some(res) = crate::dom_host::with_dom_host_ref(scope, |h| {
+            if let Some(res) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
                 if h.is_connected(nid) {
                     Some(true)
                 } else if h.parent_node(nid) < 0 {
@@ -447,7 +449,7 @@ pub(crate) unsafe extern "C" fn cb_nl_text_content_get(info: *const v8::Function
     let this = args.this();
     if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) {
         if (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 && nid >= 0 {
-            if let Some(s) = crate::dom_host::with_dom_host_ref(scope, |h| h.text_content(nid)) {
+            if let Some(s) = crate::dom_direct::with_dom_tree_ref(scope, |h| h.text_content(nid)) {
                 rv.set(v8_text_str(scope, &s).into());
                 return;
             }

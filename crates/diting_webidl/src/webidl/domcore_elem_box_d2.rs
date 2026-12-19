@@ -77,7 +77,7 @@ pub(super) fn is_viewport_root(
     el: Local<'_, v8::Object>,
 ) -> bool {
     if let Some(nid) = nid_i32(scope, el) {
-        if let Some(is_candidate) = crate::dom_host::with_dom_host(scope, |h| {
+        if let Some(is_candidate) = crate::dom_direct::with_dom_tree(scope, |h| {
             let tag = h.raw_tag_name(nid);
             tag.eq_ignore_ascii_case("html") || tag.eq_ignore_ascii_case("body")
         }) {

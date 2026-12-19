@@ -224,56 +224,21 @@ pub struct DomMoBatch {
     pub records: Vec<DomMoRecord>,
 }
 
-/// Direct Rust-side DOM & layout host installed on each browser realm.
+/// Direct Rust-side stateful DOM, layout, style, Custom Elements, and
+/// MutationObserver host installed on each browser realm.
+///
+/// Pure `DomTree` reads, traversals, node allocations, selector queries, and
+/// HTML serialization bypass this trait completely via [`crate::dom_direct`].
 pub trait DomHost {
-    // --- Pure integer / bool tree & state queries ---
-    fn node_type(&self, nid: i32) -> i32;
-    fn parent_node(&self, nid: i32) -> i32;
-    fn first_child(&self, nid: i32) -> i32;
-    fn last_child(&self, nid: i32) -> i32;
-    fn next_sibling(&self, nid: i32) -> i32;
-    fn prev_sibling(&self, nid: i32) -> i32;
-    fn is_connected(&self, nid: i32) -> bool;
-    fn child_count(&self, nid: i32) -> i32;
-    fn child_nids(&self, nid: i32) -> Vec<i32>;
+    // --- Stateful scroll, mutation-epoch & MO guard ---
     fn scroll_x(&self, nid: i32, is_root: bool) -> f64;
     fn scroll_y(&self, nid: i32, is_root: bool) -> f64;
     fn mutation_epoch(&self) -> u64;
     fn bump_mutation_epoch(&self);
-    fn dom_mutation_epoch(&self) -> u64;
     fn has_mutation_observers(&self) -> bool;
-    fn probe_pre_insert(&self, parent: i32, node: i32) -> Option<(bool, u8)>;
-
-    // --- Tag, namespace, attribute, text & lookup reads ---
-    fn raw_tag_name(&self, nid: i32) -> String;
-    fn node_name(&self, nid: i32) -> String;
-    fn namespace_uri(&self, nid: i32) -> Option<String>;
-    fn tag_name_for_doc(&self, nid: i32, doc_is_html: bool) -> String;
-    fn wrap_meta(&self, nid: i32) -> DomWrapMeta;
-    fn get_attribute(&self, nid: i32, name: &str) -> Option<String>;
-    fn has_attribute(&self, nid: i32, name: &str) -> bool {
-        self.get_attribute(nid, name).is_some()
-    }
-    fn attributes_info(&self, nid: i32) -> Vec<DomAttrRow>;
-    fn attribute_count(&self, nid: i32) -> usize;
-    fn attribute_at(&self, nid: i32, idx: usize) -> Option<DomAttrRow>;
-    fn attribute_by_qname(&self, nid: i32, qname: &str) -> Option<DomAttrRow>;
-    fn text_content(&self, nid: i32) -> String;
-    fn get_element_by_id(&self, id: &str) -> i32;
     fn document_url(&self) -> String;
-    fn document_is_quirks(&self) -> bool;
 
-    // --- Creations & mutations ---
-    fn create_element(&self, name: &str, ns: &str) -> i32;
-    fn create_known_html_element(&self, tag_id: u8) -> i32 {
-        match crate::dom_wrapper::html_tag_pair(tag_id) {
-            Some((lower, _)) => self.create_element(lower, "http://www.w3.org/1999/xhtml"),
-            None => -1,
-        }
-    }
-    fn create_text_node(&self, data: &str) -> i32;
-    fn create_comment_node(&self, data: &str) -> i32;
-    fn create_document_fragment(&self) -> i32;
+    // --- Stateful mutations (layout/MO/CE/named invalidation) ---
     fn set_attribute(&self, nid: i32, name: &str, value: &str, ns: &str) -> DomAttrWrite;
     fn remove_attribute(&self, nid: i32, name: &str, has_ns: bool, ns: &str) -> DomAttrWrite;
     fn set_text_content(&self, nid: i32, text: &str) -> bool;
@@ -291,19 +256,12 @@ pub trait DomHost {
     }
     fn dom_raw(&self, cmd: &str, arg1: &str, arg2: &str) -> String;
 
-    // --- Wrapper GC & direct tree-mutation scans ---
-    fn free_subtree(&self, root: i32) -> bool;
+    // --- Direct tree-mutation scans ---
     fn scan_append(&self, parent: i32, child: i32, batch: bool) -> DomScanPayload;
     fn scan_insert_before(&self, new_node: i32, ref_node: i32, batch: bool) -> DomScanPayload;
     fn scan_remove(&self, child: i32, expected_parent: i32, batch: bool) -> Option<DomScanPayload>;
     fn scan_subtree(&self, nid: i32) -> DomScanPayload;
     fn append_fragment_bulk(&self, parent: i32, frag: i32) -> Option<DomBulkInsertResult>;
-
-    // --- Selectors ---
-    fn matches_selector(&self, nid: i32, selector: &str) -> Result<bool, String>;
-    fn query_selector(&self, root: i32, selector: &str) -> Result<i32, String>;
-    fn query_selector_all(&self, root: i32, selector: &str) -> Result<Vec<i32>, String>;
-    fn closest_selector(&self, nid: i32, selector: &str) -> Result<i32, String>;
 
     // --- Style & geometry fast paths (zero JSON) ---
     fn computed_style_prop(&self, nid: i32, arg2: &str) -> String;
@@ -317,46 +275,15 @@ pub trait DomHost {
     fn css_zoom(&self, nid: i32) -> f64;
     fn observer_geom_stamp(&self) -> String;
     fn stylesheet_epoch(&self) -> u64;
-    fn has_inline_style(&self) -> bool;
     fn anim_candidate_selectors(&self) -> Option<(String, String)>;
     fn append_child_detached_fast(&self, _parent: i32, _child: i32, _allow_reparent: bool) -> bool {
         false
     }
 
-    // --- Typed Shadow / Tree / Subtree / Order queries (Wave 5C-1) ---
-    fn shadow_root_of(&self, nid: i32) -> i32;
-    fn shadow_root_meta(&self, host_nid: i32) -> Option<DomShadowRootMeta>;
-    fn shadow_host_of(&self, nid: i32) -> i32;
-    fn tree_scope_root(&self, nid: i32) -> i32;
-    fn shadow_including_root(&self, nid: i32) -> i32;
+    // --- Stateful shadow/clone/HTML write/document metadata ---
     fn shadow_including_elements(&self, root_nid: i32, filter: &str) -> Vec<i32>;
-    fn node_root(&self, nid: i32) -> i32;
-    fn compare_order(&self, a: i32, b: i32) -> i32;
-    fn next_in_subtree(&self, nid: i32, root: i32) -> i32;
-    fn prev_in_subtree(&self, nid: i32, root: i32) -> i32;
-    fn next_after_subtree(&self, nid: i32, root: i32) -> i32;
-    fn element_children(&self, nid: i32) -> Vec<i32>;
-    fn element_nav(&self, nid: i32, kind: i32) -> i32;
-
-    // --- Typed Attributes / Cloning / Template / Doctype / HTML ---
-    fn attribute_names(&self, nid: i32) -> Vec<String>;
     fn clone_node(&self, nid: i32, deep: bool) -> i32;
-    fn template_contents(&self, nid: i32) -> i32;
-    fn doctype_info(&self, nid: i32) -> Option<(String, String, String)>;
-    fn inner_html(&self, nid: i32) -> String;
-    fn outer_html(&self, nid: i32) -> String;
-    fn get_html(
-        &self,
-        nid: i32,
-        serializable_shadow_roots: bool,
-        shadow_root_nids: &[i32],
-    ) -> String;
     fn set_inner_html(&self, nid: i32, html: &str, allow_dsd: bool) -> DomHtmlWrite;
-
-    // --- Typed Document metadata / Write stream / Script / State ---
-    fn create_document(&self) -> i32;
-    fn document_node_id(&self) -> i32;
-    fn document_element(&self) -> i32;
     fn document_referrer(&self) -> String;
     fn document_base_url(&self) -> String;
     fn document_encoding(&self) -> String;
@@ -373,7 +300,7 @@ pub trait DomHost {
     fn named_prime(&self) -> (Vec<String>, Vec<String>);
     fn named_resolve_batch(&self, names: &[String]) -> Vec<DomNamedBatchItem>;
 
-    // --- Typed Live / Popover / Focus / Selection state ---
+    // --- Typed Live / Popover / Focus state ---
     fn set_live_value(&self, nid: i32, value: &str);
     fn set_popover_open(&self, nid: i32, open: bool);
     fn focus_state(&self) -> (i32, bool, bool);

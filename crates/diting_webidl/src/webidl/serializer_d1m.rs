@@ -113,7 +113,7 @@ webidl_cb!(fn cb_xml_build_tree(scope, args, mut rv) {
                 return;
             };
             let Some(nid_i) =
-                crate::dom_host::with_dom_host_ref(tc, |h| h.create_text_node(&s[i + 9..i + 9 + e]))
+                crate::dom_direct::with_dom_tree_ref(tc, |h| h.create_text_node(&s[i + 9..i + 9 + e]))
             else {
                 rv.set_null();
                 return;
@@ -146,7 +146,7 @@ webidl_cb!(fn cb_xml_build_tree(scope, args, mut rv) {
             };
             if let (Some(&parent), false) = (stack.last(), target.is_empty()) {
                 if let Some(pid_i) =
-                    crate::dom_host::with_dom_host_ref(tc, |h| h.create_text_node(pi_data))
+                    crate::dom_direct::with_dom_tree_ref(tc, |h| h.create_text_node(pi_data))
                 {
                     let tv = v8_str(tc, target);
                     if let Some(pin) =
@@ -275,7 +275,7 @@ webidl_cb!(fn cb_xml_build_tree(scope, args, mut rv) {
             let ns = ns_scope.ns_for(qname);
             let nsv = v8_str(tc, &ns);
             let Some(nid_i) =
-                crate::dom_host::with_dom_host_ref(tc, |h| h.create_element(qname, &ns))
+                crate::dom_direct::with_dom_tree_ref(tc, |h| h.create_element(qname, &ns))
             else {
                 rv.set_null();
                 return;

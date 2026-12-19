@@ -662,7 +662,7 @@ webidl_cb!(pub(crate) fn cb_dom_nid_ctor(scope, args) {
             };
             s.to_rust_cow_lossy(scope, &mut buf)
         };
-        let Some(nid_i) = crate::dom_host::with_dom_host_ref(scope, |h| {
+        let Some(nid_i) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
             if nm == "Text" {
                 h.create_text_node(&data_cow)
             } else {
@@ -1014,7 +1014,7 @@ pub(crate) fn node_text_content_set_impl(
         None => nid_val(scope, this),
     };
     let old_nids = nid_i
-        .and_then(|i| crate::dom_host::with_dom_host_ref(scope, |h| h.child_nids(i)))
+        .and_then(|i| crate::dom_direct::with_dom_tree_ref(scope, |h| h.child_nids(i)))
         .unwrap_or_default();
     let old_children = v8::Array::new(scope, old_nids.len() as i32);
     let bt = v8::Boolean::new(scope, true);
@@ -1034,7 +1034,7 @@ pub(crate) fn node_text_content_set_impl(
         let s_cow = sv.to_rust_cow_lossy(scope, &mut s_buf);
         if !s_cow.is_empty() {
             if let Some(id) =
-                crate::dom_host::with_dom_host_ref(scope, |h| h.create_text_node(&s_cow))
+                crate::dom_direct::with_dom_tree_ref(scope, |h| h.create_text_node(&s_cow))
             {
                 let tn: Local<v8::Value> = v8::Integer::new(scope, id).into();
                 let _ = call_global(scope, global, "_scanAppend", &[nid, tn, bt.into()]);

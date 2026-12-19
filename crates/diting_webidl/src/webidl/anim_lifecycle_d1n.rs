@@ -759,12 +759,12 @@ pub(super) fn animation_check_in(
         if !solo {
             if let Some(rnid_i) = get_prop(tc, root, "_nid").and_then(|v| v.int32_value(tc)) {
                 let has_elem_child =
-                    crate::dom_host::with_dom_host_ref(tc, |h| h.element_nav(rnid_i, 3))
+                    crate::dom_direct::with_dom_tree_ref(tc, |h| h.element_nav(rnid_i, 3))
                         .unwrap_or(1)
                         != 0;
                 if has_elem_child {
                     for sel in ["[class]", "[style]"] {
-                        if let Some(Ok(ids)) = crate::dom_host::with_dom_host_ref(tc, |h| {
+                        if let Some(Ok(ids)) = crate::dom_direct::with_dom_tree_ref(tc, |h| {
                             h.query_selector_all(rnid_i, sel)
                         }) {
                             for id in ids {

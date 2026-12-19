@@ -200,3 +200,13 @@ pub fn set_dom_tree(vm: &mut Vm, dom: Option<diting_dom::DomTree>) {
     let st = attach_realm_state(vm);
     st.set_dom_tree(dom);
 }
+
+/// Update the live [`diting_dom::DomTree`] on an already-attached `vm` using
+/// shared `&Vm` access (used by `JsRuntime::set_dom` / `take_dom`).
+pub fn set_dom_tree_ref(vm: &Vm, dom: Option<diting_dom::DomTree>) {
+    if let Some(att) = vm.realm_attachment() {
+        if let Some(st) = downcast_rc(att) {
+            st.set_dom_tree(dom);
+        }
+    }
+}

@@ -112,7 +112,7 @@ pub(crate) fn live_children_of<'s>(
     };
     let has_js_root = is_doc && get_prop(scope, owner, "_root").is_some_and(|v| !v.is_undefined());
     if let Some(nid_i) = nid_i_opt.filter(|_| !has_js_root) {
-        if let Some(ids) = with_dom_host_ref(scope, |h| h.child_nids(nid_i)) {
+        if let Some(ids) = crate::dom_direct::with_dom_tree_ref(scope, |h| h.child_nids(nid_i)) {
             out.reserve(ids.len());
             for cid in ids {
                 if cid < 0 {
@@ -230,7 +230,7 @@ pub(crate) fn live_cache_stamp(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<(f64, f64, i32)> {
-    let dom_ep = with_dom_host_ref(scope, |h| h.dom_mutation_epoch())? as f64;
+    let dom_ep = crate::dom_direct::with_dom_tree_ref(scope, |h| h.dom_mutation_epoch())? as f64;
     let js_ep = super::bootstrap_d2::current_mutation_epoch(scope, global);
     let ceil = prop_i32(scope, global, "__parserScriptCeiling").unwrap_or(-1);
     Some((dom_ep, js_ep, ceil))
@@ -427,7 +427,7 @@ fn native_child_nodes_len_fast(
     {
         return None;
     }
-    with_dom_host_ref(scope, |h| h.child_count(nid).max(0) as u32)
+    crate::dom_direct::with_dom_tree_ref(scope, |h| h.child_count(nid).max(0) as u32)
 }
 
 fn nl_native_alloc_cb(
@@ -671,7 +671,9 @@ pub(crate) fn live_nodelist_len(
     this: Local<'_, v8::Object>,
 ) -> Option<u32> {
     if let Some(nid) = native_child_nodes_owner_nid_fast(this) {
-        if let Some(len) = with_dom_host_ref(scope, |h| h.child_count(nid).max(0) as u32) {
+        if let Some(len) =
+            crate::dom_direct::with_dom_tree_ref(scope, |h| h.child_count(nid).max(0) as u32)
+        {
             return Some(len);
         }
     }
@@ -1024,9 +1026,9 @@ pub(crate) fn collect_descendant_elements_sel<'s>(
         && get_prop(scope, root, "_root").is_some_and(|v| !v.is_undefined());
     if let Some(root_nid) = nid.is_number().then(|| nid.int32_value(scope)).flatten() {
         if !has_js_root {
-            if let Some(Ok(ids)) =
-                with_dom_host_ref(scope, |h| h.query_selector_all(root_nid, selector))
-            {
+            if let Some(Ok(ids)) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+                h.query_selector_all(root_nid, selector)
+            }) {
                 let filter = super::domcore_elem_query_d2::parser_script_filter(scope, global);
                 for id in ids {
                     if scope.is_execution_terminating() {
@@ -1220,7 +1222,7 @@ fn eval_live_spec_uncached<'s>(
             let nid = nid_val(scope, owner);
             if let Some(nid_i) = nid.is_number().then(|| nid.int32_value(scope)).flatten() {
                 if let Some(ids) =
-                    crate::dom_host::with_dom_host_ref(scope, |h| h.element_children(nid_i))
+                    crate::dom_direct::with_dom_tree_ref(scope, |h| h.element_children(nid_i))
                 {
                     for id in ids {
                         let id_v: Local<v8::Value> = v8::Integer::new(scope, id).into();

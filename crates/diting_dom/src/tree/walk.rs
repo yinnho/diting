@@ -368,3 +368,75 @@ impl Iterator for DescendantsIter<'_> {
         Some(node)
     }
 }
+
+impl DomTree {
+    /// 0-based index of `n` among its parent's children (single `RefCell` borrow).
+    pub fn child_index(&self, n: NodeId) -> usize {
+        let view = self.read_view();
+        let cap = view.node_slot_count();
+        let mut i = 0usize;
+        let mut cur = view.get(n).and_then(|x| x.prev_sibling);
+        while let Some(p) = cur {
+            i += 1;
+            if i > cap {
+                break;
+            }
+            cur = view.get(p).and_then(|x| x.prev_sibling);
+        }
+        i
+    }
+
+    /// Preorder (document) order comparison of two nodes: `-1` before, `1` after, `0` same.
+    pub fn compare_node_order(&self, a: NodeId, b: NodeId) -> i32 {
+        if a == b {
+            return 0;
+        }
+        let view = self.read_view();
+        let cap = view.node_slot_count();
+        let ancestors = |start: NodeId| {
+            let mut v = vec![start];
+            let mut cur = start;
+            while let Some(p) = view.get(cur).and_then(|x| x.parent) {
+                v.push(p);
+                if v.len() > cap {
+                    break;
+                }
+                cur = p;
+            }
+            v.reverse();
+            v
+        };
+        let aa = ancestors(a);
+        let bb = ancestors(b);
+        if aa[0] != bb[0] {
+            return if a.index() < b.index() { -1 } else { 1 };
+        }
+        let mut i = 0usize;
+        while i < aa.len() && i < bb.len() && aa[i] == bb[i] {
+            i += 1;
+        }
+        if i >= aa.len() {
+            return -1;
+        }
+        if i >= bb.len() {
+            return 1;
+        }
+        let idx_of = |start: NodeId| {
+            let mut count = 0usize;
+            let mut cur = view.get(start).and_then(|x| x.prev_sibling);
+            while let Some(p) = cur {
+                count += 1;
+                if count > cap {
+                    break;
+                }
+                cur = view.get(p).and_then(|x| x.prev_sibling);
+            }
+            count
+        };
+        if idx_of(aa[i]) < idx_of(bb[i]) {
+            -1
+        } else {
+            1
+        }
+    }
+}

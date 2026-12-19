@@ -172,7 +172,7 @@ webidl_cb!(pub(super) fn cb_htmlelement_ctor(scope, args, mut rv) {
                     .unwrap_or_default();
                 let tv = v8_str(scope, &tag_lc);
                 if let Some(nid_i) =
-                    crate::dom_host::with_dom_host(scope, |h| h.create_element(&tag_lc, XHTML_NS))
+                    crate::dom_direct::with_dom_tree(scope, |h| h.create_element(&tag_lc, XHTML_NS))
                 {
                     let fresh_v = super::dom_wrap_sel_d1h::wrap_new_html_elem_direct(
                         scope, global, nid_i, &tag_lc, tv,

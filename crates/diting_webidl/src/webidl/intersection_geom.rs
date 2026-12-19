@@ -376,7 +376,7 @@ pub(super) fn is_target_in_active_document(
     el: Local<'_, v8::Object>,
 ) -> bool {
     if let Some(nid) = super::domcore_node_d2::nid_i32(scope, el) {
-        if crate::dom_host::with_dom_host(scope, |h| h.is_connected(nid)) == Some(true) {
+        if crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(nid)) == Some(true) {
             return true;
         }
     }
@@ -984,7 +984,7 @@ pub(super) fn measure_resize_target(
         dp_blk: 0.0,
     };
     let connected = target_nid
-        .and_then(|id| crate::dom_host::with_dom_host(scope, |h| h.is_connected(id)))
+        .and_then(|id| crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(id)))
         .filter(|&c| c)
         .unwrap_or_else(|| {
             get_prop(scope, target, "isConnected").is_some_and(|v| v.boolean_value(scope))

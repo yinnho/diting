@@ -52,7 +52,7 @@ webidl_cb!(fn cb_node_get_root_node(scope, args, mut rv) {
     let this = args.this();
     let global = scope.get_current_context().global(scope);
     if let Some(nid) = nid_i32(scope, this) {
-        let rn = crate::dom_host::with_dom_host_ref(scope, |h| {
+        let rn = crate::dom_direct::with_dom_tree_ref(scope, |h| {
             if composed {
                 h.shadow_including_root(nid)
             } else {
@@ -208,7 +208,7 @@ fn read_cd_string<'s>(
         }
     }
     if let Some(nid) = nid_i32(scope, this).filter(|&n| n >= 0) {
-        if let Some(s) = crate::dom_host::with_dom_host(scope, |h| h.text_content(nid)) {
+        if let Some(s) = crate::dom_direct::with_dom_tree(scope, |h| h.text_content(nid)) {
             return v8_text_str(scope, &s);
         }
     }
@@ -530,7 +530,7 @@ webidl_cb!(fn cb_text_split_text(scope, args, mut rv) {
     let global = scope.get_current_context().global(scope);
     set_character_data_raw(scope, global, this, hv);
     let tv_s = tv.to_rust_string_lossy(scope);
-    let Some(new_nid_i) = crate::dom_host::with_dom_host(scope, |h| h.create_text_node(&tv_s))
+    let Some(new_nid_i) = crate::dom_direct::with_dom_tree(scope, |h| h.create_text_node(&tv_s))
     else {
         return;
     };
@@ -597,7 +597,7 @@ webidl_cb!(fn cb_leaf_clone_node(scope, args, mut rv) {
         2 => {
             let data_s = data_v.to_rust_string_lossy(scope);
             if let Some(nid_i) =
-                crate::dom_host::with_dom_host(scope, |h| h.create_text_node(&data_s))
+                crate::dom_direct::with_dom_tree(scope, |h| h.create_text_node(&data_s))
             {
                 if let Some(inst) = super::dom_wrap_sel_d1h::mint_cdata(scope, global, nid_i) {
                     crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, inst);
@@ -609,7 +609,7 @@ webidl_cb!(fn cb_leaf_clone_node(scope, args, mut rv) {
             let tgt = get_prop(scope, this, "_target").unwrap_or_else(|| v8_str(scope, "").into());
             let data_s = data_v.to_rust_string_lossy(scope);
             if let Some(nid_i) =
-                crate::dom_host::with_dom_host(scope, |h| h.create_text_node(&data_s))
+                crate::dom_direct::with_dom_tree(scope, |h| h.create_text_node(&data_s))
             {
                 if let Some(inst) = super::dom_wrap_sel_d1h::mint_pi(scope, global, nid_i, tgt) {
                     crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, inst);

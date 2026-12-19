@@ -956,401 +956,8 @@ pub(crate) fn alloc_plain_instance<'s>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dom_host::{DomAttrWrite, DomHost, DomIoStyleProps, DomScanPayload, DomWrapMeta};
+    use diting_dom::{DomTree, NodeData, NodeId};
     use diting_runtime::vm::{SharedIsolate, Vm};
-    use std::cell::RefCell;
-    use std::collections::{HashMap, HashSet};
-    use std::rc::Rc;
-
-    struct MiniDomHost {
-        parents: HashMap<i32, i32>,
-        first_children: HashMap<i32, i32>,
-        next_siblings: HashMap<i32, i32>,
-        connected: HashSet<i32>,
-        freed_roots: Rc<RefCell<Vec<i32>>>,
-    }
-
-    impl DomHost for MiniDomHost {
-        fn node_type(&self, _: i32) -> i32 {
-            1
-        }
-        fn parent_node(&self, nid: i32) -> i32 {
-            self.parents.get(&nid).copied().unwrap_or(-1)
-        }
-        fn first_child(&self, nid: i32) -> i32 {
-            self.first_children.get(&nid).copied().unwrap_or(-1)
-        }
-        fn last_child(&self, _: i32) -> i32 {
-            -1
-        }
-        fn next_sibling(&self, nid: i32) -> i32 {
-            self.next_siblings.get(&nid).copied().unwrap_or(-1)
-        }
-        fn prev_sibling(&self, _: i32) -> i32 {
-            -1
-        }
-        fn is_connected(&self, nid: i32) -> bool {
-            self.connected.contains(&nid)
-        }
-        fn child_count(&self, _: i32) -> i32 {
-            0
-        }
-        fn child_nids(&self, _: i32) -> Vec<i32> {
-            Vec::new()
-        }
-        fn scroll_x(&self, _: i32, _: bool) -> f64 {
-            0.0
-        }
-        fn scroll_y(&self, _: i32, _: bool) -> f64 {
-            0.0
-        }
-        fn mutation_epoch(&self) -> u64 {
-            0
-        }
-        fn bump_mutation_epoch(&self) {}
-        fn dom_mutation_epoch(&self) -> u64 {
-            0
-        }
-        fn has_mutation_observers(&self) -> bool {
-            false
-        }
-        fn probe_pre_insert(&self, _: i32, _: i32) -> Option<(bool, u8)> {
-            None
-        }
-        fn raw_tag_name(&self, _: i32) -> String {
-            "div".into()
-        }
-        fn node_name(&self, _: i32) -> String {
-            "DIV".into()
-        }
-        fn namespace_uri(&self, _: i32) -> Option<String> {
-            None
-        }
-        fn tag_name_for_doc(&self, _: i32, _: bool) -> String {
-            "DIV".into()
-        }
-        fn wrap_meta(&self, _: i32) -> DomWrapMeta {
-            DomWrapMeta::default()
-        }
-        fn get_attribute(&self, _: i32, _: &str) -> Option<String> {
-            None
-        }
-        fn attributes_info(&self, _: i32) -> Vec<crate::dom_host::DomAttrRow> {
-            Vec::new()
-        }
-        fn attribute_count(&self, _: i32) -> usize {
-            0
-        }
-        fn attribute_at(&self, _: i32, _: usize) -> Option<crate::dom_host::DomAttrRow> {
-            None
-        }
-        fn attribute_by_qname(&self, _: i32, _: &str) -> Option<crate::dom_host::DomAttrRow> {
-            None
-        }
-        fn text_content(&self, _: i32) -> String {
-            String::new()
-        }
-        fn get_element_by_id(&self, _: &str) -> i32 {
-            -1
-        }
-        fn document_url(&self) -> String {
-            String::new()
-        }
-        fn document_is_quirks(&self) -> bool {
-            false
-        }
-        fn create_element(&self, _: &str, _: &str) -> i32 {
-            -1
-        }
-        fn create_text_node(&self, _: &str) -> i32 {
-            -1
-        }
-        fn create_comment_node(&self, _: &str) -> i32 {
-            -1
-        }
-        fn create_document_fragment(&self) -> i32 {
-            -1
-        }
-        fn set_attribute(&self, _: i32, _: &str, _: &str, _: &str) -> DomAttrWrite {
-            DomAttrWrite::default()
-        }
-        fn remove_attribute(&self, _: i32, _: &str, _: bool, _: &str) -> DomAttrWrite {
-            DomAttrWrite::default()
-        }
-        fn set_text_content(&self, _: i32, _: &str) -> bool {
-            false
-        }
-        fn set_element_text_fast(&self, _: i32, _: &str) -> bool {
-            false
-        }
-        fn dom_raw(&self, _: &str, _: &str, _: &str) -> String {
-            String::new()
-        }
-        fn free_subtree(&self, root: i32) -> bool {
-            self.freed_roots.borrow_mut().push(root);
-            true
-        }
-        fn scan_append(&self, _: i32, _: i32, _: bool) -> DomScanPayload {
-            DomScanPayload::default()
-        }
-        fn scan_insert_before(&self, _: i32, _: i32, _: bool) -> DomScanPayload {
-            DomScanPayload::default()
-        }
-        fn scan_remove(&self, _: i32, _: i32, _: bool) -> Option<DomScanPayload> {
-            None
-        }
-        fn scan_subtree(&self, _: i32) -> DomScanPayload {
-            DomScanPayload::default()
-        }
-        fn append_fragment_bulk(
-            &self,
-            _: i32,
-            _: i32,
-        ) -> Option<crate::dom_host::DomBulkInsertResult> {
-            None
-        }
-        fn matches_selector(&self, _: i32, _: &str) -> Result<bool, String> {
-            Ok(false)
-        }
-        fn query_selector(&self, _: i32, _: &str) -> Result<i32, String> {
-            Ok(-1)
-        }
-        fn query_selector_all(&self, _: i32, _: &str) -> Result<Vec<i32>, String> {
-            Ok(Vec::new())
-        }
-        fn closest_selector(&self, _: i32, _: &str) -> Result<i32, String> {
-            Ok(-1)
-        }
-        fn computed_style_prop(&self, _: i32, _: &str) -> String {
-            String::new()
-        }
-        fn computed_style_json(&self, _: i32, _: &str) -> String {
-            String::new()
-        }
-        fn io_style_props(&self, _: i32) -> Option<DomIoStyleProps> {
-            None
-        }
-        fn layout_rect(&self, _: i32) -> Option<[f64; 4]> {
-            None
-        }
-        fn client_offset_geom(&self, _: i32, _: &str) -> Option<[f64; 6]> {
-            None
-        }
-        fn viewport_bars(&self, _: i32, _: &str) -> Option<[f64; 6]> {
-            None
-        }
-        fn scroll_extent(&self, _: i32, _: &str) -> Option<[f64; 2]> {
-            None
-        }
-        fn implicit_root_viewport(&self) -> Option<(f64, f64)> {
-            None
-        }
-        fn css_zoom(&self, _: i32) -> f64 {
-            1.0
-        }
-        fn observer_geom_stamp(&self) -> String {
-            String::new()
-        }
-        fn stylesheet_epoch(&self) -> u64 {
-            0
-        }
-        fn has_inline_style(&self) -> bool {
-            false
-        }
-        fn anim_candidate_selectors(&self) -> Option<(String, String)> {
-            None
-        }
-        fn shadow_root_of(&self, _: i32) -> i32 {
-            -1
-        }
-        fn shadow_root_meta(&self, _: i32) -> Option<crate::dom_host::DomShadowRootMeta> {
-            None
-        }
-        fn shadow_host_of(&self, _: i32) -> i32 {
-            -1
-        }
-        fn tree_scope_root(&self, _: i32) -> i32 {
-            -1
-        }
-        fn shadow_including_root(&self, _: i32) -> i32 {
-            -1
-        }
-        fn shadow_including_elements(&self, _: i32, _: &str) -> Vec<i32> {
-            Vec::new()
-        }
-        fn node_root(&self, nid: i32) -> i32 {
-            nid
-        }
-        fn compare_order(&self, _: i32, _: i32) -> i32 {
-            0
-        }
-        fn next_in_subtree(&self, _: i32, _: i32) -> i32 {
-            -1
-        }
-        fn prev_in_subtree(&self, _: i32, _: i32) -> i32 {
-            -1
-        }
-        fn next_after_subtree(&self, _: i32, _: i32) -> i32 {
-            -1
-        }
-        fn element_children(&self, _: i32) -> Vec<i32> {
-            Vec::new()
-        }
-        fn element_nav(&self, _: i32, kind: i32) -> i32 {
-            if matches!(kind, 0 | 3) {
-                0
-            } else {
-                -1
-            }
-        }
-        fn attribute_names(&self, _: i32) -> Vec<String> {
-            Vec::new()
-        }
-        fn clone_node(&self, _: i32, _: bool) -> i32 {
-            -1
-        }
-        fn template_contents(&self, _: i32) -> i32 {
-            -1
-        }
-        fn doctype_info(&self, _: i32) -> Option<(String, String, String)> {
-            None
-        }
-        fn inner_html(&self, _: i32) -> String {
-            String::new()
-        }
-        fn outer_html(&self, _: i32) -> String {
-            String::new()
-        }
-        fn get_html(&self, _: i32, _: bool, _: &[i32]) -> String {
-            String::new()
-        }
-        fn set_inner_html(&self, _: i32, _: &str, _: bool) -> crate::dom_host::DomHtmlWrite {
-            crate::dom_host::DomHtmlWrite::default()
-        }
-        fn create_document(&self) -> i32 {
-            -1
-        }
-        fn document_node_id(&self) -> i32 {
-            0
-        }
-        fn document_element(&self) -> i32 {
-            -1
-        }
-        fn document_referrer(&self) -> String {
-            String::new()
-        }
-        fn document_base_url(&self) -> String {
-            String::new()
-        }
-        fn document_encoding(&self) -> String {
-            "UTF-8".into()
-        }
-        fn document_content_type(&self) -> String {
-            String::new()
-        }
-        fn set_document_title(&self, _: &str) {}
-        fn document_write(&self, _: &str) -> Vec<(i32, i32)> {
-            Vec::new()
-        }
-        fn document_write_reset(&self) {}
-        fn current_script_nid(&self) -> i32 {
-            0
-        }
-        fn mark_script_started(&self, _: i32) -> bool {
-            false
-        }
-        fn named_lookup(&self, _: &str) -> Vec<i32> {
-            Vec::new()
-        }
-        fn named_lookup_ex(&self, _: &str, _: bool) -> Vec<(i32, bool)> {
-            Vec::new()
-        }
-        fn named_prime(&self) -> (Vec<String>, Vec<String>) {
-            (Vec::new(), Vec::new())
-        }
-        fn named_resolve_batch(&self, _: &[String]) -> Vec<crate::dom_host::DomNamedBatchItem> {
-            Vec::new()
-        }
-        fn set_live_value(&self, _: i32, _: &str) {}
-        fn set_popover_open(&self, _: i32, _: bool) {}
-        fn focus_state(&self) -> (i32, bool, bool) {
-            (-1, false, true)
-        }
-        fn set_focus_visible(&self, _: i32, _: bool, _: bool, _: i32) {}
-        fn ce_registry_alloc(&self) -> u32 {
-            1
-        }
-        fn ce_define_observed(&self, _: u32, _: &str, _: &[String]) {}
-        fn ce_query(&self, _: i32) -> (bool, bool, u32) {
-            (false, false, 0)
-        }
-        fn ce_mark(&self, _: i32, _: bool, _: bool, _: Option<u32>) {}
-        fn ce_bind(&self, _: i32, _: u32) {}
-        fn ce_bind_query(&self, _: i32) -> i64 {
-            -1
-        }
-        fn ce_upgrade_attrs(&self, _: i32) -> Vec<(String, String, Option<String>)> {
-            Vec::new()
-        }
-        fn dom_custom_prop(&self, _: i32, _: &str) -> String {
-            String::new()
-        }
-        fn dom_custom_props_all(&self, _: i32) -> Vec<(String, String)> {
-            Vec::new()
-        }
-        fn dom_custom_prop_for(&self, _: i32, _: &str, _: &str) -> String {
-            String::new()
-        }
-        fn dom_custom_props_all_for(&self, _: i32, _: &str) -> Vec<(String, String)> {
-            Vec::new()
-        }
-        fn registered_prop_info(&self, _: &str) -> Option<(String, bool, String)> {
-            None
-        }
-        fn registered_prop_names(&self) -> Vec<String> {
-            Vec::new()
-        }
-        fn local_geom(&self, _: i32) -> Option<[f64; 10]> {
-            None
-        }
-        fn inner_text(&self, _: i32) -> Option<String> {
-            None
-        }
-        fn assigned_nodes(&self, _: i32) -> Option<Vec<i32>> {
-            None
-        }
-        fn push_script_ctx(&self, _: &str, _: &str) {}
-        fn pop_script_ctx(&self) {}
-        fn register_script_ctx(&self, _: &str, _: &str, _: &str) {}
-        fn mo_new(&self) -> i32 {
-            1
-        }
-        fn mo_observe(&self, _: u32, _: u32, _: crate::dom_host::DomMoObserve) -> i32 {
-            0
-        }
-        fn mo_disconnect(&self, _: u32) -> i32 {
-            0
-        }
-        fn mo_notify(
-            &self,
-            _: &str,
-            _: u32,
-            _: &[i32],
-            _: &[i32],
-            _: Option<&str>,
-            _: Option<&str>,
-            _: i32,
-            _: i32,
-        ) -> bool {
-            false
-        }
-        fn mo_flush_drain(&self) -> Vec<crate::dom_host::DomMoBatch> {
-            Vec::new()
-        }
-        fn mo_take_records(&self, _: u32) -> Vec<crate::dom_host::DomMoRecord> {
-            Vec::new()
-        }
-    }
 
     #[test]
     fn dom_wrapper_table_generational_safety_and_overflow() {
@@ -1409,49 +1016,46 @@ mod tests {
     #[test]
     fn dom_wrapper_table_promote_demote_and_weak_finalizer_gc() {
         let mut vm = Vm::new();
-        let freed = Rc::new(RefCell::new(Vec::<i32>::new()));
-        let mut parents = HashMap::new();
-        let mut first_children = HashMap::new();
-        parents.insert(11, 10);
-        first_children.insert(10, 11);
-        let host = Rc::new(MiniDomHost {
-            parents,
-            first_children,
-            next_siblings: HashMap::new(),
-            connected: HashSet::new(),
-            freed_roots: freed.clone(),
+        let dom = DomTree::new();
+        let p_id = dom.new_node(NodeData::DocumentFragment);
+        let c_id = dom.new_node(NodeData::Text {
+            contents: "child".into(),
         });
-        crate::set_dom_host(&mut vm, host);
+        dom.append_child(p_id, c_id);
+        let p_nid = p_id.raw() as i32;
+        let c_nid = c_id.raw() as i32;
+        crate::set_dom_tree(&mut vm, Some(dom.clone()));
 
-        // Insert strong wrappers for parent (10) and child (11), demote both,
-        // then promote parent (10) back to Strong so child GC cannot free root 10.
+        // Insert strong wrappers for parent and child, demote both, then
+        // promote parent back to Strong so child GC cannot free root subtree.
         vm.with_scope(|scope| {
             let p = v8::Object::new(scope);
             let c = v8::Object::new(scope);
-            wrapper_insert_strong(scope, 10, p);
-            wrapper_insert_strong(scope, 11, c);
-            wrapper_demote_nids(scope, &[10, 11]);
-            wrapper_promote_nids(scope, &[10], None);
+            wrapper_insert_strong(scope, p_nid, p);
+            wrapper_insert_strong(scope, c_nid, c);
+            wrapper_demote_nids(scope, &[p_nid, c_nid]);
+            wrapper_promote_nids(scope, &[p_nid], None);
         });
 
         vm.shrink_heap();
         assert!(
-            freed.borrow().is_empty(),
-            "root 10 is still strongly rooted so collecting child 11 must not free subtree"
+            dom.get_node(p_id).is_some(),
+            "parent is still strongly rooted so collecting child must not free subtree"
         );
 
-        // Now demote root 10 too; dropping all JS references and forcing GC
-        // must fire v8::Weak's finalizer and invoke DomHost::free_subtree(10).
+        // Now demote parent too; dropping all JS references and forcing GC
+        // must fire v8::Weak's finalizer and free the detached subtree in DomTree.
         vm.with_scope(|scope| {
-            wrapper_demote_nids(scope, &[10]);
+            wrapper_demote_nids(scope, &[p_nid]);
         });
         for _ in 0..3 {
             vm.shrink_heap();
-            if !freed.borrow().is_empty() {
+            if dom.get_node(p_id).is_none() {
                 break;
             }
         }
-        assert_eq!(*freed.borrow(), vec![10]);
+        assert!(dom.get_node(p_id).is_none());
+        assert!(dom.get_node(c_id).is_none());
     }
 
     #[test]
@@ -1460,18 +1064,16 @@ mod tests {
         let mut vm_a = Vm::new_in_shared_isolate(shared.clone());
         let mut vm_b = Vm::new_in_shared_isolate(shared.clone());
 
-        let freed_a = Rc::new(RefCell::new(Vec::<i32>::new()));
-        let host_a = Rc::new(MiniDomHost {
-            parents: HashMap::new(),
-            first_children: HashMap::new(),
-            next_siblings: HashMap::new(),
-            connected: HashSet::new(),
-            freed_roots: freed_a.clone(),
-        });
-        crate::set_dom_host(&mut vm_a, host_a);
+        let dom_a = DomTree::new();
+        let mut nids: Vec<NodeId> = Vec::new();
+        for _ in 0..32 {
+            nids.push(dom_a.new_node(NodeData::DocumentFragment));
+        }
+        crate::set_dom_tree(&mut vm_a, Some(dom_a.clone()));
 
         vm_a.with_scope(|scope| {
-            for nid in 1..=32 {
+            for &id in &nids {
+                let nid = id.raw() as i32;
                 let o = v8::Object::new(scope);
                 wrapper_insert_strong(scope, nid, o);
                 wrapper_demote_nids(scope, &[nid]);
@@ -1489,8 +1091,8 @@ mod tests {
             "sibling context on SharedIsolate stays healthy after teardown + GC"
         );
         assert!(
-            freed_a.borrow().is_empty(),
-            "cancelled weak finalizers from dropped context must not run"
+            nids.iter().all(|&id| dom_a.get_node(id).is_some()),
+            "cancelled weak finalizers from dropped context must not free nodes"
         );
     }
 

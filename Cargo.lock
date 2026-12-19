@@ -1057,7 +1057,9 @@ dependencies = [
 name = "diting_webidl"
 version = "0.16.4"
 dependencies = [
+ "base64 0.23.1",
  "deno_error",
+ "diting_css",
  "diting_dom",
  "diting_ops",
  "diting_runtime",

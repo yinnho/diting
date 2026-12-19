@@ -27,8 +27,6 @@ use std::collections::{HashMap, HashSet};
 use diting_dom::tree::NodeId;
 use diting_dom::{DomTree, NodeData};
 
-use super::node_order::compare_node_order;
-
 /// Registry state for one document. Ordered per name by registration
 /// sequence; lookup re-sorts matches into tree order (matches are few and
 /// lookups rare next to mutations, so sort-on-read beats maintain-on-write).
@@ -319,13 +317,13 @@ impl NamedRegistry {
             })
             .collect();
         // Tree order, not registration order: sort by document position.
-        out.sort_by(|a, b| compare_node_order(dom, a.0, b.0).cmp(&0));
+        out.sort_by(|a, b| dom.compare_node_order(a.0, b.0).cmp(&0));
         out
     }
 
     fn ordered_names(&self, dom: &DomTree, document: bool) -> Vec<String> {
         let mut nids: Vec<NodeId> = self.by_nid.keys().copied().collect();
-        nids.sort_by(|a, b| compare_node_order(dom, *a, *b).cmp(&0));
+        nids.sort_by(|a, b| dom.compare_node_order(*a, *b).cmp(&0));
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for nid in nids {

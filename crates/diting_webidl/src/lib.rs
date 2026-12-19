@@ -5,6 +5,7 @@
 //! `diting_net` / `diting_env` dependencies) so `diting_js/build.rs` can depend
 //! on it safely in `[build-dependencies]` across all release targets.
 
+pub mod dom_direct;
 pub mod dom_host;
 pub mod dom_wrapper;
 pub mod media_probe;
@@ -16,7 +17,9 @@ pub mod webmcp;
 pub mod worker_bridge;
 pub mod worker_wire;
 
-pub use realm_state::{attach_realm_state, set_dom_host, set_dom_tree, WebidlRealmState};
+pub use realm_state::{
+    attach_realm_state, set_dom_host, set_dom_tree, set_dom_tree_ref, WebidlRealmState,
+};
 pub use vm_bridge::{SettleStateSnapshot, VmWebidlExt};
 
 fn collect_external_references() -> Vec<v8::ExternalReference> {

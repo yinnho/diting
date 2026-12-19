@@ -687,7 +687,7 @@ webidl_cb!(fn cb_dp_doc_method(scope, global, args, mut rv) {
                 return;
             }
             if let Some(nid_i) =
-                crate::dom_host::with_dom_host_ref(scope, |h| h.create_text_node(&s))
+                crate::dom_direct::with_dom_tree_ref(scope, |h| h.create_text_node(&s))
             {
                 if let Some(cd) = super::dom_wrap_sel_d1h::mint_cdata(scope, global, nid_i) {
                     let cset = prop_set(scope, global, "__diting_cdataNids").unwrap_or_else(|| {
@@ -717,25 +717,19 @@ webidl_cb!(fn cb_dp_doc_method(scope, global, args, mut rv) {
             else {
                 return;
             };
-            if let Some(ops) = prop_obj(scope, global, "_OPS") {
-                if let Some(nid) = call_method(
-                    scope,
-                    ops,
-                    "op_create_processing_instruction",
-                    &[tv.into(), sv.into()],
-                ) {
-                    if let Some(nid_i) = nid.int32_value(scope) {
-                        if let Some(pi) =
-                            super::dom_wrap_sel_d1h::mint_pi(scope, global, nid_i, tv.into())
-                        {
-                            crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, pi);
-                            if let Some(od) = prop_obj(scope, global, "__diting_ownerDocs") {
-                                let _ =
-                                    call_method(scope, od, "set", &[pi.into(), args.this().into()]);
-                            }
-                            rv.set(pi.into());
-                        }
+            let target_s = tv.to_rust_string_lossy(scope);
+            let data_s = sv.to_rust_string_lossy(scope);
+            if let Some(nid_i) = crate::dom_direct::with_dom_tree_ref(scope, |d| {
+                d.create_processing_instruction(&target_s, &data_s)
+            }) {
+                if let Some(pi) =
+                    super::dom_wrap_sel_d1h::mint_pi(scope, global, nid_i, tv.into())
+                {
+                    crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, pi);
+                    if let Some(od) = prop_obj(scope, global, "__diting_ownerDocs") {
+                        let _ = call_method(scope, od, "set", &[pi.into(), args.this().into()]);
                     }
+                    rv.set(pi.into());
                 }
             }
         }
@@ -1002,7 +996,7 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
         && !call_global(scope, global, "_xmlWellFormed", &[html_v.into()])
             .is_some_and(|v| v.boolean_value(scope));
 
-    let Some(root_nid_i) = crate::dom_host::with_dom_host_ref(scope, |h| {
+    let Some(root_nid_i) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
         h.create_element("html", "http://www.w3.org/1999/xhtml")
     }) else {
         return;
@@ -1049,8 +1043,8 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
             .map(|v| v.to_rust_string_lossy(scope))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "error while parsing XML".to_string());
-        if let Some(pe_nid_i) = crate::dom_host::with_dom_host_ref(scope, |h| {
-            let id = h.create_element("parsererror", pe_ns_str);
+        if let Some(pe_nid_i) = crate::dom_direct::with_dom_tree_and_host(scope, |d, h| {
+            let id = d.create_element("parsererror", pe_ns_str);
             let _ = h.set_attribute(id, "xmlns", pe_ns_str, "");
             let _ = h.set_text_content(id, &err_txt);
             id
@@ -1106,7 +1100,7 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
         }
     }
 
-    let doc_nid = crate::dom_host::with_dom_host_ref(scope, |h| h.create_document())
+    let doc_nid = crate::dom_direct::with_dom_tree_ref(scope, |h| h.create_document())
         .filter(|&id| id >= 0)
         .unwrap_or(0);
     let doc_node = if is_xml {

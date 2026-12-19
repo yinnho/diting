@@ -37,7 +37,7 @@ use crate::dom_wrapper::{
 };
 
 #[inline]
-fn host_walk_up(h: &dyn crate::dom_host::DomHost, mut cur: i32, stop: i32) -> i32 {
+fn host_walk_up(h: crate::dom_direct::DirectDom<'_>, mut cur: i32, stop: i32) -> i32 {
     for _ in 0..65_536 {
         if cur == stop {
             return cur;
@@ -60,7 +60,9 @@ fn node_type_fast(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) 
         }
     }
     if let Some(id) = nid_i32(scope, obj).filter(|&n| n >= 0) {
-        if let Some(t) = with_dom_host_ref(scope, |h| h.node_type(id)).filter(|&t| t > 0) {
+        if let Some(t) =
+            crate::dom_direct::with_dom_tree_ref(scope, |h| h.node_type(id)).filter(|&t| t > 0)
+        {
             return t;
         }
     }
@@ -72,7 +74,7 @@ fn node_type_fast(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) 
 #[inline]
 fn parent_nid_fast(scope: &mut v8::PinScope<'_, '_>, cnid: Local<'_, v8::Value>) -> Option<i32> {
     let id = cnid.int32_value(scope)?;
-    with_dom_host_ref(scope, |h| h.parent_node(id))
+    crate::dom_direct::with_dom_tree_ref(scope, |h| h.parent_node(id))
 }
 
 #[inline]
@@ -1185,7 +1187,8 @@ webidl_cb!(pub(super) fn cb_node_contains(scope, args, mut rv) {
         a1.int32_value(scope).filter(|&n| n >= 0),
         a2.int32_value(scope).filter(|&n| n >= 0),
     ) {
-        let found = with_dom_host_ref(scope, |h| host_walk_up(h, n2, n1) == n1).unwrap_or(false);
+        let found = crate::dom_direct::with_dom_tree_ref(scope, |h| host_walk_up(h, n2, n1) == n1)
+            .unwrap_or(false);
         rv.set_bool(found);
         return;
     }
@@ -1198,7 +1201,7 @@ webidl_cb!(pub(super) fn cb_node_contains(scope, args, mut rv) {
 webidl_cb!(pub(super) fn cb_node_has_child_nodes(scope, args, mut rv) {
     let a1 = nid_val(scope, args.this());
     if let Some(nid) = a1.int32_value(scope).filter(|&n| n >= 0) {
-        let has = with_dom_host_ref(scope, |h| h.first_child(nid) >= 0).unwrap_or(false);
+        let has = crate::dom_direct::with_dom_tree_ref(scope, |h| h.first_child(nid) >= 0).unwrap_or(false);
         rv.set_bool(has);
         return;
     }
@@ -1353,7 +1356,7 @@ webidl_cb!(pub(super) fn cb_node_clone_node(scope, args, mut rv) {
 
 fn node_root_f64<'s>(scope: &mut v8::PinScope<'s, '_>, nv: Local<'s, v8::Value>) -> Option<f64> {
     if let Some(id) = nv.int32_value(scope).filter(|&x| x >= 0) {
-        if let Some(r) = with_dom_host_ref(scope, |h| h.node_root(id) as f64) {
+        if let Some(r) = crate::dom_direct::with_dom_tree_ref(scope, |h| h.node_root(id) as f64) {
             return Some(r);
         }
     }
@@ -1404,7 +1407,7 @@ webidl_cb!(pub(super) fn cb_node_compare_doc_pos(scope, global, args, mut rv) {
     }
     let i1 = n1.int32_value(scope).unwrap_or(0);
     let i2 = n2.int32_value(scope).unwrap_or(0);
-    let Some(ord) = with_dom_host_ref(scope, |h| h.compare_order(i1, i2)) else {
+    let Some(ord) = crate::dom_direct::with_dom_tree_ref(scope, |h| h.compare_order(i1, i2)) else {
         return;
     };
     rv.set(v8::Integer::new(scope, if ord < 0 { 4 } else { 2 }).into());

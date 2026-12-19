@@ -1,7 +1,9 @@
 // DOM 命令 dispatch 脊柱：op_dom 分诊 + 写路径布局失效 + attachShadow — split out of the god file (ratchet, #75).
 
 use diting_dom::tree::Node as DomNode;
-use diting_dom::{AttachShadowError, DomTree, NodeData, NodeId, ShadowRootMode};
+#[cfg(feature = "screenshot")]
+use diting_dom::NodeData;
+use diting_dom::{AttachShadowError, DomTree, NodeId, ShadowRootMode};
 use diting_ops::diting_op;
 use diting_runtime::op_glue::{EncodeError, ToV8Object};
 use diting_runtime::state::OpState;
@@ -83,90 +85,6 @@ impl ToV8Object for NullableStr {
             None => Ok(v8::null(scope).into()),
         }
     }
-}
-
-static KNOWN_HTML_LOCAL_NAMES: std::sync::OnceLock<[diting_html5ever::LocalName; 111]> =
-    std::sync::OnceLock::new();
-
-#[inline]
-pub(super) fn create_known_html_element_shared(gs: &SharedState, tag_id: u8) -> i32 {
-    if tag_id == 0 || usize::from(tag_id) > 111 {
-        return -1;
-    }
-    let table = KNOWN_HTML_LOCAL_NAMES.get_or_init(|| {
-        std::array::from_fn(|i| {
-            let lower = diting_webidl::dom_wrapper::html_tag_pair((i + 1) as u8)
-                .map(|(lo, _)| lo)
-                .unwrap_or("");
-            diting_html5ever::LocalName::from(lower)
-        })
-    });
-    let gs = gs.borrow();
-    let Some(dom) = &gs.dom else {
-        return -1;
-    };
-    let local = table[(tag_id - 1) as usize].clone();
-    let is_base = local.as_str() == "base";
-    dom.new_plain_html_element(local, is_base).raw() as i32
-}
-
-pub(super) fn create_element_shared(gs: &SharedState, name: &str, ns: &str) -> i32 {
-    let gs = gs.borrow();
-    let Some(dom) = &gs.dom else {
-        return -1;
-    };
-    let ns = if ns == "http://www.w3.org/1999/xhtml" {
-        diting_html5ever::ns!(html)
-    } else {
-        diting_html5ever::Namespace::from(ns)
-    };
-    dom.new_node(NodeData::Element {
-        name: diting_html5ever::QualName::new(None, ns, diting_html5ever::LocalName::from(name)),
-        attrs: vec![],
-        template_contents: None,
-        mathml_annotation_xml_integration_point: false,
-        live_value: None,
-        live_checked: None,
-        live_indeterminate: false,
-    })
-    .raw() as i32
-}
-
-#[diting_op]
-pub(super) fn op_create_processing_instruction(
-    state: &OpState,
-    #[string] target: String,
-    #[string] data: String,
-) -> i32 {
-    let gs = state.borrow::<SharedState>().clone();
-    let gs = gs.borrow();
-    let dom = match &gs.dom {
-        Some(d) => d,
-        None => return -1,
-    };
-    dom.new_node(NodeData::ProcessingInstruction { target, data })
-        .raw() as i32
-}
-
-#[diting_op]
-pub(super) fn op_create_doctype(
-    state: &OpState,
-    #[string] name: String,
-    #[string] public_id: String,
-    #[string] system_id: String,
-) -> i32 {
-    let gs = state.borrow::<SharedState>().clone();
-    let gs = gs.borrow();
-    let dom = match &gs.dom {
-        Some(d) => d,
-        None => return -1,
-    };
-    dom.new_node(NodeData::Doctype {
-        name,
-        public_id,
-        system_id,
-    })
-    .raw() as i32
 }
 
 pub(super) fn set_attribute_shared(

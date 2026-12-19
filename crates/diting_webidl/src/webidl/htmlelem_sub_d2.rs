@@ -88,7 +88,7 @@ webidl_cb!(pub(super) fn cb_template_content_get(scope, args, mut rv) {
     }
     let nid_opt = nid_in
         .int32_value(scope)
-        .and_then(|id| crate::dom_host::with_dom_host_ref(scope, |h| h.template_contents(id)))
+        .and_then(|id| crate::dom_direct::with_dom_tree_ref(scope, |h| h.template_contents(id)))
         .filter(|&id| id >= 0);
     if let Some(nid_i) = nid_opt {
         let hit = crate::dom_wrapper::wrapper_get(scope, nid_i);

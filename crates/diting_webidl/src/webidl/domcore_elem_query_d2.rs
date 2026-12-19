@@ -73,7 +73,7 @@ fn eval_matches_selector(
     sel_str: &str,
 ) -> Option<bool> {
     let id = nid.int32_value(scope)?;
-    let res = with_dom_host(scope, |h| h.matches_selector(id, sel_str))?;
+    let res = crate::dom_direct::with_dom_tree(scope, |h| h.matches_selector(id, sel_str))?;
     match res {
         Ok(m) => Some(m),
         Err(msg) => {
@@ -237,7 +237,9 @@ pub(crate) fn query_selector_on<'s>(
     let Some(root_i32) = root_nid.int32_value(scope) else {
         return Some(v8::null(scope).into());
     };
-    let Some(res) = with_dom_host(scope, |h| h.query_selector(root_i32, &sel_trim)) else {
+    let Some(res) =
+        crate::dom_direct::with_dom_tree(scope, |h| h.query_selector(root_i32, &sel_trim))
+    else {
         return Some(v8::null(scope).into());
     };
     let id = match res {
@@ -287,7 +289,9 @@ pub(crate) fn query_selector_all_on<'s>(
         let empty = v8::Array::new(scope, 0);
         return make_static_nodelist(scope, global, empty);
     };
-    let Some(res) = with_dom_host(scope, |h| h.query_selector_all(root_i32, &sel_trim)) else {
+    let Some(res) =
+        crate::dom_direct::with_dom_tree(scope, |h| h.query_selector_all(root_i32, &sel_trim))
+    else {
         let empty = v8::Array::new(scope, 0);
         return make_static_nodelist(scope, global, empty);
     };
@@ -330,7 +334,9 @@ pub(crate) fn query_selector_all_on<'s>(
 #[inline]
 fn receiver_node_type_fast(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) -> i32 {
     if let Some(id) = nid_i32(scope, this).filter(|&n| n >= 0) {
-        if let Some(t) = with_dom_host(scope, |h| h.node_type(id)).filter(|&t| t > 0) {
+        if let Some(t) =
+            crate::dom_direct::with_dom_tree(scope, |h| h.node_type(id)).filter(|&t| t > 0)
+        {
             return t;
         }
     }
@@ -665,7 +671,7 @@ webidl_cb!(fn cb_el_closest(scope, args, mut rv) {
     let global = scope.get_current_context().global(scope);
     let nid = nid_val(scope, this);
     if let Some(id) = nid.int32_value(scope) {
-        if let Some(res) = with_dom_host(scope, |h| h.closest_selector(id, &s_rust)) {
+        if let Some(res) = crate::dom_direct::with_dom_tree(scope, |h| h.closest_selector(id, &s_rust)) {
             match res {
                 Ok(hit) if hit >= 0 => rv.set(wrap_nid_fast(scope, global, hit)),
                 Ok(_) => rv.set_null(),
@@ -743,7 +749,7 @@ webidl_cb!(fn cb_el_insert_adj_html(scope, args) {
         return;
     };
     let needs_parent = pos == "beforebegin" || pos == "afterend";
-    let Some(parent_nid_i32) = with_dom_host(scope, |h| h.parent_node(this_nid_i)) else {
+    let Some(parent_nid_i32) = crate::dom_direct::with_dom_tree(scope, |h| h.parent_node(this_nid_i)) else {
         return;
     };
     if needs_parent {
@@ -755,7 +761,7 @@ webidl_cb!(fn cb_el_insert_adj_html(scope, args) {
             );
             return;
         }
-        let p_type = with_dom_host(scope, |h| h.node_type(parent_nid_i32)).unwrap_or(0);
+        let p_type = crate::dom_direct::with_dom_tree(scope, |h| h.node_type(parent_nid_i32)).unwrap_or(0);
         if p_type == 9 {
             svg_throw_dom(
                 scope,
@@ -770,7 +776,7 @@ webidl_cb!(fn cb_el_insert_adj_html(scope, args) {
     } else {
         this_nid_i
     };
-    let tag = with_dom_host(scope, |h| {
+    let tag = crate::dom_direct::with_dom_tree(scope, |h| {
         if h.node_type(ctx_nid_i) == 1 {
             let raw = h.raw_tag_name(ctx_nid_i).to_ascii_lowercase();
             if raw.is_empty() || raw == "html" {
@@ -783,7 +789,7 @@ webidl_cb!(fn cb_el_insert_adj_html(scope, args) {
         }
     })
     .unwrap_or_else(|| "body".to_string());
-    let Some(holder_nid_i) = with_dom_host(scope, |h| {
+    let Some(holder_nid_i) = crate::dom_direct::with_dom_tree(scope, |h| {
         if tag == "template" {
             h.create_document_fragment()
         } else {
@@ -797,7 +803,7 @@ webidl_cb!(fn cb_el_insert_adj_html(scope, args) {
     if with_dom_host(scope, |h| h.set_inner_html(holder_nid_i, &html_s, false)).is_none() {
         return;
     }
-    let child_i32s = with_dom_host(scope, |h| {
+    let child_i32s = crate::dom_direct::with_dom_tree(scope, |h| {
         let mut out = Vec::new();
         let mut c = h.first_child(holder_nid_i);
         while c >= 0 {
@@ -822,7 +828,7 @@ webidl_cb!(fn cb_el_insert_adj_html(scope, args) {
             }
         }
         "afterbegin" => {
-            let first_id = with_dom_host(scope, |h| h.first_child(this_nid_i));
+            let first_id = crate::dom_direct::with_dom_tree(scope, |h| h.first_child(this_nid_i));
             for cid_i in child_i32s {
                 let cid: Local<v8::Value> = v8::Integer::new(scope, cid_i).into();
                 if !insert_adj_node_native(scope, global, this_nid, first_id, cid) {
@@ -840,7 +846,7 @@ webidl_cb!(fn cb_el_insert_adj_html(scope, args) {
         }
         _ => {
             let p_nid_v: Local<v8::Value> = v8::Integer::new(scope, parent_nid_i32).into();
-            let next_id = with_dom_host(scope, |h| h.next_sibling(this_nid_i));
+            let next_id = crate::dom_direct::with_dom_tree(scope, |h| h.next_sibling(this_nid_i));
             for cid_i in child_i32s {
                 let cid: Local<v8::Value> = v8::Integer::new(scope, cid_i).into();
                 if !insert_adj_node_native(scope, global, p_nid_v, next_id, cid) {

@@ -453,7 +453,7 @@ pub(super) fn resolve_control_form_owner<'s>(
         .filter(|v| v.is_number())
         .and_then(|v| v.int32_value(scope))
     {
-        crate::dom_host::with_dom_host_ref(scope, |h| h.is_connected(nid)).unwrap_or(false)
+        crate::dom_direct::with_dom_tree_ref(scope, |h| h.is_connected(nid)).unwrap_or(false)
     } else {
         prop_bool(scope, ctrl, "isConnected")
     };
@@ -479,7 +479,7 @@ pub(super) fn resolve_control_form_owner<'s>(
                 .filter(|v| v.is_number())
                 .and_then(|v| v.int32_value(sc))
             {
-                return crate::dom_host::with_dom_host_ref(sc, |h| {
+                return crate::dom_direct::with_dom_tree_ref(sc, |h| {
                     h.namespace_uri(enid).as_deref() == Some("http://www.w3.org/1999/xhtml")
                         && h.raw_tag_name(enid).eq_ignore_ascii_case("form")
                 })

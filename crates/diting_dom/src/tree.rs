@@ -2,6 +2,7 @@ use diting_html5ever::{LocalName, Namespace, QualName};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_DOM_TREE_ID: AtomicU64 = AtomicU64::new(1);
@@ -304,8 +305,9 @@ impl Node {
     }
 }
 
+#[derive(Clone)]
 pub struct DomTree {
-    inner: RefCell<DomTreeInner>,
+    inner: Rc<RefCell<DomTreeInner>>,
 }
 
 pub(crate) struct DomTreeInner {
@@ -456,7 +458,7 @@ impl DomTree {
             data: NodeData::Document,
         };
         DomTree {
-            inner: RefCell::new(DomTreeInner {
+            inner: Rc::new(RefCell::new(DomTreeInner {
                 nodes: vec![Some(doc_node)],
                 live_nodes: 1,
                 generations: vec![0],
@@ -496,7 +498,7 @@ impl DomTree {
                 match_dirty: MatchDirty::default(),
                 match_cache: None,
                 style_memo: None,
-            }),
+            })),
         }
     }
 

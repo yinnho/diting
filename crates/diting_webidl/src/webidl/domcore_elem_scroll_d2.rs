@@ -220,7 +220,7 @@ fn resolve_scroll_target_and_vp<'s>(
     if nid.is_number() {
         if let Some(raw) = nid
             .int32_value(scope)
-            .and_then(|ni| crate::dom_host::with_dom_host(scope, |h| h.raw_tag_name(ni)))
+            .and_then(|ni| crate::dom_direct::with_dom_tree(scope, |h| h.raw_tag_name(ni)))
         {
             if !raw.eq_ignore_ascii_case("body") {
                 let is_vp = raw.eq_ignore_ascii_case("html") && is_viewport_root(scope, el);

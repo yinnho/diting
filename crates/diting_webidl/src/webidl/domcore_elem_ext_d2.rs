@@ -264,7 +264,8 @@ fn popover_attr_value<'s>(
         return Some(v);
     }
     if let Some(nid_i) = nid_i32(scope, el) {
-        let names = with_dom_host_ref(scope, |h| h.attribute_names(nid_i)).unwrap_or_default();
+        let names = crate::dom_direct::with_dom_tree_ref(scope, |h| h.attribute_names(nid_i))
+            .unwrap_or_default();
         for name in names {
             if name.eq_ignore_ascii_case("popover") {
                 let nv = v8_str(scope, &name);
@@ -287,7 +288,8 @@ fn popover_remove_attr(
         return;
     }
     if let Some(nid_i) = nid_i32(scope, el) {
-        let names = with_dom_host_ref(scope, |h| h.attribute_names(nid_i)).unwrap_or_default();
+        let names = crate::dom_direct::with_dom_tree_ref(scope, |h| h.attribute_names(nid_i))
+            .unwrap_or_default();
         for name in names {
             if name.eq_ignore_ascii_case("popover") {
                 let nv = v8_str(scope, &name);
@@ -767,7 +769,7 @@ webidl_cb!(fn cb_ds_px_keys(scope, args, mut rv) {
     let out = v8::Array::new(scope, 0);
     if let Some(el) = ds_elem(scope, args.data(), args.get(0)) {
         if let Some(nid_i) = nid_i32(scope, el) {
-            let names = with_dom_host_ref(scope, |h| h.attribute_names(nid_i)).unwrap_or_default();
+            let names = crate::dom_direct::with_dom_tree_ref(scope, |h| h.attribute_names(nid_i)).unwrap_or_default();
             let mut oi = 0u32;
             for s in names {
                 if s.starts_with("data-") {

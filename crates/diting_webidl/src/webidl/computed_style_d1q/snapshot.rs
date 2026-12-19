@@ -45,7 +45,7 @@ pub(super) fn el_nid_and_arg2(
     let has_iframes =
         get_prop(scope, global, "__diting_iframeDocCount").is_some_and(|v| v.boolean_value(scope));
     let vp_suffix = if has_iframes {
-        let is_main_conn = crate::dom_host::with_dom_host(scope, |h| h.is_connected(nid_i))
+        let is_main_conn = crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(nid_i))
             .unwrap_or(false)
             || super::super::domcore_node_d2::main_doc_connected_fast(scope, global, nid_v)
                 .is_some();

@@ -271,10 +271,9 @@ fn raw_style_attr_fast(
     el: Local<'_, v8::Object>,
 ) -> Option<String> {
     if let Some(nid_v) = get_prop(scope, el, "_nid").filter(|v| !v.is_null_or_undefined()) {
-        if let Some(attr_opt) = nid_v
-            .int32_value(scope)
-            .and_then(|id| crate::dom_host::with_dom_host(scope, |h| h.get_attribute(id, "style")))
-        {
+        if let Some(attr_opt) = nid_v.int32_value(scope).and_then(|id| {
+            crate::dom_direct::with_dom_tree(scope, |h| h.get_attribute(id, "style"))
+        }) {
             return attr_opt.filter(|s| !s.is_empty());
         }
     }
@@ -511,7 +510,7 @@ fn iframe_doc_impl<'s>(
     if let Some(nid) = get_prop(scope, el, "_nid").filter(|v| !v.is_null_or_undefined()) {
         let is_conn = nid
             .int32_value(scope)
-            .and_then(|id| crate::dom_host::with_dom_host(scope, |h| h.is_connected(id)))
+            .and_then(|id| crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(id)))
             .unwrap_or(false);
         if is_conn {
             return None;
@@ -713,7 +712,7 @@ pub(super) fn is_iframe_doc_fast(
     if let Some(nid) = get_prop(scope, el, "_nid").filter(|v| !v.is_null_or_undefined()) {
         let is_conn = nid
             .int32_value(scope)
-            .and_then(|id| crate::dom_host::with_dom_host(scope, |h| h.is_connected(id)))
+            .and_then(|id| crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(id)))
             .unwrap_or(false);
         if is_conn {
             return false;

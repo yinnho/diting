@@ -228,7 +228,7 @@ fn shadow_host_of_obj<'s>(
         }
     }
     let nid = super::domcore_node_d2::nid_i32(scope, obj)?;
-    let host_nid = crate::dom_host::with_dom_host_ref(scope, |h| h.shadow_host_of(nid))?;
+    let host_nid = crate::dom_direct::with_dom_tree_ref(scope, |h| h.shadow_host_of(nid))?;
     if host_nid < 0 {
         return None;
     }

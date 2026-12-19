@@ -3,7 +3,6 @@
 use diting_dom::{DomTree, NodeData, NodeId, ShadowRootMode};
 
 use super::dom::{parse_nid, DomCmd};
-use super::node_order::node_child_index;
 use super::script_start::mark_script_subtree_started;
 use super::state::CeNodeState;
 use super::JsState;
@@ -790,7 +789,7 @@ pub(crate) fn dom_cmd_create(
         // would otherwise make.
         "node_index" => {
             let nid = arg1.parse::<u32>().unwrap_or(0);
-            node_child_index(dom, NodeId::new(nid)).to_string()
+            dom.child_index(NodeId::new(nid)).to_string()
         }
         "ce_state_add" => {
             if let Some(nid) = parse_nid(&arg1) {

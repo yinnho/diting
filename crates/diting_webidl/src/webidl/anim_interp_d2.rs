@@ -700,7 +700,7 @@ fn el_is_connected(
     nid_opt: Option<i32>,
 ) -> bool {
     if let Some(nid) = nid_opt {
-        if crate::dom_host::with_dom_host(scope, |h| h.is_connected(nid)).unwrap_or(false) {
+        if crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(nid)).unwrap_or(false) {
             return true;
         }
     }

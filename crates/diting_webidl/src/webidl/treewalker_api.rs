@@ -67,7 +67,7 @@ fn call_dom_walk<'s>(
     }
     let rnid_i = rnid.int32_value(scope)?;
     let cnid_i = cnid.int32_value(scope)?;
-    let num = crate::dom_host::with_dom_host_ref(scope, |h| match op {
+    let num = crate::dom_direct::with_dom_tree_ref(scope, |h| match op {
         "next_in_subtree" => h.next_in_subtree(cnid_i, rnid_i),
         "next_after_subtree" => h.next_after_subtree(cnid_i, rnid_i),
         "prev_in_subtree" => h.prev_in_subtree(cnid_i, rnid_i),
