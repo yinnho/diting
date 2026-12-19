@@ -7,7 +7,7 @@
 
 use super::convert::{dom_string, fail, throw_dom_exception};
 use super::finalize::ObjHelpers;
-use super::finalize_window::{alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot};
+use super::finalize_window::{define_accessor, make_native_fn};
 pub use super::htmlelement_install::install_htmlelement_api;
 use super::stylemap_api::{stylemap_computed_for, stylemap_for_element};
 use super::value_families::{is_instance_of_global, require_args};
@@ -66,9 +66,16 @@ pub(super) fn reseat_proto(
     }
 }
 
+pub(super) const PRIV_HTCTX: &[u8] = b"diting#s:htctx";
+
+fn get_htctx<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<Local<'s, v8::Array>> {
+    let global = scope.get_current_context().global(scope);
+    super::v8_util::priv_get_arr(scope, global, PRIV_HTCTX)
+}
+
 pub(super) fn install_on_handler(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
+    _global: Local<v8::Object>,
     h: &ObjHelpers<'_>,
     proto: Local<v8::Object>,
     name: &str,
@@ -77,17 +84,17 @@ pub(super) fn install_on_handler(
     if has_own(scope, proto, name) {
         return;
     }
-    let pair = v8::Array::new(scope, 2);
     let ns = v8::String::new(scope, name).unwrap();
-    let fb = v8::Boolean::new(scope, fallback);
-    pair.set_index(scope, 0, ns.into());
-    pair.set_index(scope, 1, fb.into());
-    let slot = alloc_patch_slot(scope, global, pair.into());
+    let data_v: Local<v8::Value> = if fallback {
+        v8::String::new(scope, &format!("!{name}")).unwrap().into()
+    } else {
+        ns.into()
+    };
     let gname = format!("get {name}");
     let sname = format!("set {name}");
     let (Some(g), Some(s)) = (
-        make_native_fn(scope, cb_on_get, &gname, 0, Some(slot)),
-        make_native_fn(scope, cb_on_set, &sname, 1, Some(slot)),
+        make_native_fn(scope, cb_on_get, &gname, 0, Some(data_v)),
+        make_native_fn(scope, cb_on_set, &sname, 1, Some(ns.into())),
     ) else {
         return;
     };
@@ -98,13 +105,15 @@ pub(super) fn install_on_handler(
 // ---- on* handler callbacks
 
 webidl_cb!(fn cb_on_get(scope, args, mut rv) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let raw_d = args.data();
+    if !raw_d.is_string() {
         return;
+    }
+    let raw_s = raw_d.to_rust_string_lossy(scope);
+    let (fallback, name_v): (bool, Local<v8::Value>) = match raw_s.strip_prefix('!') {
+        Some(rest) => (true, v8::String::new(scope, rest).unwrap().into()),
+        None => (false, raw_d),
     };
-    let Some(name_v) = pair.get_index(scope, 0) else {
-        return;
-    };
-    let fallback = idx_bool(scope, pair, 1);
     let this = args.this();
     let sk = istr(scope, b"__onHandlers");
     if let Some(store) = this.get(scope, sk.into()).and_then(as_obj) {
@@ -125,12 +134,14 @@ webidl_cb!(fn cb_on_get(scope, args, mut rv) {
             == Some(1);
         if is_el {
             let global = scope.get_current_context().global(scope);
-            let rk = istr(scope, b"__diting_resolveInlineHandler");
-            if let Some(rf) = global.get(scope, rk.into()).and_then(as_fn) {
-                if let Some(res) = rf.call(scope, global.into(), &[this.into(), name_v]) {
-                    rv.set(res);
-                    return;
-                }
+            if let Some(res) = super::v8_util::priv_call(
+                scope,
+                global,
+                b"diting#g:resolveInlineHandler",
+                &[this.into(), name_v],
+            ) {
+                rv.set(res);
+                return;
             }
         }
     }
@@ -138,12 +149,10 @@ webidl_cb!(fn cb_on_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_on_set(scope, args) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let name_v = args.data();
+    if !name_v.is_string() {
         return;
-    };
-    let Some(name_v) = pair.get_index(scope, 0) else {
-        return;
-    };
+    }
     let raw = args.get(0);
     let val: Local<v8::Value> = if raw.is_function() {
         crate::native::event_target::stamp_incumbent_on_handler(scope, raw);
@@ -253,8 +262,7 @@ const PRIV_HT_ARIA_ACTIONS: &[u8] = b"diting#ht_aria_actions";
 //   [1] native_matches (Function | undefined)
 
 use super::v8_util::{
-    as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_fn, idx_i32, istr, priv_get, priv_get_obj,
-    priv_set, webidl_cb,
+    as_arr, as_fn, as_obj, idx_arr, idx_fn, istr, priv_get, priv_get_obj, priv_set, webidl_cb,
 };
 
 fn call_m<'s>(
@@ -336,11 +344,8 @@ fn new_dom_token_list<'s>(
 // 4=focusGroup, 5=nonce, 6=contentEditable, 7=isContentEditable,
 // 8=outerText, 9=editContext, 10=part, 11=attributeStyleMap
 webidl_cb!(pub(super) fn cb_ht_get(scope, args, mut rv) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let tag = idx_i32(scope, pair, 0).unwrap_or(-1);
-    let Some(htctx) = idx_arr(scope, pair, 1) else {
+    let tag = args.data().int32_value(scope).unwrap_or(-1);
+    let Some(htctx) = get_htctx(scope) else {
         return;
     };
     let el = args.this();
@@ -526,13 +531,7 @@ match tag {
 // 4=focusGroup, 5=nonce, 6=contentEditable, 8=outerText, 9=editContext,
 // 10=part, 12=classList, 13=outerHTML
 webidl_cb!(pub(super) fn cb_ht_set(scope, args) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let tag = idx_i32(scope, pair, 0).unwrap_or(-1);
-    let Some(_htctx) = idx_arr(scope, pair, 1) else {
-        return;
-    };
+    let tag = args.data().int32_value(scope).unwrap_or(-1);
     let el = args.this();
     let v = args.get(0);
     match tag {
@@ -854,11 +853,8 @@ webidl_cb!(pub(super) fn cb_ht_set(scope, args) {
 // 8=webkitRequestFullScreen(0), 9=webkitRequestFullscreen(0),
 // 10=requestPointerLock(0), 11=ariaNotify(1)
 webidl_cb!(pub(super) fn cb_ht_call(scope, args, mut rv) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let tag = idx_i32(scope, pair, 0).unwrap_or(-1);
-    let Some(htctx) = idx_arr(scope, pair, 1) else {
+    let tag = args.data().int32_value(scope).unwrap_or(-1);
+    let Some(htctx) = get_htctx(scope) else {
         return;
     };
     let el = args.this();

@@ -13,7 +13,7 @@ use super::domcore_elem_aria_d2::{
     cb_tab_index_set,
 };
 pub(crate) use super::domcore_elem_aria_d2::{
-    cb_refl_null_get, cb_refl_null_set, install_element_aria_and_shadow, SR_CTOR_SLOT_KEY,
+    cb_refl_null_get, cb_refl_null_set, install_element_aria_and_shadow,
 };
 use super::domcore_node_d2::{
     nid_i32, nid_val, throw_dom_in_node_realm, throw_type_in_node_realm, wrap_node,

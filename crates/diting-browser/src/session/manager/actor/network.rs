@@ -68,14 +68,7 @@ impl SessionActor {
                 };
                 resp.post_load_same_doc = Some((after, kind));
             }
-            resp.has_inflight_iframes = self
-                .page
-                .evaluate_with_timeout(
-                    "(globalThis.__diting_inflightIframes || 0) > 0",
-                    std::time::Duration::from_secs(2),
-                )
-                .as_bool()
-                .unwrap_or(false);
+            resp.has_inflight_iframes = self.page.inner.has_pending_iframe_loads();
             resp.pending_parser_media = std::mem::take(&mut self.page.inner.pending_parser_media)
                 .into_iter()
                 .map(|(u, rt)| (u, rt.as_str().to_string()))
@@ -99,14 +92,7 @@ impl SessionActor {
         if !self.page.inner.resume_parked_navigation().await {
             return;
         }
-        let has_inflight_iframes = self
-            .page
-            .evaluate_with_timeout(
-                "(globalThis.__diting_inflightIframes || 0) > 0",
-                std::time::Duration::from_secs(2),
-            )
-            .as_bool()
-            .unwrap_or(false);
+        let has_inflight_iframes = self.page.inner.has_pending_iframe_loads();
         let pending_parser_media: Vec<(String, String)> =
             std::mem::take(&mut self.page.inner.pending_parser_media)
                 .into_iter()

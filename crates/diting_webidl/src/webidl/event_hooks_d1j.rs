@@ -702,10 +702,10 @@ webidl_cb!(fn cb_eh_handler(scope, args, mut rv) {
             let active_doc = prop_obj(scope, target, "ownerDocument")
                 .is_none_or(|od| doc_is_fully_active(scope, global, od));
             if active_doc {
-                if let Some(inline) = call_global(
+                if let Some(inline) = crate::webidl::v8_util::priv_call(
                     scope,
                     global,
-                    "__diting_resolveInlineHandler",
+                    b"diting#g:resolveInlineHandler",
                     &[target.into(), ks.into()],
                 ) {
                     if inline.is_function() {
@@ -829,11 +829,11 @@ webidl_cb!(fn cb_eh_origin(scope, args) {
     if ox.is_finite() && oy.is_finite() {
         let vox = v8::Number::new(scope, ox);
         let voy = v8::Number::new(scope, oy);
-        if get_prop(scope, global, "__diting_uiOffset").is_some_and(|v| v.is_function()) {
-            let _ = call_global(
+        if super::v8_util::priv_get_fn(scope, global, b"diting#g:uiOffset").is_some() {
+            let _ = super::v8_util::priv_call(
                 scope,
                 global,
-                "__diting_uiOffset",
+                b"diting#g:uiOffset",
                 &[ev.into(), vox.into(), voy.into()],
             );
         } else {

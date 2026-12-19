@@ -12,7 +12,6 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::convert::throw_type_error;
 use super::dom_wrap_sel_d1h::mk_fn;
 use super::finalize_window::RawCb;
-use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
 
 /// One Chrome-captured blank canvas data URL entry.
 #[derive(Clone, Copy)]
@@ -110,7 +109,7 @@ crate::webidl::v8_util::ext_refs!(=>
 
 use super::v8_util::{
     as_fn, as_map, as_obj, priv_get, priv_get_obj, priv_set, prop_bool, prop_fn, prop_i32,
-    prop_obj, prop_u32, read_slot_obj, set_prop_i32, set_prop_str, webidl_cb,
+    prop_obj, prop_u32, set_prop_i32, set_prop_str, webidl_cb,
 };
 
 const PRIV_GL_EXT_CACHE: &[u8] = b"diting#gl_ext_cache";
@@ -215,8 +214,7 @@ webidl_cb!(fn cb_canvas_to_data_url(scope, global, args, mut rv) {
             tc.reset();
         }
     }
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    if let Some(prev) = read_patch_slot(scope, global, slot).and_then(as_fn) {
+    if let Some(prev) = super::v8_util::priv_get_fn(scope, global, b"diting#s:canvas_prev_url") {
         let mut call_args: Vec<Local<v8::Value>> = Vec::with_capacity(args.length() as usize);
         for i in 0..args.length() {
             call_args.push(args.get(i));
@@ -276,8 +274,7 @@ webidl_cb!(fn cb_canvas_to_blob(scope, args, mut rv) {
             tc.reset();
         }
     }
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    if let Some(prev) = read_patch_slot(scope, global, slot).and_then(as_fn) {
+    if let Some(prev) = super::v8_util::priv_get_fn(scope, global, b"diting#s:canvas_prev_blob") {
         if let Some(res) = super::finalize_ladders::call_forwarded(scope, prev, this.into(), &args)
         {
             rv.set(res);
@@ -292,16 +289,15 @@ pub fn install_canvas_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
     else {
         return;
     };
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
     if let Some(prev_url) = get_prop(scope, proto, "toDataURL") {
-        let s = alloc_patch_slot(scope, global, prev_url);
-        let sv: Local<v8::Value> = v8::Integer::new(scope, s).into();
-        let f = mk_fn(scope, cb_canvas_to_data_url, "toDataURL", 2, sv);
+        super::v8_util::priv_set(scope, global, b"diting#s:canvas_prev_url", prev_url);
+        let f = mk_fn(scope, cb_canvas_to_data_url, "toDataURL", 2, undef);
         set_prop(scope, proto, "toDataURL", f.into());
     }
     if let Some(prev_blob) = get_prop(scope, proto, "toBlob") {
-        let s = alloc_patch_slot(scope, global, prev_blob);
-        let sv: Local<v8::Value> = v8::Integer::new(scope, s).into();
-        let f = mk_fn(scope, cb_canvas_to_blob, "toBlob", 3, sv);
+        super::v8_util::priv_set(scope, global, b"diting#s:canvas_prev_blob", prev_blob);
+        let f = mk_fn(scope, cb_canvas_to_blob, "toBlob", 3, undef);
         set_prop(scope, proto, "toBlob", f.into());
     }
 }
@@ -387,8 +383,8 @@ fn gl_ext_proto_for<'s>(
 }
 
 webidl_cb!(fn cb_gl_ext_get(scope, global, args, mut rv) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(protos) = read_slot_obj(scope, global, slot).and_then(as_map) else {
+    let Some(protos) = super::v8_util::priv_get_map(scope, global, b"diting#s:gl_ext_protos")
+    else {
         rv.set(v8::null(scope).into());
         return;
     };
@@ -452,11 +448,10 @@ webidl_cb!(fn cb_gl_ext_base_of(scope, args, mut rv) {
 
 pub fn install_webgl_ext(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let protos = v8::Map::new(scope);
-    let slot = alloc_patch_slot(scope, global, protos.into());
-    let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();
+    super::v8_util::priv_set(scope, global, b"diting#s:gl_ext_protos", protos.into());
     let undef: Local<v8::Value> = v8::undefined(scope).into();
 
-    let f_ext = mk_fn(scope, cb_gl_ext_get, "glExt", 2, slot_v);
+    let f_ext = mk_fn(scope, cb_gl_ext_get, "glExt", 2, undef);
     let f_base = mk_fn(scope, cb_gl_ext_base_of, "glExtBaseOf", 1, undef);
     super::v8_util::priv_set(scope, global, b"diting#g:glExt", f_ext.into());
     super::v8_util::priv_set(scope, global, b"diting#g:glExtBaseOf", f_base.into());

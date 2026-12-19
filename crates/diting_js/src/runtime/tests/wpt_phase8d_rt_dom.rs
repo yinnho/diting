@@ -197,6 +197,19 @@ fn wpt_phase8d_passive_events_and_event_target() {
     let mut rt = setup_runtime(
         "<!DOCTYPE html><html><body><div id='outer'><span id='inner'></span></div></body></html>",
     );
+    super::common::expose_priv_hooks(
+        &mut rt,
+        &[
+            (
+                "__diting_hasNonPassiveListener",
+                b"diting#g:hasNonPassiveListener",
+            ),
+            (
+                "__diting_resolveInlineHandler",
+                b"diting#g:resolveInlineHandler",
+            ),
+        ],
+    );
     let res = eval_json(
         &mut rt,
         r##"

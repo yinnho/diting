@@ -20,8 +20,8 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str}
 use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, RawCb};
 use super::v8_util::{
     as_arr, as_obj, idx_arr, idx_bool, idx_f64, idx_i32, idx_map, idx_obj, idx_set, idx_str_lossy,
-    priv_get, priv_get_obj, priv_set, priv_set_val, prop_arr, prop_bool, prop_f64, prop_fn,
-    prop_i32, prop_obj, prop_str_lossy, set_prop_f64, set_prop_i32, set_prop_str, webidl_cb,
+    priv_get, priv_get_obj, priv_set, priv_set_val, prop_bool, prop_f64, prop_fn, prop_i32,
+    prop_obj, prop_str_lossy, set_prop_f64, set_prop_i32, set_prop_str, webidl_cb,
 };
 use v8::{Local, PropertyAttribute};
 
@@ -808,12 +808,12 @@ pub(super) fn animation_check_in(
 }
 
 fn push_hide(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>, name: &str) {
-    let hl = prop_arr(scope, global, "__diting_hide_list").unwrap_or_else(|| {
-        let a = v8::Array::new(scope, 0);
-        let k = v8_str(scope, "__diting_hide_list");
-        let _ = global.define_own_property(scope, k.into(), a.into(), PropertyAttribute::DONT_ENUM);
-        a
-    });
+    let hl = crate::webidl::v8_util::priv_get_arr(scope, global, b"diting#g:hide_list")
+        .unwrap_or_else(|| {
+            let a = v8::Array::new(scope, 0);
+            crate::webidl::v8_util::priv_set(scope, global, b"diting#g:hide_list", a.into());
+            a
+        });
     let len = hl.length();
     let nv = v8_str(scope, name);
     hl.set_index(scope, len, nv.into());

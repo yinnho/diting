@@ -75,32 +75,10 @@ impl Page {
             return false;
         }
         let js_target = target - blank_offset;
-        let cur_lit = serde_json::to_string(&cur_url).unwrap_or_else(|_| "\"\"".into());
         let Some(js) = self.js.as_mut() else {
             return false;
         };
-        let Ok(url_lit) = serde_json::to_string(url) else {
-            return false;
-        };
-        let script = format!(
-            "(function(t, want, cur) {{\
-                var h = typeof globalThis.__diting_history === 'function' ? globalThis.__diting_history() : null;\
-                if (!h || !h.stack || h.stack.length <= t || h.index === t) return false;\
-                var e = h.stack[t], c = h.stack[h.index];\
-                if (!e || e.cross || !c || c.cross) return false;\
-                var eu = e.url == null ? null : String(e.url);\
-                var cu = c.url == null ? null : String(c.url);\
-                if (eu !== null && eu !== want) return false;\
-                if (cu !== null && cu !== cur) return false;\
-                history.go(t - h.index, '__sync');\
-                return true;\
-            }})({js_target}, {url_lit}, {cur_lit})"
-        );
-        let stepped = js
-            .evaluate(&script)
-            .ok()
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let stepped = js.step_same_doc_history(js_target, url, &cur_url);
         if !stepped {
             return false;
         }

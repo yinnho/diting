@@ -41,8 +41,8 @@ webidl_cb!(fn cb_ext_sheets_map_set(scope, global, args) {
 
 pub(super) use super::v8_util::read_slot_obj;
 use super::v8_util::{
-    as_arr, as_fn, as_obj, as_str, idx_i32, idx_obj, prop_arr, prop_bool, prop_fn, prop_i32,
-    prop_obj, prop_str, set_prop_bool, set_prop_str, webidl_cb, wrap_proto_method,
+    as_arr, as_fn, as_obj, as_str, idx_i32, idx_obj, prop_bool, prop_fn, prop_i32, prop_obj,
+    prop_str, set_prop_bool, set_prop_str, webidl_cb, wrap_proto_method,
 };
 
 // ============================================================================
@@ -857,7 +857,8 @@ pub fn install_cssom_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         d.set_enumerable(false);
         d.set_configurable(true);
         let _ = global.define_property(scope, em_k.into(), &d);
-        if let Some(hl) = prop_arr(scope, global, "__diting_hide_list") {
+        if let Some(hl) = crate::webidl::v8_util::priv_get_arr(scope, global, b"diting#g:hide_list")
+        {
             let idx = hl.length();
             hl.set_index(scope, idx, em_k.into());
         }

@@ -900,10 +900,10 @@ unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo)
                         };
                         let rv = v8_str(scope, &resolved);
                         let tr = v8::Boolean::new(scope, true);
-                        let _ = call_global(
+                        let _ = crate::webidl::v8_util::priv_call(
                             scope,
                             global,
-                            "__diting_loadIframeSrc",
+                            b"diting#g:loadIframeSrc",
                             &[iframe_el.into(), rv.into(), tr.into()],
                         );
                     } else if super::v8_util::priv_get_fn(scope, global, b"diting#g:locNav")

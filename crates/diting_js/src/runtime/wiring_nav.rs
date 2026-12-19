@@ -1,0 +1,347 @@
+//! Native host→realm DOM/iframe/history/canvas bridges (zero JS compile).
+//!
+//! Split from `wiring.rs` to keep every runtime module well below the
+//! 1,500-line prod god-file cap.
+
+use super::JsRuntime;
+
+/// Native snapshot of `globalThis.__virtualUrl` and private JS history entries.
+pub struct VirtualUrlSnapshot {
+    pub url: String,
+    pub history: Option<(Vec<Option<String>>, usize)>,
+}
+
+impl JsRuntime {
+    /// Flush dirty 2D canvases into the layout bitmap table natively (zero JS compile).
+    pub fn flush_canvas_bitmaps(&mut self) {
+        self.runtime.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let g = tc.get_current_context().global(tc);
+            let _ = diting_webidl::global_priv_call(tc, g, b"diting#g:flush_canvas_bitmaps", &[]);
+            if tc.has_caught() {
+                tc.reset();
+            }
+        });
+    }
+
+    /// Kick off iframe/frame loads across `document` (and shadow roots when
+    /// `pierce_shadow` is true) natively without compiling JS.
+    pub fn load_iframe_srcs(&mut self, pierce_shadow: bool) {
+        self.runtime.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let g = tc.get_current_context().global(tc);
+            let Some(doc) = v8::String::new(tc, "document")
+                .and_then(|k| g.get(tc, k.into()))
+                .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+            else {
+                return;
+            };
+            let Some(qsa_k) = v8::String::new(tc, "querySelectorAll") else {
+                return;
+            };
+            let Some(sel_frames) = v8::String::new(tc, "iframe[src],iframe[srcdoc],frame[src]")
+            else {
+                return;
+            };
+            let Some(sel_all) = v8::String::new(tc, "*") else {
+                return;
+            };
+            let Some(tag_k) = v8::String::new(tc, "tagName") else {
+                return;
+            };
+            let Some(has_attr_k) = v8::String::new(tc, "hasAttribute") else {
+                return;
+            };
+            let Some(get_attr_k) = v8::String::new(tc, "getAttribute") else {
+                return;
+            };
+            let Some(srcdoc_k) = v8::String::new(tc, "srcdoc") else {
+                return;
+            };
+            let Some(src_k) = v8::String::new(tc, "src") else {
+                return;
+            };
+            let Some(about_srcdoc) = v8::String::new(tc, "about:srcdoc") else {
+                return;
+            };
+            let Some(sr_priv_k) = v8::String::new(tc, "_shadowRoot") else {
+                return;
+            };
+            let Some(sr_pub_k) = v8::String::new(tc, "shadowRoot") else {
+                return;
+            };
+
+            let mut roots: std::collections::VecDeque<v8::Local<v8::Object>> =
+                std::collections::VecDeque::new();
+            roots.push_back(doc);
+            let mut seen: Vec<v8::Local<v8::Object>> = Vec::new();
+            let mut frames: Vec<v8::Local<v8::Object>> = Vec::new();
+
+            while let Some(r) = roots.pop_front() {
+                if seen.len() >= 128 {
+                    break;
+                }
+                if seen.iter().any(|s| s.strict_equals(r.into())) {
+                    continue;
+                }
+                seen.push(r);
+                let Some(qsa) = r
+                    .get(tc, qsa_k.into())
+                    .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+                else {
+                    continue;
+                };
+                if let Some(fs) = qsa
+                    .call(tc, r.into(), &[sel_frames.into()])
+                    .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+                {
+                    let len = v8::String::new(tc, "length")
+                        .and_then(|k| fs.get(tc, k.into()))
+                        .and_then(|v| v.uint32_value(tc))
+                        .unwrap_or(0);
+                    for i in 0..len {
+                        if let Some(f) = fs
+                            .get_index(tc, i)
+                            .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+                        {
+                            frames.push(f);
+                        }
+                    }
+                }
+                if pierce_shadow {
+                    if let Some(all) = qsa
+                        .call(tc, r.into(), &[sel_all.into()])
+                        .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+                    {
+                        let len = v8::String::new(tc, "length")
+                            .and_then(|k| all.get(tc, k.into()))
+                            .and_then(|v| v.uint32_value(tc))
+                            .unwrap_or(0)
+                            .min(4000);
+                        for j in 0..len {
+                            let Some(el) = all
+                                .get_index(tc, j)
+                                .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+                            else {
+                                continue;
+                            };
+                            let sr = el
+                                .get(tc, sr_priv_k.into())
+                                .filter(|v| v.is_object() && !v.is_null())
+                                .or_else(|| {
+                                    el.get(tc, sr_pub_k.into())
+                                        .filter(|v| v.is_object() && !v.is_null())
+                                })
+                                .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok());
+                            if let Some(sr) = sr {
+                                if !seen.iter().any(|s| s.strict_equals(sr.into())) {
+                                    roots.push_back(sr);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for f in frames {
+                let is_iframe = f
+                    .get(tc, tag_k.into())
+                    .map(|v| v.to_rust_string_lossy(tc) == "IFRAME")
+                    .unwrap_or(false);
+                if is_iframe {
+                    let has_srcdoc = f
+                        .get(tc, has_attr_k.into())
+                        .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+                        .and_then(|fn_| fn_.call(tc, f.into(), &[srcdoc_k.into()]))
+                        .is_some_and(|v| v.boolean_value(tc));
+                    if has_srcdoc {
+                        let _ = diting_webidl::global_priv_call(
+                            tc,
+                            g,
+                            b"diting#g:loadIframeSrc",
+                            &[f.into(), about_srcdoc.into()],
+                        );
+                        continue;
+                    }
+                }
+                if let Some(src_v) = f
+                    .get(tc, get_attr_k.into())
+                    .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+                    .and_then(|fn_| fn_.call(tc, f.into(), &[src_k.into()]))
+                    .filter(|v| v.is_string())
+                {
+                    let s = src_v.to_rust_string_lossy(tc);
+                    if !s.is_empty() && s != "about:blank" {
+                        let _ = diting_webidl::global_priv_call(
+                            tc,
+                            g,
+                            b"diting#g:loadIframeSrc",
+                            &[f.into(), src_v],
+                        );
+                    }
+                }
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+        });
+    }
+
+    /// Return the current JS history stack length natively (zero JS compile).
+    pub fn history_len(&mut self) -> Option<usize> {
+        self.runtime.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let g = tc.get_current_context().global(tc);
+            let h = diting_webidl::global_priv_call(tc, g, b"diting#g:history", &[])
+                .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())?;
+            let stack = v8::String::new(tc, "stack")
+                .and_then(|k| h.get(tc, k.into()))
+                .and_then(|v| v8::Local::<v8::Array>::try_from(v).ok())?;
+            if tc.has_caught() {
+                tc.reset();
+                return None;
+            }
+            Some(stack.length() as usize)
+        })
+    }
+
+    /// Step same-document JS history to `js_target` if `want_url` / `cur_url` match.
+    pub fn step_same_doc_history(
+        &mut self,
+        js_target: usize,
+        want_url: &str,
+        cur_url: &str,
+    ) -> bool {
+        self.runtime.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let g = tc.get_current_context().global(tc);
+            let Some(h) = diting_webidl::global_priv_call(tc, g, b"diting#g:history", &[])
+                .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+            else {
+                return false;
+            };
+            let Some(stack) = v8::String::new(tc, "stack")
+                .and_then(|k| h.get(tc, k.into()))
+                .and_then(|v| v8::Local::<v8::Array>::try_from(v).ok())
+            else {
+                return false;
+            };
+            let Some(idx) = v8::String::new(tc, "index")
+                .and_then(|k| h.get(tc, k.into()))
+                .and_then(|v| v.uint32_value(tc))
+                .map(|v| v as usize)
+            else {
+                return false;
+            };
+            if (stack.length() as usize) <= js_target || idx == js_target {
+                return false;
+            }
+            let Some(e) = stack
+                .get_index(tc, js_target as u32)
+                .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+            else {
+                return false;
+            };
+            let Some(c) = stack
+                .get_index(tc, idx as u32)
+                .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+            else {
+                return false;
+            };
+            let cross_k = v8::String::new(tc, "cross").unwrap();
+            if e.get(tc, cross_k.into())
+                .is_some_and(|v| v.boolean_value(tc))
+                || c.get(tc, cross_k.into())
+                    .is_some_and(|v| v.boolean_value(tc))
+            {
+                return false;
+            }
+            let url_k = v8::String::new(tc, "url").unwrap();
+            let eu = e
+                .get(tc, url_k.into())
+                .filter(|v| !v.is_null_or_undefined())
+                .map(|v| v.to_rust_string_lossy(tc));
+            let cu = c
+                .get(tc, url_k.into())
+                .filter(|v| !v.is_null_or_undefined())
+                .map(|v| v.to_rust_string_lossy(tc));
+            if eu.as_deref().is_some_and(|s| s != want_url) {
+                return false;
+            }
+            if cu.as_deref().is_some_and(|s| s != cur_url) {
+                return false;
+            }
+            let delta = (js_target as i64 - idx as i64) as i32;
+            if let Some(hist) = v8::String::new(tc, "history")
+                .and_then(|k| g.get(tc, k.into()))
+                .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+            {
+                if let Some(go_fn) = v8::String::new(tc, "go")
+                    .and_then(|k| hist.get(tc, k.into()))
+                    .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+                {
+                    let dv: v8::Local<v8::Value> = v8::Integer::new(tc, delta).into();
+                    let tag: v8::Local<v8::Value> = v8::String::new(tc, "__sync").unwrap().into();
+                    let _ = go_fn.call(tc, hist.into(), &[dv, tag]);
+                    if tc.has_caught() {
+                        tc.reset();
+                        return false;
+                    }
+                    return true;
+                }
+            }
+            false
+        })
+    }
+
+    /// Snapshot `globalThis.__virtualUrl` and private history stack natively.
+    pub fn virtual_url_and_history(&mut self) -> Option<VirtualUrlSnapshot> {
+        self.runtime.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let g = tc.get_current_context().global(tc);
+            let v_str = v8::String::new(tc, "__virtualUrl")
+                .and_then(|k| g.get(tc, k.into()))
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(tc))
+                .filter(|s| !s.is_empty())?;
+            let hist_opt = diting_webidl::global_priv_call(tc, g, b"diting#g:history", &[])
+                .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+                .and_then(|h| {
+                    let stack = v8::String::new(tc, "stack")
+                        .and_then(|k| h.get(tc, k.into()))
+                        .and_then(|v| v8::Local::<v8::Array>::try_from(v).ok())?;
+                    let idx = v8::String::new(tc, "index")
+                        .and_then(|k| h.get(tc, k.into()))
+                        .and_then(|v| v.uint32_value(tc))
+                        .unwrap_or(0) as usize;
+                    let cross_k = v8::String::new(tc, "cross").unwrap();
+                    let url_k = v8::String::new(tc, "url").unwrap();
+                    let mut out = Vec::with_capacity(stack.length() as usize);
+                    for i in 0..stack.length() {
+                        let entry = stack
+                            .get_index(tc, i)
+                            .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok());
+                        let url = entry.and_then(|e| {
+                            if e.get(tc, cross_k.into())
+                                .is_some_and(|v| v.boolean_value(tc))
+                            {
+                                return None;
+                            }
+                            e.get(tc, url_k.into())
+                                .filter(|v| !v.is_null_or_undefined())
+                                .map(|v| v.to_rust_string_lossy(tc))
+                        });
+                        out.push(url);
+                    }
+                    Some((out, idx))
+                });
+            if tc.has_caught() {
+                tc.reset();
+            }
+            Some(VirtualUrlSnapshot {
+                url: v_str,
+                history: hist_opt,
+            })
+        })
+    }
+}

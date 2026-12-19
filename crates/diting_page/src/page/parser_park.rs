@@ -250,12 +250,7 @@ impl Page {
             .unwrap_or((false, false));
         if has_shadow || has_frames {
             if let Some(js) = &mut self.js {
-                let iframe_js = if has_shadow {
-                    "(function() { var rq = [document], seen = new Set(), frames = []; while (rq.length && seen.size < 128) { var r = rq.shift(); if (!r || !r.querySelectorAll || seen.has(r)) continue; seen.add(r); var fs = r.querySelectorAll('iframe[src],iframe[srcdoc],frame[src]'); for (var i = 0; i < fs.length; i++) frames.push(fs[i]); var all = r.querySelectorAll('*'); for (var j = 0; j < all.length && j < 4000; j++) { var sr = all[j]._shadowRoot || all[j].shadowRoot; if (sr && !seen.has(sr)) rq.push(sr); } } for (var k = 0; k < frames.length; k++) { var f = frames[k]; if (f.tagName === 'IFRAME' && f.hasAttribute('srcdoc')) { globalThis.__diting_loadIframeSrc(f, 'about:srcdoc'); continue; } var src = f.getAttribute('src'); if (src && src !== 'about:blank') globalThis.__diting_loadIframeSrc(f, src); } })()"
-                } else {
-                    "(function() { var fs = document.querySelectorAll('iframe[src],iframe[srcdoc],frame[src]'); for (var k = 0; k < fs.length; k++) { var f = fs[k]; if (f.tagName === 'IFRAME' && f.hasAttribute('srcdoc')) { globalThis.__diting_loadIframeSrc(f, 'about:srcdoc'); continue; } var src = f.getAttribute('src'); if (src && src !== 'about:blank') globalThis.__diting_loadIframeSrc(f, src); } })()"
-                };
-                let _ = js.execute_script("<iframe-load>", iframe_js);
+                js.load_iframe_srcs(has_shadow);
             }
         }
 

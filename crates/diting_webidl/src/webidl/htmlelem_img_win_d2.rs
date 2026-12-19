@@ -8,9 +8,7 @@ use v8::{Local, Name, PropertyDescriptor};
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::crypto_keys_d1p::set_bool;
 use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{
-    alloc_patch_slot, make_native_fn, mark_native, read_patch_slot, RawCb,
-};
+use super::finalize_window::{make_native_fn, mark_native, RawCb};
 use super::htmlelem_core_d2::push_hide_list;
 use super::htmlelem_media_img_d2::{base64_encode_u8, dispatch_simple_ev};
 use super::svg_values_d1q::{
@@ -553,10 +551,10 @@ fn body_window_inline<'s>(
             .and_then(|v| v.to_string(scope))
             .is_some_and(|s| matches!(s.to_rust_string_lossy(scope).as_str(), "body" | "frameset"));
         if is_body {
-            if let Some(res) = call_global(
+            if let Some(res) = crate::webidl::v8_util::priv_call(
                 scope,
                 global,
-                "__diting_resolveInlineHandler",
+                b"diting#g:resolveInlineHandler",
                 &[body.into(), key],
             ) {
                 return res;
@@ -603,10 +601,10 @@ pub(crate) fn sync_body_frameset_inline_handler(
         });
     let g = scope.get_current_context().global(scope);
     if was_present {
-        let compiled = call_global(
+        let compiled = crate::webidl::v8_util::priv_call(
             scope,
             global,
-            "__diting_resolveInlineHandler",
+            b"diting#g:resolveInlineHandler",
             &[el.into(), ks],
         )
         .filter(|v| v.is_function())
@@ -625,10 +623,11 @@ webidl_cb!(pub(super) fn cb_body_win_inline_fn(scope, global, args, mut rv) {
 });
 
 webidl_cb!(pub(super) fn cb_body_win_on_get(scope, global, args, mut rv) {
-    let Some(key_v) = read_patch_slot(scope, args.data()) else {
+    let key_v = args.data();
+    if !key_v.is_string() {
         rv.set_null();
         return;
-    };
+    }
     if let Ok(key_nm) = Local::<Name>::try_from(key_v) {
         if let Some(store) = prop_obj(scope, global, "__windowOnHandlers") {
             if store.has_own_property(scope, key_nm).unwrap_or(false) {
@@ -643,10 +642,11 @@ webidl_cb!(pub(super) fn cb_body_win_on_get(scope, global, args, mut rv) {
 });
 
 webidl_cb!(pub(super) fn cb_plain_win_on_get(scope, global, args, mut rv) {
-    let Some(key_v) = read_patch_slot(scope, args.data()) else {
+    let key_v = args.data();
+    if !key_v.is_string() {
         rv.set_null();
         return;
-    };
+    }
     if let Ok(key_nm) = Local::<Name>::try_from(key_v) {
         if let Some(store) = prop_obj(scope, global, "__windowOnHandlers") {
             if store.has_own_property(scope, key_nm).unwrap_or(false) {
@@ -661,9 +661,10 @@ webidl_cb!(pub(super) fn cb_plain_win_on_get(scope, global, args, mut rv) {
 });
 
 webidl_cb!(pub(super) fn cb_body_win_on_set(scope, global, args) {
-    let Some(key_v) = read_patch_slot(scope, args.data()) else {
+    let key_v = args.data();
+    if !key_v.is_string() {
         return;
-    };
+    }
     let fn_v: Local<v8::Value> = if args.get(0).is_function() {
         crate::native::event_target::stamp_incumbent_on_handler(scope, args.get(0));
         args.get(0)
@@ -716,7 +717,7 @@ webidl_cb!(pub(super) fn cb_install_win_on_handlers(scope, global, _) {
         }
 
         let is_body_refl = body_set.and_then(|s| s.has(scope, nv)).unwrap_or(false);
-        let slot = alloc_patch_slot(scope, global, key_v.into());
+        let slot: Local<v8::Value> = key_v.into();
         let g_cb: RawCb = if is_body_refl {
             cb_body_win_on_get
         } else {
@@ -811,7 +812,7 @@ pub(super) fn install_image_audio_and_body_win(
             for ev in BODY_WIN_EVENTS {
                 let on_k = format!("on{ev}");
                 let kv = v8_str(scope, &on_k);
-                let slot = alloc_patch_slot(scope, global, kv.into());
+                let slot: Local<v8::Value> = kv.into();
                 svg_dacc(
                     scope,
                     body_p,

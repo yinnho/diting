@@ -3,9 +3,7 @@
 
 use super::convert::{dom_string, fail, illegal_invocation};
 use super::finalize::{get_proto, obj_helpers};
-use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
-};
+use super::finalize_window::{define_accessor, make_native_fn, RawCb};
 use super::value_families::{
     build_iface, call_method, define_method_on, is_instance_of_global, object_create, require_args,
     seal_iface,
@@ -44,9 +42,23 @@ fn doc_body<'s>(
 }
 
 use super::v8_util::{
-    as_arr, as_fn, as_obj, idx_arr, idx_obj, idx_u32, istr, priv_get, priv_set, reflect_call,
+    as_fn, as_obj, idx_arr, idx_obj, istr, priv_get, priv_get_arr, priv_set, reflect_call,
     webidl_cb,
 };
+
+const PRIV_DOCMISC_STATE: &[u8] = b"diting#s:docmisc";
+
+fn dm_state<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<Local<'s, v8::Array>> {
+    let global = scope.get_current_context().global(scope);
+    priv_get_arr(scope, global, PRIV_DOCMISC_STATE)
+}
+
+fn live_sel_val<'s>(scope: &mut v8::PinScope<'s, '_>, tag: i32) -> Local<'s, v8::Value> {
+    match tag {
+        0 => istr(scope, b"embed").into(),
+        _ => istr(scope, b"a[name]").into(),
+    }
+}
 
 const PRIV_CARET_POS: &[u8] = b"diting#caret_pos";
 
@@ -103,9 +115,8 @@ webidl_cb!(fn cb_dm_last_modified(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_dm_live_get(scope, args, mut rv) {
-    let Some(sel) = read_patch_slot(scope, args.data()) else {
-        return;
-    };
+    let tag = args.data().int32_value(scope).unwrap_or(0);
+    let sel = live_sel_val(scope, tag);
     let Some(c) = fresh_live_collection(scope, sel) else {
         return;
     };
@@ -125,9 +136,8 @@ webidl_cb!(fn cb_dm_live_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_dm_live_has(scope, args, mut rv) {
-    let Some(sel) = read_patch_slot(scope, args.data()) else {
-        return;
-    };
+    let tag = args.data().int32_value(scope).unwrap_or(0);
+    let sel = live_sel_val(scope, tag);
     let Some(c) = fresh_live_collection(scope, sel) else {
         return;
     };
@@ -137,9 +147,8 @@ webidl_cb!(fn cb_dm_live_has(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_dm_live_ownkeys(scope, args, mut rv) {
-    let Some(sel) = read_patch_slot(scope, args.data()) else {
-        return;
-    };
+    let tag = args.data().int32_value(scope).unwrap_or(0);
+    let sel = live_sel_val(scope, tag);
     let Some(c) = fresh_live_collection(scope, sel) else {
         return;
     };
@@ -149,9 +158,8 @@ webidl_cb!(fn cb_dm_live_ownkeys(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_dm_live_gopd(scope, args, mut rv) {
-    let Some(sel) = read_patch_slot(scope, args.data()) else {
-        return;
-    };
+    let tag = args.data().int32_value(scope).unwrap_or(0);
+    let sel = live_sel_val(scope, tag);
     let Some(c) = fresh_live_collection(scope, sel) else {
         return;
     };
@@ -168,14 +176,9 @@ webidl_cb!(fn cb_dm_live_coll_get(scope, args, mut rv) {
     if !check_doc(scope, args.this()) {
         return;
     }
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let (Some(cache), Some(slot_idx), Some(sel_v)) = (
-        idx_arr(scope, data, 0),
-        idx_u32(scope, data, 1),
-        data.get_index(scope, 2),
-    ) else {
+    let tag = args.data().int32_value(scope).unwrap_or(0);
+    let slot_idx = tag as u32;
+    let Some(cache) = dm_state(scope).and_then(|st| idx_arr(scope, st, 0)) else {
         return;
     };
     if let Some(existing) = cache.get_index(scope, slot_idx) {
@@ -194,6 +197,7 @@ webidl_cb!(fn cb_dm_live_coll_get(scope, args, mut rv) {
     let Some(target) = as_obj(target_v) else {
         return;
     };
+    let tag_v: Local<v8::Value> = v8::Integer::new(scope, tag).into();
     let handler = v8::Object::new(scope);
     for (tname, cb, len) in [
         ("get", cb_dm_live_get as RawCb, 2),
@@ -201,7 +205,7 @@ webidl_cb!(fn cb_dm_live_coll_get(scope, args, mut rv) {
         ("ownKeys", cb_dm_live_ownkeys as RawCb, 0),
         ("getOwnPropertyDescriptor", cb_dm_live_gopd as RawCb, 2),
     ] {
-        if let Some(f) = make_native_fn(scope, cb, tname, len, Some(sel_v)) {
+        if let Some(f) = make_native_fn(scope, cb, tname, len, Some(tag_v)) {
             let k = v8::String::new(scope, tname).unwrap();
             let _ = handler.set(scope, k.into(), f.into());
         }
@@ -217,7 +221,7 @@ webidl_cb!(fn cb_dm_applets_get(scope, args, mut rv) {
     if !check_doc(scope, args.this()) {
         return;
     }
-    let Some(cache) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(cache) = dm_state(scope).and_then(|st| idx_arr(scope, st, 0)) else {
         return;
     };
     if let Some(existing) = cache.get_index(scope, 2) {
@@ -238,8 +242,8 @@ webidl_cb!(fn cb_dm_design_mode_get(scope, args, mut rv) {
     if !check_doc(scope, args.this()) {
         return;
     }
-    if let Some(box_arr) = read_patch_slot(scope, args.data()).and_then(as_arr) {
-        if let Some(v) = box_arr.get_index(scope, 0) {
+    if let Some(v) = dm_state(scope).and_then(|st| st.get_index(scope, 1)) {
+        if !v.is_undefined() {
             rv.set(v);
             return;
         }
@@ -260,8 +264,8 @@ webidl_cb!(fn cb_dm_design_mode_set(scope, args) {
     };
     let low = s.to_ascii_lowercase();
     if low == "on" || low == "off" {
-        if let Some(box_arr) = read_patch_slot(scope, args.data()).and_then(as_arr) {
-            box_arr.set_index(scope, 0, v8::String::new(scope, &low).unwrap().into());
+        if let Some(st) = dm_state(scope) {
+            st.set_index(scope, 1, v8::String::new(scope, &low).unwrap().into());
         }
     }
 });
@@ -361,7 +365,7 @@ webidl_cb!(fn cb_dm_noop_method(scope, args) {
 
 webidl_cb!(fn cb_dm_caret_slot_get(scope, args, mut rv) {
     let idx = args.data().uint32_value(scope).unwrap_or(0);
-    let Some(pair) = priv_get(scope, args.this(), PRIV_CARET_POS).and_then(as_arr) else {
+    let Some(pair) = priv_get(scope, args.this(), PRIV_CARET_POS).and_then(super::v8_util::as_arr) else {
         illegal_invocation(scope);
         return;
     };
@@ -371,7 +375,7 @@ webidl_cb!(fn cb_dm_caret_slot_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_dm_caret_rect(scope, args, mut rv) {
-    let Some(pair) = priv_get(scope, args.this(), PRIV_CARET_POS).and_then(as_arr) else {
+    let Some(pair) = priv_get(scope, args.this(), PRIV_CARET_POS).and_then(super::v8_util::as_arr) else {
         illegal_invocation(scope);
         return;
     };
@@ -429,7 +433,7 @@ webidl_cb!(fn cb_dm_caret_from_point(scope, args, mut rv) {
         rv.set(v8::null(scope).into());
         return;
     }
-    let Some(cp) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
+    let Some(cp) = dm_state(scope).and_then(|st| idx_obj(scope, st, 2)) else {
         return;
     };
     if let Some(c) = object_create(scope, cp) {
@@ -471,18 +475,18 @@ webidl_cb!(fn cb_dm_frag_directive_get(scope, args, mut rv) {
     if !check_doc(scope, args.this()) {
         return;
     }
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(st) = dm_state(scope) else {
         return;
     };
-    if let Some(existing) = pair.get_index(scope, 1) {
+    if let Some(existing) = st.get_index(scope, 4) {
         if !existing.is_undefined() {
             rv.set(existing);
             return;
         }
     }
-    if let Some(fp) = idx_obj(scope, pair, 0) {
+    if let Some(fp) = idx_obj(scope, st, 3) {
         if let Some(fd) = object_create(scope, fp) {
-            pair.set_index(scope, 1, fd.into());
+            st.set_index(scope, 4, fd.into());
             rv.set(fd.into());
         }
     }
@@ -528,11 +532,12 @@ pub fn install_docmisc_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
         return;
     };
 
+    // [0: cache_arr(3), 1: designMode_str, 2: CaretPosition.prototype, 3: FragmentDirective.prototype, 4: cached_fd]
+    let dm_st = v8::Array::new(scope, 5);
     let cache = v8::Array::new(scope, 3);
-    let cache_slot = alloc_patch_slot(scope, global, cache.into());
-    let dm_box = v8::Array::new(scope, 1);
-    dm_box.set_index(scope, 0, istr(scope, b"off").into());
-    let dm_slot = alloc_patch_slot(scope, global, dm_box.into());
+    dm_st.set_index(scope, 0, cache.into());
+    dm_st.set_index(scope, 1, istr(scope, b"off").into());
+    priv_set(scope, global, PRIV_DOCMISC_STATE, dm_st.into());
 
     // lastModified
     if let Some(gf) = make_native_fn(scope, cb_dm_last_modified, "get lastModified", 0, None) {
@@ -541,18 +546,14 @@ pub fn install_docmisc_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
     }
 
     // embeds & plugins (share cache slot 0)
-    let emb_trip = v8::Array::new(scope, 3);
-    emb_trip.set_index(scope, 0, cache.into());
-    emb_trip.set_index(scope, 1, v8::Integer::new(scope, 0).into());
-    emb_trip.set_index(scope, 2, istr(scope, b"embed").into());
-    let emb_slot = alloc_patch_slot(scope, global, emb_trip.into());
+    let emb_tag: Local<v8::Value> = v8::Integer::new(scope, 0).into();
     for prop in ["embeds", "plugins"] {
         if let Some(gf) = make_native_fn(
             scope,
             cb_dm_live_coll_get,
             &format!("get {prop}"),
             0,
-            Some(emb_slot),
+            Some(emb_tag),
         ) {
             let k: Local<Name> = v8::String::new(scope, prop).unwrap().into();
             define_accessor(scope, &h, doc_proto, k, Some(gf), None, true, true);
@@ -560,34 +561,18 @@ pub fn install_docmisc_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
     }
 
     // designMode
-    let dmg = make_native_fn(
-        scope,
-        cb_dm_design_mode_get,
-        "get designMode",
-        0,
-        Some(dm_slot),
-    );
-    let dms = make_native_fn(
-        scope,
-        cb_dm_design_mode_set,
-        "set designMode",
-        1,
-        Some(dm_slot),
-    );
+    let dmg = make_native_fn(scope, cb_dm_design_mode_get, "get designMode", 0, None);
+    let dms = make_native_fn(scope, cb_dm_design_mode_set, "set designMode", 1, None);
     let dmk: Local<Name> = istr(scope, b"designMode").into();
     define_accessor(scope, &h, doc_proto, dmk, dmg, dms, true, true);
 
     // anchors (cache slot 1) & applets (cache slot 2)
-    let anc_trip = v8::Array::new(scope, 3);
-    anc_trip.set_index(scope, 0, cache.into());
-    anc_trip.set_index(scope, 1, v8::Integer::new(scope, 1).into());
-    anc_trip.set_index(scope, 2, istr(scope, b"a[name]").into());
-    let anc_slot = alloc_patch_slot(scope, global, anc_trip.into());
-    if let Some(gf) = make_native_fn(scope, cb_dm_live_coll_get, "get anchors", 0, Some(anc_slot)) {
+    let anc_tag: Local<v8::Value> = v8::Integer::new(scope, 1).into();
+    if let Some(gf) = make_native_fn(scope, cb_dm_live_coll_get, "get anchors", 0, Some(anc_tag)) {
         let k: Local<Name> = istr(scope, b"anchors").into();
         define_accessor(scope, &h, doc_proto, k, Some(gf), None, true, true);
     }
-    if let Some(gf) = make_native_fn(scope, cb_dm_applets_get, "get applets", 0, Some(cache_slot)) {
+    if let Some(gf) = make_native_fn(scope, cb_dm_applets_get, "get applets", 0, None) {
         let k: Local<Name> = istr(scope, b"applets").into();
         define_accessor(scope, &h, doc_proto, k, Some(gf), None, true, true);
     }
@@ -671,14 +656,14 @@ pub fn install_docmisc_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
         define_method_on(scope, cp, "getClientRect", 0, cb_dm_caret_rect, None);
         seal_iface(scope, ctor, cp);
 
-        let pslot = alloc_patch_slot(scope, global, cp.into());
+        dm_st.set_index(scope, 2, cp.into());
         define_method_on(
             scope,
             doc_proto,
             "caretPositionFromPoint",
             2,
             cb_dm_caret_from_point,
-            Some(pslot),
+            None,
         );
     }
 
@@ -727,15 +712,13 @@ pub fn install_docmisc_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
         Some(one),
     ) {
         seal_iface(scope, ctor, fp);
-        let pair = v8::Array::new(scope, 2);
-        pair.set_index(scope, 0, fp.into());
-        let fd_slot = alloc_patch_slot(scope, global, pair.into());
+        dm_st.set_index(scope, 3, fp.into());
         if let Some(gf) = make_native_fn(
             scope,
             cb_dm_frag_directive_get,
             "get fragmentDirective",
             0,
-            Some(fd_slot),
+            None,
         ) {
             let k: Local<Name> = istr(scope, b"fragmentDirective").into();
             define_accessor(scope, &h, doc_proto, k, Some(gf), None, true, true);

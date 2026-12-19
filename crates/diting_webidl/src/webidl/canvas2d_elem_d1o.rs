@@ -35,9 +35,7 @@ pub(super) fn get_ops_obj<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    get_prop(scope, global, "_OPS")
-        .or_else(|| get_prop(scope, global, "__diting_ops"))
-        .and_then(as_obj)
+    get_prop(scope, global, "_OPS").and_then(as_obj)
 }
 
 fn def_hidden_own(
@@ -730,14 +728,14 @@ pub fn install_canvas2d(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::
     if let Some(flush_fn) = make_native_fn(
         scope,
         cb_flush_canvas_bitmaps,
-        "__diting_flush_canvas_bitmaps",
+        "flush_canvas_bitmaps",
         0,
         None,
     ) {
-        super::dom_shims_d1c::install_hidden_val(
+        crate::webidl::v8_util::priv_set(
             scope,
             global,
-            "__diting_flush_canvas_bitmaps",
+            b"diting#g:flush_canvas_bitmaps",
             flush_fn.into(),
         );
     }

@@ -11,7 +11,7 @@ use super::convert::{throw_type_error, unsigned_long};
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{make_native_fn, RawCb};
 use super::tail_chrome157::make_ctor;
-use super::tail_dom_canvas::{alloc_patch_slot, define_accessor, proto_of, read_patch_slot};
+use super::tail_dom_canvas::{define_accessor, proto_of};
 use super::value_families::{push_hide_list, reflect_construct, require_args};
 
 crate::webidl::v8_util::ext_refs!(=>
@@ -22,8 +22,8 @@ crate::webidl::v8_util::ext_refs!(=>
 );
 
 use super::v8_util::{
-    as_arr, as_map, as_obj, evx_get, evx_set, mark_native_val as mark_native, prop_bool, prop_fn,
-    prop_i32, prop_map, prop_obj, prop_u32, set_prop_bool, webidl_cb,
+    as_arr, as_obj, evx_get, evx_set, mark_native_val as mark_native, prop_bool, prop_fn, prop_i32,
+    prop_obj, prop_u32, set_prop_bool, webidl_cb,
 };
 
 // ============================================================================
@@ -345,10 +345,10 @@ webidl_cb!(fn cb_on_handler_get(scope, args, mut rv) {
         }
     }
     if inline_fb && prop_i32(scope, this, "nodeType") == Some(1) {
-        if let Some(v) = call_global(
+        if let Some(v) = crate::webidl::v8_util::priv_call(
             scope,
             global,
-            "__diting_resolveInlineHandler",
+            b"diting#g:resolveInlineHandler",
             &[this.into(), prop_k.into()],
         ) {
             rv.set(v);
@@ -574,8 +574,7 @@ fn dispatch_pointer_capture_ev(
 }
 
 webidl_cb!(fn cb_ptr_cap_for(scope, global, args, mut rv) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(map) = read_patch_slot(scope, global, slot).and_then(as_map) else {
+    let Some(map) = super::v8_util::priv_get_map(scope, global, b"diting#s:ptr_caps") else {
         rv.set_null();
         return;
     };
@@ -597,8 +596,7 @@ webidl_cb!(fn cb_ptr_cap_for(scope, global, args, mut rv) {
 });
 
 webidl_cb!(fn cb_ptr_cap_release(scope, global, args) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(map) = read_patch_slot(scope, global, slot).and_then(as_map) else {
+    let Some(map) = super::v8_util::priv_get_map(scope, global, b"diting#s:ptr_caps") else {
         return;
     };
     let id = args.get(0);
@@ -623,8 +621,7 @@ webidl_cb!(fn cb_el_set_ptr_cap(scope, args) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(map) = read_patch_slot(scope, global, slot).and_then(as_map) else {
+    let Some(map) = super::v8_util::priv_get_map(scope, global, b"diting#s:ptr_caps") else {
         return;
     };
     let id = args.get(0);
@@ -644,8 +641,7 @@ webidl_cb!(fn cb_el_release_ptr_cap(scope, args) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(map) = read_patch_slot(scope, global, slot).and_then(as_map) else {
+    let Some(map) = super::v8_util::priv_get_map(scope, global, b"diting#s:ptr_caps") else {
         return;
     };
     let id = args.get(0);
@@ -668,9 +664,7 @@ webidl_cb!(fn cb_el_has_ptr_cap(scope, args, mut rv) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let has = read_patch_slot(scope, global, slot)
-        .and_then(as_map)
+    let has = super::v8_util::priv_get_map(scope, global, b"diting#s:ptr_caps")
         .and_then(|map| map.get(scope, args.get(0)))
         .is_some_and(|v| v.strict_equals(args.this().into()));
     rv.set_bool(has);
@@ -932,16 +926,10 @@ pub fn install_pointer_touch(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         let has_spc = prop_bool(scope, el_proto, "setPointerCapture");
         if !has_spc {
             let caps = v8::Map::new(scope);
-            let slot = alloc_patch_slot(scope, global, caps.into());
-            let smi = v8::Integer::new(scope, slot);
-            set_prop(scope, global, "__diting_ptrCaps", caps.into());
-            if let Some(f) = make_native_fn(
-                scope,
-                cb_ptr_cap_for,
-                "__diting_pointerCaptureFor",
-                1,
-                Some(smi.into()),
-            ) {
+            super::v8_util::priv_set(scope, global, b"diting#s:ptr_caps", caps.into());
+            if let Some(f) =
+                make_native_fn(scope, cb_ptr_cap_for, "__diting_pointerCaptureFor", 1, None)
+            {
                 set_prop(scope, global, "__diting_pointerCaptureFor", f.into());
             }
             if let Some(f) = make_native_fn(
@@ -949,7 +937,7 @@ pub fn install_pointer_touch(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
                 cb_ptr_cap_release,
                 "__diting_pointerCaptureRelease",
                 1,
-                Some(smi.into()),
+                None,
             ) {
                 set_prop(scope, global, "__diting_pointerCaptureRelease", f.into());
             }
@@ -958,7 +946,7 @@ pub fn install_pointer_touch(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
                 ("releasePointerCapture", cb_el_release_ptr_cap as RawCb),
                 ("hasPointerCapture", cb_el_has_ptr_cap as RawCb),
             ] {
-                if let Some(f) = make_native_fn(scope, cb, name, 1, Some(smi.into())) {
+                if let Some(f) = make_native_fn(scope, cb, name, 1, None) {
                     set_prop(scope, el_proto, name, f.into());
                     mark_native(scope, global, f.into());
                 }
@@ -1018,7 +1006,6 @@ pub fn install_pointer_touch(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         );
     }
 
-    push_hide_list(scope, global, "__diting_ptrCaps");
     push_hide_list(scope, global, "__diting_pointerCaptureFor");
     push_hide_list(scope, global, "__diting_pointerCaptureRelease");
 }
@@ -1109,7 +1096,7 @@ pub(super) fn has_active_pointer_captures(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> bool {
-    prop_map(scope, global, "__diting_ptrCaps").is_some_and(|m| m.size() > 0)
+    super::v8_util::priv_get_map(scope, global, b"diting#s:ptr_caps").is_some_and(|m| m.size() > 0)
 }
 
 pub(super) fn release_pointer_capture_subtree(
@@ -1117,7 +1104,7 @@ pub(super) fn release_pointer_capture_subtree(
     global: Local<'_, v8::Object>,
     root: Local<'_, v8::Object>,
 ) {
-    let Some(map) = prop_map(scope, global, "__diting_ptrCaps") else {
+    let Some(map) = super::v8_util::priv_get_map(scope, global, b"diting#s:ptr_caps") else {
         return;
     };
     if map.size() == 0 {

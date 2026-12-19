@@ -16,9 +16,7 @@ use super::form_data_d1e::{
     cb_fd_iter_next, cb_fd_keys, cb_fd_set, cb_fd_values, cb_form_data_ctor,
 };
 use super::tail_chrome157::make_ctor;
-use super::tail_dom_canvas::{
-    alloc_patch_slot, define_accessor, define_method_on, read_patch_slot,
-};
+use super::tail_dom_canvas::{define_accessor, define_method_on};
 use super::v8_util::{as_fn, as_obj, idx_u32, istr, webidl_cb};
 use super::value_families::is_instance_of_global;
 use crate::arena::{get_arena_handle, set_arena_handle, ArenaHandle};
@@ -208,20 +206,18 @@ pub(super) fn def_named_accessor(
 
 pub(super) fn define_to_string_tag_getter(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
+    _global: Local<v8::Object>,
     proto: Local<v8::Object>,
     tag: &'static str,
 ) {
     let sym: Local<Name> = v8::Symbol::get_to_string_tag(scope).into();
     let tag_v = v8_str(scope, tag);
-    let slot = alloc_patch_slot(scope, global, tag_v.into());
-    let slot_v = v8::Integer::new(scope, slot);
     if let Some(getter) = make_native_fn(
         scope,
         cb_const_tag_get,
         "get [Symbol.toStringTag]",
         0,
-        Some(slot_v.into()),
+        Some(tag_v.into()),
     ) {
         let mut desc =
             v8::PropertyDescriptor::new_from_get_set(getter.into(), v8::undefined(scope).into());
@@ -231,11 +227,8 @@ pub(super) fn define_to_string_tag_getter(
     }
 }
 
-webidl_cb!(fn cb_const_tag_get(scope, global, args, mut rv) {
-    let idx = args.data().int32_value(scope).unwrap_or(-1);
-    if let Some(v) = read_patch_slot(scope, global, idx) {
-        rv.set(v);
-    }
+webidl_cb!(fn cb_const_tag_get(scope, args, mut rv) {
+    rv.set(args.data());
 });
 
 /// Collect all values from a JS iterable (`val[Symbol.iterator]()`), capped at
@@ -744,9 +737,8 @@ webidl_cb!(fn cb_blob_slice(scope, global, args, mut rv) {
     let ei = (e.max(0.0) as usize).min(bytes.len());
     let sliced = if si <= ei { &bytes[si..ei] } else { &[] };
 
-    let blob_ctor_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let blob_ctor_v =
-        read_patch_slot(scope, global, blob_ctor_slot).or_else(|| get_prop(scope, global, "Blob"));
+    let blob_ctor_v = super::v8_util::priv_get(scope, global, b"diting#s:blob_ctor")
+        .or_else(|| get_prop(scope, global, "Blob"));
     let Some(blob_ctor_v) = blob_ctor_v else {
         return;
     };
@@ -882,8 +874,8 @@ pub fn install_blob_file(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
 
     if !get_prop(scope, global, "Blob").is_some_and(|v| v.boolean_value(scope)) {
         if let Some(blob_ctor) = make_ctor(scope, cb_blob_ctor, "Blob", 2, None) {
-            let blob_slot = alloc_patch_slot(scope, global, blob_ctor.into());
-            let blob_slot_v = v8::Integer::new(scope, blob_slot);
+            super::v8_util::priv_set(scope, global, b"diting#s:blob_ctor", blob_ctor.into());
+            let blob_slot_v: Local<v8::Value> = v8::undefined(scope).into();
             let blob_proto = get_prop(scope, blob_ctor.into(), "prototype")
                 .and_then(as_obj)
                 .unwrap();
@@ -906,7 +898,7 @@ pub fn install_blob_file(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
                 "slice",
                 cb_blob_slice,
                 3,
-                Some(blob_slot_v.into()),
+                Some(blob_slot_v),
             );
             define_method_on(scope, blob_proto, "text", cb_blob_text, 0, None);
             define_method_on(

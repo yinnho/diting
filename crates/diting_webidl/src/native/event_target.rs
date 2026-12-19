@@ -949,8 +949,9 @@ pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
     global.define_own_property(scope, gk.into(), gl.into(), PropertyAttribute::DONT_ENUM);
     // internal passive-listener check for wheel/touchstart/touchmove cancelable
     let hnp = v8::Function::new_raw(scope, has_non_passive_listener as Cb).unwrap();
-    let hnpk = s(scope, "__diting_hasNonPassiveListener");
-    global.define_own_property(scope, hnpk.into(), hnp.into(), PropertyAttribute::DONT_ENUM);
+    let hnpk = s(scope, "diting#g:hasNonPassiveListener");
+    let hnp_pk = v8::Private::for_api(scope, Some(hnpk));
+    global.set_private(scope, hnp_pk, hnp.into());
 }
 
 /// Called by `install` after the other interfaces exist: remember the native

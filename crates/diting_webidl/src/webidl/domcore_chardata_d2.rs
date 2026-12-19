@@ -17,7 +17,7 @@ use super::domcore_node_ns_d2::{
     cb_node_is_default_ns, cb_node_is_equal_node, cb_node_is_same_node, cb_node_lookup_ns_uri,
     cb_node_lookup_prefix,
 };
-use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot};
+use super::finalize_window::make_native_fn;
 use super::htmlelem_core_d2::{build_elem_sub_ctor, push_hide_list};
 use super::svg_values_d1q::{svg_dacc, svg_dmth, svg_throw_dom, svg_throw_type};
 
@@ -500,7 +500,10 @@ webidl_cb!(fn cb_cd_replace_data(scope, args) {
 });
 
 webidl_cb!(pub(crate) fn cb_const_str_get(scope, args, mut rv) {
-    if let Some(s) = read_patch_slot(scope, args.data()) {
+    let d = args.data();
+    if d.is_string() {
+        rv.set(d);
+    } else if let Some(s) = super::finalize_window::read_patch_slot(scope, d) {
         rv.set(s);
     }
 });
@@ -564,20 +567,12 @@ webidl_cb!(fn cb_text_split_text(scope, args, mut rv) {
     rv.set(new_w);
 });
 
-// data slot: [mode: 0=Text, 1=Comment, 2=CDATASection, 3=PI; ctor_opt]
+// data: i32 mode (0=Text, 1=Comment, 2=CDATASection, 3=PI)
 webidl_cb!(fn cb_leaf_clone_node(scope, args, mut rv) {
     let this = args.this();
     let data_v = get_prop(scope, this, "data").unwrap_or_else(|| v8_str(scope, "").into());
     let global = scope.get_current_context().global(scope);
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let mode = cfg
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
+    let mode = args.data().int32_value(scope).unwrap_or(0);
     match mode {
         0 | 1 => {
             if let Some(doc) = get_prop(scope, global, "document")
@@ -807,14 +802,13 @@ pub(crate) fn install_node_tail_and_chardata(
 
     // CharacterData extends Node
     let cd_ns = v8_str(scope, "CharacterData");
-    let cdslot = alloc_patch_slot(scope, global, cd_ns.into());
     let (cd_ctor, cdp) = build_elem_sub_ctor(
         scope,
         global,
         "CharacterData",
         node_ctor,
         cb_dom_nid_ctor,
-        Some(cdslot),
+        Some(cd_ns.into()),
     )
     .unwrap();
     svg_dacc(
@@ -834,25 +828,23 @@ pub(crate) fn install_node_tail_and_chardata(
 
     // Text extends CharacterData
     let tx_ns = v8_str(scope, "Text");
-    let txslot = alloc_patch_slot(scope, global, tx_ns.into());
     let (tx_ctor, txp) = build_elem_sub_ctor(
         scope,
         global,
         "Text",
         cd_ctor,
         cb_dom_nid_ctor,
-        Some(txslot),
+        Some(tx_ns.into()),
     )
     .unwrap();
     let tn_s = v8_str(scope, "#text");
-    let tn_slot = alloc_patch_slot(scope, global, tn_s.into());
     svg_dacc(
         scope,
         txp,
         "nodeName",
         cb_const_str_get,
         None,
-        Some(tn_slot),
+        Some(tn_s.into()),
     );
     let i3 = v8::Integer::new(scope, 3);
     svg_dacc(
@@ -873,35 +865,34 @@ pub(crate) fn install_node_tail_and_chardata(
         Some(wt_flag.into()),
     );
     svg_dmth(scope, txp, "splitText", 1, cb_text_split_text, None);
-    {
-        let a = v8::Array::new(scope, 1);
-        let z = v8::Integer::new(scope, 0);
-        a.set_index(scope, 0, z.into());
-        let s = alloc_patch_slot(scope, global, a.into());
-        svg_dmth(scope, txp, "cloneNode", 0, cb_leaf_clone_node, Some(s));
-    }
+    svg_dmth(
+        scope,
+        txp,
+        "cloneNode",
+        0,
+        cb_leaf_clone_node,
+        Some(v8::Integer::new(scope, 0).into()),
+    );
 
     // Comment extends CharacterData
     let cm_ns = v8_str(scope, "Comment");
-    let cmslot = alloc_patch_slot(scope, global, cm_ns.into());
     let (cm_ctor, cmp) = build_elem_sub_ctor(
         scope,
         global,
         "Comment",
         cd_ctor,
         cb_dom_nid_ctor,
-        Some(cmslot),
+        Some(cm_ns.into()),
     )
     .unwrap();
     let cn_s = v8_str(scope, "#comment");
-    let cn_slot = alloc_patch_slot(scope, global, cn_s.into());
     svg_dacc(
         scope,
         cmp,
         "nodeName",
         cb_const_str_get,
         None,
-        Some(cn_slot),
+        Some(cn_s.into()),
     );
     let i8 = v8::Integer::new(scope, 8);
     svg_dacc(
@@ -912,35 +903,34 @@ pub(crate) fn install_node_tail_and_chardata(
         None,
         Some(i8.into()),
     );
-    {
-        let a = v8::Array::new(scope, 1);
-        let o = v8::Integer::new(scope, 1);
-        a.set_index(scope, 0, o.into());
-        let s = alloc_patch_slot(scope, global, a.into());
-        svg_dmth(scope, cmp, "cloneNode", 0, cb_leaf_clone_node, Some(s));
-    }
+    svg_dmth(
+        scope,
+        cmp,
+        "cloneNode",
+        0,
+        cb_leaf_clone_node,
+        Some(v8::Integer::new(scope, 1).into()),
+    );
 
     // CDATASection extends Text
     let cd_s = v8_str(scope, "CDATASection");
-    let cds_slot = alloc_patch_slot(scope, global, cd_s.into());
     let (cdata_ctor, cdatap) = build_elem_sub_ctor(
         scope,
         global,
         "CDATASection",
         tx_ctor,
         cb_dom_nid_ctor,
-        Some(cds_slot),
+        Some(cd_s.into()),
     )
     .unwrap();
     let cdn_s = v8_str(scope, "#cdata-section");
-    let cdn_slot = alloc_patch_slot(scope, global, cdn_s.into());
     svg_dacc(
         scope,
         cdatap,
         "nodeName",
         cb_const_str_get,
         None,
-        Some(cdn_slot),
+        Some(cdn_s.into()),
     );
     let i4 = v8::Integer::new(scope, 4);
     svg_dacc(
@@ -959,14 +949,14 @@ pub(crate) fn install_node_tail_and_chardata(
         Some(cb_cdata_pi_val_set),
         None,
     );
-    {
-        let a = v8::Array::new(scope, 2);
-        let m2 = v8::Integer::new(scope, 2);
-        a.set_index(scope, 0, m2.into());
-        a.set_index(scope, 1, cdata_ctor.into());
-        let s = alloc_patch_slot(scope, global, a.into());
-        svg_dmth(scope, cdatap, "cloneNode", 0, cb_leaf_clone_node, Some(s));
-    }
+    svg_dmth(
+        scope,
+        cdatap,
+        "cloneNode",
+        0,
+        cb_leaf_clone_node,
+        Some(v8::Integer::new(scope, 2).into()),
+    );
 
     // ProcessingInstruction extends CharacterData
     let (pi_ctor, pip) = build_elem_sub_ctor(
@@ -997,14 +987,14 @@ pub(crate) fn install_node_tail_and_chardata(
         Some(cb_cdata_pi_val_set),
         None,
     );
-    {
-        let a = v8::Array::new(scope, 2);
-        let m3 = v8::Integer::new(scope, 3);
-        a.set_index(scope, 0, m3.into());
-        a.set_index(scope, 1, pi_ctor.into());
-        let s = alloc_patch_slot(scope, global, a.into());
-        svg_dmth(scope, pip, "cloneNode", 0, cb_leaf_clone_node, Some(s));
-    }
+    svg_dmth(
+        scope,
+        pip,
+        "cloneNode",
+        0,
+        cb_leaf_clone_node,
+        Some(v8::Integer::new(scope, 3).into()),
+    );
 
     set_prop(scope, global, "CharacterData", cd_ctor.into());
     set_prop(scope, global, "Text", tx_ctor.into());

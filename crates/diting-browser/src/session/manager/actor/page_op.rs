@@ -128,14 +128,7 @@ impl SessionActor {
             }
             PageOp::ResetNavigationHistory => {
                 let cur = self.page.url();
-                let js_len = self
-                    .page
-                    .evaluate_with_timeout(
-                        "(function(){ var h = typeof __diting_history === 'function' ? __diting_history() : null; return (h && Array.isArray(h.stack)) ? h.stack.length : 0; })()",
-                        std::time::Duration::from_secs(2),
-                    )
-                    .as_u64()
-                    .map(|n| n as usize);
+                let js_len = self.page.inner.js_history_len();
                 self.page.inner.history = vec![cur];
                 self.page.inner.history_index = 0;
                 self.page.inner.history_reset_js_len = js_len;

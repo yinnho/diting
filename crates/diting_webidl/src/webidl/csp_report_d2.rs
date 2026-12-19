@@ -1352,8 +1352,8 @@ pub fn install_csp_report(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
     ) {
         crate::webidl::v8_util::priv_set(scope, global, b"diting#g:pushIntegrityReport", f.into());
     }
-    if let Some(orig) =
-        get_prop(scope, global, "__diting_loadIframeSrc").filter(|v| v.is_function())
+    if let Some(orig) = crate::webidl::v8_util::priv_get(scope, global, b"diting#g:loadIframeSrc")
+        .filter(|v| v.is_function())
     {
         let slot = alloc_patch_slot(scope, global, orig);
         if let Some(w) = make_native_fn(
@@ -1363,9 +1363,7 @@ pub fn install_csp_report(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
             3,
             Some(slot),
         ) {
-            let k = v8_str(scope, "__diting_loadIframeSrc");
-            let _ =
-                global.define_own_property(scope, k.into(), w.into(), PropertyAttribute::DONT_ENUM);
+            crate::webidl::v8_util::priv_set(scope, global, b"diting#g:loadIframeSrc", w.into());
         }
     }
     extra::install_csp_extra_wrappers(scope, global);

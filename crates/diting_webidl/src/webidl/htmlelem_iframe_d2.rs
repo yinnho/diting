@@ -8,15 +8,10 @@
 use v8::{FunctionCallbackArguments, Local, ReturnValue};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::make_native_fn;
-use super::htmlelem_core_d2::{
-    cb_resolved_src_get, def_own_hidden, html_interface_impl, push_hide_list,
-};
+use super::htmlelem_core_d2::{cb_resolved_src_get, def_own_hidden, html_interface_impl};
 use super::htmlelem_form_iframe_d2::resolve_url_against;
-use super::svg_values_d1q::{
-    check_svg_iface, el_get_attr, el_has_attr, el_rm_attr, set_num, svg_dacc,
-};
+use super::svg_values_d1q::{check_svg_iface, el_get_attr, el_has_attr, el_rm_attr, svg_dacc};
 use super::v8_util::{
     as_arr, as_obj, idx_f64, idx_obj, idx_str_lossy, prop_bool, prop_f64, prop_fn, prop_obj,
     prop_str, prop_str_lossy, prop_to_str, set_prop_bool, webidl_cb,
@@ -560,15 +555,13 @@ pub(crate) fn load_iframe_request_impl(
              args: FunctionCallbackArguments<'_>,
              _rv: ReturnValue<'_>| {
                 let global = sc.get_current_context().global(sc);
-                let inflight = prop_f64(sc, global, "__diting_inflightIframes")
-                    .filter(|n| n.is_finite() && *n > 0.0)
-                    .unwrap_or(0.0);
-                set_num(
-                    sc,
-                    global,
-                    "__diting_inflightIframes",
-                    (inflight - 1.0).max(0.0),
-                );
+                let inflight =
+                    crate::webidl::v8_util::priv_get(sc, global, b"diting#g:inflightIframes")
+                        .and_then(|v| v.number_value(sc))
+                        .filter(|n| n.is_finite() && *n > 0.0)
+                        .unwrap_or(0.0);
+                let nv: Local<v8::Value> = v8::Number::new(sc, (inflight - 1.0).max(0.0)).into();
+                crate::webidl::v8_util::priv_set(sc, global, b"diting#g:inflightIframes", nv);
                 let Some(arr) = as_arr(args.data()) else {
                     return;
                 };
@@ -600,10 +593,13 @@ pub(crate) fn load_iframe_request_impl(
         .build(scope)
         {
             if let Some(st) = prop_fn(scope, global, "setTimeout") {
-                let cnt = prop_f64(scope, global, "__diting_inflightIframes")
-                    .filter(|n| n.is_finite() && *n >= 0.0)
-                    .unwrap_or(0.0);
-                set_num(scope, global, "__diting_inflightIframes", cnt + 1.0);
+                let cnt =
+                    crate::webidl::v8_util::priv_get(scope, global, b"diting#g:inflightIframes")
+                        .and_then(|v| v.number_value(scope))
+                        .filter(|n| n.is_finite() && *n >= 0.0)
+                        .unwrap_or(0.0);
+                let nv: Local<v8::Value> = v8::Number::new(scope, cnt + 1.0).into();
+                crate::webidl::v8_util::priv_set(scope, global, b"diting#g:inflightIframes", nv);
                 let z = v8::Integer::new(scope, 0);
                 let _ = st.call(scope, global.into(), &[cb.into(), z.into()]);
             }
@@ -654,10 +650,12 @@ pub(crate) fn load_iframe_request_impl(
     };
     if let Some(p1) = p0.then(scope, f_start) {
         if p1.then2(scope, f_ok, f_err).is_some() {
-            let cnt = prop_f64(scope, global, "__diting_inflightIframes")
+            let cnt = crate::webidl::v8_util::priv_get(scope, global, b"diting#g:inflightIframes")
+                .and_then(|v| v.number_value(scope))
                 .filter(|n| n.is_finite() && *n >= 0.0)
                 .unwrap_or(0.0);
-            set_num(scope, global, "__diting_inflightIframes", cnt + 1.0);
+            let nv: Local<v8::Value> = v8::Number::new(scope, cnt + 1.0).into();
+            crate::webidl::v8_util::priv_set(scope, global, b"diting#g:inflightIframes", nv);
         }
     }
 }
@@ -714,15 +712,12 @@ webidl_cb!(pub(super) fn cb_iframe_fetch_start(scope, args, mut rv) {
 });
 
 webidl_cb!(pub(super) fn cb_iframe_fetch_ok(scope, global, args) {
-    let inflight = prop_f64(scope, global, "__diting_inflightIframes")
+    let inflight = crate::webidl::v8_util::priv_get(scope, global, b"diting#g:inflightIframes")
+        .and_then(|v| v.number_value(scope))
         .filter(|n| n.is_finite() && *n > 0.0)
         .unwrap_or(0.0);
-    set_num(
-        scope,
-        global,
-        "__diting_inflightIframes",
-        (inflight - 1.0).max(0.0),
-    );
+    let nv: Local<v8::Value> = v8::Number::new(scope, (inflight - 1.0).max(0.0)).into();
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:inflightIframes", nv);
     let Some(ctx) = as_arr(args.data()) else {
         return;
     };
@@ -972,15 +967,12 @@ webidl_cb!(pub(super) fn cb_iframe_fetch_ok(scope, global, args) {
 });
 
 webidl_cb!(pub(super) fn cb_iframe_fetch_err(scope, global, args) {
-    let inflight = prop_f64(scope, global, "__diting_inflightIframes")
+    let inflight = crate::webidl::v8_util::priv_get(scope, global, b"diting#g:inflightIframes")
+        .and_then(|v| v.number_value(scope))
         .filter(|n| n.is_finite() && *n > 0.0)
         .unwrap_or(0.0);
-    set_num(
-        scope,
-        global,
-        "__diting_inflightIframes",
-        (inflight - 1.0).max(0.0),
-    );
+    let nv: Local<v8::Value> = v8::Number::new(scope, (inflight - 1.0).max(0.0)).into();
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:inflightIframes", nv);
     let Some(ctx) = as_arr(args.data()) else {
         return;
     };
@@ -1215,16 +1207,10 @@ webidl_cb!(pub(super) fn cb_iframe_content_win_get(scope, global, args, mut rv) 
 });
 
 pub(super) fn install_iframe(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    install_hidden_val(
-        scope,
-        global,
-        "__diting_inflightIframes",
-        v8::Integer::new(scope, 0).into(),
-    );
-    push_hide_list(scope, global, "__diting_inflightIframes");
+    let z: Local<v8::Value> = v8::Integer::new(scope, 0).into();
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:inflightIframes", z);
     if let Some(lf) = make_native_fn(scope, cb_load_iframe_src_fn, "_loadIframeSrc", 3, None) {
-        install_hidden_val(scope, global, "__diting_loadIframeSrc", lf.into());
-        push_hide_list(scope, global, "__diting_loadIframeSrc");
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:loadIframeSrc", lf.into());
     }
 
     if let Some((ic, ip)) =

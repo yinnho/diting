@@ -675,10 +675,6 @@ pub fn apply_window_order(
 ) {
     const HIDDEN_RUNTIME_GLOBALS: &[&str] = &[
         "__diting_objects",
-        "__diting_oid",
-        "__diting_gopn_patched",
-        "__diting_ua",
-        "__diting_lang",
         "__documentReadyState__",
         "__diting_popups",
         "__diting_iso_worlds",

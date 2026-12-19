@@ -128,7 +128,6 @@ fn main() {
         diting_webidl::webidl::install_fingerprint(cs, global);
         diting_webidl::webidl::install_media_queries(cs, global);
         diting_webidl::webidl::install_cdp_emulation(cs, global);
-        diting_webidl::webidl::install_diting_init(cs, global);
         diting_webidl::webidl::install_blob_urls(cs, global);
         diting_webidl::webidl::install_input_selection(cs, global);
         diting_webidl::webidl::install_on_handlers_belt(cs, global);

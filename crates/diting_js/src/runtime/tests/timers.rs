@@ -51,6 +51,7 @@ async fn claimed_event_loop_tick_face() {
 #[tokio::test(flavor = "current_thread")]
 async fn timer_fires_after_watchdog_beheads_macrotask_payload() {
     let mut rt = setup_runtime("<html><body></body></html>");
+    super::common::expose_priv_hooks(&mut rt, &[("__diting_mt_stalled", b"diting#g:mt_stalled")]);
     // The #227 stall predicate ships in the snapshot; a typo there
     // silently neuters the stall heal (the Rust side maps any non-bool
     // to false). Pin presence and the healthy-realm answer.
@@ -210,6 +211,10 @@ async fn timer_background_budget_aligns_and_lifts() {
     // re-derives every pending deadline, so a chained timer parked on a
     // minute boundary fires on time once a command arrives.
     let mut rt = setup_runtime("<html><body></body></html>");
+    super::common::expose_priv_hooks(
+        &mut rt,
+        &[("__diting_set_background", b"diting#g:set_background")],
+    );
     let script = r#"async () => {
         __diting_set_background(1);
         const t0 = Date.now();
@@ -256,6 +261,13 @@ async fn timer_wheel_recover_does_not_multiply_patrol_chains() {
     // (20699 false-positive recovers) ran ~1200 parallel chains, ~800
     // patrols/s. Twenty recovers must leave one chain: ~2 patrols in 3s.
     let mut rt = setup_runtime("<html><body></body></html>");
+    super::common::expose_priv_hooks(
+        &mut rt,
+        &[(
+            "__diting_mt_recover_termination",
+            b"diting#g:mt_recover_termination",
+        )],
+    );
     rt.evaluate("setTimeout(() => {}, 600000);").unwrap();
     let _ = rt.run_event_loop_bounded(100).await;
     for _ in 0..20 {
@@ -290,6 +302,16 @@ async fn timer_wheel_behind_but_moving_is_not_a_stall() {
     // multi-KB post-mortem line. Behind-but-moving must stay false however
     // long it lasts; only a wheel with no progress for 1.5s is a corpse.
     let mut rt = setup_runtime("<html><body></body></html>");
+    super::common::expose_priv_hooks(
+        &mut rt,
+        &[
+            ("__diting_wheel_stalled", b"diting#g:wheel_stalled"),
+            (
+                "__diting_mt_recover_termination",
+                b"diting#g:mt_recover_termination",
+            ),
+        ],
+    );
     let overdue_top = "setTimeout(() => {}, 5); _timerHeap[0].d -= 700;";
     rt.evaluate(overdue_top).unwrap();
     for _ in 0..4 {
@@ -308,6 +330,10 @@ async fn timer_wheel_behind_but_moving_is_not_a_stall() {
 #[tokio::test(flavor = "current_thread")]
 async fn timer_wheel_corpse_healed_by_pump_witness() {
     let mut rt = setup_runtime("<html><body></body></html>");
+    super::common::expose_priv_hooks(
+        &mut rt,
+        &[("__diting_wheel_stalled", b"diting#g:wheel_stalled")],
+    );
     // Pin the witness contract (house style from #227's predicate
     // pin): present, and a healthy realm answers false.
     assert_eq!(
@@ -385,6 +411,13 @@ async fn timer_wheel_corpse_healed_by_pump_witness() {
 #[tokio::test(flavor = "current_thread")]
 async fn timer_wheel_corpse_healed_by_recover_hook() {
     let mut rt = setup_runtime("<html><body></body></html>");
+    super::common::expose_priv_hooks(
+        &mut rt,
+        &[(
+            "__diting_mt_recover_termination",
+            b"diting#g:mt_recover_termination",
+        )],
+    );
     rt.evaluate(
         "globalThis.__fired = false;
              setTimeout(() => { globalThis.__fired = true; }, 5);
@@ -1158,6 +1191,7 @@ async fn test_realm_macrotask_backlog_reads_nonzero() {
 #[tokio::test(flavor = "current_thread")]
 async fn round29_slow_macrotask_does_not_rearm_or_kill_active_drain() {
     let mut rt = setup_runtime("<html><body></body></html>");
+    super::common::expose_priv_hooks(&mut rt, &[("__diting_mt_stalled", b"diting#g:mt_stalled")]);
     let script = r#"() => {
         globalThis.__genBefore = 0;
         globalThis.__genMid = 0;

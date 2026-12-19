@@ -942,6 +942,13 @@ async fn test_port_stalled_message_recovered_by_sweep() {
 #[tokio::test(flavor = "current_thread")]
 async fn test_port_recovery_on_termination_recover() {
     let mut rt = setup_runtime("<html><body></body></html>");
+    super::common::expose_priv_hooks(
+        &mut rt,
+        &[(
+            "__diting_mt_recover_termination",
+            b"diting#g:mt_recover_termination",
+        )],
+    );
     let script = r#"() => {
             const ch = new MessageChannel();
             const got = [];

@@ -6,7 +6,7 @@ use super::convert::{
     unsigned_long_long, usv_string,
 };
 use super::finalize::obj_helpers;
-use super::finalize_window::{alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot};
+use super::finalize_window::{define_accessor, make_native_fn};
 use super::v8_util::{
     as_arr, as_fn, as_map, as_obj, as_set, idx_fn, idx_str_lossy, install_priv_event_handlers,
     istr, priv_get_obj, priv_set, webidl_cb,
@@ -219,7 +219,8 @@ webidl_cb!(fn cb_notif_ctor(scope, args, mut rv) {
     if !require_new(scope, &args, PRE) || !require_args(scope, args.length(), 1, PRE) {
         return;
     }
-    let Some(perm_box) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let global = scope.get_current_context().global(scope);
+    let Some(perm_box) = super::v8_util::priv_get_arr(scope, global, b"diting#s:notif_perm") else {
         return;
     };
     let Some(title) = dom_string(scope, args.get(0), PRE) else {
@@ -582,8 +583,9 @@ webidl_cb!(fn cb_notif_close(scope, args) {
     let _ = st.set(scope, kc.into(), v8::Boolean::new(scope, true).into());
 });
 
-webidl_cb!(fn cb_notif_perm_get(scope, args, mut rv) {
-    if let Some(perm_box) = read_patch_slot(scope, args.data()).and_then(as_arr) {
+webidl_cb!(fn cb_notif_perm_get(scope, _args, mut rv) {
+    let global = scope.get_current_context().global(scope);
+    if let Some(perm_box) = super::v8_util::priv_get_arr(scope, global, b"diting#s:notif_perm") {
         if let Some(v) = perm_box.get_index(scope, 0) {
             rv.set(v);
             return;
@@ -614,7 +616,8 @@ webidl_cb!(fn cb_notif_req_perm(scope, args, mut rv) {
         );
         return;
     }
-    let Some(perm_box) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let global = scope.get_current_context().global(scope);
+    let Some(perm_box) = super::v8_util::priv_get_arr(scope, global, b"diting#s:notif_perm") else {
         return;
     };
     let cur = idx_str_lossy(scope, perm_box, 0).unwrap_or_else(|| "default".to_string());
@@ -654,7 +657,7 @@ pub fn install_notification_api(scope: &mut v8::PinScope<'_, '_>, global: Local<
     // --- Notification ---
     let perm_box = v8::Array::new(scope, 1);
     perm_box.set_index(scope, 0, istr(scope, b"default").into());
-    let perm_slot = alloc_patch_slot(scope, global, perm_box.into());
+    priv_set(scope, global, b"diting#s:notif_perm", perm_box.into());
 
     if let Some((ctor_obj, proto)) = build_sub_iface(
         scope,
@@ -663,7 +666,7 @@ pub fn install_notification_api(scope: &mut v8::PinScope<'_, '_>, global: Local<
         1,
         "EventTarget",
         cb_notif_ctor,
-        Some(perm_slot),
+        None,
     ) {
         install_priv_event_handlers(scope, &h, proto, "diting#notif", NOTIF_HANDLERS);
         for (i, &field) in NOTIF_FIELDS.iter().enumerate() {
@@ -682,13 +685,7 @@ pub fn install_notification_api(scope: &mut v8::PinScope<'_, '_>, global: Local<
         define_method_on(scope, proto, "close", 0, cb_notif_close, None);
         seal_iface(scope, ctor_obj, proto);
 
-        if let Some(gf) = make_native_fn(
-            scope,
-            cb_notif_perm_get,
-            "get permission",
-            0,
-            Some(perm_slot),
-        ) {
+        if let Some(gf) = make_native_fn(scope, cb_notif_perm_get, "get permission", 0, None) {
             let pk: Local<Name> = istr(scope, b"permission").into();
             define_accessor(scope, &h, ctor_obj, pk, Some(gf), None, true, true);
         }
@@ -703,13 +700,7 @@ pub fn install_notification_api(scope: &mut v8::PinScope<'_, '_>, global: Local<
             let mk: Local<Name> = istr(scope, b"maxActions").into();
             define_accessor(scope, &h, ctor_obj, mk, Some(gf), None, true, true);
         }
-        if let Some(rf) = make_native_fn(
-            scope,
-            cb_notif_req_perm,
-            "requestPermission",
-            0,
-            Some(perm_slot),
-        ) {
+        if let Some(rf) = make_native_fn(scope, cb_notif_req_perm, "requestPermission", 0, None) {
             let rk = istr(scope, b"requestPermission");
             let _ =
                 ctor_obj.define_own_property(scope, rk.into(), rf.into(), PropertyAttribute::NONE);

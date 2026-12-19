@@ -13,10 +13,8 @@ impl JsRuntime {
         self.runtime.with_scope(|scope| {
             v8::tc_scope!(let tc, scope);
             let g = tc.get_current_context().global(tc);
-            if let (Some(k), Some(v)) =
-                (v8::String::new(tc, "__diting_ua"), v8::String::new(tc, ua))
-            {
-                let _ = g.set(tc, k.into(), v.into());
+            if let Some(v) = v8::String::new(tc, ua) {
+                diting_webidl::global_priv_set(tc, g, b"diting#g:ua", v.into());
             }
             if let Some(k) = v8::String::new(tc, "_fpCache") {
                 let nv = v8::null(tc);
@@ -62,11 +60,8 @@ impl JsRuntime {
         self.worker_supervisor.broadcast_env_overrides();
         self.runtime.with_scope(|scope| {
             let g = scope.get_current_context().global(scope);
-            if let (Some(k), Some(v)) = (
-                v8::String::new(scope, "__diting_lang"),
-                v8::String::new(scope, lang),
-            ) {
-                let _ = g.set(scope, k.into(), v.into());
+            if let Some(v) = v8::String::new(scope, lang) {
+                diting_webidl::global_priv_set(scope, g, b"diting#g:lang", v.into());
             }
         });
     }

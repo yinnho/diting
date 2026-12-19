@@ -478,6 +478,10 @@ async fn phase7b_cluster11_geometry_utils_box_quads_and_conversions() {
 #[tokio::test(flavor = "current_thread")]
 async fn phase7b_cluster12_media_query_list_serialization_interop_and_iframe() {
     let mut rt = setup_runtime("<!doctype html><html><body></body></html>");
+    super::common::expose_priv_hooks(
+        &mut rt,
+        &[("__diting_setViewport", b"diting#g:setViewport")],
+    );
     let res = rt
         .call_function_on_remote(
             r#"async () => {

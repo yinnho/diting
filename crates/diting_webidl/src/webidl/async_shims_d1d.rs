@@ -23,7 +23,7 @@ use super::value_families::{is_instance_of_global, reflect_construct};
 use v8::{Local, Name, PropertyAttribute};
 
 crate::webidl::v8_util::ext_refs!(=>
-    cb_probe_inflight_fetches, cb_arm_fetch_probe, cb_settle_quiet, cb_fr_ctor, cb_fr_read_as,
+    cb_probe_inflight_fetches, cb_arm_fetch_probe, cb_fr_ctor, cb_fr_read_as,
     cb_fr_read_tick, cb_fr_abort, cb_fr_fire, cb_ro_ctor, cb_ro_fire_for, cb_ro_observe,
     cb_ro_microtask, cb_ro_timer, cb_ro_unobserve, cb_ro_disconnect, cb_bc_ctor,
     cb_bc_post_message, cb_bc_deliver, cb_bc_fire, cb_bc_close, cb_roe_illegal_ctor, cb_roe_get,
@@ -256,9 +256,7 @@ pub(crate) fn pending_iframe_loads_native(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> bool {
-    let ifk = istr(scope, b"__diting_inflightIframes");
-    global
-        .get(scope, ifk.into())
+    crate::webidl::v8_util::priv_get(scope, global, b"diting#g:inflightIframes")
         .and_then(|v| v.number_value(scope))
         .is_some_and(|n| n.is_finite() && n > 0.0)
 }
@@ -412,16 +410,6 @@ pub(crate) fn probe_settle_state_native(
     }
 }
 
-webidl_cb!(fn cb_settle_quiet(scope, global, args, mut rv) {
-    let win = args
-        .get(0)
-        .number_value(scope)
-        .filter(|n| !n.is_nan())
-        .unwrap_or(0.0);
-    let quiet = settle_quiet_native(scope, global, win);
-    rv.set(v8::Boolean::new(scope, quiet).into());
-});
-
 pub fn install_fetch_probe(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let z = v8::Integer::new(scope, 0);
     let map = v8::Map::new(scope);
@@ -447,10 +435,6 @@ pub fn install_fetch_probe(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
         Some(smi.into()),
     ) {
         install_hidden_val(scope, global, "__armFetchProbeHeartbeat", af.into());
-    }
-    if let Some(sq) = make_native_fn(scope, cb_settle_quiet, "__diting_settle_quiet", 1, None) {
-        let k = istr(scope, b"__diting_settle_quiet");
-        global.set(scope, k.into(), sq.into());
     }
 }
 

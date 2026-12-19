@@ -1025,15 +1025,13 @@ fn pointer_touch_family_capture_and_hidden_registry() {
             var during = h.hasPointerCapture(7);
             var forId = globalThis.__diting_pointerCaptureFor(7) === h;
             globalThis.__diting_pointerCaptureRelease(7);
-            var hide = globalThis.__diting_hide_list;
             return JSON.stringify({
                 pe: [pe.pointerId, pe.pointerType, pe.isPrimary, pe instanceof MouseEvent],
                 te: [te.touches.length, te.touches[0].identifier, te.touches[0].clientX, te instanceof UIEvent],
                 before: before, during: during, forId: forId,
                 after: h.hasPointerCapture(7), seen: seen,
                 nat: Element.prototype.setPointerCapture.toString().indexOf('[native code]') >= 0,
-                hidden: ['__diting_ptrCaps','__diting_pointerCaptureFor','__diting_pointerCaptureRelease']
-                          .every(function (n) { return hide.indexOf(n) >= 0; }),
+                hideGlobalAbsent: globalThis.__diting_hide_list === undefined,
             });
         })()
         "#,
@@ -1048,7 +1046,30 @@ fn pointer_touch_family_capture_and_hidden_registry() {
     assert_eq!(v["after"], false);
     assert_eq!(v["seen"], serde_json::json!(["got7", "lost7"]));
     assert_eq!(v["nat"], true);
-    assert_eq!(v["hidden"], true);
+    assert_eq!(v["hideGlobalAbsent"], true);
+    let hide_list: Vec<String> = rt.runtime.with_scope(|scope| {
+        let g = scope.get_current_context().global(scope);
+        let mut out = Vec::new();
+        if let Some(arr) = diting_webidl::global_priv_get(scope, g, b"diting#g:hide_list")
+            .and_then(|val| v8::Local::<v8::Array>::try_from(val).ok())
+        {
+            for i in 0..arr.length() {
+                if let Some(item) = arr.get_index(scope, i) {
+                    out.push(item.to_rust_string_lossy(scope));
+                }
+            }
+        }
+        out
+    });
+    for name in [
+        "__diting_pointerCaptureFor",
+        "__diting_pointerCaptureRelease",
+    ] {
+        assert!(
+            hide_list.iter().any(|s| s == name),
+            "expected {name} in private hide_list"
+        );
+    }
 }
 
 /// M4 knife 3: the EventTarget family's INHERITANCE face. Chrome truth

@@ -11,7 +11,7 @@ use super::convert::{new_dom_exception, throw_dom_exception, throw_type_error};
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::make_native_fn;
 use super::tail_chrome157::make_ctor;
-use super::tail_dom_canvas::{alloc_patch_slot, define_method_on, read_patch_slot};
+use super::tail_dom_canvas::define_method_on;
 use super::v8_util::{
     as_arr, as_fn, as_obj, prop_bool, prop_f64, prop_fn, prop_obj, prop_u32, webidl_cb,
 };
@@ -459,9 +459,8 @@ fn fmt_obj_inner(
 }
 
 webidl_cb!(fn cb_peek(scope, global, args, mut rv) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let sentinel =
-        read_patch_slot(scope, global, slot).unwrap_or_else(|| v8::undefined(scope).into());
+    let sentinel = super::v8_util::priv_get(scope, global, b"diting#s:fmt_sentinel")
+        .unwrap_or_else(|| v8::undefined(scope).into());
     if let Some(res) = peek_value(scope, global, args.get(0), args.get(1)) {
         match res {
             PeekResult::Val(v) => rv.set(v),
@@ -470,14 +469,11 @@ webidl_cb!(fn cb_peek(scope, global, args, mut rv) {
     }
 });
 
-// data = (sentinel_slot << 12) | stack_get_slot
 webidl_cb!(fn cb_fmt_val(scope, global, args, mut rv) {
-    let packed = args.data().int32_value(scope).unwrap_or(0);
-    let stack_slot = packed & 0xFFF;
-    let sent_slot = packed >> 12;
-    let sentinel =
-        read_patch_slot(scope, global, sent_slot).unwrap_or_else(|| v8::undefined(scope).into());
-    let native_stack_get = read_patch_slot(scope, global, stack_slot).filter(|v| !v.is_undefined());
+    let sentinel = super::v8_util::priv_get(scope, global, b"diting#s:fmt_sentinel")
+        .unwrap_or_else(|| v8::undefined(scope).into());
+    let native_stack_get = super::v8_util::priv_get(scope, global, b"diting#s:fmt_stack_get")
+        .filter(|v| !v.is_undefined());
     let depth = args.get(1).int32_value(scope).unwrap_or(0);
     let seen = Local::<v8::Object>::try_from(args.get(2)).unwrap_or_else(|_| {
         prop_fn(scope, global, "WeakSet")
@@ -499,7 +495,7 @@ webidl_cb!(fn cb_fmt_val(scope, global, args, mut rv) {
 pub fn install_console_format(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let sym_desc = v8_str(scope, "getter");
     let sentinel = v8::Symbol::new(scope, Some(sym_desc));
-    let sent_slot = alloc_patch_slot(scope, global, sentinel.into());
+    super::v8_util::priv_set(scope, global, b"diting#s:fmt_sentinel", sentinel.into());
 
     let native_stack_get: Local<'_, v8::Value> = {
         v8::tc_scope!(let tc, scope);
@@ -520,17 +516,14 @@ pub fn install_console_format(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
             g.unwrap_or_else(|| v8::undefined(tc).into())
         }
     };
-    let stack_slot = alloc_patch_slot(scope, global, native_stack_get);
-    let packed = (sent_slot << 12) | (stack_slot & 0xFFF);
+    super::v8_util::priv_set(scope, global, b"diting#s:fmt_stack_get", native_stack_get);
 
     let max_v = v8::Integer::new(scope, FMT_MAX);
     install_hidden_val(scope, global, "_FMT_MAX", max_v.into());
-    let sent_smi = v8::Integer::new(scope, sent_slot);
-    if let Some(f) = make_native_fn(scope, cb_peek, "_peek", 2, Some(sent_smi.into())) {
+    if let Some(f) = make_native_fn(scope, cb_peek, "_peek", 2, None) {
         install_hidden_val(scope, global, "_peek", f.into());
     }
-    let pack_smi = v8::Integer::new(scope, packed);
-    if let Some(f) = make_native_fn(scope, cb_fmt_val, "_fmtVal", 3, Some(pack_smi.into())) {
+    if let Some(f) = make_native_fn(scope, cb_fmt_val, "_fmtVal", 3, None) {
         install_hidden_val(scope, global, "_fmtVal", f.into());
     }
 }

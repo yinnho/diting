@@ -9,9 +9,7 @@ use super::fetchbody::{
     req_ctor_post_fixup, to_bytes_u8,
 };
 use super::finalize::obj_helpers;
-use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
-};
+use super::finalize_window::{define_accessor, make_native_fn, RawCb};
 use super::headers_api::{
     headers_add_lenient, headers_add_raw, headers_copy, headers_get_raw, headers_has_raw,
     headers_make, headers_set_guard, install_headers_api,
@@ -34,7 +32,14 @@ crate::webidl::v8_util::ext_refs!(=>
 const SPRE: &str = "Failed to construct 'Response'";
 
 pub(super) use super::v8_util::ctx_obj;
-use super::v8_util::{as_arr, as_fn, as_obj, as_str, idx_arr, idx_i32, istr, webidl_cb};
+use super::v8_util::{as_arr, as_fn, as_obj, as_str, istr, webidl_cb};
+
+pub(super) const PRIV_FCTX: &[u8] = b"diting#s:fctx";
+
+pub(super) fn get_fctx<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<Local<'s, v8::Array>> {
+    let global = scope.get_current_context().global(scope);
+    super::v8_util::priv_get_arr(scope, global, PRIV_FCTX)
+}
 
 pub(super) fn ctx_hctx<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -398,7 +403,7 @@ webidl_cb!(fn cb_res_ctor(scope, args, mut rv) {
     if !require_new(scope, &args, SPRE) {
         return;
     }
-    let Some(fctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(fctx) = get_fctx(scope) else {
         return;
     };
     if let Some(r) = build_response(
@@ -455,12 +460,10 @@ webidl_cb!(fn cb_res_getter(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_body_async_method(scope, args, mut rv) {
-    let Some(tup) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let is_res = idx_i32(scope, tup, 0).unwrap_or(0) != 0;
-    let kind = idx_i32(scope, tup, 1).unwrap_or(0);
-    let Some(fctx) = idx_arr(scope, tup, 2) else {
+    let packed = args.data().int32_value(scope).unwrap_or(0);
+    let is_res = (packed >> 4) != 0;
+    let kind = packed & 0xF;
+    let Some(fctx) = get_fctx(scope) else {
         return;
     };
     let cls = if is_res { "Response" } else { "Request" };
@@ -562,11 +565,8 @@ webidl_cb!(fn cb_body_async_method(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_body_clone(scope, args, mut rv) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let is_res = idx_i32(scope, pair, 0).unwrap_or(0) != 0;
-    let Some(fctx) = idx_arr(scope, pair, 1) else {
+    let is_res = args.data().int32_value(scope).unwrap_or(0) != 0;
+    let Some(fctx) = get_fctx(scope) else {
         return;
     };
     let cls = if is_res { "Response" } else { "Request" };
@@ -691,8 +691,8 @@ webidl_cb!(fn cb_body_textstream(scope, args, mut rv) {
     }
 });
 
-webidl_cb!(fn cb_res_static_error(scope, args, mut rv) {
-    let Some(fctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+webidl_cb!(fn cb_res_static_error(scope, _args, mut rv) {
+    let Some(fctx) = get_fctx(scope) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
@@ -721,7 +721,7 @@ webidl_cb!(fn cb_res_static_error(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_res_static_json(scope, args, mut rv) {
-    let Some(fctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(fctx) = get_fctx(scope) else {
         return;
     };
     let pre = "Failed to execute 'json' on 'Response'";
@@ -808,7 +808,7 @@ webidl_cb!(fn cb_res_static_json(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_res_static_redirect(scope, args, mut rv) {
-    let Some(fctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(fctx) = get_fctx(scope) else {
         return;
     };
     let sx = "Failed to execute 'redirect' on 'Response'";
@@ -858,7 +858,7 @@ webidl_cb!(fn cb_res_static_redirect(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_mk_response(scope, args, mut rv) {
-    let Some(fctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(fctx) = get_fctx(scope) else {
         return;
     };
     let Some(hctx) = ctx_hctx(scope, fctx) else {
@@ -970,29 +970,16 @@ fn def_getter_key<'s>(
     }
 }
 
-fn def_body_methods(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
-    proto: Local<v8::Object>,
-    fctx: Local<v8::Array>,
-    is_res: i32,
-) {
+fn def_body_methods(scope: &mut v8::PinScope<'_, '_>, proto: Local<v8::Object>, is_res: i32) {
     let def_async = |sc: &mut v8::PinScope<'_, '_>, name: &str, kind: i32| {
-        let t = v8::Array::new(sc, 3);
-        t.set_index(sc, 0, v8::Integer::new(sc, is_res).into());
-        t.set_index(sc, 1, v8::Integer::new(sc, kind).into());
-        t.set_index(sc, 2, fctx.into());
-        let sl = alloc_patch_slot(sc, global, t.into());
-        define_method_on(sc, proto, name, 0, cb_body_async_method, Some(sl));
+        let tag: Local<v8::Value> = v8::Integer::new(sc, (is_res << 4) | kind).into();
+        define_method_on(sc, proto, name, 0, cb_body_async_method, Some(tag));
     };
     def_async(scope, "arrayBuffer", 0);
     def_async(scope, "blob", 1);
     {
-        let p = v8::Array::new(scope, 2);
-        p.set_index(scope, 0, v8::Integer::new(scope, is_res).into());
-        p.set_index(scope, 1, fctx.into());
-        let sl = alloc_patch_slot(scope, global, p.into());
-        define_method_on(scope, proto, "clone", 0, cb_body_clone, Some(sl));
+        let tag: Local<v8::Value> = v8::Integer::new(scope, is_res).into();
+        define_method_on(scope, proto, "clone", 0, cb_body_clone, Some(tag));
     }
     def_async(scope, "formData", 2);
     def_async(scope, "json", 3);
@@ -1010,17 +997,11 @@ pub fn install_fetchapi_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     // fctx = [hctx, Request.prototype, Response.prototype]
     let fctx = v8::Array::new(scope, 3);
     fctx.set_index(scope, 0, hctx.into());
-    let fctx_slot = alloc_patch_slot(scope, global, fctx.into());
+    super::v8_util::priv_set(scope, global, PRIV_FCTX, fctx.into());
 
     // Request
-    let Some((req_ctor, rp)) = build_iface(
-        scope,
-        global,
-        "Request",
-        1,
-        cb_req_ctor_ext,
-        Some(fctx_slot),
-    ) else {
+    let Some((req_ctor, rp)) = build_iface(scope, global, "Request", 1, cb_req_ctor_ext, None)
+    else {
         return;
     };
     fctx.set_index(scope, 1, rp.into());
@@ -1052,17 +1033,13 @@ pub fn install_fetchapi_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     def_getter_key(scope, &h, rp, "duplex", cb_req_getter, t2);
     def_getter_key(scope, &h, rp, "isHistoryNavigation", cb_req_getter, t3);
     def_getter_key(scope, &h, rp, "bodyUsed", cb_req_getter, t5);
-    def_body_methods(scope, global, rp, fctx, 0);
+    def_body_methods(scope, rp, 0);
     def_getter_key(scope, &h, rp, "targetAddressSpace", cb_req_getter, t4);
     def_getter_key(scope, &h, rp, "isReloadNavigation", cb_req_getter, t3);
     def_getter_key(scope, &h, rp, "body", cb_req_getter, t6);
     {
-        let t = v8::Array::new(scope, 3);
-        t.set_index(scope, 0, v8::Integer::new(scope, 0).into());
-        t.set_index(scope, 1, v8::Integer::new(scope, 5).into());
-        t.set_index(scope, 2, fctx.into());
-        let sl = alloc_patch_slot(scope, global, t.into());
-        define_method_on(scope, rp, "bytes", 0, cb_body_async_method, Some(sl));
+        let tag_bytes: Local<v8::Value> = v8::Integer::new(scope, 5).into();
+        define_method_on(scope, rp, "bytes", 0, cb_body_async_method, Some(tag_bytes));
         let tag_req: Local<v8::Value> = v8::Integer::new(scope, 0).into();
         define_method_on(
             scope,
@@ -1076,9 +1053,7 @@ pub fn install_fetchapi_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     seal_iface(scope, req_ctor, rp);
 
     // Response
-    let Some((res_ctor, sp)) =
-        build_iface(scope, global, "Response", 0, cb_res_ctor, Some(fctx_slot))
-    else {
+    let Some((res_ctor, sp)) = build_iface(scope, global, "Response", 0, cb_res_ctor, None) else {
         return;
     };
     fctx.set_index(scope, 2, sp.into());
@@ -1096,14 +1071,10 @@ pub fn install_fetchapi_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     }
     def_getter_key(scope, &h, sp, "body", cb_res_getter, rt2);
     def_getter_key(scope, &h, sp, "bodyUsed", cb_res_getter, rt3);
-    def_body_methods(scope, global, sp, fctx, 1);
+    def_body_methods(scope, sp, 1);
     {
-        let t = v8::Array::new(scope, 3);
-        t.set_index(scope, 0, v8::Integer::new(scope, 1).into());
-        t.set_index(scope, 1, v8::Integer::new(scope, 5).into());
-        t.set_index(scope, 2, fctx.into());
-        let sl = alloc_patch_slot(scope, global, t.into());
-        define_method_on(scope, sp, "bytes", 0, cb_body_async_method, Some(sl));
+        let tag_bytes: Local<v8::Value> = v8::Integer::new(scope, (1 << 4) | 5).into();
+        define_method_on(scope, sp, "bytes", 0, cb_body_async_method, Some(tag_bytes));
         let tag_res: Local<v8::Value> = v8::Integer::new(scope, 1).into();
         define_method_on(
             scope,
@@ -1116,48 +1087,20 @@ pub fn install_fetchapi_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     }
     seal_iface(scope, res_ctor, sp);
 
-    define_method_on(
-        scope,
-        res_ctor,
-        "error",
-        0,
-        cb_res_static_error,
-        Some(fctx_slot),
-    );
-    define_method_on(
-        scope,
-        res_ctor,
-        "json",
-        1,
-        cb_res_static_json,
-        Some(fctx_slot),
-    );
-    define_method_on(
-        scope,
-        res_ctor,
-        "redirect",
-        1,
-        cb_res_static_redirect,
-        Some(fctx_slot),
-    );
+    define_method_on(scope, res_ctor, "error", 0, cb_res_static_error, None);
+    define_method_on(scope, res_ctor, "json", 1, cb_res_static_json, None);
+    define_method_on(scope, res_ctor, "redirect", 1, cb_res_static_redirect, None);
 
-    for (priv_key, name, len, cb, data) in [
+    for (priv_key, name, len, cb) in [
         (
             &b"diting#g:mkResponse"[..],
             "mkResponse",
             2,
             cb_mk_response as RawCb,
-            Some(fctx_slot),
         ),
-        (
-            &b"diting#g:reqTake"[..],
-            "reqTake",
-            1,
-            cb_req_take as RawCb,
-            None,
-        ),
+        (&b"diting#g:reqTake"[..], "reqTake", 1, cb_req_take as RawCb),
     ] {
-        if let Some(f) = make_native_fn(scope, cb, name, len, data) {
+        if let Some(f) = make_native_fn(scope, cb, name, len, None) {
             super::v8_util::priv_set(scope, global, priv_key, f.into());
         }
     }

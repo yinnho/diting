@@ -5,10 +5,8 @@ use super::anim_math::{compute_timing_js, dbl, kf_out, parse_keyframes, parse_ti
 use super::anim_state::{anim_changed, anim_current_time};
 use super::convert::{dom_string, fail, illegal_invocation, new_dom_exception};
 use super::finalize::obj_helpers;
-use super::finalize_window::{alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot};
-use super::v8_util::{
-    as_arr, as_obj, idx_arr, idx_i32, idx_obj, istr, priv_get_val_obj, priv_set_val, webidl_cb,
-};
+use super::finalize_window::{define_accessor, make_native_fn};
+use super::v8_util::{as_arr, as_obj, idx_obj, istr, priv_get_val_obj, priv_set_val, webidl_cb};
 use super::value_families::{
     build_iface, build_sub_iface, call_method, define_method_on, is_instance_of_global,
     reflect_construct, require_args, require_new, seal_iface,
@@ -205,10 +203,7 @@ webidl_cb!(
 webidl_cb!(
     /// AnimationTimeline getters: tag 0=currentTime, 1=duration.
     fn cb_tl_getter(scope, args, mut rv) {
-        let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-            return;
-        };
-        let tag = idx_i32(scope, pair, 0).unwrap_or(0);
+        let tag = args.data().int32_value(scope).unwrap_or(0);
         let this_v: Local<v8::Value> = args.this().into();
         let Some(s) = this_v
             .is_object()
@@ -289,11 +284,8 @@ webidl_cb!(fn cb_doc_tl_ctor(scope, args, mut rv) {
 webidl_cb!(
     /// AnimationEffect methods: tag 0=getComputedTiming, 1=getTiming, 2=updateTiming.
     fn cb_eff_method(scope, args, mut rv) {
-        let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-            return;
-        };
-        let tag = idx_i32(scope, pair, 0).unwrap_or(0);
-        let Some(actx) = idx_arr(scope, pair, 1) else {
+        let tag = args.data().int32_value(scope).unwrap_or(0);
+        let Some(actx) = super::anim_api::get_actx(scope) else {
             return;
         };
         let Some(s) = get_eff_slot(scope, actx, args.this().into()) else {
@@ -352,7 +344,7 @@ webidl_cb!(fn cb_ke_ctor(scope, args, mut rv) {
     if !require_args(scope, args.length(), 1, kpre) {
         return;
     }
-    let Some(actx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(actx) = super::anim_api::get_actx(scope) else {
         return;
     };
     let target = args.get(0);
@@ -497,11 +489,8 @@ webidl_cb!(fn cb_ke_ctor(scope, args, mut rv) {
 webidl_cb!(
     /// KeyframeEffect getters: tag 0=target, 1=pseudo, 2=composite.
     fn cb_ke_accessor_get(scope, args, mut rv) {
-        let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-            return;
-        };
-        let tag = idx_i32(scope, pair, 0).unwrap_or(0);
-        let Some(actx) = idx_arr(scope, pair, 1) else {
+        let tag = args.data().int32_value(scope).unwrap_or(0);
+        let Some(actx) = super::anim_api::get_actx(scope) else {
             return;
         };
         let Some(s) = get_eff_slot(scope, actx, args.this().into()) else {
@@ -522,11 +511,8 @@ webidl_cb!(
 webidl_cb!(
     /// KeyframeEffect setters: tag 0=target, 1=pseudoElement, 2=composite.
     fn cb_ke_accessor_set(scope, args) {
-        let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-            return;
-        };
-        let tag = idx_i32(scope, pair, 0).unwrap_or(0);
-        let Some(actx) = idx_arr(scope, pair, 1) else {
+        let tag = args.data().int32_value(scope).unwrap_or(0);
+        let Some(actx) = super::anim_api::get_actx(scope) else {
             return;
         };
         let Some(s) = get_eff_slot(scope, actx, args.this().into()) else {
@@ -604,11 +590,8 @@ webidl_cb!(
 webidl_cb!(
     /// Tag 0=getKeyframes, 1=setKeyframes.
     fn cb_ke_keyframes_method(scope, args, mut rv) {
-        let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-            return;
-        };
-        let tag = idx_i32(scope, pair, 0).unwrap_or(0);
-        let Some(actx) = idx_arr(scope, pair, 1) else {
+        let tag = args.data().int32_value(scope).unwrap_or(0);
+        let Some(actx) = super::anim_api::get_actx(scope) else {
             return;
         };
         let Some(s) = get_eff_slot(scope, actx, args.this().into()) else {
@@ -699,10 +682,7 @@ webidl_cb!(fn cb_ape_ctor(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_ape_getter(scope, args, mut rv) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let tag = idx_i32(scope, pair, 0).unwrap_or(0);
+    let tag = args.data().int32_value(scope).unwrap_or(0);
     let this_v: Local<v8::Value> = args.this().into();
     let Some(s) = this_v
         .is_object()
@@ -737,7 +717,7 @@ webidl_cb!(fn cb_doc_timeline_get(scope, args, mut rv) {
         super::convert::throw_type_error(scope, "Illegal invocation");
         return;
     }
-    let Some(actx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(actx) = super::anim_api::get_actx(scope) else {
         return;
     };
     if let Some(dt) = document_timeline(scope, actx) {
@@ -753,7 +733,6 @@ pub(super) fn install_anim_support<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     actx: Local<'_, v8::Array>,
-    actx_slot: Local<'s, v8::Value>,
 ) {
     let Some(h) = obj_helpers(scope, global) else {
         return;
@@ -777,11 +756,8 @@ pub(super) fn install_anim_support<'s>(
         return;
     };
     for &(name, tag) in &[("currentTime", 0), ("duration", 1)] {
-        let p = v8::Array::new(scope, 2);
-        p.set_index(scope, 0, v8::Integer::new(scope, tag).into());
-        p.set_index(scope, 1, actx.into());
-        let sl = alloc_patch_slot(scope, global, p.into());
-        if let Some(g) = make_native_fn(scope, cb_tl_getter, &format!("get {name}"), 0, Some(sl)) {
+        let tv: Local<v8::Value> = v8::Integer::new(scope, tag).into();
+        if let Some(g) = make_native_fn(scope, cb_tl_getter, &format!("get {name}"), 0, Some(tv)) {
             let k: Local<Name> = v8::String::new(scope, name).unwrap().into();
             define_accessor(scope, &h, atp, k, Some(g), None, true, true);
         }
@@ -796,7 +772,7 @@ pub(super) fn install_anim_support<'s>(
         0,
         "AnimationTimeline",
         cb_doc_tl_ctor,
-        Some(actx_slot),
+        None,
     ) else {
         return;
     };
@@ -820,11 +796,8 @@ pub(super) fn install_anim_support<'s>(
         ("getTiming", 1),
         ("updateTiming", 2),
     ] {
-        let p = v8::Array::new(scope, 2);
-        p.set_index(scope, 0, v8::Integer::new(scope, tag).into());
-        p.set_index(scope, 1, actx.into());
-        let sl = alloc_patch_slot(scope, global, p.into());
-        define_method_on(scope, aep, name, 0, cb_eff_method, Some(sl));
+        let tv: Local<v8::Value> = v8::Integer::new(scope, tag).into();
+        define_method_on(scope, aep, name, 0, cb_eff_method, Some(tv));
     }
     seal_iface(scope, ae_ctor, aep);
 
@@ -836,38 +809,32 @@ pub(super) fn install_anim_support<'s>(
         1,
         "AnimationEffect",
         cb_ke_ctor,
-        Some(actx_slot),
+        None,
     ) else {
         return;
     };
     for &(name, tag) in &[("target", 0), ("pseudoElement", 1), ("composite", 2)] {
-        let p = v8::Array::new(scope, 2);
-        p.set_index(scope, 0, v8::Integer::new(scope, tag).into());
-        p.set_index(scope, 1, actx.into());
-        let sl = alloc_patch_slot(scope, global, p.into());
+        let tv: Local<v8::Value> = v8::Integer::new(scope, tag).into();
         let g = make_native_fn(
             scope,
             cb_ke_accessor_get,
             &format!("get {name}"),
             0,
-            Some(sl),
+            Some(tv),
         );
         let s = make_native_fn(
             scope,
             cb_ke_accessor_set,
             &format!("set {name}"),
             1,
-            Some(sl),
+            Some(tv),
         );
         let k: Local<Name> = v8::String::new(scope, name).unwrap().into();
         define_accessor(scope, &h, kep, k, g, s, true, true);
     }
     for &(name, len, tag) in &[("getKeyframes", 0, 0), ("setKeyframes", 1, 1)] {
-        let p = v8::Array::new(scope, 2);
-        p.set_index(scope, 0, v8::Integer::new(scope, tag).into());
-        p.set_index(scope, 1, actx.into());
-        let sl = alloc_patch_slot(scope, global, p.into());
-        define_method_on(scope, kep, name, len, cb_ke_keyframes_method, Some(sl));
+        let tv: Local<v8::Value> = v8::Integer::new(scope, tag).into();
+        define_method_on(scope, kep, name, len, cb_ke_keyframes_method, Some(tv));
     }
     seal_iface(scope, ke_ctor, kep);
     actx.set_index(scope, 7, ke_ctor.into());
@@ -880,16 +847,13 @@ pub(super) fn install_anim_support<'s>(
         1,
         "Event",
         cb_ape_ctor,
-        Some(actx_slot),
+        None,
     ) else {
         return;
     };
     for &(name, tag) in &[("currentTime", 0), ("timelineTime", 1)] {
-        let p = v8::Array::new(scope, 2);
-        p.set_index(scope, 0, v8::Integer::new(scope, tag).into());
-        p.set_index(scope, 1, actx.into());
-        let sl = alloc_patch_slot(scope, global, p.into());
-        if let Some(g) = make_native_fn(scope, cb_ape_getter, &format!("get {name}"), 0, Some(sl)) {
+        let tv: Local<v8::Value> = v8::Integer::new(scope, tag).into();
+        if let Some(g) = make_native_fn(scope, cb_ape_getter, &format!("get {name}"), 0, Some(tv)) {
             let k: Local<Name> = v8::String::new(scope, name).unwrap().into();
             define_accessor(scope, &h, apep, k, Some(g), None, true, true);
         }
@@ -906,13 +870,7 @@ pub(super) fn install_anim_support<'s>(
         .and_then(|c| c.get(scope, pk.into()))
         .and_then(as_obj)
     {
-        if let Some(g) = make_native_fn(
-            scope,
-            cb_doc_timeline_get,
-            "get timeline",
-            0,
-            Some(actx_slot),
-        ) {
+        if let Some(g) = make_native_fn(scope, cb_doc_timeline_get, "get timeline", 0, None) {
             let tk: Local<Name> = istr(scope, b"timeline").into();
             define_accessor(scope, &h, dp, tk, Some(g), None, true, true);
         }

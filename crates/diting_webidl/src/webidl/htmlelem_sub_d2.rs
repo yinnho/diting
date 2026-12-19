@@ -417,18 +417,14 @@ pub(crate) fn install_htmlelem_core(
 
     // HTMLUnknownElement (extends HTMLElement, no tag hasInstance)
     {
-        let unk_cfg = v8::Array::new(scope, 2);
-        let un = v8_str(scope, "HTMLUnknownElement");
-        unk_cfg.set_index(scope, 0, un.into());
-        unk_cfg.set_index(scope, 1, html_ctor.into());
-        let uslot = alloc_patch_slot(scope, global, unk_cfg.into());
+        let un: Local<v8::Value> = v8_str(scope, "HTMLUnknownElement").into();
         if let Some((uc, _)) = build_elem_sub_ctor(
             scope,
             global,
             "HTMLUnknownElement",
             html_ctor,
             cb_html_sub_ctor,
-            Some(uslot),
+            Some(un),
         ) {
             set_prop(scope, global, "HTMLUnknownElement", uc.into());
         }
@@ -441,18 +437,14 @@ pub(crate) fn install_htmlelem_core(
 
     // HTMLMediaElement (abstract: no tag Symbol.hasInstance)
     let media_ctor = {
-        let m_cfg = v8::Array::new(scope, 2);
-        let mn = v8_str(scope, "HTMLMediaElement");
-        m_cfg.set_index(scope, 0, mn.into());
-        m_cfg.set_index(scope, 1, html_ctor.into());
-        let mslot = alloc_patch_slot(scope, global, m_cfg.into());
+        let mn: Local<v8::Value> = v8_str(scope, "HTMLMediaElement").into();
         build_elem_sub_ctor(
             scope,
             global,
             "HTMLMediaElement",
             html_ctor,
             cb_html_sub_ctor,
-            Some(mslot),
+            Some(mn),
         )
         .map(|(mc, mp)| {
             set_prop(scope, global, "HTMLMediaElement", mc.into());

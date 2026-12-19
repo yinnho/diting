@@ -3,9 +3,7 @@
 
 use super::convert::{dom_string, fail, illegal_invocation, new_dom_exception, unsigned_long};
 use super::finalize::obj_helpers;
-use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
-};
+use super::finalize_window::{define_accessor, make_native_fn, RawCb};
 use super::value_families::{
     build_iface, call_method, define_method_on, is_instance_of_global, object_create, require_args,
     seal_iface,
@@ -63,13 +61,19 @@ fn ctx_fn<'s>(
     Local::<v8::Function>::try_from(ctx.get_index(scope, idx)?).ok()
 }
 
+const PRIV_ATTR_CTX: &[u8] = b"diting#s:attr_ctx";
+
+fn attr_ctx<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<Local<'s, v8::Array>> {
+    let global = scope.get_current_context().global(scope);
+    super::v8_util::priv_get_arr(scope, global, PRIV_ATTR_CTX)
+}
+
 fn read_tag_ctx<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     data: Local<'_, v8::Value>,
 ) -> Option<(i32, Local<'s, v8::Array>)> {
-    let pair = Local::<v8::Array>::try_from(read_patch_slot(scope, data)?).ok()?;
-    let tag = pair.get_index(scope, 0)?.int32_value(scope)?;
-    let ctx = Local::<v8::Array>::try_from(pair.get_index(scope, 1)?).ok()?;
+    let tag = data.int32_value(scope)?;
+    let ctx = attr_ctx(scope)?;
     Some((tag, ctx))
 }
 
@@ -435,9 +439,7 @@ webidl_cb!(fn cb_nnm_illegal_ctor(scope) {
 });
 
 webidl_cb!(fn cb_nnm_proxy_get(scope, args, mut rv) {
-    let Some(ctx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(ctx) = attr_ctx(scope) else {
         return;
     };
     let (t, k, r) = (args.get(0), args.get(1), args.get(2));
@@ -531,9 +533,7 @@ webidl_cb!(fn cb_nnm_proxy_ownkeys(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_nnm_proxy_gopd(scope, args, mut rv) {
-    let Some(ctx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(ctx) = attr_ctx(scope) else {
         return;
     };
     let (t, k) = (args.get(0), args.get(1));
@@ -575,9 +575,7 @@ webidl_cb!(fn cb_nnm_proxy_gopd(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_nnm_length_get(scope, args, mut rv) {
-    let Some(ctx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(ctx) = attr_ctx(scope) else {
         return;
     };
     let Some(el) = el_of(scope, ctx, args.this().into()) else {
@@ -588,9 +586,7 @@ webidl_cb!(fn cb_nnm_length_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_nnm_item(scope, args, mut rv) {
-    let Some(ctx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(ctx) = attr_ctx(scope) else {
         return;
     };
     let Some(el) = el_of(scope, ctx, args.this().into()) else {
@@ -774,9 +770,7 @@ webidl_cb!(fn cb_attr_set_node(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_el_attributes_get(scope, args, mut rv) {
-    let Some(ctx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(ctx) = attr_ctx(scope) else {
         return;
     };
     let Some(el) = el_ok(scope, args.this().into()) else {
@@ -788,9 +782,7 @@ webidl_cb!(fn cb_el_attributes_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_el_remove_attr_node(scope, global, args, mut rv) {
-    let Some(ctx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(ctx) = attr_ctx(scope) else {
         return;
     };
     let Some(el) = el_ok(scope, args.this().into()) else {
@@ -845,9 +837,7 @@ webidl_cb!(fn cb_el_remove_attr_node(scope, global, args, mut rv) {
 });
 
 webidl_cb!(fn cb_el_remove_attr(scope, args) {
-    let Some(ctx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(ctx) = attr_ctx(scope) else {
         return;
     };
     let Some(el) = el_ok(scope, args.this().into()) else {
@@ -871,9 +861,7 @@ webidl_cb!(fn cb_el_remove_attr(scope, args) {
 });
 
 webidl_cb!(fn cb_el_remove_attr_ns(scope, args, mut rv) {
-    let Some(ctx) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(ctx) = attr_ctx(scope) else {
         return;
     };
     let Some(el) = el_ok(scope, args.this().into()) else {
@@ -996,19 +984,16 @@ webidl_cb!(fn cb_el_toggle_get_has_attr(scope, args, mut rv) {
 #[allow(clippy::too_many_arguments)]
 fn def_tagged(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
+    _global: Local<v8::Object>,
     target: Local<v8::Object>,
-    ctx: Local<v8::Array>,
+    _ctx: Local<v8::Array>,
     name: &str,
     len: i32,
     cb: RawCb,
     tag: i32,
 ) {
-    let pair = v8::Array::new(scope, 2);
-    pair.set_index(scope, 0, v8::Integer::new(scope, tag).into());
-    pair.set_index(scope, 1, ctx.into());
-    let pslot = alloc_patch_slot(scope, global, pair.into());
-    define_method_on(scope, target, name, len, cb, Some(pslot));
+    let tv: Local<v8::Value> = v8::Integer::new(scope, tag).into();
+    define_method_on(scope, target, name, len, cb, Some(tv));
 }
 
 pub fn install_attributes_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
@@ -1059,20 +1044,20 @@ pub fn install_attributes_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
         );
     }
 
-    let ctx_slot = alloc_patch_slot(scope, global, ctx.into());
+    super::v8_util::priv_set(scope, global, PRIV_ATTR_CTX, ctx.into());
     for &(name, cb) in &[
         ("get", cb_nnm_proxy_get as RawCb),
         ("has", cb_nnm_proxy_has as RawCb),
         ("ownKeys", cb_nnm_proxy_ownkeys as RawCb),
         ("getOwnPropertyDescriptor", cb_nnm_proxy_gopd as RawCb),
     ] {
-        if let Some(f) = make_native_fn(scope, cb, name, 0, Some(ctx_slot)) {
+        if let Some(f) = make_native_fn(scope, cb, name, 0, None) {
             let k = v8::String::new(scope, name).unwrap();
             handler.set(scope, k.into(), f.into());
         }
     }
 
-    if let Some(g) = make_native_fn(scope, cb_nnm_length_get, "get length", 0, Some(ctx_slot)) {
+    if let Some(g) = make_native_fn(scope, cb_nnm_length_get, "get length", 0, None) {
         let lk: Local<Name> = v8::String::new(scope, "length").unwrap().into();
         define_accessor(scope, &h, np, lk, Some(g), None, true, true);
     }
@@ -1096,7 +1081,7 @@ pub fn install_attributes_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
         cb_attr_by_ns,
         0,
     );
-    define_method_on(scope, np, "item", 1, cb_nnm_item, Some(ctx_slot));
+    define_method_on(scope, np, "item", 1, cb_nnm_item, None);
     def_tagged(
         scope,
         global,
@@ -1152,13 +1137,7 @@ pub fn install_attributes_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
     }
     seal_iface(scope, nnm_ctor, np);
 
-    if let Some(g) = make_native_fn(
-        scope,
-        cb_el_attributes_get,
-        "get attributes",
-        0,
-        Some(ctx_slot),
-    ) {
+    if let Some(g) = make_native_fn(scope, cb_el_attributes_get, "get attributes", 0, None) {
         let ak2: Local<Name> = v8::String::new(scope, "attributes").unwrap().into();
         define_accessor(scope, &h, ep, ak2, Some(g), None, true, true);
     }
@@ -1208,23 +1187,16 @@ pub fn install_attributes_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
         "removeAttributeNode",
         1,
         cb_el_remove_attr_node,
-        Some(ctx_slot),
+        None,
     );
-    define_method_on(
-        scope,
-        ep,
-        "removeAttribute",
-        1,
-        cb_el_remove_attr,
-        Some(ctx_slot),
-    );
+    define_method_on(scope, ep, "removeAttribute", 1, cb_el_remove_attr, None);
     define_method_on(
         scope,
         ep,
         "removeAttributeNS",
         2,
         cb_el_remove_attr_ns,
-        Some(ctx_slot),
+        None,
     );
     def_tagged(
         scope,

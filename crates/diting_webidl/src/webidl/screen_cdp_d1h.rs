@@ -607,11 +607,17 @@ fn cdp_set_persona_impl(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::
     let hw_k = v8_str(scope, "hardwareConcurrency");
     let hw_v = crate::webidl::v8_util::priv_get(scope, global, b"diting#g:hw")
         .unwrap_or_else(|| v8::undefined(scope).into());
-    let _ = call_global(scope, global, "__diting_navSet", &[hw_k.into(), hw_v]);
+    let _ =
+        crate::webidl::v8_util::priv_call(scope, global, b"diting#g:navSet", &[hw_k.into(), hw_v]);
     let mem_k = v8_str(scope, "deviceMemory");
     let mem_v = crate::webidl::v8_util::priv_get(scope, global, b"diting#g:mem")
         .unwrap_or_else(|| v8::undefined(scope).into());
-    let _ = call_global(scope, global, "__diting_navSet", &[mem_k.into(), mem_v]);
+    let _ = crate::webidl::v8_util::priv_call(
+        scope,
+        global,
+        b"diting#g:navSet",
+        &[mem_k.into(), mem_v],
+    );
 }
 
 webidl_cb!(fn cb_cdp_set_persona(scope, global, _) {
@@ -673,10 +679,10 @@ webidl_cb!(fn cb_cdp_emulation_dispatch(scope, global, args) {
             };
             let mtp_k = v8_str(scope, "maxTouchPoints");
             let mtp_v = v8::Number::new(scope, mtp);
-            let _ = call_global(
+            let _ = crate::webidl::v8_util::priv_call(
                 scope,
                 global,
-                "__diting_navSet",
+                b"diting#g:navSet",
                 &[mtp_k.into(), mtp_v.into()],
             );
             let vp_w = w.number_value(scope).unwrap_or(1920.0) as f32;
@@ -693,10 +699,10 @@ webidl_cb!(fn cb_cdp_emulation_dispatch(scope, global, args) {
             let mtp_k = v8_str(scope, "maxTouchPoints");
             let tm = cdp_touch_max(scope, global);
             let mtp_v = v8::Number::new(scope, tm);
-            let _ = call_global(
+            let _ = crate::webidl::v8_util::priv_call(
                 scope,
                 global,
-                "__diting_navSet",
+                b"diting#g:navSet",
                 &[mtp_k.into(), mtp_v.into()],
             );
             cdp_dispatch_resize_and_mq_flush(scope, global);
@@ -725,7 +731,12 @@ webidl_cb!(fn cb_cdp_emulation_dispatch(scope, global, args) {
                 v8::Integer::new(scope, if is_mob { 5 } else { 0 }).into()
             };
             let mtp_k = v8_str(scope, "maxTouchPoints");
-            let _ = call_global(scope, global, "__diting_navSet", &[mtp_k.into(), mtp_v]);
+            let _ = crate::webidl::v8_util::priv_call(
+                scope,
+                global,
+                b"diting#g:navSet",
+                &[mtp_k.into(), mtp_v],
+            );
             v8::tc_scope!(let tc, scope);
             let _ = crate::webidl::v8_util::priv_call(tc, global, b"diting#g:mqFlush", &[]);
             if tc.has_caught() {
@@ -822,17 +833,11 @@ pub fn install_cdp_emulation(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     let f_persona = mk_fn(scope, cb_cdp_set_persona, "setPersona", 0, undef);
     crate::webidl::v8_util::priv_set(scope, global, b"diting#g:setPersona", f_persona.into());
 
-    for (tag, name, len) in [
-        (0, "__diting_setViewport", 4),
-        (3, "__diting_setMediaFeatures", 2),
-    ] {
-        let d: Local<v8::Value> = v8::Integer::new(scope, tag).into();
-        let f = mk_fn(scope, cb_cdp_emulation_dispatch, name, len, d);
-        set_prop(scope, global, name, f.into());
-    }
     for (tag, priv_k, fn_name, len) in [
+        (0, &b"diting#g:setViewport"[..], "setViewport", 4),
         (1, &b"diting#g:clearViewport"[..], "clearViewport", 0),
         (2, &b"diting#g:setTouch"[..], "setTouch", 2),
+        (3, &b"diting#g:setMediaFeatures"[..], "setMediaFeatures", 2),
         (4, &b"diting#g:setFpSeed"[..], "setFpSeed", 1),
     ] {
         let d: Local<v8::Value> = v8::Integer::new(scope, tag).into();

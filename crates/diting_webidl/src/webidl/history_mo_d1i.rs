@@ -653,18 +653,9 @@ pub fn install_history_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
     let slot = alloc_patch_slot(scope, global, hst.into());
     let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();
 
-    // __diting_syncCssTarget
-    let f_sync = mk_fn(
-        scope,
-        cb_hist_sync_css_target,
-        "__diting_syncCssTarget",
-        0,
-        undef_v,
-    );
-    let sk = v8_str(scope, "__diting_syncCssTarget");
-    let mut sd = v8::PropertyDescriptor::new_from_value_writable(f_sync.into(), true);
-    sd.set_configurable(true);
-    let _ = global.define_property(scope, sk.into(), &sd);
+    // hidden syncCssTarget hook on v8::Private
+    let f_sync = mk_fn(scope, cb_hist_sync_css_target, "syncCssTarget", 0, undef_v);
+    super::v8_util::priv_set(scope, global, b"diting#g:syncCssTarget", f_sync.into());
 
     // globalThis.history
     let history = v8::Object::new(scope);
@@ -718,11 +709,9 @@ pub fn install_history_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
     }
     set_prop(scope, global, "history", history.into());
 
-    // __diting_history
-    let f_dbg = mk_fn(scope, cb_hist_debug_get, "__diting_history", 0, slot_v);
-    let dk = v8_str(scope, "__diting_history");
-    let dd = v8::PropertyDescriptor::new_from_value(f_dbg.into());
-    let _ = global.define_property(scope, dk.into(), &dd);
+    // private history debug accessor
+    let f_dbg = mk_fn(scope, cb_hist_debug_get, "history", 0, slot_v);
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:history", f_dbg.into());
 }
 
 // ============================================================================

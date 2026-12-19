@@ -15,12 +15,9 @@ use super::convert::{
     unsigned_long, usv_string,
 };
 use super::finalize::{obj_helpers, ObjHelpers};
-use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
-};
+use super::finalize_window::{define_accessor, make_native_fn, RawCb};
 use super::v8_util::{
-    as_arr, as_fn, as_obj, idx_obj, idx_u32, istr, priv_get, priv_get_obj, priv_set, webidl_cb,
-    PRIV_TOM_STATE,
+    as_arr, as_fn, as_obj, istr, priv_get, priv_get_obj, priv_set, webidl_cb, PRIV_TOM_STATE,
 };
 
 const PRIV_RECT_LIST: &[u8] = b"diting#dom_rect_list";
@@ -62,16 +59,13 @@ pub(super) fn push_hide_list(
     global: Local<v8::Object>,
     name: &str,
 ) {
-    let hk = istr(scope, b"__diting_hide_list");
-    let Some(arr) = global.get(scope, hk.into()).and_then(as_obj) else {
+    let Some(arr) = crate::webidl::v8_util::priv_get_arr(scope, global, b"diting#g:hide_list")
+    else {
         return;
     };
-    let pk = istr(scope, b"push");
-    let Some(push_fn) = arr.get(scope, pk.into()).and_then(as_fn) else {
-        return;
-    };
+    let len = arr.length();
     let ns: Local<v8::Value> = v8::String::new(scope, name).unwrap().into();
-    let _ = push_fn.call(scope, arr.into(), &[ns]);
+    arr.set_index(scope, len, ns);
 }
 
 pub(super) fn require_new(
@@ -414,13 +408,17 @@ webidl_cb!(fn cb_list_item(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_list_make(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let tag = args.data().uint32_value(scope).unwrap_or(0);
+    let global = scope.get_current_context().global(scope);
+    let proto_key = if tag == 0 {
+        &b"diting#s:rect_list_proto"[..]
+    } else {
+        &b"diting#s:sheet_list_proto"[..]
+    };
+    let Some(proto) = priv_get_obj(scope, global, proto_key) else {
         return;
     };
-    let Some(proto) = idx_obj(scope, data, 0) else {
-        return;
-    };
-    let Some(pk) = idx_u32(scope, data, 1).and_then(list_priv_key) else {
+    let Some(pk) = list_priv_key(tag) else {
         return;
     };
     let Some(out) = object_create(scope, proto) else {
@@ -457,7 +455,8 @@ const MUTATION_RECORD_FIELDS: &[&str] = &[
 ];
 
 webidl_cb!(fn cb_mutrec_make(scope, args, mut rv) {
-    let Some(proto) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
+    let global = scope.get_current_context().global(scope);
+    let Some(proto) = priv_get_obj(scope, global, b"diting#s:mutrec_proto") else {
         return;
     };
     let Some(out) = object_create(scope, proto) else {
@@ -522,11 +521,13 @@ fn install_indexed_list(
     }
     seal_iface(scope, ctor_obj, proto);
 
-    let mk_data = v8::Array::new(scope, 2);
-    mk_data.set_index(scope, 0, proto.into());
-    mk_data.set_index(scope, 1, tag_v);
-    let mk_slot = alloc_patch_slot(scope, global, mk_data.into());
-    if let Some(mk_fn) = make_native_fn(scope, cb_list_make, factory_name, 1, Some(mk_slot)) {
+    let proto_key = if tag == 0 {
+        &b"diting#s:rect_list_proto"[..]
+    } else {
+        &b"diting#s:sheet_list_proto"[..]
+    };
+    priv_set(scope, global, proto_key, proto.into());
+    if let Some(mk_fn) = make_native_fn(scope, cb_list_make, factory_name, 1, Some(tag_v)) {
         priv_set(scope, global, factory_name.as_bytes(), mk_fn.into());
     }
 }
@@ -552,9 +553,8 @@ fn install_mutation_record(
     }
     seal_iface(scope, ctor_obj, proto);
 
-    let mk_slot = alloc_patch_slot(scope, global, proto.into());
-    if let Some(mk_fn) = make_native_fn(scope, cb_mutrec_make, "mkMutationRecord", 1, Some(mk_slot))
-    {
+    priv_set(scope, global, b"diting#s:mutrec_proto", proto.into());
+    if let Some(mk_fn) = make_native_fn(scope, cb_mutrec_make, "mkMutationRecord", 1, None) {
         priv_set(scope, global, b"diting#g:mkMutationRecord", mk_fn.into());
     }
 }

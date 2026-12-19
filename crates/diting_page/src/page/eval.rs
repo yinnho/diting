@@ -16,13 +16,21 @@ impl Page {
     /// when pixels actually changed.
     #[cfg(feature = "screenshot")]
     pub fn sync_canvas_bitmaps(&mut self) {
-        if self.js.is_none() {
-            return;
+        if let Some(js) = &mut self.js {
+            js.flush_canvas_bitmaps();
         }
-        self.evaluate_with_timeout(
-            "globalThis.__diting_flush_canvas_bitmaps ? __diting_flush_canvas_bitmaps() : 0",
-            std::time::Duration::from_millis(2000),
-        );
+    }
+
+    /// Whether any `<iframe>` subdocument load is currently in flight.
+    pub fn has_pending_iframe_loads(&mut self) -> bool {
+        self.js
+            .as_mut()
+            .is_some_and(|js| js.has_pending_iframe_loads())
+    }
+
+    /// Current JS history stack length, if a JS realm is live.
+    pub fn js_history_len(&mut self) -> Option<usize> {
+        self.js.as_mut().and_then(|js| js.history_len())
     }
 
     /// Document-order canvas snapshots from the last

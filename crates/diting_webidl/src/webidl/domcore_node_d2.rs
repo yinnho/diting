@@ -32,7 +32,6 @@ use std::mem::MaybeUninit;
 use v8::{Local, Name, PropertyDescriptor};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::dom_shims_d1c::install_hidden_val;
 use super::domcore_chardata_d2::install_node_tail_and_chardata;
 pub(crate) use super::domcore_node_tree_d2::collect_array_like;
 use super::domcore_node_tree_d2::{
@@ -41,8 +40,8 @@ use super::domcore_node_tree_d2::{
 };
 pub(crate) use super::domcore_scan_d2::post_insert_scan_reactions;
 use super::domcore_scan_d2::{post_remove_scan_reactions_ex, scan_bits_of};
-use super::finalize_window::{alloc_patch_slot, read_patch_slot, RawCb};
-use super::htmlelem_core_d2::{def_own_hidden, push_hide_list};
+use super::finalize_window::RawCb;
+use super::htmlelem_core_d2::def_own_hidden;
 use super::svg_values_d1q::{svg_dacc, svg_dmth, svg_throw_dom, svg_throw_type};
 
 fn resolve_node_realm_window<'s>(
@@ -134,7 +133,7 @@ crate::webidl::v8_util::ext_refs!(=>
 
 crate::webidl::v8_util::ext_refs!(pub(crate) POS_EXTERNAL_REFS => cb_node_compare_doc_pos);
 
-const SR_WS_SLOT_KEY: &str = "__diting_native_sr_slot";
+const PRIV_NATIVE_SR_SLOT: &[u8] = b"diting#s:native_sr_slot";
 
 pub(crate) fn init_native_shadow_roots(
     scope: &mut v8::PinScope<'_, '_>,
@@ -174,9 +173,7 @@ pub(crate) fn init_native_shadow_roots(
             arr.set_index(scope, 8, deref_fn);
         }
     }
-    let slot = alloc_patch_slot(scope, global, arr.into());
-    install_hidden_val(scope, global, SR_WS_SLOT_KEY, slot);
-    push_hide_list(scope, global, SR_WS_SLOT_KEY);
+    crate::webidl::v8_util::priv_set(scope, global, PRIV_NATIVE_SR_SLOT, arr.into());
 }
 
 #[inline]
@@ -184,11 +181,7 @@ pub(crate) fn sr_slot_arr<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
-    let k = istr(scope, SR_WS_SLOT_KEY.as_bytes());
-    global
-        .get(scope, k.into())
-        .and_then(|sv| read_patch_slot(scope, sv))
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    crate::webidl::v8_util::priv_get_arr(scope, global, PRIV_NATIVE_SR_SLOT)
 }
 
 pub(crate) fn cache_element_proto(
@@ -518,10 +511,7 @@ pub(crate) fn is_native_shadow_root(
     global: Local<'_, v8::Object>,
     val: Local<'_, v8::Value>,
 ) -> bool {
-    let Some(arr) = get_prop(scope, global, SR_WS_SLOT_KEY)
-        .and_then(|sv| read_patch_slot(scope, sv))
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(arr) = sr_slot_arr(scope, global) else {
         return false;
     };
     let (Some(ws), Some(has_fn)) = (
@@ -541,10 +531,7 @@ pub(crate) fn mark_native_shadow_root(
     global: Local<'_, v8::Object>,
     val: Local<'_, v8::Value>,
 ) {
-    let Some(arr) = get_prop(scope, global, SR_WS_SLOT_KEY)
-        .and_then(|sv| read_patch_slot(scope, sv))
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    let Some(arr) = sr_slot_arr(scope, global) else {
         return;
     };
     if let (Some(ws), Some(add_fn)) = (
@@ -644,7 +631,7 @@ pub(crate) fn build_dom_root_ctor<'s>(
 // ---------- Node / CharacterData / Text / Comment / Document / Element ctor --
 
 webidl_cb!(pub(crate) fn cb_dom_nid_ctor(scope, args) {
-    let nm = read_patch_slot(scope, args.data())
+    let nm = super::finalize_window::read_patch_slot(scope, args.data())
         .and_then(|v| v.to_string(scope))
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_else(|| "Node".to_string());
@@ -1151,8 +1138,8 @@ pub(crate) fn install_node_and_chardata<'s>(
     init_native_shadow_roots(scope, global);
 
     let node_ns = v8_str(scope, "Node");
-    let nslot = alloc_patch_slot(scope, global, node_ns.into());
-    let (node_ctor, np) = build_dom_root_ctor(scope, "Node", cb_dom_nid_ctor, Some(nslot))?;
+    let (node_ctor, np) =
+        build_dom_root_ctor(scope, "Node", cb_dom_nid_ctor, Some(node_ns.into()))?;
     if let Some(et_ctor) = get_prop(scope, global, "EventTarget") {
         let _ = node_ctor.set_prototype(scope, et_ctor);
     }

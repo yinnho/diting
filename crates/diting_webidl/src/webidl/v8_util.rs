@@ -882,7 +882,7 @@ pub(crate) fn define_hidden_live_accessor<'s>(
     desc.set_enumerable(false);
     desc.set_configurable(true);
     let _ = global.define_property(scope, k.into(), &desc);
-    if let Some(hl) = prop_arr(scope, global, "__diting_hide_list") {
+    if let Some(hl) = priv_get_arr(scope, global, b"diting#g:hide_list") {
         let idx = hl.length();
         hl.set_index(scope, idx, k.into());
     }

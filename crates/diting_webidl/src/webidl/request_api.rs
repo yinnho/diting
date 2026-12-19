@@ -5,12 +5,11 @@ use super::fetchapi_api::{ctx_hctx, get_str, parse_url, set_str};
 use super::fetchbody::{
     drain_body, extract_body, follow_signal, is_disturbed, is_locked, make_rec, own_stream,
 };
-use super::finalize_window::read_patch_slot;
 use super::headers_api::{
     headers_add_raw, headers_copy, headers_has_raw, headers_make, is_cors_safelisted_ct,
     is_http_token,
 };
-use super::v8_util::{as_arr, as_fn, as_obj, istr, webidl_cb};
+use super::v8_util::{as_fn, as_obj, istr, webidl_cb};
 use super::value_families::{is_instance_of_global, reflect_construct, require_args, require_new};
 use v8::Local;
 
@@ -128,7 +127,7 @@ webidl_cb!(pub(super) fn cb_req_ctor(scope, args, mut rv) {
     if !require_args(scope, args.length(), 1, RPRE) {
         return;
     }
-    let Some(fctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(fctx) = super::fetchapi_api::get_fctx(scope) else {
         return;
     };
     let init = args.get(1);

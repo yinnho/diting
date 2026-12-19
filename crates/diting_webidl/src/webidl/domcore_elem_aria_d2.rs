@@ -5,17 +5,17 @@
 use v8::{Local, Name};
 
 use super::blob_form_d1e::{call_method, get_prop, v8_str};
-use super::dom_shims_d1c::install_hidden_val;
 use super::domcore_elem_query_d2::cb_resolve_inline_handler;
-use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot};
-use super::htmlelem_core_d2::{def_own_hidden, push_hide_list};
+use super::finalize_window::make_native_fn;
+use super::htmlelem_core_d2::def_own_hidden;
 use super::svg_values_d1q::{svg_dacc, svg_dmth, svg_throw_dom, svg_throw_type};
 use super::v8_util::{as_obj, prop_bool, prop_to_str, webidl_cb};
 
 webidl_cb!(pub(super) fn cb_refl_str_get(scope, args, mut rv) {
-    let Some(attr) = read_patch_slot(scope, args.data()) else {
+    let attr = args.data();
+    if !attr.is_string() {
         return;
-    };
+    }
     let Some(v) = call_method(scope, args.this(), "getAttribute", &[attr]) else {
         return;
     };
@@ -27,9 +27,10 @@ webidl_cb!(pub(super) fn cb_refl_str_get(scope, args, mut rv) {
 });
 
 webidl_cb!(pub(super) fn cb_refl_str_set(scope, args) {
-    let Some(attr) = read_patch_slot(scope, args.data()) else {
+    let attr = args.data();
+    if !attr.is_string() {
         return;
-    };
+    }
     let Some(sv) = args.get(0).to_string(scope) else {
         return;
     };
@@ -37,18 +38,20 @@ webidl_cb!(pub(super) fn cb_refl_str_set(scope, args) {
 });
 
 webidl_cb!(pub(crate) fn cb_refl_null_get(scope, args, mut rv) {
-    let Some(attr) = read_patch_slot(scope, args.data()) else {
+    let attr = args.data();
+    if !attr.is_string() {
         return;
-    };
+    }
     if let Some(v) = call_method(scope, args.this(), "getAttribute", &[attr]) {
         rv.set(v);
     }
 });
 
 webidl_cb!(pub(crate) fn cb_refl_null_set(scope, args) {
-    let Some(attr) = read_patch_slot(scope, args.data()) else {
+    let attr = args.data();
+    if !attr.is_string() {
         return;
-    };
+    }
     let val = args.get(0);
     if val.is_null_or_undefined() {
         let _ = call_method(scope, args.this(), "removeAttribute", &[attr]);
@@ -115,8 +118,6 @@ webidl_cb!(pub(super) fn cb_tab_index_set(scope, args) {
     let sv = v8_str(scope, &i.to_string());
     let _ = call_method(scope, args.this(), "setAttribute", &[tk.into(), sv.into()]);
 });
-
-pub(crate) const SR_CTOR_SLOT_KEY: &str = "__diting_sr_ctor_slot";
 
 webidl_cb!(pub(super) fn cb_attach_shadow(scope, args, mut rv) {
     let opts_v = args.get(0);
@@ -340,14 +341,18 @@ pub(crate) fn install_element_aria_and_shadow(
         2,
         None,
     ) {
-        install_hidden_val(scope, global, "__diting_resolveInlineHandler", rih.into());
-        push_hide_list(scope, global, "__diting_resolveInlineHandler");
+        crate::webidl::v8_util::priv_set(
+            scope,
+            global,
+            b"diting#g:resolveInlineHandler",
+            rih.into(),
+        );
     }
 
     // slot, tabIndex & 43 ARIAMixin properties
     {
         let ss = v8_str(scope, "slot");
-        let sslot = alloc_patch_slot(scope, global, ss.into());
+        let sslot: Local<v8::Value> = ss.into();
         svg_dacc(
             scope,
             ep,
@@ -371,7 +376,7 @@ pub(crate) fn install_element_aria_and_shadow(
             continue;
         }
         let as_v = v8_str(scope, attr);
-        let aslot = alloc_patch_slot(scope, global, as_v.into());
+        let aslot: Local<v8::Value> = as_v.into();
         svg_dacc(
             scope,
             ep,

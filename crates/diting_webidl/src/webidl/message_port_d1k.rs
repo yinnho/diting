@@ -579,10 +579,8 @@ fn mp_recover_stalled(
         } else {
             0.0
         };
-        let stalled = get_prop(scope, global, "__diting_mt_stalled")
-            .is_some_and(|v| v.is_function())
-            && call_global(scope, global, "__diting_mt_stalled", &[])
-                .is_some_and(|v| v.boolean_value(scope));
+        let stalled = crate::webidl::v8_util::priv_call(scope, global, b"diting#g:mt_stalled", &[])
+            .is_some_and(|v| v.boolean_value(scope));
         if qlen > 0.0 && !stalled {
             return 0;
         }
@@ -1042,9 +1040,10 @@ pub fn install_message_port(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, 
     let state = v8::Array::new(scope, 5);
     let reg = v8::Set::new(scope);
     let fv = v8::Boolean::new(scope, false);
-    let orig_rec = get_prop(scope, global, "__diting_mt_recover_termination")
-        .filter(|v| v.is_function())
-        .unwrap_or_else(|| v8::null(scope).into());
+    let orig_rec =
+        crate::webidl::v8_util::priv_get(scope, global, b"diting#g:mt_recover_termination")
+            .filter(|v| v.is_function())
+            .unwrap_or_else(|| v8::null(scope).into());
     let mint = v8::Object::new(scope);
     state.set_index(scope, 0, v8::null(scope).into());
     state.set_index(scope, 1, reg.into());
@@ -1107,10 +1106,10 @@ pub fn install_message_port(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, 
 
     if !orig_rec.is_null() {
         let wrap = mk_fn(scope, cb_mp_recover_wrap, "", 0, slot_v);
-        set_prop(
+        crate::webidl::v8_util::priv_set(
             scope,
             global,
-            "__diting_mt_recover_termination",
+            b"diting#g:mt_recover_termination",
             wrap.into(),
         );
     }

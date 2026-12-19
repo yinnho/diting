@@ -5,10 +5,9 @@
 //! carries only Smi indices (into `globalThis.__diting_patch_slots`) or primitives.
 
 use super::finalize::{get_own_desc, get_proto, is_configurable, obj_helpers, own_prop_names};
-use super::finalize_window::{alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot};
+use super::finalize_window::{define_accessor, make_native_fn};
 use super::v8_util::{
-    as_arr, as_fn, as_obj, as_str, idx_bool, idx_fn, idx_obj, istr, priv_get, priv_get_obj,
-    priv_set, webidl_cb,
+    as_fn, as_obj, as_str, idx_fn, istr, priv_get, priv_get_obj, priv_set, webidl_cb,
 };
 use std::collections::HashSet;
 use v8::{Local, Name, PropertyAttribute};
@@ -170,6 +169,12 @@ pub fn apply_snapshot_sweeps(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     build_frame_snapshots(scope, global);
 }
 
+const PRIV_WIN_SLOT: &[u8] = b"diting#s:win_slot";
+const PRIV_WIN_SLOT_HIDE: &[u8] = b"diting#s:win_slot_hide";
+const PRIV_WIN_ORIG_DOC_GET: &[u8] = b"diting#s:win_orig_doc_get";
+const PRIV_DOC_ALL_ST: &[u8] = b"diting#s:doc_all_st";
+const PRIV_UNDETECTABLE_MK: &[u8] = b"diting#s:undetectable_mk";
+
 webidl_cb!(fn cb_win_slot_get(scope, global, args, mut rv) {
     let this_v: Local<v8::Value> = args.this().into();
     if !this_v.is_null_or_undefined() && !this_v.strict_equals(global.into()) {
@@ -185,18 +190,13 @@ webidl_cb!(fn cb_win_slot_get(scope, global, args, mut rv) {
             return;
         }
     }
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(slot) = crate::webidl::v8_util::priv_get_obj(scope, global, PRIV_WIN_SLOT) else {
         return;
     };
-    let Some(slot) = idx_obj(scope, data, 0) else {
+    let Some(hide) = crate::webidl::v8_util::priv_get(scope, global, PRIV_WIN_SLOT_HIDE) else {
         return;
     };
-    let Some(key) = data.get_index(scope, 1) else {
-        return;
-    };
-    let Some(hide) = data.get_index(scope, 2) else {
-        return;
-    };
+    let key = args.data();
     if let Some(val) = slot.get(scope, key) {
         if val.strict_equals(hide) {
             rv.set_undefined();
@@ -206,17 +206,12 @@ webidl_cb!(fn cb_win_slot_get(scope, global, args, mut rv) {
     }
 });
 
-webidl_cb!(fn cb_win_slot_set(scope, args) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+webidl_cb!(fn cb_win_slot_set(scope, global, args) {
+    let Some(slot) = crate::webidl::v8_util::priv_get_obj(scope, global, PRIV_WIN_SLOT) else {
         return;
     };
-    let Some(slot) = idx_obj(scope, data, 0) else {
-        return;
-    };
-    let Some(key) = data.get_index(scope, 1) else {
-        return;
-    };
-    let coerce = idx_bool(scope, data, 2);
+    let key = args.data();
+    let coerce = matches!(key.to_rust_string_lossy(scope).as_str(), "name" | "status");
     let val = if coerce {
         match args.get(0).to_string(scope) {
             Some(s) => s.into(),
@@ -248,18 +243,15 @@ webidl_cb!(pub(super) fn cb_win_slot_doc_set(scope, args) {
     crate::dom_wrapper::set_doc_override_active(scope, !val.is_undefined());
 });
 
-webidl_cb!(fn cb_win_doc_get(scope, args, mut rv) {
+webidl_cb!(fn cb_win_doc_get(scope, global, _args, mut rv) {
     if let Some(doc) = crate::dom_wrapper::cached_main_doc_fast(scope) {
         rv.set(doc.into());
         return;
     }
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(slot) = crate::webidl::v8_util::priv_get_obj(scope, global, PRIV_WIN_SLOT) else {
         return;
     };
-    let Some(slot) = idx_obj(scope, data, 0) else {
-        return;
-    };
-    let Some(hide) = data.get_index(scope, 1) else {
+    let Some(hide) = crate::webidl::v8_util::priv_get(scope, global, PRIV_WIN_SLOT_HIDE) else {
         return;
     };
     let dk =
@@ -274,7 +266,6 @@ webidl_cb!(fn cb_win_doc_get(scope, args, mut rv) {
             return;
         }
     }
-    let global = scope.get_current_context().global(scope);
     if let Some(cached) = super::dom_wrap_sel_d1h::cached_main_document(scope, global) {
         if let Some(doc_obj) = as_obj(cached) {
             if crate::dom_host::with_dom_host_ref(scope, |_| ()).is_some() {
@@ -284,7 +275,7 @@ webidl_cb!(fn cb_win_doc_get(scope, args, mut rv) {
         rv.set(cached);
         return;
     }
-    if let Some(orig) = idx_fn(scope, data, 2) {
+    if let Some(orig) = crate::webidl::v8_util::priv_get_fn(scope, global, PRIV_WIN_ORIG_DOC_GET) {
         if let Some(res) = orig.call(scope, global.into(), &[]) {
             if let Some(doc_obj) = as_obj(res) {
                 if crate::dom_host::with_dom_host_ref(scope, |_| ()).is_some() {
@@ -359,7 +350,7 @@ fn parse_array_index_prop_name(s: &str) -> Option<u32> {
 }
 
 webidl_cb!(fn cb_doc_all_get(scope, global, args, mut rv) {
-    let Some(st) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(st) = crate::webidl::v8_util::priv_get_arr(scope, global, PRIV_DOC_ALL_ST) else {
         return;
     };
     let this = args.this();
@@ -473,7 +464,9 @@ webidl_cb!(fn cb_install_all(scope, global, args) {
             };
             (u, args.get(1))
         } else {
-            let Some(mk_fn) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
+            let Some(mk_fn) =
+                crate::webidl::v8_util::priv_get_fn(scope, global, PRIV_UNDETECTABLE_MK)
+            else {
                 return;
             };
             let Some(u) = mk_fn.call(scope, global.into(), &[]).and_then(as_obj) else {
@@ -485,7 +478,7 @@ webidl_cb!(fn cb_install_all(scope, global, args) {
     st.set_index(scope, 0, u_obj.into());
     st.set_index(scope, 1, factory_val);
     st.set_index(scope, 2, p.into());
-    let slot_idx = alloc_patch_slot(scope, global, st.into());
+    crate::webidl::v8_util::priv_set(scope, global, PRIV_DOC_ALL_ST, st.into());
 
     if let Some(lg) = make_native_fn(scope, cb_all_length_get, "get length", 0, None) {
         let lk: Local<Name> = istr(scope, b"length").into();
@@ -514,7 +507,7 @@ webidl_cb!(fn cb_install_all(scope, global, args) {
 
     let _ = u_obj.set_prototype(scope, p.into());
     if let Some((_, doc_p)) = get_proto(scope, global, "Document") {
-        if let Some(ag) = make_native_fn(scope, cb_doc_all_get, "get all", 0, Some(slot_idx)) {
+        if let Some(ag) = make_native_fn(scope, cb_doc_all_get, "get all", 0, None) {
             let ak: Local<Name> = istr(scope, b"all").into();
             define_accessor(scope, &h, doc_p, ak, Some(ag), None, true, true);
             let nm = own_prop_names(scope, &h, doc_p);
@@ -742,6 +735,8 @@ pub fn apply_interface_sweep(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     // 7. fp-diff-1015 window accessor descriptor parity (__ditingWinSlot / __ditingWinSlotHide).
     let slot = v8::Object::new(scope);
     let hide = v8::Object::new(scope);
+    crate::webidl::v8_util::priv_set(scope, global, PRIV_WIN_SLOT, slot.into());
+    crate::webidl::v8_util::priv_set(scope, global, PRIV_WIN_SLOT_HIDE, hide.into());
     let hide_k = istr(scope, b"__ditingWinSlotHide");
     let _ = global.set(scope, hide_k.into(), hide.into());
 
@@ -764,23 +759,12 @@ pub fn apply_interface_sweep(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
                 .unwrap_or_else(|| v8::undefined(scope).into());
             let _ = slot.set(scope, k_str.into(), cur_val);
 
-            let gdata = v8::Array::new(scope, 3);
-            gdata.set_index(scope, 0, slot.into());
-            gdata.set_index(scope, 1, k_str.into());
-            gdata.set_index(scope, 2, hide.into());
-            let gslot = alloc_patch_slot(scope, global, gdata.into());
             let gname = format!("get {n}");
-            let gf = make_native_fn(scope, cb_win_slot_get, &gname, 0, Some(gslot));
+            let gf = make_native_fn(scope, cb_win_slot_get, &gname, 0, Some(k_str.into()));
 
             let sf = if replaceable {
-                let coerce = matches!(n, "name" | "status");
-                let sdata = v8::Array::new(scope, 3);
-                sdata.set_index(scope, 0, slot.into());
-                sdata.set_index(scope, 1, k_str.into());
-                sdata.set_index(scope, 2, v8::Boolean::new(scope, coerce).into());
-                let sslot = alloc_patch_slot(scope, global, sdata.into());
                 let sname = format!("set {n}");
-                make_native_fn(scope, cb_win_slot_set, &sname, 1, Some(sslot))
+                make_native_fn(scope, cb_win_slot_set, &sname, 1, Some(k_str.into()))
             } else {
                 None
             };
@@ -837,13 +821,13 @@ pub fn apply_interface_sweep(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
             let sg = make_native_fn(scope, cb_win_slot_doc_get, "get document", 0, None);
             let ss = make_native_fn(scope, cb_win_slot_doc_set, "set document", 1, None);
             define_accessor(scope, &h, slot, doc_kn, sg, ss, true, true);
-            let ddata = v8::Array::new(scope, 3);
-            ddata.set_index(scope, 0, slot.into());
-            ddata.set_index(scope, 1, hide.into());
-            ddata.set_index(scope, 2, orig_doc_get.into());
-            let dslot = alloc_patch_slot(scope, global, ddata.into());
-            if let Some(dg) = make_native_fn(scope, cb_win_doc_get, "get document", 0, Some(dslot))
-            {
+            crate::webidl::v8_util::priv_set(
+                scope,
+                global,
+                PRIV_WIN_ORIG_DOC_GET,
+                orig_doc_get.into(),
+            );
+            if let Some(dg) = make_native_fn(scope, cb_win_doc_get, "get document", 0, None) {
                 let en = ddoc
                     .get(scope, k_enum.into())
                     .map(|v| v.boolean_value(scope))
@@ -876,13 +860,12 @@ pub fn apply_interface_sweep(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     let slot_k = istr(scope, b"__ditingWinSlot");
     let _ = global.set(scope, slot_k.into(), slot.into());
 
-    // 8. Refresh __diting_hide_list with all `_` / diting / Diting globals.
-    let hl_k = istr(scope, b"__diting_hide_list");
-    let hl_arr = match global.get(scope, hl_k.into()).and_then(as_arr) {
+    // 8. Refresh hide_list with all `_` / diting / Diting globals.
+    let hl_arr = match crate::webidl::v8_util::priv_get_arr(scope, global, b"diting#g:hide_list") {
         Some(a) => a,
         None => {
             let a = v8::Array::new(scope, 0);
-            let _ = global.set(scope, hl_k.into(), a.into());
+            crate::webidl::v8_util::priv_set(scope, global, b"diting#g:hide_list", a.into());
             a
         }
     };
@@ -906,15 +889,17 @@ pub fn apply_interface_sweep(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
 
     // 9. Expose native __diting_install_all with a snapshot-baked undetectable
     // factory so JsRuntime::new never toggles --allow-natives-syntax at runtime.
-    let mk_slot = {
+    {
         v8::tc_scope!(let tc, scope);
         let src = istr(tc, b"(function(){return %GetUndetectable();})");
-        v8::Script::compile(tc, src, None)
+        if let Some(mk_fn) = v8::Script::compile(tc, src, None)
             .and_then(|s| s.run(tc))
             .and_then(as_fn)
-            .map(|mk_fn| alloc_patch_slot(tc, global, mk_fn.into()))
-    };
-    if let Some(ia) = make_native_fn(scope, cb_install_all, "install_all", 0, mk_slot) {
+        {
+            crate::webidl::v8_util::priv_set(tc, global, PRIV_UNDETECTABLE_MK, mk_fn.into());
+        }
+    }
+    if let Some(ia) = make_native_fn(scope, cb_install_all, "install_all", 0, None) {
         crate::webidl::v8_util::priv_set(scope, global, b"diting#g:install_all", ia.into());
     }
 

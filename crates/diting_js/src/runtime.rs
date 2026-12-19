@@ -57,6 +57,7 @@ pub use remote_object::{RemoteObjectInfo, StackFrame};
 // The host→realm wiring setters/drain family — split from the module root
 // (god-file ratchet). wiring stays free of script execution.
 mod wiring;
+mod wiring_nav;
 pub use wiring::MarkdownStyle;
 // Navigator persona writes enter V8 (UA, fingerprint seed, language, platform).
 mod persona;
@@ -81,7 +82,7 @@ pub(crate) fn install_worker_heap_guard(
 }
 
 pub struct JsRuntime {
-    runtime: SerializedDropRuntime,
+    pub(crate) runtime: SerializedDropRuntime,
     op_state: Rc<RefCell<diting_runtime::state::OpState>>,
     state: Rc<RefCell<JsState>>,
     pub(crate) worker_supervisor: std::sync::Arc<crate::worker_thread::JsWorkerSupervisorHandle>,

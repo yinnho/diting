@@ -1117,7 +1117,9 @@ pub fn install_custom_elements(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         desc.set_enumerable(false);
         desc.set_configurable(true);
         let _ = global.define_property(scope, tk.into(), &desc);
-        if let Some(hide) = prop_arr(scope, global, "__diting_hide_list") {
+        if let Some(hide) =
+            crate::webidl::v8_util::priv_get_arr(scope, global, b"diting#g:hide_list")
+        {
             let len = hide.length();
             hide.set_index(scope, len, tk.into());
         }

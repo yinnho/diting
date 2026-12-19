@@ -976,6 +976,13 @@ async fn domparser_and_insert_adjacent_html_bypass_user_inner_html_setter() {
 #[tokio::test(flavor = "current_thread")]
 async fn mt_arm_retires_previous_drain_generations_without_fanout() {
     let mut rt = setup_runtime("<!doctype html><html><body></body></html>");
+    super::common::expose_priv_hooks(
+        &mut rt,
+        &[(
+            "__diting_mt_recover_termination",
+            b"diting#g:mt_recover_termination",
+        )],
+    );
     let result = rt
         .call_function_on_remote(
             r#"async () => {
@@ -2800,4 +2807,50 @@ async fn round40_sparse_webidl_arrays_do_not_hang_or_oom() {
     assert_eq!(v["rtcUrlsErr"], "SyntaxError", "{v}");
     assert_eq!(v["rtcHdrErr"], "TypeError", "{v}");
     assert_ne!(v["cryptoErr"], "", "{v}");
+}
+
+#[test]
+fn global_diting_slots_and_patch_slots_bounded() {
+    let mut rt = setup_runtime("<!doctype html><html><body></body></html>");
+    let (diting_globals, patch_slots_len) = rt.runtime.with_scope(|scope| {
+        let g = scope.get_current_context().global(scope);
+        let mut names = Vec::new();
+        if let Some(arr) = g.get_own_property_names(
+            scope,
+            v8::GetPropertyNamesArgs {
+                mode: v8::KeyCollectionMode::OwnOnly,
+                property_filter: v8::PropertyFilter::ALL_PROPERTIES,
+                index_filter: v8::IndexFilter::IncludeIndices,
+                ..Default::default()
+            },
+        ) {
+            for i in 0..arr.length() {
+                if let Some(k) = arr.get_index(scope, i) {
+                    let s = k.to_rust_string_lossy(scope);
+                    if s.starts_with("__diting_") {
+                        names.push(s);
+                    }
+                }
+            }
+        }
+        names.sort();
+        let ps_len = v8::String::new(scope, "__diting_patch_slots")
+            .and_then(|k| g.get(scope, k.into()))
+            .and_then(|v| v8::Local::<v8::Array>::try_from(v).ok())
+            .map(|a| a.length())
+            .unwrap_or(0);
+        (names, ps_len)
+    });
+    eprintln!(
+        "live globalThis.__diting_* ({}): {:?}\n__diting_patch_slots.length = {}",
+        diting_globals.len(),
+        diting_globals,
+        patch_slots_len
+    );
+    assert!(
+        diting_globals.len() <= 30,
+        "globalThis.__diting_* exceeded C8 cap (<= 30): {} {:?}",
+        diting_globals.len(),
+        diting_globals
+    );
 }

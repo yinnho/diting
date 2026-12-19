@@ -267,10 +267,10 @@ pub(crate) fn register_iframes_in_host(
                 .is_some_and(|v| v.boolean_value(scope))
             {
                 let u = v8_str(scope, "about:srcdoc");
-                let _ = call_global(
+                let _ = crate::webidl::v8_util::priv_call(
                     scope,
                     global,
-                    "__diting_loadIframeSrc",
+                    b"diting#g:loadIframeSrc",
                     &[f.into(), u.into()],
                 );
                 continue;
@@ -282,10 +282,10 @@ pub(crate) fn register_iframes_in_host(
             if let Some(src_s) = s.filter(|s| s != "about:blank") {
                 if iframe_load_allowed(scope, global, f, &src_s) {
                     let sv = v8_str(scope, &src_s);
-                    let _ = call_global(
+                    let _ = crate::webidl::v8_util::priv_call(
                         scope,
                         global,
-                        "__diting_loadIframeSrc",
+                        b"diting#g:loadIframeSrc",
                         &[f.into(), sv.into()],
                     );
                 }

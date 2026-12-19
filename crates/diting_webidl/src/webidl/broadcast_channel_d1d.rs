@@ -10,7 +10,6 @@ use super::intersection_api::observer_cache::{
     current_ro_stamp, is_node_in_other_doc, RoPassCache,
 };
 use super::tail_chrome157::make_ctor;
-use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
 use super::v8_util::{
     as_arr, as_fn, as_map, as_obj, as_set, idx_arr, idx_bool, idx_obj, idx_str, istr, priv_get,
     priv_has, priv_key as ro_priv_key, priv_set, prop_bool, prop_fn, prop_obj, prop_set, webidl_cb,
@@ -736,8 +735,7 @@ webidl_cb!(pub(super) fn cb_bc_ctor(scope, args) {
     this.set(scope, k0.into(), nv.into());
     this.set(scope, k1.into(), nv.into());
     this.set(scope, k2.into(), fv.into());
-    let reg_slot = args.data().int32_value(scope).unwrap_or(-1);
-    if let Some(reg) = read_patch_slot(scope, global, reg_slot).and_then(as_map) {
+    if let Some(reg) = super::v8_util::priv_get_map(scope, global, b"diting#s:bc_reg") {
         let set = match reg.get(scope, bucket_v.into()).and_then(as_set) {
             Some(s) => s,
             None => {
@@ -748,7 +746,7 @@ webidl_cb!(pub(super) fn cb_bc_ctor(scope, args) {
         };
         let _ = set.add(scope, this.into());
     }
-    super::worker_port_bc_d1r::on_bc_open(scope, global, reg_slot, &bucket_key);
+    super::worker_port_bc_d1r::on_bc_open(scope, &bucket_key);
     call_hide_own(scope, global, this.into());
     let hook_k = istr(scope, b"__diting_onBroadcastOpen");
     if let Some(hook) = global.get(scope, hook_k.into()).and_then(as_fn) {
@@ -872,8 +870,7 @@ webidl_cb!(pub(super) fn cb_bc_post_message(scope, args) {
     {
         return;
     }
-    let reg_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(reg) = read_patch_slot(scope, global, reg_slot).and_then(as_map) else {
+    let Some(reg) = super::v8_util::priv_get_map(scope, global, b"diting#s:bc_reg") else {
         return;
     };
     let pkk = istr(scope, b"_partKey");
@@ -973,8 +970,7 @@ webidl_cb!(pub(super) fn cb_bc_close(scope, args) {
     let tv = v8::Boolean::new(scope, true);
     this.set(scope, ck.into(), tv.into());
     let global = scope.get_current_context().global(scope);
-    let reg_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(reg) = read_patch_slot(scope, global, reg_slot).and_then(as_map) else {
+    let Some(reg) = super::v8_util::priv_get_map(scope, global, b"diting#s:bc_reg") else {
         return;
     };
     let pkk = istr(scope, b"_partKey");
@@ -1007,12 +1003,11 @@ webidl_cb!(pub(super) fn cb_bc_close(scope, args) {
 pub(super) fn deliver_remote_broadcast_to_realm<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    reg_slot: i32,
     bucket_key: &str,
     sender_origin: &str,
     first_val: Local<'s, v8::Value>,
 ) {
-    let Some(reg) = read_patch_slot(scope, global, reg_slot).and_then(as_map) else {
+    let Some(reg) = super::v8_util::priv_get_map(scope, global, b"diting#s:bc_reg") else {
         return;
     };
     let bucket_v = v8::String::new(scope, bucket_key).unwrap();
@@ -1071,20 +1066,13 @@ pub fn install_broadcastchannel(scope: &mut v8::PinScope<'_, '_>, global: Local<
         return;
     }
     let reg = v8::Map::new(scope);
-    let reg_slot = alloc_patch_slot(scope, global, reg.into());
-    let rsmi = v8::Integer::new(scope, reg_slot);
-    let Some(ctor) = make_ctor(scope, cb_bc_ctor, "BroadcastChannel", 1, Some(rsmi.into())) else {
+    super::v8_util::priv_set(scope, global, b"diting#s:bc_reg", reg.into());
+    let Some(ctor) = make_ctor(scope, cb_bc_ctor, "BroadcastChannel", 1, None) else {
         return;
     };
     let pk = istr(scope, b"prototype");
     if let Some(proto) = ctor.get(scope, pk.into()).and_then(as_obj) {
-        if let Some(f) = make_native_fn(
-            scope,
-            cb_bc_post_message,
-            "postMessage",
-            1,
-            Some(rsmi.into()),
-        ) {
+        if let Some(f) = make_native_fn(scope, cb_bc_post_message, "postMessage", 1, None) {
             let k = istr(scope, b"postMessage");
             let _ =
                 proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
@@ -1094,7 +1082,7 @@ pub fn install_broadcastchannel(scope: &mut v8::PinScope<'_, '_>, global: Local<
             let _ =
                 proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
         }
-        if let Some(f) = make_native_fn(scope, cb_bc_close, "close", 0, Some(rsmi.into())) {
+        if let Some(f) = make_native_fn(scope, cb_bc_close, "close", 0, None) {
             let k = istr(scope, b"close");
             let _ =
                 proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);

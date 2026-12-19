@@ -332,11 +332,7 @@ impl super::JsRuntime {
         self.runtime.with_scope(|scope| {
             v8::tc_scope!(let tc, scope);
             let g = tc.get_current_context().global(tc);
-            let h_fn = v8::String::new(tc, "__diting_history")
-                .and_then(|k| g.get(tc, k.into()))
-                .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())?;
-            let h = h_fn
-                .call(tc, g.into(), &[])
+            let h = diting_webidl::global_priv_call(tc, g, b"diting#g:history", &[])
                 .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())?;
             let stack = v8::String::new(tc, "stack")
                 .and_then(|k| h.get(tc, k.into()))

@@ -101,7 +101,7 @@ crate::webidl::v8_util::ext_refs!(=>
 );
 
 fn lang_list_vec(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) -> Vec<String> {
-    let raw = match get_prop(scope, global, "__diting_lang") {
+    let raw = match crate::webidl::v8_util::priv_get(scope, global, b"diting#g:lang") {
         Some(v) if v.boolean_value(scope) => v.to_rust_string_lossy(scope),
         _ => "zh-CN".to_string(),
     };
@@ -134,7 +134,7 @@ fn tz_from_lang(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) -> 
 }
 
 fn resolve_tz(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) -> String {
-    if let Some(pin) = get_prop(scope, global, "__diting_tz") {
+    if let Some(pin) = crate::webidl::v8_util::priv_get(scope, global, b"diting#g:tz") {
         if pin.is_string() {
             let s = pin.to_rust_string_lossy(scope);
             if !s.is_empty() {
@@ -146,7 +146,7 @@ fn resolve_tz(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) -> St
 }
 
 fn default_locale_tag(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) -> String {
-    if let Some(pin) = get_prop(scope, global, "__diting_locale") {
+    if let Some(pin) = crate::webidl::v8_util::priv_get(scope, global, b"diting#g:locale") {
         if pin.is_string() {
             let s = pin.to_rust_string_lossy(scope);
             if !s.is_empty() {

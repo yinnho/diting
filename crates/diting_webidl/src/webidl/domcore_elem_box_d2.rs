@@ -19,7 +19,6 @@ use super::domcore_elem_scroll_d2::{
     cb_el_scroll_to, cb_fire_scroll_timer, cb_smooth_scroll_tick,
 };
 use super::domcore_node_d2::nid_i32;
-use super::finalize_window::alloc_patch_slot;
 use super::font_presence_d1l::{
     clean_f32_coord, clean_rect4, display_none_rust, font_box_wh, has_element_child_fast,
     inline_px_rust, is_iframe_doc_fast,
@@ -1218,15 +1217,14 @@ pub(crate) fn install_element_box_and_mutators(
 
     // role (at its original position before scrollIntoView)
     {
-        let rs = v8_str(scope, "role");
-        let rslot = alloc_patch_slot(scope, global, rs.into());
+        let rs: Local<v8::Value> = v8_str(scope, "role").into();
         svg_dacc(
             scope,
             ep,
             "role",
             cb_refl_null_get,
             Some(cb_refl_null_set),
-            Some(rslot),
+            Some(rs),
         );
     }
 

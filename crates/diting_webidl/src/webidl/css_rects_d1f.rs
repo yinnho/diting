@@ -11,7 +11,7 @@ use v8::{self, Local};
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::{throw_dom_exception, throw_type_error};
 use super::finalize_window::{make_native_fn, RawCb};
-use super::tail_dom_canvas::{alloc_patch_slot, proto_of, read_patch_slot};
+use super::tail_dom_canvas::proto_of;
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_custom_prop_initial, cb_css_register_property, cb_el_get_client_rects,
@@ -19,7 +19,7 @@ crate::webidl::v8_util::ext_refs!(=>
 );
 
 use super::v8_util::{
-    as_fn, as_map, as_obj, mark_native_val as mark_native, prop_bool, prop_f64, prop_i32, prop_obj,
+    as_fn, as_obj, mark_native_val as mark_native, prop_bool, prop_f64, prop_i32, prop_obj,
     prop_to_str, prop_u32, webidl_cb,
 };
 
@@ -227,15 +227,12 @@ fn matches_syntax(alts: &[SyntaxAlt<'_>], value: &str) -> bool {
 }
 
 webidl_cb!(fn cb_custom_prop_initial(scope, global, args, mut rv) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    if let Some(map_v) = read_patch_slot(scope, global, slot) {
-        if let Some(map) = as_map(map_v) {
-            if let Some(entry_v) = map.get(scope, args.get(0)) {
-                if let Some(entry) = as_obj(entry_v) {
-                    if let Some(init) = get_prop(scope, entry, "initial") {
-                        rv.set(init);
-                        return;
-                    }
+    if let Some(map) = super::v8_util::priv_get_map(scope, global, b"diting:css_reg_map") {
+        if let Some(entry_v) = map.get(scope, args.get(0)) {
+            if let Some(entry) = as_obj(entry_v) {
+                if let Some(init) = get_prop(scope, entry, "initial") {
+                    rv.set(init);
+                    return;
                 }
             }
         }
@@ -310,8 +307,7 @@ webidl_cb!(fn cb_css_register_property(scope, global, args) {
         return;
     }
 
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(map) = read_patch_slot(scope, global, slot).and_then(as_map) else {
+    let Some(map) = super::v8_util::priv_get_map(scope, global, b"diting:css_reg_map") else {
         return;
     };
     let name_js = v8_str(scope, &name);
@@ -403,30 +399,22 @@ webidl_cb!(fn cb_css_register_property(scope, global, args) {
 
 pub fn install_css_register(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let reg = v8::Map::new(scope);
-    let pk = v8_str(scope, "diting:css_reg_map");
-    let pkey = v8::Private::for_api(scope, Some(pk));
-    let _ = global.set_private(scope, pkey, reg.into());
-    let reg_slot = alloc_patch_slot(scope, global, reg.into());
-    let reg_smi = v8::Integer::new(scope, reg_slot);
+    super::v8_util::priv_set(scope, global, b"diting:css_reg_map", reg.into());
 
     if let Some(f) = make_native_fn(
         scope,
         cb_custom_prop_initial,
         "__customPropInitial",
         1,
-        Some(reg_smi.into()),
+        None,
     ) {
         set_prop(scope, global, "__customPropInitial", f.into());
     }
     if let Some(css_v) = get_prop(scope, global, "CSS") {
         if let Some(css_obj) = as_obj(css_v) {
-            if let Some(f) = make_native_fn(
-                scope,
-                cb_css_register_property,
-                "registerProperty",
-                1,
-                Some(reg_smi.into()),
-            ) {
+            if let Some(f) =
+                make_native_fn(scope, cb_css_register_property, "registerProperty", 1, None)
+            {
                 set_prop(scope, css_obj, "registerProperty", f.into());
                 mark_native(scope, global, f.into());
             }
@@ -535,8 +523,7 @@ fn make_rect_list_from_val<'s>(
 
 webidl_cb!(fn cb_el_get_client_rects(scope, global, args, mut rv) {
     let this = args.this();
-    let orig_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let orig_fn = read_patch_slot(scope, global, orig_slot).and_then(as_fn);
+    let orig_fn = super::v8_util::priv_get_fn(scope, global, b"diting#s:orig_get_client_rects");
 
     if prop_bool(scope, this, "isConnected") {
         let mut cur = Some(this);
@@ -853,15 +840,8 @@ pub fn install_client_rects(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     if let Some(el_proto) = proto_of(scope, global, "Element") {
         let orig = get_prop(scope, el_proto, "getClientRects")
             .unwrap_or_else(|| v8::undefined(scope).into());
-        let orig_slot = alloc_patch_slot(scope, global, orig);
-        let orig_smi = v8::Integer::new(scope, orig_slot);
-        if let Some(f) = make_native_fn(
-            scope,
-            cb_el_get_client_rects,
-            "getClientRects",
-            0,
-            Some(orig_smi.into()),
-        ) {
+        super::v8_util::priv_set(scope, global, b"diting#s:orig_get_client_rects", orig);
+        if let Some(f) = make_native_fn(scope, cb_el_get_client_rects, "getClientRects", 0, None) {
             let k = v8_str(scope, "getClientRects");
             let mut desc = v8::PropertyDescriptor::new_from_value_writable(f.into(), true);
             desc.set_enumerable(false);

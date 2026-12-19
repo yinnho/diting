@@ -8,19 +8,15 @@
 use v8::{Local, Name, PropertyDescriptor};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
-use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::wrap_nid_fast;
 use super::domcore_chardata_d2::{cb_const_int_get, cb_const_str_get};
 use super::domcore_doc_d2::install_document;
 use super::domcore_elem_d2::install_element;
-use super::domcore_elem_query_d2::SR_CTOR_SLOT_KEY;
 use super::domcore_node_d2::{
     cb_dom_nid_ctor, install_node_and_chardata, is_native_shadow_root, nid_i32, nid_val,
 };
-use super::finalize_window::{alloc_patch_slot, make_native_fn};
-use super::htmlelem_core_d2::{
-    build_elem_sub_ctor, def_own_hidden, new_target_name, push_hide_list,
-};
+use super::finalize_window::make_native_fn;
+use super::htmlelem_core_d2::{build_elem_sub_ctor, def_own_hidden, new_target_name};
 use super::svg_values_d1q::{svg_dacc, svg_dmth, svg_proto, svg_throw_dom, svg_throw_type};
 use super::v8_util::{owner_doc_get, priv_get, priv_set, webidl_cb};
 
@@ -687,14 +683,13 @@ pub fn install_domcore(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::O
         Some(i11.into()),
     );
     let dfn = v8_str(scope, "#document-fragment");
-    let dfn_slot = alloc_patch_slot(scope, global, dfn.into());
     svg_dacc(
         scope,
         fp,
         "nodeName",
         cb_const_str_get,
         None,
-        Some(dfn_slot),
+        Some(dfn.into()),
     );
     for prop in ["children", "firstElementChild", "lastElementChild"] {
         let pk: Local<Name> = v8_str(scope, prop).into();
@@ -737,8 +732,7 @@ pub fn install_domcore(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::O
         None,
     )
     .unwrap();
-    let dt_slot = alloc_patch_slot(scope, global, dt_ctor.into());
-    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:dtCtorSlot", dt_slot);
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:dtCtorSlot", dt_ctor.into());
     let i10 = v8::Integer::new(scope, 10);
     svg_dacc(
         scope,
@@ -818,9 +812,7 @@ pub fn install_domcore(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::O
         cb_shadow_root_ctor,
         None,
     ) {
-        let sr_slot = alloc_patch_slot(scope, global, sr_ctor.into());
-        install_hidden_val(scope, global, SR_CTOR_SLOT_KEY, sr_slot);
-        push_hide_list(scope, global, SR_CTOR_SLOT_KEY);
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:srCtorSlot", sr_ctor.into());
         for (prop, code) in [
             ("host", 0),
             ("mode", 1),
@@ -917,14 +909,13 @@ pub fn install_domcore(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::O
         .is_none()
     {
         let xd_ns = v8_str(scope, "XMLDocument");
-        let xdslot = alloc_patch_slot(scope, global, xd_ns.into());
         if let Some((xd_ctor, _)) = build_elem_sub_ctor(
             scope,
             global,
             "XMLDocument",
             doc_ctor,
             cb_dom_nid_ctor,
-            Some(xdslot),
+            Some(xd_ns.into()),
         ) {
             set_prop(scope, global, "XMLDocument", xd_ctor.into());
         }
@@ -968,8 +959,7 @@ pub fn install_domcore(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::O
                 leaf_arr.set_index(scope, idx as u32, c);
             }
         }
-        let lslot = alloc_patch_slot(scope, global, leaf_arr.into());
-        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:domLeafCtors", lslot);
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:domLeafCtors", leaf_arr.into());
     }
 
     // ParentNode mixin: share Element.prototype.{append, prepend, replaceChildren}

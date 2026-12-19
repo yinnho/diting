@@ -491,6 +491,26 @@ pub(super) fn install_on_handlers(
     }
 }
 
+const PRIV_TAIL_CONSTS: &[u8] = b"diting#s:tail_consts";
+
+fn push_tail_const(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<v8::Object>,
+    val: Local<v8::Value>,
+) -> i32 {
+    let arr = match super::v8_util::priv_get_arr(scope, global, PRIV_TAIL_CONSTS) {
+        Some(a) => a,
+        None => {
+            let a = v8::Array::new(scope, 0);
+            super::v8_util::priv_set(scope, global, PRIV_TAIL_CONSTS, a.into());
+            a
+        }
+    };
+    let idx = arr.length();
+    arr.set_index(scope, idx, val);
+    idx as i32
+}
+
 pub(super) fn install_ro_const(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
@@ -498,7 +518,7 @@ pub(super) fn install_ro_const(
     name: &str,
     val: Local<v8::Value>,
 ) {
-    let slot = alloc_patch_slot(scope, global, val);
+    let slot = push_tail_const(scope, global, val);
     def_ro_i32(scope, proto, name, cb_tail_const_get, slot << 1);
 }
 
@@ -509,7 +529,7 @@ pub(super) fn def_ro_const_unchecked(
     name: &str,
     val: Local<v8::Value>,
 ) {
-    let slot = alloc_patch_slot(scope, global, val);
+    let slot = push_tail_const(scope, global, val);
     def_ro_i32(scope, target, name, cb_tail_const_get, (slot << 1) | 1);
 }
 
@@ -521,29 +541,21 @@ pub(super) fn def_method_const(
     len: i32,
     val: Local<v8::Value>,
 ) {
-    let slot = alloc_patch_slot(scope, global, val);
+    let slot = push_tail_const(scope, global, val);
     def_m_i32(scope, proto, name, len, cb_tail_const_get, slot << 1);
 }
 
 pub(super) fn def_attr_rw(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
+    _global: Local<v8::Object>,
     proto: Local<v8::Object>,
     prop: &str,
     attr: &str,
     mode: i32,
 ) {
-    let ak = v8_str(scope, attr);
-    let slot = alloc_patch_slot(scope, global, ak.into());
-    let data = v8::Integer::new(scope, (slot << 2) | (mode & 3));
-    def_rw_if_missing(
-        scope,
-        proto,
-        prop,
-        cb_attr_get,
-        cb_attr_set,
-        Some(data.into()),
-    );
+    let packed = format!("{}\x1f{attr}", mode & 3);
+    let data: Local<v8::Value> = v8_str(scope, &packed).into();
+    def_rw_if_missing(scope, proto, prop, cb_attr_get, cb_attr_set, Some(data));
 }
 
 // ---------------------------------------------------------------------------
@@ -555,8 +567,10 @@ webidl_cb!(fn cb_tail_const_get(scope, global, args, mut rv) {
     if packed < 0 || ((packed & 1) == 0 && !check_obj(scope, args.this().into())) {
         return;
     }
-    if let Some(v) = read_patch_slot(scope, global, packed >> 1) {
-        rv.set(v);
+    if let Some(arr) = super::v8_util::priv_get_arr(scope, global, PRIV_TAIL_CONSTS) {
+        if let Some(v) = arr.get_index(scope, (packed >> 1) as u32) {
+            rv.set(v);
+        }
     }
 });
 
@@ -837,16 +851,19 @@ webidl_cb!(fn cb_doctype_forward(scope, global, args, mut rv) {
 
 // Reflected DOM attribute getter/setter. Data = (attr_slot << 2) | mode:
 // 0 = string attribute (null -> ""), 1 = boolean attribute, 2 = canvas content enum
-webidl_cb!(fn cb_attr_get(scope, global, args, mut rv) {
+webidl_cb!(fn cb_attr_get(scope, _global, args, mut rv) {
     let this = args.this();
-    let packed = args.data().int32_value(scope).unwrap_or(-1);
-    if packed < 0 || !check_obj(scope, this.into()) {
+    if !check_obj(scope, this.into()) {
         return;
     }
-    let Some(attr) = read_patch_slot(scope, global, packed >> 2) else {
+    let raw = args.data().to_rust_string_lossy(scope);
+    let mut parts = raw.splitn(2, '\x1f');
+    let mode: i32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let Some(attr_s) = parts.next() else {
         return;
     };
-    match packed & 3 {
+    let attr: Local<v8::Value> = v8_str(scope, attr_s).into();
+    match mode {
         0 => {
             if let Some(v) = call_method(scope, this, "getAttribute", &[attr]) {
                 rv.set(if v.is_null() {
@@ -875,15 +892,17 @@ webidl_cb!(fn cb_attr_get(scope, global, args, mut rv) {
 
 webidl_cb!(fn cb_attr_set(scope, args) {
     let this = args.this();
-    let packed = args.data().int32_value(scope).unwrap_or(-1);
-    if packed < 0 || !check_obj(scope, this.into()) {
+    if !check_obj(scope, this.into()) {
         return;
     }
-    let global = scope.get_current_context().global(scope);
-    let Some(attr) = read_patch_slot(scope, global, packed >> 2) else {
+    let raw = args.data().to_rust_string_lossy(scope);
+    let mut parts = raw.splitn(2, '\x1f');
+    let mode: i32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let Some(attr_s) = parts.next() else {
         return;
     };
-    if (packed & 3) == 1 {
+    let attr: Local<v8::Value> = v8_str(scope, attr_s).into();
+    if mode == 1 {
         if args.get(0).boolean_value(scope) {
             let empty = v8::String::empty(scope);
             let _ = call_method(scope, this, "setAttribute", &[attr, empty.into()]);

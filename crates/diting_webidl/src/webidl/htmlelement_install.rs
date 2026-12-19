@@ -6,9 +6,10 @@
 //! snapshot callback indices untouched.
 
 use super::finalize::{obj_helpers, ObjHelpers};
-use super::finalize_window::{alloc_patch_slot, define_accessor, make_native_fn};
+use super::finalize_window::{define_accessor, make_native_fn};
 use super::htmlelement_api::{
     cb_const_get, cb_ht_call, cb_ht_get, cb_ht_set, get_own_desc, has_own, install_on_handler,
+    PRIV_HTCTX,
 };
 use super::reflect::install_elem_reflector;
 use super::stylemap_api::install_stylemap_api;
@@ -21,15 +22,11 @@ use super::v8_util::get_proto;
 
 fn tag_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<v8::Object>,
+    _global: Local<v8::Object>,
     tag: i32,
-    htctx: Local<v8::Array>,
+    _htctx: Local<v8::Array>,
 ) -> Local<'s, v8::Value> {
-    let p = v8::Array::new(scope, 2);
-    let tv: Local<v8::Value> = v8::Integer::new(scope, tag).into();
-    p.set_index(scope, 0, tv);
-    p.set_index(scope, 1, htctx.into());
-    alloc_patch_slot(scope, global, p.into())
+    v8::Integer::new(scope, tag).into()
 }
 
 #[rustfmt::skip]
@@ -161,6 +158,7 @@ pub fn install_htmlelement_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         .get(scope, mk.into())
         .unwrap_or_else(|| v8::undefined(scope).into());
     htctx.set_index(scope, 1, nat_m);
+    super::v8_util::priv_set(scope, global, PRIV_HTCTX, htctx.into());
 
     // ---- HTMLElement.prototype in Chrome own order (HT.order)
     let mut seq: Vec<HtSeat<'_>> = vec![

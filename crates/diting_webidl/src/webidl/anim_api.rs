@@ -16,11 +16,9 @@ use super::anim_state::{
 };
 use super::convert::{dom_string, fail, illegal_invocation, new_dom_exception};
 use super::finalize::obj_helpers;
-use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
-};
+use super::finalize_window::{define_accessor, make_native_fn, RawCb};
 use super::v8_util::{
-    as_arr, as_obj, idx_arr, idx_i32, idx_obj, istr, priv_get_val_obj, priv_has_val, webidl_cb,
+    as_obj, idx_arr, idx_obj, istr, priv_get_arr, priv_get_val_obj, priv_has_val, webidl_cb,
 };
 use super::value_families::{
     build_sub_iface, call_method, define_method_on, require_args, require_new, seal_iface,
@@ -31,6 +29,13 @@ crate::webidl::v8_util::ext_refs!(=>
     cb_anim_ctor, cb_anim_getter, cb_anim_setter, cb_anim_method, cb_anim_update_rate,
     cb_diting_animate, cb_diting_get_animations,
 );
+
+pub(super) const PRIV_ANIM_CTX: &[u8] = b"diting:anim_ctx";
+
+pub(super) fn get_actx<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<Local<'s, v8::Array>> {
+    let global = scope.get_current_context().global(scope);
+    priv_get_arr(scope, global, PRIV_ANIM_CTX)
+}
 
 fn get_anim_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -64,7 +69,7 @@ webidl_cb!(fn cb_anim_ctor(scope, args, mut rv) {
     if !require_new(scope, &args, pre) {
         return;
     }
-    let Some(actx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(actx) = get_actx(scope) else {
         return;
     };
     let eff_arg = args.get(0);
@@ -108,11 +113,8 @@ webidl_cb!(fn cb_anim_ctor(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_anim_getter(scope, args, mut rv) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let tag = idx_i32(scope, pair, 0).unwrap_or(0);
-    let Some(actx) = idx_arr(scope, pair, 1) else {
+    let tag = args.data().int32_value(scope).unwrap_or(0);
+    let Some(actx) = get_actx(scope) else {
         return;
     };
     let Some(a) = get_anim_slot(scope, actx, args.this().into()) else {
@@ -216,11 +218,8 @@ webidl_cb!(fn cb_anim_getter(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_anim_setter(scope, args) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let tag = idx_i32(scope, pair, 0).unwrap_or(0);
-    let Some(actx) = idx_arr(scope, pair, 1) else {
+    let tag = args.data().int32_value(scope).unwrap_or(0);
+    let Some(actx) = get_actx(scope) else {
         return;
     };
     let Some(a) = get_anim_slot(scope, actx, args.this().into()) else {
@@ -401,11 +400,8 @@ webidl_cb!(fn cb_anim_setter(scope, args) {
 });
 
 webidl_cb!(fn cb_anim_method(scope, args) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let tag = idx_i32(scope, pair, 0).unwrap_or(0);
-    let Some(actx) = idx_arr(scope, pair, 1) else {
+    let tag = args.data().int32_value(scope).unwrap_or(0);
+    let Some(actx) = get_actx(scope) else {
         return;
     };
     let Some(a) = get_anim_slot(scope, actx, args.this().into()) else {
@@ -442,7 +438,8 @@ webidl_cb!(fn cb_anim_method(scope, args) {
             let Some(prog) = compute_timing_progress(&timing, cur, rate).1 else {
                 return;
             };
-            let Some(kfs) = read_prop(scope, es, "keyframes").and_then(as_arr) else {
+            let Some(kfs) = read_prop(scope, es, "keyframes").and_then(super::v8_util::as_arr)
+            else {
                 return;
             };
             let Some(style) = read_prop(scope, tg, "style").and_then(as_obj) else {
@@ -542,7 +539,7 @@ webidl_cb!(fn cb_anim_method(scope, args) {
 });
 
 webidl_cb!(fn cb_anim_update_rate(scope, args) {
-    let Some(actx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(actx) = get_actx(scope) else {
         return;
     };
     let Some(a) = get_anim_slot(scope, actx, args.this().into()) else {
@@ -559,7 +556,7 @@ webidl_cb!(fn cb_anim_update_rate(scope, args) {
 });
 
 webidl_cb!(fn cb_diting_animate(scope, args, mut rv) {
-    let Some(actx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(actx) = get_actx(scope) else {
         return;
     };
     let pre = "Failed to execute 'animate' on 'Element'";
@@ -651,7 +648,7 @@ webidl_cb!(fn cb_diting_animate(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_diting_get_animations(scope, args, mut rv) {
-    let Some(actx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(actx) = get_actx(scope) else {
         return;
     };
     let root = args.get(0);
@@ -732,12 +729,9 @@ pub fn install_animation_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     let actx = v8::Array::new(scope, 11);
     actx.set_index(scope, 4, state.into());
     actx.set_index(scope, 5, v8::Array::new(scope, 0).into());
-    let actx_slot = alloc_patch_slot(scope, global, actx.into());
-    let ac_k = istr(scope, b"diting:anim_ctx");
-    let ac_priv = v8::Private::for_api(scope, Some(ac_k));
-    let _ = global.set_private(scope, ac_priv, actx.into());
+    super::v8_util::priv_set(scope, global, PRIV_ANIM_CTX, actx.into());
 
-    install_anim_support(scope, global, actx, actx_slot);
+    install_anim_support(scope, global, actx);
 
     let Some((anim_ctor, ap)) = build_sub_iface(
         scope,
@@ -746,20 +740,17 @@ pub fn install_animation_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         0,
         "EventTarget",
         cb_anim_ctor,
-        Some(actx_slot),
+        None,
     ) else {
         return;
     };
     actx.set_index(scope, 8, anim_ctor.into());
 
     let def_acc = |sc: &mut v8::PinScope<'_, '_>, name: &str, tag: i32, has_set: bool| {
-        let p = v8::Array::new(sc, 2);
-        p.set_index(sc, 0, v8::Integer::new(sc, tag).into());
-        p.set_index(sc, 1, actx.into());
-        let sl = alloc_patch_slot(sc, global, p.into());
-        let g = make_native_fn(sc, cb_anim_getter, &format!("get {name}"), 0, Some(sl));
+        let tv: Local<v8::Value> = v8::Integer::new(sc, tag).into();
+        let g = make_native_fn(sc, cb_anim_getter, &format!("get {name}"), 0, Some(tv));
         let s = if has_set {
-            make_native_fn(sc, cb_anim_setter, &format!("set {name}"), 1, Some(sl))
+            make_native_fn(sc, cb_anim_setter, &format!("set {name}"), 1, Some(tv))
         } else {
             None
         };
@@ -792,11 +783,8 @@ pub fn install_animation_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         ("play", 5),
         ("reverse", 6),
     ] {
-        let p = v8::Array::new(scope, 2);
-        p.set_index(scope, 0, v8::Integer::new(scope, tag).into());
-        p.set_index(scope, 1, actx.into());
-        let sl = alloc_patch_slot(scope, global, p.into());
-        define_method_on(scope, ap, name, 0, cb_anim_method, Some(sl));
+        let tv: Local<v8::Value> = v8::Integer::new(scope, tag).into();
+        define_method_on(scope, ap, name, 0, cb_anim_method, Some(tv));
     }
     define_method_on(
         scope,
@@ -804,7 +792,7 @@ pub fn install_animation_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         "updatePlaybackRate",
         1,
         cb_anim_update_rate,
-        Some(actx_slot),
+        None,
     );
     def_acc(scope, "overallProgress", 16, false);
     seal_iface(scope, anim_ctor, ap);
@@ -823,7 +811,7 @@ pub fn install_animation_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
             cb_diting_get_animations as RawCb,
         ),
     ] {
-        if let Some(f) = make_native_fn(scope, cb, name, len, Some(actx_slot)) {
+        if let Some(f) = make_native_fn(scope, cb, name, len, None) {
             crate::webidl::v8_util::priv_set(scope, global, priv_k, f.into());
         }
     }

@@ -1160,9 +1160,7 @@ pub(super) fn mt_queue_pending(
     if lag >= MAX_FETCH_DEFER_LAG_MS {
         return false;
     }
-    !get_prop(scope, global, "__diting_mt_stalled")
-        .filter(|v| v.is_function())
-        .and_then(|_| call_global(scope, global, "__diting_mt_stalled", &[]))
+    !crate::webidl::v8_util::priv_call(scope, global, b"diting#g:mt_stalled", &[])
         .is_some_and(|v| v.boolean_value(scope))
 }
 

@@ -132,6 +132,10 @@ async fn knife56_wrong_prototype_levels_fold_to_chrome() {
 #[tokio::test(flavor = "current_thread")]
 async fn knife56_native_core_delivery_single_fire() {
     let mut rt = setup_runtime("<html><body></body></html>");
+    super::common::expose_priv_hooks(
+        &mut rt,
+        &[("__diting_setViewport", b"diting#g:setViewport")],
+    );
     rt.evaluate(
         r#"
 (() => {

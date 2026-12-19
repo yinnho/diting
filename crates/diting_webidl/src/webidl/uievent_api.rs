@@ -15,8 +15,7 @@ use super::v8_util::{
     webidl_cb,
 };
 use super::value_families::{
-    build_sub_iface, call_method, define_method_on, push_hide_list, require_args, require_new,
-    seal_iface,
+    build_sub_iface, call_method, define_method_on, require_args, require_new, seal_iface,
 };
 use v8::{FunctionCallbackArguments, Local, Name, PropertyAttribute};
 
@@ -936,17 +935,9 @@ pub fn install_uievent_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
         }
     }
 
-    // __diting_uiOffset hidden hook
-    if let Some(off_fn) = make_native_fn(scope, cb_uievent_set_offset, "__diting_uiOffset", 3, None)
-    {
-        let k = istr(scope, b"__diting_uiOffset");
-        let _ = global.define_own_property(
-            scope,
-            k.into(),
-            off_fn.into(),
-            PropertyAttribute::DONT_ENUM,
-        );
-        push_hide_list(scope, global, "__diting_uiOffset");
+    // hidden UIEvent offset hook on v8::Private
+    if let Some(off_fn) = make_native_fn(scope, cb_uievent_set_offset, "uiOffset", 3, None) {
+        priv_set(scope, global, b"diting#g:uiOffset", off_fn.into());
     }
 }
 

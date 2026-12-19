@@ -3,7 +3,7 @@
 
 use super::convert::{fail, illegal_invocation, unsigned_long};
 use super::finalize::{get_proto, obj_helpers};
-use super::finalize_window::{alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot};
+use super::finalize_window::{define_accessor, make_native_fn};
 use super::v8_util::{as_fn, as_obj, istr, priv_get_obj, priv_set, webidl_cb};
 use super::value_families::{
     build_iface, define_method_on, is_instance_of_global, object_create, require_args, seal_iface,
@@ -625,7 +625,8 @@ webidl_cb!(fn cb_doc_create_tw(scope, args, mut rv) {
     let Some((root, wts, filter)) = parse_create_args(scope, &args, "createTreeWalker") else {
         return;
     };
-    let Some(tp) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
+    let global = scope.get_current_context().global(scope);
+    let Some(tp) = priv_get_obj(scope, global, b"diting#s:tw_proto") else {
         return;
     };
     let Some(w) = object_create(scope, tp) else {
@@ -653,7 +654,8 @@ webidl_cb!(fn cb_doc_create_ni(scope, args, mut rv) {
     let Some((root, wts, filter)) = parse_create_args(scope, &args, "createNodeIterator") else {
         return;
     };
-    let Some(np) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
+    let global = scope.get_current_context().global(scope);
+    let Some(np) = priv_get_obj(scope, global, b"diting#s:ni_proto") else {
         return;
     };
     let Some(it) = object_create(scope, np) else {
@@ -940,25 +942,25 @@ pub fn install_treewalker_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
     // --- Document factories ---
     if let Some((_, doc_proto)) = get_proto(scope, global, "Document") {
         if let Some(tp) = tw_proto {
-            let slot = alloc_patch_slot(scope, global, tp.into());
+            priv_set(scope, global, b"diting#s:tw_proto", tp.into());
             define_method_on(
                 scope,
                 doc_proto,
                 "createTreeWalker",
                 1,
                 cb_doc_create_tw,
-                Some(slot),
+                None,
             );
         }
         if let Some(np) = ni_proto {
-            let slot = alloc_patch_slot(scope, global, np.into());
+            priv_set(scope, global, b"diting#s:ni_proto", np.into());
             define_method_on(
                 scope,
                 doc_proto,
                 "createNodeIterator",
                 1,
                 cb_doc_create_ni,
-                Some(slot),
+                None,
             );
         }
     }

@@ -1019,7 +1019,7 @@ pub fn dress_dedicated_worker_global_scope(
     set_prop(scope, wnav_state, "appName", s_ns.into());
     set_prop(scope, wnav_state, "product", s_gecko.into());
     let ua_v = v8_str(scope, &init.navigator.user_agent);
-    define_hidden_overwrite(scope, global, "__diting_ua", ua_v.into());
+    super::v8_util::priv_set(scope, global, b"diting#g:ua", ua_v.into());
     let av_v = v8_str(scope, &init.navigator.app_version);
     let pl_v = v8_str(scope, &init.navigator.platform);
     let hc_v = v8::Integer::new_from_unsigned(scope, init.navigator.hardware_concurrency);

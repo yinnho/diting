@@ -11,6 +11,22 @@ pub(super) fn setup_runtime(html: &str) -> JsRuntime {
     rt
 }
 
+/// Test-only helper: temporarily expose selected private `diting#g:*` realm
+/// hooks onto `globalThis` for unit tests that exercise internal hooks from JS.
+pub(super) fn expose_priv_hooks(rt: &mut JsRuntime, pairs: &[(&str, &[u8])]) {
+    rt.runtime.with_scope(|scope| {
+        let g = scope.get_current_context().global(scope);
+        for &(js_name, priv_key) in pairs {
+            if let (Some(k), Some(v)) = (
+                v8::String::new(scope, js_name),
+                diting_webidl::global_priv_get(scope, g, priv_key),
+            ) {
+                let _ = g.set(scope, k.into(), v);
+            }
+        }
+    });
+}
+
 pub(super) fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }

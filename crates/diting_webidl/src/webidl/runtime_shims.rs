@@ -14,9 +14,7 @@
 
 use super::convert::{fail, throw_dom_exception};
 use super::finalize::obj_helpers;
-use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
-};
+use super::finalize_window::{define_accessor, make_native_fn, RawCb};
 use super::htmlelement_api::{get_own_desc, reseat_proto};
 use super::value_families::{build_sub_iface, define_method_on, seal_iface};
 use v8::{Local, Name, PropertyAttribute};
@@ -103,7 +101,9 @@ pub(crate) fn ensure_lift_slot<'s>(
 // ---------------------------------------------------------------------------
 
 webidl_cb!(fn cb_error_stack_get(scope, args, mut rv) {
-    let Some(orig_get) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
+    let global = scope.get_current_context().global(scope);
+    let Some(orig_get) = super::v8_util::priv_get_fn(scope, global, b"diting#s:err_stack_get")
+    else {
         return;
     };
     let this = args.this();
@@ -164,8 +164,8 @@ pub fn install_error_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
     let Some(orig_get) = d.get(scope, gk.into()).and_then(as_fn) else {
         return;
     };
-    let slot = alloc_patch_slot(scope, global, orig_get.into());
-    let g = make_native_fn(scope, cb_error_stack_get, "get stack", 0, Some(slot));
+    priv_set(scope, global, b"diting#s:err_stack_get", orig_get.into());
+    let g = make_native_fn(scope, cb_error_stack_get, "get stack", 0, None);
     let sk: Local<Name> = istr(scope, b"stack").into();
     define_accessor(scope, &h, err_proto, sk, g, None, false, false);
 }
@@ -546,8 +546,9 @@ webidl_cb!(fn cb_raf_clear_ts(scope, global, _) {
     let _ = global.set_private(scope, raf_ts_sym, undef_v);
 });
 
-webidl_cb!(fn cb_raf_frame(scope, args) {
-    let Some(rctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+webidl_cb!(fn cb_raf_frame(scope, _args) {
+    let global = scope.get_current_context().global(scope);
+    let Some(rctx) = super::v8_util::priv_get_arr(scope, global, b"diting#s:raf_ctx") else {
         return;
     };
     let zv: Local<v8::Value> = v8::Integer::new(scope, 0).into();
@@ -603,7 +604,8 @@ webidl_cb!(fn cb_raf_frame(scope, args) {
 });
 
 webidl_cb!(fn cb_raf(scope, args, mut rv) {
-    let Some(rctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let global = scope.get_current_context().global(scope);
+    let Some(rctx) = super::v8_util::priv_get_arr(scope, global, b"diting#s:raf_ctx") else {
         return;
     };
     let cb = args.get(0);
@@ -639,7 +641,8 @@ webidl_cb!(fn cb_raf(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_caf(scope, args) {
-    let Some(rctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let global = scope.get_current_context().global(scope);
+    let Some(rctx) = super::v8_util::priv_get_arr(scope, global, b"diting#s:raf_ctx") else {
         return;
     };
     let Some(pending) = idx_map(scope, rctx, 2) else {
@@ -657,17 +660,17 @@ pub fn install_raf(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) 
     rctx.set_index(scope, 0, zv);
     rctx.set_index(scope, 1, zv);
     rctx.set_index(scope, 2, pending.into());
-    let slot = alloc_patch_slot(scope, global, rctx.into());
-    if let Some(frame_fn) = make_native_fn(scope, cb_raf_frame, "", 0, Some(slot)) {
+    priv_set(scope, global, b"diting#s:raf_ctx", rctx.into());
+    if let Some(frame_fn) = make_native_fn(scope, cb_raf_frame, "", 0, None) {
         rctx.set_index(scope, 3, frame_fn.into());
     }
     if let Some(clear_fn) = make_native_fn(scope, cb_raf_clear_ts, "", 0, None) {
         rctx.set_index(scope, 4, clear_fn.into());
     }
-    if let Some(f) = make_native_fn(scope, cb_raf, "raf", 1, Some(slot)) {
+    if let Some(f) = make_native_fn(scope, cb_raf, "raf", 1, None) {
         priv_set(scope, global, b"diting#g:raf", f.into());
     }
-    if let Some(f) = make_native_fn(scope, cb_caf, "caf", 1, Some(slot)) {
+    if let Some(f) = make_native_fn(scope, cb_caf, "caf", 1, None) {
         priv_set(scope, global, b"diting#g:caf", f.into());
     }
 }

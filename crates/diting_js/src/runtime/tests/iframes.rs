@@ -966,7 +966,6 @@ async fn test_iframe_script_current_script_base_uri_and_inflight_balance() {
             resolvedHref: f.contentWindow.__resolvedHref,
             modCsIsNull: f.contentWindow.__modCs === null,
             afterCsIsNull: f.contentDocument.currentScript === null,
-            inflightAfter: window.__diting_inflightIframes || 0,
         };
     }"##;
     let result = rt
@@ -974,6 +973,7 @@ async fn test_iframe_script_current_script_base_uri_and_inflight_balance() {
         .await
         .unwrap();
     let v = result.value.unwrap();
+    assert!(!rt.has_pending_iframe_loads(), "no inflight iframes left");
     assert_eq!(v["csTag"], serde_json::json!("inline-1"));
     assert_eq!(
         v["baseUri"],
@@ -985,7 +985,6 @@ async fn test_iframe_script_current_script_base_uri_and_inflight_balance() {
     );
     assert_eq!(v["modCsIsNull"], serde_json::json!(true));
     assert_eq!(v["afterCsIsNull"], serde_json::json!(true));
-    assert_eq!(v["inflightAfter"], serde_json::json!(0));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1464,7 +1463,6 @@ async fn round40_iframe_module_scripts_and_fast_element_nav_box_metrics() {
             navCheck,
             errs,
             modRes: f.contentWindow.__modRes,
-            inflightAfter: window.__diting_inflightIframes || 0,
         };
     }"##;
     let result = rt
@@ -1472,6 +1470,7 @@ async fn round40_iframe_module_scripts_and_fast_element_nav_box_metrics() {
         .await
         .unwrap();
     let v = result.value.unwrap();
+    assert!(!rt.has_pending_iframe_loads(), "no inflight iframes left");
     assert_eq!(v["navCheck"]["count"], serde_json::json!(2), "{v}");
     assert_eq!(v["navCheck"]["firstId"], serde_json::json!("a"), "{v}");
     assert_eq!(v["navCheck"]["lastId"], serde_json::json!("b"), "{v}");
@@ -1505,5 +1504,4 @@ async fn round40_iframe_module_scripts_and_fast_element_nav_box_metrics() {
     );
     assert_eq!(v["modRes"]["thisUndef"], serde_json::json!(true), "{v}");
     assert_eq!(v["modRes"]["csNull"], serde_json::json!(true), "{v}");
-    assert_eq!(v["inflightAfter"], serde_json::json!(0), "{v}");
 }

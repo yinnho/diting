@@ -267,6 +267,10 @@ async fn fetch_storm_with_sync_overrun_bait_stays_healthy() {
     });
 
     let mut rt = setup_runtime("<html><body></body></html>");
+    super::common::expose_priv_hooks(
+        &mut rt,
+        &[("__diting_fetch_stalled", b"diting#g:fetch_stalled")],
+    );
     rt.set_url(&format!("http://127.0.0.1:{}/page", port));
     // A/B knobs: DITING_REPRO_NO_SPIN=1 drops the beheading bait,
     // DITING_REPRO_NO_CHURN=1 drops the sustained page pressure — the 2x2
@@ -520,6 +524,13 @@ async fn fetch_storm_with_sync_overrun_bait_stays_healthy() {
 #[tokio::test(flavor = "current_thread")]
 async fn fetch_ring_stall_detector_names_lost_continuation() {
     let mut rt = setup_runtime("<html><body></body></html>");
+    super::common::expose_priv_hooks(
+        &mut rt,
+        &[
+            ("__diting_fetch_stalled", b"diting#g:fetch_stalled"),
+            ("__diting_mt_dump", b"diting#g:mt_dump"),
+        ],
+    );
     assert_eq!(
         rt.evaluate("typeof globalThis.__diting_fetch_stalled")
             .unwrap(),

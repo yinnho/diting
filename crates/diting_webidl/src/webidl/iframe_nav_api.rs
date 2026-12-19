@@ -605,10 +605,10 @@ webidl_cb!(fn cb_fnav_method(scope, global, args, mut rv) {
             } else if let Some(iframe_el) = idx_obj(scope, st, 7) {
                 let uv = v8_str(scope, &u_href);
                 let tr = v8::Boolean::new(scope, true);
-                let _ = call_global(
+                let _ = crate::webidl::v8_util::priv_call(
                     scope,
                     global,
-                    "__diting_loadIframeSrc",
+                    b"diting#g:loadIframeSrc",
                     &[iframe_el.into(), uv.into(), tr.into()],
                 );
             }
@@ -725,10 +725,10 @@ webidl_cb!(fn cb_fnav_method(scope, global, args, mut rv) {
                 let cur_url = prop_str_lossy(scope, win, "_url").unwrap_or_default();
                 let uv = v8_str(scope, &cur_url);
                 let tr = v8::Boolean::new(scope, true);
-                let _ = call_global(
+                let _ = crate::webidl::v8_util::priv_call(
                     scope,
                     global,
-                    "__diting_loadIframeSrc",
+                    b"diting#g:loadIframeSrc",
                     &[iframe_el.into(), uv.into(), tr.into()],
                 );
             }

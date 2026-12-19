@@ -6,8 +6,7 @@ use super::collections_api::{lookup_controls, slot_arr, store_slot, PRIV_COLL_RA
 use super::convert::{dom_string, illegal_invocation, unsigned_long};
 use super::finalize::obj_helpers;
 use super::finalize_window::{
-    define_accessor, make_native_fn, make_native_fn_fast, read_patch_slot, SyncCFunction,
-    SyncCFunctionInfo,
+    define_accessor, make_native_fn, make_native_fn_fast, SyncCFunction, SyncCFunctionInfo,
 };
 use super::v8_util::{as_arr, as_obj, idx_obj, istr, priv_get, webidl_cb};
 use super::value_families::{call_method, define_method_on, push_hide_list, require_args};
@@ -72,10 +71,10 @@ webidl_cb!(fn cb_static_nl_make(scope, global, args, mut rv) {
 
 fn radio_list_arr<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    data: Local<'_, v8::Value>,
+    _data: Local<'_, v8::Value>,
     this: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
-    let ctx = read_patch_slot(scope, data).and_then(as_arr)?;
+    let ctx = super::collections_api::get_coll_ctx(scope)?;
     let st = store_slot(scope, ctx, this.into())?;
     let kk = istr(scope, b"kind");
     if st
@@ -207,7 +206,6 @@ webidl_cb!(fn cb_static_nl_item(scope, args, mut rv) {
 pub(super) fn install_static_nodelist_hardening<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    ctx_slot: Local<'s, v8::Value>,
 ) {
     let Some(h) = obj_helpers(scope, global) else {
         return;
@@ -226,12 +224,12 @@ pub(super) fn install_static_nodelist_hardening<'s>(
             FAST_NL_LEN_GET.as_slice(),
             "get length",
             0,
-            Some(ctx_slot),
+            None,
         ) {
             let lk: Local<Name> = istr(scope, b"length").into();
             define_accessor(scope, &h, nlp, lk, Some(gf), None, true, true);
         }
-        define_method_on(scope, nlp, "item", 1, cb_static_nl_item, Some(ctx_slot));
+        define_method_on(scope, nlp, "item", 1, cb_static_nl_item, None);
     }
     if let Some(mk) = make_native_fn(scope, cb_static_nl_make, "_nodeList", 1, None) {
         let k: Local<Name> = istr(scope, b"_nodeList").into();
@@ -246,7 +244,7 @@ pub(super) fn install_static_nodelist_hardening<'s>(
 // ---------------------------------------------------------------------------
 
 webidl_cb!(pub(super) fn cb_opt_len_set(scope, args) {
-    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(ctx) = super::collections_api::get_coll_ctx(scope) else {
         illegal_invocation(scope);
         return;
     };
@@ -311,7 +309,7 @@ webidl_cb!(pub(super) fn cb_opt_len_set(scope, args) {
 });
 
 webidl_cb!(pub(super) fn cb_opt_sel_get(scope, args, mut rv) {
-    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(ctx) = super::collections_api::get_coll_ctx(scope) else {
         illegal_invocation(scope);
         return;
     };
@@ -331,7 +329,7 @@ webidl_cb!(pub(super) fn cb_opt_sel_get(scope, args, mut rv) {
 });
 
 webidl_cb!(pub(super) fn cb_opt_sel_set(scope, args) {
-    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(ctx) = super::collections_api::get_coll_ctx(scope) else {
         illegal_invocation(scope);
         return;
     };
@@ -347,7 +345,7 @@ webidl_cb!(pub(super) fn cb_opt_sel_set(scope, args) {
 });
 
 webidl_cb!(pub(super) fn cb_opt_add(scope, args) {
-    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(ctx) = super::collections_api::get_coll_ctx(scope) else {
         illegal_invocation(scope);
         return;
     };
@@ -371,7 +369,7 @@ webidl_cb!(pub(super) fn cb_opt_add(scope, args) {
 });
 
 webidl_cb!(pub(super) fn cb_opt_remove(scope, args) {
-    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(ctx) = super::collections_api::get_coll_ctx(scope) else {
         illegal_invocation(scope);
         return;
     };
@@ -462,7 +460,7 @@ webidl_cb!(pub(super) fn cb_radio_val_set(scope, args) {
 });
 
 webidl_cb!(pub(super) fn cb_ctrl_named_item(scope, args, mut rv) {
-    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(ctx) = super::collections_api::get_coll_ctx(scope) else {
         illegal_invocation(scope);
         return;
     };

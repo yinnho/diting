@@ -511,10 +511,10 @@ fn set_element_attr_impl(
             if n_s == "src" {
                 let vs = val_s.to_rust_string_lossy(scope);
                 if !vs.is_empty() && vs != "about:blank" {
-                    let _ = call_global(
+                    let _ = crate::webidl::v8_util::priv_call(
                         scope,
                         global,
-                        "__diting_loadIframeSrc",
+                        b"diting#g:loadIframeSrc",
                         &[this.into(), val_s.into()],
                     );
                 }
@@ -525,10 +525,10 @@ fn set_element_attr_impl(
                 let nl = v8::null(scope);
                 super::htmlelem_core_d2::def_own_hidden(scope, this, "_iframeLoadUrl", nl.into());
                 let sd = v8_str(scope, "about:srcdoc");
-                let _ = call_global(
+                let _ = crate::webidl::v8_util::priv_call(
                     scope,
                     global,
-                    "__diting_loadIframeSrc",
+                    b"diting#g:loadIframeSrc",
                     &[this.into(), sd.into()],
                 );
             }

@@ -8,7 +8,7 @@
 
 use super::convert::dom_string;
 use super::finalize::{obj_helpers, ObjHelpers};
-use super::finalize_window::{alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot};
+use super::finalize_window::{define_accessor, make_native_fn};
 use super::htmlelement_api::{get_own_desc, has_own, reseat_proto};
 use super::htmlreflect_impl::{
     call_m, cb_hr_call, cb_hr_get, cb_hr_set, hr_priv, impl_call_tag, impl_get_tag, impl_set_tag,
@@ -17,43 +17,73 @@ use super::htmlreflect_impl::{
 use super::reflect::{
     install_host_reflector, ConstGetterVal, ReflectEntry, ReflectIfacePlan, WrapConv,
 };
-use super::value_families::{define_method_on, push_hide_list};
+use super::value_families::define_method_on;
 use v8::{Local, Name, PropertyAttribute};
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_del_get, cb_del_set, cb_del_fn, cb_tok_get, cb_tok_set, cb_hr_const,
 );
 
-use super::v8_util::{
-    as_arr, as_fn, as_map, as_obj, idx_fn, idx_i32, idx_str_lossy, istr, webidl_cb,
-};
+use super::v8_util::{as_fn, as_map, as_obj, idx_fn, istr, webidl_cb};
 
 use super::v8_util::get_proto;
 
+const PRIV_HR_DELS: &[u8] = b"diting#s:hr_dels";
+
+fn push_hr_del(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    f: Local<'_, v8::Function>,
+) -> u32 {
+    let arr = match super::v8_util::priv_get_arr(scope, global, PRIV_HR_DELS) {
+        Some(a) => a,
+        None => {
+            let a = v8::Array::new(scope, 0);
+            super::v8_util::priv_set(scope, global, PRIV_HR_DELS, a.into());
+            a
+        }
+    };
+    let idx = arr.length();
+    arr.set_index(scope, idx, f.into());
+    idx
+}
+
+fn get_hr_del<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    idx: u32,
+) -> Option<Local<'s, v8::Function>> {
+    let arr = super::v8_util::priv_get_arr(scope, global, PRIV_HR_DELS)?;
+    idx_fn(scope, arr, idx)
+}
+
 // ---- Delegate / Token / Const callbacks
 
-webidl_cb!(fn cb_del_get(scope, args, mut rv) {
-    if let Some(f) = read_patch_slot(scope, args.data()).and_then(as_fn) {
+webidl_cb!(fn cb_del_get(scope, global, args, mut rv) {
+    let idx = args.data().uint32_value(scope).unwrap_or(u32::MAX);
+    if let Some(f) = get_hr_del(scope, global, idx) {
         if let Some(r) = f.call(scope, args.this().into(), &[]) {
             rv.set(r);
         }
     }
 });
 
-// data: [orig_set, conv_tag (0=none, 1=str, 2=nte), prefix]
-webidl_cb!(fn cb_del_set(scope, args) {
-    let Some(arr) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+// data: "idx\x1fconv_tag\x1fprefix"
+webidl_cb!(fn cb_del_set(scope, global, args) {
+    let raw = args.data().to_rust_string_lossy(scope);
+    let mut parts = raw.splitn(3, '\x1f');
+    let Some(idx) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
         return;
     };
-    let Some(orig_set) = idx_fn(scope, arr, 0) else {
+    let Some(orig_set) = get_hr_del(scope, global, idx) else {
         return;
     };
-    let cv = idx_i32(scope, arr, 1).unwrap_or(0);
+    let cv: i32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let pre = parts.next().unwrap_or_default();
     let v = args.get(0);
     let converted: Local<v8::Value> = match cv {
         1 => {
-            let pre = idx_str_lossy(scope, arr, 2).unwrap_or_default();
-            let Some(s) = dom_string(scope, v, &pre) else {
+            let Some(s) = dom_string(scope, v, pre) else {
                 return;
             };
             v8::String::new(scope, &s).unwrap().into()
@@ -62,8 +92,7 @@ webidl_cb!(fn cb_del_set(scope, args) {
             if v.is_null() {
                 v8::String::empty(scope).into()
             } else {
-                let pre = idx_str_lossy(scope, arr, 2).unwrap_or_default();
-                let Some(s) = dom_string(scope, v, &pre) else {
+                let Some(s) = dom_string(scope, v, pre) else {
                     return;
                 };
                 v8::String::new(scope, &s).unwrap().into()
@@ -74,8 +103,9 @@ webidl_cb!(fn cb_del_set(scope, args) {
     let _ = orig_set.call(scope, args.this().into(), &[converted]);
 });
 
-webidl_cb!(fn cb_del_fn(scope, args, mut rv) {
-    let Some(f) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
+webidl_cb!(fn cb_del_fn(scope, global, args, mut rv) {
+    let idx = args.data().uint32_value(scope).unwrap_or(u32::MAX);
+    let Some(f) = get_hr_del(scope, global, idx) else {
         return;
     };
     let argv: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
@@ -84,17 +114,15 @@ webidl_cb!(fn cb_del_fn(scope, args, mut rv) {
     }
 });
 
-// data: [attr_str, supported_arr_or_null]
-webidl_cb!(fn cb_tok_get(scope, args, mut rv) {
-    let Some(arr) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+// data: "0\x1fattr" (no supported table) or "1\x1fattr[\x1ftok1\x1ftok2...]" (supported list, possibly empty)
+webidl_cb!(fn cb_tok_get(scope, global, args, mut rv) {
+    let raw = args.data().to_rust_string_lossy(scope);
+    let mut parts = raw.split('\x1f');
+    let has_sup = parts.next() == Some("1");
+    let Some(attr) = parts.next() else {
         return;
     };
-    let Some(attr_v) = arr.get_index(scope, 0) else {
-        return;
-    };
-    let sup_v = arr
-        .get_index(scope, 1)
-        .unwrap_or_else(|| v8::null(scope).into());
+    let attr_v: Local<v8::Value> = v8::String::new(scope, attr).unwrap().into();
     let el = args.this();
     let el_raw = super::dispatch::unwrap_platform_proxy(scope, el).unwrap_or(el);
     let pk = hr_priv(scope, PRIV_HR_TOK);
@@ -112,15 +140,20 @@ webidl_cb!(fn cb_tok_get(scope, args, mut rv) {
             return;
         }
     }
-    let global = scope.get_current_context().global(scope);
     let dk = istr(scope, b"DOMTokenList");
     let Some(ctor) = global.get(scope, dk.into()).and_then(as_fn) else {
         return;
     };
-    let inst = if sup_v.is_null() {
+    let inst = if !has_sup {
         ctor.new_instance(scope, &[el.into(), attr_v])
     } else {
-        ctor.new_instance(scope, &[el.into(), attr_v, sup_v])
+        let rest: Vec<&str> = parts.collect();
+        let sa = v8::Array::new(scope, rest.len() as i32);
+        for (i, t) in rest.iter().enumerate() {
+            let tv = v8::String::new(scope, t).unwrap();
+            sa.set_index(scope, i as u32, tv.into());
+        }
+        ctor.new_instance(scope, &[el.into(), attr_v, sa.into()])
     };
     if let Some(t) = inst {
         let _ = map.set(scope, attr_v, t.into());
@@ -128,22 +161,21 @@ webidl_cb!(fn cb_tok_get(scope, args, mut rv) {
     }
 });
 
-// data: [attr_str, prefix]
-webidl_cb!(fn cb_tok_set(scope, args) {
-    let Some(arr) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+// data: "attr\x1fprefix"
+webidl_cb!(fn cb_tok_set(scope, global, args) {
+    let raw = args.data().to_rust_string_lossy(scope);
+    let mut parts = raw.splitn(2, '\x1f');
+    let Some(attr) = parts.next() else {
         return;
     };
-    let Some(attr_v) = arr.get_index(scope, 0) else {
-        return;
-    };
-    let pre = idx_str_lossy(scope, arr, 1).unwrap_or_default();
-    let Some(s) = dom_string(scope, args.get(0), &pre) else {
+    let pre = parts.next().unwrap_or_default();
+    let attr_v: Local<v8::Value> = v8::String::new(scope, attr).unwrap().into();
+    let Some(s) = dom_string(scope, args.get(0), pre) else {
         return;
     };
     let sv = v8::String::new(scope, &s).unwrap();
     let this = args.this();
     if crate::dom_wrapper::dom_node_nid(scope, this).is_some() {
-        let global = scope.get_current_context().global(scope);
         super::domcore_elem_d2::set_element_attr_native(scope, global, this, attr_v, sv.into());
     } else {
         let _ = call_m(scope, this, "setAttribute", &[attr_v, sv.into()]);
@@ -216,18 +248,17 @@ fn delegate_prop(
         return false;
     }
     let g = dg.and_then(|f| {
-        let gs = alloc_patch_slot(scope, global, f.into());
+        let idx = push_hr_del(scope, global, f);
+        let gs: Local<v8::Value> = v8::Integer::new_from_unsigned(scope, idx).into();
         make_native_fn(scope, cb_del_get, &format!("get {name}"), 0, Some(gs))
     });
     let s = ds.and_then(|f| {
-        let arr = v8::Array::new(scope, 3);
-        let cv_v: Local<v8::Value> = v8::Integer::new(scope, wrap_conv_tag(wrap)).into();
-        let pre = format!("Failed to set the '{name}' property on '{iface}'");
-        let ps = v8::String::new(scope, &pre).unwrap();
-        arr.set_index(scope, 0, f.into());
-        arr.set_index(scope, 1, cv_v);
-        arr.set_index(scope, 2, ps.into());
-        let ss = alloc_patch_slot(scope, global, arr.into());
+        let idx = push_hr_del(scope, global, f);
+        let packed = format!(
+            "{idx}\x1f{}\x1fFailed to set the '{name}' property on '{iface}'",
+            wrap_conv_tag(wrap)
+        );
+        let ss: Local<v8::Value> = v8::String::new(scope, &packed).unwrap().into();
         make_native_fn(scope, cb_del_set, &format!("set {name}"), 1, Some(ss))
     });
     let k: Local<Name> = v8::String::new(scope, name).unwrap().into();
@@ -264,14 +295,12 @@ fn wrap_set(
         return;
     };
     let eget = d.get(scope, gk.into()).and_then(as_fn);
-    let arr = v8::Array::new(scope, 3);
-    let cv_v: Local<v8::Value> = v8::Integer::new(scope, wrap_conv_tag(wrap)).into();
-    let pre = format!("Failed to set the '{name}' property on '{iface}'");
-    let ps = v8::String::new(scope, &pre).unwrap();
-    arr.set_index(scope, 0, eset.into());
-    arr.set_index(scope, 1, cv_v);
-    arr.set_index(scope, 2, ps.into());
-    let ss = alloc_patch_slot(scope, global, arr.into());
+    let idx = push_hr_del(scope, global, eset);
+    let packed = format!(
+        "{idx}\x1f{}\x1fFailed to set the '{name}' property on '{iface}'",
+        wrap_conv_tag(wrap)
+    );
+    let ss: Local<v8::Value> = v8::String::new(scope, &packed).unwrap().into();
     let new_set = make_native_fn(scope, cb_del_set, &format!("set {name}"), 1, Some(ss));
     let k: Local<Name> = v8::String::new(scope, name).unwrap().into();
     define_accessor(scope, h, proto, k, eget, new_set, true, true);
@@ -293,7 +322,8 @@ fn delegate_fn(
     let Some(f) = d.get(scope, vk.into()).and_then(as_fn) else {
         return false;
     };
-    let fs = alloc_patch_slot(scope, global, f.into());
+    let idx = push_hr_del(scope, global, f);
+    let fs: Local<v8::Value> = v8::Integer::new_from_unsigned(scope, idx).into();
     define_method_on(scope, proto, name, i32::from(arity), cb_del_fn, Some(fs));
     true
 }
@@ -316,22 +346,18 @@ pub fn install_htmlreflect_api(
     // Native coverage ledger (verified by `htmlreflect_no_measured_member_falls_back_to_js`)
     let native_list = v8::Array::new(scope, 0);
     let fallback_list = v8::Array::new(scope, 0);
-    let nk = istr(scope, b"__diting_reflect_native");
-    let fk = istr(scope, b"__diting_reflect_fallback");
-    let _ = global.define_own_property(
+    crate::webidl::v8_util::priv_set(
         scope,
-        nk.into(),
+        global,
+        b"diting#g:reflect_native",
         native_list.into(),
-        PropertyAttribute::DONT_ENUM | PropertyAttribute::READ_ONLY,
     );
-    let _ = global.define_own_property(
+    crate::webidl::v8_util::priv_set(
         scope,
-        fk.into(),
+        global,
+        b"diting#g:reflect_fallback",
         fallback_list.into(),
-        PropertyAttribute::DONT_ENUM | PropertyAttribute::READ_ONLY,
     );
-    push_hide_list(scope, global, "__diting_reflect_native");
-    push_hide_list(scope, global, "__diting_reflect_fallback");
     let mut native_len = 0u32;
 
     if let Some(np) = get_proto(scope, global, "Node") {
@@ -401,30 +427,23 @@ pub fn install_htmlreflect_api(
                             .unwrap_or(false),
                     };
                     if can_set {
-                        let gdata = v8::Array::new(scope, 2);
-                        let av = v8::String::new(scope, attr).unwrap();
-                        gdata.set_index(scope, 0, av.into());
-                        let sup_v: Local<v8::Value> = match supported {
-                            None => v8::null(scope).into(),
+                        let gstr = match supported {
+                            None => format!("0\x1f{attr}"),
                             Some(list) => {
-                                let sa = v8::Array::new(scope, list.len() as i32);
-                                for (i, t) in list.iter().enumerate() {
-                                    let tv = v8::String::new(scope, t).unwrap();
-                                    sa.set_index(scope, i as u32, tv.into());
+                                let mut s = format!("1\x1f{attr}");
+                                for t in list {
+                                    s.push('\x1f');
+                                    s.push_str(t);
                                 }
-                                sa.into()
+                                s
                             }
                         };
-                        gdata.set_index(scope, 1, sup_v);
-                        let gslot = alloc_patch_slot(scope, global, gdata.into());
-
-                        let sdata = v8::Array::new(scope, 2);
-                        let pre =
-                            format!("Failed to set the '{member}' property on '{}'", ip.iface);
-                        let pv = v8::String::new(scope, &pre).unwrap();
-                        sdata.set_index(scope, 0, av.into());
-                        sdata.set_index(scope, 1, pv.into());
-                        let sslot = alloc_patch_slot(scope, global, sdata.into());
+                        let gslot: Local<v8::Value> = v8::String::new(scope, &gstr).unwrap().into();
+                        let sstr = format!(
+                            "{attr}\x1fFailed to set the '{member}' property on '{}'",
+                            ip.iface
+                        );
+                        let sslot: Local<v8::Value> = v8::String::new(scope, &sstr).unwrap().into();
 
                         let g = make_native_fn(
                             scope,

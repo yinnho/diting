@@ -11,7 +11,7 @@ use super::iframe_scripts_d1l as isc;
 use super::v8_util::{
     as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_i32, idx_obj, idx_str, idx_str_lossy, idx_u32,
     prop_bool, prop_fn, prop_i32, prop_map, prop_obj, prop_str, prop_u32, set_prop_bool,
-    set_prop_i32, set_prop_str, webidl_cb,
+    set_prop_str, webidl_cb,
 };
 
 fn is_seq_live(
@@ -30,9 +30,12 @@ fn adj_inflight_iframes(
     global: Local<'_, v8::Object>,
     delta: i32,
 ) {
-    let cur = prop_i32(scope, global, "__diting_inflightIframes").unwrap_or(0);
+    let cur = crate::webidl::v8_util::priv_get(scope, global, b"diting#g:inflightIframes")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
     let next = (cur + delta).max(0);
-    set_prop_i32(scope, global, "__diting_inflightIframes", next);
+    let nv: Local<v8::Value> = v8::Integer::new(scope, next).into();
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:inflightIframes", nv);
 }
 
 fn begin_srcdoc_inflight<'s>(

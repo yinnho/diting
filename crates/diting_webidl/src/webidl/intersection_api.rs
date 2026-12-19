@@ -3,7 +3,7 @@
 
 use super::convert::{fail, illegal_invocation};
 use super::finalize::obj_helpers;
-use super::finalize_window::{alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot};
+use super::finalize_window::{define_accessor, make_native_fn};
 use super::intersection_geom::{
     build_root_clip_context, evaluate_target_intersection, make_rect_init, parse_io_init, ro_rect,
 };
@@ -470,7 +470,8 @@ webidl_cb!(fn cb_io_ctor(scope, args, mut rv) {
     let Some(opt) = parse_optional_dict(scope, args.get(1), "IntersectionObserverInit", PRE) else {
         return;
     };
-    let Some(ctx_arr) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let global = scope.get_current_context().global(scope);
+    let Some(ctx_arr) = super::v8_util::priv_get_arr(scope, global, b"diting#g:io_ctx") else {
         return;
     };
     let Some(live_arr) = idx_arr(scope, ctx_arr, 0) else {
@@ -578,7 +579,8 @@ webidl_cb!(fn cb_io_prop_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_io_disconnect(scope, args) {
-    let Some(ctx_arr) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let global = scope.get_current_context().global(scope);
+    let Some(ctx_arr) = super::v8_util::priv_get_arr(scope, global, b"diting#g:io_ctx") else {
         illegal_invocation(scope);
         return;
     };
@@ -949,7 +951,8 @@ pub(crate) fn schedule_intersection_recheck(
 }
 
 webidl_cb!(fn cb_io_observe(scope, args) {
-    let Some(ctx_arr) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let global = scope.get_current_context().global(scope);
+    let Some(ctx_arr) = super::v8_util::priv_get_arr(scope, global, b"diting#g:io_ctx") else {
         illegal_invocation(scope);
         return;
     };
@@ -1102,17 +1105,11 @@ pub fn install_intersection_api(scope: &mut v8::PinScope<'_, '_>, global: Local<
     let io_priv_k = istr(scope, b"diting#g:io_ctx");
     let io_priv_sym = v8::Private::for_api(scope, Some(io_priv_k));
     let _ = global.set_private(scope, io_priv_sym, ctx_arr.into());
-    let ctx_slot = alloc_patch_slot(scope, global, ctx_arr.into());
 
     // IntersectionObserver
-    if let Some((ctor, ip)) = build_iface(
-        scope,
-        global,
-        "IntersectionObserver",
-        1,
-        cb_io_ctor,
-        Some(ctx_slot),
-    ) {
+    if let Some((ctor, ip)) =
+        build_iface(scope, global, "IntersectionObserver", 1, cb_io_ctor, None)
+    {
         for (i, &prop) in IO_PROPS.iter().enumerate() {
             let idx_v: Local<v8::Value> = v8::Integer::new(scope, i as i32).into();
             if let Some(gf) = make_native_fn(
@@ -1126,8 +1123,8 @@ pub fn install_intersection_api(scope: &mut v8::PinScope<'_, '_>, global: Local<
                 define_accessor(scope, &h, ip, fk, Some(gf), None, true, true);
             }
         }
-        define_method_on(scope, ip, "disconnect", 0, cb_io_disconnect, Some(ctx_slot));
-        define_method_on(scope, ip, "observe", 1, cb_io_observe, Some(ctx_slot));
+        define_method_on(scope, ip, "disconnect", 0, cb_io_disconnect, None);
+        define_method_on(scope, ip, "observe", 1, cb_io_observe, None);
         define_method_on(scope, ip, "takeRecords", 0, cb_io_take_records, None);
         define_method_on(scope, ip, "unobserve", 1, cb_io_unobserve, None);
         seal_iface(scope, ctor, ip);

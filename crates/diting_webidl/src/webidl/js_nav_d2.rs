@@ -958,14 +958,28 @@ pub(crate) fn install_js_nav(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
         true,
     );
     wrap_global_fn(scope, global, "open", cb_open_js_wrap, 0, false);
-    wrap_global_fn(
-        scope,
-        global,
-        "__diting_loadIframeSrc",
-        cb_iframe_js_wrap,
-        3,
-        true,
-    );
+    if let Some(orig) =
+        crate::webidl::v8_util::priv_get_fn(scope, global, b"diting#g:loadIframeSrc")
+    {
+        let eff_len = get_prop(scope, orig.into(), "length")
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(3);
+        let slot = alloc_patch_slot(scope, global, orig.into());
+        if let Some(wrapped) = make_native_fn(
+            scope,
+            cb_iframe_js_wrap,
+            "_loadIframeSrc",
+            eff_len,
+            Some(slot),
+        ) {
+            crate::webidl::v8_util::priv_set(
+                scope,
+                global,
+                b"diting#g:loadIframeSrc",
+                wrapped.into(),
+            );
+        }
+    }
     wrap_global_fn(
         scope,
         global,

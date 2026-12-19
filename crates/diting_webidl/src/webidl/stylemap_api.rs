@@ -6,7 +6,7 @@
 
 use super::convert::{fail, illegal_invocation as illegal};
 use super::finalize::{obj_helpers, ObjHelpers};
-use super::finalize_window::{alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot};
+use super::finalize_window::{define_accessor, make_native_fn};
 use super::value_families::{build_iface, build_sub_iface, define_method_on, seal_iface};
 use v8::{Local, Name, PropertyAttribute};
 
@@ -33,8 +33,8 @@ crate::webidl::v8_util::ext_refs!(=>
 //   "diting#sm_comp"  -> cached StylePropertyMapReadOnly on Element
 
 use super::v8_util::{
-    as_arr, as_fn, as_map, as_obj, ctx_obj, idx_str_lossy, istr, priv_get, priv_get_val_obj,
-    priv_set, webidl_cb,
+    as_fn, as_map, as_obj, ctx_obj, idx_str_lossy, istr, priv_get, priv_get_val_obj, priv_set,
+    webidl_cb,
 };
 
 use super::v8_util::object_create;
@@ -423,8 +423,15 @@ webidl_cb!(fn cb_ro_size(scope, args, mut rv) {
         .set(v8::Integer::new_from_unsigned(scope, map.size() as u32).into());
 });
 
+const PRIV_SCTX: &[u8] = b"diting#s:sctx";
+
+fn get_sctx<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<Local<'s, v8::Array>> {
+    let global = scope.get_current_context().global(scope);
+    super::v8_util::priv_get_arr(scope, global, PRIV_SCTX)
+}
+
 webidl_cb!(fn cb_ro_get(scope, args, mut rv) {
-    let Some(sctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(sctx) = get_sctx(scope) else {
         return;
     };
     let Some((el, map, is_computed)) = get_inst_data(scope, args.this().into()) else {
@@ -449,7 +456,7 @@ webidl_cb!(fn cb_ro_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_ro_get_all(scope, args, mut rv) {
-    let Some(sctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(sctx) = get_sctx(scope) else {
         return;
     };
     let Some((el, map, is_computed)) = get_inst_data(scope, args.this().into()) else {
@@ -496,7 +503,7 @@ webidl_cb!(fn cb_ro_has(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_ro_entries(scope, args, mut rv) {
-    let Some(sctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(sctx) = get_sctx(scope) else {
         return;
     };
     let Some((el, map, is_computed)) = get_inst_data(scope, args.this().into()) else {
@@ -529,7 +536,7 @@ webidl_cb!(fn cb_ro_entries(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_ro_for_each(scope, args) {
-    let Some(sctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(sctx) = get_sctx(scope) else {
         return;
     };
     let Some((el, map, is_computed)) = get_inst_data(scope, args.this().into()) else {
@@ -586,7 +593,7 @@ webidl_cb!(fn cb_ro_keys(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_ro_values(scope, args, mut rv) {
-    let Some(sctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(sctx) = get_sctx(scope) else {
         return;
     };
     let Some((el, map, is_computed)) = get_inst_data(scope, args.this().into()) else {
@@ -655,7 +662,7 @@ pub(crate) fn install_stylemap_api<'s>(
 ) -> Option<Local<'s, v8::Array>> {
     let h: ObjHelpers = obj_helpers(scope, global)?;
     let sctx = v8::Array::new(scope, 3);
-    let sctx_slot = alloc_patch_slot(scope, global, sctx.into());
+    super::v8_util::priv_set(scope, global, PRIV_SCTX, sctx.into());
 
     // Private CSSStyleValue face (constructor.name === 'CSSStyleValue')
     let css_val_ctor = v8::Object::new(scope);
@@ -708,27 +715,13 @@ pub(crate) fn install_stylemap_api<'s>(
         let k: Local<Name> = istr(scope, b"size").into();
         define_accessor(scope, &h, ro_proto, k, Some(g), None, true, true);
     }
-    define_method_on(scope, ro_proto, "get", 1, cb_ro_get, Some(sctx_slot));
-    define_method_on(scope, ro_proto, "getAll", 1, cb_ro_get_all, Some(sctx_slot));
+    define_method_on(scope, ro_proto, "get", 1, cb_ro_get, None);
+    define_method_on(scope, ro_proto, "getAll", 1, cb_ro_get_all, None);
     define_method_on(scope, ro_proto, "has", 1, cb_ro_has, None);
-    define_method_on(
-        scope,
-        ro_proto,
-        "entries",
-        0,
-        cb_ro_entries,
-        Some(sctx_slot),
-    );
-    define_method_on(
-        scope,
-        ro_proto,
-        "forEach",
-        1,
-        cb_ro_for_each,
-        Some(sctx_slot),
-    );
+    define_method_on(scope, ro_proto, "entries", 0, cb_ro_entries, None);
+    define_method_on(scope, ro_proto, "forEach", 1, cb_ro_for_each, None);
     define_method_on(scope, ro_proto, "keys", 0, cb_ro_keys, None);
-    define_method_on(scope, ro_proto, "values", 0, cb_ro_values, Some(sctx_slot));
+    define_method_on(scope, ro_proto, "values", 0, cb_ro_values, None);
     let ent_k = istr(scope, b"entries");
     if let Some(ent_fn) = ro_proto.get(scope, ent_k.into()) {
         let iter_sym = v8::Symbol::get_iterator(scope);

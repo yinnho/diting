@@ -1110,9 +1110,9 @@ async fn test_date_local_fields_follow_persona_tz() {
     // and UTC hosts alike, 'Asia/Shanghai' exercises the common persona
     // (fast path on a Shanghai host, wrapped on CI's UTC).
     let mut rt = setup_runtime("<html><body></body></html>");
-    let script = r#"() => {
+    rt.set_timezone(Some("Asia/Shanghai"));
+    let script_shanghai = r#"() => {
             const out = [];
-            globalThis.__diting_tz = 'Asia/Shanghai';
             // getters + formatters agree on a fixed instant (the #221 repro)
             const d = new Date(Date.UTC(2026, 9, 4, 5, 6, 7)); // wall 13:06:07 +08
             out.push(d.getHours() === 13, d.getMinutes() === 6, d.getSeconds() === 7);
@@ -1131,22 +1131,31 @@ async fn test_date_local_fields_follow_persona_tz() {
             out.push(c.getTime() === Date.UTC(2026, 9, 4, 5, 6, 7) - 8 * 3600000);
             // two-digit years still land in 19xx
             out.push(new Date(98, 9, 4).getTime() === Date.UTC(1998, 9, 4) - 8 * 3600000);
-            delete globalThis.__diting_tz;
+            return out;
+        }"#;
+    let res1 = rt
+        .call_function_on_remote(script_shanghai, None, &[], true, true)
+        .await
+        .unwrap();
+    rt.set_timezone(Some("America/New_York"));
+    let script_ny = r#"() => {
+            const out = [];
             // DST zone: offset must come from the instant, not a fixed value
-            globalThis.__diting_tz = 'America/New_York';
             const jul = new Date(Date.UTC(2026, 6, 4, 12, 0, 0)); // EDT -4
             const jan = new Date(Date.UTC(2026, 0, 4, 12, 0, 0)); // EST -5
             out.push(jul.getHours() === 8, jan.getHours() === 7);
             out.push(jul.getTimezoneOffset() === 240, jan.getTimezoneOffset() === 300);
             out.push(new Date(2026, 6, 4, 9, 0, 0).getTime() === Date.UTC(2026, 6, 4, 13, 0, 0));
-            delete globalThis.__diting_tz;
             return out;
         }"#;
-    let result = rt
-        .call_function_on_remote(script, None, &[], true, true)
+    let res2 = rt
+        .call_function_on_remote(script_ny, None, &[], true, true)
         .await
         .unwrap();
-    let v = result.value.unwrap();
+    rt.set_timezone(None);
+    let mut all = res1.value.unwrap().as_array().unwrap().clone();
+    all.extend(res2.value.unwrap().as_array().unwrap().iter().cloned());
+    let v = serde_json::Value::Array(all);
     for (i, item) in v.as_array().unwrap().iter().enumerate() {
         assert_eq!(
             item,
@@ -1351,12 +1360,12 @@ fn snapshot_bakes_static_diting_init_before_runtime_init() {
     let pre = vm1
         .eval_string(
             r#"JSON.stringify({
-                gopnPatched: globalThis.__diting_gopn_patched === true,
                 noDeno: typeof globalThis.Deno === 'undefined',
                 noBootstrap: typeof globalThis.__bootstrap === 'undefined',
                 objNullProto: Object.getPrototypeOf(globalThis.__diting_objects) === null,
                 objEmpty: Object.keys(globalThis.__diting_objects).length === 0,
-                oidZero: globalThis.__diting_oid === 0,
+                noOidGlobal: typeof globalThis.__diting_oid === 'undefined',
+                noGopnGlobal: typeof globalThis.__diting_gopn_patched === 'undefined',
                 timingInstance: performance.timing instanceof PerformanceTiming,
                 timingOwnZero: Object.keys(performance.timing).length === 0,
                 winConfigurableBeforeFreeze: Object.getOwnPropertyDescriptor(window, 'window').configurable === true,
@@ -1376,10 +1385,16 @@ fn snapshot_bakes_static_diting_init_before_runtime_init() {
         )
         .expect("pre-init probe runs");
     let pv: serde_json::Value = serde_json::from_str(&pre).unwrap();
-    assert_eq!(
-        pv["gopnPatched"], true,
-        "snapshot must pre-bake __diting_gopn_patched"
+    let gopn_patched = vm1.with_scope(|scope| {
+        let g = scope.get_current_context().global(scope);
+        diting_webidl::global_priv_get(scope, g, b"diting#g:gopn_patched")
+            .is_some_and(|v| v.boolean_value(scope))
+    });
+    assert!(
+        gopn_patched,
+        "snapshot must pre-bake private gopn_patched flag"
     );
+    assert_eq!(pv["noGopnGlobal"], true);
     assert_eq!(pv["noDeno"], true, "snapshot must pre-delete Deno");
     assert_eq!(
         pv["noBootstrap"], true,
@@ -1390,7 +1405,7 @@ fn snapshot_bakes_static_diting_init_before_runtime_init() {
         "snapshot must pre-create null-proto __diting_objects"
     );
     assert_eq!(pv["objEmpty"], true, "__diting_objects starts empty");
-    assert_eq!(pv["oidZero"], true, "__diting_oid starts at 0");
+    assert_eq!(pv["noOidGlobal"], true, "dead __diting_oid removed");
     assert_eq!(
         pv["timingInstance"], true,
         "performance.timing already has PerformanceTiming.prototype"

@@ -246,6 +246,10 @@ fn insets_and_transform_origin_match_chrome() {
          <div id='p' style='width:100px;height:40px;perspective-origin:10px 30px'></div>\
          </body></html>",
     );
+    super::common::expose_priv_hooks(
+        &mut rt,
+        &[("__diting_setViewport", b"diting#g:setViewport")],
+    );
     let out = rt
         .evaluate(
             r#"
@@ -614,6 +618,10 @@ fn sticky_percent_uses_scrollport_content_box() {
          <div id='nest'><div id='mid'><div id='n'></div></div></div>\
          <div id='host'><div id='rel'></div></div>\
          </body></html>",
+    );
+    super::common::expose_priv_hooks(
+        &mut rt,
+        &[("__diting_setViewport", b"diting#g:setViewport")],
     );
     let out = rt
         .evaluate(
@@ -1157,6 +1165,10 @@ fn grid_track_em_matches_chrome() {
          <div id='calc'></div><div id='rep'></div><div id='up'></div>\
          <div id='vw'></div><div id='vh'></div><div id='used'></div>\
          </body></html>",
+    );
+    super::common::expose_priv_hooks(
+        &mut rt,
+        &[("__diting_setViewport", b"diting#g:setViewport")],
     );
     let out = rt
         .evaluate(
@@ -1979,6 +1991,10 @@ fn logical_box_properties_and_transform_origin_serve_and_layout() {
              <div id='b'>z</div>\
              <div id='c'></div><div id='d'></div>\
              </body></html>",
+    );
+    super::common::expose_priv_hooks(
+        &mut rt,
+        &[("__diting_setViewport", b"diting#g:setViewport")],
     );
     let out = rt
         .evaluate(

@@ -407,9 +407,7 @@ pub use finalize_window::{
     apply_native_final_sweep, apply_window_extras, apply_window_faces, apply_window_flags,
     apply_window_identity, install_and_run_window_accessors,
 };
-pub use fingerprint_init_d1j::{
-    bake_diting_init_static, install_diting_init, install_fingerprint, run_diting_init,
-};
+pub use fingerprint_init_d1j::{bake_diting_init_static, install_fingerprint, run_diting_init};
 pub use font_presence_d1l::install_font_presence;
 pub use fontface_api::install_fontface_api;
 pub use form_validation_d1k::install_form_validation;

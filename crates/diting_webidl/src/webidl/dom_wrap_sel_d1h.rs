@@ -321,11 +321,8 @@ pub(crate) fn mint_doctype<'s>(
     public_id: Local<'_, v8::Value>,
     system_id: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    let ctor = intrinsic_dom_ctor(scope, global, 7, "DocumentType").or_else(|| {
-        crate::webidl::v8_util::priv_get(scope, global, b"diting#g:dtCtorSlot")
-            .and_then(|sv| super::finalize_window::read_patch_slot(scope, sv))
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    })?;
+    let ctor = intrinsic_dom_ctor(scope, global, 7, "DocumentType")
+        .or_else(|| crate::webidl::v8_util::priv_get_fn(scope, global, b"diting#g:dtCtorSlot"))?;
     let obj = alloc_dom_node_from_ctor(scope, ctor.into(), nid, DOM_BRAND_DOCTYPE)?;
     super::htmlelem_core_d2::def_own_hidden(scope, obj, "_name", name);
     super::htmlelem_core_d2::def_own_hidden(scope, obj, "_publicId", public_id);
@@ -345,15 +342,8 @@ pub(crate) fn mint_shadow_root<'s>(
     clonable: bool,
     serializable: bool,
 ) -> Option<Local<'s, v8::Object>> {
-    let ctor = intrinsic_dom_ctor(scope, global, 8, "ShadowRoot").or_else(|| {
-        get_prop(
-            scope,
-            global,
-            super::domcore_elem_query_d2::SR_CTOR_SLOT_KEY,
-        )
-        .and_then(|sv| super::finalize_window::read_patch_slot(scope, sv))
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    })?;
+    let ctor = intrinsic_dom_ctor(scope, global, 8, "ShadowRoot")
+        .or_else(|| crate::webidl::v8_util::priv_get_fn(scope, global, b"diting#g:srCtorSlot"))?;
     let obj = alloc_dom_node_from_ctor(
         scope,
         ctor.into(),
@@ -923,9 +913,7 @@ pub(super) fn intrinsic_dom_ctor<'s>(
     leaf_idx: u32,
     fallback_name: &str,
 ) -> Option<Local<'s, v8::Function>> {
-    crate::webidl::v8_util::priv_get(scope, global, b"diting#g:domLeafCtors")
-        .and_then(|sv| super::finalize_window::read_patch_slot(scope, sv))
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    crate::webidl::v8_util::priv_get_arr(scope, global, b"diting#g:domLeafCtors")
         .and_then(|a| a.get_index(scope, leaf_idx))
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
         .or_else(|| {

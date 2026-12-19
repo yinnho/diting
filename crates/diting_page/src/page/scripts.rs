@@ -669,7 +669,7 @@ impl Page {
             // The document URL (including its fragment) is stamped after the
             // JS snapshot boots, so :target is still empty until this runs.
             // Page scripts and the load listener both read it.
-            js.call_global_void("__diting_syncCssTarget");
+            js.sync_css_target();
             // Parser-built stylesheets never pass through the JS insertion
             // hooks (js/bootstrap.js), so their load events only fire if we
             // enumerate them here — before the script loop, so inline scripts

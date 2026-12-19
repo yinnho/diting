@@ -820,5 +820,5 @@ pub fn install_bootstrap(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
             }
         }
     }
-    set_prop(scope, global, "__diting_hide_list", hide_arr.into());
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:hide_list", hide_arr.into());
 }

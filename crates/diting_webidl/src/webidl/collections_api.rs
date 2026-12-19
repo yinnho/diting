@@ -8,9 +8,7 @@ use super::collections_static_nl::{
 };
 use super::convert::{dom_string, fail, illegal_invocation, throw_type_error, unsigned_long};
 use super::finalize::obj_helpers;
-use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
-};
+use super::finalize_window::{define_accessor, make_native_fn, RawCb};
 use super::value_families::{
     build_iface, build_sub_iface, call_method, define_method_on, object_create, require_args,
     seal_iface,
@@ -314,8 +312,15 @@ webidl_cb!(fn cb_coll_illegal_ctor(scope, args) {
     );
 });
 
+pub(super) const PRIV_COLL_CTX: &[u8] = b"diting#s:coll_ctx";
+
+pub(super) fn get_coll_ctx<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<Local<'s, v8::Array>> {
+    let global = scope.get_current_context().global(scope);
+    super::v8_util::priv_get_arr(scope, global, PRIV_COLL_CTX)
+}
+
 webidl_cb!(fn cb_coll_len_get(scope, args, mut rv) {
-    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(ctx) = get_coll_ctx(scope) else {
         illegal_invocation(scope);
         return;
     };
@@ -328,7 +333,7 @@ webidl_cb!(fn cb_coll_len_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_coll_item(scope, args, mut rv) {
-    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(ctx) = get_coll_ctx(scope) else {
         illegal_invocation(scope);
         return;
     };
@@ -358,7 +363,7 @@ webidl_cb!(fn cb_coll_item(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_coll_named_item(scope, args, mut rv) {
-    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(ctx) = get_coll_ctx(scope) else {
         illegal_invocation(scope);
         return;
     };
@@ -389,7 +394,7 @@ webidl_cb!(fn cb_coll_proxy_get(scope, args, mut rv) {
     let r = args.get(2);
     if k.is_string() {
         let ks = k.to_rust_string_lossy(scope);
-        if let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) {
+        if let Some(ctx) = get_coll_ctx(scope) {
             if ks == "length" {
                 if let Some(st) = store_slot(scope, ctx, t.into()) {
                     let kk = istr(scope, b"kind");
@@ -432,7 +437,7 @@ webidl_cb!(fn cb_coll_proxy_has(scope, args, mut rv) {
     let k = args.get(1);
     if k.is_string() {
         let ks = k.to_rust_string_lossy(scope);
-        if let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) {
+        if let Some(ctx) = get_coll_ctx(scope) {
             if let Some(idx) = parse_array_index(&ks) {
                 let len = store_slot(scope, ctx, t.into())
                     .and_then(|s| slot_arr(scope, s))
@@ -461,7 +466,7 @@ webidl_cb!(fn cb_coll_proxy_ownkeys(scope, args, mut rv) {
     };
     let out = v8::Array::new(scope, 0);
     let mut n = 0u32;
-    if let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) {
+    if let Some(ctx) = get_coll_ctx(scope) {
         if let Some(arr) = store_slot(scope, ctx, t.into()).and_then(|s| slot_arr(scope, s)) {
             for i in 0..arr.length() {
                 out.set_index(
@@ -495,7 +500,7 @@ webidl_cb!(fn cb_coll_proxy_gopd(scope, args, mut rv) {
     let k = args.get(1);
     if k.is_string() {
         let ks = k.to_rust_string_lossy(scope);
-        if let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) {
+        if let Some(ctx) = get_coll_ctx(scope) {
             if let Some(idx) = parse_array_index(&ks) {
                 if let Some(arr) = store_slot(scope, ctx, t.into()).and_then(|s| slot_arr(scope, s))
                 {
@@ -559,7 +564,7 @@ webidl_cb!(fn cb_coll_proxy_set(scope, args, mut rv) {
     let k = args.get(1);
     let v = args.get(2);
     let receiver = args.get(3);
-    if let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) {
+    if let Some(ctx) = get_coll_ctx(scope) {
         let pk = istr(scope, b"proxy");
         let is_self = store_slot(scope, ctx, t.into())
             .and_then(|st| st.get(scope, pk.into()))
@@ -573,7 +578,7 @@ webidl_cb!(fn cb_coll_proxy_set(scope, args, mut rv) {
     }
     if k.is_string() {
         let ks = k.to_rust_string_lossy(scope);
-        if let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) {
+        if let Some(ctx) = get_coll_ctx(scope) {
             if let Some(idx) = parse_array_index(&ks) {
                 let is_opts = t.get_prototype(scope).is_some_and(|proto| {
                     ctx.get_index(scope, 2)
@@ -686,8 +691,7 @@ webidl_cb!(fn cb_coll_proxy_defprop(scope, args, mut rv) {
     if k.is_string() {
         let ks = k.to_rust_string_lossy(scope);
         if parse_array_index(&ks).is_some() {
-            let iface = read_patch_slot(scope, args.data())
-                .and_then(as_arr)
+            let iface = get_coll_ctx(scope)
                 .and_then(|ctx| {
                     let proto = t.get_prototype(scope)?;
                     if ctx
@@ -713,7 +717,7 @@ webidl_cb!(fn cb_coll_proxy_defprop(scope, args, mut rv) {
             );
             return;
         }
-        if let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) {
+        if let Some(ctx) = get_coll_ctx(scope) {
             if let Ok(kn) = Local::<v8::Name>::try_from(k) {
                 if !t.has_own_property(scope, kn).unwrap_or(false)
                     && slot_find(scope, ctx, t, &ks).is_some()
@@ -737,8 +741,7 @@ webidl_cb!(fn cb_coll_proxy_delprop(scope, args, mut rv) {
     if k.is_string() {
         let ks = k.to_rust_string_lossy(scope);
         if let Some(idx) = parse_array_index(&ks) {
-            let len = read_patch_slot(scope, args.data())
-                .and_then(as_arr)
+            let len = get_coll_ctx(scope)
                 .and_then(|ctx| store_slot(scope, ctx, t.into()))
                 .and_then(|s| slot_arr(scope, s))
                 .map(|a| a.length())
@@ -746,7 +749,7 @@ webidl_cb!(fn cb_coll_proxy_delprop(scope, args, mut rv) {
             rv.set(v8::Boolean::new(scope, idx >= len).into());
             return;
         }
-        if let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) {
+        if let Some(ctx) = get_coll_ctx(scope) {
             if let Ok(kn) = Local::<v8::Name>::try_from(k) {
                 if !t.has_own_property(scope, kn).unwrap_or(false)
                     && slot_find(scope, ctx, t, &ks).is_some()
@@ -763,7 +766,7 @@ webidl_cb!(fn cb_coll_proxy_delprop(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_coll_make(scope, args, mut rv) {
-    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(ctx) = get_coll_ctx(scope) else {
         return;
     };
     let Some(handler) = idx_obj(scope, ctx, 6) else {
@@ -844,7 +847,7 @@ pub fn install_collections_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
 
     // ctx = [unused, hp, op, fp, rp, unused, handler]
     let ctx = v8::Array::new(scope, 7);
-    let ctx_slot = alloc_patch_slot(scope, global, ctx.into());
+    super::v8_util::priv_set(scope, global, PRIV_COLL_CTX, ctx.into());
 
     // HTMLCollection
     let t0: Local<v8::Value> = v8::Integer::new(scope, 0).into();
@@ -859,19 +862,12 @@ pub fn install_collections_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         return;
     };
     ctx.set_index(scope, 1, hp.into());
-    if let Some(gf) = make_native_fn(scope, cb_coll_len_get, "get length", 0, Some(ctx_slot)) {
+    if let Some(gf) = make_native_fn(scope, cb_coll_len_get, "get length", 0, None) {
         let lk: Local<Name> = istr(scope, b"length").into();
         define_accessor(scope, &h, hp, lk, Some(gf), None, true, true);
     }
-    define_method_on(scope, hp, "item", 1, cb_coll_item, Some(ctx_slot));
-    define_method_on(
-        scope,
-        hp,
-        "namedItem",
-        1,
-        cb_coll_named_item,
-        Some(ctx_slot),
-    );
+    define_method_on(scope, hp, "item", 1, cb_coll_item, None);
+    define_method_on(scope, hp, "namedItem", 1, cb_coll_named_item, None);
     let ak = istr(scope, b"Array");
     let pk = istr(scope, b"prototype");
     let vk = istr(scope, b"values");
@@ -899,28 +895,16 @@ pub fn install_collections_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         Some(t1),
     ) {
         ctx.set_index(scope, 2, op.into());
-        let lg = make_native_fn(scope, cb_coll_len_get, "get length", 0, Some(ctx_slot));
-        let ls = make_native_fn(scope, cb_opt_len_set, "set length", 1, Some(ctx_slot));
+        let lg = make_native_fn(scope, cb_coll_len_get, "get length", 0, None);
+        let ls = make_native_fn(scope, cb_opt_len_set, "set length", 1, None);
         let lk: Local<Name> = istr(scope, b"length").into();
         define_accessor(scope, &h, op, lk, lg, ls, true, true);
-        let sg = make_native_fn(
-            scope,
-            cb_opt_sel_get,
-            "get selectedIndex",
-            0,
-            Some(ctx_slot),
-        );
-        let ss = make_native_fn(
-            scope,
-            cb_opt_sel_set,
-            "set selectedIndex",
-            1,
-            Some(ctx_slot),
-        );
+        let sg = make_native_fn(scope, cb_opt_sel_get, "get selectedIndex", 0, None);
+        let ss = make_native_fn(scope, cb_opt_sel_set, "set selectedIndex", 1, None);
         let sk: Local<Name> = istr(scope, b"selectedIndex").into();
         define_accessor(scope, &h, op, sk, sg, ss, true, true);
-        define_method_on(scope, op, "add", 1, cb_opt_add, Some(ctx_slot));
-        define_method_on(scope, op, "remove", 1, cb_opt_remove, Some(ctx_slot));
+        define_method_on(scope, op, "add", 1, cb_opt_add, None);
+        define_method_on(scope, op, "remove", 1, cb_opt_remove, None);
         seal_iface(scope, oc_ctor, op);
     }
 
@@ -955,14 +939,7 @@ pub fn install_collections_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         Some(t3),
     ) {
         ctx.set_index(scope, 3, fp.into());
-        define_method_on(
-            scope,
-            fp,
-            "namedItem",
-            1,
-            cb_ctrl_named_item,
-            Some(ctx_slot),
-        );
+        define_method_on(scope, fp, "namedItem", 1, cb_ctrl_named_item, None);
         seal_iface(scope, fc_ctor, fp);
     }
 
@@ -977,15 +954,15 @@ pub fn install_collections_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         ("defineProperty", cb_coll_proxy_defprop as RawCb, 3),
         ("deleteProperty", cb_coll_proxy_delprop as RawCb, 2),
     ] {
-        if let Some(f) = make_native_fn(scope, cb, tname, len, Some(ctx_slot)) {
+        if let Some(f) = make_native_fn(scope, cb, tname, len, None) {
             let k = v8::String::new(scope, tname).unwrap();
             let _ = handler.set(scope, k.into(), f.into());
         }
     }
     ctx.set_index(scope, 6, handler.into());
 
-    if let Some(mk_fn) = make_native_fn(scope, cb_coll_make, "mkCollection", 3, Some(ctx_slot)) {
+    if let Some(mk_fn) = make_native_fn(scope, cb_coll_make, "mkCollection", 3, None) {
         super::v8_util::priv_set(scope, global, b"diting#g:mkCollection", mk_fn.into());
     }
-    install_static_nodelist_hardening(scope, global, ctx_slot);
+    install_static_nodelist_hardening(scope, global);
 }

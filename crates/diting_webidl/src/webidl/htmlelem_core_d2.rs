@@ -7,10 +7,7 @@
 use v8::{Local, Name, PropertyDescriptor};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, v8_str};
-use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{
-    alloc_patch_slot, make_native_fn, mark_native, read_patch_slot, RawCb,
-};
+use super::finalize_window::{make_native_fn, mark_native, read_patch_slot, RawCb};
 use super::htmlelem_sub_d2::{
     cb_slot_assigned_elements, cb_slot_assigned_nodes, cb_template_content_get,
     cb_text_content_get, cb_text_content_set,
@@ -37,11 +34,10 @@ pub(crate) fn push_hide_list(
     global: Local<'_, v8::Object>,
     name: &str,
 ) {
-    let hide = get_prop(scope, global, "__diting_hide_list")
-        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    let hide = crate::webidl::v8_util::priv_get_arr(scope, global, b"diting#g:hide_list")
         .unwrap_or_else(|| {
             let a = v8::Array::new(scope, 0);
-            install_hidden_val(scope, global, "__diting_hide_list", a.into());
+            crate::webidl::v8_util::priv_set(scope, global, b"diting#g:hide_list", a.into());
             a
         });
     let len = hide.length();
@@ -206,16 +202,11 @@ webidl_cb!(pub(super) fn cb_htmlelement_ctor(scope, args, mut rv) {
 });
 
 webidl_cb!(pub(super) fn cb_html_sub_ctor(scope, args) {
-    let Some(cfg) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
+    let name = if args.data().is_string() {
+        args.data().to_rust_string_lossy(scope)
+    } else {
+        "HTMLElement".to_string()
     };
-    let name = cfg
-        .get_index(scope, 0)
-        .and_then(|v| v.to_string(scope))
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_else(|| "HTMLElement".to_string());
     if !args.is_construct_call() {
         svg_throw_type(
             scope,
@@ -235,12 +226,11 @@ webidl_cb!(fn cb_html_has_instance(scope, args, mut rv) {
         rv.set_bool(false);
         return;
     };
-    let Some(tags_arr) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
+    if !args.data().is_string() {
         rv.set_bool(false);
         return;
-    };
+    }
+    let tags_raw = args.data().to_rust_string_lossy(scope);
     let tag_lc = get_prop(scope, obj, "localName")
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
@@ -251,18 +241,7 @@ webidl_cb!(fn cb_html_has_instance(scope, args, mut rv) {
                 .map(|s| s.to_rust_string_lossy(scope).to_ascii_lowercase())
                 .unwrap_or_default()
         });
-    let mut matched = false;
-    for i in 0..tags_arr.length() {
-        if let Some(tv) = tags_arr
-            .get_index(scope, i)
-            .and_then(|v| v.to_string(scope))
-        {
-            if tv.to_rust_string_lossy(scope) == tag_lc {
-                matched = true;
-                break;
-            }
-        }
-    }
+    let matched = !tags_raw.is_empty() && tags_raw.split('\x1f').any(|t| t == tag_lc);
     if !matched {
         rv.set_bool(false);
         return;
@@ -294,9 +273,9 @@ webidl_cb!(fn cb_html_has_instance(scope, args, mut rv) {
     rv.set_bool(ns_ok);
 });
 
-// Attr modes stored in patch slot `[mode, cn, extra...]`:
-// 0 = plain string (null -> "null"), 1 = nullEmpty (null -> ""), 2 = boolean,
-// 3 = keywords ([3, cn, kw_arr]), 4 = ulong ([4, cn, umin, umax, udef])
+// Attr specs encoded in `v8::String` `"mode\x1fcn[\x1fextra...]"`:
+// 0 = plain string, 1 = nullEmpty, 2 = boolean,
+// 3 = keywords (`"3\x1fcn\x1fkw1\x1fkw2..."`), 4 = ulong (`"4\x1fcn\x1fumin\x1fumax\x1fudef"`)
 fn parse_html_nonneg_uint(s: &str) -> Option<f64> {
     let t = s.trim_start_matches(['\t', '\n', '\x0c', '\r', ' ']);
     let rest = t.strip_prefix('+').unwrap_or(t);
@@ -308,135 +287,92 @@ fn parse_html_nonneg_uint(s: &str) -> Option<f64> {
 }
 
 webidl_cb!(fn cb_html_attr_get(scope, args, mut rv) {
-    let Some(spec) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let mode = spec
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let cn = spec
-        .get_index(scope, 1)
-        .and_then(|v| v.to_string(scope))
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let raw = args.data().to_rust_string_lossy(scope);
+    let mut parts = raw.split('\x1f');
+    let mode: i32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let cn = parts.next().unwrap_or_default();
     let this = args.this();
     match mode {
-        2 => rv.set_bool(el_has_attr(scope, this, &cn)),
+        2 => rv.set_bool(el_has_attr(scope, this, cn)),
         3 => {
-            let Some(v) = el_get_attr(scope, this, &cn) else {
+            let Some(v) = el_get_attr(scope, this, cn) else {
                 rv.set(v8_str(scope, "").into());
                 return;
             };
             let lv = v.to_ascii_lowercase();
-            if let Some(kws) = spec
-                .get_index(scope, 2)
-                .and_then(|x| Local::<v8::Array>::try_from(x).ok())
-            {
-                for i in 0..kws.length() {
-                    if kws
-                        .get_index(scope, i)
-                        .and_then(|x| x.to_string(scope))
-                        .is_some_and(|s| s.to_rust_string_lossy(scope) == lv)
-                    {
-                        rv.set(v8_str(scope, &lv).into());
-                        return;
-                    }
-                }
+            if parts.any(|kw| kw == lv) {
+                rv.set(v8_str(scope, &lv).into());
+                return;
             }
             rv.set(v8_str(scope, "").into());
         }
         4 => {
-            let umin = spec
-                .get_index(scope, 2)
-                .and_then(|x| x.number_value(scope))
-                .unwrap_or(0.0);
-            let umax = spec
-                .get_index(scope, 3)
-                .and_then(|x| x.number_value(scope))
-                .unwrap_or(0.0);
-            let udef = spec
-                .get_index(scope, 4)
-                .and_then(|x| x.number_value(scope))
-                .unwrap_or(0.0);
-            let out = el_get_attr(scope, this, &cn)
+            let umin = parts.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let umax = parts.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let udef = parts.next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let out = el_get_attr(scope, this, cn)
                 .and_then(|v| parse_html_nonneg_uint(&v))
                 .map(|p| p.clamp(umin, umax))
                 .unwrap_or(udef);
             rv.set(v8::Number::new(scope, out).into());
         }
         _ => {
-            let v = el_get_attr(scope, this, &cn).unwrap_or_default();
+            let v = el_get_attr(scope, this, cn).unwrap_or_default();
             rv.set(v8_str(scope, &v).into());
         }
     }
 });
 
 webidl_cb!(fn cb_html_attr_set(scope, args) {
-    let Some(spec) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok())
-    else {
-        return;
-    };
-    let mode = spec
-        .get_index(scope, 0)
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    let cn = spec
-        .get_index(scope, 1)
-        .and_then(|v| v.to_string(scope))
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let raw = args.data().to_rust_string_lossy(scope);
+    let mut parts = raw.split('\x1f');
+    let mode: i32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let cn = parts.next().unwrap_or_default();
     let this = args.this();
     let v = args.get(0);
     match mode {
         2 => {
             if v.boolean_value(scope) {
-                el_set_attr(scope, this, &cn, "");
+                el_set_attr(scope, this, cn, "");
             } else {
-                el_rm_attr(scope, this, &cn);
+                el_rm_attr(scope, this, cn);
             }
         }
         4 => {
             let Some(x) = v.uint32_value(scope) else {
                 return;
             };
-            let udef = spec
-                .get_index(scope, 4)
-                .and_then(|u| u.uint32_value(scope))
+            let udef = parts
+                .nth(2)
+                .and_then(|s| s.parse::<f64>().ok())
+                .map(|f| f as u32)
                 .unwrap_or(1);
             let chosen = if x <= 2_147_483_647 { x } else { udef };
-            el_set_attr(scope, this, &cn, &chosen.to_string());
+            el_set_attr(scope, this, cn, &chosen.to_string());
         }
         1 if v.is_null() => {
-            el_set_attr(scope, this, &cn, "");
+            el_set_attr(scope, this, cn, "");
         }
         _ => {
             let Some(s_js) = v.to_string(scope) else {
                 return;
             };
             let s = s_js.to_rust_string_lossy(scope);
-            el_set_attr(scope, this, &cn, &s);
+            el_set_attr(scope, this, cn, &s);
         }
     }
 });
 
 fn install_attr_entry(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     proto: Local<'_, v8::Object>,
     entry: Local<'_, v8::Value>,
 ) {
-    let (an, spec_arr) = if entry.is_string() {
+    let (an, spec_str) = if entry.is_string() {
         let s = entry.to_rust_string_lossy(scope);
-        let arr = v8::Array::new(scope, 2);
-        let m0 = v8::Integer::new(scope, 0);
-        let cs = v8_str(scope, &s);
-        arr.set_index(scope, 0, m0.into());
-        arr.set_index(scope, 1, cs.into());
-        (s, arr)
+        let packed = format!("0\x1f{s}");
+        (s, packed)
     } else if let Ok(o) = Local::<v8::Object>::try_from(entry) {
         let Some(an_s) = get_prop(scope, o, "name").and_then(|v| v.to_string(scope)) else {
             return;
@@ -447,54 +383,50 @@ fn install_attr_entry(
             .and_then(|v| v.to_string(scope))
             .map(|s| s.to_rust_string_lossy(scope))
             .unwrap_or_else(|| an.clone());
-        let cn_v = v8_str(scope, &cn);
         if let Some(ul) =
             get_prop(scope, o, "ulong").and_then(|v| Local::<v8::Array>::try_from(v).ok())
         {
-            let arr = v8::Array::new(scope, 5);
-            let m4 = v8::Integer::new(scope, 4);
-            arr.set_index(scope, 0, m4.into());
-            arr.set_index(scope, 1, cn_v.into());
-            for k in 0..3 {
-                if let Some(uv) = ul.get_index(scope, k) {
-                    arr.set_index(scope, 2 + k, uv);
-                }
-            }
-            (an, arr)
+            let umin = ul
+                .get_index(scope, 0)
+                .and_then(|x| x.number_value(scope))
+                .unwrap_or(0.0);
+            let umax = ul
+                .get_index(scope, 1)
+                .and_then(|x| x.number_value(scope))
+                .unwrap_or(0.0);
+            let udef = ul
+                .get_index(scope, 2)
+                .and_then(|x| x.number_value(scope))
+                .unwrap_or(0.0);
+            (an, format!("4\x1f{cn}\x1f{umin}\x1f{umax}\x1f{udef}"))
         } else if let Some(kws) =
             get_prop(scope, o, "keywords").and_then(|v| Local::<v8::Array>::try_from(v).ok())
         {
-            let arr = v8::Array::new(scope, 3);
-            let m3 = v8::Integer::new(scope, 3);
-            arr.set_index(scope, 0, m3.into());
-            arr.set_index(scope, 1, cn_v.into());
-            arr.set_index(scope, 2, kws.into());
-            (an, arr)
+            let mut packed = format!("3\x1f{cn}");
+            for i in 0..kws.length() {
+                if let Some(kw) = kws.get_index(scope, i).and_then(|x| x.to_string(scope)) {
+                    packed.push('\x1f');
+                    packed.push_str(&kw.to_rust_string_lossy(scope));
+                }
+            }
+            (an, packed)
         } else if get_prop(scope, o, "boolean").is_some_and(|v| v.boolean_value(scope)) {
-            let arr = v8::Array::new(scope, 2);
-            let m2 = v8::Integer::new(scope, 2);
-            arr.set_index(scope, 0, m2.into());
-            arr.set_index(scope, 1, cn_v.into());
-            (an, arr)
+            (an, format!("2\x1f{cn}"))
         } else {
             let ne = get_prop(scope, o, "nullEmpty").is_some_and(|v| v.boolean_value(scope));
-            let arr = v8::Array::new(scope, 2);
-            let mv = v8::Integer::new(scope, if ne { 1 } else { 0 });
-            arr.set_index(scope, 0, mv.into());
-            arr.set_index(scope, 1, cn_v.into());
-            (an, arr)
+            (an, format!("{}\x1f{cn}", if ne { 1 } else { 0 }))
         }
     } else {
         return;
     };
-    let slot = alloc_patch_slot(scope, global, spec_arr.into());
+    let data_v: Local<v8::Value> = v8_str(scope, &spec_str).into();
     svg_dacc(
         scope,
         proto,
         &an,
         cb_html_attr_get,
         Some(cb_html_attr_set),
-        Some(slot),
+        Some(data_v),
     );
 }
 
@@ -509,32 +441,18 @@ pub(crate) fn html_interface_impl<'s>(
     let base_ctor = base_opt.or_else(|| {
         get_prop(scope, global, "HTMLElement").and_then(|v| Local::<v8::Function>::try_from(v).ok())
     })?;
-    let cfg = v8::Array::new(scope, 2);
-    let ns = v8_str(scope, name);
-    cfg.set_index(scope, 0, ns.into());
-    cfg.set_index(scope, 1, base_ctor.into());
-    let ctor_slot = alloc_patch_slot(scope, global, cfg.into());
-    let (ctor, proto) = build_elem_sub_ctor(
-        scope,
-        global,
-        name,
-        base_ctor,
-        cb_html_sub_ctor,
-        Some(ctor_slot),
-    )?;
+    let ns: Local<v8::Value> = v8_str(scope, name).into();
+    let (ctor, proto) =
+        build_elem_sub_ctor(scope, global, name, base_ctor, cb_html_sub_ctor, Some(ns))?;
 
-    let tags_arr = v8::Array::new(scope, tags.len() as i32);
-    for (i, &t) in tags.iter().enumerate() {
-        let ts = v8_str(scope, t);
-        tags_arr.set_index(scope, i as u32, ts.into());
-    }
-    let tags_slot = alloc_patch_slot(scope, global, tags_arr.into());
+    let tags_str = tags.join("\x1f");
+    let tags_v: Local<v8::Value> = v8_str(scope, &tags_str).into();
     if let Some(hi_fn) = make_native_fn(
         scope,
         cb_html_has_instance,
         "[Symbol.hasInstance]",
         1,
-        Some(tags_slot),
+        Some(tags_v),
     ) {
         let sym = v8::Symbol::get_has_instance(scope);
         let mut hd = PropertyDescriptor::new_from_value_writable(hi_fn.into(), false);

@@ -842,9 +842,10 @@ pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
         let itdesc_p = private(scope, "diting#ev-itdesc");
         global.set_private(scope, itdesc_p, desc.into());
     }
-    // engine-internal facade (bootstrap.js captures and deletes the global)
+    // engine-internal facade stored on v8::Private (zero globalThis slot)
     let sf = v8::Function::new_raw(scope, state as Cb).unwrap();
-    let name = s(scope, "__diting_event_state");
+    let name = s(scope, "_eventState");
     sf.set_name(name);
-    global.set(scope, name.into(), sf.into());
+    let pk = private(scope, "diting#g:event_state");
+    global.set_private(scope, pk, sf.into());
 }

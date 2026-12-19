@@ -13,7 +13,7 @@ use super::convert::{
     boolean, dom_string, double, fail, illegal_invocation, sequence, throw_dom_exception,
 };
 use super::finalize::{get_proto, obj_helpers};
-use super::finalize_window::{alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot};
+use super::finalize_window::{define_accessor, make_native_fn};
 use super::v8_util::{as_arr, as_obj, istr, priv_get_obj, priv_set, webidl_cb};
 use super::value_families::{
     build_iface, call_method, define_method_on, is_instance_of_global, object_create, require_args,
@@ -155,13 +155,17 @@ webidl_cb!(fn cb_gradient_add_stop(scope, args) {
     }
 });
 
+const PRIV_CANVAS_GP: &[u8] = b"diting#s:canvas_gp";
+const PRIV_CANVAS_PP: &[u8] = b"diting#s:canvas_pp";
+
 fn make_gradient<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    proto_slot: Local<'_, v8::Value>,
+    _proto_slot: Local<'_, v8::Value>,
     kind: &str,
     nums: &[f64],
 ) -> Option<Local<'s, v8::Value>> {
-    let proto = as_obj(read_patch_slot(scope, proto_slot)?)?;
+    let global = scope.get_current_context().global(scope);
+    let proto = priv_get_obj(scope, global, PRIV_CANVAS_GP)?;
     let g = object_create(scope, proto)?;
     let st = v8::Object::new(scope);
     let kk = istr(scope, b"kind");
@@ -345,7 +349,8 @@ webidl_cb!(fn cb_ctx_create_pattern(scope, args, mut rv) {
         }
     }
 
-    let Some(proto) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
+    let global = scope.get_current_context().global(scope);
+    let Some(proto) = priv_get_obj(scope, global, PRIV_CANVAS_PP) else {
         return;
     };
     let Some(p) = object_create(scope, proto) else {
@@ -977,14 +982,14 @@ pub fn install_canvas_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
             define_method_on(scope, gp, "addColorStop", 2, cb_gradient_add_stop, None);
             seal_iface(scope, ctor_obj, gp);
 
-            let pslot = alloc_patch_slot(scope, global, gp.into());
+            priv_set(scope, global, PRIV_CANVAS_GP, gp.into());
             define_method_on(
                 scope,
                 ctx_proto,
                 "createLinearGradient",
                 4,
                 cb_ctx_linear_grad,
-                Some(pslot),
+                None,
             );
             define_method_on(
                 scope,
@@ -992,7 +997,7 @@ pub fn install_canvas_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
                 "createRadialGradient",
                 6,
                 cb_ctx_radial_grad,
-                Some(pslot),
+                None,
             );
             define_method_on(
                 scope,
@@ -1000,7 +1005,7 @@ pub fn install_canvas_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
                 "createConicGradient",
                 3,
                 cb_ctx_conic_grad,
-                Some(pslot),
+                None,
             );
         }
     }
@@ -1019,14 +1024,14 @@ pub fn install_canvas_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
             define_method_on(scope, pp, "setTransform", 0, cb_pattern_set_transform, None);
             seal_iface(scope, ctor_obj, pp);
 
-            let mk_slot = alloc_patch_slot(scope, global, pp.into());
+            priv_set(scope, global, PRIV_CANVAS_PP, pp.into());
             define_method_on(
                 scope,
                 ctx_proto,
                 "createPattern",
                 2,
                 cb_ctx_create_pattern,
-                Some(mk_slot),
+                None,
             );
         }
     }

@@ -9,12 +9,12 @@ use v8::{self, Local};
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::mk_fn;
-use super::finalize_window::{make_native_fn, RawCb};
+use super::finalize_window::RawCb;
 use super::tail_dom_canvas::alloc_patch_slot;
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_fp_seed_get, cb_fp_seed_set, cb_fp_cache_get, cb_fp_cache_set, cb_fp_rand,
-    cb_fp_platform, cb_get_fp, cb_fp, cb_diting_init, cb_gopn_wrap, cb_keys_wrap, cb_gopds_wrap,
+    cb_fp_platform, cb_get_fp, cb_fp, cb_gopn_wrap, cb_keys_wrap, cb_gopds_wrap,
 );
 
 // =========================================================================
@@ -264,7 +264,7 @@ fn fp_platform_str(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> &'static str {
-    let ua = get_prop(scope, global, "__diting_ua")
+    let ua = crate::webidl::v8_util::priv_get(scope, global, b"diting#g:ua")
         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
@@ -278,9 +278,9 @@ fn fp_platform_str(
 }
 
 use super::v8_util::{
-    as_arr, as_obj, idx_fn, idx_obj, idx_set, prop_arr, prop_bool, prop_fn, prop_obj, prop_set,
-    prop_str_lossy, read_slot_arr as fp_state_arr, set_prop_bool, set_prop_f64, set_prop_i32,
-    set_prop_str, webidl_cb,
+    as_arr, as_obj, idx_fn, idx_obj, idx_set, prop_fn, prop_obj, prop_str_lossy,
+    read_slot_arr as fp_state_arr, set_prop_bool, set_prop_f64, set_prop_i32, set_prop_str,
+    webidl_cb,
 };
 
 fn read_seed(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>, slot: i32) -> i32 {
@@ -493,7 +493,7 @@ fn def_hidden_live_acc(
             &[global.into(), k.into(), desc.into()],
         );
     }
-    if let Some(hl) = prop_arr(scope, global, "__diting_hide_list") {
+    if let Some(hl) = crate::webidl::v8_util::priv_get_arr(scope, global, b"diting#g:hide_list") {
         let len = hl.length();
         hl.set_index(scope, len, k.into());
     }
@@ -559,7 +559,9 @@ fn is_internal_name_str(
         Some(hs) => hs,
         None => {
             let hs = v8::Set::new(scope);
-            if let Some(list) = prop_arr(scope, global, "__diting_hide_list") {
+            if let Some(list) =
+                crate::webidl::v8_util::priv_get_arr(scope, global, b"diting#g:hide_list")
+            {
                 let len = list.length();
                 for i in 0..len {
                     if let Some(item) = list.get_index(scope, i) {
@@ -712,7 +714,7 @@ fn hide_internal_on_instance<'s>(
     global: Local<'_, v8::Object>,
     arr: Local<'s, v8::Array>,
 ) -> Local<'s, v8::Array> {
-    let int_set = prop_set(scope, global, "__diting_internal_names");
+    let int_set = crate::webidl::v8_util::priv_get_set(scope, global, b"diting#g:internal_names");
     if int_set.is_none() {
         return arr;
     }
@@ -893,7 +895,7 @@ webidl_cb!(fn cb_gopds_wrap(scope, args, mut rv) {
                     }
                 }
             } else if is_inst {
-                let int_set = prop_set(scope, global, "__diting_internal_names");
+                let int_set = crate::webidl::v8_util::priv_get_set(scope, global, b"diting#g:internal_names");
                 let acc_privs = crate::webidl::v8_util::priv_get_set(scope, global, b"diting#g:accPrivs");
                 for i in 0..nlen {
                     if let Some(k) = all_names.get_index(scope, i) {
@@ -998,15 +1000,13 @@ fn ensure_hidden_runtime_obj_store(
         })
         .unwrap_or_else(|| v8::Object::new(scope).into());
     set_or_install_hidden(scope, global, "__diting_objects", null_obj);
-    let zero: Local<v8::Value> = v8::Integer::new(scope, 0).into();
-    set_or_install_hidden(scope, global, "__diting_oid", zero);
     let null_v: Local<v8::Value> = v8::null(scope).into();
     set_or_install_hidden(scope, global, "__virtualUrl", null_v);
 }
 
 fn hide_global_hide_list(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     if let (Some(list), Some(oc)) = (
-        prop_arr(scope, global, "__diting_hide_list"),
+        crate::webidl::v8_util::priv_get_arr(scope, global, b"diting#g:hide_list"),
         prop_obj(scope, global, "Object"),
     ) {
         let desc = v8::Object::new(scope);
@@ -1033,7 +1033,7 @@ fn delete_global_props(
 }
 
 fn install_enum_boundary_patch(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    if prop_bool(scope, global, "__diting_gopn_patched") {
+    if crate::webidl::v8_util::priv_get_bool(scope, global, b"diting#g:gopn_patched") {
         return;
     }
     let (Some(oc), Some(refl)) = (
@@ -1094,7 +1094,7 @@ fn install_enum_boundary_patch(scope: &mut v8::PinScope<'_, '_>, global: Local<'
     }
 
     let hide_set = v8::Set::new(scope);
-    if let Some(list) = prop_arr(scope, global, "__diting_hide_list") {
+    if let Some(list) = crate::webidl::v8_util::priv_get_arr(scope, global, b"diting#g:hide_list") {
         for i in 0..list.length() {
             if let Some(item) = list.get_index(scope, i) {
                 let _ = hide_set.add(scope, item);
@@ -1137,7 +1137,7 @@ fn install_enum_boundary_patch(scope: &mut v8::PinScope<'_, '_>, global: Local<'
         slot,
     );
     let tv = v8::Boolean::new(scope, true);
-    set_or_install_hidden(scope, global, "__diting_gopn_patched", tv.into());
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:gopn_patched", tv.into());
 }
 
 fn freeze_window_unforgeables(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
@@ -1204,7 +1204,25 @@ pub fn bake_diting_init_static(scope: &mut v8::PinScope<'_, '_>, global: Local<'
         let _ = crate::webidl::v8_util::priv_call(tc, global, key, &[]);
     }
     hide_global_hide_list(scope, global);
-    delete_global_props(scope, global, &["Deno", "__bootstrap"]);
+    delete_global_props(
+        scope,
+        global,
+        &[
+            "Deno",
+            "__bootstrap",
+            // diting_runtime test/setup helpers not needed on browser/worker globals
+            // after snapshot build has registered rejection handlers.
+            "__diting_defer",
+            "__diting_lastResolved",
+            "__diting_lastRejected",
+            "__diting_op_sleep",
+            "__diting_setNextId",
+            "__diting_spawn",
+            "__diting_tableCounts",
+            "__diting_set_unhandled_rejection_handler",
+            "__diting_set_handled_rejection_handler",
+        ],
+    );
 
     {
         let fv = v8::Boolean::new(scope, false);
@@ -1222,7 +1240,8 @@ pub fn run_diting_init(
     global: Local<'_, v8::Object>,
     freeze_unforgeables: bool,
 ) {
-    let already_baked = prop_bool(scope, global, "__diting_gopn_patched");
+    let already_baked =
+        crate::webidl::v8_util::priv_get_bool(scope, global, b"diting#g:gopn_patched");
 
     // 1. Re-seed fingerprint and clear cache
     let now = js_date_now(scope, global);
@@ -1354,17 +1373,4 @@ pub fn run_diting_init(
     } else if freeze_unforgeables {
         freeze_window_unforgeables(scope, global);
     }
-
-    let init_k = v8_str(scope, "__diting_init");
-    global.delete(scope, init_k.into());
-}
-
-webidl_cb!(fn cb_diting_init(scope, global, args) {
-    let freeze = args.length() == 0 || !args.get(0).is_false();
-    run_diting_init(scope, global, freeze);
-});
-
-pub fn install_diting_init(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let f = make_native_fn(scope, cb_diting_init, "", 0, None).unwrap();
-    set_prop(scope, global, "__diting_init", f.into());
 }

@@ -31,8 +31,7 @@ pub fn install_internal_names(
         let s = v8::String::new(scope, n).unwrap();
         let _ = set.add(scope, s.into());
     }
-    let k = istr(scope, b"__diting_internal_names");
-    let _ = global.define_own_property(scope, k.into(), set.into(), PropertyAttribute::DONT_ENUM);
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:internal_names", set.into());
 }
 
 /// Replaces `hide_priv.js`: installs hidden-slot prototype accessors for engine `_x` fields.

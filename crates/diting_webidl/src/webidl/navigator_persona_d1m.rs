@@ -314,7 +314,7 @@ webidl_cb!(fn cb_store_dynamic_get(scope, args, mut rv) {
             }
         }
         4 => {
-            if let Some(ua) = get_prop(scope, global, "__diting_ua") {
+            if let Some(ua) = super::v8_util::priv_get(scope, global, b"diting#g:ua") {
                 if ua.boolean_value(scope) {
                     rv.set(ua);
                     return;
@@ -965,11 +965,11 @@ pub fn install_navigator_persona(scope: &mut v8::PinScope<'_, '_>, global: Local
         &[global.into(), sym_tag.into(), win_tag.into()],
     );
 
-    // globalThis.navigator singleton + __diting_navSet
+    // globalThis.navigator singleton + private navSet
     let nav_inst = v8::Object::with_prototype_and_properties(scope, nav_proto.into(), &[], &[]);
     set_prop(scope, global, "navigator", nav_inst.into());
-    let nav_set_fn = mk_fn(scope, cb_nav_set, "__diting_navSet", 2, slot);
-    set_prop(scope, global, "__diting_navSet", nav_set_fn.into());
+    let nav_set_fn = mk_fn(scope, cb_nav_set, "navSet", 2, slot);
+    crate::webidl::v8_util::priv_set(scope, global, b"diting#g:navSet", nav_set_fn.into());
 
     // Exact Chrome 157 prototype key order via __ditingReorderProto
     let order_arr = v8::Array::new(scope, NAV_PROTO_ORDER.len() as i32);

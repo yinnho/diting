@@ -317,9 +317,12 @@ webidl_cb!(pub(super) fn cb_worker_proto_get(scope, args, mut rv) {
         if let Some(&prop) = WNAV_PROPS.get(op as usize) {
             if prop == "language" || prop == "languages" {
                 let global = scope.get_current_context().global(scope);
-                let live_raw = get_prop(scope, global, "__diting_locale")
+                let live_raw = crate::webidl::v8_util::priv_get(scope, global, b"diting#g:locale")
                     .filter(|v| v.is_string())
-                    .or_else(|| get_prop(scope, global, "__diting_lang").filter(|v| v.is_string()))
+                    .or_else(|| {
+                        crate::webidl::v8_util::priv_get(scope, global, b"diting#g:lang")
+                            .filter(|v| v.is_string())
+                    })
                     .map(|v| v.to_rust_string_lossy(scope))
                     .filter(|s| !s.trim().is_empty());
                 if let Some(raw) = live_raw {

@@ -13,8 +13,7 @@ use super::timer_wheel_d1n::{
 };
 use super::v8_util::{
     as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_f64, idx_fn, idx_i32, idx_obj, idx_set,
-    idx_str_lossy, prop_arr, prop_bool, prop_f64, prop_fn, prop_obj, set_prop_bool, set_prop_f64,
-    webidl_cb,
+    idx_str_lossy, prop_bool, prop_f64, prop_fn, prop_obj, set_prop_bool, set_prop_f64, webidl_cb,
 };
 use super::value_families::call_method;
 use v8::Local;
@@ -973,7 +972,9 @@ fn install_hidden_live_acc(
         desc.set_enumerable(false);
         desc.set_configurable(true);
         let _ = global.define_property(scope, ks.into(), &desc);
-        if let Some(hide) = prop_arr(scope, global, "__diting_hide_list") {
+        if let Some(hide) =
+            crate::webidl::v8_util::priv_get_arr(scope, global, b"diting#g:hide_list")
+        {
             let idx = hide.length();
             hide.set_index(scope, idx, ks.into());
         }
@@ -1051,20 +1052,28 @@ pub fn install_timer_belt(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
         st.set_index(scope, ST_NOOP, nf.into());
     }
 
-    // Public/internal globals
-    for (name, len, op) in [
-        ("__diting_set_background", 1, 3),
-        ("__diting_mt_recover_termination", 0, 7),
-        ("__diting_mt_stalled", 0, 8),
-        ("__diting_wheel_stalled", 0, 9),
-        ("__diting_fetch_stalled", 0, 10),
-        ("__diting_mt_dump", 0, 11),
-        ("__MT_STATE", 0, 12),
+    // Internal private realm hooks (no globalThis.__diting_* pollution)
+    for (priv_k, name, len, op) in [
+        (&b"diting#g:set_background"[..], "set_background", 1, 3),
+        (
+            &b"diting#g:mt_recover_termination"[..],
+            "mt_recover_termination",
+            0,
+            7,
+        ),
+        (&b"diting#g:mt_stalled"[..], "mt_stalled", 0, 8),
+        (&b"diting#g:wheel_stalled"[..], "wheel_stalled", 0, 9),
+        (&b"diting#g:fetch_stalled"[..], "fetch_stalled", 0, 10),
+        (&b"diting#g:mt_dump"[..], "mt_dump", 0, 11),
     ] {
         let os = mk_slot_op(scope, global, slot_v, op);
         if let Some(f) = make_native_fn(scope, cb_tb_global_fn, name, len, Some(os)) {
-            set_prop(scope, global, name, f.into());
+            crate::webidl::v8_util::priv_set(scope, global, priv_k, f.into());
         }
+    }
+    let mt_os = mk_slot_op(scope, global, slot_v, 12);
+    if let Some(f) = make_native_fn(scope, cb_tb_global_fn, "__MT_STATE", 0, Some(mt_os)) {
+        set_prop(scope, global, "__MT_STATE", f.into());
     }
 
     // setTimeout / clearTimeout / setInterval / clearInterval

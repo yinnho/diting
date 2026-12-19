@@ -127,6 +127,10 @@ fn match_media_agrees_with_published_viewport() {
 #[test]
 fn matchmedia_live_objects_fire_change_on_viewport_flip() {
     let mut rt = setup_runtime("<html><body></body></html>");
+    super::common::expose_priv_hooks(
+        &mut rt,
+        &[("__diting_setViewport", b"diting#g:setViewport")],
+    );
     let out = rt.evaluate(r#"
             var hits = [];
             var wide = matchMedia('(min-width: 800px)');
@@ -167,6 +171,10 @@ fn orientation_feature_hangs_a_square_viewport_portrait() {
              @media not all and (orientation: portrait) { #u { color: rgb(0, 128, 0); } }\
              </style></head><body><i id='t'></i><i id='u'></i></body></html>",
     );
+    super::common::expose_priv_hooks(
+        &mut rt,
+        &[("__diting_setViewport", b"diting#g:setViewport")],
+    );
     for (width, height, portrait) in [
         (500, 900, true),
         (900, 500, false),
@@ -205,6 +213,10 @@ fn orientation_feature_hangs_a_square_viewport_portrait() {
 #[test]
 fn matchmedia_override_flip_reaches_legacy_listeners() {
     let mut rt = setup_runtime("<html><body></body></html>");
+    super::common::expose_priv_hooks(
+        &mut rt,
+        &[("__diting_setViewport", b"diting#g:setViewport")],
+    );
     let out = rt
         .evaluate(
             r#"
@@ -236,6 +248,10 @@ fn media_emulation_flips_matchmedia_and_cascade() {
              @media (prefers-color-scheme: dark) { #t { color: rgb(0, 0, 255); } }\
              @media (prefers-reduced-motion: reduce) { #m { display: none; } }\
              </style></head><body><div id='t'>x</div><div id='m'>y</div></body></html>",
+    );
+    super::common::expose_priv_hooks(
+        &mut rt,
+        &[("__diting_setMediaFeatures", b"diting#g:setMediaFeatures")],
     );
     assert_eq!(
         rt.evaluate("getComputedStyle(document.getElementById('t')).color")
@@ -917,6 +933,7 @@ async fn navigator_interface_object_face() {
 #[tokio::test(flavor = "current_thread")]
 async fn navigator_screen_own_props_hoisted_to_prototype() {
     let mut rt = setup_runtime("<html><body></body></html>");
+    super::common::expose_priv_hooks(&mut rt, &[("__diting_navSet", b"diting#g:navSet")]);
     let result = rt
             .call_function_on_remote(
                 r#"async () => {
@@ -994,6 +1011,10 @@ async fn navigator_screen_own_props_hoisted_to_prototype() {
 #[tokio::test(flavor = "current_thread")]
 async fn window_size_props_ignore_page_writes() {
     let mut rt = setup_runtime("<html><body></body></html>");
+    super::common::expose_priv_hooks(
+        &mut rt,
+        &[("__diting_setViewport", b"diting#g:setViewport")],
+    );
     let result = rt
         .call_function_on_remote(
             r#"async () => {

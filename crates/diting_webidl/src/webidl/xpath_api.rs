@@ -4,10 +4,9 @@
 
 use super::convert::{dom_string, fail, illegal_invocation, new_dom_exception, unsigned_long};
 use super::finalize::obj_helpers;
-use super::finalize_window::{alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot};
+use super::finalize_window::{define_accessor, make_native_fn};
 use super::v8_util::{
-    as_arr, as_obj, idx_arr, idx_i32, istr, priv_get_obj, priv_get_val, priv_get_val_obj, priv_set,
-    webidl_cb,
+    as_arr, as_obj, istr, priv_get_obj, priv_get_val, priv_get_val_obj, priv_set, webidl_cb,
 };
 
 pub(super) const PRIV_XPATH_RES: &[u8] = b"diting#xpath_res";
@@ -202,15 +201,19 @@ webidl_cb!(fn cb_xpath_eval_ctor(scope, args) {
     priv_set(scope, args.this(), PRIV_XPATH_EVAL, tv);
 });
 
+const PRIV_XPATH_CTX: &[u8] = b"diting#s:xpath_ctx";
+
+fn xpath_ctx<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<Local<'s, v8::Array>> {
+    let global = scope.get_current_context().global(scope);
+    super::v8_util::priv_get_arr(scope, global, PRIV_XPATH_CTX)
+}
+
 webidl_cb!(
     /// XPathResult getters: 0=resultType, 1=numberValue, 2=stringValue,
     /// 3=booleanValue, 4=singleNodeValue, 5=invalidIteratorState, 6=snapshotLength.
     fn cb_xpath_res_getter(scope, args, mut rv) {
-        let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-            return;
-        };
-        let tag = idx_i32(scope, pair, 0).unwrap_or(-1);
-        let Some(ctx) = idx_arr(scope, pair, 1) else {
+        let tag = args.data().int32_value(scope).unwrap_or(-1);
+        let Some(ctx) = xpath_ctx(scope) else {
             return;
         };
         let Some(s) = rslot(scope, ctx, args.this().into()) else {
@@ -292,7 +295,7 @@ webidl_cb!(
 );
 
 webidl_cb!(fn cb_xpath_res_iterate_next(scope, args, mut rv) {
-    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(ctx) = xpath_ctx(scope) else {
         return;
     };
     let Some(s) = rslot(scope, ctx, args.this().into()) else {
@@ -352,7 +355,7 @@ webidl_cb!(fn cb_xpath_res_iterate_next(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_xpath_res_snapshot_item(scope, args, mut rv) {
-    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(ctx) = xpath_ctx(scope) else {
         return;
     };
     let Some(s) = rslot(scope, ctx, args.this().into()) else {
@@ -388,7 +391,7 @@ webidl_cb!(fn cb_xpath_res_snapshot_item(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_xpath_expr_evaluate(scope, args, mut rv) {
-    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let Some(ctx) = xpath_ctx(scope) else {
         return;
     };
     let Some(s) = priv_get_obj(scope, args.this(), PRIV_XPATH_EXPR) else {
@@ -432,11 +435,8 @@ webidl_cb!(fn cb_xpath_expr_evaluate(scope, args, mut rv) {
 webidl_cb!(
     /// Document.prototype.{createExpression(0), createNSResolver(1), evaluate(2)}.
     fn cb_doc_xpath_method(scope, args, mut rv) {
-        let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-            return;
-        };
-        let tag = idx_i32(scope, pair, 0).unwrap_or(-1);
-        let Some(ctx) = idx_arr(scope, pair, 1) else {
+        let tag = args.data().int32_value(scope).unwrap_or(-1);
+        let Some(ctx) = xpath_ctx(scope) else {
             return;
         };
         let global = scope.get_current_context().global(scope);
@@ -473,11 +473,8 @@ webidl_cb!(
 webidl_cb!(
     /// XPathEvaluator.prototype.{createExpression(0), createNSResolver(1), evaluate(2)}.
     fn cb_eval_method(scope, args, mut rv) {
-        let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-            return;
-        };
-        let tag = idx_i32(scope, pair, 0).unwrap_or(-1);
-        let Some(ctx) = idx_arr(scope, pair, 1) else {
+        let tag = args.data().int32_value(scope).unwrap_or(-1);
+        let Some(ctx) = xpath_ctx(scope) else {
             return;
         };
         let (pre, req) = match tag {
@@ -562,7 +559,7 @@ pub fn install_xpath_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
     ctx.set_index(scope, 4, rp.into());
     ctx.set_index(scope, 5, xep.into());
     ctx.set_index(scope, 6, noop.into());
-    let ctx_slot = alloc_patch_slot(scope, global, ctx.into());
+    super::v8_util::priv_set(scope, global, PRIV_XPATH_CTX, ctx.into());
 
     for &(name, tag) in &[
         ("resultType", 0),
@@ -573,16 +570,13 @@ pub fn install_xpath_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
         ("invalidIteratorState", 5),
         ("snapshotLength", 6),
     ] {
-        let pair = v8::Array::new(scope, 2);
-        pair.set_index(scope, 0, v8::Integer::new(scope, tag).into());
-        pair.set_index(scope, 1, ctx.into());
-        let pslot = alloc_patch_slot(scope, global, pair.into());
+        let tv: Local<v8::Value> = v8::Integer::new(scope, tag).into();
         if let Some(g) = make_native_fn(
             scope,
             cb_xpath_res_getter,
             &format!("get {name}"),
             0,
-            Some(pslot),
+            Some(tv),
         ) {
             let k: Local<Name> = v8::String::new(scope, name).unwrap().into();
             define_accessor(scope, &h, rp, k, Some(g), None, true, true);
@@ -604,42 +598,23 @@ pub fn install_xpath_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
             PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_DELETE,
         );
     }
-    define_method_on(
-        scope,
-        rp,
-        "iterateNext",
-        0,
-        cb_xpath_res_iterate_next,
-        Some(ctx_slot),
-    );
+    define_method_on(scope, rp, "iterateNext", 0, cb_xpath_res_iterate_next, None);
     define_method_on(
         scope,
         rp,
         "snapshotItem",
         1,
         cb_xpath_res_snapshot_item,
-        Some(ctx_slot),
+        None,
     );
     seal_iface(scope, xr_ctor, rp);
 
-    define_method_on(
-        scope,
-        xep,
-        "evaluate",
-        1,
-        cb_xpath_expr_evaluate,
-        Some(ctx_slot),
-    );
+    define_method_on(scope, xep, "evaluate", 1, cb_xpath_expr_evaluate, None);
     seal_iface(scope, xe_ctor, xep);
 
-    let Some((ev_ctor, evp)) = build_iface(
-        scope,
-        global,
-        "XPathEvaluator",
-        0,
-        cb_xpath_eval_ctor,
-        Some(ctx_slot),
-    ) else {
+    let Some((ev_ctor, evp)) =
+        build_iface(scope, global, "XPathEvaluator", 0, cb_xpath_eval_ctor, None)
+    else {
         return;
     };
     let methods: &[(&str, i32, i32)] = &[
@@ -648,11 +623,8 @@ pub fn install_xpath_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
         ("evaluate", 2, 2),
     ];
     for &(name, len, tag) in methods {
-        let pair = v8::Array::new(scope, 2);
-        pair.set_index(scope, 0, v8::Integer::new(scope, tag).into());
-        pair.set_index(scope, 1, ctx.into());
-        let pslot = alloc_patch_slot(scope, global, pair.into());
-        define_method_on(scope, evp, name, len, cb_eval_method, Some(pslot));
+        let tv: Local<v8::Value> = v8::Integer::new(scope, tag).into();
+        define_method_on(scope, evp, name, len, cb_eval_method, Some(tv));
     }
     seal_iface(scope, ev_ctor, evp);
 
@@ -665,11 +637,8 @@ pub fn install_xpath_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
         .and_then(as_obj)
     {
         for &(name, len, tag) in methods {
-            let pair = v8::Array::new(scope, 2);
-            pair.set_index(scope, 0, v8::Integer::new(scope, tag).into());
-            pair.set_index(scope, 1, ctx.into());
-            let pslot = alloc_patch_slot(scope, global, pair.into());
-            define_method_on(scope, dp, name, len, cb_doc_xpath_method, Some(pslot));
+            let tv: Local<v8::Value> = v8::Integer::new(scope, tag).into();
+            define_method_on(scope, dp, name, len, cb_doc_xpath_method, Some(tv));
         }
     }
 }

@@ -423,10 +423,10 @@ pub(super) fn attach_frame_to<'s>(
     if call_method(scope, f, "hasAttribute", &[sd_k.into()]).is_some_and(|v| v.boolean_value(scope))
     {
         let u = v8_str(scope, "about:srcdoc");
-        let _ = call_global(
+        let _ = crate::webidl::v8_util::priv_call(
             scope,
             global,
-            "__diting_loadIframeSrc",
+            b"diting#g:loadIframeSrc",
             &[f.into(), u.into()],
         );
         return;
@@ -438,10 +438,10 @@ pub(super) fn attach_frame_to<'s>(
     if let Some(src_s) = s.filter(|s| s != "about:blank") {
         if frame_load_allowed(scope, global, f, &src_s) {
             let sv = v8_str(scope, &src_s);
-            let _ = call_global(
+            let _ = crate::webidl::v8_util::priv_call(
                 scope,
                 global,
-                "__diting_loadIframeSrc",
+                b"diting#g:loadIframeSrc",
                 &[f.into(), sv.into()],
             );
         }
@@ -901,10 +901,7 @@ fn eval_iframe_mq(
     if s.is_empty() {
         return true;
     }
-    let cur_media = get_prop(scope, global, "__diting_emulatedMedia")
-        .filter(|v| v.boolean_value(scope))
-        .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
-        .unwrap_or_else(|| "screen".to_string());
+    let cur_media = "screen";
     s.split(',').any(|clause| {
         let mut c = clause.trim();
         if c.is_empty() {

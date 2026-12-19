@@ -130,37 +130,31 @@ pub(crate) struct ParentEnvSnapshot {
     pub locale: Option<String>,
 }
 
-fn build_env_override_script(
+fn apply_env_overrides(
+    vm: &mut Vm,
     navigator_lang: Option<&str>,
     timezone: Option<&str>,
     locale: Option<&str>,
-) -> String {
-    let mut js = String::new();
-    match navigator_lang.filter(|s| !s.is_empty()) {
-        Some(l) => {
-            if let Ok(lit) = serde_json::to_string(l) {
-                js.push_str(&format!("globalThis.__diting_lang = {lit};"));
+) {
+    vm.with_scope(|scope| {
+        let g = scope.get_current_context().global(scope);
+        for (key, val) in [
+            (&b"diting#g:lang"[..], navigator_lang),
+            (&b"diting#g:tz"[..], timezone),
+            (&b"diting#g:locale"[..], locale),
+        ] {
+            match val.filter(|s| !s.is_empty()) {
+                Some(s) => {
+                    if let Some(v) = v8::String::new(scope, s) {
+                        diting_webidl::global_priv_set(scope, g, key, v.into());
+                    }
+                }
+                None => {
+                    diting_webidl::global_priv_delete(scope, g, key);
+                }
             }
         }
-        None => js.push_str("delete globalThis.__diting_lang;"),
-    }
-    match timezone.filter(|s| !s.is_empty()) {
-        Some(tz) => {
-            if let Ok(lit) = serde_json::to_string(tz) {
-                js.push_str(&format!("globalThis.__diting_tz = {lit};"));
-            }
-        }
-        None => js.push_str("delete globalThis.__diting_tz;"),
-    }
-    match locale.filter(|s| !s.is_empty()) {
-        Some(loc) => {
-            if let Ok(lit) = serde_json::to_string(loc) {
-                js.push_str(&format!("globalThis.__diting_locale = {lit};"));
-            }
-        }
-        None => js.push_str("delete globalThis.__diting_locale;"),
-    }
-    js
+    });
 }
 
 fn start_worker_v8_profiler(vm: &mut SerializedDropRuntime) -> bool {
@@ -1081,12 +1075,12 @@ fn run_dedicated_worker_thread(
             });
         }
         if env.navigator_lang.is_some() || env.timezone.is_some() || env.locale.is_some() {
-            let env_js = build_env_override_script(
+            apply_env_overrides(
+                &mut vm,
                 env.navigator_lang.as_deref(),
                 env.timezone.as_deref(),
                 env.locale.as_deref(),
             );
-            let _ = vm.execute_script("<worker-env>", &env_js);
         }
 
         let _heap_guard = install_worker_heap_guard(&mut vm, isolate_handle.clone());
@@ -1346,12 +1340,12 @@ fn run_dedicated_worker_thread(
                         timezone,
                         locale,
                     } => {
-                        let env_js = build_env_override_script(
+                        apply_env_overrides(
+                            &mut runtime,
                             navigator_lang.as_deref(),
                             timezone.as_deref(),
                             locale.as_deref(),
                         );
-                        let _ = runtime.execute_script("<worker-env>", &env_js);
                     }
                     WorkerInboundCmd::SetCpuProfiler {
                         active,

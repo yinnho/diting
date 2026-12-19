@@ -50,7 +50,7 @@ mod tests {
                     // 5. Phase B3b native window/ladder/slot passes
                     out.winSelf = window === self && top === window && frames === window && frameElement === null;
                     out.coi = crossOriginIsolated;
-                    out.internalCount = globalThis.__diting_internal_names ? globalThis.__diting_internal_names.size : -1;
+                    out.internalHidden = globalThis.__diting_internal_names === undefined;
                     const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
                     rect.setAttribute('class', 'a');
                     rect.attributeStyleMap.set('opacity', '0.5');
@@ -76,6 +76,18 @@ mod tests {
             .expect("eval runs");
         assert_eq!(v["winSelf"], true);
         assert_eq!(v["coi"], false);
+        assert_eq!(v["internalHidden"], true);
+        let internal_count = rt.runtime.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            diting_webidl::global_priv_get(scope, g, b"diting#g:internal_names")
+                .and_then(|val| v8::Local::<v8::Set>::try_from(val).ok())
+                .map(|s| s.size())
+                .unwrap_or(0)
+        });
+        assert!(
+            internal_count > 0,
+            "private internal_names set must be populated"
+        );
         assert_eq!(v["rectOwnKeys"], serde_json::json!([]));
         assert_eq!(v["directReflect"], "report.pdf");
         assert_eq!(v["svgReflectErr"], "Illegal invocation");

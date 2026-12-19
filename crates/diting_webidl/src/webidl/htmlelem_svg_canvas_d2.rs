@@ -8,7 +8,6 @@
 use v8::Local;
 
 use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
-use super::finalize_window::{alloc_patch_slot, read_patch_slot};
 use super::htmlelem_core_d2::{
     build_elem_sub_ctor, cb_elem_sheet_get, def_own_hidden, new_target_name,
 };
@@ -64,8 +63,7 @@ fn mint_svg_sub<'s>(
     name: &str,
     base_ctor: Local<'_, v8::Function>,
 ) -> Option<(Local<'s, v8::Function>, Local<'s, v8::Object>)> {
-    let slot = alloc_patch_slot(scope, global, base_ctor.into());
-    let (c, p) = build_elem_sub_ctor(scope, global, name, base_ctor, cb_svg_pass_ctor, Some(slot))?;
+    let (c, p) = build_elem_sub_ctor(scope, global, name, base_ctor, cb_svg_pass_ctor, None)?;
     set_prop(scope, global, name, c.into());
     Some((c, p))
 }
@@ -153,8 +151,9 @@ webidl_cb!(fn cb_svg_geom_pt_at_len(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_svg_str_refl_get(scope, args, mut rv) {
-    let attr = read_patch_slot(scope, args.data())
-        .and_then(|v| v.to_string(scope))
+    let attr = args
+        .data()
+        .to_string(scope)
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default();
     let val = el_get_attr(scope, args.this(), &attr).unwrap_or_default();
@@ -162,9 +161,10 @@ webidl_cb!(fn cb_svg_str_refl_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_svg_str_refl_set(scope, args) {
-    let Some(ak) = read_patch_slot(scope, args.data()) else {
+    let ak = args.data();
+    if !ak.is_string() {
         return;
-    };
+    }
     let _ = call_method(scope, args.this(), "setAttribute", &[ak, args.get(0)]);
 });
 
@@ -529,18 +529,9 @@ pub(crate) fn install_svg_and_canvas(
         let _ = m.set(scope, tk.into(), svg_svg_ctor.into());
     }
 
-    let href_slot = {
-        let s = v8_str(scope, "href");
-        alloc_patch_slot(scope, global, s.into())
-    };
-    let type_slot = {
-        let s = v8_str(scope, "type");
-        alloc_patch_slot(scope, global, s.into())
-    };
-    let rel_slot = {
-        let s = v8_str(scope, "rel");
-        alloc_patch_slot(scope, global, s.into())
-    };
+    let href_slot: Local<v8::Value> = v8_str(scope, "href").into();
+    let type_slot: Local<v8::Value> = v8_str(scope, "type").into();
+    let rel_slot: Local<v8::Value> = v8_str(scope, "rel").into();
 
     if let Some((_, p)) = svg_proto(scope, global, "SVGAElement") {
         svg_dacc(

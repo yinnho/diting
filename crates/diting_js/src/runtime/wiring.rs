@@ -482,17 +482,14 @@ impl JsRuntime {
         self.worker_supervisor.broadcast_env_overrides();
         self.runtime.with_scope(|scope| {
             let g = scope.get_current_context().global(scope);
-            let Some(k) = v8::String::new(scope, "__diting_tz") else {
-                return;
-            };
             match clean {
                 Some(tz) => {
                     if let Some(v) = v8::String::new(scope, tz) {
-                        let _ = g.set(scope, k.into(), v.into());
+                        diting_webidl::global_priv_set(scope, g, b"diting#g:tz", v.into());
                     }
                 }
                 None => {
-                    let _ = g.delete(scope, k.into());
+                    diting_webidl::global_priv_delete(scope, g, b"diting#g:tz");
                 }
             }
         });
@@ -505,17 +502,14 @@ impl JsRuntime {
         self.worker_supervisor.broadcast_env_overrides();
         self.runtime.with_scope(|scope| {
             let g = scope.get_current_context().global(scope);
-            let Some(k) = v8::String::new(scope, "__diting_locale") else {
-                return;
-            };
             match clean {
                 Some(locale) => {
                     if let Some(v) = v8::String::new(scope, locale) {
-                        let _ = g.set(scope, k.into(), v.into());
+                        diting_webidl::global_priv_set(scope, g, b"diting#g:locale", v.into());
                     }
                 }
                 None => {
-                    let _ = g.delete(scope, k.into());
+                    diting_webidl::global_priv_delete(scope, g, b"diting#g:locale");
                 }
             }
         });
@@ -548,6 +542,18 @@ impl JsRuntime {
     /// Invoke a zero-arg global helper if present and callable (zero JS compile).
     pub fn call_global_void(&mut self, fn_name: &str) {
         self.runtime.call_global_void(fn_name);
+    }
+
+    /// Sync CSS `:target` state via the private realm hook (no `globalThis` slot).
+    pub fn sync_css_target(&mut self) {
+        self.runtime.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let global = tc.get_current_context().global(tc);
+            let _ = diting_webidl::global_priv_call(tc, global, b"diting#g:syncCssTarget", &[]);
+            if tc.has_caught() {
+                tc.reset();
+            }
+        });
     }
 
     /// Set an `i32` property on `globalThis` without compiling JS.
@@ -587,22 +593,21 @@ impl JsRuntime {
         });
     }
 
-    /// Apply emulated media features natively (`__diting_setMediaFeatures`).
+    /// Apply emulated media features natively (`diting#g:setMediaFeatures`).
     pub fn set_media_features(&mut self, features_json: &str, media: &str) {
         self.runtime.with_scope(|scope| {
             v8::tc_scope!(let tc, scope);
             let g = tc.get_current_context().global(tc);
-            if let (Some(k), Some(fj), Some(m)) = (
-                v8::String::new(tc, "__diting_setMediaFeatures"),
+            if let (Some(fj), Some(m)) = (
                 v8::String::new(tc, features_json),
                 v8::String::new(tc, media),
             ) {
-                if let Some(f) = g
-                    .get(tc, k.into())
-                    .and_then(|v| v.try_cast::<v8::Function>().ok())
-                {
-                    let _ = f.call(tc, g.into(), &[fj.into(), m.into()]);
-                }
+                let _ = diting_webidl::global_priv_call(
+                    tc,
+                    g,
+                    b"diting#g:setMediaFeatures",
+                    &[fj.into(), m.into()],
+                );
             }
             if tc.has_caught() {
                 tc.reset();
@@ -622,23 +627,21 @@ impl JsRuntime {
         });
     }
 
-    /// Apply viewport override natively (`__diting_setViewport`).
+    /// Apply viewport override natively (`diting#g:setViewport`).
     pub fn set_viewport_emulation(&mut self, w: f32, h: f32, mobile: bool, dpr: f64) {
         self.runtime.with_scope(|scope| {
             v8::tc_scope!(let tc, scope);
             let g = tc.get_current_context().global(tc);
-            if let Some(k) = v8::String::new(tc, "__diting_setViewport") {
-                if let Some(f) = g
-                    .get(tc, k.into())
-                    .and_then(|v| v.try_cast::<v8::Function>().ok())
-                {
-                    let wv = v8::Number::new(tc, f64::from(w));
-                    let hv = v8::Number::new(tc, f64::from(h));
-                    let mv = v8::Boolean::new(tc, mobile);
-                    let dv = v8::Number::new(tc, dpr);
-                    let _ = f.call(tc, g.into(), &[wv.into(), hv.into(), mv.into(), dv.into()]);
-                }
-            }
+            let wv = v8::Number::new(tc, f64::from(w));
+            let hv = v8::Number::new(tc, f64::from(h));
+            let mv = v8::Boolean::new(tc, mobile);
+            let dv = v8::Number::new(tc, dpr);
+            let _ = diting_webidl::global_priv_call(
+                tc,
+                g,
+                b"diting#g:setViewport",
+                &[wv.into(), hv.into(), mv.into(), dv.into()],
+            );
             if tc.has_caught() {
                 tc.reset();
             }

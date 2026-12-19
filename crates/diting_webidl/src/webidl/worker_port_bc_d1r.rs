@@ -352,25 +352,7 @@ pub fn poll_remote_ports(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
 // Cross-Isolate BroadcastChannel Helpers
 // ============================================================================
 
-fn bc_reg_slot_priv<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
-    let k = v8::String::new_from_one_byte(
-        scope,
-        b"diting:bc_reg_slot",
-        v8::NewStringType::Internalized,
-    )
-    .unwrap();
-    v8::Private::for_api(scope, Some(k))
-}
-
-pub(super) fn on_bc_open(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    reg_slot: i32,
-    bucket_key: &str,
-) {
-    let pk = bc_reg_slot_priv(scope);
-    let sv = v8::Integer::new(scope, reg_slot);
-    let _ = global.set_private(scope, pk, sv.into());
+pub(super) fn on_bc_open(scope: &v8::PinScope<'_, '_>, bucket_key: &str) {
     let _ = with_realm_bridge(scope, |b| {
         b.origin_ctx
             .broadcast
@@ -426,20 +408,12 @@ pub fn poll_remote_broadcasts(
     if packets.is_empty() {
         return 0;
     }
-    let pk = bc_reg_slot_priv(scope);
-    let Some(reg_slot) = global
-        .get_private(scope, pk)
-        .and_then(|v| v.int32_value(scope))
-    else {
-        return 0;
-    };
     let count = packets.len();
     for pkt in packets {
         if let Some((val, _)) = deserialize_wire_value(scope, global, pkt.payload) {
             super::broadcast_channel_d1d::deliver_remote_broadcast_to_realm(
                 scope,
                 global,
-                reg_slot,
                 &pkt.bucket_key,
                 &pkt.sender_origin,
                 val,

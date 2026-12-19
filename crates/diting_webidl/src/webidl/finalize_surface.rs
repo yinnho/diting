@@ -6,13 +6,8 @@
 
 use super::convert::throw_type_error;
 use super::finalize::{get_own_desc, get_proto, obj_helpers};
-use super::finalize_window::{
-    alloc_patch_slot, cb_const_getter, define_accessor, make_native_fn, read_patch_slot,
-};
-use super::v8_util::{
-    as_arr, as_fn, as_obj, as_str, idx_bool, idx_i32, idx_obj, istr, priv_set, webidl_cb,
-    PRIV_TOM_STATE,
-};
+use super::finalize_window::{cb_const_getter, define_accessor, make_native_fn};
+use super::v8_util::{as_fn, as_obj, istr, priv_get_obj, priv_set, webidl_cb, PRIV_TOM_STATE};
 use v8::{Local, Name, PropertyAttribute};
 
 #[derive(Clone, Copy)]
@@ -42,7 +37,7 @@ pub struct GlobalSurfaceSpec {
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_throw_ctor, cb_ok_ctor, cb_css_math_ctor, cb_client_info_get, cb_window_event_get,
-    cb_window_event_set, cb_window_stub_method,
+    cb_window_event_set, cb_window_stub_method, cb_singleton_get,
 );
 
 fn new_weak_set<'s>(
@@ -95,22 +90,23 @@ fn define_global_non_enum(
     let _ = global.define_own_property(scope, k.into(), val, PropertyAttribute::DONT_ENUM);
 }
 
-webidl_cb!(fn cb_throw_ctor(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        throw_type_error(scope, "Illegal constructor");
-        return;
-    };
-    let name = data
-        .get_index(scope, 0)
-        .and_then(as_str)
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let min_args = idx_i32(scope, data, 1).unwrap_or(0);
-    let msg = data
-        .get_index(scope, 2)
-        .and_then(as_str)
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_else(|| "Illegal constructor".to_string());
+const PRIV_SURF_CTORS: &[u8] = b"diting#s:surf_ctors";
+const PRIV_SURF_SINGLETONS: &[u8] = b"diting#s:surf_singletons";
+
+webidl_cb!(fn cb_singleton_get(scope, global, args, mut rv) {
+    if let Some(map) = priv_get_obj(scope, global, PRIV_SURF_SINGLETONS) {
+        if let Some(v) = map.get(scope, args.data()) {
+            rv.set(v);
+        }
+    }
+});
+
+webidl_cb!(fn cb_throw_ctor(scope, global, args, mut rv) {
+    let raw = args.data().to_rust_string_lossy(scope);
+    let mut parts = raw.splitn(3, '\x1f');
+    let name = parts.next().unwrap_or_default();
+    let min_args: i32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let msg = parts.next().unwrap_or("Illegal constructor");
     if !args.is_construct_call() {
         throw_type_error(
             scope,
@@ -121,13 +117,13 @@ webidl_cb!(fn cb_throw_ctor(scope, args, mut rv) {
         return;
     }
     if min_args <= 0 {
-        throw_type_error(scope, &msg);
+        throw_type_error(scope, msg);
         return;
     }
     let argc = args.length();
     if argc < min_args {
         if argc == 0 {
-            throw_type_error(scope, &msg);
+            throw_type_error(scope, msg);
         } else {
             let plural = if min_args > 1 { "s" } else { "" };
             throw_type_error(
@@ -139,17 +135,23 @@ webidl_cb!(fn cb_throw_ctor(scope, args, mut rv) {
         }
         return;
     }
-    if let Some(ctor_obj) = idx_obj(scope, data, 3) {
-        let pk = istr(scope, b"prototype");
-        if let Some(proto) = ctor_obj.get(scope, pk.into()) {
-            let obj = v8::Object::with_prototype_and_properties(scope, proto, &[], &[]);
-            rv.set(obj.into());
+    if let Some(ctors) = priv_get_obj(scope, global, PRIV_SURF_CTORS) {
+        let nk = v8::String::new(scope, name).unwrap();
+        if let Some(ctor_obj) = ctors.get(scope, nk.into()).and_then(as_obj) {
+            let pk = istr(scope, b"prototype");
+            if let Some(proto) = ctor_obj.get(scope, pk.into()) {
+                let obj = v8::Object::with_prototype_and_properties(scope, proto, &[], &[]);
+                rv.set(obj.into());
+            }
         }
     }
 });
 
-webidl_cb!(fn cb_ok_ctor(scope, args, mut rv) {
-    let Some(ctor_obj) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
+webidl_cb!(fn cb_ok_ctor(scope, global, args, mut rv) {
+    let Some(ctors) = priv_get_obj(scope, global, PRIV_SURF_CTORS) else {
+        return;
+    };
+    let Some(ctor_obj) = ctors.get(scope, args.data()).and_then(as_obj) else {
         return;
     };
     let pk = istr(scope, b"prototype");
@@ -159,21 +161,19 @@ webidl_cb!(fn cb_ok_ctor(scope, args, mut rv) {
     }
 });
 
-webidl_cb!(fn cb_css_math_ctor(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+webidl_cb!(fn cb_css_math_ctor(scope, global, args, mut rv) {
+    let raw = args.data().to_rust_string_lossy(scope);
+    let mut parts = raw.splitn(4, '\x1f');
+    let name = parts.next().unwrap_or_default();
+    let min_args: i32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1);
+    let variadic = parts.next() == Some("1");
+    let op_str = parts.next().unwrap_or_default();
+    let op_val: Local<v8::Value> = v8::String::new(scope, op_str).unwrap().into();
+    let Some(ctors) = priv_get_obj(scope, global, PRIV_SURF_CTORS) else {
         return;
     };
-    let name = data
-        .get_index(scope, 0)
-        .and_then(as_str)
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let min_args = idx_i32(scope, data, 1).unwrap_or(1);
-    let variadic = idx_bool(scope, data, 2);
-    let op_val = data
-        .get_index(scope, 3)
-        .unwrap_or_else(|| v8::String::empty(scope).into());
-    let Some(ctor_obj) = idx_obj(scope, data, 4) else {
+    let nk = v8::String::new(scope, name).unwrap();
+    let Some(ctor_obj) = ctors.get(scope, nk.into()).and_then(as_obj) else {
         return;
     };
 
@@ -277,22 +277,17 @@ webidl_cb!(fn cb_window_event_set(scope, args) {
 });
 
 webidl_cb!(fn cb_window_stub_method(scope, args) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let min_args = idx_i32(scope, data, 1).unwrap_or(0);
+    let raw = args.data().to_rust_string_lossy(scope);
+    let mut parts = raw.splitn(2, '\x1f');
+    let name = parts.next().unwrap_or_default();
+    let min_args: i32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     if args.length() < min_args {
-        let name = data
-            .get_index(scope, 0)
-            .and_then(as_str)
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_default();
         let _ = super::finalize_ladders::check_min_args(
             scope,
             args.length(),
             min_args,
             "Window",
-            &name,
+            name,
         );
     }
 });
@@ -365,27 +360,30 @@ pub fn apply_global_surface(
         crate::webidl::v8_util::priv_set(scope, global, b"diting#g:stubs", ws.into());
     }
 
+    let surf_ctors = v8::Object::new(scope);
+    priv_set(scope, global, PRIV_SURF_CTORS, surf_ctors.into());
+    let surf_singletons = v8::Object::new(scope);
+    priv_set(scope, global, PRIV_SURF_SINGLETONS, surf_singletons.into());
+
     // 1. Non-constructible (arity 0) and arity-checked constructible stub constructors.
     for row in spec.throw_ctors {
         if has_in_global(scope, global, row.name) {
             continue;
         }
         let name_s = v8::String::new(scope, row.name).unwrap();
-        let msg_s: Local<v8::Value> = v8::String::new(scope, row.msg).unwrap().into();
-        let data = v8::Array::new(scope, 4);
-        data.set_index(scope, 0, name_s.into());
-        data.set_index(scope, 1, v8::Integer::new(scope, i32::from(row.len)).into());
-        data.set_index(scope, 2, msg_s);
-        let slot_idx = alloc_patch_slot(scope, global, data.into());
+        let packed = format!("{}\x1f{}\x1f{}", row.name, row.len, row.msg);
+        let data_s = v8::String::new(scope, &packed).unwrap();
         let tmpl = v8::FunctionTemplate::builder_raw(cb_throw_ctor)
-            .data(slot_idx)
+            .data(data_s.into())
             .length(i32::from(row.len))
             .build(scope);
         tmpl.set_class_name(name_s);
         tmpl.read_only_prototype();
         if let Some(c) = tmpl.get_function(scope) {
             c.set_name(name_s);
-            data.set_index(scope, 3, c.into());
+            if row.len > 0 {
+                let _ = surf_ctors.set(scope, name_s.into(), c.into());
+            }
             if let Some(ws) = stubs_ws {
                 ws_add(scope, ws, c.into());
             }
@@ -408,21 +406,20 @@ pub fn apply_global_surface(
             continue;
         }
         let name_s = v8::String::new(scope, name).unwrap();
-        let data = v8::Array::new(scope, 5);
-        data.set_index(scope, 0, name_s.into());
-        data.set_index(scope, 1, v8::Integer::new(scope, min_args).into());
-        data.set_index(scope, 2, v8::Boolean::new(scope, variadic).into());
-        data.set_index(scope, 3, v8::String::new(scope, op).unwrap().into());
-        let slot_idx = alloc_patch_slot(scope, global, data.into());
+        let packed = format!(
+            "{name}\x1f{min_args}\x1f{}\x1f{op}",
+            if variadic { 1 } else { 0 }
+        );
+        let data_s = v8::String::new(scope, &packed).unwrap();
         let tmpl = v8::FunctionTemplate::builder_raw(cb_css_math_ctor)
-            .data(slot_idx)
+            .data(data_s.into())
             .length(len)
             .build(scope);
         tmpl.set_class_name(name_s);
         tmpl.read_only_prototype();
         if let Some(c) = tmpl.get_function(scope) {
             c.set_name(name_s);
-            data.set_index(scope, 4, c.into());
+            let _ = surf_ctors.set(scope, name_s.into(), c.into());
             if let Some(ws) = stubs_ws {
                 ws_add(scope, ws, c.into());
             }
@@ -435,24 +432,16 @@ pub fn apply_global_surface(
         if has_in_global(scope, global, row.name) {
             continue;
         }
-        let slot_box = v8::Object::new(scope);
-        let slot_idx = alloc_patch_slot(scope, global, slot_box.into());
+        let name_s = v8::String::new(scope, row.name).unwrap();
         let tmpl = v8::FunctionTemplate::builder_raw(cb_ok_ctor)
-            .data(slot_idx)
+            .data(name_s.into())
             .length(i32::from(row.len))
             .build(scope);
-        let name_s = v8::String::new(scope, row.name).unwrap();
         tmpl.set_class_name(name_s);
         tmpl.read_only_prototype();
         if let Some(c) = tmpl.get_function(scope) {
             c.set_name(name_s);
-            // Replace the placeholder box with the constructor itself in __diting_patch_slots.
-            let pk = istr(scope, b"__diting_patch_slots");
-            if let Some(arr) = global.get(scope, pk.into()).and_then(as_arr) {
-                if let Some(idx) = slot_idx.uint32_value(scope) {
-                    arr.set_index(scope, idx, c.into());
-                }
-            }
+            let _ = surf_ctors.set(scope, name_s.into(), c.into());
             if let Some(ws) = stubs_ws {
                 ws_add(scope, ws, c.into());
             }
@@ -467,19 +456,15 @@ pub fn apply_global_surface(
             continue;
         }
         let f = if row.len > 0 {
-            let data = v8::Array::new(scope, 2);
-            let name_s = v8::String::new(scope, row.name).unwrap();
-            data.set_index(scope, 0, name_s.into());
-            data.set_index(scope, 1, v8::Integer::new(scope, i32::from(row.len)).into());
-            let slot_idx = alloc_patch_slot(scope, global, data.into());
-            let f = make_native_fn(
+            let packed = format!("{}\x1f{}", row.name, row.len);
+            let data_s = v8::String::new(scope, &packed).unwrap();
+            make_native_fn(
                 scope,
                 cb_window_stub_method,
                 row.name,
                 i32::from(row.len),
-                Some(slot_idx),
-            );
-            f
+                Some(data_s.into()),
+            )
         } else {
             make_native_fn(
                 scope,
@@ -537,8 +522,8 @@ pub fn apply_global_surface(
                 let _ = single.set_prototype(tc, c_proto.into());
             }
         }
-        let slot_idx = alloc_patch_slot(scope, global, single.into());
-        if let Some(gf) = make_native_fn(scope, cb_const_getter, &gname, 0, Some(slot_idx)) {
+        let _ = surf_singletons.set(scope, k.into(), single.into());
+        if let Some(gf) = make_native_fn(scope, cb_singleton_get, &gname, 0, Some(k.into())) {
             define_accessor(scope, &h, global, k, Some(gf), None, true, true);
         }
     }
@@ -587,11 +572,8 @@ pub fn apply_global_surface(
         }
     }
     if !has_in_global(scope, global, "event") {
-        let box_arr = v8::Array::new(scope, 1);
-        box_arr.set_index(scope, 0, v_undef);
-        let slot_idx = alloc_patch_slot(scope, global, box_arr.into());
-        let gf = make_native_fn(scope, cb_window_event_get, "get event", 0, Some(slot_idx));
-        let sf = make_native_fn(scope, cb_window_event_set, "set event", 1, Some(slot_idx));
+        let gf = make_native_fn(scope, cb_window_event_get, "get event", 0, None);
+        let sf = make_native_fn(scope, cb_window_event_set, "set event", 1, None);
         if gf.is_some() && sf.is_some() {
             let k: Local<Name> = istr(scope, b"event").into();
             define_accessor(scope, &h, global, k, gf, sf, true, true);

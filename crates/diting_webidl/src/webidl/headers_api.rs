@@ -7,8 +7,7 @@ use crate::realm_state::{ensure_realm_from_scope, realm_from_scope};
 
 use super::convert::{dom_string, fail, illegal_invocation};
 use super::finalize::obj_helpers;
-use super::finalize_window::{alloc_patch_slot, read_patch_slot};
-use super::v8_util::{as_arr, as_fn, as_obj, ctx_obj, idx_arr, idx_i32, istr, webidl_cb};
+use super::v8_util::{as_arr, as_fn, as_obj, ctx_obj, istr, webidl_cb};
 use super::value_families::{
     build_iface, call_method, define_method_on, object_create, reflect_construct, require_args,
     require_new, seal_iface,
@@ -964,14 +963,14 @@ webidl_cb!(fn cb_headers_set(scope, args) {
     }
 });
 
+const PRIV_HCTX: &[u8] = b"diting#s:hctx";
+
 webidl_cb!(
     /// Tag 0: entries, 1: keys, 2: values.
     fn cb_headers_iter_make(scope, args, mut rv) {
-        let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-            return;
-        };
-        let tag = idx_i32(scope, pair, 0).unwrap_or(0) as u8;
-        let Some(ctx) = idx_arr(scope, pair, 1) else {
+        let tag = args.data().int32_value(scope).unwrap_or(0) as u8;
+        let global = scope.get_current_context().global(scope);
+        let Some(ctx) = super::v8_util::priv_get_arr(scope, global, PRIV_HCTX) else {
             return;
         };
         let this_v: Local<v8::Value> = args.this().into();
@@ -1175,12 +1174,10 @@ pub(super) fn install_headers_api<'s>(
         ]
     );
 
+    super::v8_util::priv_set(scope, global, PRIV_HCTX, ctx.into());
     let def_iter = |sc: &mut v8::PinScope<'_, '_>, name: &str, tag: i32| {
-        let p = v8::Array::new(sc, 2);
-        p.set_index(sc, 0, v8::Integer::new(sc, tag).into());
-        p.set_index(sc, 1, ctx.into());
-        let sl = alloc_patch_slot(sc, global, p.into());
-        define_method_on(sc, hp, name, 0, cb_headers_iter_make, Some(sl));
+        let tv: Local<v8::Value> = v8::Integer::new(sc, tag).into();
+        define_method_on(sc, hp, name, 0, cb_headers_iter_make, Some(tv));
     };
     def_iter(scope, "entries", 0);
     crate::webidl_methods!(

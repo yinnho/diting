@@ -440,14 +440,8 @@ webidl_cb!(fn cb_tab_navigate(scope, global, args, mut rv) {
 });
 
 pub fn install_interaction_handlers(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    if let Some(f1) = make_native_fn(
-        scope,
-        cb_dialog_escape_close,
-        "__diting_dialogEscapeClose",
-        0,
-        None,
-    ) {
-        set_prop(scope, global, "__diting_dialogEscapeClose", f1.into());
+    if let Some(f1) = make_native_fn(scope, cb_dialog_escape_close, "dialogEscapeClose", 0, None) {
+        crate::webidl::v8_util::priv_set(scope, global, b"diting#g:dialogEscapeClose", f1.into());
     }
     if let Some(f2) = make_native_fn(scope, cb_tab_navigate, "tabNavigate", 1, None) {
         crate::webidl::v8_util::priv_set(scope, global, b"diting#g:tabNavigate", f2.into());
@@ -507,7 +501,7 @@ pub const DITING_FULL_BUILD: [(&str, &str); 30] = [
 
 fn current_ua_string(scope: &mut v8::PinScope<'_, '_>) -> String {
     let global = scope.get_current_context().global(scope);
-    get_prop(scope, global, "__diting_ua")
+    super::v8_util::priv_get(scope, global, b"diting#g:ua")
         .filter(|v| v.boolean_value(scope))
         .and_then(|v| v.to_string(scope))
         .map(|s| s.to_rust_string_lossy(scope))

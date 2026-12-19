@@ -334,9 +334,8 @@ fn frame_loc_navigate(
         }
         restore_incumbent_window(scope, global, saved_inc);
     }
-    let has_loader = get_prop(scope, global, "__diting_loadIframeSrc")
-        .map(|v| v.is_function())
-        .unwrap_or(false);
+    let has_loader =
+        crate::webidl::v8_util::priv_get_fn(scope, global, b"diting#g:loadIframeSrc").is_some();
     if let Some(el) = iframe_el {
         if has_loader {
             {
@@ -350,10 +349,10 @@ fn frame_loc_navigate(
             }
             let nv = v8_str(scope, &next);
             let tr = v8::Boolean::new(scope, true);
-            let _ = call_global(
+            let _ = crate::webidl::v8_util::priv_call(
                 scope,
                 global,
-                "__diting_loadIframeSrc",
+                b"diting#g:loadIframeSrc",
                 &[el.into(), nv.into(), tr.into()],
             );
             return;

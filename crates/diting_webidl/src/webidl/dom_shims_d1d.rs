@@ -8,7 +8,7 @@ use super::convert::throw_type_error as fail;
 use super::dom_shims_d1c::install_hidden_val;
 use super::finalize_window::{make_native_fn, RawCb};
 use super::tail_chrome157::make_ctor;
-use super::tail_dom_canvas::{alloc_patch_slot, define_accessor, proto_of, read_patch_slot};
+use super::tail_dom_canvas::{define_accessor, proto_of};
 use super::v8_util::{
     as_arr, as_fn, idx_obj, idx_u32, istr, owner_doc_get, priv_delete, priv_get, priv_set,
     webidl_cb,
@@ -32,8 +32,7 @@ crate::webidl::v8_util::ext_refs!(=>
 webidl_cb!(fn cb_mark_trusted(scope, args, mut rv) {
     let ev = args.get(0);
     let global = scope.get_current_context().global(scope);
-    let slot_idx = args.data().int32_value(scope).unwrap_or(-1);
-    if let Some(es_fn) = read_patch_slot(scope, global, slot_idx).and_then(as_fn) {
+    if let Some(es_fn) = super::v8_util::priv_get_fn(scope, global, b"diting#g:event_state") {
         let k = istr(scope, b"isTrusted");
         let t = v8::Boolean::new(scope, true);
         let _ = es_fn.call(scope, global.into(), &[ev, k.into(), t.into()]);
@@ -42,21 +41,10 @@ webidl_cb!(fn cb_mark_trusted(scope, args, mut rv) {
 });
 
 pub fn install_event_facade(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let ek = istr(scope, b"__diting_event_state");
-    let es_val = global
-        .get(scope, ek.into())
+    let es_val = super::v8_util::priv_get(scope, global, b"diting#g:event_state")
         .unwrap_or_else(|| v8::undefined(scope).into());
-    let _ = global.delete(scope, ek.into());
     install_hidden_val(scope, global, "_eventState", es_val);
-    let slot = alloc_patch_slot(scope, global, es_val);
-    let smi = v8::Integer::new(scope, slot);
-    if let Some(mt) = make_native_fn(
-        scope,
-        cb_mark_trusted,
-        "__diting_markTrusted",
-        1,
-        Some(smi.into()),
-    ) {
+    if let Some(mt) = make_native_fn(scope, cb_mark_trusted, "__diting_markTrusted", 1, None) {
         let mk = istr(scope, b"__diting_markTrusted");
         global.set(scope, mk.into(), mt.into());
     }

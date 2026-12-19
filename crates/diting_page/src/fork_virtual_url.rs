@@ -36,24 +36,10 @@ impl Page {
         let Some(js) = self.js.as_mut() else {
             return false;
         };
-        let Ok(snap) = js.evaluate(
-            "(function(){var v=globalThis.__virtualUrl||'';if(!v)return null;\
-             var h=typeof globalThis.__diting_history==='function'?globalThis.__diting_history():null;\
-             if(!h||!Array.isArray(h.stack))return{v:v,s:null,i:0};\
-             var s=[];for(var k=0;k<h.stack.length;k++){var e=h.stack[k];\
-             s.push((!e||e.cross||e.url==null)?null:String(e.url));}\
-             return{v:v,s:s,i:typeof h.index==='number'?h.index:0};})()",
-        ) else {
+        let Some(snap) = js.virtual_url_and_history() else {
             return false;
         };
-        let Some(virtual_url) = snap
-            .get("v")
-            .and_then(|v| v.as_str())
-            .filter(|url| !url.is_empty())
-        else {
-            return false;
-        };
-        let Ok(parsed) = Url::parse(virtual_url) else {
+        let Ok(parsed) = Url::parse(&snap.url) else {
             return false;
         };
         if let Some(current) = self.url.as_ref() {
@@ -61,17 +47,17 @@ impl Page {
                 return false;
             }
         }
-        if let Some(arr) = snap.get("s").and_then(|s| s.as_array()) {
+        if let Some((arr, idx)) = snap.history {
             if self.history_reset_js_len == Some(arr.len()) && self.url.as_ref() == Some(&parsed) {
                 return false;
             }
             self.history_reset_js_len = None;
             let current_url = self.url.clone();
             let entries: Vec<Option<String>> = arr
-                .iter()
-                .map(|v| {
-                    let s = v.as_str()?;
-                    let u = Url::parse(s).ok()?;
+                .into_iter()
+                .map(|s_opt| {
+                    let s = s_opt?;
+                    let u = Url::parse(&s).ok()?;
                     if let Some(cur) = current_url.as_ref() {
                         if !same_virtual_origin(cur, &u) {
                             return None;
@@ -80,7 +66,6 @@ impl Page {
                     Some(u.to_string())
                 })
                 .collect();
-            let idx = snap.get("i").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
             self.sync_history_from_js_entries(entries, idx, &prev_doc_url);
         } else if self.url.as_ref() != Some(&parsed) {
             self.history_reset_js_len = None;

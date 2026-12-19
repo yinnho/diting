@@ -782,6 +782,10 @@ async fn test_dialog_escape_helper_closes_modal_only() {
             <dialog id="nm">non-modal</dialog>
         </body></html>"#,
     );
+    super::common::expose_priv_hooks(
+        &mut rt,
+        &[("__diting_dialogEscapeClose", b"diting#g:dialogEscapeClose")],
+    );
     let result = rt.evaluate(r#"
             const m = document.getElementById('m');
             const nm = document.getElementById('nm');

@@ -67,7 +67,7 @@ pub(super) fn nav_history<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    call_global(scope, global, "__diting_history", &[]).and_then(as_obj)
+    crate::webidl::v8_util::priv_call(scope, global, b"diting#g:history", &[]).and_then(as_obj)
 }
 
 pub(super) fn nav_meta_for<'s>(
