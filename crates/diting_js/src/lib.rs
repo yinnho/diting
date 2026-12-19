@@ -36,6 +36,7 @@ mod font_metrics_cache;
 mod font_metrics_consts;
 pub(crate) mod font_tables;
 mod import_map;
+pub(crate) mod storage_disk;
 mod write_stream;
 
 /// The V8 version the kernel actually executes scripts on (#102) — the

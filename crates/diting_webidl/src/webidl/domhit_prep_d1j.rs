@@ -281,13 +281,7 @@ webidl_cb!(fn cb_sheet_fetch_settled(scope, global, args) {
         return;
     }
 
-    let raw_resp = args.get(0).to_rust_string_lossy(scope);
-    let rs = v8_str(scope, &raw_resp);
-    let parsed = {
-        v8::tc_scope!(let tc, scope);
-        v8::json::parse(tc, rs).and_then(as_obj)
-    };
-    let Some(parsed) = parsed else {
+    let Some(parsed) = super::v8_util::as_obj_or_parse_json(scope, args.get(0)) else {
         evict_script_preload(scope, global, &preload_key);
         report_sheet_error(scope, global, link, &abs, "Invalid JSON response");
         return;

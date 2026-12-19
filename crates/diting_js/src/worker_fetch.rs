@@ -115,6 +115,23 @@ fn ensure_same_origin(caller_origin: Option<&str>, candidate_url: &str) -> Resul
     Ok(())
 }
 
+pub(crate) fn format_worker_req_cdp_event(
+    wid: &str,
+    request_id: &str,
+    req_url: &str,
+    method: &str,
+    resource_type: &str,
+) -> String {
+    format!(
+        "\0__diting_cdp_ev__:{{\"method\":\"__diting_worker_req\",\"params\":{{\"wid\":{},\"requestId\":{},\"url\":{},\"method\":{},\"type\":{}}}}}",
+        serde_json::to_string(wid).unwrap_or_else(|_| "\"\"".into()),
+        serde_json::to_string(request_id).unwrap_or_else(|_| "\"\"".into()),
+        serde_json::to_string(req_url).unwrap_or_else(|_| "\"\"".into()),
+        serde_json::to_string(method).unwrap_or_else(|_| "\"GET\"".into()),
+        serde_json::to_string(resource_type).unwrap_or_else(|_| "\"Fetch\"".into()),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_worker_script_telemetry(
     sup: &JsWorkerSupervisor,
@@ -136,12 +153,7 @@ fn record_worker_script_telemetry(
     let mut req_headers = HashMap::new();
     req_headers.insert("__diting_worker_wid".to_string(), wid.to_string());
 
-    let cdp_req = format!(
-        "\0__diting_cdp_ev__:{{\"method\":\"__diting_worker_req\",\"params\":{{\"wid\":{},\"requestId\":{},\"url\":{},\"method\":\"GET\",\"type\":\"Script\"}}}}",
-        serde_json::to_string(wid).unwrap_or_else(|_| "\"\"".into()),
-        serde_json::to_string(&request_id).unwrap_or_else(|_| "\"\"".into()),
-        serde_json::to_string(req_url).unwrap_or_else(|_| "\"\"".into()),
-    );
+    let cdp_req = format_worker_req_cdp_event(wid, &request_id, req_url, "GET", "Script");
 
     let ct = header_ci(&resp_headers, "content-type");
     let (decoded_body, base64_encoded) =

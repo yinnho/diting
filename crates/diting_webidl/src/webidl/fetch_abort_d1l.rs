@@ -328,10 +328,7 @@ webidl_cb!(pub(super) fn cb_fetch_step(scope, args, mut rv) {
                 .is_some_and(|v| v.to_rust_string_lossy(scope) == "include");
             let sr = v8_str(scope, "resume");
             let _ = call_global(scope, global, "_fetchStage", &[sr.into(), fk]);
-            let Some(raw_s) = args.get(0).to_string(scope) else {
-                return;
-            };
-            let Some(parsed) = v8::json::parse(scope, raw_s).and_then(as_obj) else {
+            let Some(parsed) = super::v8_util::as_obj_or_parse_json(scope, args.get(0)) else {
                 return;
             };
             if let Some(iu) = ctx.get_index(scope, 11).filter(|v| v.is_string()) {

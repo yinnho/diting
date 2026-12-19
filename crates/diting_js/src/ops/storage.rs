@@ -1,11 +1,13 @@
 // web 存储与字节仓：localStorage 持久化 + cookie 双 op + blob 注册 + 图片字节 — split out of the god file (ratchet, #75).
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write as _;
 use std::sync::PoisonError;
 
 use diting_ops::diting_op;
+use diting_runtime::op_glue::{v8_str_map_obj, EncodeError, FromV8Arg, ToV8Object};
 use diting_runtime::state::OpState;
+
+use crate::storage_disk::{read_storage_entries, write_storage_entries};
 
 #[cfg(feature = "screenshot")]
 use super::JsState;
@@ -338,7 +340,7 @@ impl OriginStorageCache {
         self.evict_lru_except(&key)
     }
 
-    fn apply_write(&mut self, key: &str, write: &serde_json::Value) -> (bool, EvictedOrigins) {
+    fn apply_write(&mut self, key: &str, write: &StorageWrite) -> (bool, EvictedOrigins) {
         let tick = self.next_tick();
         if let Some(bucket) = self.buckets.get_mut(key) {
             if !apply_storage_write(&mut bucket.entries, write) {
@@ -495,7 +497,6 @@ fn idb_storage_file(origin: &str) -> Option<std::path::PathBuf> {
 /// quota to leave headroom for IndexedDB metadata while blocking multi-GB
 /// RAM/disk OOM bombs through direct `_OPS.op_storage_write` calls).
 const MAX_ORIGIN_STORAGE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_STORAGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Schemeful site (`scheme://registrable-domain`) for an HTTP(S) (or
 /// `blob:http(s)://...`) URL or origin string.
@@ -562,14 +563,6 @@ fn storage_key_allowed_for_doc(doc_url: &str, requested: &str) -> bool {
     schemeful_site(requested).as_deref() == Some(doc_site.as_str())
 }
 
-fn read_bounded_storage_file(path: &std::path::Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_STORAGE_FILE_BYTES {
-        return None;
-    }
-    std::fs::read_to_string(path).ok()
-}
-
 fn finalize_evicted_local(evicted: Vec<(String, HashMap<String, String>)>, drop_from_loaded: bool) {
     if evicted.is_empty() {
         return;
@@ -599,8 +592,7 @@ fn finalize_evicted_local(evicted: Vec<(String, HashMap<String, String>)>, drop_
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         for (path, entries) in to_write {
-            let payload = serde_json::to_string(&entries).unwrap_or_else(|_| "{}".to_string());
-            let _ = write_storage_file(&path, &payload);
+            let _ = write_storage_entries(&path, &entries);
         }
     }
 }
@@ -631,8 +623,7 @@ fn finalize_evicted_idb(evicted: Vec<(String, HashMap<String, String>)>, drop_fr
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         for (path, entries) in to_write {
-            let payload = serde_json::to_string(&entries).unwrap_or_else(|_| "{}".to_string());
-            let _ = write_storage_file(&path, &payload);
+            let _ = write_storage_entries(&path, &entries);
         }
     }
 }
@@ -652,10 +643,7 @@ pub(super) fn storage_load_locked(origin: &str) {
         let Some(path) = storage_file(origin) else {
             return;
         };
-        let Some(raw) = read_bounded_storage_file(&path) else {
-            return;
-        };
-        let Ok(mut entries) = serde_json::from_str::<HashMap<String, String>>(&raw) else {
+        let Some(mut entries) = read_storage_entries(&path) else {
             return;
         };
         let mut migrated_idb = HashMap::new();
@@ -704,10 +692,7 @@ fn idb_load_locked(origin: &str) {
         let Some(path) = idb_storage_file(origin) else {
             return;
         };
-        let Some(raw) = read_bounded_storage_file(&path) else {
-            return;
-        };
-        let Ok(entries) = serde_json::from_str::<HashMap<String, String>>(&raw) else {
+        let Some(entries) = read_storage_entries(&path) else {
             return;
         };
         let evicted = IDB_STORAGE
@@ -722,21 +707,134 @@ fn idb_load_locked(origin: &str) {
     finalize_evicted_idb(evicted_idb, false);
 }
 
+pub(super) struct StorageEntriesObj(HashMap<String, String>);
+
+impl ToV8Object for StorageEntriesObj {
+    fn to_v8_object<'a, 'i>(
+        self,
+        scope: &mut v8::PinScope<'a, 'i>,
+    ) -> Result<v8::Local<'a, v8::Value>, EncodeError> {
+        Ok(v8_str_map_obj(scope, &self.0).into())
+    }
+}
+
+pub(super) enum StorageWrite {
+    Set { key: String, value: String },
+    Remove { key: String },
+    Clear,
+    Replace(HashMap<String, String>),
+    Invalid,
+}
+
+fn decode_storage_write_obj(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: v8::Local<'_, v8::Object>,
+) -> StorageWrite {
+    let op_k =
+        v8::String::new_from_utf8(scope, b"__diting_op", v8::NewStringType::Internalized).unwrap();
+    if let Some(op_v) = obj.get(scope, op_k.into()).filter(|v| v.is_string()) {
+        let op = op_v.to_rust_string_lossy(scope);
+        match op.as_str() {
+            "set" => {
+                let kk = v8::String::new_from_utf8(scope, b"key", v8::NewStringType::Internalized)
+                    .unwrap();
+                let vk =
+                    v8::String::new_from_utf8(scope, b"value", v8::NewStringType::Internalized)
+                        .unwrap();
+                let Some(kv) = obj.get(scope, kk.into()).filter(|v| v.is_string()) else {
+                    return StorageWrite::Invalid;
+                };
+                let Some(vv) = obj.get(scope, vk.into()).filter(|v| v.is_string()) else {
+                    return StorageWrite::Invalid;
+                };
+                let key = kv.to_rust_string_lossy(scope);
+                let value = vv.to_rust_string_lossy(scope);
+                if key.len().saturating_add(value.len()) > MAX_STORAGE_WRITE_JSON_BYTES {
+                    return StorageWrite::Invalid;
+                }
+                return StorageWrite::Set { key, value };
+            }
+            "remove" => {
+                let kk = v8::String::new_from_utf8(scope, b"key", v8::NewStringType::Internalized)
+                    .unwrap();
+                let Some(kv) = obj.get(scope, kk.into()).filter(|v| v.is_string()) else {
+                    return StorageWrite::Invalid;
+                };
+                let key = kv.to_rust_string_lossy(scope);
+                if key.len() > MAX_STORAGE_WRITE_JSON_BYTES {
+                    return StorageWrite::Invalid;
+                }
+                return StorageWrite::Remove { key };
+            }
+            "clear" => return StorageWrite::Clear,
+            _ => return StorageWrite::Invalid,
+        }
+    }
+    let Some(keys) = obj.get_own_property_names(scope, v8::GetPropertyNamesArgs::default()) else {
+        return StorageWrite::Invalid;
+    };
+    let len = keys.length();
+    let mut map = HashMap::with_capacity(len as usize);
+    let mut total = 0usize;
+    for i in 0..len {
+        let Some(k) = keys.get_index(scope, i) else {
+            continue;
+        };
+        let Some(v) = obj.get(scope, k) else {
+            return StorageWrite::Invalid;
+        };
+        if !v.is_string() {
+            return StorageWrite::Invalid;
+        }
+        let ks = k.to_rust_string_lossy(scope);
+        let vs = v.to_rust_string_lossy(scope);
+        total = total.saturating_add(ks.len()).saturating_add(vs.len());
+        if total > MAX_ORIGIN_STORAGE_BYTES {
+            return StorageWrite::Invalid;
+        }
+        map.insert(ks, vs);
+    }
+    StorageWrite::Replace(map)
+}
+
+impl FromV8Arg for StorageWrite {
+    fn from_v8_arg(scope: &mut v8::PinScope<'_, '_>, val: v8::Local<'_, v8::Value>) -> Self {
+        if let Ok(obj) = v8::Local::<v8::Object>::try_from(val) {
+            return decode_storage_write_obj(scope, obj);
+        }
+        if let Ok(s) = v8::Local::<v8::String>::try_from(val) {
+            if s.utf8_length(scope) > MAX_STORAGE_WRITE_JSON_BYTES {
+                return StorageWrite::Invalid;
+            }
+            v8::tc_scope!(let tc, scope);
+            if let Some(parsed) = v8::json::parse(tc, s) {
+                if let Ok(obj) = v8::Local::<v8::Object>::try_from(parsed) {
+                    return decode_storage_write_obj(tc, obj);
+                }
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+        }
+        StorageWrite::Invalid
+    }
+}
+
 #[diting_op]
 pub(super) fn op_storage_epoch() -> f64 {
     LOCAL_STORAGE_EPOCH.load(std::sync::atomic::Ordering::Acquire) as f64
 }
 
 #[diting_op]
-#[string]
-pub(super) fn op_storage_read(state: &OpState, #[string] origin: &str) -> String {
+#[object]
+pub(super) fn op_storage_read(state: &OpState, #[string] origin: &str) -> StorageEntriesObj {
     let (doc_url, partition) = {
         let shared = state.borrow::<SharedState>();
         let gs = shared.borrow();
         (gs.document.url(), gs.storage_partition.clone())
     };
     if !storage_key_allowed_for_doc(&doc_url, origin) {
-        return "{}".to_string();
+        return StorageEntriesObj(HashMap::new());
     }
     let key = match partition {
         Some(part) => format!("{part}::{origin}"),
@@ -746,8 +844,8 @@ pub(super) fn op_storage_read(state: &OpState, #[string] origin: &str) -> String
         }
     };
     let mut map = LOCAL_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
-    let entries = map.get_touch(&key);
-    serde_json::to_string(&entries.unwrap_or(&HashMap::new())).unwrap_or_else(|_| "{}".to_string())
+    let entries = map.get_touch(&key).cloned().unwrap_or_default();
+    StorageEntriesObj(entries)
 }
 
 fn bucket_bytes(entries: &HashMap<String, String>) -> usize {
@@ -756,52 +854,39 @@ fn bucket_bytes(entries: &HashMap<String, String>) -> usize {
     })
 }
 
-fn apply_storage_write(entries: &mut HashMap<String, String>, write: &serde_json::Value) -> bool {
-    if let Some(op) = write.get("__diting_op").and_then(|v| v.as_str()) {
-        match op {
-            "set" => {
-                let Some(key) = write.get("key").and_then(|v| v.as_str()) else {
-                    return false;
-                };
-                let Some(value) = write.get("value").and_then(|v| v.as_str()) else {
-                    return false;
-                };
-                let prev_bytes = entries
-                    .get(key)
-                    .map(|old| key.len().saturating_add(old.len()))
-                    .unwrap_or(0);
-                let new_bytes = key.len().saturating_add(value.len());
-                let projected = bucket_bytes(entries)
-                    .saturating_sub(prev_bytes)
-                    .saturating_add(new_bytes);
-                if projected > MAX_ORIGIN_STORAGE_BYTES {
-                    return false;
-                }
-                entries.insert(key.to_string(), value.to_string());
-            }
-            "remove" => {
-                let Some(key) = write.get("key").and_then(|v| v.as_str()) else {
-                    return false;
-                };
-                entries.remove(key);
-            }
-            "clear" => entries.clear(),
-            _ => return false,
-        }
-        return true;
-    }
-    // Pre-delta callers passed the realm's whole object. Keep that shape as a
-    // fallback for a stale injected bundle; current platform code always uses
-    // the mutation arm above.
-    match serde_json::from_value::<HashMap<String, String>>(write.clone()) {
-        Ok(snapshot) => {
-            if bucket_bytes(&snapshot) > MAX_ORIGIN_STORAGE_BYTES {
+fn apply_storage_write(entries: &mut HashMap<String, String>, write: &StorageWrite) -> bool {
+    match write {
+        StorageWrite::Set { key, value } => {
+            let prev_bytes = entries
+                .get(key)
+                .map(|old| key.len().saturating_add(old.len()))
+                .unwrap_or(0);
+            let new_bytes = key.len().saturating_add(value.len());
+            let projected = bucket_bytes(entries)
+                .saturating_sub(prev_bytes)
+                .saturating_add(new_bytes);
+            if projected > MAX_ORIGIN_STORAGE_BYTES {
                 return false;
             }
-            *entries = snapshot;
+            entries.insert(key.clone(), value.clone());
             true
         }
-        Err(_) => false,
+        StorageWrite::Remove { key } => {
+            entries.remove(key);
+            true
+        }
+        StorageWrite::Clear => {
+            entries.clear();
+            true
+        }
+        StorageWrite::Replace(snapshot) => {
+            if bucket_bytes(snapshot) > MAX_ORIGIN_STORAGE_BYTES {
+                return false;
+            }
+            *entries = snapshot.clone();
+            true
+        }
+        StorageWrite::Invalid => false,
     }
 }
 
@@ -811,9 +896,9 @@ const MAX_STORAGE_WRITE_JSON_BYTES: usize = MAX_ORIGIN_STORAGE_BYTES * 2;
 pub(super) fn op_storage_write(
     state: &OpState,
     #[string] origin: &str,
-    #[string] json: &str,
+    #[from_v8] write: StorageWrite,
 ) -> f64 {
-    if json.len() > MAX_STORAGE_WRITE_JSON_BYTES {
+    if matches!(write, StorageWrite::Invalid) {
         return 0.0;
     }
     let (doc_url, partition) = {
@@ -824,9 +909,6 @@ pub(super) fn op_storage_write(
     if !storage_key_allowed_for_doc(&doc_url, origin) {
         return 0.0;
     }
-    let Ok(write) = serde_json::from_str::<serde_json::Value>(json) else {
-        return 0.0;
-    };
     let partitioned = partition.is_some();
     let key = match partition {
         Some(part) => format!("{part}::{origin}"),
@@ -851,10 +933,6 @@ pub(super) fn op_storage_write(
         (bump_local_storage_epoch(), evicted)
     };
     finalize_evicted_local(evicted, true);
-    // Disk is the flusher's job: a setItem storm used to serialize the whole
-    // origin and tmp+rename it on THIS thread, under the process-wide map
-    // lock, once per call. Marked after the mutation so the next flush pass
-    // serializes a map that already holds it.
     if let Some(path) = storage_path {
         mark_storage_dirty(&key, path);
     }
@@ -862,15 +940,15 @@ pub(super) fn op_storage_write(
 }
 
 #[diting_op]
-#[string]
-pub(super) fn op_idb_read(state: &OpState, #[string] origin: &str) -> String {
+#[object]
+pub(super) fn op_idb_read(state: &OpState, #[string] origin: &str) -> StorageEntriesObj {
     let (doc_url, partition) = {
         let shared = state.borrow::<SharedState>();
         let gs = shared.borrow();
         (gs.document.url(), gs.storage_partition.clone())
     };
     if !storage_key_allowed_for_doc(&doc_url, origin) {
-        return "{}".to_string();
+        return StorageEntriesObj(HashMap::new());
     }
     let key = match partition {
         Some(part) => format!("{part}::{origin}"),
@@ -880,13 +958,17 @@ pub(super) fn op_idb_read(state: &OpState, #[string] origin: &str) -> String {
         }
     };
     let mut map = IDB_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
-    let entries = map.get_touch(&key);
-    serde_json::to_string(&entries.unwrap_or(&HashMap::new())).unwrap_or_else(|_| "{}".to_string())
+    let entries = map.get_touch(&key).cloned().unwrap_or_default();
+    StorageEntriesObj(entries)
 }
 
 #[diting_op]
-pub(super) fn op_idb_write(state: &OpState, #[string] origin: &str, #[string] json: &str) {
-    if json.len() > MAX_STORAGE_WRITE_JSON_BYTES {
+pub(super) fn op_idb_write(
+    state: &OpState,
+    #[string] origin: &str,
+    #[from_v8] write: StorageWrite,
+) {
+    if matches!(write, StorageWrite::Invalid) {
         return;
     }
     let (doc_url, partition) = {
@@ -897,9 +979,6 @@ pub(super) fn op_idb_write(state: &OpState, #[string] origin: &str, #[string] js
     if !storage_key_allowed_for_doc(&doc_url, origin) {
         return;
     }
-    let Ok(write) = serde_json::from_str::<serde_json::Value>(json) else {
-        return;
-    };
     let partitioned = partition.is_some();
     let key = match partition {
         Some(part) => format!("{part}::{origin}"),
@@ -1020,32 +1099,28 @@ fn flush_local_storage_with_io_lock(
     let mut failed_local = HashSet::new();
     let mut failed_idb = HashSet::new();
     for (origin, path) in dirty {
-        // Short lock: serialize this origin only. A missing entry (the map
+        // Short lock: clone this origin only. A missing entry (the map
         // was reset) is skipped — writing "{}" would wipe the disk copy.
-        let payload = {
+        let snapshot = {
             let map = LOCAL_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
             match map.get(&origin) {
-                Some(entries) => {
-                    serde_json::to_string(entries).unwrap_or_else(|_| "{}".to_string())
-                }
+                Some(entries) => entries.clone(),
                 None => continue,
             }
         };
-        if !write_storage_file(&path, &payload) {
+        if !write_storage_entries(&path, &snapshot) {
             failed_local.insert(origin);
         }
     }
     for (origin, path) in idb_dirty {
-        let payload = {
+        let snapshot = {
             let map = IDB_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
             match map.get(&origin) {
-                Some(entries) => {
-                    serde_json::to_string(entries).unwrap_or_else(|_| "{}".to_string())
-                }
+                Some(entries) => entries.clone(),
                 None => continue,
             }
         };
-        if !write_storage_file(&path, &payload) {
+        if !write_storage_entries(&path, &snapshot) {
             failed_idb.insert(origin);
         }
     }
@@ -1124,64 +1199,6 @@ pub(crate) fn flush_and_evict_idle_storage() {
     drop(io_guard);
 }
 
-fn write_storage_file(path: &std::path::Path, payload: &str) -> bool {
-    if let Some(parent) = path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            // An unwritable store must be loud (obscura#855 item 1 shape):
-            // silently returning here loses every subsequent localStorage
-            // write with zero diagnostics.
-            tracing::warn!(
-                "localStorage persist: create_dir_all({}) failed: {}",
-                parent.display(),
-                e
-            );
-            return false;
-        }
-    }
-    // tmp + rename so a mid-write kill never leaves a truncated store;
-    // 0600 to match the cookie store — this file carries login tokens too
-    // (the xinzao-class session shape).
-    let tmp = path.with_extension("tmp");
-    #[cfg(unix)]
-    let write_ok = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .and_then(|mut f| f.write_all(payload.as_bytes()))
-            .is_ok()
-    };
-    // Windows has no mode bits; the file lives in the per-user app-data
-    // directory (config::app_data_dir), whose ACLs already scope it to the
-    // user.
-    #[cfg(not(unix))]
-    let write_ok = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&tmp)
-        .and_then(|mut f| f.write_all(payload.as_bytes()))
-        .is_ok();
-    if write_ok {
-        if let Err(e) = std::fs::rename(&tmp, path) {
-            tracing::warn!(
-                "localStorage persist: rename to {} failed: {}",
-                path.display(),
-                e
-            );
-            false
-        } else {
-            true
-        }
-    } else {
-        tracing::warn!("localStorage persist: write to {} failed", tmp.display());
-        false
-    }
-}
-
 /// Drop every in-memory localStorage entry whose key begins with `prefix`
 /// (called when a CDP BrowserContext is disposed or a CDP socket closes).
 pub fn clear_storage_partition(prefix: &str) {
@@ -1228,8 +1245,7 @@ pub(crate) fn reset_local_storage_for_tests() {
 
 #[cfg(test)]
 mod tests {
-    use super::apply_storage_write;
-    use serde_json::json;
+    use super::{apply_storage_write, StorageWrite};
     use std::collections::HashMap;
 
     #[test]
@@ -1237,7 +1253,10 @@ mod tests {
         let mut entries = HashMap::from([("other".to_string(), "kept".to_string())]);
         assert!(apply_storage_write(
             &mut entries,
-            &json!({"__diting_op": "set", "key": "token", "value": "abc"})
+            &StorageWrite::Set {
+                key: "token".to_string(),
+                value: "abc".to_string(),
+            }
         ));
         assert_eq!(
             entries,
@@ -1256,16 +1275,15 @@ mod tests {
         ]);
         assert!(apply_storage_write(
             &mut entries,
-            &json!({"__diting_op": "remove", "key": "token"})
+            &StorageWrite::Remove {
+                key: "token".to_string(),
+            }
         ));
         assert_eq!(
             entries,
             HashMap::from([("other".to_string(), "kept".to_string())])
         );
-        assert!(apply_storage_write(
-            &mut entries,
-            &json!({"__diting_op": "clear"})
-        ));
+        assert!(apply_storage_write(&mut entries, &StorageWrite::Clear));
         assert!(entries.is_empty());
     }
 
@@ -1274,16 +1292,13 @@ mod tests {
         let mut entries = HashMap::from([("old".to_string(), "gone".to_string())]);
         assert!(apply_storage_write(
             &mut entries,
-            &json!({"fresh": "value"})
+            &StorageWrite::Replace(HashMap::from([("fresh".to_string(), "value".to_string())]))
         ));
         assert_eq!(
             entries,
             HashMap::from([("fresh".to_string(), "value".to_string())])
         );
-        assert!(!apply_storage_write(
-            &mut entries,
-            &json!({"__diting_op": "set", "key": "missing-value"})
-        ));
+        assert!(!apply_storage_write(&mut entries, &StorageWrite::Invalid));
         assert_eq!(
             entries,
             HashMap::from([("fresh".to_string(), "value".to_string())])
@@ -1343,7 +1358,10 @@ mod tests {
         let huge = "a".repeat(MAX_ORIGIN_STORAGE_BYTES + 1);
         assert!(!apply_storage_write(
             &mut entries,
-            &json!({"__diting_op": "set", "key": "k", "value": huge})
+            &StorageWrite::Set {
+                key: "k".to_string(),
+                value: huge,
+            }
         ));
         assert!(entries.is_empty());
 
@@ -1363,6 +1381,13 @@ mod tests {
         ));
     }
 
+    fn set_w(k: &str, v: impl Into<String>) -> StorageWrite {
+        StorageWrite::Set {
+            key: k.to_string(),
+            value: v.into(),
+        }
+    }
+
     #[test]
     fn origin_storage_cache_caps_origins_with_lru_and_protects_active_origin() {
         use super::{OriginStorageCache, MAX_ORIGIN_STORAGE_BYTES, MAX_STORAGE_ORIGINS};
@@ -1370,10 +1395,7 @@ mod tests {
         let mut cache = OriginStorageCache::with_limits(4, 1024 * 1024);
         for i in 0..4 {
             let origin = format!("https://o{i}.example");
-            let (ok, evicted) = cache.apply_write(
-                &origin,
-                &json!({"__diting_op": "set", "key": "k", "value": format!("v{i}")}),
-            );
+            let (ok, evicted) = cache.apply_write(&origin, &set_w("k", format!("v{i}")));
             assert!(ok);
             assert!(evicted.is_empty());
         }
@@ -1383,10 +1405,7 @@ mod tests {
             Some(&"v0".to_string())
         );
         // Writing a 5th origin must evict o1 (LRU), preserving o0 (recently read) and o4 (active write).
-        let (ok, evicted) = cache.apply_write(
-            "https://o4.example",
-            &json!({"__diting_op": "set", "key": "k", "value": "v4"}),
-        );
+        let (ok, evicted) = cache.apply_write("https://o4.example", &set_w("k", "v4"));
         assert!(ok);
         assert_eq!(evicted.len(), 1);
         assert_eq!(evicted[0].0, "https://o1.example");
@@ -1397,10 +1416,7 @@ mod tests {
 
         // Failed oversized write must not insert or evict existing origins.
         let huge = "x".repeat(MAX_ORIGIN_STORAGE_BYTES + 1);
-        let (ok, evicted) = cache.apply_write(
-            "https://o5.example",
-            &json!({"__diting_op": "set", "key": "k", "value": huge}),
-        );
+        let (ok, evicted) = cache.apply_write("https://o5.example", &set_w("k", huge));
         assert!(!ok);
         assert!(evicted.is_empty());
         assert_eq!(cache.buckets.len(), 4);
@@ -1409,10 +1425,7 @@ mod tests {
         let mut default_cache = OriginStorageCache::new();
         for i in 0..(MAX_STORAGE_ORIGINS + 16) {
             let origin = format!("https://site-{i}.example");
-            let (ok, _) = default_cache.apply_write(
-                &origin,
-                &json!({"__diting_op": "set", "key": "k", "value": "v"}),
-            );
+            let (ok, _) = default_cache.apply_write(&origin, &set_w("k", "v"));
             assert!(ok);
             assert!(default_cache.buckets.len() <= MAX_STORAGE_ORIGINS);
             assert!(default_cache.contains_key(&origin));
@@ -1421,15 +1434,10 @@ mod tests {
 
         // Total-byte cap evicts LRU origins while never evicting the active write origin.
         let mut byte_cache = OriginStorageCache::with_limits(64, 100);
-        let (ok, _) = byte_cache.apply_write(
-            "https://a.example",
-            &json!({"__diting_op": "set", "key": "k", "value": "a".repeat(60)}),
-        );
+        let (ok, _) = byte_cache.apply_write("https://a.example", &set_w("k", "a".repeat(60)));
         assert!(ok);
-        let (ok, evicted) = byte_cache.apply_write(
-            "https://b.example",
-            &json!({"__diting_op": "set", "key": "k", "value": "b".repeat(60)}),
-        );
+        let (ok, evicted) =
+            byte_cache.apply_write("https://b.example", &set_w("k", "b".repeat(60)));
         assert!(ok);
         assert_eq!(evicted.len(), 1);
         assert_eq!(evicted[0].0, "https://a.example");
@@ -1554,14 +1562,8 @@ mod tests {
 
         {
             let mut map = LOCAL_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
-            let _ = map.apply_write(
-                origin,
-                &json!({"__diting_op": "set", "key": "tok", "value": "persisted"}),
-            );
-            let _ = map.apply_write(
-                part_key,
-                &json!({"__diting_op": "set", "key": "incog", "value": "kept"}),
-            );
+            let _ = map.apply_write(origin, &set_w("tok", "persisted"));
+            let _ = map.apply_write(part_key, &set_w("incog", "kept"));
         }
         LOCAL_STORAGE_LOADED
             .lock()
@@ -1571,10 +1573,7 @@ mod tests {
 
         {
             let mut map = IDB_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
-            let _ = map.apply_write(
-                origin,
-                &json!({"__diting_op": "set", "key": "db1", "value": "v1"}),
-            );
+            let _ = map.apply_write(origin, &set_w("db1", "v1"));
         }
         IDB_STORAGE_LOADED
             .lock()
@@ -1643,15 +1642,9 @@ mod tests {
         let empty_eph_origin = "https://idle-evict-ephemeral-empty.example";
         {
             let mut map = LOCAL_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
-            let _ = map.apply_write(
-                eph_origin,
-                &json!({"__diting_op": "set", "key": "mem", "value": "stay"}),
-            );
-            let _ = map.apply_write(
-                empty_eph_origin,
-                &json!({"__diting_op": "set", "key": "tmp", "value": "gone"}),
-            );
-            let _ = map.apply_write(empty_eph_origin, &json!({"__diting_op": "clear"}));
+            let _ = map.apply_write(eph_origin, &set_w("mem", "stay"));
+            let _ = map.apply_write(empty_eph_origin, &set_w("tmp", "gone"));
+            let _ = map.apply_write(empty_eph_origin, &StorageWrite::Clear);
         }
         LOCAL_STORAGE_LOADED
             .lock()

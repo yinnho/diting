@@ -1,0 +1,510 @@
+//! Typed V8 argument decoders and zero-JSON reply encoders for `op_fetch_url`,
+//! `op_fetch_url_sync`, `op_fetch_take`, and streaming fetch chunks.
+
+use std::collections::HashMap;
+
+use diting_runtime::op_glue::{
+    v8_set_bool, v8_set_f64, v8_set_str, v8_set_u32, v8_set_val, v8_str_array, v8_str_map_obj,
+    EncodeError, FromV8Arg, ToV8Object,
+};
+use diting_runtime::AsyncV8Value;
+
+const MAX_SW_HEADERS_JSON_BYTES: usize = 256 * 1024;
+const MAX_SW_HEADERS: usize = 256;
+const MAX_SW_HEADER_VAL_BYTES: usize = 16 * 1024;
+
+/// Decoded headers / internal metadata argument passed to `op_fetch_url` and
+/// `op_fetch_url_sync`. Accepts either a plain JS object (native zero-JSON path)
+/// or a JSON string (decoded via V8's built-in `v8::json::parse` for legacy
+/// callers / JS tests).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FetchHeadersArg {
+    pub headers: HashMap<String, String>,
+    pub sw_status: Option<u16>,
+    pub sw_headers: HashMap<String, String>,
+    pub sw_hop: Option<(String, u16, String, String)>,
+}
+
+impl FetchHeadersArg {
+    pub(crate) fn header_ci(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+fn parse_sw_hop_obj(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: v8::Local<'_, v8::Object>,
+) -> Option<(String, u16, String, String)> {
+    let get_s = |scope: &mut v8::PinScope<'_, '_>, key: &[u8]| -> Option<String> {
+        let k = v8::String::new_from_utf8(scope, key, v8::NewStringType::Internalized)?;
+        let v = obj.get(scope, k.into())?;
+        v.is_string().then(|| v.to_rust_string_lossy(scope))
+    };
+    let u = get_s(scope, b"url")?;
+    let sk = v8::String::new_from_utf8(scope, b"status", v8::NewStringType::Internalized)?;
+    let s = obj.get(scope, sk.into())?.uint32_value(scope)? as u16;
+    let loc = get_s(scope, b"location")?;
+    let m = get_s(scope, b"method")?;
+    Some((u, s, loc, m))
+}
+
+fn decode_headers_obj(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: v8::Local<'_, v8::Object>,
+) -> FetchHeadersArg {
+    let mut out = FetchHeadersArg::default();
+    let Some(keys) = obj.get_own_property_names(scope, v8::GetPropertyNamesArgs::default()) else {
+        return out;
+    };
+    let len = keys.length();
+    for i in 0..len {
+        let Some(k) = keys.get_index(scope, i) else {
+            continue;
+        };
+        let Some(v) = obj.get(scope, k) else {
+            continue;
+        };
+        let ks = k.to_rust_string_lossy(scope);
+        if ks.eq_ignore_ascii_case("__diting_sw_status") {
+            if let Some(n) = v.number_value(scope) {
+                if n.is_finite() && (0.0..=65535.0).contains(&n) {
+                    out.sw_status = Some(n as u16);
+                }
+            }
+            continue;
+        }
+        if ks.eq_ignore_ascii_case("__diting_sw_headers") {
+            if let Ok(ho) = v8::Local::<v8::Object>::try_from(v) {
+                if let Some(hkeys) =
+                    ho.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
+                {
+                    let hlen = (hkeys.length() as usize).min(MAX_SW_HEADERS);
+                    for j in 0..hlen {
+                        let Some(hk) = hkeys.get_index(scope, j as u32) else {
+                            continue;
+                        };
+                        let Some(hv) = ho.get(scope, hk) else {
+                            continue;
+                        };
+                        if !hv.is_string() {
+                            continue;
+                        }
+                        let hks = hk.to_rust_string_lossy(scope);
+                        let hvs = hv.to_rust_string_lossy(scope);
+                        if hks.len() <= 256 && hvs.len() <= MAX_SW_HEADER_VAL_BYTES {
+                            out.sw_headers.insert(hks.to_ascii_lowercase(), hvs);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if ks.eq_ignore_ascii_case("__diting_sw_hop") {
+            if let Ok(hop_obj) = v8::Local::<v8::Object>::try_from(v) {
+                out.sw_hop = parse_sw_hop_obj(scope, hop_obj);
+            } else if let Ok(hop_s) = v8::Local::<v8::String>::try_from(v) {
+                v8::tc_scope!(let tc, scope);
+                if let Some(parsed) = v8::json::parse(tc, hop_s) {
+                    if let Ok(hop_obj) = v8::Local::<v8::Object>::try_from(parsed) {
+                        out.sw_hop = parse_sw_hop_obj(tc, hop_obj);
+                    }
+                }
+                if tc.has_caught() {
+                    tc.reset();
+                }
+            }
+            continue;
+        }
+        if v.is_string() {
+            out.headers.insert(ks, v.to_rust_string_lossy(scope));
+        }
+    }
+    out
+}
+
+impl FromV8Arg for FetchHeadersArg {
+    fn from_v8_arg(scope: &mut v8::PinScope<'_, '_>, val: v8::Local<'_, v8::Value>) -> Self {
+        if let Ok(obj) = v8::Local::<v8::Object>::try_from(val) {
+            return decode_headers_obj(scope, obj);
+        }
+        if let Ok(s) = v8::Local::<v8::String>::try_from(val) {
+            let byte_len = s.utf8_length(scope);
+            if byte_len > 4 * 1024 * 1024 {
+                return Self::default();
+            }
+            v8::tc_scope!(let tc, scope);
+            if let Some(parsed) = v8::json::parse(tc, s) {
+                if let Ok(obj) = v8::Local::<v8::Object>::try_from(parsed) {
+                    let mut arg = decode_headers_obj(tc, obj);
+                    if byte_len > MAX_SW_HEADERS_JSON_BYTES {
+                        arg.sw_status = None;
+                        arg.sw_headers.clear();
+                    }
+                    return arg;
+                }
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+        }
+        Self::default()
+    }
+}
+
+/// Strongly-typed response envelope returned directly to V8 as a JS object
+/// from `op_fetch_url`, `op_fetch_url_sync`, and `op_fetch_take`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FetchOpResponse {
+    pub status: u16,
+    pub status_text: Option<String>,
+    pub url: String,
+    pub final_url: Option<String>,
+    pub redirected: Option<bool>,
+    pub redirect_chain: Option<Vec<String>>,
+    pub headers: HashMap<String, String>,
+    pub response_type: Option<String>,
+    pub cors_tainted: Option<bool>,
+    pub cors_exposed: Option<bool>,
+    pub next_hop_protocol: Option<String>,
+    pub from_cache: Option<bool>,
+    pub revalidated_304: bool,
+    pub encoded_body_size: Option<usize>,
+    pub decoded_body_size: Option<usize>,
+    pub content_encoding: Option<String>,
+    pub redirect_count: Option<usize>,
+    pub redirect_start_ms: Option<f64>,
+    pub redirect_end_ms: Option<f64>,
+    pub response_start_ms: Option<f64>,
+    pub tao_passed: Option<bool>,
+    pub is_opaque_no_cors: Option<bool>,
+    pub server_timing: Option<String>,
+    pub body_decode_error: Option<String>,
+    pub body_is_exact_utf8: bool,
+    pub body: Option<String>,
+    pub body_base64: Option<String>,
+    pub blocked: bool,
+    pub error: Option<String>,
+    pub cors_blocked: bool,
+    pub cors_error: Option<String>,
+    pub stream_id: Option<u64>,
+}
+
+impl FetchOpResponse {
+    pub(crate) fn blocked(url: impl Into<String>, error: Option<String>) -> Self {
+        Self {
+            status: 0,
+            body: Some(String::new()),
+            url: url.into(),
+            blocked: true,
+            error,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn blocked_with_chain(
+        url: impl Into<String>,
+        error: String,
+        redirect_chain: Vec<String>,
+    ) -> Self {
+        Self {
+            status: 0,
+            body: Some(String::new()),
+            url: url.into(),
+            blocked: true,
+            error: Some(error),
+            redirect_chain: Some(redirect_chain),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn cors_blocked(
+        url: impl Into<String>,
+        cors_error: String,
+        redirect_chain: Option<Vec<String>>,
+    ) -> Self {
+        Self {
+            status: 0,
+            body: Some(String::new()),
+            url: url.into(),
+            cors_blocked: true,
+            cors_error: Some(cors_error),
+            redirect_chain,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn fulfilled(
+        status: u16,
+        body_b64: String,
+        url: impl Into<String>,
+        headers: HashMap<String, String>,
+        redirect_mode: &str,
+    ) -> Self {
+        let url_s = url.into();
+        if redirect_mode == "manual" && matches!(status, 301 | 302 | 303 | 307 | 308) {
+            return Self {
+                status: 0,
+                body: Some(String::new()),
+                body_base64: Some(String::new()),
+                url: url_s.clone(),
+                final_url: Some(url_s),
+                redirected: Some(false),
+                response_type: Some("opaqueredirect".to_string()),
+                ..Self::default()
+            };
+        }
+        Self {
+            status,
+            body_base64: Some(body_b64),
+            url: url_s,
+            headers,
+            ..Self::default()
+        }
+    }
+
+    /// Approximate heap footprint in bytes for `FetchSettlements` bounding.
+    pub(crate) fn approx_bytes(&self) -> usize {
+        let mut total = self.url.len();
+        if let Some(s) = &self.body {
+            total = total.saturating_add(s.len());
+        }
+        if let Some(s) = &self.body_base64 {
+            total = total.saturating_add(s.len());
+        }
+        if let Some(s) = &self.final_url {
+            total = total.saturating_add(s.len());
+        }
+        if let Some(s) = &self.error {
+            total = total.saturating_add(s.len());
+        }
+        if let Some(s) = &self.cors_error {
+            total = total.saturating_add(s.len());
+        }
+        for (k, v) in &self.headers {
+            total = total.saturating_add(k.len()).saturating_add(v.len());
+        }
+        total.max(64)
+    }
+}
+
+impl FetchOpResponse {
+    pub(crate) fn encode_v8<'a, 'i>(
+        &self,
+        scope: &mut v8::PinScope<'a, 'i>,
+    ) -> v8::Local<'a, v8::Value> {
+        let obj = v8::Object::new(scope);
+        v8_set_u32(scope, obj, "status", u32::from(self.status));
+        if let Some(s) = &self.status_text {
+            v8_set_str(scope, obj, "status_text", s);
+        }
+        v8_set_str(scope, obj, "url", &self.url);
+        if let Some(s) = &self.final_url {
+            v8_set_str(scope, obj, "final_url", s);
+        }
+        if let Some(b) = self.redirected {
+            v8_set_bool(scope, obj, "redirected", b);
+        }
+        if let Some(chain) = &self.redirect_chain {
+            let arr = v8_str_array(scope, chain);
+            v8_set_val(scope, obj, "redirect_chain", arr.into());
+        }
+        let hdrs = v8_str_map_obj(scope, &self.headers);
+        v8_set_val(scope, obj, "headers", hdrs.into());
+        if let Some(s) = &self.response_type {
+            v8_set_str(scope, obj, "responseType", s);
+        }
+        if let Some(b) = self.cors_tainted {
+            v8_set_bool(scope, obj, "corsTainted", b);
+        }
+        if let Some(b) = self.cors_exposed {
+            v8_set_bool(scope, obj, "corsExposed", b);
+        }
+        if let Some(s) = &self.next_hop_protocol {
+            v8_set_str(scope, obj, "nextHopProtocol", s);
+        }
+        if let Some(b) = self.from_cache {
+            v8_set_bool(scope, obj, "fromCache", b);
+        }
+        if self.revalidated_304 {
+            v8_set_bool(scope, obj, "revalidated304", true);
+        }
+        if let Some(n) = self.encoded_body_size {
+            v8_set_f64(scope, obj, "encodedBodySize", n as f64);
+        }
+        if let Some(n) = self.decoded_body_size {
+            v8_set_f64(scope, obj, "decodedBodySize", n as f64);
+        }
+        if let Some(s) = &self.content_encoding {
+            v8_set_str(scope, obj, "contentEncoding", s);
+        }
+        if let Some(n) = self.redirect_count {
+            v8_set_u32(scope, obj, "redirectCount", n as u32);
+        }
+        if let Some(n) = self.redirect_start_ms {
+            v8_set_f64(scope, obj, "redirectStartMs", n);
+        }
+        if let Some(n) = self.redirect_end_ms {
+            v8_set_f64(scope, obj, "redirectEndMs", n);
+        }
+        if let Some(n) = self.response_start_ms {
+            v8_set_f64(scope, obj, "responseStartMs", n);
+        }
+        if let Some(b) = self.tao_passed {
+            v8_set_bool(scope, obj, "taoPassed", b);
+        }
+        if let Some(b) = self.is_opaque_no_cors {
+            v8_set_bool(scope, obj, "isOpaqueNoCors", b);
+        }
+        if let Some(s) = &self.server_timing {
+            v8_set_str(scope, obj, "serverTiming", s);
+        }
+        if let Some(s) = &self.body_decode_error {
+            v8_set_str(scope, obj, "bodyDecodeError", s);
+        }
+        if self.body_is_exact_utf8 {
+            v8_set_bool(scope, obj, "bodyIsExactUtf8", true);
+        }
+        if let Some(s) = &self.body {
+            v8_set_str(scope, obj, "body", s);
+        }
+        if let Some(s) = &self.body_base64 {
+            v8_set_str(scope, obj, "bodyBase64", s);
+        }
+        if self.blocked {
+            v8_set_bool(scope, obj, "blocked", true);
+        }
+        if let Some(s) = &self.error {
+            v8_set_str(scope, obj, "error", s);
+        }
+        if self.cors_blocked {
+            v8_set_bool(scope, obj, "corsBlocked", true);
+        }
+        if let Some(s) = &self.cors_error {
+            v8_set_str(scope, obj, "corsError", s);
+        }
+        if let Some(sid) = self.stream_id {
+            v8_set_f64(scope, obj, "streamId", sid as f64);
+        }
+        obj.into()
+    }
+}
+
+impl ToV8Object for FetchOpResponse {
+    fn to_v8_object<'a, 'i>(
+        self,
+        scope: &mut v8::PinScope<'a, 'i>,
+    ) -> Result<v8::Local<'a, v8::Value>, EncodeError> {
+        Ok(self.encode_v8(scope))
+    }
+}
+
+/// Chunk / control reply for `__DITING_STREAM_READ` and `__DITING_STREAM_ABORT`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FetchStreamReply {
+    pub done: Option<bool>,
+    pub aborted: bool,
+    pub error: Option<String>,
+    /// Raw chunk bytes materialized directly as a zero-copy `v8::Uint8Array`.
+    pub chunk: Option<Vec<u8>>,
+}
+
+impl FetchStreamReply {
+    pub(crate) fn encode_v8<'a, 'i>(
+        &self,
+        scope: &mut v8::PinScope<'a, 'i>,
+    ) -> v8::Local<'a, v8::Value> {
+        let obj = v8::Object::new(scope);
+        if let Some(done) = self.done {
+            v8_set_bool(scope, obj, "done", done);
+        }
+        if self.aborted {
+            v8_set_bool(scope, obj, "aborted", true);
+        }
+        if let Some(err) = &self.error {
+            v8_set_str(scope, obj, "error", err);
+        }
+        if let Some(bytes) = &self.chunk {
+            let len = bytes.len();
+            let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes.clone()).make_shared();
+            let ab = v8::ArrayBuffer::with_backing_store(scope, &store);
+            if let Some(u8a) = v8::Uint8Array::new(scope, ab, 0, len) {
+                v8_set_val(scope, obj, "chunk", u8a.into());
+            }
+        }
+        obj.into()
+    }
+}
+
+impl ToV8Object for FetchStreamReply {
+    fn to_v8_object<'a, 'i>(
+        self,
+        scope: &mut v8::PinScope<'a, 'i>,
+    ) -> Result<v8::Local<'a, v8::Value>, EncodeError> {
+        Ok(self.encode_v8(scope))
+    }
+}
+
+/// Unified async resolution payload for `op_fetch_url_body`.
+pub(crate) enum FetchOpPayload {
+    Response(Box<FetchOpResponse>),
+    Stream(FetchStreamReply),
+    Empty,
+}
+
+impl FetchOpPayload {
+    pub(crate) fn response(resp: FetchOpResponse) -> Self {
+        Self::Response(Box::new(resp))
+    }
+}
+
+impl AsyncV8Value for FetchOpPayload {
+    fn to_v8<'a, 'i>(&self, scope: &mut v8::PinScope<'a, 'i>) -> v8::Local<'a, v8::Value> {
+        match self {
+            Self::Response(resp) => resp.encode_v8(scope),
+            Self::Stream(rep) => rep.encode_v8(scope),
+            Self::Empty => v8::Object::new(scope).into(),
+        }
+    }
+}
+
+/// Mirrored settlement entry held by `FetchSettlements` (#226 watchdog recovery).
+#[derive(Clone, Debug)]
+pub(crate) enum FetchSettlement {
+    Ok(Box<FetchOpResponse>),
+    Err(String),
+}
+
+impl FetchSettlement {
+    pub(crate) fn ok(resp: FetchOpResponse) -> Self {
+        Self::Ok(Box::new(resp))
+    }
+
+    pub(crate) fn approx_bytes(&self) -> usize {
+        match self {
+            Self::Ok(resp) => resp.approx_bytes(),
+            Self::Err(msg) => msg.len().saturating_add(1),
+        }
+    }
+}
+
+impl ToV8Object for FetchSettlement {
+    fn to_v8_object<'a, 'i>(
+        self,
+        scope: &mut v8::PinScope<'a, 'i>,
+    ) -> Result<v8::Local<'a, v8::Value>, EncodeError> {
+        match self {
+            Self::Ok(resp) => resp.to_v8_object(scope),
+            Self::Err(msg) => {
+                let mut s = String::with_capacity(msg.len() + 1);
+                s.push('\0');
+                s.push_str(&msg);
+                Ok(v8::String::new(scope, &s)
+                    .unwrap_or_else(|| v8::String::empty(scope))
+                    .into())
+            }
+        }
+    }
+}

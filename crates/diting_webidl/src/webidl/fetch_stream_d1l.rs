@@ -252,10 +252,7 @@ webidl_cb!(fn cb_fs_pull_ok(scope, global, args) {
     if idx_bool(scope, st, FS_ENDED) {
         return;
     }
-    let Some(raw_str) = args.get(0).to_string(scope) else {
-        return;
-    };
-    let Some(msg) = v8::json::parse(scope, raw_str).and_then(as_obj) else {
+    let Some(msg) = super::v8_util::as_obj_or_parse_json(scope, args.get(0)) else {
         return;
     };
     if prop_bool(scope, msg, "aborted") {
@@ -274,27 +271,32 @@ webidl_cb!(fn cb_fs_pull_ok(scope, global, args) {
         let _ = call_method(scope, ctrl, "error", &[te]);
         return;
     }
-    if let Some(b64_v) = get_prop(scope, msg, "bodyBase64").filter(|v| v.boolean_value(scope)) {
-        let b64_s = b64_v.to_rust_string_lossy(scope);
-        let chunk_opt = decode_b64_to_u8_array(scope, &b64_s)
-            .map(Local::<v8::Value>::from)
-            .or_else(|| {
-                prop_fn(scope, global, "_base64ToUint8Array")
-                    .and_then(|f| f.call(scope, global.into(), &[b64_v]))
-            });
-        if let Some(chunk) = chunk_opt {
-            let blen = as_obj(chunk)
-                .and_then(|o| get_prop(scope, o, "byteLength"))
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
-            let prev = st
-                .get_index(scope, FS_TOTAL_BYTES)
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
-            let next = v8::Number::new(scope, prev + blen);
-            let _ = st.set_index(scope, FS_TOTAL_BYTES, next.into());
-            let _ = call_method(scope, ctrl, "enqueue", &[chunk]);
-        }
+    let direct_chunk = get_prop(scope, msg, "chunk").filter(|v| v.is_uint8_array());
+    let chunk_opt = direct_chunk.or_else(|| {
+        get_prop(scope, msg, "bodyBase64")
+            .filter(|v| v.boolean_value(scope))
+            .and_then(|b64_v| {
+                let b64_s = b64_v.to_rust_string_lossy(scope);
+                decode_b64_to_u8_array(scope, &b64_s)
+                    .map(Local::<v8::Value>::from)
+                    .or_else(|| {
+                        prop_fn(scope, global, "_base64ToUint8Array")
+                            .and_then(|f| f.call(scope, global.into(), &[b64_v]))
+                    })
+            })
+    });
+    if let Some(chunk) = chunk_opt {
+        let blen = as_obj(chunk)
+            .and_then(|o| get_prop(scope, o, "byteLength"))
+            .and_then(|v| v.number_value(scope))
+            .unwrap_or(0.0);
+        let prev = st
+            .get_index(scope, FS_TOTAL_BYTES)
+            .and_then(|v| v.number_value(scope))
+            .unwrap_or(0.0);
+        let next = v8::Number::new(scope, prev + blen);
+        let _ = st.set_index(scope, FS_TOTAL_BYTES, next.into());
+        let _ = call_method(scope, ctrl, "enqueue", &[chunk]);
     }
     if prop_bool(scope, msg, "done") {
         let tr = v8::Boolean::new(scope, true);

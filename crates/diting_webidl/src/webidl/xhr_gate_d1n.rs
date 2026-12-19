@@ -4,9 +4,9 @@
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::finalize_window::make_native_fn;
 use super::v8_util::{
-    as_arr, as_fn, as_obj, as_str, idx_bool, idx_f64, idx_fn, idx_i32, idx_obj, idx_str_lossy,
-    prop_bool, prop_f64, prop_fn, prop_i32, prop_obj, prop_str, prop_str_lossy, prop_u32,
-    set_prop_bool, set_prop_f64, set_prop_i32, set_prop_str, webidl_cb,
+    as_arr, as_fn, as_obj, idx_bool, idx_f64, idx_fn, idx_i32, idx_obj, idx_str_lossy, prop_bool,
+    prop_f64, prop_fn, prop_i32, prop_obj, prop_str, prop_str_lossy, prop_u32, set_prop_bool,
+    set_prop_f64, set_prop_i32, set_prop_str, webidl_cb,
 };
 use super::xhr_d1n::{
     date_now, fire_xhr_event, fire_xhr_progress_event, header_ci, lift_slot, perf_now,
@@ -776,9 +776,7 @@ pub(super) fn send_sync_xhr(
                     ],
                 )
             })
-            .and_then(as_str)
-            .and_then(|s| v8::json::parse(tc, s))
-            .and_then(as_obj);
+            .and_then(|v| super::v8_util::as_obj_or_parse_json(tc, v));
         if let Some(p) = parsed.filter(|_| !tc.has_caught()) {
             let t0v = v8::Number::new(tc, rt_t0);
             let init_v = v8_str(tc, "xmlhttprequest");

@@ -157,11 +157,9 @@ webidl_cb!(fn cb_probe_inflight_fetches(scope, global, _) {
         let Some(key) = flat.get_index(scope, i * 2) else {
             continue;
         };
-        let raw_opt = {
+        let val_opt = {
             v8::tc_scope!(let tc, scope);
-            let r = take_fn
-                .call(tc, ops.into(), &[key])
-                .map(|v| v.to_rust_string_lossy(tc));
+            let r = take_fn.call(tc, ops.into(), &[key]);
             if tc.has_caught() {
                 tc.reset();
                 None
@@ -169,10 +167,47 @@ webidl_cb!(fn cb_probe_inflight_fetches(scope, global, _) {
                 r
             }
         };
-        let Some(raw) = raw_opt else {
+        let Some(val) = val_opt else {
             continue;
         };
-        if raw.is_empty() {
+        if val.is_null_or_undefined() {
+            continue;
+        }
+        if let Ok(s) = Local::<v8::String>::try_from(val) {
+            let raw = s.to_rust_string_lossy(scope);
+            if raw.is_empty() {
+                continue;
+            }
+            let ent = map.get(scope, key).and_then(as_obj);
+            let _ = map.delete(scope, key);
+            let Some(ent) = ent else {
+                continue;
+            };
+            if raw.as_bytes()[0] == 0 {
+                if let Some(sf) = stage_fn {
+                    let tag = istr(scope, b"takerej");
+                    let _ = sf.call(scope, global.into(), &[tag.into(), key]);
+                }
+                if let Some(rf) = ent.get(scope, rejk.into()).and_then(as_fn) {
+                    let msg_s = if raw.len() > 1 {
+                        &raw[1..]
+                    } else {
+                        "fetch settlement lost"
+                    };
+                    let ms = v8::String::new(scope, msg_s)
+                        .unwrap_or_else(|| istr(scope, b"fetch failed"));
+                    let err = v8::Exception::type_error(scope, ms);
+                    let _ = rf.call(scope, ent.into(), &[err]);
+                }
+            } else {
+                if let Some(sf) = stage_fn {
+                    let tag = istr(scope, b"takeok");
+                    let _ = sf.call(scope, global.into(), &[tag.into(), key]);
+                }
+                if let Some(rf) = ent.get(scope, resk.into()).and_then(as_fn) {
+                    let _ = rf.call(scope, ent.into(), &[val]);
+                }
+            }
             continue;
         }
         let ent = map.get(scope, key).and_then(as_obj);
@@ -180,37 +215,12 @@ webidl_cb!(fn cb_probe_inflight_fetches(scope, global, _) {
         let Some(ent) = ent else {
             continue;
         };
-        if raw.as_bytes()[0] == 0 {
-            if let Some(sf) = stage_fn {
-                let tag = istr(scope, b"takerej");
-                let _ = sf.call(scope, global.into(), &[tag.into(), key]);
-            }
-            if let Some(rf) = ent.get(scope, rejk.into()).and_then(as_fn) {
-                let msg_s = if raw.len() > 1 {
-                    &raw[1..]
-                } else {
-                    "fetch settlement lost"
-                };
-                let ms =
-                    v8::String::new(scope, msg_s).unwrap_or_else(|| istr(scope, b"fetch failed"));
-                let err = v8::Exception::type_error(scope, ms);
-                let _ = rf.call(scope, ent.into(), &[err]);
-            }
-        } else {
-            if let Some(sf) = stage_fn {
-                let tag = istr(scope, b"takeok");
-                let _ = sf.call(scope, global.into(), &[tag.into(), key]);
-            }
-            if let Some(rs) = v8::String::new(scope, &raw) {
-                if let Some(rf) = ent.get(scope, resk.into()).and_then(as_fn) {
-                    let _ = rf.call(scope, ent.into(), &[rs.into()]);
-                }
-            } else if let Some(rf) = ent.get(scope, rejk.into()).and_then(as_fn) {
-                let ms = v8::String::new(scope, "fetch response exceeds JS string length limit")
-                    .unwrap();
-                let err = v8::Exception::range_error(scope, ms);
-                let _ = rf.call(scope, ent.into(), &[err]);
-            }
+        if let Some(sf) = stage_fn {
+            let tag = istr(scope, b"takeok");
+            let _ = sf.call(scope, global.into(), &[tag.into(), key]);
+        }
+        if let Some(rf) = ent.get(scope, resk.into()).and_then(as_fn) {
+            let _ = rf.call(scope, ent.into(), &[val]);
         }
     }
     if map.size() == 0 {

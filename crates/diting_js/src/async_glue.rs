@@ -18,10 +18,10 @@
 //! OAEP、PBKDF2）挪到 blocking 池跑，不占 JS 线程。
 
 use diting_runtime::op_glue::{
-    throw_error_one_byte_info, to_f64_option, to_i32_option, to_string, to_v8_slice,
+    throw_error_one_byte_info, to_f64_option, to_i32_option, to_string, to_v8_slice, FromV8Arg,
 };
 use diting_runtime::op_reg::{OpCtx, OpDecl, SlowFn, SlowFnImpl};
-use diting_runtime::spawn_async_op;
+use diting_runtime::{spawn_async_op, spawn_async_op_v8};
 
 use super::ops::SharedState;
 
@@ -232,7 +232,7 @@ fn op_fetch_url_impl(info: *const v8::FunctionCallbackInfo) -> usize {
     let promise_id = to_i32_option(&args.get(0)).unwrap_or_default();
     let url = to_string(&mut scope, &args.get(1));
     let method = to_string(&mut scope, &args.get(2));
-    let headers_json = to_string(&mut scope, &args.get(3));
+    let headers = crate::ops::fetch_types::FetchHeadersArg::from_v8_arg(&mut scope, args.get(3));
     let body = to_string(&mut scope, &args.get(4));
     let origin = to_string(&mut scope, &args.get(5));
     let mode = to_string(&mut scope, &args.get(6));
@@ -246,7 +246,7 @@ fn op_fetch_url_impl(info: *const v8::FunctionCallbackInfo) -> usize {
             state,
             url,
             method,
-            headers_json,
+            headers,
             body,
             origin,
             mode,
@@ -256,7 +256,7 @@ fn op_fetch_url_impl(info: *const v8::FunctionCallbackInfo) -> usize {
         .await
         .map_err(|e| e.to_string())
     };
-    spawn_async_op(isolate, promise_id, fut);
+    spawn_async_op_v8(isolate, promise_id, fut);
     0
 }
 

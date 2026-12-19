@@ -14,6 +14,7 @@ use diting_runtime::state::OpState;
 use url::Url;
 
 use super::super::cors::{cors_response_allows, request_origin};
+use super::super::fetch_types::{FetchOpResponse, FetchSettlement};
 use super::super::state::{fetch_body_byte_limit, DocumentPreloadOutcome, DocumentScriptPreload};
 use super::{push_fetch_settlement, record_fetch_network_event, FetchCredentials};
 
@@ -303,92 +304,41 @@ pub(crate) struct FetchWalkJsonInput<'a> {
     pub(crate) body_decode_error: Option<&'a str>,
 }
 
-/// Wire JSON shape serialized directly without an intermediate `serde_json::Map`.
-/// Small metadata fields + `headers` are emitted BEFORE `body`/`bodyBase64` so
-/// JS interceptors can inspect headers/redirects in the leading prefix without
-/// scanning multi-megabyte script/JSON bodies.
-#[derive(serde::Serialize)]
-struct FetchWalkJsonEnvelope<'a> {
-    status: u16,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    status_text: Option<&'a str>,
-    url: &'a str,
-    final_url: &'a str,
-    redirected: bool,
-    redirect_chain: &'a [String],
-    headers: &'a HashMap<String, String>,
-    #[serde(rename = "responseType", skip_serializing_if = "Option::is_none")]
-    response_type: Option<&'a str>,
-    #[serde(rename = "corsTainted")]
-    cors_tainted: bool,
-    #[serde(rename = "corsExposed")]
-    cors_exposed: bool,
-    #[serde(rename = "nextHopProtocol")]
-    next_hop_protocol: &'a str,
-    #[serde(rename = "fromCache")]
-    from_cache: bool,
-    #[serde(rename = "revalidated304", skip_serializing_if = "Option::is_none")]
-    revalidated_304: Option<bool>,
-    #[serde(rename = "encodedBodySize")]
-    encoded_body_size: usize,
-    #[serde(rename = "decodedBodySize")]
-    decoded_body_size: usize,
-    #[serde(rename = "contentEncoding")]
-    content_encoding: &'a str,
-    #[serde(rename = "redirectCount")]
-    redirect_count: usize,
-    #[serde(rename = "redirectStartMs")]
-    redirect_start_ms: f64,
-    #[serde(rename = "redirectEndMs")]
-    redirect_end_ms: f64,
-    #[serde(rename = "responseStartMs")]
-    response_start_ms: f64,
-    #[serde(rename = "taoPassed")]
-    tao_passed: bool,
-    #[serde(rename = "isOpaqueNoCors")]
-    is_opaque_no_cors: bool,
-    #[serde(rename = "serverTiming")]
-    server_timing: &'a str,
-    #[serde(rename = "bodyDecodeError", skip_serializing_if = "Option::is_none")]
-    body_decode_error: Option<&'a str>,
-    #[serde(rename = "bodyIsExactUtf8", skip_serializing_if = "Option::is_none")]
-    body_is_exact_utf8: Option<bool>,
-    body: &'a str,
-    #[serde(rename = "bodyBase64", skip_serializing_if = "Option::is_none")]
-    body_base64: Option<&'a str>,
-}
-
-pub(crate) fn build_fetch_walk_json(i: &FetchWalkJsonInput<'_>) -> String {
-    let env = FetchWalkJsonEnvelope {
+pub(crate) fn build_fetch_walk_resp(i: &FetchWalkJsonInput<'_>) -> FetchOpResponse {
+    FetchOpResponse {
         status: i.status,
-        status_text: i.status_text,
-        url: i.url,
-        final_url: i.final_url,
-        redirected: i.redirected,
-        redirect_chain: i.redirect_chain,
-        headers: i.headers,
-        response_type: i.response_type,
-        cors_tainted: i.cors_tainted,
-        cors_exposed: i.cors_exposed,
-        next_hop_protocol: i.next_hop_protocol,
-        from_cache: i.from_cache,
-        revalidated_304: i.revalidated_304.then_some(true),
-        encoded_body_size: i.encoded_body_size,
-        decoded_body_size: i.decoded_body_size,
-        content_encoding: i.content_encoding,
-        redirect_count: i.redirect_count,
-        redirect_start_ms: i.redirect_start_ms,
-        redirect_end_ms: i.redirect_end_ms,
-        response_start_ms: i.response_start_ms,
-        tao_passed: i.tao_passed,
-        is_opaque_no_cors: i.is_opaque_no_cors,
-        server_timing: i.server_timing,
-        body_decode_error: i.body_decode_error,
-        body_is_exact_utf8: i.body_is_exact_utf8.then_some(true),
-        body: i.body,
-        body_base64: i.body_base64,
-    };
-    serde_json::to_string(&env).unwrap_or_else(|_| "{}".to_string())
+        status_text: i.status_text.map(str::to_string),
+        url: i.url.to_string(),
+        final_url: Some(i.final_url.to_string()),
+        redirected: Some(i.redirected),
+        redirect_chain: Some(i.redirect_chain.to_vec()),
+        headers: i.headers.clone(),
+        response_type: i.response_type.map(str::to_string),
+        cors_tainted: Some(i.cors_tainted),
+        cors_exposed: Some(i.cors_exposed),
+        next_hop_protocol: Some(i.next_hop_protocol.to_string()),
+        from_cache: Some(i.from_cache),
+        revalidated_304: i.revalidated_304,
+        encoded_body_size: Some(i.encoded_body_size),
+        decoded_body_size: Some(i.decoded_body_size),
+        content_encoding: Some(i.content_encoding.to_string()),
+        redirect_count: Some(i.redirect_count),
+        redirect_start_ms: Some(i.redirect_start_ms),
+        redirect_end_ms: Some(i.redirect_end_ms),
+        response_start_ms: Some(i.response_start_ms),
+        tao_passed: Some(i.tao_passed),
+        is_opaque_no_cors: Some(i.is_opaque_no_cors),
+        server_timing: Some(i.server_timing.to_string()),
+        body_decode_error: i.body_decode_error.map(str::to_string),
+        body_is_exact_utf8: i.body_is_exact_utf8,
+        body: Some(i.body.to_string()),
+        body_base64: i.body_base64.map(str::to_string),
+        blocked: false,
+        error: None,
+        cors_blocked: false,
+        cors_error: None,
+        stream_id: None,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -404,7 +354,7 @@ pub(super) async fn serve_document_script_preload(
     started_unix: f64,
     settle_key: &str,
     require_b64: bool,
-) -> Option<String> {
+) -> Option<FetchOpResponse> {
     let outcome = {
         let ready = preload.rx.wait_for(|v| v.is_some()).await.ok()?;
         ready.clone()?
@@ -465,39 +415,22 @@ pub(super) async fn serve_document_script_preload(
                 "CORS error: Origin '{}' not in Access-Control-Allow-Origin '{}'",
                 expected_origin, allowed
             );
-            let json = serde_json::json!({
-                "status": 0,
-                "body": "",
-                "url": url,
-                "headers": {},
-                "corsBlocked": true,
-                "corsError": error,
-            })
-            .to_string();
+            let out = FetchOpResponse::cors_blocked(url, error, None);
             if !settle_key.is_empty() {
-                push_fetch_settlement(state, settle_key, json.clone());
+                push_fetch_settlement(state, settle_key, FetchSettlement::ok(out.clone()));
             }
-            return Some(json);
+            return Some(out);
         }
     }
     if mode == "no-cors" && is_cross_origin {
         if let Err(corp_err) =
             crate::security::check_corp_headers(&resp_headers, expected_origin, &resp.url)
         {
-            let json = serde_json::json!({
-                "status": 0,
-                "body": "",
-                "url": url,
-                "headers": {},
-                "blocked": true,
-                "error": corp_err,
-                "redirect_chain": redirect_chain,
-            })
-            .to_string();
+            let out = FetchOpResponse::blocked_with_chain(url, corp_err, redirect_chain);
             if !settle_key.is_empty() {
-                push_fetch_settlement(state, settle_key, json.clone());
+                push_fetch_settlement(state, settle_key, FetchSettlement::ok(out.clone()));
             }
-            return Some(json);
+            return Some(out);
         }
     }
 
@@ -562,7 +495,7 @@ pub(super) async fn serve_document_script_preload(
         .cloned()
         .unwrap_or_default();
     let redirect_count = resp.redirect_hops.len().max(resp.redirected_from.len());
-    let json = build_fetch_walk_json(&FetchWalkJsonInput {
+    let out = build_fetch_walk_resp(&FetchWalkJsonInput {
         status: resp.status,
         status_text: None,
         body: &stored_text.unwrap_or_default(),
@@ -592,9 +525,9 @@ pub(super) async fn serve_document_script_preload(
         body_decode_error: None,
     });
     if !settle_key.is_empty() {
-        push_fetch_settlement(state, settle_key, json.clone());
+        push_fetch_settlement(state, settle_key, FetchSettlement::ok(out.clone()));
     }
-    Some(json)
+    Some(out)
 }
 
 /// Stream a live wire response into a `Vec<u8>` bounded by `body_limit`.
@@ -833,7 +766,7 @@ pub(crate) struct FetchFailure {
 /// envelope plus the optional network event to record once OpState is
 /// reachable again.
 pub(crate) struct FetchWalkOutcome {
-    pub(crate) json: String,
+    pub(crate) resp: FetchOpResponse,
     pub(crate) network: Option<FetchNetworkEvent>,
 }
 
@@ -943,7 +876,7 @@ pub(crate) fn store_terminal_fetch_caches(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_stream_walk_json(
+pub(crate) fn build_stream_walk_resp(
     status: u16,
     status_text: Option<&str>,
     url: &str,
@@ -964,8 +897,8 @@ pub(crate) fn build_stream_walk_json(
     tao_passed: bool,
     is_opaque_no_cors: bool,
     server_timing: &str,
-) -> String {
-    build_fetch_walk_json(&FetchWalkJsonInput {
+) -> FetchOpResponse {
+    build_fetch_walk_resp(&FetchWalkJsonInput {
         status,
         status_text,
         body: "",
@@ -996,10 +929,10 @@ pub(crate) fn build_stream_walk_json(
     })
 }
 
-/// Build the terminal JSON envelope for a completed `fetch_url_walk` response,
+/// Build the terminal typed envelope for a completed `fetch_url_walk` response,
 /// applying `redirect: "manual"` `opaqueredirect` filtering when needed.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_terminal_walk_json(
+pub(crate) fn build_terminal_walk_resp(
     manual_redirect_hit: bool,
     status: u16,
     status_text: Option<&str>,
@@ -1026,9 +959,9 @@ pub(crate) fn build_terminal_walk_json(
     is_opaque_no_cors: bool,
     server_timing: &str,
     body_decode_error: Option<&str>,
-) -> String {
+) -> FetchOpResponse {
     let empty_hdrs = HashMap::new();
-    build_fetch_walk_json(&FetchWalkJsonInput {
+    build_fetch_walk_resp(&FetchWalkJsonInput {
         status: if manual_redirect_hit { 0 } else { status },
         status_text: if manual_redirect_hit {
             Some("")

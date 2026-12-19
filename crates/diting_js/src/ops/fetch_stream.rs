@@ -11,6 +11,7 @@ use diting_runtime::state::OpState;
 use super::fetch_ops::{
     push_fetch_settlement, record_failed_fetch, record_fetch_network_event, rekey_js_network_row,
 };
+use super::fetch_types::{FetchHeadersArg, FetchOpResponse, FetchSettlement, FetchStreamReply};
 use super::fetch_walk::{FetchFailure, FetchNetworkEvent};
 use super::state::{
     LiveFetchStream, SharedState, StreamCacheMeta, StreamChannelState, StreamChunkEvent,
@@ -24,17 +25,13 @@ pub(crate) fn announce_worker_request(
     method: &str,
     resource_type: &str,
 ) {
-    let payload = serde_json::json!({
-        "method": "__diting_worker_req",
-        "params": {
-            "wid": wid,
-            "requestId": request_id,
-            "url": url,
-            "method": method,
-            "type": resource_type,
-        }
-    });
-    let msg = format!("\u{0}__diting_cdp_ev__:{payload}");
+    let msg = crate::worker_fetch::format_worker_req_cdp_event(
+        wid,
+        request_id,
+        url,
+        method,
+        resource_type,
+    );
     let gs = state.borrow::<SharedState>().clone();
     super::console::push_pending_console_call(
         &mut gs.borrow_mut(),
@@ -85,12 +82,10 @@ pub(crate) fn handle_sw_record_op(
     state: &Rc<RefCell<OpState>>,
     url: &str,
     method: &str,
-    headers_json: &str,
+    headers: &FetchHeadersArg,
     body_b64: &str,
-) -> String {
-    const MAX_SW_HEADERS_JSON_BYTES: usize = 256 * 1024;
+) {
     const MAX_SW_URL_BYTES: usize = 8 * 1024;
-    const MAX_SW_HEADER_VAL_BYTES: usize = 16 * 1024;
     let url = if url.len() > MAX_SW_URL_BYTES {
         let mut cut = MAX_SW_URL_BYTES;
         while cut > 0 && !url.is_char_boundary(cut) {
@@ -100,14 +95,8 @@ pub(crate) fn handle_sw_record_op(
     } else {
         url
     };
-    let meta: serde_json::Value = if headers_json.len() <= MAX_SW_HEADERS_JSON_BYTES {
-        serde_json::from_str(headers_json).unwrap_or_default()
-    } else {
-        serde_json::Value::Null
-    };
-    let rt = meta
-        .get("__diting_resource_type")
-        .and_then(|v| v.as_str())
+    let rt = headers
+        .header_ci("__diting_resource_type")
         .unwrap_or("Fetch");
     let dest = resource_type_sec_fetch_dest(rt);
     let started = std::time::SystemTime::now()
@@ -128,24 +117,11 @@ pub(crate) fn handle_sw_record_op(
             },
         );
         tag_row_sec_fetch_dest(&state.borrow(), &recorded, dest);
-        return "{}".to_string();
+        return;
     }
-    let status = meta
-        .get("__diting_sw_status")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(200) as u16;
-    const MAX_SW_HEADERS: usize = 256;
+    let status = headers.sw_status.unwrap_or(200);
     const MAX_SW_RECORD_B64_BYTES: usize = 4 * 1024 * 1024;
-    let mut response_headers = std::collections::HashMap::new();
-    if let Some(obj) = meta.get("__diting_sw_headers").and_then(|v| v.as_object()) {
-        for (k, v) in obj.iter().take(MAX_SW_HEADERS) {
-            if let Some(s) = v.as_str() {
-                if k.len() <= 256 && s.len() <= MAX_SW_HEADER_VAL_BYTES {
-                    response_headers.insert(k.to_ascii_lowercase(), s.to_string());
-                }
-            }
-        }
-    }
+    let response_headers = headers.sw_headers.clone();
     let mut request_headers = std::collections::HashMap::new();
     if let Some(d) = dest {
         request_headers.insert("sec-fetch-dest".to_string(), d.to_string());
@@ -175,7 +151,6 @@ pub(crate) fn handle_sw_record_op(
         post_data: None,
     };
     let _ = record_fetch_network_event(&state.borrow(), &ev);
-    "{}".to_string()
 }
 
 pub(crate) fn tag_row_worker_wid(state: &OpState, request_id: &str, worker_wid: Option<&str>) {
@@ -195,35 +170,6 @@ pub(crate) fn tag_row_worker_wid(state: &OpState, request_id: &str, worker_wid: 
     }
 }
 
-pub(crate) fn build_fulfilled_fetch_json(
-    status: u16,
-    body_b64: &str,
-    url: &str,
-    headers: &std::collections::HashMap<String, String>,
-    redirect_mode: &str,
-) -> String {
-    if redirect_mode == "manual" && matches!(status, 301 | 302 | 303 | 307 | 308) {
-        return serde_json::json!({
-            "status": 0,
-            "body": "",
-            "bodyBase64": "",
-            "url": url,
-            "final_url": url,
-            "redirected": false,
-            "headers": {},
-            "responseType": "opaqueredirect",
-        })
-        .to_string();
-    }
-    serde_json::json!({
-        "status": status,
-        "bodyBase64": body_b64,
-        "url": url,
-        "headers": headers,
-    })
-    .to_string()
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn finish_fulfilled_fetch(
     state: &Rc<RefCell<OpState>>,
@@ -239,7 +185,7 @@ pub(super) fn finish_fulfilled_fetch(
     body: Vec<u8>,
     started: f64,
     post_data: Option<String>,
-) -> String {
+) -> FetchOpResponse {
     let body_b64 = BASE64.encode(&body);
     let recorded = record_fetch_network_event(
         &state.borrow(),
@@ -262,8 +208,8 @@ pub(super) fn finish_fulfilled_fetch(
     if let Some(pre) = intercept_row_id {
         rekey_js_network_row(&state.borrow(), &recorded, pre);
     }
-    let resp = build_fulfilled_fetch_json(status, &body_b64, &url, &headers, redirect_mode);
-    push_fetch_settlement(state, settle_key, resp.clone());
+    let resp = FetchOpResponse::fulfilled(status, body_b64, url, headers, redirect_mode);
+    push_fetch_settlement(state, settle_key, FetchSettlement::ok(resp.clone()));
     resp
 }
 
@@ -279,7 +225,7 @@ pub(super) fn finish_blocked_fetch_kind(
     reason: String,
     kind: diting_net::NetFailure,
     started: f64,
-) -> String {
+) -> FetchOpResponse {
     let recorded = record_failed_fetch(
         &state.borrow(),
         &FetchFailure {
@@ -309,16 +255,8 @@ pub(super) fn finish_blocked_fetch_kind(
     if let Some(pre) = intercept_row_id {
         rekey_js_network_row(&state.borrow(), &recorded, pre);
     }
-    let resp = serde_json::json!({
-        "status": 0,
-        "body": "",
-        "url": url,
-        "headers": {},
-        "blocked": true,
-        "error": reason,
-    })
-    .to_string();
-    push_fetch_settlement(state, settle_key, resp.clone());
+    let resp = FetchOpResponse::blocked(url, Some(reason));
+    push_fetch_settlement(state, settle_key, FetchSettlement::ok(resp.clone()));
     resp
 }
 
@@ -333,7 +271,7 @@ pub(super) fn finish_blocked_fetch(
     method: String,
     reason: String,
     started: f64,
-) -> String {
+) -> FetchOpResponse {
     finish_blocked_fetch_kind(
         state,
         settle_key,
@@ -432,7 +370,7 @@ const MAX_LIVE_FETCH_STREAMS: usize = 64;
 pub(crate) fn register_live_stream(
     state: &Rc<RefCell<OpState>>,
     stream: LiveFetchStream,
-    json: &mut String,
+    resp: &mut FetchOpResponse,
 ) {
     let (sid, evicted) = {
         let op_state = state.borrow();
@@ -456,21 +394,24 @@ pub(crate) fn register_live_stream(
     for old in evicted {
         let _ = old.aborted.send(true);
     }
-    if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(json) {
-        if let Some(obj) = val.as_object_mut() {
-            obj.insert("streamId".to_string(), serde_json::json!(sid));
-            *json = val.to_string();
-        }
-    }
+    resp.stream_id = Some(sid);
 }
 
 pub(crate) async fn handle_stream_op(
     state: &Rc<RefCell<OpState>>,
     stream_id_str: &str,
     method: &str,
-) -> Result<String, deno_error::JsErrorBox> {
+) -> Result<FetchStreamReply, deno_error::JsErrorBox> {
+    let done_reply = || FetchStreamReply {
+        done: Some(true),
+        ..FetchStreamReply::default()
+    };
+    let aborted_reply = || FetchStreamReply {
+        aborted: true,
+        ..FetchStreamReply::default()
+    };
     let Ok(sid) = stream_id_str.parse::<u64>() else {
-        return Ok(r#"{"done":true}"#.to_string());
+        return Ok(done_reply());
     };
 
     if method == "__DITING_STREAM_ABORT" {
@@ -505,7 +446,7 @@ pub(crate) async fn handle_stream_op(
             let mut guard = stream.channel.lock().await;
             let _ = guard.take();
         }
-        return Ok(r#"{"aborted":true}"#.to_string());
+        return Ok(aborted_reply());
     }
 
     // __DITING_STREAM_READ
@@ -517,18 +458,18 @@ pub(crate) async fn handle_stream_op(
         out
     };
     let Some(stream) = stream_opt else {
-        return Ok(r#"{"done":true}"#.to_string());
+        return Ok(done_reply());
     };
 
     let mut abort_rx = stream.aborted.subscribe();
     if *abort_rx.borrow() {
-        return Ok(r#"{"aborted":true}"#.to_string());
+        return Ok(aborted_reply());
     }
 
     let (read_res, coalesced_done) = {
         let mut guard = stream.channel.lock().await;
         let Some(ch) = guard.as_mut() else {
-            return Ok(r#"{"done":true}"#.to_string());
+            return Ok(done_reply());
         };
         let ev = if let Some(p) = ch.peeked.take() {
             Some(p)
@@ -537,7 +478,7 @@ pub(crate) async fn handle_stream_op(
                 biased;
                 _ = abort_rx.wait_for(|v| *v) => {
                     *guard = None;
-                    return Ok(r#"{"aborted":true}"#.to_string());
+                    return Ok(aborted_reply());
                 }
                 res = ch.rx.recv() => res,
             }
@@ -581,10 +522,13 @@ pub(crate) async fn handle_stream_op(
             if new_total > stream.body_limit {
                 let _ = stream.aborted.send(true);
                 remove_stream(state, sid);
-                return Ok(serde_json::json!({
-                    "error": format!("fetch response body exceeded limit of {} bytes", stream.body_limit),
-                })
-                .to_string());
+                return Ok(FetchStreamReply {
+                    error: Some(format!(
+                        "fetch response body exceeded limit of {} bytes",
+                        stream.body_limit
+                    )),
+                    ..FetchStreamReply::default()
+                });
             }
             // Cap per-stream DevTools retention buffer so 64 concurrent live
             // streams cannot pin 64 × 64 MiB = 4 GiB of host RAM while still
@@ -601,19 +545,19 @@ pub(crate) async fn handle_stream_op(
             if coalesced_done {
                 finalize_completed_stream(state, sid, &stream).await;
             }
-            Ok(serde_json::json!({
-                "done": coalesced_done,
-                "bodyBase64": BASE64.encode(&chunk),
+            Ok(FetchStreamReply {
+                done: Some(coalesced_done),
+                chunk: Some(chunk),
+                ..FetchStreamReply::default()
             })
-            .to_string())
         }
         Ok(None) => {
             finalize_completed_stream(state, sid, &stream).await;
-            Ok(r#"{"done":true}"#.to_string())
+            Ok(done_reply())
         }
         Err(None) => {
             remove_stream(state, sid);
-            Ok(r#"{"aborted":true}"#.to_string())
+            Ok(aborted_reply())
         }
         Err(Some((reason, kind))) => {
             remove_stream(state, sid);
@@ -635,7 +579,10 @@ pub(crate) async fn handle_stream_op(
                     rekey_js_network_row(&state.borrow(), &recorded, pre);
                 }
             }
-            Ok(serde_json::json!({ "error": reason }).to_string())
+            Ok(FetchStreamReply {
+                error: Some(reason),
+                ..FetchStreamReply::default()
+            })
         }
     }
 }

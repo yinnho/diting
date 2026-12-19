@@ -1024,10 +1024,7 @@ webidl_cb!(pub(super) fn cb_run_srcdoc_cb(scope, global, args, mut rv) {
             let slot = idx_i32(scope, rctx, 1).unwrap_or(-1);
             let fetched_pair = {
                 v8::tc_scope!(let tc, scope);
-                args.get(0)
-                    .to_string(tc)
-                    .and_then(|s| v8::json::parse(tc, s))
-                    .and_then(as_obj)
+                super::v8_util::as_obj_or_parse_json(tc, args.get(0))
                     .and_then(|p| {
                         let st = prop_i32(tc, p, "status").unwrap_or(0);
                         if (200..=299).contains(&st) {

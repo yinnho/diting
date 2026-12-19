@@ -225,14 +225,7 @@ webidl_cb!(pub(super) fn cb_img_fetch_ok(scope, args) {
     let global = scope.get_current_context().global(scope);
     let mut ok = false;
     let mut body_b64 = String::new();
-    let parsed_obj = args
-        .get(0)
-        .to_string(scope)
-        .and_then(|raw_s| {
-            v8::tc_scope!(let tc, scope);
-            v8::json::parse(tc, raw_s)
-        })
-        .and_then(as_obj);
+    let parsed_obj = super::v8_util::as_obj_or_parse_json(scope, args.get(0));
     if let Some(parsed) = parsed_obj {
         let status_code = prop_i32(scope, parsed, "status").unwrap_or(0);
         ok = (200..=299).contains(&status_code);

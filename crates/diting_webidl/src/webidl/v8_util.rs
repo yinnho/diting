@@ -285,6 +285,27 @@ pub(crate) fn prop_bool(
     get_prop(scope, obj, name).is_some_and(|v| v.boolean_value(scope))
 }
 
+/// Unwrap an op reply that is natively a `v8::Object` (zero-JSON path),
+/// falling back to `v8::json::parse` when a JS test mocks `_OPS.op_fetch_url`
+/// with a JSON string.
+#[inline]
+pub(crate) fn as_obj_or_parse_json<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    val: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Object>> {
+    if let Ok(obj) = Local::<v8::Object>::try_from(val) {
+        return Some(Local::new(scope, obj));
+    }
+    let s = Local::<v8::String>::try_from(val).ok()?;
+    v8::tc_scope!(let tc, scope);
+    let parsed = v8::json::parse(tc, s);
+    if tc.has_caught() {
+        tc.reset();
+        return None;
+    }
+    parsed.and_then(|v| Local::<v8::Object>::try_from(v).ok())
+}
+
 #[path = "priv_slot.rs"]
 mod priv_slot;
 pub(crate) use priv_slot::*;

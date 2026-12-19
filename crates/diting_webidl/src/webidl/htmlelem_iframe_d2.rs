@@ -746,14 +746,7 @@ webidl_cb!(pub(super) fn cb_iframe_fetch_ok(scope, global, args) {
         })
         .unwrap_or("iframe");
 
-    let parsed = args
-        .get(0)
-        .to_string(scope)
-        .and_then(|s| {
-            v8::tc_scope!(let tc, scope);
-            v8::json::parse(tc, s)
-        })
-        .and_then(as_obj);
+    let parsed = super::v8_util::as_obj_or_parse_json(scope, args.get(0));
 
     // Record Resource Timing for the iframe/frame fetch BEFORE firing load.
     if !full_url.is_empty() && !full_url.starts_with("about:") {

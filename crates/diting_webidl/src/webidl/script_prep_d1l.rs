@@ -674,11 +674,7 @@ webidl_cb!(fn cb_sp_async_step(scope, args) {
             }
             let parsed_res = {
                 v8::tc_scope!(let tc, scope);
-                let p = args
-                    .get(0)
-                    .to_string(tc)
-                    .and_then(|s| v8::json::parse(tc, s))
-                    .and_then(as_obj);
+                let p = super::v8_util::as_obj_or_parse_json(tc, args.get(0));
                 if tc.has_caught() {
                     let ex = tc.exception();
                     tc.reset();

@@ -521,11 +521,9 @@ webidl_cb!(fn cb_op_fetch_url_wrap(scope, global, args, mut rv) {
 
     let url_str = val_or_empty_str(scope, url_arg);
     let mode_str = val_or_empty_str(scope, mode_arg);
-    let mut hdr_str = {
-        let s = val_or_empty_str(scope, hdr_arg);
-        if s.is_empty() { "{}".to_string() } else { s }
-    };
-    let mut is_script_dest = hdr_str.contains("\"__diting_preload_dest\":\"script\"");
+    let hdr_obj =
+        crate::webidl::v8_util::as_obj_or_parse_json(scope, hdr_arg).unwrap_or_else(|| v8::Object::new(scope));
+    let mut is_script_dest = truthy_str(scope, hdr_obj, "__diting_preload_dest") == "script";
     let mut elem_meta: Option<Local<v8::Object>> = None;
     let mut integrity = String::new();
     let mut req_iframe_csp: Option<Local<v8::Object>> = None;
@@ -535,12 +533,7 @@ webidl_cb!(fn cb_op_fetch_url_wrap(scope, global, args, mut rv) {
         if let Some(ric) = req_iframe_csp {
             let req_csp = truthy_str(scope, ric, "requiredCsp");
             if !req_csp.is_empty() {
-                if let Some(hobj) = parse_json_obj(scope, &hdr_str) {
-                    set_prop_str(scope, hobj, "Sec-Required-CSP", &req_csp);
-                    if let Some(s) = v8::json::stringify(scope, hobj.into()) {
-                        hdr_str = s.to_rust_string_lossy(scope);
-                    }
-                }
+                set_prop_str(scope, hdr_obj, "Sec-Required-CSP", &req_csp);
             }
         }
     } else if let Some(fi) = pop_map_queue(scope, pending_fetch_integ, &url_str) {
@@ -727,56 +720,52 @@ webidl_cb!(fn cb_op_fetch_url_wrap(scope, global, args, mut rv) {
     if integrity_has_ed25519 {
         let iv = v8_str(scope, &integrity);
         if let Some(accept_sig) = call_policy_op(scope, ops, iv.into(), "__sri_accept_signature__") {
-            if let Some(hobj) = parse_json_obj(scope, &hdr_str) {
-                let keys: Vec<String> = prop_obj(scope, global, "Object")
-                    .and_then(|oc| call_method(scope, oc, "keys", &[hobj.into()]))
-                    .and_then(as_arr)
-                    .map(|ka| {
-                        (0..ka.length())
-                            .filter_map(|i| ka.get_index(scope, i))
-                            .map(|v| v.to_rust_string_lossy(scope))
-                            .collect()
-                    })
+            let keys: Vec<String> = prop_obj(scope, global, "Object")
+                .and_then(|oc| call_method(scope, oc, "keys", &[hdr_obj.into()]))
+                .and_then(as_arr)
+                .map(|ka| {
+                    (0..ka.length())
+                        .filter_map(|i| ka.get_index(scope, i))
+                        .map(|v| v.to_rust_string_lossy(scope))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !keys.iter().any(|k| k.eq_ignore_ascii_case("accept-signature")) {
+                set_prop_str(scope, hdr_obj, "Accept-Signature", &accept_sig);
+                let user_keys_empty = !keys
+                    .iter()
+                    .any(|k| !k.starts_with("__diting_") && !k.eq_ignore_ascii_case("origin"));
+                let base = prop_obj(scope, global, "location")
+                    .map(|l| truthy_str(scope, l, "href"))
                     .unwrap_or_default();
-                if !keys.iter().any(|k| k.eq_ignore_ascii_case("accept-signature")) {
-                    set_prop_str(scope, hobj, "Accept-Signature", &accept_sig);
-                    let user_keys_empty = !keys
-                        .iter()
-                        .any(|k| !k.starts_with("__diting_") && !k.eq_ignore_ascii_case("origin"));
-                    let base = prop_obj(scope, global, "location")
-                        .map(|l| truthy_str(scope, l, "href"))
-                        .unwrap_or_default();
-                    let target_origin = url::Url::parse(&resolve_url_str(&url_str, &base))
-                        .ok()
-                        .map(|u| u.origin().ascii_serialization())
-                        .unwrap_or_default();
-                    let is_cross = !page_origin_str.is_empty()
-                        && !target_origin.is_empty()
-                        && target_origin != page_origin_str;
-                    let method_s = val_or_empty_str(scope, method_arg);
-                    let is_get = method_s.is_empty() || method_s.eq_ignore_ascii_case("GET");
-                    if is_cross && mode_str == "cors" && is_get && user_keys_empty {
-                        if !page_origin_str.is_empty()
-                            && !keys.iter().any(|k| k.eq_ignore_ascii_case("origin"))
-                        {
-                            set_prop_str(scope, hobj, "Origin", &page_origin_str);
-                        }
-                        wire_mode = v8_str(scope, "no-cors").into();
-                        verify_manual_cors = true;
+                let target_origin = url::Url::parse(&resolve_url_str(&url_str, &base))
+                    .ok()
+                    .map(|u| u.origin().ascii_serialization())
+                    .unwrap_or_default();
+                let is_cross = !page_origin_str.is_empty()
+                    && !target_origin.is_empty()
+                    && target_origin != page_origin_str;
+                let method_s = val_or_empty_str(scope, method_arg);
+                let is_get = method_s.is_empty() || method_s.eq_ignore_ascii_case("GET");
+                if is_cross && mode_str == "cors" && is_get && user_keys_empty {
+                    if !page_origin_str.is_empty()
+                        && !keys.iter().any(|k| k.eq_ignore_ascii_case("origin"))
+                    {
+                        set_prop_str(scope, hdr_obj, "Origin", &page_origin_str);
                     }
-                    if let Some(s) = v8::json::stringify(scope, hobj.into()) {
-                        hdr_str = s.to_rust_string_lossy(scope);
-                    }
+                    wire_mode = v8_str(scope, "no-cors").into();
+                    verify_manual_cors = true;
                 }
             }
         }
     }
 
-    let hdr_v8 = v8_str(scope, &hdr_str);
+    let hdr_ct_s = get_header_ci(scope, global, hdr_obj, "content-type");
+    let hdr_ct_v8 = v8_str(scope, &hdr_ct_s);
     let Some(p_val) = orig_fetch.call(
         scope,
         ops.into(),
-        &[url_arg, method_arg, hdr_v8.into(), body_arg, origin_arg, wire_mode, creds_arg, ref_pack_arg],
+        &[url_arg, method_arg, hdr_obj.into(), body_arg, origin_arg, wire_mode, creds_arg, ref_pack_arg],
     ) else {
         return;
     };
@@ -802,7 +791,7 @@ webidl_cb!(fn cb_op_fetch_url_wrap(scope, global, args, mut rv) {
     ctx.set_index(scope, CTX_IFRAME_HDRS, iframe_resp_headers.into());
     ctx.set_index(scope, CTX_URL, uv.into());
     ctx.set_index(scope, CTX_MODE, mv.into());
-    ctx.set_index(scope, CTX_HDR_STR, hdr_v8.into());
+    ctx.set_index(scope, CTX_HDR_STR, hdr_ct_v8.into());
     ctx.set_index(scope, CTX_INTEGRITY, iv.into());
     ctx.set_index(scope, CTX_PAGE_ORIGIN, pov.into());
     ctx.set_index(scope, CTX_CREDS, cv.into());

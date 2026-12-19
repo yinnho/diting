@@ -21,11 +21,12 @@ use super::fetch_intercept::{
     maybe_intercept_redirect_hop, prune_redirect_headers, RedirectInterceptState,
 };
 use super::fetch_ops::fetch_ops_preload::{
-    attach_hop_headers_to_req, build_stream_walk_json, build_terminal_walk_json,
+    attach_hop_headers_to_req, build_stream_walk_resp, build_terminal_walk_resp,
     check_manual_redirect_gate, decode_and_encode_walk_body, decode_buffered_wire_body,
     has_non_identity_encoding, lookup_shared_http_cache, populate_browser_hop_headers,
     read_live_response_body, store_terminal_fetch_caches, tao_hop_allows, InFlightEntryGuard,
 };
+use super::fetch_types::FetchOpResponse;
 use super::http_cache::{
     apply_request_cache_headers, effective_cache_mode, CacheLookup, HttpCacheEntry,
 };
@@ -129,19 +130,13 @@ impl FetchWalkDeps {
         cors: bool,
     ) -> FetchWalkOutcome {
         self.push_failure(method, error.clone(), kind, fail_url, redirect_hops);
-        let json = if cors {
-            serde_json::json!({
-                "status": 0, "body": "", "url": json_url, "headers": {},
-                "corsBlocked": true, "corsError": error, "redirect_chain": redirect_chain,
-            })
+        let resp = if cors {
+            FetchOpResponse::cors_blocked(json_url, error, Some(redirect_chain.to_vec()))
         } else {
-            serde_json::json!({
-                "status": 0, "body": "", "url": json_url, "headers": {},
-                "blocked": true, "error": error, "redirect_chain": redirect_chain,
-            })
+            FetchOpResponse::blocked_with_chain(json_url, error, redirect_chain.to_vec())
         };
         FetchWalkOutcome {
-            json: json.to_string(),
+            resp,
             network: None,
         }
     }
@@ -226,11 +221,7 @@ pub(crate) async fn fetch_url_walk(
             &[],
         );
         return Ok(FetchWalkOutcome {
-            json: serde_json::json!({
-                "status": 0, "body": "", "url": url, "headers": {},
-                "blocked": true, "error": error,
-            })
-            .to_string(),
+            resp: FetchOpResponse::blocked(url, Some(error)),
             network: None,
         });
     }
@@ -1088,16 +1079,7 @@ pub(crate) async fn fetch_url_walk(
             &redirect_hops,
         );
         return Ok(FetchWalkOutcome {
-            json: serde_json::json!({
-                "status": 0,
-                "body": "",
-                "url": url,
-                "headers": {},
-                "blocked": true,
-                "error": error,
-                "redirect_chain": redirect_chain,
-            })
-            .to_string(),
+            resp: FetchOpResponse::blocked_with_chain(url, error, redirect_chain),
             network: None,
         });
     }
@@ -1166,15 +1148,7 @@ pub(crate) async fn fetch_url_walk(
                 &redirect_hops,
             );
             return Ok(FetchWalkOutcome {
-                json: serde_json::json!({
-                    "status": 0,
-                    "body": "",
-                    "url": url,
-                    "headers": {},
-                    "corsBlocked": true,
-                    "corsError": error,
-                })
-                .to_string(),
+                resp: FetchOpResponse::cors_blocked(url, error, None),
                 network: None,
             });
         }
@@ -1199,16 +1173,7 @@ pub(crate) async fn fetch_url_walk(
                     &redirect_hops,
                 );
                 return Ok(FetchWalkOutcome {
-                    json: serde_json::json!({
-                        "status": 0,
-                        "body": "",
-                        "url": url,
-                        "headers": {},
-                        "blocked": true,
-                        "error": corp_err,
-                        "redirect_chain": redirect_chain,
-                    })
-                    .to_string(),
+                    resp: FetchOpResponse::blocked_with_chain(url, corp_err, redirect_chain),
                     network: None,
                 });
             }
@@ -1305,7 +1270,7 @@ pub(crate) async fn fetch_url_walk(
                 .and_then(|v| diting_net::parse_content_length_all_str(v))
                 .unwrap_or(0);
             return Ok(FetchWalkOutcome {
-                json: build_stream_walk_json(
+                resp: build_stream_walk_resp(
                     status,
                     wire_meta.status_text.as_deref(),
                     &url,
@@ -1464,7 +1429,7 @@ pub(crate) async fn fetch_url_walk(
     }
     let body_text = stored_text.unwrap_or_default();
     let b64_opt = (!omit_b64).then_some(resp_body_base64.as_str());
-    let out_json = build_terminal_walk_json(
+    let out_resp = build_terminal_walk_resp(
         manual_redirect_hit,
         status,
         wire_meta.status_text.as_deref(),
@@ -1493,7 +1458,7 @@ pub(crate) async fn fetch_url_walk(
         body_decode_error.as_deref(),
     );
     Ok(FetchWalkOutcome {
-        json: out_json,
+        resp: out_resp,
         network: Some(network),
     })
 }

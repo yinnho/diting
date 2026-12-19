@@ -576,9 +576,12 @@ pub(super) fn idb_meta_read_all<'s>(
     let ops = prop_obj(scope, global, "_OPS")?;
     let orig_v = v8_str(scope, &origin);
     let raw = call_method(scope, ops, "op_idb_read", &[orig_v.into()])?;
-    let raw_s = Local::<v8::String>::try_from(raw).ok()?;
-    let parsed = v8::json::parse(scope, raw_s)?;
-    as_obj(parsed)
+    as_obj(raw).or_else(|| {
+        Local::<v8::String>::try_from(raw)
+            .ok()
+            .and_then(|s| v8::json::parse(scope, s))
+            .and_then(as_obj)
+    })
 }
 
 pub(super) fn idb_meta_write(
@@ -602,10 +605,8 @@ pub(super) fn idb_meta_write(
     if let Some(val) = value {
         set_prop(scope, payload, "value", val);
     }
-    if let Some(json) = v8::json::stringify(scope, payload.into()) {
-        let orig_v = v8_str(scope, &origin);
-        let _ = call_method(scope, ops, "op_idb_write", &[orig_v.into(), json.into()]);
-    }
+    let orig_v = v8_str(scope, &origin);
+    let _ = call_method(scope, ops, "op_idb_write", &[orig_v.into(), payload.into()]);
 }
 
 pub(super) fn idb_persist_meta(

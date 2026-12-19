@@ -720,26 +720,23 @@ pub(super) fn handle_dyn_iframe_script_fetch(
     let abs_url = idx_str(scope, ctx, 7).unwrap_or_default();
     let fetched = {
         v8::tc_scope!(let tc, scope);
-        arg0.to_string(tc)
-            .and_then(|s| v8::json::parse(tc, s))
-            .and_then(as_obj)
-            .and_then(|p| {
-                let st = prop_i32(tc, p, "status").unwrap_or(0);
-                if (200..=299).contains(&st) {
-                    let body = prop_str(tc, p, "body")?;
-                    let final_u = prop_str(tc, p, "url")
-                        .filter(|u| !u.is_empty())
-                        .unwrap_or_else(|| abs_url.clone());
-                    let ct = super::iframe_mod_attrs_d1l::extract_response_content_type(tc, p);
-                    if is_mod && !super::iframe_mod_attrs_d1l::is_iframe_js_mime(&ct) {
-                        None
-                    } else {
-                        Some((body, final_u))
-                    }
-                } else {
+        super::v8_util::as_obj_or_parse_json(tc, arg0).and_then(|p| {
+            let st = prop_i32(tc, p, "status").unwrap_or(0);
+            if (200..=299).contains(&st) {
+                let body = prop_str(tc, p, "body")?;
+                let final_u = prop_str(tc, p, "url")
+                    .filter(|u| !u.is_empty())
+                    .unwrap_or_else(|| abs_url.clone());
+                let ct = super::iframe_mod_attrs_d1l::extract_response_content_type(tc, p);
+                if is_mod && !super::iframe_mod_attrs_d1l::is_iframe_js_mime(&ct) {
                     None
+                } else {
+                    Some((body, final_u))
                 }
-            })
+            } else {
+                None
+            }
+        })
     };
     if let Some((body, final_u)) = fetched {
         if is_mod {

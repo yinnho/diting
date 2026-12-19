@@ -119,13 +119,12 @@ fn storage_ensure_loaded(scope: &mut v8::PinScope<'_, '_>, backing: Local<v8::Ar
     let Some(raw) = call_method(tc, ops, "op_storage_read", &[orig_v]) else {
         return;
     };
-    let Some(raw_s) = Local::<v8::String>::try_from(raw).ok() else {
-        return;
-    };
-    let Some(parsed) = v8::json::parse(tc, raw_s) else {
-        return;
-    };
-    let Some(entries) = as_obj(parsed) else {
+    let Some(entries) = as_obj(raw).or_else(|| {
+        Local::<v8::String>::try_from(raw)
+            .ok()
+            .and_then(|s| v8::json::parse(tc, s))
+            .and_then(as_obj)
+    }) else {
         return;
     };
     if let Some(old_keys) = data.get_own_property_names(tc, v8::GetPropertyNamesArgs::default()) {
@@ -187,11 +186,8 @@ fn storage_flush(
         let vk = istr(tc, b"value");
         let _ = payload.set(tc, vk.into(), v8::String::new(tc, v).unwrap().into());
     }
-    let Some(json) = v8::json::stringify(tc, payload.into()) else {
-        return;
-    };
     let orig_v: Local<v8::Value> = v8::String::new(tc, &skey).unwrap().into();
-    if let Some(next_ep) = call_method(tc, ops, "op_storage_write", &[orig_v, json.into()])
+    if let Some(next_ep) = call_method(tc, ops, "op_storage_write", &[orig_v, payload.into()])
         .and_then(|v| v.number_value(tc))
         .filter(|&n| n > 0.0)
     {

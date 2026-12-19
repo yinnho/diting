@@ -21,10 +21,9 @@ use crate::webidl::worker_d1m::call_method;
 use v8::Local;
 
 use super::{
-    call_orig_fetch_simple, call_policy_op, contains_ascii_ci, dispatch_simple_event,
-    elem_attr_str, elem_has_attr, elem_tag_lower, get_header_ci, is_http_url, mk_rt_fn,
-    op_check_el, parse_json_obj, parse_reporting_endpoints, post_json_report, resolve_url_str,
-    truthy_str, val_or_empty_str, SimpleFetchReq,
+    call_orig_fetch_simple, call_policy_op, dispatch_simple_event, elem_attr_str, elem_has_attr,
+    elem_tag_lower, get_header_ci, is_http_url, mk_rt_fn, op_check_el, parse_reporting_endpoints,
+    post_json_report, resolve_url_str, truthy_str, val_or_empty_str, SimpleFetchReq,
 };
 
 const PRIV_BLOCKED_FRAME_SEQ: &str = "diting:blocked_frame_seq";
@@ -104,7 +103,7 @@ fn build_local_resp_json<'s>(
     set_prop(scope, obj, "headers", hdrs.into());
     set_prop_str(scope, obj, "body", body);
     set_prop_str(scope, obj, "bodyBase64", body_b64);
-    v8::json::stringify(scope, obj.into()).map(Into::into)
+    Some(obj.into())
 }
 
 pub(super) fn decode_local_data_or_blob_json<'s>(
@@ -241,7 +240,7 @@ pub(super) fn blocked_resp_json<'s>(
     set_prop_bool(scope, obj, "blocked", true);
     set_prop_i32(scope, obj, "status", 499);
     set_prop_str(scope, obj, "error", error_msg);
-    v8::json::stringify(scope, obj.into()).map(Into::into)
+    Some(obj.into())
 }
 
 fn blocked_frame_json<'s>(
@@ -260,7 +259,7 @@ fn blocked_frame_json<'s>(
     set_prop_str(scope, obj, "final_url", &blk_url);
     set_prop(scope, obj, "headers", hdrs.into());
     set_prop_str(scope, obj, "body", "");
-    v8::json::stringify(scope, obj.into()).map(Into::into)
+    Some(obj.into())
 }
 
 fn is_opaque_response(
@@ -285,7 +284,7 @@ fn finish_post_response<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     ctx: Local<'_, v8::Array>,
-    parsed: Local<'_, v8::Object>,
+    parsed: Local<'s, v8::Object>,
     raw: Local<'s, v8::Value>,
     pf: PostRespFlags,
 ) -> Local<'s, v8::Value> {
@@ -440,7 +439,9 @@ fn finish_post_response<'s>(
         }
     }
 
-    if modified {
+    if raw.is_object() {
+        parsed.into()
+    } else if modified {
         v8::json::stringify(scope, parsed.into())
             .map(Into::into)
             .unwrap_or(raw)
@@ -500,17 +501,19 @@ webidl_cb!(pub(super) fn cb_drain_stream_step(scope, global, args, mut rv) {
 
     let mut done = true;
     let chunk_raw = args.get(0);
-    if chunk_raw.is_string() {
-        let chunk_s = chunk_raw.to_rust_string_lossy(scope);
-        if let Some(msg) = parse_json_obj(scope, &chunk_s) {
-            if !prop_bool(scope, msg, "error") && !prop_bool(scope, msg, "aborted") {
-                if let Some(b64_v) = get_prop(scope, msg, "bodyBase64").filter(|v| v.boolean_value(scope)) {
-                    let len = chunks.length();
-                    chunks.set_index(scope, len, b64_v);
-                }
-                if !prop_bool(scope, msg, "done") {
-                    done = false;
-                }
+    if let Some(msg) = crate::webidl::v8_util::as_obj_or_parse_json(scope, chunk_raw) {
+        if !prop_bool(scope, msg, "error") && !prop_bool(scope, msg, "aborted") {
+            if let Some(u8v) = get_prop(scope, msg, "chunk").filter(|v| v.is_uint8_array()) {
+                let len = chunks.length();
+                chunks.set_index(scope, len, u8v);
+            } else if let Some(b64_v) =
+                get_prop(scope, msg, "bodyBase64").filter(|v| v.boolean_value(scope))
+            {
+                let len = chunks.length();
+                chunks.set_index(scope, len, b64_v);
+            }
+            if !prop_bool(scope, msg, "done") {
+                done = false;
             }
         }
     }
@@ -524,10 +527,18 @@ webidl_cb!(pub(super) fn cb_drain_stream_step(scope, global, args, mut rv) {
 
     let mut full: Vec<u8> = Vec::new();
     for i in 0..chunks.length() {
-        if let Some(cv) = chunks.get_index(scope, i).filter(|v| v.is_string()) {
-            let cs = cv.to_rust_string_lossy(scope);
-            let decoded = decode_forgiving(cs.as_bytes()).unwrap_or_else(|| decode_lossy(&cs));
-            full.extend_from_slice(&decoded);
+        if let Some(cv) = chunks.get_index(scope, i) {
+            if let Ok(u8a) = Local::<v8::Uint8Array>::try_from(cv) {
+                let n = u8a.byte_length();
+                let start = full.len();
+                full.resize(start + n, 0);
+                let copied = u8a.copy_contents(&mut full[start..]);
+                full.truncate(start + copied);
+            } else if cv.is_string() {
+                let cs = cv.to_rust_string_lossy(scope);
+                let decoded = decode_forgiving(cs.as_bytes()).unwrap_or_else(|| decode_lossy(&cs));
+                full.extend_from_slice(&decoded);
+            }
         }
     }
     set_prop_str(scope, parsed, "bodyBase64", &encode_std(&full));
@@ -546,15 +557,10 @@ webidl_cb!(pub(super) fn cb_drain_stream_step(scope, global, args, mut rv) {
 
 webidl_cb!(pub(super) fn cb_fetch_post_resp(scope, global, args, mut rv) {
     let raw = args.get(0);
-    if !raw.is_string() {
+    let Some(parsed) = crate::webidl::v8_util::as_obj_or_parse_json(scope, raw) else {
         rv.set(raw);
         return;
-    }
-    let raw_s = raw.to_rust_string_lossy(scope);
-    if raw_s.is_empty() {
-        rv.set(raw);
-        return;
-    }
+    };
     let Some(ctx) = as_arr(args.data()) else {
         rv.set(raw);
         return;
@@ -581,15 +587,11 @@ webidl_cb!(pub(super) fn cb_fetch_post_resp(scope, global, args, mut rv) {
     let elem_meta = idx_obj(scope, ctx, CTX_ELEM_META);
     let req_iframe_csp = idx_obj(scope, ctx, CTX_REQ_IFRAME_CSP);
 
-    let body_pos = raw_s.find(",\"body\":");
-    let hdr_pos = body_pos.filter(|&p| p > 0).and_then(|_| raw_s.find("\"headers\":"));
-    let scan_slice = match (body_pos, hdr_pos) {
-        (Some(bp), Some(hp)) if bp > 0 && hp < bp => &raw_s[..bp],
-        _ => &raw_s,
-    };
-    let has_digest_or_sig = contains_ascii_ci(scan_slice, "unencoded-digest")
-        || contains_ascii_ci(scan_slice, "signature-input");
-    let has_redirect = scan_slice.contains("\"redirected\":true");
+    let has_digest_or_sig = prop_obj(scope, parsed, "headers").is_some_and(|h| {
+        !get_header_ci(scope, global, h, "unencoded-digest").is_empty()
+            || !get_header_ci(scope, global, h, "signature-input").is_empty()
+    });
+    let has_redirect = prop_bool(scope, parsed, "redirected");
 
     let mut sec_flags = 0i32;
     if let Some(ro_fn) = prop_fn(scope, ops, "op_csp_doc_report_only_check") {
@@ -622,11 +624,6 @@ webidl_cb!(pub(super) fn cb_fetch_post_resp(scope, global, args, mut rv) {
         rv.set(raw);
         return;
     }
-
-    let Some(parsed) = parse_json_obj(scope, &raw_s) else {
-        rv.set(raw);
-        return;
-    };
 
     // Post-redirect CSP checks run BEFORE CORS blocking (Fetch / CSP3 §4.2).
     let fin_redir_url = [truthy_str(scope, parsed, "final_url"), truthy_str(scope, parsed, "url")]
@@ -1045,43 +1042,43 @@ webidl_cb!(pub(in super::super) fn cb_op_fetch_url_sync_wrap(scope, global, args
     let Some(raw_val) = orig_sync.call(scope, ops.into(), &fwd) else {
         return;
     };
-    if raw_val.is_string() {
-        let raw_s = raw_val.to_rust_string_lossy(scope);
-        if raw_s.contains("\"redirected\":true") && has_doc_csp_local(scope, ops) {
-            let mut blocked_json: Option<Local<v8::String>> = None;
-            if let Some(parsed) = parse_json_obj(scope, &raw_s) {
-                let url_str = val_or_empty_str(scope, args.get(0));
-                let fin = [truthy_str(scope, parsed, "final_url"), truthy_str(scope, parsed, "url")]
-                    .into_iter()
-                    .find(|s| !s.is_empty())
-                    .unwrap_or_default();
-                if prop_bool(scope, parsed, "redirected") && !fin.is_empty() && fin != url_str {
-                    v8::tc_scope!(let tc, scope);
-                    let ok = op_check_el(
-                        tc,
-                        ops,
-                        "connect:redirect",
-                        &fin,
-                        &format!("__orig_url__{url_str}"),
-                    );
-                    if let Some(fl) = prop_fn(tc, global, "__diting_flushCspViolations") {
-                        let _ = fl.call(tc, global.into(), &[]);
-                    }
-                    if !ok {
-                        let bobj = v8::Object::new(tc);
-                        set_prop_bool(tc, bobj, "blocked", true);
-                        set_prop_i32(tc, bobj, "status", 0);
-                        set_prop_str(tc, bobj, "error", "Blocked by CSP redirect");
-                        blocked_json = v8::json::stringify(tc, bobj.into());
-                    }
-                    if tc.has_caught() {
-                        tc.reset();
-                    }
+    if let Some(parsed) = crate::webidl::v8_util::as_obj_or_parse_json(scope, raw_val) {
+        if prop_bool(scope, parsed, "redirected") && has_doc_csp_local(scope, ops) {
+            let url_str = val_or_empty_str(scope, args.get(0));
+            let fin = [
+                truthy_str(scope, parsed, "final_url"),
+                truthy_str(scope, parsed, "url"),
+            ]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .unwrap_or_default();
+            if !fin.is_empty() && fin != url_str {
+                let mut blocked_obj: Option<Local<v8::Value>> = None;
+                v8::tc_scope!(let tc, scope);
+                let ok = op_check_el(
+                    tc,
+                    ops,
+                    "connect:redirect",
+                    &fin,
+                    &format!("__orig_url__{url_str}"),
+                );
+                if let Some(fl) = prop_fn(tc, global, "__diting_flushCspViolations") {
+                    let _ = fl.call(tc, global.into(), &[]);
                 }
-            }
-            if let Some(bj) = blocked_json {
-                rv.set(bj.into());
-                return;
+                if !ok {
+                    let bobj = v8::Object::new(tc);
+                    set_prop_bool(tc, bobj, "blocked", true);
+                    set_prop_i32(tc, bobj, "status", 0);
+                    set_prop_str(tc, bobj, "error", "Blocked by CSP redirect");
+                    blocked_obj = Some(bobj.into());
+                }
+                if tc.has_caught() {
+                    tc.reset();
+                }
+                if let Some(bo) = blocked_obj {
+                    rv.set(bo);
+                    return;
+                }
             }
         }
     }
@@ -1136,12 +1133,7 @@ webidl_cb!(pub(super) fn cb_prefetch_fetch_then(scope, global, args) {
     };
     let t0 = cfg.get_index(scope, 1).and_then(|v| v.number_value(scope)).unwrap_or(1.0);
     let abs_url = cfg.get_index(scope, 2).unwrap_or_else(|| v8_str(scope, "").into());
-    let parsed_opt = args
-        .get(0)
-        .is_string()
-        .then(|| args.get(0).to_rust_string_lossy(scope))
-        .filter(|s| !s.is_empty())
-        .and_then(|s| parse_json_obj(scope, &s));
+    let parsed_opt = crate::webidl::v8_util::as_obj_or_parse_json(scope, args.get(0));
     let ok_obj = parsed_opt.filter(|&p| {
         !prop_bool(scope, p, "blocked")
             && !prop_bool(scope, p, "corsBlocked")

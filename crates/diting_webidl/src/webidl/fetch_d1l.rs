@@ -302,8 +302,6 @@ pub(super) fn continue_network_fetch<'s>(
     if super::v8_util::get_priv_bool(scope, init, "diting:fetch_stream_upload") {
         set_prop_str(scope, hdr_obj, "__diting_stream_upload", "1");
     }
-    let hdrs_json =
-        v8::json::stringify(scope, hdr_obj.into()).unwrap_or_else(|| v8_str(scope, "{}"));
 
     let init_mode_opt = get_prop(scope, init, "mode")
         .filter(|v| !v.is_undefined())
@@ -501,7 +499,7 @@ pub(super) fn continue_network_fetch<'s>(
         &[
             uv.into(),
             mv.into(),
-            hdrs_json.into(),
+            hdr_obj.into(),
             bv.into(),
             ov.into(),
             modv.into(),

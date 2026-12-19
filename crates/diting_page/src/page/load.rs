@@ -695,7 +695,7 @@ pub(super) const PARSER_SUBRESOURCE_BOOT_JS: &str = r#"(function(){
         return globalThis._OPS.op_fetch_url(it.url, 'GET', hdr, '', pageOrigin, mode, cred, '\0about:client');
       }).then(function(raw){
         var parsed = null;
-        try { parsed = JSON.parse(raw); } catch (_) {}
+        try { parsed = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch (_) {}
         if (parsed && parsed.url && parsed.url !== it.url && typeof globalThis.__diting_checkElementCsp === 'function') {
           var rOk = true;
           try { rOk = !!globalThis.__diting_checkElementCsp(it.csp + ':redirect', parsed.url); } catch (_) {}

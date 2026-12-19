@@ -5,8 +5,7 @@ use super::blob_form_d1e::{call_global, get_prop, set_prop, v8_str};
 use super::convert::throw_dom_exception;
 use super::finalize_window::make_native_fn;
 use super::v8_util::{
-    as_arr, as_obj, as_str, idx_i32, idx_obj, prop_bool, prop_fn, prop_i32, prop_obj, prop_str,
-    webidl_cb,
+    as_arr, as_obj, idx_i32, idx_obj, prop_bool, prop_fn, prop_i32, prop_obj, prop_str, webidl_cb,
 };
 use super::worker_classic_d1m::{
     eval_classic_worker_script, extract_data_url_mime, ClassicEvalResult,
@@ -119,9 +118,7 @@ fn load_import_script_sync<'s>(
             creds.into(),
         ],
     )
-    .and_then(as_str)
-    .and_then(|s| v8::json::parse(tc, s))
-    .and_then(as_obj)?;
+    .and_then(|v| super::v8_util::as_obj_or_parse_json(tc, v))?;
     if tc.has_caught() {
         return None;
     }

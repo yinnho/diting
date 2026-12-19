@@ -18,6 +18,7 @@ use super::fetch_intercept::{
     run_post_walk_intercept, run_sync_walk_with_intercept, InitialInterceptOutcome,
 };
 use super::fetch_stream::{finish_blocked_fetch_kind, finish_fulfilled_fetch};
+use super::fetch_types::{FetchHeadersArg, FetchOpPayload, FetchOpResponse, FetchSettlement};
 use super::fetch_walk::{fetch_url_walk, FetchFailure, FetchNetworkEvent, FetchWalkDeps};
 use super::referrer::resolve_document_referrer_policy;
 use super::state::{
@@ -99,20 +100,13 @@ pub(super) fn gather_fetch_parts(
     state: &OpState,
     url: &str,
     method: &str,
-    headers_json: &str,
+    headers: &FetchHeadersArg,
     started: f64,
-) -> Result<(FetchRequestInit, bool), String> {
-    let parsed_hdrs = serde_json::from_str::<serde_json::Value>(headers_json).ok();
-    let hdr_ci = |name: &str| {
-        parsed_hdrs
-            .as_ref()
-            .and_then(|v| v.as_object())
-            .and_then(|o| o.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)))
-            .and_then(|(_, x)| x.as_str())
-    };
-    let req_dest = hdr_ci("__diting_resource_type")
+) -> Result<(FetchRequestInit, bool), Box<FetchOpResponse>> {
+    let req_dest = headers
+        .header_ci("__diting_resource_type")
         .and_then(super::fetch_stream::resource_type_sec_fetch_dest);
-    let req_wid = hdr_ci("__diting_worker_wid").map(str::to_string);
+    let req_wid = headers.header_ci("__diting_worker_wid").map(str::to_string);
     let intercept_active = {
         let gs = state.borrow::<SharedState>().clone();
         let gs = gs.borrow();
@@ -144,22 +138,14 @@ pub(super) fn gather_fetch_parts(
             },
         );
         super::fetch_stream::tag_row_worker_wid(state, &rid, req_wid.as_deref());
-        return Err(serde_json::json!({
-            "status": 0,
-            "body": "",
-            "url": url,
-            "headers": {},
-            "blocked": true,
-            "error": reason,
-        })
-        .to_string());
+        return Err(Box::new(FetchOpResponse::blocked(url, Some(reason))));
     }
 
     // The JS shim sets this out-of-band header to signal that `body` is
     // base64-encoded raw bytes (upstream obscura #716). Detected from the
-    // original headers_json, before any interception rewrite, since a
+    // original headers, before any interception rewrite, since a
     // Continue rewrite supplies a plain-text body, never the base64 wire form.
-    let body_is_base64 = hdr_ci("__diting_body_b64") == Some("1");
+    let body_is_base64 = headers.header_ci("__diting_body_b64") == Some("1");
 
     let (init, blocked_pattern) = {
         let gs = state.borrow::<SharedState>().clone();
@@ -216,14 +202,7 @@ pub(super) fn gather_fetch_parts(
         );
         super::fetch_stream::tag_row_sec_fetch_dest(state, &rid, req_dest);
         super::fetch_stream::tag_row_worker_wid(state, &rid, req_wid.as_deref());
-        return Err(serde_json::json!({
-            "status": 0,
-            "body": "",
-            "url": url,
-            "headers": {},
-            "blocked": true,
-        })
-        .to_string());
+        return Err(Box::new(FetchOpResponse::blocked(url, None)));
     }
     if init.http_client.as_ref().is_some_and(|c| c.is_offline())
         && !url.starts_with("data:")
@@ -244,15 +223,10 @@ pub(super) fn gather_fetch_parts(
         );
         super::fetch_stream::tag_row_sec_fetch_dest(state, &rid, req_dest);
         super::fetch_stream::tag_row_worker_wid(state, &rid, req_wid.as_deref());
-        return Err(serde_json::json!({
-            "status": 0,
-            "body": "",
-            "url": url,
-            "headers": {},
-            "blocked": true,
-            "error": "net::ERR_INTERNET_DISCONNECTED",
-        })
-        .to_string());
+        return Err(Box::new(FetchOpResponse::blocked(
+            url,
+            Some("net::ERR_INTERNET_DISCONNECTED".to_string()),
+        )));
     }
     Ok((init, body_is_base64))
 }
@@ -436,7 +410,7 @@ pub(super) fn replay_fetch_failures(
 /// entry that lingers longest, and bodies can be megabyte configs.
 #[derive(Default)]
 pub(crate) struct FetchSettlements {
-    pub(super) deque: std::collections::VecDeque<(String, String)>,
+    pub(super) deque: std::collections::VecDeque<(String, FetchSettlement)>,
     pub(super) total_bytes: usize,
 }
 
@@ -444,26 +418,29 @@ pub(super) const FETCH_SETTLEMENT_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub(super) const FETCH_SETTLEMENT_MAX_ENTRIES: usize = 64;
 
 impl FetchSettlements {
-    fn push(&mut self, key: String, payload: String) {
-        if payload.len() > FETCH_SETTLEMENT_MAX_BYTES {
+    fn push(&mut self, key: String, payload: FetchSettlement) {
+        let sz = payload.approx_bytes();
+        if sz > FETCH_SETTLEMENT_MAX_BYTES {
             return;
         }
-        self.total_bytes += payload.len();
+        self.total_bytes += sz;
         self.deque.push_back((key, payload));
         while self.deque.len() > FETCH_SETTLEMENT_MAX_ENTRIES
             || self.total_bytes > FETCH_SETTLEMENT_MAX_BYTES
         {
             match self.deque.pop_front() {
-                Some((_, p)) => self.total_bytes = self.total_bytes.saturating_sub(p.len()),
+                Some((_, p)) => {
+                    self.total_bytes = self.total_bytes.saturating_sub(p.approx_bytes())
+                }
                 None => break,
             }
         }
     }
 
-    fn take(&mut self, key: &str) -> Option<String> {
+    fn take(&mut self, key: &str) -> Option<FetchSettlement> {
         let pos = self.deque.iter().rposition(|(k, _)| k == key)?;
         let (_, payload) = self.deque.remove(pos)?;
-        self.total_bytes = self.total_bytes.saturating_sub(payload.len());
+        self.total_bytes = self.total_bytes.saturating_sub(payload.approx_bytes());
         if self.deque.is_empty() {
             self.deque.shrink_to_fit();
         }
@@ -471,13 +448,13 @@ impl FetchSettlements {
     }
 
     /// Drop one settled key once the normal JS `fetch()` promise has received
-    /// its payload, freeing the cloned JSON string immediately.
+    /// its payload, freeing the cloned response immediately.
     pub(crate) fn ack(&mut self, key: &str) -> bool {
         let Some(pos) = self.deque.iter().rposition(|(k, _)| k == key) else {
             return false;
         };
         if let Some((_, payload)) = self.deque.remove(pos) {
-            self.total_bytes = self.total_bytes.saturating_sub(payload.len());
+            self.total_bytes = self.total_bytes.saturating_sub(payload.approx_bytes());
         }
         if self.deque.is_empty() {
             self.deque.shrink_to_fit();
@@ -526,7 +503,7 @@ pub(super) fn now_unix() -> f64 {
 pub(super) fn push_fetch_settlement(
     state: &std::rc::Rc<std::cell::RefCell<OpState>>,
     key: &str,
-    value: String,
+    value: FetchSettlement,
 ) {
     if !key.is_empty() {
         state
@@ -536,16 +513,16 @@ pub(super) fn push_fetch_settlement(
     }
 }
 
-/// Probe-and-take one mirrored completion. `""` = not completed (or already
-/// evicted); a payload starting with NUL is a rejection notice, anything else
-/// is the op's JSON result verbatim.
+/// Probe-and-take one mirrored completion. `null` = not completed (or already
+/// evicted); a string starting with NUL is a rejection notice, an object is
+/// the op's response payload directly.
 ///
 /// Control keys starting with NUL (`"\0"` = clear & shrink all; `"\0<key>"` =
 /// ack/drop `<key>`) allow the JS fetch settlement path to free payloads
 /// immediately on normal completion without copying them back into V8.
 #[diting_op]
-#[string]
-pub(super) fn op_fetch_take(state: &mut OpState, #[string] key: String) -> String {
+#[object]
+pub(super) fn op_fetch_take(state: &mut OpState, #[string] key: String) -> Option<FetchSettlement> {
     let table = state.borrow_mut::<FetchSettlements>();
     if let Some(rest) = key.strip_prefix('\0') {
         if rest.is_empty() {
@@ -553,40 +530,32 @@ pub(super) fn op_fetch_take(state: &mut OpState, #[string] key: String) -> Strin
         } else {
             table.ack(rest);
         }
-        return String::new();
+        return None;
     }
-    table.take(&key).unwrap_or_default()
+    table.take(&key)
 }
 
-/// 10d host flip: the body runs on OUR Vm host — hand-called from
-/// `async_glue::op_fetch_url_impl` (the raw wrapper sees `(promise_id,
-/// user args...)`; the JS async stub owns the promise). The `Rc<RefCell<
-/// OpState>>` face is our own state cell now; the JsErrorBox error face
-/// stays (leaf crate), collapsing to a message string at the glue.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn op_fetch_url_body(
     state: Rc<RefCell<OpState>>,
     url: String,
     method: String,
-    headers_json: String,
+    headers: FetchHeadersArg,
     body: String,
     origin: String,
     mode: String,
     credentials: String,
-    // "policy\0init" — bundled to stay under deno_core's async op arg limit.
+    // "policy\0init" — bundled to stay under async op arg limit.
     referrer: String,
-) -> Result<String, deno_error::JsErrorBox> {
+) -> Result<FetchOpPayload, deno_error::JsErrorBox> {
     if method == "__DITING_STREAM_READ" || method == "__DITING_STREAM_ABORT" {
-        return super::fetch_stream::handle_stream_op(&state, &url, &method).await;
+        return super::fetch_stream::handle_stream_op(&state, &url, &method)
+            .await
+            .map(FetchOpPayload::Stream);
     }
     if method == "__DITING_SW_RECORD" || method == "__DITING_SW_FAIL" {
-        return Ok(super::fetch_stream::handle_sw_record_op(
-            &state,
-            &url,
-            &method,
-            &headers_json,
-            &body,
-        ));
+        super::fetch_stream::handle_sw_record_op(&state, &url, &method, &headers, &body);
+        return Ok(FetchOpPayload::Empty);
     }
     // deno_core async op codegen caps explicit args; the Referer pair rides one slot
     // (3rd segment: #226 settlement key; 4th segment: RequestRedirect mode; 5th: stream flag).
@@ -626,15 +595,15 @@ pub(crate) async fn op_fetch_url_body(
     // Bind first: the `state.borrow()` temporary must drop before the arm
     // body re-borrows for the settlement push (same nesting rule gather's
     // own record_failed_fetch follows).
-    let gathered = gather_fetch_parts(&state.borrow(), &url, &method, &headers_json, started_unix);
+    let gathered = gather_fetch_parts(&state.borrow(), &url, &method, &headers, started_unix);
     let (init, body_is_base64) = match gathered {
         Ok(parts) => parts,
-        Err(json) => {
+        Err(resp) => {
             // Pre-walk short-circuit (SSRF / blocked pattern): still an
             // op exit, still owes the probe its settlement (#226 — the
             // mirror must cover every exit, not just the walk's).
-            push_fetch_settlement(&state, &settle_key, json.clone());
-            return Ok(json);
+            push_fetch_settlement(&state, &settle_key, FetchSettlement::Ok(resp.clone()));
+            return Ok(FetchOpPayload::Response(resp));
         }
     };
     let FetchRequestInit {
@@ -658,8 +627,8 @@ pub(crate) async fn op_fetch_url_body(
     } else {
         body.into_bytes()
     };
-    let mut custom_headers: std::collections::HashMap<String, String> =
-        serde_json::from_str(&headers_json).unwrap_or_default();
+    let sw_initial_hop = headers.sw_hop;
+    let mut custom_headers: std::collections::HashMap<String, String> = headers.headers;
     take_header_ci(&mut custom_headers, "__diting_body_b64");
     take_header_ci(&mut custom_headers, "__diting_sync_timeout_ms");
     let force_preflight =
@@ -688,16 +657,6 @@ pub(crate) async fn op_fetch_url_body(
             custom_headers.insert("Sec-Fetch-Dest".to_string(), dest.to_string());
         }
     }
-    let sw_initial_hop: Option<(String, u16, String, String)> =
-        take_header_ci(&mut custom_headers, "__diting_sw_hop")
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-            .and_then(|v| {
-                let u = v.get("url")?.as_str()?.to_string();
-                let s = v.get("status")?.as_u64()? as u16;
-                let loc = v.get("location")?.as_str()?.to_string();
-                let m = v.get("method")?.as_str()?.to_string();
-                Some((u, s, loc, m))
-            });
 
     let worker_origin_override = take_header_ci(&mut custom_headers, "__diting_worker_origin");
     let page_origin = resolve_fetch_page_origin(
@@ -748,7 +707,7 @@ pub(crate) async fn op_fetch_url_body(
             } => {
                 let post_data = (!body_bytes.is_empty())
                     .then(|| String::from_utf8_lossy(&body_bytes).into_owned());
-                return Ok(finish_fulfilled_fetch(
+                return Ok(FetchOpPayload::response(finish_fulfilled_fetch(
                     &state,
                     &settle_key,
                     intercept_row_id.as_deref(),
@@ -762,14 +721,14 @@ pub(crate) async fn op_fetch_url_body(
                     b,
                     started_unix,
                     post_data,
-                ));
+                )));
             }
             InitialInterceptOutcome::Fail {
                 url: f_url,
                 reason,
                 kind,
             } => {
-                return Ok(finish_blocked_fetch_kind(
+                return Ok(FetchOpPayload::response(finish_blocked_fetch_kind(
                     &state,
                     &settle_key,
                     intercept_row_id.as_deref(),
@@ -780,7 +739,7 @@ pub(crate) async fn op_fetch_url_body(
                     reason,
                     kind,
                     started_unix,
-                ));
+                )));
             }
         }
     } else if let Some(wid) = worker_wid.as_deref() {
@@ -817,7 +776,7 @@ pub(crate) async fn op_fetch_url_body(
                 map.remove(&(url.clone(), rt))
             };
             if let Some(preload) = maybe_preload {
-                if let Some(json) = serve_document_script_preload(
+                if let Some(resp) = serve_document_script_preload(
                     &state,
                     preload,
                     &url,
@@ -832,7 +791,7 @@ pub(crate) async fn op_fetch_url_body(
                 )
                 .await
                 {
-                    return Ok(json);
+                    return Ok(FetchOpPayload::response(resp));
                 }
             }
         }
@@ -888,13 +847,13 @@ pub(crate) async fn op_fetch_url_body(
                 worker_wid.as_deref(),
                 intercept_row_id.as_deref(),
             );
-            push_fetch_settlement(&state, &settle_key, format!("\u{0}{e}"));
+            push_fetch_settlement(&state, &settle_key, FetchSettlement::Err(e.to_string()));
             return Err(e);
         }
     };
     // CDP Fetch 401 auth challenge + Response-stage interception.
     if let Some(tx) = intercept_tx_post.as_ref() {
-        if let Some(short_circuit_json) = run_post_walk_intercept(
+        if let Some(short_circuit_resp) = run_post_walk_intercept(
             &state,
             tx,
             &mut deps,
@@ -907,7 +866,7 @@ pub(crate) async fn op_fetch_url_body(
         )
         .await
         {
-            return Ok(short_circuit_json);
+            return Ok(FetchOpPayload::response(short_circuit_resp));
         }
     }
     replay_fetch_failures(
@@ -918,7 +877,7 @@ pub(crate) async fn op_fetch_url_body(
     );
     if let Some(mut ls) = deps.live_stream.take() {
         ls.worker_wid = worker_wid.clone();
-        super::fetch_stream::register_live_stream(&state, ls, &mut outcome.json);
+        super::fetch_stream::register_live_stream(&state, ls, &mut outcome.resp);
     }
     if let Some(ev) = outcome.network.as_ref() {
         let request_id = record_fetch_network_event(&state.borrow(), ev);
@@ -948,9 +907,13 @@ pub(crate) async fn op_fetch_url_body(
         );
     }
     if !settle_key.is_empty() {
-        push_fetch_settlement(&state, &settle_key, outcome.json.clone());
+        push_fetch_settlement(
+            &state,
+            &settle_key,
+            FetchSettlement::ok(outcome.resp.clone()),
+        );
     }
-    Ok(outcome.json)
+    Ok(FetchOpPayload::response(outcome.resp))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1143,23 +1106,24 @@ pub(super) fn sync_xhr_timeout_ms() -> u64 {
 ///   reason the async path's interception wait is bounded).
 /// - The shared fetch client is touched from a second runtime.
 #[diting_op]
-#[string]
+#[object]
 pub(super) fn op_fetch_url_sync(
     state: &OpState,
     #[string] url: String,
     #[string] method: String,
-    #[string] headers_json: String,
+    #[from_v8] headers: FetchHeadersArg,
     #[string] body: String,
     #[string] origin: String,
     #[string] mode: String,
     #[string] credentials: String,
-) -> Result<String, deno_error::JsErrorBox> {
+) -> Result<FetchOpResponse, deno_error::JsErrorBox> {
     // Same #229 entry stamp as the async driver — gather's short-circuit
     // rows and the walk's deps both read the dispatch time.
     let started_unix = now_unix();
-    let (init, body_is_base64) =
-        gather_fetch_parts(state, &url, &method, &headers_json, started_unix)
-            .map_err(deno_error::JsErrorBox::generic)?;
+    let (init, body_is_base64) = gather_fetch_parts(state, &url, &method, &headers, started_unix)
+        .map_err(|resp| {
+        deno_error::JsErrorBox::generic(resp.error.unwrap_or_else(|| "request blocked".to_string()))
+    })?;
     let FetchRequestInit {
         cookie_jar,
         in_flight,
@@ -1178,8 +1142,7 @@ pub(super) fn op_fetch_url_sync(
     } else {
         body.into_bytes()
     };
-    let mut custom_headers: std::collections::HashMap<String, String> =
-        serde_json::from_str(&headers_json).unwrap_or_default();
+    let mut custom_headers: std::collections::HashMap<String, String> = headers.headers;
     take_header_ci(&mut custom_headers, "__diting_body_b64");
     let force_preflight =
         take_header_ci(&mut custom_headers, "__diting_force_preflight").as_deref() == Some("1");
@@ -1438,18 +1401,25 @@ pub(super) fn op_fetch_url_sync(
             rekey_js_network_row(state, &recorded, pre);
         }
     }
-    Ok(outcome.json)
+    Ok(outcome.resp)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn dummy_settlement(bytes: usize) -> FetchSettlement {
+        FetchSettlement::ok(FetchOpResponse {
+            body: Some("a".repeat(bytes)),
+            ..FetchOpResponse::default()
+        })
+    }
+
     #[test]
     fn fetch_settlements_ack_drops_normally_and_preserves_unacked_for_watchdog() {
         let mut table = FetchSettlements::default();
-        table.push("fk1".to_string(), "a".repeat(1024));
-        table.push("fk2".to_string(), "b".repeat(2048));
+        table.push("fk1".to_string(), dummy_settlement(1024));
+        table.push("fk2".to_string(), dummy_settlement(2048));
         assert_eq!(table.total_bytes, 3072);
         assert_eq!(table.deque.len(), 2);
 
@@ -1461,7 +1431,7 @@ mod tests {
 
         // Watchdog recovery takes fk2 intact and shrinks empty deque.
         let recovered = table.take("fk2").expect("fk2 must survive fk1 ack");
-        assert_eq!(recovered.len(), 2048);
+        assert_eq!(recovered.approx_bytes(), 2048);
         assert_eq!(table.total_bytes, 0);
         assert!(table.deque.is_empty());
         assert_eq!(table.deque.capacity(), 0);
@@ -1471,7 +1441,7 @@ mod tests {
     fn fetch_settlements_clear_and_shrink_releases_capacity() {
         let mut table = FetchSettlements::default();
         for i in 0..16 {
-            table.push(format!("fk{i}"), "x".repeat(4096));
+            table.push(format!("fk{i}"), dummy_settlement(4096));
         }
         assert!(table.total_bytes > 0);
         assert!(table.deque.capacity() >= 16);

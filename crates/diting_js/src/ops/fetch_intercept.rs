@@ -12,6 +12,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::cors::request_origin;
 use super::fetch_gate::{gate_failure, validate_fetch_url};
+use super::fetch_types::FetchOpResponse;
 use super::fetch_walk::{FetchFailure, FetchNetworkEvent, FetchWalkOutcome};
 use super::state::{InterceptResolution, InterceptedRequest, INTERCEPT_RESOLUTION_TIMEOUT_MS};
 
@@ -483,15 +484,17 @@ pub(crate) async fn run_sync_walk_with_intercept(
                 request_headers,
             } => {
                 let b64 = BASE64.encode(&body);
-                let json = serde_json::json!({
-                    "status": status, "bodyBase64": b64,
-                    "url": deps.url, "headers": headers,
-                })
-                .to_string();
+                let resp = FetchOpResponse::fulfilled(
+                    status,
+                    b64.clone(),
+                    deps.url.clone(),
+                    headers.clone(),
+                    &deps.redirect_mode,
+                );
                 let pd = (!deps.body_bytes.is_empty())
                     .then(|| String::from_utf8_lossy(&deps.body_bytes).into_owned());
                 return Ok(FetchWalkOutcome {
-                    json,
+                    resp,
                     network: Some(FetchNetworkEvent {
                         url: deps.url.clone(),
                         method: deps.method.clone(),
@@ -523,11 +526,7 @@ pub(crate) async fn run_sync_walk_with_intercept(
                     started: deps.started_unix,
                 });
                 return Ok(FetchWalkOutcome {
-                    json: serde_json::json!({
-                        "status": 0, "body": "", "url": f_url,
-                        "headers": {}, "blocked": true, "error": reason,
-                    })
-                    .to_string(),
+                    resp: FetchOpResponse::blocked(f_url, Some(reason)),
                     network: None,
                 });
             }
@@ -560,15 +559,15 @@ pub(crate) fn finish_redirect_pause_action(
             body,
         } => {
             let b64 = BASE64.encode(&body);
-            let json = serde_json::json!({
-                "status": status,
-                "bodyBase64": b64,
-                "url": current_url,
-                "headers": headers,
-            })
-            .to_string();
+            let resp = FetchOpResponse::fulfilled(
+                status,
+                b64.clone(),
+                current_url.clone(),
+                headers.clone(),
+                "follow",
+            );
             Some(FetchWalkOutcome {
-                json,
+                resp,
                 network: Some(FetchNetworkEvent {
                     url: orig_url.to_string(),
                     method: current_method.to_string(),
@@ -611,11 +610,7 @@ pub(crate) fn finish_redirect_pause_action(
                 started: started_unix,
             });
             Some(FetchWalkOutcome {
-                json: serde_json::json!({
-                    "status": 0, "body": "", "url": f_url, "headers": {},
-                    "blocked": true, "error": formatted, "redirect_chain": redirect_chain,
-                })
-                .to_string(),
+                resp: FetchOpResponse::blocked_with_chain(f_url, formatted, redirect_chain),
                 network: None,
             })
         }
@@ -748,7 +743,7 @@ pub(crate) fn apply_sw_initial_hop(
 
 /// Execute CDP `Fetch.authRequired` (401 server challenge) and Response-stage
 /// `Fetch.requestPaused` (`requestStage: "Response"`) after `fetch_url_walk`.
-/// Returns `Some(json)` when `Fulfill` or `Fail` short-circuits the response.
+/// Returns `Some(resp)` when `Fulfill` or `Fail` short-circuits the response.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_post_walk_intercept(
     state: &std::rc::Rc<std::cell::RefCell<diting_runtime::state::OpState>>,
@@ -760,7 +755,7 @@ pub(crate) async fn run_post_walk_intercept(
     intercept_row_id: Option<&str>,
     worker_wid: Option<&str>,
     started_unix: f64,
-) -> Option<String> {
+) -> Option<FetchOpResponse> {
     let timeout_ms = INTERCEPT_RESOLUTION_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed);
     let send_stage_pause = |ev: &super::fetch_walk::FetchNetworkEvent,
                             response_status: u16,
@@ -887,22 +882,11 @@ pub(crate) async fn run_post_walk_intercept(
                             ev.response_headers.get("content-type").map(String::as_str),
                         );
                     }
-                    if let Ok(mut jv) = serde_json::from_str::<serde_json::Value>(&outcome.json) {
-                        if let Some(obj) = jv.as_object_mut() {
-                            obj.insert("status".to_string(), serde_json::json!(ev.status));
-                            obj.insert(
-                                "headers".to_string(),
-                                serde_json::json!(ev.response_headers),
-                            );
-                            obj.insert(
-                                "bodyBase64".to_string(),
-                                serde_json::json!(ev.resp_body_base64),
-                            );
-                            if let Some(t) = &ev.stored_text {
-                                obj.insert("body".to_string(), serde_json::json!(t));
-                            }
-                        }
-                        outcome.json = jv.to_string();
+                    outcome.resp.status = ev.status;
+                    outcome.resp.headers = ev.response_headers.clone();
+                    outcome.resp.body_base64 = Some(ev.resp_body_base64.clone());
+                    if let Some(t) = &ev.stored_text {
+                        outcome.resp.body = Some(t.clone());
                     }
                 }
                 _ => {}

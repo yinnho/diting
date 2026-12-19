@@ -695,22 +695,19 @@ pub(super) fn handle_iframe_mod_dep_fetched(
     let cred_inc = idx_bool(scope, ctx, 8);
     let fetched = {
         v8::tc_scope!(let tc, scope);
-        arg0.to_string(tc)
-            .and_then(|s| v8::json::parse(tc, s))
-            .and_then(as_obj)
-            .and_then(|p| {
-                let st = prop_i32(tc, p, "status").unwrap_or(0);
-                if (200..=299).contains(&st) {
-                    let body = prop_str(tc, p, "body")?;
-                    let final_u = prop_str(tc, p, "url")
-                        .filter(|u| !u.is_empty())
-                        .unwrap_or_else(|| req_url.clone());
-                    let ct = extract_response_content_type(tc, p);
-                    Some((body, final_u, ct))
-                } else {
-                    None
-                }
-            })
+        super::v8_util::as_obj_or_parse_json(tc, arg0).and_then(|p| {
+            let st = prop_i32(tc, p, "status").unwrap_or(0);
+            if (200..=299).contains(&st) {
+                let body = prop_str(tc, p, "body")?;
+                let final_u = prop_str(tc, p, "url")
+                    .filter(|u| !u.is_empty())
+                    .unwrap_or_else(|| req_url.clone());
+                let ct = extract_response_content_type(tc, p);
+                Some((body, final_u, ct))
+            } else {
+                None
+            }
+        })
     };
     if let Some((body, final_u, ct)) = fetched {
         if mod_type != "js" {
