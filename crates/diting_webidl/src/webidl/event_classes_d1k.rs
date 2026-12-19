@@ -1,7 +1,7 @@
 //! Phase D1k: Native Event subclass ladder (`UIEvent`, `MouseEvent`, `KeyboardEvent`, `FocusEvent`,
 //! `InputEvent`, `ErrorEvent`, `WheelEvent`, `CompositionEvent`, `PopStateEvent`, `HashChangeEvent`,
 //! `MessageEvent`, `CloseEvent`, `ClipboardEvent`, `SubmitEvent`, `ToggleEvent`, `PromiseRejectionEvent`)
-//! plus `_evx`/`_evxGuard`/`_evxProps`/`_evxRo` and Deno unhandled-rejection routing.
+//! plus private-slot event accessors and Deno unhandled-rejection routing.
 //!
 //! Replaces: `event_classes.js`
 
@@ -9,128 +9,49 @@ use v8::{self, FunctionCallbackArguments, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
-use super::dom_shims_d1c::install_hidden_val;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_ctor, mk_fn};
-use super::finalize_window::{make_native_fn, wm_get, wm_set};
-use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
+use super::finalize_window::make_native_fn;
 
 crate::webidl::v8_util::ext_refs!(=>
-    cb_evx_guard, cb_evx_prop_get, cb_evx_prop_set, cb_evx_props, cb_evx_ro,
+    cb_evx_prop_get, cb_evx_prop_set,
     cb_unhandled_rejection, cb_handled_rejection, cb_ev_sub_ctor, cb_init_ui_event,
     cb_init_mouse_event, cb_mouse_xy_get, cb_init_kbd_comp_event,
 );
 
-// State slot layout (Array len 2):
-// 0: _evx WeakMap
-// 1: key name table (Array of strings for Smi-indexed _evxProps/_evxRo getters/setters)
-
 use super::v8_util::{
-    as_arr, as_obj, prop_bool, prop_f64, prop_fn, prop_obj, read_slot_arr as evx_arr,
-    set_prop_bool, set_prop_str, webidl_cb,
+    as_arr, as_obj, evx_get, evx_set, prop_bool, prop_f64, prop_fn, prop_obj, set_prop_bool,
+    set_prop_str, webidl_cb,
 };
-
-fn evx_wm<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
-) -> Option<Local<'s, v8::Object>> {
-    evx_arr(scope, global, slot)
-        .and_then(|a| a.get_index(scope, 0))
-        .and_then(as_obj)
-}
-
-fn evx_intern_key(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
-    key: &str,
-) -> i32 {
-    let Some(keys) = evx_arr(scope, global, slot)
-        .and_then(|a| a.get_index(scope, 1))
-        .and_then(as_arr)
-    else {
-        return -1;
-    };
-    let len = keys.length();
-    for i in 0..len {
-        if keys
-            .get_index(scope, i)
-            .is_some_and(|v| v.to_rust_string_lossy(scope) == key)
-        {
-            return i as i32;
-        }
-    }
-    let kv = v8_str(scope, key);
-    keys.set_index(scope, len, kv.into());
-    len as i32
-}
-
-fn evx_key_at<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
-    kidx: i32,
-) -> Option<Local<'s, v8::Value>> {
-    evx_arr(scope, global, slot)
-        .and_then(|a| a.get_index(scope, 1))
-        .and_then(as_arr)
-        .and_then(|keys| keys.get_index(scope, kidx as u32))
-}
-
-webidl_cb!(fn cb_evx_guard(scope, args, mut rv) {
-    let s = args.get(0);
-    if !s.boolean_value(scope) {
-        throw_type_error(scope, "Illegal invocation");
-        return;
-    }
-    rv.set(s);
-});
 
 fn evx_lookup_or_throw<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
     this: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let wm = evx_wm(scope, global, slot)?;
-    let got = wm_get(scope, wm, this.into()).and_then(as_obj);
+    let got = evx_get(scope, this.into());
     if got.is_none() {
         throw_type_error(scope, "Illegal invocation");
     }
     got
 }
 
-// packed data: (slot << 10) | kidx
 webidl_cb!(fn cb_evx_prop_get(scope, args, mut rv) {
-    let packed = args.data().int32_value(scope).unwrap_or(0);
-    let (slot, kidx) = (packed >> 10, packed & 1023);
-    let global = scope.get_current_context().global(scope);
-    let Some(s) = evx_lookup_or_throw(scope, global, slot, args.this()) else {
+    let Some(s) = evx_lookup_or_throw(scope, args.this()) else {
         return;
     };
-    if let Some(k) = evx_key_at(scope, global, slot, kidx) {
-        if let Some(v) = s.get(scope, k) {
-            rv.set(v);
-        }
+    if let Some(v) = s.get(scope, args.data()) {
+        rv.set(v);
     }
 });
 
 webidl_cb!(fn cb_evx_prop_set(scope, args) {
-    let packed = args.data().int32_value(scope).unwrap_or(0);
-    let (slot, kidx) = (packed >> 10, packed & 1023);
-    let global = scope.get_current_context().global(scope);
-    let Some(s) = evx_lookup_or_throw(scope, global, slot, args.this()) else {
+    let Some(s) = evx_lookup_or_throw(scope, args.this()) else {
         return;
     };
-    if let Some(k) = evx_key_at(scope, global, slot, kidx) {
-        s.set(scope, k, args.get(0));
-    }
+    s.set(scope, args.data(), args.get(0));
 });
 
-fn install_evx_accessors(
+pub(super) fn install_evx_accessors(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
     ctor: Local<'_, v8::Object>,
     keys: &[&str],
     writable: bool,
@@ -139,8 +60,7 @@ fn install_evx_accessors(
         return;
     };
     for &k in keys {
-        let kidx = evx_intern_key(scope, global, slot, k);
-        let d: Local<v8::Value> = v8::Integer::new(scope, (slot << 10) | kidx).into();
+        let d: Local<v8::Value> = v8_str(scope, k).into();
         def_acc_data(
             scope,
             proto,
@@ -155,46 +75,6 @@ fn install_evx_accessors(
         );
     }
 }
-
-webidl_cb!(fn cb_evx_props(scope, args) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let global = scope.get_current_context().global(scope);
-    let (Ok(ctor), Ok(keys_arr)) = (
-        Local::<v8::Object>::try_from(args.get(0)),
-        Local::<v8::Array>::try_from(args.get(1)),
-    ) else {
-        return;
-    };
-    let n = keys_arr.length().min(4_096);
-    let mut keys = Vec::with_capacity(n as usize);
-    for i in 0..n {
-        if let Some(v) = keys_arr.get_index(scope, i) {
-            keys.push(v.to_rust_string_lossy(scope));
-        }
-    }
-    let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
-    install_evx_accessors(scope, global, slot, ctor, &refs, true);
-});
-
-webidl_cb!(fn cb_evx_ro(scope, args) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let global = scope.get_current_context().global(scope);
-    let (Ok(ctor), Ok(keys_arr)) = (
-        Local::<v8::Object>::try_from(args.get(0)),
-        Local::<v8::Array>::try_from(args.get(1)),
-    ) else {
-        return;
-    };
-    let n = keys_arr.length().min(4_096);
-    let mut keys = Vec::with_capacity(n as usize);
-    for i in 0..n {
-        if let Some(v) = keys_arr.get_index(scope, i) {
-            keys.push(v.to_rust_string_lossy(scope));
-        }
-    }
-    let refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
-    install_evx_accessors(scope, global, slot, ctor, &refs, false);
-});
 
 // =========================================================================
 // Unhandled / handled promise rejection routing
@@ -306,8 +186,7 @@ fn opt_bool<'s>(
 }
 
 webidl_cb!(fn cb_ev_sub_ctor(scope, args, mut rv) {
-    let packed = args.data().int32_value(scope).unwrap_or(0);
-    let (slot, kind) = (packed >> 5, packed & 31);
+    let kind = args.data().int32_value(scope).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
     if !args.is_construct_call() {
         throw_type_error(
@@ -393,11 +272,6 @@ webidl_cb!(fn cb_ev_sub_ctor(scope, args, mut rv) {
         &[ev_ctor, call_arr.into(), new_target],
     )
     .and_then(as_obj) else {
-        return;
-    };
-
-    let Some(wm) = evx_wm(scope, global, slot) else {
-        rv.set(inst.into());
         return;
     };
 
@@ -636,7 +510,7 @@ webidl_cb!(fn cb_ev_sub_ctor(scope, args, mut rv) {
         }
     }
     if set_s {
-        wm_set(scope, wm, inst.into(), s.into());
+        evx_set(scope, inst.into(), s);
     }
     rv.set(inst.into());
 });
@@ -649,8 +523,6 @@ webidl_cb!(fn cb_init_ui_event(scope, args) {
         );
         return;
     }
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let global = scope.get_current_context().global(scope);
     let this = args.this();
     let _ = call_method(
         scope,
@@ -658,7 +530,7 @@ webidl_cb!(fn cb_init_ui_event(scope, args) {
         "initEvent",
         &[args.get(0), args.get(1), args.get(2)],
     );
-    let Some(s) = evx_lookup_or_throw(scope, global, slot, this) else {
+    let Some(s) = evx_lookup_or_throw(scope, this) else {
         return;
     };
     let view = if args.get(3).is_undefined() {
@@ -683,8 +555,6 @@ webidl_cb!(fn cb_init_mouse_event(scope, args) {
         );
         return;
     }
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let global = scope.get_current_context().global(scope);
     let this = args.this();
     let _ = call_method(
         scope,
@@ -692,7 +562,7 @@ webidl_cb!(fn cb_init_mouse_event(scope, args) {
         "initEvent",
         &[args.get(0), args.get(1), args.get(2)],
     );
-    let Some(s) = evx_lookup_or_throw(scope, global, slot, this) else {
+    let Some(s) = evx_lookup_or_throw(scope, this) else {
         return;
     };
     fn v_or_zero<'s>(
@@ -783,8 +653,7 @@ webidl_cb!(fn cb_mouse_xy_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_init_kbd_comp_event(scope, args) {
-    let packed = args.data().int32_value(scope).unwrap_or(0);
-    let (slot, is_comp) = (packed >> 1, (packed & 1) != 0);
+    let is_comp = args.data().int32_value(scope).unwrap_or(0) != 0;
     if args.length() < 1 {
         let msg = if is_comp {
             "Failed to execute 'initCompositionEvent' on 'CompositionEvent': 1 argument required, but only 0 present."
@@ -794,7 +663,6 @@ webidl_cb!(fn cb_init_kbd_comp_event(scope, args) {
         throw_type_error(scope, msg);
         return;
     }
-    let global = scope.get_current_context().global(scope);
     let this = args.this();
     let _ = call_method(
         scope,
@@ -802,7 +670,7 @@ webidl_cb!(fn cb_init_kbd_comp_event(scope, args) {
         "initEvent",
         &[args.get(0), args.get(1), args.get(2)],
     );
-    let Some(s) = evx_lookup_or_throw(scope, global, slot, this) else {
+    let Some(s) = evx_lookup_or_throw(scope, this) else {
         return;
     };
     let view = if args.get(3).is_undefined() {
@@ -846,13 +714,12 @@ webidl_cb!(fn cb_init_kbd_comp_event(scope, args) {
 fn make_ev_subclass<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    slot: i32,
     name: &str,
     len: i32,
     kind: i32,
     parent_name: &str,
 ) -> Local<'s, v8::Function> {
-    let d: Local<v8::Value> = v8::Integer::new(scope, (slot << 5) | kind).into();
+    let d: Local<v8::Value> = v8::Integer::new(scope, kind).into();
     let ctor = mk_ctor(scope, cb_ev_sub_ctor, name, len, d);
     if let Some(parent) = prop_obj(scope, global, parent_name) {
         if let (Some(cp), Some(pp)) = (
@@ -868,22 +735,6 @@ fn make_ev_subclass<'s>(
 }
 
 pub fn install_event_classes(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let wm = new_wm(scope, global).unwrap();
-    let key_tbl = v8::Array::new(scope, 0);
-    let state = v8::Array::new(scope, 2);
-    state.set_index(scope, 0, wm.into());
-    state.set_index(scope, 1, key_tbl.into());
-    let slot = alloc_patch_slot(scope, global, state.into());
-    let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();
-
-    let f_guard = make_native_fn(scope, cb_evx_guard, "_evxGuard", 1, None).unwrap();
-    let f_props = mk_fn(scope, cb_evx_props, "_evxProps", 2, slot_v);
-    let f_ro = mk_fn(scope, cb_evx_ro, "_evxRo", 2, slot_v);
-    install_hidden_val(scope, global, "_evx", wm.into());
-    install_hidden_val(scope, global, "_evxGuard", f_guard.into());
-    install_hidden_val(scope, global, "_evxProps", f_props.into());
-    install_hidden_val(scope, global, "_evxRo", f_ro.into());
-
     // Register unhandledrejection / rejectionhandled directly with the VM prelude hooks.
     if get_prop(scope, global, "__diting_set_unhandled_rejection_handler")
         .is_some_and(|v| v.is_function())
@@ -909,21 +760,19 @@ pub fn install_event_classes(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
     }
 
     // 1. UIEvent
-    let uie = make_ev_subclass(scope, global, slot, "UIEvent", 1, 0, "Event");
+    let uie = make_ev_subclass(scope, global, "UIEvent", 1, 0, "Event");
     let uie_p = prop_obj(scope, uie.into(), "prototype").unwrap();
-    let f_iui = mk_fn(scope, cb_init_ui_event, "initUIEvent", 5, slot_v);
+    let f_iui = make_native_fn(scope, cb_init_ui_event, "initUIEvent", 5, None).unwrap();
     set_prop(scope, uie_p, "initUIEvent", f_iui.into());
-    install_evx_accessors(scope, global, slot, uie.into(), &["view", "detail"], true);
+    install_evx_accessors(scope, uie.into(), &["view", "detail"], true);
 
     // 2. MouseEvent
-    let me = make_ev_subclass(scope, global, slot, "MouseEvent", 1, 1, "UIEvent");
+    let me = make_ev_subclass(scope, global, "MouseEvent", 1, 1, "UIEvent");
     let me_p = prop_obj(scope, me.into(), "prototype").unwrap();
-    let f_ime = mk_fn(scope, cb_init_mouse_event, "initMouseEvent", 15, slot_v);
+    let f_ime = make_native_fn(scope, cb_init_mouse_event, "initMouseEvent", 15, None).unwrap();
     set_prop(scope, me_p, "initMouseEvent", f_ime.into());
     install_evx_accessors(
         scope,
-        global,
-        slot,
         me.into(),
         &[
             "view",
@@ -950,15 +799,13 @@ pub fn install_event_classes(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
     }
 
     // 3. KeyboardEvent
-    let ke = make_ev_subclass(scope, global, slot, "KeyboardEvent", 1, 2, "UIEvent");
+    let ke = make_ev_subclass(scope, global, "KeyboardEvent", 1, 2, "UIEvent");
     let ke_p = prop_obj(scope, ke.into(), "prototype").unwrap();
-    let d_ke: Local<v8::Value> = v8::Integer::new(scope, slot << 1).into();
+    let d_ke: Local<v8::Value> = v8::Integer::new(scope, 0).into();
     let f_ike = mk_fn(scope, cb_init_kbd_comp_event, "initKeyboardEvent", 10, d_ke);
     set_prop(scope, ke_p, "initKeyboardEvent", f_ike.into());
     install_evx_accessors(
         scope,
-        global,
-        slot,
         ke.into(),
         &[
             "view", "detail", "key", "code", "location", "ctrlKey", "altKey", "shiftKey",
@@ -968,35 +815,31 @@ pub fn install_event_classes(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
     );
 
     // 4. FocusEvent / InputEvent / ErrorEvent / WheelEvent / CompositionEvent
-    let fe = make_ev_subclass(scope, global, slot, "FocusEvent", 1, 3, "UIEvent");
-    install_evx_accessors(scope, global, slot, fe.into(), &["relatedTarget"], true);
+    let fe = make_ev_subclass(scope, global, "FocusEvent", 1, 3, "UIEvent");
+    install_evx_accessors(scope, fe.into(), &["relatedTarget"], true);
 
-    let ie = make_ev_subclass(scope, global, slot, "InputEvent", 1, 4, "UIEvent");
-    install_evx_accessors(scope, global, slot, ie.into(), &["data", "inputType"], true);
+    let ie = make_ev_subclass(scope, global, "InputEvent", 1, 4, "UIEvent");
+    install_evx_accessors(scope, ie.into(), &["data", "inputType"], true);
 
-    let ee = make_ev_subclass(scope, global, slot, "ErrorEvent", 1, 5, "Event");
+    let ee = make_ev_subclass(scope, global, "ErrorEvent", 1, 5, "Event");
     install_evx_accessors(
         scope,
-        global,
-        slot,
         ee.into(),
         &["message", "filename", "lineno", "colno", "error"],
         false,
     );
 
-    let we = make_ev_subclass(scope, global, slot, "WheelEvent", 1, 6, "MouseEvent");
+    let we = make_ev_subclass(scope, global, "WheelEvent", 1, 6, "MouseEvent");
     install_evx_accessors(
         scope,
-        global,
-        slot,
         we.into(),
         &["deltaX", "deltaY", "deltaZ", "deltaMode"],
         true,
     );
 
-    let ce = make_ev_subclass(scope, global, slot, "CompositionEvent", 1, 7, "UIEvent");
+    let ce = make_ev_subclass(scope, global, "CompositionEvent", 1, 7, "UIEvent");
     let ce_p = prop_obj(scope, ce.into(), "prototype").unwrap();
-    let d_ce: Local<v8::Value> = v8::Integer::new(scope, (slot << 1) | 1).into();
+    let d_ce: Local<v8::Value> = v8::Integer::new(scope, 1).into();
     let f_ice = mk_fn(
         scope,
         cb_init_kbd_comp_event,
@@ -1005,79 +848,47 @@ pub fn install_event_classes(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
         d_ce,
     );
     set_prop(scope, ce_p, "initCompositionEvent", f_ice.into());
-    install_evx_accessors(
-        scope,
-        global,
-        slot,
-        ce.into(),
-        &["view", "detail", "data"],
-        true,
-    );
+    install_evx_accessors(scope, ce.into(), &["view", "detail", "data"], true);
 
     // 5. PopState / HashChange / Message / Close / Clipboard / Submit / Toggle / PromiseRejection
-    let ps = make_ev_subclass(scope, global, slot, "PopStateEvent", 2, 8, "Event");
-    install_evx_accessors(scope, global, slot, ps.into(), &["state"], true);
+    let ps = make_ev_subclass(scope, global, "PopStateEvent", 2, 8, "Event");
+    install_evx_accessors(scope, ps.into(), &["state"], true);
 
-    let _ = make_ev_subclass(scope, global, slot, "HashChangeEvent", 1, 9, "Event");
+    let _ = make_ev_subclass(scope, global, "HashChangeEvent", 1, 9, "Event");
 
-    let msg_e = make_ev_subclass(scope, global, slot, "MessageEvent", 1, 10, "Event");
+    let msg_e = make_ev_subclass(scope, global, "MessageEvent", 1, 10, "Event");
     install_evx_accessors(
         scope,
-        global,
-        slot,
         msg_e.into(),
         &["data", "origin", "lastEventId", "source", "ports"],
         false,
     );
 
-    let cl_e = make_ev_subclass(scope, global, slot, "CloseEvent", 1, 11, "Event");
-    install_evx_accessors(
-        scope,
-        global,
-        slot,
-        cl_e.into(),
-        &["wasClean", "code", "reason"],
-        false,
-    );
+    let cl_e = make_ev_subclass(scope, global, "CloseEvent", 1, 11, "Event");
+    install_evx_accessors(scope, cl_e.into(), &["wasClean", "code", "reason"], false);
 
-    let _ = make_ev_subclass(scope, global, slot, "ClipboardEvent", 1, 12, "Event");
-    let _ = make_ev_subclass(scope, global, slot, "SubmitEvent", 1, 13, "Event");
+    let _ = make_ev_subclass(scope, global, "ClipboardEvent", 1, 12, "Event");
+    let _ = make_ev_subclass(scope, global, "SubmitEvent", 1, 13, "Event");
 
-    let te = make_ev_subclass(scope, global, slot, "ToggleEvent", 1, 14, "Event");
-    install_evx_accessors(
-        scope,
-        global,
-        slot,
-        te.into(),
-        &["oldState", "newState"],
-        false,
-    );
+    let te = make_ev_subclass(scope, global, "ToggleEvent", 1, 14, "Event");
+    install_evx_accessors(scope, te.into(), &["oldState", "newState"], false);
     let _ = call_global(scope, global, "__diting_markNative", &[te.into()]);
 
-    let pre = make_ev_subclass(scope, global, slot, "PromiseRejectionEvent", 2, 15, "Event");
-    install_evx_accessors(
-        scope,
-        global,
-        slot,
-        pre.into(),
-        &["promise", "reason"],
-        false,
-    );
+    let pre = make_ev_subclass(scope, global, "PromiseRejectionEvent", 2, 15, "Event");
+    install_evx_accessors(scope, pre.into(), &["promise", "reason"], false);
     let _ = call_global(scope, global, "__diting_markNative", &[pre.into()]);
 
-    let fde = make_ev_subclass(scope, global, slot, "FormDataEvent", 2, 16, "Event");
-    install_evx_accessors(scope, global, slot, fde.into(), &["formData"], false);
+    let fde = make_ev_subclass(scope, global, "FormDataEvent", 2, 16, "Event");
+    install_evx_accessors(scope, fde.into(), &["formData"], false);
     let _ = call_global(scope, global, "__diting_markNative", &[fde.into()]);
 
-    let gpe = make_ev_subclass(scope, global, slot, "GamepadEvent", 1, 17, "Event");
-    install_evx_accessors(scope, global, slot, gpe.into(), &["gamepad"], false);
+    let gpe = make_ev_subclass(scope, global, "GamepadEvent", 1, 17, "Event");
+    install_evx_accessors(scope, gpe.into(), &["gamepad"], false);
     let _ = call_global(scope, global, "__diting_markNative", &[gpe.into()]);
 
-    let dme = make_ev_subclass(scope, global, slot, "DeviceMotionEvent", 1, 18, "Event");
+    let dme = make_ev_subclass(scope, global, "DeviceMotionEvent", 1, 18, "Event");
     install_evx_accessors(
         scope,
-        global,
-        slot,
         dme.into(),
         &[
             "acceleration",
@@ -1089,19 +900,9 @@ pub fn install_event_classes(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
     );
     let _ = call_global(scope, global, "__diting_markNative", &[dme.into()]);
 
-    let doe = make_ev_subclass(
-        scope,
-        global,
-        slot,
-        "DeviceOrientationEvent",
-        1,
-        19,
-        "Event",
-    );
+    let doe = make_ev_subclass(scope, global, "DeviceOrientationEvent", 1, 19, "Event");
     install_evx_accessors(
         scope,
-        global,
-        slot,
         doe.into(),
         &["alpha", "beta", "gamma", "absolute"],
         false,

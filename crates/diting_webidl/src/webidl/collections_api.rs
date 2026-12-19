@@ -9,8 +9,7 @@ use super::collections_static_nl::{
 use super::convert::{dom_string, fail, illegal_invocation, throw_type_error, unsigned_long};
 use super::finalize::obj_helpers;
 use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set, RawCb,
+    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
 };
 use super::value_families::{
     build_iface, build_sub_iface, call_method, define_method_on, object_create, push_hide_list,
@@ -115,9 +114,7 @@ fn make_radio_list<'s>(
             return Some(cached);
         }
     }
-    let store_wm = as_obj(ctx.get_index(scope, 0)?)?;
     let rp = as_obj(ctx.get_index(scope, 4)?)?;
-    let radios_wm = as_obj(ctx.get_index(scope, 5)?)?;
     let handler = as_obj(ctx.get_index(scope, 6)?)?;
     let o = object_create(scope, rp)?;
     let copy = v8::Array::new(scope, hits.len() as i32);
@@ -144,12 +141,10 @@ fn make_radio_list<'s>(
         let spk = istr(scope, b"liveSpec");
         let _ = st.set(scope, spk.into(), spec.into());
     }
-    wm_set(scope, store_wm, o.into(), st.into());
-    wm_set(scope, radios_wm, o.into(), copy.into());
+    priv_set(scope, o, PRIV_COLL_STORE, st.into());
+    priv_set(scope, o, PRIV_COLL_RADIOS, copy.into());
     if let Some(p) = super::dispatch::new_platform_proxy(scope, o, handler) {
         let pv: Local<v8::Value> = p.into();
-        wm_set(scope, store_wm, pv, st.into());
-        wm_set(scope, radios_wm, pv, copy.into());
         if let (Some(map), Some(nk)) = (cache_map, name_key) {
             let _ = map.set(scope, nk.into(), pv);
         }
@@ -217,16 +212,18 @@ fn supported_names(scope: &mut v8::PinScope<'_, '_>, arr: Local<v8::Array>) -> V
     out
 }
 
-use super::v8_util::reflect_call;
+use super::v8_util::{priv_get_val_obj, priv_set, reflect_call};
 
-/// Shared ctx layout: `[store_wm, hp, op, fp, rp, radios_wm, handler]`.
+const PRIV_COLL_STORE: &[u8] = b"diting#coll_store";
+pub(super) const PRIV_COLL_RADIOS: &[u8] = b"diting#coll_radios";
+
+/// Shared ctx layout: `[unused, hp, op, fp, rp, unused, handler]`.
 pub(super) fn store_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    ctx: Local<'_, v8::Array>,
+    _ctx: Local<'_, v8::Array>,
     key: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    let wm = as_obj(ctx.get_index(scope, 0)?)?;
-    as_obj(wm_get(scope, wm, key)?)
+    priv_get_val_obj(scope, key, PRIV_COLL_STORE)
 }
 
 pub(super) fn slot_arr<'s>(
@@ -769,7 +766,7 @@ webidl_cb!(fn cb_coll_make(scope, args, mut rv) {
     let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
         return;
     };
-    let (Some(store_wm), Some(handler)) = (idx_obj(scope, ctx, 0), idx_obj(scope, ctx, 6)) else {
+    let Some(handler) = idx_obj(scope, ctx, 6) else {
         return;
     };
     let kind_s = if args.length() < 2 || args.get(1).is_null_or_undefined() {
@@ -827,12 +824,11 @@ webidl_cb!(fn cb_coll_make(scope, args, mut rv) {
             let _ = st.set(scope, spk.into(), a3);
         }
     }
-    wm_set(scope, store_wm, t.into(), st.into());
+    priv_set(scope, t, PRIV_COLL_STORE, st.into());
     if let Some(p) = super::dispatch::new_platform_proxy(scope, t, handler) {
         let pv: Local<v8::Value> = p.into();
         let pk = istr(scope, b"proxy");
         let _ = st.set(scope, pk.into(), pv);
-        wm_set(scope, store_wm, pv, st.into());
         rv.set(pv);
     }
 });
@@ -845,16 +841,9 @@ pub fn install_collections_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     let Some(h) = obj_helpers(scope, global) else {
         return;
     };
-    let (Some(store_wm), Some(radios_wm)) =
-        (new_weak_map(scope, global), new_weak_map(scope, global))
-    else {
-        return;
-    };
 
-    // ctx = [store_wm, hp, op, fp, rp, radios_wm, handler]
+    // ctx = [unused, hp, op, fp, rp, unused, handler]
     let ctx = v8::Array::new(scope, 7);
-    ctx.set_index(scope, 0, store_wm.into());
-    ctx.set_index(scope, 5, radios_wm.into());
     let ctx_slot = alloc_patch_slot(scope, global, ctx.into());
 
     // HTMLCollection
@@ -947,9 +936,8 @@ pub fn install_collections_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         Some(t2),
     ) {
         ctx.set_index(scope, 4, rp.into());
-        let r_slot = alloc_patch_slot(scope, global, radios_wm.into());
-        let vg = make_native_fn(scope, cb_radio_val_get, "get value", 0, Some(r_slot));
-        let vs = make_native_fn(scope, cb_radio_val_set, "set value", 1, Some(r_slot));
+        let vg = make_native_fn(scope, cb_radio_val_get, "get value", 0, None);
+        let vs = make_native_fn(scope, cb_radio_val_set, "set value", 1, None);
         let vk: Local<Name> = istr(scope, b"value").into();
         define_accessor(scope, &h, rp, vk, vg, vs, true, true);
         seal_iface(scope, rc_ctor, rp);

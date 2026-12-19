@@ -359,7 +359,7 @@ pub(crate) fn face_labels<'s>(
 
 pub(crate) fn is_foreign_doc_connected(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     start: Local<'_, v8::Object>,
 ) -> bool {
     let mut top = start;
@@ -376,8 +376,7 @@ pub(crate) fn is_foreign_doc_connected(
         .filter(|v| v.is_object() && !v.is_null())
         .and_then(as_obj)
         .or_else(|| {
-            let m = prop_obj(scope, global, "__diting_ownerDocs")?;
-            call_method(scope, m, "get", &[top.into()])
+            super::v8_util::owner_doc_get(scope, top.into())
                 .filter(|v| v.is_object() && !v.is_null())
                 .and_then(as_obj)
         });
@@ -415,17 +414,15 @@ pub(crate) fn adopt_node_impl<'s>(
         .filter(|v| v.is_object() && !v.is_null())
         .or_else(|| get_prop(scope, global, "document"));
     let nodes = walk_elements(scope, no, true);
-    if let Some(od) = prop_obj(scope, global, "__diting_ownerDocs") {
-        // Update ownerDocument for the node and all its descendants (including Text/Comment/PI).
-        let mut stack = vec![no];
-        while let Some(cur) = stack.pop() {
-            let _ = call_method(scope, od, "set", &[cur.into(), new_doc.into()]);
-            if let Some(cn) = prop_obj(scope, cur, "childNodes") {
-                let len = prop_u32(scope, cn, "length").unwrap_or(0);
-                for i in 0..len {
-                    if let Some(ch) = idx_obj(scope, cn, i) {
-                        stack.push(ch);
-                    }
+    // Update ownerDocument for the node and all its descendants (including Text/Comment/PI).
+    let mut stack = vec![no];
+    while let Some(cur) = stack.pop() {
+        super::v8_util::owner_doc_set(scope, global, cur.into(), new_doc.into());
+        if let Some(cn) = prop_obj(scope, cur, "childNodes") {
+            let len = prop_u32(scope, cn, "length").unwrap_or(0);
+            for i in 0..len {
+                if let Some(ch) = idx_obj(scope, cn, i) {
+                    stack.push(ch);
                 }
             }
         }

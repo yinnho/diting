@@ -335,19 +335,6 @@ fn own_owner_doc<'s>(
 }
 
 #[inline]
-fn od_map_lookup<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    od_map: Option<(Local<'_, v8::Object>, Local<'_, v8::Function>)>,
-    node: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    let (m, get_fn) = od_map?;
-    get_fn
-        .call(scope, m.into(), &[node.into()])
-        .filter(|v| v.is_object() && !v.is_null())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-}
-
-#[inline]
 pub(crate) fn wrap_elem_fast_i32<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -384,18 +371,9 @@ pub(super) fn resolve_foreign_owner_doc<'s>(
     if let Some(d) = own_owner_doc(scope, start, k_od) {
         return Some(d);
     }
-    let od_map = {
-        let k_m = istr(scope, b"__diting_ownerDocs");
-        let k_g = istr(scope, b"get");
-        global
-            .get(scope, k_m.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .and_then(|m| {
-                let gf = Local::<v8::Function>::try_from(m.get(scope, k_g.into())?).ok()?;
-                Some((m, gf))
-            })
-    };
-    if let Some(d) = od_map_lookup(scope, od_map, start) {
+    if let Some(d) = super::super::v8_util::owner_doc_get(scope, start.into())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
         return Some(d);
     }
 
@@ -415,7 +393,10 @@ pub(super) fn resolve_foreign_owner_doc<'s>(
                         if let Some(d) = own_owner_doc(scope, node_obj, k_od) {
                             return Some(d);
                         }
-                        if let Some(d) = od_map_lookup(scope, od_map, node_obj) {
+                        if let Some(d) =
+                            super::super::v8_util::owner_doc_get(scope, node_obj.into())
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        {
                             return Some(d);
                         }
                     }
@@ -439,7 +420,9 @@ pub(super) fn resolve_foreign_owner_doc<'s>(
         if let Some(d) = own_owner_doc(scope, node, k_od) {
             return Some(d);
         }
-        if let Some(d) = od_map_lookup(scope, od_map, node) {
+        if let Some(d) = super::super::v8_util::owner_doc_get(scope, node.into())
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
             return Some(d);
         }
         cur = get_prop(scope, node, "parentNode")

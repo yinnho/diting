@@ -1082,13 +1082,7 @@ fn finish_created_elem(
     }
     if !is_main {
         super::domcore_node_tree_d2::mark_foreign_doc_active(scope, global);
-        let k_od = istr(scope, b"__diting_ownerDocs");
-        if let Some(od) = global
-            .get(scope, k_od.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            let _ = call_method(scope, od, "set", &[el.into(), doc.into()]);
-        }
+        super::v8_util::owner_doc_set(scope, global, el.into(), doc.into());
     }
     if is_template {
         if let Some(frag) = call_method(scope, doc, "createDocumentFragment", &[]) {

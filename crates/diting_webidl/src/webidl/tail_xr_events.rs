@@ -4,23 +4,26 @@
 
 use super::blob_form_d1e::{call_method, get_prop, v8_str};
 use super::convert::{illegal_invocation as illegal, throw_type_error as fail};
-use super::finalize_window::{make_native_fn, wm_set};
+use super::finalize_window::make_native_fn;
 use super::tail_chrome157::make_ctor;
 use super::tail_dom_canvas::{
     alloc_patch_slot, as_obj, check_brand, def_m_i32, def_method_if_missing, def_ro_if_missing,
     def_rw_if_missing, ensure_to_string_tag, get_fn, get_obj, install_ctor_proto,
-    install_on_handlers, new_wm, obj_create_proto, proto_of, read_patch_slot, reject_type_err,
+    install_on_handlers, obj_create_proto, proto_of, read_patch_slot, reject_type_err,
     seat_proto_order, seat_proto_str,
 };
-use super::tail_transports::{def_brand_ro_const, def_wm_ro};
-use super::v8_util::{read_slot_obj, rejected_promise, webidl_cb};
+use super::tail_transports::def_brand_ro_const;
+use super::v8_util::{priv_get, priv_set_val, rejected_promise, webidl_cb};
 use super::value_families::reflect_construct;
 use v8::{Local, PropertyAttribute};
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_um_ctor, cb_um_has_instance, cb_um_set_constraints, cb_unminted_illegal,
-    cb_unminted_reject, cb_paint_event_ctor,
+    cb_unminted_reject, cb_paint_event_ctor, cb_paint_event_get,
 );
+
+const PRIV_CANVAS_PAINT_EV: &[u8] = b"diting#canvas_paint_ev";
+const PRIV_ELEM_GEOM_EV: &[u8] = b"diting#elem_geom_ev";
 
 // (iface, tag, ro_nulls, on_handlers, seat_order)
 const UM_SPECS: &[(&str, &str, &str, &str, &str)] = &[
@@ -172,11 +175,11 @@ const UNMINTED_SPECS: &[(&str, bool, &str)] = &[
 ];
 
 webidl_cb!(fn cb_paint_event_ctor(scope, global, args, mut rv) {
-    let packed = args.data().int32_value(scope).unwrap_or(0);
-    let name = if (packed & 1) != 0 {
-        "ElementGeometryUpdateEvent"
+    let bit = args.data().int32_value(scope).unwrap_or(0);
+    let (name, key) = if (bit & 1) != 0 {
+        ("ElementGeometryUpdateEvent", PRIV_ELEM_GEOM_EV)
     } else {
-        "CanvasPaintEvent"
+        ("CanvasPaintEvent", PRIV_CANVAS_PAINT_EV)
     };
     if args.length() < 1 {
         fail(
@@ -198,11 +201,22 @@ webidl_cb!(fn cb_paint_event_ctor(scope, global, args, mut rv) {
     else {
         return;
     };
-    if let Some(wm) = read_slot_obj(scope, global, packed >> 1) {
-        let arr = v8::Array::new(scope, 0);
-        wm_set(scope, wm, inst, arr.into());
-    }
+    let arr = v8::Array::new(scope, 0);
+    priv_set_val(scope, inst, key, arr.into());
     rv.set(inst);
+});
+
+webidl_cb!(fn cb_paint_event_get(scope, args, mut rv) {
+    let key = if (args.data().int32_value(scope).unwrap_or(0) & 1) != 0 {
+        PRIV_ELEM_GEOM_EV
+    } else {
+        PRIV_CANVAS_PAINT_EV
+    };
+    let Some(val) = priv_get(scope, args.this(), key) else {
+        illegal(scope);
+        return;
+    };
+    rv.set(val);
 });
 
 pub(super) fn install_tail_xr_events(
@@ -309,19 +323,15 @@ pub(super) fn install_tail_xr_events(
             (0, "CanvasPaintEvent", "changedElements"),
             (1, "ElementGeometryUpdateEvent", "elements"),
         ] {
-            let Some(pe_wm) = new_wm(scope, global) else {
-                continue;
-            };
-            let wm_slot = alloc_patch_slot(scope, global, pe_wm.into());
-            let ctor_d = v8::Integer::new(scope, (wm_slot << 1) | bit);
+            let bit_d = v8::Integer::new(scope, bit);
             let (Some(ctor), Some(proto)) = (
-                make_ctor(scope, cb_paint_event_ctor, name, 1, Some(ctor_d.into())),
+                make_ctor(scope, cb_paint_event_ctor, name, 1, Some(bit_d.into())),
                 obj_create_proto(scope, ev_proto),
             ) else {
                 continue;
             };
             install_ctor_proto(scope, global, name, ctor, proto, ev_ctor);
-            def_wm_ro(scope, global, proto, member, pe_wm, None, None);
+            def_ro_if_missing(scope, proto, member, cb_paint_event_get, Some(bit_d.into()));
             seat_proto_order(scope, proto, &[member, "constructor"]);
         }
     }

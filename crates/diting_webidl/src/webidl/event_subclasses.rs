@@ -11,11 +11,8 @@
 
 use super::convert::{dom_string, double, fail, illegal_invocation, unsigned_long, usv_string};
 use super::finalize::{get_proto, obj_helpers};
-use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set,
-};
-use super::v8_util::{as_arr, as_fn, as_obj, idx_obj, idx_u32, istr, webidl_cb};
+use super::finalize_window::{define_accessor, make_native_fn};
+use super::v8_util::{as_arr, as_fn, as_obj, idx_obj, istr, webidl_cb};
 use v8::{Local, Name, PropertyAttribute};
 
 #[derive(Clone, Copy)]
@@ -295,15 +292,19 @@ pub static EVENT_SUBCLASSES: &[EventSubclassSpec] = &[
 
 crate::webidl::v8_util::ext_refs!(cb_event_sub_ctor, cb_event_sub_getter);
 
+fn ev_sub_priv_key<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    spec_idx: usize,
+) -> Local<'s, v8::Private> {
+    let name = format!("diting#evsub_{spec_idx}");
+    let ks = v8::String::new_from_one_byte(scope, name.as_bytes(), v8::NewStringType::Internalized)
+        .unwrap();
+    v8::Private::for_api(scope, Some(ks))
+}
+
 webidl_cb!(fn cb_event_sub_ctor(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let spec_idx = idx_u32(scope, data, 0).unwrap_or(0) as usize;
+    let spec_idx = args.data().uint32_value(scope).unwrap_or(0) as usize;
     let Some(spec) = EVENT_SUBCLASSES.get(spec_idx) else {
-        return;
-    };
-    let Some(wm) = idx_obj(scope, data, 1) else {
         return;
     };
 
@@ -491,21 +492,23 @@ webidl_cb!(fn cb_event_sub_ctor(scope, args, mut rv) {
         vals.set_index(scope, idx as u32, converted);
     }
 
-    wm_set(scope, wm, self_v, vals.into());
+    if let Some(self_obj) = as_obj(self_v) {
+        let pk = ev_sub_priv_key(scope, spec_idx);
+        let _ = self_obj.set_private(scope, pk, vals.into());
+    }
     rv.set(self_v);
 });
 
 webidl_cb!(fn cb_event_sub_getter(scope, args, mut rv) {
-    let Some(data) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
+    let packed = args.data().int32_value(scope).unwrap_or(-1);
+    if packed < 0 {
         illegal_invocation(scope);
         return;
-    };
-    let Some(wm) = idx_obj(scope, data, 0) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let field_idx = idx_u32(scope, data, 1).unwrap_or(0);
-    let Some(vals) = wm_get(scope, wm, args.this().into()).and_then(as_arr) else {
+    }
+    let spec_idx = (packed >> 8) as usize;
+    let field_idx = (packed & 0xFF) as u32;
+    let pk = ev_sub_priv_key(scope, spec_idx);
+    let Some(vals) = args.this().get_private(scope, pk).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
@@ -525,17 +528,11 @@ pub fn install_event_subclasses(scope: &mut v8::PinScope<'_, '_>, global: Local<
         let Some((parent_ctor, parent_proto)) = get_proto(scope, global, spec.parent) else {
             continue;
         };
-        let Some(wm) = new_weak_map(scope, global) else {
-            continue;
-        };
-        let ctor_data = v8::Array::new(scope, 2);
-        ctor_data.set_index(scope, 0, v8::Integer::new(scope, spec_idx as i32).into());
-        ctor_data.set_index(scope, 1, wm.into());
-        let ctor_slot = alloc_patch_slot(scope, global, ctor_data.into());
+        let ctor_data: Local<v8::Value> = v8::Integer::new(scope, spec_idx as i32).into();
 
         let name_s = v8::String::new(scope, spec.name).unwrap();
         let tmpl = v8::FunctionTemplate::builder_raw(cb_event_sub_ctor)
-            .data(ctor_slot)
+            .data(ctor_data)
             .length(1)
             .build(scope);
         tmpl.set_class_name(name_s);
@@ -554,12 +551,10 @@ pub fn install_event_subclasses(scope: &mut v8::PinScope<'_, '_>, global: Local<
         let _ = proto.set_prototype(scope, parent_proto.into());
 
         for (fi, field) in spec.fields.iter().enumerate() {
-            let gdata = v8::Array::new(scope, 2);
-            gdata.set_index(scope, 0, wm.into());
-            gdata.set_index(scope, 1, v8::Integer::new(scope, fi as i32).into());
-            let gslot = alloc_patch_slot(scope, global, gdata.into());
+            let gdata: Local<v8::Value> =
+                v8::Integer::new(scope, ((spec_idx as i32) << 8) | (fi as i32)).into();
             let gname = format!("get {}", field.name);
-            if let Some(gf) = make_native_fn(scope, cb_event_sub_getter, &gname, 0, Some(gslot)) {
+            if let Some(gf) = make_native_fn(scope, cb_event_sub_getter, &gname, 0, Some(gdata)) {
                 let fk: Local<Name> = v8::String::new(scope, field.name).unwrap().into();
                 define_accessor(scope, &h, proto, fk, Some(gf), None, true, true);
             }

@@ -16,13 +16,17 @@ fn nl_resolve_entry_slow<'s>(
     fast_cache: Local<'_, v8::Map>,
     proto: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
-    use super::super::finalize_window::{wm_get, wm_set};
-    use super::super::v8_util::{as_map, as_obj, idx_obj};
+    use super::super::v8_util::{as_map, as_obj};
     const NL_FAST_CACHE_CAP: usize = 256;
     let use_overflow = fast_cache.size() >= NL_FAST_CACHE_CAP;
     if use_overflow {
-        if let Some(wm) = idx_obj(scope, data, 4) {
-            if let Some(hit) = wm_get(scope, wm, proto) {
+        if let (Some(po), Some(ks)) = (
+            as_obj(proto),
+            data.get_index(scope, 4)
+                .and_then(|v| Local::<v8::String>::try_from(v).ok()),
+        ) {
+            let pk = v8::Private::for_api(scope, Some(ks));
+            if let Some(hit) = po.get_private(scope, pk) {
                 if !hit.is_undefined() {
                     return Some(hit);
                 }
@@ -51,8 +55,13 @@ fn nl_resolve_entry_slow<'s>(
     }
     let resolved = found.unwrap_or(base_entry);
     if use_overflow {
-        if let Some(wm) = idx_obj(scope, data, 4) {
-            wm_set(scope, wm, proto, resolved);
+        if let (Some(po), Some(ks)) = (
+            as_obj(proto),
+            data.get_index(scope, 4)
+                .and_then(|v| Local::<v8::String>::try_from(v).ok()),
+        ) {
+            let pk = v8::Private::for_api(scope, Some(ks));
+            let _ = po.set_private(scope, pk, resolved);
         }
     } else {
         let _ = fast_cache.set(scope, proto, resolved);

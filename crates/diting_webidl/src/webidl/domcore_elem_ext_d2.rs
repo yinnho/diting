@@ -8,16 +8,16 @@ use super::crypto_keys_d1p::{set_bool, set_str};
 use super::domcore_elem_box_d2::install_element_box_and_mutators;
 use super::domcore_elem_query_d2::install_element_aria_and_shadow;
 use super::domcore_node_d2::nid_i32;
-use super::finalize_window::{
-    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set, RawCb,
-};
+use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot, RawCb};
 use super::htmlelem_core_d2::def_own_hidden;
 use super::svg_lists_d1q::reflect_get;
 use super::svg_values_d1q::{set_num, svg_dacc, svg_dmth, svg_throw_dom};
 use super::v8_util::{
-    as_arr, as_map, as_obj, idx_bool, idx_obj, idx_u32, prop_bool, prop_fn, prop_obj,
-    prop_str_lossy, prop_u32, webidl_cb,
+    as_arr, as_map, as_obj, idx_bool, idx_obj, idx_u32, priv_get_val_obj, priv_set, prop_bool,
+    prop_fn, prop_obj, prop_str_lossy, prop_u32, webidl_cb,
 };
+
+const PRIV_DATASET_ELEM: &[u8] = b"diting#dataset_elem";
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_el_click, cb_el_focus, cb_el_blur, cb_popover_get, cb_popover_set, cb_show_popover,
@@ -189,27 +189,16 @@ webidl_cb!(fn cb_el_focus(scope, args) {
 
     if call_global(scope, global, "_ns_isTextEntry", &[this.into()])
         .is_some_and(|v| v.boolean_value(scope))
+        && super::dom_wrap_sel_d1h::sel_start_get(scope, this).is_none()
     {
-        let ss = prop_obj(scope, global, "_ns_selectionStart");
-        let se = prop_obj(scope, global, "_ns_selectionEnd");
-        let unset = ss
-            .and_then(|m| call_method(scope, m, "get", &[this.into()]))
-            .is_none_or(|v| v.is_null_or_undefined());
-        if unset {
-            let vlen = get_prop(scope, this, "value")
-                .filter(|v| !v.is_null_or_undefined())
-                .and_then(|v| v.to_string(scope))
-                .map(|s| s.length() as u32)
-                .unwrap_or(0);
-            let lv = v8::Integer::new_from_unsigned(scope, vlen);
-            if let Some(m) = ss {
-                let _ = call_method(scope, m, "set", &[this.into(), lv.into()]);
-            }
-            if let Some(m) = se {
-                let _ = call_method(scope, m, "set", &[this.into(), lv.into()]);
-            }
-            let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
-        }
+        let vlen = get_prop(scope, this, "value")
+            .filter(|v| !v.is_null_or_undefined())
+            .and_then(|v| v.to_string(scope))
+            .map(|s| s.length() as u32)
+            .unwrap_or(0);
+        super::dom_wrap_sel_d1h::sel_start_set(scope, this, vlen);
+        super::dom_wrap_sel_d1h::sel_end_set(scope, this, vlen);
+        let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
     }
     if let Some(fe_ctor) = prop_fn(scope, global, "FocusEvent") {
         let rel = prev_focused.unwrap_or_else(|| v8::null(scope).into());
@@ -627,13 +616,9 @@ fn has_hyphen_ascii_lower(s: &str) -> bool {
 
 fn ds_elem<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    data: Local<'_, v8::Value>,
     target: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    let wm = read_patch_slot(scope, data).and_then(as_obj)?;
-    wm_get(scope, wm, target)
-        .filter(|v| !v.is_undefined())
-        .and_then(as_obj)
+    priv_get_val_obj(scope, target, PRIV_DATASET_ELEM)
 }
 
 webidl_cb!(fn cb_ds_px_get(scope, args, mut rv) {
@@ -641,7 +626,7 @@ webidl_cb!(fn cb_ds_px_get(scope, args, mut rv) {
     let k = args.get(1);
     let receiver = args.get(2);
     if k.is_string() {
-        if let (Some(el), Some(ks)) = (ds_elem(scope, args.data(), target), k.to_string(scope)) {
+        if let (Some(el), Some(ks)) = (ds_elem(scope, target), k.to_string(scope)) {
             let key_str = ks.to_rust_string_lossy(scope);
             if !has_hyphen_ascii_lower(&key_str) {
                 let an = camel_to_data_attr(&key_str);
@@ -677,7 +662,7 @@ webidl_cb!(fn cb_ds_px_set(scope, args, mut rv) {
         return;
     }
     if let (Some(el), Some(ks), Some(vs)) = (
-        ds_elem(scope, args.data(), target),
+        ds_elem(scope, target),
         k.to_string(scope),
         v.to_string(scope),
     ) {
@@ -716,7 +701,7 @@ webidl_cb!(fn cb_ds_px_has(scope, args, mut rv) {
     let target = args.get(0);
     let k = args.get(1);
     if k.is_string() {
-        if let (Some(el), Some(ks)) = (ds_elem(scope, args.data(), target), k.to_string(scope)) {
+        if let (Some(el), Some(ks)) = (ds_elem(scope, target), k.to_string(scope)) {
             let key_str = ks.to_rust_string_lossy(scope);
             if !has_hyphen_ascii_lower(&key_str) {
                 let an = camel_to_data_attr(&key_str);
@@ -749,7 +734,7 @@ webidl_cb!(fn cb_ds_px_del(scope, args, mut rv) {
         }
         return;
     }
-    if let (Some(el), Some(ks)) = (ds_elem(scope, args.data(), target), k.to_string(scope)) {
+    if let (Some(el), Some(ks)) = (ds_elem(scope, target), k.to_string(scope)) {
         let key_str = ks.to_rust_string_lossy(scope);
         if has_hyphen_ascii_lower(&key_str) {
             rv.set_bool(true);
@@ -766,7 +751,7 @@ webidl_cb!(fn cb_ds_px_del(scope, args, mut rv) {
 
 webidl_cb!(fn cb_ds_px_keys(scope, args, mut rv) {
     let out = v8::Array::new(scope, 0);
-    if let Some(el) = ds_elem(scope, args.data(), args.get(0)) {
+    if let Some(el) = ds_elem(scope, args.get(0)) {
         if let Some(nid_i) = nid_i32(scope, el) {
             let names = crate::dom_direct::with_dom_tree_ref(scope, |h| h.attribute_names(nid_i)).unwrap_or_default();
             let mut oi = 0u32;
@@ -786,7 +771,7 @@ webidl_cb!(fn cb_ds_px_gopd(scope, args, mut rv) {
     let target = args.get(0);
     let k = args.get(1);
     if k.is_string() {
-        if let (Some(el), Some(ks)) = (ds_elem(scope, args.data(), target), k.to_string(scope)) {
+        if let (Some(el), Some(ks)) = (ds_elem(scope, target), k.to_string(scope)) {
             let key_str = ks.to_rust_string_lossy(scope);
             if !has_hyphen_ascii_lower(&key_str) {
                 let an = camel_to_data_attr(&key_str);
@@ -813,17 +798,14 @@ webidl_cb!(fn cb_ds_px_gopd(scope, args, mut rv) {
     }
 });
 
-// data slot: `[wm, shared_handler_obj]`
+// data slot: `shared_handler_obj`
 webidl_cb!(fn cb_dataset_get(scope, args, mut rv) {
     let this = args.this();
     if let Some(ds) = get_prop(scope, this, "_dataset").filter(|v| v.boolean_value(scope)) {
         rv.set(ds);
         return;
     }
-    let Some(st) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let (Some(wm), Some(handler)) = (idx_obj(scope, st, 0), idx_obj(scope, st, 1)) else {
+    let Some(handler) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
         return;
     };
     let global = scope.get_current_context().global(scope);
@@ -835,7 +817,7 @@ webidl_cb!(fn cb_dataset_get(scope, args, mut rv) {
     let Some(target) = dsm_ctor.new_instance(scope, &[key]) else {
         return;
     };
-    wm_set(scope, wm, target.into(), this.into());
+    priv_set(scope, target, PRIV_DATASET_ELEM, this.into());
     if let Some(px) = super::dispatch::new_platform_proxy(scope, target, handler) {
         def_own_hidden(scope, this, "_dataset", px.into());
         rv.set(px.into());
@@ -864,27 +846,21 @@ pub(crate) fn install_element_ext(
     svg_dmth(scope, ep, "attachInternals", 0, cb_attach_internals, None);
 
     // dataset Proxy infrastructure
-    if let Some(ds_wm) = new_weak_map(scope, global) {
-        let wm_slot = alloc_patch_slot(scope, global, ds_wm.into());
-        let h = v8::Object::new(scope);
-        for (tn, arity, cb) in [
-            ("get", 3, cb_ds_px_get as RawCb),
-            ("set", 4, cb_ds_px_set as RawCb),
-            ("has", 2, cb_ds_px_has as RawCb),
-            ("deleteProperty", 2, cb_ds_px_del as RawCb),
-            ("ownKeys", 1, cb_ds_px_keys as RawCb),
-            ("getOwnPropertyDescriptor", 2, cb_ds_px_gopd as RawCb),
-        ] {
-            if let Some(f) = make_native_fn(scope, cb, tn, arity, Some(wm_slot)) {
-                set_prop(scope, h, tn, f.into());
-            }
+    let h = v8::Object::new(scope);
+    for (tn, arity, cb) in [
+        ("get", 3, cb_ds_px_get as RawCb),
+        ("set", 4, cb_ds_px_set as RawCb),
+        ("has", 2, cb_ds_px_has as RawCb),
+        ("deleteProperty", 2, cb_ds_px_del as RawCb),
+        ("ownKeys", 1, cb_ds_px_keys as RawCb),
+        ("getOwnPropertyDescriptor", 2, cb_ds_px_gopd as RawCb),
+    ] {
+        if let Some(f) = make_native_fn(scope, cb, tn, arity, None) {
+            set_prop(scope, h, tn, f.into());
         }
-        let st = v8::Array::new(scope, 2);
-        st.set_index(scope, 0, ds_wm.into());
-        st.set_index(scope, 1, h.into());
-        let st_slot = alloc_patch_slot(scope, global, st.into());
-        svg_dacc(scope, ep, "dataset", cb_dataset_get, None, Some(st_slot));
     }
+    let h_slot = alloc_patch_slot(scope, global, h.into());
+    svg_dacc(scope, ep, "dataset", cb_dataset_get, None, Some(h_slot));
 
     install_element_box_and_mutators(scope, global, ep);
     install_element_aria_and_shadow(scope, global, ep);

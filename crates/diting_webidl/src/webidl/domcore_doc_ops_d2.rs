@@ -357,16 +357,10 @@ webidl_cb!(fn cb_doc_exec_command(scope, args, mut rv) {
         .unwrap_or_else(|| v8_str(scope, ""));
     let mut u16s = vec![0u16; cur_js.length()];
     cur_js.write_v2(scope, 0, &mut u16s, v8::WriteFlags::empty());
-    let s_off = prop_obj(scope, global, "_ns_selectionStart")
-        .and_then(|m| call_method(scope, m, "get", &[el.into()]))
-        .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| v.uint32_value(scope))
+    let s_off = super::dom_wrap_sel_d1h::sel_start_get(scope, el)
         .map(|u| (u as usize).min(u16s.len()))
         .unwrap_or(u16s.len());
-    let e_off = prop_obj(scope, global, "_ns_selectionEnd")
-        .and_then(|m| call_method(scope, m, "get", &[el.into()]))
-        .filter(|v| !v.is_null_or_undefined())
-        .and_then(|v| v.uint32_value(scope))
+    let e_off = super::dom_wrap_sel_d1h::sel_end_get(scope, el)
         .map(|u| (u as usize).clamp(s_off, u16s.len()))
         .unwrap_or(u16s.len());
     let new_val = format!(
@@ -446,9 +440,7 @@ webidl_cb!(fn cb_doc_import_node(scope, args, mut rv) {
             {
                 set_prop(scope, slot_o, "localName", ln_v);
             }
-            if let Some(od) = prop_obj(scope, global, "__diting_ownerDocs") {
-                let _ = call_method(scope, od, "set", &[attr, args.this().into()]);
-            }
+            super::v8_util::owner_doc_set(scope, global, attr, args.this().into());
             rv.set(attr);
             return;
         }
@@ -644,9 +636,7 @@ webidl_cb!(fn cb_doc_create_attr(scope, args, mut rv) {
         "__diting_mkAttr",
         &[nv.into(), emp.into(), nl.into(), nl.into()],
     ) {
-        if let Some(od) = prop_obj(scope, global, "__diting_ownerDocs") {
-            let _ = call_method(scope, od, "set", &[attr, args.this().into()]);
-        }
+        super::v8_util::owner_doc_set(scope, global, attr, args.this().into());
         rv.set(attr);
     }
 });
@@ -706,9 +696,7 @@ webidl_cb!(fn cb_doc_create_attr_ns(scope, args, mut rv) {
         {
             set_prop_str(scope, slot_o, "localName", &local_name);
         }
-        if let Some(od) = prop_obj(scope, global, "__diting_ownerDocs") {
-            let _ = call_method(scope, od, "set", &[attr, args.this().into()]);
-        }
+        super::v8_util::owner_doc_set(scope, global, attr, args.this().into());
         rv.set(attr);
     }
 });

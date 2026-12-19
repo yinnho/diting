@@ -17,14 +17,14 @@ use super::domcore_elem_query_d2::SR_CTOR_SLOT_KEY;
 use super::domcore_node_d2::{
     cb_dom_nid_ctor, install_node_and_chardata, is_native_shadow_root, nid_i32, nid_val,
 };
-use super::finalize_window::{
-    alloc_patch_slot, make_native_fn, new_weak_map, read_patch_slot, wm_get, wm_set,
-};
+use super::finalize_window::{alloc_patch_slot, make_native_fn};
 use super::htmlelem_core_d2::{
     build_elem_sub_ctor, def_own_hidden, new_target_name, push_hide_list,
 };
 use super::svg_values_d1q::{svg_dacc, svg_dmth, svg_proto, svg_throw_dom, svg_throw_type};
-use super::v8_util::webidl_cb;
+use super::v8_util::{owner_doc_get, priv_get, priv_set, webidl_cb};
+
+const PRIV_SR_SEL: &[u8] = b"diting#sr_sel";
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_doc_frag_ctor, cb_frag_by_id, cb_frag_clone_node, cb_doctype_ctor, cb_doctype_get,
@@ -220,11 +220,8 @@ webidl_cb!(fn cb_doctype_get(scope, args, mut rv) {
         3 => rv.set_null(),
         _ => {
             let global = scope.get_current_context().global(scope);
-            let wm_hit = get_prop(scope, global, "__diting_ownerDocs")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .and_then(|wm| call_method(scope, wm, "get", &[this.into()]))
-                .filter(|v| v.is_object());
-            if let Some(od) = wm_hit
+            let od_hit = owner_doc_get(scope, this.into()).filter(|v| v.is_object());
+            if let Some(od) = od_hit
                 .or_else(|| {
                     get_prop(scope, this, "_ownerDocument").filter(|v| v.boolean_value(scope))
                 })
@@ -619,17 +616,12 @@ webidl_cb!(fn cb_sr_get_selection(scope, args, mut rv) {
     if !guard_sr(scope, global, this) {
         return;
     }
-    let Some(wm) =
-        read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return;
-    };
-    if let Some(hit) = wm_get(scope, wm, this.into()).filter(|v| !v.is_undefined()) {
+    if let Some(hit) = priv_get(scope, this, PRIV_SR_SEL) {
         rv.set(hit);
         return;
     }
     if let Some(inst) = super::selection_d1n::mint_selection(scope, global, this.into()) {
-        wm_set(scope, wm, this.into(), inst.into());
+        priv_set(scope, this, PRIV_SR_SEL, inst.into());
         rv.set(inst.into());
     }
 });
@@ -898,17 +890,7 @@ pub fn install_domcore(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::O
             Some(cb_sr_onslotchange_set),
             None,
         );
-        if let Some(sels_wm) = new_weak_map(scope, global) {
-            let wm_slot = alloc_patch_slot(scope, global, sels_wm.into());
-            svg_dmth(
-                scope,
-                srp,
-                "getSelection",
-                0,
-                cb_sr_get_selection,
-                Some(wm_slot),
-            );
-        }
+        svg_dmth(scope, srp, "getSelection", 0, cb_sr_get_selection, None);
         svg_dmth(
             scope,
             srp,

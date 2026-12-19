@@ -4,7 +4,7 @@
 use super::blob_form_d1e::{get_prop, set_prop, v8_str};
 use super::convert::throw_dom_exception;
 use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{make_native_fn, new_weak_map, RawCb};
+use super::finalize_window::{make_native_fn, RawCb};
 use super::range_ops_d1n::cb_range_method;
 use super::v8_util::{
     as_arr, as_obj, idx_obj, prop_bool, prop_i32, prop_obj, prop_str, prop_str_lossy, prop_u32,
@@ -711,19 +711,6 @@ pub(super) fn install_range_and_static_range(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
 ) {
-    let has_od = prop_bool(scope, global, "__diting_ownerDocs");
-    if !has_od {
-        if let Some(wm) = new_weak_map(scope, global) {
-            let k = v8_str(scope, "__diting_ownerDocs");
-            let _ = global.define_own_property(
-                scope,
-                k.into(),
-                wm.into(),
-                PropertyAttribute::DONT_ENUM,
-            );
-        }
-    }
-
     if let Some((ctor, proto)) = build_iface(scope, global, "Range", 0, cb_range_ctor, None) {
         for (name, op) in [
             ("startContainer", 0),

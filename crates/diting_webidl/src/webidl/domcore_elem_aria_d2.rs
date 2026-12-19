@@ -10,7 +10,7 @@ use super::domcore_elem_query_d2::cb_resolve_inline_handler;
 use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot};
 use super::htmlelem_core_d2::{def_own_hidden, push_hide_list};
 use super::svg_values_d1q::{svg_dacc, svg_dmth, svg_throw_dom, svg_throw_type};
-use super::v8_util::{as_obj, prop_bool, prop_obj, prop_set, prop_to_str, webidl_cb};
+use super::v8_util::{as_obj, prop_bool, prop_set, prop_to_str, webidl_cb};
 
 webidl_cb!(pub(super) fn cb_refl_str_get(scope, args, mut rv) {
     let Some(attr) = read_patch_slot(scope, args.data()) else {
@@ -228,9 +228,7 @@ webidl_cb!(pub(super) fn cb_attach_shadow(scope, args, mut rv) {
         .filter(|v| v.is_object() && !v.is_null())
         .filter(|v| !main_doc.is_some_and(|md| v.strict_equals(md)))
     {
-        if let Some(od) = prop_obj(scope, global, "__diting_ownerDocs") {
-            let _ = call_method(scope, od, "set", &[shadow.into(), host_doc]);
-        }
+        super::v8_util::owner_doc_set(scope, global, shadow.into(), host_doc);
     }
     def_own_hidden(scope, this, "_shadowRoot", shadow.into());
     rv.set(shadow.into());

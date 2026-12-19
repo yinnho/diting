@@ -47,11 +47,7 @@ webidl_cb!(pub(super) fn cb_doc_create_leaf(scope, args, mut rv) {
     let set_owner = |scope: &mut v8::PinScope<'_, '_>, node: Local<'_, v8::Value>| {
         if get_prop(scope, global, "document").is_none_or(|md| !md.strict_equals(this_doc.into())) {
             super::domcore_node_tree_d2::mark_foreign_doc_active(scope, global);
-            if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let _ = call_method(scope, od, "set", &[node, this_doc.into()]);
-            }
+            super::v8_util::owner_doc_set(scope, global, node, this_doc.into());
         }
     };
     match mode {
@@ -503,11 +499,7 @@ webidl_cb!(pub(super) fn cb_doc_impl_mth(scope, args, mut rv) {
                     crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, dt);
                     if let Some(od) = owner_doc {
                         def_own_hidden(scope, dt, "_ownerDocument", od);
-                        if let Some(wm) = get_prop(scope, global, "__diting_ownerDocs")
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        {
-                            let _ = call_method(scope, wm, "set", &[dt.into(), od]);
-                        }
+                        super::v8_util::owner_doc_set(scope, global, dt.into(), od);
                     }
                     rv.set(dt.into());
                 }

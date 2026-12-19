@@ -2,14 +2,14 @@
 //! `HTMLFormControlsCollection` callbacks plus tamper-proof static `NodeList`
 //! factory and prototype accessors (`length`, `item`).
 
-use super::collections_api::{lookup_controls, slot_arr, store_slot};
+use super::collections_api::{lookup_controls, slot_arr, store_slot, PRIV_COLL_RADIOS};
 use super::convert::{dom_string, illegal_invocation, unsigned_long};
 use super::finalize::obj_helpers;
 use super::finalize_window::{
-    define_accessor, make_native_fn, make_native_fn_fast, read_patch_slot, wm_get, SyncCFunction,
+    define_accessor, make_native_fn, make_native_fn_fast, read_patch_slot, SyncCFunction,
     SyncCFunctionInfo,
 };
-use super::v8_util::{as_arr, as_obj, idx_obj, istr, webidl_cb};
+use super::v8_util::{as_arr, as_obj, idx_obj, istr, priv_get, webidl_cb};
 use super::value_families::{call_method, define_method_on, push_hide_list, require_args};
 use v8::{Local, Name, PropertyAttribute};
 
@@ -411,11 +411,7 @@ fn is_radio_input(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>) -> bo
 }
 
 webidl_cb!(pub(super) fn cb_radio_val_get(scope, args, mut rv) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(items) = wm_get(scope, wm, args.this().into()).and_then(as_arr) else {
+    let Some(items) = priv_get(scope, args.this(), PRIV_COLL_RADIOS).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };
@@ -439,11 +435,7 @@ webidl_cb!(pub(super) fn cb_radio_val_get(scope, args, mut rv) {
 });
 
 webidl_cb!(pub(super) fn cb_radio_val_set(scope, args) {
-    let Some(wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        illegal_invocation(scope);
-        return;
-    };
-    let Some(items) = wm_get(scope, wm, args.this().into()).and_then(as_arr) else {
+    let Some(items) = priv_get(scope, args.this(), PRIV_COLL_RADIOS).and_then(as_arr) else {
         illegal_invocation(scope);
         return;
     };

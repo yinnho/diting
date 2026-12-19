@@ -1099,6 +1099,86 @@ pub(crate) const PRIV_SW_REDIR_COUNT: &str = "diting:sw_redir_count";
 pub(crate) const PRIV_XHR_IS_WORKER: &str = "diting:xhr_is_worker";
 pub(crate) const PRIV_XHR_WORKER_WID: &str = "diting:xhr_worker_wid";
 pub(crate) const PRIV_WS_WORKER_FLAG: &str = "diting:ws_worker_flag";
+pub(crate) const PRIV_OWNER_DOC: &[u8] = b"diting#owner_doc";
+pub(crate) const PRIV_TOM_STATE: &[u8] = b"diting#tom_state";
+pub(crate) const PRIV_EVX: &[u8] = b"diting#evx";
+
+/// Read the hidden `ownerDocument` override stored directly on `node`.
+#[inline]
+pub(crate) fn owner_doc_get<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    node: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Value>> {
+    priv_get_val(scope, node, PRIV_OWNER_DOC)
+}
+
+/// Record an `ownerDocument` override directly on `node`, maintaining the
+/// foreign-document fast-path state flag in `domcore_node_d2`.
+pub(crate) fn owner_doc_set(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    node: Local<'_, v8::Value>,
+    doc: Local<'_, v8::Value>,
+) {
+    priv_set_val(scope, node, PRIV_OWNER_DOC, doc);
+    if let Some(doc_obj) = as_obj(doc) {
+        let k_doc = istr(scope, b"document");
+        let is_main = global
+            .get(scope, k_doc.into())
+            .is_some_and(|md| !md.is_null_or_undefined() && doc.strict_equals(md));
+        if !is_main {
+            let has_own = |scope: &mut v8::PinScope<'_, '_>, name: &[u8]| {
+                let k = istr(scope, name);
+                doc_obj.has_own_property(scope, k.into()) == Some(true)
+            };
+            let is_sr = super::domcore_node_d2::is_native_shadow_root(scope, global, node);
+            let level = if !is_sr
+                && (has_own(scope, b"_iframeEl")
+                    || has_own(scope, b"_isInertTemplateDoc")
+                    || (has_own(scope, b"_root") && !has_own(scope, b"_detachedDoc")))
+            {
+                super::domcore_node_d2::FOREIGN_DOC_DETACHED
+            } else {
+                super::domcore_node_d2::FOREIGN_DOC_NATIVE
+            };
+            super::domcore_node_d2::raise_foreign_doc_state(scope, global, level);
+        }
+    }
+}
+
+/// Read the hidden Event internal state object (`_evx` replacement) on `obj`.
+#[inline]
+pub(crate) fn evx_get<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Object>> {
+    priv_get_val_obj(scope, obj, PRIV_EVX)
+}
+
+/// Store the hidden Event internal state object (`_evx` replacement) on `obj`.
+#[inline]
+pub(crate) fn evx_set(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Value>,
+    state: Local<'_, v8::Object>,
+) {
+    priv_set_val(scope, obj, PRIV_EVX, state.into());
+}
+
+/// Delete hidden `v8::Private` slot `name` on `obj`.
+#[inline]
+pub(crate) fn priv_delete(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    name: &[u8],
+) {
+    let pk = priv_key_bytes(scope, name);
+    if let Some(t) = priv_unwrapped(scope, obj) {
+        let _ = t.delete_private(scope, pk);
+    } else {
+        let _ = obj.delete_private(scope, pk);
+    }
+}
 
 pub(crate) fn set_priv_val(
     scope: &mut v8::PinScope<'_, '_>,

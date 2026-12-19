@@ -1,14 +1,13 @@
-//! Hot-path `Node.prototype` prototype-chain dispatchers and
-//! `__diting_ownerDocs.set` foreign-document tracker hook.
+//! Hot-path `Node.prototype` prototype-chain dispatchers and foreign-document
+//! fast-path tracker initialization.
 
 use super::super::finalize::{get_own_desc, get_proto, ObjHelpers};
 use super::super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, make_native_fn_fast, new_weak_map,
-    read_patch_slot, wm_get, wm_set, RawCb,
+    alloc_patch_slot, define_accessor, make_native_fn, make_native_fn_fast, read_patch_slot, RawCb,
 };
-use super::super::v8_util::{as_arr, as_fn, as_map, as_obj, idx_obj, istr as dp_istr, webidl_cb};
+use super::super::v8_util::{as_arr, as_fn, as_map, as_obj, istr as dp_istr, webidl_cb};
 use super::super::value_families::define_method_on;
-use v8::{Local, Name, PropertyAttribute};
+use v8::{Local, Name};
 
 const NL_GETTERS: &[&str] = &[
     "nodeType",
@@ -37,47 +36,8 @@ const NL_SUBCLASSES: &[&str] = &[
     "Attr",
 ];
 
-#[inline]
-fn dp_has_own(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>, name: &[u8]) -> bool {
-    let k = dp_istr(scope, name);
-    obj.has_own_property(scope, k.into()) == Some(true)
-}
-
-webidl_cb!(pub(super) fn cb_owner_docs_set(scope, args, mut rv) {
-    let Some(orig_set) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
-        return;
-    };
-    let key = args.get(0);
-    let val = args.get(1);
-    let Some(ret) = orig_set.call(scope, args.this().into(), &[key, val]) else {
-        return;
-    };
-    rv.set(ret);
-    if let Some(doc_obj) = as_obj(val) {
-        let global = scope.get_current_context().global(scope);
-        let k_doc = dp_istr(scope, b"document");
-        let is_main = global
-            .get(scope, k_doc.into())
-            .is_some_and(|md| !md.is_null_or_undefined() && val.strict_equals(md));
-        if !is_main {
-            let is_sr = super::super::domcore_node_d2::is_native_shadow_root(scope, global, key);
-            let level = if !is_sr
-                && (dp_has_own(scope, doc_obj, b"_iframeEl")
-                    || dp_has_own(scope, doc_obj, b"_isInertTemplateDoc")
-                    || (dp_has_own(scope, doc_obj, b"_root")
-                        && !dp_has_own(scope, doc_obj, b"_detachedDoc")))
-            {
-                super::super::domcore_node_d2::FOREIGN_DOC_DETACHED
-            } else {
-                super::super::domcore_node_d2::FOREIGN_DOC_NATIVE
-            };
-            super::super::domcore_node_d2::raise_foreign_doc_state(scope, global, level);
-        }
-    }
-});
-
 /// Slot data layout for each lifted Node member:
-/// `[base_entry, fn_table, fast_cache, node_proto, overflow_wm]`
+/// `[base_entry, fn_table, fast_cache, node_proto, overflow_priv_key_str]`
 /// where `base_entry` and cached values are:
 /// - `i32` (`1..=13`): direct Rust fast-path tag into `domcore_node_d2::exec_node_getter_fast`
 /// - `v8::Function`: callable override/base JS/native function
@@ -92,8 +52,13 @@ fn nl_resolve_entry_slow<'s>(
     const NL_FAST_CACHE_CAP: usize = 256;
     let use_overflow = fast_cache.size() >= NL_FAST_CACHE_CAP;
     if use_overflow {
-        if let Some(wm) = idx_obj(scope, data, 4) {
-            if let Some(hit) = wm_get(scope, wm, proto) {
+        if let (Some(po), Some(ks)) = (
+            as_obj(proto),
+            data.get_index(scope, 4)
+                .and_then(|v| Local::<v8::String>::try_from(v).ok()),
+        ) {
+            let pk = v8::Private::for_api(scope, Some(ks));
+            if let Some(hit) = po.get_private(scope, pk) {
                 if !hit.is_undefined() {
                     return Some(hit);
                 }
@@ -122,8 +87,13 @@ fn nl_resolve_entry_slow<'s>(
     }
     let resolved = found.unwrap_or(base_entry);
     if use_overflow {
-        if let Some(wm) = idx_obj(scope, data, 4) {
-            wm_set(scope, wm, proto, resolved);
+        if let (Some(po), Some(ks)) = (
+            as_obj(proto),
+            data.get_index(scope, 4)
+                .and_then(|v| Local::<v8::String>::try_from(v).ok()),
+        ) {
+            let pk = v8::Private::for_api(scope, Some(ks));
+            let _ = po.set_private(scope, pk, resolved);
         }
     } else {
         let _ = fast_cache.set(scope, proto, resolved);
@@ -345,15 +315,20 @@ fn nl_build_slot<'s>(
     base_entry: Local<'_, v8::Value>,
     fn_table: Local<'_, v8::Map>,
     np: Local<'_, v8::Object>,
+    overflow_key: &str,
 ) -> Option<Local<'s, v8::Value>> {
     let fast_cache = v8::Map::new(scope);
-    let overflow_wm = new_weak_map(scope, global)?;
+    let ov_key = v8::String::new_from_one_byte(
+        scope,
+        overflow_key.as_bytes(),
+        v8::NewStringType::Internalized,
+    )?;
     let arr = v8::Array::new(scope, 5);
     arr.set_index(scope, 0, base_entry);
     arr.set_index(scope, 1, fn_table.into());
     arr.set_index(scope, 2, fast_cache.into());
     arr.set_index(scope, 3, np.into());
-    arr.set_index(scope, 4, overflow_wm.into());
+    arr.set_index(scope, 4, ov_key.into());
     let slot = alloc_patch_slot(scope, global, arr.into());
     if base_entry.is_int32() {
         if let (Some(tag), Some(slot_idx)) =
@@ -372,24 +347,7 @@ pub(super) fn install_owner_docs_hook_and_nodelevel(
     global: Local<'_, v8::Object>,
     h: &ObjHelpers<'_>,
 ) {
-    let od_k = dp_istr(scope, b"__diting_ownerDocs");
-    if let Some(od) = global.get(scope, od_k.into()).and_then(as_obj) {
-        let set_k = dp_istr(scope, b"set");
-        if let Some(orig_set) = od.get(scope, set_k.into()).and_then(as_fn) {
-            let set_slot = alloc_patch_slot(scope, global, orig_set.into());
-            if let Some(wrap_set) =
-                make_native_fn(scope, cb_owner_docs_set, "set", 2, Some(set_slot))
-            {
-                let _ = od.define_own_property(
-                    scope,
-                    set_k.into(),
-                    wrap_set.into(),
-                    PropertyAttribute::DONT_ENUM,
-                );
-                super::super::domcore_node_d2::init_foreign_doc_state(scope, global);
-            }
-        }
-    }
+    super::super::domcore_node_d2::init_foreign_doc_state(scope, global);
 
     let Some((_, np)) = get_proto(scope, global, "Node") else {
         return;
@@ -430,7 +388,9 @@ pub(super) fn install_owner_docs_hook_and_nodelevel(
             continue;
         }
         let base_primary = nl_extract_entry(scope, base_desc, primary_field, true);
-        let Some(slot) = nl_build_slot(scope, global, base_primary, primary_table, np) else {
+        let ov_prim = format!("diting#nl_ov_{name}_{kind}");
+        let Some(slot) = nl_build_slot(scope, global, base_primary, primary_table, np, &ov_prim)
+        else {
             continue;
         };
         let base_tag = base_primary
@@ -486,8 +446,9 @@ pub(super) fn install_owner_docs_hook_and_nodelevel(
             }
             1 => {
                 let base_set = nl_extract_entry(scope, base_desc, b"set", true);
-                let Some(set_slot) =
-                    setter_table.and_then(|st| nl_build_slot(scope, global, base_set, st, np))
+                let ov_set = format!("diting#nl_ov_set_{name}");
+                let Some(set_slot) = setter_table
+                    .and_then(|st| nl_build_slot(scope, global, base_set, st, np, &ov_set))
                 else {
                     continue;
                 };

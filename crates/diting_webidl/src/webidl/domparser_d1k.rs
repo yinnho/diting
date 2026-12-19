@@ -652,9 +652,7 @@ webidl_cb!(fn cb_dp_doc_method(scope, global, args, mut rv) {
             };
             if let Some(r) = res {
                 if kind != 13 {
-                    if let Some(od) = prop_obj(scope, global, "__diting_ownerDocs") {
-                        let _ = call_method(scope, od, "set", &[r, args.this().into()]);
-                    }
+                    super::v8_util::owner_doc_set(scope, global, r, args.this().into());
                 }
                 rv.set(r);
             }
@@ -703,9 +701,7 @@ webidl_cb!(fn cb_dp_doc_method(scope, global, args, mut rv) {
                     let nid_v: Local<v8::Value> = v8::Integer::new(scope, nid_i).into();
                     let _ = cset.add(scope, nid_v);
                     crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, cd);
-                    if let Some(od) = prop_obj(scope, global, "__diting_ownerDocs") {
-                        let _ = call_method(scope, od, "set", &[cd.into(), args.this().into()]);
-                    }
+                    super::v8_util::owner_doc_set(scope, global, cd.into(), args.this().into());
                     rv.set(cd.into());
                 }
             }
@@ -726,9 +722,7 @@ webidl_cb!(fn cb_dp_doc_method(scope, global, args, mut rv) {
                     super::dom_wrap_sel_d1h::mint_pi(scope, global, nid_i, tv.into())
                 {
                     crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, pi);
-                    if let Some(od) = prop_obj(scope, global, "__diting_ownerDocs") {
-                        let _ = call_method(scope, od, "set", &[pi.into(), args.this().into()]);
-                    }
+                    super::v8_util::owner_doc_set(scope, global, pi.into(), args.this().into());
                     rv.set(pi.into());
                 }
             }
@@ -743,9 +737,7 @@ webidl_cb!(fn cb_dp_doc_method(scope, global, args, mut rv) {
             if let Some(no) = as_obj(args.get(0)) {
                 let deep = v8::Boolean::new(scope, args.get(1).boolean_value(scope));
                 if let Some(cl) = call_method(scope, no, "cloneNode", &[deep.into()]) {
-                    if let Some(od) = prop_obj(scope, global, "__diting_ownerDocs") {
-                        let _ = call_method(scope, od, "set", &[cl, args.this().into()]);
-                    }
+                    super::v8_util::owner_doc_set(scope, global, cl, args.this().into());
                     rv.set(cl);
                     return;
                 }
@@ -928,20 +920,7 @@ fn stamp_owner_doc(
     root_el: Local<'_, v8::Object>,
     doc_node: Local<'_, v8::Object>,
 ) {
-    let od_map = get_prop(scope, global, "__diting_ownerDocs")
-        .filter(|v| !v.is_null_or_undefined())
-        .and_then(as_obj)
-        .or_else(|| {
-            let wm_ctor = prop_fn(scope, global, "WeakMap")?;
-            let wm = wm_ctor.new_instance(scope, &[])?;
-            let k: Local<v8::Name> = v8_str(scope, "__diting_ownerDocs").into();
-            let _ =
-                global.define_own_property(scope, k, wm.into(), v8::PropertyAttribute::DONT_ENUM);
-            Some(wm)
-        });
-    if let Some(wm) = od_map {
-        let _ = call_method(scope, wm, "set", &[root_el.into(), doc_node.into()]);
-    }
+    super::v8_util::owner_doc_set(scope, global, root_el.into(), doc_node.into());
     super::domcore_node_tree_d2::mark_foreign_doc_active(scope, global);
 }
 

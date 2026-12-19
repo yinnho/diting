@@ -7,10 +7,12 @@
 use super::convert::throw_type_error;
 use super::finalize::{get_own_desc, get_proto, obj_helpers};
 use super::finalize_window::{
-    alloc_patch_slot, cb_const_getter, define_accessor, make_native_fn, new_weak_map,
-    read_patch_slot, wm_set,
+    alloc_patch_slot, cb_const_getter, define_accessor, make_native_fn, read_patch_slot,
 };
-use super::v8_util::{as_arr, as_fn, as_obj, as_str, idx_bool, idx_i32, idx_obj, istr, webidl_cb};
+use super::v8_util::{
+    as_arr, as_fn, as_obj, as_str, idx_bool, idx_i32, idx_obj, istr, priv_set, webidl_cb,
+    PRIV_TOM_STATE,
+};
 use v8::{Local, Name, PropertyAttribute};
 
 #[derive(Clone, Copy)]
@@ -242,24 +244,12 @@ webidl_cb!(fn cb_css_math_ctor(scope, args, mut rv) {
     };
     let o = v8::Object::with_prototype_and_properties(scope, proto, &[], &[]);
 
-    let tom_k = istr(scope, b"__ditingTOM");
-    let wm = match global.get(scope, tom_k.into()).and_then(as_obj) {
-        Some(w) => w,
-        None => {
-            let Some(w) = new_weak_map(scope, global) else {
-                rv.set(o.into());
-                return;
-            };
-            let _ = global.set(scope, tom_k.into(), w.into());
-            w
-        }
-    };
     let bag = v8::Object::new(scope);
     let kk = istr(scope, b"kids");
     let ok = istr(scope, b"op");
     bag.set(scope, kk.into(), kids.into());
     bag.set(scope, ok.into(), op_val);
-    wm_set(scope, wm, o.into(), bag.into());
+    priv_set(scope, o, PRIV_TOM_STATE, bag.into());
     rv.set(o.into());
 });
 

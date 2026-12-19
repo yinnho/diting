@@ -604,7 +604,7 @@ pub(super) fn install_iframe_globals_native(
 // Text / Comment iframe constructor proxy (replaces __diting_mkIframeDocCtor)
 // ---------------------------------------------------------------------------
 
-// pack: [0] win, [1] od (WeakMap), [2] proxy
+// pack: [0] win, [1] proxy
 webidl_cb!(fn cb_iframe_doc_ctor_construct(scope, global, args, mut rv) {
     let Some(pack) = as_arr(args.data()) else {
         return;
@@ -612,11 +612,8 @@ webidl_cb!(fn cb_iframe_doc_ctor_construct(scope, global, args, mut rv) {
     let Some(win) = idx_obj(scope, pack, 0) else {
         return;
     };
-    let Some(od) = idx_obj(scope, pack, 1) else {
-        return;
-    };
     let proxy_v = pack
-        .get_index(scope, 2)
+        .get_index(scope, 1)
         .unwrap_or_else(|| v8::undefined(scope).into());
     let target = args.get(0);
     let arg_list = args.get(1);
@@ -633,7 +630,7 @@ webidl_cb!(fn cb_iframe_doc_ctor_construct(scope, global, args, mut rv) {
         return;
     };
     if let Some(doc) = get_prop(scope, win, "document") {
-        let _ = call_method(scope, od, "set", &[n, doc]);
+        super::v8_util::owner_doc_set(scope, global, n, doc);
     }
     rv.set(n);
 });
@@ -642,11 +639,9 @@ pub(super) fn make_iframe_doc_ctor_proxy<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     base_ctor: Local<'_, v8::Object>,
     win: Local<'_, v8::Object>,
-    od: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
-    let pack = v8::Array::new(scope, 3);
+    let pack = v8::Array::new(scope, 2);
     let _ = pack.set_index(scope, 0, win.into());
-    let _ = pack.set_index(scope, 1, od);
     let handler = v8::Object::new(scope);
     let cf = mk_fn(
         scope,
@@ -657,7 +652,7 @@ pub(super) fn make_iframe_doc_ctor_proxy<'s>(
     );
     set_prop(scope, handler, "construct", cf.into());
     let proxy = v8::Proxy::new(scope, base_ctor, handler)?;
-    let _ = pack.set_index(scope, 2, proxy.into());
+    let _ = pack.set_index(scope, 1, proxy.into());
     Some(proxy.into())
 }
 

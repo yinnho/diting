@@ -6,13 +6,16 @@
 
 use super::convert::throw_type_error as fail;
 use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{make_native_fn, wm_get, wm_set, RawCb};
+use super::finalize_window::{make_native_fn, RawCb};
 use super::tail_chrome157::make_ctor;
-use super::tail_dom_canvas::{
-    alloc_patch_slot, define_accessor, new_wm, proto_of, read_patch_slot,
+use super::tail_dom_canvas::{alloc_patch_slot, define_accessor, proto_of, read_patch_slot};
+use super::v8_util::{
+    as_arr, as_fn, as_set, idx_obj, idx_u32, istr, owner_doc_get, priv_delete, priv_get, priv_set,
+    webidl_cb,
 };
-use super::v8_util::{as_arr, as_fn, as_set, idx_obj, idx_u32, istr, read_slot_obj, webidl_cb};
 use v8::{Local, Name, PropertyAttribute};
+
+const PRIV_DETAILS_TOGGLE: &[u8] = b"diting#details_toggle";
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_mark_trusted, cb_nodelist_ctor, cb_nodelist_make, cb_nodelist_len, cb_nodelist_item,
@@ -418,20 +421,9 @@ webidl_cb!(fn cb_attr_owner_doc(scope, global, args, mut rv) {
             }
         }
     }
-    let map_k = istr(scope, b"__diting_ownerDocs");
-    if let Some(od) = global
-        .get(scope, map_k.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let gk = istr(scope, b"get");
-        if let Some(gf) = od.get(scope, gk.into()).and_then(as_fn) {
-            if let Some(doc) = gf.call(scope, od.into(), &[this.into()]) {
-                if !doc.is_null_or_undefined() {
-                    rv.set(doc);
-                    return;
-                }
-            }
-        }
+    if let Some(doc) = owner_doc_get(scope, this.into()).filter(|v| !v.is_null_or_undefined()) {
+        rv.set(doc);
+        return;
     }
     let dk = istr(scope, b"document");
     if let Some(v) = global.get(scope, dk.into()) {
@@ -543,14 +535,11 @@ webidl_cb!(fn cb_details_toggle_fire(scope, args) {
     let Some(pair) = as_arr(args.data()) else {
         return;
     };
-    let Some(wm) = idx_obj(scope, pair, 0) else {
+    let Some(el) = idx_obj(scope, pair, 0) else {
         return;
     };
-    let Some(el) = idx_obj(scope, pair, 1) else {
-        return;
-    };
-    let expected_gen = idx_u32(scope, pair, 2).unwrap_or(0);
-    let Some(entry) = wm_get(scope, wm, el.into()).and_then(as_arr) else {
+    let expected_gen = idx_u32(scope, pair, 1).unwrap_or(0);
+    let Some(entry) = priv_get(scope, el, PRIV_DETAILS_TOGGLE).and_then(as_arr) else {
         return;
     };
     let cur_gen = idx_u32(scope, entry, 1).unwrap_or(0);
@@ -560,10 +549,7 @@ webidl_cb!(fn cb_details_toggle_fire(scope, args) {
     let old_state = entry
         .get_index(scope, 0)
         .unwrap_or_else(|| istr(scope, b"closed").into());
-    let dk = istr(scope, b"delete");
-    if let Some(df) = wm.get(scope, dk.into()).and_then(as_fn) {
-        let _ = df.call(scope, wm.into(), &[el.into()]);
-    }
+    priv_delete(scope, el, PRIV_DETAILS_TOGGLE);
     let hk = istr(scope, b"hasAttribute");
     let open_k = istr(scope, b"open");
     let is_open = el
@@ -603,11 +589,12 @@ webidl_cb!(fn cb_details_toggle_fire(scope, args) {
 fn details_notify(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
-    wm: Local<v8::Object>,
     el: Local<v8::Object>,
     was_open: bool,
 ) {
-    let (old_val, next_gen) = if let Some(prev) = wm_get(scope, wm, el.into()).and_then(as_arr) {
+    let (old_val, next_gen) = if let Some(prev) =
+        priv_get(scope, el, PRIV_DETAILS_TOGGLE).and_then(as_arr)
+    {
         let ov = prev.get_index(scope, 0).unwrap_or_else(|| {
             v8::String::new(scope, if was_open { "open" } else { "closed" })
                 .unwrap()
@@ -625,11 +612,10 @@ fn details_notify(
     entry.set_index(scope, 0, old_val);
     let gv = v8::Integer::new_from_unsigned(scope, next_gen);
     entry.set_index(scope, 1, gv.into());
-    wm_set(scope, wm, el.into(), entry.into());
-    let pair = v8::Array::new(scope, 3);
-    pair.set_index(scope, 0, wm.into());
-    pair.set_index(scope, 1, el.into());
-    pair.set_index(scope, 2, gv.into());
+    priv_set(scope, el, PRIV_DETAILS_TOGGLE, entry.into());
+    let pair = v8::Array::new(scope, 2);
+    pair.set_index(scope, 0, el.into());
+    pair.set_index(scope, 1, gv.into());
     let Some(fire_fn) = v8::Function::builder_raw(cb_details_toggle_fire)
         .data(pair.into())
         .constructor_behavior(v8::ConstructorBehavior::Throw)
@@ -792,26 +778,18 @@ pub(crate) fn on_details_attr_changed(
         if had_open_before == is_open_after {
             return;
         }
-        let wm_priv_k = istr(scope, b"__diting_details_wm");
-        let wm_priv_sym = v8::Private::for_api(scope, Some(wm_priv_k));
-        if let Some(wm) = global
-            .get_private(scope, wm_priv_sym)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            let rs_loading = {
-                let rsk = istr(scope, b"__documentReadyState__");
-                global
-                    .get(scope, rsk.into())
-                    .is_some_and(|v| v.is_string() && v.to_rust_string_lossy(scope) == "loading")
-            };
-            details_notify(
-                scope,
-                global,
-                wm,
-                el,
-                if rs_loading { false } else { had_open_before },
-            );
-        }
+        let rs_loading = {
+            let rsk = istr(scope, b"__documentReadyState__");
+            global
+                .get(scope, rsk.into())
+                .is_some_and(|v| v.is_string() && v.to_rust_string_lossy(scope) == "loading")
+        };
+        details_notify(
+            scope,
+            global,
+            el,
+            if rs_loading { false } else { had_open_before },
+        );
         if is_open_after {
             details_close_others_with_same_name(scope, el);
         }
@@ -876,11 +854,6 @@ pub(crate) fn on_details_inserted_subtree(
     let Some(root) = details_root_of(scope, inserted_open[0]) else {
         return;
     };
-    let wm_priv_k = istr(scope, b"__diting_details_wm");
-    let wm_priv_sym = v8::Private::for_api(scope, Some(wm_priv_k));
-    let wm = global
-        .get_private(scope, wm_priv_sym)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
 
     let mut kept_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     for existing in details_collect_open_in_root(scope, root) {
@@ -896,9 +869,7 @@ pub(crate) fn on_details_inserted_subtree(
     }
     for el in inserted_open {
         if from_inner_html {
-            if let Some(wm_obj) = wm {
-                details_notify(scope, global, wm_obj, el, false);
-            }
+            details_notify(scope, global, el, false);
         }
         if let Some(nm) = details_get_attr(scope, el, "name").filter(|s| !s.is_empty()) {
             if kept_names.contains(&nm) {
@@ -918,10 +889,6 @@ webidl_cb!(fn cb_details_attr(scope, args) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(wm) = read_slot_obj(scope, global, wm_slot) else {
-        return;
-    };
     let was_open = details_has_open(scope, el);
     let rs_loading = {
         let rsk = istr(scope, b"__documentReadyState__");
@@ -932,7 +899,6 @@ webidl_cb!(fn cb_details_attr(scope, args) {
     details_notify(
         scope,
         global,
-        wm,
         el,
         if rs_loading { false } else { was_open },
     );
@@ -1090,27 +1056,13 @@ pub fn install_details_summary(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     let Some(dp) = proto_of(scope, global, "HTMLDetailsElement") else {
         return;
     };
-    let Some(wm) = new_wm(scope, global) else {
-        return;
-    };
-    let wm_slot = alloc_patch_slot(scope, global, wm.into());
-    let wm_priv_k = istr(scope, b"__diting_details_wm");
-    let wm_priv_sym = v8::Private::for_api(scope, Some(wm_priv_k));
-    let _ = global.set_private(scope, wm_priv_sym, wm.into());
-    let wsmi = v8::Integer::new(scope, wm_slot);
-    if let Some(da) = make_native_fn(
-        scope,
-        cb_details_attr,
-        "__detailsAttr",
-        1,
-        Some(wsmi.into()),
-    ) {
+    if let Some(da) = make_native_fn(scope, cb_details_attr, "__detailsAttr", 1, None) {
         let k = istr(scope, b"__detailsAttr");
         global.set(scope, k.into(), da.into());
     }
     if let (Some(og), Some(os)) = (
         make_native_fn(scope, cb_details_open_get, "get open", 0, None),
-        make_native_fn(scope, cb_details_open_set, "set open", 1, Some(wsmi.into())),
+        make_native_fn(scope, cb_details_open_set, "set open", 1, None),
     ) {
         let ok: Local<Name> = istr(scope, b"open").into();
         define_accessor(scope, dp, ok, Some(og), Some(os));
@@ -1160,11 +1112,6 @@ pub(crate) fn run_details_parser_init(scope: &mut v8::PinScope<'_, '_>, global: 
     if len == 0 {
         return;
     }
-    let wm_priv_k = istr(tc, b"__diting_details_wm");
-    let wm_priv_sym = v8::Private::for_api(tc, Some(wm_priv_k));
-    let wm = global
-        .get_private(tc, wm_priv_sym)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
     let gak = istr(tc, b"getAttribute");
     let rak = istr(tc, b"removeAttribute");
     let nk = istr(tc, b"name");
@@ -1187,9 +1134,7 @@ pub(crate) fn run_details_parser_init(scope: &mut v8::PinScope<'_, '_>, global: 
             }
             continue;
         }
-        if let Some(wm_obj) = wm {
-            details_notify(tc, global, wm_obj, el, false);
-        }
+        details_notify(tc, global, el, false);
     }
     if tc.has_caught() {
         tc.reset();

@@ -75,7 +75,7 @@ pub(crate) fn is_script_moved_from_prep_doc(
     false
 }
 
-/// Adopt a subtree across documents (updating `__diting_ownerDocs` so
+/// Adopt a subtree across documents (updating `PRIV_OWNER_DOC` so
 /// `ownerDocument` reflects `new_doc`) and stamp `_ditingMovedDoc = true` on
 /// any `<script>` element in the subtree that was already prepared or
 /// parser-owned, so moving it back later still aborts execution.
@@ -90,11 +90,6 @@ pub(crate) fn mark_subtree_moved_between_docs(
         return;
     }
     super::domcore_node_tree_d2::mark_foreign_doc_active(scope, global);
-    let od_map = prop_obj(scope, global, "__diting_ownerDocs").or_else(|| {
-        let wm = prop_fn(scope, global, "WeakMap").and_then(|c| c.new_instance(scope, &[]))?;
-        set_prop(scope, global, "__diting_ownerDocs", wm.into());
-        Some(wm)
-    });
     let tr = v8::Boolean::new(scope, true);
     let mut stack = vec![Local::new(scope, subtree_root)];
     let mut visited = 0usize;
@@ -103,9 +98,7 @@ pub(crate) fn mark_subtree_moved_between_docs(
             break;
         }
         visited += 1;
-        if let Some(m) = od_map {
-            let _ = call_method(scope, m, "set", &[cur.into(), new_doc.into()]);
-        }
+        super::v8_util::owner_doc_set(scope, global, cur.into(), new_doc.into());
         let nt = prop_i32(scope, cur, "nodeType").unwrap_or(0);
         if nt == 1 {
             let ln = prop_str_lossy(scope, cur, "localName").unwrap_or_default();

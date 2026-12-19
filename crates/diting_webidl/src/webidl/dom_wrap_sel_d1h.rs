@@ -8,9 +8,75 @@ use v8::{self, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{make_native_fn, wm_get, RawCb};
+use super::finalize_window::{make_native_fn, RawCb};
 use super::tail_chrome157::make_ctor;
-use super::tail_dom_canvas::{alloc_patch_slot, define_accessor, new_wm};
+use super::tail_dom_canvas::{alloc_patch_slot, define_accessor};
+use super::v8_util::{priv_delete, priv_get, priv_get_val, priv_set};
+
+pub(crate) const PRIV_SEL_START: &[u8] = b"diting#ns_sel_start";
+pub(crate) const PRIV_SEL_END: &[u8] = b"diting#ns_sel_end";
+pub(crate) const PRIV_SEL_DIR: &[u8] = b"diting#ns_sel_dir";
+pub(crate) const PRIV_DATE_DRAFT: &[u8] = b"diting#ns_date_draft";
+
+#[inline]
+pub(crate) fn sel_start_get(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> Option<u32> {
+    priv_get(scope, el, PRIV_SEL_START)
+        .filter(|v| !v.is_null())
+        .and_then(|v| v.uint32_value(scope))
+}
+
+#[inline]
+pub(crate) fn sel_start_set(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>, val: u32) {
+    let vv = v8::Integer::new_from_unsigned(scope, val);
+    priv_set(scope, el, PRIV_SEL_START, vv.into());
+}
+
+#[inline]
+pub(crate) fn sel_end_get(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> Option<u32> {
+    priv_get(scope, el, PRIV_SEL_END)
+        .filter(|v| !v.is_null())
+        .and_then(|v| v.uint32_value(scope))
+}
+
+#[inline]
+pub(crate) fn sel_end_set(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>, val: u32) {
+    let vv = v8::Integer::new_from_unsigned(scope, val);
+    priv_set(scope, el, PRIV_SEL_END, vv.into());
+}
+
+#[inline]
+pub(crate) fn sel_dir_get<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    el: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Value>> {
+    priv_get(scope, el, PRIV_SEL_DIR).filter(|v| !v.is_null())
+}
+
+#[inline]
+pub(crate) fn sel_dir_set(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>, dir: &str) {
+    let ds = v8_str(scope, dir);
+    priv_set(scope, el, PRIV_SEL_DIR, ds.into());
+}
+
+#[inline]
+pub(crate) fn date_draft_set(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    val: Local<'_, v8::Value>,
+) {
+    priv_set(scope, el, PRIV_DATE_DRAFT, val);
+}
+
+#[inline]
+pub(crate) fn date_draft_delete(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) {
+    priv_delete(scope, el, PRIV_DATE_DRAFT);
+}
 
 pub(super) fn mk_fn<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -1244,11 +1310,7 @@ fn sanitize_date_str(ty: &str, raw: &str) -> String {
     }
 }
 
-webidl_cb!(fn cb_ns_mirror_selection(scope, global, args) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(state) = read_slot_obj(scope, global, slot) else {
-        return;
-    };
+webidl_cb!(fn cb_ns_mirror_selection(scope, args) {
     let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
         return;
     };
@@ -1257,16 +1319,8 @@ webidl_cb!(fn cb_ns_mirror_selection(scope, global, args) {
     if nid.is_undefined() {
         return;
     }
-    let s = get_prop(tc, state, "start")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|wm| wm_get(tc, wm, el.into()))
-        .and_then(|v| v.uint32_value(tc))
-        .unwrap_or(0) as usize;
-    let e = get_prop(tc, state, "end")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|wm| wm_get(tc, wm, el.into()))
-        .and_then(|v| v.uint32_value(tc))
-        .unwrap_or(0) as usize;
+    let s = sel_start_get(tc, el).unwrap_or(0) as usize;
+    let e = sel_end_get(tc, el).unwrap_or(0) as usize;
     if let Some(nid_i) = nid.int32_value(tc).filter(|&n| n >= 0) {
         crate::dom_direct::mutate_dom_and_invalidate(tc, |d| {
             d.set_selection(nid_i, s, e);
@@ -1315,46 +1369,14 @@ webidl_cb!(fn cb_ns_sanitize_date_value(scope, args, mut rv) {
     rv.set(v.into());
 });
 
-webidl_cb!(fn cb_date_draft_base(scope, global, args, mut rv) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
+webidl_cb!(fn cb_date_draft_base(scope, args, mut rv) {
     let el = args.get(0);
     let fallback = args.get(1);
-    let out = read_slot_obj(scope, global, slot)
-        .and_then(|wm| {
-            let has = call_method(scope, wm, "has", &[el])
-                .map(|v| v.boolean_value(scope))
-                .unwrap_or(false);
-            if has {
-                wm_get(scope, wm, el)
-            } else {
-                None
-            }
-        })
-        .unwrap_or(fallback);
+    let out = priv_get_val(scope, el, PRIV_DATE_DRAFT).unwrap_or(fallback);
     rv.set(out);
 });
 
 pub fn install_input_selection(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let Some(wm_start) = new_wm(scope, global) else {
-        return;
-    };
-    let Some(wm_end) = new_wm(scope, global) else {
-        return;
-    };
-    let Some(wm_dir) = new_wm(scope, global) else {
-        return;
-    };
-    let Some(wm_draft) = new_wm(scope, global) else {
-        return;
-    };
-
-    let state = v8::Object::new(scope);
-    set_prop(scope, state, "start", wm_start.into());
-    set_prop(scope, state, "end", wm_end.into());
-    let state_slot = alloc_patch_slot(scope, global, state.into());
-    let state_v: Local<v8::Value> = v8::Integer::new(scope, state_slot).into();
-    let draft_slot = alloc_patch_slot(scope, global, wm_draft.into());
-    let draft_v: Local<v8::Value> = v8::Integer::new(scope, draft_slot).into();
     let undef: Local<v8::Value> = v8::undefined(scope).into();
 
     let types_arr = v8::Array::new(scope, 5);
@@ -1371,7 +1393,7 @@ pub fn install_input_selection(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         cb_ns_mirror_selection,
         "_ns_mirrorSelection",
         1,
-        state_v,
+        undef,
     );
     let f_is_text = mk_fn(scope, cb_ns_is_text_entry, "_ns_isTextEntry", 1, undef);
     let f_sanitize = mk_fn(
@@ -1386,16 +1408,12 @@ pub fn install_input_selection(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         cb_date_draft_base,
         "__diting_dateDraftBase",
         2,
-        draft_v,
+        undef,
     );
 
     set_prop(scope, global, "__diting_dateDraftBase", f_draft_base.into());
     install_hidden_val(scope, global, "_NS_DATE_VALUE_TYPES", types_arr.into());
-    install_hidden_val(scope, global, "_ns_dateDraft", wm_draft.into());
     install_hidden_val(scope, global, "_ns_isTextEntry", f_is_text.into());
     install_hidden_val(scope, global, "_ns_mirrorSelection", f_mirror.into());
     install_hidden_val(scope, global, "_ns_sanitizeDateValue", f_sanitize.into());
-    install_hidden_val(scope, global, "_ns_selectionDir", wm_dir.into());
-    install_hidden_val(scope, global, "_ns_selectionEnd", wm_end.into());
-    install_hidden_val(scope, global, "_ns_selectionStart", wm_start.into());
 }

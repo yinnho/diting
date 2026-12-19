@@ -1031,9 +1031,7 @@ webidl_cb!(
             }
             if tag == "input" {
                 super::html_input_sanitize_d1n::clear_user_edit(scope, global, f);
-                if let Some(dd) = prop_obj(scope, global, "_ns_dateDraft") {
-                    let _ = call_method(scope, dd, "delete", &[f.into()]);
-                }
+                super::dom_wrap_sel_d1h::date_draft_delete(scope, f);
                 let ftype = elem_attr(scope, f, "type")
                     .unwrap_or_default()
                     .to_ascii_lowercase();

@@ -19,7 +19,10 @@ use super::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
     wm_set, RawCb,
 };
-use super::v8_util::{as_arr, as_fn, as_obj, idx_obj, idx_u32, istr, webidl_cb};
+use super::v8_util::{
+    as_arr, as_fn, as_obj, idx_obj, idx_u32, istr, priv_get_obj, priv_set, webidl_cb,
+    PRIV_TOM_STATE,
+};
 use v8::{FunctionCallbackArguments, Local, Name, PropertyAttribute};
 
 crate::webidl::v8_util::ext_refs!(=>
@@ -48,19 +51,6 @@ pub(super) fn push_hide_list(
     };
     let ns: Local<v8::Value> = v8::String::new(scope, name).unwrap().into();
     let _ = push_fn.call(scope, arr.into(), &[ns]);
-}
-
-fn ensure_tom_map<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    let k = istr(scope, b"__ditingTOM");
-    if let Some(existing) = global.get(scope, k.into()).and_then(as_obj) {
-        return Some(existing);
-    }
-    let wm = new_weak_map(scope, global)?;
-    let _ = global.define_own_property(scope, k.into(), wm.into(), PropertyAttribute::DONT_ENUM);
-    Some(wm)
 }
 
 pub(super) fn require_new(
@@ -630,27 +620,20 @@ webidl_cb!(fn cb_csskeyword_ctor(scope, args) {
     let Some(value) = usv_string(scope, args.get(0), CTX) else {
         return;
     };
-    let global = scope.get_current_context().global(scope);
-    let Some(tom) = ensure_tom_map(scope, global) else {
-        return;
-    };
     let slot = v8::Object::new(scope);
     let vs = v8::String::new(scope, &value).unwrap();
     let sk = istr(scope, b"src");
     let vk = istr(scope, b"value");
     let _ = slot.set(scope, sk.into(), vs.into());
     let _ = slot.set(scope, vk.into(), vs.into());
-    wm_set(scope, tom, args.this().into(), slot.into());
+    priv_set(scope, args.this(), PRIV_TOM_STATE, slot.into());
 });
 
 fn csskeyword_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     this: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let global = scope.get_current_context().global(scope);
-    let tk = istr(scope, b"__ditingTOM");
-    let tom = as_obj(global.get(scope, tk.into())?)?;
-    let slot = as_obj(wm_get(scope, tom, this.into())?)?;
+    let slot = priv_get_obj(scope, this, PRIV_TOM_STATE)?;
     let vk = istr(scope, b"value");
     let val = slot.get(scope, vk.into())?;
     if val.is_undefined() {
@@ -927,7 +910,6 @@ pub fn install_value_families(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
     }
 
     // Group B2: CSSKeywordValue
-    let _ = ensure_tom_map(scope, global);
     if let Some((ctor_obj, proto)) = build_iface(
         scope,
         global,

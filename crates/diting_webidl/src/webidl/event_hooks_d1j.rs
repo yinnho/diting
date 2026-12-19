@@ -6,8 +6,10 @@ use v8::{self, Local};
 
 use super::blob_form_d1e::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::dom_wrap_sel_d1h::mk_fn;
-use super::finalize_window::{wm_get, wm_set, RawCb};
-use super::tail_dom_canvas::{alloc_patch_slot, new_wm};
+use super::finalize_window::RawCb;
+use super::tail_dom_canvas::alloc_patch_slot;
+
+const PRIV_ET_LIVE_TYPES: &[u8] = b"diting#et_live_types";
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_et_has_listeners, cb_eh_enter, cb_eh_exit, cb_eh_report, cb_eh_parent, cb_eh_handler,
@@ -66,8 +68,8 @@ pub(super) fn is_instance_of_ctor(
 
 use super::events_handlers_d1g::{iframe_doc_is_fully_active, target_is_fully_active};
 use super::v8_util::{
-    as_arr, as_obj, as_set, idx_f64, idx_obj, prop_bool, prop_f64, prop_fn, prop_i32, prop_obj,
-    prop_set, prop_str_lossy, set_prop_bool, set_prop_f64, webidl_cb,
+    as_arr, as_obj, as_set, evx_get, idx_f64, idx_obj, priv_get, priv_set, prop_bool, prop_f64,
+    prop_fn, prop_i32, prop_obj, prop_set, prop_str_lossy, set_prop_bool, set_prop_f64, webidl_cb,
 };
 
 fn doc_is_fully_active(
@@ -153,13 +155,9 @@ fn is_handler_slot(
 }
 
 webidl_cb!(fn cb_et_has_listeners(scope, args, mut rv) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let global = scope.get_current_context().global(scope);
     let res = (|| -> Option<bool> {
-        let arr = read_arr(scope, global, slot)?;
-        let lt = idx_obj(scope, arr, 3)?;
         let t = as_obj(args.get(0))?;
-        let set = wm_get(scope, lt, t.into()).and_then(as_set)?;
+        let set = priv_get(scope, t, PRIV_ET_LIVE_TYPES).and_then(as_set)?;
         let ty = args.get(1).to_rust_string_lossy(scope);
         let ts = v8_str(scope, &ty);
         Some(set.has(scope, ts.into()).unwrap_or(false))
@@ -390,10 +388,7 @@ pub(crate) fn set_event_related_target(
     val: Local<'_, v8::Value>,
 ) {
     let global = scope.get_current_context().global(scope);
-    if let Some(s) = prop_obj(scope, global, "_evx")
-        .and_then(|wm| wm_get(scope, wm, ev_obj.into()))
-        .and_then(as_obj)
-    {
+    if let Some(s) = evx_get(scope, ev_obj.into()) {
         let rk = v8_str(scope, "relatedTarget");
         if s.has_own_property(scope, rk.into()) == Some(true) {
             let _ = s.set(scope, rk.into(), val);
@@ -408,9 +403,7 @@ pub(crate) fn pre_dispatch_retarget_related<'s>(
     target: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     let global = scope.get_current_context().global(scope);
-    let rel_from_evx = prop_obj(scope, global, "_evx")
-        .and_then(|wm| wm_get(scope, wm, ev_obj.into()))
-        .and_then(as_obj)
+    let rel_from_evx = evx_get(scope, ev_obj.into())
         .and_then(|s| get_prop(scope, s, "relatedTarget"))
         .filter(|v| !v.is_null_or_undefined())
         .and_then(as_obj);
@@ -432,9 +425,7 @@ pub(crate) fn should_suppress_related_target_at<'s>(
     if !target_is_fully_active(scope, global, current_target) {
         return true;
     }
-    let rel_from_evx = prop_obj(scope, global, "_evx")
-        .and_then(|wm| wm_get(scope, wm, ev_obj.into()))
-        .and_then(as_obj)
+    let rel_from_evx = evx_get(scope, ev_obj.into())
         .and_then(|s| get_prop(scope, s, "relatedTarget"))
         .filter(|v| !v.is_null_or_undefined())
         .and_then(as_obj);
@@ -968,20 +959,18 @@ webidl_cb!(fn cb_eh_registered(scope, args) {
     };
     let ty_val = args.get(1);
     let ty_str = ty_val.to_rust_string_lossy(scope);
+    let set = priv_get(scope, target, PRIV_ET_LIVE_TYPES)
+        .and_then(as_set)
+        .unwrap_or_else(|| {
+            let s = v8::Set::new(scope);
+            priv_set(scope, target, PRIV_ET_LIVE_TYPES, s.into());
+            s
+        });
+    let ts = v8_str(scope, &ty_str);
+    let _ = set.add(scope, ts.into());
     let Some(arr) = read_arr(scope, global, slot) else {
         return;
     };
-    if let Some(lt) = idx_obj(scope, arr, 3) {
-        let set = wm_get(scope, lt, target.into())
-            .and_then(as_set)
-            .unwrap_or_else(|| {
-                let s = v8::Set::new(scope);
-                wm_set(scope, lt, target.into(), s.into());
-                s
-            });
-        let ts = v8_str(scope, &ty_str);
-        let _ = set.add(scope, ts.into());
-    }
     if ty_val.is_string() && ty_str.starts_with("animation") {
         let is_node =
             idx_obj(scope, arr, 0).is_some_and(|nc| is_instance_of_ctor(scope, target.into(), nc));
@@ -1088,20 +1077,13 @@ pub(crate) fn consume_wheel_container_scroll(
 }
 
 webidl_cb!(fn cb_eh_unregistered(scope, args) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let global = scope.get_current_context().global(scope);
     let Some(target) = as_obj(args.get(0)) else {
         return;
     };
     let ty_str = args.get(1).to_rust_string_lossy(scope);
-    if let Some(lt) = read_arr(scope, global, slot)
-        .and_then(|a| a.get_index(scope, 3))
-        .and_then(as_obj)
-    {
-        if let Some(set) = wm_get(scope, lt, target.into()).and_then(as_set) {
-            let ts = v8_str(scope, &ty_str);
-            let _ = set.delete(scope, ts.into());
-        }
+    if let Some(set) = priv_get(scope, target, PRIV_ET_LIVE_TYPES).and_then(as_set) {
+        let ts = v8_str(scope, &ty_str);
+        let _ = set.delete(scope, ts.into());
     }
 });
 
@@ -1114,13 +1096,11 @@ pub fn install_event_hooks(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
     let doc_c = get_prop(scope, global, "document").unwrap_or_else(|| v8::undefined(scope).into());
     let port_c =
         get_prop(scope, global, "MessagePort").unwrap_or_else(|| v8::undefined(scope).into());
-    let live_types = new_wm(scope, global).unwrap();
 
-    let state = v8::Array::new(scope, 4);
+    let state = v8::Array::new(scope, 3);
     state.set_index(scope, 0, node_c);
     state.set_index(scope, 1, doc_c);
     state.set_index(scope, 2, port_c);
-    state.set_index(scope, 3, live_types.into());
     let slot = alloc_patch_slot(scope, global, state.into());
     let data: Local<v8::Value> = v8::Integer::new(scope, slot).into();
 

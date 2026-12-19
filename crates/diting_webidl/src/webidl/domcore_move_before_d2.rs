@@ -881,9 +881,7 @@ webidl_cb!(
             if let Some(vs) = val_snap {
                 set_prop(scope, node, "_v", vs);
             }
-            if let Some(od) = prop_obj(scope, global, "__diting_ownerDocs") {
-                let _ = call_method(scope, od, "set", &[node.into(), this.into()]);
-            }
+            super::v8_util::owner_doc_set(scope, global, node.into(), this.into());
             rv.set(node.into());
             return;
         }

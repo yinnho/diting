@@ -46,12 +46,8 @@ webidl_cb!(fn cb_input_type_set_wrap(scope, args) {
         }
     }
     if new_ty == "color" && old_ty != "color" {
-        let z = v8::Integer::new(scope, 0);
-        for wm_name in ["_ns_selectionStart", "_ns_selectionEnd"] {
-            if let Some(wm) = prop_obj(scope, global, wm_name) {
-                let _ = call_method(scope, wm, "set", &[this.into(), z.into()]);
-            }
-        }
+        super::super::dom_wrap_sel_d1h::sel_start_set(scope, this, 0);
+        super::super::dom_wrap_sel_d1h::sel_end_set(scope, this, 0);
     }
 });
 

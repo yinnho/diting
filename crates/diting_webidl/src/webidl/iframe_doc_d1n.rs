@@ -1028,21 +1028,7 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
             if let Some(r) = res {
                 if (7..=11).contains(&op) {
                     if let Some(ro) = as_obj(r) {
-                        let od_map = prop_obj(scope, global, "__diting_ownerDocs").or_else(|| {
-                            let wm = prop_fn(scope, global, "WeakMap")?;
-                            let m = wm.new_instance(scope, &[])?;
-                            let k = v8_str(scope, "__diting_ownerDocs");
-                            let _ = global.define_own_property(
-                                scope,
-                                k.into(),
-                                m.into(),
-                                PropertyAttribute::DONT_ENUM,
-                            );
-                            Some(m)
-                        });
-                        if let Some(m) = od_map {
-                            let _ = call_method(scope, m, "set", &[ro.into(), this.into()]);
-                        }
+                        super::v8_util::owner_doc_set(scope, global, ro.into(), this.into());
                         if op == 7 || op == 8 {
                             reproto_iframe_template(scope, this, ro);
                         }

@@ -22,8 +22,8 @@ crate::webidl::v8_util::ext_refs!(=>
 );
 
 use super::v8_util::{
-    as_arr, as_map, as_obj, mark_native_val as mark_native, prop_bool, prop_fn, prop_i32, prop_map,
-    prop_obj, prop_u32, set_prop_bool, webidl_cb,
+    as_arr, as_map, as_obj, evx_get, evx_set, mark_native_val as mark_native, prop_bool, prop_fn,
+    prop_i32, prop_map, prop_obj, prop_u32, set_prop_bool, webidl_cb,
 };
 
 // ============================================================================
@@ -510,47 +510,44 @@ webidl_cb!(fn cb_pointer_event_ctor(scope, args, mut rv) {
     let Some(inst) = as_obj(inst_v) else {
         return;
     };
-    let existing = prop_obj(scope, global, "_evx")
-        .and_then(|evx| call_method(scope, evx, "get", &[inst.into()]))
-        .unwrap_or_else(|| v8::undefined(scope).into());
-    if let Some(s_v) = call_global(scope, global, "_evxGuard", &[existing]) {
-        if let Some(s) = as_obj(s_v) {
-            let Some(pid) = num_val_or_default(scope, opts, "pointerId", 0.0) else {
-                return;
-            };
-            let Some(w) = num_val_or_default(scope, opts, "width", 1.0) else {
-                return;
-            };
-            let Some(h) = num_val_or_default(scope, opts, "height", 1.0) else {
-                return;
-            };
-            let Some(pr) = num_val_or_default(scope, opts, "pressure", 0.0) else {
-                return;
-            };
-            let Some(pt_raw) = get_prop(scope, opts, "pointerType") else {
-                return;
-            };
-            let pt: Local<v8::Value> = if pt_raw.is_undefined() {
-                v8_str(scope, "").into()
-            } else {
-                let Some(ps) = pt_raw.to_string(scope) else {
-                    return;
-                };
-                ps.into()
-            };
-            let Some(ip_raw) = get_prop(scope, opts, "isPrimary") else {
-                return;
-            };
-            let ip = ip_raw.boolean_value(scope);
-            let ipv = v8::Boolean::new(scope, ip);
-            set_prop(scope, s, "pointerId", pid.into());
-            set_prop(scope, s, "width", w.into());
-            set_prop(scope, s, "height", h.into());
-            set_prop(scope, s, "pressure", pr.into());
-            set_prop(scope, s, "pointerType", pt);
-            set_prop(scope, s, "isPrimary", ipv.into());
-        }
-    }
+    let Some(s) = evx_get(scope, inst.into()) else {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    };
+    let Some(pid) = num_val_or_default(scope, opts, "pointerId", 0.0) else {
+        return;
+    };
+    let Some(w) = num_val_or_default(scope, opts, "width", 1.0) else {
+        return;
+    };
+    let Some(h) = num_val_or_default(scope, opts, "height", 1.0) else {
+        return;
+    };
+    let Some(pr) = num_val_or_default(scope, opts, "pressure", 0.0) else {
+        return;
+    };
+    let Some(pt_raw) = get_prop(scope, opts, "pointerType") else {
+        return;
+    };
+    let pt: Local<v8::Value> = if pt_raw.is_undefined() {
+        v8_str(scope, "").into()
+    } else {
+        let Some(ps) = pt_raw.to_string(scope) else {
+            return;
+        };
+        ps.into()
+    };
+    let Some(ip_raw) = get_prop(scope, opts, "isPrimary") else {
+        return;
+    };
+    let ip = ip_raw.boolean_value(scope);
+    let ipv = v8::Boolean::new(scope, ip);
+    set_prop(scope, s, "pointerId", pid.into());
+    set_prop(scope, s, "width", w.into());
+    set_prop(scope, s, "height", h.into());
+    set_prop(scope, s, "pressure", pr.into());
+    set_prop(scope, s, "pointerType", pt);
+    set_prop(scope, s, "isPrimary", ipv.into());
     rv.set(inst.into());
 });
 
@@ -899,9 +896,7 @@ webidl_cb!(fn cb_touch_event_ctor(scope, args, mut rv) {
         let b = prop_bool(scope, opts, key);
         set_prop_bool(scope, rec, key, b);
     }
-    if let Some(evx) = prop_obj(scope, global, "_evx") {
-        let _ = call_method(scope, evx, "set", &[inst.into(), rec.into()]);
-    }
+    evx_set(scope, inst.into(), rec);
     rv.set(inst.into());
 });
 
@@ -916,19 +911,19 @@ pub fn install_pointer_touch(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
             let _ = pe_proto.set_prototype(scope, me_proto.into());
         }
         set_prop(scope, global, "PointerEvent", pe_ctor.into());
-        let props: Vec<Local<'_, v8::Value>> = [
-            "pointerId",
-            "width",
-            "height",
-            "pressure",
-            "pointerType",
-            "isPrimary",
-        ]
-        .iter()
-        .map(|s| v8_str(scope, s).into())
-        .collect();
-        let arr = v8::Array::new_with_elements(scope, &props);
-        let _ = call_global(scope, global, "_evxProps", &[pe_ctor.into(), arr.into()]);
+        super::event_classes_d1k::install_evx_accessors(
+            scope,
+            pe_ctor.into(),
+            &[
+                "pointerId",
+                "width",
+                "height",
+                "pressure",
+                "pointerType",
+                "isPrimary",
+            ],
+            true,
+        );
     }
 
     // 2. Pointer capture on Element.prototype
@@ -1006,20 +1001,20 @@ pub fn install_pointer_touch(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
             let _ = te_proto.set_prototype(scope, ue_proto.into());
         }
         set_prop(scope, global, "TouchEvent", te_ctor.into());
-        let props: Vec<Local<'_, v8::Value>> = [
-            "touches",
-            "targetTouches",
-            "changedTouches",
-            "altKey",
-            "ctrlKey",
-            "metaKey",
-            "shiftKey",
-        ]
-        .iter()
-        .map(|s| v8_str(scope, s).into())
-        .collect();
-        let arr = v8::Array::new_with_elements(scope, &props);
-        let _ = call_global(scope, global, "_evxRo", &[te_ctor.into(), arr.into()]);
+        super::event_classes_d1k::install_evx_accessors(
+            scope,
+            te_ctor.into(),
+            &[
+                "touches",
+                "targetTouches",
+                "changedTouches",
+                "altKey",
+                "ctrlKey",
+                "metaKey",
+                "shiftKey",
+            ],
+            false,
+        );
     }
 
     push_hide_list(scope, global, "__diting_ptrCaps");

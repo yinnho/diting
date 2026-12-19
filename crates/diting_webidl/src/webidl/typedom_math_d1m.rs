@@ -12,11 +12,11 @@ use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::convert::throw_type_error;
 use super::dom_wrap_sel_d1h::{def_acc_data, mk_fn};
 use super::event_hooks_d1j::is_instance_of_ctor;
-use super::finalize_window::{make_native_fn, wm_get, wm_set};
-use super::tail_dom_canvas::new_wm;
+use super::finalize_window::make_native_fn;
 use super::v8_util::{
-    as_arr, as_fn, as_obj, idx_arr, idx_i32, idx_u32, prop_arr, prop_bool, prop_fn, prop_obj,
-    prop_str_lossy, set_prop_bool, set_prop_i32, set_prop_str, webidl_cb,
+    as_arr, as_fn, as_obj, idx_arr, idx_i32, idx_u32, priv_get_val_obj, priv_set, prop_arr,
+    prop_bool, prop_fn, prop_obj, prop_str_lossy, set_prop_bool, set_prop_i32, set_prop_str,
+    webidl_cb, PRIV_TOM_STATE,
 };
 
 crate::webidl::v8_util::ext_refs!(=>
@@ -76,25 +76,12 @@ fn throw_syntax_error(scope: &mut v8::PinScope<'_, '_>, msg: &str) {
     scope.throw_exception(exc);
 }
 
-fn tom_wm<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    if let Some(w) = prop_obj(scope, global, "__ditingTOM") {
-        return Some(w);
-    }
-    let wm = new_wm(scope, global)?;
-    set_prop(scope, global, "__ditingTOM", wm.into());
-    Some(wm)
-}
-
 fn st_of<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     x: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    let wm = tom_wm(scope, global)?;
-    wm_get(scope, wm, x).and_then(as_obj)
+    priv_get_val_obj(scope, x, PRIV_TOM_STATE)
 }
 
 fn kids_vec<'s>(
@@ -181,9 +168,7 @@ fn mint_math<'s>(
     if let Some(s) = src {
         set_prop_str(scope, st, "src", s);
     }
-    if let Some(wm) = tom_wm(scope, global) {
-        wm_set(scope, wm, o.into(), st.into());
-    }
+    priv_set(scope, o, PRIV_TOM_STATE, st.into());
     Some(o.into())
 }
 
@@ -330,9 +315,7 @@ fn make_num_array<'s>(
     }
     let st = v8::Object::new(scope);
     set_prop(scope, st, "kids", ka.into());
-    if let Some(wm) = tom_wm(scope, global) {
-        wm_set(scope, wm, o.into(), st.into());
-    }
+    priv_set(scope, o, PRIV_TOM_STATE, st.into());
     Some(o.into())
 }
 
@@ -1030,9 +1013,7 @@ webidl_cb!(fn cb_parse_static(scope, args, mut rv) {
             if let Some(o) = call_method(scope, oc, "create", &[p]).and_then(as_obj) {
                 let rec = v8::Object::new(scope);
                 set_prop_str(scope, rec, "src", st);
-                if let Some(wm) = tom_wm(scope, global) {
-                    wm_set(scope, wm, o.into(), rec.into());
-                }
+                priv_set(scope, o, PRIV_TOM_STATE, rec.into());
                 rv.set(o.into());
             }
         }
@@ -1117,7 +1098,6 @@ pub fn install_typedom_math(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, 
     ) else {
         return;
     };
-    let _ = tom_wm(scope, global);
 
     // CSSStyleValue.prototype.toString
     if let Some(svp) = prop_obj(scope, csssv, "prototype") {

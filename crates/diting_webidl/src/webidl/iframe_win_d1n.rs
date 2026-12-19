@@ -587,12 +587,10 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
         }
     }
 
-    if let Some(od) = get_prop(scope, global, "__diting_ownerDocs") {
-        for cname in ["Text", "Comment"] {
-            if let Some(base_c) = prop_obj(scope, global, cname) {
-                if let Some(proxied) = make_iframe_doc_ctor_proxy(scope, base_c, this, od) {
-                    set_prop(scope, this, cname, proxied);
-                }
+    for cname in ["Text", "Comment"] {
+        if let Some(base_c) = prop_obj(scope, global, cname) {
+            if let Some(proxied) = make_iframe_doc_ctor_proxy(scope, base_c, this) {
+                set_prop(scope, this, cname, proxied);
             }
         }
     }

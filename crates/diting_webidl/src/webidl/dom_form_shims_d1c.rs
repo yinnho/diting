@@ -3,11 +3,13 @@
 
 use super::convert::{illegal_invocation as illegal, throw_type_error as fail};
 use super::dom_shims_d1c::install_hidden_val;
-use super::finalize_window::{make_native_fn, wm_get, wm_set};
+use super::finalize_window::make_native_fn;
 use super::tail_chrome157::make_ctor;
-use super::tail_dom_canvas::{alloc_patch_slot, define_accessor, new_wm, obj_create_proto};
-use super::v8_util::{as_fn, as_obj, idx_obj, istr, read_slot_arr, read_slot_obj, webidl_cb};
+use super::tail_dom_canvas::{alloc_patch_slot, define_accessor, obj_create_proto};
+use super::v8_util::{as_fn, as_obj, istr, priv_get_val_obj, priv_set, read_slot_obj, webidl_cb};
 use v8::{Local, Name, PropertyAttribute};
+
+const PRIV_FILELIST_FILES: &[u8] = b"diting#filelist_files";
 
 // ---------------------------------------------------------------------------
 // 9. form_state.js (_fileInputs, FileList, _makeFileList)
@@ -31,19 +33,10 @@ webidl_cb!(pub(super) fn cb_filelist_ctor(scope, args) {
 
 fn fl_state<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<v8::Object>,
-    wm_slot: i32,
     this: Local<v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    if !this.is_object() {
-        illegal(scope);
-        return None;
-    }
-    let wm = read_slot_obj(scope, global, wm_slot)?;
-    if let Some(v) = wm_get(scope, wm, this) {
-        if let Some(o) = as_obj(v) {
-            return Some(o);
-        }
+    if let Some(o) = priv_get_val_obj(scope, this, PRIV_FILELIST_FILES) {
+        return Some(o);
     }
     illegal(scope);
     None
@@ -51,20 +44,14 @@ fn fl_state<'s>(
 
 webidl_cb!(pub(super) fn cb_make_filelist(scope, global, args, mut rv) {
     let idx = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(pair) = read_slot_arr(scope, global, idx) else {
-        return;
-    };
-    let Some(proto) = idx_obj(scope, pair, 0) else {
-        return;
-    };
-    let Some(wm) = idx_obj(scope, pair, 1) else {
+    let Some(proto) = read_slot_obj(scope, global, idx) else {
         return;
     };
     let Some(list) = obj_create_proto(scope, proto) else {
         return;
     };
     let fs = args.get(0);
-    wm_set(scope, wm, list.into(), fs);
+    priv_set(scope, list, PRIV_FILELIST_FILES, fs);
     if let Some(fs_obj) = as_obj(fs) {
         let lk = istr(scope, b"length");
         let len = fs_obj
@@ -80,9 +67,8 @@ webidl_cb!(pub(super) fn cb_make_filelist(scope, global, args, mut rv) {
     rv.set(list.into());
 });
 
-webidl_cb!(pub(super) fn cb_filelist_len(scope, global, args, mut rv) {
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(s) = fl_state(scope, global, wm_slot, args.this().into()) else {
+webidl_cb!(pub(super) fn cb_filelist_len(scope, args, mut rv) {
+    let Some(s) = fl_state(scope, args.this().into()) else {
         return;
     };
     let lk = istr(scope, b"length");
@@ -91,9 +77,8 @@ webidl_cb!(pub(super) fn cb_filelist_len(scope, global, args, mut rv) {
     }
 });
 
-webidl_cb!(pub(super) fn cb_filelist_item(scope, global, args, mut rv) {
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(s) = fl_state(scope, global, wm_slot, args.this().into()) else {
+webidl_cb!(pub(super) fn cb_filelist_item(scope, args, mut rv) {
+    let Some(s) = fl_state(scope, args.this().into()) else {
         return;
     };
     if args.length() < 1 {
@@ -116,7 +101,7 @@ webidl_cb!(pub(super) fn cb_filelist_item(scope, global, args, mut rv) {
         .get(scope, lk.into())
         .and_then(|v| v.uint32_value(scope))
         .unwrap_or(0);
-if i < len {
+    if i < len {
         if let Some(v) = s.get_index(scope, i) {
             rv.set(v);
             return;
@@ -126,8 +111,7 @@ if i < len {
 });
 
 webidl_cb!(pub(super) fn cb_filelist_iter(scope, global, args, mut rv) {
-    let wm_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let Some(s) = fl_state(scope, global, wm_slot, args.this().into()) else {
+    let Some(s) = fl_state(scope, args.this().into()) else {
         return;
     };
     let ak = istr(scope, b"Array");
@@ -173,21 +157,15 @@ pub fn install_form_state(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
     let Some(proto) = fl_ctor.get(scope, pk.into()).and_then(as_obj) else {
         return;
     };
-    let Some(wm) = new_wm(scope, global) else {
-        return;
-    };
-    let wm_slot = alloc_patch_slot(scope, global, wm.into());
-    let wsmi = v8::Integer::new(scope, wm_slot);
-    if let Some(len_g) = make_native_fn(scope, cb_filelist_len, "get length", 0, Some(wsmi.into()))
-    {
+    if let Some(len_g) = make_native_fn(scope, cb_filelist_len, "get length", 0, None) {
         let lk: Local<Name> = istr(scope, b"length").into();
         define_accessor(scope, proto, lk, Some(len_g), None);
     }
-    if let Some(item_f) = make_native_fn(scope, cb_filelist_item, "item", 1, Some(wsmi.into())) {
+    if let Some(item_f) = make_native_fn(scope, cb_filelist_item, "item", 1, None) {
         let ik = istr(scope, b"item");
         let _ = proto.define_own_property(scope, ik.into(), item_f.into(), PropertyAttribute::NONE);
     }
-    if let Some(iter_f) = make_native_fn(scope, cb_filelist_iter, "values", 0, Some(wsmi.into())) {
+    if let Some(iter_f) = make_native_fn(scope, cb_filelist_iter, "values", 0, None) {
         let sym = v8::Symbol::get_iterator(scope);
         let _ = proto.define_own_property(
             scope,
@@ -204,10 +182,7 @@ pub fn install_form_state(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
         tv.into(),
         PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
     );
-    let pair = v8::Array::new(scope, 2);
-    pair.set_index(scope, 0, proto.into());
-    pair.set_index(scope, 1, wm.into());
-    let pslot = alloc_patch_slot(scope, global, pair.into());
+    let pslot = alloc_patch_slot(scope, global, proto.into());
     let psmi = v8::Integer::new(scope, pslot);
     if let Some(mk_f) = make_native_fn(
         scope,

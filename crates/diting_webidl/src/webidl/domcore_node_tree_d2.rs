@@ -570,11 +570,7 @@ pub(crate) fn node_append_child_direct<'s>(
             }
             super::blob_form_d1e::set_prop(scope, this, "_head", head_v);
             super::blob_form_d1e::set_prop(scope, this, "_body", body_v);
-            if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let _ = call_method(scope, od, "set", &[c_v, this.into()]);
-            }
+            super::v8_util::owner_doc_set(scope, global, c_v, this.into());
             rv.set(c_v);
             return;
         }
@@ -1275,19 +1271,15 @@ webidl_cb!(pub(super) fn cb_node_clone_node(scope, args, mut rv) {
                     .filter(|v| v.is_object() && !v.is_null())
                     .filter(|v| !main_doc.is_some_and(|md| v.strict_equals(md)))
                 {
-                    if let Some(od) = get_prop(scope, global, "__diting_ownerDocs")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        let mut stk = vec![dst_o];
-                        while let Some(cur) = stk.pop() {
-                            let _ = call_method(scope, od, "set", &[cur.into(), src_doc]);
-                            if deep {
-                                if let Some(cn) = get_prop(scope, cur, "childNodes")
-                                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                                {
-                                    for ch in collect_array_like(scope, cn) {
-                                        stk.push(ch);
-                                    }
+                    let mut stk = vec![dst_o];
+                    while let Some(cur) = stk.pop() {
+                        super::v8_util::owner_doc_set(scope, global, cur.into(), src_doc);
+                        if deep {
+                            if let Some(cn) = get_prop(scope, cur, "childNodes")
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            {
+                                for ch in collect_array_like(scope, cn) {
+                                    stk.push(ch);
                                 }
                             }
                         }

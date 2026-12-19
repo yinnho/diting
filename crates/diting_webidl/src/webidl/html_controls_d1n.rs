@@ -260,12 +260,10 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) {
             if is_date_value_type(&itype) {
                 let raw_js = v8_str(scope, &raw_s);
                 let clean_s = sanitize_input_value_mode(scope, global, this, &itype, &raw_s);
-                if let Some(dd) = prop_obj(scope, global, "_ns_dateDraft") {
-                    if clean_s.is_empty() {
-                        let _ = call_method(scope, dd, "set", &[this.into(), raw_js.into()]);
-                    } else {
-                        let _ = call_method(scope, dd, "delete", &[this.into()]);
-                    }
+                if clean_s.is_empty() {
+                    super::dom_wrap_sel_d1h::date_draft_set(scope, this, raw_js.into());
+                } else {
+                    super::dom_wrap_sel_d1h::date_draft_delete(scope, this);
                 }
                 bump_mutation_epoch(scope, global);
                 if let Some(nid_i) = nid.int32_value(scope) {
@@ -274,13 +272,8 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) {
                     });
                 }
                 let raw_len = raw_s.encode_utf16().count() as u32;
-                let lv = v8::Integer::new_from_unsigned(scope, raw_len);
-                if let Some(ss) = prop_obj(scope, global, "_ns_selectionStart") {
-                    let _ = call_method(scope, ss, "set", &[this.into(), lv.into()]);
-                }
-                if let Some(se) = prop_obj(scope, global, "_ns_selectionEnd") {
-                    let _ = call_method(scope, se, "set", &[this.into(), lv.into()]);
-                }
+                super::dom_wrap_sel_d1h::sel_start_set(scope, this, raw_len);
+                super::dom_wrap_sel_d1h::sel_end_set(scope, this, raw_len);
                 let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
                 return;
             }
@@ -311,17 +304,9 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) {
                 .unwrap_or(false);
             if is_te && shown != prev_val {
                 let len = shown.encode_utf16().count() as u32;
-                let lv = v8::Integer::new_from_unsigned(scope, len);
-                if let Some(ss) = prop_obj(scope, global, "_ns_selectionStart") {
-                    let _ = call_method(scope, ss, "set", &[this.into(), lv.into()]);
-                }
-                if let Some(se) = prop_obj(scope, global, "_ns_selectionEnd") {
-                    let _ = call_method(scope, se, "set", &[this.into(), lv.into()]);
-                }
-                if let Some(sd) = prop_obj(scope, global, "_ns_selectionDir") {
-                    let none = v8_str(scope, "none");
-                    let _ = call_method(scope, sd, "set", &[this.into(), none.into()]);
-                }
+                super::dom_wrap_sel_d1h::sel_start_set(scope, this, len);
+                super::dom_wrap_sel_d1h::sel_end_set(scope, this, len);
+                super::dom_wrap_sel_d1h::sel_dir_set(scope, this, "none");
                 let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
             }
         }
@@ -708,17 +693,9 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) {
             }
             if shown != prev_val {
                 let len = shown.encode_utf16().count() as u32;
-                let lv = v8::Integer::new_from_unsigned(scope, len);
-                if let Some(ss) = prop_obj(scope, global, "_ns_selectionStart") {
-                    let _ = call_method(scope, ss, "set", &[this.into(), lv.into()]);
-                }
-                if let Some(se) = prop_obj(scope, global, "_ns_selectionEnd") {
-                    let _ = call_method(scope, se, "set", &[this.into(), lv.into()]);
-                }
-                if let Some(sd) = prop_obj(scope, global, "_ns_selectionDir") {
-                    let none = v8_str(scope, "none");
-                    let _ = call_method(scope, sd, "set", &[this.into(), none.into()]);
-                }
+                super::dom_wrap_sel_d1h::sel_start_set(scope, this, len);
+                super::dom_wrap_sel_d1h::sel_end_set(scope, this, len);
+                super::dom_wrap_sel_d1h::sel_dir_set(scope, this, "none");
                 let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
             }
         }

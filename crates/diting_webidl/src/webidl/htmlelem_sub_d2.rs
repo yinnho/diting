@@ -74,9 +74,7 @@ fn assign_template_content_owner(
     };
     let tpl_doc = appropriate_template_owner_doc(scope, global, owner_doc);
     def_own_hidden(scope, content, "_templateHost", tpl.into());
-    if let Some(od) = prop_obj(scope, global, "__diting_ownerDocs") {
-        let _ = call_method(scope, od, "set", &[content.into(), tpl_doc.into()]);
-    }
+    super::v8_util::owner_doc_set(scope, global, content.into(), tpl_doc.into());
 }
 
 webidl_cb!(pub(super) fn cb_template_content_get(scope, args, mut rv) {

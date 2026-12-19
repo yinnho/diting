@@ -784,9 +784,7 @@ fn wrap_event_for_world<'s>(
             def_const_getter(scope, view, "detail", detail);
         }
         "ToggleEvent" => {
-            let evx_s = prop_obj(scope, global, "_evx")
-                .and_then(|wm| wm_get(scope, wm, real_ev.into()))
-                .and_then(as_obj);
+            let evx_s = super::super::v8_util::evx_get(scope, real_ev.into());
             let old_s = evx_s
                 .and_then(|s| get_prop(scope, s, "oldState"))
                 .unwrap_or_else(|| v8::undefined(scope).into());

@@ -5,20 +5,23 @@
 
 use super::convert::{dom_string, fail, illegal_invocation};
 use super::finalize::obj_helpers;
-use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, new_weak_map, read_patch_slot, wm_get,
-    wm_set, RawCb,
-};
+use super::finalize_window::{define_accessor, make_native_fn, RawCb};
 use super::uievent_defs::{
     chain_for, conv_event_target, conv_window, convert_ui_val, default_to_js, kind_for,
     spherical_to_tilt, tilt_to_spherical, wrap_int, CLS_NAMES,
 };
-use super::v8_util::{as_arr, as_obj, idx_arr, idx_i32, idx_u32, istr, webidl_cb};
+use super::v8_util::{
+    as_arr, as_obj, istr, priv_get, priv_get_obj, priv_get_val_obj, priv_set, priv_set_val,
+    webidl_cb,
+};
 use super::value_families::{
     build_sub_iface, call_method, define_method_on, push_hide_list, require_args, require_new,
     seal_iface,
 };
 use v8::{FunctionCallbackArguments, Local, Name, PropertyAttribute};
+
+const PRIV_UIEVENT_SLOT: &[u8] = b"diting#uievent_slot";
+const PRIV_UIEVENT_EV_CTOR: &[u8] = b"diting#uievent_ev_ctor";
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_uievent_ctor, cb_uievent_slot_getter, cb_uievent_derived_getter,
@@ -27,25 +30,12 @@ crate::webidl::v8_util::ext_refs!(=>
     cb_uievent_which_getter,
 );
 
-fn ctx_slots<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    ctx: Local<'_, v8::Array>,
-) -> Option<Local<'s, v8::Object>> {
-    as_obj(ctx.get_index(scope, 0)?)
-}
-
 fn get_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    ctx: Local<'_, v8::Array>,
     this: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    if this.is_object() {
-        if let Some(s) = ctx_slots(scope, ctx)
-            .and_then(|wm| wm_get(scope, wm, this))
-            .and_then(as_obj)
-        {
-            return Some(s);
-        }
+    if let Some(s) = priv_get_val_obj(scope, this, PRIV_UIEVENT_SLOT) {
+        return Some(s);
     }
     illegal_invocation(scope);
     None
@@ -100,13 +90,7 @@ fn legacy_init(
 // ---------------------------------------------------------------------------
 
 webidl_cb!(fn cb_uievent_ctor(scope, args, mut rv) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let cls_id = idx_u32(scope, pair, 0).unwrap_or(0) as usize;
-    let Some(ctx) = idx_arr(scope, pair, 1) else {
-        return;
-    };
+    let cls_id = args.data().uint32_value(scope).unwrap_or(0) as usize;
     let name = CLS_NAMES[cls_id];
     let pre = format!("Failed to construct '{name}'");
 
@@ -135,10 +119,10 @@ webidl_cb!(fn cb_uievent_ctor(scope, args, mut rv) {
         return;
     };
 
-    let Some(native_event) = ctx.get_index(scope, 1) else {
+    let global = scope.get_current_context().global(scope);
+    let Some(native_event) = priv_get(scope, global, PRIV_UIEVENT_EV_CTOR) else {
         return;
     };
-    let global = scope.get_current_context().global(scope);
     let rk = istr(scope, b"Reflect");
     let Some(refl) = global.get(scope, rk.into()).and_then(as_obj) else {
         return;
@@ -278,23 +262,13 @@ webidl_cb!(fn cb_uievent_ctor(scope, args, mut rv) {
     s.set(scope, oxk.into(), undef);
     s.set(scope, oyk.into(), undef);
 
-    if let Some(wm) = ctx_slots(scope, ctx) {
-        wm_set(scope, wm, ev, s.into());
-    }
+    priv_set_val(scope, ev, PRIV_UIEVENT_SLOT, s.into());
     rv.set(ev);
 });
 
 webidl_cb!(fn cb_uievent_slot_getter(scope, args, mut rv) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let Some(fk) = pair.get_index(scope, 0) else {
-        return;
-    };
-    let Some(ctx) = idx_arr(scope, pair, 1) else {
-        return;
-    };
-    let Some(s) = get_slot(scope, ctx, args.this().into()) else {
+    let fk = args.data();
+    let Some(s) = get_slot(scope, args.this().into()) else {
         return;
     };
     if let Some(v) = s.get(scope, fk) {
@@ -308,20 +282,14 @@ webidl_cb!(fn cb_uievent_slot_getter(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_uievent_null_getter(scope, args, mut rv) {
-    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    if get_slot(scope, ctx, args.this().into()).is_none() {
+    if get_slot(scope, args.this().into()).is_none() {
         return;
     }
     rv.set(v8::null(scope).into());
 });
 
 webidl_cb!(fn cb_uievent_which_getter(scope, args, mut rv) {
-    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let Some(s) = get_slot(scope, ctx, args.this().into()) else {
+    let Some(s) = get_slot(scope, args.this().into()) else {
         return;
     };
     let kk = istr(scope, b"_kind");
@@ -349,14 +317,8 @@ webidl_cb!(fn cb_uievent_which_getter(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_uievent_derived_getter(scope, args, mut rv) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let tag = idx_i32(scope, pair, 0).unwrap_or(-1);
-    let Some(ctx) = idx_arr(scope, pair, 1) else {
-        return;
-    };
-    let Some(s) = get_slot(scope, ctx, args.this().into()) else {
+    let tag = args.data().int32_value(scope).unwrap_or(-1);
+    let Some(s) = get_slot(scope, args.this().into()) else {
         return;
     };
     let read_f = |sc: &mut v8::PinScope<'_, '_>, k: &str| -> f64 {
@@ -416,20 +378,14 @@ webidl_cb!(fn cb_uievent_derived_getter(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_uievent_get_mod_state(scope, args, mut rv) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let tag = idx_i32(scope, pair, 0).unwrap_or(0);
-    let Some(ctx) = idx_arr(scope, pair, 1) else {
-        return;
-    };
+    let tag = args.data().int32_value(scope).unwrap_or(0);
     let cls = if tag == 0 {
         "MouseEvent"
     } else {
         "KeyboardEvent"
     };
     let pre = format!("Failed to execute 'getModifierState' on '{cls}'");
-    let Some(s) = get_slot(scope, ctx, args.this().into()) else {
+    let Some(s) = get_slot(scope, args.this().into()) else {
         return;
     };
     if !require_args(scope, args.length(), 1, &pre) {
@@ -458,24 +414,18 @@ webidl_cb!(fn cb_uievent_get_mod_state(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_uievent_empty_array(scope, args, mut rv) {
-    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    if get_slot(scope, ctx, args.this().into()).is_none() {
+    if get_slot(scope, args.this().into()).is_none() {
         return;
     }
     rv.set(v8::Array::new(scope, 0).into());
 });
 
 webidl_cb!(fn cb_uievent_init_ui(scope, args) {
-    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
     let pre = "Failed to execute 'initUIEvent' on 'UIEvent'";
     if !require_args(scope, args.length(), 1, pre) {
         return;
     }
-    let Some(s) = get_slot(scope, ctx, args.this().into()) else {
+    let Some(s) = get_slot(scope, args.this().into()) else {
         return;
     };
     if !legacy_init(scope, args.this(), &args) {
@@ -496,14 +446,11 @@ webidl_cb!(fn cb_uievent_init_ui(scope, args) {
 });
 
 webidl_cb!(fn cb_uievent_init_mouse(scope, args) {
-    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
     let pre = "Failed to execute 'initMouseEvent' on 'MouseEvent'";
     if !require_args(scope, args.length(), 1, pre) {
         return;
     }
-    let Some(s) = get_slot(scope, ctx, args.this().into()) else {
+    let Some(s) = get_slot(scope, args.this().into()) else {
         return;
     };
     if !legacy_init(scope, args.this(), &args) {
@@ -569,14 +516,11 @@ webidl_cb!(fn cb_uievent_init_mouse(scope, args) {
 });
 
 webidl_cb!(fn cb_uievent_init_key(scope, args) {
-    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
     let pre = "Failed to execute 'initKeyboardEvent' on 'KeyboardEvent'";
     if !require_args(scope, args.length(), 1, pre) {
         return;
     }
-    let Some(s) = get_slot(scope, ctx, args.this().into()) else {
+    let Some(s) = get_slot(scope, args.this().into()) else {
         return;
     };
     if !legacy_init(scope, args.this(), &args) {
@@ -611,14 +555,11 @@ webidl_cb!(fn cb_uievent_init_key(scope, args) {
 });
 
 webidl_cb!(fn cb_uievent_init_comp(scope, args) {
-    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
     let pre = "Failed to execute 'initCompositionEvent' on 'CompositionEvent'";
     if !require_args(scope, args.length(), 1, pre) {
         return;
     }
-    let Some(s) = get_slot(scope, ctx, args.this().into()) else {
+    let Some(s) = get_slot(scope, args.this().into()) else {
         return;
     };
     if !legacy_init(scope, args.this(), &args) {
@@ -646,19 +587,11 @@ webidl_cb!(fn cb_uievent_init_comp(scope, args) {
 });
 
 webidl_cb!(fn cb_uievent_set_offset(scope, args) {
-    let Some(ctx) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let Some(wm) = ctx_slots(scope, ctx) else {
-        return;
-    };
-    if let Some(sv) = wm_get(scope, wm, args.get(0)) {
-        if let Some(s) = as_obj(sv) {
-            let oxk = istr(scope, b"offX");
-            let oyk = istr(scope, b"offY");
-            s.set(scope, oxk.into(), args.get(1));
-            s.set(scope, oyk.into(), args.get(2));
-        }
+    if let Some(s) = priv_get_val_obj(scope, args.get(0), PRIV_UIEVENT_SLOT) {
+        let oxk = istr(scope, b"offX");
+        let oyk = istr(scope, b"offY");
+        s.set(scope, oxk.into(), args.get(1));
+        s.set(scope, oyk.into(), args.get(2));
     }
 });
 
@@ -672,10 +605,10 @@ fn def_getter_raw<'s>(
     proto: Local<v8::Object>,
     prop: &str,
     cb: RawCb,
-    data: Local<'s, v8::Value>,
+    data: Option<Local<'s, v8::Value>>,
 ) {
     let gname = format!("get {prop}");
-    if let Some(g) = make_native_fn(scope, cb, &gname, 0, Some(data)) {
+    if let Some(g) = make_native_fn(scope, cb, &gname, 0, data) {
         let k: Local<Name> = v8::String::new(scope, prop).unwrap().into();
         define_accessor(scope, h, proto, k, Some(g), None, true, true);
     }
@@ -683,34 +616,24 @@ fn def_getter_raw<'s>(
 
 fn def_slot_getter(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
     h: &super::finalize::ObjHelpers<'_>,
     proto: Local<v8::Object>,
-    ctx: Local<v8::Array>,
     prop: &str,
     slot_field: &str,
 ) {
-    let pair = v8::Array::new(scope, 2);
-    pair.set_index(scope, 0, v8::String::new(scope, slot_field).unwrap().into());
-    pair.set_index(scope, 1, ctx.into());
-    let pslot = alloc_patch_slot(scope, global, pair.into());
-    def_getter_raw(scope, h, proto, prop, cb_uievent_slot_getter, pslot);
+    let fk: Local<v8::Value> = v8::String::new(scope, slot_field).unwrap().into();
+    def_getter_raw(scope, h, proto, prop, cb_uievent_slot_getter, Some(fk));
 }
 
 fn def_derived_getter(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<v8::Object>,
     h: &super::finalize::ObjHelpers<'_>,
     proto: Local<v8::Object>,
-    ctx: Local<v8::Array>,
     prop: &str,
     tag: i32,
 ) {
-    let pair = v8::Array::new(scope, 2);
-    pair.set_index(scope, 0, v8::Integer::new(scope, tag).into());
-    pair.set_index(scope, 1, ctx.into());
-    let pslot = alloc_patch_slot(scope, global, pair.into());
-    def_getter_raw(scope, h, proto, prop, cb_uievent_derived_getter, pslot);
+    let tv: Local<v8::Value> = v8::Integer::new(scope, tag).into();
+    def_getter_raw(scope, h, proto, prop, cb_uievent_derived_getter, Some(tv));
 }
 
 fn def_const(
@@ -739,18 +662,10 @@ fn def_const(
 fn build_ui_class<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    ctx: Local<'_, v8::Array>,
     cls_id: usize,
     parent_name: &str,
 ) -> Option<(Local<'s, v8::Object>, Local<'s, v8::Object>)> {
-    let pair = v8::Array::new(scope, 2);
-    pair.set_index(
-        scope,
-        0,
-        v8::Integer::new_from_unsigned(scope, cls_id as u32).into(),
-    );
-    pair.set_index(scope, 1, ctx.into());
-    let pslot = alloc_patch_slot(scope, global, pair.into());
+    let d: Local<v8::Value> = v8::Integer::new_from_unsigned(scope, cls_id as u32).into();
     build_sub_iface(
         scope,
         global,
@@ -758,7 +673,7 @@ fn build_ui_class<'s>(
         1,
         parent_name,
         cb_uievent_ctor,
-        Some(pslot),
+        Some(d),
     )
 }
 
@@ -771,12 +686,7 @@ pub fn install_uievent_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
     let Some(ev_ctor) = global.get(scope, ek.into()).and_then(as_obj) else {
         return;
     };
-    let Some(slots_wm) = new_weak_map(scope, global) else {
-        return;
-    };
-    let priv_k = istr(scope, b"__diting_uievent_slots");
-    let priv_sym = v8::Private::for_api(scope, Some(priv_k));
-    let _ = global.set_private(scope, priv_sym, slots_wm.into());
+    priv_set(scope, global, PRIV_UIEVENT_EV_CTOR, ev_ctor.into());
 
     // Snapshot OLD prototypes BEFORE build_sub_iface overwrites globalThis[name].
     let mut old_protos: Vec<Option<Local<v8::Object>>> = Vec::with_capacity(8);
@@ -790,39 +700,20 @@ pub fn install_uievent_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
         old_protos.push(op);
     }
 
-    let ctx = v8::Array::new(scope, 2);
-    ctx.set_index(scope, 0, slots_wm.into());
-    ctx.set_index(scope, 1, ev_ctor.into());
-    let ctx_slot = alloc_patch_slot(scope, global, ctx.into());
-
     // 0: UIEvent
-    let Some((ui_ctor, uip)) = build_ui_class(scope, global, ctx, 0, "Event") else {
+    let Some((ui_ctor, uip)) = build_ui_class(scope, global, 0, "Event") else {
         return;
     };
     for f in ["view", "detail", "sourceCapabilities"] {
-        def_slot_getter(scope, global, &h, uip, ctx, f, f);
+        def_slot_getter(scope, &h, uip, f, f);
     }
-    def_getter_raw(scope, &h, uip, "which", cb_uievent_which_getter, ctx_slot);
-    define_method_on(
-        scope,
-        uip,
-        "initUIEvent",
-        1,
-        cb_uievent_init_ui,
-        Some(ctx_slot),
-    );
-    def_getter_raw(
-        scope,
-        &h,
-        uip,
-        "pseudoTarget",
-        cb_uievent_null_getter,
-        ctx_slot,
-    );
+    def_getter_raw(scope, &h, uip, "which", cb_uievent_which_getter, None);
+    define_method_on(scope, uip, "initUIEvent", 1, cb_uievent_init_ui, None);
+    def_getter_raw(scope, &h, uip, "pseudoTarget", cb_uievent_null_getter, None);
     seal_iface(scope, ui_ctor, uip);
 
     // 1: MouseEvent
-    let Some((m_ctor, mp)) = build_ui_class(scope, global, ctx, 1, "UIEvent") else {
+    let Some((m_ctor, mp)) = build_ui_class(scope, global, 1, "UIEvent") else {
         return;
     };
     for f in [
@@ -838,69 +729,52 @@ pub fn install_uievent_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
         "buttons",
         "relatedTarget",
     ] {
-        def_slot_getter(scope, global, &h, mp, ctx, f, f);
+        def_slot_getter(scope, &h, mp, f, f);
     }
-    def_derived_getter(scope, global, &h, mp, ctx, "pageX", 0);
-    def_derived_getter(scope, global, &h, mp, ctx, "pageY", 1);
-    def_slot_getter(scope, global, &h, mp, ctx, "x", "clientX");
-    def_slot_getter(scope, global, &h, mp, ctx, "y", "clientY");
-    def_derived_getter(scope, global, &h, mp, ctx, "offsetX", 2);
-    def_derived_getter(scope, global, &h, mp, ctx, "offsetY", 3);
-    def_slot_getter(scope, global, &h, mp, ctx, "movementX", "movementX");
-    def_slot_getter(scope, global, &h, mp, ctx, "movementY", "movementY");
-    def_getter_raw(
-        scope,
-        &h,
-        mp,
-        "fromElement",
-        cb_uievent_null_getter,
-        ctx_slot,
-    );
-    def_getter_raw(scope, &h, mp, "toElement", cb_uievent_null_getter, ctx_slot);
-    def_derived_getter(scope, global, &h, mp, ctx, "layerX", 2);
-    def_derived_getter(scope, global, &h, mp, ctx, "layerY", 3);
+    def_derived_getter(scope, &h, mp, "pageX", 0);
+    def_derived_getter(scope, &h, mp, "pageY", 1);
+    def_slot_getter(scope, &h, mp, "x", "clientX");
+    def_slot_getter(scope, &h, mp, "y", "clientY");
+    def_derived_getter(scope, &h, mp, "offsetX", 2);
+    def_derived_getter(scope, &h, mp, "offsetY", 3);
+    def_slot_getter(scope, &h, mp, "movementX", "movementX");
+    def_slot_getter(scope, &h, mp, "movementY", "movementY");
+    def_getter_raw(scope, &h, mp, "fromElement", cb_uievent_null_getter, None);
+    def_getter_raw(scope, &h, mp, "toElement", cb_uievent_null_getter, None);
+    def_derived_getter(scope, &h, mp, "layerX", 2);
+    def_derived_getter(scope, &h, mp, "layerY", 3);
     {
-        let pair = v8::Array::new(scope, 2);
-        pair.set_index(scope, 0, v8::Integer::new(scope, 0).into());
-        pair.set_index(scope, 1, ctx.into());
-        let pslot = alloc_patch_slot(scope, global, pair.into());
+        let tag0: Local<v8::Value> = v8::Integer::new(scope, 0).into();
         define_method_on(
             scope,
             mp,
             "getModifierState",
             1,
             cb_uievent_get_mod_state,
-            Some(pslot),
+            Some(tag0),
         );
     }
-    define_method_on(
-        scope,
-        mp,
-        "initMouseEvent",
-        1,
-        cb_uievent_init_mouse,
-        Some(ctx_slot),
-    );
+    define_method_on(scope, mp, "initMouseEvent", 1, cb_uievent_init_mouse, None);
     seal_iface(scope, m_ctor, mp);
 
     // 2: WheelEvent
-    let Some((w_ctor, wp)) = build_ui_class(scope, global, ctx, 2, "MouseEvent") else {
+    let Some((w_ctor, wp)) = build_ui_class(scope, global, 2, "MouseEvent") else {
         return;
     };
     for f in ["deltaX", "deltaY", "deltaZ", "deltaMode"] {
-        def_slot_getter(scope, global, &h, wp, ctx, f, f);
+        def_slot_getter(scope, &h, wp, f, f);
     }
-    def_derived_getter(scope, global, &h, wp, ctx, "wheelDeltaX", 4);
-    def_derived_getter(scope, global, &h, wp, ctx, "wheelDeltaY", 5);
-    def_derived_getter(scope, global, &h, wp, ctx, "wheelDelta", 6);
+    def_derived_getter(scope, &h, wp, "wheelDeltaX", 4);
+    def_derived_getter(scope, &h, wp, "wheelDeltaY", 5);
+    def_derived_getter(scope, &h, wp, "wheelDelta", 6);
     def_const(scope, w_ctor, wp, "DOM_DELTA_PIXEL", 0);
     def_const(scope, w_ctor, wp, "DOM_DELTA_LINE", 1);
     def_const(scope, w_ctor, wp, "DOM_DELTA_PAGE", 2);
-    def_slot_getter(scope, global, &h, wp, ctx, "momentum", "momentum");
+    def_slot_getter(scope, &h, wp, "momentum", "momentum");
     seal_iface(scope, w_ctor, wp);
 
     // 3: KeyboardEvent
-    let Some((k_ctor, kp)) = build_ui_class(scope, global, ctx, 3, "UIEvent") else {
+    let Some((k_ctor, kp)) = build_ui_class(scope, global, 3, "UIEvent") else {
         return;
     };
     for f in [
@@ -916,42 +790,32 @@ pub fn install_uievent_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
         "charCode",
         "keyCode",
     ] {
-        def_slot_getter(scope, global, &h, kp, ctx, f, f);
+        def_slot_getter(scope, &h, kp, f, f);
     }
     def_const(scope, k_ctor, kp, "DOM_KEY_LOCATION_STANDARD", 0);
     def_const(scope, k_ctor, kp, "DOM_KEY_LOCATION_LEFT", 1);
     def_const(scope, k_ctor, kp, "DOM_KEY_LOCATION_RIGHT", 2);
     def_const(scope, k_ctor, kp, "DOM_KEY_LOCATION_NUMPAD", 3);
     {
-        let pair = v8::Array::new(scope, 2);
-        pair.set_index(scope, 0, v8::Integer::new(scope, 1).into());
-        pair.set_index(scope, 1, ctx.into());
-        let pslot = alloc_patch_slot(scope, global, pair.into());
+        let tag1: Local<v8::Value> = v8::Integer::new(scope, 1).into();
         define_method_on(
             scope,
             kp,
             "getModifierState",
             1,
             cb_uievent_get_mod_state,
-            Some(pslot),
+            Some(tag1),
         );
     }
-    define_method_on(
-        scope,
-        kp,
-        "initKeyboardEvent",
-        1,
-        cb_uievent_init_key,
-        Some(ctx_slot),
-    );
+    define_method_on(scope, kp, "initKeyboardEvent", 1, cb_uievent_init_key, None);
     seal_iface(scope, k_ctor, kp);
 
     // 4: InputEvent
-    let Some((i_ctor, ip)) = build_ui_class(scope, global, ctx, 4, "UIEvent") else {
+    let Some((i_ctor, ip)) = build_ui_class(scope, global, 4, "UIEvent") else {
         return;
     };
     for f in ["data", "isComposing", "inputType", "dataTransfer"] {
-        def_slot_getter(scope, global, &h, ip, ctx, f, f);
+        def_slot_getter(scope, &h, ip, f, f);
     }
     define_method_on(
         scope,
@@ -959,34 +823,34 @@ pub fn install_uievent_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
         "getTargetRanges",
         0,
         cb_uievent_empty_array,
-        Some(ctx_slot),
+        None,
     );
     seal_iface(scope, i_ctor, ip);
 
     // 5: FocusEvent
-    let Some((f_ctor, fp)) = build_ui_class(scope, global, ctx, 5, "UIEvent") else {
+    let Some((f_ctor, fp)) = build_ui_class(scope, global, 5, "UIEvent") else {
         return;
     };
-    def_slot_getter(scope, global, &h, fp, ctx, "relatedTarget", "relatedTarget");
+    def_slot_getter(scope, &h, fp, "relatedTarget", "relatedTarget");
     seal_iface(scope, f_ctor, fp);
 
     // 6: CompositionEvent
-    let Some((c_ctor, cp)) = build_ui_class(scope, global, ctx, 6, "UIEvent") else {
+    let Some((c_ctor, cp)) = build_ui_class(scope, global, 6, "UIEvent") else {
         return;
     };
-    def_slot_getter(scope, global, &h, cp, ctx, "data", "data");
+    def_slot_getter(scope, &h, cp, "data", "data");
     define_method_on(
         scope,
         cp,
         "initCompositionEvent",
         1,
         cb_uievent_init_comp,
-        Some(ctx_slot),
+        None,
     );
     seal_iface(scope, c_ctor, cp);
 
     // 7: PointerEvent (`constructor` mid-list, `getCoalescedEvents` after seal)
-    let Some((p_ctor, pp)) = build_ui_class(scope, global, ctx, 7, "MouseEvent") else {
+    let Some((p_ctor, pp)) = build_ui_class(scope, global, 7, "MouseEvent") else {
         return;
     };
     for f in [
@@ -1003,7 +867,7 @@ pub fn install_uievent_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
         "pointerType",
         "isPrimary",
     ] {
-        def_slot_getter(scope, global, &h, pp, ctx, f, f);
+        def_slot_getter(scope, &h, pp, f, f);
     }
     define_method_on(
         scope,
@@ -1011,17 +875,9 @@ pub fn install_uievent_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
         "getPredictedEvents",
         0,
         cb_uievent_empty_array,
-        Some(ctx_slot),
+        None,
     );
-    def_slot_getter(
-        scope,
-        global,
-        &h,
-        pp,
-        ctx,
-        "persistentDeviceId",
-        "persistentDeviceId",
-    );
+    def_slot_getter(scope, &h, pp, "persistentDeviceId", "persistentDeviceId");
     seal_iface(scope, p_ctor, pp);
     define_method_on(
         scope,
@@ -1029,7 +885,7 @@ pub fn install_uievent_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
         "getCoalescedEvents",
         0,
         cb_uievent_empty_array,
-        Some(ctx_slot),
+        None,
     );
 
     // Re-parent existing subclasses (TouchEvent, DragEvent, ...) onto new prototypes.
@@ -1081,13 +937,8 @@ pub fn install_uievent_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
     }
 
     // __diting_uiOffset hidden hook
-    if let Some(off_fn) = make_native_fn(
-        scope,
-        cb_uievent_set_offset,
-        "__diting_uiOffset",
-        3,
-        Some(ctx_slot),
-    ) {
+    if let Some(off_fn) = make_native_fn(scope, cb_uievent_set_offset, "__diting_uiOffset", 3, None)
+    {
         let k = istr(scope, b"__diting_uiOffset");
         let _ = global.define_own_property(
             scope,
@@ -1101,13 +952,10 @@ pub fn install_uievent_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
 
 pub(crate) fn internal_uievent_related_target<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     ev_obj: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let priv_k = istr(scope, b"__diting_uievent_slots");
-    let priv_sym = v8::Private::for_api(scope, Some(priv_k));
-    let slots_wm = global.get_private(scope, priv_sym).and_then(as_obj)?;
-    let slot = wm_get(scope, slots_wm, ev_obj.into()).and_then(as_obj)?;
+    let slot = priv_get_obj(scope, ev_obj, PRIV_UIEVENT_SLOT)?;
     let rtk = istr(scope, b"relatedTarget");
     slot.get(scope, rtk.into())
         .filter(|v| !v.is_null_or_undefined())
@@ -1116,16 +964,11 @@ pub(crate) fn internal_uievent_related_target<'s>(
 
 pub(crate) fn set_internal_uievent_related_target(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     ev_obj: Local<'_, v8::Object>,
     val: Local<'_, v8::Value>,
 ) {
-    let priv_k = istr(scope, b"__diting_uievent_slots");
-    let priv_sym = v8::Private::for_api(scope, Some(priv_k));
-    let Some(slots_wm) = global.get_private(scope, priv_sym).and_then(as_obj) else {
-        return;
-    };
-    let Some(slot) = wm_get(scope, slots_wm, ev_obj.into()).and_then(as_obj) else {
+    let Some(slot) = priv_get_obj(scope, ev_obj, PRIV_UIEVENT_SLOT) else {
         return;
     };
     let rtk = istr(scope, b"relatedTarget");

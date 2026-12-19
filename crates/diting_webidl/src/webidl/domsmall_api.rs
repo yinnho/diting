@@ -12,15 +12,17 @@
 
 use super::convert::{dom_string, fail, illegal_invocation as illegal, usv_string};
 use super::finalize::obj_helpers;
-use super::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, wm_get, wm_set,
-};
+use super::finalize_window::{alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot};
 use super::htmlelement_api::{get_own_desc, reseat_proto};
 use super::value_families::{
     build_iface, build_sub_iface, define_method_on, is_instance_of_global, reflect_construct,
     require_args, require_new, seal_iface,
 };
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
+
+const PRIV_SMALL_EV: &[u8] = b"diting#small_ev";
+const PRIV_DT_TYPES_CACHE: &[u8] = b"diting#dt_types_cache";
+const PRIV_RTC_SDP: &[u8] = b"diting#rtc_sdp";
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_dom_mixin_get, cb_small_event_ctor, cb_small_event_get, cb_msg_user_activation,
@@ -34,9 +36,10 @@ fn is_obj(v: Local<v8::Value>) -> bool {
     v.is_object()
 }
 
-use super::v8_util::{as_arr, as_fn, as_obj, idx_fn, idx_i32, idx_obj, istr, new_wm, webidl_cb};
-
-use super::v8_util::get_proto;
+use super::v8_util::{
+    as_arr, as_fn, as_obj, evx_get, get_proto, idx_obj, istr, priv_get, priv_get_obj,
+    priv_get_val_obj, priv_set, priv_set_val, webidl_cb,
+};
 
 // ---- DOM mixin getters:
 // 0=CD.previousElementSibling, 1=CD.nextElementSibling,
@@ -126,13 +129,7 @@ match tag {
 
 // ---- SubmitEvent (0), PopStateEvent (1), ClipboardEvent (2)
 webidl_cb!(fn cb_small_event_ctor(scope, args, mut rv) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let kind = idx_i32(scope, pair, 0).unwrap_or(-1);
-    let Some(ev_wm) = idx_obj(scope, pair, 1) else {
-        return;
-    };
+    let kind = args.data().int32_value(scope).unwrap_or(-1);
     let (name, dict) = match kind {
         0 => ("SubmitEvent", "SubmitEventInit"),
         1 => ("PopStateEvent", "PopStateEventInit"),
@@ -249,25 +246,16 @@ webidl_cb!(fn cb_small_event_ctor(scope, args, mut rv) {
         }
         _ => {}
     }
-    wm_set(scope, ev_wm, ev, slot.into());
+    priv_set_val(scope, ev, PRIV_SMALL_EV, slot.into());
     rv.set(ev);
 });
 
 webidl_cb!(fn cb_small_event_get(scope, args, mut rv) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let Some(prop) = pair.get_index(scope, 0) else {
-        return;
-    };
-    let Some(ev_wm) = idx_obj(scope, pair, 1) else {
-        return;
-    };
-    let Some(slot) = wm_get(scope, ev_wm, args.this().into()).and_then(as_obj) else {
+    let Some(slot) = priv_get_obj(scope, args.this(), PRIV_SMALL_EV) else {
         illegal(scope);
         return;
     };
-    if let Some(v) = slot.get(scope, prop) {
+    if let Some(v) = slot.get(scope, args.data()) {
         rv.set(v);
     }
 });
@@ -277,14 +265,11 @@ fn evx_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     this: Local<v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    let global = scope.get_current_context().global(scope);
-    let ek = istr(scope, b"_evx");
-    let gk = istr(scope, b"_evxGuard");
-    let evx = as_obj(global.get(scope, ek.into())?)?;
-    let guard = as_fn(global.get(scope, gk.into())?)?;
-    let raw = wm_get(scope, evx, this).unwrap_or_else(|| v8::undefined(scope).into());
-    let checked = guard.call(scope, global.into(), &[raw])?;
-    as_obj(checked)
+    let got = evx_get(scope, this);
+    if got.is_none() {
+        illegal(scope);
+    }
+    got
 }
 
 webidl_cb!(fn cb_msg_user_activation(scope, args, mut rv) {
@@ -594,13 +579,7 @@ webidl_cb!(fn cb_dt_set_data(scope, args) {
 });
 
 webidl_cb!(fn cb_dt_types_get(scope, args, mut rv) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let Some(legacy_get) = idx_fn(scope, pair, 0) else {
-        return;
-    };
-    let Some(cache) = idx_obj(scope, pair, 1) else {
+    let Some(legacy_get) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
         return;
     };
     let this = args.this();
@@ -611,7 +590,7 @@ webidl_cb!(fn cb_dt_types_get(scope, args, mut rv) {
         rv.set(fresh_v);
         return;
     };
-    if let Some(prev) = wm_get(scope, cache, this.into()).and_then(as_arr) {
+    if let Some(prev) = priv_get(scope, this, PRIV_DT_TYPES_CACHE).and_then(as_arr) {
         if prev.length() == fresh.length() {
             let mut same = true;
             for i in 0..fresh.length() {
@@ -640,7 +619,7 @@ webidl_cb!(fn cb_dt_types_get(scope, args, mut rv) {
                 .and_then(|ff| ff.call(scope, oc.into(), &[fresh.into()]))
         })
         .unwrap_or_else(|| fresh.into());
-    wm_set(scope, cache, this.into(), frozen);
+    priv_set(scope, this, PRIV_DT_TYPES_CACHE, frozen);
     rv.set(frozen);
 });
 
@@ -650,9 +629,6 @@ webidl_cb!(fn cb_sdp_ctor(scope, args, mut rv) {
     if !require_new(scope, &args, pre) {
         return;
     }
-    let Some(sd_wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        return;
-    };
     let raw_init = args.get(0);
     let init = if raw_init.is_null() {
         v8::undefined(scope).into()
@@ -716,38 +692,27 @@ webidl_cb!(fn cb_sdp_ctor(scope, args, mut rv) {
     let sv = v8::String::new(scope, &sdp).unwrap();
     slot.set(scope, tk.into(), tv);
     slot.set(scope, sk.into(), sv.into());
-    wm_set(scope, sd_wm, self_v, slot.into());
+    priv_set_val(scope, self_v, PRIV_RTC_SDP, slot.into());
     rv.set(self_v);
 });
 
 // op: 0=get type, 1=set type, 2=get sdp, 3=set sdp
 webidl_cb!(fn cb_sdp_acc(scope, args, mut rv) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let op = idx_i32(scope, pair, 0).unwrap_or(-1);
-    let Some(sd_wm) = idx_obj(scope, pair, 1) else {
-        return;
-    };
+    let op = args.data().int32_value(scope).unwrap_or(-1);
     fn get_slot<'s>(
         sc: &mut v8::PinScope<'s, '_>,
-        sd_wm: Local<v8::Object>,
         this_v: Local<v8::Value>,
     ) -> Option<Local<'s, v8::Object>> {
-        if !this_v.is_object() {
-            illegal(sc);
-            return None;
-        }
-        let s = wm_get(sc, sd_wm, this_v).and_then(as_obj);
+        let s = priv_get_val_obj(sc, this_v, PRIV_RTC_SDP);
         if s.is_none() {
             illegal(sc);
         }
         s
     }
     let this_v: Local<v8::Value> = args.this().into();
-match op {
+    match op {
         0 => {
-            if let Some(s) = get_slot(scope, sd_wm, this_v) {
+            if let Some(s) = get_slot(scope, this_v) {
                 let k = istr(scope, b"type");
                 if let Some(v) = s.get(scope, k.into()) {
                     rv.set(v);
@@ -762,7 +727,7 @@ match op {
             ) else {
                 return;
             };
-            let Some(s) = get_slot(scope, sd_wm, this_v) else {
+            let Some(s) = get_slot(scope, this_v) else {
                 return;
             };
             if SDP_TYPES.contains(&t.as_str()) {
@@ -772,7 +737,7 @@ match op {
             }
         }
         2 => {
-            if let Some(s) = get_slot(scope, sd_wm, this_v) {
+            if let Some(s) = get_slot(scope, this_v) {
                 let k = istr(scope, b"sdp");
                 if let Some(v) = s.get(scope, k.into()) {
                     rv.set(v);
@@ -780,7 +745,7 @@ match op {
             }
         }
         3 => {
-            let Some(s) = get_slot(scope, sd_wm, this_v) else {
+            let Some(s) = get_slot(scope, this_v) else {
                 return;
             };
             let Some(v) = dom_string(
@@ -799,10 +764,7 @@ match op {
 });
 
 webidl_cb!(fn cb_sdp_to_json(scope, args, mut rv) {
-    let Some(sd_wm) = read_patch_slot(scope, args.data()).and_then(as_obj) else {
-        return;
-    };
-    let Some(s) = wm_get(scope, sd_wm, args.this().into()).and_then(as_obj) else {
+    let Some(s) = priv_get_obj(scope, args.this(), PRIV_RTC_SDP) else {
         illegal(scope);
         return;
     };
@@ -899,45 +861,35 @@ pub fn install_domsmall_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     }
 
     // ---- SubmitEvent, PopStateEvent, ClipboardEvent
-    if let Some(ev_wm) = new_wm(scope, global) {
-        let defs: &[(&str, i32, &[&str])] = &[
-            ("SubmitEvent", 0, &["submitter"]),
-            ("PopStateEvent", 1, &["state", "hasUAVisualTransition"]),
-            ("ClipboardEvent", 2, &["clipboardData"]),
-        ];
-        for &(name, kind, getters) in defs {
-            let p = v8::Array::new(scope, 2);
-            let kv: Local<v8::Value> = v8::Integer::new(scope, kind).into();
-            p.set_index(scope, 0, kv);
-            p.set_index(scope, 1, ev_wm.into());
-            let cslot = alloc_patch_slot(scope, global, p.into());
-            if let Some((ctor, proto)) = build_sub_iface(
-                scope,
-                global,
-                name,
-                1,
-                "Event",
-                cb_small_event_ctor,
-                Some(cslot),
-            ) {
-                for &gn in getters {
-                    let gp = v8::Array::new(scope, 2);
-                    let gns = v8::String::new(scope, gn).unwrap();
-                    gp.set_index(scope, 0, gns.into());
-                    gp.set_index(scope, 1, ev_wm.into());
-                    let gslot = alloc_patch_slot(scope, global, gp.into());
-                    let g = make_native_fn(
-                        scope,
-                        cb_small_event_get,
-                        &format!("get {gn}"),
-                        0,
-                        Some(gslot),
-                    );
-                    let k: Local<Name> = gns.into();
-                    define_accessor(scope, &h, proto, k, g, None, true, true);
-                }
-                seal_iface(scope, ctor, proto);
+    let defs: &[(&str, i32, &[&str])] = &[
+        ("SubmitEvent", 0, &["submitter"]),
+        ("PopStateEvent", 1, &["state", "hasUAVisualTransition"]),
+        ("ClipboardEvent", 2, &["clipboardData"]),
+    ];
+    for &(name, kind, getters) in defs {
+        let kv: Local<v8::Value> = v8::Integer::new(scope, kind).into();
+        if let Some((ctor, proto)) = build_sub_iface(
+            scope,
+            global,
+            name,
+            1,
+            "Event",
+            cb_small_event_ctor,
+            Some(kv),
+        ) {
+            for &gn in getters {
+                let gns = v8::String::new(scope, gn).unwrap();
+                let g = make_native_fn(
+                    scope,
+                    cb_small_event_get,
+                    &format!("get {gn}"),
+                    0,
+                    Some(gns.into()),
+                );
+                let k: Local<Name> = gns.into();
+                define_accessor(scope, &h, proto, k, g, None, true, true);
             }
+            seal_iface(scope, ctor, proto);
         }
     }
 
@@ -970,14 +922,9 @@ pub fn install_domsmall_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         define_method_on(scope, dt, "getData", 1, cb_dt_get_data, None);
         define_method_on(scope, dt, "setData", 2, cb_dt_set_data, None);
         let gk = istr(scope, b"get");
-        if let (Some(d), Some(cache)) =
-            (get_own_desc(scope, &h, dt, "types"), new_wm(scope, global))
-        {
+        if let Some(d) = get_own_desc(scope, &h, dt, "types") {
             if let Some(legacy_g) = d.get(scope, gk.into()).and_then(as_fn) {
-                let pair = v8::Array::new(scope, 2);
-                pair.set_index(scope, 0, legacy_g.into());
-                pair.set_index(scope, 1, cache.into());
-                let tslot = alloc_patch_slot(scope, global, pair.into());
+                let tslot = alloc_patch_slot(scope, global, legacy_g.into());
                 let g = make_native_fn(scope, cb_dt_types_get, "get types", 0, Some(tslot));
                 let k: Local<Name> = istr(scope, b"types").into();
                 define_accessor(scope, &h, dt, k, g, None, true, true);
@@ -1003,36 +950,18 @@ pub fn install_domsmall_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     }
 
     // ---- RTCSessionDescription
-    if let Some(sd_wm) = new_wm(scope, global) {
-        let wslot = alloc_patch_slot(scope, global, sd_wm.into());
-        if let Some((ctor, proto)) = build_iface(
-            scope,
-            global,
-            "RTCSessionDescription",
-            0,
-            cb_sdp_ctor,
-            Some(wslot),
-        ) {
-            for (name, gop, sop) in [("type", 0, 1), ("sdp", 2, 3)] {
-                let gp = v8::Array::new(scope, 2);
-                let gop_v: Local<v8::Value> = v8::Integer::new(scope, gop).into();
-                gp.set_index(scope, 0, gop_v);
-                gp.set_index(scope, 1, sd_wm.into());
-                let gslot = alloc_patch_slot(scope, global, gp.into());
-
-                let sp = v8::Array::new(scope, 2);
-                let sop_v: Local<v8::Value> = v8::Integer::new(scope, sop).into();
-                sp.set_index(scope, 0, sop_v);
-                sp.set_index(scope, 1, sd_wm.into());
-                let sslot = alloc_patch_slot(scope, global, sp.into());
-
-                let g = make_native_fn(scope, cb_sdp_acc, &format!("get {name}"), 0, Some(gslot));
-                let s = make_native_fn(scope, cb_sdp_acc, &format!("set {name}"), 1, Some(sslot));
-                let k: Local<Name> = v8::String::new(scope, name).unwrap().into();
-                define_accessor(scope, &h, proto, k, g, s, true, true);
-            }
-            define_method_on(scope, proto, "toJSON", 0, cb_sdp_to_json, Some(wslot));
-            seal_iface(scope, ctor, proto);
+    if let Some((ctor, proto)) =
+        build_iface(scope, global, "RTCSessionDescription", 0, cb_sdp_ctor, None)
+    {
+        for (name, gop, sop) in [("type", 0, 1), ("sdp", 2, 3)] {
+            let gop_v: Local<v8::Value> = v8::Integer::new(scope, gop).into();
+            let sop_v: Local<v8::Value> = v8::Integer::new(scope, sop).into();
+            let g = make_native_fn(scope, cb_sdp_acc, &format!("get {name}"), 0, Some(gop_v));
+            let s = make_native_fn(scope, cb_sdp_acc, &format!("set {name}"), 1, Some(sop_v));
+            let k: Local<Name> = v8::String::new(scope, name).unwrap().into();
+            define_accessor(scope, &h, proto, k, g, s, true, true);
         }
+        define_method_on(scope, proto, "toJSON", 0, cb_sdp_to_json, None);
+        seal_iface(scope, ctor, proto);
     }
 }

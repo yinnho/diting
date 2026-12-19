@@ -14,14 +14,12 @@ use super::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot};
 use super::v8_util::{as_arr, as_fn, as_map, as_obj, as_set, idx_fn, idx_set, istr, webidl_cb};
 use super::value_families::push_hide_list;
 use nodelevel::{
-    cb_nodelevel_get, cb_nodelevel_method, cb_nodelevel_set, cb_owner_docs_set,
-    install_owner_docs_hook_and_nodelevel,
+    cb_nodelevel_get, cb_nodelevel_method, cb_nodelevel_set, install_owner_docs_hook_and_nodelevel,
 };
 use v8::{Local, Name, PropertyAttribute};
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_ce_capture, cb_ce_attr_invoke, cb_nodelevel_get, cb_nodelevel_set, cb_nodelevel_method,
-    cb_owner_docs_set,
 );
 
 // ---------------------------------------------------------------------------

@@ -47,9 +47,7 @@ pub(super) fn populate_iframe_doc_xml(
         super::domcore_node_d2::FOREIGN_DOC_DETACHED,
     );
     set_prop(scope, this, "_root", root.into());
-    if let Some(od) = prop_obj(scope, global, "__diting_ownerDocs") {
-        let _ = call_method(scope, od, "set", &[root.into(), this.into()]);
-    }
+    super::v8_util::owner_doc_set(scope, global, root.into(), this.into());
     if ct == "application/xhtml+xml" {
         let hs = v8_str(scope, "head");
         let bs = v8_str(scope, "body, frameset");

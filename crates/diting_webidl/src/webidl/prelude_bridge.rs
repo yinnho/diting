@@ -3,8 +3,7 @@
 //!
 //! Currently consumed by `audio.js` (`OfflineAudioContext`,
 //! `OfflineAudioCompletionEvent`, `IIRFilterNode`) for WebIDL argument checks,
-//! dictionary expansion, and conversions. Also ensures `globalThis.__ditingTOM`
-//! exists ahead of `typedom_math.js` and `finalize_surface`.
+//! dictionary expansion, and conversions.
 
 use super::convert::{dom_string, double, fail, unrestricted_double, unsigned_long, usv_string};
 use super::finalize_window::{make_native_fn, RawCb};
@@ -268,22 +267,8 @@ webidl_cb!(fn cb_p_dict(scope, args, mut rv) {
     rv.set(out.into());
 });
 
-/// Install `globalThis.__ditingTOM` and `globalThis.__diting_P`.
+/// Install `globalThis.__diting_P`.
 pub fn install_prelude_bridge(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let tom_k = istr(scope, b"__ditingTOM");
-    let has_tom = global
-        .get(scope, tom_k.into())
-        .map(|v| !v.is_undefined() && !v.is_null())
-        .unwrap_or(false);
-    if !has_tom {
-        let wmk = istr(scope, b"WeakMap");
-        if let Some(ctor) = global.get(scope, wmk.into()).and_then(as_fn) {
-            if let Some(wm) = ctor.new_instance(scope, &[]) {
-                global.set(scope, tom_k.into(), wm.into());
-            }
-        }
-    }
-
     let p = v8::Object::new(scope);
     let conv = v8::Object::new(scope);
     for (name, len, cb) in [

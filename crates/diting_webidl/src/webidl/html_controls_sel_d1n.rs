@@ -885,34 +885,6 @@ fn throw_sel_type_err(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object
     throw_dom_exception(scope, &msg, "InvalidStateError");
 }
 
-fn wm_get_u32(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    name: &str,
-    el: Local<'_, v8::Object>,
-) -> Option<u32> {
-    let wm = prop_obj(scope, global, name)?;
-    let v = call_method(scope, wm, "get", &[el.into()])?;
-    if v.is_undefined() || v.is_null() {
-        None
-    } else {
-        v.uint32_value(scope)
-    }
-}
-
-fn wm_set_u32(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    name: &str,
-    el: Local<'_, v8::Object>,
-    val: u32,
-) {
-    if let Some(wm) = prop_obj(scope, global, name) {
-        let vv = v8::Integer::new_from_unsigned(scope, val);
-        let _ = call_method(scope, wm, "set", &[el.into(), vv.into()]);
-    }
-}
-
 fn slice_utf16(s: &str, start: usize, end: Option<usize>) -> String {
     let u: Vec<u16> = s.encode_utf16().collect();
     let a = start.min(u.len());
@@ -958,7 +930,7 @@ webidl_cb!(pub(super) fn cb_text_sel_acc(scope, global, args, mut rv) {
                 .filter(|v| !v.is_null() && !v.is_undefined())
                 .map(|v| v.to_rust_string_lossy(scope).encode_utf16().count() as u32)
                 .unwrap_or(0);
-            let v = wm_get_u32(scope, global, "_ns_selectionStart", this)
+            let v = super::dom_wrap_sel_d1h::sel_start_get(scope, this)
                 .unwrap_or(0)
                 .min(len);
             rv.set(v8::Integer::new_from_unsigned(scope, v).into());
@@ -982,10 +954,10 @@ webidl_cb!(pub(super) fn cb_text_sel_acc(scope, global, args, mut rv) {
                 u
             };
             let clamped = n.min(len);
-            let cur_end = wm_get_u32(scope, global, "_ns_selectionEnd", this).unwrap_or(0);
-            wm_set_u32(scope, global, "_ns_selectionStart", this, clamped);
+            let cur_end = super::dom_wrap_sel_d1h::sel_end_get(scope, this).unwrap_or(0);
+            super::dom_wrap_sel_d1h::sel_start_set(scope, this, clamped);
             if cur_end < clamped {
-                wm_set_u32(scope, global, "_ns_selectionEnd", this, clamped);
+                super::dom_wrap_sel_d1h::sel_end_set(scope, this, clamped);
             }
             let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
         }
@@ -998,7 +970,7 @@ webidl_cb!(pub(super) fn cb_text_sel_acc(scope, global, args, mut rv) {
                 .filter(|v| !v.is_null() && !v.is_undefined())
                 .map(|v| v.to_rust_string_lossy(scope).encode_utf16().count() as u32)
                 .unwrap_or(0);
-            let v = wm_get_u32(scope, global, "_ns_selectionEnd", this)
+            let v = super::dom_wrap_sel_d1h::sel_end_get(scope, this)
                 .unwrap_or(0)
                 .min(len);
             rv.set(v8::Integer::new_from_unsigned(scope, v).into());
@@ -1021,7 +993,7 @@ webidl_cb!(pub(super) fn cb_text_sel_acc(scope, global, args, mut rv) {
                 };
                 u
             };
-            wm_set_u32(scope, global, "_ns_selectionEnd", this, n.min(len));
+            super::dom_wrap_sel_d1h::sel_end_set(scope, this, n.min(len));
             let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
         }
         4 => {
@@ -1029,13 +1001,9 @@ webidl_cb!(pub(super) fn cb_text_sel_acc(scope, global, args, mut rv) {
                 rv.set(v8::null(scope).into());
                 return;
             }
-            if let Some(wm) = prop_obj(scope, global, "_ns_selectionDir") {
-                if let Some(v) = call_method(scope, wm, "get", &[this.into()]) {
-                    if !v.is_undefined() && !v.is_null() {
-                        rv.set(v);
-                        return;
-                    }
-                }
+            if let Some(v) = super::dom_wrap_sel_d1h::sel_dir_get(scope, this) {
+                rv.set(v);
+                return;
             }
             rv.set(v8_str(scope, "none").into());
         }
@@ -1050,10 +1018,7 @@ webidl_cb!(pub(super) fn cb_text_sel_acc(scope, global, args, mut rv) {
             } else {
                 "none"
             };
-            if let Some(wm) = prop_obj(scope, global, "_ns_selectionDir") {
-                let ds = v8_str(scope, dir);
-                let _ = call_method(scope, wm, "set", &[this.into(), ds.into()]);
-            }
+            super::dom_wrap_sel_d1h::sel_dir_set(scope, this, dir);
         }
         6 => {
             // setSelectionRange(start, end, direction)
@@ -1105,12 +1070,9 @@ webidl_cb!(pub(super) fn cb_text_sel_acc(scope, global, args, mut rv) {
             } else {
                 "none"
             };
-            wm_set_u32(scope, global, "_ns_selectionStart", this, s);
-            wm_set_u32(scope, global, "_ns_selectionEnd", this, e);
-            if let Some(wm) = prop_obj(scope, global, "_ns_selectionDir") {
-                let ds = v8_str(scope, dir);
-                let _ = call_method(scope, wm, "set", &[this.into(), ds.into()]);
-            }
+            super::dom_wrap_sel_d1h::sel_start_set(scope, this, s);
+            super::dom_wrap_sel_d1h::sel_end_set(scope, this, e);
+            super::dom_wrap_sel_d1h::sel_dir_set(scope, this, dir);
             let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
         }
         7 => {
@@ -1182,8 +1144,8 @@ webidl_cb!(pub(super) fn cb_text_sel_acc(scope, global, args, mut rv) {
             let start = raw_start.min(val_len);
             let end = raw_end.min(val_len);
             let repl_len = repl.encode_utf16().count() as u32;
-            let old_start = wm_get_u32(scope, global, "_ns_selectionStart", this).unwrap_or(start);
-            let old_end = wm_get_u32(scope, global, "_ns_selectionEnd", this).unwrap_or(end);
+            let old_start = super::dom_wrap_sel_d1h::sel_start_get(scope, this).unwrap_or(start);
+            let old_end = super::dom_wrap_sel_d1h::sel_end_get(scope, this).unwrap_or(end);
             let new_val = format!(
                 "{}{}{}",
                 slice_utf16(&str_val, 0, Some(start as usize)),
@@ -1192,32 +1154,26 @@ webidl_cb!(pub(super) fn cb_text_sel_acc(scope, global, args, mut rv) {
             );
             let new_len = new_val.encode_utf16().count() as u32;
             set_prop_str(scope, this, "value", &new_val);
-            let set_dir_none = |sc: &mut v8::PinScope<'_, '_>| {
-                if let Some(wm) = prop_obj(sc, global, "_ns_selectionDir") {
-                    let ns = v8_str(sc, "none");
-                    let _ = call_method(sc, wm, "set", &[this.into(), ns.into()]);
-                }
-            };
             match mode.as_str() {
                 "select" => {
-                    wm_set_u32(scope, global, "_ns_selectionStart", this, start);
-                    wm_set_u32(scope, global, "_ns_selectionEnd", this, start + repl_len);
-                    set_dir_none(scope);
+                    super::dom_wrap_sel_d1h::sel_start_set(scope, this, start);
+                    super::dom_wrap_sel_d1h::sel_end_set(scope, this, start + repl_len);
+                    super::dom_wrap_sel_d1h::sel_dir_set(scope, this, "none");
                 }
                 "start" => {
-                    wm_set_u32(scope, global, "_ns_selectionStart", this, start);
-                    wm_set_u32(scope, global, "_ns_selectionEnd", this, start);
-                    set_dir_none(scope);
+                    super::dom_wrap_sel_d1h::sel_start_set(scope, this, start);
+                    super::dom_wrap_sel_d1h::sel_end_set(scope, this, start);
+                    super::dom_wrap_sel_d1h::sel_dir_set(scope, this, "none");
                 }
                 "end" => {
-                    wm_set_u32(scope, global, "_ns_selectionStart", this, start + repl_len);
-                    wm_set_u32(scope, global, "_ns_selectionEnd", this, start + repl_len);
-                    set_dir_none(scope);
+                    super::dom_wrap_sel_d1h::sel_start_set(scope, this, start + repl_len);
+                    super::dom_wrap_sel_d1h::sel_end_set(scope, this, start + repl_len);
+                    super::dom_wrap_sel_d1h::sel_dir_set(scope, this, "none");
                 }
                 _ => {
                     if old_start < end && old_end > start {
-                        wm_set_u32(scope, global, "_ns_selectionStart", this, start);
-                        wm_set_u32(scope, global, "_ns_selectionEnd", this, start + repl_len);
+                        super::dom_wrap_sel_d1h::sel_start_set(scope, this, start);
+                        super::dom_wrap_sel_d1h::sel_end_set(scope, this, start + repl_len);
                     } else {
                         let shift = |p: u32| -> u32 {
                             if p > end {
@@ -1227,17 +1183,13 @@ webidl_cb!(pub(super) fn cb_text_sel_acc(scope, global, args, mut rv) {
                                 p
                             }
                         };
-                        wm_set_u32(
+                        super::dom_wrap_sel_d1h::sel_start_set(
                             scope,
-                            global,
-                            "_ns_selectionStart",
                             this,
                             shift(old_start).min(new_len),
                         );
-                        wm_set_u32(
+                        super::dom_wrap_sel_d1h::sel_end_set(
                             scope,
-                            global,
-                            "_ns_selectionEnd",
                             this,
                             shift(old_end).min(new_len),
                         );
@@ -1255,12 +1207,9 @@ webidl_cb!(pub(super) fn cb_text_sel_acc(scope, global, args, mut rv) {
                 return;
             }
             let len = val.to_rust_string_lossy(scope).encode_utf16().count() as u32;
-            wm_set_u32(scope, global, "_ns_selectionStart", this, 0);
-            wm_set_u32(scope, global, "_ns_selectionEnd", this, len);
-            if let Some(wm) = prop_obj(scope, global, "_ns_selectionDir") {
-                let ns = v8_str(scope, "none");
-                let _ = call_method(scope, wm, "set", &[this.into(), ns.into()]);
-            }
+            super::dom_wrap_sel_d1h::sel_start_set(scope, this, 0);
+            super::dom_wrap_sel_d1h::sel_end_set(scope, this, len);
+            super::dom_wrap_sel_d1h::sel_dir_set(scope, this, "none");
             let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
         }
         _ => {}
