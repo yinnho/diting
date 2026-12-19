@@ -238,7 +238,8 @@ webidl_cb!(fn cb_allows_inline_wrap(scope, global, args, mut rv) {
         set_prop(tc, global, "__diting_nextSpvTarget", m.into());
         if kind_s == "style" {
             if let Some(loc_v) = prop_obj(tc, global, "__diting_parserStylePos").and_then(|pm| {
-                let nid_v = get_prop(tc, m, "_nid").filter(|v| v.boolean_value(tc))?;
+                let nid = crate::dom_wrapper::dom_node_nid(tc, m).filter(|&n| n != 0)?;
+                let nid_v: Local<v8::Value> = v8::Integer::new(tc, nid).into();
                 pm.get(tc, nid_v).filter(|v| v.boolean_value(tc))
             }) {
                 set_prop(tc, global, "__diting_nextSpvLoc", loc_v);
@@ -482,7 +483,7 @@ fn check_style_attr_on_el(
     }
     if from_parser {
         if let Some(ps) = prop_obj(scope, global, "__diting_parserStyledNids") {
-            if let Some(nid_v) = get_prop(scope, el, "_nid").filter(|v| v.is_number()) {
+            if let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(scope, el) {
                 if !set_contains_val(scope, ps, nid_v) {
                     return;
                 }
@@ -738,8 +739,7 @@ webidl_cb!(fn cb_clone_node_wrap(scope, global, args, mut rv) {
                     get_prop(tc, this, "ownerDocument")
                         .is_some_and(|od| od.strict_equals(doc.into()))
                 }) && prop_obj(tc, global, "__diting_parserStyledNids").is_some_and(|ps| {
-                    get_prop(tc, this, "_nid")
-                        .filter(|v| v.is_number())
+                    crate::dom_wrapper::dom_node_nid_opt(tc, this)
                         .is_some_and(|nid| !set_contains_val(tc, ps, nid))
                 }));
             if mark {
@@ -782,10 +782,7 @@ fn sweep_parser_csp(
     let ceiling_val = ceiling.filter(|&c| c > 0.0);
     let past_ceiling = |s: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>| -> bool {
         ceiling_val.is_some_and(|ceil| {
-            get_prop(s, el, "_nid")
-                .filter(|v| v.is_number())
-                .and_then(|v| v.number_value(s))
-                .is_some_and(|nid| nid >= ceil)
+            crate::dom_wrapper::dom_node_nid(s, el).is_some_and(|nid| (nid as f64) >= ceil)
         })
     };
 
@@ -820,8 +817,9 @@ fn sweep_parser_csp(
             let z: Local<v8::Value> = v8::Integer::new(tc, 0).into();
             let (line_v, col_v) = prop_obj(tc, global, "__diting_parserStylePos")
                 .and_then(|pm| {
-                    let nid = get_prop(tc, st, "_nid").filter(|v| v.boolean_value(tc))?;
-                    pm.get(tc, nid).and_then(as_obj)
+                    let nid = crate::dom_wrapper::dom_node_nid(tc, st).filter(|&n| n != 0)?;
+                    let nid_v: Local<v8::Value> = v8::Integer::new(tc, nid).into();
+                    pm.get(tc, nid_v).and_then(as_obj)
                 })
                 .map(|pa| {
                     (

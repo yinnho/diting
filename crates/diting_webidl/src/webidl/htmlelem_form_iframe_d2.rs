@@ -646,8 +646,7 @@ fn is_internal_form_own_key(k: &str) -> bool {
     k.starts_with("__diting_")
         || matches!(
             k,
-            "_nid"
-                | "_elementsCol"
+            "_elementsCol"
                 | "_pastNamesMap"
                 | "_classList"
                 | "_style"
