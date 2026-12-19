@@ -76,7 +76,8 @@ fn refresh_css_faces(
     };
     let doc_nid = doc_nid_of_ffs(scope, ffs_st);
 
-    let Some(rules) = crate::dom_host::with_dom_host_ref(scope, |h| h.font_css_rules(doc_nid))
+    let Some(rules) =
+        crate::layout_host::with_layout_host_ref(scope, |h| h.font_css_rules(doc_nid))
     else {
         return;
     };

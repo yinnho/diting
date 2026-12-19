@@ -8,11 +8,11 @@ use super::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
 use super::domcore_node_d2::{nid_val, wrap_elem, wrap_node};
 use super::finalize_window::{make_native_fn, RawCb};
 use super::value_families::object_create;
-use crate::dom_host::with_dom_host_ref;
 use crate::dom_wrapper::{
     cached_child_nodes_priv, cached_live_nl_template, dom_node_nid_and_brand,
     store_live_nl_template, wrapper_get_fast, DOM_BRAND_DOCUMENT, DOM_PTR_TAG,
 };
+use crate::layout_host::has_layout_host;
 
 /// 48-bit aligned pointer packing in `InternalField(1)` of native 4-field `NodeList`
 /// instances (`[owner, packed_aligned_ptr, name, cache_arr]`):
@@ -592,7 +592,7 @@ fn nl_idx_deleter(
 
 /// Lazily build and cache the native 4-internal-field `NodeList` allocator
 /// carrying V8's C++ `IndexedPropertyHandlerConfiguration`. Returns `None` when
-/// no live `DomHost` is attached (e.g. snapshot bake), so callers fall back to
+/// no live `LayoutStyleHost` is attached (e.g. snapshot bake), so callers fall back to
 /// the snapshot-safe Proxy factory.
 fn get_or_build_live_nl_template<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -601,7 +601,9 @@ fn get_or_build_live_nl_template<'s>(
     if let Some(cached) = cached_live_nl_template(scope) {
         return Some(cached);
     }
-    with_dom_host_ref(scope, |_| ())?;
+    if !has_layout_host(scope) {
+        return None;
+    }
     let nl_proto = prop_obj(scope, global, "NodeList")
         .and_then(|c| get_prop(scope, c, "prototype"))
         .and_then(as_obj)?;

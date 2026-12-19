@@ -196,7 +196,7 @@ pub(super) fn implicit_root_viewport(
     global: Local<v8::Object>,
 ) -> (f64, f64) {
     if let Some(Some((vw, vh))) =
-        crate::dom_host::with_dom_host(scope, |h| h.implicit_root_viewport())
+        crate::layout_host::with_layout_host(scope, |h| h.implicit_root_viewport())
     {
         if vw.is_finite() && vw > 0.0 && vh.is_finite() && vh > 0.0 {
             return (vw, vh);
@@ -902,7 +902,7 @@ pub(super) fn query_local_geom_full(
     el: Local<v8::Object>,
 ) -> Option<[f64; 10]> {
     let nid = super::domcore_node_d2::nid_i32(scope, el)?;
-    crate::dom_host::with_dom_host_ref(scope, |h| h.local_geom(nid)).flatten()
+    crate::layout_host::with_layout_host_ref(scope, |h| h.local_geom(nid, None)).flatten()
 }
 
 fn svg_attr_wh(

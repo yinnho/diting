@@ -13,8 +13,8 @@ use super::blob_form_d1e::{call_global, call_method, get_prop, v8_str};
 use super::domcore_elem_ext_d2::popover_type_maybe_changed;
 use super::domcore_node_d2::{nid_i32, nid_val, v8_text_str};
 use super::svg_values_d1q::svg_dmth;
-use crate::dom_host::DomAttrWrite;
 use crate::dom_wrapper::{dom_node_nid_and_brand, DOM_BRAND_HTML};
+use crate::layout_host::DomAttrWrite;
 
 #[inline]
 fn is_elem_connected_fast(

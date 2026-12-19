@@ -716,7 +716,7 @@ pub(super) fn iframe_vp_wh(
                 } else {
                     String::new()
                 };
-                if let Some(g) = crate::dom_host::with_dom_host_ref(scope, |h| {
+                if let Some(g) = crate::layout_host::with_layout_host_ref(scope, |h| {
                     h.iframe_host_geom(nid, &parent_arg)
                 })
                 .flatten()
@@ -780,35 +780,20 @@ fn query_box_arr<'s>(
     v8::tc_scope!(let tc, scope);
     let nid = crate::dom_wrapper::dom_node_nid_opt(tc, el)?.int32_value(tc)?;
     let in_iframe = iframe_doc_of_el(tc, global, el).is_some();
-    if !in_iframe {
-        if local {
-            let g = crate::dom_host::with_dom_host_ref(tc, |h| h.local_geom(nid)).flatten()?;
-            if !g[0].is_finite() {
-                return None;
-            }
-            return Some((g[0], g[1], g[2], g[3]));
-        }
-        let r = crate::dom_host::with_dom_host_ref(tc, |h| h.layout_rect(nid)).flatten()?;
-        if !r[0].is_finite() {
-            return None;
-        }
-        return Some((r[0], r[1], r[2], r[3]));
-    }
-    let (w, h) = iframe_vp_wh(tc, global, el, 0);
+    let vp = in_iframe.then(|| {
+        let (w, h) = iframe_vp_wh(tc, global, el, 0);
+        (w as f32, h as f32)
+    });
     if local {
-        let g = crate::dom_host::with_dom_host_ref(tc, |host| {
-            host.iframe_local_geom(nid, w as f32, h as f32)
-        })
-        .flatten()?;
+        let g =
+            crate::layout_host::with_layout_host_ref(tc, |h| h.local_geom(nid, vp)).flatten()?;
         if !g[0].is_finite() {
             return None;
         }
         Some((g[0], g[1], g[2], g[3]))
     } else {
-        let r = crate::dom_host::with_dom_host_ref(tc, |host| {
-            host.iframe_layout_rect(nid, w as f32, h as f32)
-        })
-        .flatten()?;
+        let r =
+            crate::layout_host::with_layout_host_ref(tc, |h| h.layout_rect(nid, vp)).flatten()?;
         if !r[0].is_finite() {
             return None;
         }

@@ -1,4 +1,4 @@
-//! Direct `DomHost` single-property fast path and full-snapshot refresh helpers
+//! Direct `LayoutStyleHost` single-property fast path and full-snapshot refresh helpers
 //! for `computed_style_d1q.rs`.
 
 use v8::Local;
@@ -100,7 +100,7 @@ pub(super) fn try_fast_prop_lookup(
     {
         if let Some((nid, arg2_base)) = el_nid_and_arg2(scope, global, el, pseudo_ref) {
             let prop_arg2 = build_prop_arg2(kebab, &arg2_base, !need_layout);
-            if let Some(val) = crate::dom_host::with_dom_host(scope, |h| {
+            if let Some(val) = crate::layout_host::with_layout_host(scope, |h| {
                 h.computed_style_prop(nid as i32, &prop_arg2)
             }) {
                 if !val.is_empty() {
@@ -134,13 +134,13 @@ pub(super) fn call_custom_op(
         let p = extra?;
         if p.starts_with("--") && !p.contains('|') && p.trim() == p {
             let prop_arg2 = build_prop_arg2(p, &arg2, true);
-            if let Some(val) = crate::dom_host::with_dom_host(scope, |h| {
+            if let Some(val) = crate::layout_host::with_layout_host(scope, |h| {
                 h.computed_style_prop(nid as i32, &prop_arg2)
             }) {
                 return Some(val);
             }
         }
-        return crate::dom_host::with_dom_host(scope, |h| {
+        return crate::layout_host::with_layout_host(scope, |h| {
             h.dom_custom_prop_for(nid as i32, &arg2, p)
         });
     }
@@ -168,9 +168,9 @@ fn hydrate_all_custom_props(
     let Some((nid, arg2)) = el_nid_and_arg2(scope, global, el, pseudo_name) else {
         return;
     };
-    let Some(entries) =
-        crate::dom_host::with_dom_host(scope, |h| h.dom_custom_props_all_for(nid as i32, &arg2))
-    else {
+    let Some(entries) = crate::layout_host::with_layout_host(scope, |h| {
+        h.dom_custom_props_all_for(nid as i32, &arg2)
+    }) else {
         return;
     };
     if entries.is_empty() {
@@ -242,9 +242,9 @@ pub(super) fn refresh_rendered(
     if !need_layout {
         arg2_str.push_str("|style_only");
     }
-    if let Some(Some(entries)) =
-        crate::dom_host::with_dom_host(scope, |h| h.computed_style_entries(nid as i32, &arg2_str))
-    {
+    if let Some(Some(entries)) = crate::layout_host::with_layout_host(scope, |h| {
+        h.computed_style_entries(nid as i32, &arg2_str)
+    }) {
         v8::tc_scope!(let tc, scope);
         let obj = v8::Object::new(tc);
         for (k, v) in entries {
@@ -264,7 +264,8 @@ pub(super) fn perspective_origin_local_wh(
     _global: Local<'_, v8::Object>,
     nid: i32,
 ) -> Option<(f64, f64)> {
-    let g = crate::dom_host::with_dom_host_ref(scope, |h| h.local_geom(nid)).flatten()?;
+    let g =
+        crate::layout_host::with_layout_host_ref(scope, |h| h.local_geom(nid, None)).flatten()?;
     let (w, h) = (g[2], g[3]);
     (w.is_finite() && h.is_finite()).then_some((w, h))
 }

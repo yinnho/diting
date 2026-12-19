@@ -3,7 +3,7 @@
 //! Because `diting_webidl` sits ABOVE `diting_dom`, pure DOM tree reads,
 //! traversals, node allocations, selector queries, shadow/subtree queries, and
 //! HTML serialization call `diting_dom::DomTree` directly via a single TLS
-//! borrow (`ACTIVE_WEBIDL_REALM`) — ZERO `&dyn DomHost` vtable dispatch and
+//! borrow (`ACTIVE_WEBIDL_REALM`) — ZERO `&dyn LayoutStyleHost` vtable dispatch and
 //! ZERO `SharedState` (`RefCell<JsState>`) borrow!
 
 use std::sync::OnceLock;
@@ -12,7 +12,7 @@ use diting_dom::diting_html5ever::{self, LocalName, Namespace, QualName};
 use diting_dom::tree::Node;
 use diting_dom::{AttachShadowError, DomTree, NodeData, NodeId, ShadowRootFlags, ShadowRootMode};
 
-use crate::dom_host::{DomAttrRow, DomShadowRootMeta, DomWrapMeta};
+use crate::layout_host::{DomAttrRow, DomShadowRootMeta, DomWrapMeta};
 
 /// Zero-cost reference wrapper around [`DomTree`] exposing inherent direct DOM
 /// methods so callers need no extra trait import and pay zero vtable dispatch.
@@ -1218,7 +1218,7 @@ pub(crate) fn mutate_dom_and_invalidate(
     f: impl FnOnce(DirectDom<'_>) -> Option<bool>,
 ) {
     if let Some(Some(conn)) = with_dom_tree_ref(scope, f) {
-        let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.invalidate_layout(conn));
+        let _ = crate::layout_host::with_layout_host_ref(scope, |h| h.invalidate_layout(conn));
     }
 }
 
@@ -1230,7 +1230,7 @@ pub(crate) fn mutate_dom_and_invalidate_epoch(
 ) {
     let conn = with_dom_tree_ref(scope, f).flatten();
     if let Some(c) = conn {
-        let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.invalidate_layout(c));
+        let _ = crate::layout_host::with_layout_host_ref(scope, |h| h.invalidate_layout(c));
     }
     let _ = crate::dom_core::with_dom_core_ref(scope, |c| c.bump_mutation_epoch());
 }

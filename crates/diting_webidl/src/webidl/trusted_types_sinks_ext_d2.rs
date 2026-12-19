@@ -642,7 +642,7 @@ webidl_cb!(
             && (prop_bool(scope, this, "_writeAnchorNid") || prop_bool(scope, this, "_writeStreamOpen"))
             && body_child_count(scope) == Some(0)
         {
-            let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.document_write_reset());
+            let _ = crate::layout_host::with_layout_host_ref(scope, |h| h.document_write(None));
         }
 
         let hv = v8_str(scope, &sanitized);

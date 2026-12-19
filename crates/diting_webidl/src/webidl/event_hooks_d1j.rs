@@ -820,7 +820,7 @@ webidl_cb!(fn cb_eh_origin(scope, args) {
         .or_else(|| get_prop(scope, global, "pageYOffset").filter(|v| v.boolean_value(scope)))
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0);
-    let Some([ox, oy]) = crate::dom_host::with_dom_host_ref(scope, |h| {
+    let Some([ox, oy]) = crate::layout_host::with_layout_host_ref(scope, |h| {
         h.event_offset(nid, (cx + sx) as f32, (cy + sy) as f32)
     })
     .flatten() else {

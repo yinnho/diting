@@ -154,9 +154,9 @@ fn collapse_html_spaces(s: &str) -> String {
 fn it_cascade_typed(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
-) -> Option<crate::dom_host::DomInnerTextStyle> {
+) -> Option<crate::layout_host::DomInnerTextStyle> {
     let nid = crate::dom_wrapper::dom_node_nid(scope, el)?;
-    crate::dom_host::with_dom_host_ref(scope, |h| h.inner_text_style(nid)).flatten()
+    crate::layout_host::with_layout_host_ref(scope, |h| h.inner_text_style(nid)).flatten()
 }
 
 fn it_cascade_impl<'s>(

@@ -84,7 +84,7 @@ pub const DOM_BRAND_CDATA: i32 = 1 << 12;
 pub const DOM_BRAND_ATTR: i32 = 1 << 13;
 
 /// Bits `14..=21` of `InternalField(1)` pack a `KNOWN_HTML_TAG_ID` (`1..=111`,
-/// `0` = unknown/non-HTML/prefixed) for zero-`DomHost` `tagName`, `nodeName`,
+/// `0` = unknown/non-HTML/prefixed) for zero-`LayoutStyleHost` `tagName`, `nodeName`,
 /// `localName`, and special-tag (`<script>`/`<style>`/`<input>`) checks.
 pub const DOM_TAG_ID_SHIFT: i32 = 14;
 pub const DOM_TAG_ID_MASK: i32 = 0xFF << DOM_TAG_ID_SHIFT;
@@ -247,7 +247,7 @@ pub(crate) fn dom_brand_tag_id(brand: i32) -> u8 {
 }
 
 /// Derive DOM `Node.nodeType` directly from `InternalField(1)` brand flags
-/// without touching `DomHost` or `DomTree`. Returns `0` for untyped nodes.
+/// without touching `LayoutStyleHost` or `DomTree`. Returns `0` for untyped nodes.
 #[inline]
 pub(crate) fn dom_brand_to_node_type(brand: i32) -> i32 {
     if (brand & DOM_BRAND_ELEMENT) != 0 {

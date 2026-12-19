@@ -112,7 +112,7 @@ fn main_doc_is_html_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, 
 
 /// Fast-path HTML-vs-XML classification for the realm's main `document`.
 /// Lazily caches the immutable result in a private slot on `global` once a
-/// live `DomHost` is active (never persisted during snapshot bake).
+/// live `LayoutStyleHost` is active (never persisted during snapshot bake).
 #[inline]
 pub(crate) fn main_doc_is_html_fast(
     scope: &mut v8::PinScope<'_, '_>,
@@ -139,7 +139,7 @@ pub(crate) fn main_doc_is_html_fast(
         return true;
     };
     let is_html = super::super::live_collections::is_html_document(scope, doc);
-    if crate::dom_host::with_dom_host_ref(scope, |_| ()).is_some() {
+    if crate::layout_host::has_layout_host(scope) {
         let bv = v8::Boolean::new(scope, is_html);
         let _ = global.set_private(scope, pk, bv.into());
         crate::dom_wrapper::set_cached_main_doc_is_html(scope, is_html);
@@ -147,7 +147,7 @@ pub(crate) fn main_doc_is_html_fast(
     is_html
 }
 
-/// Zero-`DomHost` / zero-`String`-allocation `Element.prototype.tagName` for
+/// Zero-`LayoutStyleHost` / zero-`String`-allocation `Element.prototype.tagName` for
 /// known HTML elements carrying `KNOWN_HTML_TAG_ID` in `InternalField(1)`.
 /// Falls back to `elem_tag_name_fast` for SVG/MathML/custom/prefixed elements.
 #[inline]
@@ -197,9 +197,9 @@ pub(crate) fn elem_tag_name_v8_fast<'s>(
     })
 }
 
-/// Fast-path `Element.prototype.tagName` using `DomHost::tag_name_for_doc`,
+/// Fast-path `Element.prototype.tagName` using `LayoutStyleHost::tag_name_for_doc`,
 /// avoiding `namespaceURI`, `ownerDocument`, `contentType`, and `_OPS` calls.
-/// Returns `None` when `DomHost` is absent or `this` has no numeric `_nid`.
+/// Returns `None` when `LayoutStyleHost` is absent or `this` has no numeric `_nid`.
 #[inline]
 pub(crate) fn elem_tag_name_fast(
     scope: &mut v8::PinScope<'_, '_>,
@@ -223,8 +223,10 @@ pub(crate) fn elem_tag_name_fast(
                 h.tag_name_for_doc(nid, doc_is_html)
             });
         }
-        // Check DomHost is active before touching `global.document`.
-        crate::dom_host::with_dom_host_ref(scope, |_| ())?;
+        // Check LayoutStyleHost is active before touching `global.document`.
+        if !crate::layout_host::has_layout_host(scope) {
+            return None;
+        }
         let doc_is_html = main_doc_is_html_fast(scope, global);
         return crate::dom_direct::with_dom_tree_ref(scope, |h| {
             h.tag_name_for_doc(nid, doc_is_html)
@@ -254,7 +256,9 @@ pub(crate) fn elem_tag_name_fast(
             });
         }
     } else {
-        crate::dom_host::with_dom_host_ref(scope, |_| ())?;
+        if !crate::layout_host::has_layout_host(scope) {
+            return None;
+        }
     }
     let doc_is_html = match resolve_foreign_owner_doc(scope, global, this) {
         Some(od) => super::super::live_collections::is_html_document(scope, od),

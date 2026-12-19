@@ -1,9 +1,9 @@
-//! Direct Rust-to-Rust DOM host bridge (`DomHost`), eliminating the
+//! Direct Rust-to-Rust DOM host bridge (`LayoutStyleHost`), eliminating the
 //! `V8 -> diting_runtime callback -> global._OPS lookup -> v8::Function::Call
 //! -> diting_js op -> V8` double-trampoline on hot WebIDL paths.
 //!
-//! `diting_js` registers a concrete `Rc<dyn DomHost>` per realm via
-//! [`crate::set_dom_host`]. Standalone `diting_webidl` tests or snapshot-bake
+//! `diting_js` registers a concrete `Rc<dyn LayoutStyleHost>` per realm via
+//! [`crate::set_layout_host`]. Standalone `diting_webidl` tests or snapshot-bake
 //! scopes run with `None` and fall back to `_OPS` seamlessly.
 
 use std::rc::Rc;
@@ -51,7 +51,7 @@ impl DomAttrWrite {
     }
 }
 
-/// One element attribute row returned directly by [`DomHost`] for
+/// One element attribute row returned directly by [`LayoutStyleHost`] for
 /// `NamedNodeMap` / `Element.attributes` without JSON serialization.
 #[derive(Clone, Debug, Default)]
 pub struct DomAttrRow {
@@ -74,9 +74,9 @@ pub struct DomIoStyleProps {
     pub clip_path: String,
 }
 
-/// Plain Rust scan payload returned directly by [`DomHost::scan_append`],
-/// [`DomHost::scan_insert_before`], [`DomHost::scan_remove`], and
-/// [`DomHost::scan_subtree`] without crossing `_OPS` or allocating V8 arrays
+/// Plain Rust scan payload returned directly by [`LayoutStyleHost::scan_append`],
+/// [`LayoutStyleHost::scan_insert_before`], [`LayoutStyleHost::scan_remove`], and
+/// [`LayoutStyleHost::scan_subtree`] without crossing `_OPS` or allocating V8 arrays
 /// for `a` (wrapper promote/demote) or `sc` (slotchange).
 #[derive(Clone, Debug, Default)]
 pub struct DomScanPayload {
@@ -162,7 +162,7 @@ pub struct DomBulkInsertResult {
     pub moved_any: bool,
 }
 
-/// Shadow root metadata returned directly by [`DomHost::shadow_root_meta`].
+/// Shadow root metadata returned directly by [`LayoutStyleHost::shadow_root_meta`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DomShadowRootMeta {
     pub root_nid: i32,
@@ -187,7 +187,7 @@ pub struct DomNamedBatchItem {
     pub doc_matches: Vec<(i32, bool)>,
 }
 
-/// Options passed to [`DomHost::mo_observe`] without string packing.
+/// Options passed to [`LayoutStyleHost::mo_observe`] without string packing.
 #[derive(Clone, Debug, Default)]
 pub struct DomMoObserve {
     pub child_list: bool,
@@ -200,7 +200,7 @@ pub struct DomMoObserve {
     pub attribute_filter: Option<Vec<String>>,
 }
 
-/// One queued MutationObserver record returned directly by [`DomHost`] with
+/// One queued MutationObserver record returned directly by [`LayoutStyleHost`] with
 /// zero JSON serialization or `v8::json::parse`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DomMoRecord {
@@ -216,7 +216,7 @@ pub struct DomMoRecord {
     pub next: Option<i32>,
 }
 
-/// One observer's drained batch from [`DomHost::mo_flush_drain`].
+/// One observer's drained batch from [`LayoutStyleHost::mo_flush_drain`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DomMoBatch {
     pub moid: u32,
@@ -287,26 +287,53 @@ pub struct DomFallbackBoxGeom {
     pub offset_top: Option<f64>,
 }
 
-/// Direct Rust-side Layout, Style, Document, Font, and Stylesheet host bridge
-/// installed on each browser realm.
+/// Typed reply for [`LayoutStyleHost::registered_prop_query`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegisteredPropReply {
+    Info(Option<(String, bool, String)>),
+    Names(Vec<String>),
+}
+
+/// Narrow, final Rust-to-Rust seam from `diting_webidl` into `diting_layout`,
+/// `diting_css`, WebFont, CSP, and `document.write` parser state hosted by
+/// `diting_js`.
 ///
-/// Pure `DomTree` reads, traversals, node allocations, selector queries, HTML
-/// serialization, MutationObserver, Custom Elements, Named Access, and tree/
-/// attribute/text/innerHTML mutations bypass this trait completely via
-/// [`crate::dom_direct`] and [`crate::dom_core::DomCore`].
-pub trait DomHost {
-    // --- Stateful scroll, layout invalidation, & CSP hooks ---
+/// Architectural boundary (Track D final decision):
+/// - `diting_webidl` intentionally does NOT depend on `diting_layout` so
+///   `diting-browser --no-default-features` compiles cleanly without the
+///   `screenshot` / Taffy layout stack.
+/// - 100% of pure `DomTree` reads/mutations, `Document` metadata, stylesheet
+///   storage, `ScriptCtxRegistry`, `ResourceTimingRecord`, `MutationObserver`,
+///   Custom Elements, and Named Access bypass this trait completely via
+///   [`crate::dom_direct`], [`crate::dom_core::DomCore`], and [`crate::document`].
+/// - Only layout/cascade/font/CSP/parser-write queries cross this 39-method
+///   typed boundary (zero JSON, zero mock bridges).
+pub trait LayoutStyleHost {
+    // --- Layout invalidation, scroll, viewport/media, CSP & write-stream ---
     fn scroll_pos(&self, nid: i32, is_root: bool) -> (f64, f64);
     fn set_scroll_axis(&self, nid: i32, is_root: bool, y_axis: bool, val: f64) -> bool;
     fn has_layout_observers(&self) -> bool;
     fn invalidate_layout(&self, connected: bool);
     fn invalidate_attr_layout(&self, nid: i32, name: &str, value: Option<&str>, ns: Option<&str>);
-    fn add_meta_csp(&self, content: &str);
-    fn has_csp(&self) -> bool;
-
-    // --- Typed viewport/media, transition & font bridges ---
+    /// When `add` is `Some(meta)`, appends a `<meta http-equiv="Content-Security-Policy">`
+    /// policy; always returns whether any CSP policy is active on the realm.
+    fn csp_meta(&self, add: Option<&str>) -> bool;
     fn set_viewport(&self, w: f32, h: f32);
     fn set_media_env(&self, features: Vec<(String, String)>, is_print: bool);
+    fn document_base_url(&self) -> String;
+    /// When `html` is `Some(chunk)`, feeds `document.write(chunk)` and returns
+    /// inserted `(parent_nid, child_nid)` pairs; when `None`, resets the write stream.
+    fn document_write(&self, html: Option<&str>) -> Vec<(i32, i32)>;
+
+    // --- CSS computed style, custom/registered properties & animations ---
+    fn computed_style_prop(&self, nid: i32, arg2: &str) -> String;
+    fn computed_style_entries(&self, nid: i32, arg2: &str) -> Option<Vec<(String, String)>>;
+    fn io_style_props(&self, nid: i32) -> Option<DomIoStyleProps>;
+    fn dom_custom_prop_for(&self, nid: i32, arg2: &str, name: &str) -> String;
+    fn dom_custom_props_all_for(&self, nid: i32, arg2: &str) -> Vec<(String, String)>;
+    fn registered_prop_query(&self, name: Option<&str>) -> RegisteredPropReply;
+    fn css_zoom(&self, nid: i32) -> f64;
+    fn anim_candidate_selectors(&self) -> Option<(String, String)>;
     #[allow(clippy::too_many_arguments)]
     fn add_css_transition(
         &self,
@@ -318,88 +345,82 @@ pub trait DomHost {
         delay_ms: f64,
         easing: &str,
     );
-    fn font_validate(&self, id: u64, payload: &str) -> bool;
-    fn font_sync(&self, doc_nid: u32, payload: &str);
-    fn font_css_rules(&self, doc_nid: u32) -> Vec<DomFontCssRule>;
-    fn paint_order(&self) -> Vec<i32>;
-    fn event_offset(&self, nid: i32, px: f32, py: f32) -> Option<[f64; 2]>;
-    fn inner_text_style(&self, nid: i32) -> Option<DomInnerTextStyle>;
-    fn is_viewport_fixed(&self, nid: i32) -> bool;
-    fn is_scroll_container(&self, nid: i32, iframe_vp: &str) -> bool;
-    fn fallback_box_geom(&self, nid: i32, need_offset_top: bool) -> DomFallbackBoxGeom;
-    fn iframe_layout_rect(&self, nid: i32, w: f32, h: f32) -> Option<[f64; 4]>;
-    fn iframe_local_geom(&self, nid: i32, w: f32, h: f32) -> Option<[f64; 10]>;
-    fn iframe_host_geom(&self, nid: i32, parent_vp: &str) -> Option<[f64; 15]>;
-    fn scrollbar_hit(&self, nid: i32, x: f32, y: f32, ivp: &str) -> Option<(u8, f64)>;
-    fn text_elem_rects(&self, is_text: bool, nid: i32, from: u32, to: u32)
-        -> Option<Vec<[f64; 4]>>;
 
-    // --- Style & geometry fast paths (zero JSON) ---
-    fn computed_style_prop(&self, nid: i32, arg2: &str) -> String;
-    fn computed_style_entries(&self, nid: i32, arg2: &str) -> Option<Vec<(String, String)>>;
-    fn io_style_props(&self, nid: i32) -> Option<DomIoStyleProps>;
-    fn layout_rect(&self, nid: i32) -> Option<[f64; 4]>;
+    // --- Box geometry, hit-testing, paint order & innerText ---
+    fn layout_rect(&self, nid: i32, iframe_vp: Option<(f32, f32)>) -> Option<[f64; 4]>;
+    fn local_geom(&self, nid: i32, iframe_vp: Option<(f32, f32)>) -> Option<[f64; 10]>;
+    fn iframe_host_geom(&self, nid: i32, parent_vp: &str) -> Option<[f64; 15]>;
     fn client_offset_geom(&self, nid: i32, arg2: &str) -> Option<[f64; 6]>;
     fn viewport_bars(&self, nid: i32, arg2: &str) -> Option<[f64; 6]>;
     fn scroll_extent(&self, nid: i32, arg2: &str) -> Option<[f64; 2]>;
     fn implicit_root_viewport(&self) -> Option<(f64, f64)>;
-    fn css_zoom(&self, nid: i32) -> f64;
+    fn fallback_box_geom(&self, nid: i32, need_offset_top: bool) -> DomFallbackBoxGeom;
+    fn is_viewport_fixed(&self, nid: i32) -> bool;
+    fn is_scroll_container(&self, nid: i32, iframe_vp: &str) -> bool;
+    fn scrollbar_hit(&self, nid: i32, x: f32, y: f32, ivp: &str) -> Option<(u8, f64)>;
+    fn text_elem_rects(&self, is_text: bool, nid: i32, from: u32, to: u32)
+        -> Option<Vec<[f64; 4]>>;
+    fn paint_order(&self) -> Vec<i32>;
+    fn event_offset(&self, nid: i32, px: f32, py: f32) -> Option<[f64; 2]>;
     fn observer_geom_stamp(&self) -> String;
-    fn anim_candidate_selectors(&self) -> Option<(String, String)>;
-
-    // --- Document base URL & parser write stream ---
-    fn document_base_url(&self) -> String;
-    fn document_write(&self, html: &str) -> Vec<(i32, i32)>;
-    fn document_write_reset(&self);
-
-    // --- Typed CSS custom & registered properties ---
-    fn dom_custom_prop_for(&self, nid: i32, arg2: &str, name: &str) -> String;
-    fn dom_custom_props_all_for(&self, nid: i32, arg2: &str) -> Vec<(String, String)>;
-    fn registered_prop_info(&self, name: &str) -> Option<(String, bool, String)>;
-    fn registered_prop_names(&self) -> Vec<String>;
-
-    // --- Typed hot geometry & innerText bridges ---
-    fn local_geom(&self, nid: i32) -> Option<[f64; 10]>;
     fn inner_text(&self, nid: i32) -> Option<String>;
+    fn inner_text_style(&self, nid: i32) -> Option<DomInnerTextStyle>;
+
+    // --- Web fonts (`FontFace` / `FontFaceSet`) ---
+    fn font_validate(&self, id: u64, payload: &str) -> bool;
+    fn font_sync(&self, doc_nid: u32, payload: &str);
+    fn font_css_rules(&self, doc_nid: u32) -> Vec<DomFontCssRule>;
 }
 
 /// Shared trait-object handle stored on each realm's `RealmSlots` and mirrored
 /// in the thread-local active-realm slot.
-pub type DomHostHandle = Rc<dyn DomHost>;
+pub type LayoutStyleHostHandle = Rc<dyn LayoutStyleHost>;
 
-/// Zero-`Rc`-clone fast path for short, non-reentrant [`DomHost`] queries and
+/// Returns `true` when a live [`LayoutStyleHost`] is attached to the current
+/// realm (false during V8 snapshot baking).
+#[inline]
+pub(crate) fn has_layout_host(scope: &v8::PinScope<'_, '_>) -> bool {
+    if let Some(has) =
+        crate::realm_state::with_active_realm_ref(scope, |st| st.layout_host.borrow().is_some())
+    {
+        return has;
+    }
+    crate::realm_state::realm_from_scope(scope).is_some_and(|st| st.layout_host.borrow().is_some())
+}
+
+/// Zero-`Rc`-clone fast path for short, non-reentrant [`LayoutStyleHost`] queries and
 /// pure-Rust mutations that never invoke JS or re-enter V8.
 #[inline]
-pub(crate) fn with_dom_host_ref<R>(
+pub(crate) fn with_layout_host_ref<R>(
     scope: &v8::PinScope<'_, '_>,
-    f: impl FnOnce(&dyn DomHost) -> R,
+    f: impl FnOnce(&dyn LayoutStyleHost) -> R,
 ) -> Option<R> {
     let mut f_opt = Some(f);
     if let Some(res) = crate::realm_state::with_active_realm_ref(scope, |st| {
-        let guard = st.dom_host.borrow();
+        let guard = st.layout_host.borrow();
         guard.as_ref().map(|h| (f_opt.take().unwrap())(h.as_ref()))
     }) {
         return res;
     }
     let st = crate::realm_state::realm_from_scope(scope)?;
-    let host = st.dom_host.borrow().clone()?;
+    let host = st.layout_host.borrow().clone()?;
     Some((f_opt.take().unwrap())(host.as_ref()))
 }
 
-/// Resolve the active realm's [`DomHost`] in O(1) via the thread-local active
+/// Resolve the active realm's [`LayoutStyleHost`] in O(1) via the thread-local active
 /// realm cache (falling back to V8 context/isolate slots for cross-context
 /// callbacks). Clones the `Rc` before invoking `f` so no `RefCell` guard is
 /// ever held across `f`.
 #[inline]
-pub(crate) fn with_dom_host<R>(
+pub(crate) fn with_layout_host<R>(
     scope: &v8::PinScope<'_, '_>,
-    f: impl FnOnce(&dyn DomHost) -> R,
+    f: impl FnOnce(&dyn LayoutStyleHost) -> R,
 ) -> Option<R> {
     let host = crate::realm_state::active_realm_fast(scope)
-        .and_then(|st| st.dom_host.borrow().clone())
+        .and_then(|st| st.layout_host.borrow().clone())
         .or_else(|| {
             let st = crate::realm_state::realm_from_scope(scope)?;
-            let h = st.dom_host.borrow().clone();
+            let h = st.layout_host.borrow().clone();
             h
         })?;
     Some(f(host.as_ref()))

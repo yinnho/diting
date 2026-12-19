@@ -529,7 +529,7 @@ pub(crate) fn collect_css_font_face_rules_typed(
     gs: &JsState,
     dom: &DomTree,
     doc_nid: u32,
-) -> Vec<diting_webidl::dom_host::DomFontCssRule> {
+) -> Vec<diting_webidl::layout_host::DomFontCssRule> {
     let ext = gs.ext_sheets.borrow();
     let sheets = collect_doc_sheets(gs, dom, doc_nid, &ext);
     let mut reg = gs.web_fonts.borrow_mut();
@@ -564,7 +564,7 @@ pub(crate) fn collect_css_font_face_rules_typed(
             push_opt("descentOverride", &rule.descent_override);
             push_opt("lineGapOverride", &rule.line_gap_override);
             push_opt("sizeAdjust", &rule.size_adjust);
-            out.push(diting_webidl::dom_host::DomFontCssRule {
+            out.push(diting_webidl::layout_host::DomFontCssRule {
                 key,
                 family: rule.family.clone(),
                 base_url: base_url.clone(),
@@ -581,7 +581,7 @@ pub(crate) fn collect_css_font_face_rules_typed(
     _gs: &JsState,
     _dom: &DomTree,
     _doc_nid: u32,
-) -> Vec<diting_webidl::dom_host::DomFontCssRule> {
+) -> Vec<diting_webidl::layout_host::DomFontCssRule> {
     Vec::new()
 }
 

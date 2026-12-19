@@ -268,7 +268,7 @@ webidl_cb!(fn cb_win_doc_get(scope, global, _args, mut rv) {
     }
     if let Some(cached) = super::dom_wrap_sel_d1h::cached_main_document(scope, global) {
         if let Some(doc_obj) = as_obj(cached) {
-            if crate::dom_host::with_dom_host_ref(scope, |_| ()).is_some() {
+            if crate::layout_host::with_layout_host_ref(scope, |_| ()).is_some() {
                 crate::dom_wrapper::store_cached_main_doc(scope, doc_obj);
             }
         }
@@ -278,7 +278,7 @@ webidl_cb!(fn cb_win_doc_get(scope, global, _args, mut rv) {
     if let Some(orig) = crate::webidl::v8_util::priv_get_fn(scope, global, PRIV_WIN_ORIG_DOC_GET) {
         if let Some(res) = orig.call(scope, global.into(), &[]) {
             if let Some(doc_obj) = as_obj(res) {
-                if crate::dom_host::with_dom_host_ref(scope, |_| ()).is_some() {
+                if crate::layout_host::with_layout_host_ref(scope, |_| ()).is_some() {
                     crate::dom_wrapper::store_cached_main_doc(scope, doc_obj);
                 }
             }

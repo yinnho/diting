@@ -482,9 +482,9 @@ impl JsRuntime {
         }
         diting_webidl::set_dom_core(&mut runtime, Rc::clone(&state.borrow().dom_core));
         diting_webidl::set_realm_shared(&mut runtime, state.borrow().realm_shared_handles());
-        diting_webidl::set_dom_host(
+        diting_webidl::set_layout_host(
             &mut runtime,
-            Rc::new(crate::ops::JsDomHost::new(state.clone())),
+            Rc::new(crate::ops::JsLayoutStyleHost::new(state.clone())),
         );
 
         runtime.install_modules(module_loader.clone());

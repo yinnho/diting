@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use diting_dom::{DomTree, NodeData, NodeId};
 
-use crate::dom_host::DomScanPayload;
+use crate::layout_host::DomScanPayload;
 
 use super::named_reg::NamedDelta;
 use super::CeNodeState;

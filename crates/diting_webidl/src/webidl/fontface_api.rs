@@ -90,7 +90,8 @@ pub(super) fn call_font_validate(
     id: u64,
     payload: &str,
 ) -> bool {
-    crate::dom_host::with_dom_host_ref(scope, |h| h.font_validate(id, payload)).unwrap_or(false)
+    crate::layout_host::with_layout_host_ref(scope, |h| h.font_validate(id, payload))
+        .unwrap_or(false)
 }
 
 fn current_base_url(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> String {

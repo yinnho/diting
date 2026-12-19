@@ -126,7 +126,6 @@ crate::webidl::v8_util::ext_refs!(=>
 // ============================================================================
 
 use super::v8_util::{istr, read_slot_obj, webidl_cb};
-use crate::dom_host::DomWrapMeta;
 use crate::dom_wrapper::{
     alloc_dom_node_from_ctor, alloc_dom_node_from_template, build_dom_obj_template,
     cached_html_tag_template, dom_brand_with_tag, dom_node_nid_val, known_html_tag_id,
@@ -136,6 +135,7 @@ use crate::dom_wrapper::{
     DOM_BRAND_PI, DOM_BRAND_SHADOW_ROOT, DOM_BRAND_SVG, DOM_BRAND_TEXT, HTML_TAG_FORM,
     HTML_TAG_SELECT,
 };
+use crate::layout_host::DomWrapMeta;
 
 #[inline]
 fn istr_or_v8<'s>(scope: &mut v8::PinScope<'s, '_>, s: &str) -> Local<'s, v8::String> {

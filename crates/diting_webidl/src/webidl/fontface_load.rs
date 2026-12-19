@@ -134,7 +134,7 @@ pub(super) fn sync_ffs_native(scope: &mut v8::PinScope<'_, '_>, ffs_st: Local<'_
         .unwrap_or(0);
     if let Some(json_s) = v8::json::stringify(tc, out.into()) {
         let payload = json_s.to_rust_string_lossy(tc);
-        let _ = crate::dom_host::with_dom_host_ref(tc, |h| h.font_sync(doc_nid, &payload));
+        let _ = crate::layout_host::with_layout_host_ref(tc, |h| h.font_sync(doc_nid, &payload));
     }
     if tc.has_caught() {
         tc.reset();

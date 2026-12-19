@@ -1,12 +1,12 @@
 //! Pure-DOM mutation & scan pipelines running directly on [`DomTree`] + [`DomCore`],
-//! calling [`DomHost`] ONLY for layout invalidation, `<style>` CSSOM invalidation,
+//! calling [`LayoutStyleHost`] ONLY for layout invalidation, `<style>` CSSOM invalidation,
 //! or `<meta http-equiv="Content-Security-Policy">` registration.
 
 use diting_dom::{DomTree, NodeData, NodeId};
 
-use crate::dom_host::{
-    DomAttrWrite, DomBulkInsertResult, DomCeAttrRecord, DomDetachedHtmlResult, DomHost,
-    DomHtmlWrite, DomScanPayload,
+use crate::layout_host::{
+    DomAttrWrite, DomBulkInsertResult, DomCeAttrRecord, DomDetachedHtmlResult, DomHtmlWrite,
+    DomScanPayload, LayoutStyleHost,
 };
 
 use super::mo::{mo_emit, mo_emit_with_ns};
@@ -103,7 +103,7 @@ pub fn propagate_script_start_state(
 fn invalidate_style_elem_cssom(
     core: &DomCore,
     dom: &DomTree,
-    host: Option<&dyn DomHost>,
+    host: Option<&dyn LayoutStyleHost>,
     elem_nid: NodeId,
 ) {
     let is_style = dom
@@ -162,7 +162,7 @@ fn ce_attr_reaction(
 pub(crate) fn set_attribute(
     core: &DomCore,
     dom: &DomTree,
-    host: Option<&dyn DomHost>,
+    host: Option<&dyn LayoutStyleHost>,
     nid: i32,
     name: &str,
     value: &str,
@@ -280,7 +280,7 @@ pub(crate) fn set_attribute(
 pub(crate) fn remove_attribute(
     core: &DomCore,
     dom: &DomTree,
-    host: Option<&dyn DomHost>,
+    host: Option<&dyn LayoutStyleHost>,
     nid: i32,
     name: &str,
     has_ns: bool,
@@ -391,7 +391,7 @@ pub(crate) fn remove_attribute(
 pub(crate) fn set_text_content(
     core: &DomCore,
     dom: &DomTree,
-    host: Option<&dyn DomHost>,
+    host: Option<&dyn LayoutStyleHost>,
     nid: i32,
     text: &str,
 ) -> bool {
@@ -461,7 +461,7 @@ pub(crate) fn set_text_content(
 pub(crate) fn set_element_text_fast_checked(
     core: &DomCore,
     dom: &DomTree,
-    host: Option<&dyn DomHost>,
+    host: Option<&dyn LayoutStyleHost>,
     nid: i32,
     text: &str,
     is_live: &dyn Fn(i32) -> bool,
@@ -485,7 +485,7 @@ pub(crate) fn set_element_text_fast_checked(
 pub(crate) fn set_inner_html_impl(
     core: &DomCore,
     dom: &DomTree,
-    host: Option<&dyn DomHost>,
+    host: Option<&dyn LayoutStyleHost>,
     target: NodeId,
     html: &str,
     allow_dsd: bool,
@@ -766,7 +766,7 @@ fn detached_scan_payload(moved_conn: bool, nd: &NamedDelta) -> DomScanPayload {
 
 fn register_connected_meta_csp(
     dom: &DomTree,
-    host: Option<&dyn DomHost>,
+    host: Option<&dyn LayoutStyleHost>,
     parent: NodeId,
     inserted: NodeId,
 ) {
@@ -825,7 +825,7 @@ fn register_connected_meta_csp(
                 }
             }
             if in_head {
-                h.add_meta_csp(&content);
+                let _ = h.csp_meta(Some(&content));
             }
         }
     }
@@ -864,7 +864,7 @@ fn subtree_has_details(dom: &DomTree, root: NodeId) -> bool {
 pub(crate) fn scan_append(
     core: &DomCore,
     dom: &DomTree,
-    host: Option<&dyn DomHost>,
+    host: Option<&dyn LayoutStyleHost>,
     parent: i32,
     child: i32,
     batch: bool,
@@ -962,7 +962,7 @@ pub(crate) fn scan_append(
         payload.has_base = is_base_el(dom, child_id);
     }
     if parent_conn {
-        payload.has_csp = host.is_some_and(|h| h.has_csp());
+        payload.has_csp = host.is_some_and(|h| h.csp_meta(None));
     }
     payload
 }
@@ -970,7 +970,7 @@ pub(crate) fn scan_append(
 pub(crate) fn scan_insert_before(
     core: &DomCore,
     dom: &DomTree,
-    host: Option<&dyn DomHost>,
+    host: Option<&dyn LayoutStyleHost>,
     new_node: i32,
     ref_node: i32,
     batch: bool,
@@ -1036,7 +1036,7 @@ pub(crate) fn scan_insert_before(
         payload.has_base = is_base_el(dom, new_id);
     }
     if parent_conn {
-        payload.has_csp = host.is_some_and(|h| h.has_csp());
+        payload.has_csp = host.is_some_and(|h| h.csp_meta(None));
     }
     payload
 }
@@ -1044,7 +1044,7 @@ pub(crate) fn scan_insert_before(
 pub(crate) fn scan_remove(
     core: &DomCore,
     dom: &DomTree,
-    host: Option<&dyn DomHost>,
+    host: Option<&dyn LayoutStyleHost>,
     child: i32,
     expected_parent: i32,
     batch: bool,
@@ -1126,7 +1126,7 @@ pub(crate) fn scan_subtree(core: &DomCore, dom: &DomTree, nid: i32) -> DomScanPa
 pub(crate) fn append_fragment_bulk(
     core: &DomCore,
     dom: &DomTree,
-    host: Option<&dyn DomHost>,
+    host: Option<&dyn LayoutStyleHost>,
     parent: i32,
     frag: i32,
 ) -> Option<DomBulkInsertResult> {
@@ -1158,7 +1158,7 @@ pub(crate) fn append_fragment_bulk(
             return None;
         }
         let parent_conn = view.is_connected(parent_id);
-        if parent_conn && host.is_some_and(|h| h.has_csp()) {
+        if parent_conn && host.is_some_and(|h| h.csp_meta(None)) {
             return None;
         }
         let ce_active = custom_elements_active(core);
@@ -1292,7 +1292,7 @@ pub(crate) fn append_fragment_bulk(
 pub(crate) fn append_child_detached_fast(
     core: &DomCore,
     dom: &DomTree,
-    host: Option<&dyn DomHost>,
+    host: Option<&dyn LayoutStyleHost>,
     parent: i32,
     child: i32,
     allow_reparent: bool,

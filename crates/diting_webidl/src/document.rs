@@ -1,6 +1,6 @@
 //! Non-layout per-realm Document, ResourceTiming, Stylesheet, and ScriptCtx
 //! state shared directly between `diting_page` / `diting_js` and
-//! `WebidlRealmState` via `Rc` — zero `DomHost` vtable hops.
+//! `WebidlRealmState` via `Rc` — zero `LayoutStyleHost` vtable hops.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use diting_dom::NodeId;
 
-pub use crate::dom_host::DomNavActivation as NavActivation;
+pub use crate::layout_host::DomNavActivation as NavActivation;
 
 struct Facts {
     url: String,
@@ -336,7 +336,7 @@ pub fn ext_sheet_put_raw(
 }
 
 // ---------------------------------------------------------------------------
-// Direct realm-state accessors (zero DomHost vtable dispatch)
+// Direct realm-state accessors (zero LayoutStyleHost vtable dispatch)
 // ---------------------------------------------------------------------------
 
 #[inline]
@@ -424,7 +424,7 @@ pub(crate) fn ext_sheet_put(scope: &v8::PinScope<'_, '_>, key: &str, value: &str
     })
     .unwrap_or(false);
     if should_invalidate {
-        let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.invalidate_layout(true));
+        let _ = crate::layout_host::with_layout_host_ref(scope, |h| h.invalidate_layout(true));
     }
 }
 

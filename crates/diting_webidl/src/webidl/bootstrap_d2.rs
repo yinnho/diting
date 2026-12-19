@@ -91,7 +91,7 @@ webidl_cb!(fn cb_scrollbar_hit(scope, args, mut rv) {
         String::new()
     };
     if let Some((ax, next)) =
-        crate::dom_host::with_dom_host_ref(scope, |h| h.scrollbar_hit(nid, x, y, &ivp)).flatten()
+        crate::layout_host::with_layout_host_ref(scope, |h| h.scrollbar_hit(nid, x, y, &ivp)).flatten()
     {
         let arr = v8::Array::new(scope, 2);
         let a0 = v8::Integer::new(scope, i32::from(ax));
@@ -119,7 +119,7 @@ webidl_cb!(fn cb_iframe_host_geom(scope, args, mut rv) {
         String::new()
     };
     if let Some(g) =
-        crate::dom_host::with_dom_host_ref(scope, |h| h.iframe_host_geom(nid, &parent_vp)).flatten()
+        crate::layout_host::with_layout_host_ref(scope, |h| h.iframe_host_geom(nid, &parent_vp)).flatten()
     {
         let arr = v8::Array::new(scope, 15);
         for (i, v) in g.iter().enumerate() {
@@ -146,7 +146,7 @@ webidl_cb!(fn cb_is_scroll_container(scope, args, mut rv) {
     } else {
         String::new()
     };
-    let res = crate::dom_host::with_dom_host_ref(scope, |h| h.is_scroll_container(nid, &ivp))
+    let res = crate::layout_host::with_layout_host_ref(scope, |h| h.is_scroll_container(nid, &ivp))
         .unwrap_or(false);
     rv.set_bool(res);
 });

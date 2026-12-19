@@ -4,7 +4,7 @@
 //! Keeps a single fast thread-local mirror (`ACTIVE_WEBIDL_REALM`) swapped on
 //! `ActiveRealmGuard::enter`/`Drop`, giving hot DOM/CSS/WebIDL callbacks
 //! zero-`Rc`-clone, zero-vtable direct access to `DomTree`, `DomWrapperTable`,
-//! `DomHost`, and worker/worklet registries.
+//! `LayoutStyleHost`, and worker/worklet registries.
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
@@ -18,8 +18,8 @@ use diting_runtime::vm::{
 use crate::arena::NativeArena;
 use crate::document::{Document, RealmSharedHandles, ResourceTimingRecord, ScriptCtxRegistry};
 use crate::dom_core::DomCore;
-use crate::dom_host::DomHostHandle;
 use crate::dom_wrapper::DomWrapperTable;
+use crate::layout_host::LayoutStyleHostHandle;
 use crate::webidl::blob_form_d1e::BlobState;
 use crate::webidl::computed_style_d1q::ComputedStyleCache;
 use crate::webidl::css_decl_d1h::CssDeclState;
@@ -35,7 +35,7 @@ use crate::webidl::worklet_d2::WorkletRegistry;
 pub struct WebidlRealmState {
     pub(crate) dom_tree: RefCell<Option<diting_dom::DomTree>>,
     pub(crate) dom_core: RefCell<Rc<DomCore>>,
-    pub(crate) dom_host: RefCell<Option<DomHostHandle>>,
+    pub(crate) layout_host: RefCell<Option<LayoutStyleHostHandle>>,
     pub(crate) document: RefCell<Rc<Document>>,
     pub(crate) current_script: RefCell<Rc<RefCell<u32>>>,
     pub(crate) resource_timings: RefCell<Rc<RefCell<Vec<ResourceTimingRecord>>>>,
@@ -70,7 +70,7 @@ impl WebidlRealmState {
         Self {
             dom_tree: RefCell::new(None),
             dom_core: RefCell::new(Rc::new(DomCore::new())),
-            dom_host: RefCell::new(None),
+            layout_host: RefCell::new(None),
             document: RefCell::new(shared.document),
             current_script: RefCell::new(shared.current_script),
             resource_timings: RefCell::new(shared.resource_timings),
@@ -98,8 +98,8 @@ impl WebidlRealmState {
         *self.dom_core.borrow_mut() = core;
     }
 
-    pub fn set_dom_host(&self, host: DomHostHandle) {
-        *self.dom_host.borrow_mut() = Some(host);
+    pub fn set_layout_host(&self, host: LayoutStyleHostHandle) {
+        *self.layout_host.borrow_mut() = Some(host);
     }
 
     pub fn set_dom_tree(&self, dom: Option<diting_dom::DomTree>) {
@@ -133,7 +133,7 @@ impl WebidlRealmState {
         self.cs_cache.borrow_mut().clear();
         self.dom_tree.borrow_mut().take();
         *self.dom_core.borrow_mut() = Rc::new(DomCore::new());
-        self.dom_host.borrow_mut().take();
+        self.layout_host.borrow_mut().take();
         self.set_shared(RealmSharedHandles::default());
     }
 }
@@ -290,14 +290,14 @@ pub fn set_dom_core_ref(vm: &Vm, core: Rc<DomCore>) {
     }
 }
 
-/// Install a [`DomHostHandle`] on `vm` (auto-attaching [`WebidlRealmState`]).
-pub fn set_dom_host(vm: &mut Vm, host: DomHostHandle) {
+/// Install a [`LayoutStyleHostHandle`] on `vm` (auto-attaching [`WebidlRealmState`]).
+pub fn set_layout_host(vm: &mut Vm, host: LayoutStyleHostHandle) {
     let st = attach_realm_state(vm);
-    st.set_dom_host(host);
+    st.set_layout_host(host);
 }
 
 /// Install or clear the live [`diting_dom::DomTree`] directly on `vm` so hot
-/// WebIDL callbacks read/mutate `DomTree` without `&dyn DomHost` vtable calls.
+/// WebIDL callbacks read/mutate `DomTree` without `&dyn LayoutStyleHost` vtable calls.
 pub fn set_dom_tree(vm: &mut Vm, dom: Option<diting_dom::DomTree>) {
     let st = attach_realm_state(vm);
     st.set_dom_tree(dom);

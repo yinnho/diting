@@ -621,7 +621,7 @@ webidl_cb!(fn cb_el_inner_text_get(scope, args, mut rv) {
             if !nid.is_null_or_undefined() {
                 let ni = nid.int32_value(tc).unwrap_or(0);
                 if let Some(txt) =
-                    crate::dom_host::with_dom_host_ref(tc, |h| h.inner_text(ni)).flatten()
+                    crate::layout_host::with_layout_host_ref(tc, |h| h.inner_text(ni)).flatten()
                 {
                     return Some(v8_text_str(tc, &txt).into());
                 }

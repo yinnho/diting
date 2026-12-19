@@ -528,7 +528,7 @@ fn iframe_viewport_wh<'s>(
             if let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(scope, ifr) {
                 let nid = nid_v.int32_value(scope).unwrap_or(0);
                 v8::tc_scope!(let tc, scope);
-                let wh_opt = crate::dom_host::with_dom_host(tc, |h| h.layout_rect(nid))
+                let wh_opt = crate::layout_host::with_layout_host(tc, |h| h.layout_rect(nid, None))
                     .flatten()
                     .map(|r| (clean_f32_coord(r[2]), clean_f32_coord(r[3])));
                 if let Some((a2, a3)) = wh_opt {
@@ -594,23 +594,15 @@ fn layout_box_impl<'s>(
     let nid_v = crate::dom_wrapper::dom_node_nid_opt(tc, el)?;
     let nid = nid_v.int32_value(tc).unwrap_or(0);
     let idoc = iframe_doc_impl(tc, global, el);
-    let (a0, a1, a2, a3) = if idoc.is_none() {
-        let r = crate::dom_host::with_dom_host(tc, |h| h.layout_rect(nid)).flatten()?;
-        if !r[0].is_finite() {
-            return None;
-        }
-        clean_rect4(r)
-    } else {
+    let vp = idoc.is_some().then(|| {
         let (w, h) = iframe_viewport_wh(tc, global, el);
-        let r = crate::dom_host::with_dom_host_ref(tc, |host| {
-            host.iframe_layout_rect(nid, w as f32, h as f32)
-        })
-        .flatten()?;
-        if !r[0].is_finite() {
-            return None;
-        }
-        clean_rect4(r)
-    };
+        (w as f32, h as f32)
+    });
+    let r = crate::layout_host::with_layout_host(tc, |h| h.layout_rect(nid, vp)).flatten()?;
+    if !r[0].is_finite() {
+        return None;
+    }
+    let (a0, a1, a2, a3) = clean_rect4(r);
     let out = v8::Object::new(tc);
     let x = v8::Number::new(tc, a0);
     let y = v8::Number::new(tc, a1);
@@ -646,24 +638,15 @@ webidl_cb!(fn cb_local_box(scope, global, args, mut rv) {
             let nid_v = crate::dom_wrapper::dom_node_nid_opt(tc, el)?;
             let nid = nid_v.int32_value(tc).unwrap_or(0);
             let idoc = iframe_doc_impl(tc, global, el);
-            let a = if idoc.is_some() {
+            let vp = idoc.is_some().then(|| {
                 let (w, h) = iframe_viewport_wh(tc, global, el);
-                let g = crate::dom_host::with_dom_host_ref(tc, |host| {
-                    host.iframe_local_geom(nid, w as f32, h as f32)
-                })
+                (w as f32, h as f32)
+            });
+            let a = crate::layout_host::with_layout_host_ref(tc, |host| host.local_geom(nid, vp))
                 .flatten()?;
-                if !g[0].is_finite() {
-                    return None;
-                }
-                g
-            } else {
-                let g = crate::dom_host::with_dom_host_ref(tc, |host| host.local_geom(nid))
-                    .flatten()?;
-                if !g[0].is_finite() {
-                    return None;
-                }
-                g
-            };
+            if !a[0].is_finite() {
+                return None;
+            }
             Some((a[0], a[1], a[2], a[3]))
         })()
     };
@@ -830,9 +813,9 @@ pub(super) fn display_none_rust(
         return false;
     };
     let nid = nid_v.int32_value(tc).unwrap_or(0);
-    if let Some(disp) =
-        crate::dom_host::with_dom_host(tc, |h| h.computed_style_prop(nid, "display|style_only"))
-    {
+    if let Some(disp) = crate::layout_host::with_layout_host(tc, |h| {
+        h.computed_style_prop(nid, "display|style_only")
+    }) {
         if !disp.is_empty() {
             return disp == "none";
         }
@@ -880,7 +863,7 @@ webidl_cb!(fn cb_offset_parent(scope, args, mut rv) {
         return;
     }
     let read_disp_pos = |sc: &mut v8::PinScope<'_, '_>, nid: i32| -> Option<(String, String)> {
-        let (d, p) = crate::dom_host::with_dom_host(sc, |h| {
+        let (d, p) = crate::layout_host::with_layout_host(sc, |h| {
             (
                 h.computed_style_prop(nid, "display|style_only"),
                 h.computed_style_prop(nid, "position|style_only"),

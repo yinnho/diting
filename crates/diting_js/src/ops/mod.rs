@@ -248,8 +248,8 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
 
 mod console;
 mod dom;
-mod dom_host_impl;
-pub(crate) use dom_host_impl::JsDomHost;
+mod layout_host_impl;
+pub(crate) use layout_host_impl::JsLayoutStyleHost;
 mod dom_state;
 mod dom_style;
 mod dom_style_snap;

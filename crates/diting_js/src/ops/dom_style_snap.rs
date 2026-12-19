@@ -1091,26 +1091,27 @@ pub(super) fn inner_text_style_typed(
     gs: &JsState,
     dom: &DomTree,
     nid: NodeId,
-) -> Option<diting_webidl::dom_host::DomInnerTextStyle> {
+) -> Option<diting_webidl::layout_host::DomInnerTextStyle> {
     let cssom_tag = cssom_ua_tag(dom, nid);
     let epoch = dom.layout_epoch();
     ensure_styles_needed(gs, dom, epoch, Some(nid));
     let live_inline = gs.layout_burst_borrowed.get();
-    let build = |style: &diting_css::ComputedStyle| -> diting_webidl::dom_host::DomInnerTextStyle {
-        let display = if live_inline {
-            super::mock_box::inline_display_override(dom, nid)
-                .or_else(|| computed_style_value(style, "display", cssom_tag, None))
-        } else {
-            computed_style_value(style, "display", cssom_tag, None)
+    let build =
+        |style: &diting_css::ComputedStyle| -> diting_webidl::layout_host::DomInnerTextStyle {
+            let display = if live_inline {
+                super::mock_box::inline_display_override(dom, nid)
+                    .or_else(|| computed_style_value(style, "display", cssom_tag, None))
+            } else {
+                computed_style_value(style, "display", cssom_tag, None)
+            };
+            let white_space = computed_style_value(style, "white-space", cssom_tag, None);
+            let text_transform = computed_style_value(style, "text-transform", cssom_tag, None);
+            diting_webidl::layout_host::DomInnerTextStyle {
+                display,
+                white_space,
+                text_transform,
+            }
         };
-        let white_space = computed_style_value(style, "white-space", cssom_tag, None);
-        let text_transform = computed_style_value(style, "text-transform", cssom_tag, None);
-        diting_webidl::dom_host::DomInnerTextStyle {
-            display,
-            white_space,
-            text_transform,
-        }
-    };
     let layout_guard = gs.layout_cache.borrow();
     if let Some((e, run)) = layout_guard.as_ref() {
         if *e == epoch {

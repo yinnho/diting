@@ -203,8 +203,8 @@ fn lookup_reg_meta(
     if !prop.starts_with("--") {
         return None;
     }
-    if let Some((syntax, inherits, initial)) =
-        crate::dom_host::with_dom_host_ref(scope, |h| h.registered_prop_info(prop)).flatten()
+    if let Some(crate::layout_host::RegisteredPropReply::Info(Some((syntax, inherits, initial)))) =
+        crate::layout_host::with_layout_host_ref(scope, |h| h.registered_prop_query(Some(prop)))
     {
         return Some(RegMeta {
             syntax: if syntax.is_empty() {
@@ -241,7 +241,9 @@ fn list_registered_props(
     global: Local<'_, v8::Object>,
 ) -> Vec<String> {
     let mut out = Vec::new();
-    if let Some(names) = crate::dom_host::with_dom_host_ref(scope, |h| h.registered_prop_names()) {
+    if let Some(crate::layout_host::RegisteredPropReply::Names(names)) =
+        crate::layout_host::with_layout_host_ref(scope, |h| h.registered_prop_query(None))
+    {
         for s in names {
             if !out.contains(&s) {
                 out.push(s);
@@ -699,7 +701,7 @@ fn read_style_prop(
     if let Some(nid) = nid_opt {
         let arg2 = format!("{key}|style_only");
         if let Some(val) =
-            crate::dom_host::with_dom_host(scope, |h| h.computed_style_prop(nid, &arg2))
+            crate::layout_host::with_layout_host(scope, |h| h.computed_style_prop(nid, &arg2))
         {
             return val;
         }
@@ -883,7 +885,7 @@ fn flush_transitions_for_el(
         .and_then(|s| get_prop(scope, s, "rendered"))
         .and_then(|v| Local::<v8::Object>::try_from(v).ok());
     let has_host =
-        nid_opt.is_some() && crate::dom_host::with_dom_host(scope, |_| true).unwrap_or(false);
+        nid_opt.is_some() && crate::layout_host::with_layout_host(scope, |_| true).unwrap_or(false);
     if rend_opt.is_none() && !has_host {
         set_in_flush(scope, global, false);
         return;

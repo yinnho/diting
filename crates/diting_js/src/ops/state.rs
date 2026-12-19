@@ -214,7 +214,7 @@ pub struct JsState {
     /// Pure-DOM per-realm core state (mutation epoch, named-access registry,
     /// Custom Elements tables, MutationObserver registry, script-started set),
     /// shared via `Rc` with `diting_webidl::WebidlRealmState` so pure-DOM
-    /// mutations run directly in `diting_webidl` with zero `DomHost` vtable hops.
+    /// mutations run directly in `diting_webidl` with zero `LayoutStyleHost` vtable hops.
     pub(crate) dom_core: Rc<diting_webidl::DomCore>,
     /// Dialog policy applied by `op_dialog` to subsequent window.confirm/
     /// prompt calls (alert has no answer). Default false = auto-dismiss, so

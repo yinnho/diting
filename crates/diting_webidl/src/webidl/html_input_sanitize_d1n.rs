@@ -439,7 +439,7 @@ pub(super) fn resolve_control_form_owner<'s>(
             return v8::null(scope).into();
         };
         let is_html_form = |sc: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>| -> bool {
-            // Query via `DomHost` using `_nid` so we NEVER invoke `HTMLFormElement` Proxy
+            // Query via `LayoutStyleHost` using `_nid` so we NEVER invoke `HTMLFormElement` Proxy
             // named-property traps (which call `form.elements` -> `resolve_control_form_owner`!).
             if let Some(enid) =
                 crate::dom_wrapper::dom_node_nid_opt(sc, el).and_then(|v| v.int32_value(sc))

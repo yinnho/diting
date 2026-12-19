@@ -4,7 +4,7 @@
 //! Holds all pure-DOM registries and mutation pipelines — mutation epoch,
 //! `NamedRegistry`, `MoRegistry`, Custom Elements tables, script-started set,
 //! attribute/text/HTML/tree mutators, and preorder scans — so DOM operations
-//! execute directly in `diting_webidl` with ZERO `DomHost` vtable dispatch.
+//! execute directly in `diting_webidl` with ZERO `LayoutStyleHost` vtable dispatch.
 
 pub(crate) mod mo;
 pub(crate) mod mutate;
@@ -17,9 +17,9 @@ use std::rc::Rc;
 
 use diting_dom::{DomTree, NodeId};
 
-use crate::dom_host::{
-    DomAttrWrite, DomBulkInsertResult, DomDetachedHtmlResult, DomHost, DomHtmlWrite, DomMoBatch,
-    DomMoObserve, DomMoRecord, DomNamedBatchItem, DomScanPayload,
+use crate::layout_host::{
+    DomAttrWrite, DomBulkInsertResult, DomDetachedHtmlResult, DomHtmlWrite, DomMoBatch,
+    DomMoObserve, DomMoRecord, DomNamedBatchItem, DomScanPayload, LayoutStyleHost,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -270,7 +270,7 @@ impl DomCore {
     pub fn set_attribute(
         &self,
         dom: &DomTree,
-        host: Option<&dyn DomHost>,
+        host: Option<&dyn LayoutStyleHost>,
         nid: i32,
         name: &str,
         value: &str,
@@ -282,7 +282,7 @@ impl DomCore {
     pub fn remove_attribute(
         &self,
         dom: &DomTree,
-        host: Option<&dyn DomHost>,
+        host: Option<&dyn LayoutStyleHost>,
         nid: i32,
         name: &str,
         has_ns: bool,
@@ -294,7 +294,7 @@ impl DomCore {
     pub fn set_text_content(
         &self,
         dom: &DomTree,
-        host: Option<&dyn DomHost>,
+        host: Option<&dyn LayoutStyleHost>,
         nid: i32,
         text: &str,
     ) -> bool {
@@ -304,7 +304,7 @@ impl DomCore {
     pub fn set_element_text_fast_checked(
         &self,
         dom: &DomTree,
-        host: Option<&dyn DomHost>,
+        host: Option<&dyn LayoutStyleHost>,
         nid: i32,
         text: &str,
         is_live: &dyn Fn(i32) -> bool,
@@ -315,7 +315,7 @@ impl DomCore {
     pub fn set_inner_html(
         &self,
         dom: &DomTree,
-        host: Option<&dyn DomHost>,
+        host: Option<&dyn LayoutStyleHost>,
         nid: i32,
         html: &str,
         allow_dsd: bool,
@@ -337,7 +337,7 @@ impl DomCore {
     pub fn set_contextual_fragment(
         &self,
         dom: &DomTree,
-        host: Option<&dyn DomHost>,
+        host: Option<&dyn LayoutStyleHost>,
         target: i32,
         ctx: Option<i32>,
         html: &str,
@@ -379,7 +379,7 @@ impl DomCore {
     pub fn scan_append(
         &self,
         dom: &DomTree,
-        host: Option<&dyn DomHost>,
+        host: Option<&dyn LayoutStyleHost>,
         parent: i32,
         child: i32,
         batch: bool,
@@ -393,7 +393,7 @@ impl DomCore {
     pub fn scan_insert_before(
         &self,
         dom: &DomTree,
-        host: Option<&dyn DomHost>,
+        host: Option<&dyn LayoutStyleHost>,
         new_node: i32,
         ref_node: i32,
         batch: bool,
@@ -407,7 +407,7 @@ impl DomCore {
     pub fn scan_remove(
         &self,
         dom: &DomTree,
-        host: Option<&dyn DomHost>,
+        host: Option<&dyn LayoutStyleHost>,
         child: i32,
         expected_parent: i32,
         batch: bool,
@@ -428,7 +428,7 @@ impl DomCore {
     pub fn append_fragment_bulk(
         &self,
         dom: &DomTree,
-        host: Option<&dyn DomHost>,
+        host: Option<&dyn LayoutStyleHost>,
         parent: i32,
         frag: i32,
     ) -> Option<DomBulkInsertResult> {
@@ -441,7 +441,7 @@ impl DomCore {
     pub fn append_child_detached_fast(
         &self,
         dom: &DomTree,
-        host: Option<&dyn DomHost>,
+        host: Option<&dyn LayoutStyleHost>,
         parent: i32,
         child: i32,
         allow_reparent: bool,
@@ -455,13 +455,13 @@ impl DomCore {
 #[inline]
 pub(crate) fn with_dom_core_tree_host_by_addr<R>(
     addr: usize,
-    f: impl FnOnce(&DomCore, &DomTree, Option<&dyn DomHost>) -> R,
+    f: impl FnOnce(&DomCore, &DomTree, Option<&dyn LayoutStyleHost>) -> R,
 ) -> Option<R> {
     crate::realm_state::with_active_realm_addr(addr, |st| {
         let dom_guard = st.dom_tree.borrow();
         let dom = dom_guard.as_ref()?;
         let core_guard = st.dom_core.borrow();
-        let host_guard = st.dom_host.borrow();
+        let host_guard = st.layout_host.borrow();
         let host_ref = host_guard.as_deref();
         Some(f(core_guard.as_ref(), dom, host_ref))
     })
@@ -508,14 +508,14 @@ pub(crate) fn with_dom_core_and_tree<R>(
 #[inline]
 pub(crate) fn with_dom_core_tree_host<R>(
     scope: &v8::PinScope<'_, '_>,
-    f: impl FnOnce(&DomCore, &DomTree, Option<&dyn DomHost>) -> R,
+    f: impl FnOnce(&DomCore, &DomTree, Option<&dyn LayoutStyleHost>) -> R,
 ) -> Option<R> {
     let mut f_opt = Some(f);
     if let Some(res) = crate::realm_state::with_active_realm_ref(scope, |st| {
         let dom_guard = st.dom_tree.borrow();
         let dom = dom_guard.as_ref()?;
         let core_guard = st.dom_core.borrow();
-        let host_guard = st.dom_host.borrow();
+        let host_guard = st.layout_host.borrow();
         let host_ref = host_guard.as_deref();
         Some((f_opt.take().unwrap())(core_guard.as_ref(), dom, host_ref))
     }) {
@@ -524,7 +524,7 @@ pub(crate) fn with_dom_core_tree_host<R>(
     let st = crate::realm_state::realm_from_scope(scope)?;
     let dom = st.dom_tree.borrow().clone()?;
     let core = st.dom_core.borrow().clone();
-    let host = st.dom_host.borrow().clone();
+    let host = st.layout_host.borrow().clone();
     Some((f_opt.take().unwrap())(
         core.as_ref(),
         &dom,

@@ -91,7 +91,7 @@ pub(super) fn read_patch_slot<'s>(
     .unwrap();
     let arr = as_arr(global.get(scope, k.into())?)?;
     let val = arr.get_index(scope, idx)?;
-    if crate::dom_host::with_dom_host_ref(scope, |_| ()).is_some() {
+    if crate::layout_host::with_layout_host_ref(scope, |_| ()).is_some() {
         crate::dom_wrapper::store_patch_slot(scope, idx as usize, val);
     }
     Some(val)

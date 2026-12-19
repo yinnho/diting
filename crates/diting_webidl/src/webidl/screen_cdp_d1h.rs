@@ -586,7 +586,7 @@ fn cdp_set_persona_impl(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::
     set_prop(scope, global, "__vpOH", sh_v.into());
     let vp_w = sw_v.number_value(scope).unwrap_or(1920.0) as f32;
     let vp_h = sh80_v.number_value(scope).unwrap_or(1000.0) as f32;
-    let _ = crate::dom_host::with_dom_host_ref(scope, |h| h.set_viewport(vp_w, vp_h));
+    let _ = crate::layout_host::with_layout_host_ref(scope, |h| h.set_viewport(vp_w, vp_h));
     let plat = call_global(scope, global, "_fpPlatform", &[])
         .unwrap_or_else(|| v8::undefined(scope).into());
     let cur_hw = crate::webidl::v8_util::priv_get(scope, global, b"diting#g:hw");
@@ -687,7 +687,7 @@ webidl_cb!(fn cb_cdp_emulation_dispatch(scope, global, args) {
             );
             let vp_w = w.number_value(scope).unwrap_or(1920.0) as f32;
             let vp_h = h.number_value(scope).unwrap_or(1000.0) as f32;
-            let _ = crate::dom_host::with_dom_host_ref(scope, |host| host.set_viewport(vp_w, vp_h));
+            let _ = crate::layout_host::with_layout_host_ref(scope, |host| host.set_viewport(vp_w, vp_h));
             cdp_dispatch_resize_and_mq_flush(scope, global);
         }
         1 => {
@@ -801,7 +801,7 @@ webidl_cb!(fn cb_cdp_emulation_dispatch(scope, global, args) {
             let mt_str = if is_print { "print" } else { "screen" };
             let mt_v = v8_str(scope, mt_str);
             crate::webidl::v8_util::priv_set(scope, global, b"diting#g:mq_media_type", mt_v.into());
-            let _ = crate::dom_host::with_dom_host_ref(scope, |h| {
+            let _ = crate::layout_host::with_layout_host_ref(scope, |h| {
                 h.set_media_env(rust_features, is_print);
             });
             let _ = crate::webidl::v8_util::priv_call(scope, global, b"diting#g:mqRecompute", &[]);

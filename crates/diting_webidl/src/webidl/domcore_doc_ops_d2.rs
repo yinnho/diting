@@ -13,7 +13,7 @@ use super::svg_values_d1q::{svg_dmth, svg_throw_dom};
 use super::v8_util::{
     as_arr, as_obj, prop_bool, prop_f64, prop_fn, prop_i32, prop_obj, set_prop_str, webidl_cb,
 };
-use crate::dom_host::with_dom_host_ref;
+use crate::layout_host::with_layout_host_ref;
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_doc_write, cb_doc_writeln, cb_doc_open, cb_doc_close, cb_doc_has_focus,
@@ -103,7 +103,7 @@ webidl_cb!(fn cb_doc_write(scope, global, args) {
     {
         return;
     }
-    let placements = with_dom_host_ref(scope, |h| h.document_write(&html)).unwrap_or_default();
+    let placements = with_layout_host_ref(scope, |h| h.document_write(Some(&html))).unwrap_or_default();
 
     let script_nid_i = crate::document::current_script_nid(scope);
     let script_nid = script_nid_i as f64;
@@ -254,7 +254,7 @@ webidl_cb!(fn cb_doc_open(scope, args, mut rv) {
         }
     }
     let global = scope.get_current_context().global(scope);
-    let Some(()) = with_dom_host_ref(scope, |h| h.document_write_reset()) else {
+    let Some(_) = with_layout_host_ref(scope, |h| h.document_write(None)) else {
         return;
     };
     let null_v: Local<v8::Value> = v8::null(scope).into();

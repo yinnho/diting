@@ -1,12 +1,12 @@
 //! MutationObserver engine semantics in Rust: observer registry, per-observer
 //! optioned matching, and record queues. Lives directly in `diting_webidl` on
-//! [`super::DomCore`] so mutations bypass `DomHost` completely.
+//! [`super::DomCore`] so mutations bypass `LayoutStyleHost` completely.
 
 use std::cell::Cell;
 
 use diting_dom::{DomTree, NodeId};
 
-use crate::dom_host::{DomMoBatch, DomMoObserve, DomMoRecord};
+use crate::layout_host::{DomMoBatch, DomMoObserve, DomMoRecord};
 
 use super::DomCore;
 

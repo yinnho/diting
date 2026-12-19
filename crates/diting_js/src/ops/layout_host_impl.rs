@@ -1,21 +1,22 @@
-//! Concrete [`diting_webidl::dom_host::DomHost`] implementation backed by
+//! Concrete [`diting_webidl::layout_host::LayoutStyleHost`] implementation backed by
 //! [`SharedState`], bridging Layout, Style, Document, Font, and Stylesheet
 //! state into `diting_webidl` with zero JSON.
 
 use diting_dom::NodeId;
-use diting_webidl::dom_host::{
-    DomFallbackBoxGeom, DomFontCssRule, DomHost, DomInnerTextStyle, DomIoStyleProps,
+use diting_webidl::layout_host::{
+    DomFallbackBoxGeom, DomFontCssRule, DomInnerTextStyle, DomIoStyleProps, LayoutStyleHost,
+    RegisteredPropReply,
 };
 #[cfg(feature = "screenshot")]
-use diting_webidl::dom_host::{DomFallbackFloat, DomFallbackWidth};
+use diting_webidl::layout_host::{DomFallbackFloat, DomFallbackWidth};
 
 use super::SharedState;
 
-pub(crate) struct JsDomHost {
+pub(crate) struct JsLayoutStyleHost {
     shared: SharedState,
 }
 
-impl JsDomHost {
+impl JsLayoutStyleHost {
     pub(crate) fn new(shared: SharedState) -> Self {
         Self { shared }
     }
@@ -47,7 +48,7 @@ impl JsDomHost {
     }
 }
 
-impl DomHost for JsDomHost {
+impl LayoutStyleHost for JsLayoutStyleHost {
     fn scroll_pos(&self, nid: i32, is_root: bool) -> (f64, f64) {
         (
             super::dom::get_scroll_axis_shared(&self.shared, nid, is_root, false),
@@ -107,16 +108,13 @@ impl DomHost for JsDomHost {
         let _ = (nid, name, value, ns);
     }
 
-    fn add_meta_csp(&self, content: &str) {
-        self.shared
-            .borrow()
-            .csp
-            .borrow_mut()
-            .add_meta_content(content);
-    }
-
-    fn has_csp(&self) -> bool {
-        !self.shared.borrow().csp.borrow().is_empty()
+    fn csp_meta(&self, add: Option<&str>) -> bool {
+        let gs = self.shared.borrow();
+        let mut csp = gs.csp.borrow_mut();
+        if let Some(content) = add {
+            csp.add_meta_content(content);
+        }
+        !csp.is_empty()
     }
 
     fn set_viewport(&self, w: f32, h: f32) {
@@ -290,34 +288,6 @@ impl DomHost for JsDomHost {
         }
     }
 
-    fn iframe_layout_rect(&self, nid: i32, w: f32, h: f32) -> Option<[f64; 4]> {
-        #[cfg(feature = "screenshot")]
-        {
-            self.with_nid_or(nid, None, |gs, dom, id| {
-                super::dom_style::iframe_layout_rect_vals(gs, dom, id, w, h)
-            })
-        }
-        #[cfg(not(feature = "screenshot"))]
-        {
-            let _ = (nid, w, h);
-            None
-        }
-    }
-
-    fn iframe_local_geom(&self, nid: i32, w: f32, h: f32) -> Option<[f64; 10]> {
-        #[cfg(feature = "screenshot")]
-        {
-            self.with_nid_or(nid, None, |gs, dom, id| {
-                super::dom_style::iframe_local_geom_vals(gs, dom, id, w, h)
-            })
-        }
-        #[cfg(not(feature = "screenshot"))]
-        {
-            let _ = (nid, w, h);
-            None
-        }
-    }
-
     fn iframe_host_geom(&self, nid: i32, parent_vp: &str) -> Option<[f64; 15]> {
         #[cfg(feature = "screenshot")]
         {
@@ -446,17 +416,18 @@ impl DomHost for JsDomHost {
         }
     }
 
-    fn layout_rect(&self, nid: i32) -> Option<[f64; 4]> {
+    fn layout_rect(&self, nid: i32, iframe_vp: Option<(f32, f32)>) -> Option<[f64; 4]> {
         #[cfg(feature = "screenshot")]
         {
-            self.with_nid_or(nid, None, |gs, dom, id| {
-                super::dom_style::layout_rect_vals(gs, dom, id)
-                    .map(|[x, y, w, h]| [f64::from(x), f64::from(y), f64::from(w), f64::from(h)])
+            self.with_nid_or(nid, None, |gs, dom, id| match iframe_vp {
+                Some((w, h)) => super::dom_style::iframe_layout_rect_vals(gs, dom, id, w, h),
+                None => super::dom_style::layout_rect_vals(gs, dom, id)
+                    .map(|[x, y, w, h]| [f64::from(x), f64::from(y), f64::from(w), f64::from(h)]),
             })
         }
         #[cfg(not(feature = "screenshot"))]
         {
-            let _ = nid;
+            let _ = (nid, iframe_vp);
             None
         }
     }
@@ -552,7 +523,16 @@ impl DomHost for JsDomHost {
         }
     }
 
-    fn document_write(&self, html: &str) -> Vec<(i32, i32)> {
+    fn document_write(&self, html: Option<&str>) -> Vec<(i32, i32)> {
+        let Some(html) = html else {
+            let gs = self.shared.borrow();
+            #[cfg(feature = "screenshot")]
+            gs.drop_layout();
+            gs.pending_write_nav.set(true);
+            *gs.write_stream.borrow_mut() = None;
+            gs.dom_core.bump_mutation_epoch();
+            return Vec::new();
+        };
         self.with_dom_or(Vec::new(), |gs, dom| {
             gs.pending_write_nav.set(true);
             let mut slot = gs.write_stream.borrow_mut();
@@ -568,15 +548,6 @@ impl DomHost for JsDomHost {
                 })
                 .collect()
         })
-    }
-
-    fn document_write_reset(&self) {
-        let gs = self.shared.borrow();
-        #[cfg(feature = "screenshot")]
-        gs.drop_layout();
-        gs.pending_write_nav.set(true);
-        *gs.write_stream.borrow_mut() = None;
-        gs.dom_core.bump_mutation_epoch();
     }
 
     // --- Typed CSS custom & registered properties ---
@@ -608,24 +579,27 @@ impl DomHost for JsDomHost {
         }
     }
 
-    fn registered_prop_info(&self, name: &str) -> Option<(String, bool, String)> {
+    fn registered_prop_query(&self, name: Option<&str>) -> RegisteredPropReply {
         let gs = self.shared.borrow();
-        super::dom_style::registered_prop_info_impl(&gs, name)
+        match name {
+            Some(n) => {
+                RegisteredPropReply::Info(super::dom_style::registered_prop_info_impl(&gs, n))
+            }
+            None => RegisteredPropReply::Names(super::dom_style::registered_prop_names_impl(&gs)),
+        }
     }
 
-    fn registered_prop_names(&self) -> Vec<String> {
-        let gs = self.shared.borrow();
-        super::dom_style::registered_prop_names_impl(&gs)
-    }
-
-    fn local_geom(&self, nid: i32) -> Option<[f64; 10]> {
+    fn local_geom(&self, nid: i32, iframe_vp: Option<(f32, f32)>) -> Option<[f64; 10]> {
         #[cfg(feature = "screenshot")]
         {
-            self.with_nid_or(nid, None, super::dom_style::local_geom_vals)
+            self.with_nid_or(nid, None, |gs, dom, id| match iframe_vp {
+                Some((w, h)) => super::dom_style::iframe_local_geom_vals(gs, dom, id, w, h),
+                None => super::dom_style::local_geom_vals(gs, dom, id),
+            })
         }
         #[cfg(not(feature = "screenshot"))]
         {
-            let _ = nid;
+            let _ = (nid, iframe_vp);
             None
         }
     }

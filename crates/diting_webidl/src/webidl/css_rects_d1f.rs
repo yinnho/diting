@@ -434,7 +434,8 @@ fn get_scroll_xy(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>
         .filter(|v| !v.is_null_or_undefined())
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
-    crate::dom_host::with_dom_host_ref(scope, |h| h.scroll_pos(nid, true)).unwrap_or((0.0, 0.0))
+    crate::layout_host::with_layout_host_ref(scope, |h| h.scroll_pos(nid, true))
+        .unwrap_or((0.0, 0.0))
 }
 
 fn make_rect<'s>(
@@ -481,7 +482,7 @@ fn ask_rects(
     from: u32,
     to: u32,
 ) -> Option<Vec<[f64; 4]>> {
-    crate::dom_host::with_dom_host_ref(scope, |h| h.text_elem_rects(is_text, nid, from, to))
+    crate::layout_host::with_layout_host_ref(scope, |h| h.text_elem_rects(is_text, nid, from, to))
         .flatten()
 }
 

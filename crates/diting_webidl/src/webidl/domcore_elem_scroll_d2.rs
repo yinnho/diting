@@ -254,7 +254,7 @@ webidl_cb!(pub(super) fn cb_el_scroll_pos_get(scope, global, args, mut rv) {
         let is_main_vp = is_vp && !is_iframe_doc_fast(scope, global, t);
         nid.int32_value(scope)
             .and_then(|ni| {
-                crate::dom_host::with_dom_host(scope, |h| {
+                crate::layout_host::with_layout_host(scope, |h| {
                     let (x, y) = h.scroll_pos(ni, is_main_vp);
                     if is_x { x } else { y }
                 })
@@ -361,7 +361,7 @@ webidl_cb!(pub(super) fn cb_el_scroll_pos_set(scope, args) {
         return;
     };
     let is_main_vp = is_vp && !is_iframe_doc_fast(scope, global, this);
-    let changed = crate::dom_host::with_dom_host_ref(scope, |h| {
+    let changed = crate::layout_host::with_layout_host_ref(scope, |h| {
         h.set_scroll_axis(nid_i, is_main_vp, !is_x, nv)
     })
     .unwrap_or(false);

@@ -17,10 +17,10 @@ use super::tail_dom_canvas::{
     alloc_patch_slot, define_accessor, define_method_on, read_patch_slot,
 };
 use crate::arena::{get_arena_handle, set_arena_handle, ArenaHandle};
-use crate::dom_host::DomScanPayload;
 use crate::dom_wrapper::{
     drain_pending_gc, wrapper_demote_nids, wrapper_get_fast, wrapper_promote_nids,
 };
+use crate::layout_host::DomScanPayload;
 use crate::realm_state::{ensure_realm_from_scope, realm_from_scope};
 
 crate::webidl::v8_util::ext_refs!(=>
@@ -655,7 +655,7 @@ pub fn install_domtokenlist(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
 }
 
 // ============================================================================
-// 2. Native wrapper lifetime & direct DomHost tree-mutation scan bridge
+// 2. Native wrapper lifetime & direct LayoutStyleHost tree-mutation scan bridge
 // ============================================================================
 
 webidl_cb!(fn cb_cache_live(scope, args, mut rv) {
@@ -788,7 +788,7 @@ pub(crate) fn encode_dom_scan_payload<'s>(
 
 /// Pure-Rust DOM mutation scan crossing: returns `Some(Some(payload))` on
 /// success, `Some(None)` when `scan_remove` fails expected-parent validation,
-/// or `None` when `DomHost` is unavailable. Avoids allocating any V8
+/// or `None` when `LayoutStyleHost` is unavailable. Avoids allocating any V8
 /// `DomScanPayload` object unless the caller actually needs JS reactions.
 #[inline]
 pub(crate) fn run_scan_op_native(

@@ -124,12 +124,12 @@ pub(crate) fn mo_build_records_impl<'s>(
     out
 }
 
-/// Build JS `MutationRecord`s directly from Rust [`crate::dom_host::DomMoRecord`]s
+/// Build JS `MutationRecord`s directly from Rust [`crate::layout_host::DomMoRecord`]s
 /// with zero JSON serialization or intermediate V8 payload objects.
 pub(crate) fn mo_build_records_typed<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    records: &[crate::dom_host::DomMoRecord],
+    records: &[crate::layout_host::DomMoRecord],
     cache: &mut HashMap<(u64, Option<String>), Local<'s, v8::Value>>,
 ) -> Local<'s, v8::Array> {
     let out = v8::Array::new(scope, records.len() as i32);
@@ -268,7 +268,7 @@ pub(crate) fn mo_has_full_observers(
 // ---------------------------------------------------------------------------
 
 fn raw_geom_stamp(scope: &mut v8::PinScope<'_, '_>) -> String {
-    crate::dom_host::with_dom_host(scope, |h| h.observer_geom_stamp()).unwrap_or_default()
+    crate::layout_host::with_layout_host(scope, |h| h.observer_geom_stamp()).unwrap_or_default()
 }
 
 pub(crate) fn current_io_stamp(
@@ -410,7 +410,7 @@ fn is_definitely_non_degenerate_transform(tf: &str) -> bool {
 }
 
 /// Evaluate one ancestor element's degenerate-3D / overflow-clip / clip-path
-/// state using a direct `DomHost::io_style_props` read (falling back to a
+/// state using a direct `LayoutStyleHost::io_style_props` read (falling back to a
 /// single `getComputedStyle(anc)` call for detached/iframe/3D/animated nodes),
 /// skipping `getBoundingClientRect()` completely when `!ox_clips && !oy_clips`
 /// and there is no `clip-path`.
@@ -423,7 +423,7 @@ pub(crate) fn eval_ancestor_clip_uncached(
     let anc_nid = nid_i32(scope, anc);
     let io_props = if !has_live_waapi_animations(scope, global) {
         anc_nid.and_then(|id| {
-            crate::dom_host::with_dom_host(scope, |h| h.io_style_props(id)).flatten()
+            crate::layout_host::with_layout_host(scope, |h| h.io_style_props(id)).flatten()
         })
     } else {
         None
@@ -650,7 +650,7 @@ impl IoPassCache {
         }
         let io_props = if !has_live_waapi_animations(scope, global) {
             id_opt.and_then(|id| {
-                crate::dom_host::with_dom_host(scope, |h| h.io_style_props(id)).flatten()
+                crate::layout_host::with_layout_host(scope, |h| h.io_style_props(id)).flatten()
             })
         } else {
             None

@@ -17,11 +17,11 @@ use super::v8_util::{
     as_arr, as_map, as_obj, prop_bool, prop_fn, prop_i32, prop_obj, prop_str_lossy, set_prop_bool,
     webidl_cb,
 };
-use crate::dom_host::DomScanPayload;
 use crate::dom_wrapper::{
     dom_node_brand, dom_node_nid, drain_pending_gc, wrapper_promote_nids, DOM_BRAND_ELEMENT,
     DOM_BRAND_FRAGMENT, DOM_BRAND_SHADOW_ROOT,
 };
+use crate::layout_host::DomScanPayload;
 
 crate::webidl::v8_util::ext_refs!(=>
     cb_doc_adopt_node_v2, cb_el_webkit_matches, cb_move_before_v2,

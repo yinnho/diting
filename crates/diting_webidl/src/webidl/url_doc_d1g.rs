@@ -633,7 +633,7 @@ fn is_special_scheme(proto: &str) -> bool {
 }
 
 fn doc_base_str(scope: &mut v8::PinScope<'_, '_>, _global: Local<'_, v8::Object>) -> String {
-    if let Some(base) = crate::dom_host::with_dom_host_ref(scope, |h| h.document_base_url()) {
+    if let Some(base) = crate::layout_host::with_layout_host_ref(scope, |h| h.document_base_url()) {
         if !base.is_empty() {
             return base;
         }

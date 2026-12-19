@@ -853,7 +853,7 @@ webidl_cb!(fn cb_node_base_uri_get(scope, global, args, mut rv) {
         }
     }
     let base =
-        crate::dom_host::with_dom_host_ref(tc, |h| h.document_base_url()).filter(|s| !s.is_empty());
+        crate::layout_host::with_layout_host_ref(tc, |h| h.document_base_url()).filter(|s| !s.is_empty());
     let v = if let Some(s) = base {
         v8_str(tc, &s).into()
     } else {

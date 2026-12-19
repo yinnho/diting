@@ -19,7 +19,7 @@ fn paint_ranks(
     scope: &mut v8::PinScope<'_, '_>,
     _global: Local<'_, v8::Object>,
 ) -> Option<HashMap<i32, i32>> {
-    let order = crate::dom_host::with_dom_host_ref(scope, |h| h.paint_order())?;
+    let order = crate::layout_host::with_layout_host_ref(scope, |h| h.paint_order())?;
     if order.is_empty() {
         return None;
     }
@@ -447,7 +447,7 @@ webidl_cb!(pub(super) fn cb_hit_candidates(scope, args, mut rv) {
                 if nid_val.is_some_and(|v| !v.is_undefined()) {
                     let nid = nid_val.and_then(|v| v.int32_value(scope)).unwrap_or(0);
                     if let Some(g) =
-                        crate::dom_host::with_dom_host_ref(scope, |h| h.local_geom(nid)).flatten()
+                        crate::layout_host::with_layout_host_ref(scope, |h| h.local_geom(nid, None)).flatten()
                     {
                         if g[5] != 0.0 || g[6] != 0.0 {
                             let det = g[4] * g[7] - g[5] * g[6];

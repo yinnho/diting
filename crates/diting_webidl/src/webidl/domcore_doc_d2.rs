@@ -12,13 +12,13 @@ use super::dom_wrap_sel_d1h::{
     is_main_document_fast, wrap_new_html_elem_direct, wrap_new_html_elem_direct_ex, wrap_nid_fast,
 };
 pub(crate) use super::domcore_doc_impl_d2::install_document;
-use crate::dom_host::with_dom_host_ref;
 use crate::dom_wrapper::{
     alloc_dom_node_from_template, cached_main_doc_create_fast, dom_brand_with_tag,
     dom_node_nid_unwrapped, known_html_tag_id, set_cached_main_doc_info,
     set_cached_main_doc_is_html, wrapper_insert_strong, DOM_BRAND_ELEMENT, DOM_BRAND_HTML,
     HTML_TAG_FORM, HTML_TAG_SELECT, HTML_TAG_TEMPLATE,
 };
+use crate::layout_host::with_layout_host_ref;
 
 #[inline]
 fn doc_ct_kind_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
@@ -1028,7 +1028,7 @@ fn doc_html_flags(
             .and_then(|v| v.int32_value(scope))
         {
             if let Some(dn) = dom_node_nid_unwrapped(scope, doc).filter(|&n| n >= 0) {
-                if with_dom_host_ref(scope, |_| ()).is_some() {
+                if with_layout_host_ref(scope, |_| ()).is_some() {
                     set_cached_main_doc_info(scope, dn, code as i8);
                     set_cached_main_doc_is_html(scope, code == 0);
                 }
@@ -1050,7 +1050,7 @@ fn doc_html_flags(
         let cv = v8::Integer::new(scope, code);
         let _ = doc.set_private(scope, pk, cv.into());
         if let Some(dn) = dom_node_nid_unwrapped(scope, doc).filter(|&n| n >= 0) {
-            if with_dom_host_ref(scope, |_| ()).is_some() {
+            if with_layout_host_ref(scope, |_| ()).is_some() {
                 set_cached_main_doc_info(scope, dn, code as i8);
                 set_cached_main_doc_is_html(scope, code == 0);
             }

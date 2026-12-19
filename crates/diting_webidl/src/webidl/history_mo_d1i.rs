@@ -889,7 +889,7 @@ webidl_cb!(fn cb_mo_observe(scope, args) {
     let target_u = nid.uint32_value(scope).unwrap_or(0);
     let signal_only =
         super::intersection_api::observer_cache::mo_is_signal_only(scope, args.this());
-    let mo_opts = crate::dom_host::DomMoObserve {
+    let mo_opts = crate::layout_host::DomMoObserve {
         child_list,
         attributes: eff_attrs,
         character_data: eff_cd,

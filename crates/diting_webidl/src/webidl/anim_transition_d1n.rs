@@ -19,7 +19,7 @@ use super::v8_util::{
     prop_arr, prop_bool, prop_fn, prop_i32, prop_map, prop_obj, prop_str_lossy, prop_u32,
     set_prop_f64, set_prop_str, webidl_cb,
 };
-use crate::dom_host::with_dom_host;
+use crate::layout_host::with_layout_host;
 use v8::Local;
 
 const TRANS_WATCHED: [&str; 4] = ["opacity", "color", "background-color", "transform"];
@@ -350,7 +350,7 @@ pub(super) fn transition_check_one(
                     .filter(|s| !s.is_empty())
                     .map(|s| s.as_str())
                     .unwrap_or("ease");
-                let _ = crate::dom_host::with_dom_host_ref(scope, |h| {
+                let _ = crate::layout_host::with_layout_host_ref(scope, |h| {
                     h.add_css_transition(
                         nid_i,
                         p,
@@ -696,7 +696,7 @@ pub(super) fn animation_css_gate(
         return possible;
     }
 
-    // Fallback when DomHost is absent (standalone runtime tests / snapshot bake).
+    // Fallback when LayoutStyleHost is absent (standalone runtime tests / snapshot bake).
     if st_f64(scope, state, ST_ANIM_CSS_PROBE_EPOCH) == epoch {
         return st_bool(scope, state, ST_ANIM_CSS_POSSIBLE);
     }
@@ -900,7 +900,7 @@ pub(super) fn anim_candidate_selector(
     let pick_idx = if trans { ST_TRANS_SEL } else { ST_ANIM_SEL };
     let gen = st_i32(scope, state, ST_ANIM_CSSOM_GEN);
 
-    // Fast path when DomHost is installed: validate cache in O(1) against
+    // Fast path when LayoutStyleHost is installed: validate cache in O(1) against
     // (stylesheet_epoch, cssom_gen, adopted_sig_fast) with ZERO querySelectorAll,
     // ZERO <style>.textContent copy, and ZERO cssRules traversal on normal DOM edits.
     if let Some(sheet_ep) = crate::document::stylesheet_epoch(scope) {
@@ -926,7 +926,7 @@ pub(super) fn anim_candidate_selector(
         st_set_f64(scope, state, ST_ANIM_SEL_ADOPTED_SIG, adopted_sig);
         if gen == 0 && adopted_sig == 0.0 {
             if let Some(Some((anim_joined, trans_joined))) =
-                with_dom_host(scope, |h| h.anim_candidate_selectors())
+                with_layout_host(scope, |h| h.anim_candidate_selectors())
             {
                 let av = v8_str(scope, &anim_joined);
                 let tv = v8_str(scope, &trans_joined);
@@ -938,7 +938,7 @@ pub(super) fn anim_candidate_selector(
         return rebuild_anim_candidate_selectors(scope, doc, state, trans);
     }
 
-    // Fallback when DomHost is absent (standalone runtime tests / snapshot bake).
+    // Fallback when LayoutStyleHost is absent (standalone runtime tests / snapshot bake).
     let epoch = mutation_epoch(scope, global);
     if st_f64(scope, state, ST_ANIM_SEL_EPOCH) == epoch
         && st_i32(scope, state, ST_ANIM_SEL_CSSOM_GEN) == gen

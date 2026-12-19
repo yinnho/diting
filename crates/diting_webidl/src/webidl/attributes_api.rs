@@ -110,7 +110,7 @@ fn canon_name(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, name: &st
     }
 }
 
-type AttrRow = crate::dom_host::DomAttrRow;
+type AttrRow = crate::layout_host::DomAttrRow;
 
 fn attr_rows(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>) -> Vec<AttrRow> {
     let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) else {

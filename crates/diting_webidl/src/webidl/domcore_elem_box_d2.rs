@@ -41,7 +41,7 @@ pub(super) fn query_node_css_zoom(
     let Some(nid) = nid_i32(scope, el) else {
         return 1.0;
     };
-    match crate::dom_host::with_dom_host(scope, |h| h.css_zoom(nid)) {
+    match crate::layout_host::with_layout_host(scope, |h| h.css_zoom(nid)) {
         Some(z) if z.is_finite() && z > 0.0 => clean_f32_coord(z),
         _ => 1.0,
     }
@@ -95,7 +95,7 @@ pub(super) fn is_node_viewport_fixed(
     _global: Local<'_, v8::Object>,
     nid: i32,
 ) -> bool {
-    crate::dom_host::with_dom_host_ref(scope, |h| h.is_viewport_fixed(nid)).unwrap_or(false)
+    crate::layout_host::with_layout_host_ref(scope, |h| h.is_viewport_fixed(nid)).unwrap_or(false)
 }
 
 pub(super) fn root_scroll_xy(
@@ -110,7 +110,7 @@ pub(super) fn root_scroll_xy(
         .filter(|v| !v.is_null_or_undefined())
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
-    crate::dom_host::with_dom_host(scope, |h| {
+    crate::layout_host::with_layout_host(scope, |h| {
         let (x, y) = h.scroll_pos(rnid_i, true);
         (
             if x.is_nan() { 0.0 } else { x },
@@ -147,7 +147,7 @@ pub(super) fn query_client_offset_geom(
         op_arg.push('@');
         op_arg.push_str(&ivp_s);
     }
-    crate::dom_host::with_dom_host(scope, |h| h.client_offset_geom(nid, &op_arg)).flatten()
+    crate::layout_host::with_layout_host(scope, |h| h.client_offset_geom(nid, &op_arg)).flatten()
 }
 
 pub(super) fn root_scroller<'s>(
@@ -205,7 +205,7 @@ fn viewport_reserve(
     } else {
         String::new()
     };
-    crate::dom_host::with_dom_host(scope, |h| h.viewport_bars(ni, &a2_str)).flatten()
+    crate::layout_host::with_layout_host(scope, |h| h.viewport_bars(ni, &a2_str)).flatten()
 }
 
 /// Classic scrollbar thickness (px) the viewport shows along an axis, for
@@ -238,7 +238,8 @@ pub(super) fn el_scroll_extent(
     } else {
         String::new()
     };
-    let pair = crate::dom_host::with_dom_host(scope, |h| h.scroll_extent(ni, &a2_str)).flatten()?;
+    let pair =
+        crate::layout_host::with_layout_host(scope, |h| h.scroll_extent(ni, &a2_str)).flatten()?;
     let chosen = if axis_w { pair[0] } else { pair[1] };
     let z = query_current_css_zoom(scope, global, el);
     let unzoomed = if (z - 1.0).abs() > 1e-6 {
@@ -263,7 +264,7 @@ pub(super) fn win_dim(
         .unwrap_or(def)
 }
 
-use crate::dom_host::{DomFallbackFloat as MockFloatAlign, DomFallbackWidth as MockBoxWidth};
+use crate::layout_host::{DomFallbackFloat as MockFloatAlign, DomFallbackWidth as MockBoxWidth};
 
 struct MockBoxInfo {
     width: MockBoxWidth,
@@ -275,7 +276,7 @@ fn query_mock_offset_top(
     el: Local<'_, v8::Object>,
 ) -> Option<f64> {
     let nid = nid_i32(scope, el)?;
-    crate::dom_host::with_dom_host_ref(scope, |h| h.fallback_box_geom(nid, true).offset_top)
+    crate::layout_host::with_layout_host_ref(scope, |h| h.fallback_box_geom(nid, true).offset_top)
         .flatten()
 }
 
@@ -287,7 +288,8 @@ fn query_mock_box_info(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Objec
     let Some(nid) = nid_i32(scope, el) else {
         return unknown;
     };
-    let Some(geom) = crate::dom_host::with_dom_host_ref(scope, |h| h.fallback_box_geom(nid, false))
+    let Some(geom) =
+        crate::layout_host::with_layout_host_ref(scope, |h| h.fallback_box_geom(nid, false))
     else {
         return unknown;
     };
@@ -362,7 +364,7 @@ fn query_layout_rect_fast(
     scope: &mut v8::PinScope<'_, '_>,
     nid: i32,
 ) -> Option<(f64, f64, f64, f64)> {
-    crate::dom_host::with_dom_host(scope, |h| h.layout_rect(nid))
+    crate::layout_host::with_layout_host(scope, |h| h.layout_rect(nid, None))
         .flatten()
         .map(clean_rect4)
 }
@@ -371,7 +373,8 @@ fn query_local_rect_fast(
     scope: &mut v8::PinScope<'_, '_>,
     nid: i32,
 ) -> Option<(f64, f64, f64, f64)> {
-    let g = crate::dom_host::with_dom_host_ref(scope, |h| h.local_geom(nid)).flatten()?;
+    let g =
+        crate::layout_host::with_layout_host_ref(scope, |h| h.local_geom(nid, None)).flatten()?;
     Some((g[0], g[1], g[2], g[3]))
 }
 
@@ -457,7 +460,8 @@ pub(super) fn is_native_scroll_container(
         return false;
     };
     let a2_s = iframe_vp_arg(scope, global, el).to_rust_string_lossy(scope);
-    crate::dom_host::with_dom_host_ref(scope, |h| h.is_scroll_container(ni, &a2_s)).unwrap_or(false)
+    crate::layout_host::with_layout_host_ref(scope, |h| h.is_scroll_container(ni, &a2_s))
+        .unwrap_or(false)
 }
 
 // mode: 0=offsetWidth, 1=offsetHeight, 2=offsetTop, 3=offsetLeft, 4=offsetParent,
@@ -564,7 +568,7 @@ webidl_cb!(fn cb_el_geom_get(scope, args, mut rv) {
                     })
                 && nid_i32(scope, this)
                     .and_then(|nid| {
-                        crate::dom_host::with_dom_host(scope, |h| {
+                        crate::layout_host::with_layout_host(scope, |h| {
                             h.computed_style_prop(nid, "display|style_only")
                         })
                     })
@@ -675,7 +679,9 @@ webidl_cb!(fn cb_el_gbcr(scope, args, mut rv) {
                     .and_then(|v| v.number_value(scope))
                     .unwrap_or(150.0) as f32;
                 let rect_opt =
-                    crate::dom_host::with_dom_host_ref(scope, |h| h.iframe_layout_rect(nid, iw, ih))
+                    crate::layout_host::with_layout_host_ref(scope, |h| {
+                        h.layout_rect(nid, Some((iw, ih)))
+                    })
                         .flatten()
                         .map(clean_rect4);
                 if let Some((x, y, w, h)) = rect_opt {
@@ -708,8 +714,8 @@ webidl_cb!(fn cb_el_gbcr(scope, args, mut rv) {
     // 2. Real layout rect (document-space -> viewport-relative by subtracting root scroll,
     // except for viewport-fixed subtrees which remain anchored to the viewport).
     if let Some(nid) = nid_opt {
-        if let Some((x, y, w, h)) = crate::dom_host::with_dom_host(scope, |h| {
-            let (mut x, mut y, w, bh) = clean_rect4(h.layout_rect(nid)?);
+        if let Some((x, y, w, h)) = crate::layout_host::with_layout_host(scope, |h| {
+            let (mut x, mut y, w, bh) = clean_rect4(h.layout_rect(nid, None)?);
             let (sx, sy) = h.scroll_pos(0, true);
             let (sx, sy) = (
                 if sx.is_nan() { 0.0 } else { sx },
