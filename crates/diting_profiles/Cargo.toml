@@ -61,7 +61,7 @@ version = "1.1.9"
 optional = true
 
 [dependencies.typed-builder]
-version = "0.23.2"
+version = "0.24.0"
 optional = true
 
 [dependencies.diting_wire]
