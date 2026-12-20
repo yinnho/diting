@@ -212,6 +212,42 @@ pub fn sec_fetch_site(initiator: Option<&Url>, target: &Url) -> &'static str {
     }
 }
 
+/// `Sec-Fetch-Site` across a redirect chain given precomputed boundary flags
+/// per W3C Fetch Metadata §2.1: the most restrictive relationship seen across
+/// all hops (`cross-site` > `same-site` > `same-origin`, or `"none"` for a
+/// direct navigation without a cross-site hop).
+pub fn sec_fetch_site_with_chain_flags(
+    initiator: Option<&Url>,
+    target: &Url,
+    crossed_site: bool,
+    crossed_origin: bool,
+) -> &'static str {
+    if crossed_site {
+        return "cross-site";
+    }
+    let base = sec_fetch_site(initiator, target);
+    if crossed_origin && base == "same-origin" {
+        "same-site"
+    } else {
+        base
+    }
+}
+
+/// `Sec-Fetch-Site` across an explicit redirect URL chain (`redirects` are the
+/// prior URLs in the chain before `target`), per W3C Fetch Metadata §2.1.
+/// Downgrades `"same-origin"` → `"same-site"` on cross-origin same-site bounces
+/// (`a.example.com` → `b.example.com` → `a.example.com`) and → `"cross-site"`
+/// whenever any hop leaves the target's schemeful site.
+pub fn sec_fetch_site_for_chain(
+    initiator: Option<&Url>,
+    redirects: &[Url],
+    target: &Url,
+) -> &'static str {
+    let crossed_site = redirects.iter().any(|u| !is_same_site(u, target));
+    let crossed_origin = redirects.iter().any(|u| u.origin() != target.origin());
+    sec_fetch_site_with_chain_flags(initiator, target, crossed_site, crossed_origin)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,6 +355,40 @@ mod tests {
     #[test]
     fn no_initiator_is_none() {
         assert_eq!(sec_fetch_site(None, &u("https://taobao.com/")), "none");
+    }
+
+    #[test]
+    fn sec_fetch_site_for_chain_downgrades_same_site_and_cross_site_bounces() {
+        let a_init = u("https://a.example.com/start");
+        let b_mid = u("https://b.example.com/bounce");
+        let a_end = u("https://a.example.com/end");
+        let evil = u("https://evil.test/bounce");
+
+        // Same-origin -> same-site -> same-origin bounce must downgrade to "same-site".
+        assert_eq!(
+            sec_fetch_site_for_chain(Some(&a_init), &[a_init.clone(), b_mid.clone()], &a_end),
+            "same-site"
+        );
+        // Any cross-site hop downgrades to "cross-site" even if landing back on origin A.
+        assert_eq!(
+            sec_fetch_site_for_chain(Some(&a_init), &[a_init.clone(), evil.clone()], &a_end),
+            "cross-site"
+        );
+        // Pure same-origin redirect stays "same-origin".
+        assert_eq!(
+            sec_fetch_site_for_chain(Some(&a_init), std::slice::from_ref(&a_init), &a_end),
+            "same-origin"
+        );
+        // Address-bar navigation (None initiator) stays "none" on same-site hop,
+        // downgrades to "cross-site" on cross-site hop.
+        assert_eq!(
+            sec_fetch_site_for_chain(None, &[a_init.clone(), b_mid], &a_end),
+            "none"
+        );
+        assert_eq!(
+            sec_fetch_site_for_chain(None, &[a_init, evil], &a_end),
+            "cross-site"
+        );
     }
 
     #[test]

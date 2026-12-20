@@ -16,8 +16,8 @@ use crate::webidl::dom::dom_shims_core::install_hidden_val;
 use crate::webidl::finalize::finalize_window::make_native_fn;
 
 crate::webidl::core::v8_util::ext_refs!(=>
-    cb_get_elements_by_class_name, cb_parser_script_hidden, cb_parser_visible_ids,
-    cb_dialog_escape_close, cb_tab_navigate, cb_platform_from_ua, cb_uadata_platform_from_ua,
+    cb_get_elements_by_class_name, cb_dialog_escape_close, cb_platform_from_ua,
+    cb_uadata_platform_from_ua,
     cb_chrome_major_from_ua, cb_brand_list, cb_nearest_build, cb_create_object_url,
     cb_revoke_object_url,
 );
@@ -44,63 +44,13 @@ fn del_prop(
 use crate::webidl::fetch::blob_form::call_method;
 
 use crate::webidl::core::v8_util::{
-    as_fn, as_map, as_obj, prop_arr, prop_bool, prop_fn, prop_i32, prop_obj, prop_str, prop_to_str,
-    prop_u32, set_prop_str, webidl_cb,
+    as_fn, as_obj, prop_arr, prop_bool, prop_fn, prop_obj, prop_str, prop_u32, set_prop_str,
+    webidl_cb,
 };
-use crate::webidl::fetch::blob_form::call_global;
-
-#[inline]
-fn js_parse_int_10(s: &str) -> Option<i64> {
-    let s = s.trim_start();
-    let bytes = s.as_bytes();
-    if bytes.is_empty() {
-        return None;
-    }
-    let mut idx = 0;
-    let neg = if bytes[0] == b'-' {
-        idx = 1;
-        true
-    } else if bytes[0] == b'+' {
-        idx = 1;
-        false
-    } else {
-        false
-    };
-    let start = idx;
-    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
-        idx += 1;
-    }
-    if idx == start {
-        return None;
-    }
-    let mut val: i64 = 0;
-    for &b in &bytes[start..idx] {
-        val = val.saturating_mul(10).saturating_add((b - b'0') as i64);
-    }
-    Some(if neg { -val } else { val })
-}
 
 // ============================================================================
 // 1. dom_query.js
 // ============================================================================
-
-fn map_lookup_idx(
-    scope: &mut v8::PinScope<'_, '_>,
-    map_val: Local<'_, v8::Value>,
-    key: Local<'_, v8::Value>,
-) -> Option<f64> {
-    let v = if let Some(m) = as_map(map_val) {
-        m.get(scope, key)?
-    } else {
-        let obj = as_obj(map_val)?;
-        call_method(scope, obj, "get", &[key])?
-    };
-    if v.is_undefined() {
-        None
-    } else {
-        v.number_value(scope)
-    }
-}
 
 webidl_cb!(fn cb_get_elements_by_class_name(scope, global, args, mut rv) -> Option<()> {
     let root_val = args.get(0);
@@ -118,78 +68,6 @@ webidl_cb!(fn cb_get_elements_by_class_name(scope, global, args, mut rv) -> Opti
     }
 });
 
-webidl_cb!(fn cb_parser_script_hidden(scope, global, args, mut rv) {
-    let Some(ceil_v) = get_prop(scope, global, "__parserScriptCeiling") else {
-        rv.set_bool(false);
-        return;
-    };
-    if ceil_v.is_null_or_undefined() {
-        rv.set_bool(false);
-        return;
-    }
-    let ceil = ceil_v.number_value(scope).unwrap_or(-1.0);
-    if ceil < 0.0 {
-        rv.set_bool(false);
-        return;
-    }
-    let Some(map_v) = get_prop(scope, global, "__parserScriptIdx") else {
-        rv.set_bool(false);
-        return;
-    };
-    if !map_v.boolean_value(scope) {
-        rv.set_bool(false);
-        return;
-    }
-    let hidden = map_lookup_idx(scope, map_v, args.get(0)).is_some_and(|idx| idx > ceil);
-    rv.set_bool(hidden);
-});
-
-webidl_cb!(fn cb_parser_visible_ids(scope, global, args, mut rv) {
-    let ids_val = args.get(0);
-    let ceil_v = get_prop(scope, global, "__parserScriptCeiling");
-    let map_v = get_prop(scope, global, "__parserScriptIdx");
-    let Some(ceil_v) = ceil_v else {
-        rv.set(ids_val);
-        return;
-    };
-    if ceil_v.is_null_or_undefined() {
-        rv.set(ids_val);
-        return;
-    }
-    let ceil = ceil_v.number_value(scope).unwrap_or(-1.0);
-    let Some(map_v) = map_v else {
-        rv.set(ids_val);
-        return;
-    };
-    if ceil < 0.0 || !map_v.boolean_value(scope) {
-        rv.set(ids_val);
-        return;
-    }
-    let Some(ids_obj) = as_obj(ids_val) else {
-        rv.set(ids_val);
-        return;
-    };
-    let len = prop_u32(scope, ids_obj, "length").unwrap_or(0);
-    let mut out: Vec<Local<'_, v8::Value>> = Vec::with_capacity((len as usize).min(4_096));
-    for i in 0..len {
-        if (i & 1023) == 1023 && scope.is_execution_terminating() {
-            break;
-        }
-        let Some(id_v) = ids_obj.get_index(scope, i) else {
-            continue;
-        };
-        let visible = match map_lookup_idx(scope, map_v, id_v) {
-            None => true,
-            Some(idx) => idx <= ceil,
-        };
-        if visible {
-            out.push(id_v);
-        }
-    }
-    let arr = v8::Array::new_with_elements(scope, &out);
-    rv.set(arr.into());
-});
-
 pub fn install_dom_query(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     if let Some(f1) = make_native_fn(
         scope,
@@ -200,16 +78,6 @@ pub fn install_dom_query(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
     ) {
         install_hidden_val(scope, global, "_getElementsByClassName", f1.into());
     }
-    if let Some(f2) = make_native_fn(
-        scope,
-        cb_parser_script_hidden,
-        "_parserScriptHidden",
-        1,
-        None,
-    ) {
-        install_hidden_val(scope, global, "_parserScriptHidden", f2.into());
-    }
-    def_hidden_fn(scope, global, "_parserVisibleIds", 1, cb_parser_visible_ids);
 }
 
 // ============================================================================
@@ -286,155 +154,6 @@ webidl_cb!(fn cb_dialog_escape_close(scope, global, _, mut rv) {
     rv.set_bool(true);
 });
 
-fn is_element_hidden(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    el: Local<'_, v8::Object>,
-) -> bool {
-    let mut cur = Some(el);
-    let mut steps = 0usize;
-    while let Some(n) = cur {
-        if steps >= 16_384 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
-            break;
-        }
-        steps += 1;
-        let nt = prop_i32(scope, n, "nodeType").unwrap_or(0);
-        if nt != 1 {
-            break;
-        }
-        if let Some(cs_v) = call_global(scope, global, "getComputedStyle", &[n.into()]) {
-            if let Some(cs) = as_obj(cs_v) {
-                let disp = prop_to_str(scope, cs, "display").unwrap_or_default();
-                let vis = prop_to_str(scope, cs, "visibility").unwrap_or_default();
-                if disp == "none" || vis == "hidden" {
-                    return true;
-                }
-            }
-        }
-        cur = prop_obj(scope, n, "parentElement");
-    }
-    false
-}
-
-webidl_cb!(fn cb_tab_navigate(scope, global, args, mut rv) {
-    let shift = args.get(0).boolean_value(scope);
-
-    let Some(doc_v) = get_prop(scope, global, "document") else {
-        rv.set_bool(false);
-        return;
-    };
-    let Some(doc) = as_obj(doc_v) else {
-        rv.set_bool(false);
-        return;
-    };
-    let sel = v8_str(
-        scope,
-        "a[href], area[href], button, input, select, textarea, iframe, [tabindex]",
-    );
-    let nodes_val = {
-        v8::tc_scope!(let tc, scope);
-        let r = call_method(tc, doc, "querySelectorAll", &[sel.into()]);
-        if tc.has_caught() {
-            tc.reset();
-            None
-        } else {
-            r
-        }
-    };
-    let Some(nodes_val) = nodes_val else {
-        rv.set_bool(false);
-        return;
-    };
-    let Some(nodes) = as_obj(nodes_val) else {
-        rv.set_bool(false);
-        return;
-    };
-    let len = prop_u32(scope, nodes, "length").unwrap_or(0);
-
-    let mut positives: Vec<(i64, u32, Local<'_, v8::Object>)> = Vec::new();
-    let mut naturals: Vec<Local<'_, v8::Object>> = Vec::new();
-    let ti_k = v8_str(scope, "tabindex");
-
-    for i in 0..len {
-        let Some(el_v) = nodes.get_index(scope, i) else {
-            continue;
-        };
-        let Some(el) = as_obj(el_v) else {
-            continue;
-        };
-        if call_global(scope, global, "_isFormControlDisabled", &[el.into()])
-            .is_some_and(|v| v.boolean_value(scope))
-        {
-            continue;
-        }
-        let tag = prop_to_str(scope, el, "tagName").unwrap_or_default();
-        if tag == "INPUT" {
-            let ty = get_prop(scope, el, "type")
-                .filter(|v| v.boolean_value(scope))
-                .and_then(|v| v.to_string(scope))
-                .map(|s| s.to_rust_string_lossy(scope).to_ascii_lowercase())
-                .unwrap_or_default();
-            if ty == "hidden" {
-                continue;
-            }
-        }
-        let mut ti: Option<i64> = None;
-        if let Some(raw) = call_method(scope, el, "getAttribute", &[ti_k.into()]) {
-            if !raw.is_null_or_undefined() {
-                if let Some(raw_s) = raw.to_string(scope) {
-                    ti = js_parse_int_10(&raw_s.to_rust_string_lossy(scope));
-                }
-            }
-        }
-        if ti == Some(-1) {
-            continue;
-        }
-        if is_element_hidden(scope, global, el) {
-            continue;
-        }
-        if matches!(ti, Some(t) if t > 0) {
-            positives.push((ti.unwrap(), i, el));
-        } else {
-            naturals.push(el);
-        }
-    }
-    positives.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-    let mut order: Vec<Local<'_, v8::Object>> =
-        Vec::with_capacity(positives.len() + naturals.len());
-    for (_, _, el) in positives {
-        order.push(el);
-    }
-    order.extend(naturals);
-    if order.is_empty() {
-        rv.set_bool(false);
-        return;
-    }
-    let cur = crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:focused");
-    let mut idx: isize = -1;
-    if let Some(cur_v) = cur {
-        for (i, el) in order.iter().enumerate() {
-            if el.strict_equals(cur_v) {
-                idx = i as isize;
-                break;
-            }
-        }
-    }
-    let n = order.len();
-    let next = if idx == -1 {
-        if shift {
-            n - 1
-        } else {
-            0
-        }
-    } else if shift {
-        ((idx as usize) + n - 1) % n
-    } else {
-        ((idx as usize) + 1) % n
-    };
-    let _ = call_method(scope, order[next], "focus", &[]);
-    rv.set_bool(true);
-});
-
 pub fn install_interaction_handlers(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     priv_set_fn(
         scope,
@@ -443,14 +162,6 @@ pub fn install_interaction_handlers(scope: &mut v8::PinScope<'_, '_>, global: Lo
         "dialogEscapeClose",
         0,
         cb_dialog_escape_close,
-    );
-    priv_set_fn(
-        scope,
-        global,
-        b"diting#g:tabNavigate",
-        "tabNavigate",
-        1,
-        cb_tab_navigate,
     );
 }
 

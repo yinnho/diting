@@ -90,109 +90,25 @@ fn push_sep(out: &mut Vec<Piece>, sep: char) {
     }
 }
 
-fn normalize_newlines(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\r' {
-            if chars.peek() == Some(&'\n') {
-                chars.next();
-            }
-            out.push('\n');
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-fn collapse_inline_spaces_only(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut pending = false;
-    for c in s.chars() {
-        if matches!(c, ' ' | '\t' | '\x0c') {
-            pending = true;
-        } else {
-            if pending {
-                out.push(' ');
-                pending = false;
-            }
-            out.push(c);
-        }
-    }
-    if pending {
-        out.push(' ');
-    }
-    out
-}
+use diting_webidl::webidl::{
+    collapse_html_spaces as collapse_space, collapse_inline_spaces_only, is_block_tag as block_tag,
+    is_pre_tag, it_apply_transform, it_normalize_newlines as normalize_newlines,
+};
 
 fn apply_ws_flags(st: &mut ItState, tag: &str, ws: &str) {
     if !ws.is_empty() {
         st.preserve_newlines = matches!(ws, "pre" | "pre-wrap" | "pre-line" | "break-spaces");
         st.preserve_spaces = matches!(ws, "pre" | "pre-wrap" | "break-spaces");
-    } else if matches!(tag, "pre" | "textarea" | "listing") {
+    } else if is_pre_tag(tag) {
         st.preserve_newlines = true;
         st.preserve_spaces = true;
     }
 }
 
-fn collapse_space(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut pending = false;
-    for c in s.chars() {
-        if matches!(c, ' ' | '\t' | '\r' | '\n' | '\x0c') {
-            pending = true;
-        } else {
-            if pending {
-                out.push(' ');
-                pending = false;
-            }
-            out.push(c);
-        }
-    }
-    if pending {
-        out.push(' ');
-    }
-    out
-}
-
-fn word_joiner(c: char) -> bool {
-    if c.is_ascii_digit() || matches!(c, '_' | '\'' | '\u{2019}' | ':' | '\u{00b7}') {
-        return true;
-    }
-    let cp = c as u32;
-    if (0x3040..=0x30ff).contains(&cp)
-        || (0x31f0..=0x31ff).contains(&cp)
-        || (0x3400..=0x4dbf).contains(&cp)
-        || (0x4e00..=0x9fff).contains(&cp)
-        || (0xf900..=0xfaff).contains(&cp)
-        || (0x20000..=0x2a6df).contains(&cp)
-    {
-        return false;
-    }
-    c.is_alphanumeric()
-}
-
-fn capitalize(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut joins = false;
-    for c in s.chars() {
-        if !joins && c.is_lowercase() {
-            out.extend(c.to_uppercase());
-        } else {
-            out.push(c);
-        }
-        joins = word_joiner(c);
-    }
-    out
-}
-
 fn apply_transform(s: &str, tt: Option<&str>) -> String {
     match tt {
-        Some("uppercase") => s.chars().flat_map(char::to_uppercase).collect(),
-        Some("lowercase") => s.chars().flat_map(char::to_lowercase).collect(),
-        Some("capitalize") => capitalize(s),
-        _ => s.to_string(),
+        Some(mode) => it_apply_transform(s, mode),
+        None => s.to_string(),
     }
 }
 
@@ -212,8 +128,6 @@ fn block_display(display: &str) -> bool {
             | "table-caption"
     )
 }
-
-use diting_webidl::webidl::is_block_tag as block_tag;
 
 fn norm_decl(v: &str) -> String {
     v.trim()

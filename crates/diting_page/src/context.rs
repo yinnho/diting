@@ -151,10 +151,20 @@ impl BrowserContext {
     ) -> Self {
         let cookie_jar = cookie_jar.unwrap_or_else(|| Arc::new(CookieJar::new()));
 
-        // Restore cookies from disk if storage_dir is configured
+        // Restore cookies from disk if storage_dir is configured.
+        // Canonical name is `cookie-store.json` (shared with diting-browser);
+        // fall back to legacy `cookies.json` if only the old file exists.
         if let Some(ref dir) = storage_dir {
-            let cookie_path = dir.join("cookies.json");
-            if cookie_path.exists() {
+            let canonical = dir.join(diting_env::env_knobs::COOKIE_STORE_FILENAME);
+            let legacy = dir.join(diting_env::env_knobs::LEGACY_COOKIES_FILENAME);
+            let cookie_path = if canonical.exists() {
+                Some(canonical)
+            } else if legacy.exists() {
+                Some(legacy)
+            } else {
+                None
+            };
+            if let Some(cookie_path) = cookie_path {
                 match cookie_jar.load_from_file(&cookie_path) {
                     Ok(n) if n > 0 => {
                         tracing::info!("Loaded {} cookies from {}", n, cookie_path.display());

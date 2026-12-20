@@ -7,12 +7,23 @@
 //! and the product re-exports them from `config` so call sites are
 //! unchanged.
 
+/// Unified boolean env-var parser used across `DITING_*` feature flags:
+/// `"1"|"true"|"yes"|"on"` → `true`, `"0"|"false"|"no"|"off"` → `false`,
+/// unset/empty/unrecognized → `default`.
+pub fn parse_env_bool(raw: Option<&str>, default: bool) -> bool {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "true" | "yes" | "on") => true,
+        Some("0" | "false" | "no" | "off") => false,
+        _ => default,
+    }
+}
+
 /// Chrome emulation on the wire (TLS/H2 handshake + default headers),
 /// default on. `DITING_STEALTH=0` is the diagnostic backdoor: the same
 /// transport with BoringSSL's stock handshake, for telling a site's
 /// fingerprint gate apart from everything else.
 pub fn stealth_enabled() -> bool {
-    !matches!(std::env::var("DITING_STEALTH").ok().as_deref(), Some("0"))
+    parse_env_bool(std::env::var("DITING_STEALTH").ok().as_deref(), true)
 }
 
 /// Default local SOCKS5 stunnel (`aginx-proxy`) probed when `DITING_PROXY` is
@@ -338,7 +349,7 @@ pub static EPHEMERAL_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// restores the old retain-across-commands posture: the emergency revert,
 /// and the A/B baseline for the N-session soak.
 pub fn layout_release() -> bool {
-    !std::env::var("DITING_LAYOUT_RELEASE").is_ok_and(|v| v.trim() == "0")
+    parse_env_bool(std::env::var("DITING_LAYOUT_RELEASE").ok().as_deref(), true)
 }
 
 /// When set, no credential-bearing state touches the disk: the shared
@@ -348,15 +359,79 @@ pub fn layout_release() -> bool {
 /// session that flows through it also lands in that file, which is not a
 /// trade every deployment wants to make).
 pub fn ephemeral() -> bool {
-    matches!(
-        std::env::var("DITING_EPHEMERAL")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("1") | Some("true") | Some("yes") | Some("on")
-    )
+    parse_env_bool(std::env::var("DITING_EPHEMERAL").ok().as_deref(), false)
+}
+
+/// Canonical on-disk shared cookie store filename (`cookie-store.json`).
+pub const COOKIE_STORE_FILENAME: &str = "cookie-store.json";
+/// Legacy cookie store filename (`cookies.json`) kept as a read-only fallback
+/// when migrating older `BrowserContext` storage directories.
+pub const LEGACY_COOKIES_FILENAME: &str = "cookies.json";
+
+/// Canonical directory for the shared cookie store: `DITING_COOKIE_STORE_DIR`
+/// wins over `DITING_STORAGE_DIR` (and platform `app_data_dir()`), falling back
+/// to `.` only when no platform anchor exists.
+pub fn cookie_store_dir() -> std::path::PathBuf {
+    std::env::var("DITING_COOKIE_STORE_DIR")
+        .ok()
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(storage_data_dir)
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+/// Canonical path to the shared on-disk cookie store (`cookie-store.json`).
+pub fn cookie_store_path() -> std::path::PathBuf {
+    cookie_store_dir().join(COOKIE_STORE_FILENAME)
+}
+
+/// Explicit download root configured via `DITING_DOWNLOAD_DIR` (non-empty).
+pub fn download_dir_override() -> Option<std::path::PathBuf> {
+    std::env::var("DITING_DOWNLOAD_DIR")
+        .ok()
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+/// Default per-page navigation deadline (ms) for interactive/session pages.
+pub const DEFAULT_PAGE_NAV_TIMEOUT_MS: u64 = 30_000;
+/// Default navigation ceiling (ms) for stateless `/fetch` routes.
+pub const DEFAULT_FETCH_NAV_TIMEOUT_MS: u64 = 60_000;
+
+/// Parse an explicit `DITING_NAV_TIMEOUT_MS` override (trimmed, > 0).
+pub fn parse_nav_timeout_ms(raw: Option<&str>) -> Option<u64> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+}
+
+/// Explicit `DITING_NAV_TIMEOUT_MS` override from the environment, if valid.
+pub fn nav_timeout_ms_override() -> Option<u64> {
+    parse_nav_timeout_ms(std::env::var("DITING_NAV_TIMEOUT_MS").ok().as_deref())
+}
+
+/// Resolved navigation timeout in milliseconds (`DITING_NAV_TIMEOUT_MS` when
+/// valid, otherwise `default_ms`).
+pub fn nav_timeout_ms(default_ms: u64) -> u64 {
+    nav_timeout_ms_override().unwrap_or(default_ms)
+}
+
+/// Maximum concurrent stateless V8 page executions (`DITING_MAX_PAGES`,
+/// default `max(4, 2 × logical CPUs)`).
+pub fn max_stateless_pages() -> usize {
+    std::env::var("DITING_MAX_PAGES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get() * 2)
+                .unwrap_or(8)
+                .max(4)
+        })
 }
 
 /// Explicit per-instance data directory override from `DITING_STORAGE_DIR` or
@@ -395,6 +470,36 @@ pub fn accept_language_pinned() -> bool {
     std::env::var_os("DITING_ACCEPT_LANGUAGE").is_some()
 }
 
+/// Default non-CDP response-body retention caps shared by `diting_js` and `diting_page`.
+pub const NON_CDP_NETWORK_BODY_ENTRY_LIMIT: usize = 96;
+pub const NON_CDP_NETWORK_BODY_BYTE_LIMIT: usize = 1024 * 1024;
+pub const NON_CDP_NETWORK_BODY_TOTAL_BYTE_LIMIT: usize = 2 * 1024 * 1024;
+
+/// Effective `(max_entries, max_single_bytes, max_total_bytes)` response-body
+/// buffer limits: applies the full CDP caps when `cdp_enabled` or when the
+/// corresponding `DITING_NETWORK_BODY_BUFFER_*` env override is set, otherwise
+/// the tighter non-CDP caps.
+pub fn effective_network_body_limits(cdp_enabled: bool) -> (usize, usize, usize) {
+    let entries = if cdp_enabled || std::env::var_os("DITING_NETWORK_BODY_BUFFER_ENTRIES").is_some()
+    {
+        network_body_entry_limit()
+    } else {
+        NON_CDP_NETWORK_BODY_ENTRY_LIMIT
+    };
+    let max_bytes = if cdp_enabled || std::env::var_os("DITING_NETWORK_BODY_BUFFER_BYTES").is_some()
+    {
+        network_body_byte_limit()
+    } else {
+        NON_CDP_NETWORK_BODY_BYTE_LIMIT
+    };
+    let max_total =
+        if cdp_enabled || std::env::var_os("DITING_NETWORK_BODY_BUFFER_TOTAL_BYTES").is_some() {
+            network_body_total_byte_limit()
+        } else {
+            NON_CDP_NETWORK_BODY_TOTAL_BYTE_LIMIT
+        };
+    (entries, max_bytes, max_total)
+}
 /// Maximum number of retained CDP/HAR network response bodies per page.
 pub fn network_body_entry_limit() -> usize {
     std::env::var("DITING_NETWORK_BODY_BUFFER_ENTRIES")
@@ -470,9 +575,7 @@ pub fn background_after_secs() -> u64 {
 }
 
 pub fn realm_shrink() -> bool {
-    std::env::var("DITING_REALM_SHRINK")
-        .map(|v| v != "0")
-        .unwrap_or(true)
+    parse_env_bool(std::env::var("DITING_REALM_SHRINK").ok().as_deref(), true)
 }
 
 /// `DITING_CONTEXTS_PER_ISOLATE` (default `4`, clamped `1..=32`): maximum
@@ -492,9 +595,10 @@ pub fn contexts_per_isolate() -> usize {
 /// two points (post snapshot restore, post realm init) so the per-isolate
 /// memory cost can be decomposed (#276 memory work). Off by default.
 pub fn realm_heap_stats() -> bool {
-    std::env::var("DITING_REALM_HEAP_STATS")
-        .map(|v| v != "0" && !v.is_empty())
-        .unwrap_or(false)
+    parse_env_bool(
+        std::env::var("DITING_REALM_HEAP_STATS").ok().as_deref(),
+        false,
+    )
 }
 
 /// `DITING_REALM_TIMING`: log one structured line per realm construction
@@ -505,9 +609,7 @@ pub fn realm_heap_stats() -> bool {
 /// that decide what lazy/context-reuse work is worth. Off by default;
 /// the clocks are a handful of `Instant::now()` calls either way.
 pub fn realm_timing() -> bool {
-    std::env::var("DITING_REALM_TIMING")
-        .map(|v| v != "0" && !v.is_empty())
-        .unwrap_or(false)
+    parse_env_bool(std::env::var("DITING_REALM_TIMING").ok().as_deref(), false)
 }
 
 /// `DITING_NAV_TIMING`: log one structured line per document navigation
@@ -515,9 +617,7 @@ pub fn realm_timing() -> bool {
 /// collect, realm build, script execution, network-idle wait). Off by
 /// default.
 pub fn nav_timing() -> bool {
-    std::env::var("DITING_NAV_TIMING")
-        .map(|v| v != "0" && !v.is_empty())
-        .unwrap_or(false)
+    parse_env_bool(std::env::var("DITING_NAV_TIMING").ok().as_deref(), false)
 }
 
 #[cfg(test)]
@@ -781,5 +881,24 @@ mod tests {
                 "{bad:?} should fall back to default background_after_secs"
             );
         }
+    }
+
+    #[test]
+    fn wave_c3_unified_env_knobs_bool_timeout_and_cookie_precedence() {
+        assert!(super::parse_env_bool(Some("1"), false));
+        assert!(super::parse_env_bool(Some(" TRUE "), false));
+        assert!(super::parse_env_bool(Some("yes"), false));
+        assert!(super::parse_env_bool(Some("on"), false));
+        assert!(!super::parse_env_bool(Some("0"), true));
+        assert!(!super::parse_env_bool(Some("False"), true));
+        assert!(!super::parse_env_bool(Some("no"), true));
+        assert!(!super::parse_env_bool(Some("off"), true));
+        assert!(super::parse_env_bool(Some(""), true));
+        assert!(!super::parse_env_bool(None, false));
+
+        assert_eq!(super::parse_nav_timeout_ms(Some(" 45000 ")), Some(45_000));
+        assert_eq!(super::parse_nav_timeout_ms(Some("0")), None);
+        assert_eq!(super::parse_nav_timeout_ms(Some("abc")), None);
+        assert_eq!(super::parse_nav_timeout_ms(None), None);
     }
 }

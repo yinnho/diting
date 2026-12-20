@@ -7,9 +7,8 @@
 //! reverse-registration bridges.
 
 use super::reflect_elem_specs::{find_elem_spec, ELEM_REFLECT_SPECS};
-use crate::webidl::core::v8_helpers::priv_set_fn;
 use crate::webidl::core::v8_util::{as_obj, as_str, istr, webidl_cb};
-use crate::webidl::finalize::finalize_core::{obj_helpers, ObjHelpers};
+use crate::webidl::finalize::finalize_core::ObjHelpers;
 use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn};
 use v8::{Local, Name, PropertyAttribute};
 
@@ -179,21 +178,8 @@ fn dom_read_tag(scope: &v8::PinScope<'_, '_>, nid: u32) -> Option<String> {
 }
 
 crate::webidl::core::v8_util::ext_refs!(=>
-    cb_reflect_get, cb_reflect_set, cb_reflect_install_one, cb_elem_reflect_get,
-    cb_elem_reflect_set,
+    cb_reflect_get, cb_reflect_set, cb_elem_reflect_get, cb_elem_reflect_set,
 );
-
-/// Install `globalThis.__diting_reflect_one` ahead of `platform_bundle.js`.
-pub fn install_reflect_fn(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    priv_set_fn(
-        scope,
-        global,
-        b"diting#g:reflect_one",
-        "reflect_one",
-        3,
-        cb_reflect_install_one,
-    );
-}
 
 fn throw_type_error(scope: &mut v8::PinScope<'_, '_>, msg: &str) {
     let m = v8::String::new(scope, msg).unwrap();
@@ -722,42 +708,3 @@ pub(crate) fn install_elem_reflector(
     define_accessor(scope, h, proto, mk, Some(g), Some(s), true, true);
     true
 }
-
-webidl_cb!(fn cb_reflect_install_one(scope, args, mut rv) {
-    macro_rules! fail {
-        () => {{
-            rv.set_bool(false);
-            return;
-        }};
-    }
-    let Some(proto) = as_obj(args.get(0)) else {
-        fail!();
-    };
-    let member = args.get(1).to_rust_string_lossy(scope);
-    let iface = args.get(2).to_rust_string_lossy(scope);
-    if std::env::var("DITING_REFLECT_OFF").is_ok() {
-        fail!();
-    }
-    let Some(idx) = crate::webapi::reflect_gen::SPECS
-        .iter()
-        .position(|s| s.iface == iface && s.member == member)
-    else {
-        fail!();
-    };
-    let data: Local<v8::Value> = v8::Integer::new(scope, idx as i32).into();
-    let gname = format!("get {member}");
-    let sname = format!("set {member}");
-    let Some(g) = make_native_fn(scope, cb_reflect_get, &gname, 0, Some(data)) else {
-        fail!();
-    };
-    let Some(s) = make_native_fn(scope, cb_reflect_set, &sname, 1, Some(data)) else {
-        fail!();
-    };
-    let global = scope.get_current_context().global(scope);
-    let Some(h) = obj_helpers(scope, global) else {
-        fail!();
-    };
-    let mk: Local<Name> = v8::String::new(scope, &member).unwrap().into();
-    define_accessor(scope, &h, proto, mk, Some(g), Some(s), true, true);
-    rv.set_bool(true);
-});

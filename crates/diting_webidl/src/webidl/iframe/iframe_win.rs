@@ -20,6 +20,7 @@ use v8::{Local, PropertyAttribute};
 const PRIV_FRAME_ON: &[u8] = b"diting#frameOn";
 const PRIV_IFRAME_NAME: &[u8] = b"diting#iframeName";
 const PRIV_IFRAME_LOC: &[u8] = b"diting#iframeLoc";
+pub(crate) const PRIV_TIMER_REALM_WIN: &[u8] = b"diting#timerRealmWin";
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_iframe_win_ctor, cb_iframe_win_vp, cb_iframe_win_eval, cb_iframe_win_function,
@@ -183,14 +184,6 @@ webidl_cb!(fn cb_iframe_win_function(scope, global, args, mut rv) -> Option<()> 
         fn_args.push(args.get(i as i32));
     }
     if let Some(res) = super::iframe_context::construct_function_in_child(scope, global, w, &fn_args) {
-        if let Some(fn_obj) = as_obj(res) {
-            crate::webidl::html::htmlelem_core::def_own_hidden(
-                scope,
-                fn_obj,
-                "__diting_realmGlobal",
-                w.into(),
-            );
-        }
         rv.set(res);
     }
 });
@@ -609,6 +602,7 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
                     || ks.starts_with('_')
                     || ks.contains("diting")
                     || ks.contains("Diting")
+                    || crate::webidl::finalize::finalize_sweeps::is_ecmascript_intrinsic_global(&ks)
                 {
                     continue;
                 }
@@ -770,8 +764,10 @@ fn wrap_iframe_timer_cb<'s>(
         cfg.set_index(scope, 0, k2.into());
         cfg.set_index(scope, 1, win.into());
         cfg.set_index(scope, 2, code_v);
-        return make_native_fn(scope, cb_post_msg_microtask, "", 0, Some(cfg.into()))
-            .map(Into::into);
+        return make_native_fn(scope, cb_post_msg_microtask, "", 0, Some(cfg.into())).map(|f| {
+            priv_set(scope, f.into(), PRIV_TIMER_REALM_WIN, win.into());
+            f.into()
+        });
     }
     let cfg = v8::Array::new(scope, 3);
     let k1 = v8::Integer::new(scope, 1);
@@ -781,18 +777,7 @@ fn wrap_iframe_timer_cb<'s>(
     Some(
         make_native_fn(scope, cb_post_msg_microtask, "", 0, Some(cfg.into()))
             .map(|f| {
-                if let Some(cbo) = as_obj(cb) {
-                    if let Some(rg) =
-                        get_prop(scope, cbo, "__diting_realmGlobal").filter(|v| v.is_object())
-                    {
-                        crate::webidl::html::htmlelem_core::def_own_hidden(
-                            scope,
-                            f.into(),
-                            "__diting_realmGlobal",
-                            rg,
-                        );
-                    }
-                }
+                priv_set(scope, f.into(), PRIV_TIMER_REALM_WIN, win.into());
                 f.into()
             })
             .unwrap_or(cb),

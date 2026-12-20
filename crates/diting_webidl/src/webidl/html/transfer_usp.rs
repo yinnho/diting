@@ -4,7 +4,7 @@
 //! - `data_transfer.js`
 //! - `url_search_params.js`
 
-use crate::webidl::core::v8_helpers::{def_hidden_fn, rv_opt};
+use crate::webidl::core::v8_helpers::rv_opt;
 use v8::{self, Local};
 
 use crate::arena::{get_arena_handle, set_arena_handle, ArenaHandle};
@@ -25,7 +25,7 @@ use std::collections::HashMap;
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_dt_ctor, cb_dt_drop_effect_get, cb_dt_drop_effect_set, cb_dt_effect_allowed_get,
     cb_dt_effect_allowed_set, cb_dt_types_get, cb_dt_files_get, cb_dt_items_get,
-    cb_dt_set_drag_image, cb_hexv, cb_usp_ctor, cb_usp_decode, cb_usp_parse_string,
+    cb_dt_set_drag_image, cb_usp_ctor, cb_usp_decode, cb_usp_parse_string,
     cb_usp_set_from_string, cb_usp_notify, cb_usp_append, cb_usp_get, cb_usp_get_all,
     cb_usp_set, cb_usp_delete, cb_usp_has, cb_usp_sort, cb_usp_size_get, cb_usp_to_string,
     cb_usp_for_each, cb_usp_entries, cb_usp_keys, cb_usp_values, cb_usp_iter_next,
@@ -271,16 +271,6 @@ fn form_decode_str(s: &str) -> String {
     }
     String::from_utf8_lossy(&out).into_owned()
 }
-
-webidl_cb!(fn cb_hexv(scope, args, mut rv) {
-    let n = args.get(0).number_value(scope).unwrap_or(-1.0);
-    let res = if n.is_finite() && (0.0..=255.0).contains(&n) && n.fract() == 0.0 {
-        hexv_byte(n as u32)
-    } else {
-        -1
-    };
-    rv.set_int32(res);
-});
 
 /// Native Rust backing state for `URLSearchParams` (stored in
 /// `WebidlRealmState::url_search_params`; zero V8 nested `[k,v]` arrays).
@@ -930,8 +920,6 @@ webidl_cb!(fn cb_usp_values(scope, args, mut rv) -> Option<()> {
 });
 
 pub fn install_url_search_params(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    def_hidden_fn(scope, global, "_hexv", 1, cb_hexv);
-
     if prop_bool(scope, global, "URLSearchParams") {
         return;
     }

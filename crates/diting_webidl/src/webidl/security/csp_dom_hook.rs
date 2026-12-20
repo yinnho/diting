@@ -10,7 +10,7 @@
 //! - Adopted/parser `[style]`, `<link rel="stylesheet">`, `<link rel="prefetch">`,
 //!   `<object>`/`<embed>`, and `op_fetch_url_sync` post-redirect enforcement.
 
-use crate::webidl::core::v8_helpers::{priv_set_fn, rv_opt};
+use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
     as_arr, as_fn, as_obj, as_set, cb_noop, idx_fn, idx_map, idx_obj, idx_set, priv_get,
     priv_get_fn, priv_get_obj, priv_set, promise_resolve, prop_arr, prop_bool, prop_fn, prop_i32,
@@ -26,10 +26,10 @@ use crate::webidl::worker::worker_core::call_method;
 use v8::{Local, Name};
 
 use super::fetch_hook::{
-    call_orig_fetch_simple, cb_op_fetch_url_sync_wrap, cb_parse_raw_meta_csp,
-    cb_scan_prefetch_subtree, def_hidden_ro, elem_attr_str, elem_has_attr, elem_tag_lower,
-    is_http_url, mk_rt_fn, nonce_of, op_check_el, parse_json_obj, parse_reporting_endpoints,
-    post_json_report, qsa_objs, resolve_url_str, truthy_str, val_or_empty_str, SimpleFetchReq,
+    call_orig_fetch_simple, cb_op_fetch_url_sync_wrap, cb_scan_prefetch_subtree, def_hidden_ro,
+    elem_attr_str, elem_has_attr, elem_tag_lower, is_http_url, mk_rt_fn, nonce_of, op_check_el,
+    parse_json_obj, parse_reporting_endpoints, post_json_report, qsa_objs, resolve_url_str,
+    truthy_str, val_or_empty_str, SimpleFetchReq,
 };
 
 const PRIV_DOM_HOOK_STATE: &str = "diting:extra_csp_dom_state";
@@ -932,13 +932,11 @@ pub(super) fn install_extra_csp_dom_hooks<'s>(
     state.set_index(scope, IDX_ORIG_SET_ATTR, null_v);
     set_priv(scope, global, PRIV_DOM_HOOK_STATE, state.into());
 
-    priv_set_fn(
+    crate::webidl::core::v8_util::priv_set_bool(
         scope,
         global,
-        b"diting#g:parseRawMetaCsp",
-        "extractRawMetaCsp",
-        1,
-        cb_parse_raw_meta_csp,
+        b"diting#g:cspMetaHookInstalled",
+        true,
     );
 
     if let Some(orig) = prop_fn(scope, global, "_elementSheet")

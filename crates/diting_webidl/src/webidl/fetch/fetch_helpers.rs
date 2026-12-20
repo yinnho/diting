@@ -19,7 +19,7 @@ use crate::webidl::window::tail_dom_canvas::alloc_patch_slot;
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_base64_to_u8, cb_body_to_u8, cb_bytes_to_binary_string, cb_bytes_to_base64,
-    cb_concat_bytes, cb_array_buffer_from_bytes, cb_install_wasm_streaming,
+    cb_array_buffer_from_bytes, cb_install_wasm_streaming,
     cb_wasm_instantiate_streaming, cb_wasm_then_source, cb_wasm_then_ab, cb_data_url_bytes,
     cb_race_abort_signal, cb_race_helper, cb_record_fetch_timing,
 );
@@ -176,31 +176,6 @@ webidl_cb!(fn cb_bytes_to_base64(scope, args, mut rv) {
     let bytes = read_bytes_from_val(scope, args.get(0));
     let b64 = encode_base64(&bytes);
     rv.set(v8_str(scope, &b64).into());
-});
-
-webidl_cb!(fn cb_concat_bytes(scope, args, mut rv) {
-    let Some(arrays) = as_obj(args.get(0)) else {
-        rv.set(vec_to_u8_array(scope, &[]).into());
-        return;
-    };
-    let len = prop_u32(scope, arrays, "length").unwrap_or(0);
-    let mut chunks = Vec::with_capacity((len as usize).min(4_096));
-    let mut total = 0usize;
-    for i in 0..len {
-        if (i & 1023) == 1023 && scope.is_execution_terminating() {
-            break;
-        }
-        if let Some(el) = arrays.get_index(scope, i) {
-            let b = read_bytes_from_val(scope, el);
-            total += b.len();
-            chunks.push(b);
-        }
-    }
-    let mut out = Vec::with_capacity(total);
-    for c in chunks {
-        out.extend_from_slice(&c);
-    }
-    rv.set(vec_to_u8_array(scope, &out).into());
 });
 
 webidl_cb!(fn cb_array_buffer_from_bytes(scope, args, mut rv) {
@@ -765,10 +740,7 @@ pub(crate) fn resolve_fetch_status_text<'s>(
 }
 
 pub fn install_fetch_helpers(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let fv = v8::Boolean::new(scope, false);
     let nv = v8::null(scope);
-    set_prop(scope, global, "__fetchInterceptEnabled", fv.into());
-    set_prop(scope, global, "__fetchInterceptCallback", nv.into());
 
     let wasm_box = v8::Array::new(scope, 1);
     wasm_box.set_index(scope, 0, nv.into());
@@ -786,7 +758,6 @@ pub fn install_fetch_helpers(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
     )
     .unwrap();
     let f_b2b64 = make_native_fn(scope, cb_bytes_to_base64, "_bytesToBase64", 1, None).unwrap();
-    let f_cat = make_native_fn(scope, cb_concat_bytes, "_concatBytes", 1, None).unwrap();
     let f_ab = make_native_fn(
         scope,
         cb_array_buffer_from_bytes,
@@ -819,7 +790,6 @@ pub fn install_fetch_helpers(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
     install_hidden_val(scope, global, "_bodyToUint8Array", f_body.into());
     install_hidden_val(scope, global, "_bytesToBase64", f_b2b64.into());
     install_hidden_val(scope, global, "_bytesToBinaryString", f_b2bs.into());
-    install_hidden_val(scope, global, "_concatBytes", f_cat.into());
     install_hidden_val(scope, global, "_dataUrlBytes", f_data.into());
     install_hidden_val(
         scope,

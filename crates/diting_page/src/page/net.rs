@@ -133,12 +133,6 @@ impl RetainedResponseBody {
     }
 }
 
-use diting_env::env_knobs::{
-    network_body_byte_limit as response_body_byte_limit,
-    network_body_entry_limit as response_body_entry_limit,
-    network_body_total_byte_limit as response_body_total_byte_limit,
-};
-
 /// Maximum retained network events for the current navigation.
 const MAX_NETWORK_EVENTS: usize = 2_048;
 /// Tighter response-body retention caps when CDP `Network.enable` is not
@@ -146,10 +140,6 @@ const MAX_NETWORK_EVENTS: usize = 2_048;
 /// Static bundles (`Stylesheet`/`Script`/`Image`/`Font`) above 64 KiB are
 /// skipped outright, while API/document payloads keep a 1 MiB single / 2 MiB
 /// total budget so large JSON tables and receipts are never dropped silently.
-const NON_CDP_BODY_ENTRY_LIMIT: usize = 96;
-const NON_CDP_BODY_BYTE_LIMIT: usize = 1024 * 1024;
-const NON_CDP_DOC_BODY_BYTE_LIMIT: usize = 1024 * 1024;
-const NON_CDP_BODY_TOTAL_BYTE_LIMIT: usize = 2 * 1024 * 1024;
 const NON_CDP_SUBRESOURCE_BODY_CAP: usize = 64 * 1024;
 const IDLE_NON_CDP_BODY_TOTAL_BYTE_LIMIT: usize = 1024 * 1024;
 
@@ -161,28 +151,9 @@ struct ResponseBodyLimits {
 }
 
 impl ResponseBodyLimits {
-    fn for_page(cdp_enabled: bool, is_document: bool) -> Self {
-        let max_entries =
-            if cdp_enabled || std::env::var_os("DITING_NETWORK_BODY_BUFFER_ENTRIES").is_some() {
-                response_body_entry_limit()
-            } else {
-                NON_CDP_BODY_ENTRY_LIMIT
-            };
-        let max_bytes =
-            if cdp_enabled || std::env::var_os("DITING_NETWORK_BODY_BUFFER_BYTES").is_some() {
-                response_body_byte_limit()
-            } else if is_document {
-                NON_CDP_DOC_BODY_BYTE_LIMIT
-            } else {
-                NON_CDP_BODY_BYTE_LIMIT
-            };
-        let max_total_bytes = if cdp_enabled
-            || std::env::var_os("DITING_NETWORK_BODY_BUFFER_TOTAL_BYTES").is_some()
-        {
-            response_body_total_byte_limit()
-        } else {
-            NON_CDP_BODY_TOTAL_BYTE_LIMIT
-        };
+    fn for_page(cdp_enabled: bool, _is_document: bool) -> Self {
+        let (max_entries, max_bytes, max_total_bytes) =
+            diting_env::env_knobs::effective_network_body_limits(cdp_enabled);
         Self {
             max_entries,
             max_bytes,

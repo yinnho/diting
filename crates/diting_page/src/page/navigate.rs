@@ -249,10 +249,9 @@ impl Page {
     /// way upstream does (structured field over process-wide default).
     pub(super) fn navigation_timeout(&self) -> tokio::time::Duration {
         let ms = self.navigation_timeout_ms.unwrap_or_else(|| {
-            std::env::var("DITING_NAV_TIMEOUT_MS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(30_000)
+            diting_env::env_knobs::nav_timeout_ms(
+                diting_env::env_knobs::DEFAULT_PAGE_NAV_TIMEOUT_MS,
+            )
         });
         tokio::time::Duration::from_millis(ms)
     }

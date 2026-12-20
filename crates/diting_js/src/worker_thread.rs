@@ -40,8 +40,8 @@ use crate::ops::{
     StoredNetworkResponseBody,
 };
 use crate::runtime::{
-    install_worker_heap_guard, snapshot_bytes, v8_flags_before_first_isolate,
-    SerializedDropRuntime, StaleTerminationFlag, ISOLATE_CONSTRUCT_LOCK,
+    install_worker_heap_guard, snapshot_bytes, SerializedDropRuntime, StaleTerminationFlag,
+    ISOLATE_CONSTRUCT_LOCK,
 };
 use crate::worker_fetch::{build_sync_import_fetcher, resolve_top_level_worker_script};
 use crate::worker_telemetry::{WorkerTelemetryInner, WorkerTelemetrySink};
@@ -841,16 +841,7 @@ fn run_dedicated_worker_thread(
                 let _guard = ISOLATE_CONSTRUCT_LOCK
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                v8_flags_before_first_isolate();
-                diting_runtime::snapshot::ensure_script_consts(
-                    crate::snapshot_sources::SNAPSHOT_SRC_ASCII,
-                );
-                diting_webidl::init_runtime();
-                diting_webidl::webidl::register_font_metrics_host(
-                    diting_webidl::webidl::FontMetricsHost {
-                        measure: crate::font_metrics::measure_text_host,
-                    },
-                );
+                crate::runtime::ensure_embedder_initialized();
                 match Vm::from_snapshot(snapshot_bytes()) {
                     Ok(v) => v,
                     Err(_) => {

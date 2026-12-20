@@ -728,7 +728,11 @@ webidl_cb!(pub(super) fn cb_fetch_post_resp(scope, global, args, mut rv) {
         let fin_url = if !fin_redir_url.is_empty() { fin_redir_url } else { url_str.clone() };
         let csp_val = get_header_ci(scope, global, hdrs, "content-security-policy");
         let allow_csp_from = get_header_ci(scope, global, hdrs, "allow-csp-from");
-        let raw_metas = if priv_get_fn(scope, global, b"diting#g:parseRawMetaCsp").is_some() {
+        let raw_metas = if crate::webidl::core::v8_util::priv_get_bool(
+            scope,
+            global,
+            b"diting#g:cspMetaHookInstalled",
+        ) {
             get_prop(scope, parsed, "body")
                 .filter(|v| v.is_string())
                 .map(|v| extract_raw_meta_csp(&v.to_rust_string_lossy(scope)))
@@ -1000,18 +1004,6 @@ pub(in super::super) fn extract_raw_meta_csp(html: &str) -> Vec<String> {
     }
     out
 }
-
-webidl_cb!(pub(in super::super) fn cb_parse_raw_meta_csp(scope, args, mut rv) {
-    let out = v8::Array::new(scope, 0);
-    if args.get(0).is_string() {
-        let html = args.get(0).to_rust_string_lossy(scope);
-        for (idx, item) in extract_raw_meta_csp(&html).iter().enumerate() {
-            let sv = v8_str(scope, item);
-            out.set_index(scope, idx as u32, sv.into());
-        }
-    }
-    rv.set(out.into());
-});
 
 // ============================================================================
 // Sync XHR post-redirect `connect-src` enforcement & `<link rel="prefetch">`

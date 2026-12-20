@@ -33,18 +33,16 @@ use fetch_async::{
     FLAG_INTEGRITY_HAS_ED25519, FLAG_IS_SCRIPT_DEST, FLAG_VERIFY_MANUAL_CORS,
 };
 pub(super) use fetch_async::{
-    cb_op_fetch_url_sync_wrap, cb_parse_raw_meta_csp, cb_scan_prefetch_subtree,
-    extract_raw_meta_csp,
+    cb_op_fetch_url_sync_wrap, cb_scan_prefetch_subtree, extract_raw_meta_csp,
 };
 
 const PRIV_OPS_FETCH_HOOKED: &str = "diting:ops_fetch_sec_hooked";
 
-pub(super) const FETCH_HOOK_REFS: [RawCb; 10] = [
+pub(super) const FETCH_HOOK_REFS: [RawCb; 9] = [
     cb_fetch_sec_wrap,
     cb_op_fetch_url_wrap,
     cb_fetch_post_resp,
     cb_drain_stream_step,
-    cb_parse_raw_meta_csp,
     cb_op_fetch_url_sync_wrap,
     cb_prefetch_blocked_or_err,
     cb_prefetch_fetch_then,
@@ -934,15 +932,6 @@ fn install_ops_fetch_hook<'s>(
     ) {
         set_prop(scope, ops, "op_fetch_url", w.into());
     }
-}
-
-/// No-op hook retained for caller compatibility (`csp_report_d2.rs`): all
-/// fetch/iframe/DOM security hooks are pure native Rust V8 callbacks installed
-/// directly in [`ensure_ops_fetch_hooked`] with zero `v8::Script::compile`.
-pub(crate) fn bake_ops_fetch_hooks(
-    _scope: &mut v8::PinScope<'_, '_>,
-    _global: Local<'_, v8::Object>,
-) {
 }
 
 /// Lazily install the `_OPS.op_fetch_url` security interceptor once per isolate

@@ -783,29 +783,6 @@ fn read_eval_gate_state(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::
     st
 }
 
-/// True when the immediate JS caller is the engine's own `JsRuntime::evaluate` /
-/// CDP `Runtime.evaluate` / `Runtime.callFunctionOn` trampoline (`eval_code.rs`),
-/// so host probes (`settle_quiet`, CDP eval) are not blocked by page CSP while
-/// user `eval`/`Function` calls *inside* evaluated expressions are still gated.
-fn is_engine_eval_trampoline(scope: &mut v8::PinScope<'_, '_>) -> bool {
-    let Some(trace) = v8::StackTrace::current_stack_trace(scope, 1) else {
-        return false;
-    };
-    if trace.get_frame_count() < 1 {
-        return false;
-    }
-    let Some(frame) = trace.get_frame(scope, 0) else {
-        return false;
-    };
-    let Some(name) = frame.get_script_name(scope) else {
-        return false;
-    };
-    matches!(
-        name.to_rust_string_lossy(scope).as_str(),
-        "<eval>" | "<eval-remote>" | "<callFnAsync>" | "<callFnRemote>"
-    )
-}
-
 fn strip_function_ctor_sample_prefix(src: &str) -> &str {
     for prefix in [
         "async function* anonymous",
@@ -1017,41 +994,6 @@ fn evaluate_shared_worker_codegen<'s>(
     allow_as_is()
 }
 
-fn find_active_iframe_eval_ctx<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'s, v8::Object>,
-) -> Option<(
-    Local<'s, v8::Object>,
-    Local<'s, v8::Object>,
-    Local<'s, v8::Object>,
-)> {
-    if priv_get_bool(scope, global, b"diting#g:inWrappedIframeEval")
-        || priv_get_bool(scope, global, b"diting#g:inJsUrlEval")
-    {
-        return None;
-    }
-    let inc = crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global)?;
-    if inc.strict_equals(global.into()) {
-        return None;
-    }
-    let iframe_csp = prop_obj(scope, inc, "__diting_iframeCsp")?;
-    let is_local = prop_bool(scope, iframe_csp, "isLocal");
-    let in_fn_ctor = diting_runtime::vm::is_in_function_ctor(scope);
-    let csp_s = prop_str(scope, iframe_csp, "csp").unwrap_or_default();
-    let csp_ro_s = prop_str(scope, iframe_csp, "cspRo").unwrap_or_default();
-    let has_tt = csp_s
-        .to_ascii_lowercase()
-        .contains("require-trusted-types-for")
-        || csp_ro_s
-            .to_ascii_lowercase()
-            .contains("require-trusted-types-for");
-    if !is_local && !in_fn_ctor && !has_tt {
-        return None;
-    }
-    let doc = prop_obj(scope, inc, "document").unwrap_or(inc);
-    Some((iframe_csp, doc, inc))
-}
-
 fn evaluate_iframe_codegen<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -1217,9 +1159,6 @@ pub(crate) fn evaluate_codegen_from_strings<'s>(
         codegen_allowed: false,
         modified_source: None,
     };
-    if source.is_string() && is_engine_eval_trampoline(scope) {
-        return allow_as_is();
-    }
     let cur_global = scope.get_current_context().global(scope);
     let global = if let Some(child_win) =
         crate::webidl::iframe::iframe_context::win_for_child_global(scope, cur_global)
@@ -1246,17 +1185,6 @@ pub(crate) fn evaluate_codegen_from_strings<'s>(
     } else {
         if let Some(sw_meta) = find_active_shared_worker_meta(scope, cur_global) {
             return evaluate_shared_worker_codegen(scope, sw_meta, source, is_code_like);
-        }
-        if let Some((iframe_csp, doc, win)) = find_active_iframe_eval_ctx(scope, cur_global) {
-            return evaluate_iframe_codegen(
-                scope,
-                cur_global,
-                iframe_csp,
-                doc,
-                win,
-                source,
-                is_code_like,
-            );
         }
         cur_global
     };

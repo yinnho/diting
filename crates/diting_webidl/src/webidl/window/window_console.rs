@@ -23,7 +23,7 @@ use crate::webidl::finalize::finalize_window::make_native_fn;
 pub use super::window_console_scroll::{install_console_face, install_scroll_family};
 
 crate::webidl::core::v8_util::ext_refs!(=>
-    cb_resolve_url, cb_current_url, cb_loc_parts, cb_loc_href_get, cb_loc_href_set,
+    cb_resolve_url, cb_current_url, cb_loc_href_get, cb_loc_href_set,
     cb_loc_part_get, cb_loc_frag_dir_get, cb_loc_to_string, cb_loc_assign, cb_loc_reload,
     cb_loc_replace, cb_global_loc_get, cb_global_loc_set, cb_default_onerror,
     cb_report_uncaught, cb_report_uncaught_error, cb_console_log_level, cb_console_noop,
@@ -193,12 +193,6 @@ webidl_cb!(fn cb_current_url(scope, global, _, mut rv) {
     rv.set(v8_str(scope, &s).into());
 });
 
-webidl_cb!(fn cb_loc_parts(scope, global, args, mut rv) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let u = loc_parts_url(scope, global, slot);
-    rv.set(u);
-});
-
 webidl_cb!(fn cb_loc_href_get(scope, global, _, mut rv) {
     let s = current_url_str(scope, global);
     rv.set(v8_str(scope, &s).into());
@@ -283,7 +277,6 @@ pub fn install_location_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     set_prop(scope, memo, "k", null_v.into());
     set_prop(scope, memo, "u", null_v.into());
     let memo_slot = alloc_patch_slot(scope, global, memo.into());
-    let memo_smi = v8::Integer::new(scope, memo_slot);
 
     let loc = v8::Object::new(scope);
     let g_href = make_native_fn(scope, cb_loc_href_get, "get href", 0, None);
@@ -326,9 +319,6 @@ pub fn install_location_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     def_own_acc(scope, global, "location", g_loc, s_loc);
 
     def_hidden_fn(scope, global, "__currentUrl", 0, cb_current_url);
-    if let Some(f) = make_native_fn(scope, cb_loc_parts, "__locParts", 0, Some(memo_smi.into())) {
-        install_hidden_val(scope, global, "__locParts", f.into());
-    }
     install_hidden_val(scope, global, "_locationObj", loc.into());
     def_hidden_fn(scope, global, "_resolveUrl", 1, cb_resolve_url);
 }

@@ -29,10 +29,6 @@ use diting_runtime::state::OpState;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-// Internal crate-level shim for `bind.rs` macros (`$crate::webidl::bind::*`).
-#[allow(unused_imports)]
-pub(crate) use core::bind;
-
 /// Public WebIDL conversion helpers (tested directly by `tests/webidl_kernel.rs`).
 pub mod convert {
     pub use super::core::convert::*;
@@ -52,7 +48,10 @@ pub use core::install::{install_all, install_segment, patch_missing_segment};
 pub use core::registry::{register_segment, SEG_BUILTIN, SEG_EMBEDDER};
 pub use cssom::computed_style::cs_cache_has_elem_nid;
 pub use cssom::css_rules_parse::split_css_decls;
-pub use dom::inner_text::is_block_tag;
+pub use dom::inner_text::{
+    collapse_html_spaces, collapse_inline_spaces_only, is_block_tag, is_pre_tag, is_skip_tag,
+    it_apply_transform, it_normalize_newlines,
+};
 pub use finalize::finalize_core::{
     ShapeIfaceSpec, ShapeKind, ShapeMemberSpec, SurfaceFinalize, SymAddSpec, SymAddVal,
     SymIfaceSpec,
@@ -60,8 +59,7 @@ pub use finalize::finalize_core::{
 pub use finalize::finalize_patches::PropListSpec;
 pub use finalize::finalize_surface::{GlobalSurfaceSpec, NamedLenSpec, ThrowCtorSpec};
 pub use html::reflect::{
-    install_reflect_fn, ConstGetterVal, ReflectEntry, ReflectIfacePlan, ReflectKind, ReflectSpec,
-    WrapConv,
+    ConstGetterVal, ReflectEntry, ReflectIfacePlan, ReflectKind, ReflectSpec, WrapConv,
 };
 pub use html::script_prep::decode_data_text_url_rust;
 pub use security::csp_report::install_wasm_compile_streaming;

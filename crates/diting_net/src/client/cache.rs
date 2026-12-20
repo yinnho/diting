@@ -58,19 +58,7 @@ impl CachedEntry {
     }
 }
 
-fn cookie_fingerprint(req_headers: Option<&HashMap<String, String>>) -> Option<u64> {
-    let raw = req_headers
-        .and_then(|h| get_header_ci(h, "cookie"))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    // Deterministic FNV-1a 64-bit hash (no extra dependencies, no plaintext retention).
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in raw.as_bytes() {
-        hash ^= u64::from(*b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    Some(hash)
-}
+use super::cache_policy::cookie_fingerprint;
 
 fn compute_entry_bytes(url: &str, resp: &Response, vary: &[(String, Option<String>)]) -> usize {
     let hdr_bytes: usize = resp

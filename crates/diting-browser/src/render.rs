@@ -733,6 +733,7 @@ struct ExtractOpts<'a> {
     chunks: bool,
     chunk_max_chars: Option<usize>,
     tables: bool,
+    full_document: bool,
 }
 
 #[cfg(test)]
@@ -1034,6 +1035,13 @@ async fn http_fetch_inner(
                         false,
                     )
                 }
+            } else if extract.full_document {
+                crate::html_md::parse_html_filtered(
+                    &html,
+                    Some(&resp.url),
+                    extract.exclude_selectors,
+                    false,
+                )
             } else {
                 crate::html_md::parse_main_html_filtered(
                     &html,
@@ -1221,6 +1229,7 @@ pub async fn smart_fetch(mut req: crate::FetchRequest) -> Result<FetchResponse, 
                     chunks: req.chunks,
                     chunk_max_chars: req.chunk_max_chars,
                     tables: req.tables,
+                    full_document: req.full_document,
                 },
             ),
         )

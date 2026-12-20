@@ -202,7 +202,6 @@ pub(crate) fn clear_modal_if_dialog(
     if tag == "dialog" {
         let fl = v8::Boolean::new(scope, false);
         set_prop(scope, node, "_dialogModal", fl.into());
-        set_prop(scope, node, "_isModal", fl.into());
         if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, node) {
             let nv = v8::Integer::new(scope, nid);
             let _ = call_dom_state_op(
@@ -223,7 +222,6 @@ pub(crate) fn clear_modal_if_dialog(
             for i in 0..len {
                 if let Some(dlg) = idx_obj(scope, list, i) {
                     set_prop(scope, dlg, "_dialogModal", fl.into());
-                    set_prop(scope, dlg, "_isModal", fl.into());
                     if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, dlg) {
                         let nv = v8::Integer::new(scope, nid);
                         let _ = call_dom_state_op(

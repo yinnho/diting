@@ -12,8 +12,8 @@ mod fetch_hook;
 mod iframe_csp;
 
 pub(crate) use fetch_hook::{
-    bake_ops_fetch_hooks, ensure_ops_fetch_hooked, record_inserted_subresource_meta,
-    record_pending_iframe_csp, record_pending_img_meta,
+    ensure_ops_fetch_hooked, record_inserted_subresource_meta, record_pending_iframe_csp,
+    record_pending_img_meta,
 };
 
 use super::{
@@ -41,7 +41,7 @@ const MAX_SENT_REPORT_KEYS: usize = 512;
 
 const IV_BODY_FIELDS: [&str; 4] = ["documentURL", "blockedURL", "destination", "reportOnly"];
 
-pub(super) const EXT_REFS: [RawCb; 46] = [
+pub(super) const EXT_REFS: [RawCb; 43] = [
     cb_csp_iframe_cdoc_get,
     cb_csp_iframe_cwin_get,
     cb_csp_iframe_src_set,
@@ -64,7 +64,6 @@ pub(super) const EXT_REFS: [RawCb; 46] = [
     fetch_hook::FETCH_HOOK_REFS[6],
     fetch_hook::FETCH_HOOK_REFS[7],
     fetch_hook::FETCH_HOOK_REFS[8],
-    fetch_hook::FETCH_HOOK_REFS[9],
     iframe_csp::IFRAME_HOOK_REFS[0],
     iframe_csp::IFRAME_HOOK_REFS[1],
     iframe_csp::IFRAME_HOOK_REFS[2],
@@ -74,8 +73,6 @@ pub(super) const EXT_REFS: [RawCb; 46] = [
     iframe_csp::IFRAME_HOOK_REFS[6],
     iframe_csp::IFRAME_HOOK_REFS[7],
     iframe_csp::IFRAME_HOOK_REFS[8],
-    iframe_csp::IFRAME_HOOK_REFS[9],
-    iframe_csp::IFRAME_HOOK_REFS[10],
     dom_hook::DOM_HOOK_REFS[0],
     dom_hook::DOM_HOOK_REFS[1],
     dom_hook::DOM_HOOK_REFS[2],

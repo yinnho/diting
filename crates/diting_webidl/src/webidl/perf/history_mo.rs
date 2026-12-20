@@ -16,7 +16,7 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_hist_sync_css_target, cb_hist_length_get, cb_hist_state_get, cb_hist_push_state,
     cb_hist_replace_state, cb_hist_go, cb_hist_back, cb_hist_forward, cb_hist_debug_get,
     cb_mo_ctor, cb_mo_observe, cb_mo_disconnect, cb_mo_take_records, cb_mo_flush, cb_mo_arm,
-    cb_mo_build_records, cb_notify_mutation, cb_hist_async_event,
+    cb_notify_mutation, cb_hist_async_event,
 );
 
 pub(crate) fn hist_schedule_macrotask(
@@ -693,17 +693,6 @@ pub(crate) fn mo_mark_signal_only(scope: &mut v8::PinScope<'_, '_>, mo: Local<'_
     let _ = mo.set_private(scope, pk, tr.into());
 }
 
-fn mo_build_records_impl<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    payloads: Local<'_, v8::Array>,
-    cache: Local<'_, v8::Map>,
-) -> Local<'s, v8::Array> {
-    crate::webidl::dom::intersection_api::observer_cache::mo_build_records_impl(
-        scope, global, payloads, cache,
-    )
-}
-
 fn mo_priv<'s>(scope: &mut v8::PinScope<'s, '_>, name: &'static [u8]) -> Local<'s, v8::Private> {
     let k = v8::String::new_from_one_byte(scope, name, v8::NewStringType::Internalized).unwrap();
     v8::Private::for_api(scope, Some(k))
@@ -975,14 +964,6 @@ webidl_cb!(fn cb_mo_arm(scope, global, _) {
     }
 });
 
-webidl_cb!(fn cb_mo_build_records(scope, global, args, mut rv) {
-    let payloads =
-        Local::<v8::Array>::try_from(args.get(0)).unwrap_or_else(|_| v8::Array::new(scope, 0));
-    let cache = Local::<v8::Map>::try_from(args.get(1)).unwrap_or_else(|_| v8::Map::new(scope));
-    let out = mo_build_records_impl(scope, global, payloads, cache);
-    rv.set(out.into());
-});
-
 webidl_cb!(fn cb_notify_mutation(scope, global, args) {
     let count = prop_bool(scope, global, "__moCount");
     if !count {
@@ -1075,10 +1056,8 @@ pub fn install_mutation_observer(scope: &mut v8::PinScope<'_, '_>, global: Local
 
     let f_flush = mk_fn(scope, cb_mo_flush, "__moFlush", 0, undef);
     let f_arm = mk_fn(scope, cb_mo_arm, "__moArm", 0, undef);
-    let f_build = mk_fn(scope, cb_mo_build_records, "__moBuildRecords", 2, undef);
     let f_notify = mk_fn(scope, cb_notify_mutation, "__notifyMutation", 8, undef);
     set_prop(scope, global, "__moFlush", f_flush.into());
     set_prop(scope, global, "__moArm", f_arm.into());
-    set_prop(scope, global, "__moBuildRecords", f_build.into());
     set_prop(scope, global, "__notifyMutation", f_notify.into());
 }

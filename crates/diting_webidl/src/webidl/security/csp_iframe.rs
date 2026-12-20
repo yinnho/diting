@@ -3,9 +3,8 @@
 
 use crate::webidl::core::v8_helpers::{priv_set_fn, rv_opt};
 use crate::webidl::core::v8_util::{
-    as_arr, as_obj, idx_arr, idx_fn, idx_map, idx_obj, object_create, priv_get, priv_get_bool,
-    priv_get_fn, priv_set, priv_set_bool, prop_arr, prop_bool, prop_fn, prop_obj, set_prop_bool,
-    set_prop_i32, set_prop_str, webidl_cb,
+    as_arr, as_obj, idx_arr, idx_fn, idx_map, idx_obj, object_create, priv_get_bool, priv_set,
+    prop_arr, prop_bool, prop_fn, prop_obj, set_prop_bool, set_prop_i32, set_prop_str, webidl_cb,
 };
 use std::collections::HashSet;
 
@@ -28,16 +27,14 @@ use super::fetch_hook::{
 // Pure-Rust V8 per-iframe `_runSrcdocScripts` wrapper & realm helpers
 // ============================================================================
 
-pub(super) const IFRAME_HOOK_REFS: [RawCb; 11] = [
+pub(super) const IFRAME_HOOK_REFS: [RawCb; 9] = [
     cb_run_srcdoc_scripts_wrap,
     cb_iframe_doc_parse_html_unsafe,
     cb_iframe_loc_get,
     cb_iframe_loc_set,
     cb_named_frame_get,
-    cb_iframe_eval_wrap,
     cb_iframe_websocket,
     cb_flush_iframe_spvs,
-    cb_dispatch_iframe_spv,
     cb_dispatch_iframe_spv_microtask,
     cb_queue_iframe_spvs,
 ];
@@ -111,19 +108,6 @@ fn dispatch_iframe_spv(
         tc.reset();
     }
 }
-
-webidl_cb!(fn cb_dispatch_iframe_spv(scope, global, args) {
-    if let Some(v) = as_obj(args.get(3)) {
-        dispatch_iframe_spv(
-            scope,
-            global,
-            as_obj(args.get(0)),
-            as_obj(args.get(1)),
-            as_obj(args.get(2)),
-            v,
-        );
-    }
-});
 
 webidl_cb!(fn cb_dispatch_iframe_spv_microtask(scope, global, args) {
     if let Some(arr) = as_arr(args.data()) {
@@ -206,89 +190,6 @@ webidl_cb!(fn cb_iframe_loc_set(scope, args) -> Option<()> {
 webidl_cb!(fn cb_named_frame_get(scope, args, mut rv) {
     if let Some(el) = as_obj(args.data()).filter(|e| prop_bool(scope, *e, "isConnected")) {
         rv_opt(&mut rv, get_prop(scope, el, "contentWindow"));
-    }
-});
-
-webidl_cb!(fn cb_iframe_eval_wrap(scope, global, args, mut rv) -> Option<()> {
-    let ctx = as_arr(args.data())?;
-    let (Some(orig_eval), Some(ops), Some(iframe_csp), Some(doc), Some(win), Some(el)) = (
-        idx_fn(scope, ctx, 0),
-        idx_obj(scope, ctx, 1),
-        idx_obj(scope, ctx, 2),
-        idx_obj(scope, ctx, 3),
-        idx_obj(scope, ctx, 4),
-        idx_obj(scope, ctx, 5),
-    ) else {
-        return None;
-    };
-    let fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
-    if priv_get_bool(scope, global, b"diting#g:inJsUrlEval") {
-        rv_opt(&mut rv, orig_eval.call(scope, args.this().into(), &fwd));
-        return None;
-    }
-    let code_v = args.get(0);
-    if code_v.is_string() {
-        let payload = v8::Object::new(scope);
-        set_prop_str(scope, payload, "kind", "eval");
-        set_prop_bool(scope, payload, "isInline", false);
-        set_prop(scope, payload, "inlineCode", code_v);
-        let ev_res = eval_iframe_csp_action(scope, global, ops, Some(iframe_csp), Some(doc), payload.into());
-        queue_iframe_spvs(scope, global, doc.into(), win.into(), doc.into(), ev_res.violations);
-        if ev_res.blocked {
-            let cw = {
-                v8::tc_scope!(let tc, scope);
-                let c = prop_obj(tc, el, "contentWindow");
-                if tc.has_caught() {
-                    tc.reset();
-                    win
-                } else {
-                    c.unwrap_or(win)
-                }
-            };
-            let msg = v8_str(
-                scope,
-                "Refused to evaluate a string as JavaScript because 'unsafe-eval' is not an allowed source of script in the following Content Security Policy directive.",
-            );
-            if let Some(ec) = prop_fn(scope, cw, "EvalError").or_else(|| prop_fn(scope, global, "EvalError")) {
-                if let Some(err) = ec.new_instance(scope, &[msg.into()]) {
-                    let ec_obj: Local<v8::Object> = ec.into();
-                    if let Some(ep) = prop_obj(scope, ec_obj, "prototype") {
-                        if err.get_prototype(scope).is_none_or(|p| !p.strict_equals(ep.into())) {
-                            let _ = err.set_prototype(scope, ep.into());
-                        }
-                    }
-                    if get_prop(scope, err, "constructor").is_none_or(|c| !c.strict_equals(ec_obj.into())) {
-                        def_hidden_rw(scope, err, "constructor", ec_obj.into());
-                    }
-                    scope.throw_exception(err.into());
-                    return None;
-                }
-            }
-            let e = v8::Exception::error(scope, msg);
-            scope.throw_exception(e);
-            return None;
-        }
-    }
-
-    let prev = priv_get(scope, global, b"diting#g:inWrappedIframeEval")
-        .unwrap_or_else(|| v8::undefined(scope).into());
-    priv_set_bool(scope, global, b"diting#g:inWrappedIframeEval", true);
-    let (res_opt, exc_opt) = {
-        v8::tc_scope!(let tc, scope);
-        let r = orig_eval.call(tc, args.this().into(), &fwd);
-        if tc.has_caught() {
-            let e = tc.exception();
-            tc.reset();
-            (None, e)
-        } else {
-            (r, None)
-        }
-    };
-    priv_set(scope, global, b"diting#g:inWrappedIframeEval", prev);
-    if let Some(exc) = exc_opt {
-        scope.throw_exception(exc);
-    } else if let Some(res) = res_opt {
-        rv.set(res);
     }
 });
 
@@ -496,7 +397,7 @@ fn setup_iframe_csp_on_srcdoc<'s>(
             }
         }
     }
-    if doc_url == "about:srcdoc" && priv_get_fn(tc, global, b"diting#g:parseRawMetaCsp").is_some() {
+    if doc_url == "about:srcdoc" && priv_get_bool(tc, global, b"diting#g:cspMetaHookInstalled") {
         for mp in extract_raw_meta_csp(&elem_attr_str(tc, el, "srcdoc")) {
             push_meta(&mp);
         }
@@ -670,27 +571,6 @@ fn setup_iframe_csp_on_srcdoc<'s>(
     }
     if csp.is_empty() && csp_ro.is_empty() && meta_policies.is_empty() {
         return;
-    }
-
-    // Wrap iframe `win.eval`.
-    if let Some(orig_eval) =
-        prop_fn(tc, win, "eval").filter(|f| !prop_bool(tc, (*f).into(), "__ditingCspWrapped"))
-    {
-        let ctx = v8::Array::new(tc, 6);
-        ctx.set_index(tc, 0, orig_eval.into());
-        ctx.set_index(tc, 1, ops.into());
-        ctx.set_index(tc, 2, iframe_csp.into());
-        ctx.set_index(tc, 3, doc.into());
-        ctx.set_index(tc, 4, win.into());
-        ctx.set_index(tc, 5, el.into());
-        if let Some(we) = make_native_fn(tc, cb_iframe_eval_wrap, "eval", 1, Some(ctx.into())) {
-            set_prop_bool(tc, we.into(), "__ditingCspWrapped", true);
-            v8::tc_scope!(let itc, tc);
-            set_prop(itc, win, "eval", we.into());
-            if itc.has_caught() {
-                itc.reset();
-            }
-        }
     }
 
     // Wrap iframe `win.WebSocket`.
@@ -921,14 +801,6 @@ pub(super) fn install_iframe_csp_hooks<'s>(
     ops: Local<'s, v8::Object>,
     iframe_resp_headers: Local<'s, v8::Map>,
 ) {
-    priv_set_fn(
-        scope,
-        global,
-        b"diting#g:dispatchIframeSpv",
-        "dispatchIframeSpv",
-        4,
-        cb_dispatch_iframe_spv,
-    );
     priv_set_fn(
         scope,
         global,

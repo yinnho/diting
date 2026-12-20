@@ -1,7 +1,7 @@
 //! Native `SVGPointList`, `SVGPolygonElement`/`SVGPolylineElement`
 //! `.points` & `.animatedPoints`, and `SVGTransformList`.
 
-use crate::webidl::core::v8_helpers::{priv_set_fn, rv_opt};
+use crate::webidl::core::v8_helpers::rv_opt;
 use v8::{FunctionCallbackArguments, Local, Name, ReturnValue};
 
 use super::svg_lists::{oor_list, parse_canonical_uint, reflect_get};
@@ -26,7 +26,6 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_pl_replace_item, cb_poly_points_get, cb_poly_anim_points_get, cb_tl_len_get,
     cb_tl_append, cb_tl_clear, cb_tl_consolidate, cb_tl_create_from_matrix, cb_tl_get_item,
     cb_tl_initialize, cb_tl_insert_before, cb_tl_remove_item, cb_tl_replace_item,
-    cb_mk_svg_transform_list,
 );
 
 // ---------- SVGPointList (刀91) ---------------------------------------------
@@ -1007,16 +1006,6 @@ webidl_cb!(fn cb_tl_replace_item(scope, args, mut rv) -> Option<()> {
     rv.set(t);
 });
 
-webidl_cb!(fn cb_mk_svg_transform_list(scope, global, args, mut rv) {
-    let el = as_obj(args.get(0));
-    let attr = args
-        .get(1)
-        .to_string(scope)
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    rv.set(mk_svg_transform_list(scope, global, el, &attr).into());
-});
-
 pub(crate) fn install_svg_point_and_xf_lists(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -1076,13 +1065,5 @@ pub(crate) fn install_svg_point_and_xf_lists(
         svg_dmth(scope, p, "insertItemBefore", 2, cb_tl_insert_before, None);
         svg_dmth(scope, p, "removeItem", 1, cb_tl_remove_item, None);
         svg_dmth(scope, p, "replaceItem", 2, cb_tl_replace_item, None);
-        priv_set_fn(
-            scope,
-            global,
-            b"diting#g:svgTransformList",
-            "",
-            0,
-            cb_mk_svg_transform_list,
-        );
     }
 }

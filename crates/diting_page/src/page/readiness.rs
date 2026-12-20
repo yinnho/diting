@@ -659,6 +659,20 @@ impl Page {
             .await
     }
 
+    /// Export rendered Markdown with custom options (`only_main_content`,
+    /// `exclude_selectors`, `reference_links`) once the page readiness state
+    /// machine settles (or `max_budget` expires).
+    pub async fn wait_for_rendered_markdown_with_options(
+        &mut self,
+        opts: &super::markdown::RenderedMarkdownOptions<'_>,
+        max_budget: Duration,
+    ) -> String {
+        self.wait_for_rendered_output(max_budget, |p| {
+            p.export_rendered_markdown_with_options(opts)
+        })
+        .await
+    }
+
     /// Export rendered plain text once the page readiness state machine settles
     /// (or `max_budget` expires).
     pub async fn wait_for_rendered_text(

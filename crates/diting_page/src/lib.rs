@@ -6,7 +6,7 @@ pub mod profiles;
 
 pub use context::BrowserContext;
 pub use diting_js::LayoutPolicy;
-pub use page::{ExportedDom, NavigationRecord, Page};
+pub use page::{ExportedDom, NavigationRecord, Page, RenderedMarkdownOptions};
 
 static DEFAULT_SCROLLBARS_HIDDEN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);

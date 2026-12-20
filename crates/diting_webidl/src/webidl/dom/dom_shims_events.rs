@@ -22,7 +22,7 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_mark_trusted, cb_nodelist_ctor, cb_nodelist_make, cb_nodelist_len, cb_nodelist_item,
     cb_attr_ctor, cb_mk_attr, cb_attr_value_get, cb_attr_value_set, cb_attr_node_name,
     cb_attr_node_type, cb_attr_child_nodes, cb_attr_owner_doc, cb_attr_text_content_set,
-    cb_details_attr, cb_details_toggle_fire, cb_details_open_get, cb_details_open_set,
+    cb_details_toggle_fire, cb_details_open_get, cb_details_open_set,
     cb_details_name_get, cb_details_name_set, cb_summary_activation,
 );
 
@@ -820,29 +820,6 @@ pub(crate) fn on_details_inserted_subtree(
     }
 }
 
-webidl_cb!(fn cb_details_attr(scope, args) {
-    let Ok(el) = Local::<v8::Object>::try_from(args.get(0)) else {
-        return;
-    };
-    if !details_is_html_details(scope, el) {
-        return;
-    }
-    let global = scope.get_current_context().global(scope);
-    let was_open = details_has_open(scope, el);
-    let rs_loading = {
-        let rsk = istr(scope, b"__documentReadyState__");
-        global
-            .get(scope, rsk.into())
-            .is_some_and(|v| v.is_string() && v.to_rust_string_lossy(scope) == "loading")
-    };
-    details_notify(
-        scope,
-        global,
-        el,
-        if rs_loading { false } else { was_open },
-    );
-});
-
 webidl_cb!(fn cb_details_open_get(scope, args, mut rv) {
     let this = args.this();
     let hk = istr(scope, b"hasAttribute");
@@ -993,9 +970,6 @@ pub fn install_details_summary(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     let Some(dp) = proto_of(scope, global, "HTMLDetailsElement") else {
         return;
     };
-    if let Some(da) = make_native_fn(scope, cb_details_attr, "__detailsAttr", 1, None) {
-        set_istr(scope, global, b"__detailsAttr", da.into());
-    }
     if let (Some(og), Some(os)) = (
         make_native_fn(scope, cb_details_open_get, "get open", 0, None),
         make_native_fn(scope, cb_details_open_set, "set open", 1, None),

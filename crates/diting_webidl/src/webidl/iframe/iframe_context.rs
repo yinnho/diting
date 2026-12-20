@@ -73,12 +73,6 @@ impl IframeContextRegistry {
             local_ctx.clear_all_slots();
         }
     }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn len(&self) -> usize {
-        self.contexts.len()
-    }
 }
 
 pub(crate) type IframeContextSlot = Rc<RefCell<IframeContextRegistry>>;

@@ -16,11 +16,11 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_it_cascade, cb_inner_text_display, cb_inner_text_collect,
 );
 
-fn is_skip_tag(tag: &str) -> bool {
+pub fn is_skip_tag(tag: &str) -> bool {
     matches!(tag, "script" | "style" | "template" | "noscript")
 }
 
-fn is_pre_tag(tag: &str) -> bool {
+pub fn is_pre_tag(tag: &str) -> bool {
     matches!(tag, "pre" | "textarea" | "listing")
 }
 
@@ -46,7 +46,7 @@ fn is_block_display(d: &str) -> bool {
     )
 }
 
-fn it_word_joiner(c: char) -> bool {
+pub fn it_word_joiner(c: char) -> bool {
     let cp = c as u32;
     if (0x30..=0x39).contains(&cp) {
         return true;
@@ -66,7 +66,7 @@ fn it_word_joiner(c: char) -> bool {
     c.is_alphabetic() || c.is_numeric()
 }
 
-fn it_capitalize(s: &str) -> String {
+pub fn it_capitalize(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut joins = false;
     for c in s.chars() {
@@ -82,7 +82,7 @@ fn it_capitalize(s: &str) -> String {
     out
 }
 
-fn it_apply_transform(s: &str, tt: &str) -> String {
+pub fn it_apply_transform(s: &str, tt: &str) -> String {
     match tt {
         "uppercase" => s.to_uppercase(),
         "lowercase" => s.to_lowercase(),
@@ -91,7 +91,7 @@ fn it_apply_transform(s: &str, tt: &str) -> String {
     }
 }
 
-fn collapse_html_spaces(s: &str) -> String {
+pub fn collapse_html_spaces(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut in_ws = false;
     for c in s.chars() {
@@ -160,7 +160,7 @@ fn inner_text_display_impl(
     None
 }
 
-fn it_normalize_newlines(s: &str) -> String {
+pub fn it_normalize_newlines(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -176,7 +176,7 @@ fn it_normalize_newlines(s: &str) -> String {
     out
 }
 
-fn collapse_inline_spaces_only(s: &str) -> String {
+pub fn collapse_inline_spaces_only(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut in_ws = false;
     for c in s.chars() {

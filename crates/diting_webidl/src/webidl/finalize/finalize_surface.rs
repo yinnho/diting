@@ -43,23 +43,6 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_window_event_set, cb_window_stub_method, cb_singleton_get,
 );
 
-fn new_weak_set<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    let k = istr(scope, b"WeakSet");
-    let ctor = as_fn(global.get(scope, k.into())?)?;
-    ctor.new_instance(scope, &[])
-}
-
-fn ws_add(scope: &mut v8::PinScope<'_, '_>, ws: Local<'_, v8::Object>, val: Local<'_, v8::Value>) {
-    let ak = istr(scope, b"add");
-    if let Some(afn) = ws.get(scope, ak.into()).and_then(as_fn) {
-        v8::tc_scope!(let tc, scope);
-        let _ = afn.call(tc, ws.into(), &[val]);
-    }
-}
-
 fn has_in_global(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -341,11 +324,6 @@ pub fn apply_global_surface(
     };
     relocate_window_proto_members(scope, global, &h);
 
-    let stubs_ws = new_weak_set(scope, global);
-    if let Some(ws) = stubs_ws {
-        priv_set(scope, global, b"diting#g:stubs", ws.into());
-    }
-
     let surf_ctors = v8::Object::new(scope);
     priv_set(scope, global, PRIV_SURF_CTORS, surf_ctors.into());
     let surf_singletons = v8::Object::new(scope);
@@ -369,9 +347,6 @@ pub fn apply_global_surface(
             c.set_name(name_s);
             if row.len > 0 {
                 let _ = surf_ctors.set(scope, name_s.into(), c.into());
-            }
-            if let Some(ws) = stubs_ws {
-                ws_add(scope, ws, c.into());
             }
             define_global_non_enum(scope, global, row.name, c.into());
         }
@@ -406,9 +381,6 @@ pub fn apply_global_surface(
         if let Some(c) = tmpl.get_function(scope) {
             c.set_name(name_s);
             let _ = surf_ctors.set(scope, name_s.into(), c.into());
-            if let Some(ws) = stubs_ws {
-                ws_add(scope, ws, c.into());
-            }
             define_global_non_enum(scope, global, name, c.into());
         }
     }
@@ -428,9 +400,6 @@ pub fn apply_global_surface(
         if let Some(c) = tmpl.get_function(scope) {
             c.set_name(name_s);
             let _ = surf_ctors.set(scope, name_s.into(), c.into());
-            if let Some(ws) = stubs_ws {
-                ws_add(scope, ws, c.into());
-            }
             define_global_non_enum(scope, global, row.name, c.into());
         }
     }

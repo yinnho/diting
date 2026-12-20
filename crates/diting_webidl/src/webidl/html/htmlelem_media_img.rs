@@ -18,9 +18,7 @@ use super::htmlelem_img_win::{
 };
 use super::htmlelem_svg_canvas::install_svg_and_canvas;
 use crate::webidl::crypto::crypto_keys::set_bool;
-use crate::webidl::dom::dom_shims_core::install_hidden_val;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, v8_str};
-use crate::webidl::finalize::finalize_window::make_native_fn;
 use crate::webidl::svg::svg_values::{
     el_get_attr, get_num, set_num, svg_dacc, svg_dconst, svg_dmth, svg_proto, svg_throw_dom,
     svg_throw_type,
@@ -28,7 +26,7 @@ use crate::webidl::svg::svg_values::{
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_media_prop_get, cb_media_duration_set, cb_media_curtime_set, cb_media_rate_set,
-    cb_media_meta_load_fn, cb_media_meta_timer, cb_media_play, cb_media_pause, cb_media_load,
+    cb_media_meta_timer, cb_media_play, cb_media_pause, cb_media_load,
     cb_media_play_pause_timer, cb_attach_img_state_fn, cb_img_st_load, cb_img_timer_data_blob,
     cb_img_fetch_start, cb_img_fetch_ok, cb_img_fetch_err, cb_image_ctor, cb_audio_ctor,
     cb_body_win_inline_fn, cb_body_win_on_get, cb_body_win_on_set, cb_plain_win_on_get,
@@ -526,17 +524,6 @@ webidl_cb!(fn cb_media_meta_timer(scope, args) -> Option<()> {
     }
 });
 
-webidl_cb!(fn cb_media_meta_load_fn(scope, args) -> Option<()> {
-    let el = as_obj(args.get(0))?;
-    let hint = if args.length() > 1 {
-        Some(args.get(1))
-    } else {
-        None
-    };
-    let global = scope.get_current_context().global(scope);
-    media_meta_load_for_el(scope, global, el, hint);
-});
-
 // mode in arr[1]: 0 = play+playing, 1 = pause
 webidl_cb!(fn cb_media_play_pause_timer(scope, args) -> Option<()> {
     let arr = as_arr(args.data())?;
@@ -717,9 +704,6 @@ pub fn install_htmlelem(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::
             Some(m12.into()),
         );
 
-        if let Some(mf) = make_native_fn(scope, cb_media_meta_load_fn, "", 2, None) {
-            install_hidden_val(scope, global, "__ditingMediaMetaLoad", mf.into());
-        }
         svg_dmth(scope, mp, "play", 0, cb_media_play, None);
         svg_dmth(scope, mp, "pause", 0, cb_media_pause, None);
         svg_dmth(scope, mp, "load", 0, cb_media_load, None);

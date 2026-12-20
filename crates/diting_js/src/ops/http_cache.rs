@@ -69,7 +69,7 @@ pub(crate) enum CacheLookup {
 }
 
 pub(crate) struct HttpCache {
-    entries: HashMap<(String, String), HttpCacheEntry>,
+    entries: HashMap<(String, String, Option<u64>), HttpCacheEntry>,
     total_bytes: usize,
     max_total_bytes: usize,
     max_entry_bytes: usize,
@@ -145,10 +145,12 @@ impl HttpCache {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn lookup(
         &self,
         origin: &str,
         url: &str,
+        cookie_fp: Option<u64>,
         method: &str,
         effective_mode: &str,
         req_headers: &HashMap<String, String>,
@@ -162,7 +164,7 @@ impl HttpCache {
                 add_no_cache_headers: matches!(effective_mode, "no-store" | "reload"),
             };
         }
-        let key = (origin.to_string(), url.to_string());
+        let key = (origin.to_string(), url.to_string(), cookie_fp);
         let cached = self.entries.get(&key);
         match effective_mode {
             "no-store" | "reload" => CacheLookup::Miss {
@@ -221,6 +223,7 @@ impl HttpCache {
         &mut self,
         origin: &str,
         url: &str,
+        cookie_fp: Option<u64>,
         method: &str,
         effective_mode: &str,
         status: u16,
@@ -263,7 +266,7 @@ impl HttpCache {
             tao_passed,
             next_hop_protocol: next_hop_protocol.to_string(),
         };
-        self.insert_entry((origin.to_string(), url.to_string()), entry);
+        self.insert_entry((origin.to_string(), url.to_string(), cookie_fp), entry);
     }
 
     #[allow(clippy::too_many_arguments)] // RFC 7234 §4.3.4 304 revalidation merge inputs
@@ -271,6 +274,7 @@ impl HttpCache {
         &mut self,
         origin: &str,
         url: &str,
+        cookie_fp: Option<u64>,
         base: &HttpCacheEntry,
         resp_headers: &HashMap<String, String>,
         req_headers: &HashMap<String, String>,
@@ -297,12 +301,15 @@ impl HttpCache {
             merged.next_hop_protocol = next_hop_protocol.to_string();
         }
         if policy.store {
-            self.insert_entry((origin.to_string(), url.to_string()), merged.clone());
+            self.insert_entry(
+                (origin.to_string(), url.to_string(), cookie_fp),
+                merged.clone(),
+            );
         }
         merged
     }
 
-    fn insert_entry(&mut self, key: (String, String), entry: HttpCacheEntry) {
+    fn insert_entry(&mut self, key: (String, String, Option<u64>), entry: HttpCacheEntry) {
         let new_len = entry.body.len();
         if let Some(old) = self.entries.remove(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(old.body.len());
@@ -409,6 +416,7 @@ mod tests {
             cache.store(
                 "https://app.example.test",
                 &url,
+                None,
                 "GET",
                 "default",
                 200,
@@ -433,6 +441,7 @@ mod tests {
             cache.lookup(
                 "https://app.example.test",
                 "https://app.example.test/asset-3.js",
+                None,
                 "GET",
                 "default",
                 &req_headers,
@@ -446,6 +455,7 @@ mod tests {
         cache.store(
             "https://app.example.test",
             "https://app.example.test/huge.bin",
+            None,
             "GET",
             "default",
             200,
@@ -473,6 +483,7 @@ mod tests {
         cache.store(
             "https://app.example.test",
             "https://app.example.test/huge.js",
+            None,
             "GET",
             "default",
             200,
@@ -493,6 +504,7 @@ mod tests {
         cache.store(
             "https://app.example.test",
             "https://app.example.test/med.js",
+            None,
             "GET",
             "default",
             200,
@@ -508,6 +520,7 @@ mod tests {
         cache.store(
             "https://app.example.test",
             "https://app.example.test/small.json",
+            None,
             "GET",
             "default",
             200,
@@ -529,6 +542,7 @@ mod tests {
             cache.lookup(
                 "https://app.example.test",
                 "https://app.example.test/med.js",
+                None,
                 "GET",
                 "default",
                 &req_headers,
@@ -540,6 +554,7 @@ mod tests {
             cache.lookup(
                 "https://app.example.test",
                 "https://app.example.test/small.json",
+                None,
                 "GET",
                 "default",
                 &req_headers,
@@ -552,5 +567,71 @@ mod tests {
         cache.clear();
         assert_eq!(cache.total_bytes, 0);
         assert_eq!(cache.entries.capacity(), 0);
+    }
+
+    #[test]
+    fn wave_c2_js_http_cache_isolates_cookie_fingerprints() {
+        let mut cache = HttpCache::new();
+        let mut resp_headers = HashMap::new();
+        resp_headers.insert("cache-control".to_string(), "max-age=600".to_string());
+        let req_headers = HashMap::new();
+        let fp_alice = diting_net::cache_policy::cookie_fingerprint_str(Some("sid=alice"));
+        let fp_bob = diting_net::cache_policy::cookie_fingerprint_str(Some("sid=bob"));
+        assert_ne!(fp_alice, fp_bob);
+
+        cache.store(
+            "https://app.example.test",
+            "https://app.example.test/api/me",
+            fp_alice,
+            "GET",
+            "default",
+            200,
+            "OK",
+            &resp_headers,
+            &req_headers,
+            b"alice-data",
+            10,
+            "",
+            true,
+            "h2",
+        );
+        // Same cookie hits.
+        assert!(matches!(
+            cache.lookup(
+                "https://app.example.test",
+                "https://app.example.test/api/me",
+                fp_alice,
+                "GET",
+                "default",
+                &req_headers,
+                false,
+            ),
+            CacheLookup::Hit(e) if e.body == b"alice-data"
+        ));
+        // Different cookie or uncredentialed request MUST miss (never cross-contaminate).
+        assert!(matches!(
+            cache.lookup(
+                "https://app.example.test",
+                "https://app.example.test/api/me",
+                fp_bob,
+                "GET",
+                "default",
+                &req_headers,
+                false,
+            ),
+            CacheLookup::Miss { .. }
+        ));
+        assert!(matches!(
+            cache.lookup(
+                "https://app.example.test",
+                "https://app.example.test/api/me",
+                None,
+                "GET",
+                "default",
+                &req_headers,
+                false,
+            ),
+            CacheLookup::Miss { .. }
+        ));
     }
 }

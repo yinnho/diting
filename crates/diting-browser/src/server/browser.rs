@@ -53,17 +53,7 @@ static SHARED_COOKIE_JAR: std::sync::LazyLock<Arc<CookieJar>> = std::sync::LazyL
 });
 
 pub(crate) fn cookie_store_path() -> std::path::PathBuf {
-    // STORAGE_DIR sits in the chain so an isolated instance (#203's
-    // "private database" setup) doesn't import the shared cookie jar —
-    // same isolation contract the local store honors for cache.db.
-    // Keep `DITING_COOKIE_STORE_DIR` winning over `DITING_STORAGE_DIR` when both are set.
-    let dir = std::env::var("DITING_COOKIE_STORE_DIR")
-        .ok()
-        .filter(|d| !d.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(diting::env_knobs::storage_data_dir)
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    dir.join("cookie-store.json")
+    diting::env_knobs::cookie_store_path()
 }
 
 /// Persist the shared jar (best-effort; called after stateless requests).
@@ -184,15 +174,122 @@ pub(crate) fn v8_stack_size() -> usize {
     crate::config::js_stack_mb() * 1024 * 1024
 }
 
+type StatelessJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Bounded, self-shrinking pool of 32 MiB-stack OS threads for stateless V8
+/// page executions (`/fetch`, `/click`, `/eval`, `/screenshot`, `/v1/scrape`).
+/// Reuses warm deep-stack threads across back-to-back requests (avoiding
+/// per-request `pthread_create` + 32 MiB stack mmap/munmap churn) while letting
+/// idle threads exit after 60s so memory returns cleanly to the OS.
+struct StatelessV8Pool {
+    state: std::sync::Mutex<StatelessPoolState>,
+    cv: std::sync::Condvar,
+}
+
+struct StatelessPoolState {
+    queue: std::collections::VecDeque<StatelessJob>,
+    idle_threads: usize,
+    live_threads: usize,
+}
+
+impl StatelessV8Pool {
+    const IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(StatelessPoolState {
+                queue: std::collections::VecDeque::new(),
+                idle_threads: 0,
+                live_threads: 0,
+            }),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn execute<R: Send + 'static>(
+        &'static self,
+        job: impl FnOnce() -> R + Send + 'static,
+    ) -> Result<R> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<std::thread::Result<R>>(1);
+        let task: StatelessJob = Box::new(move || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            let _ = tx.send(res);
+        });
+        let need_spawn = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.queue.push_back(task);
+            if st.idle_threads > 0 {
+                self.cv.notify_one();
+                false
+            } else {
+                st.live_threads += 1;
+                true
+            }
+        };
+        if need_spawn {
+            let spawned = std::thread::Builder::new()
+                .stack_size(v8_stack_size())
+                .name("v8-page-pool".to_string())
+                .spawn(move || self.worker_loop());
+            if let Err(e) = spawned {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.live_threads = st.live_threads.saturating_sub(1);
+                return Err(e).context("failed to spawn pooled V8 runtime thread");
+            }
+        }
+        match rx.recv() {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(panic)) => Err(anyhow::anyhow!("V8 runtime thread panicked: {panic:?}")),
+            Err(_) => Err(anyhow::anyhow!(
+                "V8 runtime pool worker exited unexpectedly"
+            )),
+        }
+    }
+
+    fn worker_loop(&self) {
+        IN_V8_PAGE.with(|flag| flag.set(true));
+        loop {
+            let job = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(j) = st.queue.pop_front() {
+                    Some(j)
+                } else {
+                    st.idle_threads += 1;
+                    let (mut st2, timeout) = self
+                        .cv
+                        .wait_timeout_while(st, Self::IDLE_TTL, |s| s.queue.is_empty())
+                        .unwrap_or_else(|e| e.into_inner());
+                    st2.idle_threads = st2.idle_threads.saturating_sub(1);
+                    if let Some(j) = st2.queue.pop_front() {
+                        Some(j)
+                    } else if timeout.timed_out() {
+                        st2.live_threads = st2.live_threads.saturating_sub(1);
+                        None
+                    } else {
+                        continue;
+                    }
+                }
+            };
+            let Some(job) = job else {
+                break;
+            };
+            job();
+        }
+        IN_V8_PAGE.with(|flag| flag.set(false));
+    }
+}
+
+static STATELESS_V8_POOL: std::sync::LazyLock<StatelessV8Pool> =
+    std::sync::LazyLock::new(StatelessV8Pool::new);
+
 /// Run a browser operation on a dedicated single-threaded runtime.
 ///
 /// The V8 runtime holds `Rc<RefCell<…>>` state, which is `!Send`, so a
 /// `Page` cannot be held across `.await` points on Tokio's multi-threaded
-/// runtime. We spin up a current-thread runtime on a blocking thread and drive
-/// the whole navigation there — the V8 isolate stays on one thread for its
-/// entire lifetime, which is what deno_core expects. That thread gets a deep
-/// native stack (`v8_stack_size`): callers reach us from tokio blocking
-/// threads whose default 2 MB stack is too shallow for V8-heavy pages.
+/// runtime. We dispatch onto a bounded pool of deep-stack (`v8_stack_size`)
+/// worker threads and drive a fresh `current_thread` runtime + `LocalSet`
+/// per job so V8 stays on one thread for its entire lifetime while avoiding
+/// per-request 32 MiB OS thread spawn/teardown churn.
 pub(crate) fn run_on_local_runtime<F, T>(f: F) -> Result<T>
 where
     F: for<'a> FnOnce(
@@ -203,28 +300,28 @@ where
         + 'static,
     T: Send + 'static,
 {
-    // Global cap on live stateless V8 page threads: every /fetch, /click,
-    // /eval, /screenshot, /v1/scrape and search fetch_top lands here, and
-    // each one costs an isolate plus a 32 MB-stack thread. Without a cap a
-    // burst of N requests built N isolates at once (OOM). Nested calls from
-    // inside a page thread (e.g. a probe fetch) skip the gate so a full
-    // gate can never deadlock on itself.
-    let _permit = if IN_V8_PAGE.with(|f| f.get()) || PAGE_PERMIT_HELD.with(|f| f.get()) {
+    let nested = IN_V8_PAGE.with(|flag| flag.get());
+    let _permit = if nested || PAGE_PERMIT_HELD.with(|flag| flag.get()) {
         None
     } else {
         Some(acquire_page_permit_blocking())
     };
-    let handle = std::thread::Builder::new()
-        .stack_size(v8_stack_size())
-        .name("v8-page".to_string())
-        .spawn(move || {
-            IN_V8_PAGE.with(|flag| flag.set(true));
-            run_on_local_runtime_on_thread(f)
-        })
-        .context("failed to spawn V8 runtime thread")?;
-    handle
-        .join()
-        .unwrap_or_else(|panic| Err(anyhow::anyhow!("V8 runtime thread panicked: {panic:?}")))
+    if nested {
+        // Nested calls from inside an active page thread spawn an ephemeral
+        // thread so a saturated pool can never deadlock on itself.
+        let handle = std::thread::Builder::new()
+            .stack_size(v8_stack_size())
+            .name("v8-page-nested".to_string())
+            .spawn(move || {
+                IN_V8_PAGE.with(|flag| flag.set(true));
+                run_on_local_runtime_on_thread(f)
+            })
+            .context("failed to spawn nested V8 runtime thread")?;
+        return handle
+            .join()
+            .unwrap_or_else(|panic| Err(anyhow::anyhow!("V8 runtime thread panicked: {panic:?}")));
+    }
+    STATELESS_V8_POOL.execute(move || run_on_local_runtime_on_thread(f))?
 }
 
 thread_local! {
@@ -238,17 +335,9 @@ thread_local! {
 /// instead of occupying Tokio's blocking thread pool.
 static V8_PAGE_SEM: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| {
-        let max = std::env::var("DITING_MAX_PAGES")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or_else(|| {
-                std::thread::available_parallelism()
-                    .map(|n| n.get() * 2)
-                    .unwrap_or(8)
-                    .max(4)
-            });
-        Arc::new(tokio::sync::Semaphore::new(max))
+        Arc::new(tokio::sync::Semaphore::new(
+            diting::env_knobs::max_stateless_pages(),
+        ))
     });
 
 fn acquire_page_permit_blocking() -> tokio::sync::OwnedSemaphorePermit {

@@ -2,8 +2,8 @@
 //! Split partner of `timer_belt_d1n.rs`.
 
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_obj, idx_bool, idx_f64, idx_i32, idx_obj, idx_set, priv_call, prop_bool,
-    prop_f64, prop_fn, prop_obj,
+    as_arr, as_fn, as_obj, idx_bool, idx_f64, idx_i32, idx_obj, idx_set, priv_call, priv_get_obj,
+    prop_bool, prop_f64, prop_fn, prop_obj,
 };
 use crate::webidl::core::value_families::call_method;
 use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
@@ -802,8 +802,21 @@ fn pump_one_macrotask(
             }
         });
         let realm_win = handler_obj
-            .and_then(|h| get_prop(scope, h, "__diting_realmGlobal"))
-            .and_then(as_obj)
+            .and_then(|h| {
+                priv_get_obj(
+                    scope,
+                    h,
+                    crate::webidl::iframe::iframe_win::PRIV_TIMER_REALM_WIN,
+                )
+                .or_else(|| {
+                    as_fn(h)
+                        .and_then(|f| f.get_creation_context(scope))
+                        .and_then(|ctx| {
+                            let cg = ctx.global(scope);
+                            crate::webidl::iframe::iframe_context::win_for_child_global(scope, cg)
+                        })
+                })
+            })
             .filter(|w| !w.strict_equals(global.into()));
         if let Some(rw) = realm_win {
             let msg = as_obj(err)

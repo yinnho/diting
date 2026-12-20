@@ -31,7 +31,10 @@ pub use encoding::{
 };
 pub use failure::{classify_transport, NetFailure};
 pub use pipeline::response_body_byte_limit;
-pub use site::{is_known_public_suffix, is_same_site, registrable_domain, sec_fetch_site};
+pub use site::{
+    is_known_public_suffix, is_same_site, registrable_domain, sec_fetch_site,
+    sec_fetch_site_for_chain, sec_fetch_site_with_chain_flags,
+};
 
 /// Fold a response's headers into the JS/CDP-visible map WITHOUT the naive
 /// `HashMap::from_iter` collapse, which keeps only the LAST value of a

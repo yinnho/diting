@@ -128,7 +128,6 @@ pub fn install_canvas_and_media_early(cs: &mut v8::PinScope<'_, '_>, global: Loc
     super::cssom::css_dom::install_list_reflect(cs, global);
     super::dom::dom_shims_events::install_details_summary(cs, global);
     super::cssom::css_rects::install_css_register(cs, global);
-    super::cssom::css_dom::install_css_decl_door(cs, global);
     super::core::runtime_shims::install_raf(cs, global);
     super::dom::dom_shims_core::install_computed_size(cs, global);
     super::html::form_validation::install_form_validation(cs, global);

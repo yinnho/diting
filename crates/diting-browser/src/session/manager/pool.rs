@@ -545,10 +545,7 @@ fn run_isolate_worker(
     // Clear thread-local DOM/CSS/text caches BEFORE returning pages to the OS
     // so their heap buffers are purged in the same `mi_collect(true)` pass.
     diting::clear_thread_caches();
-    if std::env::var("DITING_REALM_HEAP_STATS")
-        .map(|v| v != "0" && !v.is_empty())
-        .unwrap_or(false)
-    {
+    if diting::env_knobs::realm_heap_stats() {
         let _ = std::io::Write::write_fmt(
             &mut std::io::stderr(),
             format_args!("isolate worker {worker_id} ended\n"),

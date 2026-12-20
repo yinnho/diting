@@ -253,6 +253,7 @@ pub(crate) async fn fetch_url_walk(
     let eff_cache_mode = effective_cache_mode(&deps.cache_mode, &custom_headers).to_string();
     let mut revalidate_entry: Option<HttpCacheEntry>;
 
+    let mut final_cookie_fp: Option<u64>;
     let mut response = loop {
         let current_is_cross_origin = request_origin(&current_url)
             .map(|o| o != page_origin)
@@ -272,6 +273,27 @@ pub(crate) async fn fetch_url_walk(
         };
         let mut hop_headers =
             filter_hop_custom_headers(&custom_headers, strip_credentials, strip_body_headers);
+        let credentials_allowed = credentials.allows(&page_origin, &current_url);
+        let mut hop_cookie_header: Option<String> = None;
+        if credentials_allowed {
+            if let Some(ref jar) = cookie_jar {
+                if let Ok(parsed_url) = url::Url::parse(&current_url) {
+                    let send_ctx = diting_net::cookies::SendContext::subresource(ever_crossed_site);
+                    let cookie_header = jar.get_cookie_header_for(&parsed_url, &send_ctx);
+                    if let Some(cookie_val) =
+                        diting_net::cookies::cookie_header_value(&cookie_header)
+                    {
+                        hop_cookie_header = cookie_val.to_str().ok().map(str::to_string);
+                    }
+                }
+            }
+        }
+        let hop_cookie_fp = diting_net::cache_policy::cookie_fingerprint_str(
+            hop_cookie_header
+                .as_deref()
+                .or_else(|| super::http_cache::find_header_ci(&hop_headers, "cookie")),
+        );
+        final_cookie_fp = hop_cookie_fp;
         let cache_lookup = if deps.intercept_tx.is_none() {
             deps.http_cache
                 .lock()
@@ -279,6 +301,7 @@ pub(crate) async fn fetch_url_walk(
                     c.lookup(
                         &page_origin,
                         &current_url,
+                        hop_cookie_fp,
                         current_method.as_str(),
                         &eff_cache_mode,
                         &hop_headers,
@@ -317,7 +340,13 @@ pub(crate) async fn fetch_url_walk(
             && !deps.cache_disabled
             && current_method == diting_net::wire::Method::GET
         {
-            lookup_shared_http_cache(http_client.as_deref(), &current_url, &hop_headers)
+            if let Some(ref ck) = hop_cookie_header {
+                let mut shared_hdrs = hop_headers.clone();
+                shared_hdrs.insert("cookie".to_string(), ck.clone());
+                lookup_shared_http_cache(http_client.as_deref(), &current_url, &shared_hdrs)
+            } else {
+                lookup_shared_http_cache(http_client.as_deref(), &current_url, &hop_headers)
+            }
         } else {
             None
         };
@@ -351,21 +380,9 @@ pub(crate) async fn fetch_url_walk(
                 .brotli(false)
                 .zstd(false);
 
-            let credentials_allowed = credentials.allows(&page_origin, &current_url);
-            let mut hop_cookie_header: Option<String> = None;
-            if credentials_allowed {
-                if let Some(ref jar) = cookie_jar {
-                    if let Ok(parsed_url) = url::Url::parse(&current_url) {
-                        let send_ctx =
-                            diting_net::cookies::SendContext::subresource(ever_crossed_site);
-                        let cookie_header = jar.get_cookie_header_for(&parsed_url, &send_ctx);
-                        if let Some(cookie_val) =
-                            diting_net::cookies::cookie_header_value(&cookie_header)
-                        {
-                            hop_cookie_header = cookie_val.to_str().ok().map(str::to_string);
-                            req = req.header("Cookie", cookie_val);
-                        }
-                    }
+            if let Some(ref ck) = hop_cookie_header {
+                if let Ok(cookie_val) = diting_net::wire::header::HeaderValue::from_str(ck) {
+                    req = req.header("Cookie", cookie_val);
                 }
             }
 
@@ -713,6 +730,7 @@ pub(crate) async fn fetch_url_walk(
                 cache.store(
                     &page_origin,
                     &current_url,
+                    hop_cookie_fp,
                     current_method.as_str(),
                     &eff_cache_mode,
                     status_code,
@@ -989,6 +1007,7 @@ pub(crate) async fn fetch_url_walk(
                     c.merge_304(
                         &page_origin,
                         &current_url,
+                        final_cookie_fp,
                         &base,
                         &resp_headers,
                         &custom_headers,
@@ -1187,6 +1206,7 @@ pub(crate) async fn fetch_url_walk(
                 .then(|| super::state::StreamCacheMeta {
                     origin: page_origin.clone(),
                     url: current_url.clone(),
+                    cookie_fp: final_cookie_fp,
                     effective_mode: eff_cache_mode.clone(),
                     status_text: wire_meta.status_text.clone().unwrap_or_default(),
                     req_headers: custom_headers.clone(),
@@ -1319,6 +1339,7 @@ pub(crate) async fn fetch_url_walk(
             http_client.as_deref(),
             &page_origin,
             &current_url,
+            final_cookie_fp,
             current_method.as_str(),
             &eff_cache_mode,
             status,

@@ -393,9 +393,10 @@ async fn scrape_with_fetch(
     wants_links: bool,
     deadline: ScrapeDeadline,
 ) -> (StatusCode, Json<ScrapeResponse>) {
-    // Request raw HTML when the caller asked for html, links, or explicitly
-    // disabled main-content pruning (`onlyMainContent: false`).
-    let need_raw_html = wants_html || wants_links || !req.only_main_content;
+    // Request raw HTML only when the caller asked for html or links.
+    // `onlyMainContent: false` rides `FetchRequest::full_document` natively on
+    // LiveDom (preserving Shadow DOM / iframes / computed visibility).
+    let need_raw_html = wants_html || wants_links;
     let format = if need_raw_html {
         OutputFormat::Html
     } else if wants_citations {
@@ -445,6 +446,7 @@ async fn scrape_with_fetch(
         chunks: false,
         chunk_max_chars: None,
         tables: false,
+        full_document: !req.only_main_content,
     };
 
     match under_deadline(deadline, smart_fetch(fetch_req)).await {

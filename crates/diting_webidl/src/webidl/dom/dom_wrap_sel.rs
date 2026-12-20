@@ -5,9 +5,7 @@
 //! - `input_selection.js`
 
 use crate::webidl::core::v8_helpers::{def_hidden_fn, rv_str};
-use crate::webidl::core::v8_util::{
-    priv_delete, priv_get, priv_get_arr, priv_get_fn, priv_get_val, priv_set,
-};
+use crate::webidl::core::v8_util::{priv_delete, priv_get, priv_get_arr, priv_get_fn, priv_set};
 use v8::{self, Local};
 
 use super::dom_shims_core::install_hidden_val;
@@ -121,7 +119,7 @@ pub(crate) fn def_acc_data<'s>(
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_node_id, cb_doc_get, cb_doc_set,
-    cb_ns_mirror_selection, cb_ns_is_text_entry, cb_ns_sanitize_date_value, cb_date_draft_base,
+    cb_ns_mirror_selection, cb_ns_is_text_entry, cb_ns_sanitize_date_value,
 );
 
 // ============================================================================
@@ -1264,24 +1262,8 @@ webidl_cb!(fn cb_ns_sanitize_date_value(scope, args, mut rv) {
     rv_str(&mut rv, scope, &out);
 });
 
-webidl_cb!(fn cb_date_draft_base(scope, args, mut rv) {
-    let el = args.get(0);
-    let fallback = args.get(1);
-    let out = priv_get_val(scope, el, PRIV_DATE_DRAFT).unwrap_or(fallback);
-    rv.set(out);
-});
-
 pub fn install_input_selection(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let undef: Local<v8::Value> = v8::undefined(scope).into();
-
-    let types_arr = v8::Array::new(scope, 5);
-    for (i, t) in ["date", "month", "week", "time", "datetime-local"]
-        .iter()
-        .enumerate()
-    {
-        let s = v8_str(scope, t);
-        types_arr.set_index(scope, i as u32, s.into());
-    }
 
     let f_mirror = mk_fn(
         scope,
@@ -1298,15 +1280,7 @@ pub fn install_input_selection(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         2,
         undef,
     );
-    let f_draft_base = mk_fn(scope, cb_date_draft_base, "dateDraftBase", 2, undef);
 
-    priv_set(
-        scope,
-        global,
-        b"diting#g:dateDraftBase",
-        f_draft_base.into(),
-    );
-    install_hidden_val(scope, global, "_NS_DATE_VALUE_TYPES", types_arr.into());
     install_hidden_val(scope, global, "_ns_isTextEntry", f_is_text.into());
     install_hidden_val(scope, global, "_ns_mirrorSelection", f_mirror.into());
     install_hidden_val(scope, global, "_ns_sanitizeDateValue", f_sanitize.into());

@@ -36,6 +36,7 @@ mod realm;
 mod settle;
 pub use export::ExportedDom;
 pub use history::HistoryJump;
+pub use markdown::RenderedMarkdownOptions;
 pub use net::{NavigationRecord, NetworkEvent, StoredResponseBody};
 pub use parser_park::ParserGate;
 pub use readiness::collapse_rendered_whitespace;
@@ -150,10 +151,7 @@ impl NavProgress {
 /// realm alive. Gated by DITING_REALM_HEAP_STATS.
 impl Drop for Page {
     fn drop(&mut self) {
-        if std::env::var("DITING_REALM_HEAP_STATS")
-            .map(|v| v != "0" && !v.is_empty())
-            .unwrap_or(false)
-        {
+        if diting_env::env_knobs::realm_heap_stats() {
             eprintln!("diting Page dropped url={}", self.url_string());
         }
     }

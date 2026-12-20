@@ -8,11 +8,11 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 WP=tools/webplatform
 sha() { if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$@"; else sha256sum "$@"; fi; }
-# window_order.js follows the persona major: its truth is winorder-truth-<major>.json, so a bump that forgot to
+# window_order follows the persona major: its truth is winorder-truth-<major>.json, so a bump that forgot to
 # recapture the window own-name order fails here (missing file) instead of silently keeping the old order (#28:
 # the 145 order hid every 146..157 interface as engine-internal - FontFaceSet at 11, requestResize non-enumerable).
 MAJ=$(sed -n 's/^major *= *\([0-9]*\).*/\1/p' crates/diting_env/chrome-target.toml)
-WINORDER=$WP/chrome/winorder-truth-$MAJ.json
+[ -f "$WP/chrome/winorder-truth-$MAJ.json" ] || { echo "FAIL: missing $WP/chrome/winorder-truth-$MAJ.json" >&2; exit 1; }
 
 if [ "${1:-}" = "--update" ]; then
   python3 $WP/gen/gen_webidl_rust.py

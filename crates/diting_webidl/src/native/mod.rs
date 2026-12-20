@@ -44,6 +44,5 @@ pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, global: v8::Local<v8::Ob
     event::install(scope, global);
     event_target::capture_dom_exception(scope, global);
     event_target::install(scope, global);
-    crate::webidl::install_reflect_fn(scope, global);
     urlpattern::install(scope, global);
 }

@@ -602,6 +602,7 @@ async fn finalize_completed_stream(
                 meta.http_client.as_deref(),
                 &meta.origin,
                 &meta.url,
+                meta.cookie_fp,
                 &stream.method,
                 &meta.effective_mode,
                 stream.status,

@@ -1,7 +1,7 @@
 //! Native `TextMetrics`, `FontMetricsHost` bridge, and Canvas 2D text
 //! measurement & rasterization (`measureText`, `fillText`, `strokeText`).
 
-use crate::webidl::core::v8_helpers::{priv_set_fn, rv_opt};
+use crate::webidl::core::v8_helpers::rv_opt;
 use std::sync::OnceLock;
 use v8::{FunctionCallbackArguments, Local, PropertyAttribute};
 
@@ -54,7 +54,7 @@ const TM_KEYS: [&str; 10] = [
 ];
 
 crate::webidl::core::v8_util::ext_refs!(=>
-    cb_tm_get, cb_new_text_metrics, cb_c2d_measure_text, cb_c2d_fill_text, cb_c2d_stroke_text,
+    cb_tm_get, cb_c2d_measure_text, cb_c2d_fill_text, cb_c2d_stroke_text,
 );
 
 use crate::webidl::core::convert::throw_type_error as throw_type_err;
@@ -179,25 +179,6 @@ pub(crate) fn mint_text_metrics<'s>(
     priv_set(scope, o, PRIV_C2D_TM, arr.into());
     Some(o)
 }
-
-webidl_cb!(fn cb_new_text_metrics(scope, global, args, mut rv) -> Option<()> {
-    let m = as_obj(args.get(0))?;
-    let width = prop_f64(scope, m, "width").unwrap_or(0.0);
-    let size = prop_f64(scope, m, "size").unwrap_or(0.0);
-    let fam = prop_str_lossy(scope, m, "family").unwrap_or_default();
-    let text = prop_str_lossy(scope, m, "text").unwrap_or_default();
-    let baseline = prop_str_lossy(scope, m, "baseline").unwrap_or_default();
-    let align = prop_str_lossy(scope, m, "align").unwrap_or_default();
-    let vmet = prop_arr(scope, m, "vmet").and_then(|a| {
-        Some([
-            a.get_index(scope, 0)?.int32_value(scope)?,
-            a.get_index(scope, 1)?.int32_value(scope)?,
-        ])
-    });
-    rv_opt(&mut rv, mint_text_metrics(
-        scope, global, width, size, &fam, &text, &baseline, &align, vmet,
-    ));
-});
 
 fn family_ratio_class(fl_lc: &str) -> &'static str {
     if fl_lc.contains("mono")
@@ -719,13 +700,4 @@ pub(crate) fn install_text_metrics(
         );
         seal_iface(scope, ctor, p);
     }
-
-    priv_set_fn(
-        scope,
-        global,
-        b"diting#g:newTextMetrics",
-        "newTextMetrics",
-        1,
-        cb_new_text_metrics,
-    );
 }

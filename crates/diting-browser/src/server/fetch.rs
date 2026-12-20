@@ -604,8 +604,7 @@ pub fn do_fetch_with_prefetch(
             let content_budget = std::time::Duration::from_millis(
                 deadline_ms.saturating_sub(started.elapsed().as_millis() as u64),
             );
-            let needs_rendered_html =
-                !req.exclude_selectors.is_empty() || req.tables || req.format == OutputFormat::Html;
+            let needs_rendered_html = req.tables || req.format == OutputFormat::Html;
             let rendered_html = if needs_rendered_html {
                 page.export_rendered_dom(&diting::diting_dom::DomExportOptions::html_document())
                     .html
@@ -615,48 +614,26 @@ pub fn do_fetch_with_prefetch(
             let rendered = match req.format {
                 OutputFormat::Html => String::new(),
                 OutputFormat::Markdown | OutputFormat::Citations => {
-                    if !req.exclude_selectors.is_empty() {
-                        let base = url::Url::parse(&page.url()).ok();
-                        if let Some(sel) = req.selector.as_deref() {
-                            let h = crate::dom_query::extract_selector_html_bounded(
-                                &rendered_html,
-                                sel,
-                                16 * 1024 * 1024,
-                            );
-                            if h.is_empty() {
-                                String::new()
-                            } else {
-                                crate::html_md::parse_html_filtered(
-                                    &h,
-                                    base.as_ref(),
-                                    &req.exclude_selectors,
-                                    false,
-                                )
-                            }
-                        } else {
-                            crate::html_md::parse_main_html_filtered(
-                                &rendered_html,
-                                base.as_ref(),
-                                &req.exclude_selectors,
-                                false,
-                            )
-                        }
+                    let md_opts = diting::diting_browser::RenderedMarkdownOptions {
+                        selector: req.selector.as_deref(),
+                        only_main_content: !req.full_document,
+                        exclude_selectors: &req.exclude_selectors,
+                        reference_links: false,
+                    };
+                    let md = if explicit_stage_settled {
+                        page.export_rendered_markdown_with_options(&md_opts)
                     } else {
-                        let md = if explicit_stage_settled {
-                            page.export_rendered_markdown(req.selector.as_deref())
-                        } else {
-                            page.wait_for_rendered_markdown(req.selector.as_deref(), content_budget)
-                                .await
-                        };
-                        if md.trim().is_empty() {
-                            tracing::warn!(
-                                url = %req.url,
-                                html_bytes = page.content().len(),
-                                "browser tier: page still has no markdown after grace"
-                            );
-                        }
-                        md
+                        page.wait_for_rendered_markdown_with_options(&md_opts, content_budget)
+                            .await
+                    };
+                    if md.trim().is_empty() {
+                        tracing::warn!(
+                            url = %req.url,
+                            html_bytes = page.content().len(),
+                            "browser tier: page still has no markdown after grace"
+                        );
                     }
+                    md
                 }
                 OutputFormat::Text => {
                     let text = if explicit_stage_settled {

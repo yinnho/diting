@@ -542,7 +542,7 @@ fn install_dual_anim(
     global: Local<'_, v8::Object>,
     iface: &str,
     base_mode: i32,
-    hook_priv: &[u8],
+    hook_priv: Option<&[u8]>,
     hook_cb: RawCb,
     pass_iface_data: bool,
 ) {
@@ -551,9 +551,11 @@ fn install_dual_anim(
         let ma = v8::Integer::new(scope, base_mode + 1);
         svg_dacc(scope, p, "baseVal", cb_anim_dual_get, None, Some(mb.into()));
         svg_dacc(scope, p, "animVal", cb_anim_dual_get, None, Some(ma.into()));
-        let data = pass_iface_data.then(|| v8_str(scope, iface).into());
-        if let Some(f) = make_native_fn(scope, hook_cb, "", 0, data) {
-            priv_set(scope, global, hook_priv, f.into());
+        if let Some(hp) = hook_priv {
+            let data = pass_iface_data.then(|| v8_str(scope, iface).into());
+            if let Some(f) = make_native_fn(scope, hook_cb, "", 0, data) {
+                priv_set(scope, global, hp, f.into());
+            }
         }
     }
 }
@@ -567,7 +569,7 @@ pub(crate) fn install_svg_animated_and_root(
         global,
         "SVGAnimatedLength",
         0,
-        b"diting#g:svgAnimLength",
+        Some(b"diting#g:svgAnimLength"),
         cb_mk_anim_length,
         false,
     );
@@ -576,7 +578,7 @@ pub(crate) fn install_svg_animated_and_root(
         global,
         "SVGAnimatedPreserveAspectRatio",
         2,
-        b"diting#g:svgAnimPAR",
+        Some(b"diting#g:svgAnimPAR"),
         cb_mk_anim_par,
         false,
     );
@@ -640,23 +642,15 @@ pub(crate) fn install_svg_animated_and_root(
     }
 
     for (iface, base_mode, hook) in [
-        ("SVGAnimatedAngle", 4, &b"diting#g:svgAnimAngle"[..]),
-        (
-            "SVGAnimatedTransformList",
-            6,
-            &b"diting#g:svgAnimTransformList"[..],
-        ),
-        (
-            "SVGAnimatedLengthList",
-            8,
-            &b"diting#g:svgAnimLengthList"[..],
-        ),
+        ("SVGAnimatedAngle", 4, None),
+        ("SVGAnimatedTransformList", 6, None),
+        ("SVGAnimatedLengthList", 8, None),
         (
             "SVGAnimatedNumberList",
             10,
-            &b"diting#g:svgAnimNumberList"[..],
+            Some(&b"diting#g:svgAnimNumberList"[..]),
         ),
-        ("SVGAnimatedRect", 12, &b"diting#g:svgAnimRect"[..]),
+        ("SVGAnimatedRect", 12, Some(&b"diting#g:svgAnimRect"[..])),
     ] {
         install_dual_anim(
             scope,

@@ -19,7 +19,7 @@ use crate::webidl::window::tail_chrome157::make_ctor;
 use crate::webidl::window::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
 
 crate::webidl::core::v8_util::ext_refs!(=>
-    cb_url_parse_op, cb_url_set_op, cb_url_resolve_op, cb_url_ctor, cb_url_href_get,
+    cb_url_resolve_op, cb_url_ctor, cb_url_href_get,
     cb_url_href_set, cb_url_part_get, cb_url_part_set, cb_url_search_set, cb_url_origin_get,
     cb_url_search_params_get, cb_url_internal_set, cb_url_refresh_sp, cb_url_update_search,
     cb_url_static_create_obj_url, cb_url_static_parse, cb_url_static_can_parse, cb_doc_encoding,
@@ -80,25 +80,6 @@ fn url_resolve_op<'s>(
     let resolved = crate::webidl::core::url_core::resolve_url(&href_s, &base_s)?;
     Some(v8_str(scope, &resolved).into())
 }
-
-webidl_cb!(fn cb_url_parse_op(scope, global, args, mut rv) {
-    match url_parse_op(scope, global, args.get(0), args.get(1)) {
-        Some(obj) => rv.set(obj.into()),
-        None => rv.set_null(),
-    }
-});
-
-webidl_cb!(fn cb_url_set_op(scope, global, args, mut rv) {
-    let part = args
-        .get(1)
-        .to_string(scope)
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    match url_set_op(scope, global, args.get(0), &part, args.get(2)) {
-        Some(obj) => rv.set(obj.into()),
-        None => rv.set_null(),
-    }
-});
 
 webidl_cb!(fn cb_url_resolve_op(scope, global, args, mut rv) {
     match url_resolve_op(scope, global, args.get(0), args.get(1)) {
@@ -432,9 +413,7 @@ webidl_cb!(fn cb_url_static_can_parse(scope, args, mut rv) -> Option<()> {
 });
 
 pub fn install_url_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    def_hidden_fn(scope, global, "_urlParseOp", 2, cb_url_parse_op);
     def_hidden_fn(scope, global, "_urlResolveOp", 2, cb_url_resolve_op);
-    def_hidden_fn(scope, global, "_urlSetOp", 3, cb_url_set_op);
 
     let already_diting = prop_obj(scope, global, "URL")
         .is_some_and(|u| prop_bool(scope, u, "prototype") && prop_bool(scope, u, "__diting"));
@@ -835,9 +814,6 @@ pub fn install_domdocurl(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
     let cache = v8::Object::new(scope);
     let cache_slot = alloc_patch_slot(scope, global, cache.into());
     let cache_smi = v8::Integer::new(scope, cache_slot);
-
-    let attr_memo = v8::Map::new(scope);
-    install_hidden_val(scope, global, "_attrForMemo", attr_memo.into());
 
     def_hidden_fn(scope, global, "_anchorBase", 0, cb_doc_base);
     def_hidden_fn(scope, global, "_docBase", 0, cb_doc_base);

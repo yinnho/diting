@@ -1,18 +1,56 @@
 //! Zero-serialization live-DOM -> Markdown conversion on `Page` via
 //! `diting_html2md`.
 
-use diting_html2md::{Converter, Options};
+use std::collections::HashSet;
+
+use diting_html2md::{Converter, Options, Pruned};
 use url::Url;
 
 use super::markdown_live_dom::LiveDom;
 use super::Page;
+
+/// Options controlling live-DOM -> Markdown conversion via
+/// [`Page::export_rendered_markdown_with_options`].
+#[derive(Debug, Clone)]
+pub struct RenderedMarkdownOptions<'a> {
+    pub selector: Option<&'a str>,
+    pub only_main_content: bool,
+    pub exclude_selectors: &'a [String],
+    pub reference_links: bool,
+}
+
+impl Default for RenderedMarkdownOptions<'_> {
+    fn default() -> Self {
+        Self {
+            selector: None,
+            only_main_content: true,
+            exclude_selectors: &[],
+            reference_links: false,
+        }
+    }
+}
 
 impl Page {
     /// Convert the live rendered DOM directly to Markdown, supporting Shadow
     /// DOM + `<slot>` projection, loaded `<iframe>` subdocuments with their own
     /// base URLs, live form control values, and optional CSS selector scoping.
     pub fn export_rendered_markdown(&mut self, selector: Option<&str>) -> String {
+        self.export_rendered_markdown_with_options(&RenderedMarkdownOptions {
+            selector,
+            ..RenderedMarkdownOptions::default()
+        })
+    }
+
+    /// Convert the live rendered DOM directly to Markdown with full support for
+    /// `only_main_content`, `exclude_selectors`, and `reference_links` — without
+    /// degrading to static `outerHTML` serialization + re-parse.
+    pub fn export_rendered_markdown_with_options(
+        &mut self,
+        opts: &RenderedMarkdownOptions<'_>,
+    ) -> String {
+        let selector = opts.selector;
         if selector.map(str::trim).is_none_or(str::is_empty)
+            && opts.exclude_selectors.is_empty()
             && self.content_type().eq_ignore_ascii_case("text/plain")
         {
             if let Some(plain) = self
@@ -50,6 +88,16 @@ impl Page {
             let trimmed_sel = selector.map(str::trim).filter(|s| !s.is_empty());
             let doc_el = dom.query_selector("html").ok().flatten();
             let body_el = dom.query_selector("body").ok().flatten();
+            let mut excluded: HashSet<diting_dom::NodeId> = HashSet::new();
+            for raw_sel in opts.exclude_selectors {
+                let trimmed = raw_sel.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(ids) = dom.query_selector_all(trimmed) {
+                    excluded.extend(ids);
+                }
+            }
             let view = dom.read_view();
             let base_url = Url::parse(&base_url_str).ok();
             let roots = if let Some(sel) = trimmed_sel {
@@ -67,36 +115,45 @@ impl Page {
                 default_code_language: Some("text".to_owned()),
                 emit_anchors: true,
                 hoist_fences: true,
+                reference_links: opts.reference_links,
                 ..Options::default()
             };
+            let use_main = opts.only_main_content && trimmed_sel.is_none();
+            fn convert_roots<D: diting_html2md::Dom<NodeId = diting_dom::NodeId>>(
+                dom_ref: &D,
+                roots: &[diting_dom::NodeId],
+                md_opts: &Options,
+                use_main: bool,
+                parts: &mut Vec<String>,
+            ) {
+                for &root in roots {
+                    let converter = Converter::new(md_opts.clone());
+                    let md = if use_main {
+                        diting_html2md::convert_main_content(&converter, dom_ref, root)
+                    } else {
+                        converter.convert(dom_ref, root)
+                    };
+                    if !md.is_empty() {
+                        parts.push(md);
+                    }
+                }
+            }
             let mut parts = Vec::new();
             if let Some(style_map) = styles.as_ref() {
                 let md_dom = super::markdown_visibility::MarkdownDom::new(
                     &live, style_map, &roots, doc_el, body_el,
                 );
-                for root in roots {
-                    let converter = Converter::new(md_opts.clone());
-                    let md = if trimmed_sel.is_none() {
-                        diting_html2md::convert_main_content(&converter, &md_dom, root)
-                    } else {
-                        converter.convert(&md_dom, root)
-                    };
-                    if !md.is_empty() {
-                        parts.push(md);
-                    }
+                if excluded.is_empty() {
+                    convert_roots(&md_dom, &roots, &md_opts, use_main, &mut parts);
+                } else {
+                    let pruned = Pruned::new(&md_dom, excluded);
+                    convert_roots(&pruned, &roots, &md_opts, use_main, &mut parts);
                 }
+            } else if excluded.is_empty() {
+                convert_roots(&live, &roots, &md_opts, use_main, &mut parts);
             } else {
-                for root in roots {
-                    let converter = Converter::new(md_opts.clone());
-                    let md = if trimmed_sel.is_none() {
-                        diting_html2md::convert_main_content(&converter, &live, root)
-                    } else {
-                        converter.convert(&live, root)
-                    };
-                    if !md.is_empty() {
-                        parts.push(md);
-                    }
-                }
+                let pruned = Pruned::new(&live, excluded);
+                convert_roots(&pruned, &roots, &md_opts, use_main, &mut parts);
             }
             parts.join("\n\n")
         })
@@ -192,6 +249,62 @@ mod tests {
         let md = page.export_rendered_markdown(Some("#content"));
         assert!(md.contains("# Article Title"), "got: {md}");
         assert!(!md.contains("Nav Chrome"), "got: {md}");
+    }
+
+    #[test]
+    fn wave_c4_live_dom_markdown_options_honor_exclude_and_full_mode_with_shadow_dom() {
+        let ctx = Arc::new(BrowserContext::with_storage_and_network(
+            "md-opts-test".into(),
+            None,
+            false,
+            None,
+            None,
+            true,
+            None,
+        ));
+        let mut page = Page::new("md-opts-page".into(), ctx);
+        let dom = parse_html(
+            r#"<html><body>
+                <nav>Site Navigation Chrome</nav>
+                <main>
+                    <h1>Real Heading</h1>
+                    <div class="ad-banner">Buy Widgets Now</div>
+                    <x-card></x-card>
+                    <p id="shadow-src">Shadow Payload Text</p>
+                    <p>Body paragraph with substantial enough text to pass the main content pruning heuristic threshold comfortably even when navigation chrome is stripped away completely from the output markdown string.</p>
+                </main>
+            </body></html>"#,
+        );
+        let host = dom.query_selector("x-card").unwrap().unwrap();
+        let shadow = dom.attach_shadow_root(host, ShadowRootMode::Open).unwrap();
+        let shadow_p = dom.query_selector("#shadow-src").unwrap().unwrap();
+        dom.append_child(shadow, shadow_p);
+        page.dom = Some(dom);
+        page.url = Some(Url::parse("https://root.invalid/post").unwrap());
+
+        let excl = vec![".ad-banner".to_string()];
+        // Main-content mode with exclude_selectors: prunes nav AND .ad-banner, keeps Shadow DOM!
+        let main_md = page.export_rendered_markdown_with_options(&RenderedMarkdownOptions {
+            selector: None,
+            only_main_content: true,
+            exclude_selectors: &excl,
+            reference_links: false,
+        });
+        assert!(main_md.contains("Real Heading"), "{main_md}");
+        assert!(main_md.contains("Shadow Payload Text"), "{main_md}");
+        assert!(!main_md.contains("Buy Widgets Now"), "{main_md}");
+        assert!(!main_md.contains("Site Navigation Chrome"), "{main_md}");
+
+        // Full mode (only_main_content: false) with exclude_selectors: keeps nav AND Shadow DOM, prunes .ad-banner!
+        let full_md = page.export_rendered_markdown_with_options(&RenderedMarkdownOptions {
+            selector: None,
+            only_main_content: false,
+            exclude_selectors: &excl,
+            reference_links: false,
+        });
+        assert!(full_md.contains("Site Navigation Chrome"), "{full_md}");
+        assert!(full_md.contains("Shadow Payload Text"), "{full_md}");
+        assert!(!full_md.contains("Buy Widgets Now"), "{full_md}");
     }
 
     #[test]

@@ -951,16 +951,13 @@ impl StealthHttpClient {
             if !scripted_this_hop("sec-fetch-mode") {
                 req = req.header("sec-fetch-mode", metadata.mode);
             }
-            let redirect_crossed_site = redirects
-                .iter()
-                .any(|u| !crate::site::is_same_site(u, &current_url));
             if !scripted_this_hop("sec-fetch-site") {
                 let initiator = effective_initiator.and_then(|s| url::Url::parse(s).ok());
-                let sfs = if redirect_crossed_site {
-                    "cross-site"
-                } else {
-                    crate::site::sec_fetch_site(initiator.as_ref(), &current_url)
-                };
+                let sfs = crate::site::sec_fetch_site_for_chain(
+                    initiator.as_ref(),
+                    &redirects,
+                    &current_url,
+                );
                 req = req.header("sec-fetch-site", sfs);
             }
             if crate::client::metadata::is_navigation(resource_type) {
@@ -998,6 +995,9 @@ impl StealthHttpClient {
             // use navigation SameSite semantics even when a Referer is present.
             let (cookie_ctx, cookie_header) = {
                 let initiator = effective_initiator.and_then(|s| url::Url::parse(s).ok());
+                let redirect_crossed_site = redirects
+                    .iter()
+                    .any(|u| !crate::site::is_same_site(u, &current_url));
                 let cross_site = redirect_crossed_site
                     || initiator
                         .as_ref()

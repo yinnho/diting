@@ -19,7 +19,7 @@ use v8::Local;
 const RPRE: &str = "Failed to construct 'Request'";
 
 crate::webidl::core::v8_util::ext_refs!(=>
-    cb_req_ctor, cb_req_getter, cb_req_take,
+    cb_req_getter, cb_req_take,
 );
 
 fn priv_req_slot<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
@@ -547,10 +547,6 @@ pub(crate) fn req_ctor_impl(
     rv.set(self_v);
     Some(())
 }
-
-webidl_cb!(pub(crate) fn cb_req_ctor(scope, args, mut rv) -> Option<()> {
-    req_ctor_impl(scope, &args, &mut rv)?;
-});
 
 webidl_cb!(pub(crate) fn cb_req_getter(scope, args, mut rv) -> Option<()> {
     let tag_v = args.data();

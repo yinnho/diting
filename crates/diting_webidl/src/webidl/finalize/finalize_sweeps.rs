@@ -104,6 +104,82 @@ fn run_name_sweep(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     }
 }
 
+/// Standard ECMAScript intrinsics that V8 already mints natively on every
+/// bare child `v8::Context` (`BARE_CONTEXT_SNAPSHOT_INDEX`). Skipping them
+/// when building iframe `_IframeWindow` backing copies avoids creating 60+
+/// redundant Proxy+ShadowFunction wrappers per iframe.
+pub(crate) fn is_ecmascript_intrinsic_global(name: &str) -> bool {
+    matches!(
+        name,
+        "Object"
+            | "Function"
+            | "Array"
+            | "Number"
+            | "Boolean"
+            | "String"
+            | "Symbol"
+            | "BigInt"
+            | "Math"
+            | "Date"
+            | "RegExp"
+            | "Error"
+            | "AggregateError"
+            | "EvalError"
+            | "RangeError"
+            | "ReferenceError"
+            | "SyntaxError"
+            | "TypeError"
+            | "URIError"
+            | "SuppressedError"
+            | "JSON"
+            | "Map"
+            | "Set"
+            | "WeakMap"
+            | "WeakSet"
+            | "Promise"
+            | "Proxy"
+            | "Reflect"
+            | "ArrayBuffer"
+            | "SharedArrayBuffer"
+            | "DataView"
+            | "Int8Array"
+            | "Uint8Array"
+            | "Uint8ClampedArray"
+            | "Int16Array"
+            | "Uint16Array"
+            | "Int32Array"
+            | "Uint32Array"
+            | "Float16Array"
+            | "Float32Array"
+            | "Float64Array"
+            | "BigInt64Array"
+            | "BigUint64Array"
+            | "Atomics"
+            | "Intl"
+            | "WebAssembly"
+            | "WeakRef"
+            | "FinalizationRegistry"
+            | "Iterator"
+            | "DisposableStack"
+            | "AsyncDisposableStack"
+            | "eval"
+            | "isFinite"
+            | "isNaN"
+            | "parseFloat"
+            | "parseInt"
+            | "decodeURI"
+            | "decodeURIComponent"
+            | "encodeURI"
+            | "encodeURIComponent"
+            | "escape"
+            | "unescape"
+            | "Infinity"
+            | "NaN"
+            | "undefined"
+            | "globalThis"
+    )
+}
+
 fn build_frame_snapshots(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let Some(h) = obj_helpers(scope, global) else {
         return;
@@ -133,7 +209,11 @@ fn build_frame_snapshots(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
             fon.set_index(scope, fon_i, k_str.into());
             fon_i += 1;
         }
-        if skip.contains(k.as_str()) || k.starts_with('_') || k.contains("diting") {
+        if skip.contains(k.as_str())
+            || is_ecmascript_intrinsic_global(k)
+            || k.starts_with('_')
+            || k.contains("diting")
+        {
             continue;
         }
         let kn: Local<Name> = k_str.into();
@@ -151,11 +231,10 @@ fn build_frame_snapshots(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
     priv_set(scope, global, b"diting#g:frame_own_names", fon.into());
 }
 
-/// Replaces `snapshot_sweeps.js`: initial name sweep + detached-EventTarget wrap +
-/// iframe frame-copy globals snapshot.
+/// Replaces `snapshot_sweeps.js`: initial name sweep (`build_frame_snapshots`
+/// runs once at the end of `apply_interface_sweep` after all mid-tier stages).
 pub fn apply_snapshot_sweeps(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     run_name_sweep(scope, global);
-    build_frame_snapshots(scope, global);
 }
 
 const PRIV_WIN_SLOT: &[u8] = b"diting#s:win_slot";

@@ -215,7 +215,12 @@ fn eval_in_iframe(
             .unwrap_or_else(|| v8::Boolean::new(tc, false).into());
         priv_set_bool(tc, global, b"diting#g:inJsUrlEval", true);
         let res = diting_runtime::vm::with_internal_codegen_allowed(tc, |s| {
-            call_method(s, cw, "eval", &[src_s.into()])
+            crate::webidl::iframe::iframe_proxy::eval_code_in_iframe_window(
+                s,
+                global,
+                cw,
+                src_s.into(),
+            )
         });
         priv_set(tc, global, b"diting#g:inJsUrlEval", prev_js_eval);
         if tc.has_caught() {

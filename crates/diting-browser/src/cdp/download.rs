@@ -213,9 +213,7 @@ pub(super) fn validate_download_dir(raw: &str) -> Result<PathBuf, String> {
             .is_some_and(|tmp| resolved.starts_with(&tmp));
         #[cfg(not(unix))]
         let in_unix_tmp = false;
-        let in_dl_dir = std::env::var("DITING_DOWNLOAD_DIR")
-            .ok()
-            .filter(|d| !d.is_empty())
+        let in_dl_dir = diting::env_knobs::download_dir_override()
             .and_then(|d| std::fs::canonicalize(d).ok())
             .is_some_and(|dir| resolved.starts_with(&dir));
         if !in_temp && !in_unix_tmp && !in_dl_dir {

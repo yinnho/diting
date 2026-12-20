@@ -111,6 +111,11 @@ pub struct FetchRequest {
     /// Extract HTML `<table>` elements into structured JSON (`tables` field).
     #[serde(default)]
     pub tables: bool,
+    /// When true, skip main-content landmark pruning and convert the full
+    /// document (used by Firecrawl `onlyMainContent: false` without degrading
+    /// live-DOM extraction to static `outerHTML` re-parse).
+    #[serde(default)]
+    pub full_document: bool,
 }
 
 impl Default for FetchRequest {
@@ -138,6 +143,7 @@ impl Default for FetchRequest {
             chunks: false,
             chunk_max_chars: None,
             tables: false,
+            full_document: false,
         }
     }
 }

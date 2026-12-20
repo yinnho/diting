@@ -16,15 +16,14 @@ use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::make_native_fn;
 
 crate::webidl::core::v8_util::ext_refs!(=>
-    cb_svg_rect_get, cb_svg_rect_set, cb_mk_svg_rect, cb_mk_svg_rect_attach, cb_svg_pt_x_get,
-    cb_svg_pt_x_set, cb_svg_pt_y_get, cb_svg_pt_y_set, cb_svg_pt_matrix_transform,
-    cb_mk_svg_point, cb_svg_mat_comp_get, cb_svg_mat_comp_set, cb_svg_mat_multiply,
-    cb_svg_mat_translate, cb_svg_mat_scale, cb_svg_mat_scale_non_uniform, cb_svg_mat_rotate,
-    cb_svg_mat_rotate_from_vector, cb_svg_mat_flip_x, cb_svg_mat_flip_y, cb_svg_mat_skew_x,
-    cb_svg_mat_skew_y, cb_svg_mat_inverse, cb_mk_svg_matrix, cb_svg_xf_type_get,
-    cb_svg_xf_matrix_get, cb_svg_xf_angle_get, cb_svg_xf_set_matrix, cb_svg_xf_set_translate,
-    cb_svg_xf_set_scale, cb_svg_xf_set_rotate, cb_svg_xf_set_skew_x, cb_svg_xf_set_skew_y,
-    cb_mk_svg_transform, cb_svg_par_dispatch,
+    cb_svg_rect_get, cb_svg_rect_set, cb_svg_pt_x_get, cb_svg_pt_x_set, cb_svg_pt_y_get,
+    cb_svg_pt_y_set, cb_svg_pt_matrix_transform, cb_mk_svg_point, cb_svg_mat_comp_get,
+    cb_svg_mat_comp_set, cb_svg_mat_multiply, cb_svg_mat_translate, cb_svg_mat_scale,
+    cb_svg_mat_scale_non_uniform, cb_svg_mat_rotate, cb_svg_mat_rotate_from_vector,
+    cb_svg_mat_flip_x, cb_svg_mat_flip_y, cb_svg_mat_skew_x, cb_svg_mat_skew_y,
+    cb_svg_mat_inverse, cb_svg_xf_type_get, cb_svg_xf_matrix_get, cb_svg_xf_angle_get,
+    cb_svg_xf_set_matrix, cb_svg_xf_set_translate, cb_svg_xf_set_scale, cb_svg_xf_set_rotate,
+    cb_svg_xf_set_skew_x, cb_svg_xf_set_skew_y, cb_svg_par_dispatch,
 );
 
 // ---------- SVGPoint --------------------------------------------------------
@@ -351,10 +350,6 @@ webidl_cb!(fn cb_svg_mat_inverse(scope, global, args, mut rv) {
     rv.set(mk_svg_matrix(scope, global, inv).into());
 });
 
-webidl_cb!(fn cb_mk_svg_matrix(scope, global, _, mut rv) {
-    rv.set(mk_svg_matrix(scope, global, IDENT_M).into());
-});
-
 // ---------- SVGTransform ----------------------------------------------------
 
 pub(crate) fn mk_svg_transform<'s>(
@@ -514,10 +509,6 @@ webidl_cb!(fn cb_svg_xf_set_skew_y(scope, args) -> Option<()> {
         6,
         a,
     );
-});
-
-webidl_cb!(fn cb_mk_svg_transform(scope, global, _, mut rv) {
-    rv.set(mk_svg_transform(scope, global).into());
 });
 
 // ---------- SVGPreserveAspectRatio ------------------------------------------
@@ -803,21 +794,6 @@ webidl_cb!(fn cb_svg_rect_set(scope, args) {
     }
 });
 
-webidl_cb!(fn cb_mk_svg_rect(scope, global, args, mut rv) {
-    let st = as_obj(args.get(0));
-    rv.set(mk_svg_rect(scope, global, st, None, None).into());
-});
-
-webidl_cb!(fn cb_mk_svg_rect_attach(scope, global, args, mut rv) {
-    let el = as_obj(args.get(0));
-    let attr = args
-        .get(1)
-        .to_string(scope)
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    rv.set(mk_svg_rect(scope, global, None, el, Some(&attr)).into());
-});
-
 pub(crate) fn install_svg_geom(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     if let Some((_, p)) = svg_proto(scope, global, "SVGRect") {
         for (i, k) in RECT_KEYS.iter().enumerate() {
@@ -831,14 +807,6 @@ pub(crate) fn install_svg_geom(scope: &mut v8::PinScope<'_, '_>, global: Local<'
                 Some(idx.into()),
             );
         }
-        priv_install_fn0(scope, global, b"diting#g:svgRect", cb_mk_svg_rect, None);
-        priv_install_fn0(
-            scope,
-            global,
-            b"diting#g:svgRectAttach",
-            cb_mk_svg_rect_attach,
-            None,
-        );
     }
     if let Some((_, p)) = svg_proto(scope, global, "SVGPoint") {
         svg_dacc(scope, p, "x", cb_svg_pt_x_get, Some(cb_svg_pt_x_set), None);
@@ -866,7 +834,6 @@ pub(crate) fn install_svg_geom(scope: &mut v8::PinScope<'_, '_>, global: Local<'
                 Some(idx.into()),
             );
         }
-        priv_install_fn0(scope, global, b"diting#g:svgMatrix", cb_mk_svg_matrix, None);
         svg_dmth(scope, p, "multiply", 1, cb_svg_mat_multiply, None);
         svg_dmth(scope, p, "translate", 2, cb_svg_mat_translate, None);
         svg_dmth(scope, p, "scale", 1, cb_svg_mat_scale, None);
@@ -904,13 +871,6 @@ pub(crate) fn install_svg_geom(scope: &mut v8::PinScope<'_, '_>, global: Local<'
         svg_dmth(scope, p, "setRotate", 3, cb_svg_xf_set_rotate, None);
         svg_dmth(scope, p, "setSkewX", 1, cb_svg_xf_set_skew_x, None);
         svg_dmth(scope, p, "setSkewY", 1, cb_svg_xf_set_skew_y, None);
-        priv_install_fn0(
-            scope,
-            global,
-            b"diting#g:svgTransform",
-            cb_mk_svg_transform,
-            None,
-        );
     }
 
     if let Some((_, p)) = svg_proto(scope, global, "SVGPreserveAspectRatio") {
@@ -918,7 +878,6 @@ pub(crate) fn install_svg_geom(scope: &mut v8::PinScope<'_, '_>, global: Local<'
         let m1 = v8::Integer::new(scope, 1);
         let m2 = v8::Integer::new(scope, 2);
         let m3 = v8::Integer::new(scope, 3);
-        let m4 = v8::Integer::new(scope, 4);
         svg_dacc(
             scope,
             p,
@@ -960,13 +919,6 @@ pub(crate) fn install_svg_geom(scope: &mut v8::PinScope<'_, '_>, global: Local<'
             let k: Local<Name> = v8_str(scope, "meetOrSlice").into();
             let _ = p.define_property(scope, k, &d);
         }
-        priv_install_fn0(
-            scope,
-            global,
-            b"diting#g:svgPAR",
-            cb_svg_par_dispatch,
-            Some(m4.into()),
-        );
     }
 }
 

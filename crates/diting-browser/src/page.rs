@@ -213,10 +213,13 @@ impl Page {
         self.inner.export_rendered_dom(opts)
     }
 
-    /// Convert the live rendered DOM to Markdown (Shadow DOM + `<slot>`
-    /// projection + loaded `<iframe>` subdocuments).
-    pub fn export_rendered_markdown(&mut self, selector: Option<&str>) -> String {
-        self.inner.export_rendered_markdown(selector)
+    /// Convert the live rendered DOM to Markdown with explicit options
+    /// (`only_main_content`, `exclude_selectors`, `reference_links`).
+    pub fn export_rendered_markdown_with_options(
+        &mut self,
+        opts: &diting::diting_browser::RenderedMarkdownOptions<'_>,
+    ) -> String {
+        self.inner.export_rendered_markdown_with_options(opts)
     }
 
     /// Convert the live rendered DOM to plain text (Shadow DOM + `<slot>`
@@ -237,14 +240,14 @@ impl Page {
             .await
     }
 
-    /// Export rendered Markdown once the engine readiness state machine settles.
-    pub async fn wait_for_rendered_markdown(
+    /// Export rendered Markdown with explicit options once readiness settles.
+    pub async fn wait_for_rendered_markdown_with_options(
         &mut self,
-        selector: Option<&str>,
+        opts: &diting::diting_browser::RenderedMarkdownOptions<'_>,
         max_budget: Duration,
     ) -> String {
         self.inner
-            .wait_for_rendered_markdown(selector, max_budget)
+            .wait_for_rendered_markdown_with_options(opts, max_budget)
             .await
     }
 

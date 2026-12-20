@@ -133,6 +133,7 @@ pub(crate) enum StreamChunkEvent {
 pub(crate) struct StreamCacheMeta {
     pub(crate) origin: String,
     pub(crate) url: String,
+    pub(crate) cookie_fp: Option<u64>,
     pub(crate) effective_mode: String,
     pub(crate) status_text: String,
     pub(crate) req_headers: HashMap<String, String>,
@@ -659,11 +660,7 @@ impl RetainedNetworkBody {
     }
 }
 
-pub(crate) use diting_env::env_knobs::{
-    network_body_byte_limit as response_body_byte_limit,
-    network_body_entry_limit as response_body_entry_limit,
-    network_body_total_byte_limit as response_body_total_byte_limit,
-};
+pub(crate) use diting_env::env_knobs::network_body_entry_limit as response_body_entry_limit;
 
 /// Hard ceiling on a single JS fetch()/XHR response body (upstream #581).
 /// Unlike the two limits above — which bound what is *retained* for CDP —

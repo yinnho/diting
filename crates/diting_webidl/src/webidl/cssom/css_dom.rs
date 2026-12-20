@@ -5,10 +5,8 @@
 //! - `list_reflect.js` (`HTMLOListElement`, `HTMLLIElement`, `HTMLUListElement`, `_cssFontFamilyCanon`)
 
 use crate::webidl::core::convert::throw_type_error as fail;
-use crate::webidl::core::v8_helpers::{def_hidden_fn, rv_opt, set_istr};
-use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_obj, as_set, istr, priv_set, read_slot_obj, webidl_cb,
-};
+use crate::webidl::core::v8_helpers::{rv_opt, set_istr};
+use crate::webidl::core::v8_util::{as_arr, as_fn, as_obj, as_set, istr, priv_set, webidl_cb};
 use crate::webidl::dom::dom_shims_core::install_hidden_val;
 use crate::webidl::finalize::finalize_core::obj_helpers;
 use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
@@ -22,10 +20,9 @@ use std::sync::OnceLock;
 use v8::{Local, Name};
 
 crate::webidl::core::v8_util::ext_refs!(=>
-    cb_css_camel_to_kebab, cb_css_kebab_to_camel, cb_css_decl_accepted, cb_dom_string_map_ctor,
-    cb_style_proxy, cb_sp_get, cb_sp_set, cb_sp_has, cb_sp_own_keys, cb_sp_gopd,
+    cb_dom_string_map_ctor, cb_sp_get, cb_sp_set, cb_sp_has, cb_sp_own_keys, cb_sp_gopd,
     cb_list_long_get, cb_list_long_set, cb_list_str_get, cb_list_str_set, cb_list_bool_get,
-    cb_list_bool_set, cb_css_font_family_canon,
+    cb_list_bool_set,
 );
 
 // ---------------------------------------------------------------------------
@@ -121,20 +118,6 @@ fn kebab_to_camel(s: &str) -> String {
     out
 }
 
-webidl_cb!(fn cb_css_camel_to_kebab(scope, args, mut rv) -> Option<()> {
-    let s = args.get(0).to_string(scope)?;
-    let out = camel_to_kebab(&s.to_rust_string_lossy(scope));
-    let vs = crate::webidl::fetch::blob_form::v8_str(scope, &out);
-    rv.set(vs.into());
-});
-
-webidl_cb!(fn cb_css_kebab_to_camel(scope, args, mut rv) -> Option<()> {
-    let s = args.get(0).to_string(scope)?;
-    let out = kebab_to_camel(&s.to_rust_string_lossy(scope));
-    let vs = crate::webidl::fetch::blob_form::v8_str(scope, &out);
-    rv.set(vs.into());
-});
-
 pub fn install_css_names(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let list = v8::Array::new(scope, CSS_PROPERTY_NAMES.len() as i32);
     let set = v8::Set::new(scope);
@@ -152,8 +135,6 @@ pub fn install_css_names(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
 
     install_hidden_val(scope, global, "_CSS_PROPERTY_NAMES", list.into());
     install_hidden_val(scope, global, "_CSS_PROP_SET", set.into());
-    def_hidden_fn(scope, global, "_cssCamelToKebab", 1, cb_css_camel_to_kebab);
-    def_hidden_fn(scope, global, "_cssKebabToCamel", 1, cb_css_kebab_to_camel);
 }
 
 // ---------------------------------------------------------------------------
@@ -412,29 +393,6 @@ pub(crate) fn css_decl_accepted_rust(name: &str, value: &str) -> bool {
         return true;
     }
     css_length_value_ok(value, !is_non_negative_css_length_prop(name))
-}
-
-webidl_cb!(fn cb_css_decl_accepted(scope, args, mut rv) -> Option<()> {
-    let name_v = args.get(0);
-    if !name_v.boolean_value(scope) {
-        rv.set_bool(true);
-        return None;
-    }
-    let name = name_v.to_rust_string_lossy(scope);
-    if name.starts_with("--") || !is_css_length_prop(&name) {
-        rv.set_bool(true);
-        return None;
-    }
-    let vs = args.get(1).to_string(scope)?;
-    let ok = css_length_value_ok(
-        &vs.to_rust_string_lossy(scope),
-        !is_non_negative_css_length_prop(&name),
-    );
-    rv.set_bool(ok);
-});
-
-pub fn install_css_decl_door(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    def_hidden_fn(scope, global, "_cssDeclAccepted", 2, cb_css_decl_accepted);
 }
 
 // ---------------------------------------------------------------------------
@@ -892,14 +850,6 @@ pub(crate) fn wrap_style_proxy_direct<'s>(
     crate::webidl::core::dispatch::new_platform_proxy(scope, decl, handler).map(Into::into)
 }
 
-webidl_cb!(fn cb_style_proxy(scope, args, mut rv) -> Option<()> {
-    let decl = as_obj(args.get(0))?;
-    let global = scope.get_current_context().global(scope);
-    let h_slot = args.data().int32_value(scope).unwrap_or(-1);
-    let handler = read_slot_obj(scope, global, h_slot)?;
-    rv_opt(&mut rv, crate::webidl::core::dispatch::new_platform_proxy(scope, decl, handler));
-});
-
 pub fn install_dataset_style(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let key_obj = v8::Object::new(scope);
     let key_slot = alloc_patch_slot(scope, global, key_obj.into());
@@ -948,11 +898,6 @@ pub fn install_dataset_style(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         v8::Private::for_api(scope, Some(k))
     };
     let _ = global.set_private(scope, pk_h, handler.into());
-    let h_slot = alloc_patch_slot(scope, global, handler.into());
-    let hsmi = v8::Integer::new(scope, h_slot);
-    if let Some(sp) = make_native_fn(scope, cb_style_proxy, "_styleProxy", 1, Some(hsmi.into())) {
-        install_hidden_val(scope, global, "_styleProxy", sp.into());
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1186,20 +1131,6 @@ pub(crate) fn canon_font_family(v: &str) -> Option<String> {
     Some(out.join(", "))
 }
 
-webidl_cb!(fn cb_css_font_family_canon(scope, args, mut rv) {
-    let v = args.get(0).to_rust_string_lossy(scope);
-match canon_font_family(&v) {
-        Some(s) => {
-            if let Some(js) = v8::String::new(scope, &s) {
-                rv.set(js.into());
-            } else {
-                rv.set_null();
-            }
-        }
-        None => rv.set_null(),
-    }
-});
-
 pub fn install_list_reflect(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let def_acc = |sc: &mut v8::PinScope<'_, '_>,
                    cn: &str,
@@ -1280,13 +1211,4 @@ pub fn install_list_reflect(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         cb_list_bool_set,
         Some(1),
     );
-    if let Some(f) = make_native_fn(
-        scope,
-        cb_css_font_family_canon,
-        "_cssFontFamilyCanon",
-        1,
-        None,
-    ) {
-        install_hidden_val(scope, global, "_cssFontFamilyCanon", f.into());
-    }
 }

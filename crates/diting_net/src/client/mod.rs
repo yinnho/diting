@@ -529,11 +529,12 @@ impl HttpClient {
             HeaderName::from_static("sec-fetch-mode"),
             HeaderValue::from_static(fetch_mode),
         );
-        let sfs = if redirect_crossed_site {
-            "cross-site"
-        } else {
-            crate::site::sec_fetch_site(initiator, current_url)
-        };
+        let sfs = crate::site::sec_fetch_site_with_chain_flags(
+            initiator,
+            current_url,
+            redirect_crossed_site,
+            redirect_crossed_origin || ever_cross_origin,
+        );
         headers.insert(
             HeaderName::from_static("sec-fetch-site"),
             HeaderValue::from_str(sfs).unwrap(),

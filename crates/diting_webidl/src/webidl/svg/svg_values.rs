@@ -2,8 +2,7 @@
 //! `SVGNumber`, `SVGRect`) and shared SVG WeakMap / prototype helpers.
 
 use crate::webidl::core::v8_util::{
-    as_arr, as_obj, priv_get_val_obj, priv_install_fn0, priv_set_val, prop_fn, prop_obj,
-    prop_to_str, set_prop_f64, webidl_cb,
+    as_obj, priv_get_val_obj, priv_set_val, prop_fn, prop_obj, prop_to_str, set_prop_f64, webidl_cb,
 };
 use v8::{Local, Name, PropertyAttribute, PropertyDescriptor};
 
@@ -21,10 +20,9 @@ pub(crate) use super::svg_geom::{
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_svg_len_unit_type_get, cb_svg_len_value_get, cb_svg_len_value_set, cb_svg_len_visu_get,
     cb_svg_len_visu_set, cb_svg_len_vas_get, cb_svg_len_vas_set, cb_svg_len_new_val,
-    cb_svg_len_convert, cb_mk_svg_length, cb_svg_ang_unit_type_get, cb_svg_ang_value_get,
-    cb_svg_ang_value_set, cb_svg_ang_visu_get, cb_svg_ang_visu_set, cb_svg_ang_vas_get,
-    cb_svg_ang_vas_set, cb_svg_ang_new_val, cb_svg_ang_convert, cb_mk_svg_angle,
-    cb_mk_svg_angle_attach, cb_svg_num_value_get, cb_svg_num_value_set, cb_mk_svg_number,
+    cb_svg_len_convert, cb_svg_ang_unit_type_get, cb_svg_ang_value_get, cb_svg_ang_value_set,
+    cb_svg_ang_visu_get, cb_svg_ang_visu_set, cb_svg_ang_vas_get, cb_svg_ang_vas_set,
+    cb_svg_ang_new_val, cb_svg_ang_convert, cb_svg_num_value_get, cb_svg_num_value_set,
 );
 
 // ---------- Shared SVG private-slot & descriptor helpers --------------------
@@ -826,27 +824,6 @@ webidl_cb!(fn cb_svg_len_convert(scope, global, args) -> Option<()> {
     }
 });
 
-webidl_cb!(fn cb_mk_svg_length(scope, global, args, mut rv) {
-    let el = as_obj(args.get(0));
-    let name = if args.get(1).is_null_or_undefined() {
-        String::new()
-    } else {
-        args.get(1)
-            .to_string(scope)
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_default()
-    };
-    let ro = args.get(2).boolean_value(scope);
-    let def = as_arr(args.get(3)).and_then(|arr| {
-        let v0 = arr.get_index(scope, 0)?.number_value(scope)?;
-        let v1 = arr.get_index(scope, 1)?.int32_value(scope)?;
-        Some((v0, v1))
-    });
-    let no_pct = args.get(4).boolean_value(scope);
-    let o = mk_svg_length(scope, global, el, &name, ro, def, no_pct);
-    rv.set(o.into());
-});
-
 // ---------- SVGAngle --------------------------------------------------------
 
 fn asuf(u: i32) -> &'static str {
@@ -1005,20 +982,6 @@ webidl_cb!(fn cb_svg_ang_convert(scope, args) -> Option<()> {
     ang_write(scope, global, args.this().into(), conv, u2);
 });
 
-webidl_cb!(fn cb_mk_svg_angle(scope, global, _, mut rv) {
-    rv.set(mk_svg_angle(scope, global, None, None).into());
-});
-
-webidl_cb!(fn cb_mk_svg_angle_attach(scope, global, args, mut rv) {
-    let el = as_obj(args.get(0));
-    let attr = args
-        .get(1)
-        .to_string(scope)
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    rv.set(mk_svg_angle(scope, global, el, Some(&attr)).into());
-});
-
 // ---------- SVGNumber & SVGRect ---------------------------------------------
 
 pub(crate) fn mk_svg_number<'s>(
@@ -1071,10 +1034,6 @@ webidl_cb!(fn cb_svg_num_value_set(scope, args) -> Option<()> {
     }
 });
 
-webidl_cb!(fn cb_mk_svg_number(scope, global, _, mut rv) {
-    rv.set(mk_svg_number(scope, global).into());
-});
-
 // ---------- Installer -------------------------------------------------------
 
 pub(crate) fn install_svg_values(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
@@ -1120,7 +1079,6 @@ pub(crate) fn install_svg_values(scope: &mut v8::PinScope<'_, '_>, global: Local
             cb_svg_len_convert,
             None,
         );
-        priv_install_fn0(scope, global, b"diting#g:svgLength", cb_mk_svg_length, None);
     }
 
     if let Some((_, p)) = svg_proto(scope, global, "SVGAngle") {
@@ -1165,14 +1123,6 @@ pub(crate) fn install_svg_values(scope: &mut v8::PinScope<'_, '_>, global: Local
             cb_svg_ang_convert,
             None,
         );
-        priv_install_fn0(scope, global, b"diting#g:svgAngle", cb_mk_svg_angle, None);
-        priv_install_fn0(
-            scope,
-            global,
-            b"diting#g:svgAngleAttach",
-            cb_mk_svg_angle_attach,
-            None,
-        );
     }
 
     if let Some((_, p)) = svg_proto(scope, global, "SVGNumber") {
@@ -1184,7 +1134,6 @@ pub(crate) fn install_svg_values(scope: &mut v8::PinScope<'_, '_>, global: Local
             Some(cb_svg_num_value_set),
             None,
         );
-        priv_install_fn0(scope, global, b"diting#g:svgNumber", cb_mk_svg_number, None);
     }
 
     super::svg_geom::install_svg_geom(scope, global);

@@ -22,7 +22,7 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_sl_insert_before, cb_sl_remove_item, cb_sl_replace_item, cb_sl_px_get, cb_sl_px_has,
     cb_sl_px_own_keys, cb_sl_px_gopd, cb_mk_svg_string_list, cb_ll_len_get, cb_ll_append,
     cb_ll_clear, cb_ll_get_item, cb_ll_initialize, cb_ll_insert_before, cb_ll_remove_item,
-    cb_ll_replace_item, cb_mk_svg_length_list, cb_nl_dispatch, cb_mk_svg_number_list,
+    cb_ll_replace_item, cb_nl_dispatch,
 );
 
 pub(crate) fn parse_canonical_uint(s: &str) -> Option<usize> {
@@ -669,16 +669,6 @@ webidl_cb!(fn cb_ll_replace_item(scope, args, mut rv) -> Option<()> {
     rv_opt(&mut rv, items.get_index(scope, at as u32));
 });
 
-webidl_cb!(fn cb_mk_svg_length_list(scope, global, args, mut rv) {
-    let el = as_obj(args.get(0));
-    let attr = args
-        .get(1)
-        .to_string(scope)
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    rv.set(mk_svg_length_list(scope, global, el, &attr).into());
-});
-
 // ---------- SVGNumberList (刀64) --------------------------------------------
 
 fn parse_num_list(s: &str) -> Vec<f64> {
@@ -953,16 +943,6 @@ webidl_cb!(fn cb_nl_dispatch(scope, args, mut rv) -> Option<()> {
     }
 });
 
-webidl_cb!(fn cb_mk_svg_number_list(scope, global, args, mut rv) {
-    let el = as_obj(args.get(0));
-    let attr = args
-        .get(1)
-        .to_string(scope)
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    rv.set(mk_svg_number_list(scope, global, el, &attr).into());
-});
-
 pub(crate) fn install_svg_lists(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     super::svg_point_list::install_svg_point_and_xf_lists(scope, global);
     if let Some((_, p)) = svg_proto(scope, global, "SVGStringList") {
@@ -995,14 +975,6 @@ pub(crate) fn install_svg_lists(scope: &mut v8::PinScope<'_, '_>, global: Local<
         svg_dmth(scope, p, "insertItemBefore", 2, cb_ll_insert_before, None);
         svg_dmth(scope, p, "removeItem", 1, cb_ll_remove_item, None);
         svg_dmth(scope, p, "replaceItem", 2, cb_ll_replace_item, None);
-        priv_set_fn(
-            scope,
-            global,
-            b"diting#g:svgLengthList",
-            "",
-            0,
-            cb_mk_svg_length_list,
-        );
     }
 
     if let Some((_, p)) = svg_proto(scope, global, "SVGNumberList") {
@@ -1028,13 +1000,5 @@ pub(crate) fn install_svg_lists(scope: &mut v8::PinScope<'_, '_>, global: Local<
             let mv = v8::Integer::new(scope, mode);
             svg_dmth(scope, p, mname, arity, cb_nl_dispatch, Some(mv.into()));
         }
-        priv_set_fn(
-            scope,
-            global,
-            b"diting#g:svgNumberList",
-            "",
-            0,
-            cb_mk_svg_number_list,
-        );
     }
 }

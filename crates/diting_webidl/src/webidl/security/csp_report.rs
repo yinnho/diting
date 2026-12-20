@@ -1346,5 +1346,4 @@ pub fn install_csp_report(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
     }
     extra::install_csp_extra_wrappers(scope, global);
     extra::sync_reporting_frame_globals(scope, global);
-    extra::bake_ops_fetch_hooks(scope, global);
 }

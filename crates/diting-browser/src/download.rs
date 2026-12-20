@@ -477,8 +477,7 @@ fn ensure_http_scheme(url: &Url) -> Result<()> {
 }
 
 fn download_dir() -> Result<PathBuf> {
-    let base = std::env::var("DITING_DOWNLOAD_DIR").unwrap_or_else(|_| ".".to_string());
-    let dir = PathBuf::from(base);
+    let dir = diting::env_knobs::download_dir_override().unwrap_or_else(|| PathBuf::from("."));
     if !dir.exists() {
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("create download dir {}", dir.display()))?;

@@ -26,13 +26,6 @@ pub use runtime::{
 };
 pub use worker_thread::{set_worker_cpu_profiler_active, stop_and_harvest_worker_cpu_profiles};
 
-/// The snapshot's script sources as process-static UTF-16 buffers —
-/// same generated file the build script baked with (#276 memory
-/// campaign). Registered with diting_runtime before the first realm so
-/// restore-side external strings resolve by index into OUR .rodata.
-pub mod snapshot_sources {
-    include!(concat!(env!("OUT_DIR"), "/snapshot_sources_ascii.rs"));
-}
 pub(crate) mod cdp_log;
 pub(crate) mod font_metrics;
 mod font_metrics_cache;

@@ -647,19 +647,12 @@ pub(crate) async fn populate_browser_hop_headers(
         hop_headers.insert("user-agent".into(), effective_ua);
     }
     let cur_parsed = Url::parse(current_url).unwrap_or_else(|_| fetch_initiator.clone());
-    // W3C Fetch Metadata §2.1: across a redirect chain, `Sec-Fetch-Site` is
-    // the most restrictive relationship seen across all hops (`cross-site` >
-    // `same-site` > `same-origin`).
-    let sec_fetch_site = if ever_crossed_site {
-        "cross-site"
-    } else {
-        let base_sfs = diting_net::site::sec_fetch_site(Some(fetch_initiator), &cur_parsed);
-        if ever_crossed_origin && base_sfs == "same-origin" {
-            "same-site"
-        } else {
-            base_sfs
-        }
-    };
+    let sec_fetch_site = diting_net::site::sec_fetch_site_with_chain_flags(
+        Some(fetch_initiator),
+        &cur_parsed,
+        ever_crossed_site,
+        ever_crossed_origin,
+    );
     let sec_fetch_mode = if mode.is_empty() { "cors" } else { mode };
     let default_accept = if is_navigate_mode {
         "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
@@ -858,6 +851,7 @@ pub(crate) fn store_terminal_fetch_caches(
     http_client: Option<&diting_net::HttpClient>,
     page_origin: &str,
     current_url: &str,
+    cookie_fp: Option<u64>,
     method: &str,
     eff_cache_mode: &str,
     status: u16,
@@ -875,6 +869,7 @@ pub(crate) fn store_terminal_fetch_caches(
         cache.store(
             page_origin,
             current_url,
+            cookie_fp,
             method,
             eff_cache_mode,
             status,

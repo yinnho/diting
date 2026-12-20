@@ -503,7 +503,6 @@ def generate(mode_override: str | None = None):
 
     members_lines: list[str] = []
     ifaces_lines: list[str] = []
-    brand_lines: list[str] = []
 
     stats = {
         "interfaces": len(ordered),
@@ -522,9 +521,6 @@ def generate(mode_override: str | None = None):
         info = shapes[name]
         is_patch_only = name in patch_set
         bid, sub_end = euler[name]
-        brand_lines.append(
-            f"    pub const {rust_const_ident(name)}: (u16, u16) = ({bid}, {sub_end});"
-        )
 
         proto = info.get("proto")
         parent_expr = f"Some({iface_index[proto]})" if proto in iface_index else "None"
@@ -663,13 +659,6 @@ def generate(mode_override: str | None = None):
         "    attr_flags, CtorKind, IfaceDesc, IfaceFlags, MemberDesc, MemberHandler, MemberKey, StubReturn,",
         "    WebIdlRegistry, WellKnownSymbol, WindowEntry,",
         "};",
-        "",
-        "/// Compile-time `(brand_id, subtree_end)` Euler intervals for O(1) brand checks.",
-        "#[allow(dead_code)]",
-        "#[rustfmt::skip]",
-        "pub mod brand {",
-        *brand_lines,
-        "}",
         "",
         "#[rustfmt::skip]",
         "const MEMBERS: &[MemberDesc] = &[",

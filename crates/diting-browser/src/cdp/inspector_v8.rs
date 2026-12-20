@@ -137,7 +137,7 @@ async fn ensure_attached_target(
                     .pointer("/stackTrace/callFrames/0/url")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if caller_url == "<eval>" {
+                if matches!(caller_url, "<eval>" | "<eval-script>") {
                     if let Some(sid) = params.get("scriptId").and_then(Value::as_str) {
                         if internal_eval_scripts.insert(sid.to_string()) {
                             internal_eval_order.push_back(sid.to_string());

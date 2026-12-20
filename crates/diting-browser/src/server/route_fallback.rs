@@ -7,16 +7,12 @@ use crate::browser::Browser;
 use crate::FetchRequest;
 use anyhow::Result;
 
-pub(super) const FETCH_NAV_TIMEOUT_MS: u64 = 60_000;
+pub(super) const FETCH_NAV_TIMEOUT_MS: u64 = diting::env_knobs::DEFAULT_FETCH_NAV_TIMEOUT_MS;
 pub(super) const STARVE_BAIL_MS: u64 = 12_000;
 
 /// Resolved navigation ceiling (ms): `DITING_NAV_TIMEOUT_MS` when valid, else 60s.
 pub(super) fn fetch_nav_ceiling_ms(env_nav_timeout: Option<&str>) -> u64 {
-    env_nav_timeout
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(FETCH_NAV_TIMEOUT_MS)
+    diting::env_knobs::parse_nav_timeout_ms(env_nav_timeout).unwrap_or(FETCH_NAV_TIMEOUT_MS)
 }
 
 /// Caller-budget-aware navigation ceiling: leaves room for export/settle inside
