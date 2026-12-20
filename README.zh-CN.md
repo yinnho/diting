@@ -37,6 +37,7 @@ diting mcp                         # → 内置 MCP JSON-RPC 2.0 stdio 服务（
 
 现有的"浏览器自动化"是给人调试或一次性抓取用的。agent 需要的是五件事一体——**看、读、搜、操作、记忆**——而且要便宜：
 
+- **纯原生 V8 内核重构与 7×24 多会话生产级加固（`v0.17.0`）**：理顺引擎依赖分层为纯 V8 `diting_runtime` + 原生 `diting_webidl`，全面切换 InternalField DOM 包装器、`NativeArena<T>` 与 `v8::Private` 槽位（清零业务 WeakMap、`_nid`/`_domRaw` 转发桥与内嵌 JS 胶水）、零 JSON WebIDL op 与收敛至 39 方法的 `LayoutStyleHost`，自研 `unsafe` 从 `260` 压降至 `93`（100% 标注 `SAFETY` 契约）；新增重启单调会话编号水位线、按 Tokio Runtime 隔离 HTTP/2 连接池（根治多会话跨 worker 串扰/卡死）、`__Host-`/`host_only` 无损 Cookie 与 `<script>` 执行前原生 Web Storage 恢复、单次原生 RPC 持久化与并发关机刷盘，并默认放开自托管单会话/单域名限频（`DITING_SESSION_PAGE_LIMIT=0`、`DITING_DOMAIN_RATE_PER_MIN=0`，均可按需开启）
 - 出可用文本比 headless Chrome **快 5.4× ～ 7.6×**（同 20 页同网络自测：好网络 p50 532 ms vs 4,053 ms；弱网络 p50 2,192 ms vs 11,854 ms）
 - **冷启动物理内存仅 7.1–7.2 MB（11.8–11.9 MB RSS、12 线程），并发单会话边际增量压至 +3.74～5.00 MB（`v0.16.3`）**：通过 V8 指针压缩（`v8_enable_pointer_compression`）、`mimalloc`（macOS 启用 `v2+override`、Linux/Windows 为 `v3`）、空伪元素与懒绘制布局裁剪、单线程 Watchdog 调度器与 `1 Isolate → N Contexts` 池化（`DITING_CONTEXTS_PER_ISOLATE` 默认 `4`，高密度可设 `8`），**10 路并发 V8 会话整进程仅 67.5 MB（`K=4`）/ 56.2 MB（`K=8`）**（单会话边际 `+5.00 MB` / `+3.74 MB`），全关 10 会话回落至 **14.9–15.3 MB（-92.7%）**；完整 3,077 节点重型 GitHub SPA 加载占 **84.9 MB**（峰值 `111.8 MB`），连续 4 个重型 SPA 关闭后稳定平直在 **22.8–25.0 MB**（对比 Lightpanda 1.0.9 关闭后残留 **51.1–60.3 MB**，Chrome 为**每页** ~2 GB）
 - **重型公网 SPA 提速 3×–10×、零 Watchdog 卡死与纯 Rust 视频元数据（`v0.16.2`）**：根治 `IntersectionObserver` 微任务活锁与 `var()` 选择器空转（B 站/腾讯网/网易/知乎 0 次 watchdog 挂死、导航快 3×–10×），会话与 Flow 导航支持 `wait_until`（`domcontentloaded` / `load` / `networkidle`），统一 `DITING_PROXY` 与标准 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` 路由，`/fetch` 传输失败返回标准 HTTP `502`/`504`（含 `error_kind`），并用零依赖纯 Rust 解析 MP4/MOV/WebM 容器头直供 `HTMLVideoElement`/`HTMLAudioElement`（支持 `blob:`/`data:`/`<source>`、`TimeRanges` 与 `seeking`/`seeked`）
@@ -170,7 +171,7 @@ await browser.close();
 
 ## 它的位置
 
-Computer-use agent 有两层：GUI 层驱动整个桌面；**引擎层**让页面本身成为机器。Diting 是引擎层——DOM 动作进、结构化状态出，每会话一个进程而不是一台虚拟机。它是实时检索仪器，不是爬虫：没有跟随链接的递归、内置每域名预算、robots.txt 默认不拦（运营者可开）。
+Computer-use agent 有两层：GUI 层驱动整个桌面；**引擎层**让页面本身成为机器。Diting 是引擎层——DOM 动作进、结构化状态出，每会话一个进程而不是一台虚拟机。它是实时检索仪器，不是爬虫：没有跟随链接的递归、支持可选每域名/每会话限频（`DITING_DOMAIN_RATE_PER_MIN` / `DITING_SESSION_PAGE_LIMIT`）、robots.txt 默认不拦（运营者可开）。
 
 Apache-2.0 自托管——单个本地二进制，零外部运行时依赖。
 
