@@ -254,7 +254,12 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
                 }
             }
             1 => {
-                let ok = t.set(scope, prop, args.get(2)).unwrap_or(false);
+                let set_target = if matches!(prop_str.as_deref(), Some("_url" | "name")) {
+                    cur_win
+                } else {
+                    t
+                };
+                let ok = set_target.set(scope, prop, args.get(2)).unwrap_or(false);
                 rv.set_bool(ok);
             }
             2 => {
