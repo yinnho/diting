@@ -195,6 +195,7 @@ impl DomTree {
             inner.manual_slot_assignments.insert(slot, deduped);
             if Self::is_connected_inner(&inner, host) {
                 inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+                inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
             }
         }
 

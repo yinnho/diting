@@ -355,12 +355,12 @@ pub(super) fn layout_run_all(
     let mut cached_ident = None;
     if solve {
         let pass1 = layout_identity(&styles_map);
-        let epoch_now = dom.layout_epoch();
+        let struct_epoch = dom.structure_epoch();
         let pass1_matches = gs
             .geometry_cache
             .borrow()
             .as_ref()
-            .is_some_and(|(e, _, key)| *e == epoch_now && *key == pass1);
+            .is_some_and(|(e, _, key)| *e == struct_epoch && *key == pass1);
         if !pass1_matches {
             *gs.geometry_cache.borrow_mut() = None;
         }
@@ -382,7 +382,7 @@ pub(super) fn layout_run_all(
         );
     if has_container_candidates {
         let probe_boxes = match gs.geometry_cache.borrow().as_ref() {
-            Some((e, solved, _)) if *e == dom.layout_epoch() => solved.dom_boxes(),
+            Some((e, solved, _)) if *e == dom.structure_epoch() => solved.dom_boxes(),
             _ => {
                 let fonts_probe = diting_layout::diting_fonts::font_book();
                 let bytes_map = gs.image_bytes.borrow();
@@ -532,17 +532,19 @@ pub(super) fn layout_run_all(
     // match the one the solve was built from, so a color class re-collects
     // and a width class re-solves. Structural writes, image bytes, and
     // viewport moves drop both caches.
-    let epoch = dom.layout_epoch();
+    let struct_epoch = dom.structure_epoch();
     let ident = cached_ident.unwrap_or_else(|| layout_identity(&styles_map));
     let reuse = gs
         .geometry_cache
         .borrow()
         .as_ref()
-        .is_some_and(|(e, _, key)| *e == epoch && *key == ident);
+        .is_some_and(|(e, _, key)| *e == struct_epoch && *key == ident);
     let solve_src = if reuse { "cached" } else { "full" };
-    gs.web_fonts
-        .borrow_mut()
-        .record_doc0_hint(epoch, gs.layout_rev.get(), font_hint_key);
+    gs.web_fonts.borrow_mut().record_doc0_hint(
+        dom.layout_epoch(),
+        gs.layout_rev.get(),
+        font_hint_key,
+    );
     let ((rects, items, paint_order, local_geom, sticky_spans, scroller_spans), ink_extent) =
         super::fonts::with_doc_web_fonts_keyed(gs, dom, 0, font_hint_key, || {
             let collect_from =
@@ -627,7 +629,7 @@ pub(super) fn layout_run_all(
                 gs.solves.set(gs.solves.get() + 1);
                 solved.annotate_styles(&mut styles_map);
                 let out = collect_from(&solved, &styles_map);
-                *gs.geometry_cache.borrow_mut() = Some((epoch, solved, ident));
+                *gs.geometry_cache.borrow_mut() = Some((struct_epoch, solved, ident));
                 out
             }
         });
@@ -869,11 +871,12 @@ pub(crate) fn ensure_layout_run_needed(
             .borrow_mut()
             .take()
             .and_then(|(e, s)| (e == epoch && !gs.layout_burst_borrowed.get()).then_some(s));
+        let struct_epoch = dom.structure_epoch();
         if gs
             .geometry_cache
             .borrow()
             .as_ref()
-            .is_some_and(|(e, _, _)| *e != epoch)
+            .is_some_and(|(e, _, _)| *e != struct_epoch)
         {
             *gs.geometry_cache.borrow_mut() = None;
         }
@@ -912,11 +915,12 @@ pub(crate) fn ensure_paint_layout_run(gs: &JsState, dom: &DomTree, epoch: u64) {
     // Lazy upgrade: geometry-only layout already ran for `epoch` and
     // `geometry_cache` holds the live `SolvedGeometry` — collect paint items
     // on demand without re-cascading or re-solving.
+    let struct_epoch = dom.structure_epoch();
     let geom_fresh = gs
         .geometry_cache
         .borrow()
         .as_ref()
-        .is_some_and(|(e, _, _)| *e == epoch);
+        .is_some_and(|(e, _, _)| *e == struct_epoch);
     if fresh && geom_fresh {
         let taken = gs.layout_cache.borrow_mut().take();
         if let Some((e, (_, _, styles_map, _, _, _, _))) = taken {
@@ -1680,5 +1684,54 @@ mod tests {
 
         gs.release_layout_quiet();
         assert!(gs.image_decode_cache.is_empty());
+    }
+
+    #[test]
+    fn paint_only_pseudo_state_flip_reuses_solved_geometry_without_taffy_resolve() {
+        let dom = diting_dom::parse_html(
+            "<html><head><style>\
+             #btn { box-sizing: border-box; width: 120px; height: 40px; color: black; }\
+             #btn:hover { color: red; background-color: yellow; }\
+             #btn:focus { width: 200px; }\
+             </style></head><body><button id='btn'>Go</button></body></html>",
+        );
+        let gs = JsState {
+            layout_policy: crate::LayoutPolicy::OnDemand,
+            ..Default::default()
+        };
+        let btn = dom.get_element_by_id("btn").unwrap();
+        ensure_layout_run(&gs, &dom, dom.layout_epoch());
+        assert_eq!(gs.solves.get(), 1);
+
+        // Paint-only :hover bumps layout_epoch (re-cascades) without bumping
+        // structure_epoch, so SolvedGeometry is reused with zero Taffy re-solve.
+        let s0 = dom.structure_epoch();
+        let e0 = dom.layout_epoch();
+        dom.set_hovered_node(Some(btn));
+        assert!(dom.layout_epoch() > e0);
+        assert_eq!(dom.structure_epoch(), s0);
+        ensure_layout_run(&gs, &dom, dom.layout_epoch());
+        assert_eq!(
+            gs.solves.get(),
+            1,
+            "paint-only :hover must reuse SolvedGeometry without re-solving Taffy"
+        );
+
+        // Layout-affecting :focus changes width (120px -> 200px), so
+        // layout_identity mismatches and triggers a fresh Taffy solve.
+        dom.set_focused_node(Some(btn));
+        ensure_layout_run(&gs, &dom, dom.layout_epoch());
+        assert_eq!(
+            gs.solves.get(),
+            2,
+            "layout-changing :focus must invalidate geometry_cache via layout_identity"
+        );
+        let width = gs
+            .layout_cache
+            .borrow()
+            .as_ref()
+            .and_then(|(_, run)| run.0.get(&btn).map(|r| r[2]))
+            .unwrap();
+        assert!((width - 200.0).abs() < 0.5, "got width={width}");
     }
 }

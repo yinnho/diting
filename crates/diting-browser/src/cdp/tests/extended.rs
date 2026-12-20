@@ -793,3 +793,92 @@ async fn get_outer_html_include_shadow_dom_and_native_media_error() {
     assert_eq!(val["ev"]["tag"], json!("[object MediaError]"), "val={val}");
     assert_eq!(val["ev"]["code"], json!(4), "val={val}");
 }
+
+#[tokio::test]
+async fn cdp_dom_and_ax_helpers_cache_non_enumerably_and_observer_survives_console_clobber() {
+    let (mut client, _) = connect(axum::Router::new()).await;
+    let session = page_at(
+        &mut client,
+        1,
+        "data:text/html,<!doctype html><html><body><div id='box' data-v='1'>hello</div></body></html>",
+    )
+    .await;
+    let on = Some(session.as_str());
+
+    client.run("DOM.enable", json!({}), on).await;
+    // Page clobbers console.debug before DOM.getDocument installs its observer.
+    client
+        .run(
+            "Runtime.evaluate",
+            json!({ "expression": "console.debug = function() {}; true", "returnByValue": true }),
+            on,
+        )
+        .await;
+
+    let doc = client
+        .run("DOM.getDocument", json!({ "depth": -1 }), on)
+        .await;
+    let root_id = doc["root"]["nodeId"].as_i64().unwrap();
+    let q = client
+        .run(
+            "DOM.querySelector",
+            json!({ "nodeId": root_id, "selector": "#box" }),
+            on,
+        )
+        .await;
+    let box_id = q["nodeId"].as_i64().unwrap();
+    assert!(box_id > 0);
+
+    // ResolveNode exercises `dom_call(..., as_handle = true)` with cached helper.
+    let resolved = client
+        .run("DOM.resolveNode", json!({ "nodeId": box_id }), on)
+        .await;
+    assert_eq!(resolved["object"]["subtype"], json!("node"));
+
+    // Accessibility uses cached `__diting_cdp_dom_init` + `__diting_cdp_ax_init`.
+    let ax = client
+        .run("Accessibility.getFullAXTree", json!({}), on)
+        .await;
+    assert!(ax["nodes"].as_array().is_some_and(|a| !a.is_empty()));
+
+    // Both cached initializers must exist as functions yet stay non-enumerable.
+    let probe = client
+        .run(
+            "Runtime.evaluate",
+            json!({
+                "expression": "({ \
+                    domFn: typeof globalThis.__diting_cdp_dom_init === 'function', \
+                    axFn: typeof globalThis.__diting_cdp_ax_init === 'function', \
+                    domEnum: Object.keys(globalThis).includes('__diting_cdp_dom_init'), \
+                    axEnum: Object.keys(globalThis).includes('__diting_cdp_ax_init') \
+                })",
+                "returnByValue": true
+            }),
+            on,
+        )
+        .await;
+    let pv = &probe["result"]["value"];
+    assert_eq!(pv["domFn"], json!(true), "pv={pv}");
+    assert_eq!(pv["axFn"], json!(true), "pv={pv}");
+    assert_eq!(pv["domEnum"], json!(false), "pv={pv}");
+    assert_eq!(pv["axEnum"], json!(false), "pv={pv}");
+
+    // Mutate attribute while console.debug is clobbered; DOM.attributeModified must still arrive.
+    client
+        .run(
+            "Runtime.evaluate",
+            json!({ "expression": "document.getElementById('box').setAttribute('data-v', '2'); true" }),
+            on,
+        )
+        .await;
+    let events = client
+        .events_until("DOM.attributeModified", Duration::from_secs(2))
+        .await;
+    let ev = events
+        .iter()
+        .find(|e| e["method"] == "DOM.attributeModified")
+        .unwrap_or_else(|| panic!("missing DOM.attributeModified in {events:?}"));
+    assert_eq!(ev["params"]["nodeId"], json!(box_id));
+    assert_eq!(ev["params"]["name"], json!("data-v"));
+    assert_eq!(ev["params"]["value"], json!("2"));
+}

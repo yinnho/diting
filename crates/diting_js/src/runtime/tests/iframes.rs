@@ -1690,3 +1690,48 @@ async fn test_same_site_sso_iframe_redirect_chain_omits_origin_and_sets_cookies(
         "STS hop cookies must be persisted in CookieJar: {luopan_cookies}"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_iframe_hoists_past_128_top_level_decls_into_window_and_modules() {
+    let mut rt = setup_runtime("<!doctype html><html><body><div id='slot'></div></body></html>");
+    rt.set_url("https://example.test/page");
+
+    let mut decls = String::from("\"use strict\";\n");
+    for i in 0..160 {
+        decls.push_str(&format!(
+            "var v_{i} = {i}; function f_{i}() {{ return {i}; }}\n"
+        ));
+    }
+    let srcdoc = format!(
+        "<!doctype html><body>\
+         <script>{decls}</script>\
+         <script type='module'>\
+         window.__modSeen = {{ v155: v_155, f155: f_155(), wv159: window.v_159, wf159: window.f_159() }};\
+         </script></body>"
+    );
+    let srcdoc_lit = serde_json::to_string(&srcdoc).unwrap();
+    let script = format!(
+        r##"async function() {{
+            const f = document.createElement('iframe');
+            f.setAttribute('srcdoc', {srcdoc_lit});
+            document.getElementById('slot').appendChild(f);
+            await new Promise(r => setTimeout(r, 80));
+            return {{
+                v155: f.contentWindow.v_155,
+                f155: typeof f.contentWindow.f_155 === 'function' ? f.contentWindow.f_155() : -1,
+                modSeen: f.contentWindow.__modSeen || null,
+            }};
+        }}"##
+    );
+    let res = rt
+        .call_function_on_remote(&script, None, &[], true, true)
+        .await
+        .unwrap();
+    let v = res.value.unwrap();
+    assert_eq!(v["v155"], serde_json::json!(155), "{v}");
+    assert_eq!(v["f155"], serde_json::json!(155), "{v}");
+    assert_eq!(v["modSeen"]["v155"], serde_json::json!(155), "{v}");
+    assert_eq!(v["modSeen"]["f155"], serde_json::json!(155), "{v}");
+    assert_eq!(v["modSeen"]["wv159"], serde_json::json!(159), "{v}");
+    assert_eq!(v["modSeen"]["wf159"], serde_json::json!(159), "{v}");
+}

@@ -647,12 +647,56 @@ impl Page {
         const MAX_CSS_PRECLAIM: usize = 8;
         let subresource_sem =
             std::sync::Arc::new(tokio::sync::Semaphore::new(SUBRESOURCE_FETCH_CONCURRENCY));
+        let is_quirks_doc = dom.is_quirks();
+        let inline_style_imports: Vec<(u32, String)> = dom
+            .query_selector_all("style")
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|nid| {
+                let nonce = dom
+                    .get_node(nid)
+                    .and_then(|n| n.get_attribute("nonce").map(str::to_string));
+                let raw = dom.text_content(nid);
+                if !doc_csp.is_empty() && !doc_csp.allows_inline_style(&raw, nonce.as_deref()) {
+                    return None;
+                }
+                raw.as_bytes()
+                    .windows(7)
+                    .any(|w| w.eq_ignore_ascii_case(b"@import"))
+                    .then_some((nid.raw(), raw))
+            })
+            .collect();
+
+        // Pipeline `@import` expansion with primary stylesheet downloads AND
+        // `init_js()`: inline `<style>@import</style>` starts immediately at
+        // t=0, and each external `<link rel="stylesheet">` expands its own
+        // `@import` tree the instant it arrives instead of barrier-waiting on
+        // the slowest sibling stylesheet.
+        let imported_css_log: super::load::ImportedCssLog =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let blocked_arc: std::sync::Arc<[String]> = self.blocked_urls.clone().into();
+        let doc_csp_arc = (!doc_csp.is_empty()).then(|| std::sync::Arc::new(doc_csp.clone()));
+        let css_import_ctx = std::sync::Arc::new(super::load::CssImportContext::new(
+            response.url.clone(),
+            is_quirks_doc,
+            transport.clone(),
+            sheet_budget_ms,
+            blocked_arc,
+            doc_csp_arc,
+            Some(imported_css_log.clone()),
+        ));
+
         let mut css_handles = Vec::with_capacity(css_fetch_urls.len());
         for (idx, (full_url, css_rt)) in css_fetch_urls.iter().enumerate() {
             let transport = transport.clone();
             let url_str = full_url.clone();
             let css_rt = *css_rt;
             let doc_referrer = doc_referrer.clone();
+            let (integ_opt, co_opt, is_render_blocking) = css_sec_meta
+                .get(&url_str)
+                .cloned()
+                .unwrap_or((None, None, true));
+            let import_ctx = css_import_ctx.clone();
             let pre_permit = if idx < MAX_CSS_PRECLAIM {
                 subresource_sem.clone().try_acquire_owned().ok()
             } else {
@@ -660,7 +704,7 @@ impl Page {
             };
             let sem = subresource_sem.clone();
             css_handles.push(tokio::spawn(async move {
-                let _permit = match pre_permit {
+                let permit = match pre_permit {
                     Some(p) => Some(p),
                     None => sem.acquire_owned().await.ok(),
                 };
@@ -676,14 +720,14 @@ impl Page {
                     transport.fetch(&parsed, css_rt, doc_referrer.as_deref(), true),
                 )
                 .await;
-                match fetched {
-                    Ok(Ok(resp)) => {
-                        let dur_ms = rt_t0.elapsed().as_secs_f64() * 1000.0;
-                        Some((url_str, resp, rt_start_ms, dur_ms))
-                    }
+                // Release primary fetch permit before expanding `@import`s so
+                // sub-imports never contend with the parent sheet's slot.
+                drop(permit);
+                let resp = match fetched {
+                    Ok(Ok(resp)) => resp,
                     Ok(Err(e)) => {
                         tracing::debug!("Failed to fetch stylesheet {}: {}", url_str, e);
-                        None
+                        return None;
                     }
                     Err(_) => {
                         tracing::warn!(
@@ -691,9 +735,77 @@ impl Page {
                             url_str,
                             sheet_budget_ms
                         );
-                        None
+                        return None;
                     }
-                }
+                };
+                let dur_ms = rt_t0.elapsed().as_secs_f64() * 1000.0;
+                let accepted = super::scripts_security::subresource_passes_corp_and_sri(
+                    &resp,
+                    Some(&import_ctx.doc_url),
+                    co_opt.as_deref(),
+                    integ_opt.as_deref(),
+                )
+                .is_ok()
+                    && super::load::should_accept_stylesheet_response(
+                        &resp,
+                        &import_ctx.doc_url,
+                        import_ctx.is_quirks,
+                    );
+                let expanded_css = if accepted {
+                    let (raw_css, sheet_enc) = diting_net::decode_css_stylesheet(
+                        &resp.body,
+                        resp.content_type(),
+                        Some(encoding_name),
+                    );
+                    let mut visited = std::collections::HashSet::new();
+                    visited.insert(url_str.clone());
+                    visited.insert(resp.url.to_string());
+                    let css = super::load::expand_css_imports(
+                        &raw_css,
+                        &resp.url,
+                        sheet_enc,
+                        &import_ctx,
+                        0,
+                        &visited,
+                    )
+                    .await;
+                    Some(css)
+                } else {
+                    None
+                };
+                Some((
+                    url_str,
+                    resp,
+                    rt_start_ms,
+                    dur_ms,
+                    co_opt.is_some(),
+                    is_render_blocking,
+                    expanded_css,
+                ))
+            }));
+        }
+
+        let mut inline_import_handles = Vec::with_capacity(inline_style_imports.len());
+        for (style_nid, raw_inline_css) in inline_style_imports {
+            let import_ctx = css_import_ctx.clone();
+            let base = sheet_base.clone();
+            inline_import_handles.push(tokio::spawn(async move {
+                let visited = std::collections::HashSet::new();
+                let expanded = super::load::expand_css_imports(
+                    &raw_inline_css,
+                    &base,
+                    encoding_name,
+                    &import_ctx,
+                    0,
+                    &visited,
+                )
+                .await;
+                (expanded != raw_inline_css).then(|| {
+                    (
+                        format!("\u{0}style:{style_nid}"),
+                        format!("\u{2}{expanded}"),
+                    )
+                })
             }));
         }
 
@@ -723,26 +835,6 @@ impl Page {
             module_graph.as_ref(),
         );
         self.preloaded_module_graph = module_graph;
-
-        let is_quirks_doc = dom.is_quirks();
-        let inline_style_imports: Vec<(u32, String)> = dom
-            .query_selector_all("style")
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|nid| {
-                let nonce = dom
-                    .get_node(nid)
-                    .and_then(|n| n.get_attribute("nonce").map(str::to_string));
-                let raw = dom.text_content(nid);
-                if !doc_csp.is_empty() && !doc_csp.allows_inline_style(&raw, nonce.as_deref()) {
-                    return None;
-                }
-                raw.as_bytes()
-                    .windows(7)
-                    .any(|w| w.eq_ignore_ascii_case(b"@import"))
-                    .then_some((nid.raw(), raw))
-            })
-            .collect();
 
         let t_realm = std::time::Instant::now();
         self.redirect_chain = response
@@ -787,7 +879,6 @@ impl Page {
         self.dom = Some(dom);
         self.commit_navigation_history(method);
         self.init_js();
-        let doc_csp_for_imports = doc_csp.clone();
         if !doc_csp.is_empty() {
             if let Some(js) = &self.js {
                 js.set_csp(doc_csp);
@@ -818,16 +909,15 @@ impl Page {
         }
         let realm_ms = t_realm.elapsed().as_micros();
 
-        let css_transport = self.subresource_transport();
-        let blocked_snapshot = self.blocked_urls.clone();
-        let mut css_results = Vec::with_capacity(css_handles.len());
-        for handle in css_handles {
-            css_results.push(handle.await.ok().flatten());
-        }
-        let mut accepted_css: Vec<(String, String, &'static str, Url)> = Vec::new();
+        let mut css_sources: Vec<(String, String)> = Vec::with_capacity(css_handles.len());
         let mut rejected_css_urls: Vec<String> = pre_rejected_css_urls;
         let mut css_timings: Vec<diting_js::ops::ResourceTimingRecord> = Vec::new();
-        for (url_str, resp, rt_start_ms, dur_ms) in css_results.into_iter().flatten() {
+        for handle in css_handles {
+            let Some((url_str, resp, rt_start_ms, dur_ms, has_co, is_render_blocking, expanded)) =
+                handle.await.ok().flatten()
+            else {
+                continue;
+            };
             self.record_network_event_with_body(
                 &url_str,
                 "GET",
@@ -837,10 +927,6 @@ impl Page {
                 &resp.request_headers,
                 &resp.body,
             );
-            let (integ_opt, co_opt, is_render_blocking) = css_sec_meta
-                .get(&url_str)
-                .map(|(i, c, b)| (i.as_deref(), c.as_deref(), *b))
-                .unwrap_or((None, None, true));
             css_timings.push(super::load::build_rt_record(
                 &url_str,
                 "link",
@@ -849,102 +935,28 @@ impl Page {
                 dur_ms,
                 is_render_blocking,
                 Some(&doc_url_for_css),
-                co_opt.is_some(),
+                has_co,
             ));
-            if super::scripts_security::subresource_passes_corp_and_sri(
-                &resp,
-                Some(&doc_url_for_css),
-                co_opt,
-                integ_opt,
-            )
-            .is_err()
-                || !super::load::should_accept_stylesheet_response(
-                    &resp,
-                    &doc_url_for_css,
-                    is_quirks_doc,
-                )
-            {
-                tracing::debug!(
-                    "Ignoring rejected stylesheet {} (status={}, content-type={:?})",
-                    url_str,
-                    resp.status,
-                    resp.content_type()
-                );
-                rejected_css_urls.push(url_str);
-                continue;
+            match expanded {
+                Some(css) => css_sources.push((url_str, css)),
+                None => {
+                    tracing::debug!(
+                        "Ignoring rejected stylesheet {} (status={}, content-type={:?})",
+                        url_str,
+                        resp.status,
+                        resp.content_type()
+                    );
+                    rejected_css_urls.push(url_str);
+                }
             }
-            let (raw_css, sheet_enc) = diting_net::decode_css_stylesheet(
-                &resp.body,
-                resp.content_type(),
-                Some(encoding_name),
-            );
-            accepted_css.push((url_str, raw_css, sheet_enc, resp.url));
         }
-
-        // Expand `@import` trees across all external stylesheets and inline
-        // `<style>` blocks concurrently while preserving exact cascade order.
-        let imported_css_log: super::load::ImportedCssLog =
-            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let css_import_ctx = super::load::CssImportContext::new(
-            &doc_url_for_css,
-            is_quirks_doc,
-            &css_transport,
-            sheet_budget_ms,
-            &blocked_snapshot,
-            (!doc_csp_for_imports.is_empty()).then_some(&doc_csp_for_imports),
-            Some(&imported_css_log),
-        );
-        let ext_expand_futs =
-            accepted_css
-                .into_iter()
-                .map(|(url_str, raw_css, sheet_enc, resp_url)| {
-                    let css_import_ctx = &css_import_ctx;
-                    async move {
-                        let mut visited = std::collections::HashSet::new();
-                        visited.insert(url_str.clone());
-                        visited.insert(resp_url.to_string());
-                        let css = super::load::expand_css_imports(
-                            &raw_css,
-                            &resp_url,
-                            sheet_enc,
-                            css_import_ctx,
-                            0,
-                            &visited,
-                        )
-                        .await;
-                        (url_str, css)
-                    }
-                });
-        let inline_expand_futs =
-            inline_style_imports
-                .into_iter()
-                .map(|(style_nid, raw_inline_css)| {
-                    let css_import_ctx = &css_import_ctx;
-                    let sheet_base = &sheet_base;
-                    async move {
-                        let visited = std::collections::HashSet::new();
-                        let expanded = super::load::expand_css_imports(
-                            &raw_inline_css,
-                            sheet_base,
-                            encoding_name,
-                            css_import_ctx,
-                            0,
-                            &visited,
-                        )
-                        .await;
-                        (expanded != raw_inline_css).then(|| {
-                            (
-                                format!("\u{0}style:{style_nid}"),
-                                format!("\u{2}{expanded}"),
-                            )
-                        })
-                    }
-                });
-        let (css_sources, inline_expanded_opts) = futures::future::join(
-            futures::future::join_all(ext_expand_futs),
-            futures::future::join_all(inline_expand_futs),
-        )
-        .await;
+        let mut inline_expanded_sheets: Vec<(String, String)> =
+            Vec::with_capacity(inline_import_handles.len());
+        for handle in inline_import_handles {
+            if let Ok(Some(entry)) = handle.await {
+                inline_expanded_sheets.push(entry);
+            }
+        }
         if let Ok(mut imported) = imported_css_log.lock() {
             for (imp_url, imp_resp, imp_start_ms, imp_dur_ms) in imported.drain(..) {
                 self.record_network_event_with_body(
@@ -968,8 +980,6 @@ impl Page {
                 ));
             }
         }
-        let inline_expanded_sheets: Vec<(String, String)> =
-            inline_expanded_opts.into_iter().flatten().collect();
 
         let css_ms = t_css.elapsed().as_micros();
 

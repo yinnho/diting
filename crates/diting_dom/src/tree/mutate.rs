@@ -99,6 +99,7 @@ impl DomTree {
         let anc = super::style_epoch::ancestor_info_inner(&inner, parent_id);
         if anc.connected {
             inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+            inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
             super::style_epoch::on_connected_subtree_attached(
                 &mut inner,
                 child_id,
@@ -206,6 +207,7 @@ impl DomTree {
         let anc = super::style_epoch::ancestor_info_inner(&inner, parent_id);
         if anc.connected {
             inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+            inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
             super::style_epoch::on_connected_subtree_attached(
                 &mut inner,
                 new_sibling_id,
@@ -276,6 +278,7 @@ impl DomTree {
             if let Some(anc) = detach_anc {
                 if anc.connected {
                     inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+                    inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
                     super::style_epoch::on_connected_subtree_detached(
                         &mut inner,
                         node_id,
@@ -403,6 +406,7 @@ impl DomTree {
         inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
         if was_connected {
             inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+            inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
         }
 
         let mut ids_to_remove = Vec::new();
@@ -732,6 +736,7 @@ impl DomTree {
         }
         if anc.connected {
             inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+            inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
         }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
         true
@@ -811,6 +816,7 @@ impl DomTree {
                 }
                 if connected {
                     inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+                    inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
                 }
                 if has_match_cache {
                     inner.match_dirty.parent_zone(parent_id);
@@ -840,6 +846,7 @@ impl DomTree {
                 }
                 if connected {
                     inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+                    inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
                 }
                 if has_match_cache {
                     inner.match_dirty.parent_zone(parent_id);
@@ -914,6 +921,7 @@ impl DomTree {
         }
         if connected {
             inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+            inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
         }
         if has_match_cache {
             inner.match_dirty.parent_zone(parent_id);

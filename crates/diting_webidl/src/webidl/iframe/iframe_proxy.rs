@@ -466,12 +466,15 @@ fn get_or_create_iframe_scope_proxy<'s>(
 }
 
 fn extract_top_level_decls(code: &str) -> (Vec<String>, Vec<String>) {
+    const MAX_HOIST_DECLS: usize = 4096;
     let bytes = code.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     let mut depth = 0i32;
     let mut fns = Vec::new();
     let mut vars = Vec::new();
+    let mut seen_fns = std::collections::HashSet::new();
+    let mut seen_vars = std::collections::HashSet::new();
     let is_id_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b == b'$';
     let is_id_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
     while i < len {
@@ -547,8 +550,8 @@ fn extract_top_level_decls(code: &str) -> (Vec<String>, Vec<String>) {
                         }
                         if k < len
                             && bytes[k] == b'('
-                            && !fns.iter().any(|s| s == name)
-                            && fns.len() < 128
+                            && fns.len() < MAX_HOIST_DECLS
+                            && seen_fns.insert(name)
                         {
                             fns.push(name.to_string());
                         }
@@ -622,7 +625,7 @@ fn extract_top_level_decls(code: &str) -> (Vec<String>, Vec<String>) {
                                     j += 1;
                                 }
                                 let name = &code[ns..j];
-                                if !vars.iter().any(|s| s == name) && vars.len() < 128 {
+                                if vars.len() < MAX_HOIST_DECLS && seen_vars.insert(name) {
                                     vars.push(name.to_string());
                                 }
                                 expect_ident = false;

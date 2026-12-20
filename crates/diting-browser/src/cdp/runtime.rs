@@ -531,7 +531,91 @@ fn mouse_event_script(params: &Value) -> Result<Option<String>, Failure> {
 pub(super) const NODE_JS: &str = include_str!("node_dom.js");
 /// The key a `DOM.*` script reports its verdict under.
 pub(super) const VERDICT: &str = "__diting";
+/// Sentinel returned by cached-helper `DOM.*` scripts when the current realm
+/// has not yet compiled `NODE_JS` into `globalThis.__diting_cdp_dom_init`.
+pub(super) const DOM_HELPER_SENTINEL: &str = "__diting_no_dom_helper";
 pub(super) const EITHER: &str = "Either nodeId, backendNodeId or objectId must be specified";
+
+/// Compact preamble (~115 bytes) replacing inline interpolation of the 724-line
+/// `node_dom.js` across CDP `DOM.*` / `Accessibility.*` / `CSS.*` scripts.
+pub(super) fn dom_preamble(fresh_expr: &str) -> String {
+    format!(
+        "var __di = globalThis.__diting_cdp_dom_init; \
+         if (typeof __di !== 'function') return {{ {VERDICT}: '{DOM_HELPER_SENTINEL}' }}; \
+         var dom = __di({fresh_expr});"
+    )
+}
+
+/// Compile and cache `node_dom.js` once per V8 realm as a non-enumerable
+/// `globalThis.__diting_cdp_dom_init` initializer (survives `document.open()`,
+/// invisible to `Object.keys(globalThis)`).
+pub(super) async fn install_dom_helper(engine: &str) -> Result<(), String> {
+    let script = format!(
+        "Object.defineProperty(globalThis, '__diting_cdp_dom_init', \
+         {{ value: ({NODE_JS}), writable: true, configurable: true, enumerable: false }}); true"
+    );
+    let (outcome, _, _, _) = send_command(engine, |reply| SessionCommand::EvalRemote {
+        script,
+        await_promise: false,
+        return_by_value: true,
+        timeout_ms: None,
+        reply,
+    })
+    .await
+    .map_err(super::session_msg)?;
+    if let Some(exc) = outcome.exception {
+        return Err(format!(
+            "failed to install CDP DOM helper: {}",
+            exc.description
+        ));
+    }
+    Ok(())
+}
+
+/// Evaluate a by-value CDP DOM script that starts with [`dom_preamble`],
+/// lazily installing `node_dom.js` once per realm on the first miss and
+/// retrying transparently.
+pub(super) async fn eval_dom_with_helper(
+    engine: &str,
+    script: String,
+) -> Result<(EvalOutcome, Vec<(String, String, String)>, bool), String> {
+    let first_script = script.clone();
+    let (outcome, _pre, calls, write_nav) =
+        send_command(engine, |reply| SessionCommand::EvalRemote {
+            script: first_script,
+            await_promise: false,
+            return_by_value: true,
+            timeout_ms: None,
+            reply,
+        })
+        .await
+        .map_err(super::session_msg)?;
+    let missing_helper = outcome.exception.is_none()
+        && outcome
+            .info
+            .value
+            .as_ref()
+            .and_then(|v| v.get(VERDICT))
+            .and_then(Value::as_str)
+            == Some(DOM_HELPER_SENTINEL);
+    if !missing_helper {
+        return Ok((outcome, calls, write_nav));
+    }
+    install_dom_helper(engine).await?;
+    let (outcome, _pre, mut calls2, write_nav2) =
+        send_command(engine, |reply| SessionCommand::EvalRemote {
+            script,
+            await_promise: false,
+            return_by_value: true,
+            timeout_ms: None,
+            reply,
+        })
+        .await
+        .map_err(super::session_msg)?;
+    let mut merged_calls = calls;
+    merged_calls.append(&mut calls2);
+    Ok((outcome, merged_calls, write_nav || write_nav2))
+}
 const NO_NODE: &str = "No node with given id found";
 const NO_BOX: &str = "Could not compute box model.";
 
@@ -659,9 +743,17 @@ pub(super) async fn dom_call(
         .get("__ditingSessionId")
         .cloned()
         .unwrap_or(Value::Null);
+    let init_guard = if as_handle {
+        "var __di = globalThis.__diting_cdp_dom_init; \
+         if (typeof __di !== 'function') return undefined; \
+         var dom = __di(__fresh);"
+            .to_string()
+    } else {
+        dom_preamble("__fresh")
+    };
     let declaration = format!(
         "function(__kind, __id, __guards, __fresh, __sid) {{\
-            var dom = ({NODE_JS})(__fresh);\
+            {init_guard}\
             var node = __kind === 'front' ? dom.byFrontId(__id, __sid) : (__kind === 'backend' ? dom.byId(__id) : this);\
             if (!node) return {{ {VERDICT}: __kind === 'front' ? 'noFront' : 'noNumber' }};\
             if (!(node instanceof Node) && !(node && node.__ditingSynth) && !(node && node.nodeType === 9 && node.nodeName === '#document')) return {{ {VERDICT}: 'notANode' }};\
@@ -677,23 +769,60 @@ pub(super) async fn dom_call(
         json!({ "value": fresh }),
         json!({ "value": sid }),
     ];
-    let receiver = handle.as_deref().map(objects::handle_parts);
-    let (outcome, _pre, calls, write_nav) = send_command(engine, |reply| SessionCommand::CallOn {
-        args: CallOnRequest {
-            declaration,
-            object_id: handle.clone(),
-            arguments,
-            by_value: !as_handle,
-            await_promise: false,
-            return_by_value: false,
-            timeout_ms: None,
-            receiver,
-            arg_ids: vec![None, None, None, None, None],
-        },
-        reply,
-    })
-    .await
-    .map_err(|err| Refusal::Fault(super::session_msg(err)))?;
+    let first_decl = declaration.clone();
+    let first_args = arguments.clone();
+    let (mut outcome, _pre, mut calls, mut write_nav) =
+        send_command(engine, |reply| SessionCommand::CallOn {
+            args: CallOnRequest {
+                declaration: first_decl,
+                object_id: handle.clone(),
+                arguments: first_args,
+                by_value: !as_handle,
+                await_promise: false,
+                return_by_value: false,
+                timeout_ms: None,
+                receiver: handle.as_deref().map(objects::handle_parts),
+                arg_ids: vec![None, None, None, None, None],
+            },
+            reply,
+        })
+        .await
+        .map_err(|err| Refusal::Fault(super::session_msg(err)))?;
+    let missing_helper = outcome.exception.is_none()
+        && if as_handle {
+            outcome.info.js_type == "undefined"
+        } else {
+            outcome
+                .info
+                .value
+                .as_ref()
+                .and_then(|v| v.get(VERDICT))
+                .and_then(Value::as_str)
+                == Some(DOM_HELPER_SENTINEL)
+        };
+    if missing_helper {
+        install_dom_helper(engine).await.map_err(Refusal::Fault)?;
+        let (retry_outcome, _pre, mut retry_calls, retry_write_nav) =
+            send_command(engine, |reply| SessionCommand::CallOn {
+                args: CallOnRequest {
+                    declaration,
+                    object_id: handle.clone(),
+                    arguments,
+                    by_value: !as_handle,
+                    await_promise: false,
+                    return_by_value: false,
+                    timeout_ms: None,
+                    receiver: handle.as_deref().map(objects::handle_parts),
+                    arg_ids: vec![None, None, None, None, None],
+                },
+                reply,
+            })
+            .await
+            .map_err(|err| Refusal::Fault(super::session_msg(err)))?;
+        outcome = retry_outcome;
+        calls.append(&mut retry_calls);
+        write_nav |= retry_write_nav;
+    }
     if as_handle {
         return match outcome.exception.as_ref() {
             Some(_) => Err(Refusal::Fault(

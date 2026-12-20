@@ -300,6 +300,7 @@ impl DomTree {
             if changed {
                 inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
                 inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+                inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
             }
             changed
         };
@@ -497,6 +498,7 @@ impl DomTree {
             if changed {
                 inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
                 inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+                inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
             }
             changed
         };

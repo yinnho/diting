@@ -10,10 +10,74 @@ use serde_json::{json, Value};
 
 use super::params::{optional_boolean, optional_integer, optional_string};
 use super::runtime::{
-    dom_call, engine_failure, side_value, value_of, words, Refusal, EITHER, NODE_JS,
+    dom_call, dom_preamble, engine_failure, eval_dom_with_helper, side_value, value_of, words,
+    Refusal, EITHER, VERDICT,
 };
 use super::{local_of, ok, page_of_mut, session_msg, side_frames, Failure, Out, SharedHub};
 use crate::session::{send_command, SessionCommand};
+
+const AX_HELPER_SENTINEL: &str = "__diting_no_ax_helper";
+
+async fn install_ax_helper(engine: &str) -> Result<(), String> {
+    let script = format!(
+        "Object.defineProperty(globalThis, '__diting_cdp_ax_init', \
+         {{ value: ({AX_JS}), writable: true, configurable: true, enumerable: false }}); true"
+    );
+    let (outcome, _, _, _) = send_command(engine, |reply| SessionCommand::EvalRemote {
+        script,
+        await_promise: false,
+        return_by_value: true,
+        timeout_ms: None,
+        reply,
+    })
+    .await
+    .map_err(session_msg)?;
+    if let Some(exc) = outcome.exception {
+        return Err(format!(
+            "failed to install CDP AX helper: {}",
+            exc.description
+        ));
+    }
+    Ok(())
+}
+
+fn ax_preamble(frame_lit: &str) -> String {
+    format!(
+        "var __ai = globalThis.__diting_cdp_ax_init; \
+         if (typeof __ai !== 'function') return {{ {VERDICT}: '{AX_HELPER_SENTINEL}' }}; \
+         var ax = __ai(dom, {frame_lit});"
+    )
+}
+
+async fn eval_ax_with_helper(
+    engine: &str,
+    script: String,
+) -> Result<
+    (
+        diting::diting_js::runtime::EvalOutcome,
+        Vec<(String, String, String)>,
+        bool,
+    ),
+    String,
+> {
+    let (outcome, calls, write_nav) = eval_dom_with_helper(engine, script.clone()).await?;
+    let missing_ax = outcome.exception.is_none()
+        && outcome
+            .info
+            .value
+            .as_ref()
+            .and_then(|v| v.get(VERDICT))
+            .and_then(Value::as_str)
+            == Some(AX_HELPER_SENTINEL);
+    if !missing_ax {
+        return Ok((outcome, calls, write_nav));
+    }
+    install_ax_helper(engine).await?;
+    let (outcome2, mut calls2, write_nav2) = eval_dom_with_helper(engine, script).await?;
+    let mut merged = calls;
+    merged.append(&mut calls2);
+    Ok((outcome2, merged, write_nav || write_nav2))
+}
 
 pub(super) fn handles(method: &str) -> bool {
     matches!(
@@ -897,26 +961,21 @@ pub(super) async fn handle(
             } else {
                 "{ nodes: nodes, __next: dom.reg.backendNext }"
             };
+            let dom_init = dom_preamble(&dom_next.to_string());
+            let ax_init = ax_preamble(&eff_frame_lit);
             let script = format!(
                 "(function(){{\
-                    var dom = ({NODE_JS})({dom_next});\
+                    {dom_init}\
                     var targetDoc = {root_expr};\
                     if (!targetDoc) return {{ __err: 'Frame with the given id was not found.' }};\
-                    var ax = ({AX_JS})(dom, {eff_frame_lit});\
+                    {ax_init}\
                     var nodes = ax.fullTree(targetDoc, {depth_lit});\
                     return {ret_expr};\
                 }})()"
             );
-            let (outcome, _pre, calls, write_nav) =
-                send_command(&engine, |reply| SessionCommand::EvalRemote {
-                    script,
-                    await_promise: false,
-                    return_by_value: true,
-                    timeout_ms: None,
-                    reply,
-                })
+            let (outcome, calls, write_nav) = eval_ax_with_helper(&engine, script)
                 .await
-                .map_err(|err| engine_failure(session_msg(err)))?;
+                .map_err(engine_failure)?;
             let mut val = value_of(&outcome).map_err(words)?;
             if let Some(msg) = val.get("__err").and_then(Value::as_str) {
                 return Err(Failure::from(msg));
@@ -926,8 +985,9 @@ pub(super) async fn handle(
         }
         "Accessibility.getPartialAXTree" => {
             let fetch_relatives = optional_boolean(params, "fetchRelatives")?.unwrap_or(true);
+            let ax_init = ax_preamble(&frame_lit);
             let body = format!(
-                "var ax = ({AX_JS})(dom, {frame_lit});\
+                "{ax_init}\
                  var nodes = ax.fullTree(node, {depth});\
                  return {{ nodes: nodes, __next: dom.reg.backendNext }};",
                 depth = if fetch_relatives { -1 } else { 0 }
@@ -936,10 +996,19 @@ pub(super) async fn handle(
             if let Some(obj) = enriched.as_object_mut() {
                 obj.insert("__ditingNodeId".into(), json!(dom_next));
             }
-            let dom_out = dom_call(&engine, &enriched, 0, true, false, &body, EITHER)
+            let mut dom_out = dom_call(&engine, &enriched, 0, true, false, &body, EITHER)
                 .await
                 .map_err(words)?;
             let mut val = value_of(&dom_out.outcome).map_err(words)?;
+            if val.get(VERDICT).and_then(Value::as_str) == Some(AX_HELPER_SENTINEL) {
+                install_ax_helper(&engine).await.map_err(engine_failure)?;
+                let retry = dom_call(&engine, &enriched, 0, true, false, &body, EITHER)
+                    .await
+                    .map_err(words)?;
+                dom_out.calls.extend(retry.calls);
+                dom_out.write_nav |= retry.write_nav;
+                val = value_of(&retry.outcome).map_err(words)?;
+            }
             bump_dom_next(&hub, session, &mut val).await;
             (val, side_value(dom_out.calls, dom_out.write_nav, params))
         }
@@ -952,8 +1021,9 @@ pub(super) async fn handle(
                 || params.get("backendNodeId").is_some()
                 || params.get("objectId").is_some();
             if has_target {
+                let ax_init = ax_preamble(&frame_lit);
                 let body = format!(
-                    "var ax = ({AX_JS})(dom, {frame_lit});\
+                    "{ax_init}\
                      var nodes = ax.query(node, {name_lit}, {role_lit});\
                      return {{ nodes: nodes, __next: dom.reg.backendNext }};"
                 );
@@ -961,34 +1031,41 @@ pub(super) async fn handle(
                 if let Some(obj) = enriched.as_object_mut() {
                     obj.insert("__ditingNodeId".into(), json!(dom_next));
                 }
-                let dom_out = dom_call(&engine, &enriched, 0, true, false, &body, EITHER)
+                let mut dom_out = dom_call(&engine, &enriched, 0, true, false, &body, EITHER)
                     .await
                     .map_err(|r| match r {
                         Refusal::Unnamed(_) => Failure::from(EITHER),
                         other => words(other),
                     })?;
                 let mut val = value_of(&dom_out.outcome).map_err(words)?;
+                if val.get(VERDICT).and_then(Value::as_str) == Some(AX_HELPER_SENTINEL) {
+                    install_ax_helper(&engine).await.map_err(engine_failure)?;
+                    let retry = dom_call(&engine, &enriched, 0, true, false, &body, EITHER)
+                        .await
+                        .map_err(|r| match r {
+                            Refusal::Unnamed(_) => Failure::from(EITHER),
+                            other => words(other),
+                        })?;
+                    dom_out.calls.extend(retry.calls);
+                    dom_out.write_nav |= retry.write_nav;
+                    val = value_of(&retry.outcome).map_err(words)?;
+                }
                 bump_dom_next(&hub, session, &mut val).await;
                 (val, side_value(dom_out.calls, dom_out.write_nav, params))
             } else {
+                let dom_init = dom_preamble(&dom_next.to_string());
+                let ax_init = ax_preamble(&frame_lit);
                 let script = format!(
                     "(function(){{\
-                        var dom = ({NODE_JS})({dom_next});\
-                        var ax = ({AX_JS})(dom, {frame_lit});\
+                        {dom_init}\
+                        {ax_init}\
                         var nodes = ax.query(document, {name_lit}, {role_lit});\
                         return {{ nodes: nodes, __next: dom.reg.backendNext }};\
                     }})()"
                 );
-                let (outcome, _pre, calls, write_nav) =
-                    send_command(&engine, |reply| SessionCommand::EvalRemote {
-                        script,
-                        await_promise: false,
-                        return_by_value: true,
-                        timeout_ms: None,
-                        reply,
-                    })
+                let (outcome, calls, write_nav) = eval_ax_with_helper(&engine, script)
                     .await
-                    .map_err(|err| engine_failure(session_msg(err)))?;
+                    .map_err(engine_failure)?;
                 let mut val = value_of(&outcome).map_err(words)?;
                 bump_dom_next(&hub, session, &mut val).await;
                 (val, side_value(calls, write_nav, params))

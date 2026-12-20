@@ -287,6 +287,7 @@ pub(crate) fn eval_module_in_frame<'s>(
     // globals set by earlier classic scripts in the iframe are always visible).
     let mut extra_names: Vec<String> = Vec::new();
     let mut extra_vals: Vec<Local<v8::Value>> = Vec::new();
+    const MAX_IFRAME_MODULE_EXTRA_BINDINGS: usize = 4096;
     if let Some(keys) = win.get_own_property_names(
         scope,
         v8::GetPropertyNamesArgsBuilder::new()
@@ -295,7 +296,7 @@ pub(crate) fn eval_module_in_frame<'s>(
             .build(),
     ) {
         for ki in 0..keys.length() {
-            if extra_names.len() >= 128 {
+            if extra_names.len() >= MAX_IFRAME_MODULE_EXTRA_BINDINGS {
                 break;
             }
             let Some(kv) = keys.get_index(scope, ki) else {

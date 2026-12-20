@@ -187,28 +187,28 @@ const MAX_CONCURRENT_CSS_IMPORTS: usize = 16;
 /// expansion trees: enforces CSP `style-src`, caps total fetches across the
 /// whole tree (preventing 16^3 = 4,096 fan-out amplification), bounds concurrent
 /// network streams, and caps total expanded CSS bytes.
-pub(super) struct CssImportContext<'a> {
-    pub(super) doc_url: &'a Url,
+pub(super) struct CssImportContext {
+    pub(super) doc_url: Url,
     pub(super) is_quirks: bool,
-    pub(super) transport: &'a SubresourceTransport,
+    pub(super) transport: SubresourceTransport,
     pub(super) budget_ms: u64,
-    pub(super) blocked_urls: &'a [String],
-    pub(super) doc_csp: Option<&'a diting_js::security::CspPolicyList>,
-    pub(super) imported_log: Option<&'a ImportedCssLog>,
+    pub(super) blocked_urls: Arc<[String]>,
+    pub(super) doc_csp: Option<Arc<diting_js::security::CspPolicyList>>,
+    pub(super) imported_log: Option<ImportedCssLog>,
     pub(super) import_count: Arc<AtomicUsize>,
     pub(super) expanded_bytes: Arc<AtomicUsize>,
     pub(super) sem: Arc<tokio::sync::Semaphore>,
 }
 
-impl<'a> CssImportContext<'a> {
+impl CssImportContext {
     pub(super) fn new(
-        doc_url: &'a Url,
+        doc_url: Url,
         is_quirks: bool,
-        transport: &'a SubresourceTransport,
+        transport: SubresourceTransport,
         budget_ms: u64,
-        blocked_urls: &'a [String],
-        doc_csp: Option<&'a diting_js::security::CspPolicyList>,
-        imported_log: Option<&'a ImportedCssLog>,
+        blocked_urls: Arc<[String]>,
+        doc_csp: Option<Arc<diting_js::security::CspPolicyList>>,
+        imported_log: Option<ImportedCssLog>,
     ) -> Self {
         Self {
             doc_url,
@@ -548,10 +548,10 @@ pub(super) fn expand_css_imports<'a>(
     css: &'a str,
     base_url: &'a Url,
     parent_encoding: &'a str,
-    ctx: &'a CssImportContext<'a>,
+    ctx: &'a CssImportContext,
     depth: usize,
     visited: &'a HashSet<String>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + 'a>> {
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'a>> {
     Box::pin(async move {
         if depth >= MAX_CSS_IMPORT_DEPTH
             || !css
@@ -632,7 +632,7 @@ pub(super) fn expand_css_imports<'a>(
                     continue;
                 };
                 let resolved_str = resolved.to_string();
-                if !subresource_allowed(Some(ctx.doc_url), &resolved_str)
+                if !subresource_allowed(Some(&ctx.doc_url), &resolved_str)
                     || ctx
                         .blocked_urls
                         .iter()
@@ -641,9 +641,9 @@ pub(super) fn expand_css_imports<'a>(
                 {
                     continue;
                 }
-                if let Some(csp) = ctx.doc_csp {
+                if let Some(csp) = ctx.doc_csp.as_deref() {
                     if !csp.is_empty()
-                        && !csp.allows_external_style(Some(ctx.doc_url), &resolved, None)
+                        && !csp.allows_external_style(Some(&ctx.doc_url), &resolved, None)
                     {
                         tracing::info!("Blocked CSS @import by CSP: {}", resolved_str);
                         continue;
@@ -714,7 +714,7 @@ pub(super) fn expand_css_imports<'a>(
                 match fetched {
                     Ok(Ok(resp)) => {
                         let imp_dur_ms = imp_t0.elapsed().as_secs_f64() * 1000.0;
-                        if let Some(log) = ctx.imported_log {
+                        if let Some(log) = ctx.imported_log.as_ref() {
                             if let Ok(mut guard) = log.lock() {
                                 guard.push((
                                     resolved_str.clone(),
@@ -726,12 +726,12 @@ pub(super) fn expand_css_imports<'a>(
                         }
                         if super::scripts_security::subresource_passes_corp_and_sri(
                             &resp,
-                            Some(ctx.doc_url),
+                            Some(&ctx.doc_url),
                             None,
                             None,
                         )
                         .is_ok()
-                            && should_accept_stylesheet_response(&resp, ctx.doc_url, ctx.is_quirks)
+                            && should_accept_stylesheet_response(&resp, &ctx.doc_url, ctx.is_quirks)
                         {
                             let (decoded, enc) = diting_net::decode_css_stylesheet(
                                 &resp.body,
@@ -1225,7 +1225,15 @@ mod tests {
 @import "data:text/css,.second{color:blue}" screen;
 body { margin: 0; }"#;
         let visited = HashSet::new();
-        let ctx = CssImportContext::new(&doc_url, false, &transport, 2000, &[], None, None);
+        let ctx = CssImportContext::new(
+            doc_url.clone(),
+            false,
+            transport,
+            2000,
+            Arc::from([]),
+            None,
+            None,
+        );
         let expanded = expand_css_imports(css, &doc_url, "utf-8", &ctx, 0, &visited).await;
         let first_idx = expanded.find(".first{color:red}").expect("first import");
         let second_idx = expanded
@@ -1250,7 +1258,15 @@ body { margin: 0; }"#;
         let css = r#"@import "data:text/css,.blocked{color:red}";
 body { color: green; }"#;
         let visited = HashSet::new();
-        let ctx = CssImportContext::new(&doc_url, false, &transport, 2000, &[], Some(&csp), None);
+        let ctx = CssImportContext::new(
+            doc_url.clone(),
+            false,
+            transport,
+            2000,
+            Arc::from([]),
+            Some(Arc::new(csp)),
+            None,
+        );
         let expanded = expand_css_imports(css, &doc_url, "utf-8", &ctx, 0, &visited).await;
         assert!(
             !expanded.contains(".blocked"),

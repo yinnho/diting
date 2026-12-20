@@ -386,6 +386,13 @@ pub(crate) struct DomTreeInner {
     /// `<a>`, off-DOM fragments) does NOT bump this stamp, so main-document
     /// layout caches stay warm across detached tracking pixels and builders.
     layout_epoch_gen: u64,
+    /// Connected-document structural/topology stamp: bumps ONLY on connected
+    /// link/unlink/text/slot/shadow/top-layer changes that can alter Taffy box
+    /// topology even when layout-affecting CSS fields compare equal. Pure CSS
+    /// pseudo-state flips (`:hover`/`:focus`/`:active`/`:target`/`:state(...)`)
+    /// bump `layout_epoch_gen` without bumping `structure_epoch_gen`, allowing
+    /// `SolvedGeometry` reuse whenever `layout_identity` matches.
+    structure_epoch_gen: u64,
     /// Monotonic mutation counter bumped by every content-affecting write
     /// path — structural moves, attribute writes, text writes, live-value
     /// flips. Unlike `epoch_gen` (allocation/focus only, layout-cache
@@ -489,6 +496,7 @@ impl DomTree {
                 scroll_gen: 0,
                 epoch_gen: 0,
                 layout_epoch_gen: 0,
+                structure_epoch_gen: 0,
                 mutate_gen: 0,
                 tree_id: NEXT_DOM_TREE_ID.fetch_add(1, Ordering::Relaxed),
                 stylesheet_epoch_gen: 0,
@@ -524,6 +532,15 @@ impl DomTree {
     /// allocations (`new Image()`, off-DOM builders) leave this unchanged.
     pub fn layout_epoch(&self) -> u64 {
         self.inner.borrow().layout_epoch_gen
+    }
+
+    /// Connected-document structural/topology stamp (subset of [`Self::layout_epoch`]):
+    /// bumps on tree links/unlinks, text edits, slot/shadow mutations, and modal/popover
+    /// top-layer toggles, but NOT on pure pseudo-state flips (`:hover`, `:focus`,
+    /// `:active`, `:target`, `:state(...)`). Keys geometry-solve reuse alongside
+    /// `layout_identity`.
+    pub fn structure_epoch(&self) -> u64 {
+        self.inner.borrow().structure_epoch_gen
     }
 
     /// Process-unique identifier of this `DomTree` instance.

@@ -7322,3 +7322,97 @@ async fn cross_origin_navigation_resets_response_body_bytes_counter() {
         );
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn pipelined_css_imports_overlap_slow_sibling_and_preserve_cascade_order() {
+    let _guard = net_test_guard();
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let import_started_before_slow_done =
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let slow_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag_in = import_started_before_slow_done.clone();
+    let slow_in = slow_done.clone();
+
+    tokio::spawn(async move {
+        for _ in 0..5 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let flag = flag_in.clone();
+            let slow = slow_in.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let (ct, body) = if first.starts_with("GET /index.html ") {
+                    (
+                        "text/html; charset=utf-8",
+                        "<!doctype html><html><head>\
+                         <link rel='stylesheet' href='/fast.css'>\
+                         <link rel='stylesheet' href='/slow.css'>\
+                         <style>@import '/inline-imp.css';</style>\
+                         </head><body><div id='t'>hi</div></body></html>"
+                            .to_string(),
+                    )
+                } else if first.starts_with("GET /fast.css ") {
+                    (
+                        "text/css; charset=utf-8",
+                        "@import '/fast-imp.css'; #t { width: 111px; }".to_string(),
+                    )
+                } else if first.starts_with("GET /fast-imp.css ") {
+                    if !slow.load(std::sync::atomic::Ordering::Acquire) {
+                        flag.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    (
+                        "text/css; charset=utf-8",
+                        "#t { padding-left: 17px; }".to_string(),
+                    )
+                } else if first.starts_with("GET /slow.css ") {
+                    tokio::time::sleep(tokio::time::Duration::from_millis(220)).await;
+                    slow.store(true, std::sync::atomic::Ordering::Release);
+                    (
+                        "text/css; charset=utf-8",
+                        "#t { width: 222px; }".to_string(),
+                    )
+                } else if first.starts_with("GET /inline-imp.css ") {
+                    if !slow.load(std::sync::atomic::Ordering::Acquire) {
+                        flag.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    (
+                        "text/css; charset=utf-8",
+                        "#t { height: 77px; }".to_string(),
+                    )
+                } else {
+                    ("text/plain", "not found".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut page = test_page();
+    page.navigate(&format!("http://127.0.0.1:{port}/index.html"))
+        .await
+        .unwrap();
+
+    assert!(
+        import_started_before_slow_done.load(std::sync::atomic::Ordering::Acquire),
+        "fast sheet / inline <style> @import must begin before slow sibling stylesheet finishes"
+    );
+    let cs = page.evaluate(
+        "(() => { const s = getComputedStyle(document.getElementById('t')); return s.width + '|' + s.paddingLeft + '|' + s.height; })()",
+    );
+    assert_eq!(
+        cs.as_str(),
+        Some("222px|17px|77px"),
+        "cascade order across fast.css -> slow.css -> inline @import must be preserved: {cs}"
+    );
+}

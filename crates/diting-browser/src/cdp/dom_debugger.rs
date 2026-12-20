@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::{json, Value};
 
 use super::params::{integer, optional_boolean, optional_integer, optional_string, string};
-use super::runtime::NODE_JS;
+use super::runtime::{
+    dom_preamble, engine_failure, install_dom_helper, DOM_HELPER_SENTINEL, VERDICT,
+};
 use super::{ack, ok, page_of, page_of_mut, session_msg, Failure, Out, SharedHub};
 use crate::session::{send_command, PageOp, SessionCommand};
 
@@ -186,7 +188,7 @@ pub(super) async fn handle_page(
                 ));
             }
             let pierce = optional_boolean(params, "pierce")?.unwrap_or(false);
-            let (dom_next, source_group) = {
+            let (engine, dom_next, source_group) = {
                 let guard = hub.lock().await;
                 let page = page_of(&guard, session)?;
                 let prefix = format!("{session}:");
@@ -195,12 +197,13 @@ pub(super) async fn handle_page(
                         .filter(|_| ids.iter().any(|oid| oid == &object_id))
                         .map(str::to_string)
                 });
-                (page.dom_next, grp)
+                (page.engine_session.clone(), page.dom_next, grp)
             };
             let want_handlers = source_group.is_some();
+            let dom_init = dom_preamble(&dom_next.to_string());
             let fn_decl = format!(
                 r#"function() {{
-  var dom = ({NODE_JS})({dom_next});
+  {dom_init}
   var pierce = {pierce};
   var wantHandlers = {want_handlers};
   var stash = wantHandlers ? (globalThis.__diting_tmp_ev_handlers = []) : null;
@@ -314,7 +317,7 @@ pub(super) async fn handle_page(
                 "returnByValue": true,
             });
             let mut out = Out::default();
-            let value = super::forward(
+            let mut value = super::forward(
                 hub.clone(),
                 session,
                 "Runtime.callFunctionOn",
@@ -322,11 +325,27 @@ pub(super) async fn handle_page(
                 &mut out,
             )
             .await?;
-            let payload = value
+            let mut payload = value
                 .get("result")
                 .and_then(|r| r.get("value"))
                 .cloned()
                 .unwrap_or_else(|| json!({}));
+            if payload.get(VERDICT).and_then(Value::as_str) == Some(DOM_HELPER_SENTINEL) {
+                install_dom_helper(&engine).await.map_err(engine_failure)?;
+                value = super::forward(
+                    hub.clone(),
+                    session,
+                    "Runtime.callFunctionOn",
+                    &call_params,
+                    &mut out,
+                )
+                .await?;
+                payload = value
+                    .get("result")
+                    .and_then(|r| r.get("value"))
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+            }
             if let Some(next_id) = payload.get("__next").and_then(Value::as_i64) {
                 let mut guard = hub.lock().await;
                 if let Ok(page) = page_of_mut(&mut guard, session) {

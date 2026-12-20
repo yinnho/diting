@@ -472,7 +472,7 @@ fn collect_computed_style_entries(
     cssom_tag: Option<&'static str>,
     pseudo_kind: u8,
     is_iframe_node: bool,
-    epoch: u64,
+    _epoch: u64,
     viewport: (f32, f32),
     inputs: LayoutInputs,
 ) -> Vec<(String, String)> {
@@ -507,12 +507,13 @@ fn collect_computed_style_entries(
             sticky_port_uz,
         )
     });
+    let struct_epoch = dom.structure_epoch();
     let grid_tracks = if pseudo_kind == 0 && target.display == Some(diting_css::Display::Grid) {
         gs.geometry_cache
             .borrow()
             .as_ref()
             .and_then(|(e, solved, _)| {
-                (*e == epoch)
+                (*e == struct_epoch)
                     .then(|| solved.used_grid_templates(nid))
                     .flatten()
             })
@@ -794,7 +795,7 @@ fn resolve_single_prop_from_style(
     prop: &str,
     s: &diting_css::ComputedStyle,
     pseudo_kind: u8,
-    epoch: u64,
+    _epoch: u64,
     vp: (f32, f32),
     layout_refs: Option<LayoutRefs<'_>>,
 ) -> String {
@@ -894,12 +895,13 @@ fn resolve_single_prop_from_style(
         } else if matches!(prop, "grid-template-rows" | "grid-template-columns")
             && target.display == Some(diting_css::Display::Grid)
         {
+            let struct_epoch = dom.structure_epoch();
             if let Some((rows, cols)) =
                 gs.geometry_cache
                     .borrow()
                     .as_ref()
                     .and_then(|(e, solved, _)| {
-                        (*e == epoch)
+                        (*e == struct_epoch)
                             .then(|| solved.used_grid_templates(nid))
                             .flatten()
                     })

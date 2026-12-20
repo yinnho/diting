@@ -4,7 +4,9 @@
 use serde_json::{json, Value};
 
 use super::params::{boolean, integer, optional_integer};
-use super::runtime::{engine_failure, side_value, value_of, words, NODE_JS, VERDICT};
+use super::runtime::{
+    dom_preamble, engine_failure, eval_dom_with_helper, side_value, value_of, words, VERDICT,
+};
 use super::{local_of, ok, page_of, session_msg, side_frames, Failure, Out, SharedHub};
 use crate::session::{send_command, SessionCommand};
 
@@ -178,9 +180,10 @@ pub(super) async fn handle(
         }
         "DOM.getNodeStackTraces" => {
             let node_id = integer(params, "nodeId")?;
+            let dom_init = dom_preamble(&dom_next.to_string());
             let script = format!(
                 "(function(){{\
-                    var dom = ({NODE_JS})({dom_next});\
+                    {dom_init}\
                     var node = dom.byFrontId({node_id});\
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
                     var wm = globalThis.__diting_node_stacks && globalThis.__diting_node_stacks[{sid_lit}];\
@@ -188,15 +191,9 @@ pub(super) async fn handle(
                     return tr ? {{ creation: tr }} : {{}};\
                 }})()"
             );
-            let (outcome, _, _, _) = send_command(&engine, |reply| SessionCommand::EvalRemote {
-                script,
-                await_promise: false,
-                return_by_value: true,
-                timeout_ms: None,
-                reply,
-            })
-            .await
-            .map_err(|err| engine_failure(session_msg(err)))?;
+            let (outcome, _, _) = eval_dom_with_helper(&engine, script)
+                .await
+                .map_err(engine_failure)?;
             let val = value_of(&outcome).map_err(words)?;
             if val.get(VERDICT).and_then(Value::as_str) == Some("noFront") {
                 return Err(Failure::from("Could not find node with given id"));
@@ -218,9 +215,10 @@ pub(super) async fn handle(
             let before_lit = insert_before
                 .map(|b| b.to_string())
                 .unwrap_or_else(|| "null".to_string());
+            let dom_init = dom_preamble(&dom_next.to_string());
             let script = format!(
                 "(function(){{\
-                    var dom = ({NODE_JS})({dom_next});\
+                    {dom_init}\
                     var node = dom.byFrontId({node_id}, {skey_lit});\
                     var target = dom.byFrontId({target_id}, {skey_lit});\
                     if (!node || !target) return {{ {VERDICT}: 'noFront' }};\
@@ -236,16 +234,9 @@ pub(super) async fn handle(
                     }} catch (e) {{ return {{ __err: String(e) }}; }}\
                 }})()"
             );
-            let (outcome, _, calls, write_nav) =
-                send_command(&engine, |reply| SessionCommand::EvalRemote {
-                    script,
-                    await_promise: false,
-                    return_by_value: true,
-                    timeout_ms: None,
-                    reply,
-                })
+            let (outcome, calls, write_nav) = eval_dom_with_helper(&engine, script)
                 .await
-                .map_err(|err| engine_failure(session_msg(err)))?;
+                .map_err(engine_failure)?;
             let mut val = value_of(&outcome).map_err(words)?;
             super::dom::bump_dom_next(&hub, session, &mut val).await;
             if let Some(err) = val.get("__err").and_then(Value::as_str) {

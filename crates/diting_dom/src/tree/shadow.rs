@@ -196,6 +196,7 @@ impl DomTree {
         let anc = super::style_epoch::ancestor_info_inner(&inner, host);
         if anc.connected {
             inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+            inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
             super::style_epoch::on_connected_subtree_attached(&mut inner, root, anc.inside_style);
         }
         Ok(())

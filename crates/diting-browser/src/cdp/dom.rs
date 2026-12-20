@@ -14,10 +14,10 @@ use super::params::{
     Kind,
 };
 use super::runtime::{
-    dom_call, engine_failure, side_value, value_of, words, Refusal, EITHER, NODE_JS, VERDICT,
+    dom_call, dom_preamble, engine_failure, eval_dom_with_helper, side_value, value_of, words,
+    Refusal, EITHER, VERDICT,
 };
-use super::{event, local_of, ok, page_of_mut, session_msg, side_frames, Failure, Out, SharedHub};
-use crate::session::{send_command, SessionCommand};
+use super::{event, local_of, ok, page_of_mut, side_frames, Failure, Out, SharedHub};
 
 /// Every method routed to [`handle`] from `cdp/mod.rs`.
 pub(super) fn handles(method: &str) -> bool {
@@ -62,7 +62,9 @@ fn install_dom_observer_js(frame_lit: &str) -> String {
     let prefix_lit = serde_json::to_string(CDP_EVENT_PREFIX).unwrap_or_else(|_| "\"\"".into());
     format!(
         "if (!dom.reg.obs && typeof MutationObserver === 'function') {{\
-            var _emit = console.debug.bind(console);\
+            var _emit = (globalThis._OPS && typeof globalThis._OPS.op_console_msg === 'function')\
+                ? function(s) {{ globalThis._OPS.op_console_msg('debug', s); }}\
+                : console.debug.bind(console);\
             var _pfx = {prefix_lit};\
             var _send = function(m, p) {{ _emit(_pfx + JSON.stringify({{ method: m, params: p }})); }};\
             var _markTreePub = function(sid, n) {{\
@@ -183,16 +185,9 @@ async fn eval_dom(
     script: String,
     params: &Value,
 ) -> Result<(Value, Option<Value>), Failure> {
-    let (outcome, _pre, calls, write_nav) =
-        send_command(engine, |reply| SessionCommand::EvalRemote {
-            script,
-            await_promise: false,
-            return_by_value: true,
-            timeout_ms: None,
-            reply,
-        })
+    let (outcome, calls, write_nav) = eval_dom_with_helper(engine, script)
         .await
-        .map_err(|err| engine_failure(session_msg(err)))?;
+        .map_err(engine_failure)?;
     let val = value_of(&outcome).map_err(words)?;
     let side = side_value(calls, write_nav, params);
     Ok((val, side))
@@ -285,6 +280,7 @@ pub(super) async fn handle(
     };
     let mut out = Out::default();
     let frame_lit = serde_json::to_string(&frame_id).unwrap_or_else(|_| "\"\"".into());
+    let dom_init = dom_preamble(&dom_next.to_string());
     let sid_key = format!("{session}:{dom_gen}");
     let sid_lit = serde_json::to_string(&sid_key).unwrap_or_else(|_| "\"\"".into());
 
@@ -295,7 +291,7 @@ pub(super) async fn handle(
             let obs_js = install_dom_observer_js(&frame_lit);
             let script = format!(
                 "(function(){{\
-                    var dom = ({NODE_JS})({dom_next});\
+                    {dom_init}\
                     dom.resetPub({sid_lit});\
                     var root = dom.describeTree(document, {frame_lit}, {depth}, {pierce}, true, undefined, {include_ws}, {sid_lit});\
                     {obs_js}\
@@ -322,7 +318,7 @@ pub(super) async fn handle(
             let obs_js = install_dom_observer_js(&frame_lit);
             let script = format!(
                 "(function(){{\
-                    var dom = ({NODE_JS})({dom_next});\
+                    {dom_init}\
                     dom.resetPub({sid_lit});\
                     var out = [];\
                     function walk(node, d) {{\
@@ -401,7 +397,7 @@ pub(super) async fn handle(
             let ids_lit = serde_json::to_string(&backend_ids).unwrap_or_else(|_| "[]".into());
             let script = format!(
                 "(function(){{\
-                    var dom = ({NODE_JS})({dom_next});\
+                    {dom_init}\
                     var bids = {ids_lit};\
                     var out = [];\
                     var evs = [];\
@@ -541,7 +537,7 @@ pub(super) async fn handle(
             } else {
                 let script = format!(
                     "(function(){{\
-                        var dom = ({NODE_JS})({dom_next});\
+                        {dom_init}\
                         var node = dom.byFrontId({node_id}, {sid_lit});\
                         if (!node) return {{ batches: [], __next: dom.reg.backendNext }};\
                         var batches = dom.requestChildren({sid_lit}, node, {depth}, {pierce}, {frame_lit}, {include_ws});\
@@ -566,7 +562,7 @@ pub(super) async fn handle(
                 serde_json::to_string(selector).map_err(|e| Failure::from(e.to_string()))?;
             let script = format!(
                 "(function(){{\
-                    var dom = ({NODE_JS})({dom_next});\
+                    {dom_init}\
                     var node = dom.byFrontId({node_id}, {sid_lit});\
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
                     if (typeof node.querySelector !== 'function') return {{ __err: 'DOM Error while querying' }};\
@@ -593,7 +589,7 @@ pub(super) async fn handle(
                 serde_json::to_string(selector).map_err(|e| Failure::from(e.to_string()))?;
             let script = format!(
                 "(function(){{\
-                    var dom = ({NODE_JS})({dom_next});\
+                    {dom_init}\
                     var node = dom.byFrontId({node_id}, {sid_lit});\
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
                     if (typeof node.querySelectorAll !== 'function') return {{ __err: 'DOM Error while querying' }};\
@@ -683,7 +679,7 @@ pub(super) async fn handle(
             let html_lit = serde_json::to_string(html).map_err(|e| Failure::from(e.to_string()))?;
             let script = format!(
                 "(function(){{\
-                    var dom = ({NODE_JS})({dom_next});\
+                    {dom_init}\
                     var node = dom.byFrontId({node_id}, {sid_lit});\
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
                     if (node.nodeType === 1) {{\
@@ -707,7 +703,7 @@ pub(super) async fn handle(
             let node_id = integer(params, "nodeId")?;
             let script = format!(
                 "(function(){{\
-                    var dom = ({NODE_JS})({dom_next});\
+                    {dom_init}\
                     var node = dom.byFrontId({node_id}, {sid_lit});\
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
                     if (node.nodeType !== 1) return {{ __err: 'Node is not an Element' }};\
@@ -730,7 +726,7 @@ pub(super) async fn handle(
             let val_lit = serde_json::to_string(value).map_err(|e| Failure::from(e.to_string()))?;
             let script = format!(
                 "(function(){{\
-                    var dom = ({NODE_JS})({dom_next});\
+                    {dom_init}\
                     var node = dom.byFrontId({node_id}, {sid_lit});\
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
                     if (node.nodeType !== 1) return {{ __err: 'Node is not an Element' }};\
@@ -751,7 +747,7 @@ pub(super) async fn handle(
             let name_lit = serde_json::to_string(&old_name).unwrap_or_else(|_| "null".into());
             let script = format!(
                 "(function(){{\
-                    var dom = ({NODE_JS})({dom_next});\
+                    {dom_init}\
                     var node = dom.byFrontId({node_id}, {sid_lit});\
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
                     if (node.nodeType !== 1) return {{ __err: 'Node is not an Element' }};\
@@ -779,7 +775,7 @@ pub(super) async fn handle(
             let name_lit = serde_json::to_string(name).map_err(|e| Failure::from(e.to_string()))?;
             let script = format!(
                 "(function(){{\
-                    var dom = ({NODE_JS})({dom_next});\
+                    {dom_init}\
                     var node = dom.byFrontId({node_id}, {sid_lit});\
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
                     if (node.nodeType !== 1) return {{ __err: 'Node is not an Element' }};\
@@ -796,7 +792,7 @@ pub(super) async fn handle(
             let node_id = integer(params, "nodeId")?;
             let script = format!(
                 "(function(){{\
-                    var dom = ({NODE_JS})({dom_next});\
+                    {dom_init}\
                     var node = dom.byFrontId({node_id}, {sid_lit});\
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
                     if (!node.parentNode) return {{ __err: 'Cannot remove detached node' }};\
@@ -815,7 +811,7 @@ pub(super) async fn handle(
             let val_lit = serde_json::to_string(value).map_err(|e| Failure::from(e.to_string()))?;
             let script = format!(
                 "(function(){{\
-                    var dom = ({NODE_JS})({dom_next});\
+                    {dom_init}\
                     var node = dom.byFrontId({node_id}, {sid_lit});\
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
                     var nextVal = {val_lit};\
@@ -836,7 +832,7 @@ pub(super) async fn handle(
             let name_lit = serde_json::to_string(name).map_err(|e| Failure::from(e.to_string()))?;
             let script = format!(
                 "(function(){{\
-                    var dom = ({NODE_JS})({dom_next});\
+                    {dom_init}\
                     var node = dom.byFrontId({node_id}, {sid_lit});\
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
                     if (node.nodeType !== 1 || !node.parentNode) return {{ __err: 'Node is not an Element' }};\
@@ -882,7 +878,7 @@ pub(super) async fn handle(
                 optional_boolean(params, "ignorePointerEventsNone")?.unwrap_or(false);
             let script = format!(
                 "(function(){{\
-                    var dom = ({NODE_JS})({dom_next});\
+                    {dom_init}\
                     var x = {x}, y = {y};\
                     var el = null;\
                     if ({ignore_pe_none}) {{\
@@ -931,7 +927,7 @@ pub(super) async fn handle(
                 serde_json::to_string(target_frame).map_err(|e| Failure::from(e.to_string()))?;
             let script = format!(
                 "(function(){{\
-                    var dom = ({NODE_JS})({dom_next});\
+                    {dom_init}\
                     var __c = globalThis.__diting_cdp; var found = (__c && __c.findIframeById && __c.findIframeById({tf_lit})) || null;\
                     if (!found) {{\
                         var iframes = document.querySelectorAll('iframe,frame');\
@@ -962,7 +958,7 @@ pub(super) async fn handle(
             let q_lit = serde_json::to_string(query).map_err(|e| Failure::from(e.to_string()))?;
             let script = format!(
                 "(function(){{\
-                    var dom = ({NODE_JS})({dom_next});\
+                    {dom_init}\
                     var q = {q_lit};\
                     var incUa = {include_ua};\
                     var matches = [];\
@@ -1085,7 +1081,7 @@ pub(super) async fn handle(
                 serde_json::to_string(search_id).map_err(|e| Failure::from(e.to_string()))?;
             let script = format!(
                 "(function(){{\
-                    var dom = ({NODE_JS})({dom_next});\
+                    {dom_init}\
                     var list = dom.reg.searches[{sid_lit_search}];\
                     if (!list) return {{ __err: 'No search session with given id found' }};\
                     var from = {from_idx}, to = {to_idx};\
@@ -1121,7 +1117,7 @@ pub(super) async fn handle(
                 serde_json::to_string(search_id).map_err(|e| Failure::from(e.to_string()))?;
             let script = format!(
                 "(function(){{\
-                    var dom = ({NODE_JS})({dom_next});\
+                    {dom_init}\
                     delete dom.reg.searches[{sid_lit}];\
                     return {{}};\
                 }})()"
@@ -1133,7 +1129,7 @@ pub(super) async fn handle(
             let node_id = integer(params, "nodeId")?;
             let script = format!(
                 "(function(){{\
-                    var dom = ({NODE_JS})({dom_next});\
+                    {dom_init}\
                     var node = dom.byFrontId({node_id}, {sid_lit});\
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
                     if (node.nodeType !== 1) return {{ __err: 'Node is not an Element' }};\
@@ -1256,7 +1252,7 @@ pub(super) async fn handle(
             let node_id = integer(params, "nodeId")?;
             let script = format!(
                 "(function(){{\
-                    var dom = ({NODE_JS})({dom_next});\
+                    {dom_init}\
                     var node = dom.byFrontId({node_id}, {sid_lit});\
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
                     if (node.nodeType !== 1) return {{ __err: 'Node is not an Element' }};\
@@ -1291,7 +1287,7 @@ pub(super) async fn handle(
             let node_id = integer(params, "nodeId")?;
             let script = format!(
                 "(function(){{\
-                    var dom = ({NODE_JS})({dom_next});\
+                    {dom_init}\
                     var node = dom.byFrontId({node_id}, {sid_lit});\
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
                     if (node.nodeType !== 1) return {{ __err: 'Node is not an Element' }};\
@@ -1339,7 +1335,7 @@ pub(super) async fn handle(
                 serde_json::to_string(&style_props).unwrap_or_else(|_| "[]".to_string());
             let script = format!(
                 "(function(){{\
-                    var dom = ({NODE_JS})({dom_next});\
+                    {dom_init}\
                     var styleNames = {styles_lit};\
                     var includeRects = {include_rects};\
                     var strings = [];\
