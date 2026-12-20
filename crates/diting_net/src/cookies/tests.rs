@@ -1600,3 +1600,51 @@ fn test_rfc6265bis_size_limits_and_non_ascii_path() {
     let hv = cookie_header_value(&hdr).expect("obs-text Cookie header value");
     assert_eq!(hv.as_bytes(), hdr.as_bytes());
 }
+
+#[test]
+fn large_multi_domain_cookie_seed_avoids_quadratic_eviction() {
+    let jar = CookieJar::new();
+    let mut batch = Vec::with_capacity(2000);
+    for d in 0..400usize {
+        for c in 0..5usize {
+            batch.push(CookieInfo {
+                name: format!("k{c}"),
+                value: format!("v{d}_{c}"),
+                domain: format!("sub{}.shop{d}.example", c % 2),
+                path: "/".into(),
+                secure: true,
+                http_only: true,
+                same_site: "Lax".into(),
+                expires: None,
+                expires_f64: None,
+                host_only: Some(false),
+            });
+        }
+    }
+    let t0 = std::time::Instant::now();
+    let accepted = jar.set_cookies_from_cdp_checked(batch);
+    let batch_elapsed = t0.elapsed();
+    assert_eq!(accepted, 2000);
+    assert_eq!(jar.get_all_cookies().len(), 2000);
+    assert!(
+        batch_elapsed < std::time::Duration::from_secs(2),
+        "2000-cookie batch across 400 domains must avoid O(N^2) eviction (took {batch_elapsed:?})"
+    );
+
+    // Follow-up per-cookie writes against a 400+ domain jar must also stay fast
+    // and enforce per-site caps accurately across subdomains.
+    let t1 = std::time::Instant::now();
+    for i in 0..200usize {
+        let u = Url::parse(&format!("https://s{}.target.example/", i % 4)).unwrap();
+        jar.set_cookie(
+            &format!("c{i}=1; Domain=target.example; Path=/; Secure"),
+            &u,
+        );
+    }
+    let write_elapsed = t1.elapsed();
+    assert!(
+        write_elapsed < std::time::Duration::from_secs(2),
+        "200 Set-Cookie writes against a populated jar must stay fast (took {write_elapsed:?})"
+    );
+    assert_eq!(jar.get_all_cookies().len(), 2200);
+}

@@ -1054,30 +1054,18 @@ impl super::JsRuntime {
             self.runtime.recover_mt_termination();
             tracing::warn!("#39: reset macrotask depth after V8 termination");
         }
-        // #227: the flags above only carry FIRES. A severed chain can
-        // outlive them: the terminate's op-delivery batch evaporated with
-        // the drain's op_sleep continuation AND its sibling 1500ms patrol
-        // (same arm — cf. #226), and a quiet page (self-chained timers
-        // died with the chain) pushes nothing, so the 250ms retire never
-        // fires either — the fxg wedge: armed corpse, 160k backlog, probe
-        // timers rotting while fetches settle fine. The pump is the only
-        // independent witness left: ask the trampoline whether it stalled
-        // and run the recover path. Its depth reset is safe here — nothing
-        // JS is executing, so any positive depth is a leaked bracket.
-        // #240: the timer wheel joined the witness contract. The
-        // doudian-publish wedge (2026-10-09) formed with ZERO watchdog
-        // fires anywhere in the log — timers/interval/rAF dead for the
-        // rest of the session while fetches and eval-await stayed fine,
-        // `_timerArmed` stale + patrol latched and no JS-side push able to
-        // retry the arm. A due-past heap-top is the one wheel state a
-        // healthy realm never shows; the recover path now force-heals it
-        // (idempotent — a merely-behind page pays one redundant arm).
-        // #240 face-2: the fetch ring joined too. A fetch whose op settled
-        // but whose await/.then continuation never ran leaves a stall the
-        // wheel witness cannot see (timers stay alive); the detector names
-        // it, and the dump below rides the warn line so an unattended flow
-        // wedge leaves the ring tail + wheel counters in the log — the
-        // post-mortem previously required a human eval against a dead page.
+    }
+
+    /// #227/#240: check for a severed macrotask chain, dead timer wheel, or
+    /// stranded fetch continuation AFTER the first `poll_event_loop` pass.
+    ///
+    /// Running this post-first-poll (rather than pre-poll) lets any already-
+    /// ready `op_sleep`, timer wake, or fetch settlement that accrued while
+    /// the realm was parked (e.g. waiting on a `SharedIsolate` sibling, `#66`
+    /// 25% throttle park, or between commands) deliver first and refresh
+    /// `mtLastBeat` / `wheelWakes`, avoiding false-positive `#240` stall logs
+    /// and spurious recoveries while still healing genuine corpses on pass 1.
+    pub(crate) fn heal_stalled_event_loop(&mut self) -> bool {
         let stalled = self.runtime.is_event_loop_stalled();
         if stalled {
             // #71: the recover always runs; the post-mortem (a multi-KB line)
@@ -1106,6 +1094,7 @@ impl super::JsRuntime {
                 tracing::warn!("#227/#240: re-armed stalled macrotask chain / timer wheel");
             }
         }
+        stalled
     }
 
     /// Total isolate terminations so far (see `watchdog_fired_total`).

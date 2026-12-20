@@ -65,32 +65,105 @@ fn build_login_state_value(
     state
 }
 
+/// Prune the largest entries across BOTH `local_storage` and `session_storage`
+/// jointly (largest value first, preferring `local_storage` on ties) until
+/// `state` fits within `max_bytes`. Ranking both stores together guarantees a
+/// multi-MB blob in `session_storage` is dropped before tiny auth keys in
+/// `local_storage` are ever evicted.
+/// Returns `(ls_pruned, ls_kept, ss_pruned, ss_kept, final_serialized)`.
+fn prune_web_storage_largest_first(
+    state: &mut Value,
+    mut serialized: String,
+    max_bytes: usize,
+) -> (usize, usize, usize, usize, String) {
+    let mut ranked: Vec<(usize, bool, String)> = Vec::new();
+    for (field, is_local) in [("local_storage", true), ("session_storage", false)] {
+        if let Some(map) = state.get(field).and_then(Value::as_object) {
+            for (k, v) in map {
+                let v_len = v.as_str().map_or_else(|| v.to_string().len(), str::len);
+                // Conservative JSON entry footprint (`"k":"v",`) so multi-key
+                // pruning finishes in 1-2 re-serializations.
+                ranked.push((
+                    k.len().saturating_add(v_len).saturating_add(6),
+                    is_local,
+                    k.clone(),
+                ));
+            }
+        }
+    }
+    ranked.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    let mut ls_pruned = 0usize;
+    let mut ss_pruned = 0usize;
+    let mut idx = 0usize;
+    while serialized.len() > max_bytes && idx < ranked.len() {
+        let mut excess = serialized.len() - max_bytes;
+        while idx < ranked.len() && excess > 0 {
+            let (approx, is_local, ref key) = ranked[idx];
+            let field = if is_local {
+                "local_storage"
+            } else {
+                "session_storage"
+            };
+            if let Some(map) = state.get_mut(field).and_then(Value::as_object_mut) {
+                if map.remove(key).is_some() {
+                    if is_local {
+                        ls_pruned += 1;
+                    } else {
+                        ss_pruned += 1;
+                    }
+                }
+            }
+            idx += 1;
+            excess = excess.saturating_sub(approx);
+        }
+        serialized = state.to_string();
+    }
+    let ls_kept = state
+        .get("local_storage")
+        .and_then(Value::as_object)
+        .map_or(0, serde_json::Map::len);
+    let ss_kept = state
+        .get("session_storage")
+        .and_then(Value::as_object)
+        .map_or(0, serde_json::Map::len);
+    (ls_pruned, ls_kept, ss_pruned, ss_kept, serialized)
+}
+
 /// Enforce [`MAX_SNAPSHOT_BYTES`] without silently losing freshly rotated login
-/// cookies: when a merchant SPA's `localStorage`/`sessionStorage` pushes the
-/// record past 4 MiB, strip the oversized storage maps first and persist the
-/// cookies + URL + viewport + dialog policy intact.
+/// cookies or small auth tokens in web storage: when a merchant SPA's oversized
+/// cache blobs (e.g. multi-MB TCC/schema payloads in `localStorage` or
+/// `sessionStorage`) push the record past 4 MiB, prune the largest storage keys
+/// first across both stores so cookies and small auth/session keys survive.
 fn bound_login_state_value(session_id: &str, mut state: Value) -> Option<(Value, String)> {
     let serialized = state.to_string();
     if serialized.len() <= MAX_SNAPSHOT_BYTES {
         return Some((state, serialized));
     }
     let orig_len = serialized.len();
-    state["local_storage"] = serde_json::json!({});
-    state["session_storage"] = serde_json::json!({});
-    let trimmed = state.to_string();
+    let (ls_pruned, ls_kept, ss_pruned, ss_kept, trimmed) =
+        prune_web_storage_largest_first(&mut state, serialized, MAX_SNAPSHOT_BYTES);
     if trimmed.len() <= MAX_SNAPSHOT_BYTES {
         tracing::warn!(
             session = session_id,
             orig_bytes = orig_len,
             trimmed_bytes = trimmed.len(),
-            "login-state snapshot exceeded {MAX_SNAPSHOT_BYTES}B; trimmed web storage to preserve login cookies"
+            ls_pruned,
+            ls_kept,
+            ss_pruned,
+            ss_kept,
+            "login-state snapshot exceeded {MAX_SNAPSHOT_BYTES}B; pruned oversized web storage entries while preserving cookies and small keys"
         );
         return Some((state, trimmed));
     }
     tracing::warn!(
         session = session_id,
         bytes = trimmed.len(),
-        "skipping oversized login-state snapshot (> {MAX_SNAPSHOT_BYTES} bytes even after stripping web storage)"
+        "skipping oversized login-state snapshot (> {MAX_SNAPSHOT_BYTES} bytes even after pruning web storage)"
     );
     None
 }
@@ -842,8 +915,10 @@ mod restore_mode_tests {
             "sku_cache".to_string(),
             "x".repeat(MAX_SNAPSHOT_BYTES + 1024),
         );
+        ls.insert("auth_token".to_string(), "tok-ls-keep".to_string());
         let mut ss = std::collections::HashMap::new();
         ss.insert("draft".to_string(), "y".repeat(4096));
+        ss.insert("shop_id".to_string(), "doudian-88".to_string());
         let cookie = diting::diting_net::cookies::CookieInfo {
             name: "__Host-auth".to_string(),
             value: "tok-live".to_string(),
@@ -868,11 +943,72 @@ mod restore_mode_tests {
         };
         let state = build_login_state_value(&data, false, true, 480, Some(true));
         let (bounded, serialized) = bound_login_state_value("s_big", state)
-            .expect("oversized storage must still save cookies");
+            .expect("oversized storage must still save cookies and small keys");
         assert!(serialized.len() <= MAX_SNAPSHOT_BYTES);
-        assert_eq!(bounded["local_storage"], serde_json::json!({}));
-        assert_eq!(bounded["session_storage"], serde_json::json!({}));
+        assert!(
+            bounded["local_storage"].get("sku_cache").is_none(),
+            "multi-MB cache key must be pruned first"
+        );
+        assert_eq!(
+            bounded["local_storage"]["auth_token"],
+            serde_json::json!("tok-ls-keep"),
+            "small localStorage auth key must survive oversized cache pruning"
+        );
+        assert_eq!(
+            bounded["session_storage"]["shop_id"],
+            serde_json::json!("doudian-88"),
+            "sessionStorage must stay intact once pruning localStorage fits under cap"
+        );
+        assert_eq!(
+            bounded["session_storage"]["draft"],
+            serde_json::json!("y".repeat(4096))
+        );
         assert_eq!(bounded["cookies_v2"][0]["name"], "__Host-auth");
         assert_eq!(bounded["cookies_v2"][0]["hostOnly"], true);
+    }
+
+    #[test]
+    fn bound_login_state_prunes_both_stores_largest_first_and_rejects_oversized_cookies() {
+        let mut ls = std::collections::HashMap::new();
+        ls.insert("tcc_blob".to_string(), "a".repeat(MAX_SNAPSHOT_BYTES));
+        ls.insert("uid".to_string(), "u-42".to_string());
+        let mut ss = std::collections::HashMap::new();
+        ss.insert("form_blob".to_string(), "b".repeat(MAX_SNAPSHOT_BYTES));
+        ss.insert("csrf".to_string(), "c-99".to_string());
+        let data = LoginSnapshotData {
+            url: "https://fxg.jinritemai.com/ffa/g/list".to_string(),
+            cookies: vec!["sid=ok; Domain=jinritemai.com; Path=/".to_string()],
+            cookies_v2: Vec::new(),
+            local_storage: ls,
+            session_storage: ss,
+            viewport: None,
+            dialog_policy: "dismiss".to_string(),
+            dialog_prompt_text: None,
+        };
+        let state = build_login_state_value(&data, false, true, 480, Some(true));
+        let (bounded, serialized) = bound_login_state_value("s_both", state)
+            .expect("pruning oversized blobs from both stores must fit under cap");
+        assert!(serialized.len() <= MAX_SNAPSHOT_BYTES);
+        assert!(bounded["local_storage"].get("tcc_blob").is_none());
+        assert!(bounded["session_storage"].get("form_blob").is_none());
+        assert_eq!(bounded["local_storage"]["uid"], serde_json::json!("u-42"));
+        assert_eq!(
+            bounded["session_storage"]["csrf"],
+            serde_json::json!("c-99")
+        );
+
+        // If cookies alone exceed MAX_SNAPSHOT_BYTES, return None safely.
+        let huge_cookies = LoginSnapshotData {
+            url: "https://fxg.jinritemai.com/".to_string(),
+            cookies: vec!["big=".to_string() + &"z".repeat(MAX_SNAPSHOT_BYTES + 1024)],
+            cookies_v2: Vec::new(),
+            local_storage: std::collections::HashMap::new(),
+            session_storage: std::collections::HashMap::new(),
+            viewport: None,
+            dialog_policy: "dismiss".to_string(),
+            dialog_prompt_text: None,
+        };
+        let huge_state = build_login_state_value(&huge_cookies, false, true, 480, Some(true));
+        assert!(bound_login_state_value("s_huge_cookie", huge_state).is_none());
     }
 }

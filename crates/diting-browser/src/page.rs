@@ -337,8 +337,14 @@ impl Page {
         self.inner.pump_event_loop_slice(ms).await
     }
 
+    /// Clear leaked `host_wait` on passive read arrival without lifting `#66`
+    /// throttling or waking backgrounded timers.
+    pub fn clear_host_wait(&mut self) {
+        self.inner.clear_host_wait()
+    }
+
     /// Arm the #66 command probe on a busy-frozen realm (no-op otherwise).
-    /// The session actor calls this on every command arrival so the async
+    /// The session actor calls this on working command arrival so the async
     /// work a command starts runs the next pump slice at full speed.
     pub fn note_command_arrived(&mut self) {
         self.inner.note_command_arrived()

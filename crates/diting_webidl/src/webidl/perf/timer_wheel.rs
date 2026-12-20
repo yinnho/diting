@@ -895,6 +895,7 @@ webidl_cb!(pub(crate) fn cb_tb_drain_step(scope, global, args) -> Option<()> {
         let host_wait = sc_idx_i32(scope, sc, SC_MT_HOST_WAIT);
         if host_wait > 0 && qlen > 0 {
             let now = now_ms(scope, global);
+            sc_set_idx_f64(scope, sc, SC_MT_LAST_BEAT, now);
             let z_i = v8::Integer::new(scope, 0);
             let yt_v = v8::Number::new(scope, now);
             chain.set_index(scope, 2, z_i.into());
@@ -909,6 +910,7 @@ webidl_cb!(pub(crate) fn cb_tb_drain_step(scope, global, args) -> Option<()> {
         let mask = if qlen > 256 { 255 } else { 63 };
         if (next_tick & mask) == 0 {
             let now = now_ms(scope, global);
+            sc_set_idx_f64(scope, sc, SC_MT_LAST_BEAT, now);
             let yt_v = v8::Number::new(scope, now);
             chain.set_index(scope, 3, yt_v.into());
             schedule_chain_sleep(scope, global, chain, 0.0, 6, noop);

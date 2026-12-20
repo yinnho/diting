@@ -1237,3 +1237,44 @@ async fn round29_slow_macrotask_does_not_rearm_or_kill_active_drain() {
         "active macrotask must not look stalled mid-run: {res}"
     );
 }
+
+/// Shared-isolate / throttle regression: a healthy realm parked outside
+/// `run_event_loop` for >600ms (e.g. waiting for a sibling context on the same
+/// shared worker or sleeping under #66 25% throttle) with an already-ready
+/// macrotask chain must deliver on the first poll pass without false-triggering
+/// the #240 stall witness or bumping `mtRearms`.
+#[tokio::test(flavor = "current_thread")]
+async fn parked_healthy_macrotask_chain_does_not_false_trigger_stall_recover() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.evaluate(
+        "globalThis.__done = 0; \
+         const ch = new MessageChannel(); \
+         ch.port1.onmessage = () => { globalThis.__done++; }; \
+         for (let i = 0; i < 6; i++) ch.port2.postMessage(i);",
+    )
+    .unwrap();
+    // Run a tiny 1ms host-wait slice so the macrotask drain yields cleanly with
+    // `mtArmed == true`, pending items still queued, and its `op_sleep(0)` ready.
+    let _ = rt.run_event_loop_bounded(1).await;
+    let rearms_before = rt
+        .evaluate("globalThis.__MT_STATE().rearms")
+        .unwrap()
+        .as_f64()
+        .unwrap();
+
+    // Simulate a 750ms park outside this realm's event loop (> 600ms stall window).
+    std::thread::sleep(std::time::Duration::from_millis(750));
+
+    let _ = rt.run_event_loop_bounded(300).await;
+    let done = rt.evaluate("globalThis.__done").unwrap().as_f64().unwrap();
+    let rearms_after = rt
+        .evaluate("globalThis.__MT_STATE().rearms")
+        .unwrap()
+        .as_f64()
+        .unwrap();
+    assert_eq!(done, 6.0, "all queued macrotasks must drain cleanly");
+    assert_eq!(
+        rearms_after, rearms_before,
+        "parked healthy macrotask chain must not false-trigger #240 stall re-arm"
+    );
+}

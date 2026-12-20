@@ -6426,3 +6426,195 @@ async fn revive_preserves_host_only_and_host_prefix_cookies_losslessly() {
 
     assert!(mgr.close_and_wait("s_9001").await);
 }
+
+/// Regression: `SessionManager::list()` (backing `GET /sessions` and
+/// `GET /session/list`) must report every live session's URL lock-free even
+/// while that session's V8 thread is pinned in a long synchronous eval, and
+/// must track `history.pushState` route changes.
+#[tokio::test]
+async fn list_reports_live_url_while_session_is_busy_in_eval_and_tracks_pushstate() {
+    let _net = crate::server::test_util::net_env_guard();
+    let (port, _hits) = crate::server::test_util::recording_server(&[
+        ("GET /shop", "<html><body><h1>shop</h1></body></html>"),
+        (
+            "GET /shop/products",
+            "<html><body><h1>products</h1></body></html>",
+        ),
+    ]);
+    let start_url = format!("http://127.0.0.1:{port}/shop");
+    let nav_url = format!("http://127.0.0.1:{port}/shop/products");
+    let push_url = format!("http://127.0.0.1:{port}/shop/products?page=2");
+
+    let mut mgr = SessionManager::new();
+    let sid = mgr.create(
+        Some(&start_url),
+        false,
+        vec![],
+        None,
+        None,
+        None,
+        false,
+        false,
+        None,
+    );
+    mgr.send(&sid, |reply| SessionCommand::Navigate {
+        url: nav_url.clone(),
+        wait_until: None,
+        reply,
+    })
+    .await
+    .unwrap();
+
+    // Queue a 450ms synchronous V8 spin directly on the session channel so the
+    // actor thread cannot answer any RPC while it runs.
+    let (spin_tx, spin_rx) = tokio::sync::oneshot::channel();
+    mgr.sessions
+        .get(&sid)
+        .unwrap()
+        .cmd_tx
+        .send(SessionCommand::Eval {
+            script: "const t0 = Date.now(); while (Date.now() - t0 < 450) {} 'done'".to_string(),
+            timeout_ms: Some(5_000),
+            reply: spin_tx,
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let t0 = Instant::now();
+    let listed = mgr.list();
+    let elapsed = t0.elapsed();
+    let entry = listed
+        .iter()
+        .find(|e| e.session_id == sid)
+        .expect("session listed");
+    assert_eq!(
+        entry.url.as_deref(),
+        Some(nav_url.as_str()),
+        "listing must report current URL even while V8 is pinned"
+    );
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "listing must be lock-free without waiting on busy V8 (took {elapsed:?})"
+    );
+
+    let _ = spin_rx.await.unwrap().unwrap();
+
+    // Same-document pushState must also propagate to the lock-free live URL.
+    mgr.send(&sid, |reply| SessionCommand::Eval {
+        script: "history.pushState({}, '', '/shop/products?page=2'); 'pushed'".to_string(),
+        timeout_ms: None,
+        reply,
+    })
+    .await
+    .unwrap();
+    let listed_after = mgr.list();
+    let entry_after = listed_after
+        .iter()
+        .find(|e| e.session_id == sid)
+        .expect("session listed after pushState");
+    assert_eq!(entry_after.url.as_deref(), Some(push_url.as_str()));
+
+    assert!(mgr.close_and_wait(&sid).await);
+}
+
+/// Regression: passive read commands (`Url`, `Cookies`, `CookieMeta`, `Storage`,
+/// `Verdict`, `State`) must NOT wake a backgrounded session out of its #70
+/// timer budget, while a subsequent working command (`Eval`) lifts it back to
+/// foreground (`0`) immediately.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn passive_read_commands_do_not_wake_backgrounded_session() {
+    static BG_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    struct RestoreBg(Option<String>);
+    impl Drop for RestoreBg {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("DITING_BACKGROUND_AFTER_SECS", v),
+                None => std::env::remove_var("DITING_BACKGROUND_AFTER_SECS"),
+            }
+        }
+    }
+
+    let _guard = BG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = RestoreBg(std::env::var("DITING_BACKGROUND_AFTER_SECS").ok());
+    std::env::set_var("DITING_BACKGROUND_AFTER_SECS", "1");
+
+    let mut mgr = SessionManager::new();
+    let sid = mgr.create(
+        Some("about:blank"),
+        false,
+        vec![],
+        None,
+        None,
+        None,
+        true,
+        false,
+        None,
+    );
+    // Sync session boot so the actor has entered its idle pump loop.
+    mgr.send(&sid, |reply| SessionCommand::Eval {
+        script: "'ready'".to_string(),
+        timeout_ms: None,
+        reply,
+    })
+    .await
+    .unwrap();
+
+    // Wait for DITING_BACKGROUND_AFTER_SECS=1 to transition to level >= 1
+    // (1s idle shrink + 2s deep-idle slice, plus headroom for parallel tests).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while mgr.sessions.get(&sid).unwrap().nav_frame.timer_background() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "idle session never entered background timer budget"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Issue passive inspection commands; none may reset timer_background to 0.
+    let _ = mgr
+        .send_readonly(&sid, |reply| SessionCommand::Url { reply })
+        .await
+        .unwrap();
+    let _ = mgr
+        .send_readonly(&sid, |reply| SessionCommand::Cookies { reply })
+        .await
+        .unwrap();
+    let _ = mgr
+        .send_readonly(&sid, |reply| SessionCommand::CookieMeta { reply })
+        .await
+        .unwrap();
+    let _ = mgr
+        .send_readonly(&sid, |reply| SessionCommand::Storage { reply })
+        .await
+        .unwrap();
+    let _ = mgr
+        .send_readonly(&sid, |reply| SessionCommand::Verdict { reply })
+        .await
+        .unwrap();
+    let _ = mgr
+        .send_readonly(&sid, |reply| SessionCommand::State { reply })
+        .await
+        .unwrap();
+    assert!(
+        mgr.sessions.get(&sid).unwrap().nav_frame.timer_background() >= 1,
+        "passive inspection commands must not lift background timer throttling"
+    );
+
+    // A working command (`Eval`) lifts background throttling immediately.
+    let _ = mgr
+        .send(&sid, |reply| SessionCommand::Eval {
+            script: "'wake'".to_string(),
+            timeout_ms: None,
+            reply,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        mgr.sessions.get(&sid).unwrap().nav_frame.timer_background(),
+        0,
+        "working command must lift background timer throttling back to foreground"
+    );
+
+    assert!(mgr.close_and_wait(&sid).await);
+}

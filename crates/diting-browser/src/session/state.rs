@@ -296,19 +296,28 @@ impl ConsoleFilter {
 // Session handle
 // ---------------------------------------------------------------------------
 
-/// #195: the channel-layer old-frame answer's shared state. Parse-time
-/// synchronous JS can hold the session's V8 thread for seconds — the actor
-/// cannot poll the command channel while a script runs, so even the #193
-/// in-arm serve (which polls inside the goto) waits for the script to
-/// yield. The session thread publishes its pre-navigation state here (old
-/// URL + last band frame) before starting a load and lowers `in_flight`
-/// after; the sender side (`SessionManager::nav_frame_answer`) answers
-/// default-shape screenshot polls from this snapshot without ever entering
-/// the channel. Chrome's frame contract is unchanged: the old frame is
-/// what the browser shows until the new document commits.
-#[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
-#[derive(Default)]
+/// #195: sender-side shared state between [`BrowserSession`] and its actor.
+///
+/// Holds two lock-free / short-lock fast paths so callers never block behind a
+/// busy V8 turn or an in-flight navigation:
+/// 1. `live_url`: always-current page URL published by the session actor after
+///    initial load, navigations, redirects, and same-document `pushState` moves.
+///    `GET /sessions` and `GET /session/list` read this directly in O(1) without
+///    entering the actor channel (no 250ms timeouts, no `url: null` under load,
+///    and no background-tab wakeups).
+/// 2. Pre-navigation `in_flight` + `state` (with `screenshot` feature): parse-time
+///    synchronous JS can hold the session's V8 thread for seconds — the sender
+///    side (`SessionManager::nav_frame_answer`) answers default-shape screenshot
+///    polls from this snapshot without ever entering the channel. Chrome's frame
+///    contract is unchanged: the old frame is what the browser shows until the
+///    new document commits.
 pub(crate) struct NavFrameShared {
+    /// Latest known URL of this session, readable lock-free by listing routes
+    /// even while V8 or a sibling context on the same shared worker is busy.
+    live_url: std::sync::RwLock<String>,
+    /// Current #70 background timer level (`0` foreground, `1` 1Hz, `2` 1/min),
+    /// published by the actor for lock-free observability and regression tests.
+    timer_background: std::sync::atomic::AtomicU8,
     /// True while a navigation owns the page (raised before the load
     /// starts, lowered after it lands or fails).
     pub(super) in_flight: std::sync::atomic::AtomicBool,
@@ -316,6 +325,12 @@ pub(crate) struct NavFrameShared {
     /// Senders clone the Arc out under a short lock — no PNG copy per poll.
     #[cfg(feature = "screenshot")]
     pub(super) state: std::sync::Mutex<std::sync::Arc<NavFrameSnapshot>>,
+}
+
+impl Default for NavFrameShared {
+    fn default() -> Self {
+        Self::with_initial_url(None)
+    }
 }
 
 /// One published pre-navigation frame: the page's URL at the moment the
@@ -329,6 +344,51 @@ pub(super) struct NavFrameSnapshot {
 }
 
 impl NavFrameShared {
+    pub(super) fn with_initial_url(url: Option<&str>) -> Self {
+        let initial = url
+            .filter(|u| !u.is_empty())
+            .unwrap_or("about:blank")
+            .to_string();
+        Self {
+            live_url: std::sync::RwLock::new(initial),
+            timer_background: std::sync::atomic::AtomicU8::new(0),
+            in_flight: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "screenshot")]
+            state: std::sync::Mutex::new(std::sync::Arc::new(NavFrameSnapshot::default())),
+        }
+    }
+
+    pub(super) fn set_timer_background(&self, level: u8) {
+        self.timer_background
+            .store(level, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(super) fn timer_background(&self) -> u8 {
+        self.timer_background
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn set_live_url(&self, url: &str) {
+        let next = if url.is_empty() { "about:blank" } else { url };
+        {
+            let guard = self.live_url.read().unwrap_or_else(|e| e.into_inner());
+            if guard.as_str() == next {
+                return;
+            }
+        }
+        let mut guard = self.live_url.write().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+        guard.push_str(next);
+    }
+
+    pub(super) fn live_url(&self) -> String {
+        self.live_url
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// Publish the pre-navigation state and mark the navigation in flight.
     /// Must run before the load starts — from that point the V8 thread may
     /// sit inside synchronous page JS, beyond the actor's reach.
@@ -378,9 +438,8 @@ pub(super) struct BrowserSession {
     /// persistence (a new session_create {account} picks up the warm jar).
     pub(super) account: Option<(String, String)>,
     /// #195: shared with this session's thread — see [`NavFrameShared`].
-    /// The manager side reads it to answer default-shape screenshot polls
-    /// while a navigation holds the V8 thread.
-    #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
+    /// Holds the always-current live URL for O(1) session listings and the
+    /// pre-navigation screenshot snapshot while a navigation holds V8.
     pub(super) nav_frame: std::sync::Arc<NavFrameShared>,
     /// The session thread's id — the key of the engine's zombie verdict
     /// (`diting::diting_js::runtime::is_zombie_thread`).
@@ -548,5 +607,22 @@ mod tests {
         let snap = shared.state.lock().unwrap().clone();
         assert!(snap.url.is_empty());
         assert!(snap.frame.is_none());
+    }
+
+    #[test]
+    fn nav_frame_shared_tracks_live_url_lock_free() {
+        let shared = NavFrameShared::with_initial_url(Some("https://fxg.jinritemai.com/products"));
+        assert_eq!(shared.live_url(), "https://fxg.jinritemai.com/products");
+
+        shared.set_live_url("https://fxg.jinritemai.com/products?page=2");
+        assert_eq!(
+            shared.live_url(),
+            "https://fxg.jinritemai.com/products?page=2"
+        );
+
+        // Empty strings normalize to about:blank; default starts on about:blank.
+        shared.set_live_url("");
+        assert_eq!(shared.live_url(), "about:blank");
+        assert_eq!(NavFrameShared::default().live_url(), "about:blank");
     }
 }

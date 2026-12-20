@@ -412,6 +412,7 @@ impl SessionActor {
     /// client cannot starve the idle pump arm.
     pub(super) async fn post_command_flush(&mut self) {
         self.follow_page_navigation().await;
+        self.sync_live_url();
         super::drain_console_publish(
             &mut self.page,
             &mut self.console_ring,

@@ -66,9 +66,20 @@ impl SessionActor {
         let _ = reply.send(outcome.map_err(SessionError::Eval));
     }
 
+    pub(super) fn sync_live_url(&self) {
+        self.nav_shared.set_live_url(&self.page.url());
+    }
+
+    pub(super) fn sync_live_url_after_v8(&mut self) {
+        if self.console_subs.is_empty() {
+            self.page.inner.sync_virtual_url();
+        }
+        self.sync_live_url();
+    }
+
     pub(super) async fn on_url(&mut self, reply: oneshot::Sender<Result<String, String>>) {
-        let Self { page, .. } = self;
-        let _ = reply.send(Ok(page.url()));
+        self.sync_live_url();
+        let _ = reply.send(Ok(self.page.url()));
     }
 
     pub(super) async fn on_storage(&mut self, reply: oneshot::Sender<Result<String, String>>) {

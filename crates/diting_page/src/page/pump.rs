@@ -360,7 +360,10 @@ impl Page {
             let max_exempt_dur = tokio::time::Duration::from_secs(
                 limit_secs.saturating_mul(u64::from(max_exemptions)),
             );
-            if self.realm_has_deep_backlog() {
+            // Background tabs (timer_background_level > 0) receive no deep-backlog
+            // exemptions: an idle background tab burning >=40% CPU should throttle
+            // immediately after one window instead of running 60-90s unthrottled.
+            if self.timer_background_level == 0 && self.realm_has_deep_backlog() {
                 if mark.consecutive_exemptions < max_exemptions
                     && mark.exempt_elapsed < max_exempt_dur
                 {
@@ -443,15 +446,22 @@ impl Page {
         self.js.as_ref().map_or(0, |js| js.v8_active_ns())
     }
 
-    /// Arm the #66 command probe: the session actor calls this on every
+    /// Clear leaked `host_wait` when a pump slice is cancelled by a passive
+    /// inspection command (`Url`/`Cookies`/`Screenshot`/...) without arming a
+    /// `#66` full-speed probe window.
+    pub fn clear_host_wait(&mut self) {
+        if let Some(js) = self.js.as_mut() {
+            js.clear_host_wait();
+        }
+    }
+
+    /// Arm the #66 command probe: the session actor calls this on working
     /// command arrival. Cheap on a healthy realm (a flag check); on a
     /// frozen one it buys the next pump slice at full speed, because the
     /// async work a command kicks off (dialog mounts, module loads) runs in
     /// the idle pump, not in the command itself.
     pub fn note_command_arrived(&mut self) {
-        if let Some(js) = self.js.as_mut() {
-            js.clear_host_wait();
-        }
+        self.clear_host_wait();
         if self.busy_frozen {
             self.busy_probe_pending = true;
         }
@@ -672,5 +682,33 @@ mod tests {
             lifted_frames >= 3.0,
             "foreground lift must resume rAF promptly, got {lifted_frames} frames in 250ms"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn background_tab_skips_deep_backlog_busy_exemption() {
+        let mut page = super::super::tests::test_page();
+        page.navigate("about:blank").await.unwrap();
+        let _ = page.evaluate(
+            "for (let i = 0; i < 400; i++) setTimeout(() => { const t = Date.now(); while (Date.now() - t < 1); }, 0);",
+        );
+        if let Some(js) = page.js.as_mut() {
+            let _ = js.run_event_loop_bounded(50).await;
+            assert!(js.realm_macrotask_backlog() > 20);
+        }
+
+        // Idle background tab: even with deep backlog, a hot 60% window must
+        // engage 25% duty throttle immediately instead of granting exemptions.
+        page.set_timer_background(1);
+        let t0 = tokio::time::Instant::now();
+        let w = tokio::time::Duration::from_secs(30);
+        assert!(!page.eval_busy_window(30, t0, 0));
+
+        let t1 = t0 + w;
+        let a1 = 18_000_000_000u64;
+        assert!(
+            page.eval_busy_window(30, t1, a1),
+            "backgrounded tab must throttle immediately on first hot window"
+        );
+        assert!(page.js_busy_frozen());
     }
 }

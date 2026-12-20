@@ -109,88 +109,121 @@ const MAX_TRACE_URL_BYTES: usize = 2048;
 const MAX_COOKIES_PER_DOMAIN: usize = 256;
 const MAX_TOTAL_COOKIES: usize = 4096;
 
+/// Fast zero-allocation pre-filter for `registrable_domain(dom) == target_site`:
+/// any lowercased domain whose registrable domain is `target_site` must either
+/// equal `target_site` or end with `.<target_site>`. Skipping non-matching
+/// domains avoids O(domains) `registrable_domain()` allocations on every write.
+#[inline]
+fn domain_may_belong_to_site(dom: &str, target_site: &str) -> bool {
+    dom == target_site
+        || (dom.len() > target_site.len()
+            && dom.ends_with(target_site)
+            && dom.as_bytes()[dom.len() - target_site.len() - 1] == b'.')
+}
+
+fn evict_site_cap(cookies: &mut HashMap<String, DomainCookies>, target_site: &str, now: u64) {
+    let site_count: usize = cookies
+        .iter()
+        .filter(|(dom, _)| {
+            domain_may_belong_to_site(dom, target_site)
+                && crate::site::registrable_domain(dom) == target_site
+        })
+        .map(|(_, dc)| dc.len())
+        .sum();
+    if site_count <= MAX_COOKIES_PER_DOMAIN {
+        return;
+    }
+    cookies.retain(|dom, dc| {
+        if domain_may_belong_to_site(dom, target_site)
+            && crate::site::registrable_domain(dom) == target_site
+        {
+            dc.retain(|_, e| e.expires.is_none_or(|x| x > now));
+        }
+        !dc.is_empty()
+    });
+    let mut site_after: usize = cookies
+        .iter()
+        .filter(|(dom, _)| {
+            domain_may_belong_to_site(dom, target_site)
+                && crate::site::registrable_domain(dom) == target_site
+        })
+        .map(|(_, dc)| dc.len())
+        .sum();
+    while site_after > MAX_COOKIES_PER_DOMAIN {
+        // RFC 6265bis §5.7: evict non-Secure before Secure, and non-HttpOnly
+        // before HttpOnly so plain-HTTP or XSS floods cannot evict HTTPS /
+        // HttpOnly session cookies while lower-privilege cookies exist.
+        let victim = cookies
+            .iter()
+            .filter(|(dom, _)| {
+                domain_may_belong_to_site(dom, target_site)
+                    && crate::site::registrable_domain(dom) == target_site
+            })
+            .flat_map(|(dom, dc)| {
+                dc.iter()
+                    .map(move |(k, e)| (dom, k, (e.secure, e.http_only, e.creation_seq)))
+            })
+            .min_by_key(|(_, _, prio)| *prio)
+            .map(|(dom, k, _)| (dom.clone(), k.clone()));
+        let Some((dom, key)) = victim else {
+            break;
+        };
+        if let Some(dc) = cookies.get_mut(&dom) {
+            if dc.remove(&key).is_some() {
+                site_after = site_after.saturating_sub(1);
+            }
+            if dc.is_empty() {
+                cookies.remove(&dom);
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+fn evict_total_cap(cookies: &mut HashMap<String, DomainCookies>, now: u64) {
+    let total: usize = cookies.values().map(HashMap::len).sum();
+    if total <= MAX_TOTAL_COOKIES {
+        return;
+    }
+    cookies.retain(|_, dc| {
+        dc.retain(|_, e| e.expires.is_none_or(|x| x > now));
+        !dc.is_empty()
+    });
+    let mut total_after: usize = cookies.values().map(HashMap::len).sum();
+    while total_after > MAX_TOTAL_COOKIES {
+        let victim = cookies
+            .iter()
+            .flat_map(|(dom, dc)| {
+                dc.iter()
+                    .map(move |(k, e)| (dom, k, (e.secure, e.http_only, e.creation_seq)))
+            })
+            .min_by_key(|(_, _, prio)| *prio)
+            .map(|(dom, k, _)| (dom.clone(), k.clone()));
+        let Some((dom, key)) = victim else {
+            break;
+        };
+        if let Some(dc) = cookies.get_mut(&dom) {
+            if dc.remove(&key).is_some() {
+                total_after = total_after.saturating_sub(1);
+            }
+            if dc.is_empty() {
+                cookies.remove(&dom);
+            }
+        } else {
+            break;
+        }
+    }
+}
+
 fn evict_jar_to_caps(cookies: &mut HashMap<String, DomainCookies>, target_domain: &str) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
     let target_site = crate::site::registrable_domain(target_domain);
-    let site_count: usize = cookies
-        .iter()
-        .filter(|(dom, _)| crate::site::registrable_domain(dom) == target_site)
-        .map(|(_, dc)| dc.len())
-        .sum();
-    if site_count > MAX_COOKIES_PER_DOMAIN {
-        cookies.retain(|dom, dc| {
-            if crate::site::registrable_domain(dom) == target_site {
-                dc.retain(|_, e| e.expires.is_none_or(|x| x > now));
-            }
-            !dc.is_empty()
-        });
-        let mut site_after: usize = cookies
-            .iter()
-            .filter(|(dom, _)| crate::site::registrable_domain(dom) == target_site)
-            .map(|(_, dc)| dc.len())
-            .sum();
-        while site_after > MAX_COOKIES_PER_DOMAIN {
-            // RFC 6265bis §5.7: evict non-Secure before Secure, and non-HttpOnly
-            // before HttpOnly so plain-HTTP or XSS floods cannot evict HTTPS /
-            // HttpOnly session cookies while lower-privilege cookies exist.
-            let victim = cookies
-                .iter()
-                .filter(|(dom, _)| crate::site::registrable_domain(dom) == target_site)
-                .flat_map(|(dom, dc)| {
-                    dc.iter()
-                        .map(move |(k, e)| (dom, k, (e.secure, e.http_only, e.creation_seq)))
-                })
-                .min_by_key(|(_, _, prio)| *prio)
-                .map(|(dom, k, _)| (dom.clone(), k.clone()));
-            let Some((dom, key)) = victim else {
-                break;
-            };
-            if let Some(dc) = cookies.get_mut(&dom) {
-                if dc.remove(&key).is_some() {
-                    site_after = site_after.saturating_sub(1);
-                }
-                if dc.is_empty() {
-                    cookies.remove(&dom);
-                }
-            } else {
-                break;
-            }
-        }
-    }
-    let total: usize = cookies.values().map(HashMap::len).sum();
-    if total > MAX_TOTAL_COOKIES {
-        cookies.retain(|_, dc| {
-            dc.retain(|_, e| e.expires.is_none_or(|x| x > now));
-            !dc.is_empty()
-        });
-        let mut total_after: usize = cookies.values().map(HashMap::len).sum();
-        while total_after > MAX_TOTAL_COOKIES {
-            let victim = cookies
-                .iter()
-                .flat_map(|(dom, dc)| {
-                    dc.iter()
-                        .map(move |(k, e)| (dom, k, (e.secure, e.http_only, e.creation_seq)))
-                })
-                .min_by_key(|(_, _, prio)| *prio)
-                .map(|(dom, k, _)| (dom.clone(), k.clone()));
-            let Some((dom, key)) = victim else {
-                break;
-            };
-            if let Some(dc) = cookies.get_mut(&dom) {
-                if dc.remove(&key).is_some() {
-                    total_after = total_after.saturating_sub(1);
-                }
-                if dc.is_empty() {
-                    cookies.remove(&dom);
-                }
-            } else {
-                break;
-            }
-        }
-    }
+    evict_site_cap(cookies, &target_site, now);
+    evict_total_cap(cookies, now);
 }
 
 /// RFC 6265bis §5.7 ("Leave Secure Cookies Alone"): an untrustworthy (plain
@@ -213,6 +246,12 @@ fn has_conflicting_secure_cookie(
         return true;
     }
     for (dom, dc) in cookies.iter() {
+        let dom_candidate = dom.eq_ignore_ascii_case(target_domain)
+            || (!new_host_only && domain_matches(dom, target_domain))
+            || domain_matches(target_domain, dom);
+        if !dom_candidate {
+            continue;
+        }
         for entry in dc.values() {
             if !entry.secure || entry.name != name {
                 continue;
@@ -614,12 +653,10 @@ impl CookieJar {
             evict_jar_to_caps(&mut cookies, &domain);
             // Amortised sweep: expired cookies were only skipped on read, so
             // a long-lived shared jar grew forever and every request scanned
-            // every dead domain. Sweep once the jar passes a size mark.
-            if cookies.len() > 512 {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
+            // every dead domain. Sweep periodically (every 64 writes) once the
+            // jar passes 512 domains instead of scanning the entire jar on
+            // every single Set-Cookie write.
+            if cookies.len() > 512 && (entry.creation_seq & 63) == 0 {
                 cookies.retain(|_, dc| {
                     dc.retain(|_, e| e.expires.is_none_or(|x| x > now));
                     !dc.is_empty()
@@ -931,11 +968,6 @@ impl CookieJar {
                     .and_then(|dc| dc.get(&(cookie.name.clone(), cookie.path.clone())))
                     .map(|e| e.creation_seq)
                     .filter(|&seq| seq != 0);
-                if let Some(domain_cookies) = jar.get_mut(&norm_domain) {
-                    domain_cookies.retain(|_key, entry| {
-                        entry.name != cookie.name || entry.path != cookie.path
-                    });
-                }
                 let entry = CookieEntry {
                     name: cookie.name.clone(),
                     value: cookie.value,
@@ -955,9 +987,15 @@ impl CookieJar {
                 touched_domains.insert(norm_domain);
                 seeded.push(entry);
             }
-            for dom in &touched_domains {
-                evict_jar_to_caps(&mut jar, dom);
+            let now_secs = now_f64.floor() as u64;
+            let touched_sites: std::collections::HashSet<String> = touched_domains
+                .iter()
+                .map(|dom| crate::site::registrable_domain(dom))
+                .collect();
+            for site in &touched_sites {
+                evict_site_cap(&mut jar, site, now_secs);
             }
+            evict_total_cap(&mut jar, now_secs);
         }
         let accepted = seeded.len();
         for entry in seeded {

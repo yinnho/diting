@@ -451,6 +451,10 @@ pub struct Page {
     /// realm re-freezes one window after the last command; a parked burner
     /// (no commands) keeps the original containment.
     busy_probe_pending: bool,
+    /// Current #70 background timer level (`0` foreground, `1` 1Hz, `2` 1/min).
+    /// Tracked on `Page` so `#66` skips deep-backlog exemptions on idle
+    /// background tabs instead of letting them burn 60-90s unthrottled.
+    timer_background_level: u8,
     /// Token bucket weighting the #66 command probe (11f): a full-speed
     /// probe slice spends wall time 1:1 from this budget, and the budget
     /// re-accrues at only a quarter of wall while the realm stays frozen —
@@ -575,6 +579,7 @@ impl Page {
             busy_mark: None,
             busy_frozen: false,
             busy_probe_pending: false,
+            timer_background_level: 0,
             probe_budget_ns: 0,
             probe_tick: None,
             throttled_burst_mark: None,

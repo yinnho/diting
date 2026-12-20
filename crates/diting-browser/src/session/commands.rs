@@ -723,6 +723,19 @@ pub enum SessionCommand {
 }
 
 impl SessionCommand {
+    /// Whether this command is a passive inspection read that neither mutates
+    /// page state nor kicks off async page work. Passive reads clear any
+    /// cancelled pump `host_wait`, but do NOT lift background timer throttling,
+    /// reset the idle/shrink clock, arm a 1500ms post-command hot drain, or
+    /// grant a `#66` full-speed probe window.
+    pub(super) fn is_passive_read(&self) -> bool {
+        !self.should_persist_after_success()
+            || matches!(
+                self,
+                SessionCommand::ReleaseObject { .. } | SessionCommand::Close { .. }
+            )
+    }
+
     /// Whether completing this command may have mutated login state (cookies,
     /// storage, URL, viewport, or dialog policy) and therefore warrants
     /// refreshing the persisted snapshot / account record. Pure inspection
@@ -865,9 +878,8 @@ pub struct SessionListEntry {
     /// True when the login state is snapshotted and the session revives by
     /// the same id after eviction or restart.
     pub persistent: bool,
-    /// Present only for dormant shells (boot-registered snapshots): the
-    /// last URL from the snapshot itself. Live entries probe their thread
-    /// for the current URL instead.
+    /// Current known page URL: live entries read their actor-published
+    /// `NavFrameShared` cache lock-free; dormant shells report their snapshot URL.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     /// True when this entry is a dormant shell — registered at boot without

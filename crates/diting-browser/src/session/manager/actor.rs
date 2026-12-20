@@ -242,15 +242,15 @@ pub(super) async fn run_session_actor_task(
                 });
                 // Inject cookies before navigation so a session can start
                 // already logged-in (cookies gathered from a prior session via
-                // the Cookies command, or hand-exported). Mirrors /fetch. For
-                // account sessions the browser's cookie store IS the account
-                // jar, so first-time login imports land in the account too.
-                if !cookies.is_empty() {
-                    let target = start_url.as_deref().unwrap_or("");
-                    crate::server::inject_cookies(&browser, &cookies, target);
-                }
+                // the Cookies command, or hand-exported). Mirrors /fetch. When
+                // lossless `cookies_v2` is present (all modern snapshots), apply
+                // it directly instead of first re-parsing the same set through
+                // legacy `inject_cookies` line-by-line.
                 if !cookies_v2.is_empty() {
                     browser.cookie_jar().set_cookies_from_cdp_checked(cookies_v2);
+                } else if !cookies.is_empty() {
+                    let target = start_url.as_deref().unwrap_or("");
+                    crate::server::inject_cookies(&browser, &cookies, target);
                 }
                 let mut page = browser.new_page().await.expect("failed to create session page");
                 // An interactive session paints, hits, and reads real rects.
@@ -369,6 +369,7 @@ pub(super) async fn run_session_actor_task(
                     // Land on about:blank so the runtime exists from birth.
                     let _ = page.goto("about:blank").await;
                 }
+                nav_shared.set_live_url(&page.url());
                 crate::release_mem::release_to_os();
 
                 // Element index → _nid mapping (rebuilt on each /state call).
@@ -408,8 +409,8 @@ pub(super) async fn run_session_actor_task(
                 let mut layout_cache_seen_at: Option<std::time::Instant> = None;
                 #[cfg(feature = "screenshot")]
                 let mut layout_parse_idle_since: Option<std::time::Instant> = None;
-                // #70: the background-budget clock — time since the last
-                // command, and the timer level currently applied.
+                #[cfg(feature = "screenshot")]
+                let mut last_screenshot_at: Option<std::time::Instant> = None;
                 let background_after = diting::env_knobs::background_after_secs();
                 let mut last_command_at = std::time::Instant::now();
                 let mut timer_background: u8 = 0;
@@ -528,8 +529,12 @@ pub(super) async fn run_session_actor_task(
                             }
                             let realm_before_nav = actor.page.inner.realm_epoch;
                             actor.follow_page_navigation().await;
+                            if v8_ran {
+                                actor.sync_live_url_after_v8();
+                            }
                             if actor.page.inner.realm_epoch != realm_before_nav {
                                 timer_background = 0;
+                                actor.nav_shared.set_timer_background(0);
                             }
                             // A document.write outside any command — a
                             // timer's, a promise's — is owed its events the
@@ -618,7 +623,11 @@ pub(super) async fn run_session_actor_task(
                             }
                             #[cfg(feature = "screenshot")]
                             if actor.page.band_frame_cache.is_some()
-                                && last_command_at.elapsed().as_secs() >= BAND_FRAME_IDLE_EVICT_SECS
+                                && last_screenshot_at
+                                    .map_or(last_command_at, |t| t.max(last_command_at))
+                                    .elapsed()
+                                    .as_secs()
+                                    >= BAND_FRAME_IDLE_EVICT_SECS
                             {
                                 actor.page.band_frame_cache = None;
                                 crate::release_mem::release_to_os();
@@ -635,6 +644,7 @@ pub(super) async fn run_session_actor_task(
                                 if level != timer_background {
                                     actor.page.set_timer_background(level);
                                     timer_background = level;
+                                    actor.nav_shared.set_timer_background(level);
                                 }
                             }
                             if shared_worker {
@@ -645,14 +655,20 @@ pub(super) async fn run_session_actor_task(
                     };
                         cmd
                     };
-                    // #66 command probe: a command on a busy-frozen realm
-                    // buys the next pump slice at full speed — the dialog
-                    // mounts and module loads a click kicks off run in the
-                    // idle pump, not in the command handler itself.
-                    actor.page.note_command_arrived();
-                    if timer_background != 0 {
-                        actor.page.set_timer_background(0);
-                        timer_background = 0;
+                    // Passive reads clear cancelled-pump host_wait only; working
+                    // commands arm the #66 probe and lift background timer throttling.
+                    let passive_read = cmd.is_passive_read();
+                    #[cfg(feature = "screenshot")]
+                    let is_screenshot = matches!(cmd, SessionCommand::Screenshot { .. });
+                    if passive_read {
+                        actor.page.clear_host_wait();
+                    } else {
+                        actor.page.note_command_arrived();
+                        if timer_background != 0 {
+                            actor.page.set_timer_background(0);
+                            timer_background = 0;
+                            actor.nav_shared.set_timer_background(0);
+                        }
                     }
                     let duty_before = actor.page.inner.v8_active_ns();
                     actor.sync_isolate_handle();
@@ -784,35 +800,27 @@ pub(super) async fn run_session_actor_task(
                     }
                     actor.post_command_flush().await;
                     actor.sync_isolate_handle();
-                    // #278 on-demand layout: reset the idle-release clock at
-                    // each command boundary so back-to-back RPCs reuse warm
-                    // layout/style caches, while any idle stretch >= 200ms
-                    // reclaims them (rev-quiet so #189 band frame cache keeps
-                    // hitting). DITING_LAYOUT_RELEASE=0 disables release.
-                    #[cfg(feature = "screenshot")]
-                    {
-                        layout_idle_ms = 0;
-                        layout_cache_seen_at = None;
-                        layout_parse_idle_since = None;
+                    if passive_read {
+                        #[cfg(feature = "screenshot")]
+                        if is_screenshot {
+                            last_screenshot_at = Some(std::time::Instant::now());
+                        }
+                    } else {
+                        // #278 on-demand layout: reset idle clocks only for working commands.
+                        #[cfg(feature = "screenshot")]
+                        {
+                            layout_idle_ms = 0;
+                            layout_cache_seen_at = None;
+                            layout_parse_idle_since = None;
+                        }
+                        last_command_at = std::time::Instant::now();
+                        drain_budget = 1500;
+                        idle_ms = 0;
+                        shrunk_this_idle = false;
                     }
-                    last_command_at = std::time::Instant::now();
-                    drain_budget = 1500;
-                    idle_ms = 0;
-                    shrunk_this_idle = false;
                     last_v8_active_ns = actor.page.inner.v8_active_ns();
-                    // 11f duty enforcement on the command path. v8_active_ns
-                    // is fed by every poll_event_loop — idle slices AND the
-                    // pumping a command's eval/navigation afterlife does —
-                    // but the window sampling used to live only in the idle
-                    // pump, where a polling client's constantly-preempted
-                    // slices starved it: the freeze never tripped and the
-                    // burner ran at ~75% indefinitely (the hours-long spin
-                    // incident, reproduced). Sample here too — a command
-                    // always completes — and once frozen, park three times
-                    // what the command consumed: command-driven duty caps
-                    // at 25%, so polling can no longer pump the burner for
-                    // free. The park comes after the reply, so it costs the
-                    // client throughput, never latency on a healthy realm.
+                    // 11f duty enforcement on the command path: sample busy window
+                    // here and park 3× duty_spent when frozen so polling caps at 25%.
                     let duty_spent = actor.page.inner.v8_active_ns().saturating_sub(duty_before);
                     actor.page.inner.track_busy_window();
                     if duty_spent > 0 && actor.page.inner.js_busy_frozen() {
@@ -1018,6 +1026,9 @@ impl SessionActor {
                                             None => nav_deferred.push(SessionCommand::Screenshot { width: None, height: None, full_page: false, selector: None, selector_all: false, dpr, reply }),
                                         }
                                     }
+                                    Some(SessionCommand::Url { reply }) => {
+                                        let _ = reply.send(Ok(nav_shared.live_url()));
+                                    }
                                     Some(other) => nav_deferred.push(other),
                                 }
                             }
@@ -1028,6 +1039,7 @@ impl SessionActor {
                 // — sender-side old-frame answers stand
                 // down; polls go through the channel again.
                 nav_shared.end();
+                nav_shared.set_live_url(&page.url());
                 match nav_result {
                     Ok(()) => {
                         if matches!(
@@ -1166,6 +1178,7 @@ impl SessionActor {
         };
         // #195: same stand-down as the Navigate arm.
         nav_shared.end();
+        nav_shared.set_live_url(&page.url());
         let set_ok = result.is_ok();
         recorder.push(RecordedAction::SetContent {
             ok: set_ok,

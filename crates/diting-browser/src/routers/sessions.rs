@@ -1085,54 +1085,31 @@ pub(crate) async fn session_eval_handler(
     ))
 }
 
-/// Live sessions with their identity — the P2 ask from the 0.4.1 taobao
-/// report: the homepage shows a count, agents need "which session is on
-/// which page". The URL rides a cheap per-session Url command with a short
-/// timeout so a session pinned inside a long eval can't wedge the listing
-/// (it reports `url: null` instead).
+/// Live + dormant sessions with their current URL. Both live entries (from the
+/// actor-published `NavFrameShared` live-URL cache) and dormant shells (from
+/// their snapshot metadata) resolve directly without entering the V8 actor
+/// channel — so busy tabs or shared-isolate siblings can never time out into
+/// `url: null`, and polling `/sessions` never wakes backgrounded tabs.
 pub(crate) async fn sessions_handler() -> Result<impl IntoResponse, AppError> {
-    // Snapshot the session list and release the global lock BEFORE probing
-    // individual actors: holding `SESSIONS` across per-session 250ms awaits
-    // would freeze all session creation/commands across the server whenever
-    // sessions are mid-eval.
     let entries = {
         let mut mgr = session::SESSIONS.lock().await;
         mgr.evict_expired();
         mgr.list()
     };
-    let mut probe_tasks = Vec::with_capacity(entries.len());
-    for e in entries {
-        probe_tasks.push(async move {
-            let (url, dormant) = if e.dormant {
-                (e.url.clone(), true)
-            } else {
-                let url = match tokio::time::timeout(
-                    std::time::Duration::from_millis(250),
-                    session::send_command_readonly(&e.session_id, |reply| {
-                        session::SessionCommand::Url { reply }
-                    }),
-                )
-                .await
-                {
-                    Ok(Ok(u)) => Some(u),
-                    // Busy (mid-eval), expired, or gone — identity probe is best
-                    // effort; the listing must never block on one session.
-                    _ => None,
-                };
-                (url, false)
-            };
+    let out: Vec<serde_json::Value> = entries
+        .into_iter()
+        .map(|e| {
             serde_json::json!({
                 "session_id": e.session_id,
-                "url": url,
+                "url": e.url,
                 "idle_secs": e.idle_secs,
                 "expires_in_secs": e.expires_in_secs,
                 "keepalive": e.keepalive,
                 "persistent": e.persistent,
-                "dormant": dormant,
+                "dormant": e.dormant,
             })
-        });
-    }
-    let out = futures::future::join_all(probe_tasks).await;
+        })
+        .collect();
     Ok((
         StatusCode::OK,
         Json(serde_json::json!({

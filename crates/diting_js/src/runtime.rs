@@ -689,6 +689,7 @@ impl JsRuntime {
         let notify = self.bridge_waker_notify.clone();
         let mut notified: std::pin::Pin<Box<tokio::sync::futures::Notified<'_>>> =
             Box::pin(notify.notified());
+        let mut stall_checked = false;
 
         let result: Result<bool, String> = std::future::poll_fn(|cx| {
             while matches!(notified.as_mut().poll(cx), std::task::Poll::Ready(())) {
@@ -728,20 +729,30 @@ impl JsRuntime {
             }
             match poll_result {
                 Ok(_) if stop.as_mut().is_some_and(|f| f(self)) => std::task::Poll::Ready(Ok(true)),
-                Ok(activity) if activity.idle() => {
-                    let late_bridged = self.runtime.with_scope(|scope| {
-                        diting_webidl::webidl::worker_runtime::poll_realm_worker_bridges(scope)
-                    });
-                    if late_bridged > 0 {
-                        cx.waker().wake_by_ref();
-                        std::task::Poll::Pending
-                    } else if self.worker_supervisor.has_active_work() {
-                        std::task::Poll::Pending
+                Ok(activity) => {
+                    if !stall_checked {
+                        stall_checked = true;
+                        if self.heal_stalled_event_loop() {
+                            cx.waker().wake_by_ref();
+                            return std::task::Poll::Pending;
+                        }
+                    }
+                    if activity.idle() {
+                        let late_bridged = self.runtime.with_scope(|scope| {
+                            diting_webidl::webidl::worker_runtime::poll_realm_worker_bridges(scope)
+                        });
+                        if late_bridged > 0 {
+                            cx.waker().wake_by_ref();
+                            std::task::Poll::Pending
+                        } else if self.worker_supervisor.has_active_work() {
+                            std::task::Poll::Pending
+                        } else {
+                            std::task::Poll::Ready(Ok(false))
+                        }
                     } else {
-                        std::task::Poll::Ready(Ok(false))
+                        std::task::Poll::Pending
                     }
                 }
-                Ok(_) => std::task::Poll::Pending,
                 Err(e) => std::task::Poll::Ready(Err(e.to_string())),
             }
         })

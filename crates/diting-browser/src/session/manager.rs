@@ -580,10 +580,11 @@ impl SessionManager {
         crate::release_mem::ensure_nofile_limit();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
-        // #195: shared nav-state for the channel-layer old-frame answer
-        // (NavFrameShared). Fresh per spawn — a revived session starts with
-        // the flag down and an empty frame.
-        let nav_shared = std::sync::Arc::new(NavFrameShared::default());
+        // #195: shared nav-state + live URL snapshot for O(1) listing and
+        // channel-layer old-frame answers (NavFrameShared). Seeded with
+        // `start_url` before spawn so listings already show the target URL
+        // during cold initial loads / revives.
+        let nav_shared = std::sync::Arc::new(NavFrameShared::with_initial_url(start_url));
 
         let cdp_context =
             cookie_jar.is_some() || http_cache.is_some() || storage_partition.is_some();
@@ -1104,10 +1105,10 @@ impl SessionManager {
         }
     }
 
-    /// Live + dormant session listing, most recently active first. A live
-    /// entry's URL lives inside the session thread (the route probes it with
-    /// a cheap Url command); a dormant entry carries its snapshot URL
-    /// directly — probing a shell would either wake it or lie.
+    /// Live + dormant session listing, most recently active first. Both live
+    /// entries (via their shared [`NavFrameShared`] live-URL cache) and dormant
+    /// shells (via their snapshot URL) report their URL lock-free without
+    /// poking V8 worker threads.
     pub fn list(&self) -> Vec<SessionListEntry> {
         let mut out: Vec<SessionListEntry> = self
             .sessions
@@ -1123,7 +1124,7 @@ impl SessionManager {
                 keepalive: s.keepalive,
                 account: s.account.as_ref().map(|(_, name)| name.clone()),
                 persistent: s.persistent,
-                url: None,
+                url: Some(s.nav_frame.live_url()),
                 dormant: false,
             })
             .collect();

@@ -33,6 +33,7 @@ impl Page {
     /// 1 wake-ups aligned to 1s, 2 chained timers aligned to 1min (see
     /// `__diting_set_background` in timer_belt_d1n).
     pub fn set_timer_background(&mut self, level: u8) {
+        self.timer_background_level = level;
         if let Some(js) = self.js.as_mut() {
             js.set_timer_background(level);
         }
@@ -223,6 +224,7 @@ impl Page {
         self.busy_frozen = false;
         self.busy_probe_pending = false;
         self.busy_mark = None;
+        self.timer_background_level = 0;
         self.restore_session_storage();
         self.apply_pending_initial_storage();
         self.apply_viewport_override();
