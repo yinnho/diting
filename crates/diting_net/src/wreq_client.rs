@@ -1108,7 +1108,14 @@ impl StealthHttpClient {
                 );
             }
             let orig_order = {
-                let navigation = crate::client::metadata::is_navigation(resource_type);
+                let navigation = crate::client::metadata::is_navigation(resource_type)
+                    || (redirects.is_empty()
+                        && request_headers.is_some_and(|h| {
+                            h.iter().any(|(k, v)| {
+                                k.eq_ignore_ascii_case("sec-fetch-mode")
+                                    && v.eq_ignore_ascii_case("navigate")
+                            })
+                        }));
                 let authored = (redirects.is_empty()
                     && request_headers
                         .map(|h| {

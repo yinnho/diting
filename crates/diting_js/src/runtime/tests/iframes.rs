@@ -1505,3 +1505,188 @@ async fn round40_iframe_module_scripts_and_fast_element_nav_box_metrics() {
     assert_eq!(v["modRes"]["thisUndef"], serde_json::json!(true), "{v}");
     assert_eq!(v["modRes"]["csNull"], serde_json::json!(true), "{v}");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_same_site_sso_iframe_redirect_chain_omits_origin_and_sets_cookies() {
+    let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+
+    let luopan_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let luopan_port = luopan_listener.local_addr().unwrap().port();
+    let id_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let id_port = id_listener.local_addr().unwrap().port();
+    let passport_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let passport_port = passport_listener.local_addr().unwrap().port();
+
+    let recorded: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    // Hop 1: id server receives passToken cookie, redirects to luopan /rest/infra/sts.
+    let rec_id = recorded.clone();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        if let Ok((mut stream, _)) = id_listener.accept() {
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+            rec_id.lock().unwrap().push(("id".to_string(), raw));
+            let loc = format!("http://127.0.0.1:{luopan_port}/rest/infra/sts?authToken=tok_1");
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    // Hop 2: luopan /rest/infra/sts mints session cookies, redirects to passport /result.
+    let rec_luopan = recorded.clone();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        if let Ok((mut stream, _)) = luopan_listener.accept() {
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+            rec_luopan.lock().unwrap().push(("sts".to_string(), raw));
+            let loc = format!(
+                "http://127.0.0.1:{passport_port}/pc/account/passToken/result?successful=true&id=G_SSO_42"
+            );
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\n\
+                 Location: {loc}\r\n\
+                 Set-Cookie: kuaishou.ad.compass_st=st_abc; Path=/; SameSite=Lax\r\n\
+                 Set-Cookie: kSid=ksid_99; Path=/\r\n\
+                 Content-Length: 0\r\n\
+                 Connection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    // Hop 3: passport /pc/account/passToken/result posts SSO completion to window.parent.
+    let rec_passport = recorded.clone();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        if let Ok((mut stream, _)) = passport_listener.accept() {
+            let mut buf = [0u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+            rec_passport
+                .lock()
+                .unwrap()
+                .push(("passport".to_string(), raw));
+            let body = r#"<!doctype html><html><body><script>
+                if (location.pathname === '/pc/account/passToken/result') {
+                    var q = Object.fromEntries(new URLSearchParams(location.search));
+                    window.parent.postMessage(JSON.stringify({
+                        successful: q.successful,
+                        id: q.id
+                    }), '*');
+                }
+            </script></body></html>"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let luopan_url = format!("http://127.0.0.1:{luopan_port}/home");
+    let jar = std::sync::Arc::new(diting_net::CookieJar::new());
+    let id_url = url::Url::parse(&format!("http://127.0.0.1:{id_port}/")).unwrap();
+    jar.set_cookie("passToken=pt_xyz; Path=/; HttpOnly; SameSite=Lax", &id_url);
+    let client = diting_net::HttpClient::with_cookie_jar(jar.clone());
+
+    let mut rt = setup_runtime("<!doctype html><html><body></body></html>");
+    rt.set_url(&luopan_url);
+    rt.set_cookie_jar(jar.clone());
+    rt.set_http_client(std::sync::Arc::new(client));
+
+    let script = format!(
+        r##"async function() {{
+            const got = new Promise((resolve, reject) => {{
+                const t = setTimeout(() => reject(new Error('sso postMessage timeout')), 5000);
+                window.addEventListener('message', (ev) => {{
+                    clearTimeout(t);
+                    resolve({{ origin: ev.origin, data: ev.data }});
+                }});
+            }});
+            const f = document.createElement('iframe');
+            f.style.display = 'none';
+            f.src = 'http://127.0.0.1:{id_port}/pass/bid/web/login/passToken?sid=kuaishou.ad.compass';
+            document.body.appendChild(f);
+            return await got;
+        }}"##
+    );
+    let res = rt
+        .call_function_on_remote(&script, None, &[], true, true)
+        .await
+        .unwrap();
+    let v = res.value.unwrap();
+    assert_eq!(
+        v["origin"].as_str(),
+        Some(format!("http://127.0.0.1:{passport_port}").as_str()),
+        "postMessage origin must be final passport hop: {v}"
+    );
+    let msg: serde_json::Value = serde_json::from_str(v["data"].as_str().unwrap_or("")).unwrap();
+    assert_eq!(msg["successful"], serde_json::json!("true"));
+    assert_eq!(msg["id"], serde_json::json!("G_SSO_42"));
+
+    // Verify all 3 hops carried Chrome iframe navigation headers and zero Origin header.
+    let hops = recorded.lock().unwrap().clone();
+    assert_eq!(hops.len(), 3, "expected 3 SSO redirect hops, got: {hops:?}");
+    let header_of = |raw: &str, name: &str| -> Option<String> {
+        let needle = format!("{}:", name.to_ascii_lowercase());
+        raw.lines().skip(1).find_map(|line| {
+            let low = line.to_ascii_lowercase();
+            low.starts_with(&needle)
+                .then(|| line.split_once(':').map(|(_, val)| val.trim().to_string()))
+                .flatten()
+        })
+    };
+    for (label, raw) in &hops {
+        assert!(
+            header_of(raw, "origin").is_none(),
+            "GET iframe navigation hop `{label}` must NOT send Origin header: {raw}"
+        );
+        assert_eq!(
+            header_of(raw, "sec-fetch-mode").as_deref(),
+            Some("navigate"),
+            "hop `{label}` Sec-Fetch-Mode: {raw}"
+        );
+        assert_eq!(
+            header_of(raw, "sec-fetch-dest").as_deref(),
+            Some("iframe"),
+            "hop `{label}` Sec-Fetch-Dest: {raw}"
+        );
+        assert_eq!(
+            header_of(raw, "sec-fetch-site").as_deref(),
+            Some("same-site"),
+            "hop `{label}` Sec-Fetch-Site must remain same-site across redirect chain: {raw}"
+        );
+        assert_eq!(
+            header_of(raw, "upgrade-insecure-requests").as_deref(),
+            Some("1"),
+            "hop `{label}` Upgrade-Insecure-Requests: {raw}"
+        );
+        assert!(
+            header_of(raw, "accept")
+                .as_deref()
+                .is_some_and(|a| a.contains("text/html")),
+            "hop `{label}` Accept must advertise text/html: {raw}"
+        );
+    }
+    let id_cookie = header_of(&hops[0].1, "cookie").unwrap_or_default();
+    assert!(
+        id_cookie.contains("passToken=pt_xyz"),
+        "hop 1 must carry passToken cookie: {}",
+        hops[0].1
+    );
+
+    let luopan_cookies = jar.get_cookie_header(&url::Url::parse(&luopan_url).unwrap());
+    assert!(
+        luopan_cookies.contains("kuaishou.ad.compass_st=st_abc")
+            && luopan_cookies.contains("kSid=ksid_99"),
+        "STS hop cookies must be persisted in CookieJar: {luopan_cookies}"
+    );
+}

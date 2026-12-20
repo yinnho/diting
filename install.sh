@@ -10,6 +10,10 @@
 #   DITING_VERSION / VERSION          pin a release (e.g. v0.9.0); default: latest
 #   DITING_BIN_DIR / PREFIX           install target; default: /usr/local/bin
 #                                           if writable, else ~/.local/bin
+#   DITING_LIBC                       on Linux x86_64, force 'musl' or 'gnu'
+#                                           (default: gnu on glibc >= 2.38, static
+#                                           musl on musl / older glibc like CentOS 7
+#                                           and Ubuntu 22.04)
 #   DITING_GH_PROXY                   prefix mirror for github.com downloads,
 #                                           for networks where GitHub is slow/blocked
 #                                           (e.g. https://ghfast.top/ — third-party)
@@ -38,8 +42,32 @@ target="${cpu}-${vendor}"
 if [ "$target" = "aarch64-unknown-linux-gnu" ]; then
     target="aarch64-unknown-linux-musl"
 fi
+# Linux x86_64 ships both glibc (ptrcomp V8, glibc >= 2.38) and static musl
+# (runs on Alpine, CentOS 7, Ubuntu 22.04, etc.).
+if [ "$target" = "x86_64-unknown-linux-gnu" ]; then
+    case "${DITING_LIBC:-}" in
+        musl) target="x86_64-unknown-linux-musl" ;;
+        gnu)  ;;
+        "")
+            ldd_out=$(ldd --version 2>&1 || true)
+            if printf '%s' "$ldd_out" | grep -qi musl; then
+                target="x86_64-unknown-linux-musl"
+            else
+                glibc_ver=$(printf '%s\n' "$ldd_out" | head -1 | sed -n 's/.* \([0-9][0-9]*\.[0-9][0-9]*\)$/\1/p')
+                if [ -n "$glibc_ver" ]; then
+                    g_maj=${glibc_ver%%.*}
+                    g_min=${glibc_ver#*.}
+                    if [ "$g_maj" -lt 2 ] || { [ "$g_maj" -eq 2 ] && [ "$g_min" -lt 38 ]; }; then
+                        target="x86_64-unknown-linux-musl"
+                    fi
+                fi
+            fi
+            ;;
+        *) say "unsupported DITING_LIBC: ${DITING_LIBC} (expected gnu or musl)"; exit 1 ;;
+    esac
+fi
 case "$target" in
-    aarch64-apple-darwin|x86_64-unknown-linux-gnu|x86_64-pc-windows-msvc|aarch64-unknown-linux-musl) ;;
+    aarch64-apple-darwin|x86_64-unknown-linux-gnu|x86_64-unknown-linux-musl|x86_64-pc-windows-msvc|aarch64-unknown-linux-musl) ;;
     x86_64-apple-darwin)
         if [ -z "${DITING_VERSION:-${VERSION:-}}" ]; then
             say "no prebuilt binary for Intel macOS (x86_64-apple-darwin) after v0.17.0"

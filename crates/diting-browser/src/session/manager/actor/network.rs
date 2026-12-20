@@ -283,20 +283,42 @@ impl SessionActor {
     }
 
     /// Follow a navigation the page queued for itself — a link clicked, a
-    /// `location` assigned by a script — and tell the subscribers how it
-    /// went, with the request rows it filed. A command's own handler
-    /// drains these for the faces that wait on it; a session that is
-    /// followed has nobody waiting, so the idle pump does it.
+    /// `location` assigned by a script, or a form submission — across BOTH
+    /// CDP-subscribed sessions and plain HTTP API sessions. When CDP
+    /// subscribers are attached, also emit the resulting `SessionEvent` rows.
     pub(super) async fn follow_page_navigation(&mut self) {
-        if self.console_subs.is_empty() {
-            return;
-        }
+        let has_subs = !self.console_subs.is_empty();
         let history = self.page.inner.has_pending_history_jump();
         if !history && !self.page.inner.has_pending_navigation() {
-            self.follow_same_document_move();
+            if has_subs {
+                self.follow_same_document_move();
+            } else if self.page.inner.sync_virtual_url() {
+                self.sync_live_url();
+            }
             return;
         }
+        #[cfg(feature = "screenshot")]
+        self.nav_shared
+            .begin(self.page.url(), self.page.band_frame_cache.clone());
         let ran = self.page.process_pending_navigation().await;
+        self.nav_shared.end();
+        if matches!(ran, Ok(true)) {
+            self.last_nav_error = None;
+            self.element_map.clear();
+            #[cfg(feature = "screenshot")]
+            {
+                self.page.band_frame_cache = None;
+            }
+            self.pages_loaded += 1;
+            self.sync_isolate_handle();
+        }
+        self.sync_live_url();
+        if !has_subs {
+            if let Err(error) = ran {
+                tracing::debug!("page-started navigation failed: {error}");
+            }
+            return;
+        }
         let downloads = self.page.inner.take_downloads();
         let rows = self.page.inner.network_events_since(self.net_seen);
         if let Some(last) = rows.last() {

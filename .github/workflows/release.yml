@@ -2,7 +2,7 @@ name: release
 
 # Pure open-source release pipeline: builds strictly from this public
 # repository's v* tag (or workflow_dispatch ref) with full transparent logs
-# and reproducible four-platform binaries. Optional extensions run out of
+# and reproducible five-platform binaries. Optional extensions run out of
 # process via PLUGIN_PROTOCOL.md.
 on:
   push:
@@ -35,6 +35,13 @@ jobs:
           # glibc 2.41), Ubuntu 24.04+, and Glama's debian:trixie-slim container.
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+          # Static x86_64 musl build for older Linux distros (CentOS 7 / Ubuntu
+          # 22.04 / Alpine). Built natively inside rust:1-alpine so BOTH host
+          # build.rs (DITING_SNAPSHOT.bin) and target binary use non-ptrcomp
+          # x86_64-unknown-linux-musl V8 (matching ABI).
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            alpine: true
           # windows-latest ships cmake + nasm + libclang (boring-sys2 bindgen);
           # pin shell: bash so `--features stealth,screenshot` is not split by
           # PowerShell comma parsing.
@@ -74,10 +81,11 @@ jobs:
         with:
           ref: ${{ env.DITING_REF }}
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        if: ${{ !matrix.alpine }}
         with:
           targets: ${{ matrix.target }}
       - name: Install fontconfig dev libs (Linux gnu only)
-        if: runner.os == 'Linux' && !matrix.zig
+        if: runner.os == 'Linux' && !matrix.zig && !matrix.alpine
         run: sudo apt-get update && sudo apt-get install -y pkg-config libfontconfig1-dev
       - name: Install musl build tools
         if: matrix.zig
@@ -90,13 +98,36 @@ jobs:
         with:
           tool: cargo-zigbuild
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: ${{ !matrix.alpine }}
         with:
           # v2: _ptrcomp librusty_v8.a ABI change in OUT_DIR (v8_enable_pointer_compression).
           key: release-v2-${{ matrix.target }}
       - name: Build
         shell: bash
         run: |
-          if [ "${{ matrix.zig }}" = "true" ]; then
+          if [ "${{ matrix.alpine }}" = "true" ]; then
+            docker run --rm \
+              -v "$PWD:/work" \
+              -w /work \
+              -e HOST_UID="$(id -u)" \
+              -e HOST_GID="$(id -g)" \
+              -e LIBCLANG_PATH=/usr/lib \
+              -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=cc \
+              -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static" \
+              rust:1-alpine sh -euxc '
+                trap "chown -R ${HOST_UID}:${HOST_GID} target Cargo.lock 2>/dev/null || true" EXIT
+                apk add --no-cache build-base cmake clang clang-dev llvm-dev perl pkgconf linux-headers musl-dev git ca-certificates
+                cargo build --release -p diting-browser --features stealth,screenshot --target x86_64-unknown-linux-musl
+              '
+            bin="target/${{ matrix.target }}/release/diting"
+            file "$bin"
+            if ldd "$bin" 2>&1 | grep -Eq "libc\.so|libstdc\+\+\.so|libgcc_s\.so|ld-linux"; then
+              echo "ERROR: x86_64 musl binary is not statically linked" >&2
+              ldd "$bin" >&2 || true
+              exit 1
+            fi
+            "$bin" --version
+          elif [ "${{ matrix.zig }}" = "true" ]; then
             cargo zigbuild --release -p diting-browser --features stealth,screenshot --target ${{ matrix.target }}
           else
             cargo build --release -p diting-browser --features stealth,screenshot --target ${{ matrix.target }}

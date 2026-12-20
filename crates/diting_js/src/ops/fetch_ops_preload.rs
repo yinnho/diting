@@ -602,7 +602,8 @@ pub(crate) async fn populate_browser_hop_headers(
     current_method: &diting_net::wire::Method,
     current_body: &[u8],
     fetch_initiator: &Url,
-    redirect_hops: &[diting_net::RedirectHop],
+    ever_crossed_site: bool,
+    ever_crossed_origin: bool,
     redirects_followed: usize,
     current_is_cross_origin: bool,
     tainted_origin: bool,
@@ -612,13 +613,23 @@ pub(crate) async fn populate_browser_hop_headers(
     referrer_policy: &str,
     referrer_init: &str,
 ) {
+    let is_navigate_mode = mode == "navigate";
     let method_needs_origin = *current_method != diting_net::wire::Method::GET
         && *current_method != diting_net::wire::Method::HEAD;
-    if ((method_needs_origin && redirects_followed == 0)
-        || current_is_cross_origin
-        || tainted_origin)
-        && !header_present(hop_headers, "origin")
-    {
+    // Fetch §4.5: GET/HEAD navigations (`<iframe src="...">` and their 3xx
+    // redirect hops) never carry an `Origin` header — neither the parent
+    // origin nor `Origin: null` after a cross-origin redirect. Sending
+    // `Origin: null` on GET `/rest/infra/sts` breaks same-site SSO redirect
+    // chains. Non-GET/HEAD iframe form POSTs still carry `Origin` until
+    // downgraded to GET.
+    let should_send_origin = if is_navigate_mode {
+        method_needs_origin
+    } else {
+        (method_needs_origin && redirects_followed == 0)
+            || current_is_cross_origin
+            || tainted_origin
+    };
+    if should_send_origin && !header_present(hop_headers, "origin") {
         hop_headers.insert("origin".into(), effective_origin.to_string());
     }
     const DEFAULT_UA: &str = diting_env::chrome_target::UA_DEFAULT;
@@ -636,17 +647,26 @@ pub(crate) async fn populate_browser_hop_headers(
         hop_headers.insert("user-agent".into(), effective_ua);
     }
     let cur_parsed = Url::parse(current_url).unwrap_or_else(|_| fetch_initiator.clone());
-    let redirect_crossed_site = redirect_hops.iter().any(|h| {
-        Url::parse(&h.url)
-            .ok()
-            .is_some_and(|u| !diting_net::site::is_same_site(&u, &cur_parsed))
-    });
-    let sec_fetch_site = if redirect_crossed_site {
+    // W3C Fetch Metadata §2.1: across a redirect chain, `Sec-Fetch-Site` is
+    // the most restrictive relationship seen across all hops (`cross-site` >
+    // `same-site` > `same-origin`).
+    let sec_fetch_site = if ever_crossed_site {
         "cross-site"
     } else {
-        diting_net::site::sec_fetch_site(Some(fetch_initiator), &cur_parsed)
+        let base_sfs = diting_net::site::sec_fetch_site(Some(fetch_initiator), &cur_parsed);
+        if ever_crossed_origin && base_sfs == "same-origin" {
+            "same-site"
+        } else {
+            base_sfs
+        }
     };
     let sec_fetch_mode = if mode.is_empty() { "cors" } else { mode };
+    let default_accept = if is_navigate_mode {
+        "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+    } else {
+        "*/*"
+    };
+    let default_dest = if is_navigate_mode { "iframe" } else { "empty" };
     let default_accept_lang = match http_client {
         Some(hc) => hc.accept_language.read().await.clone(),
         None => diting_env::locale::default_accept_language(),
@@ -655,15 +675,21 @@ pub(crate) async fn populate_browser_hop_headers(
         ("sec-ch-ua", sec_ch_ua),
         ("sec-ch-ua-mobile", "?0".to_string()),
         ("sec-ch-ua-platform", sec_ch_ua_platform),
-        ("accept", "*/*".to_string()),
+        ("accept", default_accept.to_string()),
         ("accept-language", default_accept_lang),
         ("sec-fetch-site", sec_fetch_site.to_string()),
         ("sec-fetch-mode", sec_fetch_mode.to_string()),
-        ("sec-fetch-dest", "empty".to_string()),
+        ("sec-fetch-dest", default_dest.to_string()),
     ] {
         if !header_present(hop_headers, name) {
             hop_headers.insert(name.to_string(), value);
         }
+    }
+    if is_navigate_mode
+        && matches!(cur_parsed.scheme(), "http" | "https")
+        && !header_present(hop_headers, "upgrade-insecure-requests")
+    {
+        hop_headers.insert("upgrade-insecure-requests".into(), "1".to_string());
     }
     if !header_present(hop_headers, "referer")
         && (!document_url.is_empty() || referrer_init != "about:client")

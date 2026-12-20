@@ -10,59 +10,72 @@ use super::super::super::state::{drain_console_publish, ConsoleFilter, SessionEr
 use super::SessionActor;
 
 impl SessionActor {
+    async fn drain_pending_navigation(&mut self) {
+        if self.page.inner.has_pending_navigation() || self.page.inner.has_pending_history_jump() {
+            self.follow_page_navigation().await;
+        }
+    }
+
     pub(super) async fn on_eval(
         &mut self,
         script: String,
         timeout_ms: Option<u64>,
         reply: oneshot::Sender<Result<Value, SessionError>>,
     ) {
-        let Self {
-            page,
-            recorder,
-            last_nav_error,
-            ..
-        } = self;
-        // A healthy blank page whose realm was deferred materializes on
-        // this first JS touch; a failed navigation still has no runtime
-        // and reports #80 below.
-        page.inner.materialize_deferred_realm();
-        let outcome = if !page.inner.has_js() {
-            // #80: without a JS runtime every eval would
-            // silently answer null (only document.title /
-            // URL are stub-served) — a navigation that
-            // "succeeded" into an error page leaves the
-            // page runtime-less. Say it instead of null.
-            Err(format!(
-                "page has no JS runtime — the last navigation did not \
-                                     complete{}; navigate again",
-                last_nav_error
-                    .as_deref()
-                    .map(|nav| format!(" ({})", nav))
-                    .unwrap_or_default()
-            ))
-        } else {
-            page.evaluate_async_checked(&script, timeout_ms).await
+        // Wait for any already-queued JS/form navigation (e.g. an async
+        // login submit that assigned `location.href` right before this eval)
+        // so the script runs against the landed document rather than an
+        // unloading split-brain page.
+        self.drain_pending_navigation().await;
+        let outcome = {
+            let Self {
+                page,
+                recorder,
+                last_nav_error,
+                ..
+            } = self;
+            // A healthy blank page whose realm was deferred materializes on
+            // this first JS touch; a failed navigation still has no runtime
+            // and reports #80 below.
+            page.inner.materialize_deferred_realm();
+            let outcome = if !page.inner.has_js() {
+                // #80: without a JS runtime every eval would
+                // silently answer null (only document.title /
+                // URL are stub-served) — a navigation that
+                // "succeeded" into an error page leaves the
+                // page runtime-less. Say it instead of null.
+                Err(format!(
+                    "page has no JS runtime — the last navigation did not \
+                                         complete{}; navigate again",
+                    last_nav_error
+                        .as_deref()
+                        .map(|nav| format!(" ({})", nav))
+                        .unwrap_or_default()
+                ))
+            } else {
+                page.evaluate_async_checked(&script, timeout_ms).await
+            };
+            // A null result on the post-failure fallback page
+            // (about:blank after a failed goto) reads as
+            // "page is broken"; the navigation error is the
+            // actionable truth, so surface it (#80). Real
+            // values pass through untouched — the fallback
+            // page is alive and the script genuinely ran.
+            let outcome = match outcome {
+                Ok(v) if v.is_null() && last_nav_error.is_some() => Err(format!(
+                    "{} — the last navigation did not complete, \
+                                         the session is on the fallback page; navigate again",
+                    last_nav_error.as_deref().unwrap_or_default()
+                )),
+                other => other,
+            };
+            recorder.push(RecordedAction::Eval { script });
+            outcome
         };
-        // A null result on the post-failure fallback page
-        // (about:blank after a failed goto) reads as
-        // "page is broken"; the navigation error is the
-        // actionable truth, so surface it (#80). Real
-        // values pass through untouched — the fallback
-        // page is alive and the script genuinely ran.
-        let outcome = match outcome {
-            Ok(v) if v.is_null() && last_nav_error.is_some() => Err(format!(
-                "{} — the last navigation did not complete, \
-                                     the session is on the fallback page; navigate again",
-                last_nav_error.as_deref().unwrap_or_default()
-            )),
-            other => other,
-        };
-        recorder.push(RecordedAction::Eval { script });
-        // Drain any JS-initiated navigation the script
-        // started (location.href / form submit) so the
-        // session's current URL moves with it — same
-        // policy as click_by_index below.
-        let _ = page.process_pending_navigation().await;
+        // Drain any JS-initiated navigation the script started
+        // (location.href / form submit) so the session's current URL,
+        // cookies, element_map, and live_url move with it before replying.
+        self.follow_page_navigation().await;
         let _ = reply.send(outcome.map_err(SessionError::Eval));
     }
 
@@ -71,18 +84,17 @@ impl SessionActor {
     }
 
     pub(super) fn sync_live_url_after_v8(&mut self) {
-        if self.console_subs.is_empty() {
-            self.page.inner.sync_virtual_url();
-        }
         self.sync_live_url();
     }
 
     pub(super) async fn on_url(&mut self, reply: oneshot::Sender<Result<String, String>>) {
+        self.drain_pending_navigation().await;
         self.sync_live_url();
         let _ = reply.send(Ok(self.page.url()));
     }
 
     pub(super) async fn on_storage(&mut self, reply: oneshot::Sender<Result<String, String>>) {
+        self.drain_pending_navigation().await;
         let Self { page, .. } = self;
         let (ls, ss) = page.inner.snapshot_web_storage();
         let payload = serde_json::json!({
@@ -200,6 +212,7 @@ impl SessionActor {
     }
 
     pub(super) async fn on_cookies(&mut self, reply: oneshot::Sender<Result<String, String>>) {
+        self.drain_pending_navigation().await;
         let Self { page, .. } = self;
         let url_str = page.url();
         // The jar owns the Set-Cookie export form. Domain stays as
@@ -210,6 +223,7 @@ impl SessionActor {
     }
 
     pub(super) async fn on_cookie_meta(&mut self, reply: oneshot::Sender<Result<String, String>>) {
+        self.drain_pending_navigation().await;
         let Self { page, .. } = self;
         // #102: metadata-only view — which cookies exist
         // and how they're scoped (domain/path/flags/
@@ -224,6 +238,7 @@ impl SessionActor {
     }
 
     pub(super) async fn on_cookie_trace(&mut self, reply: oneshot::Sender<Result<String, String>>) {
+        self.drain_pending_navigation().await;
         let Self { page, .. } = self;
         // #203: the mutation ring — the metadata-only
         // answer to "which response deleted unb/sn",
@@ -273,6 +288,7 @@ impl SessionActor {
         dpr: Option<f32>,
         reply: oneshot::Sender<Result<String, String>>,
     ) {
+        self.drain_pending_navigation().await;
         #[cfg(feature = "screenshot")]
         {
             let result = crate::session::screenshot::screenshot(

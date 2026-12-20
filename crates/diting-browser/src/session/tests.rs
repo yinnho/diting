@@ -7002,3 +7002,130 @@ async fn anonymous_sessions_isolate_cookie_jars_from_each_other_and_shared_jar()
     let _ = mgr.close_and_wait(&sid_a).await;
     let _ = mgr.close_and_wait(&sid_b).await;
 }
+
+#[tokio::test]
+async fn http_session_eval_follows_async_navigation_without_split_brain() {
+    let _net = crate::server::test_util::net_env_guard();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for _ in 0..8 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            let resp = if first.starts_with("GET /welcome ") {
+                let body = r#"<!doctype html><html><body>
+                    <button id="go" onclick="fetch('/api/login',{method:'POST'}).then(()=>location.href='/dashboard')">Submit</button>
+                </body></html>"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            } else if first.starts_with("POST /api/login ") {
+                std::thread::sleep(Duration::from_millis(120));
+                let body = r#"{"ok":true}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            } else if first.starts_with("GET /dashboard ") {
+                let body = r#"<!doctype html><html><body><h1 id="dash">AD DASHBOARD OK</h1></body></html>"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nSet-Cookie: ks_sess=ok_1; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            } else if first.starts_with("GET /after ") {
+                let body = r#"<!doctype html><html><body><h1 id="after">AFTER SYNC NAV</h1></body></html>"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            } else {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            };
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let welcome = format!("http://127.0.0.1:{port}/welcome");
+    let mut mgr = SessionManager::new();
+    // Plain HTTP API session (no CDP Subscribe): async JS navigations must
+    // still be followed during the idle pump and before/after eval.
+    let sid = mgr.create(
+        Some(&welcome),
+        false,
+        vec![],
+        None,
+        None,
+        None,
+        false,
+        false,
+        None,
+    );
+
+    // Click submit; handler fires an async POST /api/login that assigns
+    // location.href = '/dashboard' ~120ms later.
+    mgr.send(&sid, |reply| SessionCommand::Eval {
+        script: "document.getElementById('go').click(); 'clicked'".to_string(),
+        timeout_ms: None,
+        reply,
+    })
+    .await
+    .unwrap();
+
+    // Give the async fetch + idle pump time to trigger and complete the redirect.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    // Next eval must observe the landed /dashboard DOM (never split-brain
+    // location.href='/dashboard' with old /welcome DOM causing TypeError -> 400).
+    let landed = mgr
+        .send(&sid, |reply| SessionCommand::Eval {
+            script: "JSON.stringify({ href: location.href, dash: document.getElementById('dash').textContent })".to_string(),
+            timeout_ms: None,
+            reply,
+        })
+        .await
+        .expect("eval after async login redirect must land on /dashboard, not throw on split-brain DOM");
+    let parsed: serde_json::Value = serde_json::from_str(landed.as_str().unwrap_or("")).unwrap();
+    assert_eq!(
+        parsed["href"].as_str(),
+        Some(format!("http://127.0.0.1:{port}/dashboard").as_str()),
+        "got: {parsed}"
+    );
+    assert_eq!(parsed["dash"].as_str(), Some("AD DASHBOARD OK"));
+
+    let cookies_json = mgr
+        .send(&sid, |reply| SessionCommand::Cookies { reply })
+        .await
+        .unwrap();
+    assert!(
+        cookies_json.contains("ks_sess=ok_1"),
+        "dashboard Set-Cookie must be present: {cookies_json}"
+    );
+
+    // Sync location.href inside eval followed immediately by another eval.
+    mgr.send(&sid, |reply| SessionCommand::Eval {
+        script: "location.href = '/after'; 'navigating'".to_string(),
+        timeout_ms: None,
+        reply,
+    })
+    .await
+    .unwrap();
+    let after = mgr
+        .send(&sid, |reply| SessionCommand::Eval {
+            script: "document.getElementById('after').textContent".to_string(),
+            timeout_ms: None,
+            reply,
+        })
+        .await
+        .expect("eval immediately after sync location.href must run on /after");
+    assert_eq!(after.as_str(), Some("AFTER SYNC NAV"));
+
+    let _ = mgr.close_and_wait(&sid).await;
+}
