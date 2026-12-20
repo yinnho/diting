@@ -1021,7 +1021,7 @@ pub(crate) fn parse_import_layer_name_strict(rest: &str) -> Option<String> {
             i += 1;
         }
         &s[i..]
-    } else if s.len() >= 4 && s[..4].eq_ignore_ascii_case("url(") {
+    } else if s.len() >= 4 && s.as_bytes()[..4].eq_ignore_ascii_case(b"url(") {
         let mut depth = 1i32;
         let mut q: Option<u8> = None;
         let mut i = 4;
@@ -1051,7 +1051,7 @@ pub(crate) fn parse_import_layer_name_strict(rest: &str) -> Option<String> {
     };
 
     let rem = after_url.trim_start();
-    if rem.len() < 5 || !rem[..5].eq_ignore_ascii_case("layer") {
+    if rem.len() < 5 || !rem.as_bytes()[..5].eq_ignore_ascii_case(b"layer") {
         return None;
     }
     let after_kw = &rem[5..];

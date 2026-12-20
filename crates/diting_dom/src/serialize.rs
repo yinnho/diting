@@ -131,7 +131,10 @@ impl DomTree {
         while let Some(work) = stack.pop() {
             steps += 1;
             if steps > max_steps {
-                eprintln!("diting: serialize worklist cap hit - tree has a cycle");
+                let _ = std::io::Write::write_all(
+                    &mut std::io::stderr(),
+                    b"diting: serialize worklist cap hit - tree has a cycle\n",
+                );
                 break;
             }
 

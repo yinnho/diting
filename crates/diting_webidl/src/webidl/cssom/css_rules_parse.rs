@@ -824,7 +824,7 @@ fn consume_css_url_or_string(s: &str) -> Option<(String, &str)> {
         }
         return None;
     }
-    if s.len() >= 4 && s[..4].eq_ignore_ascii_case("url(") {
+    if s.len() >= 4 && s.as_bytes()[..4].eq_ignore_ascii_case(b"url(") {
         let mut i = 4;
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
@@ -897,7 +897,7 @@ pub(crate) fn parse_import_parts(rest: &str) -> Option<ImportParts> {
     let mut layer_name: Option<String> = None;
     let mut supports_text: Option<String> = None;
 
-    if rem.len() >= 5 && rem[..5].eq_ignore_ascii_case("layer") {
+    if rem.len() >= 5 && rem.as_bytes()[..5].eq_ignore_ascii_case(b"layer") {
         let after = &rem[5..];
         if after.starts_with('(') {
             if let Some((inner, tail)) = consume_balanced_parens(after) {
@@ -917,7 +917,7 @@ pub(crate) fn parse_import_parts(rest: &str) -> Option<ImportParts> {
         }
     }
 
-    if rem.len() >= 9 && rem[..9].eq_ignore_ascii_case("supports(") {
+    if rem.len() >= 9 && rem.as_bytes()[..9].eq_ignore_ascii_case(b"supports(") {
         let (inner, tail) = consume_balanced_parens(&rem[8..])?;
         let trimmed = collapse_ws(inner.trim());
         if trimmed.is_empty() {
@@ -947,7 +947,7 @@ pub(crate) fn parse_namespace_strict(rest: &str) -> Option<(String, String)> {
     let mut tail = trimmed;
     let starts_url = trimmed.starts_with('"')
         || trimmed.starts_with('\'')
-        || (trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("url("));
+        || (trimmed.len() >= 4 && trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"url("));
     if !starts_url {
         let mut end = 0;
         for (i, c) in trimmed.char_indices() {

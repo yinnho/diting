@@ -526,6 +526,7 @@ async fn main() -> anyhow::Result<()> {
             .await
             .flush_for_shutdown()
             .await;
+        diting::diting_js::ops::flush_local_storage_now();
         server::persist_shared_cookies();
         return Ok(());
     }
@@ -816,7 +817,9 @@ async fn shutdown_signal() {
             "shutdown: local store disabled (DITING_STORE=0) — no session snapshots written"
         );
     }
-    // The 60s shared-jar persist tick may never fire again — close its window.
+    // Flush pending localStorage/IndexedDB writes and the shared cookie jar
+    // before process exit so changes in the final 250ms debounce window survive.
+    diting::diting_js::ops::flush_local_storage_now();
     server::persist_shared_cookies();
 }
 

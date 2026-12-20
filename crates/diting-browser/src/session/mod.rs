@@ -30,8 +30,8 @@ pub use commands::{
 };
 pub(crate) use interact::{mouse_button_code, mouse_button_mask};
 pub(crate) use manager::{
-    close_session_and_wait, pause_eval, send_command, send_command_readonly, send_screenshot,
-    to_cdp_cookie, wait_cooperative,
+    clone_session_unlocked, close_session_and_wait, pause_eval, send_command,
+    send_command_readonly, send_screenshot, to_cdp_cookie, wait_cooperative,
 };
 pub use manager::{SessionManager, SESSIONS};
 pub use record::replay_bash;

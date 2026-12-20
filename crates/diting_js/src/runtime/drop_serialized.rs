@@ -73,10 +73,12 @@ impl Drop for SerializedDropRuntime {
             // `strong_count` reflects only real owners).
             self.vm.shared_isolate().borrow_mut().mark_wedged();
             let is_shared = self.vm.is_shared_isolate();
-            eprintln!(
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
                 "[watchdog] #332: isolate teardown SKIPPED — its handle mutex is \
                  wedged inside a watchdog's terminate_execution; leaking one \
-                 realm's heap"
+                 realm's heap\n"
+                    .as_bytes(),
             );
             if is_shared {
                 // On a shared isolate, `Vm::drop` observes `shared.is_wedged()`

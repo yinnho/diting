@@ -622,3 +622,38 @@ async fn round56_transfer_list_cap_sw_redirect_guards_and_cache_storage_quota() 
         })
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn dedicated_worker_deep_recursion_throws_range_error_without_sigsegv() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.set_url("https://worker-stack.test/");
+    let out = rt
+        .evaluate_remote(
+            r#"(async () => {
+                const code = `
+                    function recurse(n) { return recurse(n + 1) + 1; }
+                    try {
+                        recurse(0);
+                        postMessage('no-error');
+                    } catch (e) {
+                        postMessage(e && e.name ? e.name : String(e));
+                    }
+                `;
+                const url = URL.createObjectURL(new Blob([code], { type: 'application/javascript' }));
+                const w = new Worker(url);
+                const name = await new Promise((resolve, reject) => {
+                    const t = setTimeout(() => reject(new Error('worker timeout')), 10000);
+                    w.onmessage = (ev) => { clearTimeout(t); resolve(ev.data); };
+                    w.onerror = (ev) => { clearTimeout(t); resolve('onerror:' + (ev.message || '')); };
+                });
+                w.terminate();
+                URL.revokeObjectURL(url);
+                return name;
+            })()"#,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.value.unwrap(), serde_json::json!("RangeError"));
+}

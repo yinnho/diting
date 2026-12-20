@@ -287,10 +287,13 @@ impl DomTree {
                     sets: sets.clone(),
                 });
                 if trace {
-                    eprintln!(
-                        "[match-trace] FULL-BUILD key={css_key:#x} rules={} elements={}",
-                        rule_selectors.len(),
-                        sets.hits.values().map(Vec::len).sum::<usize>(),
+                    let _ = std::io::Write::write_fmt(
+                        &mut std::io::stderr(),
+                        format_args!(
+                            "[match-trace] FULL-BUILD key={css_key:#x} rules={} elements={}\n",
+                            rule_selectors.len(),
+                            sets.hits.values().map(Vec::len).sum::<usize>(),
+                        ),
                     );
                 }
                 return sets;

@@ -457,7 +457,12 @@ fn flush_at_rule(
                    keyframes: &mut KeyframesMap,
                    containers: &mut Vec<ContainerRule>| {
         if depth >= MAX_PARSE_DEPTH {
-            eprintln!("diting: css nesting over {MAX_PARSE_DEPTH} deep - inner rules dropped");
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr(),
+                format_args!(
+                    "diting: css nesting over {MAX_PARSE_DEPTH} deep - inner rules dropped\n"
+                ),
+            );
             return;
         }
         // Nested @container inside @media/@supports/@layer must surface in
@@ -492,7 +497,12 @@ fn flush_at_rule(
     } else if let Some(prelude) = at_rule_prelude(at, "scope") {
         if let Some((root, limit)) = scope::parse_prelude(prelude) {
             if depth >= MAX_PARSE_DEPTH {
-                eprintln!("diting: css nesting over {MAX_PARSE_DEPTH} deep - inner rules dropped");
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stderr(),
+                    format_args!(
+                        "diting: css nesting over {MAX_PARSE_DEPTH} deep - inner rules dropped\n"
+                    ),
+                );
                 return;
             }
             let (mut inner_rules, inner_kf) = parse_stylesheet_with_containers(
@@ -559,7 +569,10 @@ fn parse_container_rule(
     // v1: @keyframes inside a container body is dropped (rare in practice;
     // the plain rules are what the gated cascade needs).
     if depth >= MAX_PARSE_DEPTH {
-        eprintln!("diting: css nesting over {MAX_PARSE_DEPTH} deep - inner rules dropped");
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!("diting: css nesting over {MAX_PARSE_DEPTH} deep - inner rules dropped\n"),
+        );
         return;
     }
     let (plain, _) = parse_stylesheet_with_containers(

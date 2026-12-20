@@ -545,8 +545,8 @@ fn origin_of_opt(s: &mut Scope<'_, '_>, g: Obj<'_>, doc_opt: Option<Obj<'_>>) ->
             .and_then(|v| v.to_string(tc))
             .map(|st| st.to_rust_string_lossy(tc))
             .filter(|u| {
-                (u.len() >= 5 && u[..5].eq_ignore_ascii_case("http:"))
-                    || (u.len() >= 6 && u[..6].eq_ignore_ascii_case("https:"))
+                (u.len() >= 5 && u.as_bytes()[..5].eq_ignore_ascii_case(b"http:"))
+                    || (u.len() >= 6 && u.as_bytes()[..6].eq_ignore_ascii_case(b"https:"))
             })
             .and_then(|u| url::Url::parse(&u).ok())
             .map(|p| p.origin().ascii_serialization());

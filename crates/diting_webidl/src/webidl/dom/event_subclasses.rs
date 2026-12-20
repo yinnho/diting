@@ -965,7 +965,9 @@ fn run_single_activation_behavior(
                 return;
             }
             if el_tag_upper(scope, act_el) == "AREA" {
-                if trimmed.len() >= 11 && trimmed[..11].eq_ignore_ascii_case("javascript:") {
+                if trimmed.len() >= 11
+                    && trimmed.as_bytes()[..11].eq_ignore_ascii_case(b"javascript:")
+                {
                     let code = &trimmed[11..];
                     let code_v = crate::webidl::fetch::blob_form::v8_str(scope, code);
                     v8::tc_scope!(let tc, scope);

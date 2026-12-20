@@ -262,12 +262,22 @@ fn storage_seed_from_record(rec: &serde_json::Value) -> Option<serde_json::Value
     }))
 }
 
-/// Delete an account: stored record AND live jar. Cookie values are
-/// credentials — delete means gone.
+/// Storage partition key isolating an account's `localStorage`/`IndexedDB`
+/// from anonymous sessions and from other accounts (same canonical owner
+/// scoping as [`jar_for`]).
+pub fn storage_partition_for(owner: &str, name: &str) -> String {
+    format!("account:{}:{}", crate::store::norm_owner(owner), name)
+}
+
+/// Delete an account: stored record, live jar, AND partitioned web storage.
+/// Cookie/storage values are credentials — delete means gone.
 pub fn delete(owner: &str, name: &str) -> bool {
     let key = (crate::store::norm_owner(owner), name.to_string());
     let mut live = LIVE_JARS.lock().expect("live jar map poisoned");
     live.remove(&key);
+    drop(live);
+    let prefix = format!("{}::", storage_partition_for(owner, name));
+    diting::diting_js::ops::clear_storage_partition(&prefix);
     crate::store::delete_account(owner, name)
 }
 

@@ -85,10 +85,10 @@ pub(crate) fn snapshot_bytes() -> &'static [u8] {
 
 pub(crate) fn install_worker_heap_guard(
     vm: &mut Vm,
+    op_state: &Rc<RefCell<diting_runtime::state::OpState>>,
     isolate_handle: IsolateHandle,
-) -> std::sync::Arc<dyn std::any::Any + Send + Sync> {
-    let st = std::sync::Arc::new(HeapLimitState::default());
-    install_heap_limit_guard(vm, isolate_handle, st)
+) -> heap_guard::WorkerHeapGuard {
+    heap_guard::WorkerHeapGuard::install(vm, op_state, isolate_handle)
 }
 
 pub struct JsRuntime {

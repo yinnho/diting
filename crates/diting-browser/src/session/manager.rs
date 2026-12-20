@@ -31,6 +31,7 @@ mod actor;
 pub(crate) use actor::to_cdp_cookie;
 pub(crate) mod pause_eval;
 mod persist;
+pub(crate) use persist::clone_session_unlocked;
 mod pool;
 
 #[cfg(test)]
@@ -478,23 +479,12 @@ impl SessionManager {
         session_id
     }
 
-    /// Create a CDP-backed session pinned to a browser-context-scoped cookie jar
-    /// and HTTP cache so sibling targets in the same context share HTTP cache
-    /// while separate `Target.createBrowserContext` contexts stay isolated.
+    /// Check whether a live session exists under `id`.
     pub fn has_live_session(&self, id: &str) -> bool {
         self.sessions.contains_key(id)
     }
 
-    pub fn create_with_cookie_jar(
-        &mut self,
-        start_url: Option<&str>,
-        cookie_jar: Option<std::sync::Arc<diting::diting_net::CookieJar>>,
-        http_cache: Option<std::sync::Arc<diting::diting_net::HttpCache>>,
-    ) -> String {
-        self.create_with_context(start_url, cookie_jar, http_cache, None, None)
-    }
-
-    /// Create a CDP-backed session with browser-context-scoped cookie jar, HTTP
+    /// Create a CDP/WebDriver-backed session with isolated cookie jar, HTTP
     /// cache, storage partition, and explicit proxy URL all installed on `Page`
     /// BEFORE `start_url` navigates (preventing initial-load proxy/storage leaks).
     pub fn create_with_context(
@@ -588,6 +578,15 @@ impl SessionManager {
 
         let cdp_context =
             cookie_jar.is_some() || http_cache.is_some() || storage_partition.is_some();
+        // Account sessions carry an automatic per-account storage partition so
+        // concurrent accounts on the same origin never share or overwrite each
+        // other's `localStorage`/`IndexedDB` (computed after `cdp_context` so
+        // account sessions keep their normal lifecycle classification).
+        let storage_partition = storage_partition.or_else(|| {
+            account
+                .as_ref()
+                .map(|(owner, name)| crate::account::storage_partition_for(owner, name))
+        });
         let launch = pool::SessionLaunch {
             session_id: session_id.to_string(),
             start_url: start_url.map(str::to_string),
@@ -619,6 +618,10 @@ impl SessionManager {
                 thread,
                 last_snapshot_at: None,
                 cdp_context,
+                drop_snapshot_on_close: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                    false,
+                )),
+                persist_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             },
         );
         // Fire-and-forget viewport pin: it queues ahead of anything the
@@ -969,6 +972,9 @@ impl SessionManager {
         pause_eval::clear_session_worker_handles(session_id);
         self.dormant.remove(session_id);
         let wait = if let Some(session) = self.sessions.remove(session_id) {
+            if drop_snapshot {
+                session.drop_snapshot_on_close.store(true, Ordering::SeqCst);
+            }
             let (tx, rx) = oneshot::channel();
             session
                 .cmd_tx
@@ -997,6 +1003,7 @@ impl SessionManager {
         pause_eval::clear_isolate_handle(session_id);
         pause_eval::clear_session_worker_handles(session_id);
         if let Some(session) = self.sessions.remove(session_id) {
+            session.drop_snapshot_on_close.store(true, Ordering::SeqCst);
             self.snapshots.delete(session_id);
             let (tx, rx) = oneshot::channel();
             if session
@@ -1178,6 +1185,8 @@ mod evict_idle_tests {
             thread: std::thread::current().id(),
             last_snapshot_at: None,
             cdp_context: false,
+            drop_snapshot_on_close: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            persist_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         };
         (session, cmd_rx)
     }

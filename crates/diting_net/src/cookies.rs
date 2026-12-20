@@ -1251,6 +1251,10 @@ impl CookieJar {
     /// Writes atomically via tempfile then rename.
     pub fn save_to_file(&self, path: &std::path::Path) -> Result<(), std::io::Error> {
         use std::io::Write;
+        static FILE_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _save_guard = FILE_SAVE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         let cookies = self.jar_read();
         let now = std::time::SystemTime::now()

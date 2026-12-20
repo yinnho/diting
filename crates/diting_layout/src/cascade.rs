@@ -1320,23 +1320,26 @@ fn compute_styles_impl(
             P_HITS.with(|c| c.get()),
             P_MISSES.with(|c| c.get()),
         );
-        eprintln!(
-            "[styles-trace] rules={} elements={} memo_hits={} memo_misses={} pseudo_hits={} pseudo_misses={} rule_match_sets={} matched={} match={:?} buckets={:?} walk={:?} cascade={:?} pseudo={:?} children={:?} total={:?}",
-            rules.len(),
-            out.len(),
-            memo_hits,
-            memo_misses,
-            p_hits,
-            p_misses,
-            matched_rule_sets_len,
-            total_matched,
-            t_match,
-            t_buckets - t_match,
-            t_styles.elapsed() - t_buckets,
-            std::time::Duration::from_nanos(a_cascade),
-            std::time::Duration::from_nanos(a_pseudo),
-            std::time::Duration::from_nanos(a_children),
-            t_styles.elapsed(),
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!(
+                "[styles-trace] rules={} elements={} memo_hits={} memo_misses={} pseudo_hits={} pseudo_misses={} rule_match_sets={} matched={} match={:?} buckets={:?} walk={:?} cascade={:?} pseudo={:?} children={:?} total={:?}\n",
+                rules.len(),
+                out.len(),
+                memo_hits,
+                memo_misses,
+                p_hits,
+                p_misses,
+                matched_rule_sets_len,
+                total_matched,
+                t_match,
+                t_buckets - t_match,
+                t_styles.elapsed() - t_buckets,
+                std::time::Duration::from_nanos(a_cascade),
+                std::time::Duration::from_nanos(a_pseudo),
+                std::time::Duration::from_nanos(a_children),
+                t_styles.elapsed(),
+            ),
         );
     }
     out

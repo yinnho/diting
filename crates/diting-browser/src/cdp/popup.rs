@@ -831,7 +831,7 @@ async fn open_popup_target(
     let win_sync: Option<(i64, i64)>;
     {
         let mut guard = hub.lock().await;
-        if (page.context != super::CONTEXT_ID && !guard.contexts.contains(&page.context))
+        if (page.context != super::CONTEXT_ID && !guard.contexts.contains_key(&page.context))
             || !guard.pages.contains_key(&opener_target_id)
         {
             drop(guard);

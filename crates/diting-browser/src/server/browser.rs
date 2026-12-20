@@ -339,7 +339,7 @@ pub(crate) fn strip_domain_attr_for_host_prefix(entry: &str) -> String {
         return entry.to_string();
     };
     let name = first.split_once('=').map(|(n, _)| n.trim()).unwrap_or("");
-    if name.len() < 7 || !name[..7].eq_ignore_ascii_case("__host-") {
+    if name.len() < 7 || !name.as_bytes()[..7].eq_ignore_ascii_case(b"__host-") {
         return entry.to_string();
     }
     let mut out = first.to_string();

@@ -633,17 +633,20 @@ pub(super) fn layout_run_all(
         });
     if trace {
         let t_layout = t0.elapsed();
-        eprintln!(
-            "[layout-trace] total={:?} solve={} paint={} css_collect={:?} css_parse={:?} compute_styles={:?} layout={:?} css_bytes={} rects={}",
-            t_layout,
-            solve_src,
-            collect_paint,
-            t_css,
-            t_parse - t_css,
-            t_styles - t_parse,
-            t_layout - t_styles,
-            css_bytes,
-            rects.len(),
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!(
+                "[layout-trace] total={:?} solve={} paint={} css_collect={:?} css_parse={:?} compute_styles={:?} layout={:?} css_bytes={} rects={}\n",
+                t_layout,
+                solve_src,
+                collect_paint,
+                t_css,
+                t_parse - t_css,
+                t_styles - t_parse,
+                t_layout - t_styles,
+                css_bytes,
+                rects.len(),
+            ),
         );
     }
     (

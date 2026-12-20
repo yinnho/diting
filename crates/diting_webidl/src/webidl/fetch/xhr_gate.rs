@@ -703,7 +703,7 @@ pub(crate) fn send_sync_xhr(
                 for i in 0..keys.length() {
                     if let Some(k) = keys.get_index(tc, i) {
                         let ks = k.to_rust_string_lossy(tc);
-                        if ks.len() >= 9 && ks[..9].eq_ignore_ascii_case("__diting_") {
+                        if ks.len() >= 9 && ks.as_bytes()[..9].eq_ignore_ascii_case(b"__diting_") {
                             continue;
                         }
                         let is_ct = ks.eq_ignore_ascii_case("content-type");

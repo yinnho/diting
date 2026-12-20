@@ -1,7 +1,12 @@
 use super::JsRuntime;
 use diting_runtime::vm::Vm;
 use std::cell::RefCell;
+use std::rc::Rc;
 use v8::IsolateHandle;
+
+/// Maximum near-heap-limit termination strikes a Dedicated Web Worker may
+/// survive before exiting cleanly (matches session actor's 3-strike policy).
+pub(crate) const WORKER_HEAP_GUARD_MAX_STRIKES: usize = 3;
 
 /// How much the near-heap-limit callback raises the limit so V8 can unwind
 /// the terminated script instead of aborting the process.
@@ -146,11 +151,14 @@ fn rearm_heap_limit_guard(
                 .pressured
                 .swap(true, std::sync::atomic::Ordering::SeqCst)
             {
-                eprintln!(
-                    "[heapguard] near-heap-limit at {} bytes (initial {}) — lending {}MB, pressure GC at the next safe point t={t_ms}",
-                    current_limit,
-                    _initial_limit,
-                    HEAP_PRESSURE_HEADROOM_BYTES / 1024 / 1024
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stderr(),
+                    format_args!(
+                        "[heapguard] near-heap-limit at {} bytes (initial {}) — lending {}MB, pressure GC at the next safe point t={t_ms}\n",
+                        current_limit,
+                        _initial_limit,
+                        HEAP_PRESSURE_HEADROOM_BYTES / 1024 / 1024
+                    ),
                 );
                 return current_limit.saturating_add(HEAP_PRESSURE_HEADROOM_BYTES);
             }
@@ -185,9 +193,12 @@ fn rearm_heap_limit_guard(
             state
                 .tripped
                 .store(true, std::sync::atomic::Ordering::SeqCst);
-            eprintln!(
-                "[heapguard] near-heap-limit tripped at {} bytes (initial {}) — pressure GC did not free enough; terminating t={t_ms}",
-                current_limit, _initial_limit
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr(),
+                format_args!(
+                    "[heapguard] near-heap-limit tripped at {} bytes (initial {}) — pressure GC did not free enough; terminating t={t_ms}\n",
+                    current_limit, _initial_limit
+                ),
             );
             isolate_handle.terminate_execution();
             current_limit.saturating_add(HEAP_LIMIT_RECOVERY_HEADROOM_BYTES)
@@ -223,6 +234,108 @@ fn uninstall_heap_limit_guard(runtime: &mut Vm, restore_limit: usize) {
 /// (20–40 MiB heaps) compact immediately instead of staying un-compacted
 /// indefinitely (#307).
 const TRIM_HEAP_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
+
+/// Safe-point heap-limit recovery shared between [`JsRuntime`] and Dedicated
+/// Web Workers. Returns `true` when either pressure or termination was handled.
+fn recover_heap_limit_core(
+    runtime: &mut Vm,
+    isolate_handle: &IsolateHandle,
+    heap_limit_state: &std::sync::Arc<HeapLimitState>,
+    realm_heap_guard: &RealmHeapGuard,
+) -> bool {
+    let pressured = heap_limit_state
+        .pressured
+        .swap(false, std::sync::atomic::Ordering::SeqCst);
+    let tripped = heap_limit_state
+        .tripped
+        .swap(false, std::sync::atomic::Ordering::SeqCst);
+    if !pressured && !tripped {
+        return false;
+    }
+    if runtime.shared_isolate().borrow().is_wedged() {
+        return true;
+    }
+    let restore_limit = heap_limit_state
+        .restore_limit
+        .swap(0, std::sync::atomic::Ordering::SeqCst);
+    if tripped {
+        let credited = heap_limit_state
+            .tripped_credited_to_realm
+            .swap(false, std::sync::atomic::Ordering::SeqCst);
+        if !credited {
+            realm_heap_guard
+                .strikes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            realm_heap_guard
+                .termination_unwound
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        runtime.revive();
+        if restore_limit > 0 {
+            uninstall_heap_limit_guard(runtime, restore_limit);
+        }
+        rearm_heap_limit_guard(runtime, isolate_handle.clone(), heap_limit_state.clone());
+        tracing::warn!(
+            "V8 heap limit reached: pressure GC did not free enough — terminated the current JavaScript task"
+        );
+    } else {
+        runtime.with_isolate(|isolate| isolate.low_memory_notification());
+        if restore_limit > 0 {
+            uninstall_heap_limit_guard(runtime, restore_limit);
+        }
+        rearm_heap_limit_guard(runtime, isolate_handle.clone(), heap_limit_state.clone());
+        tracing::warn!(
+            "V8 heap near-limit: pressure GC ran at the safe point ({}MB headroom was lent)",
+            HEAP_PRESSURE_HEADROOM_BYTES / 1024 / 1024
+        );
+    }
+    true
+}
+
+/// Dedicated Web Worker heap-guard handle: registers both the isolate-wide
+/// near-heap-limit callback and a per-worker [`RealmHeapGuard`] in `OpState`,
+/// then runs pressure GC / limit restoration and enforces the 3-strike cap so
+/// a leaking worker cannot climb +64 MiB per turn until process OOM.
+pub(crate) struct WorkerHeapGuard {
+    state: std::sync::Arc<HeapLimitState>,
+    realm: RealmHeapGuard,
+    isolate_handle: IsolateHandle,
+}
+
+impl WorkerHeapGuard {
+    pub(crate) fn install(
+        vm: &mut Vm,
+        op_state: &Rc<RefCell<diting_runtime::state::OpState>>,
+        isolate_handle: IsolateHandle,
+    ) -> Self {
+        let termination_unwound = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let realm = RealmHeapGuard::new(termination_unwound);
+        op_state.borrow_mut().put(realm.clone());
+        let state = install_heap_limit_guard(
+            vm,
+            isolate_handle.clone(),
+            std::sync::Arc::new(HeapLimitState::default()),
+        );
+        Self {
+            state,
+            realm,
+            isolate_handle,
+        }
+    }
+
+    pub(crate) fn strikes(&self) -> usize {
+        self.realm
+            .strikes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Run safe-point pressure GC / heap-limit restoration. Returns `true`
+    /// once the worker reaches [`WORKER_HEAP_GUARD_MAX_STRIKES`] and must exit.
+    pub(crate) fn recover_and_should_terminate(&self, vm: &mut Vm) -> bool {
+        recover_heap_limit_core(vm, &self.isolate_handle, &self.state, &self.realm);
+        self.strikes() >= WORKER_HEAP_GUARD_MAX_STRIKES
+    }
+}
 
 impl JsRuntime {
     /// How many times the heap guard terminated a task in this realm's
@@ -261,85 +374,51 @@ impl JsRuntime {
     /// survived. If it terminated, cancel the termination and restore
     /// (the pre-#224 recovery path).
     pub(super) fn recover_heap_limit(&mut self) -> bool {
-        let pressured = self
-            .heap_limit_state
-            .pressured
-            .swap(false, std::sync::atomic::Ordering::SeqCst);
-        let tripped = self
-            .heap_limit_state
-            .tripped
-            .swap(false, std::sync::atomic::Ordering::SeqCst);
-        if !pressured && !tripped {
-            return false;
-        }
-        if self.runtime.shared_isolate().borrow().is_wedged() {
-            return true;
-        }
-        // The callback always runs with a positive limit, so this is the
-        // original ceiling whenever either flag was set; a 0 restore would
-        // poison the isolate, so guard anyway.
-        let restore_limit = self
-            .heap_limit_state
-            .restore_limit
-            .swap(0, std::sync::atomic::Ordering::SeqCst);
-        if tripped {
-            let credited = self
-                .heap_limit_state
-                .tripped_credited_to_realm
-                .swap(false, std::sync::atomic::Ordering::SeqCst);
-            if !credited {
-                // Fallback when the callback could not credit a specific active
-                // realm (e.g. manual test driving or OpState borrowed during
-                // allocation): credit this runtime directly.
-                self.realm_heap_guard
-                    .strikes
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                // #227: the guard's terminate_execution carries no stale flag,
-                // so the #39/#50 heals are blind to it — a dispatch window
-                // beheaded at the heap wall leaks _mtDepth and every later
-                // macrotask chain defer-spins on it forever. Forward the unwind
-                // for the next loop entry (this runs at loop entry already, so
-                // the heal in the same pass consumes it).
-                self.termination_unwound
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-            self.runtime.revive();
-            if restore_limit > 0 {
-                uninstall_heap_limit_guard(&mut self.runtime, restore_limit);
-            }
-            rearm_heap_limit_guard(
-                &mut self.runtime,
-                self.isolate_handle.clone(),
-                self.heap_limit_state.clone(),
-            );
-            tracing::warn!(
-                "V8 heap limit reached: pressure GC did not free enough — terminated the current JavaScript task"
-            );
-        } else {
-            // Pressure window survived: full GC here (blocking, safe point),
-            // then the guard re-arms at the real ceiling for the next cycle.
-            self.runtime
-                .with_isolate(|isolate| isolate.low_memory_notification());
-            if restore_limit > 0 {
-                uninstall_heap_limit_guard(&mut self.runtime, restore_limit);
-            }
-            rearm_heap_limit_guard(
-                &mut self.runtime,
-                self.isolate_handle.clone(),
-                self.heap_limit_state.clone(),
-            );
-            tracing::warn!(
-                "V8 heap near-limit: pressure GC ran at the safe point ({}MB headroom was lent)",
-                HEAP_PRESSURE_HEADROOM_BYTES / 1024 / 1024
-            );
-        }
-        true
+        recover_heap_limit_core(
+            &mut self.runtime,
+            &self.isolate_handle,
+            &self.heap_limit_state,
+            &self.realm_heap_guard,
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{JsRuntime, TRIM_HEAP_THRESHOLD_BYTES};
+    use super::{
+        JsRuntime, WorkerHeapGuard, TRIM_HEAP_THRESHOLD_BYTES, WORKER_HEAP_GUARD_MAX_STRIKES,
+    };
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn worker_heap_guard_recovers_pressure_and_caps_at_three_strikes() {
+        let mut rt = JsRuntime::new();
+        let isolate_handle = rt.runtime.isolate_handle();
+        let guard = WorkerHeapGuard::install(&mut rt.runtime, &rt.op_state, isolate_handle);
+        assert_eq!(guard.strikes(), 0);
+
+        // 1. Pressure-only trip runs GC and re-arms without consuming a strike.
+        guard.state.pressured.store(true, Ordering::SeqCst);
+        guard
+            .state
+            .restore_limit
+            .store(64 * 1024 * 1024, Ordering::SeqCst);
+        assert!(!guard.recover_and_should_terminate(&mut rt.runtime));
+        assert!(!guard.state.pressured.load(Ordering::SeqCst));
+        assert_eq!(guard.strikes(), 0);
+
+        // 2. Hard termination trips accumulate strikes and trip circuit breaker at strike 3.
+        for expected in 1..=WORKER_HEAP_GUARD_MAX_STRIKES {
+            guard.state.tripped.store(true, Ordering::SeqCst);
+            guard
+                .state
+                .restore_limit
+                .store(64 * 1024 * 1024, Ordering::SeqCst);
+            let should_term = guard.recover_and_should_terminate(&mut rt.runtime);
+            assert_eq!(guard.strikes(), expected);
+            assert_eq!(should_term, expected >= WORKER_HEAP_GUARD_MAX_STRIKES);
+        }
+    }
 
     #[test]
     fn trim_heap_threshold_and_sync_external_memory_track_js_state() {

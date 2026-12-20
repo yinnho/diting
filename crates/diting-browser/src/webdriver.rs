@@ -50,7 +50,7 @@ fn total_wd_windows(hub: &HashMap<String, WdSession>) -> usize {
 /// Reap abandoned (idle > `WD_SESSION_IDLE_TTL`) or dead (backing engine tab
 /// evicted from `SESSIONS`) WebDriver sessions and close any orphan tabs.
 async fn reap_stale_wd_sessions(hub: &WdHub) {
-    let stale_engines: Vec<String> = {
+    let (stale_engines, reaped_sids): (Vec<String>, Vec<String>) = {
         let mgr = SESSIONS.lock().await;
         let mut guard = hub.lock().await;
         let now = Instant::now();
@@ -77,15 +77,20 @@ async fn reap_stale_wd_sessions(hub: &WdHub) {
                 sess.active = sess.order.first().cloned().unwrap_or_default();
             }
         }
+        let mut removed_sids = Vec::new();
         for sid in dead_sids {
             if let Some(sess) = guard.remove(&sid) {
                 to_close.extend(sess.windows.into_values());
+                removed_sids.push(sid);
             }
         }
-        to_close
+        (to_close, removed_sids)
     };
     for eng in stale_engines {
         close_session_and_wait(&eng).await;
+    }
+    for sid in reaped_sids {
+        diting::diting_js::ops::clear_storage_partition(&format!("wd:{sid}::"));
     }
 }
 
@@ -204,11 +209,18 @@ fn wd_err(status: StatusCode, error: &str, message: &str) -> Response {
 async fn create_engine_tab(
     cookie_jar: Arc<diting::diting_net::CookieJar>,
     http_cache: Arc<diting::diting_net::HttpCache>,
+    storage_partition: String,
 ) -> Result<String, String> {
     let engine = {
         let mut mgr = SESSIONS.lock().await;
         mgr.evict_expired();
-        mgr.create_with_cookie_jar(Some("about:blank"), Some(cookie_jar), Some(http_cache))
+        mgr.create_with_context(
+            Some("about:blank"),
+            Some(cookie_jar),
+            Some(http_cache),
+            Some(storage_partition),
+            None,
+        )
     };
     if let Err(err) =
         send_command(&engine, |reply| SessionCommand::InitialNavigation { reply }).await
@@ -320,19 +332,22 @@ async fn new_session(State(hub): State<WdHub>, Json(_body): Json<Value>) -> Resp
             );
         }
     }
+    let sid = uuid::Uuid::new_v4().simple().to_string();
+    let storage_partition = format!("wd:{sid}");
     let cookie_jar = Arc::new(diting::diting_net::CookieJar::new());
     let http_cache = Arc::new(diting::diting_net::HttpCache::new());
-    let engine = match create_engine_tab(cookie_jar.clone(), http_cache.clone()).await {
-        Ok(e) => e,
-        Err(msg) => {
-            return wd_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "session not created",
-                &msg,
-            )
-        }
-    };
-    let sid = uuid::Uuid::new_v4().simple().to_string();
+    let engine =
+        match create_engine_tab(cookie_jar.clone(), http_cache.clone(), storage_partition).await {
+            Ok(e) => e,
+            Err(msg) => {
+                diting::diting_js::ops::clear_storage_partition(&format!("wd:{sid}::"));
+                return wd_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "session not created",
+                    &msg,
+                );
+            }
+        };
     let handle = uuid::Uuid::new_v4().simple().to_string();
     let mut windows = HashMap::new();
     windows.insert(handle.clone(), engine.clone());
@@ -341,6 +356,7 @@ async fn new_session(State(hub): State<WdHub>, Json(_body): Json<Value>) -> Resp
         if guard.len() >= MAX_WD_SESSIONS || total_wd_windows(&guard) >= MAX_WD_TOTAL_WINDOWS {
             drop(guard);
             close_session_and_wait(&engine).await;
+            diting::diting_js::ops::clear_storage_partition(&format!("wd:{sid}::"));
             return wd_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "session not created",
@@ -388,6 +404,7 @@ async fn delete_session(State(hub): State<WdHub>, Path(sid): Path<String>) -> Re
         for (_, engine) in sess.windows {
             close_session_and_wait(&engine).await;
         }
+        diting::diting_js::ops::clear_storage_partition(&format!("wd:{sid}::"));
     }
     wd_ok(Value::Null)
 }
@@ -646,7 +663,7 @@ async fn new_window(
         }
         (s.cookie_jar.clone(), s.http_cache.clone())
     };
-    let engine = match create_engine_tab(cookie_jar, http_cache).await {
+    let engine = match create_engine_tab(cookie_jar, http_cache, format!("wd:{sid}")).await {
         Ok(e) => e,
         Err(msg) => return wd_err(StatusCode::INTERNAL_SERVER_ERROR, "unknown error", &msg),
     };
@@ -705,6 +722,9 @@ async fn close_window(State(hub): State<WdHub>, Path(sid): Path<String>) -> Resp
     };
     if let Some(e) = engine {
         close_session_and_wait(&e).await;
+    }
+    if remaining.is_empty() {
+        diting::diting_js::ops::clear_storage_partition(&format!("wd:{sid}::"));
     }
     wd_ok(json!(remaining))
 }
@@ -1691,5 +1711,115 @@ mod tests {
         assert_eq!(prop["value"], json!("ab"));
 
         let _ = call_json(&app, "DELETE", &format!("/session/{sid}"), None).await;
+    }
+
+    #[tokio::test]
+    async fn webdriver_sessions_isolate_local_storage_and_clear_on_delete() {
+        let _net = crate::server::test_util::net_env_guard();
+        let (port, _hits) = crate::server::test_util::recording_server(&[(
+            "GET /app",
+            "<!doctype html><html><body>wd-iso</body></html>",
+        )]);
+        let page_url = format!("http://127.0.0.1:{port}/app");
+        let app = routes();
+
+        let (st1, c1) = call_json(&app, "POST", "/session", Some(json!({}))).await;
+        assert_eq!(st1, StatusCode::OK, "{c1}");
+        let sid1 = c1["value"]["sessionId"].as_str().unwrap().to_string();
+
+        let (st2, c2) = call_json(&app, "POST", "/session", Some(json!({}))).await;
+        assert_eq!(st2, StatusCode::OK, "{c2}");
+        let sid2 = c2["value"]["sessionId"].as_str().unwrap().to_string();
+
+        for sid in [&sid1, &sid2] {
+            let (st, nav) = call_json(
+                &app,
+                "POST",
+                &format!("/session/{sid}/url"),
+                Some(json!({ "url": page_url })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{nav}");
+        }
+
+        let _ = call_json(
+            &app,
+            "POST",
+            &format!("/session/{sid1}/execute/sync"),
+            Some(json!({ "script": "localStorage.setItem('wd_tok', 's1'); return true;", "args": [] })),
+        )
+        .await;
+        let _ = call_json(
+            &app,
+            "POST",
+            &format!("/session/{sid2}/execute/sync"),
+            Some(json!({ "script": "localStorage.setItem('wd_tok', 's2'); return true;", "args": [] })),
+        )
+        .await;
+
+        let (_, r1) = call_json(
+            &app,
+            "POST",
+            &format!("/session/{sid1}/execute/sync"),
+            Some(json!({ "script": "return localStorage.getItem('wd_tok');", "args": [] })),
+        )
+        .await;
+        let (_, r2) = call_json(
+            &app,
+            "POST",
+            &format!("/session/{sid2}/execute/sync"),
+            Some(json!({ "script": "return localStorage.getItem('wd_tok');", "args": [] })),
+        )
+        .await;
+        assert_eq!(
+            r1["value"],
+            json!("s1"),
+            "session 1 storage leaked/overwritten"
+        );
+        assert_eq!(
+            r2["value"],
+            json!("s2"),
+            "session 2 storage leaked/overwritten"
+        );
+
+        // Second window inside sid1 shares sid1's storage partition.
+        let (stw, nw) = call_json(
+            &app,
+            "POST",
+            &format!("/session/{sid1}/window/new"),
+            Some(json!({ "type": "tab" })),
+        )
+        .await;
+        assert_eq!(stw, StatusCode::OK, "{nw}");
+        let h2 = nw["value"]["handle"].as_str().unwrap().to_string();
+        let _ = call_json(
+            &app,
+            "POST",
+            &format!("/session/{sid1}/window"),
+            Some(json!({ "handle": h2 })),
+        )
+        .await;
+        let _ = call_json(
+            &app,
+            "POST",
+            &format!("/session/{sid1}/url"),
+            Some(json!({ "url": page_url })),
+        )
+        .await;
+        let (_, r1b) = call_json(
+            &app,
+            "POST",
+            &format!("/session/{sid1}/execute/sync"),
+            Some(json!({ "script": "return localStorage.getItem('wd_tok');", "args": [] })),
+        )
+        .await;
+        assert_eq!(
+            r1b["value"],
+            json!("s1"),
+            "sibling tab in same WD session must share partition"
+        );
+
+        let _ = call_json(&app, "DELETE", &format!("/session/{sid1}"), None).await;
+        let _ = call_json(&app, "DELETE", &format!("/session/{sid2}"), None).await;
     }
 }

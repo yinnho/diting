@@ -229,6 +229,30 @@ impl WindowStore {
     }
 }
 
+impl super::hub::Hub {
+    /// Dispose `Target.createBrowserContext` contexts owned by a disconnecting
+    /// client once none of their pages remain attached to other clients.
+    pub(super) fn dispose_client_contexts(&mut self, client: u64) -> Vec<String> {
+        let doomed: Vec<String> = self
+            .contexts
+            .iter()
+            .filter(|&(ctx, &owner)| {
+                owner == client && !self.pages.values().any(|p| p.context == *ctx)
+            })
+            .map(|(ctx, _)| ctx.clone())
+            .collect();
+        for ctx in &doomed {
+            self.contexts.remove(ctx);
+            self.context_jars.remove(ctx);
+            self.context_caches.remove(ctx);
+            self.context_proxies.remove(ctx);
+            self.context_blobs.remove(ctx);
+            self.windows.dispose_context(ctx);
+        }
+        doomed
+    }
+}
+
 fn apply_init(bounds: &mut WindowBounds, init: &WindowInit) {
     if let Some(left) = init.left {
         bounds.left = left;

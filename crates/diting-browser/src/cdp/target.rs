@@ -153,7 +153,7 @@ pub(super) async fn browser_method(
             }) {
                 return Err(Failure::Refused("Not allowed".to_string()));
             }
-            let mut ids: Vec<&String> = hub.contexts.iter().collect();
+            let mut ids: Vec<&String> = hub.contexts.keys().collect();
             ids.sort();
             Ok(Out::from_frames(vec![ok(
                 id,
@@ -254,7 +254,7 @@ pub(super) async fn browser_method(
                 return Err(Failure::from("Browser context limit reached"));
             }
             let context = new_id().to_uppercase();
-            hub.contexts.insert(context.clone());
+            hub.contexts.insert(context.clone(), client);
             hub.context_jars.insert(
                 context.clone(),
                 std::sync::Arc::new(diting::diting_net::CookieJar::new()),
@@ -277,7 +277,7 @@ pub(super) async fn browser_method(
             let mut out = Out::default();
             let engine = {
                 let mut hub = hub.lock().await;
-                if !hub.contexts.remove(context) {
+                if hub.contexts.remove(context).is_none() {
                     // Chrome 158 (`bctx-probe.cjs`): the wording differs from
                     // createTarget's — no "browser" in it.
                     return Err(Failure::from(format!(
@@ -672,7 +672,7 @@ async fn create_target(
         let Some(slot_guard) = hub.reserve_page_slot(MAX_CDP_PAGES) else {
             return Err(Failure::from("Maximum number of targets reached"));
         };
-        if context != CONTEXT_ID && !hub.contexts.contains(context) {
+        if context != CONTEXT_ID && !hub.contexts.contains_key(context) {
             // Chrome 158 (`bctx2-probe.cjs`): the refusal is a plain
             // protocol error, spelt exactly so.
             return Err(Failure::from(format!(
@@ -757,7 +757,7 @@ async fn create_target(
     let mut out = Out::default();
     let hub_shared = hub.clone();
     let mut hub = hub.lock().await;
-    if context != CONTEXT_ID && !hub.contexts.contains(context) {
+    if context != CONTEXT_ID && !hub.contexts.contains_key(context) {
         let dead_engine = page.engine_session.clone();
         drop(hub);
         close_session_and_wait(&dead_engine).await;

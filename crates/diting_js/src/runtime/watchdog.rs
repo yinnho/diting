@@ -178,7 +178,12 @@ unsafe extern "C" fn dump_spin_stack(
         }
         None => "fire".to_string(),
     };
-    eprintln!("[watchdog-stack] {landed_ms} {tag} interrupt landed; terminating={terminating}");
+    let _ = std::io::Write::write_fmt(
+        &mut std::io::stderr(),
+        format_args!(
+            "[watchdog-stack] {landed_ms} {tag} interrupt landed; terminating={terminating}\n"
+        ),
+    );
     v8::scope!(let hs, &mut isolate);
     // SAFETY: `HandleScope<'i, C>`'s C parameter exists only as PhantomData,
     // so HandleScope<'i, ()> and HandleScope<'i, Context> share a layout, and
@@ -188,11 +193,17 @@ unsafe extern "C" fn dump_spin_stack(
     // entering no context at all rules that interplay out.
     let scope: &v8::PinScope<'_, '_> = unsafe { std::mem::transmute(&*hs) };
     let Some(trace) = v8::StackTrace::current_stack_trace(scope, 24) else {
-        eprintln!("[watchdog-stack] {landed_ms} no stack available");
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!("[watchdog-stack] {landed_ms} no stack available\n"),
+        );
         return;
     };
     let count = trace.get_frame_count().min(24);
-    eprintln!("[watchdog-stack] {landed_ms} {count} frames (top first):");
+    let _ = std::io::Write::write_fmt(
+        &mut std::io::stderr(),
+        format_args!("[watchdog-stack] {landed_ms} {count} frames (top first):\n"),
+    );
     for i in 0..count {
         let Some(frame) = trace.get_frame(scope, i) else {
             continue;
@@ -228,10 +239,13 @@ unsafe extern "C" fn dump_spin_stack(
         } else {
             format!(" id={}", frame.get_script_id())
         };
-        eprintln!(
-            "[watchdog-stack]   #{i} {fn_name} @ {script}:{}:{}{source_tag}",
-            frame.get_line_number(),
-            frame.get_column()
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!(
+                "[watchdog-stack]   #{i} {fn_name} @ {script}:{}:{}{source_tag}\n",
+                frame.get_line_number(),
+                frame.get_column()
+            ),
         );
     }
 }
@@ -552,11 +566,14 @@ fn run_fired_watchdog(
         let since = now - fired_at;
         if !warned && since >= std::time::Duration::from_secs(3) {
             warned = true;
-            eprintln!(
-                "[watchdog] terminate fired (and re-issued) but the isolate has not \
-                 resurfaced within 3s — a long Rust op, or the optimized-loop \
-                 termination hole (rusty_v8 #2088 shape); zombie verdict at {}s",
-                ZOMBIE_VERDICT_AFTER.as_secs()
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr(),
+                format_args!(
+                    "[watchdog] terminate fired (and re-issued) but the isolate has not \
+                     resurfaced within 3s — a long Rust op, or the optimized-loop \
+                     termination hole (rusty_v8 #2088 shape); zombie verdict at {}s\n",
+                    ZOMBIE_VERDICT_AFTER.as_secs()
+                ),
             );
         }
         if since >= ZOMBIE_VERDICT_AFTER {
@@ -564,11 +581,14 @@ fn run_fired_watchdog(
         }
         wait_resurface(std::time::Duration::from_millis(100));
     }
-    eprintln!(
-        "[watchdog] isolate never resurfaced within {}s of the fire — marking the \
-         thread a zombie so its waiters fail instead of hanging (the verdict lifts \
-         if it ever resurfaces)",
-        ZOMBIE_VERDICT_AFTER.as_secs()
+    let _ = std::io::Write::write_fmt(
+        &mut std::io::stderr(),
+        format_args!(
+            "[watchdog] isolate never resurfaced within {}s of the fire — marking the \
+             thread a zombie so its waiters fail instead of hanging (the verdict lifts \
+             if it ever resurfaces)\n",
+            ZOMBIE_VERDICT_AFTER.as_secs()
+        ),
     );
     // An owner resurfacing right after this is fine: its
     // cancel_and_join clears the mark only after joining us.
@@ -847,13 +867,16 @@ impl WatchdogToken {
                 let (signalled, joined) = bounded_cancel_and_join(&pair, join, deadline);
                 let is_wedged = !signalled || !joined;
                 if is_wedged {
-                    eprintln!(
-                        "[watchdog] #332 wedge: the watchdog did not finish its cancel \
-                         ceremony within {}ms (signalled={signalled}, joined={joined} — \
-                         stuck inside terminate_execution or in thread exit) — leaking the \
-                         thread; this realm's isolate teardown will be skipped (the same \
-                         rusty_v8 handle mutex is wedged)",
-                        WATCHDOG_CANCEL_GRACE.as_millis()
+                    let _ = std::io::Write::write_fmt(
+                        &mut std::io::stderr(),
+                        format_args!(
+                            "[watchdog] #332 wedge: the watchdog did not finish its cancel \
+                             ceremony within {}ms (signalled={signalled}, joined={joined} — \
+                             stuck inside terminate_execution or in thread exit) — leaking the \
+                             thread; this realm's isolate teardown will be skipped (the same \
+                             rusty_v8 handle mutex is wedged)\n",
+                            WATCHDOG_CANCEL_GRACE.as_millis()
+                        ),
                     );
                 }
                 is_wedged
@@ -876,7 +899,10 @@ impl WatchdogToken {
             // this only matters for the next command — which must not be
             // refused against a thread that is serving.
             if zombies().remove(&self.owner) {
-                eprintln!("[watchdog] zombie verdict lifted: the isolate resurfaced late");
+                let _ = std::io::Write::write_all(
+                    &mut std::io::stderr(),
+                    b"[watchdog] zombie verdict lifted: the isolate resurfaced late\n",
+                );
             }
         }
         if let Some(stop) = self.sampler_stop.take() {

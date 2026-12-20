@@ -6618,3 +6618,232 @@ async fn passive_read_commands_do_not_wake_backgrounded_session() {
 
     assert!(mgr.close_and_wait(&sid).await);
 }
+
+#[tokio::test]
+async fn account_sessions_isolate_local_storage_by_account_partition() {
+    let _net = crate::server::test_util::net_env_guard();
+    let (port, _hits) = crate::server::test_util::recording_server(&[(
+        "GET /shop",
+        "<!doctype html><html><body>acct-iso</body></html>",
+    )]);
+    let url = format!("http://127.0.0.1:{port}/shop");
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let alice = format!("w1_alice_{}", &suffix[..8]);
+    let bob = format!("w1_bob_{}", &suffix[..8]);
+
+    let mut mgr = SessionManager::new();
+    let sid_a1 = mgr.create(
+        Some(&url),
+        false,
+        vec![],
+        None,
+        None,
+        None,
+        false,
+        false,
+        Some(("rest".to_string(), alice.clone())),
+    );
+    let sid_b1 = mgr.create(
+        Some(&url),
+        false,
+        vec![],
+        None,
+        None,
+        None,
+        false,
+        false,
+        Some(("rest".to_string(), bob.clone())),
+    );
+
+    mgr.send(&sid_a1, |reply| SessionCommand::Eval {
+        script: "localStorage.setItem('shop_tok', 'alice_secret'); true".to_string(),
+        timeout_ms: None,
+        reply,
+    })
+    .await
+    .unwrap();
+    mgr.send(&sid_b1, |reply| SessionCommand::Eval {
+        script: "localStorage.setItem('shop_tok', 'bob_secret'); true".to_string(),
+        timeout_ms: None,
+        reply,
+    })
+    .await
+    .unwrap();
+
+    let a_val = mgr
+        .send(&sid_a1, |reply| SessionCommand::Eval {
+            script: "localStorage.getItem('shop_tok')".to_string(),
+            timeout_ms: None,
+            reply,
+        })
+        .await
+        .unwrap();
+    let b_val = mgr
+        .send(&sid_b1, |reply| SessionCommand::Eval {
+            script: "localStorage.getItem('shop_tok')".to_string(),
+            timeout_ms: None,
+            reply,
+        })
+        .await
+        .unwrap();
+    assert_eq!(a_val, serde_json::json!("alice_secret"));
+    assert_eq!(b_val, serde_json::json!("bob_secret"));
+
+    // Second tab on alice shares alice's storage partition ("two tabs, one profile").
+    let sid_a2 = mgr.create(
+        Some(&url),
+        false,
+        vec![],
+        None,
+        None,
+        None,
+        false,
+        false,
+        Some(("rest".to_string(), alice.clone())),
+    );
+    let a2_val = mgr
+        .send(&sid_a2, |reply| SessionCommand::Eval {
+            script: "localStorage.getItem('shop_tok')".to_string(),
+            timeout_ms: None,
+            reply,
+        })
+        .await
+        .unwrap();
+    assert_eq!(a2_val, serde_json::json!("alice_secret"));
+
+    assert!(mgr.close_and_wait(&sid_a1).await);
+    assert!(mgr.close_and_wait(&sid_a2).await);
+    assert!(mgr.close_and_wait(&sid_b1).await);
+
+    // Deleting alice clears its partitioned storage without touching bob.
+    let _ = crate::account::delete("rest", &alice);
+    let sid_a3 = mgr.create(
+        Some(&url),
+        false,
+        vec![],
+        None,
+        None,
+        None,
+        false,
+        false,
+        Some(("rest".to_string(), alice.clone())),
+    );
+    let a3_val = mgr
+        .send(&sid_a3, |reply| SessionCommand::Eval {
+            script: "localStorage.getItem('shop_tok')".to_string(),
+            timeout_ms: None,
+            reply,
+        })
+        .await
+        .unwrap();
+    assert_eq!(a3_val, serde_json::Value::Null);
+    assert!(mgr.close_and_wait(&sid_a3).await);
+    let _ = crate::account::delete("rest", &bob);
+}
+
+#[tokio::test]
+async fn clone_session_unlocked_does_not_hold_sessions_mutex_across_await() {
+    let sid = {
+        let mut mgr = SESSIONS.lock().await;
+        mgr.create(
+            Some("about:blank"),
+            false,
+            vec![],
+            None,
+            None,
+            None,
+            true,
+            false,
+            None,
+        )
+    };
+    let _ = send_command(&sid, |reply| SessionCommand::Eval {
+        script: "'warm'".to_string(),
+        timeout_ms: None,
+        reply,
+    })
+    .await
+    .unwrap();
+
+    let sid_spin = sid.clone();
+    let spin_task = tokio::spawn(async move {
+        let _ = send_command(&sid_spin, |reply| SessionCommand::Eval {
+            script: "const end = Date.now() + 400; while (Date.now() < end) {} 'spun'".to_string(),
+            timeout_ms: Some(5_000),
+            reply,
+        })
+        .await;
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let sid_clone = sid.clone();
+    let clone_task = tokio::spawn(async move { clone_session_unlocked(&sid_clone).await });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // SESSIONS mutex must stay immediately acquirable while clone awaits LoginSnapshot.
+    let t0 = Instant::now();
+    let guard = tokio::time::timeout(Duration::from_millis(200), SESSIONS.lock())
+        .await
+        .expect("clone_session_unlocked must not hold SESSIONS mutex across .await");
+    let wait_ms = t0.elapsed().as_millis();
+    drop(guard);
+    assert!(wait_ms < 200, "SESSIONS lock blocked for {wait_ms}ms");
+
+    let _ = spin_task.await;
+    let cloned = clone_task.await.unwrap().expect("clone must succeed");
+    let cloned_id = cloned["session_id"].as_str().unwrap().to_string();
+    assert!(close_session_and_wait(&cloned_id).await);
+    assert!(close_session_and_wait(&sid).await);
+}
+
+#[tokio::test]
+async fn eviction_vs_explicit_close_sets_drop_snapshot_flag_accurately() {
+    let shared: SharedSnapshots = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let mut mgr = manager_on(shared.clone());
+
+    let sid_evict = mgr.create(
+        Some("about:blank"),
+        false,
+        vec![],
+        None,
+        None,
+        None,
+        false,
+        /* persistent */ true,
+        None,
+    );
+    let evict_flag = mgr
+        .sessions
+        .get(&sid_evict)
+        .unwrap()
+        .drop_snapshot_on_close
+        .clone();
+    mgr.close_inner(&sid_evict, false);
+    assert!(
+        !evict_flag.load(Ordering::Acquire),
+        "persistent eviction must leave drop_snapshot_on_close=false"
+    );
+
+    let sid_close = mgr.create(
+        Some("about:blank"),
+        false,
+        vec![],
+        None,
+        None,
+        None,
+        false,
+        /* persistent */ true,
+        None,
+    );
+    let close_flag = mgr
+        .sessions
+        .get(&sid_close)
+        .unwrap()
+        .drop_snapshot_on_close
+        .clone();
+    assert!(mgr.close_and_wait(&sid_close).await);
+    assert!(
+        close_flag.load(Ordering::Acquire),
+        "explicit close must set drop_snapshot_on_close=true"
+    );
+}

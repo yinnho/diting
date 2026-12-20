@@ -673,7 +673,10 @@ fn compute_typed(ty: &str, v: &str, fonts: &FontCtx) -> Option<String> {
 
 fn eval_contrast_color(v: &str) -> Option<Color> {
     let t = v.trim();
-    if t.len() < 16 || !t[..15].eq_ignore_ascii_case("contrast-color(") || !t.ends_with(')') {
+    if t.len() < 16
+        || !t.as_bytes()[..15].eq_ignore_ascii_case(b"contrast-color(")
+        || !t.ends_with(')')
+    {
         return None;
     }
     let inner = t[15..t.len() - 1].trim();

@@ -508,7 +508,7 @@ fn eval_ident_args(raw: &str, fonts: &super::FontCtx) -> Option<String> {
         } else if let Ok(iv) = tok.parse::<i64>() {
             out.push_str(&iv.to_string());
         } else if tok.contains('(') && tok.ends_with(')') {
-            let expr = if tok.len() >= 6 && tok[..5].eq_ignore_ascii_case("calc(") {
+            let expr = if tok.len() >= 6 && tok.as_bytes()[..5].eq_ignore_ascii_case(b"calc(") {
                 &tok[5..tok.len() - 1]
             } else {
                 tok

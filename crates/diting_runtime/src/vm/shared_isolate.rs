@@ -495,10 +495,13 @@ impl Drop for SharedIsolate {
             .map(|v| v != "0" && !v.is_empty())
             .unwrap_or(false)
         {
-            eprintln!(
-                "isolate dropped key={:x} registry_len={}",
-                self.fg_key,
-                crate::foreground::registry_len()
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr(),
+                format_args!(
+                    "isolate dropped key={:x} registry_len={}\n",
+                    self.fg_key,
+                    crate::foreground::registry_len()
+                ),
             );
         }
     }

@@ -7306,3 +7306,52 @@ async fn markdown_shadow_dom_slot_same_origin_iframe_live_forms_and_inert_filter
         "visibility:visible descendant must be preserved: {md}"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn cross_origin_navigation_resets_response_body_bytes_counter() {
+    let _guard = net_test_guard();
+    let big_body = format!("<html><body><p>{}</p></body></html>", "A".repeat(450_000));
+
+    async fn serve_once(body: String) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        port
+    }
+
+    let mut page = test_page();
+    let mut ports = Vec::new();
+    for _ in 0..6 {
+        ports.push(serve_once(big_body.clone()).await);
+    }
+
+    // 6 × ~450 KiB = ~2.7 MiB across distinct origins (> 2 MiB MAX_RESPONSE_BODY_BYTES).
+    // Because each cross-origin navigation must reset `response_body_bytes = 0`,
+    // the 6th origin's document body must still be captured instead of silently dropped.
+    for (idx, port) in ports.into_iter().enumerate() {
+        let url = format!("http://127.0.0.1:{port}/page{idx}");
+        page.navigate(&url).await.unwrap();
+        assert!(
+            page.response_body_bytes <= 500_000,
+            "nav #{idx}: response_body_bytes leaked across cross-origin nav: {}",
+            page.response_body_bytes
+        );
+        assert_eq!(
+            page.response_bodies.len(),
+            1,
+            "nav #{idx}: document response body should be captured after cross-origin reset"
+        );
+    }
+}

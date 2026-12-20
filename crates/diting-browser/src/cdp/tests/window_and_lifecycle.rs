@@ -924,3 +924,47 @@ async fn fetch_interception_and_network_extra_headers_playwright_route_pattern()
     };
     assert_eq!(fail_reply["result"]["result"]["value"], json!("aborted"));
 }
+
+#[tokio::test]
+async fn disconnect_disposes_owned_browser_contexts_past_64_limit() {
+    let (mut probe, addr) = connect(axum::Router::new()).await;
+    let ws_url = format!(
+        "ws://{addr}/devtools/browser/{}",
+        super::super::browser_id()
+    );
+
+    // Create and abandon > MAX_BROWSER_CONTEXTS (64) contexts across sequential
+    // clients without calling Target.disposeBrowserContext. Every disconnect
+    // must dispose the client's owned contexts so the 65th+ client succeeds.
+    for i in 0..70u32 {
+        let mut client = open_socket(&ws_url).await;
+        let res = client
+            .run("Target.createBrowserContext", json!({}), None)
+            .await;
+        let ctx_id = res["browserContextId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("iteration {i} failed to allocate context: {res}"));
+        assert!(!ctx_id.is_empty());
+        drop(client);
+    }
+
+    // Confirm all 70 abandoned contexts are reclaimed promptly.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let list = probe
+            .run("Target.getBrowserContexts", json!({}), None)
+            .await;
+        let ids = list["browserContextIds"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if ids.is_empty() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "leaked browser contexts after client disconnects: {ids:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}

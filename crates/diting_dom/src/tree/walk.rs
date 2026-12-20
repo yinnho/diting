@@ -20,9 +20,12 @@ impl DomTree {
             // chain is at most nodes.len() long. Exceeding it means
             // next_sibling forms a cycle; stop rather than loop forever.
             if result.len() > inner.nodes.len() {
-                eprintln!(
-                    "diting: children() cap hit at node {} - cycle",
-                    node_id.index()
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stderr(),
+                    format_args!(
+                        "diting: children() cap hit at node {} - cycle\n",
+                        node_id.index()
+                    ),
                 );
                 break;
             }
@@ -177,9 +180,12 @@ impl DomTree {
         while let Some(child_id) = first {
             children_to_push.push(child_id);
             if children_to_push.len() > inner.nodes.len() {
-                eprintln!(
-                    "diting: sibling-chain cap hit at node {} - cycle",
-                    node_id.index()
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stderr(),
+                    format_args!(
+                        "diting: sibling-chain cap hit at node {} - cycle\n",
+                        node_id.index()
+                    ),
                 );
                 break;
             }
@@ -201,10 +207,13 @@ impl DomTree {
             // than grow the stack and result forever and wedge the engine. On a
             // valid tree this bound is never reached, so the hot path is unchanged.
             if result.len() > inner.nodes.len() {
-                eprintln!(
-                    "diting: descendants() cap hit at node {} ({} nodes) - tree has a cycle",
-                    node_id.index(),
-                    inner.nodes.len()
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stderr(),
+                    format_args!(
+                        "diting: descendants() cap hit at node {} ({} nodes) - tree has a cycle\n",
+                        node_id.index(),
+                        inner.nodes.len()
+                    ),
                 );
                 break;
             }
@@ -218,9 +227,12 @@ impl DomTree {
             while let Some(child_id) = child {
                 children_to_push.push(child_id);
                 if children_to_push.len() > inner.nodes.len() {
-                    eprintln!(
-                        "diting: sibling-chain cap hit at node {} - cycle",
-                        current.index()
+                    let _ = std::io::Write::write_fmt(
+                        &mut std::io::stderr(),
+                        format_args!(
+                            "diting: sibling-chain cap hit at node {} - cycle\n",
+                            current.index()
+                        ),
                     );
                     break;
                 }
@@ -282,9 +294,12 @@ impl DomTree {
             // long. Exceeding it means parent forms a cycle; stop rather
             // than loop forever.
             if result.len() > inner.nodes.len() {
-                eprintln!(
-                    "diting: ancestors() cap hit at node {} - cycle",
-                    node_id.index()
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stderr(),
+                    format_args!(
+                        "diting: ancestors() cap hit at node {} - cycle\n",
+                        node_id.index()
+                    ),
                 );
                 break;
             }

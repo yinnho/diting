@@ -376,10 +376,11 @@ pub(crate) fn parse_atom_for_type(
             ok.then(|| AnimVal::Discrete(v.to_string()))
         }
         "url" => {
-            (v.len() >= 5 && v[..4].eq_ignore_ascii_case("url(") && v.ends_with(')')).then(|| {
-                let inner = v[4..v.len() - 1].trim().trim_matches(['"', '\'']);
-                AnimVal::Discrete(format!("url(\"{inner}\")"))
-            })
+            (v.len() >= 5 && v.as_bytes()[..4].eq_ignore_ascii_case(b"url(") && v.ends_with(')'))
+                .then(|| {
+                    let inner = v[4..v.len() - 1].trim().trim_matches(['"', '\'']);
+                    AnimVal::Discrete(format!("url(\"{inner}\")"))
+                })
         }
         "image" => {
             let l = v.to_ascii_lowercase();

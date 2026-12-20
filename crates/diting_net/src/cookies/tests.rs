@@ -1648,3 +1648,34 @@ fn large_multi_domain_cookie_seed_avoids_quadratic_eviction() {
     );
     assert_eq!(jar.get_all_cookies().len(), 2200);
 }
+
+#[test]
+fn concurrent_save_to_file_serializes_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cookie-store.json");
+    let jar = std::sync::Arc::new(CookieJar::new());
+    let u = Url::parse("https://concurrent.example/").unwrap();
+    jar.set_cookie("seed=1; Path=/; Secure", &u);
+
+    let mut handles = Vec::new();
+    for tid in 0..8usize {
+        let jar = jar.clone();
+        let path = path.clone();
+        handles.push(std::thread::spawn(move || {
+            let u = Url::parse("https://concurrent.example/").unwrap();
+            for i in 0..15usize {
+                jar.set_cookie(&format!("k_{tid}_{i}=v{i}; Path=/; Secure"), &u);
+                jar.save_to_file(&path)
+                    .expect("concurrent save_to_file must never fail");
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let reloaded = CookieJar::new();
+    let n = reloaded
+        .load_from_file(&path)
+        .expect("saved cookie store must be valid JSON");
+    assert!(n >= 1, "expected saved cookies, got {n}");
+}

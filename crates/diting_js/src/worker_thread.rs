@@ -44,6 +44,7 @@ use crate::runtime::{
     SerializedDropRuntime, StaleTerminationFlag, ISOLATE_CONSTRUCT_LOCK,
 };
 use crate::worker_fetch::{build_sync_import_fetcher, resolve_top_level_worker_script};
+use crate::worker_telemetry::{WorkerTelemetryInner, WorkerTelemetrySink};
 
 // WPT `hr-time/clamped-time-origin.html` spawns 99 sequential Dedicated Workers
 // without terminating them; 128 per page / 256 globally keeps WPT green while
@@ -51,12 +52,15 @@ use crate::worker_fetch::{build_sync_import_fetcher, resolve_top_level_worker_sc
 const MAX_LIVE_WORKERS_PER_PAGE: usize = 128;
 const MAX_GLOBAL_LIVE_WORKERS: usize = 256;
 const MAX_WORKER_NESTING_DEPTH: u32 = 8;
-const WORKER_THREAD_STACK_BYTES: usize = 2 * 1024 * 1024;
-const MAX_WORKER_CONSOLE_CALLS: usize = 2048;
-const MAX_WORKER_NETWORK_EVENTS: usize = 4096;
-const MAX_WORKER_RESPONSE_BODIES: usize = 128;
-const MAX_WORKER_RESPONSE_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HARVESTED_PROFILES: usize = 128;
+
+/// OS stack size for Dedicated Web Worker threads: MUST match the process-wide
+/// `DITING_JS_STACK_MB` ceiling configured for V8 `--stack-size` (2 MiB lower),
+/// because V8 15.2's `Isolate::Init` resets `StackGuard` from `v8_flags.stack_size`.
+/// Demand-paged on 64-bit OSes so untouched pages cost zero physical RSS.
+fn worker_thread_stack_bytes() -> usize {
+    diting_env::env_knobs::js_stack_mb() * 1024 * 1024
+}
 
 static GLOBAL_LIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static WORKER_NET_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -243,130 +247,6 @@ pub async fn stop_and_harvest_worker_cpu_profiles() -> Vec<String> {
         .lock()
         .map(|mut h| std::mem::take(&mut *h))
         .unwrap_or_default()
-}
-
-#[derive(Default)]
-pub(crate) struct WorkerTelemetrySink {
-    pub network_epoch: AtomicU64,
-}
-
-impl WorkerTelemetrySink {
-    fn ingest_from_state(
-        &self,
-        wid: &str,
-        inner: &Mutex<WorkerTelemetryInner>,
-        state: &mut JsState,
-    ) {
-        let has_console = !state.pending_console_calls.is_empty();
-        let has_events = !state.js_network_events.is_empty();
-        let has_bodies = !state.network_response_bodies.is_empty();
-        if !has_console && !has_events && !has_bodies {
-            return;
-        }
-        if has_events {
-            self.network_epoch
-                .fetch_add(state.js_network_events.len() as u64, Ordering::Relaxed);
-        }
-        let Ok(mut g) = inner.lock() else {
-            return;
-        };
-        if has_console {
-            for (level, msg, _url) in state.pending_console_calls.drain(..) {
-                if msg.starts_with('\0') {
-                    if msg.starts_with("\0__diting_cdp_ev__:") {
-                        g.push_console_call(level, msg, String::new());
-                    }
-                } else {
-                    let ev = serde_json::json!({
-                        "method": "__diting_worker_console",
-                        "params": {
-                            "wid": wid,
-                            "level": level,
-                            "text": msg,
-                        }
-                    });
-                    g.push_console_call(
-                        "debug".to_string(),
-                        format!("\0__diting_cdp_ev__:{ev}"),
-                        String::new(),
-                    );
-                }
-            }
-        }
-        if has_events {
-            for ev in state.js_network_events.drain(..) {
-                g.push_network_event(ev);
-            }
-        }
-        if has_bodies {
-            for (k, v) in state.network_response_bodies.drain() {
-                g.insert_response_body(k, v.into_stored());
-            }
-            state.network_response_body_order.clear();
-            state.network_response_body_bytes = 0;
-        }
-    }
-
-    fn push_cdp_worker_destroyed(&self, inner: &Mutex<WorkerTelemetryInner>, wid: &str) {
-        if let Ok(mut g) = inner.lock() {
-            let msg = format!(
-                "\0__diting_cdp_ev__:{{\"method\":\"__diting_worker_destroyed\",\"params\":{{\"wid\":{}}}}}",
-                serde_json::to_string(wid).unwrap_or_else(|_| "\"\"".to_string())
-            );
-            g.push_console_call("debug".to_string(), msg, String::new());
-        }
-    }
-}
-
-#[derive(Default)]
-struct WorkerTelemetryInner {
-    console_calls: Vec<(String, String, String)>,
-    network_events: Vec<JsNetworkEvent>,
-    response_bodies: HashMap<String, StoredNetworkResponseBody>,
-    response_body_order: VecDeque<String>,
-    response_body_bytes: usize,
-}
-
-impl WorkerTelemetryInner {
-    fn push_console_call(&mut self, level: String, msg: String, url: String) {
-        if self.console_calls.len() >= MAX_WORKER_CONSOLE_CALLS {
-            let drop_n = self.console_calls.len() - MAX_WORKER_CONSOLE_CALLS + 1;
-            self.console_calls.drain(..drop_n);
-        }
-        self.console_calls.push((level, msg, url));
-    }
-
-    fn push_network_event(&mut self, ev: JsNetworkEvent) {
-        if self.network_events.len() >= MAX_WORKER_NETWORK_EVENTS {
-            let drop_n = self.network_events.len() - MAX_WORKER_NETWORK_EVENTS + 1;
-            self.network_events.drain(..drop_n);
-        }
-        self.network_events.push(ev);
-    }
-
-    fn insert_response_body(&mut self, k: String, v: StoredNetworkResponseBody) {
-        let sz = v.body.len();
-        if sz > MAX_WORKER_RESPONSE_BODY_BYTES {
-            return;
-        }
-        if let Some(prev) = self.response_bodies.insert(k.clone(), v) {
-            self.response_body_bytes = self.response_body_bytes.saturating_sub(prev.body.len());
-        } else {
-            self.response_body_order.push_back(k);
-        }
-        self.response_body_bytes = self.response_body_bytes.saturating_add(sz);
-        while self.response_body_order.len() > MAX_WORKER_RESPONSE_BODIES
-            || (self.response_body_bytes > MAX_WORKER_RESPONSE_BODY_BYTES
-                && self.response_body_order.len() > 1)
-        {
-            if let Some(old) = self.response_body_order.pop_front() {
-                if let Some(rem) = self.response_bodies.remove(&old) {
-                    self.response_body_bytes =
-                        self.response_body_bytes.saturating_sub(rem.body.len());
-                }
-            }
-        }
-    }
 }
 
 struct ManagedWorkerEntry {
@@ -785,7 +665,7 @@ impl WorkerHost for JsWorkerSupervisorHandle {
         let thread_name = format!("diting-worker-{wid}");
         let join = match std::thread::Builder::new()
             .name(thread_name)
-            .stack_size(WORKER_THREAD_STACK_BYTES)
+            .stack_size(worker_thread_stack_bytes())
             .spawn(move || {
                 let _global_slot = global_slot;
                 run_dedicated_worker_thread(
@@ -909,483 +789,495 @@ fn run_dedicated_worker_thread(
     let local_net_seq = Arc::new(AtomicU64::new(1));
 
     let local_set = tokio::task::LocalSet::new();
-    local_set.block_on(&rt, async move {
-        let env = sup.snapshot_env();
-        let top_script_opt = tokio::select! {
-            res = resolve_top_level_worker_script(
-                &sup,
-                &env,
-                &spec,
-                worker_seq_base,
-                &local_net_seq,
-            ) => Some(res),
-            _ = async {
-                loop {
-                    if ctrl.terminated.load(Ordering::SeqCst) {
-                        break;
+    local_set.block_on(
+        &rt,
+        Box::pin(async move {
+            let env = sup.snapshot_env();
+            let top_script_opt = tokio::select! {
+                res = resolve_top_level_worker_script(
+                    &sup,
+                    &env,
+                    &spec,
+                    worker_seq_base,
+                    &local_net_seq,
+                ) => Some(res),
+                _ = async {
+                    loop {
+                        if ctrl.terminated.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        worker_notify.notified().await;
                     }
-                    worker_notify.notified().await;
-                }
-            } => None,
-        };
-        let Some(top_script_res) = top_script_opt else {
-            ctrl.worker_busy.store(false, Ordering::SeqCst);
-            sup.parent_notify.notify_one();
-            return;
-        };
-        let top_script = match top_script_res {
-            Ok(s) => s,
-            Err(_) => {
-                if !ctrl.terminated.load(Ordering::SeqCst) && send_bootstrap_error(&ctrl, &evt_tx) {
-                    if let Some(ref w) = spec.parent_waker {
-                        w();
-                    }
-                }
+                } => None,
+            };
+            let Some(top_script_res) = top_script_opt else {
                 ctrl.worker_busy.store(false, Ordering::SeqCst);
                 sup.parent_notify.notify_one();
                 return;
-            }
-        };
-
-        if ctrl.terminated.load(Ordering::SeqCst) {
-            ctrl.worker_busy.store(false, Ordering::SeqCst);
-            sup.parent_notify.notify_one();
-            return;
-        }
-
-        let mut vm = {
-            let _guard = ISOLATE_CONSTRUCT_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            v8_flags_before_first_isolate();
-            diting_runtime::snapshot::ensure_script_consts(
-                crate::snapshot_sources::SNAPSHOT_SRC_ASCII,
-            );
-            diting_webidl::init_runtime();
-            diting_webidl::webidl::register_font_metrics_host(
-                diting_webidl::webidl::FontMetricsHost {
-                    measure: crate::font_metrics::measure_text_host,
-                },
-            );
-            match Vm::from_snapshot(snapshot_bytes()) {
-                Ok(v) => v,
+            };
+            let top_script = match top_script_res {
+                Ok(s) => s,
                 Err(_) => {
-                    send_bootstrap_error(&ctrl, &evt_tx);
+                    if !ctrl.terminated.load(Ordering::SeqCst)
+                        && send_bootstrap_error(&ctrl, &evt_tx)
+                    {
+                        if let Some(ref w) = spec.parent_waker {
+                            w();
+                        }
+                    }
                     ctrl.worker_busy.store(false, Ordering::SeqCst);
                     sup.parent_notify.notify_one();
                     return;
                 }
+            };
+
+            if ctrl.terminated.load(Ordering::SeqCst) {
+                ctrl.worker_busy.store(false, Ordering::SeqCst);
+                sup.parent_notify.notify_one();
+                return;
             }
-        };
 
-        let (isolate_handle, active_js, cdp_terminated) = vm.isolate_interrupt_state();
-        if let Ok(mut g) = isolate_slot.lock() {
-            *g = Some(isolate_handle.clone());
-        }
-        if ctrl.terminated.load(Ordering::SeqCst) {
-            let _drop_guard = SerializedDropRuntime::new(vm);
-            ctrl.worker_busy.store(false, Ordering::SeqCst);
-            sup.parent_notify.notify_one();
-            return;
-        }
+            let mut vm = {
+                let _guard = ISOLATE_CONSTRUCT_LOCK
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                v8_flags_before_first_isolate();
+                diting_runtime::snapshot::ensure_script_consts(
+                    crate::snapshot_sources::SNAPSHOT_SRC_ASCII,
+                );
+                diting_webidl::init_runtime();
+                diting_webidl::webidl::register_font_metrics_host(
+                    diting_webidl::webidl::FontMetricsHost {
+                        measure: crate::font_metrics::measure_text_host,
+                    },
+                );
+                match Vm::from_snapshot(snapshot_bytes()) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        send_bootstrap_error(&ctrl, &evt_tx);
+                        ctrl.worker_busy.store(false, Ordering::SeqCst);
+                        sup.parent_notify.notify_one();
+                        return;
+                    }
+                }
+            };
 
-        let mut js_state = JsState::new();
-        js_state.document.set_url(&top_script.effective_url);
-        js_state.cookie_jar = env.cookie_jar.clone();
-        js_state.http_client = env
-            .http_client
-            .as_ref()
-            .map(|hc| Arc::new(hc.clone_fresh_pool()));
-        js_state.callbacks = env.callbacks.clone();
-        js_state.blocked_urls = env.blocked_urls.clone();
-        js_state.storage_partition = env.storage_partition.clone();
-        js_state.cache_disabled.set(env.cache_disabled);
-        js_state
-            .bypass_service_worker
-            .set(env.bypass_service_worker);
-        js_state.intercept_tx = env.intercept_tx.clone();
-        js_state.intercept_enabled = env.intercept_enabled;
-        js_state.network_response_body_counter = worker_seq_base + 10_000_000;
-        let state_rc = Rc::new(RefCell::new(js_state));
+            let (isolate_handle, active_js, cdp_terminated) = vm.isolate_interrupt_state();
+            if let Ok(mut g) = isolate_slot.lock() {
+                *g = Some(isolate_handle.clone());
+            }
+            if ctrl.terminated.load(Ordering::SeqCst) {
+                let _drop_guard = SerializedDropRuntime::new(vm);
+                ctrl.worker_busy.store(false, Ordering::SeqCst);
+                sup.parent_notify.notify_one();
+                return;
+            }
 
-        let module_loader = Rc::new(DitingModuleLoader::with_proxy_and_import_map(
-            &top_script.effective_url,
-            env.proxy_url.clone(),
-            state_rc.borrow().import_map.clone(),
-            sup.origin_ctx.blobs.clone(),
-        ));
-        let worker_blob_part = if top_script
-            .effective_url
-            .to_ascii_lowercase()
-            .starts_with("data:")
-        {
-            format!("opaque:worker:{}", spec.wid)
-        } else {
-            spec.partition_key.clone()
-        };
-        module_loader.set_blob_partition_key(worker_blob_part);
-        module_loader.set_blocked_urls(env.blocked_urls.clone());
-        module_loader.set_csp_ref(state_rc.borrow().csp.clone());
-        module_loader.set_script_ctx_ref(state_rc.borrow().script_ctx.clone());
-        if let Some(ref hc) = state_rc.borrow().http_client {
-            module_loader.set_http_client(hc.clone());
-        }
+            let mut js_state = JsState::new();
+            js_state.document.set_url(&top_script.effective_url);
+            js_state.cookie_jar = env.cookie_jar.clone();
+            js_state.http_client = env
+                .http_client
+                .as_ref()
+                .map(|hc| Arc::new(hc.clone_fresh_pool()));
+            js_state.callbacks = env.callbacks.clone();
+            js_state.blocked_urls = env.blocked_urls.clone();
+            js_state.storage_partition = env.storage_partition.clone();
+            js_state.cache_disabled.set(env.cache_disabled);
+            js_state
+                .bypass_service_worker
+                .set(env.bypass_service_worker);
+            js_state.intercept_tx = env.intercept_tx.clone();
+            js_state.intercept_enabled = env.intercept_enabled;
+            js_state.network_response_body_counter = worker_seq_base + 10_000_000;
+            let state_rc = Rc::new(RefCell::new(js_state));
 
-        let op_state = vm.install_ops_under(our_decls(), &["_OPS"]);
-        {
-            let mut ost = op_state.borrow_mut();
-            ost.put(state_rc.clone());
-            ost.put(FetchSettlements::default());
-            ost.put(StaleTerminationFlag(stale_term.clone()));
-            ost.put(isolate_handle.clone());
+            let module_loader = Rc::new(DitingModuleLoader::with_proxy_and_import_map(
+                &top_script.effective_url,
+                env.proxy_url.clone(),
+                state_rc.borrow().import_map.clone(),
+                sup.origin_ctx.blobs.clone(),
+            ));
+            let worker_blob_part = if top_script
+                .effective_url
+                .to_ascii_lowercase()
+                .starts_with("data:")
+            {
+                format!("opaque:worker:{}", spec.wid)
+            } else {
+                spec.partition_key.clone()
+            };
+            module_loader.set_blob_partition_key(worker_blob_part);
+            module_loader.set_blocked_urls(env.blocked_urls.clone());
+            module_loader.set_csp_ref(state_rc.borrow().csp.clone());
+            module_loader.set_script_ctx_ref(state_rc.borrow().script_ctx.clone());
+            if let Some(ref hc) = state_rc.borrow().http_client {
+                module_loader.set_http_client(hc.clone());
+            }
 
-            let realm_bridge = RealmBridgeState::new(sup.origin_ctx.clone());
-            let wn = worker_notify.clone();
-            realm_bridge.set_waker(Arc::new(move || wn.notify_one()));
-            ost.put(realm_bridge);
+            let op_state = vm.install_ops_under(our_decls(), &["_OPS"]);
+            {
+                let mut ost = op_state.borrow_mut();
+                ost.put(state_rc.clone());
+                ost.put(FetchSettlements::default());
+                ost.put(StaleTerminationFlag(stale_term.clone()));
+                ost.put(isolate_handle.clone());
 
-            let host_slot: WorkerHostSlot = sup.clone();
-            ost.put(host_slot);
-        }
-        diting_webidl::set_dom_core(&mut vm, Rc::clone(&state_rc.borrow().dom_core));
-        diting_webidl::set_realm_shared(&mut vm, state_rc.borrow().realm_shared_handles());
-        vm.install_modules(module_loader);
+                let realm_bridge = RealmBridgeState::new(sup.origin_ctx.clone());
+                let wn = worker_notify.clone();
+                realm_bridge.set_waker(Arc::new(move || wn.notify_one()));
+                ost.put(realm_bridge);
 
-        vm.with_scope(|scope| {
-            let g = scope.get_current_context().global(scope);
-            diting_webidl::webidl::run_diting_init(scope, g, false);
-        });
+                let host_slot: WorkerHostSlot = sup.clone();
+                ost.put(host_slot);
+            }
+            diting_webidl::set_dom_core(&mut vm, Rc::clone(&state_rc.borrow().dom_core));
+            diting_webidl::set_realm_shared(&mut vm, state_rc.borrow().realm_shared_handles());
+            vm.install_modules(module_loader);
 
-        if !spec.parent_is_secure_context {
             vm.with_scope(|scope| {
                 let g = scope.get_current_context().global(scope);
-                let del = |s: &mut v8::PinScope<'_, '_>, obj: v8::Local<v8::Object>, name: &str| {
-                    if let Some(k) = v8::String::new(s, name) {
-                        let _ = obj.delete(s, k.into());
-                    }
-                };
-                del(scope, g, "SubtleCrypto");
-                del(scope, g, "CryptoKey");
-                if let Some(crypto) = v8::String::new(scope, "crypto")
-                    .and_then(|k| g.get(scope, k.into()))
-                    .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
-                {
-                    del(scope, crypto, "subtle");
-                }
-                if let Some(proto) = v8::String::new(scope, "Crypto")
-                    .and_then(|k| g.get(scope, k.into()))
-                    .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
-                    .and_then(|c| {
-                        v8::String::new(scope, "prototype")
-                            .and_then(|k| c.get(scope, k.into()))
-                            .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
-                    })
-                {
-                    del(scope, proto, "subtle");
-                }
+                diting_webidl::webidl::run_diting_init(scope, g, false);
             });
-        }
-        if env.navigator_lang.is_some() || env.timezone.is_some() || env.locale.is_some() {
-            apply_env_overrides(
-                &mut vm,
-                env.navigator_lang.as_deref(),
-                env.timezone.as_deref(),
-                env.locale.as_deref(),
-            );
-        }
 
-        let _heap_guard = install_worker_heap_guard(&mut vm, isolate_handle.clone());
-        let mut runtime = SerializedDropRuntime::new(vm);
-        let mut profiler_running = false;
-        if WORKER_CPU_PROFILER_ACTIVE.load(Ordering::SeqCst)
-            && start_worker_v8_profiler(&mut runtime)
-        {
-            profiler_running = true;
-            ACTIVE_PROFILED_WORKERS.fetch_add(1, Ordering::SeqCst);
-        }
-
-        sup.notify_isolate_hook(
-            &spec.wid,
-            Some((
-                isolate_handle.clone(),
-                active_js.clone(),
-                cdp_terminated.clone(),
-            )),
-        );
-
-        let parent_notify_for_waker = sup.parent_notify.clone();
-        let direct_parent_waker = spec.parent_waker.clone();
-        let parent_waker: RealmWaker = Arc::new(move || {
-            if let Some(ref w) = direct_parent_waker {
-                w();
-            }
-            parent_notify_for_waker.notify_one();
-        });
-
-        let sync_fetcher = build_sync_import_fetcher(
-            sup.clone(),
-            spec.wid.clone(),
-            ctrl.terminated.clone(),
-            stale_term.clone(),
-            worker_seq_base,
-            local_net_seq.clone(),
-        );
-
-        let effective_url = top_script.effective_url.clone();
-        runtime.with_scope(|scope| {
-            dress_dedicated_worker_global_scope(
-                scope,
-                WorkerGlobalInit {
-                    wid: spec.wid.clone(),
-                    effective_url: effective_url.clone(),
-                    name: spec.name.clone(),
-                    is_module: spec.is_module,
-                    caller_origin: spec.caller_origin.clone(),
-                    partition_key: spec.partition_key.clone(),
-                    parent_time_origin: spec.parent_time_origin,
-                    parent_is_secure_context: spec.parent_is_secure_context,
-                    navigator: spec.navigator.clone(),
-                    resp_csp: top_script.resp_csp.clone(),
-                    resp_csp_report_only: top_script.resp_csp_report_only.clone(),
-                    resp_reporting_endpoints: top_script.resp_reporting_endpoints.clone(),
-                    resp_report_to: top_script.resp_report_to.clone(),
-                    resp_referrer_policy: top_script.resp_referrer_policy.clone(),
-                    nesting_depth: spec.nesting_depth,
-                    closing: ctrl.closing.clone(),
-                    terminated: ctrl.terminated.clone(),
-                    pending_out_events: ctrl.pending_out_events.clone(),
-                    outbound_bytes: ctrl.outbound_bytes.clone(),
-                    outbound_tx: evt_tx.clone(),
-                    parent_waker: Some(parent_waker.clone()),
-                    sync_import_fetcher: sync_fetcher,
-                },
-            );
-        });
-
-        let mut boot_failed = false;
-        if spec.is_module {
-            active_js.store(true, Ordering::SeqCst);
-            let load_res = runtime
-                .load_side_es_module_from_code(&effective_url, top_script.code)
-                .await;
-            active_js.store(false, Ordering::SeqCst);
-            if cdp_terminated.swap(false, Ordering::SeqCst) {
-                runtime.revive();
-            }
-            match load_res {
-                Ok(mod_id) => {
-                    active_js.store(true, Ordering::SeqCst);
-                    let mut eval_fut = Box::pin(runtime.mod_evaluate(mod_id));
-                    let mod_outcome = std::future::poll_fn(|cx| {
-                        if ctrl.terminated.load(Ordering::SeqCst) {
-                            return Poll::Ready(Ok(()));
-                        }
-                        let _ = runtime.with_scope(poll_realm_worker_bridges);
-                        let _ = runtime.poll_event_loop(cx);
-                        match eval_fut.as_mut().poll(cx) {
-                            Poll::Ready(r) => Poll::Ready(r),
-                            Poll::Pending => Poll::Pending,
-                        }
-                    })
-                    .await;
-                    active_js.store(false, Ordering::SeqCst);
-                    if cdp_terminated.swap(false, Ordering::SeqCst) {
-                        runtime.revive();
+            if !spec.parent_is_secure_context {
+                vm.with_scope(|scope| {
+                    let g = scope.get_current_context().global(scope);
+                    let del =
+                        |s: &mut v8::PinScope<'_, '_>, obj: v8::Local<v8::Object>, name: &str| {
+                            if let Some(k) = v8::String::new(s, name) {
+                                let _ = obj.delete(s, k.into());
+                            }
+                        };
+                    del(scope, g, "SubtleCrypto");
+                    del(scope, g, "CryptoKey");
+                    if let Some(crypto) = v8::String::new(scope, "crypto")
+                        .and_then(|k| g.get(scope, k.into()))
+                        .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+                    {
+                        del(scope, crypto, "subtle");
                     }
-                    if !ctrl.terminated.load(Ordering::SeqCst) {
-                        if let Some(exc_g) = runtime.take_module_evaluation_exception(mod_id) {
-                            runtime.with_scope(|scope| {
-                                let global = scope.get_current_context().global(scope);
-                                let exc = v8::Local::new(scope, exc_g);
-                                report_dedicated_worker_exception(
-                                    scope,
-                                    global,
-                                    exc,
-                                    &effective_url,
-                                );
-                            });
-                        } else if let Err(err) = mod_outcome {
-                            let err_msg = err.to_string();
-                            runtime.with_scope(|scope| {
-                                let global = scope.get_current_context().global(scope);
-                                let ms = v8::String::new(scope, &err_msg).or_else(|| {
-                                    let mut end = err_msg.len().min(4096);
-                                    while end > 0 && !err_msg.is_char_boundary(end) {
-                                        end -= 1;
-                                    }
-                                    v8::String::new(scope, &err_msg[..end])
-                                        .or_else(|| v8::String::new(scope, "Worker error"))
-                                });
-                                if let Some(ms) = ms {
-                                    let e = v8::Exception::error(scope, ms);
+                    if let Some(proto) = v8::String::new(scope, "Crypto")
+                        .and_then(|k| g.get(scope, k.into()))
+                        .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+                        .and_then(|c| {
+                            v8::String::new(scope, "prototype")
+                                .and_then(|k| c.get(scope, k.into()))
+                                .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+                        })
+                    {
+                        del(scope, proto, "subtle");
+                    }
+                });
+            }
+            if env.navigator_lang.is_some() || env.timezone.is_some() || env.locale.is_some() {
+                apply_env_overrides(
+                    &mut vm,
+                    env.navigator_lang.as_deref(),
+                    env.timezone.as_deref(),
+                    env.locale.as_deref(),
+                );
+            }
+
+            let heap_guard = install_worker_heap_guard(&mut vm, &op_state, isolate_handle.clone());
+            let mut runtime = SerializedDropRuntime::new(vm);
+            let mut profiler_running = false;
+            if WORKER_CPU_PROFILER_ACTIVE.load(Ordering::SeqCst)
+                && start_worker_v8_profiler(&mut runtime)
+            {
+                profiler_running = true;
+                ACTIVE_PROFILED_WORKERS.fetch_add(1, Ordering::SeqCst);
+            }
+
+            sup.notify_isolate_hook(
+                &spec.wid,
+                Some((
+                    isolate_handle.clone(),
+                    active_js.clone(),
+                    cdp_terminated.clone(),
+                )),
+            );
+
+            let parent_notify_for_waker = sup.parent_notify.clone();
+            let direct_parent_waker = spec.parent_waker.clone();
+            let parent_waker: RealmWaker = Arc::new(move || {
+                if let Some(ref w) = direct_parent_waker {
+                    w();
+                }
+                parent_notify_for_waker.notify_one();
+            });
+
+            let sync_fetcher = build_sync_import_fetcher(
+                sup.clone(),
+                spec.wid.clone(),
+                ctrl.terminated.clone(),
+                stale_term.clone(),
+                worker_seq_base,
+                local_net_seq.clone(),
+            );
+
+            let effective_url = top_script.effective_url.clone();
+            runtime.with_scope(|scope| {
+                dress_dedicated_worker_global_scope(
+                    scope,
+                    WorkerGlobalInit {
+                        wid: spec.wid.clone(),
+                        effective_url: effective_url.clone(),
+                        name: spec.name.clone(),
+                        is_module: spec.is_module,
+                        caller_origin: spec.caller_origin.clone(),
+                        partition_key: spec.partition_key.clone(),
+                        parent_time_origin: spec.parent_time_origin,
+                        parent_is_secure_context: spec.parent_is_secure_context,
+                        navigator: spec.navigator.clone(),
+                        resp_csp: top_script.resp_csp.clone(),
+                        resp_csp_report_only: top_script.resp_csp_report_only.clone(),
+                        resp_reporting_endpoints: top_script.resp_reporting_endpoints.clone(),
+                        resp_report_to: top_script.resp_report_to.clone(),
+                        resp_referrer_policy: top_script.resp_referrer_policy.clone(),
+                        nesting_depth: spec.nesting_depth,
+                        closing: ctrl.closing.clone(),
+                        terminated: ctrl.terminated.clone(),
+                        pending_out_events: ctrl.pending_out_events.clone(),
+                        outbound_bytes: ctrl.outbound_bytes.clone(),
+                        outbound_tx: evt_tx.clone(),
+                        parent_waker: Some(parent_waker.clone()),
+                        sync_import_fetcher: sync_fetcher,
+                    },
+                );
+            });
+
+            let mut boot_failed = false;
+            if spec.is_module {
+                active_js.store(true, Ordering::SeqCst);
+                let load_res = runtime
+                    .load_side_es_module_from_code(&effective_url, top_script.code)
+                    .await;
+                active_js.store(false, Ordering::SeqCst);
+                if cdp_terminated.swap(false, Ordering::SeqCst) {
+                    runtime.revive();
+                }
+                match load_res {
+                    Ok(mod_id) => {
+                        active_js.store(true, Ordering::SeqCst);
+                        let mut eval_fut = Box::pin(runtime.mod_evaluate(mod_id));
+                        let mod_outcome = std::future::poll_fn(|cx| {
+                            if ctrl.terminated.load(Ordering::SeqCst) {
+                                return Poll::Ready(Ok(()));
+                            }
+                            let _ = runtime.with_scope(poll_realm_worker_bridges);
+                            let _ = runtime.poll_event_loop(cx);
+                            match eval_fut.as_mut().poll(cx) {
+                                Poll::Ready(r) => Poll::Ready(r),
+                                Poll::Pending => Poll::Pending,
+                            }
+                        })
+                        .await;
+                        active_js.store(false, Ordering::SeqCst);
+                        if cdp_terminated.swap(false, Ordering::SeqCst) {
+                            runtime.revive();
+                        }
+                        if !ctrl.terminated.load(Ordering::SeqCst) {
+                            if let Some(exc_g) = runtime.take_module_evaluation_exception(mod_id) {
+                                runtime.with_scope(|scope| {
+                                    let global = scope.get_current_context().global(scope);
+                                    let exc = v8::Local::new(scope, exc_g);
                                     report_dedicated_worker_exception(
                                         scope,
                                         global,
-                                        e,
+                                        exc,
                                         &effective_url,
                                     );
-                                }
-                            });
+                                });
+                            } else if let Err(err) = mod_outcome {
+                                let err_msg = err.to_string();
+                                runtime.with_scope(|scope| {
+                                    let global = scope.get_current_context().global(scope);
+                                    let ms = v8::String::new(scope, &err_msg).or_else(|| {
+                                        let mut end = err_msg.len().min(4096);
+                                        while end > 0 && !err_msg.is_char_boundary(end) {
+                                            end -= 1;
+                                        }
+                                        v8::String::new(scope, &err_msg[..end])
+                                            .or_else(|| v8::String::new(scope, "Worker error"))
+                                    });
+                                    if let Some(ms) = ms {
+                                        let e = v8::Exception::error(scope, ms);
+                                        report_dedicated_worker_exception(
+                                            scope,
+                                            global,
+                                            e,
+                                            &effective_url,
+                                        );
+                                    }
+                                });
+                            }
                         }
                     }
+                    Err(_) => {
+                        boot_failed = true;
+                    }
                 }
-                Err(_) => {
+            } else {
+                active_js.store(true, Ordering::SeqCst);
+                let compiled_ok = runtime.with_scope(|scope| {
+                    eval_dedicated_classic_top_level(scope, &top_script.code, &effective_url)
+                });
+                active_js.store(false, Ordering::SeqCst);
+                if cdp_terminated.swap(false, Ordering::SeqCst) {
+                    runtime.revive();
+                }
+                if !compiled_ok {
                     boot_failed = true;
                 }
             }
-        } else {
-            active_js.store(true, Ordering::SeqCst);
-            let compiled_ok = runtime.with_scope(|scope| {
-                eval_dedicated_classic_top_level(scope, &top_script.code, &effective_url)
-            });
-            active_js.store(false, Ordering::SeqCst);
-            if cdp_terminated.swap(false, Ordering::SeqCst) {
-                runtime.revive();
-            }
-            if !compiled_ok {
-                boot_failed = true;
-            }
-        }
 
-        sup.telemetry_meta
-            .ingest_from_state(&spec.wid, &sup.telemetry, &mut state_rc.borrow_mut());
+            if heap_guard.recover_and_should_terminate(&mut runtime) {
+                ctrl.terminate_now();
+            }
+            sup.telemetry_meta.ingest_from_state(
+                &spec.wid,
+                &sup.telemetry,
+                &mut state_rc.borrow_mut(),
+            );
 
-        if boot_failed {
-            if profiler_running {
-                if let Some(p_json) = stop_worker_v8_profiler(&mut runtime) {
-                    if let Ok(mut h) = HARVESTED_WORKER_PROFILES.lock() {
-                        if h.len() < MAX_HARVESTED_PROFILES {
-                            h.push(p_json);
+            if boot_failed {
+                if profiler_running {
+                    if let Some(p_json) = stop_worker_v8_profiler(&mut runtime) {
+                        if let Ok(mut h) = HARVESTED_WORKER_PROFILES.lock() {
+                            if h.len() < MAX_HARVESTED_PROFILES {
+                                h.push(p_json);
+                            }
                         }
                     }
+                    profiler_running = false;
+                    dec_active_profiled_workers();
                 }
-                profiler_running = false;
-                dec_active_profiled_workers();
-            }
-            let _ = profiler_running;
-            if !ctrl.terminated.load(Ordering::SeqCst) && send_bootstrap_error(&ctrl, &evt_tx) {
-                parent_waker();
-            }
-            sup.notify_isolate_hook(&spec.wid, None);
-            ctrl.worker_busy.store(false, Ordering::SeqCst);
-            sup.parent_notify.notify_one();
-            return;
-        }
-
-        let mut pending_cdp_evals: Vec<PendingCdpEval> = Vec::new();
-        let mut notified: Pin<Box<tokio::sync::futures::Notified<'_>>> =
-            Box::pin(worker_notify.notified());
-
-        std::future::poll_fn(|cx| loop {
-            if ctrl.terminated.load(Ordering::SeqCst) || ctrl.closing.load(Ordering::SeqCst) {
-                return Poll::Ready(());
-            }
-
-            while matches!(notified.as_mut().poll(cx), Poll::Ready(())) {
-                notified.set(worker_notify.notified());
-            }
-
-            let mut did_inbound = false;
-            while let Ok(cmd) = cmd_rx.try_recv() {
-                if !matches!(cmd, WorkerInboundCmd::Terminate) {
-                    let cmd_bytes = cmd.approx_bytes();
-                    ctrl.worker_busy.store(true, Ordering::SeqCst);
-                    ctrl.pending_cmds.fetch_sub(1, Ordering::SeqCst);
-                    diting_webidl::worker_bridge::release_bytes(&ctrl.inbound_bytes, cmd_bytes);
+                let _ = profiler_running;
+                if !ctrl.terminated.load(Ordering::SeqCst) && send_bootstrap_error(&ctrl, &evt_tx) {
+                    parent_waker();
                 }
-                match cmd {
-                    WorkerInboundCmd::Terminate => {
-                        return Poll::Ready(());
+                sup.notify_isolate_hook(&spec.wid, None);
+                ctrl.worker_busy.store(false, Ordering::SeqCst);
+                sup.parent_notify.notify_one();
+                return;
+            }
+
+            let mut pending_cdp_evals: Vec<PendingCdpEval> = Vec::new();
+            let mut notified: Pin<Box<tokio::sync::futures::Notified<'_>>> =
+                Box::pin(worker_notify.notified());
+
+            std::future::poll_fn(|cx| loop {
+                if ctrl.terminated.load(Ordering::SeqCst) || ctrl.closing.load(Ordering::SeqCst) {
+                    return Poll::Ready(());
+                }
+
+                while matches!(notified.as_mut().poll(cx), Poll::Ready(())) {
+                    notified.set(worker_notify.notified());
+                }
+
+                let mut did_inbound = false;
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    if !matches!(cmd, WorkerInboundCmd::Terminate) {
+                        let cmd_bytes = cmd.approx_bytes();
+                        ctrl.worker_busy.store(true, Ordering::SeqCst);
+                        ctrl.pending_cmds.fetch_sub(1, Ordering::SeqCst);
+                        diting_webidl::worker_bridge::release_bytes(&ctrl.inbound_bytes, cmd_bytes);
                     }
-                    WorkerInboundCmd::PostMessage(payload) => {
-                        if ctrl.terminated.load(Ordering::SeqCst)
-                            || ctrl.closing.load(Ordering::SeqCst)
-                        {
+                    match cmd {
+                        WorkerInboundCmd::Terminate => {
                             return Poll::Ready(());
                         }
-                        did_inbound = true;
-                        active_js.store(true, Ordering::SeqCst);
-                        runtime.with_scope(|scope| {
-                            dispatch_dedicated_worker_inbound_message(scope, payload);
-                        });
-                        active_js.store(false, Ordering::SeqCst);
-                        if cdp_terminated.swap(false, Ordering::SeqCst) {
-                            runtime.revive();
-                        }
-                    }
-                    WorkerInboundCmd::CdpEval {
-                        expr,
-                        is_call,
-                        args_json,
-                        await_promise,
-                        reply,
-                    } => {
-                        did_inbound = true;
-                        active_js.store(true, Ordering::SeqCst);
-                        let eval_res = runtime.with_scope(|scope| {
-                            start_dedicated_worker_cdp_eval(
-                                scope,
-                                &expr,
-                                is_call,
-                                &args_json,
-                                await_promise,
-                            )
-                        });
-                        active_js.store(false, Ordering::SeqCst);
-                        if cdp_terminated.swap(false, Ordering::SeqCst) {
-                            runtime.revive();
-                        }
-                        match eval_res {
-                            Ok(Ok(json_str)) => reply(Ok(json_str)),
-                            Ok(Err(promise)) => {
-                                pending_cdp_evals.push(PendingCdpEval {
-                                    promise,
-                                    reply: Some(reply),
-                                });
+                        WorkerInboundCmd::PostMessage(payload) => {
+                            if ctrl.terminated.load(Ordering::SeqCst)
+                                || ctrl.closing.load(Ordering::SeqCst)
+                            {
+                                return Poll::Ready(());
                             }
-                            Err(err_msg) => reply(Err(err_msg)),
+                            did_inbound = true;
+                            active_js.store(true, Ordering::SeqCst);
+                            runtime.with_scope(|scope| {
+                                dispatch_dedicated_worker_inbound_message(scope, payload);
+                            });
+                            active_js.store(false, Ordering::SeqCst);
+                            if cdp_terminated.swap(false, Ordering::SeqCst) {
+                                runtime.revive();
+                            }
                         }
-                    }
-                    WorkerInboundCmd::UpdateEnv {
-                        navigator_lang,
-                        timezone,
-                        locale,
-                    } => {
-                        apply_env_overrides(
-                            &mut runtime,
-                            navigator_lang.as_deref(),
-                            timezone.as_deref(),
-                            locale.as_deref(),
-                        );
-                    }
-                    WorkerInboundCmd::SetCpuProfiler {
-                        active,
-                        harvest_reply,
-                    } => {
-                        if active {
-                            if !profiler_running && start_worker_v8_profiler(&mut runtime) {
-                                profiler_running = true;
-                                ACTIVE_PROFILED_WORKERS.fetch_add(1, Ordering::SeqCst);
+                        WorkerInboundCmd::CdpEval {
+                            expr,
+                            is_call,
+                            args_json,
+                            await_promise,
+                            reply,
+                        } => {
+                            did_inbound = true;
+                            active_js.store(true, Ordering::SeqCst);
+                            let eval_res = runtime.with_scope(|scope| {
+                                start_dedicated_worker_cdp_eval(
+                                    scope,
+                                    &expr,
+                                    is_call,
+                                    &args_json,
+                                    await_promise,
+                                )
+                            });
+                            active_js.store(false, Ordering::SeqCst);
+                            if cdp_terminated.swap(false, Ordering::SeqCst) {
+                                runtime.revive();
                             }
-                            if let Some(reply) = harvest_reply {
-                                reply(None);
+                            match eval_res {
+                                Ok(Ok(json_str)) => reply(Ok(json_str)),
+                                Ok(Err(promise)) => {
+                                    pending_cdp_evals.push(PendingCdpEval {
+                                        promise,
+                                        reply: Some(reply),
+                                    });
+                                }
+                                Err(err_msg) => reply(Err(err_msg)),
                             }
-                        } else {
-                            let out = if profiler_running {
-                                let res = stop_worker_v8_profiler(&mut runtime);
-                                profiler_running = false;
-                                dec_active_profiled_workers();
-                                res
+                        }
+                        WorkerInboundCmd::UpdateEnv {
+                            navigator_lang,
+                            timezone,
+                            locale,
+                        } => {
+                            apply_env_overrides(
+                                &mut runtime,
+                                navigator_lang.as_deref(),
+                                timezone.as_deref(),
+                                locale.as_deref(),
+                            );
+                        }
+                        WorkerInboundCmd::SetCpuProfiler {
+                            active,
+                            harvest_reply,
+                        } => {
+                            if active {
+                                if !profiler_running && start_worker_v8_profiler(&mut runtime) {
+                                    profiler_running = true;
+                                    ACTIVE_PROFILED_WORKERS.fetch_add(1, Ordering::SeqCst);
+                                }
+                                if let Some(reply) = harvest_reply {
+                                    reply(None);
+                                }
                             } else {
-                                None
-                            };
-                            match harvest_reply {
-                                Some(reply) => reply(out),
-                                None => {
-                                    if let Some(p_json) = out {
-                                        if let Ok(mut h) = HARVESTED_WORKER_PROFILES.lock() {
-                                            if h.len() < MAX_HARVESTED_PROFILES {
-                                                h.push(p_json);
+                                let out = if profiler_running {
+                                    let res = stop_worker_v8_profiler(&mut runtime);
+                                    profiler_running = false;
+                                    dec_active_profiled_workers();
+                                    res
+                                } else {
+                                    None
+                                };
+                                match harvest_reply {
+                                    Some(reply) => reply(out),
+                                    None => {
+                                        if let Some(p_json) = out {
+                                            if let Ok(mut h) = HARVESTED_WORKER_PROFILES.lock() {
+                                                if h.len() < MAX_HARVESTED_PROFILES {
+                                                    h.push(p_json);
+                                                }
                                             }
                                         }
                                     }
@@ -1394,101 +1286,112 @@ fn run_dedicated_worker_thread(
                         }
                     }
                 }
+
+                if ctrl.terminated.load(Ordering::SeqCst) || ctrl.closing.load(Ordering::SeqCst) {
+                    return Poll::Ready(());
+                }
+                if heap_guard.recover_and_should_terminate(&mut runtime) {
+                    ctrl.terminate_now();
+                    return Poll::Ready(());
+                }
+
+                active_js.store(true, Ordering::SeqCst);
+                let bridged = runtime.with_scope(poll_realm_worker_bridges);
+                let poll_res = runtime.poll_event_loop(cx);
+                active_js.store(false, Ordering::SeqCst);
+
+                if cdp_terminated.swap(false, Ordering::SeqCst) {
+                    runtime.revive();
+                    stale_term.store(false, Ordering::SeqCst);
+                }
+
+                check_pending_cdp_evals(&mut runtime, &mut pending_cdp_evals);
+                sup.telemetry_meta.ingest_from_state(
+                    &spec.wid,
+                    &sup.telemetry,
+                    &mut state_rc.borrow_mut(),
+                );
+
+                if ctrl.terminated.load(Ordering::SeqCst) || ctrl.closing.load(Ordering::SeqCst) {
+                    return Poll::Ready(());
+                }
+
+                match poll_res {
+                    Err(LoopError::Terminated) => {
+                        if ctrl.terminated.load(Ordering::SeqCst)
+                            || heap_guard.recover_and_should_terminate(&mut runtime)
+                        {
+                            ctrl.terminate_now();
+                            return Poll::Ready(());
+                        }
+                        runtime.revive();
+                        stale_term.store(false, Ordering::SeqCst);
+                    }
+                    Err(_) => {}
+                    Ok(activity) => {
+                        if did_inbound || bridged > 0 || activity.delivered {
+                            continue;
+                        }
+                        let quiescent = pending_cdp_evals.is_empty()
+                            && (activity.idle() || is_worker_turn_quiescent(&mut runtime));
+                        if quiescent {
+                            let was_busy = ctrl.worker_busy.swap(false, Ordering::SeqCst);
+                            if was_busy {
+                                sup.parent_notify.notify_one();
+                            }
+                        } else {
+                            ctrl.worker_busy.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
+
+                return Poll::Pending;
+            })
+            .await;
+
+            sup.notify_isolate_hook(&spec.wid, None);
+            if let Ok(mut g) = isolate_slot.lock() {
+                *g = None;
             }
-
-            if ctrl.terminated.load(Ordering::SeqCst) || ctrl.closing.load(Ordering::SeqCst) {
-                return Poll::Ready(());
+            for mut item in pending_cdp_evals.drain(..) {
+                if let Some(reply) = item.reply.take() {
+                    reply(Err("Worker terminated".to_string()));
+                }
             }
-
-            active_js.store(true, Ordering::SeqCst);
-            let bridged = runtime.with_scope(poll_realm_worker_bridges);
-            let poll_res = runtime.poll_event_loop(cx);
-            active_js.store(false, Ordering::SeqCst);
-
-            if cdp_terminated.swap(false, Ordering::SeqCst) {
-                runtime.revive();
-                stale_term.store(false, Ordering::SeqCst);
+            runtime.revive();
+            runtime.with_scope(close_dedicated_worker_scope_ports_and_children);
+            if !ctrl.terminated.load(Ordering::SeqCst) && ctrl.closing.load(Ordering::SeqCst) {
+                sup.telemetry_meta
+                    .push_cdp_worker_destroyed(&sup.telemetry, &spec.wid);
             }
-
-            check_pending_cdp_evals(&mut runtime, &mut pending_cdp_evals);
+            drop(pending_cdp_evals);
+            if profiler_running {
+                if let Some(p_json) = stop_worker_v8_profiler(&mut runtime) {
+                    if let Ok(mut h) = HARVESTED_WORKER_PROFILES.lock() {
+                        if h.len() < MAX_HARVESTED_PROFILES {
+                            h.push(p_json);
+                        }
+                    }
+                }
+                dec_active_profiled_workers();
+            }
             sup.telemetry_meta.ingest_from_state(
                 &spec.wid,
                 &sup.telemetry,
                 &mut state_rc.borrow_mut(),
             );
-
-            if ctrl.terminated.load(Ordering::SeqCst) || ctrl.closing.load(Ordering::SeqCst) {
-                return Poll::Ready(());
-            }
-
-            match poll_res {
-                Err(LoopError::Terminated) => {
-                    if ctrl.terminated.load(Ordering::SeqCst) {
-                        return Poll::Ready(());
-                    }
-                    runtime.revive();
-                    stale_term.store(false, Ordering::SeqCst);
-                }
-                Err(_) => {}
-                Ok(activity) => {
-                    if did_inbound || bridged > 0 || activity.delivered {
-                        continue;
-                    }
-                    let quiescent = pending_cdp_evals.is_empty()
-                        && (activity.idle() || is_worker_turn_quiescent(&mut runtime));
-                    if quiescent {
-                        let was_busy = ctrl.worker_busy.swap(false, Ordering::SeqCst);
-                        if was_busy {
-                            sup.parent_notify.notify_one();
-                        }
-                    } else {
-                        ctrl.worker_busy.store(true, Ordering::SeqCst);
-                    }
-                }
-            }
-
-            return Poll::Pending;
-        })
-        .await;
-
-        sup.notify_isolate_hook(&spec.wid, None);
-        if let Ok(mut g) = isolate_slot.lock() {
-            *g = None;
-        }
-        for mut item in pending_cdp_evals.drain(..) {
-            if let Some(reply) = item.reply.take() {
-                reply(Err("Worker terminated".to_string()));
-            }
-        }
-        runtime.revive();
-        runtime.with_scope(close_dedicated_worker_scope_ports_and_children);
-        if !ctrl.terminated.load(Ordering::SeqCst) && ctrl.closing.load(Ordering::SeqCst) {
-            sup.telemetry_meta
-                .push_cdp_worker_destroyed(&sup.telemetry, &spec.wid);
-        }
-        drop(pending_cdp_evals);
-        if profiler_running {
-            if let Some(p_json) = stop_worker_v8_profiler(&mut runtime) {
-                if let Ok(mut h) = HARVESTED_WORKER_PROFILES.lock() {
-                    if h.len() < MAX_HARVESTED_PROFILES {
-                        h.push(p_json);
-                    }
-                }
-            }
-            dec_active_profiled_workers();
-        }
-        sup.telemetry_meta
-            .ingest_from_state(&spec.wid, &sup.telemetry, &mut state_rc.borrow_mut());
-        drop(runtime);
-        ctrl.worker_busy.store(false, Ordering::SeqCst);
-        ctrl.pending_cmds.store(0, Ordering::SeqCst);
-        sup.parent_notify.notify_one();
-    });
+            drop(runtime);
+            ctrl.worker_busy.store(false, Ordering::SeqCst);
+            ctrl.pending_cmds.store(0, Ordering::SeqCst);
+            sup.parent_notify.notify_one();
+        }),
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worker_telemetry::{MAX_WORKER_CONSOLE_CALLS, MAX_WORKER_RESPONSE_BODY_BYTES};
 
     #[test]
     fn round54_worker_telemetry_caps_console_events_and_body_bytes() {

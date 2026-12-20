@@ -205,27 +205,36 @@ pub(super) fn eval_string_impl(
 ) -> Result<String, LoopError> {
     v8::scope_with_context!(cs, isolate, context);
     v8::tc_scope!(let tc, cs);
-    let src = v8::String::new(tc, source).expect("script source fits");
+    let Some(src) = v8::String::new(tc, source) else {
+        return Err(LoopError::TickThrew(
+            "RangeError: script source exceeds V8 maximum string length".to_string(),
+        ));
+    };
     let value = match super::code_cache::compile_classic_cached(tc, source, src, None)
         .and_then(|script| script.run(tc))
     {
         Some(v) => v,
         None => return Err(tc_to_loop_error!(tc)),
     };
-    // String(value) coercion through the global constructor.
-    let key = v8::String::new(tc, "String").unwrap();
-    let string_fn = tc
-        .get_current_context()
-        .global(tc)
-        .get(tc, key.into())
-        .and_then(|f| f.try_cast::<v8::Function>().ok())
-        .expect("String global exists");
-    let coerced = string_fn
-        .call(tc, v8::undefined(tc).into(), &[value])
-        .expect("String() of a primitive does not throw");
-    let s = coerced
-        .try_cast::<v8::String>()
-        .expect("String() returns string");
+    // Coerce via V8's built-in ToString (immune to `delete globalThis.String`
+    // or a hijacked/throwing `String` global). Handle Symbols explicitly so
+    // `eval_string("Symbol('x')")` preserves `String(sym)` formatting without
+    // throwing TypeError or looking up `globalThis.String`.
+    if value.is_symbol() {
+        let desc = v8::Local::<v8::Symbol>::try_from(value)
+            .ok()
+            .map(|sym| sym.description(tc))
+            .filter(|d| !d.is_undefined())
+            .and_then(|d| d.to_string(tc))
+            .map(|d| d.to_rust_string_lossy(tc));
+        return Ok(match desc {
+            Some(d) => format!("Symbol({d})"),
+            None => "Symbol()".to_string(),
+        });
+    }
+    let Some(s) = value.to_string(tc) else {
+        return Err(tc_to_loop_error!(tc));
+    };
     Ok(s.to_rust_string_lossy(tc))
 }
 
@@ -240,8 +249,16 @@ pub(super) fn execute_script_impl(
 ) -> Result<v8::Global<v8::Value>, LoopError> {
     v8::scope_with_context!(cs, isolate, context);
     v8::tc_scope!(let tc, cs);
-    let src = v8::String::new(tc, source).expect("script source fits");
-    let name_s = v8::String::new(tc, name).expect("script name fits");
+    let Some(src) = v8::String::new(tc, source) else {
+        return Err(LoopError::TickThrew(
+            "RangeError: script source exceeds V8 maximum string length".to_string(),
+        ));
+    };
+    let Some(name_s) = v8::String::new(tc, name) else {
+        return Err(LoopError::TickThrew(
+            "RangeError: script name exceeds V8 maximum string length".to_string(),
+        ));
+    };
     let origin = v8::ScriptOrigin::new(
         tc,
         name_s.into(),
@@ -283,9 +300,25 @@ pub(super) fn deliver_batch(
             let ok = v8::Boolean::new(tc, t.ok);
             let payload: v8::Local<v8::Value> = match &t.v8_payload {
                 Some(v) => v.to_v8(tc),
-                None => v8::String::new(tc, &t.payload)
-                    .expect("settle payload fits a V8 string")
-                    .into(),
+                None => match v8::String::new(tc, &t.payload) {
+                    Some(s) => s.into(),
+                    None => {
+                        let err_msg = v8::String::new(
+                            tc,
+                            "RangeError: op settle payload exceeds V8 maximum string length",
+                        )
+                        .map(Into::into)
+                        .unwrap_or_else(|| v8::undefined(tc).into());
+                        let recv: v8::Local<v8::Value> = v8::undefined(tc).into();
+                        let args: [v8::Local<v8::Value>; 3] =
+                            [id.into(), v8::Boolean::new(tc, false).into(), err_msg];
+                        if f.call(tc, recv, &args).is_none() {
+                            failure = Some(tc_to_loop_error!(tc));
+                            break;
+                        }
+                        continue;
+                    }
+                },
             };
             let recv: v8::Local<v8::Value> = v8::undefined(tc).into();
             let args: [v8::Local<v8::Value>; 3] = [id.into(), ok.into(), payload];
@@ -488,5 +521,37 @@ impl Vm {
     /// Read `document.characterSet` natively without compiling JS.
     pub fn document_charset(&mut self) -> Option<String> {
         self.with_scope(document_charset_in)
+    }
+}
+
+#[cfg(test)]
+mod entry_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn eval_string_survives_deleted_string_global_symbols_and_throwing_to_string() {
+        let mut vm = Vm::new();
+        assert_eq!(vm.eval_string("Symbol('wave1')").unwrap(), "Symbol(wave1)");
+        assert_eq!(vm.eval_string("Symbol()").unwrap(), "Symbol()");
+
+        // Page deleting or sabotaging `globalThis.String` must never panic.
+        assert_eq!(
+            vm.eval_string("delete globalThis.String; 42").unwrap(),
+            "42"
+        );
+        assert_eq!(
+            vm.eval_string("globalThis.String = () => { throw new Error('hijack'); }; 'ok'")
+                .unwrap(),
+            "ok"
+        );
+
+        // Object whose toString throws returns Err(LoopError::TickThrew), not panic.
+        let err = vm
+            .eval_string("({ toString() { throw new Error('boom'); } })")
+            .unwrap_err();
+        assert!(
+            matches!(err, LoopError::TickThrew(ref msg) if msg.contains("boom")),
+            "expected TickThrew(boom), got {err:?}"
+        );
     }
 }

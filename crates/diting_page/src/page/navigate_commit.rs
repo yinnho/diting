@@ -275,6 +275,7 @@ impl Page {
         if !is_attachment && prev_origin.is_some() && prev_origin != next_origin {
             self.response_bodies.clear();
             self.response_body_order.clear();
+            self.response_body_bytes = 0;
         }
         self.record_network_event_with_body(
             url.as_str(),

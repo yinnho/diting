@@ -322,8 +322,9 @@ pub(crate) async fn session_create_handler(
 pub(crate) async fn session_clone_handler(
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
-    let mut mgr = session::SESSIONS.lock().await;
-    let resp = mgr.clone_session(&id).await.map_err(session_err)?;
+    let resp = session::clone_session_unlocked(&id)
+        .await
+        .map_err(session_err)?;
     Ok((StatusCode::OK, Json(resp)))
 }
 

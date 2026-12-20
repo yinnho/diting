@@ -316,7 +316,7 @@ fn find_svg_open_tag_attrs(head: &str) -> Option<&str> {
             i += 2 + close + 2;
             continue;
         }
-        if head[i..].len() >= 9 && head[i..i + 9].eq_ignore_ascii_case("<!doctype") {
+        if head[i..].len() >= 9 && head.as_bytes()[i..i + 9].eq_ignore_ascii_case(b"<!doctype") {
             let close = head[i + 9..].find('>')?;
             i += 9 + close + 1;
             continue;

@@ -96,7 +96,10 @@ fn collect_text_inner(inner: &DomTreeInner, node_id: NodeId, buf: &mut String) {
     while let Some(id) = stack.pop() {
         steps += 1;
         if steps > max_steps {
-            eprintln!("diting: collect_text_inner cap hit - tree has a cycle");
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                b"diting: collect_text_inner cap hit - tree has a cycle\n",
+            );
             break;
         }
 
@@ -119,7 +122,10 @@ fn collect_text_inner(inner: &DomTreeInner, node_id: NodeId, buf: &mut String) {
                 while let Some(child_id) = child {
                     kids.push(child_id);
                     if kids.len() > inner.nodes.len() {
-                        eprintln!("diting: collect_text_inner sibling cap hit - cycle");
+                        let _ = std::io::Write::write_all(
+                            &mut std::io::stderr(),
+                            b"diting: collect_text_inner sibling cap hit - cycle\n",
+                        );
                         break;
                     }
                     child = inner

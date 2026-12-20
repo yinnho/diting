@@ -609,7 +609,8 @@ impl JsRuntime {
                             .to_ascii_lowercase();
                         let path_part = u_trim.split(['?', '#']).next().unwrap_or("");
                         let looks_pdf = path_part.len() >= 4
-                            && path_part[path_part.len() - 4..].eq_ignore_ascii_case(".pdf");
+                            && path_part.as_bytes()[path_part.len() - 4..]
+                                .eq_ignore_ascii_case(b".pdf");
                         if looks_pdf || ty.contains("pdf") {
                             add(u_trim);
                         }

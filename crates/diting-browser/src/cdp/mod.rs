@@ -355,16 +355,16 @@ async fn run_socket(
             }
         }
     }
-    let (engine, cleanups, spill) = {
-        let mut guard = hub.lock().await;
-        guard.close_client(client)
-    };
+    let (engine, cleanups, spill, disposed_contexts) = hub.lock().await.close_client(client);
     for (outbox, frame) in spill {
         let _ = outbox.send(frame);
     }
     apply_detach_emulation_cleanups(cleanups).await;
     target::close_engine(hub.clone(), engine).await;
     diting::diting_js::ops::clear_storage_partition(&format!("cdp:{client}:"));
+    for ctx in disposed_contexts {
+        diting::diting_js::ops::clear_storage_partition(&format!("cdp:ctx:{ctx}::"));
+    }
 }
 
 async fn dispatch(hub: SharedHub, client: u64, home: Option<&str>, text: &str) -> Out {

@@ -81,7 +81,14 @@ pub fn pdf_to_text(bytes: &[u8]) -> Option<String> {
     let mut out = String::new();
     let debug = std::env::var("DITING_PDF_DEBUG").is_ok();
     if debug {
-        eprintln!("pdf_text: {} objects, {} pages", objects.len(), pages.len());
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!(
+                "pdf_text: {} objects, {} pages\n",
+                objects.len(),
+                pages.len()
+            ),
+        );
     }
     for page in &pages {
         if out.len() >= MAX_PDF_TEXT_BYTES {
@@ -110,13 +117,16 @@ pub fn pdf_to_text(bytes: &[u8]) -> Option<String> {
                         }
                         other => format!("{other:?}"),
                     };
-                    eprintln!(
-                        "  font {font_obj}: {} entries, code_len {}, widths {}, base={:?}, Widths={}",
-                        m.map.len(),
-                        m.code_len,
-                        m.widths.len(),
-                        d.and_then(|d| d.name("BaseFont")),
-                        w
+                    let _ = std::io::Write::write_fmt(
+                        &mut std::io::stderr(),
+                        format_args!(
+                            "  font {font_obj}: {} entries, code_len {}, widths {}, base={:?}, Widths={}\n",
+                            m.map.len(),
+                            m.code_len,
+                            m.widths.len(),
+                            d.and_then(|d| d.name("BaseFont")),
+                            w
+                        ),
                     );
                 }
             }

@@ -98,7 +98,7 @@ fn valid_image_list(v: &str) -> bool {
                     return false;
                 }
                 if fn_name.len() >= 8
-                    && fn_name[fn_name.len() - 8..].eq_ignore_ascii_case("gradient")
+                    && fn_name.as_bytes()[fn_name.len() - 8..].eq_ignore_ascii_case(b"gradient")
                 {
                     grad_stack.push((depth, 1));
                 }

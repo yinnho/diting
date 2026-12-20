@@ -28,7 +28,7 @@ fn contains_var_ci(s: &str) -> bool {
 
 fn strip_important_tail(val: &str) -> (&str, bool) {
     let t = val.trim_end();
-    if t.len() >= 10 && t[t.len() - 10..].eq_ignore_ascii_case("!important") {
+    if t.len() >= 10 && t.as_bytes()[t.len() - 10..].eq_ignore_ascii_case(b"!important") {
         (t[..t.len() - 10].trim_end(), true)
     } else if let Some(bang) = t.rfind('!') {
         if t[bang + 1..].trim().eq_ignore_ascii_case("important") {
@@ -617,5 +617,27 @@ pub(super) fn populate_unmodeled_var_props(
         if let Some(norm) = normalize_unmodeled_var_value(&prop, &resolved) {
             out.push((prop.into_owned(), norm));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_important_tail;
+
+    #[test]
+    fn strip_important_tail_handles_multibyte_utf8_at_minus_10_without_panic() {
+        // Reproduces the production crash.log panic where len() - 10 landed
+        // inside a 2-byte NBSP (\u{a0}) or 3-byte CJK character.
+        let nbsp = "'\u{a0}' 123456789";
+        assert_eq!(strip_important_tail(nbsp), (nbsp, false));
+
+        let cjk = "字体测试123456789";
+        assert_eq!(strip_important_tail(cjk), (cjk, false));
+
+        let cjk_imp = "字体测试 !IMPORTANT";
+        assert_eq!(strip_important_tail(cjk_imp), ("字体测试", true));
+
+        let spaced_imp = "字体测试 ! important";
+        assert_eq!(strip_important_tail(spaced_imp), ("字体测试", true));
     }
 }

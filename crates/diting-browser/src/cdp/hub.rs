@@ -379,12 +379,9 @@ pub(super) struct Hub {
     pub(super) next_page_ctx_base: i64,
     pub(super) clients: HashMap<u64, ClientSlot>,
     pub(super) pages: HashMap<String, PageSlot>,
-    /// Browser contexts made with `Target.createBrowserContext`. The
-    /// default context is not one: it is [`CONTEXT_ID`], never listed,
-    /// as in Chrome. A context here is a label a page carries — the
-    /// engine isolates every page's storage already, so the label is
-    /// all the isolation there is to name.
-    pub(super) contexts: std::collections::HashSet<String>,
+    /// Browser contexts made with `Target.createBrowserContext` (`context_id -> owner_client`).
+    /// The default context is [`CONTEXT_ID`] and never listed, as in Chrome.
+    pub(super) contexts: HashMap<String, u64>,
     /// Per-browserContext cookie jars so pages in separate
     /// `Target.createBrowserContext` contexts never share cookies.
     pub(super) context_jars: HashMap<String, std::sync::Arc<diting::diting_net::CookieJar>>,
@@ -817,7 +814,10 @@ impl Hub {
     /// sessions to close, override cleanups for detached sessions on surviving
     /// pages, and the frames owed to other sockets — a page websocket on one
     /// of those pages — once the lock is up.
-    pub(super) fn close_client(&mut self, client: u64) -> (Vec<String>, Vec<DetachCleanup>, Spill) {
+    pub(super) fn close_client(
+        &mut self,
+        client: u64,
+    ) -> (Vec<String>, Vec<DetachCleanup>, Spill, Vec<String>) {
         self.clients.remove(&client);
         if self
             .recording
@@ -853,7 +853,13 @@ impl Hub {
             .collect();
         let closed_engines = self.close_pages(&owned, client, &mut out);
         cleanups.retain(|c| !closed_engines.contains(&c.engine));
-        (closed_engines, cleanups, std::mem::take(&mut out.spill))
+        let disposed_contexts = self.dispose_client_contexts(client);
+        (
+            closed_engines,
+            cleanups,
+            std::mem::take(&mut out.spill),
+            disposed_contexts,
+        )
     }
 
     /// Whether a socket may name a page: any browser/page client on this

@@ -7,6 +7,7 @@ pub mod security;
 pub mod sse;
 pub mod webapi;
 pub(crate) mod worker_fetch;
+pub(crate) mod worker_telemetry;
 pub(crate) mod worker_thread;
 pub mod ws;
 pub mod xpath_eval;

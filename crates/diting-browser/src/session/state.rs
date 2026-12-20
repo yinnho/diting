@@ -450,6 +450,14 @@ pub(super) struct BrowserSession {
     /// True for CDP browser-context sessions using custom isolated jars/caches
     /// (ephemeral tabs that must not leak into `session_snapshots`).
     pub(super) cdp_context: bool,
+    /// Set to `true` only when this session is closed with `drop_snapshot = true`
+    /// (explicit close or non-persistent eviction), never on persistent idle/LRU/
+    /// zombie eviction — prevents in-flight unlocked writes from deleting
+    /// persistent snapshots on eviction while still honoring explicit close.
+    pub(super) drop_snapshot_on_close: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Per-session async mutex serializing unlocked snapshot captures and writes
+    /// so concurrent commands cannot overwrite newer state with older snapshots.
+    pub(super) persist_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 impl BrowserSession {

@@ -5,6 +5,9 @@
 //! record after every successful command; revive brings a persistent
 //! session back from its snapshot after idle eviction or a restart.
 
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -612,29 +615,76 @@ pub(crate) fn eager_restore_mode() -> EagerRestoreMode {
     }
 }
 
+struct CloneMeta {
+    use_proxy: bool,
+    keepalive: bool,
+    persistent: bool,
+    timeout: Duration,
+    account: Option<(String, String)>,
+}
+
+/// Per-account async lock (weakly cached so deleted/idle accounts never leak)
+/// serializing unlocked SQLite RMW writes across concurrent tabs sharing one
+/// named account identity.
+fn account_persist_lock(owner: &str, name: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: LazyLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let key = crate::account::storage_partition_for(owner, name);
+    let mut map = LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if map.len() > 64 {
+        map.retain(|_, w| w.strong_count() > 0);
+    }
+    if let Some(lock) = map.get(&key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    map.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
 impl SessionManager {
     /// Derive a new session carrying the source's login state: cookies,
     /// localStorage/sessionStorage, viewport pin, dialog policy, proxy and
     /// keepalive flags, remaining timeout. The source is untouched — this
     /// replaces the manual cookies→create round-trip where a hand-edited
     /// cookie string could clobber a working login (real-device feedback ⑩).
+    #[cfg(test)]
     pub async fn clone_session(&mut self, session_id: &str) -> Result<Value, SessionError> {
         let data = self
             .send(session_id, |reply| SessionCommand::LoginSnapshot { reply })
             .await?;
 
-        let (use_proxy, keepalive, persistent, timeout, account) = {
+        let meta = {
             let s = self.sessions.get(session_id).ok_or_else(|| {
                 SessionError::NotFound(format!("session not found: {}", session_id))
             })?;
-            (
-                s.use_proxy,
-                s.keepalive,
-                s.persistent,
-                s.timeout,
-                s.account.clone(),
-            )
+            CloneMeta {
+                use_proxy: s.use_proxy,
+                keepalive: s.keepalive,
+                persistent: s.persistent,
+                timeout: s.timeout,
+                account: s.account.clone(),
+            }
         };
+
+        Ok(self.finish_clone_session(session_id, data, meta))
+    }
+
+    fn finish_clone_session(
+        &mut self,
+        session_id: &str,
+        data: LoginSnapshotData,
+        meta: CloneMeta,
+    ) -> Value {
+        let CloneMeta {
+            use_proxy,
+            keepalive,
+            persistent,
+            timeout,
+            account,
+        } = meta;
 
         let url = if data.url.is_empty() {
             "about:blank".to_string()
@@ -711,7 +761,7 @@ impl SessionManager {
         if let Some(s) = self.expires_in_secs(resp["session_id"].as_str().unwrap_or("")) {
             resp["expires_in_secs"] = serde_json::json!(s);
         }
-        Ok(resp)
+        resp
     }
 
     /// Phase 3 of the lock-free round trip ([`send_command`]): the
@@ -760,13 +810,54 @@ async fn raw_send_detached<T>(
         .ok()
 }
 
+/// Lock-free `POST /session/:id/clone`: drops the global `SESSIONS` mutex
+/// before awaiting the source session's `LoginSnapshot`, so cloning a busy
+/// session never blocks unrelated `/session/*`, `/cdp`, `/webdriver`, or
+/// `/status` requests.
+pub(crate) async fn clone_session_unlocked(session_id: &str) -> Result<Value, SessionError> {
+    let (cmd_tx, thread, meta) = {
+        let mut mgr = super::SESSIONS.lock().await;
+        let (cmd_tx, thread) = mgr.prepare_send(session_id, true)?;
+        let s = mgr
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| SessionError::NotFound(format!("session not found: {}", session_id)))?;
+        let meta = CloneMeta {
+            use_proxy: s.use_proxy,
+            keepalive: s.keepalive,
+            persistent: s.persistent,
+            timeout: s.timeout,
+            account: s.account.clone(),
+        };
+        (cmd_tx, thread, meta)
+    };
+    let (reply_tx, mut reply_rx) = oneshot::channel();
+    cmd_tx
+        .send(SessionCommand::LoginSnapshot { reply: reply_tx })
+        .map_err(|_| SessionError::ThreadDied("session thread died".to_string()))?;
+    let data = match super::await_reply(session_id, thread, &mut reply_rx).await {
+        Ok(Ok(d)) => d,
+        Ok(Err(e)) => return Err(e.into()),
+        Err(e) => {
+            super::evict_zombie(session_id, &e).await;
+            return Err(e);
+        }
+    };
+    let mut mgr = super::SESSIONS.lock().await;
+    Ok(mgr.finish_clone_session(session_id, data, meta))
+}
+
 /// Lock-free variant of [`SessionManager::persist_after_success`]: reads
 /// cookies/storage/dialog/viewport from the session actor *without* holding
-/// the global `SESSIONS` mutex across the 4 RPC round-trips, so a slow or
-/// stalled session never blocks unrelated sessions.
+/// the global `SESSIONS` mutex across the RPC round-trip or SQLite write,
+/// serializes captures/writes per-session (or per-account) to prevent
+/// out-of-order stale overwrites, and only deletes a snapshot after an
+/// explicit close (`drop_snapshot_on_close`), never after persistent idle/LRU/
+/// zombie eviction.
 pub(super) async fn persist_after_success_unlocked(session_id: &str) {
     let meta = {
         let mut mgr = super::SESSIONS.lock().await;
+        let snapshots = mgr.snapshots.clone();
         mgr.sessions.get_mut(session_id).and_then(|s| {
             if s.account.is_none() {
                 if s.cdp_context || !crate::store::is_enabled() {
@@ -789,12 +880,39 @@ pub(super) async fn persist_after_success_unlocked(session_id: &str) {
                 s.use_proxy,
                 s.keepalive,
                 s.timeout.as_secs(),
+                s.drop_snapshot_on_close.clone(),
+                s.persist_lock.clone(),
+                snapshots,
             ))
         })
     };
-    let Some((account, persistent, cmd_tx, thread, use_proxy, keepalive, ttl)) = meta else {
+    let Some((
+        account,
+        persistent,
+        cmd_tx,
+        thread,
+        use_proxy,
+        keepalive,
+        ttl,
+        drop_snapshot_on_close,
+        persist_lock,
+        snapshots,
+    )) = meta
+    else {
         return;
     };
+
+    // Serialize capture -> SQLite save per-session (or per-account across
+    // sibling tabs) without touching the global `SESSIONS` mutex so newer
+    // commands never get overwritten by an older slower snapshot.
+    let ser_lock = match &account {
+        Some((owner, name)) => account_persist_lock(owner, name),
+        None => persist_lock,
+    };
+    let _ser_guard = ser_lock.lock().await;
+    if drop_snapshot_on_close.load(Ordering::Acquire) {
+        return;
+    }
 
     let Some(data) = raw_send_detached(session_id, &cmd_tx, thread, |reply| {
         SessionCommand::LoginSnapshot { reply }
@@ -816,11 +934,7 @@ pub(super) async fn persist_after_success_unlocked(session_id: &str) {
 
     match account {
         Some((owner, name)) => {
-            let still_live = {
-                let mgr = super::SESSIONS.lock().await;
-                mgr.sessions.contains_key(session_id)
-            };
-            if !still_live {
+            if drop_snapshot_on_close.load(Ordering::Acquire) {
                 return;
             }
             // Run synchronous SQLite RMW off the Tokio async worker thread so
@@ -841,33 +955,20 @@ pub(super) async fn persist_after_success_unlocked(session_id: &str) {
             .await;
         }
         None => {
-            // Check liveness and clone the store handle under a brief lock,
-            // then run SQLite I/O off-lock via `spawn_blocking` so concurrent
-            // sessions never stall behind multi-MB snapshot writes.
-            let snapshots = {
-                let mgr = super::SESSIONS.lock().await;
-                if !mgr
-                    .sessions
-                    .get(session_id)
-                    .is_some_and(|s| s.cmd_tx.same_channel(&cmd_tx))
-                {
-                    return;
-                }
-                mgr.snapshots.clone()
-            };
+            if drop_snapshot_on_close.load(Ordering::Acquire) {
+                return;
+            }
             let sid = session_id.to_string();
             let snapshots_save = snapshots.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 snapshots_save.save(&sid, &serialized);
             })
             .await;
-            // The write ran unlocked: if the session was closed meanwhile its
-            // snapshot was deleted on purpose — don't resurrect it.
-            let closed_meanwhile = {
-                let mgr = super::SESSIONS.lock().await;
-                !mgr.sessions.contains_key(session_id)
-            };
-            if closed_meanwhile {
+            // Only erase if the session was explicitly closed (or evicted
+            // non-persistently) while the write was in flight — persistent
+            // idle/LRU/zombie evictions leave `drop_snapshot_on_close == false`
+            // so the snapshot survives for revival.
+            if drop_snapshot_on_close.load(Ordering::Acquire) {
                 let sid = session_id.to_string();
                 let _ = tokio::task::spawn_blocking(move || {
                     snapshots.delete(&sid);

@@ -140,7 +140,7 @@ pub(crate) fn continue_network_fetch<'s>(
         if let Some(nh) = norm_hdrs {
             if let Some(wire_pairs) = super::headers_api::headers_wire_entries(scope, global, nh) {
                 for (ks, vs) in wire_pairs {
-                    if ks.len() >= 9 && ks[..9].eq_ignore_ascii_case("__diting_") {
+                    if ks.len() >= 9 && ks.as_bytes()[..9].eq_ignore_ascii_case(b"__diting_") {
                         continue;
                     }
                     let kv = v8_str(scope, &ks);
@@ -165,7 +165,9 @@ pub(crate) fn continue_network_fetch<'s>(
                             (pair.get_index(scope, 0), pair.get_index(scope, 1))
                         {
                             let ks = k.to_rust_string_lossy(scope);
-                            if ks.len() >= 9 && ks[..9].eq_ignore_ascii_case("__diting_") {
+                            if ks.len() >= 9
+                                && ks.as_bytes()[..9].eq_ignore_ascii_case(b"__diting_")
+                            {
                                 continue;
                             }
                             let _ = hdr_obj.set(scope, k, v);

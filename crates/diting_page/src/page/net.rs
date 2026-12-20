@@ -205,7 +205,7 @@ fn is_binary_devtools_mime(content_type: Option<&str>) -> bool {
     if mime.eq_ignore_ascii_case("text/vtt") {
         return true;
     }
-    if mime.len() >= 5 && mime[..5].eq_ignore_ascii_case("text/") {
+    if mime.len() >= 5 && mime.as_bytes()[..5].eq_ignore_ascii_case(b"text/") {
         return false;
     }
     let lower = mime.to_ascii_lowercase();
