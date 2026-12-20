@@ -14,6 +14,7 @@ use crate::webidl::core::v8_util::{
 use v8::{FunctionCallbackInfo, Local, Name, PropertyAttribute};
 
 const PRIV_NATIVE_GIVEN: &[u8] = b"diting#nativeGiven";
+const PRIV_PATCH_SLOTS: &[u8] = b"diting#g:patchSlots";
 
 pub(crate) type RawCb = unsafe extern "C" fn(*const FunctionCallbackInfo);
 
@@ -64,24 +65,27 @@ pub(crate) fn alloc_patch_slot<'s>(
     global: Local<'_, v8::Object>,
     val: Local<'_, v8::Value>,
 ) -> Local<'s, v8::Value> {
-    let k = v8::String::new_from_one_byte(
-        scope,
-        b"__diting_patch_slots",
-        v8::NewStringType::Internalized,
-    )
-    .unwrap();
-    let arr = match global.get(scope, k.into()).and_then(as_arr) {
+    let arr = match priv_get(scope, global, PRIV_PATCH_SLOTS).and_then(as_arr) {
         Some(a) => a,
         None => {
             let a = v8::Array::new(scope, 0);
-            let _ =
-                global.define_own_property(scope, k.into(), a.into(), PropertyAttribute::DONT_ENUM);
+            priv_set(scope, global, PRIV_PATCH_SLOTS, a.into());
             a
         }
     };
     let idx = arr.length();
     arr.set_index(scope, idx, val);
     v8::Integer::new(scope, idx as i32).into()
+}
+
+pub(crate) fn patch_slots_len(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> u32 {
+    priv_get(scope, global, PRIV_PATCH_SLOTS)
+        .and_then(as_arr)
+        .map(|a| a.length())
+        .unwrap_or(0)
 }
 
 pub(crate) fn read_patch_slot<'s>(
@@ -96,13 +100,7 @@ pub(crate) fn read_patch_slot<'s>(
         return Some(hit);
     }
     let global = scope.get_current_context().global(scope);
-    let k = v8::String::new_from_one_byte(
-        scope,
-        b"__diting_patch_slots",
-        v8::NewStringType::Internalized,
-    )
-    .unwrap();
-    let arr = as_arr(global.get(scope, k.into())?)?;
+    let arr = as_arr(priv_get(scope, global, PRIV_PATCH_SLOTS)?)?;
     let val = arr.get_index(scope, idx)?;
     if crate::layout_host::with_layout_host_ref(scope, |_| ()).is_some() {
         crate::dom_wrapper::store_patch_slot(scope, idx as usize, val);

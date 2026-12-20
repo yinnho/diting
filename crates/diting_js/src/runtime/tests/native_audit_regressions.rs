@@ -275,11 +275,14 @@ async fn videoframe_copyto_shared_and_detached_buffers_and_timer_guards() {
 #[tokio::test(flavor = "current_thread")]
 async fn runtime_patch_slots_and_mo_map_do_not_leak() {
     let mut rt = setup_runtime("<!doctype html><html><body><div id='root'></div></body></html>");
+    let base_slots = rt.runtime.with_scope(|scope| {
+        let g = scope.get_current_context().global(scope);
+        diting_webidl::patch_slots_len(scope, g)
+    });
     let result = rt
         .call_function_on_remote(
             r#"async () => {
-                // Warm lazy one-time getters first if any, then measure steady-state delta
-                const baseSlots = globalThis.__diting_patch_slots.length;
+                const patchGlobalGone = typeof globalThis.__diting_patch_slots === 'undefined';
 
                 // 1. document.implementation + DOMParser documents
                 for (let i = 0; i < 5; i++) {
@@ -351,9 +354,8 @@ async fn runtime_patch_slots_and_mo_map_do_not_leak() {
                 }
                 const moAfter = globalThis.__moById ? globalThis.__moById.size : 0;
 
-                const endSlots = globalThis.__diting_patch_slots.length;
                 return JSON.stringify({
-                    slotDelta: endSlots - baseSlots,
+                    patchGlobalGone,
                     lockVal,
                     wOut,
                     moDelta: moAfter - moBefore,
@@ -366,11 +368,20 @@ async fn runtime_patch_slots_and_mo_map_do_not_leak() {
         )
         .await
         .unwrap();
+    let end_slots = rt.runtime.with_scope(|scope| {
+        let g = scope.get_current_context().global(scope);
+        diting_webidl::patch_slots_len(scope, g)
+    });
     let v: serde_json::Value =
         serde_json::from_str(result.value.unwrap().as_str().unwrap()).unwrap();
     assert_eq!(
-        v["slotDelta"], 0,
-        "__diting_patch_slots grew at runtime: {v}"
+        v["patchGlobalGone"], true,
+        "patch_slots leaked on globalThis: {v}"
+    );
+    assert_eq!(
+        end_slots - base_slots,
+        0,
+        "patch_slots grew at runtime: {base_slots} -> {end_slots} ({v})"
     );
     assert_eq!(v["lockVal"], 7);
     assert_eq!(v["wOut"], serde_json::json!([6, 10]));
@@ -2834,22 +2845,22 @@ fn global_diting_slots_and_patch_slots_bounded() {
             }
         }
         names.sort();
-        let ps_len = v8::String::new(scope, "__diting_patch_slots")
-            .and_then(|k| g.get(scope, k.into()))
-            .and_then(|v| v8::Local::<v8::Array>::try_from(v).ok())
-            .map(|a| a.length())
-            .unwrap_or(0);
+        let ps_len = diting_webidl::patch_slots_len(scope, g);
         (names, ps_len)
     });
     eprintln!(
-        "live globalThis.__diting_* ({}): {:?}\n__diting_patch_slots.length = {}",
+        "live globalThis.__diting_* ({}): {:?}\npatch_slots.length = {}",
         diting_globals.len(),
         diting_globals,
         patch_slots_len
     );
     assert!(
-        diting_globals.len() <= 30,
-        "globalThis.__diting_* exceeded C8 cap (<= 30): {} {:?}",
+        !diting_globals.iter().any(|n| n == "__diting_patch_slots"),
+        "__diting_patch_slots must live in v8::Private, not globalThis"
+    );
+    assert!(
+        diting_globals.len() <= 29,
+        "globalThis.__diting_* exceeded H4 cap (<= 29): {} {:?}",
         diting_globals.len(),
         diting_globals
     );

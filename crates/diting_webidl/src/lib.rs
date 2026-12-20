@@ -86,6 +86,13 @@ pub fn wrap_nid_value<'s>(
     webidl::dom::dom_wrap_sel::wrap_nid_fast(scope, global, nid)
 }
 
+/// Number of internal patch-slot entries stored in the hidden `v8::Private`
+/// `diting#g:patchSlots` array on `global`.
+#[inline]
+pub fn patch_slots_len(scope: &mut v8::PinScope<'_, '_>, global: v8::Local<'_, v8::Object>) -> u32 {
+    webidl::finalize::finalize_window::patch_slots_len(scope, global)
+}
+
 /// Wrap a DOM element node ID into its V8 `Object` wrapper directly in Rust
 /// without going through `globalThis._wrapEl`.
 #[inline]
