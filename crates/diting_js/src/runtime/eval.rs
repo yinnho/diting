@@ -266,17 +266,7 @@ impl super::JsRuntime {
         self.runtime.with_scope(|scope| {
             v8::tc_scope!(let tc, scope);
             let g = tc.get_current_context().global(tc);
-            let Some(wrap_el) = v8::String::new(tc, "_wrapEl")
-                .and_then(|k| g.get(tc, k.into()))
-                .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
-            else {
-                return false;
-            };
-            let nv: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(tc, nid).into();
-            let Some(el) = wrap_el
-                .call(tc, g.into(), &[nv])
-                .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
-            else {
+            let Some(el) = diting_webidl::wrap_elem_nid(tc, g, nid as i32) else {
                 return false;
             };
             let moved = v8::String::new(tc, "_ditingMovedDoc")
@@ -675,12 +665,6 @@ impl super::JsRuntime {
             self.runtime.with_scope(|scope| {
                 v8::tc_scope!(let tc, scope);
                 let g = tc.get_current_context().global(tc);
-                let Some(wrap_el) = v8::String::new(tc, "_wrapEl")
-                    .and_then(|k| g.get(tc, k.into()))
-                    .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
-                else {
-                    return;
-                };
                 let (Some(k_chk), Some(k_blk)) = (
                     v8::String::new(tc, "_ditingStyleCspChecked"),
                     v8::String::new(tc, "_ditingCspBlockedStyle"),
@@ -689,11 +673,7 @@ impl super::JsRuntime {
                 };
                 let tr: v8::Local<v8::Value> = v8::Boolean::new(tc, true).into();
                 for snid in blocked_style_nids {
-                    let nv: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(tc, snid).into();
-                    if let Some(el) = wrap_el
-                        .call(tc, g.into(), &[nv])
-                        .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
-                    {
+                    if let Some(el) = diting_webidl::wrap_elem_nid(tc, g, snid as i32) {
                         let _ = el.set(tc, k_chk.into(), tr);
                         let _ = el.set(tc, k_blk.into(), tr);
                     }
@@ -709,12 +689,6 @@ impl super::JsRuntime {
             self.runtime.with_scope(|scope| {
                 v8::tc_scope!(let tc, scope);
                 let g = tc.get_current_context().global(tc);
-                let Some(wrap_el) = v8::String::new(tc, "_wrapEl")
-                    .and_then(|k| g.get(tc, k.into()))
-                    .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
-                else {
-                    return;
-                };
                 let ops = v8::String::new(tc, "_OPS")
                     .and_then(|k| g.get(tc, k.into()))
                     .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok());
@@ -734,11 +708,7 @@ impl super::JsRuntime {
                     v8::String::new(tc, "script-attr").unwrap().into();
                 let empty_v: v8::Local<v8::Value> = v8::String::empty(tc).into();
                 for (hnid, on_attrs) in handlers {
-                    let nv: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(tc, hnid).into();
-                    let Some(el) = wrap_el
-                        .call(tc, g.into(), &[nv])
-                        .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
-                    else {
+                    let Some(el) = diting_webidl::wrap_elem_nid(tc, g, hnid as i32) else {
                         continue;
                     };
                     if el.get(tc, k_mh.into()).is_some_and(|v| v.boolean_value(tc)) {
@@ -865,22 +835,12 @@ impl super::JsRuntime {
         self.runtime.with_scope(|scope| {
             v8::tc_scope!(let tc, scope);
             let g = tc.get_current_context().global(tc);
-            let Some(wrap_el) = v8::String::new(tc, "_wrapEl")
-                .and_then(|k| g.get(tc, k.into()))
-                .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
-            else {
-                return;
-            };
             let Some(k_lk) = v8::String::new(tc, "_ditingLinkCspChecked") else {
                 return;
             };
             let tr: v8::Local<v8::Value> = v8::Boolean::new(tc, true).into();
             for &lnid in done_link_nids {
-                let nv: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(tc, lnid).into();
-                if let Some(el) = wrap_el
-                    .call(tc, g.into(), &[nv])
-                    .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
-                {
+                if let Some(el) = diting_webidl::wrap_elem_nid(tc, g, lnid as i32) {
                     let _ = el.set(tc, k_lk.into(), tr);
                 }
             }

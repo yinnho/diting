@@ -274,24 +274,10 @@ impl Page {
                 "element handle is stale or belongs to another page".into(),
             ));
         }
-        let node_id = element.node_id;
-        // Scroll into view
-        self.evaluate_with_timeout(
-            &format!(
-                "(function() {{ var el = globalThis._wrap && globalThis._wrap({}); if (el) el.scrollIntoView({{block:'center'}}); }})()",
-                node_id
-            ),
-            INTERACTION_EVAL_TIMEOUT,
-        );
-        // Click
-        let result = self.evaluate_with_timeout(
-            &format!(
-                "(function() {{ var el = globalThis._wrap && globalThis._wrap({}); if (el) {{ el.click(); return true; }} return false; }})()",
-                node_id
-            ),
-            INTERACTION_EVAL_TIMEOUT,
-        );
-        if result.as_bool().unwrap_or(false) {
+        if self
+            .inner
+            .click_element_direct_by_nid(element.node_id, INTERACTION_EVAL_TIMEOUT)
+        {
             Ok(())
         } else {
             Err(Error::ElementNotFound("click failed".into()))

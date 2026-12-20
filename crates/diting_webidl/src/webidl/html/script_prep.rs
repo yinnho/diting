@@ -200,11 +200,7 @@ fn drain_iorder(
         let Some(entry) = entry else {
             continue;
         };
-        let el = if get_prop(scope, global, "_wrapEl").is_some_and(|v| v.is_function()) {
-            crate::webidl::dom::dom_wrap_sel::wrap_el_val_fast(scope, global, enid_v)
-        } else {
-            None
-        };
+        let el = crate::webidl::dom::dom_wrap_sel::wrap_el_val_fast(scope, global, enid_v);
         if el.is_some_and(|e| {
             crate::webidl::iframe::iframe_scripts::is_script_moved_from_prep_doc(
                 scope, global, e, None,

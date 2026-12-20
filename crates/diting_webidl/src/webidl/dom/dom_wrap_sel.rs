@@ -4,7 +4,7 @@
 //! - `domwrap.js`
 //! - `input_selection.js`
 
-use crate::webidl::core::v8_helpers::{def_hidden_fn, rv_opt, rv_str};
+use crate::webidl::core::v8_helpers::{def_hidden_fn, rv_str};
 use crate::webidl::core::v8_util::{
     priv_delete, priv_get, priv_get_arr, priv_get_fn, priv_get_val, priv_set,
 };
@@ -120,7 +120,7 @@ pub(crate) fn def_acc_data<'s>(
 }
 
 crate::webidl::core::v8_util::ext_refs!(=>
-    cb_element_class_for, cb_wrap, cb_wrap_el, cb_node_id, cb_doc_get, cb_doc_set,
+    cb_node_id, cb_doc_get, cb_doc_set,
     cb_ns_mirror_selection, cb_ns_is_text_entry, cb_ns_sanitize_date_value, cb_date_draft_base,
 );
 
@@ -472,22 +472,6 @@ fn element_class_for_meta<'s>(
             if let Some(res) = mfn.call(scope, global.into(), &[]) {
                 return res;
             }
-        }
-    }
-    intrinsic_dom_ctor(scope, global, 10, "Element")
-        .map(Into::into)
-        .unwrap_or_else(|| v8::undefined(scope).into())
-}
-
-fn element_class_for_impl<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    state: Local<'_, v8::Object>,
-    nid: Local<'s, v8::Value>,
-) -> Local<'s, v8::Value> {
-    if let Some(nid_i32) = nid.int32_value(scope).filter(|&n| n >= 0) {
-        if let Some(meta) = crate::dom_direct::with_dom_tree_ref(scope, |h| h.wrap_meta(nid_i32)) {
-            return element_class_for_meta(scope, global, state, &meta);
         }
     }
     intrinsic_dom_ctor(scope, global, 10, "Element")
@@ -924,54 +908,6 @@ pub(crate) fn intrinsic_dom_ctor<'s>(
         })
 }
 
-webidl_cb!(fn cb_element_class_for(scope, global, args, mut rv) -> Option<()> {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let state = read_slot_obj(scope, global, slot)?;
-    let res = element_class_for_impl(scope, global, state, args.get(0));
-    rv.set(res);
-});
-
-webidl_cb!(fn cb_wrap(scope, global, args, mut rv) -> Option<()> {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let state = read_slot_obj(scope, global, slot)?;
-    let res = wrap_impl(scope, global, state, args.get(0));
-    rv.set(res);
-});
-
-webidl_cb!(fn cb_wrap_el(scope, global, args, mut rv) -> Option<()> {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let state = read_slot_obj(scope, global, slot)?;
-    let nid = args.get(0);
-    if is_invalid_nid(scope, nid) {
-        rv.set_null();
-        return None;
-    }
-    let Some(nid_i32) = nid.int32_value(scope).filter(|&n| n >= 0) else {
-        rv.set_null();
-        return None;
-    };
-    // Fast path for brand-new HTML elements (`document.createElement`): the
-    // caller passes the already-lowercased HTML tag name as arg 1, skipping
-    // cache lookup and `op_tag_name` (redundant bridge hop).
-    if args.length() >= 2 && args.get(1).is_string() {
-        let lower_v = args.get(1);
-        let lower_s = lower_v.to_rust_string_lossy(scope);
-        let has_pfx = lower_s.contains(':');
-        rv_opt(&mut rv, wrap_new_html_elem_with_state(scope, global, state, nid_i32, &lower_s, lower_v, has_pfx));
-        return None;
-    }
-    if let Some(hit) = wrapper_get_fast(scope, nid_i32) {
-        rv.set(hit.into());
-        return None;
-    }
-    if let Some(meta) = crate::dom_direct::with_dom_tree_ref(scope, |h| h.wrap_meta(nid_i32)) {
-        if let Some(n) = wrap_elem_from_meta(scope, global, state, nid_i32, &meta) {
-            wrapper_birth(scope, nid_i32, n);
-            rv.set(n.into());
-        }
-    }
-});
-
 webidl_cb!(fn cb_node_id(scope, _global, args, mut rv) {
     let Ok(obj) = Local::<v8::Object>::try_from(args.get(0)) else {
         rv.set_undefined();
@@ -1100,16 +1036,6 @@ pub fn install_domwrap(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Objec
 
     priv_set(scope, global, b"diting#g:htmlTagMap", html_tags.into());
     priv_set(scope, global, b"diting#g:svgTagMap", svg_tags.into());
-
-    let f_class = mk_fn(scope, cb_element_class_for, "_elementClassFor", 1, slot_v);
-    let f_wrap = mk_fn(scope, cb_wrap, "_wrap", 1, slot_v);
-    let f_wrap_el = mk_fn(scope, cb_wrap_el, "_wrapEl", 1, slot_v);
-
-    set_prop(scope, global, "_wrap", f_wrap.into());
-    install_hidden_val(scope, global, "_elementClassFor", f_class.into());
-    install_hidden_val(scope, global, "_tagInterfaces", html_tags.into());
-    install_hidden_val(scope, global, "_wrap", f_wrap.into());
-    install_hidden_val(scope, global, "_wrapEl", f_wrap_el.into());
     def_hidden_fn(scope, global, "_nodeId", 1, cb_node_id);
 
     // Lazy `document` accessor on globalThis (enumerable: true, configurable: true)

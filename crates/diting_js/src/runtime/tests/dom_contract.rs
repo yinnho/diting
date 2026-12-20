@@ -741,7 +741,11 @@ fn native_dom_wrapper_internal_fields_zero_own_nid_and_ctors() {
                     && typeof globalThis['_cache' + 'Ref'] === 'undefined'
                     && typeof globalThis['_wrap' + 'Birth'] === 'undefined'
                     && typeof globalThis['_wrap' + 'Promote'] === 'undefined'
-                    && typeof globalThis['_wrap' + 'Demote'] === 'undefined';
+                    && typeof globalThis['_wrap' + 'Demote'] === 'undefined'
+                    && typeof globalThis._wrap === 'undefined'
+                    && typeof globalThis._wrapEl === 'undefined'
+                    && typeof globalThis._elementClassFor === 'undefined'
+                    && typeof globalThis._tagInterfaces === 'undefined';
 
                 return {
                     ownNamesOk,

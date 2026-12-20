@@ -75,6 +75,28 @@ pub fn global_priv_delete(
     webidl::core::v8_util::priv_delete(scope, global, key);
 }
 
+/// Wrap any DOM node ID into its V8 wrapper value (or `null` if invalid/missing)
+/// directly in Rust without going through `globalThis._wrap`.
+#[inline]
+pub fn wrap_nid_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: v8::Local<'_, v8::Object>,
+    nid: i32,
+) -> v8::Local<'s, v8::Value> {
+    webidl::dom::dom_wrap_sel::wrap_nid_fast(scope, global, nid)
+}
+
+/// Wrap a DOM element node ID into its V8 `Object` wrapper directly in Rust
+/// without going through `globalThis._wrapEl`.
+#[inline]
+pub fn wrap_elem_nid<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: v8::Local<'_, v8::Object>,
+    nid: i32,
+) -> Option<v8::Local<'s, v8::Object>> {
+    webidl::dom::dom_wrap_sel::wrap_el_nid_fast(scope, global, nid)
+}
+
 fn collect_external_references() -> Vec<v8::ExternalReference> {
     let mut v = Vec::new();
     v.extend(native::external_refs());

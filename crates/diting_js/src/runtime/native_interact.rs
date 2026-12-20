@@ -295,10 +295,8 @@ fn wrap_nid<'s>(
     global: Local<'_, v8::Object>,
     nid: u64,
 ) -> Option<Local<'s, v8::Object>> {
-    let wrap = get_fn(scope, global, "_wrap")?;
-    let nv = v8::Number::new(scope, nid as f64);
-    wrap.call(scope, global.into(), &[nv.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    let nid_i = i32::try_from(nid).ok()?;
+    Local::<v8::Object>::try_from(diting_webidl::wrap_nid_value(scope, global, nid_i)).ok()
 }
 
 fn composed_disabled_or_inert(
@@ -467,6 +465,34 @@ fn ext_mime_type(name: &str) -> &'static str {
 }
 
 impl JsRuntime {
+    /// Direct scroll-into-view + `el.click()` on a DOM element by nid natively
+    /// via V8 APIs (replaces `Page::click_element`'s `globalThis._wrap` evals).
+    pub fn click_element_direct_by_nid(&mut self, nid: u64, timeout: Duration) -> bool {
+        self.heal_before_entry();
+        let token = self.arm_watchdog(timeout);
+        let clicked = self.runtime.with_active_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let global = tc.get_current_context().global(tc);
+            let Some(el) = wrap_nid(tc, global, nid) else {
+                return false;
+            };
+            let opts = v8::Object::new(tc);
+            let cv = s_val(tc, "center");
+            set_prop(tc, opts, "block", cv.into());
+            let _ = call_method(tc, el, "scrollIntoView", &[opts.into()]);
+            if tc.has_caught() {
+                tc.reset();
+            }
+            let _ = call_method(tc, el, "click", &[]);
+            if tc.has_caught() {
+                tc.reset();
+            }
+            true
+        });
+        self.disarm_watchdog(token);
+        clicked
+    }
+
     /// Re-verify visibility, disabled/inert state, hit-test occlusion, scroll
     /// into view, focus text entry, and dispatch `el.click()` inside `el`'s
     /// frame scope natively via V8 APIs (replaces `CLICK_RECHECK_SCRIPT`).

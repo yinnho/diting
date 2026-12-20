@@ -143,6 +143,15 @@ impl Page {
         }
     }
 
+    /// Scroll an element into view and click it directly by nid via native V8 APIs.
+    pub fn click_element_direct_by_nid(&mut self, nid: u64, timeout: std::time::Duration) -> bool {
+        self.materialize_deferred_realm();
+        match &mut self.js {
+            Some(js) => js.click_element_direct_by_nid(nid, timeout),
+            None => false,
+        }
+    }
+
     /// Re-verify and click a DOM element by nid natively via V8 APIs.
     pub fn click_element_by_nid(
         &mut self,

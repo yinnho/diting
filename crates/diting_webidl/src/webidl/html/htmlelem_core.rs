@@ -468,8 +468,8 @@ pub(crate) fn html_interface_impl<'s>(
         }
     }
 
-    if let Some(tag_map) =
-        get_prop(scope, global, "_tagInterfaces").and_then(|v| Local::<v8::Map>::try_from(v).ok())
+    if let Some(tag_map) = priv_get(scope, global, b"diting#g:htmlTagMap")
+        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
     {
         for &t in tags {
             let tk = v8_str(scope, t);

@@ -247,15 +247,12 @@ impl JsRuntime {
         Ok(self.runtime.with_scope(|scope| {
             v8::tc_scope!(let tc, scope);
             let global = tc.get_current_context().global(tc);
-            let Some(wrap_fn) = get_obj_prop(tc, global, "_wrap")
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-            else {
+            let Some(nid_i) = i32::try_from(nid).ok() else {
                 return false;
             };
-            let nid_v: Local<v8::Value> = v8::Integer::new_from_unsigned(tc, nid).into();
-            let Some(el) = wrap_fn
-                .call(tc, global.into(), &[nid_v])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            let Some(el) =
+                Local::<v8::Object>::try_from(diting_webidl::wrap_nid_value(tc, global, nid_i))
+                    .ok()
             else {
                 return false;
             };

@@ -757,19 +757,10 @@ impl JsRuntime {
             let neg1: v8::Local<v8::Value> = v8::Integer::new(tc, -1).into();
             set_g(tc, "__parserScriptCeiling", neg1);
 
-            let wrap_fn = v8::String::new(tc, "_wrapEl")
-                .and_then(|k| g.get(tc, k.into()))
-                .and_then(|v| v.try_cast::<v8::Function>().ok());
             let doc_v = v8::String::new(tc, "document").and_then(|k| g.get(tc, k.into()));
-            if let (Some(wrap_el), Some(doc), Some(pk)) =
-                (wrap_fn, doc_v, v8::String::new(tc, "_ditingPrepDoc"))
-            {
+            if let (Some(doc), Some(pk)) = (doc_v, v8::String::new(tc, "_ditingPrepDoc")) {
                 for &nid in order {
-                    let nv: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(tc, nid).into();
-                    if let Some(el) = wrap_el
-                        .call(tc, g.into(), &[nv])
-                        .and_then(|v| v.try_cast::<v8::Object>().ok())
-                    {
+                    if let Some(el) = diting_webidl::wrap_elem_nid(tc, g, nid as i32) {
                         let has = el.get(tc, pk.into()).is_some_and(|v| v.boolean_value(tc));
                         if !has {
                             let _ = el.set(tc, pk.into(), doc);
@@ -811,20 +802,12 @@ impl JsRuntime {
         self.runtime.with_scope(|scope| {
             v8::tc_scope!(let tc, scope);
             let g = tc.get_current_context().global(tc);
-            let wrap_fn = v8::String::new(tc, "_wrapEl")
-                .and_then(|k| g.get(tc, k.into()))
-                .and_then(|v| v.try_cast::<v8::Function>().ok());
-            let Some(wrap_el) = wrap_fn else { return };
             let Some(sk) = v8::String::new(tc, "_ditingScriptStarted") else {
                 return;
             };
             let tr: v8::Local<v8::Value> = v8::Boolean::new(tc, true).into();
             for &nid in nids {
-                let nv: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(tc, nid).into();
-                if let Some(el) = wrap_el
-                    .call(tc, g.into(), &[nv])
-                    .and_then(|v| v.try_cast::<v8::Object>().ok())
-                {
+                if let Some(el) = diting_webidl::wrap_elem_nid(tc, g, nid as i32) {
                     let _ = el.set(tc, sk.into(), tr);
                 }
             }
