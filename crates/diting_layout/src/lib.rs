@@ -65,6 +65,7 @@ pub use sticky::LayoutCollect;
 pub use sticky::{apply_sticky_to_items, sticky_axis_shift, sticky_inset_px, StickySpan};
 pub use text::{clear_raster_cache, clear_thread_text_caches, FontBook};
 mod cascade;
+mod cascade_walk;
 mod composed;
 mod container_units;
 mod element_build;

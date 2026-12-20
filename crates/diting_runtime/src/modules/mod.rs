@@ -72,6 +72,79 @@ pub enum RequestedModuleType {
     Text,
 }
 
+impl RequestedModuleType {
+    /// Stable integer encoding shared by V8 async continuation boxes across
+    /// worker, worklet, and iframe module pipelines.
+    #[inline]
+    pub const fn to_code(self) -> i32 {
+        match self {
+            Self::JavaScript => 0,
+            Self::Json => 1,
+            Self::Css => 2,
+            Self::Text => 3,
+        }
+    }
+
+    /// Decode an integer previously produced by [`Self::to_code`].
+    #[inline]
+    pub const fn from_code(code: i32) -> Self {
+        match code {
+            1 => Self::Json,
+            2 => Self::Css,
+            3 => Self::Text,
+            _ => Self::JavaScript,
+        }
+    }
+}
+
+/// WHATWG HTML §8.1.6.1 "resolve a module specifier" without import maps,
+/// returning a canonical URL string (shared by workers, worklets, and iframes).
+pub fn resolve_module_specifier_str(specifier: &str, referrer: &str) -> Result<String, String> {
+    if specifier.is_empty() {
+        return Err("Relative references must start with either \"/\", \"./\", or \"../\".".into());
+    }
+    if let Ok(abs) = Url::parse(specifier) {
+        return Ok(abs.to_string());
+    }
+    let is_rel = specifier.starts_with('/')
+        || specifier.starts_with("./")
+        || specifier.starts_with("../")
+        || specifier == "."
+        || specifier == "..";
+    if !is_rel {
+        return Err(format!(
+            "Failed to resolve module specifier \"{specifier}\". Relative references must start with either \"/\", \"./\", or \"../\"."
+        ));
+    }
+    let base = Url::parse(referrer)
+        .map_err(|_| format!("Invalid referrer URL \"{referrer}\" for \"{specifier}\"."))?;
+    if base.cannot_be_a_base() {
+        return Err(format!(
+            "Failed to resolve relative module specifier \"{specifier}\" against opaque-path base \"{referrer}\"."
+        ));
+    }
+    base.join(specifier)
+        .map(|u| u.to_string())
+        .map_err(|_| format!("Failed to resolve module specifier \"{specifier}\"."))
+}
+
+/// Fetch spec fragment preservation on redirect: if the response URL already
+/// carries a fragment, keep it; otherwise inherit the request URL's fragment.
+pub fn apply_redirect_fragment(req_url: &str, resp_url: &str) -> String {
+    let effective_resp = if resp_url.is_empty() {
+        req_url
+    } else {
+        resp_url
+    };
+    if effective_resp.contains('#') {
+        return effective_resp.to_string();
+    }
+    if let Some(hash_idx) = req_url.find('#') {
+        return format!("{effective_resp}{}", &req_url[hash_idx..]);
+    }
+    effective_resp.to_string()
+}
+
 /// WHATWG Encoding §4.2 "UTF-8 decode": strip ONLY a leading UTF-8 BOM
 /// (`0xEF 0xBB 0xBF`) — never sniff UTF-16 BOMs or honor HTTP `charset=` —
 /// and decode the remaining bytes as UTF-8 with U+FFFD replacement.
@@ -245,4 +318,4 @@ pub(crate) mod map;
 
 pub use dynamic::import_module_dynamically;
 pub use eval::ModuleEvalError;
-pub use map::ModuleMap;
+pub use map::{parse_import_attributes, ImportAttrError, ModuleMap};

@@ -20,7 +20,7 @@ screenshot = [
 
 [dependencies]
 diting = { path = "../diting", optional = true }
-tokio = { version = "1", features = ["full"], optional = true }
+tokio = { version = "1", features = ["rt", "time"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
@@ -28,6 +28,9 @@ tracing = { version = "0.1", optional = true }
 url = { version = "2", optional = true }
 base64 = { version = "0.23", optional = true }
 sha2 = "0.11"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }
 
 [lints]
 workspace = true

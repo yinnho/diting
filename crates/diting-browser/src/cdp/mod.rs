@@ -37,6 +37,7 @@ mod autofill;
 mod dialog;
 mod discovery;
 mod dom;
+mod dom_css_search;
 mod dom_debugger;
 mod dom_extra;
 mod dom_storage;

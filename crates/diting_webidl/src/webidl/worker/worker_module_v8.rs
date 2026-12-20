@@ -12,7 +12,9 @@ use std::rc::Rc;
 
 use v8::{FunctionCallbackArguments, Local, ReturnValue};
 
-use diting_runtime::modules::RequestedModuleType;
+use diting_runtime::modules::{
+    parse_import_attributes, resolve_module_specifier_str, RequestedModuleType,
+};
 
 use super::worker_classic::{define_readonly_self, extract_data_url_mime, stamp_err_loc};
 use super::worker_core::{
@@ -148,117 +150,6 @@ pub(crate) fn is_json_mime(raw: &str) -> bool {
     diting_runtime::modules::is_valid_json_mime(raw)
 }
 
-/// WHATWG HTML §8.1.6.1 "resolve a module specifier" (without import maps).
-pub(crate) fn resolve_module_specifier(specifier: &str, referrer: &str) -> Result<String, String> {
-    if specifier.is_empty() {
-        return Err("Relative references must start with either \"/\", \"./\", or \"../\".".into());
-    }
-    if let Ok(abs) = url::Url::parse(specifier) {
-        return Ok(abs.to_string());
-    }
-    let is_rel = specifier.starts_with('/')
-        || specifier.starts_with("./")
-        || specifier.starts_with("../")
-        || specifier == "."
-        || specifier == "..";
-    if !is_rel {
-        return Err(format!(
-            "Failed to resolve module specifier \"{specifier}\". Relative references must start with either \"/\", \"./\", or \"../\"."
-        ));
-    }
-    let base = url::Url::parse(referrer)
-        .map_err(|_| format!("Invalid referrer URL \"{referrer}\" for \"{specifier}\"."))?;
-    if base.cannot_be_a_base() {
-        return Err(format!(
-            "Failed to resolve relative module specifier \"{specifier}\" against opaque-path base \"{referrer}\"."
-        ));
-    }
-    base.join(specifier)
-        .map(|u| u.to_string())
-        .map_err(|_| format!("Failed to resolve module specifier \"{specifier}\"."))
-}
-
-/// Fetch spec fragment preservation on redirect:
-/// if the response URL has a fragment, keep it; otherwise inherit the request URL's fragment.
-pub(crate) fn apply_redirect_fragment(req_url: &str, resp_url: &str) -> String {
-    let effective_resp = if resp_url.is_empty() {
-        req_url
-    } else {
-        resp_url
-    };
-    if effective_resp.contains('#') {
-        return effective_resp.to_string();
-    }
-    if let Some(hash_idx) = req_url.find('#') {
-        return format!("{effective_resp}{}", &req_url[hash_idx..]);
-    }
-    effective_resp.to_string()
-}
-
-fn parse_worker_import_attrs(
-    scope: &v8::PinScope<'_, '_>,
-    attrs: Local<'_, v8::FixedArray>,
-    has_positions: bool,
-) -> Result<RequestedModuleType, String> {
-    let stride = if has_positions { 3 } else { 2 };
-    let len = attrs.length();
-    let mut pairs: Vec<(String, String)> = Vec::new();
-    let mut i = 0;
-    while i + 1 < len {
-        let Some(k_data) = attrs.get(scope, i) else {
-            break;
-        };
-        let Some(v_data) = attrs.get(scope, i + 1) else {
-            break;
-        };
-        let Ok(k_str) = Local::<v8::String>::try_from(k_data) else {
-            i += stride;
-            continue;
-        };
-        let Ok(v_str) = Local::<v8::String>::try_from(v_data) else {
-            i += stride;
-            continue;
-        };
-        pairs.push((
-            k_str.to_rust_string_lossy(scope),
-            v_str.to_rust_string_lossy(scope),
-        ));
-        i += stride;
-    }
-    for (key, _) in &pairs {
-        if key != "type" {
-            return Err(format!("Import attribute \"{key}\" is not supported"));
-        }
-    }
-    let mut mod_type = RequestedModuleType::JavaScript;
-    for (_, val) in pairs {
-        mod_type = match val.as_str() {
-            "json" => RequestedModuleType::Json,
-            "text" => RequestedModuleType::Text,
-            other => return Err(format!("\"{other}\" is not a valid module type")),
-        };
-    }
-    Ok(mod_type)
-}
-
-fn mod_type_code(mt: RequestedModuleType) -> i32 {
-    match mt {
-        RequestedModuleType::JavaScript => 0,
-        RequestedModuleType::Json => 1,
-        RequestedModuleType::Css => 2,
-        RequestedModuleType::Text => 3,
-    }
-}
-
-pub(crate) fn mod_type_from_code(c: i32) -> RequestedModuleType {
-    match c {
-        1 => RequestedModuleType::Json,
-        2 => RequestedModuleType::Css,
-        3 => RequestedModuleType::Text,
-        _ => RequestedModuleType::JavaScript,
-    }
-}
-
 fn worker_json_eval_cb<'s>(
     context: Local<'s, v8::Context>,
     module: Local<'s, v8::Module>,
@@ -310,7 +201,7 @@ pub(crate) fn worker_module_resolve_callback<'s>(
         scope.throw_exception(v8::Exception::type_error(scope, msg));
         return None;
     };
-    let req_type = parse_worker_import_attrs(scope, import_attributes, true)
+    let req_type = parse_import_attributes(scope, import_attributes, true, false)
         .unwrap_or(RequestedModuleType::JavaScript);
     let ref_g = v8::Global::new(scope, referrer);
     let target_g = {
@@ -353,7 +244,7 @@ fn worker_import_meta_resolve_cb(
     };
     let spec = spec_js.to_rust_string_lossy(scope);
     let base = args.data().to_rust_string_lossy(scope);
-    match resolve_module_specifier(&spec, &base) {
+    match resolve_module_specifier_str(&spec, &base) {
         Ok(u) => rv.set(v8_str(scope, &u).into()),
         Err(e) => {
             let msg = v8_str(scope, &e);
@@ -432,7 +323,7 @@ pub(crate) fn try_worker_dynamic_import<'s>(
             return Some(promise);
         };
         let referrer = res_name_s.unwrap_or_else(|| realm.root_url.clone());
-        let resolved_res = resolve_module_specifier(&spec_s, &referrer);
+        let resolved_res = resolve_module_specifier_str(&spec_s, &referrer);
         (
             resolved_res,
             realm.main_context.clone(),
@@ -450,10 +341,10 @@ pub(crate) fn try_worker_dynamic_import<'s>(
         }
     };
 
-    let mod_type = match parse_worker_import_attrs(scope, import_attributes, false) {
+    let mod_type = match parse_import_attributes(scope, import_attributes, false, false) {
         Ok(t) => t,
         Err(e) => {
-            let msg = v8_str(scope, &e);
+            let msg = v8_str(scope, e.message());
             let _ = resolver.reject(scope, v8::Exception::type_error(scope, msg));
             return Some(promise);
         }
@@ -562,7 +453,7 @@ pub(crate) fn try_worker_dynamic_import<'s>(
             let r_num = v8::Number::new(mscope, realm_id as f64);
             let rid_num = v8::Number::new(mscope, resolver_id as f64);
             let url_v = v8_str(mscope, &resolved_url);
-            let mt_v = v8::Integer::new(mscope, mod_type_code(mod_type));
+            let mt_v = v8::Integer::new(mscope, mod_type.to_code());
             dctx.set_index(mscope, 0, r_num.into());
             dctx.set_index(mscope, 1, rid_num.into());
             dctx.set_index(mscope, 2, url_v.into());
@@ -691,20 +582,21 @@ pub(crate) fn compile_and_register_module(
                 continue;
             };
             let spec = mr.get_specifier().to_rust_string_lossy(tc);
-            let resolved = match resolve_module_specifier(&spec, final_url) {
+            let resolved = match resolve_module_specifier_str(&spec, final_url) {
                 Ok(u) => u,
                 Err(e) => {
                     let m = v8_str(tc, &e);
                     return Err((v8::Global::new(tc, v8::Exception::type_error(tc, m)), false));
                 }
             };
-            let req_type = match parse_worker_import_attrs(tc, mr.get_import_attributes(), true) {
-                Ok(t) => t,
-                Err(e) => {
-                    let m = v8_str(tc, &e);
-                    return Err((v8::Global::new(tc, v8::Exception::type_error(tc, m)), false));
-                }
-            };
+            let req_type =
+                match parse_import_attributes(tc, mr.get_import_attributes(), true, false) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let m = v8_str(tc, e.message());
+                        return Err((v8::Global::new(tc, v8::Exception::type_error(tc, m)), false));
+                    }
+                };
             reqs.push((spec, req_type, resolved));
         }
         (v8::Global::new(tc, module), reqs)
@@ -958,7 +850,7 @@ fn ensure_module_graph_opts<'s>(
     let uv = v8_str(scope, req_url);
     let fbox = v8::Array::new(scope, 5);
     let r_num = v8::Number::new(scope, realm_id as f64);
-    let mt_v = v8::Integer::new(scope, mod_type_code(mod_type));
+    let mt_v = v8::Integer::new(scope, mod_type.to_code());
     let dyn_b = v8::Boolean::new(scope, is_dynamic);
     fbox.set_index(scope, 0, r_num.into());
     fbox.set_index(scope, 1, uv.into());
@@ -970,7 +862,7 @@ fn ensure_module_graph_opts<'s>(
     // creator document's CSP (`worker-src` / `connect-src` for JSON) before the
     // initial request and before every redirect hop via `op_csp_fetch_url`.
     if !is_dynamic {
-        if let Some(ops) = prop_obj(scope, global, "_OPS") {
+        if let Some(ops) = crate::webidl::core::v8_util::ops_obj(scope, global) {
             if get_prop(scope, ops, "op_csp_fetch_url").is_some_and(|v| v.is_function()) {
                 // HTML §10.2.5: initial static module graph fetches use the outside
                 // settings object's origin (even when the root script is a `data:` URL;
@@ -1090,16 +982,21 @@ fn ensure_module_graph_opts<'s>(
     Some(p2)
 }
 
-fn populate_worker_context(
+pub(crate) fn populate_bare_worker_context(
     scope: &mut v8::PinScope<'_, '_>,
     main_ctx: Local<'_, v8::Context>,
     wself_raw: Local<'_, v8::Object>,
+    install_module_import_scripts: bool,
 ) -> Option<(v8::Global<v8::Context>, v8::Global<v8::Object>)> {
-    // Use the bare ECMAScript-only snapshot context so module workers never
+    // Use the bare ECMAScript-only snapshot context so worker realms never
     // inherit main-window DOM globals and still route `eval`/`Function` through
     // the CSP / Trusted Types codegen gate.
     let wctx = crate::webidl::core::v8_util::new_bare_child_context(scope, main_ctx);
     let proto_opt = wself_raw.get_prototype(scope);
+    let crypto_priv =
+        crate::webidl::core::v8_util::priv_get(scope, wself_raw, b"diting#wgs_crypto");
+    let perf_priv =
+        crate::webidl::core::v8_util::priv_get(scope, wself_raw, b"diting#wgs_performance");
     let keys_args = v8::GetPropertyNamesArgsBuilder::new()
         .mode(v8::KeyCollectionMode::OwnOnly)
         .property_filter(v8::PropertyFilter::ALL_PROPERTIES)
@@ -1115,7 +1012,8 @@ fn populate_worker_context(
                 continue;
             }
             let ks = k.to_rust_string_lossy(scope);
-            if REALM_INTRINSICS.contains(&ks.as_str())
+            if crate::webidl::finalize::finalize_sweeps::is_ecmascript_intrinsic_global(&ks)
+                || REALM_INTRINSICS.contains(&ks.as_str())
                 || matches!(
                     ks.as_str(),
                     "window" | "document" | "top" | "parent" | "frames"
@@ -1148,20 +1046,28 @@ fn populate_worker_context(
         if let Some(proto) = proto_opt {
             let _ = wg.set_prototype(wscope, proto);
         }
+        if let Some(c) = crypto_priv {
+            crate::webidl::core::v8_util::priv_set(wscope, wg, b"diting#wgs_crypto", c);
+        }
+        if let Some(p) = perf_priv {
+            crate::webidl::core::v8_util::priv_set(wscope, wg, b"diting#wgs_performance", p);
+        }
         for (ks, val) in pairs {
             set_prop(wscope, wg, &ks, val);
         }
-        // Replace module `importScripts` with a function created inside `wctx` so its
-        // thrown TypeError is an instance of the worker realm's own `TypeError`.
-        let flag = v8::Boolean::new(wscope, false);
-        if let Some(imp_fn) = make_native_fn(
-            wscope,
-            super::worker_scope::cb_import_scripts_call,
-            "importScripts",
-            0,
-            Some(flag.into()),
-        ) {
-            set_prop(wscope, wg, "importScripts", imp_fn.into());
+        if install_module_import_scripts {
+            // Replace module `importScripts` with a function created inside `wctx` so its
+            // thrown TypeError is an instance of the worker realm's own `TypeError`.
+            let flag = v8::Boolean::new(wscope, false);
+            if let Some(imp_fn) = make_native_fn(
+                wscope,
+                super::worker_scope::cb_import_scripts_call,
+                "importScripts",
+                0,
+                Some(flag.into()),
+            ) {
+                set_prop(wscope, wg, "importScripts", imp_fn.into());
+            }
         }
         define_readonly_self(wscope, wg, wg);
         // A worker realm has no `window` / `document` / frame tree; make sure no
@@ -1203,7 +1109,8 @@ pub(crate) fn start_worker_module<'s>(
         borrow.next_id
     };
 
-    let Some((wctx_g, wg_g)) = populate_worker_context(scope, main_ctx, wself_raw) else {
+    let Some((wctx_g, wg_g)) = populate_bare_worker_context(scope, main_ctx, wself_raw, true)
+    else {
         fire_bootstrap_fail(scope, global, kind, owner);
         return;
     };

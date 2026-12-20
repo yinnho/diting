@@ -36,7 +36,650 @@ fn stylesheet_base(doc_url: &Url, dom: &DomTree) -> Url {
     }
 }
 
+type CssHandleItem = (
+    String,
+    diting_net::Response,
+    f64,
+    f64,
+    bool,
+    bool,
+    Option<String>,
+);
+
+struct CommitPrefetchHandles {
+    sheet_base: Url,
+    css_handles: Vec<tokio::task::JoinHandle<Option<CssHandleItem>>>,
+    inline_import_handles: Vec<tokio::task::JoinHandle<Option<(String, String)>>>,
+    pre_rejected_css_urls: Vec<String>,
+    imported_css_log: super::load::ImportedCssLog,
+}
+
 impl Page {
+    /// Phase 1 of [`Self::navigate_single`]: fetch the document response over
+    /// `data:`, `POST`, prefetched cache, or `GET`, recording failure events
+    /// and enforcing the CN geo-redirect guard.
+    async fn fetch_navigation_response(
+        &mut self,
+        url: &Url,
+        url_str: &str,
+        method: &str,
+        body: &str,
+    ) -> Result<diting_net::Response, PageError> {
+        let response = if url.scheme() == "data" {
+            let content_type = url
+                .as_str()
+                .strip_prefix("data:")
+                .and_then(|s| s.split(',').next())
+                .unwrap_or("text/html")
+                .split(';')
+                .next()
+                .unwrap_or("text/html")
+                .to_string();
+            let body_bytes = decode_data_uri(url_str).unwrap_or_default();
+            let mut headers = std::collections::HashMap::new();
+            headers.insert("content-type".to_string(), content_type);
+            Ok(diting_net::Response {
+                url: url.clone(),
+                status: 200,
+                headers,
+                body: body_bytes,
+                redirected_from: Vec::new(),
+                redirect_hops: Vec::new(),
+                request_headers: std::collections::HashMap::new(),
+                from_cache: false,
+                via_proxy: false,
+            })
+        } else if let Some(boundary) = method.strip_prefix("POST_MULTIPART:") {
+            if boundary.is_empty()
+                || boundary
+                    .bytes()
+                    .any(|b| b <= 0x20 || b == 0x7f || b == b'"' || b == b';')
+            {
+                return Err(PageError::InvalidUrl(
+                    "invalid multipart boundary".to_string(),
+                ));
+            }
+            let raw = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, body)
+                .unwrap_or_else(|_| body.as_bytes().to_vec());
+            let content_type = format!("multipart/form-data; boundary={boundary}");
+            if self.intercept_tx.is_some() {
+                self.fetch_document_with_method(
+                    url,
+                    diting_net::wire::Method::POST,
+                    Some(raw),
+                    Some(&content_type),
+                )
+                .await
+            } else {
+                let staged_referrer = self.facts().referrer();
+                let doc_referrer = if !staged_referrer.is_empty() {
+                    Some(staged_referrer)
+                } else {
+                    self.url
+                        .as_ref()
+                        .filter(|u| matches!(u.scheme(), "http" | "https"))
+                        .map(|u| u.to_string())
+                        .or_else(|| Some(url.to_string()))
+                };
+                self.http_client
+                    .post_body_with_content_type_and_callbacks(
+                        url,
+                        raw,
+                        &content_type,
+                        Some(&self.callbacks),
+                        diting_net::ResourceType::Document,
+                        doc_referrer.as_deref(),
+                    )
+                    .await
+            }
+        } else if method == "POST" || method == "POST_TEXT_PLAIN" {
+            let ct = if method == "POST_TEXT_PLAIN" {
+                "text/plain"
+            } else {
+                "application/x-www-form-urlencoded"
+            };
+            if self.intercept_tx.is_some() {
+                self.fetch_document_with_method(
+                    url,
+                    diting_net::wire::Method::POST,
+                    Some(body.as_bytes().to_vec()),
+                    Some(ct),
+                )
+                .await
+            } else {
+                let staged_referrer = self.facts().referrer();
+                let doc_referrer = if !staged_referrer.is_empty() {
+                    Some(staged_referrer)
+                } else {
+                    self.url
+                        .as_ref()
+                        .filter(|u| matches!(u.scheme(), "http" | "https"))
+                        .map(|u| u.to_string())
+                        .or_else(|| Some(url.to_string()))
+                };
+                self.http_client
+                    .post_body_with_content_type_and_callbacks(
+                        url,
+                        body.as_bytes().to_vec(),
+                        ct,
+                        Some(&self.callbacks),
+                        diting_net::ResourceType::Document,
+                        doc_referrer.as_deref(),
+                    )
+                    .await
+            }
+        } else if matches!(method, "GET" | "GET_PUSH" | "GET_REPLACE" | "GET_TRAVERSE")
+            && self
+                .prefetched_document
+                .as_ref()
+                .is_some_and(|(u, _)| u == url.as_str() || Url::parse(u).ok().as_ref() == Some(url))
+        {
+            let (_, prefetched) = self.prefetched_document.take().unwrap();
+            self.subresource_transport()
+                .notify_observers(url, diting_net::ResourceType::Document, &prefetched)
+                .await;
+            Ok(prefetched)
+        } else {
+            self.fetch_document(url).await
+        }
+        .map_err(|e| {
+            self.lifecycle = LifecycleState::Failed;
+            let log_method = if method.starts_with("POST_MULTIPART:") || method == "POST_TEXT_PLAIN"
+            {
+                "POST"
+            } else if matches!(method, "GET_REPLACE" | "GET_TRAVERSE") {
+                "GET"
+            } else {
+                method
+            };
+            self.record_failed_network_event(
+                url.as_str(),
+                log_method,
+                "Document",
+                e.to_string(),
+                e.failure(),
+            );
+            if (method == "POST" || method == "POST_TEXT_PLAIN") && !body.is_empty() {
+                if let Some(row) = self.network_events.last_mut() {
+                    row.post_data = Some(body.to_string());
+                }
+            }
+            let failed_hops = self.http_client.take_last_failed_redirects();
+            if let Some(last_url) = failed_hops.last().map(|h| h.url.clone()) {
+                self.fill_redirect_trail(last_url, failed_hops);
+            }
+            PageError::from(e)
+        })?;
+        self.nav_progress.note_doc_received(response.via_proxy);
+        if self.abort_on_cn_geo_redirect
+            && !response.via_proxy
+            && diting_env::routing::is_cn_geo_redirect(url.as_str(), response.url.as_str())
+        {
+            let mut redirect_chain: Vec<String> = response
+                .redirected_from
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            redirect_chain.push(response.url.to_string());
+            self.lifecycle = LifecycleState::Failed;
+            return Err(PageError::CnGeoRedirect {
+                requested: url.to_string(),
+                landed: response.url.to_string(),
+                redirect_chain,
+            });
+        }
+        Ok(response)
+    }
+
+    /// Phase 3 of [`Self::navigate_single`]: scan `<link rel=stylesheet>`,
+    /// inline `<style>@import</style>`, and preloadable scripts, then spawn
+    /// bounded parallel subresource tasks while the JS realm initializes.
+    fn spawn_commit_stylesheet_and_script_prefetches(
+        &mut self,
+        dom: &DomTree,
+        response: &diting_net::Response,
+        doc_csp: &diting_js::security::CspPolicyList,
+        encoding_name: &'static str,
+        nav_deadline: tokio::time::Instant,
+    ) -> CommitPrefetchHandles {
+        type StylesheetLinkSpec = (String, Option<String>, Option<String>, Option<String>, bool);
+        let (media_vp, media_type, media_overrides) = self.media_eval_environment();
+        let stylesheet_links: Vec<StylesheetLinkSpec> = dom
+            .query_selector_all("link")
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|&nid| {
+                let node = dom.get_node(nid)?;
+                let rel = node.get_attribute("rel")?;
+                let mut has_stylesheet = false;
+                let mut has_alternate = false;
+                for tok in rel.split_ascii_whitespace() {
+                    if tok.eq_ignore_ascii_case("stylesheet") {
+                        has_stylesheet = true;
+                    } else if tok.eq_ignore_ascii_case("alternate") {
+                        has_alternate = true;
+                    }
+                }
+                if !has_stylesheet || has_alternate || node.get_attribute("disabled").is_some() {
+                    return None;
+                }
+                let media_matches = match node.get_attribute("media") {
+                    Some(media) => {
+                        let trimmed = media.trim();
+                        trimmed.is_empty()
+                            || diting_js::media_query_applies_with(
+                                trimmed,
+                                media_vp,
+                                media_type,
+                                &media_overrides,
+                            )
+                    }
+                    None => true,
+                };
+                if !media_matches {
+                    return None;
+                }
+                let mut in_head = false;
+                let mut cur = node.parent;
+                while let Some(pid) = cur {
+                    if let Some(p) = dom.get_node(pid) {
+                        if p.as_element()
+                            .is_some_and(|n| str::eq_ignore_ascii_case(&n.local, "head"))
+                        {
+                            in_head = true;
+                            break;
+                        }
+                        cur = p.parent;
+                    } else {
+                        break;
+                    }
+                }
+                let explicit_blocking = node.get_attribute("blocking").is_some_and(|b| {
+                    b.split_ascii_whitespace()
+                        .any(|t| t.eq_ignore_ascii_case("render"))
+                });
+                Some((
+                    node.get_attribute("href")?.to_string(),
+                    node.get_attribute("nonce").map(str::to_string),
+                    node.get_attribute("integrity").map(str::to_string),
+                    node.get_attribute("crossorigin").map(str::to_string),
+                    in_head || explicit_blocking,
+                ))
+            })
+            .collect();
+
+        let sheet_base = stylesheet_base(&response.url, dom);
+        let mut css_fetch_urls: Vec<(String, diting_net::ResourceType)> = Vec::new();
+        let mut seen_css_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut css_sec_meta: std::collections::HashMap<
+            String,
+            (Option<String>, Option<String>, bool),
+        > = std::collections::HashMap::new();
+        let mut pre_rejected_css_urls: Vec<String> = Vec::new();
+        const MAX_STYLESHEET_LINKS: usize = 256;
+        for (href, nonce, integrity, crossorigin, is_render_blocking) in &stylesheet_links {
+            if css_fetch_urls.len() >= MAX_STYLESHEET_LINKS {
+                break;
+            }
+            let full_url = if href.starts_with("http://") || href.starts_with("https://") {
+                href.clone()
+            } else {
+                sheet_base
+                    .join(href)
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|_| href.clone())
+            };
+            if !subresource_allowed(Some(&response.url), &full_url) {
+                tracing::warn!(
+                    "blocking cross-scheme <link rel=stylesheet href>: page={} href={}",
+                    response.url,
+                    full_url,
+                );
+                continue;
+            }
+            if self.url_blocked(&full_url) {
+                tracing::info!("Blocked stylesheet by Network.setBlockedURLs: {}", full_url);
+                continue;
+            }
+            if !doc_csp.is_empty() {
+                let allowed = Url::parse(&full_url).ok().is_some_and(|u| {
+                    doc_csp.allows_external_style(Some(&response.url), &u, nonce.as_deref())
+                });
+                if !allowed {
+                    tracing::info!("Blocked stylesheet by CSP: {}", full_url);
+                    pre_rejected_css_urls.push(full_url);
+                    continue;
+                }
+            }
+            css_sec_meta
+                .entry(full_url.clone())
+                .and_modify(|e| {
+                    if *is_render_blocking {
+                        e.2 = true;
+                    }
+                })
+                .or_insert_with(|| (integrity.clone(), crossorigin.clone(), *is_render_blocking));
+            if seen_css_urls.insert(full_url.clone()) {
+                let css_rt = diting_net::ResourceType::for_stylesheet(crossorigin.as_deref());
+                css_fetch_urls.push((full_url, css_rt));
+            }
+        }
+
+        let preload_script_urls = super::preload::collect_preload_script_urls(
+            dom,
+            Some(&response.url),
+            Some(&sheet_base),
+            |u| self.url_blocked(u),
+        );
+
+        let transport = self.subresource_transport();
+        let doc_referrer = Some(response.url.to_string());
+        let sheet_budget_ms = std::env::var("DITING_STYLESHEET_TIMEOUT_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+            .unwrap_or_else(|| {
+                let rem_ms = nav_deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .as_millis() as u64;
+                (rem_ms / 2).clamp(1_000, 4_000)
+            });
+        const SUBRESOURCE_FETCH_CONCURRENCY: usize = 12;
+        const MAX_CSS_PRECLAIM: usize = 8;
+        let subresource_sem =
+            std::sync::Arc::new(tokio::sync::Semaphore::new(SUBRESOURCE_FETCH_CONCURRENCY));
+        let is_quirks_doc = dom.is_quirks();
+        let inline_style_imports: Vec<(u32, String)> = dom
+            .query_selector_all("style")
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|nid| {
+                let nonce = dom
+                    .get_node(nid)
+                    .and_then(|n| n.get_attribute("nonce").map(str::to_string));
+                let raw = dom.text_content(nid);
+                if !doc_csp.is_empty() && !doc_csp.allows_inline_style(&raw, nonce.as_deref()) {
+                    return None;
+                }
+                raw.as_bytes()
+                    .windows(7)
+                    .any(|w| w.eq_ignore_ascii_case(b"@import"))
+                    .then_some((nid.raw(), raw))
+            })
+            .collect();
+
+        let imported_css_log: super::load::ImportedCssLog =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let blocked_arc: std::sync::Arc<[String]> = self.blocked_urls.clone().into();
+        let doc_csp_arc = (!doc_csp.is_empty()).then(|| std::sync::Arc::new(doc_csp.clone()));
+        let css_import_ctx = std::sync::Arc::new(super::load::CssImportContext::new(
+            response.url.clone(),
+            is_quirks_doc,
+            transport.clone(),
+            sheet_budget_ms,
+            blocked_arc,
+            doc_csp_arc,
+            Some(imported_css_log.clone()),
+        ));
+
+        let mut css_handles = Vec::with_capacity(css_fetch_urls.len());
+        for (idx, (full_url, css_rt)) in css_fetch_urls.iter().enumerate() {
+            let transport = transport.clone();
+            let url_str = full_url.clone();
+            let css_rt = *css_rt;
+            let doc_referrer = doc_referrer.clone();
+            let (integ_opt, co_opt, is_render_blocking) = css_sec_meta
+                .get(&url_str)
+                .cloned()
+                .unwrap_or((None, None, true));
+            let import_ctx = css_import_ctx.clone();
+            let pre_permit = if idx < MAX_CSS_PRECLAIM {
+                subresource_sem.clone().try_acquire_owned().ok()
+            } else {
+                None
+            };
+            let sem = subresource_sem.clone();
+            css_handles.push(tokio::spawn(async move {
+                let permit = match pre_permit {
+                    Some(p) => Some(p),
+                    None => sem.acquire_owned().await.ok(),
+                };
+                let parsed =
+                    Url::parse(&url_str).unwrap_or_else(|_| Url::parse("about:blank").unwrap());
+                let rt_start_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64() * 1000.0)
+                    .unwrap_or(0.0);
+                let rt_t0 = std::time::Instant::now();
+                let fetched = tokio::time::timeout(
+                    tokio::time::Duration::from_millis(sheet_budget_ms),
+                    transport.fetch(&parsed, css_rt, doc_referrer.as_deref(), true),
+                )
+                .await;
+                drop(permit);
+                let resp = match fetched {
+                    Ok(Ok(resp)) => resp,
+                    Ok(Err(e)) => {
+                        tracing::debug!("Failed to fetch stylesheet {}: {}", url_str, e);
+                        return None;
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            "stylesheet {} exceeded {}ms budget — continuing without it",
+                            url_str,
+                            sheet_budget_ms
+                        );
+                        return None;
+                    }
+                };
+                let dur_ms = rt_t0.elapsed().as_secs_f64() * 1000.0;
+                let accepted = super::scripts_security::subresource_passes_corp_and_sri(
+                    &resp,
+                    Some(&import_ctx.doc_url),
+                    co_opt.as_deref(),
+                    integ_opt.as_deref(),
+                )
+                .is_ok()
+                    && super::load::should_accept_stylesheet_response(
+                        &resp,
+                        &import_ctx.doc_url,
+                        import_ctx.is_quirks,
+                    );
+                let expanded_css = if accepted {
+                    let (raw_css, sheet_enc) = diting_net::decode_css_stylesheet(
+                        &resp.body,
+                        resp.content_type(),
+                        Some(encoding_name),
+                    );
+                    let mut visited = std::collections::HashSet::new();
+                    visited.insert(url_str.clone());
+                    visited.insert(resp.url.to_string());
+                    let css = super::load::expand_css_imports(
+                        &raw_css,
+                        &resp.url,
+                        sheet_enc,
+                        &import_ctx,
+                        0,
+                        &visited,
+                    )
+                    .await;
+                    Some(css)
+                } else {
+                    None
+                };
+                Some((
+                    url_str,
+                    resp,
+                    rt_start_ms,
+                    dur_ms,
+                    co_opt.is_some(),
+                    is_render_blocking,
+                    expanded_css,
+                ))
+            }));
+        }
+
+        let mut inline_import_handles = Vec::with_capacity(inline_style_imports.len());
+        for (style_nid, raw_inline_css) in inline_style_imports {
+            let import_ctx = css_import_ctx.clone();
+            let base = sheet_base.clone();
+            inline_import_handles.push(tokio::spawn(async move {
+                let visited = std::collections::HashSet::new();
+                let expanded = super::load::expand_css_imports(
+                    &raw_inline_css,
+                    &base,
+                    encoding_name,
+                    &import_ctx,
+                    0,
+                    &visited,
+                )
+                .await;
+                (expanded != raw_inline_css).then(|| {
+                    (
+                        format!("\u{0}style:{style_nid}"),
+                        format!("\u{2}{expanded}"),
+                    )
+                })
+            }));
+        }
+
+        let has_module_preloads = preload_script_urls
+            .iter()
+            .any(|(_, rt)| *rt == diting_net::ResourceType::ModuleScript);
+        let module_graph = if has_module_preloads && transport.callbacks.intercept_tx().is_none() {
+            let import_map = super::preload::extract_document_import_map(dom, Some(&sheet_base));
+            Some(super::preload::PreloadedModuleGraph::new(
+                Some(response.url.clone()),
+                import_map,
+                self.blocked_urls.clone(),
+                transport.clone(),
+                30_000,
+                subresource_sem.clone(),
+                preload_script_urls.iter().map(|(u, _)| u.clone()),
+            ))
+        } else {
+            None
+        };
+        self.preloaded_scripts = super::preload::spawn_script_prefetches(
+            preload_script_urls,
+            transport,
+            doc_referrer,
+            30_000,
+            subresource_sem,
+            module_graph.as_ref(),
+        );
+        self.preloaded_module_graph = module_graph;
+
+        CommitPrefetchHandles {
+            sheet_base,
+            css_handles,
+            inline_import_handles,
+            pre_rejected_css_urls,
+            imported_css_log,
+        }
+    }
+
+    /// Phase 4 tail of [`Self::navigate_single`]: await stylesheet and
+    /// `@import` handles, record network/timing events, and install sheets on
+    /// the freshly booted JS realm.
+    async fn collect_commit_stylesheets(
+        &mut self,
+        doc_url_for_css: &Url,
+        handles: CommitPrefetchHandles,
+    ) -> Url {
+        let CommitPrefetchHandles {
+            sheet_base,
+            css_handles,
+            inline_import_handles,
+            pre_rejected_css_urls,
+            imported_css_log,
+        } = handles;
+        let mut css_sources: Vec<(String, String)> = Vec::with_capacity(css_handles.len());
+        let mut rejected_css_urls: Vec<String> = pre_rejected_css_urls;
+        let mut css_timings: Vec<diting_js::ops::ResourceTimingRecord> = Vec::new();
+        for handle in css_handles {
+            let Some((url_str, resp, rt_start_ms, dur_ms, has_co, is_render_blocking, expanded)) =
+                handle.await.ok().flatten()
+            else {
+                continue;
+            };
+            self.record_network_event_with_body(
+                &url_str,
+                "GET",
+                "Stylesheet",
+                resp.status,
+                &resp.headers,
+                &resp.request_headers,
+                &resp.body,
+            );
+            css_timings.push(super::load::build_rt_record(
+                &url_str,
+                "link",
+                &resp,
+                rt_start_ms,
+                dur_ms,
+                is_render_blocking,
+                Some(doc_url_for_css),
+                has_co,
+            ));
+            match expanded {
+                Some(css) => css_sources.push((url_str, css)),
+                None => {
+                    tracing::debug!(
+                        "Ignoring rejected stylesheet {} (status={}, content-type={:?})",
+                        url_str,
+                        resp.status,
+                        resp.content_type()
+                    );
+                    rejected_css_urls.push(url_str);
+                }
+            }
+        }
+        let mut inline_expanded_sheets: Vec<(String, String)> =
+            Vec::with_capacity(inline_import_handles.len());
+        for handle in inline_import_handles {
+            if let Ok(Some(entry)) = handle.await {
+                inline_expanded_sheets.push(entry);
+            }
+        }
+        if let Ok(mut imported) = imported_css_log.lock() {
+            for (imp_url, imp_resp, imp_start_ms, imp_dur_ms) in imported.drain(..) {
+                self.record_network_event_with_body(
+                    &imp_url,
+                    "GET",
+                    "Stylesheet",
+                    imp_resp.status,
+                    &imp_resp.headers,
+                    &imp_resp.request_headers,
+                    &imp_resp.body,
+                );
+                css_timings.push(super::load::build_rt_record(
+                    &imp_url,
+                    "css",
+                    &imp_resp,
+                    imp_start_ms,
+                    imp_dur_ms,
+                    true,
+                    Some(doc_url_for_css),
+                    false,
+                ));
+            }
+        }
+        if let Some(js) = &mut self.js {
+            let mut sheets: std::collections::HashMap<String, String> =
+                css_sources.into_iter().collect();
+            for (k, v) in inline_expanded_sheets {
+                sheets.insert(k, v);
+            }
+            for u in rejected_css_urls {
+                sheets.insert(format!("\u{0}rejected_sheet:{u}"), "1".to_string());
+            }
+            js.set_ext_sheets(sheets);
+            js.push_resource_timings(css_timings);
+        }
+        sheet_base
+    }
+
     pub(super) async fn navigate_single(
         &mut self,
         url_str: &str,
@@ -86,172 +729,10 @@ impl Page {
         }
 
         let t_fetch = std::time::Instant::now();
-        let response = if url.scheme() == "data" {
-            let content_type = url
-                .as_str()
-                .strip_prefix("data:")
-                .and_then(|s| s.split(',').next())
-                .unwrap_or("text/html")
-                .split(';')
-                .next()
-                .unwrap_or("text/html")
-                .to_string();
-            let body_bytes = decode_data_uri(url_str).unwrap_or_default();
-            let mut headers = std::collections::HashMap::new();
-            headers.insert("content-type".to_string(), content_type);
-            Ok(diting_net::Response {
-                url: url.clone(),
-                status: 200,
-                headers,
-                body: body_bytes,
-                redirected_from: Vec::new(),
-                redirect_hops: Vec::new(),
-                request_headers: std::collections::HashMap::new(),
-                from_cache: false,
-                via_proxy: false,
-            })
-        } else if let Some(boundary) = method.strip_prefix("POST_MULTIPART:") {
-            if boundary.is_empty()
-                || boundary
-                    .bytes()
-                    .any(|b| b <= 0x20 || b == 0x7f || b == b'"' || b == b';')
-            {
-                return Err(PageError::InvalidUrl(
-                    "invalid multipart boundary".to_string(),
-                ));
-            }
-            let raw = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, body)
-                .unwrap_or_else(|_| body.as_bytes().to_vec());
-            let content_type = format!("multipart/form-data; boundary={boundary}");
-            if self.intercept_tx.is_some() {
-                self.fetch_document_with_method(
-                    &url,
-                    diting_net::wire::Method::POST,
-                    Some(raw),
-                    Some(&content_type),
-                )
-                .await
-            } else {
-                let staged_referrer = self.facts().referrer();
-                let doc_referrer = if !staged_referrer.is_empty() {
-                    Some(staged_referrer)
-                } else {
-                    self.url
-                        .as_ref()
-                        .filter(|u| matches!(u.scheme(), "http" | "https"))
-                        .map(|u| u.to_string())
-                        .or_else(|| Some(url.to_string()))
-                };
-                self.http_client
-                    .post_body_with_content_type_and_callbacks(
-                        &url,
-                        raw,
-                        &content_type,
-                        Some(&self.callbacks),
-                        diting_net::ResourceType::Document,
-                        doc_referrer.as_deref(),
-                    )
-                    .await
-            }
-        } else if method == "POST" || method == "POST_TEXT_PLAIN" {
-            let ct = if method == "POST_TEXT_PLAIN" {
-                "text/plain"
-            } else {
-                "application/x-www-form-urlencoded"
-            };
-            if self.intercept_tx.is_some() {
-                self.fetch_document_with_method(
-                    &url,
-                    diting_net::wire::Method::POST,
-                    Some(body.as_bytes().to_vec()),
-                    Some(ct),
-                )
-                .await
-            } else {
-                // The submitting document initiates the POST: it is both the
-                // Referer (policy-trimmed per hop) and the Origin source.
-                let staged_referrer = self.facts().referrer();
-                let doc_referrer = if !staged_referrer.is_empty() {
-                    Some(staged_referrer)
-                } else {
-                    self.url
-                        .as_ref()
-                        .filter(|u| matches!(u.scheme(), "http" | "https"))
-                        .map(|u| u.to_string())
-                        .or_else(|| Some(url.to_string()))
-                };
-                self.http_client
-                    .post_body_with_content_type_and_callbacks(
-                        &url,
-                        body.as_bytes().to_vec(),
-                        ct,
-                        Some(&self.callbacks),
-                        diting_net::ResourceType::Document,
-                        doc_referrer.as_deref(),
-                    )
-                    .await
-            }
-        } else if matches!(method, "GET" | "GET_PUSH" | "GET_REPLACE" | "GET_TRAVERSE")
-            && self.prefetched_document.as_ref().is_some_and(|(u, _)| {
-                u == url.as_str() || Url::parse(u).ok().as_ref() == Some(&url)
-            })
-        {
-            let (_, prefetched) = self.prefetched_document.take().unwrap();
-            self.subresource_transport()
-                .notify_observers(&url, diting_net::ResourceType::Document, &prefetched)
-                .await;
-            Ok(prefetched)
-        } else {
-            self.fetch_document(&url).await
-        }
-        .map_err(|e| {
-            self.lifecycle = LifecycleState::Failed;
-            let log_method = if method.starts_with("POST_MULTIPART:") || method == "POST_TEXT_PLAIN"
-            {
-                "POST"
-            } else if matches!(method, "GET_REPLACE" | "GET_TRAVERSE") {
-                "GET"
-            } else {
-                method
-            };
-            // The document never came: the log says so, as a browser's does.
-            self.record_failed_network_event(
-                url.as_str(),
-                log_method,
-                "Document",
-                e.to_string(),
-                e.failure(),
-            );
-            if (method == "POST" || method == "POST_TEXT_PLAIN") && !body.is_empty() {
-                if let Some(row) = self.network_events.last_mut() {
-                    row.post_data = Some(body.to_string());
-                }
-            }
-            let failed_hops = self.http_client.take_last_failed_redirects();
-            if let Some(last_url) = failed_hops.last().map(|h| h.url.clone()) {
-                self.fill_redirect_trail(last_url, failed_hops);
-            }
-            PageError::from(e)
-        })?;
+        let response = self
+            .fetch_navigation_response(&url, url_str, method, body)
+            .await?;
         let fetch_ms = t_fetch.elapsed().as_micros();
-        self.nav_progress.note_doc_received(response.via_proxy);
-        if self.abort_on_cn_geo_redirect
-            && !response.via_proxy
-            && diting_env::routing::is_cn_geo_redirect(url.as_str(), response.url.as_str())
-        {
-            let mut redirect_chain: Vec<String> = response
-                .redirected_from
-                .iter()
-                .map(ToString::to_string)
-                .collect();
-            redirect_chain.push(response.url.to_string());
-            self.lifecycle = LifecycleState::Failed;
-            return Err(PageError::CnGeoRedirect {
-                requested: url.to_string(),
-                landed: response.url.to_string(),
-                redirect_chain,
-            });
-        }
         let t_parse = std::time::Instant::now();
 
         let log_method = if method.starts_with("POST_MULTIPART:") || method == "POST_TEXT_PLAIN" {
@@ -485,356 +966,13 @@ impl Page {
         let cross_origin_isolated =
             super::scripts_security::header_cross_origin_isolated(&response.headers, &response.url);
 
-        type StylesheetLinkSpec = (String, Option<String>, Option<String>, Option<String>, bool);
-        let (media_vp, media_type, media_overrides) = self.media_eval_environment();
-        let stylesheet_links: Vec<StylesheetLinkSpec> = dom
-            .query_selector_all("link")
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|&nid| {
-                let node = dom.get_node(nid)?;
-                let rel = node.get_attribute("rel")?;
-                let mut has_stylesheet = false;
-                let mut has_alternate = false;
-                for tok in rel.split_ascii_whitespace() {
-                    if tok.eq_ignore_ascii_case("stylesheet") {
-                        has_stylesheet = true;
-                    } else if tok.eq_ignore_ascii_case("alternate") {
-                        has_alternate = true;
-                    }
-                }
-                if !has_stylesheet || has_alternate || node.get_attribute("disabled").is_some() {
-                    return None;
-                }
-                let media_matches = match node.get_attribute("media") {
-                    Some(media) => {
-                        let trimmed = media.trim();
-                        trimmed.is_empty()
-                            || diting_js::media_query_applies_with(
-                                trimmed,
-                                media_vp,
-                                media_type,
-                                &media_overrides,
-                            )
-                    }
-                    None => true,
-                };
-                if !media_matches {
-                    return None;
-                }
-                let mut in_head = false;
-                let mut cur = node.parent;
-                while let Some(pid) = cur {
-                    if let Some(p) = dom.get_node(pid) {
-                        if p.as_element()
-                            .is_some_and(|n| str::eq_ignore_ascii_case(&n.local, "head"))
-                        {
-                            in_head = true;
-                            break;
-                        }
-                        cur = p.parent;
-                    } else {
-                        break;
-                    }
-                }
-                let explicit_blocking = node.get_attribute("blocking").is_some_and(|b| {
-                    b.split_ascii_whitespace()
-                        .any(|t| t.eq_ignore_ascii_case("render"))
-                });
-                Some((
-                    node.get_attribute("href")?.to_string(),
-                    node.get_attribute("nonce").map(str::to_string),
-                    node.get_attribute("integrity").map(str::to_string),
-                    node.get_attribute("crossorigin").map(str::to_string),
-                    in_head || explicit_blocking,
-                ))
-            })
-            .collect();
-
-        let sheet_base = stylesheet_base(&response.url, &dom);
-        let mut css_fetch_urls: Vec<(String, diting_net::ResourceType)> = Vec::new();
-        let mut seen_css_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut css_sec_meta: std::collections::HashMap<
-            String,
-            (Option<String>, Option<String>, bool),
-        > = std::collections::HashMap::new();
-        let mut pre_rejected_css_urls: Vec<String> = Vec::new();
-        const MAX_STYLESHEET_LINKS: usize = 256;
-        for (href, nonce, integrity, crossorigin, is_render_blocking) in &stylesheet_links {
-            if css_fetch_urls.len() >= MAX_STYLESHEET_LINKS {
-                break;
-            }
-            let full_url = if href.starts_with("http://") || href.starts_with("https://") {
-                href.clone()
-            } else {
-                sheet_base
-                    .join(href)
-                    .map(|u| u.to_string())
-                    .unwrap_or_else(|_| href.clone())
-            };
-            if !subresource_allowed(Some(&response.url), &full_url) {
-                tracing::warn!(
-                    "blocking cross-scheme <link rel=stylesheet href>: page={} href={}",
-                    response.url,
-                    full_url,
-                );
-                continue;
-            }
-            if self.url_blocked(&full_url) {
-                tracing::info!("Blocked stylesheet by Network.setBlockedURLs: {}", full_url);
-                continue;
-            }
-            if !doc_csp.is_empty() {
-                let allowed = Url::parse(&full_url).ok().is_some_and(|u| {
-                    doc_csp.allows_external_style(Some(&response.url), &u, nonce.as_deref())
-                });
-                if !allowed {
-                    tracing::info!("Blocked stylesheet by CSP: {}", full_url);
-                    pre_rejected_css_urls.push(full_url);
-                    continue;
-                }
-            }
-            css_sec_meta
-                .entry(full_url.clone())
-                .and_modify(|e| {
-                    if *is_render_blocking {
-                        e.2 = true;
-                    }
-                })
-                .or_insert_with(|| (integrity.clone(), crossorigin.clone(), *is_render_blocking));
-            if seen_css_urls.insert(full_url.clone()) {
-                let css_rt = diting_net::ResourceType::for_stylesheet(crossorigin.as_deref());
-                css_fetch_urls.push((full_url, css_rt));
-            }
-        }
-
-        // Preload external `<script src>` and `<link rel="modulepreload">` in
-        // the background while stylesheets download (Chrome HTML preload
-        // scanner), sharing `subresource_sem` behind pre-claimed CSS permits.
-        let preload_script_urls = super::preload::collect_preload_script_urls(
+        let prefetch_handles = self.spawn_commit_stylesheet_and_script_prefetches(
             &dom,
-            Some(&response.url),
-            Some(&sheet_base),
-            |u| self.url_blocked(u),
+            &response,
+            &doc_csp,
+            encoding_name,
+            nav_deadline,
         );
-
-        let transport = self.subresource_transport();
-        let doc_referrer = Some(response.url.to_string());
-        // Stylesheets block script execution, never document commit (WHATWG
-        // HTML §7.4.2). Cap the default per-sheet wait to half the remaining
-        // navigation budget so a stalled sheet after a slow document download
-        // still leaves headroom for scripts and DCL/load; an explicit
-        // DITING_STYLESHEET_TIMEOUT_MS override keeps operator/test pins exact.
-        let sheet_budget_ms = std::env::var("DITING_STYLESHEET_TIMEOUT_MS")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|&ms| ms > 0)
-            .unwrap_or_else(|| {
-                let rem_ms = nav_deadline
-                    .saturating_duration_since(tokio::time::Instant::now())
-                    .as_millis() as u64;
-                (rem_ms / 2).clamp(1_000, 4_000)
-            });
-        // Shared navigation subresource scheduler capped at 12 concurrent
-        // fetch/decompression streams (down from 48): 48 parallel Brotli/Zstd
-        // streams can allocate up to 48 × 1–4 MiB decompression ringbuffers and
-        // spike Tokio blocking threads, whereas 12 saturates HTTP/2 multiplexing
-        // with 4× lower peak RSS. Render-blocking stylesheets pre-claim up to 8
-        // permits synchronously (2/3 of the pool) so CSS keeps head-of-line
-        // priority while leaving 4 streams immediately free for `<script src>` /
-        // `modulepreload` / inline-module prefetches.
-        const SUBRESOURCE_FETCH_CONCURRENCY: usize = 12;
-        const MAX_CSS_PRECLAIM: usize = 8;
-        let subresource_sem =
-            std::sync::Arc::new(tokio::sync::Semaphore::new(SUBRESOURCE_FETCH_CONCURRENCY));
-        let is_quirks_doc = dom.is_quirks();
-        let inline_style_imports: Vec<(u32, String)> = dom
-            .query_selector_all("style")
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|nid| {
-                let nonce = dom
-                    .get_node(nid)
-                    .and_then(|n| n.get_attribute("nonce").map(str::to_string));
-                let raw = dom.text_content(nid);
-                if !doc_csp.is_empty() && !doc_csp.allows_inline_style(&raw, nonce.as_deref()) {
-                    return None;
-                }
-                raw.as_bytes()
-                    .windows(7)
-                    .any(|w| w.eq_ignore_ascii_case(b"@import"))
-                    .then_some((nid.raw(), raw))
-            })
-            .collect();
-
-        // Pipeline `@import` expansion with primary stylesheet downloads AND
-        // `init_js()`: inline `<style>@import</style>` starts immediately at
-        // t=0, and each external `<link rel="stylesheet">` expands its own
-        // `@import` tree the instant it arrives instead of barrier-waiting on
-        // the slowest sibling stylesheet.
-        let imported_css_log: super::load::ImportedCssLog =
-            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let blocked_arc: std::sync::Arc<[String]> = self.blocked_urls.clone().into();
-        let doc_csp_arc = (!doc_csp.is_empty()).then(|| std::sync::Arc::new(doc_csp.clone()));
-        let css_import_ctx = std::sync::Arc::new(super::load::CssImportContext::new(
-            response.url.clone(),
-            is_quirks_doc,
-            transport.clone(),
-            sheet_budget_ms,
-            blocked_arc,
-            doc_csp_arc,
-            Some(imported_css_log.clone()),
-        ));
-
-        let mut css_handles = Vec::with_capacity(css_fetch_urls.len());
-        for (idx, (full_url, css_rt)) in css_fetch_urls.iter().enumerate() {
-            let transport = transport.clone();
-            let url_str = full_url.clone();
-            let css_rt = *css_rt;
-            let doc_referrer = doc_referrer.clone();
-            let (integ_opt, co_opt, is_render_blocking) = css_sec_meta
-                .get(&url_str)
-                .cloned()
-                .unwrap_or((None, None, true));
-            let import_ctx = css_import_ctx.clone();
-            let pre_permit = if idx < MAX_CSS_PRECLAIM {
-                subresource_sem.clone().try_acquire_owned().ok()
-            } else {
-                None
-            };
-            let sem = subresource_sem.clone();
-            css_handles.push(tokio::spawn(async move {
-                let permit = match pre_permit {
-                    Some(p) => Some(p),
-                    None => sem.acquire_owned().await.ok(),
-                };
-                let parsed =
-                    Url::parse(&url_str).unwrap_or_else(|_| Url::parse("about:blank").unwrap());
-                let rt_start_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs_f64() * 1000.0)
-                    .unwrap_or(0.0);
-                let rt_t0 = std::time::Instant::now();
-                let fetched = tokio::time::timeout(
-                    tokio::time::Duration::from_millis(sheet_budget_ms),
-                    transport.fetch(&parsed, css_rt, doc_referrer.as_deref(), true),
-                )
-                .await;
-                // Release primary fetch permit before expanding `@import`s so
-                // sub-imports never contend with the parent sheet's slot.
-                drop(permit);
-                let resp = match fetched {
-                    Ok(Ok(resp)) => resp,
-                    Ok(Err(e)) => {
-                        tracing::debug!("Failed to fetch stylesheet {}: {}", url_str, e);
-                        return None;
-                    }
-                    Err(_) => {
-                        tracing::warn!(
-                            "stylesheet {} exceeded {}ms budget — continuing without it",
-                            url_str,
-                            sheet_budget_ms
-                        );
-                        return None;
-                    }
-                };
-                let dur_ms = rt_t0.elapsed().as_secs_f64() * 1000.0;
-                let accepted = super::scripts_security::subresource_passes_corp_and_sri(
-                    &resp,
-                    Some(&import_ctx.doc_url),
-                    co_opt.as_deref(),
-                    integ_opt.as_deref(),
-                )
-                .is_ok()
-                    && super::load::should_accept_stylesheet_response(
-                        &resp,
-                        &import_ctx.doc_url,
-                        import_ctx.is_quirks,
-                    );
-                let expanded_css = if accepted {
-                    let (raw_css, sheet_enc) = diting_net::decode_css_stylesheet(
-                        &resp.body,
-                        resp.content_type(),
-                        Some(encoding_name),
-                    );
-                    let mut visited = std::collections::HashSet::new();
-                    visited.insert(url_str.clone());
-                    visited.insert(resp.url.to_string());
-                    let css = super::load::expand_css_imports(
-                        &raw_css,
-                        &resp.url,
-                        sheet_enc,
-                        &import_ctx,
-                        0,
-                        &visited,
-                    )
-                    .await;
-                    Some(css)
-                } else {
-                    None
-                };
-                Some((
-                    url_str,
-                    resp,
-                    rt_start_ms,
-                    dur_ms,
-                    co_opt.is_some(),
-                    is_render_blocking,
-                    expanded_css,
-                ))
-            }));
-        }
-
-        let mut inline_import_handles = Vec::with_capacity(inline_style_imports.len());
-        for (style_nid, raw_inline_css) in inline_style_imports {
-            let import_ctx = css_import_ctx.clone();
-            let base = sheet_base.clone();
-            inline_import_handles.push(tokio::spawn(async move {
-                let visited = std::collections::HashSet::new();
-                let expanded = super::load::expand_css_imports(
-                    &raw_inline_css,
-                    &base,
-                    encoding_name,
-                    &import_ctx,
-                    0,
-                    &visited,
-                )
-                .await;
-                (expanded != raw_inline_css).then(|| {
-                    (
-                        format!("\u{0}style:{style_nid}"),
-                        format!("\u{2}{expanded}"),
-                    )
-                })
-            }));
-        }
-
-        let has_module_preloads = preload_script_urls
-            .iter()
-            .any(|(_, rt)| *rt == diting_net::ResourceType::ModuleScript);
-        let module_graph = if has_module_preloads && transport.callbacks.intercept_tx().is_none() {
-            let import_map = super::preload::extract_document_import_map(&dom, Some(&sheet_base));
-            Some(super::preload::PreloadedModuleGraph::new(
-                Some(response.url.clone()),
-                import_map,
-                self.blocked_urls.clone(),
-                transport.clone(),
-                30_000,
-                subresource_sem.clone(),
-                preload_script_urls.iter().map(|(u, _)| u.clone()),
-            ))
-        } else {
-            None
-        };
-        self.preloaded_scripts = super::preload::spawn_script_prefetches(
-            preload_script_urls,
-            transport,
-            doc_referrer,
-            30_000,
-            subresource_sem,
-            module_graph.as_ref(),
-        );
-        self.preloaded_module_graph = module_graph;
 
         let t_realm = std::time::Instant::now();
         self.redirect_chain = response
@@ -908,94 +1046,10 @@ impl Page {
             }
         }
         let realm_ms = t_realm.elapsed().as_micros();
-
-        let mut css_sources: Vec<(String, String)> = Vec::with_capacity(css_handles.len());
-        let mut rejected_css_urls: Vec<String> = pre_rejected_css_urls;
-        let mut css_timings: Vec<diting_js::ops::ResourceTimingRecord> = Vec::new();
-        for handle in css_handles {
-            let Some((url_str, resp, rt_start_ms, dur_ms, has_co, is_render_blocking, expanded)) =
-                handle.await.ok().flatten()
-            else {
-                continue;
-            };
-            self.record_network_event_with_body(
-                &url_str,
-                "GET",
-                "Stylesheet",
-                resp.status,
-                &resp.headers,
-                &resp.request_headers,
-                &resp.body,
-            );
-            css_timings.push(super::load::build_rt_record(
-                &url_str,
-                "link",
-                &resp,
-                rt_start_ms,
-                dur_ms,
-                is_render_blocking,
-                Some(&doc_url_for_css),
-                has_co,
-            ));
-            match expanded {
-                Some(css) => css_sources.push((url_str, css)),
-                None => {
-                    tracing::debug!(
-                        "Ignoring rejected stylesheet {} (status={}, content-type={:?})",
-                        url_str,
-                        resp.status,
-                        resp.content_type()
-                    );
-                    rejected_css_urls.push(url_str);
-                }
-            }
-        }
-        let mut inline_expanded_sheets: Vec<(String, String)> =
-            Vec::with_capacity(inline_import_handles.len());
-        for handle in inline_import_handles {
-            if let Ok(Some(entry)) = handle.await {
-                inline_expanded_sheets.push(entry);
-            }
-        }
-        if let Ok(mut imported) = imported_css_log.lock() {
-            for (imp_url, imp_resp, imp_start_ms, imp_dur_ms) in imported.drain(..) {
-                self.record_network_event_with_body(
-                    &imp_url,
-                    "GET",
-                    "Stylesheet",
-                    imp_resp.status,
-                    &imp_resp.headers,
-                    &imp_resp.request_headers,
-                    &imp_resp.body,
-                );
-                css_timings.push(super::load::build_rt_record(
-                    &imp_url,
-                    "css",
-                    &imp_resp,
-                    imp_start_ms,
-                    imp_dur_ms,
-                    true,
-                    Some(&doc_url_for_css),
-                    false,
-                ));
-            }
-        }
-
+        let sheet_base = self
+            .collect_commit_stylesheets(&doc_url_for_css, prefetch_handles)
+            .await;
         let css_ms = t_css.elapsed().as_micros();
-
-        if let Some(js) = &mut self.js {
-            let mut sheets: std::collections::HashMap<String, String> =
-                css_sources.into_iter().collect();
-            for (k, v) in inline_expanded_sheets {
-                sheets.insert(k, v);
-            }
-            for u in rejected_css_urls {
-                sheets.insert(format!("\u{0}rejected_sheet:{u}"), "1".to_string());
-            }
-            js.set_ext_sheets(sheets);
-            // #126: hand the real fetch timings over with the sheet bodies.
-            js.push_resource_timings(css_timings);
-        }
         let tail = Box::new(super::parser_park::NavTail {
             url_str: url_str.to_string(),
             wait_until,

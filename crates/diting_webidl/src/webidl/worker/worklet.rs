@@ -14,16 +14,16 @@ use std::rc::Rc;
 
 use v8::{Local, PropertyAttribute};
 
-use diting_runtime::modules::{decode_utf8_bom_only, is_valid_json_mime, RequestedModuleType};
+use diting_runtime::modules::{
+    apply_redirect_fragment, decode_utf8_bom_only, is_valid_json_mime, parse_import_attributes,
+    resolve_module_specifier_str, RequestedModuleType,
+};
 
 use super::worker_classic::extract_data_url_mime;
 use super::worker_core::{
     call_method, context_partition_key, mk_step_fn, promise_reject, promise_resolve,
 };
 use super::worker_module::is_worker_js_mime;
-use super::worker_module_v8::{
-    apply_redirect_fragment, mod_type_from_code, resolve_module_specifier,
-};
 use crate::webidl::core::convert::{
     illegal_invocation, new_dom_exception, throw_dom_exception, throw_type_error,
 };
@@ -137,15 +137,6 @@ fn aw_id_for_context(scope: &mut v8::PinScope<'_, '_>, ctx: Local<'_, v8::Contex
     None
 }
 
-fn mod_type_code(mt: RequestedModuleType) -> i32 {
-    match mt {
-        RequestedModuleType::JavaScript => 0,
-        RequestedModuleType::Json => 1,
-        RequestedModuleType::Css => 2,
-        RequestedModuleType::Text => 3,
-    }
-}
-
 fn is_proto_instance(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -179,40 +170,6 @@ fn reject_abort<'s>(
 ) -> Option<Local<'s, v8::Value>> {
     let exc = new_dom_exception(scope, msg, "AbortError");
     promise_reject(scope, global, exc)
-}
-
-fn parse_import_attrs(
-    scope: &v8::PinScope<'_, '_>,
-    attrs: Local<'_, v8::FixedArray>,
-) -> Result<RequestedModuleType, String> {
-    let len = attrs.length();
-    let mut mod_type = RequestedModuleType::JavaScript;
-    let mut i = 0;
-    while i + 1 < len {
-        let Some(kd) = attrs.get(scope, i) else {
-            break;
-        };
-        let Some(vd) = attrs.get(scope, i + 1) else {
-            break;
-        };
-        if let (Ok(ks), Ok(vs)) = (
-            Local::<v8::String>::try_from(kd),
-            Local::<v8::String>::try_from(vd),
-        ) {
-            let k = ks.to_rust_string_lossy(scope);
-            let v = vs.to_rust_string_lossy(scope);
-            if k != "type" {
-                return Err(format!("Unsupported import attribute \"{k}\""));
-            }
-            mod_type = match v.as_str() {
-                "json" => RequestedModuleType::Json,
-                "text" => RequestedModuleType::Text,
-                other => return Err(format!("Unsupported module type \"{other}\"")),
-            };
-        }
-        i += 3;
-    }
-    Ok(mod_type)
 }
 
 fn extract_static_imports(
@@ -269,8 +226,9 @@ fn extract_static_imports(
             continue;
         };
         let spec = mr.get_specifier().to_rust_string_lossy(tc);
-        let resolved = resolve_module_specifier(&spec, url)?;
-        let req_type = parse_import_attrs(tc, mr.get_import_attributes())?;
+        let resolved = resolve_module_specifier_str(&spec, url)?;
+        let req_type = parse_import_attributes(tc, mr.get_import_attributes(), true, false)
+            .map_err(|e| e.message().to_string())?;
         out.push((spec, req_type, resolved));
     }
     Ok(out)
@@ -501,7 +459,7 @@ fn ensure_worklet_module<'s>(
 
     let fbox = v8::Array::new(scope, 3);
     let jn = v8::Number::new(scope, job_id as f64);
-    let mtv = v8::Integer::new(scope, mod_type_code(mod_type));
+    let mtv = v8::Integer::new(scope, mod_type.to_code());
     fbox.set_index(scope, 0, jn.into());
     fbox.set_index(scope, 1, uv.into());
     fbox.set_index(scope, 2, mtv.into());
@@ -646,8 +604,8 @@ fn aw_resolve_cb<'s>(
     let spec_s = specifier.to_rust_string_lossy(scope);
     let aw_id = aw_id_for_context(scope, context)?;
     let reg = worklet_reg(scope)?;
-    let req_type =
-        parse_import_attrs(scope, import_attributes).unwrap_or(RequestedModuleType::JavaScript);
+    let req_type = parse_import_attributes(scope, import_attributes, true, false)
+        .unwrap_or(RequestedModuleType::JavaScript);
     let ref_g = v8::Global::new(scope, referrer);
     let target_g = {
         let borrow = reg.borrow();
@@ -942,7 +900,7 @@ webidl_cb!(fn cb_worklet_step(scope, global, args, mut rv) -> Option<()> {
             let fbox = as_arr(ctx)?;
             let job_id = idx_f64(scope, fbox, 0).unwrap_or(0.0) as u64;
             let req_url = idx_str_lossy(scope, fbox, 1).unwrap_or_default();
-            let mod_type = mod_type_from_code(idx_i32(scope, fbox, 2).unwrap_or(0));
+            let mod_type = RequestedModuleType::from_code(idx_i32(scope, fbox, 2).unwrap_or(0));
             {
                 let mut borrow = reg.borrow_mut();
                 if let Some(job) = borrow.jobs.get_mut(&job_id) {
@@ -1019,7 +977,7 @@ webidl_cb!(fn cb_worklet_step(scope, global, args, mut rv) -> Option<()> {
             if let Some(fbox) = as_arr(ctx) {
                 let job_id = idx_f64(scope, fbox, 0).unwrap_or(0.0) as u64;
                 let req_url = idx_str_lossy(scope, fbox, 1).unwrap_or_default();
-                let mod_type = mod_type_from_code(idx_i32(scope, fbox, 2).unwrap_or(0));
+                let mod_type = RequestedModuleType::from_code(idx_i32(scope, fbox, 2).unwrap_or(0));
                 let mut borrow = reg.borrow_mut();
                 if let Some(job) = borrow.jobs.get_mut(&job_id) {
                     job.in_flight.remove(&(req_url, mod_type));

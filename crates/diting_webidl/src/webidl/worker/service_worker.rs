@@ -7,8 +7,8 @@
 use v8::{Local, PropertyDescriptor};
 
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_fn, idx_i32, idx_map, idx_obj, idx_set,
-    idx_str_lossy, istr, prop_arr, prop_fn, prop_obj, webidl_cb,
+    as_arr, as_obj, idx_arr, idx_bool, idx_fn, idx_i32, idx_map, idx_obj, idx_set, idx_str_lossy,
+    istr, prop_arr, prop_fn, prop_obj, webidl_cb,
 };
 use crate::webidl::dom::domcore_node::ops_obj;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
@@ -822,7 +822,7 @@ fn boot_service_worker<'s>(
     let su_v = entry
         .get_index(scope, RE_SCRIPT_URL)
         .unwrap_or_else(|| v8_str(scope, "").into());
-    let wself = call_global(
+    let wself_template = call_global(
         scope,
         global,
         "_workerSurfaceCommon",
@@ -831,10 +831,47 @@ fn boot_service_worker<'s>(
     .and_then(as_obj)
     .unwrap_or_else(|| v8::Object::new(scope));
 
+    let f_skip = mk_ctx_fn(scope, cb_sw_wself_fn, "skipWaiting", 0, 2, entry.into());
+    let f_fetch = mk_ctx_fn(scope, cb_sw_wself_fn, "fetch", 2, 3, entry.into());
+
+    let clients = v8::Object::new(scope);
+    let f_claim = mk_ctx_fn(scope, cb_sw_clients_fn, "claim", 0, 0, entry.into());
+    let f_match = mk_ctx_fn(scope, cb_sw_clients_fn, "matchAll", 0, 1, entry.into());
+    let f_get = mk_ctx_fn(scope, cb_sw_clients_fn, "get", 1, 2, entry.into());
+    set_prop(scope, clients, "claim", f_claim.into());
+    set_prop(scope, clients, "matchAll", f_match.into());
+    set_prop(scope, clients, "get", f_get.into());
+
+    let reg_obj = entry
+        .get_index(scope, RE_REG_OBJ)
+        .unwrap_or_else(|| v8::null(scope).into());
+    let nv = v8::null(scope);
+    set_prop(scope, wself_template, "skipWaiting", f_skip.into());
+    set_prop(scope, wself_template, "fetch", f_fetch.into());
+    set_prop(scope, wself_template, "clients", clients.into());
+    set_prop(scope, wself_template, "registration", reg_obj);
+    set_prop(scope, wself_template, "oninstall", nv.into());
+    set_prop(scope, wself_template, "onactivate", nv.into());
+    set_prop(scope, wself_template, "onfetch", nv.into());
+    set_prop(scope, wself_template, "onmessage", nv.into());
+
+    // Boot ServiceWorker inside a real `BARE_CONTEXT_SNAPSHOT_INDEX` child
+    // `v8::Context` (genuine per-realm ES intrinsics, native global lexical
+    // environment, no `with (self)` scope hack or main-window global masking).
+    let main_ctx = scope.get_current_context();
+    let Some((wctx_g, wg_g)) = super::worker_module_v8::populate_bare_worker_context(
+        scope,
+        main_ctx,
+        wself_template,
+        false,
+    ) else {
+        return Err(v8::undefined(scope).into());
+    };
+    let wself = Local::new(scope, &wg_g);
+
     let null_proto = v8::null(scope);
     let listeners = v8::Object::with_prototype_and_properties(scope, null_proto.into(), &[], &[]);
     def_own_val(scope, wself, "_swListeners", listeners.into(), false);
-
     let f_add = mk_ctx_fn(
         scope,
         cb_sw_wself_fn,
@@ -851,85 +888,47 @@ fn boot_service_worker<'s>(
         1,
         wself.into(),
     );
-    let f_skip = mk_ctx_fn(scope, cb_sw_wself_fn, "skipWaiting", 0, 2, entry.into());
-    let f_fetch = mk_ctx_fn(scope, cb_sw_wself_fn, "fetch", 2, 3, entry.into());
-
-    let clients = v8::Object::new(scope);
-    let f_claim = mk_ctx_fn(scope, cb_sw_clients_fn, "claim", 0, 0, entry.into());
-    let f_match = mk_ctx_fn(scope, cb_sw_clients_fn, "matchAll", 0, 1, entry.into());
-    let f_get = mk_ctx_fn(scope, cb_sw_clients_fn, "get", 1, 2, entry.into());
-    set_prop(scope, clients, "claim", f_claim.into());
-    set_prop(scope, clients, "matchAll", f_match.into());
-    set_prop(scope, clients, "get", f_get.into());
-
-    let reg_obj = entry
-        .get_index(scope, RE_REG_OBJ)
-        .unwrap_or_else(|| v8::null(scope).into());
-    let nv = v8::null(scope);
     set_prop(scope, wself, "addEventListener", f_add.into());
     set_prop(scope, wself, "removeEventListener", f_rem.into());
-    set_prop(scope, wself, "skipWaiting", f_skip.into());
-    set_prop(scope, wself, "fetch", f_fetch.into());
-    set_prop(scope, wself, "clients", clients.into());
-    set_prop(scope, wself, "registration", reg_obj);
-    set_prop(scope, wself, "oninstall", nv.into());
-    set_prop(scope, wself, "onactivate", nv.into());
-    set_prop(scope, wself, "onfetch", nv.into());
-    set_prop(scope, wself, "onmessage", nv.into());
-    set_prop(scope, wself, "self", wself.into());
+    set_prop(scope, wself, "importScripts", noop_imp.into());
+
+    if let Some(realm) = crate::realm_state::ensure_realm_from_scope(scope) {
+        realm.sw_contexts.borrow_mut().push(wctx_g.clone());
+    }
 
     if !code.trim().is_empty() {
-        let body = format!("with (self) {{\n{code}\n}}");
-        let Some(fn_ctor) = prop_fn(scope, global, "Function") else {
-            return Ok(wself);
-        };
-        let params = [
-            "self",
-            "addEventListener",
-            "removeEventListener",
-            "skipWaiting",
-            "clients",
-            "registration",
-            "fetch",
-            "window",
-            "document",
-            "importScripts",
-        ];
-        let mut fn_args: Vec<Local<v8::Value>> =
-            params.iter().map(|p| v8_str(scope, p).into()).collect();
-        fn_args.push(v8_str(scope, &body).into());
-
-        let restore = call_global(scope, global, "_maskMainThreadGlobals", &[]).and_then(as_fn);
-        let scope_chain = call_global(scope, global, "_workerScopeChain", &[wself.into()])
-            .unwrap_or_else(|| wself.into());
-        let undef: Local<v8::Value> = v8::undefined(scope).into();
-
-        let eval_res = {
-            v8::tc_scope!(let tc, scope);
+        let script_url_str = idx_str_lossy(scope, entry, RE_SCRIPT_URL).unwrap_or_default();
+        let eval_res: Result<(), v8::Global<v8::Value>> = {
+            v8::scope!(let hs, scope);
+            let wctx_l = Local::new(hs, &wctx_g);
+            let wscope = &mut v8::ContextScope::new(hs, wctx_l);
+            let undef: Local<v8::Value> = v8::undefined(wscope).into();
+            v8::tc_scope!(let tc, wscope);
+            let src_s = v8_str(tc, code);
+            let name_s = v8_str(tc, &script_url_str);
+            let origin = v8::ScriptOrigin::new(
+                tc,
+                name_s.into(),
+                0,
+                0,
+                false,
+                0,
+                None,
+                false,
+                false,
+                false,
+                None,
+            );
             let compiled = diting_runtime::vm::with_internal_codegen_allowed(tc, |s| {
-                fn_ctor
-                    .new_instance(s, &fn_args)
-                    .and_then(|o| as_fn(Local::<v8::Value>::from(o)))
+                v8::Script::compile(s, src_s, Some(&origin))
             });
             match compiled {
-                Some(func) => {
-                    let call_args = [
-                        scope_chain,
-                        f_add.into(),
-                        f_rem.into(),
-                        f_skip.into(),
-                        clients.into(),
-                        reg_obj,
-                        f_fetch.into(),
-                        undef,
-                        undef,
-                        noop_imp.into(),
-                    ];
-                    let r = func.call(tc, wself.into(), &call_args);
+                Some(script) => {
+                    let r = script.run(tc);
                     if tc.has_caught() || r.is_none() {
                         let ex = tc.exception().unwrap_or(undef);
                         tc.reset();
-                        Err(ex)
+                        Err(v8::Global::new(tc, ex))
                     } else {
                         Ok(())
                     }
@@ -937,14 +936,13 @@ fn boot_service_worker<'s>(
                 None => {
                     let ex = tc.exception().unwrap_or(undef);
                     tc.reset();
-                    Err(ex)
+                    Err(v8::Global::new(tc, ex))
                 }
             }
         };
-        if let Some(rf) = restore {
-            let _ = rf.call(scope, global.into(), &[]);
+        if let Err(ex_g) = eval_res {
+            return Err(Local::new(scope, ex_g));
         }
-        eval_res?;
     }
 
     entry.set_index(scope, RE_WSELF, wself.into());
@@ -953,41 +951,35 @@ fn boot_service_worker<'s>(
 
 pub(crate) fn dispatch_wself_event(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     wself: Local<'_, v8::Object>,
     ty: &str,
     ev: Local<'_, v8::Object>,
 ) {
-    let restore = call_global(scope, global, "_maskMainThreadGlobals", &[]).and_then(as_fn);
+    v8::tc_scope!(let tc, scope);
+    if let Some(on_fn) = prop_fn(tc, wself, &format!("on{ty}")) {
+        let _ = on_fn.call(tc, wself.into(), &[ev.into()]);
+        if tc.has_caught() {
+            tc.reset();
+        }
+    }
+    if let Some(list) = prop_obj(tc, wself, "_swListeners")
+        .and_then(|t| get_prop(tc, t, ty))
+        .and_then(as_arr)
     {
-        v8::tc_scope!(let tc, scope);
-        if let Some(on_fn) = prop_fn(tc, wself, &format!("on{ty}")) {
-            let _ = on_fn.call(tc, wself.into(), &[ev.into()]);
+        let snap_len = list.length();
+        let mut fns = Vec::with_capacity(snap_len as usize);
+        for i in 0..snap_len {
+            if let Some(f) = idx_fn(tc, list, i) {
+                fns.push(f);
+            }
+        }
+        for f in fns {
+            let _ = f.call(tc, wself.into(), &[ev.into()]);
             if tc.has_caught() {
                 tc.reset();
             }
         }
-        if let Some(list) = prop_obj(tc, wself, "_swListeners")
-            .and_then(|t| get_prop(tc, t, ty))
-            .and_then(as_arr)
-        {
-            let snap_len = list.length();
-            let mut fns = Vec::with_capacity(snap_len as usize);
-            for i in 0..snap_len {
-                if let Some(f) = idx_fn(tc, list, i) {
-                    fns.push(f);
-                }
-            }
-            for f in fns {
-                let _ = f.call(tc, wself.into(), &[ev.into()]);
-                if tc.has_caught() {
-                    tc.reset();
-                }
-            }
-        }
-    }
-    if let Some(rf) = restore {
-        let _ = rf.call(scope, global.into(), &[]);
     }
 }
 

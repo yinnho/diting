@@ -1,0 +1,797 @@
+//! Post-parse script phases extracted from `scripts.rs`: ES module graph
+//! collection/fetch/preload, Wave 2 classic fetch/decode, deferred/async
+//! execution ordering, and `DOMContentLoaded`/`load` lifecycle transitions.
+
+use std::collections::{HashMap, HashSet};
+
+use url::Url;
+
+use super::super::load::{decode_data_uri, subresource_allowed, SubresourceTransport};
+use super::super::preload::ClassicFetchTask;
+use super::super::scripts_security::{
+    fetch_module_sources_wave, module_eval_budget_ms, resolve_module_specifier, ModuleFetchTask,
+    PrefetchedModule,
+};
+use super::super::Page;
+use super::{
+    helpers, rem_before_deadline, script_meta_for_decode, PostParseItem, ScriptInfo,
+    ASYNC_ONLY_GRACE,
+};
+
+pub(super) enum PlannedMod {
+    Ext(String, u32, Option<String>),
+    Inl(u32, String, Option<String>),
+    Fail(u32),
+}
+
+type ModuleSourceMap = HashMap<String, Result<PrefetchedModule, String>>;
+type ModuleNetworkUrl = (String, diting_net::ResourceType, bool);
+
+pub(super) struct PreparedModuleGraphs {
+    pub(super) module_sources: ModuleSourceMap,
+    pub(super) planned_by_mod: Vec<Option<(Option<usize>, PlannedMod)>>,
+    pub(super) loaded_graphs: Vec<Result<diting_js::ModuleId, String>>,
+}
+
+pub(super) struct PostParseParams {
+    pub(super) all_to_execute: Vec<ScriptInfo>,
+    pub(super) post_parse_classic_tasks: Vec<ClassicFetchTask>,
+    pub(super) deferred_queue: Vec<PostParseItem>,
+    pub(super) async_classic_indices: Vec<usize>,
+    pub(super) async_module_specs: Vec<helpers::AsyncModuleSpec>,
+    pub(super) prepared_mods: PreparedModuleGraphs,
+    pub(super) fetched: HashMap<usize, (String, String, diting_net::Response)>,
+    pub(super) intercept_ids: HashMap<usize, String>,
+    pub(super) sweep_ctx: helpers::ParserClassicSweepCtx,
+    pub(super) transport: SubresourceTransport,
+    pub(super) doc_referrer: Option<String>,
+    pub(super) doc_charset: Option<String>,
+    pub(super) page_url_snap: Option<Url>,
+    pub(super) external_total: usize,
+    pub(super) script_deadline_ms: u64,
+    pub(super) script_deadline: tokio::time::Instant,
+    pub(super) fetch_backstop: tokio::time::Instant,
+    pub(super) nav_deadline: tokio::time::Instant,
+    pub(super) wait_until: crate::lifecycle::WaitUntil,
+}
+
+impl Page {
+    fn collect_module_network_urls(
+        &self,
+        module_scripts: &[ScriptInfo],
+    ) -> (ModuleSourceMap, Vec<ModuleNetworkUrl>) {
+        let mut module_sources: HashMap<String, Result<PrefetchedModule, String>> = HashMap::new();
+        // (url, resource_type, blocking) — `blocking` marks entry modules
+        // (deferred `<script type="module" src>`, same-site async modules, and
+        // direct static imports of inline modules) so live streams outlive
+        // `script_deadline` up to `mod_fetch_backstop`, while speculative
+        // `<link rel="modulepreload">` hints and cross-site async modules use
+        // `ASYNC_ONLY_GRACE` once entry modules settle.
+        let mut network_urls: Vec<(String, diting_net::ResourceType, bool)> = Vec::new();
+        let mut seen_urls: HashMap<String, usize> = HashMap::new();
+        let mut push_mod_url =
+            |full_url: String, rt: diting_net::ResourceType, is_blocking: bool| {
+                if let Some(&idx) = seen_urls.get(&full_url) {
+                    network_urls[idx].2 |= is_blocking;
+                } else {
+                    let idx = network_urls.len();
+                    seen_urls.insert(full_url.clone(), idx);
+                    network_urls.push((full_url, rt, is_blocking));
+                }
+            };
+        for script in module_scripts {
+            let Some(src) = script.src.as_deref() else {
+                continue;
+            };
+            let full_url = resolve_module_specifier(src, &script.base_url);
+            if !subresource_allowed(self.url.as_ref(), &full_url) {
+                module_sources.insert(
+                    full_url.clone(),
+                    Err(format!("blocked cross-scheme module src {full_url}")),
+                );
+                continue;
+            }
+            if self.url_blocked(&full_url) {
+                module_sources.insert(
+                    full_url.clone(),
+                    Err(format!("blocked by Network.setBlockedURLs: {full_url}")),
+                );
+                continue;
+            }
+            if let Some(js) = &self.js {
+                let allowed = Url::parse(&full_url)
+                    .ok()
+                    .is_some_and(|u| js.csp_allows_external_script(&u, script.nonce.as_deref()));
+                if !allowed {
+                    module_sources.insert(
+                        full_url.clone(),
+                        Err(format!("blocked by Content-Security-Policy: {full_url}")),
+                    );
+                    continue;
+                }
+            }
+            if full_url.starts_with("data:") {
+                if let Some(body) = decode_data_uri(&full_url) {
+                    let content_type = full_url
+                        .strip_prefix("data:")
+                        .and_then(|s| s.split(',').next())
+                        .and_then(|m| m.split(';').next())
+                        .unwrap_or("")
+                        .to_string();
+                    module_sources.insert(
+                        full_url.clone(),
+                        Ok(PrefetchedModule {
+                            code: String::new(),
+                            raw_bytes: body,
+                            final_url: full_url,
+                            content_type,
+                        }),
+                    );
+                    continue;
+                }
+            }
+            if full_url.starts_with("http://") || full_url.starts_with("https://") {
+                let mod_rt =
+                    diting_net::ResourceType::for_script(true, script.crossorigin.as_deref());
+                let is_blocking = if !script.is_async {
+                    true
+                } else {
+                    self.url.as_ref().is_some_and(|doc_url| {
+                        Url::parse(&full_url)
+                            .ok()
+                            .is_some_and(|u| diting_net::is_same_site(doc_url, &u))
+                    })
+                };
+                push_mod_url(full_url, mod_rt, is_blocking);
+            } else {
+                module_sources.insert(
+                    full_url.clone(),
+                    Err(format!("unsupported module url {full_url}")),
+                );
+            }
+        }
+        if let Some(first_mod) = module_scripts.first() {
+            const MAX_MODULEPRELOAD_HINTS: usize = 128;
+            let doc_base = first_mod.base_url.clone();
+            let preload_hrefs: Vec<(String, diting_net::ResourceType, Option<String>)> = self
+                .js
+                .as_ref()
+                .and_then(|js| {
+                    js.with_dom(|dom| {
+                        dom.query_selector_all("link[href]")
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter_map(|nid| {
+                                let node = dom.get_node(nid)?;
+                                let rel = node.get_attribute("rel")?;
+                                if !rel
+                                    .split_ascii_whitespace()
+                                    .any(|t| t.eq_ignore_ascii_case("modulepreload"))
+                                {
+                                    return None;
+                                }
+                                let href = node.get_attribute("href")?.trim();
+                                let rt = diting_net::ResourceType::for_script(
+                                    true,
+                                    node.get_attribute("crossorigin"),
+                                );
+                                let nonce = node.get_attribute("nonce").map(str::to_string);
+                                (!href.is_empty()).then(|| (href.to_string(), rt, nonce))
+                            })
+                            .take(MAX_MODULEPRELOAD_HINTS)
+                            .collect()
+                    })
+                })
+                .unwrap_or_default();
+            for (href, rt, nonce) in preload_hrefs {
+                let full_url = resolve_module_specifier(&href, &doc_base);
+                let csp_ok = self.js.as_ref().is_none_or(|js| {
+                    Url::parse(&full_url)
+                        .ok()
+                        .is_some_and(|u| js.csp_allows_external_script(&u, nonce.as_deref()))
+                });
+                if (full_url.starts_with("http://") || full_url.starts_with("https://"))
+                    && subresource_allowed(self.url.as_ref(), &full_url)
+                    && !self.url_blocked(&full_url)
+                    && csp_ok
+                {
+                    push_mod_url(full_url, rt, false);
+                }
+            }
+            let doc_base_url = Url::parse(&doc_base).ok();
+            let page_url_opt = self.url.as_ref();
+            let inline_mod_imports: Vec<(String, diting_net::ResourceType)> = self
+                .js
+                .as_ref()
+                .and_then(|js| {
+                    js.with_dom(|dom| {
+                        super::super::preload::collect_inline_module_import_urls(
+                            dom,
+                            page_url_opt,
+                            doc_base_url.as_ref(),
+                            |_| false,
+                        )
+                    })
+                })
+                .unwrap_or_default();
+            for (full_url, rt) in inline_mod_imports {
+                let csp_ok = self.js.as_ref().is_none_or(|js| {
+                    Url::parse(&full_url)
+                        .ok()
+                        .is_some_and(|u| js.csp_allows_external_script(&u, None))
+                });
+                if !self.url_blocked(&full_url) && csp_ok {
+                    push_mod_url(full_url, rt, true);
+                }
+            }
+        }
+        (module_sources, network_urls)
+    }
+
+    pub(super) async fn prepare_and_load_module_graphs(
+        &mut self,
+        module_scripts: &[ScriptInfo],
+        async_module_specs: &[helpers::AsyncModuleSpec],
+        script_deadline_ms: u64,
+        lifecycle_close_reserve_ms: u64,
+        fetch_backstop: tokio::time::Instant,
+        nav_deadline: tokio::time::Instant,
+    ) -> PreparedModuleGraphs {
+        let (mut module_sources, network_urls) = self.collect_module_network_urls(module_scripts);
+        let referrer = self.url.as_ref().map(|u| u.to_string());
+        let mod_fetch_ms = script_deadline_ms.min(rem_before_deadline(
+            nav_deadline,
+            lifecycle_close_reserve_ms,
+        ));
+        let mod_script_deadline =
+            tokio::time::Instant::now() + tokio::time::Duration::from_millis(mod_fetch_ms);
+        let mod_nav_cap = nav_deadline
+            .checked_sub(tokio::time::Duration::from_millis(
+                lifecycle_close_reserve_ms,
+            ))
+            .unwrap_or(nav_deadline);
+        let mod_fetch_backstop = fetch_backstop.max(mod_script_deadline).min(mod_nav_cap);
+        let mut mod_tasks = Vec::with_capacity(network_urls.len());
+        for (url, resource_type, blocking) in network_urls {
+            let preloaded = self.preloaded_scripts.remove(&(url.clone(), resource_type));
+            mod_tasks.push(ModuleFetchTask {
+                url,
+                resource_type,
+                preloaded,
+                blocking,
+            });
+        }
+        self.preloaded_scripts.clear();
+        let (fetched_mod_res, wave_inflight_handoff) = fetch_module_sources_wave(
+            mod_tasks,
+            self.subresource_transport(),
+            self.url.clone(),
+            referrer,
+            mod_script_deadline,
+            mod_fetch_backstop,
+            ASYNC_ONLY_GRACE,
+            std::sync::Arc::clone(&self.nav_progress),
+        )
+        .await;
+        module_sources.extend(fetched_mod_res);
+        // Drop unused `decode_non_html` buffers before SRI + single UTF-8 decode.
+        for entry in module_sources.values_mut().flatten() {
+            entry.code = String::new();
+        }
+        let mut batch_roots: Vec<(String, Option<String>)> = Vec::new();
+        let mut batch_idx_by_url: HashMap<String, usize> = HashMap::new();
+        let mut planned_by_mod: Vec<Option<(Option<usize>, PlannedMod)>> =
+            Vec::with_capacity(module_scripts.len());
+        for ms in module_scripts {
+            if let Some(ref src) = ms.src {
+                let full_url = resolve_module_specifier(src, &ms.base_url);
+                tracing::info!("Loading ES module: {}", full_url);
+                let ok_entry = match module_sources.get(&full_url) {
+                    Some(Ok(entry)) => {
+                        let sri_ok = ms
+                            .integrity
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .is_none_or(|i| {
+                                diting_js::security::verify_subresource_integrity(
+                                    &entry.raw_bytes,
+                                    i,
+                                )
+                            });
+                        let mime_ok = diting_js::module_loader::is_javascript_mime_essence(
+                            &entry.content_type,
+                        );
+                        if !sri_ok || !mime_ok {
+                            tracing::warn!(
+                                "Refused module {} (sri_ok={sri_ok}, mime={})",
+                                entry.final_url,
+                                entry.content_type
+                            );
+                            None
+                        } else {
+                            Some(entry)
+                        }
+                    }
+                    Some(Err(e)) => {
+                        tracing::warn!("ES module error ({}): {}", full_url, e);
+                        None
+                    }
+                    None => {
+                        tracing::warn!("ES module skipped ({}): fetch deadline", full_url);
+                        None
+                    }
+                };
+                if let Some(entry) = ok_entry {
+                    let final_u = entry.final_url.clone();
+                    let idx = *batch_idx_by_url.entry(full_url.clone()).or_insert_with(|| {
+                        let i = batch_roots.len();
+                        let inline_code = (final_u == full_url)
+                            .then(|| helpers::decode_utf8_bom_only(&entry.raw_bytes));
+                        batch_roots.push((full_url.clone(), inline_code));
+                        i
+                    });
+                    self.set_script_ctx(2, &final_u, ms.nonce.as_deref(), Some(&final_u));
+                    planned_by_mod.push(Some((
+                        Some(idx),
+                        PlannedMod::Ext(final_u, ms.nid, ms.nonce.clone()),
+                    )));
+                } else {
+                    planned_by_mod.push(Some((None, PlannedMod::Fail(ms.nid))));
+                }
+            } else if !ms.inline.is_empty() {
+                if let Some(js) = self.js.as_mut() {
+                    if !js.csp_allows_inline_script(&ms.inline, ms.nonce.as_deref()) {
+                        tracing::info!("Blocked inline module script [nid {}] by CSP", ms.nid);
+                        planned_by_mod.push(None);
+                        continue;
+                    }
+                    let spec = js.next_inline_module_specifier(&ms.base_url);
+                    let idx = batch_roots.len();
+                    batch_roots.push((spec.clone(), Some(ms.inline.clone())));
+                    self.set_script_ctx(2, &ms.base_url, ms.nonce.as_deref(), Some(&spec));
+                    planned_by_mod.push(Some((
+                        Some(idx),
+                        PlannedMod::Inl(ms.nid, ms.base_url.clone(), ms.nonce.clone()),
+                    )));
+                } else {
+                    planned_by_mod.push(None);
+                }
+            } else {
+                planned_by_mod.push(None);
+            }
+        }
+        let async_ext_urls: HashSet<String> = async_module_specs
+            .iter()
+            .filter_map(|ms| {
+                ms.src
+                    .as_deref()
+                    .map(|s| resolve_module_specifier(s, &ms.base_url))
+            })
+            .collect();
+        if let Some(js) = &self.js {
+            for (url, res) in &mut module_sources {
+                if let Ok(entry) = res {
+                    // Root 0 with inline code registers on pass 1 before any import runs.
+                    let root0_inline = batch_idx_by_url
+                        .get(url)
+                        .is_some_and(|&idx| idx == 0 && batch_roots[0].1.is_some());
+                    if !root0_inline {
+                        let code = batch_idx_by_url
+                            .get(url)
+                            .and_then(|&idx| batch_roots[idx].1.clone())
+                            .unwrap_or_else(|| helpers::decode_utf8_bom_only(&entry.raw_bytes));
+                        js.seed_module_cache_entry(
+                            url.clone(),
+                            entry.final_url.clone(),
+                            entry.content_type.clone(),
+                            code,
+                        );
+                    }
+                    if !async_ext_urls.contains(url) {
+                        entry.raw_bytes = Vec::new();
+                    }
+                }
+            }
+            let mut combined_inflight = wave_inflight_handoff;
+            if let Some(graph) = self.preloaded_module_graph.take() {
+                let (completed, inflight) = graph.into_handoff();
+                for (url, entry) in completed {
+                    if !module_sources.contains_key(&url)
+                        && !entry.content_type.to_ascii_lowercase().contains("charset=")
+                    {
+                        js.seed_module_cache_entry(
+                            url,
+                            entry.final_url,
+                            entry.content_type,
+                            entry.code,
+                        );
+                    }
+                }
+                for (url, handle) in inflight {
+                    combined_inflight.entry(url).or_insert(handle);
+                }
+            }
+            if !combined_inflight.is_empty() {
+                js.seed_module_preloads(combined_inflight);
+            }
+        } else {
+            self.preloaded_module_graph = None;
+        }
+        if async_module_specs.is_empty() {
+            module_sources.clear();
+        }
+
+        let graph_budget_ms = script_deadline_ms
+            .max(module_eval_budget_ms())
+            .min(rem_before_deadline(nav_deadline, lifecycle_close_reserve_ms / 2).max(100));
+        let loaded_graphs = match self.js.as_mut() {
+            Some(js) if !batch_roots.is_empty() => {
+                js.preload_module_graphs(batch_roots, graph_budget_ms).await
+            }
+            _ => Vec::new(),
+        };
+        PreparedModuleGraphs {
+            module_sources,
+            planned_by_mod,
+            loaded_graphs,
+        }
+    }
+
+    pub(super) async fn run_post_parse_and_lifecycle(&mut self, params: PostParseParams) {
+        let PostParseParams {
+            all_to_execute,
+            post_parse_classic_tasks,
+            deferred_queue,
+            mut async_classic_indices,
+            async_module_specs,
+            prepared_mods,
+            mut fetched,
+            mut intercept_ids,
+            mut sweep_ctx,
+            transport,
+            doc_referrer,
+            doc_charset,
+            page_url_snap,
+            external_total,
+            script_deadline_ms,
+            script_deadline,
+            fetch_backstop,
+            nav_deadline,
+            wait_until,
+        } = params;
+        let PreparedModuleGraphs {
+            mut module_sources,
+            mut planned_by_mod,
+            loaded_graphs,
+        } = prepared_mods;
+
+        // Fetch Wave 2 (`defer` + `async` external classic scripts together in
+        // parallel so completion order distinguishes fast async scripts from
+        // slow defer/async scripts per HTML §4.12.1.1).
+        let mut wave2_arrival_rank: HashMap<usize, usize> = HashMap::new();
+        if !post_parse_classic_tasks.is_empty() {
+            let (wave2_results, wave2_cut) = super::super::preload::fetch_classic_script_wave(
+                post_parse_classic_tasks,
+                transport,
+                doc_referrer,
+                script_deadline,
+                fetch_backstop,
+                ASYNC_ONLY_GRACE,
+                std::sync::Arc::clone(&self.nav_progress),
+            )
+            .await;
+            if wave2_cut {
+                tracing::warn!(
+                    "execute_scripts: post-parse fetch deadline reached after {}/{} script bodies",
+                    self.nav_progress.script_arrivals(),
+                    external_total,
+                );
+            }
+            let (wave2_timings, wave2_failed, wave2_arrival) = helpers::decode_classic_wave(
+                wave2_results,
+                |idx| script_meta_for_decode(&all_to_execute, idx),
+                doc_charset.as_deref(),
+                page_url_snap.as_ref(),
+                &mut fetched,
+                &mut intercept_ids,
+            );
+            for (rank, idx) in wave2_arrival.into_iter().enumerate() {
+                wave2_arrival_rank.entry(idx).or_insert(rank);
+            }
+            for (url, err_msg, failure, intercept_id) in wave2_failed {
+                let row_id =
+                    self.record_failed_network_event(&url, "GET", "Script", err_msg, failure);
+                if let Some(pre) = intercept_id {
+                    self.rekey_network_row(&row_id, &pre);
+                }
+            }
+            if let Some(js) = &mut self.js {
+                js.push_resource_timings(wave2_timings);
+            }
+        }
+
+        // Order async classic scripts by actual download completion order;
+        // any async classic script that completed BEFORE the slowest defer
+        // script runs prior to `deferred_queue` (HTML §4.12.1.1).
+        async_classic_indices.sort_by_key(|idx| {
+            (
+                wave2_arrival_rank.get(idx).copied().unwrap_or(usize::MAX),
+                *idx,
+            )
+        });
+        let max_defer_rank = deferred_queue
+            .iter()
+            .filter_map(|item| match item {
+                PostParseItem::Classic(c_idx) => wave2_arrival_rank.get(c_idx).copied(),
+                PostParseItem::Module(_) => None,
+            })
+            .max();
+        let (early_async_classic, late_async_classic): (Vec<usize>, Vec<usize>) =
+            async_classic_indices.into_iter().partition(|idx| {
+                all_to_execute[*idx].blocking_render
+                    || max_defer_rank
+                        .is_some_and(|dr| wave2_arrival_rank.get(idx).is_some_and(|&r| r < dr))
+            });
+
+        if let Some(js) = &mut self.js {
+            let rs_wd = js.arm_watchdog(std::time::Duration::from_secs(5));
+            js.set_ready_state("interactive");
+            js.dispatch_lifecycle_event(
+                diting_js::LifecycleTarget::Document,
+                "readystatechange",
+                false,
+                false,
+            );
+            js.disarm_watchdog(rs_wd);
+        }
+
+        let post_parse_phase_ms =
+            script_deadline_ms.min(rem_before_deadline(nav_deadline, 350).max(50));
+        let post_parse_deadline =
+            tokio::time::Instant::now() + tokio::time::Duration::from_millis(post_parse_phase_ms);
+        for c_idx in early_async_classic {
+            if tokio::time::Instant::now() >= post_parse_deadline {
+                break;
+            }
+            let script = &all_to_execute[c_idx];
+            self.run_classic_with_ctx(
+                c_idx,
+                script,
+                -1,
+                script_deadline_ms,
+                &mut fetched,
+                &intercept_ids,
+                &mut sweep_ctx,
+            );
+        }
+
+        self.run_deferred_script_queue(
+            deferred_queue,
+            &all_to_execute,
+            &mut planned_by_mod,
+            &loaded_graphs,
+            script_deadline_ms,
+            post_parse_deadline,
+            nav_deadline,
+            &mut fetched,
+            &intercept_ids,
+            &mut sweep_ctx,
+        )
+        .await;
+
+        if let Some(js) = &mut self.js {
+            if !sweep_ctx.done_link_nids.is_empty() {
+                js.finalize_parser_csp_sweep(&sweep_ctx.done_link_nids);
+                sweep_ctx.done_link_nids.clear();
+            }
+            js.clear_pending_module_preloads();
+            let dcl_wd = js.arm_watchdog(std::time::Duration::from_secs(5));
+            js.set_ready_state("interactive");
+            js.dispatch_lifecycle_event(
+                diting_js::LifecycleTarget::Document,
+                "DOMContentLoaded",
+                true,
+                false,
+            );
+            js.disarm_watchdog(dcl_wd);
+        }
+        if !self.fetch_parser_media {
+            self.boot_parser_subresources_if_needed();
+        }
+
+        if wait_until == crate::lifecycle::WaitUntil::DomContentLoaded {
+            self.settle_until_idle(50).await;
+            if let Some(js) = &self.js {
+                js.set_document_script_preloads(HashMap::new());
+                js.clear_module_source_cache();
+            }
+            return;
+        }
+
+        if !late_async_classic.is_empty() {
+            self.settle_until_idle(250).await;
+        }
+        for c_idx in late_async_classic {
+            if tokio::time::Instant::now() >= post_parse_deadline {
+                break;
+            }
+            let script = &all_to_execute[c_idx];
+            self.run_classic_with_ctx(
+                c_idx,
+                script,
+                -1,
+                script_deadline_ms,
+                &mut fetched,
+                &intercept_ids,
+                &mut sweep_ctx,
+            );
+        }
+
+        self.execute_async_modules_in_completion_order(
+            async_module_specs,
+            &module_sources,
+            nav_deadline,
+            post_parse_deadline,
+        )
+        .await;
+        module_sources.clear();
+
+        self.finish_document_lifecycle(nav_deadline).await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_deferred_script_queue(
+        &mut self,
+        deferred_queue: Vec<PostParseItem>,
+        all_to_execute: &[ScriptInfo],
+        planned_by_mod: &mut [Option<(Option<usize>, PlannedMod)>],
+        loaded_graphs: &[Result<diting_js::ModuleId, String>],
+        script_deadline_ms: u64,
+        post_parse_deadline: tokio::time::Instant,
+        nav_deadline: tokio::time::Instant,
+        fetched: &mut HashMap<usize, (String, String, diting_net::Response)>,
+        intercept_ids: &HashMap<usize, String>,
+        sweep_ctx: &mut helpers::ParserClassicSweepCtx,
+    ) {
+        for item in deferred_queue {
+            if tokio::time::Instant::now() >= post_parse_deadline {
+                tracing::warn!(
+                    "execute_scripts: post-parse script deadline reached, skipping remaining deferred scripts"
+                );
+                break;
+            }
+            match item {
+                PostParseItem::Classic(c_idx) => {
+                    let script = &all_to_execute[c_idx];
+                    self.run_classic_with_ctx(
+                        c_idx,
+                        script,
+                        -1,
+                        script_deadline_ms,
+                        fetched,
+                        intercept_ids,
+                        sweep_ctx,
+                    );
+                }
+                PostParseItem::Module(m_idx) => {
+                    let Some(Some((batch_idx_opt, plan))) =
+                        planned_by_mod.get_mut(m_idx).map(Option::take)
+                    else {
+                        continue;
+                    };
+                    if let PlannedMod::Fail(nid) = plan {
+                        if !self.script_moved_from_prep_doc(nid) {
+                            self.dispatch_parser_script_event_sync(nid, "error");
+                        }
+                        continue;
+                    }
+                    let Some(graph_res) = batch_idx_opt.and_then(|i| loaded_graphs.get(i)) else {
+                        continue;
+                    };
+                    let budget =
+                        module_eval_budget_ms().min(rem_before_deadline(nav_deadline, 300).max(50));
+                    match (plan, graph_res) {
+                        (PlannedMod::Ext(url, nid, nonce), Ok(mid)) => {
+                            if self.script_moved_from_prep_doc(nid) {
+                                continue;
+                            }
+                            self.set_script_ctx(1, &url, nonce.as_deref(), Some(&url));
+                            let res = match self.js.as_mut() {
+                                Some(js) => Some(
+                                    js.evaluate_loaded_module(
+                                        *mid,
+                                        budget,
+                                        &format!("Module {url}"),
+                                    )
+                                    .await,
+                                ),
+                                None => None,
+                            };
+                            self.set_script_ctx(0, "", None, None);
+                            if let Some(Ok(())) = res {
+                                let em = HashMap::new();
+                                self.record_network_event(&url, "GET", "Script", 200, &em, &em, 0);
+                                self.dispatch_parser_script_event_sync(nid, "load");
+                            } else if let Some(Err(e)) = res {
+                                tracing::warn!("ES module error ({}): {}", url, e);
+                                self.dispatch_parser_script_event_sync(nid, "load");
+                            }
+                        }
+                        (PlannedMod::Ext(url, nid, _), Err(e)) => {
+                            tracing::warn!("ES module error ({}): {}", url, e);
+                            self.handle_module_graph_err(nid, e, &url, true);
+                        }
+                        (PlannedMod::Inl(nid, base, nonce), Ok(mid)) => {
+                            if self.script_moved_from_prep_doc(nid) {
+                                continue;
+                            }
+                            self.set_script_ctx(1, &base, nonce.as_deref(), None);
+                            if let Some(js) = self.js.as_mut() {
+                                if let Err(e) = js
+                                    .evaluate_loaded_module(*mid, budget, "Inline module")
+                                    .await
+                                {
+                                    tracing::warn!("Inline ES module error: {}", e);
+                                }
+                            }
+                            self.set_script_ctx(0, "", None, None);
+                        }
+                        (PlannedMod::Inl(nid, base, _), Err(e)) => {
+                            tracing::warn!("Inline ES module error: {}", e);
+                            self.handle_module_graph_err(nid, e, &base, false);
+                        }
+                        (PlannedMod::Fail(nid), _) => {
+                            if !self.script_moved_from_prep_doc(nid) {
+                                self.dispatch_parser_script_event_sync(nid, "error");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn finish_document_lifecycle(&mut self, nav_deadline: tokio::time::Instant) {
+        let pre_load_ceil = nav_deadline.checked_sub(tokio::time::Duration::from_millis(300));
+        if self.pending_parser_media.is_empty() {
+            self.settle_pending_work_until(pre_load_ceil, None).await;
+            if let Some(js) = &mut self.js {
+                let load_wd = js.arm_watchdog(std::time::Duration::from_secs(5));
+                js.set_ready_state("complete");
+                js.dispatch_lifecycle_event(
+                    diting_js::LifecycleTarget::Document,
+                    "readystatechange",
+                    false,
+                    false,
+                );
+                js.dispatch_lifecycle_event(
+                    diting_js::LifecycleTarget::Window,
+                    "load",
+                    false,
+                    false,
+                );
+                js.disarm_watchdog(load_wd);
+            }
+
+            // Load handlers routinely kick off their own async work (e.g.
+            // byte-WAF PoW setInterval or analytics fetches). Bound this
+            // post-load window tight (400ms dynamic cap) so lazy telemetry
+            // chunks never double-bill navigation time after `load` already fired.
+            let post_load_ceil = nav_deadline.checked_sub(tokio::time::Duration::from_millis(80));
+            self.settle_pending_work_until(post_load_ceil, Some(400))
+                .await;
+        } else {
+            // CDP deferred-load path (`fetch_parser_media`): DCL already fired
+            // and `load` is deferred until parser media finishes asynchronously.
+            // Keep pre-return settle brief so trailing analytics/lazy chunks do
+            // not stall `Page.navigate` / `DOMContentLoaded` for seconds.
+            self.settle_pending_work_until(pre_load_ceil, Some(200))
+                .await;
+        }
+        if let Some(js) = &self.js {
+            js.set_document_script_preloads(HashMap::new());
+            js.clear_module_source_cache();
+        }
+    }
+}

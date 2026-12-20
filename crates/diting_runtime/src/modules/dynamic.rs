@@ -82,7 +82,7 @@ pub fn import_module_dynamically<'s, 'i>(
         }
     };
 
-    let module_type = match parse_import_attributes(scope, import_attributes, false) {
+    let module_type = match parse_import_attributes(scope, import_attributes, false, true) {
         Ok(t) => t,
         Err(e) => {
             if let Some(msg) = safe_module_v8_str(scope, e.message()) {
@@ -198,7 +198,9 @@ impl ModuleMap {
         if self.pending_dynamic_loads.borrow().is_empty() {
             return Ok(());
         }
-        let mut loads = std::mem::take(&mut *self.pending_dynamic_loads.borrow_mut());
+        let mut loads = std::collections::VecDeque::from(std::mem::take(
+            &mut *self.pending_dynamic_loads.borrow_mut(),
+        ));
         // Survivors (and loads spawned re-entrantly during this drain,
         // which land in the live vec) merge back afterwards.
         let mut keep: Vec<RecursiveLoad> = Vec::new();
@@ -209,9 +211,9 @@ impl ModuleMap {
         let terminated = 'terminated: {
             // NOT `loads.drain(..)`: a full-range Drain dropped on early
             // exit deletes the un-yielded remainder (std law, easy to
-            // miss — probed). Popping keeps the rest owned by `loads`.
-            while !loads.is_empty() {
-                let mut load = loads.remove(0);
+            // miss — probed). Popping from VecDeque is O(1) and keeps the
+            // un-yielded remainder owned by `loads`.
+            while let Some(mut load) = loads.pop_front() {
                 loop {
                     match load.poll_next(cx) {
                         Poll::Pending => {

@@ -30,7 +30,7 @@ brotli = { version = "9", default-features = false, features = ["std"] }
 zstd = "0.14"
 serde = { version = "1", features = ["derive"] }
 # --- async runtime ---
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 serde_json = "1"
 tracing = "0.1"

@@ -34,7 +34,7 @@ pub(crate) const MAX_DYNAMIC_IMPORTS_INFLIGHT: usize = 256;
 
 /// Error from validating import attributes (`with { ... }`).
 #[derive(Debug, Clone)]
-pub(crate) enum ImportAttrError {
+pub enum ImportAttrError {
     /// An attribute key other than `"type"` was provided (static import -> SyntaxError,
     /// dynamic import -> TypeError).
     UnsupportedKey(String),
@@ -43,7 +43,7 @@ pub(crate) enum ImportAttrError {
 }
 
 impl ImportAttrError {
-    pub(crate) fn message(&self) -> &str {
+    pub fn message(&self) -> &str {
         match self {
             ImportAttrError::UnsupportedKey(m) | ImportAttrError::InvalidType(m) => m,
         }
@@ -86,11 +86,13 @@ pub(crate) fn extract_import_attribute_pairs(
 
 /// Parse V8 import attributes FixedArray (`has_positions = true` for static
 /// imports where V8 emits `[key, value, offset, ...]`, `false` for dynamic
-/// `import()` where V8 emits `[key, value, ...]`).
-pub(crate) fn parse_import_attributes(
+/// `import()` where V8 emits `[key, value, ...]`). Set `allow_css = false` for
+/// Worker/Worklet contexts where CSS modules are disallowed.
+pub fn parse_import_attributes(
     scope: &v8::PinScope<'_, '_>,
     attrs: v8::Local<'_, v8::FixedArray>,
     has_positions: bool,
+    allow_css: bool,
 ) -> Result<RequestedModuleType, ImportAttrError> {
     let pairs = extract_import_attribute_pairs(scope, attrs, has_positions);
     for (key, _) in &pairs {
@@ -104,7 +106,7 @@ pub(crate) fn parse_import_attributes(
     for (_, val) in pairs {
         module_type = match val.as_str() {
             "json" => RequestedModuleType::Json,
-            "css" => RequestedModuleType::Css,
+            "css" if allow_css => RequestedModuleType::Css,
             "text" => RequestedModuleType::Text,
             other => {
                 return Err(ImportAttrError::InvalidType(format!(
@@ -529,21 +531,23 @@ impl ModuleMap {
                     return Ok(register_parse_err(tc, exc));
                 }
             };
-            let req_type =
-                match parse_import_attributes(tc, module_request.get_import_attributes(), true) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        let msg = safe_module_v8_str(tc, e.message())
-                            .unwrap_or_else(|| v8::String::empty(tc));
-                        let exc = match e {
-                            ImportAttrError::UnsupportedKey(_) => {
-                                v8::Exception::syntax_error(tc, msg)
-                            }
-                            ImportAttrError::InvalidType(_) => v8::Exception::type_error(tc, msg),
-                        };
-                        return Ok(register_parse_err(tc, exc));
-                    }
-                };
+            let req_type = match parse_import_attributes(
+                tc,
+                module_request.get_import_attributes(),
+                true,
+                true,
+            ) {
+                Ok(t) => t,
+                Err(e) => {
+                    let msg = safe_module_v8_str(tc, e.message())
+                        .unwrap_or_else(|| v8::String::empty(tc));
+                    let exc = match e {
+                        ImportAttrError::UnsupportedKey(_) => v8::Exception::syntax_error(tc, msg),
+                        ImportAttrError::InvalidType(_) => v8::Exception::type_error(tc, msg),
+                    };
+                    return Ok(register_parse_err(tc, exc));
+                }
+            };
             requests.push(PreResolvedRequest {
                 specifier_key,
                 module_type: req_type,
@@ -661,7 +665,7 @@ impl ModuleMap {
 
         let referrer_global = v8::Global::new(scope, referrer);
         let specifier_str = specifier.to_rust_string_lossy(scope);
-        let req_type = parse_import_attributes(scope, import_attributes, true)
+        let req_type = parse_import_attributes(scope, import_attributes, true, true)
             .unwrap_or(RequestedModuleType::JavaScript);
 
         let referrer_name = module_map

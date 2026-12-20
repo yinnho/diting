@@ -310,7 +310,7 @@ pub struct JsState {
     /// drained into the owning Page's `network_events` by
     /// `Page::sync_js_network_events` so the CDP layer emits
     /// requestWillBeSent / responseReceived for them (upstream #406).
-    pub(crate) js_network_events: Vec<JsNetworkEvent>,
+    pub(crate) js_network_events: std::collections::VecDeque<JsNetworkEvent>,
     /// Live page-facing WebSocket sockets (registry + channels, op land
     /// owned); see `diting_js::ws`.
     pub(crate) ws_registry: crate::ws::WsRegistry,
@@ -967,7 +967,7 @@ impl JsState {
             network_response_body_bytes: 0,
             network_response_body_counter: 0,
             cdp_network_enabled: false,
-            js_network_events: Vec::new(),
+            js_network_events: std::collections::VecDeque::new(),
             ws_registry: Default::default(),
             sse_registry: Default::default(),
             fetch_streams: RefCell::new(HashMap::new()),
@@ -1059,6 +1059,16 @@ impl JsState {
                 super::http_cache::HttpCache::for_session(),
             )),
         }
+    }
+
+    /// Push a script-initiated network event with O(1) ring-buffer eviction at
+    /// `MAX_JS_NETWORK_EVENTS` (4096).
+    pub(crate) fn push_js_network_event(&mut self, ev: JsNetworkEvent) {
+        const MAX_JS_NETWORK_EVENTS: usize = 4096;
+        while self.js_network_events.len() >= MAX_JS_NETWORK_EVENTS {
+            self.js_network_events.pop_front();
+        }
+        self.js_network_events.push_back(ev);
     }
 }
 

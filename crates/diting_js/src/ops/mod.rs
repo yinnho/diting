@@ -45,6 +45,7 @@ mod fetch_intercept;
 mod fetch_stream;
 pub(crate) mod fetch_types;
 mod fetch_walk;
+mod fetch_walk_finalize;
 mod fonts;
 pub(crate) mod http_cache;
 mod props;

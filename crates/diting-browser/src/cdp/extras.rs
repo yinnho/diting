@@ -574,7 +574,7 @@ pub(super) async fn handle(
                 let iso_js = format!(
                     "(function(){{\
                         {helper}\
-                        var __iso = __getIso({wid}, {host_js});\
+                        var __iso = __getIsoProto({wid}, {host_js});\
                         var _emit = console.debug.bind(console);\
                         var _pfx = {prefix_lit};\
                         var _nonce = {nonce_lit};\

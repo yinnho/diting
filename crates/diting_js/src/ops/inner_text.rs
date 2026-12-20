@@ -474,30 +474,31 @@ pub(crate) fn inner_text_native(gs: &JsState, dom: &DomTree, nid: NodeId) -> Opt
     }
     // Strip leading/trailing collapsible separators and collapsible spaces/tabs,
     // without removing required `<br>` breaks or preserved newlines (`pre_nl`).
-    while let Some(first) = out.first_mut() {
+    let mut out = std::collections::VecDeque::from(out);
+    while let Some(first) = out.front_mut() {
         if first.sep {
-            out.remove(0);
+            out.pop_front();
             continue;
         }
         if !first.pre_spaces && !first.pre_nl {
             let trimmed = first.s.trim_start_matches([' ', '\t']).to_string();
             if trimmed.is_empty() {
-                out.remove(0);
+                out.pop_front();
                 continue;
             }
             first.s = trimmed;
         }
         break;
     }
-    while let Some(last) = out.last_mut() {
+    while let Some(last) = out.back_mut() {
         if last.sep {
-            out.pop();
+            out.pop_back();
             continue;
         }
         if !last.pre_spaces && !last.pre_nl {
             let trimmed = last.s.trim_end_matches([' ', '\t']).to_string();
             if trimmed.is_empty() {
-                out.pop();
+                out.pop_back();
                 continue;
             }
             last.s = trimmed;

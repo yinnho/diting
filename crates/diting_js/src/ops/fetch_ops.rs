@@ -341,7 +341,7 @@ pub(super) fn record_fetch_network_event(state: &OpState, ev: &FetchNetworkEvent
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs_f64();
-    gs.js_network_events.push(JsNetworkEvent {
+    gs.push_js_network_event(JsNetworkEvent {
         request_id: request_id.clone(),
         url: ev.url.clone(),
         method: ev.method.clone(),
@@ -357,11 +357,6 @@ pub(super) fn record_fetch_network_event(state: &OpState, ev: &FetchNetworkEvent
         started: ev.started,
         post_data: ev.post_data.clone(),
     });
-    const MAX_JS_NETWORK_EVENTS: usize = 4096;
-    if gs.js_network_events.len() > MAX_JS_NETWORK_EVENTS {
-        let overflow = gs.js_network_events.len() - MAX_JS_NETWORK_EVENTS;
-        gs.js_network_events.drain(0..overflow);
-    }
     request_id
 }
 
@@ -1006,7 +1001,7 @@ pub(super) fn record_failed_fetch(state: &OpState, f: &FetchFailure) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs_f64();
-    gs.js_network_events.push(JsNetworkEvent {
+    gs.push_js_network_event(JsNetworkEvent {
         request_id: request_id.clone(),
         url: f.url.clone(),
         method: f.method.clone(),
@@ -1022,11 +1017,6 @@ pub(super) fn record_failed_fetch(state: &OpState, f: &FetchFailure) -> String {
         started: f.started,
         post_data: None,
     });
-    const MAX_JS_NETWORK_EVENTS: usize = 4096;
-    if gs.js_network_events.len() > MAX_JS_NETWORK_EVENTS {
-        let overflow = gs.js_network_events.len() - MAX_JS_NETWORK_EVENTS;
-        gs.js_network_events.drain(0..overflow);
-    }
     request_id
 }
 

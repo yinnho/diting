@@ -44,7 +44,7 @@ diting = { path = "../diting" }
 diting_authoring = { path = "../diting_authoring", optional = true }
 diting_html2md = { path = "../diting_html2md" }
 # --- async runtime ---
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 futures = "0.3"
 async-trait = "0.1"
 

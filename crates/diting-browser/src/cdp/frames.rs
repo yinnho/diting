@@ -611,19 +611,14 @@ fn child_init_prelude(init_scripts: &[(String, String)]) -> String {
              if (__done[__ik]) continue;\
              __done[__ik] = true;\
              try {{\
-                 (function(window, document, self, location, frames, parent, top, frameElement, globalThis){{\
-                     eval(__inits[__ii][1]);\
-                 }}).call(__w, __w, __d, __w, __w.location, __w, __w.parent || globalThis, globalThis, __f, __w);\
+                 __c.evalInFrame(__w, __inits[__ii][1]);\
              }} catch (__ie) {{}}\
          }}"
     )
 }
 
-/// Wrap a `Runtime.evaluate` expression so it runs in the lexical scope of
-/// child iframe `frame_id` (`window`, `document`, `self`, `location`, `frames`,
-/// `parent`, `top`, `frameElement`, `globalThis`). Uses direct `eval(...)` so
-/// closures created by Playwright's `UtilityScript` also capture the child
-/// frame's `document`/`window`.
+/// Wrap a `Runtime.evaluate` expression so it runs in the real child
+/// `v8::Context` of child iframe `frame_id`.
 pub(super) fn wrap_eval_for_frame(
     frame_id: &str,
     script: &str,
@@ -645,9 +640,7 @@ pub(super) fn wrap_eval_for_frame(
             var __prevWin = globalThis.__diting_current_win;\
             globalThis.__diting_current_win = __w;\
             try {{\
-                return (function(window, document, self, location, frames, parent, top, frameElement, globalThis){{\
-                    return eval({script_lit});\
-                }}).call(__w, __w, __d, __w, __w.location, __w, __w.parent || globalThis, globalThis, __f, __w);\
+                return __c.evalInFrame(__w, {script_lit});\
             }} finally {{\
                 globalThis.__diting_current_win = __prevWin;\
             }}\
@@ -656,7 +649,7 @@ pub(super) fn wrap_eval_for_frame(
 }
 
 /// Wrap a `Runtime.callFunctionOn` `functionDeclaration` so it runs in the
-/// lexical scope of child iframe `frame_id`.
+/// real child `v8::Context` of child iframe `frame_id`.
 pub(super) fn wrap_call_on_for_frame(
     frame_id: &str,
     declaration: &str,
@@ -678,10 +671,7 @@ pub(super) fn wrap_call_on_for_frame(
             var __prevWin = globalThis.__diting_current_win;\
             globalThis.__diting_current_win = __w;\
             try {{\
-                var __fn = (function(window, document, self, location, frames, parent, top, frameElement, globalThis){{\
-                    return eval('(' + {decl_lit} + '\\n)');\
-                }}).call(__w, __w, __d, __w, __w.location, __w, __w.parent || globalThis, globalThis, __f, __w);\
-                return __fn.apply(this === globalThis ? __w : this, arguments);\
+                return __c.callInFrame(__w, {decl_lit}, this, arguments);\
             }} finally {{\
                 globalThis.__diting_current_win = __prevWin;\
             }}\
@@ -690,29 +680,23 @@ pub(super) fn wrap_call_on_for_frame(
 }
 
 pub(super) const ISOLATED_WORLD_HELPER: &str = "var __gw = globalThis.__diting_cdp.iso_worlds || (globalThis.__diting_cdp.iso_worlds = Object.create(null));\
-    var __getIso = function(id, hostWin, hostDoc) {\
+    var __getIsoProto = function(id, hostWin) {\
         if (__gw[id]) return __gw[id];\
         var hw = hostWin || globalThis;\
-        var hd = hostDoc || null;\
         var bag = Object.create(null);\
         var bound = Object.create(null);\
         var bi = globalThis.__diting_builtins;\
         var isAllowed = function(p) {\
+            if (typeof p === 'symbol') return false;\
             if (globalThis.__diting_bindings && globalThis.__diting_bindings[p]) return true;\
             return bi ? bi.has(p) : (p in hw);\
         };\
-        var proxy;\
-        proxy = new Proxy(bag, {\
+        var protoProxy = new Proxy(bag, {\
             has: function(t, p) {\
-                if (p === Symbol.unscopables || p === 'eval') return false;\
-                if (p === 'window' || p === 'self' || p === 'globalThis') return true;\
-                if (p === 'document' && hd) return true;\
                 if (Object.prototype.hasOwnProperty.call(t, p)) return true;\
                 return isAllowed(p);\
             },\
             get: function(t, p) {\
-                if (p === 'window' || p === 'self' || p === 'globalThis') return proxy;\
-                if (p === 'document' && hd) return hd;\
                 if (Object.prototype.hasOwnProperty.call(t, p)) return t[p];\
                 if (!isAllowed(p)) return undefined;\
                 var v = Reflect.get(hw, p, hw);\
@@ -721,17 +705,23 @@ pub(super) const ISOLATED_WORLD_HELPER: &str = "var __gw = globalThis.__diting_c
                 }\
                 return v;\
             },\
-            set: function(t, p, v) { t[p] = v; return true; },\
-            deleteProperty: function(t, p) { delete t[p]; return true; },\
-            defineProperty: function(t, p, d) { return Reflect.defineProperty(t, p, d); },\
+            set: function(t, p, v, receiver) {\
+                if (receiver && receiver !== protoProxy) {\
+                    return Reflect.defineProperty(receiver, p, { value: v, writable: true, enumerable: true, configurable: true });\
+                }\
+                t[p] = v;\
+                return true;\
+            },\
             getOwnPropertyDescriptor: function(t, p) {\
                 if (Object.prototype.hasOwnProperty.call(t, p)) return Object.getOwnPropertyDescriptor(t, p);\
                 if (!isAllowed(p)) return undefined;\
-                return Object.getOwnPropertyDescriptor(hw, p);\
+                var d = Object.getOwnPropertyDescriptor(hw, p);\
+                if (!d) return undefined;\
+                return { value: Reflect.get(hw, p, hw), writable: true, enumerable: !!d.enumerable, configurable: true };\
             }\
         });\
-        __gw[id] = proxy;\
-        return proxy;\
+        __gw[id] = protoProxy;\
+        return protoProxy;\
     };";
 
 fn iso_world_init_prelude(world_id: i64, world_scripts: &[(String, String)]) -> String {
@@ -752,17 +742,16 @@ fn iso_world_init_prelude(world_id: i64, world_scripts: &[(String, String)]) -> 
              if (__wd[__wk]) continue;\
              __wd[__wk] = true;\
              try {{\
-                 (function(window, self, globalThis){{\
-                     with (__iso) {{ eval(__ws[__wi][1]); }}\
-                 }}).call(__iso, __iso, __iso, __iso);\
+                 __c.evalIsolatedWorld({world_id}, __isoDoc, __isoProto, __ws[__wi][1]);\
              }} catch (__we) {{}}\
          }}"
     )
 }
 
 /// Wrap a `Runtime.evaluate` expression for an isolated world (main frame or
-/// child iframe) so user-defined globals and `worldName` init scripts stay
-/// strictly isolated per `(session, frame, worldName)`.
+/// child iframe) backed by a real `BARE_CONTEXT_SNAPSHOT_INDEX` child
+/// `v8::Context` so user globals and ES prototypes stay strictly isolated per
+/// `(session, frame, worldName)` without `with(__iso)`.
 pub(super) fn wrap_eval_for_isolated_world(
     frame_id: Option<&str>,
     world_id: i64,
@@ -782,16 +771,15 @@ pub(super) fn wrap_eval_for_isolated_world(
                 var __w = __f._iframeWin || __f.contentWindow;\
                 if (!__w || !__d) throw new Error('Execution context was destroyed');\
                 {ISOLATED_WORLD_HELPER}\
-                var __iso = __getIso({world_id}, __w, __d);\
+                var __isoProto = __getIsoProto({world_id}, __w);\
+                var __isoDoc = __d;\
                 {prelude}\
                 var __prevWin = globalThis.__diting_current_win;\
                 var __prevIso = globalThis.__diting_current_iso_world;\
                 globalThis.__diting_current_win = __w;\
                 globalThis.__diting_current_iso_world = {world_id};\
                 try {{\
-                    return (function(window, document, self, globalThis){{\
-                        with (__iso) {{ return eval({script_lit}); }}\
-                    }}).call(__iso, __iso, __d, __iso, __iso);\
+                    return __c.evalIsolatedWorld({world_id}, __isoDoc, __isoProto, {script_lit});\
                 }} finally {{\
                     globalThis.__diting_current_win = __prevWin;\
                     globalThis.__diting_current_iso_world = __prevIso;\
@@ -801,15 +789,15 @@ pub(super) fn wrap_eval_for_isolated_world(
     }
     format!(
         "(function(){{\
+            var __c = globalThis.__diting_cdp;\
             {ISOLATED_WORLD_HELPER}\
-            var __iso = __getIso({world_id}, globalThis);\
+            var __isoProto = __getIsoProto({world_id}, globalThis);\
+            var __isoDoc = null;\
             {prelude}\
             var __prevIso = globalThis.__diting_current_iso_world;\
             globalThis.__diting_current_iso_world = {world_id};\
             try {{\
-                return (function(window, self, globalThis){{\
-                    with (__iso) {{ return eval({script_lit}); }}\
-                }}).call(__iso, __iso, __iso, __iso);\
+                return __c.evalIsolatedWorld({world_id}, __isoDoc, __isoProto, {script_lit});\
             }} finally {{\
                 globalThis.__diting_current_iso_world = __prevIso;\
             }}\
@@ -818,7 +806,8 @@ pub(super) fn wrap_eval_for_isolated_world(
 }
 
 /// Wrap a `Runtime.callFunctionOn` declaration for an isolated world (main
-/// frame or child iframe).
+/// frame or child iframe) backed by a real `BARE_CONTEXT_SNAPSHOT_INDEX` child
+/// `v8::Context`.
 pub(super) fn wrap_call_on_for_isolated_world(
     frame_id: Option<&str>,
     world_id: i64,
@@ -838,17 +827,15 @@ pub(super) fn wrap_call_on_for_isolated_world(
                 var __w = __f._iframeWin || __f.contentWindow;\
                 if (!__w || !__d) throw new Error('Execution context was destroyed');\
                 {ISOLATED_WORLD_HELPER}\
-                var __iso = __getIso({world_id}, __w, __d);\
+                var __isoProto = __getIsoProto({world_id}, __w);\
+                var __isoDoc = __d;\
                 {prelude}\
                 var __prevWin = globalThis.__diting_current_win;\
                 var __prevIso = globalThis.__diting_current_iso_world;\
                 globalThis.__diting_current_win = __w;\
                 globalThis.__diting_current_iso_world = {world_id};\
                 try {{\
-                    var __fn = (function(window, document, self, globalThis){{\
-                        with (__iso) {{ return eval('(' + {decl_lit} + '\\n)'); }}\
-                    }}).call(__iso, __iso, __d, __iso, __iso);\
-                    return __fn.apply(this === globalThis ? __iso : this, arguments);\
+                    return __c.callIsolatedWorld({world_id}, __isoDoc, __isoProto, {decl_lit}, this, arguments);\
                 }} finally {{\
                     globalThis.__diting_current_win = __prevWin;\
                     globalThis.__diting_current_iso_world = __prevIso;\
@@ -858,16 +845,15 @@ pub(super) fn wrap_call_on_for_isolated_world(
     }
     format!(
         "function(){{\
+            var __c = globalThis.__diting_cdp;\
             {ISOLATED_WORLD_HELPER}\
-            var __iso = __getIso({world_id}, globalThis);\
+            var __isoProto = __getIsoProto({world_id}, globalThis);\
+            var __isoDoc = null;\
             {prelude}\
             var __prevIso = globalThis.__diting_current_iso_world;\
             globalThis.__diting_current_iso_world = {world_id};\
             try {{\
-                var __fn = (function(window, self, globalThis){{\
-                    with (__iso) {{ return eval('(' + {decl_lit} + '\\n)'); }}\
-                }}).call(__iso, __iso, __iso, __iso);\
-                return __fn.apply(this === globalThis ? __iso : this, arguments);\
+                return __c.callIsolatedWorld({world_id}, __isoDoc, __isoProto, {decl_lit}, this, arguments);\
             }} finally {{\
                 globalThis.__diting_current_iso_world = __prevIso;\
             }}\
@@ -992,8 +978,12 @@ mod round58_frame_tests {
         let iso_child_js = wrap_call_on_for_isolated_world(Some("f1"), 3, hostile, &[]);
         for js in [&frame_js, &iso_js, &iso_child_js] {
             assert!(
-                js.contains("eval('(' + "),
-                "must compile declaration via eval literal"
+                js.contains("__c.callInFrame(") || js.contains("__c.callIsolatedWorld("),
+                "must compile declaration via native child-context bridge"
+            );
+            assert!(
+                !js.contains("with (__iso)"),
+                "isolated world must run in real child v8::Context without with(__iso)"
             );
             assert!(
                 !js.contains("return (function(){}})();"),

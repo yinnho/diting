@@ -43,12 +43,8 @@ pub(super) fn op_fetch_record_failure(
         .as_secs_f64();
     let shared = state.borrow::<SharedState>().clone();
     let mut gs = shared.borrow_mut();
-    const MAX_JS_NETWORK_EVENTS: usize = 4096;
-    if gs.js_network_events.len() >= MAX_JS_NETWORK_EVENTS {
-        gs.js_network_events.remove(0);
-    }
     let seq = gs.js_network_events.len() + 1;
-    gs.js_network_events.push(super::JsNetworkEvent {
+    gs.push_js_network_event(super::JsNetworkEvent {
         request_id: format!("local-fail-{seq}-{}", (now * 1000.0) as u64),
         url: url.clone(),
         method,

@@ -4,7 +4,7 @@
 use crate::webidl::core::v8_helpers::rv_opt;
 use v8::Local;
 
-use diting_runtime::modules::RequestedModuleType;
+use diting_runtime::modules::{apply_redirect_fragment, RequestedModuleType};
 
 use super::worker_classic::{report_worker_exception, stamp_err_loc};
 use super::worker_core::{
@@ -13,9 +13,8 @@ use super::worker_core::{
 };
 use super::worker_module::is_worker_js_mime;
 use super::worker_module_v8::{
-    apply_redirect_fragment, compile_and_register_module, is_json_mime, load_children_promise_opts,
-    mod_type_from_code, realm_id_for_global, registry_from_scope, worker_module_resolve_callback,
-    WorkerModKind, WorkerModuleSlot,
+    compile_and_register_module, is_json_mime, load_children_promise_opts, realm_id_for_global,
+    registry_from_scope, worker_module_resolve_callback, WorkerModKind, WorkerModuleSlot,
 };
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, idx_bool, idx_f64, idx_i32, idx_obj, idx_str_lossy, prop_bool, prop_obj,
@@ -236,7 +235,7 @@ webidl_cb!(
                 let realm_id = idx_f64(scope, fbox, 0).unwrap_or(0.0) as u64;
                 let req_url = idx_str_lossy(scope, fbox, 1).unwrap_or_default();
                 let mod_type = idx_i32(scope, fbox, 2)
-                    .map(mod_type_from_code)
+                    .map(RequestedModuleType::from_code)
                     .unwrap_or(RequestedModuleType::JavaScript);
                 if !prop_bool(scope, r, "ok") {
                     if let Some(realm) = reg.borrow_mut().realms.get_mut(&realm_id) {
@@ -319,7 +318,7 @@ webidl_cb!(
                 let realm_id = idx_f64(scope, fbox, 0).unwrap_or(0.0) as u64;
                 let req_url = idx_str_lossy(scope, fbox, 1).unwrap_or_default();
                 let mod_type = idx_i32(scope, fbox, 2)
-                    .map(mod_type_from_code)
+                    .map(RequestedModuleType::from_code)
                     .unwrap_or(RequestedModuleType::JavaScript);
                 let eff_url = idx_str_lossy(scope, fbox, 3).unwrap_or_else(|| req_url.clone());
                 let is_dynamic = idx_bool(scope, fbox, 4);
@@ -355,7 +354,7 @@ webidl_cb!(
                     let realm_id = idx_f64(scope, fbox, 0).unwrap_or(0.0) as u64;
                     let req_url = idx_str_lossy(scope, fbox, 1).unwrap_or_default();
                     let mod_type = idx_i32(scope, fbox, 2)
-                        .map(mod_type_from_code)
+                        .map(RequestedModuleType::from_code)
                         .unwrap_or(RequestedModuleType::JavaScript);
                     if let Some(realm) = reg.borrow_mut().realms.get_mut(&realm_id) {
                         realm.in_flight.remove(&(req_url, mod_type));
@@ -371,7 +370,7 @@ webidl_cb!(
                 let realm_id = idx_f64(scope, fbox, 0).unwrap_or(0.0) as u64;
                 let req_url = idx_str_lossy(scope, fbox, 1).unwrap_or_default();
                 let mod_type = idx_i32(scope, fbox, 2)
-                    .map(mod_type_from_code)
+                    .map(RequestedModuleType::from_code)
                     .unwrap_or(RequestedModuleType::JavaScript);
                 if let Some(realm) = reg.borrow_mut().realms.get_mut(&realm_id) {
                     realm.in_flight.remove(&(req_url.clone(), mod_type));
@@ -567,7 +566,7 @@ webidl_cb!(
                 let resolver_id = idx_f64(scope, dctx, 1).unwrap_or(0.0) as u64;
                 let url = idx_str_lossy(scope, dctx, 2).unwrap_or_default();
                 let mod_type = idx_i32(scope, dctx, 3)
-                    .map(mod_type_from_code)
+                    .map(RequestedModuleType::from_code)
                     .unwrap_or(RequestedModuleType::JavaScript);
 
                 let entry_opt = {
@@ -670,7 +669,7 @@ webidl_cb!(
                 let resolver_id = idx_f64(scope, dctx, 1).unwrap_or(0.0) as u64;
                 let url = idx_str_lossy(scope, dctx, 2).unwrap_or_default();
                 let mod_type = idx_i32(scope, dctx, 3)
-                    .map(mod_type_from_code)
+                    .map(RequestedModuleType::from_code)
                     .unwrap_or(RequestedModuleType::JavaScript);
                 let ns_opt = {
                     let borrow = reg.borrow();

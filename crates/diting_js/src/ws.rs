@@ -1317,12 +1317,7 @@ fn finish_event(gs: &mut super::ops::JsState, id: u32, ev: WsInbound) -> String 
                 ("upgrade".to_string(), "websocket".to_string()),
                 ("connection".to_string(), "Upgrade".to_string()),
             ]);
-            const MAX_JS_NETWORK_EVENTS: usize = 4096;
-            if gs.js_network_events.len() >= MAX_JS_NETWORK_EVENTS {
-                let drop_n = gs.js_network_events.len() - MAX_JS_NETWORK_EVENTS + 1;
-                gs.js_network_events.drain(..drop_n);
-            }
-            gs.js_network_events.push(super::ops::JsNetworkEvent {
+            gs.push_js_network_event(super::ops::JsNetworkEvent {
                 request_id: format!("ws-{id}"),
                 url: sock.url.clone(),
                 method: "GET".to_string(),

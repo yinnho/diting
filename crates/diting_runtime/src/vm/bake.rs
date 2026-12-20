@@ -237,6 +237,9 @@ pub fn create_snapshot_with_hooks(
         assert_eq!(bare_idx, BARE_CONTEXT_SNAPSHOT_INDEX);
     }
 
+    // Empirical check (Wave D1): with 0 JS scripts in the snapshot, `Clear`
+    // yields ~4.243 MB vs `Keep` ~4.237 MB (+6.6 KB, no savings) while forcing
+    // first-call bytecode re-compilation of V8 builtins; keep `Keep`.
     let startup_data = isolate
         .create_blob(v8::FunctionCodeHandling::Keep)
         .expect("snapshot blob builds");

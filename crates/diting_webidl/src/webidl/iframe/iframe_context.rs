@@ -52,6 +52,7 @@ const CHILD_BOUND_METHODS: &[&str] = &[
 pub(crate) struct IframeContextRegistry {
     next_id: u32,
     contexts: HashMap<u32, v8::Global<v8::Context>>,
+    iso_contexts: HashMap<i64, v8::Global<v8::Context>>,
 }
 
 impl IframeContextRegistry {
@@ -61,10 +62,17 @@ impl IframeContextRegistry {
             let local_ctx = Local::new(scope, &ctx_g);
             local_ctx.clear_all_slots();
         }
+        let iso_drained: Vec<v8::Global<v8::Context>> =
+            self.iso_contexts.drain().map(|(_, c)| c).collect();
+        for ctx_g in iso_drained {
+            let local_ctx = Local::new(scope, &ctx_g);
+            local_ctx.clear_all_slots();
+        }
     }
 
     pub(crate) fn clear(&mut self) {
         self.contexts.clear();
+        self.iso_contexts.clear();
     }
 
     fn dispose_id(&mut self, scope: &mut v8::PinScope<'_, '_>, id: u32) {
@@ -611,3 +619,260 @@ pub(crate) fn live_context_count(scope: &v8::PinScope<'_, '_>) -> usize {
         .map(|reg| reg.borrow().contexts.len())
         .unwrap_or(0)
 }
+
+/// Get or lazily create a real `BARE_CONTEXT_SNAPSHOT_INDEX` child `v8::Context`
+/// for CDP isolated world `world_id`.
+///
+/// The isolated world receives its own genuine ECMAScript intrinsics (`Object`,
+/// `Array`, `Function`, `Promise`, `Error`, ...) and native V8 global lexical
+/// environment (`var`/`let`/`const`/`function`/`class` without `with(__iso)`),
+/// while inheriting allowed DOM/WebIDL builtins and `Runtime.addBinding` hooks
+/// through `proto_proxy` and sharing `host_doc` as `document`.
+fn ensure_isolated_world_context<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    world_id: i64,
+    host_doc: Option<Local<'_, v8::Value>>,
+    proto_proxy: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Context>> {
+    let reg = ensure_iframe_ctx_reg(scope);
+    if let Some(existing) = reg.borrow().iso_contexts.get(&world_id).cloned() {
+        return Some(Local::new(scope, &existing));
+    }
+    let main_ctx = scope.get_current_context();
+    let iso_ctx = crate::webidl::core::v8_util::new_bare_child_context(scope, main_ctx);
+    // Chrome CDP isolated worlds (e.g. Playwright utility world) are exempt
+    // from host-page `script-src` eval restrictions.
+    iso_ctx.set_allow_generation_from_strings(true);
+    let iso_ctx_g = v8::Global::new(scope, iso_ctx);
+    {
+        v8::scope!(let hs, scope);
+        let iso_ctx_l = Local::new(hs, &iso_ctx_g);
+        let cscope = &mut v8::ContextScope::new(hs, iso_ctx_l);
+        let iso_proxy = iso_ctx_l.global(cscope);
+        let _ = iso_proxy.set_prototype(cscope, proto_proxy.into());
+        for alias in ["window", "self"] {
+            let k = v8_str(cscope, alias);
+            let _ = iso_proxy.define_own_property(
+                cscope,
+                k.into(),
+                iso_proxy.into(),
+                PropertyAttribute::NONE,
+            );
+        }
+        if let Some(doc_v) = host_doc.filter(|v| !v.is_null_or_undefined()) {
+            let dk = v8_str(cscope, "document");
+            let _ =
+                iso_proxy.define_own_property(cscope, dk.into(), doc_v, PropertyAttribute::NONE);
+        }
+    }
+    reg.borrow_mut().iso_contexts.insert(world_id, iso_ctx_g);
+    let borrow = reg.borrow();
+    borrow
+        .iso_contexts
+        .get(&world_id)
+        .map(|g| Local::new(scope, g))
+}
+
+fn run_script_in_target_context<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    target_ctx: Local<'_, v8::Context>,
+    code: &str,
+) -> Result<Option<Local<'s, v8::Value>>, Local<'s, v8::Value>> {
+    let outcome: Result<Option<v8::Global<v8::Value>>, v8::Global<v8::Value>> = {
+        v8::scope!(let hs, scope);
+        let cscope = &mut v8::ContextScope::new(hs, target_ctx);
+        let undef: Local<v8::Value> = v8::undefined(cscope).into();
+        v8::tc_scope!(let tc, cscope);
+        let src_s = v8_str(tc, code);
+        let compiled = v8::Script::compile(tc, src_s, None);
+        if tc.has_caught() {
+            let ex = tc.exception().unwrap_or(undef);
+            tc.reset();
+            Err(v8::Global::new(tc, ex))
+        } else if let Some(script) = compiled {
+            let res = script.run(tc);
+            if tc.has_caught() {
+                let ex = tc.exception().unwrap_or(undef);
+                tc.reset();
+                Err(v8::Global::new(tc, ex))
+            } else {
+                Ok(res.map(|v| v8::Global::new(tc, v)))
+            }
+        } else {
+            Err(v8::Global::new(tc, undef))
+        }
+    };
+    match outcome {
+        Ok(opt_g) => Ok(opt_g.map(|g| Local::new(scope, g))),
+        Err(ex_g) => Err(Local::new(scope, ex_g)),
+    }
+}
+
+fn call_decl_in_target_context<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    main_global: Local<'_, v8::Object>,
+    target_ctx: Local<'_, v8::Context>,
+    decl: &str,
+    this_arg: Local<'_, v8::Value>,
+    args_val: Local<'_, v8::Value>,
+) -> Result<Option<Local<'s, v8::Value>>, Local<'s, v8::Value>> {
+    let mut fwd_globals: Vec<v8::Global<v8::Value>> = Vec::new();
+    if let Some(arr_obj) = as_obj(args_val) {
+        let len = prop_u32(scope, arr_obj, "length").unwrap_or(0).min(1024);
+        fwd_globals.reserve(len as usize);
+        for i in 0..len {
+            let v = arr_obj
+                .get_index(scope, i)
+                .unwrap_or_else(|| v8::undefined(scope).into());
+            fwd_globals.push(v8::Global::new(scope, v));
+        }
+    }
+    let use_ctx_global =
+        this_arg.is_null_or_undefined() || this_arg.strict_equals(main_global.into());
+    let this_g = (!use_ctx_global).then(|| v8::Global::new(scope, this_arg));
+
+    let outcome: Result<Option<v8::Global<v8::Value>>, v8::Global<v8::Value>> = {
+        v8::scope!(let hs, scope);
+        let cscope = &mut v8::ContextScope::new(hs, target_ctx);
+        let undef: Local<v8::Value> = v8::undefined(cscope).into();
+        let wrapped = format!("({decl}\n)");
+        v8::tc_scope!(let tc, cscope);
+        let src_s = v8_str(tc, &wrapped);
+        let compiled = v8::Script::compile(tc, src_s, None);
+        if tc.has_caught() {
+            let ex = tc.exception().unwrap_or(undef);
+            tc.reset();
+            Err(v8::Global::new(tc, ex))
+        } else if let Some(script) = compiled {
+            let fn_val = script.run(tc);
+            if tc.has_caught() {
+                let ex = tc.exception().unwrap_or(undef);
+                tc.reset();
+                Err(v8::Global::new(tc, ex))
+            } else if let Some(func) = fn_val.and_then(as_fn) {
+                let recv: Local<v8::Value> = match this_g.as_ref() {
+                    Some(g) => Local::new(tc, g),
+                    None => target_ctx.global(tc).into(),
+                };
+                let call_args: Vec<Local<v8::Value>> =
+                    fwd_globals.iter().map(|g| Local::new(tc, g)).collect();
+                let res = func.call(tc, recv, &call_args);
+                if tc.has_caught() {
+                    let ex = tc.exception().unwrap_or(undef);
+                    tc.reset();
+                    Err(v8::Global::new(tc, ex))
+                } else {
+                    Ok(res.map(|v| v8::Global::new(tc, v)))
+                }
+            } else {
+                let msg = v8_str(tc, "Given expression does not evaluate to a function");
+                let err = v8::Exception::type_error(tc, msg);
+                Err(v8::Global::new(tc, err))
+            }
+        } else {
+            Err(v8::Global::new(tc, undef))
+        }
+    };
+    match outcome {
+        Ok(opt_g) => Ok(opt_g.map(|g| Local::new(scope, g))),
+        Err(ex_g) => Err(Local::new(scope, ex_g)),
+    }
+}
+
+// `__diting_cdp.evalInFrame(win, script)`: evaluate `script` in the iframe's
+// real child `v8::Context`.
+webidl_cb!(pub(crate) fn cb_cdp_eval_in_frame(scope, global, args, mut rv) {
+    let Some(win) = as_obj(args.get(0)) else {
+        let msg = v8_str(scope, "Execution context was destroyed");
+        scope.throw_exception(v8::Exception::error(scope, msg));
+        return;
+    };
+    let Some(ctx) = ensure_child_context_for_win(scope, global, win) else {
+        let msg = v8_str(scope, "Execution context was destroyed");
+        scope.throw_exception(v8::Exception::error(scope, msg));
+        return;
+    };
+    let code = args.get(1).to_rust_string_lossy(scope);
+    let saved_inc = super::iframe_nav::swap_incumbent_window(scope, global, win.into());
+    let res = run_script_in_target_context(scope, ctx, &code);
+    super::iframe_nav::restore_incumbent_window(scope, global, saved_inc);
+    match res {
+        Ok(val) => rv_opt(&mut rv, val),
+        Err(ex) => {
+            scope.throw_exception(ex);
+        }
+    }
+});
+
+// `__diting_cdp.callInFrame(win, decl, thisArg, argsArray)`: compile and call
+// `decl` in the iframe's real child `v8::Context`.
+webidl_cb!(pub(crate) fn cb_cdp_call_in_frame(scope, global, args, mut rv) {
+    let Some(win) = as_obj(args.get(0)) else {
+        let msg = v8_str(scope, "Execution context was destroyed");
+        scope.throw_exception(v8::Exception::error(scope, msg));
+        return;
+    };
+    let Some(ctx) = ensure_child_context_for_win(scope, global, win) else {
+        let msg = v8_str(scope, "Execution context was destroyed");
+        scope.throw_exception(v8::Exception::error(scope, msg));
+        return;
+    };
+    let decl = args.get(1).to_rust_string_lossy(scope);
+    let saved_inc = super::iframe_nav::swap_incumbent_window(scope, global, win.into());
+    let res = call_decl_in_target_context(scope, global, ctx, &decl, args.get(2), args.get(3));
+    super::iframe_nav::restore_incumbent_window(scope, global, saved_inc);
+    match res {
+        Ok(val) => rv_opt(&mut rv, val),
+        Err(ex) => {
+            scope.throw_exception(ex);
+        }
+    }
+});
+
+// `__diting_cdp.evalIsolatedWorld(worldId, hostDoc, protoProxy, script)`:
+// evaluate `script` in a real `BARE_CONTEXT_SNAPSHOT_INDEX` isolated world.
+webidl_cb!(pub(crate) fn cb_cdp_eval_isolated_world(scope, args, mut rv) {
+    let world_id = args.get(0).integer_value(scope).unwrap_or(0);
+    let host_doc = Some(args.get(1));
+    let Some(proto_proxy) = as_obj(args.get(2)) else {
+        let msg = v8_str(scope, "Execution context was destroyed");
+        scope.throw_exception(v8::Exception::error(scope, msg));
+        return;
+    };
+    let Some(ctx) = ensure_isolated_world_context(scope, world_id, host_doc, proto_proxy) else {
+        let msg = v8_str(scope, "Execution context was destroyed");
+        scope.throw_exception(v8::Exception::error(scope, msg));
+        return;
+    };
+    let code = args.get(3).to_rust_string_lossy(scope);
+    match run_script_in_target_context(scope, ctx, &code) {
+        Ok(val) => rv_opt(&mut rv, val),
+        Err(ex) => {
+            scope.throw_exception(ex);
+        }
+    }
+});
+
+// `__diting_cdp.callIsolatedWorld(worldId, hostDoc, protoProxy, decl, thisArg, argsArray)`:
+// compile and invoke `decl` in a real `BARE_CONTEXT_SNAPSHOT_INDEX` isolated world.
+webidl_cb!(pub(crate) fn cb_cdp_call_isolated_world(scope, global, args, mut rv) {
+    let world_id = args.get(0).integer_value(scope).unwrap_or(0);
+    let host_doc = Some(args.get(1));
+    let Some(proto_proxy) = as_obj(args.get(2)) else {
+        let msg = v8_str(scope, "Execution context was destroyed");
+        scope.throw_exception(v8::Exception::error(scope, msg));
+        return;
+    };
+    let Some(ctx) = ensure_isolated_world_context(scope, world_id, host_doc, proto_proxy) else {
+        let msg = v8_str(scope, "Execution context was destroyed");
+        scope.throw_exception(v8::Exception::error(scope, msg));
+        return;
+    };
+    let decl = args.get(3).to_rust_string_lossy(scope);
+    match call_decl_in_target_context(scope, global, ctx, &decl, args.get(4), args.get(5)) {
+        Ok(val) => rv_opt(&mut rv, val),
+        Err(ex) => {
+            scope.throw_exception(ex);
+        }
+    }
+});

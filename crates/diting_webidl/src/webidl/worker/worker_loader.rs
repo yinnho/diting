@@ -545,7 +545,7 @@ webidl_cb!(pub(crate) fn cb_async_step(scope, args, mut rv) -> Option<()> {
                         let req_u = idx_str(scope, res_box, 0).unwrap_or_default();
                         let resp_u = r_url.to_rust_string_lossy(scope);
                         let eff_u =
-                            super::worker_module_v8::apply_redirect_fragment(&req_u, &resp_u);
+                            diting_runtime::modules::apply_redirect_fragment(&req_u, &resp_u);
                         let eff_v = v8_str(scope, &eff_u);
                         res_box.set_index(scope, 0, eff_v.into());
                     }

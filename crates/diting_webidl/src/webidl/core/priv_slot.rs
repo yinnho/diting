@@ -445,6 +445,33 @@ pub(crate) fn finalize_cdp_ns(scope: &mut v8::PinScope<'_, '_>, global: Local<'_
     cdp_ns_set_priv_accessor(scope, global, "hitTarget", b"diting#g:hitTarget");
     cdp_ns_set_write_once_priv_accessor(scope, global, "domInit", b"diting#g:cdpDomInit");
     cdp_ns_set_write_once_priv_accessor(scope, global, "axInit", b"diting#g:cdpAxInit");
+    for (name, len, cb) in [
+        (
+            "evalInFrame",
+            2,
+            crate::webidl::iframe::iframe_context::cb_cdp_eval_in_frame
+                as crate::webidl::finalize::finalize_window::RawCb,
+        ),
+        (
+            "callInFrame",
+            4,
+            crate::webidl::iframe::iframe_context::cb_cdp_call_in_frame,
+        ),
+        (
+            "evalIsolatedWorld",
+            4,
+            crate::webidl::iframe::iframe_context::cb_cdp_eval_isolated_world,
+        ),
+        (
+            "callIsolatedWorld",
+            6,
+            crate::webidl::iframe::iframe_context::cb_cdp_call_isolated_world,
+        ),
+    ] {
+        if let Some(f) = make_native_fn(scope, cb, name, len, None) {
+            cdp_ns_set(scope, global, name, f.into());
+        }
+    }
 
     let ns = ensure_cdp_ns(scope, global);
     let _ = ns.set_integrity_level(scope, v8::IntegrityLevel::Frozen);

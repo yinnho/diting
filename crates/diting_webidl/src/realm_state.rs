@@ -66,6 +66,7 @@ pub struct WebidlRealmState {
     pub(crate) worker_modules: RefCell<Option<Rc<RefCell<WorkerModuleRegistry>>>>,
     pub(crate) worklets: RefCell<Option<Rc<RefCell<WorkletRegistry>>>>,
     pub(crate) iframe_contexts: RefCell<Option<Rc<RefCell<IframeContextRegistry>>>>,
+    pub(crate) sw_contexts: RefCell<Vec<v8::Global<v8::Context>>>,
 }
 
 impl Default for WebidlRealmState {
@@ -105,6 +106,7 @@ impl WebidlRealmState {
             worker_modules: RefCell::new(None),
             worklets: RefCell::new(None),
             iframe_contexts: RefCell::new(None),
+            sw_contexts: RefCell::new(Vec::new()),
         }
     }
 
@@ -221,6 +223,12 @@ impl RealmAttachment for WebidlRealmState {
         if let Some(reg) = self.iframe_contexts.borrow_mut().take() {
             reg.borrow_mut().clear_with_scope(scope);
         }
+        let sw_ctxs: Vec<v8::Global<v8::Context>> =
+            self.sw_contexts.borrow_mut().drain(..).collect();
+        for ctx_g in sw_ctxs {
+            let local_ctx = v8::Local::new(scope, &ctx_g);
+            local_ctx.clear_all_slots();
+        }
         self.clear_common();
     }
 
@@ -234,6 +242,7 @@ impl RealmAttachment for WebidlRealmState {
         if let Some(reg) = self.iframe_contexts.borrow_mut().take() {
             reg.borrow_mut().clear();
         }
+        self.sw_contexts.borrow_mut().clear();
         self.clear_common();
     }
 

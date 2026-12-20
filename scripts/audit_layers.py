@@ -50,7 +50,21 @@ ENGINE_CRATES = [ENGINE] + [
               "diting_runtime", "diting_webidl")
 ]
 PRODUCT = ROOT / "crates/diting-browser/src"
-AUTHORING = ROOT / "crates/diting_authoring/src"
+AUTHORING_CRATE = ROOT / "crates/diting_authoring"
+AUTHORING = AUTHORING_CRATE / "src"
+
+AUTHORING_DENY_DEPS = (
+    "axum",
+    "tower",
+    "tower-http",
+    "http-body-util",
+    "rusqlite",
+    "ureq",
+    "tracing-subscriber",
+    "anyhow",
+    "stylo",
+    "diting-browser",
+)
 
 # The faces: doors hold routing/parameter structs only (R3), and nothing may
 # import them (R1b) — main.rs is the bin root doing assembly, so it may.
@@ -174,7 +188,7 @@ def rel(path: Path) -> str:
 
 
 def check_r1a() -> list[str]:
-    """Engine never names a product module."""
+    """Engine and authoring crates never name a product module."""
     engine_mods = set().union(*(top_modules(c / "src") for c in ENGINE_CRATES))
     product_only = top_modules(PRODUCT) - engine_mods - {"main"}
     pattern = re.compile(rf"\bcrate::({'|'.join(sorted(product_only))})\b")
@@ -185,6 +199,19 @@ def check_r1a() -> list[str]:
             if m:
                 out.append(
                     f"{rel(f)}:{i}: engine names product module `{m.group(1)}` — "
+                    "R1 downward-only (ARCHITECTURE.md §2)"
+                )
+    auth_mods = top_modules(AUTHORING)
+    auth_product_only = top_modules(PRODUCT) - auth_mods - {"main"}
+    auth_pattern = re.compile(
+        rf"(?:\bcrate::({'|'.join(sorted(auth_product_only))})\b|(?<!diting::)\bditing_browser::)"
+    )
+    for f in rs_files(AUTHORING):
+        for i, line in enumerate(strip_comments(f.read_text()).splitlines(), 1):
+            m = auth_pattern.search(line)
+            if m:
+                out.append(
+                    f"{rel(f)}:{i}: authoring names product module `{m.group(0)}` — "
                     "R1 downward-only (ARCHITECTURE.md §2)"
                 )
     return out
@@ -211,7 +238,7 @@ def check_r1b() -> list[str]:
 
 
 def check_r2a() -> list[str]:
-    """Engine Cargo.toml carries no faces/product dependency."""
+    """Engine and authoring Cargo.toml carry no faces/product dependency."""
     pattern = re.compile(rf"^\s*({'|'.join(ENGINE_DENY_DEPS)})\w*\s*=", re.M)
     out = []
     for manifest in (c / "Cargo.toml" for c in ENGINE_CRATES):
@@ -221,33 +248,47 @@ def check_r2a() -> list[str]:
                     f"{rel(manifest)}:{i}: engine depends on `{line.split('=')[0].strip()}` — "
                     "R2 engine purity: faces/product crates belong in the product Cargo.toml"
                 )
+    auth_pattern = re.compile(rf"^\s*({'|'.join(AUTHORING_DENY_DEPS)})\w*\s*=", re.M)
+    auth_manifest = AUTHORING_CRATE / "Cargo.toml"
+    for i, line in enumerate(auth_manifest.read_text().splitlines(), 1):
+        if auth_pattern.search(line):
+            out.append(
+                f"{rel(auth_manifest)}:{i}: authoring depends on `{line.split('=')[0].strip()}` — "
+                "R2 authoring purity: faces/product crates belong in the product Cargo.toml"
+            )
     return out
 
 
 def check_r2b() -> list[str]:
-    """Engine source never references blitz crates / the product cross-check."""
+    """Engine and authoring source never reference blitz crates / the product cross-check."""
     pattern = re.compile(r"use\s+blitz|blitz\w*::|screenshot_reference")
     out = []
-    for f in engine_rs_files():
+    for f in engine_rs_files() + rs_files(AUTHORING):
         for i, line in enumerate(strip_comments(f.read_text()).splitlines(), 1):
             if pattern.search(line):
                 out.append(
-                    f"{rel(f)}:{i}: engine references the blitz reference pipeline — "
-                    "R2 engine purity (cross-checks live in the product crate)"
+                    f"{rel(f)}:{i}: crate references the blitz reference pipeline — "
+                    "R2 purity (cross-checks live in the product crate)"
                 )
     return out
 
 
 def check_r3() -> list[str]:
-    """Faces carry no unsafe (and stay thin enough to review by eye)."""
+    """Faces and authoring carry no unsafe (and stay thin enough to review by eye)."""
     out = []
-    test_only_mods = cfg_test_mod_files([PRODUCT])
+    test_only_mods = cfg_test_mod_files([PRODUCT, AUTHORING])
     for f in rs_files(PRODUCT):
         if not in_face(f) or f in test_only_mods or f.name == "tests.rs":
             continue
         for i, line in enumerate(strip_comments(f.read_text()).splitlines(), 1):
             if re.search(r"\bunsafe\b", line):
                 out.append(f"{rel(f)}:{i}: `unsafe` in a face — R3 faces are thin")
+    for f in rs_files(AUTHORING):
+        if f in test_only_mods or f.name == "tests.rs":
+            continue
+        for i, line in enumerate(strip_comments(f.read_text()).splitlines(), 1):
+            if re.search(r"\bunsafe\b", line):
+                out.append(f"{rel(f)}:{i}: `unsafe` in diting_authoring — R3 authoring stays safe")
     return out
 
 
@@ -399,11 +440,11 @@ def check_r4() -> list[str]:
         r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:user_)?preload_scripts\s*:"
     )
     out = []
-    for f in rs_files(PRODUCT):
+    for f in rs_files(PRODUCT) + rs_files(AUTHORING):
         for i, line in enumerate(strip_comments(f.read_text()).splitlines(), 1):
             if pattern.search(line):
                 out.append(
-                    f"{rel(f)}:{i}: product declares a document-start script field — "
+                    f"{rel(f)}:{i}: product/authoring declares a document-start script field — "
                     "R4 the group lives on diting_page::Page"
                 )
     return out

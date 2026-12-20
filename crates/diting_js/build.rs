@@ -4,6 +4,9 @@ use std::path::PathBuf;
 // finalization run directly in native Rust via the post-prelude snapshot hook below.
 
 fn emit_rerun_recursive(dir: &std::path::Path) {
+    if dir.file_name().is_some_and(|n| n == "tests") {
+        return;
+    }
     println!("cargo:rerun-if-changed={}", dir.display());
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -13,7 +16,13 @@ fn emit_rerun_recursive(dir: &std::path::Path) {
         if path.is_dir() {
             emit_rerun_recursive(&path);
         } else if path.extension().is_some_and(|ext| ext == "rs") {
-            println!("cargo:rerun-if-changed={}", path.display());
+            let is_test_rs = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|s| s == "tests.rs" || s.ends_with("_tests.rs"));
+            if !is_test_rs {
+                println!("cargo:rerun-if-changed={}", path.display());
+            }
         }
     }
 }

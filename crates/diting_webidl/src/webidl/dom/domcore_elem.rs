@@ -715,7 +715,8 @@ webidl_cb!(fn cb_el_inner_text_get(scope, args, mut rv) {
             if olen == 0 {
                 return Some(v8_str(tc, "").into());
             }
-            let mut pieces: Vec<(String, bool, bool, bool)> = Vec::with_capacity(olen as usize);
+            let mut pieces: std::collections::VecDeque<(String, bool, bool, bool)> =
+                std::collections::VecDeque::with_capacity(olen as usize);
             for i in 0..olen {
                 if let Some(po) = out
                     .get_index(tc, i)
@@ -725,34 +726,34 @@ webidl_cb!(fn cb_el_inner_text_get(scope, args, mut rv) {
                     let p_nl = get_prop(tc, po, "preNl").is_some_and(|v| v.boolean_value(tc));
                     let p_sep = get_prop(tc, po, "sep").is_some_and(|v| v.boolean_value(tc));
                     if let Some(ps) = get_prop(tc, po, "s").and_then(|v| v.to_string(tc)) {
-                        pieces.push((ps.to_rust_string_lossy(tc), p_pre, p_nl, p_sep));
+                        pieces.push_back((ps.to_rust_string_lossy(tc), p_pre, p_nl, p_sep));
                     }
                 }
             }
-            while let Some(first) = pieces.first_mut() {
+            while let Some(first) = pieces.front_mut() {
                 if first.3 {
-                    pieces.remove(0);
+                    pieces.pop_front();
                     continue;
                 }
                 if !first.1 && !first.2 {
                     let t = first.0.trim_start_matches([' ', '\t']).to_string();
                     if t.is_empty() {
-                        pieces.remove(0);
+                        pieces.pop_front();
                         continue;
                     }
                     first.0 = t;
                 }
                 break;
             }
-            while let Some(last) = pieces.last_mut() {
+            while let Some(last) = pieces.back_mut() {
                 if last.3 {
-                    pieces.pop();
+                    pieces.pop_back();
                     continue;
                 }
                 if !last.1 && !last.2 {
                     let t = last.0.trim_end_matches([' ', '\t']).to_string();
                     if t.is_empty() {
-                        pieces.pop();
+                        pieces.pop_back();
                         continue;
                     }
                     last.0 = t;

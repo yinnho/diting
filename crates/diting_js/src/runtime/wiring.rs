@@ -475,7 +475,7 @@ impl JsRuntime {
     }
 
     pub fn take_js_network_events(&self) -> Vec<crate::ops::JsNetworkEvent> {
-        let mut out = std::mem::take(&mut self.state.borrow_mut().js_network_events);
+        let mut out: Vec<_> = std::mem::take(&mut self.state.borrow_mut().js_network_events).into();
         out.extend(self.worker_supervisor.drain_network_events());
         out
     }

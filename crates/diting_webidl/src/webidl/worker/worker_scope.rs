@@ -62,7 +62,7 @@ const SURFACE_COPIES_EXTRA: &[&str] = &[
     "IDBDatabase", "IDBTransaction", "IDBObjectStore", "IDBIndex", "IDBCursor",
     "IDBCursorWithValue", "IDBKeyRange", "ImageData", "OffscreenCanvas", "ImageBitmap",
     "CanvasGradient", "CanvasPattern", "TextMetrics", "Path2D", "createImageBitmap",
-    "queueMicrotask", "structuredClone",
+    "queueMicrotask", "structuredClone", "caches", "Cache", "CacheStorage",
 ];
 
 pub(crate) fn is_main_only(name: &str) -> bool {
