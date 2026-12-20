@@ -1,7 +1,7 @@
 //! Phase D1p: Native `SubtleCrypto` `deriveBits` / `deriveKey`, `wrapKey` / `unwrapKey`,
 //! `SubtleCrypto` constructor + `supports`, and `crypto.subtle`.
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{Local, PropertyAttribute};
 
 #[path = "crypto_modern.rs"]
 pub(crate) mod crypto_modern;
@@ -969,12 +969,7 @@ pub(crate) fn sup_parse_alg_pub<'a>(
     sup_parse_alg(scope, alg)
 }
 
-unsafe extern "C" fn cb_sc_supports(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+webidl_cb!(fn cb_sc_supports(scope, args, mut rv) {
     if args.length() < 2 {
         let e = sc_type_err(
             scope,
@@ -1256,7 +1251,7 @@ unsafe extern "C" fn cb_sc_supports(info: *const FunctionCallbackInfo) {
         _ => false,
     };
     rv.set_bool(ok);
-}
+});
 
 pub fn install_crypto_subtle(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let crypto_obj = match prop_obj(scope, global, "crypto") {

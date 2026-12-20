@@ -454,7 +454,11 @@ webidl_cb!(pub(crate) fn cb_cs_px_set(scope) {
     );
 });
 
-webidl_cb!(pub(crate) fn cb_cs_item(scope, args, mut rv) {
+pub(crate) fn cs_item_impl(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: &v8::FunctionCallbackArguments<'_>,
+    rv: &mut v8::ReturnValue<'_, v8::Value>,
+) {
     let idx = args.get(0).uint32_value(scope).unwrap_or(u32::MAX) as usize;
     if let Some(&s) = COMPUTED_PROPS_KEBAB.get(idx) {
         rv.set(v8_str(scope, s).into());
@@ -469,7 +473,7 @@ webidl_cb!(pub(crate) fn cb_cs_item(scope, args, mut rv) {
         }
     }
     rv.set(v8_str(scope, "").into());
-});
+}
 
 pub(crate) fn parse_canonical_uint(s: &str) -> Option<usize> {
     if s == "0" {

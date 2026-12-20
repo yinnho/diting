@@ -20,10 +20,7 @@
 //! own property any event object has (`Object.getOwnPropertyNames(new
 //! Event('x'))` is exactly `["isTrusted"]`).
 
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, FunctionTemplate, Local, PropertyAttribute,
-    ReturnValue,
-};
+use v8::{FunctionCallbackInfo, FunctionTemplate, Local, PropertyAttribute};
 
 type Cb = unsafe extern "C" fn(*const FunctionCallbackInfo);
 
@@ -265,11 +262,7 @@ fn dec(d: i32) -> (usize, usize) {
 
 // ---- constructor ---------------------------------------------------------
 
-unsafe extern "C" fn ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+crate::webidl::core::v8_util::webidl_cb!(fn ctor(scope, args) {
     // The ctor's data word is the bare table index (install), not an
     // enc(iface, member) word like the accessors/methods.
     let ii = args.data().int32_value(scope).unwrap_or(0) as usize;
@@ -405,7 +398,7 @@ unsafe extern "C" fn ctor(info: *const FunctionCallbackInfo) {
     let key = state_key(scope);
     this.set_private(scope, key, st.into());
     install_is_trusted(scope, this);
-}
+});
 
 /// The [LegacyUnforgeable] isTrusted: an own getter-only accessor
 /// `{e:true, c:false}` on every instance - including instances of page
@@ -433,18 +426,13 @@ fn install_is_trusted(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>)
 
 // ---- prototype accessors -------------------------------------------------
 
-unsafe extern "C" fn getter(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+crate::webidl::core::v8_util::webidl_cb!(fn getter(scope, args, mut rv) {
     let (ii, mi) = dec(args.data().int32_value(scope).unwrap_or(0));
     let Some(st) = state_of(scope, args.this()) else {
         throw_type(scope, "Illegal invocation");
         return;
     };
     let name = TABLE[ii].members[mi].name;
-    let mut rv = ReturnValue::from_function_callback_info(info);
     let prevented = flag(scope, st, S_PREVENTED);
     let stopped = flag(scope, st, S_STOPPED);
     let out: Local<v8::Value> = match name {
@@ -463,13 +451,9 @@ unsafe extern "C" fn getter(info: *const FunctionCallbackInfo) {
         _ => v8::undefined(scope).into(),
     };
     rv.set(out);
-}
+});
 
-unsafe extern "C" fn setter(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+crate::webidl::core::v8_util::webidl_cb!(fn setter(scope, args) {
     let (ii, mi) = dec(args.data().int32_value(scope).unwrap_or(0));
     let Some(st) = state_of(scope, args.this()) else {
         throw_type(scope, "Illegal invocation");
@@ -494,15 +478,11 @@ unsafe extern "C" fn setter(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 // ---- prototype methods ---------------------------------------------------
 
-unsafe extern "C" fn method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+crate::webidl::core::v8_util::webidl_cb!(fn method(scope, args, mut rv) {
     let (ii, mi) = dec(args.data().int32_value(scope).unwrap_or(0));
     let it = TABLE[ii];
     let m = &it.methods[mi];
@@ -511,7 +491,6 @@ unsafe extern "C" fn method(info: *const FunctionCallbackInfo) {
         return;
     };
     let prefix = format!("Failed to execute '{}' on '{}'", m.name, it.name);
-    let mut rv = ReturnValue::from_function_callback_info(info);
     match m.name {
         "composedPath" => {
             let path: Local<v8::Array> = idx(scope, st, S_PATH)
@@ -645,37 +624,29 @@ unsafe extern "C" fn method(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 // ---- the unforgeable isTrusted getter ------------------------------------
 
-unsafe extern "C" fn it_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+crate::webidl::core::v8_util::webidl_cb!(fn it_get(scope, args, mut rv) {
     let Some(st) = state_of(scope, args.this()) else {
         throw_type(scope, "Illegal invocation");
         return;
     };
-    let mut rv = ReturnValue::from_function_callback_info(info);
     rv.set(idx(scope, st, S_TRUSTED));
-}
+});
 
 // ---- the engine-internal state facade ------------------------------------
 
-/// `__diting_event_state(obj, key[, value])` - the ONLY way engine JS
-/// touches event internals (target/currentTarget/phase pins in the legacy
-/// dispatchers, offset writes, propagation-flag reads). Branded objects
-/// read/write the state array; anything else falls back to plain property
-/// semantics so the legacy dispatchers keep tolerating hand-rolled event
-/// objects. The global is captured and deleted by bootstrap.js at bake
-/// time - page scripts never see it.
-unsafe extern "C" fn state(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+crate::webidl::core::v8_util::webidl_cb!(
+    /// `__diting_event_state(obj, key[, value])` - the ONLY way engine JS
+    /// touches event internals (target/currentTarget/phase pins in the legacy
+    /// dispatchers, offset writes, propagation-flag reads). Branded objects
+    /// read/write the state array; anything else falls back to plain property
+    /// semantics so the legacy dispatchers keep tolerating hand-rolled event
+    /// objects. The global is captured and deleted by bootstrap.js at bake
+    /// time - page scripts never see it.
+    fn state(scope, args, mut rv) {
     let Ok(obj) = Local::<v8::Object>::try_from(args.get(0)) else {
         return;
     };
@@ -686,7 +657,6 @@ unsafe extern "C" fn state(info: *const FunctionCallbackInfo) {
     let Some(st) = state_of(scope, obj) else {
         // unbranded: legacy plain-object behavior
         if val.is_undefined() {
-            let mut rv = ReturnValue::from_function_callback_info(info);
             rv.set(
                 obj.get(scope, key.into())
                     .unwrap_or_else(|| v8::undefined(scope).into()),
@@ -719,7 +689,6 @@ unsafe extern "C" fn state(info: *const FunctionCallbackInfo) {
         _ => return,
     };
     if val.is_undefined() {
-        let mut rv = ReturnValue::from_function_callback_info(info);
         rv.set(idx(scope, st, i));
     } else {
         put(scope, st, i, val);
@@ -728,7 +697,7 @@ unsafe extern "C" fn state(info: *const FunctionCallbackInfo) {
             put(scope, st, S_WAS_DISPATCHED, f);
         }
     }
-}
+});
 
 // ---- install -------------------------------------------------------------
 

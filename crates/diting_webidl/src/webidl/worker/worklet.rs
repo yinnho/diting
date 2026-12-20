@@ -625,6 +625,7 @@ fn aw_json_eval_cb<'s>(
     context: Local<'s, v8::Context>,
     module: Local<'s, v8::Module>,
 ) -> Option<Local<'s, v8::Value>> {
+    // SAFETY: V8 invokes synthetic-module evaluation callbacks with an active `context`.
     v8::callback_scope!(unsafe scope, context);
     let aw_id = aw_id_for_context(scope, context)?;
     let reg = worklet_reg(scope)?;
@@ -651,6 +652,7 @@ fn aw_resolve_cb<'s>(
     import_attributes: Local<'s, v8::FixedArray>,
     referrer: Local<'s, v8::Module>,
 ) -> Option<Local<'s, v8::Module>> {
+    // SAFETY: V8 invokes module-resolve callbacks on the isolate thread with an active `context`.
     v8::callback_scope!(unsafe scope, context);
     let spec_s = specifier.to_rust_string_lossy(scope);
     let aw_id = aw_id_for_context(scope, context)?;

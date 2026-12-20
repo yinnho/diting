@@ -147,6 +147,8 @@ pub fn to_string(scope: &mut v8::Isolate, string: &v8::Value) -> String {
         return String::new();
     }
 
+    // SAFETY: `is_string()` checked above; `v8::String` and `v8::Value` are
+    // both transparent wrappers around the same V8 slot representation.
     let string: &v8::String = unsafe { std::mem::transmute(string) };
 
     TO_STRING_BUF.with(|buf| {
@@ -169,6 +171,8 @@ pub fn to_str<'a, const N: usize>(
     }
 
     // SAFETY: We checked is_string above
+    // SAFETY: `is_string()` checked above; `v8::String` and `v8::Value` are
+    // both transparent wrappers around the same V8 slot representation.
     let string: &v8::String = unsafe { std::mem::transmute(string) };
 
     string.to_rust_cow_lossy(scope, buffer)
@@ -217,6 +221,7 @@ pub fn to_v8_slice(input: v8::Local<'_, v8::Value>) -> Result<BufferSlice, &'sta
 }
 
 pub fn throw_error_one_byte_info(info: &v8::FunctionCallbackInfo, message: &str) {
+    // SAFETY: `info` is a live V8 `FunctionCallbackInfo` reference from an active callback.
     v8::callback_scope!(unsafe scope, info);
     throw_error_one_byte(scope, message);
 }
@@ -427,6 +432,7 @@ macro_rules! typedarray {
     });
     to_v8_fallible!(Box<[$rty]>: |buf, scope| {
       let len = buf.len();
+      // SAFETY: `ArrayBufferMarker::to_v8` always returns a `v8::ArrayBuffer`.
       let ab = unsafe {
         v8::Local::cast_unchecked(RustToV8Marker::<ArrayBufferMarker, _>::from(buf).to_v8(scope))
       };

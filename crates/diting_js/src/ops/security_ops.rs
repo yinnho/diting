@@ -11,9 +11,8 @@ use std::rc::Rc;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use diting_ops::diting_op;
-use diting_runtime::op_glue::{to_i32_option, to_string, v8_val_to_string_map};
-use diting_runtime::op_reg::{OpCtx, OpDecl};
-use diting_runtime::spawn_async_op_v8;
+use diting_runtime::op_glue::{to_string, v8_val_to_string_map};
+use diting_runtime::op_reg::OpDecl;
 use diting_runtime::state::OpState;
 use url::Url;
 
@@ -1316,54 +1315,36 @@ async fn op_csp_fetch_url_body(
 }
 
 fn op_csp_fetch_url_impl(info: *const v8::FunctionCallbackInfo) -> usize {
-    let info = unsafe { &*info };
-    let parts: v8::FunctionCallbackInfoParts<'_> = info.get_parts();
-    let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr(&parts.isolate) };
-    let mut scope_store = unsafe { v8::CallbackScope::new(info) };
-    let scope = unsafe { std::pin::Pin::new_unchecked(&mut scope_store) };
-    let mut scope = scope.init();
-    let promise_id = to_i32_option(&args.get(0)).unwrap_or_default();
-    let url = to_string(&mut scope, &args.get(1));
-    let csp_kind = to_string(&mut scope, &args.get(2));
-    let credentials = to_string(&mut scope, &args.get(3));
-    let extra_headers = v8_val_to_string_map(&mut scope, args.get(4));
-    let origin = to_string(&mut scope, &args.get(5));
-    let referrer_pack = to_string(&mut scope, &args.get(6));
-    let opctx = unsafe {
-        &*(v8::Local::<v8::External>::cast_unchecked(args.data()).value() as *const OpCtx)
-    };
-    let state = opctx.state.clone();
-    let fut = async move {
-        op_csp_fetch_url_body(
-            state,
-            url,
-            csp_kind,
-            credentials,
-            extra_headers,
-            origin,
-            referrer_pack,
-        )
-        .await
-    };
-    spawn_async_op_v8(isolate, promise_id, fut);
-    0
+    crate::async_glue::dispatch_async_op_v8(info, |scope, args, opctx| {
+        let url = to_string(scope, &args.get(1));
+        let csp_kind = to_string(scope, &args.get(2));
+        let credentials = to_string(scope, &args.get(3));
+        let extra_headers = v8_val_to_string_map(scope, args.get(4));
+        let origin = to_string(scope, &args.get(5));
+        let referrer_pack = to_string(scope, &args.get(6));
+        let state = opctx.state.clone();
+        Ok(async move {
+            op_csp_fetch_url_body(
+                state,
+                url,
+                csp_kind,
+                credentials,
+                extra_headers,
+                origin,
+                referrer_pack,
+            )
+            .await
+        })
+    })
 }
 
-unsafe extern "C" fn op_csp_fetch_url_entry(info: *const v8::FunctionCallbackInfo) {
-    op_csp_fetch_url_impl(info);
-}
-
-pub(super) fn op_csp_fetch_url_decl() -> OpDecl {
-    let mut decl = OpDecl::new(
-        "op_csp_fetch_url",
-        6,
-        op_csp_fetch_url_entry as _,
-        op_csp_fetch_url_impl,
-    );
-    decl.is_async = true;
-    decl
-}
+crate::async_glue::define_async_op!(
+    pub(super) op_csp_fetch_url_decl,
+    op_csp_fetch_url_entry,
+    op_csp_fetch_url_impl,
+    "op_csp_fetch_url",
+    6
+);
 
 #[diting_op]
 pub(super) fn op_sri_verify(

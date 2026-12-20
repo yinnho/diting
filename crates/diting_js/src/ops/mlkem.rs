@@ -17,9 +17,35 @@ fn ensure_init() {
 }
 
 fn wipe<T>(key: &mut T) {
-    // BoringSSL leaves the expanded private key in the struct. The bytes are
-    // a valid all-zero pattern (the struct is an opaque byte buffer).
+    // SAFETY: BoringSSL ML-KEM key structs are opaque C byte buffers whose
+    // all-zero bit pattern is valid; `key` is uniquely borrowed here.
     unsafe { std::ptr::write_bytes(key as *mut T, 0, 1) };
+}
+
+fn zeroed_box<T>() -> Box<T> {
+    // SAFETY: BoringSSL `MLKEM*_{private,public}_key` structs are plain opaque
+    // byte arrays (`#[repr(C)]`) for which an all-zero bit pattern is valid.
+    unsafe { Box::new_zeroed().assume_init() }
+}
+
+fn cbb_marshal_fixed<F>(out_len: usize, marshal: F) -> Result<Vec<u8>, deno_error::JsErrorBox>
+where
+    F: FnOnce(*mut btls_sys::CBB) -> std::ffi::c_int,
+{
+    let mut buf = vec![0u8; out_len];
+    // SAFETY: `btls_sys::CBB` is a C POD struct initialized by `CBB_init_fixed`
+    // over `buf[..out_len]` and cleaned up by `CBB_cleanup` before returning.
+    unsafe {
+        let mut cbb = std::mem::zeroed::<btls_sys::CBB>();
+        let init = btls_sys::CBB_init_fixed(&mut cbb, buf.as_mut_ptr(), buf.len());
+        let wrote = if init == 1 { marshal(&mut cbb) } else { 0 };
+        let n = btls_sys::CBB_len(&cbb);
+        btls_sys::CBB_cleanup(&mut cbb);
+        if wrote != 1 || n != out_len {
+            return Err(bad());
+        }
+    }
+    Ok(buf)
 }
 
 fn bad() -> deno_error::JsErrorBox {
@@ -30,7 +56,9 @@ macro_rules! kem_generate {
     ($gen:path, $sk:ty, $pub_len:expr) => {{
         let mut encoded = vec![0u8; $pub_len];
         let mut seed = [0u8; SEED];
-        let mut sk: Box<$sk> = unsafe { Box::new_zeroed().assume_init() };
+        let mut sk: Box<$sk> = zeroed_box();
+        // SAFETY: `encoded` has exact length `$pub_len`, `seed` has length
+        // `SEED` (64), and `sk` points to an exclusive valid `$sk` allocation.
         unsafe { $gen(encoded.as_mut_ptr(), seed.as_mut_ptr(), &mut *sk) };
         wipe(&mut *sk);
         let mut out = Vec::with_capacity(SEED + $pub_len);
@@ -46,29 +74,21 @@ macro_rules! kem_public {
         if $seed.len() != SEED {
             return Err(bad());
         }
-        let mut sk: Box<$sk> = unsafe { Box::new_zeroed().assume_init() };
+        let mut sk: Box<$sk> = zeroed_box();
+        // SAFETY: `$seed` is checked to have length `SEED` (64) and `sk` is
+        // uniquely borrowed.
         let ok = unsafe { $from_seed(&mut *sk, $seed.as_ptr(), $seed.len()) };
         if ok != 1 {
             wipe(&mut *sk);
             return Err(bad());
         }
-        let mut pk: Box<$pk> = unsafe { Box::new_zeroed().assume_init() };
+        let mut pk: Box<$pk> = zeroed_box();
+        // SAFETY: `sk` was initialized by `$from_seed` and `pk` is exclusive.
         unsafe { $pub_from(&mut *pk, &*sk) };
         wipe(&mut *sk);
-        let mut buf = vec![0u8; $pub_len];
-        let mut cbb = unsafe { std::mem::zeroed::<btls_sys::CBB>() };
-        let init = unsafe { btls_sys::CBB_init_fixed(&mut cbb, buf.as_mut_ptr(), buf.len()) };
-        let wrote = if init == 1 {
-            unsafe { $marshal(&mut cbb, &*pk) }
-        } else {
-            0
-        };
-        let n = unsafe { btls_sys::CBB_len(&cbb) };
-        unsafe { btls_sys::CBB_cleanup(&mut cbb) };
-        if wrote != 1 || n != $pub_len {
-            return Err(bad());
-        }
-        buf
+        // SAFETY: `cbb` is fixed-initialized by `cbb_marshal_fixed` and `pk` is
+        // valid for the duration of the closure.
+        cbb_marshal_fixed($pub_len, |cbb| unsafe { $marshal(cbb, &*pk) })?
     }};
 }
 
@@ -77,17 +97,20 @@ macro_rules! kem_encap {
         if $public_key.len() != $pub_len {
             return Err(bad());
         }
-        let mut pk: Box<$pk> = unsafe { Box::new_zeroed().assume_init() };
+        let mut pk: Box<$pk> = zeroed_box();
         let mut cbs = btls_sys::CBS {
             data: $public_key.as_ptr(),
             len: $public_key.len(),
         };
+        // SAFETY: `cbs` borrows `$public_key` for this call and `pk` is exclusive.
         let ok = unsafe { $parse(&mut *pk, &mut cbs) };
         if ok != 1 {
             return Err(bad());
         }
         let mut ct = vec![0u8; $ct_len];
         let mut shared = [0u8; SHARED];
+        // SAFETY: `ct` has exact length `$ct_len`, `shared` has length `SHARED`
+        // (32), and `pk` was successfully parsed above.
         unsafe { $encap(ct.as_mut_ptr(), shared.as_mut_ptr(), &*pk) };
         ct.extend_from_slice(&shared);
         shared.fill(0);
@@ -100,13 +123,16 @@ macro_rules! kem_decap {
         if $seed.len() != SEED || $ciphertext.len() != $ct_len {
             return Err(bad());
         }
-        let mut sk: Box<$sk> = unsafe { Box::new_zeroed().assume_init() };
+        let mut sk: Box<$sk> = zeroed_box();
+        // SAFETY: `$seed` has exact length `SEED` (64) and `sk` is exclusive.
         let ok = unsafe { $from_seed(&mut *sk, $seed.as_ptr(), $seed.len()) };
         if ok != 1 {
             wipe(&mut *sk);
             return Err(bad());
         }
         let mut shared = [0u8; SHARED];
+        // SAFETY: `shared` has length `SHARED` (32), `$ciphertext` has exact
+        // length `$ct_len`, and `sk` was initialized by `$from_seed`.
         let ok = unsafe {
             $decap(
                 shared.as_mut_ptr(),

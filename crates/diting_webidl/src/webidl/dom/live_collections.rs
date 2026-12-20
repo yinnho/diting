@@ -37,15 +37,25 @@ fn pack_nl_aligned(kind: i32, fast_owner_nid: Option<i32>) -> usize {
     (NL_PACKED_MAGIC << 45) | has_nid | (((kind as usize) & 0x7) << 32) | nid_bits
 }
 
+/// Read the packed NodeList tag/owner-nid metadata stored in internal field 1.
+#[inline(always)]
+fn read_nl_packed_field(obj: Local<'_, v8::Object>) -> Option<usize> {
+    if obj.internal_field_count() != 4 {
+        return None;
+    }
+    // SAFETY: Internal-field count is verified to be 4, and all 4-field live
+    // NodeList wrappers store an even-aligned packed integer in slot 1 using
+    // `DOM_PTR_TAG` (never dereferenced as a pointer).
+    let packed = unsafe { obj.get_aligned_pointer_from_internal_field(1, DOM_PTR_TAG) } as usize;
+    ((packed >> 45) == NL_PACKED_MAGIC).then_some(packed)
+}
+
 /// Zero-`PinScope` 2-FFI fast path returning `owner_nid` directly from a native
 /// 4-field `childNodes` `NodeList` without unpacking `owner`'s internal fields.
 #[inline(always)]
 pub(crate) fn native_child_nodes_owner_nid_fast(obj: Local<'_, v8::Object>) -> Option<i32> {
-    if obj.internal_field_count() != 4 {
-        return None;
-    }
-    let packed = unsafe { obj.get_aligned_pointer_from_internal_field(1, DOM_PTR_TAG) } as usize;
-    if (packed >> 45) != NL_PACKED_MAGIC || (packed & NL_HAS_FAST_NID_BIT) == 0 {
+    let packed = read_nl_packed_field(obj)?;
+    if (packed & NL_HAS_FAST_NID_BIT) == 0 {
         return None;
     }
     Some(((packed as u32) >> 1) as i32)
@@ -321,13 +331,7 @@ fn native_nl_parts<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: Local<'_, v8::Object>,
 ) -> Option<(Local<'s, v8::Object>, i32)> {
-    if obj.internal_field_count() != 4 {
-        return None;
-    }
-    let packed = unsafe { obj.get_aligned_pointer_from_internal_field(1, DOM_PTR_TAG) } as usize;
-    if (packed >> 45) != NL_PACKED_MAGIC {
-        return None;
-    }
+    let packed = read_nl_packed_field(obj)?;
     let kind = ((packed >> 32) & 0x7) as i32;
     let raw_o = obj.get_internal_field(scope, 0)?;
     let val_o: Local<v8::Value> = raw_o.try_into().ok()?;

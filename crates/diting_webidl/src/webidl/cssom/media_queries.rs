@@ -9,7 +9,7 @@ use crate::webidl::core::v8_util::{
     priv_get, priv_get_fn, priv_get_obj, priv_set, prop_bool, prop_f64, prop_fn, prop_obj,
     read_slot_arr as mq_state, set_prop_bool, webidl_cb,
 };
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, FunctionCallbackArguments, Local, ReturnValue};
 
 use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::dom::dom_shims_core::install_hidden_val;
@@ -907,12 +907,12 @@ fn lookup_mql_rec<'s>(
     priv_get(scope, this, PRIV_MQL_REC).and_then(as_arr)
 }
 
-fn mql_get_field(info: *const FunctionCallbackInfo, kind: u8) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+fn mql_get_field(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: &FunctionCallbackArguments<'_>,
+    rv: &mut ReturnValue<'_, v8::Value>,
+    kind: u8,
+) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let Some(rec) = lookup_mql_rec(scope, global, slot, args.this()) else {
@@ -961,11 +961,11 @@ webidl_cb!(fn cb_mql_onchange_set(scope, args) {
     crate::native::event_target::sync_on_handler_listener(scope, this, "change", coerced);
 });
 
-fn mql_mod_listener(info: *const FunctionCallbackInfo, is_add: bool) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+fn mql_mod_listener<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: &FunctionCallbackArguments<'s>,
+    is_add: bool,
+) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let this = args.this();
@@ -1017,14 +1017,19 @@ fn mql_mod_listener(info: *const FunctionCallbackInfo, is_add: bool) {
 
 macro_rules! mq_cb {
     ($name:ident => $f:ident($arg:expr)) => {
-        unsafe extern "C" fn $name(info: *const FunctionCallbackInfo) {
-            $f(info, $arg);
-        }
+        webidl_cb!(fn $name(scope, args) {
+            $f(scope, &args, $arg);
+        });
+    };
+    ($name:ident => rv $f:ident($arg:expr)) => {
+        webidl_cb!(fn $name(scope, args, mut rv) {
+            $f(scope, &args, &mut rv, $arg);
+        });
     };
 }
-mq_cb!(cb_mql_matches_get => mql_get_field(0));
-mq_cb!(cb_mql_media_get => mql_get_field(1));
-mq_cb!(cb_mql_onchange_get => mql_get_field(2));
+mq_cb!(cb_mql_matches_get => rv mql_get_field(0));
+mq_cb!(cb_mql_media_get => rv mql_get_field(1));
+mq_cb!(cb_mql_onchange_get => rv mql_get_field(2));
 mq_cb!(cb_mql_add_listener => mql_mod_listener(true));
 mq_cb!(cb_mql_remove_listener => mql_mod_listener(false));
 mq_cb!(cb_mq_flush => mq_flush_cb(false));
@@ -1032,11 +1037,11 @@ mq_cb!(cb_mq_raf_flush => mq_flush_cb(true));
 mq_cb!(cb_mq_mo_cb => mq_async_cb(false));
 mq_cb!(cb_mq_sync_iframe => mq_async_cb(true));
 
-fn mq_flush_cb(info: *const FunctionCallbackInfo, clear_raf: bool) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+fn mq_flush_cb(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: &FunctionCallbackArguments<'_>,
+    clear_raf: bool,
+) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     if clear_raf {
@@ -1048,11 +1053,11 @@ fn mq_flush_cb(info: *const FunctionCallbackInfo, clear_raf: bool) {
     run_mq_flush(scope, global, slot);
 }
 
-fn mq_async_cb(info: *const FunctionCallbackInfo, is_sync: bool) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+fn mq_async_cb<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: &FunctionCallbackArguments<'s>,
+    is_sync: bool,
+) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let Some(st) = mq_state(scope, global, slot) else {

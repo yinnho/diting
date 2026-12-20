@@ -282,8 +282,12 @@ fn expand(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
 
     let scope_prologue = if needs_scope {
         quote! {
+            // SAFETY: `info` is valid for this V8 callback; `scope_store` is
+            // pinned on the stack and never moved before drop.
             let mut scope_store =
                 unsafe { ::v8::CallbackScope::new(info) };
+            // SAFETY: `scope_store` is shadowed immediately and pinned until
+            // the end of `slow_function_impl`.
             let scope = unsafe { ::core::pin::Pin::new_unchecked(&mut scope_store) };
             let mut scope = scope.init();
         }
@@ -302,6 +306,8 @@ fn expand(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
 
     let opctx_prologue = if has_state {
         quote! {
+            // SAFETY: `args.data()` is the `v8::External` pointing to the boxed
+            // `OpCtx` owned by `OpSet` for the full lifetime of the isolate.
             let opctx: &'s _ = unsafe {
                 &*(::v8::Local::<::v8::External>::cast_unchecked(
                     args.data(),
@@ -355,6 +361,8 @@ fn expand(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
                 fn slow_function_impl<'s>(
                     info: *const ::v8::FunctionCallbackInfo,
                 ) -> usize {
+                    // SAFETY: V8 invokes `v8_fn_ptr` with a live non-null
+                    // `FunctionCallbackInfo` pointer valid for this call.
                     let info: &'s _ = unsafe { &*info };
                     let _reentrancy_check_guard =
                         ::diting_runtime::op_reg::reentrancy_check(&Self::DECL);
@@ -395,6 +403,8 @@ fn decode_js_arg(ident: &Ident, kind: &ArgKind, idx: Literal) -> proc_macro2::To
                 let #ident = if !#ident.is_string() {
                     let mut tc_store =
                         ::v8::TryCatch::new(&mut scope);
+                    // SAFETY: `tc_store` stays pinned on the stack until the
+                    // end of this block and is never moved.
                     let tc = unsafe {
                         ::core::pin::Pin::new_unchecked(&mut tc_store)
                     };

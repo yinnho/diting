@@ -26,95 +26,99 @@ use crate::webidl::finalize::finalize_window::{
 /// - `(scope, global, args)` — `scope` + `global` + `args`
 /// - `(scope, global, args, mut rv)` — `scope` + `global` + `args` + `ReturnValue`
 macro_rules! webidl_cb {
+    (@entry $(#[$meta:meta])* $vis:vis fn $name:ident($info:ident) { $($body:tt)* }) => {
+        $(#[$meta])*
+        // SAFETY: Registered with V8 as a `FunctionCallback`; V8 guarantees
+        // `info` is a valid, non-null `FunctionCallbackInfo` pointer for this call.
+        $vis unsafe extern "C" fn $name(info: *const ::v8::FunctionCallbackInfo) {
+            // SAFETY: V8 invokes native `FunctionCallback` entries with a valid,
+            // non-null `FunctionCallbackInfo` for the duration of the call.
+            let $info = unsafe { &*info };
+            $($body)*
+        }
+    };
     ($(#[$meta:meta])* $vis:vis fn $name:ident() { $($body:tt)* }) => {
         $(#[$meta])*
+        // SAFETY: Registered with V8 as a no-op `FunctionCallback`; `_info` is never dereferenced.
         $vis unsafe extern "C" fn $name(_info: *const ::v8::FunctionCallbackInfo) {
             $($body)*
         }
     };
     ($(#[$meta:meta])* $vis:vis fn $name:ident($scope:ident) { $($body:tt)* }) => {
-        $(#[$meta])*
-        $vis unsafe extern "C" fn $name(info: *const ::v8::FunctionCallbackInfo) {
-            let info = unsafe { &*info };
+        $crate::webidl::core::v8_util::webidl_cb!(@entry $(#[$meta])* $vis fn $name(info) {
+            // SAFETY: `info` is the active V8 `FunctionCallbackInfo` on this isolate thread.
             ::v8::callback_scope!(unsafe $scope, info);
             $($body)*
-        }
+        });
     };
     ($(#[$meta:meta])* $vis:vis fn $name:ident($scope:ident, mut $rv:ident) { $($body:tt)* }) => {
-        $(#[$meta])*
-        $vis unsafe extern "C" fn $name(info: *const ::v8::FunctionCallbackInfo) {
-            let info = unsafe { &*info };
+        $crate::webidl::core::v8_util::webidl_cb!(@entry $(#[$meta])* $vis fn $name(info) {
             let mut $rv = ::v8::ReturnValue::<::v8::Value>::from_function_callback_info(info);
+            // SAFETY: `info` is the active V8 `FunctionCallbackInfo` on this isolate thread.
             ::v8::callback_scope!(unsafe $scope, info);
             $($body)*
-        }
+        });
     };
     ($(#[$meta:meta])* $vis:vis fn $name:ident($scope:ident, $args:ident) { $($body:tt)* }) => {
-        $(#[$meta])*
-        $vis unsafe extern "C" fn $name(info: *const ::v8::FunctionCallbackInfo) {
-            let info = unsafe { &*info };
+        $crate::webidl::core::v8_util::webidl_cb!(@entry $(#[$meta])* $vis fn $name(info) {
             let parts = info.get_parts();
             let $args =
                 ::v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+            // SAFETY: `info` is the active V8 `FunctionCallbackInfo` on this isolate thread.
             ::v8::callback_scope!(unsafe $scope, info);
             $($body)*
-        }
+        });
     };
     ($(#[$meta:meta])* $vis:vis fn $name:ident($scope:ident, $args:ident, mut $rv:ident) { $($body:tt)* }) => {
-        $(#[$meta])*
-        $vis unsafe extern "C" fn $name(info: *const ::v8::FunctionCallbackInfo) {
-            let info = unsafe { &*info };
+        $crate::webidl::core::v8_util::webidl_cb!(@entry $(#[$meta])* $vis fn $name(info) {
             let parts = info.get_parts();
             let $args =
                 ::v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
             let mut $rv = ::v8::ReturnValue::<::v8::Value>::from_function_callback_info(info);
+            // SAFETY: `info` is the active V8 `FunctionCallbackInfo` on this isolate thread.
             ::v8::callback_scope!(unsafe $scope, info);
             $($body)*
-        }
+        });
     };
     ($(#[$meta:meta])* $vis:vis fn $name:ident($scope:ident, $global:ident, _) { $($body:tt)* }) => {
-        $(#[$meta])*
-        $vis unsafe extern "C" fn $name(info: *const ::v8::FunctionCallbackInfo) {
-            let info = unsafe { &*info };
+        $crate::webidl::core::v8_util::webidl_cb!(@entry $(#[$meta])* $vis fn $name(info) {
+            // SAFETY: `info` is the active V8 `FunctionCallbackInfo` on this isolate thread.
             ::v8::callback_scope!(unsafe $scope, info);
             let $global = $scope.get_current_context().global($scope);
             $($body)*
-        }
+        });
     };
     ($(#[$meta:meta])* $vis:vis fn $name:ident($scope:ident, $global:ident, _, mut $rv:ident) { $($body:tt)* }) => {
-        $(#[$meta])*
-        $vis unsafe extern "C" fn $name(info: *const ::v8::FunctionCallbackInfo) {
-            let info = unsafe { &*info };
+        $crate::webidl::core::v8_util::webidl_cb!(@entry $(#[$meta])* $vis fn $name(info) {
             let mut $rv = ::v8::ReturnValue::<::v8::Value>::from_function_callback_info(info);
+            // SAFETY: `info` is the active V8 `FunctionCallbackInfo` on this isolate thread.
             ::v8::callback_scope!(unsafe $scope, info);
             let $global = $scope.get_current_context().global($scope);
             $($body)*
-        }
+        });
     };
     ($(#[$meta:meta])* $vis:vis fn $name:ident($scope:ident, $global:ident, $args:ident) { $($body:tt)* }) => {
-        $(#[$meta])*
-        $vis unsafe extern "C" fn $name(info: *const ::v8::FunctionCallbackInfo) {
-            let info = unsafe { &*info };
+        $crate::webidl::core::v8_util::webidl_cb!(@entry $(#[$meta])* $vis fn $name(info) {
             let parts = info.get_parts();
             let $args =
                 ::v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+            // SAFETY: `info` is the active V8 `FunctionCallbackInfo` on this isolate thread.
             ::v8::callback_scope!(unsafe $scope, info);
             let $global = $scope.get_current_context().global($scope);
             $($body)*
-        }
+        });
     };
     ($(#[$meta:meta])* $vis:vis fn $name:ident($scope:ident, $global:ident, $args:ident, mut $rv:ident) { $($body:tt)* }) => {
-        $(#[$meta])*
-        $vis unsafe extern "C" fn $name(info: *const ::v8::FunctionCallbackInfo) {
-            let info = unsafe { &*info };
+        $crate::webidl::core::v8_util::webidl_cb!(@entry $(#[$meta])* $vis fn $name(info) {
             let parts = info.get_parts();
             let $args =
                 ::v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
             let mut $rv = ::v8::ReturnValue::<::v8::Value>::from_function_callback_info(info);
+            // SAFETY: `info` is the active V8 `FunctionCallbackInfo` on this isolate thread.
             ::v8::callback_scope!(unsafe $scope, info);
             let $global = $scope.get_current_context().global($scope);
             $($body)*
-        }
+        });
     };
     ($(#[$meta:meta])* $vis:vis fn $name:ident($($params:tt)+) -> Option<()> { $($body:tt)* }) => {
         $crate::webidl::core::v8_util::webidl_cb!(

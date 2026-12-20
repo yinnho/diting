@@ -12,6 +12,8 @@ use std::fs::File;
 #[cfg(unix)]
 use std::fs::OpenOptions;
 #[cfg(unix)]
+use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
@@ -164,9 +166,9 @@ struct drm_mode_crtc_page_flip {
 #[repr(C)]
 #[derive(Default)]
 struct drm_event_vblank {
-    typ: u32,
-    len: u32,
-    user_data: u64,
+    _typ: u32,
+    _len: u32,
+    _user_data: u64,
     _tv_sec: u32,
     _tv_usec: u32,
     _sequence: u32,
@@ -205,6 +207,20 @@ pub struct Drm {
     mode: drm_mode_modeinfo,
 }
 
+#[cfg(unix)]
+fn drm_ioctl_none(fd: i32, req: u32) -> i32 {
+    // SAFETY: `fd` is an open `/dev/dri/card0` descriptor and `req` is a
+    // no-argument DRM ioctl encoded with `io(...)`.
+    unsafe { libc::ioctl(fd, req as _) }
+}
+
+#[cfg(unix)]
+fn drm_ioctl<T>(fd: i32, req: u32, arg: &mut T) -> i32 {
+    // SAFETY: `fd` is an open `/dev/dri/card0` descriptor and `req` is encoded
+    // with `iowr::<T>` / `iow::<T>` matching `T`'s C layout and size.
+    unsafe { libc::ioctl(fd, req as _, arg as *mut T) }
+}
+
 /// munmap → RMFB → DESTROY_DUMB. The order is load-bearing: the mapping
 /// pins the buffer, the fb references the handle. Without munmap the vma's
 /// vm_file keeps a struct file reference, drm_release never runs, and the
@@ -220,13 +236,15 @@ fn release_buffers(
 ) {
     for m in maps.iter() {
         if !m.is_null() {
+            // SAFETY: each non-null `m` came from `libc::mmap(..., map_len, ...)`
+            // in `Drm::open` and is unmapped once during teardown/rollback.
             unsafe { libc::munmap(*m as *mut libc::c_void, map_len) };
         }
     }
     for id in fb.iter() {
         if *id != 0 {
             let mut id = *id;
-            unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_RMFB as _, &mut id) };
+            drm_ioctl(fd, DRM_IOCTL_MODE_RMFB, &mut id);
         }
     }
     for h in handles.iter() {
@@ -235,7 +253,7 @@ fn release_buffers(
                 handle: *h,
                 ..Default::default()
             };
-            unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB as _, &mut dd) };
+            drm_ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut dd);
         }
     }
 }
@@ -251,11 +269,11 @@ impl Drm {
             .open("/dev/dri/card0")
             .map_err(|e| format!("open card0: {e}"))?;
         let fd = file.as_raw_fd();
-        if unsafe { libc::ioctl(fd, DRM_IOCTL_SET_MASTER as _) } != 0 {
+        if drm_ioctl_none(fd, DRM_IOCTL_SET_MASTER) != 0 {
             return Err("master busy".into());
         }
         let mut res = drm_mode_card_res::default();
-        if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES as _, &mut res) } != 0 {
+        if drm_ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &mut res) != 0 {
             return Err("GETRESOURCES #1 failed".into());
         }
         let mut crtcs = [0u32; 16];
@@ -266,7 +284,7 @@ impl Drm {
         res.connector_id_ptr = conns.as_mut_ptr() as u64;
         res.count_fbs = 0;
         res.count_encoders = 0;
-        if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES as _, &mut res) } != 0 {
+        if drm_ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &mut res) != 0 {
             return Err("GETRESOURCES #2 failed".into());
         }
         let mut conn_id = 0u32;
@@ -281,7 +299,7 @@ impl Drm {
             gc.count_encoders = 8;
             gc.modes_ptr = modes.as_mut_ptr() as u64;
             gc.count_modes = 8;
-            if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR as _, &mut gc) } != 0 {
+            if drm_ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &mut gc) != 0 {
                 continue;
             }
             if gc.count_modes < 1 || gc.connector_type == 0 {
@@ -314,7 +332,7 @@ impl Drm {
             encoder_id: enc_id,
             ..Default::default()
         };
-        if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_GETENCODER as _, &mut ge) } == 0 {
+        if drm_ioctl(fd, DRM_IOCTL_MODE_GETENCODER, &mut ge) == 0 {
             if ge.crtc_id != 0 {
                 crtc_id = ge.crtc_id;
             } else {
@@ -341,7 +359,7 @@ impl Drm {
                 bpp: 32,
                 ..Default::default()
             };
-            if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB as _, &mut dumb) } != 0 {
+            if drm_ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &mut dumb) != 0 {
                 release_buffers(fd, &fb, &handles, &maps, map_len);
                 return Err("CREATE_DUMB failed".into());
             }
@@ -369,7 +387,7 @@ impl Drm {
             };
             fb2.handles[0] = dumb.handle;
             fb2.pitches[0] = dumb.pitch;
-            if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_ADDFB2 as _, &mut fb2) } != 0 {
+            if drm_ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &mut fb2) != 0 {
                 release_buffers(fd, &fb, &handles, &maps, map_len);
                 return Err("ADDFB2 failed".into());
             }
@@ -379,10 +397,12 @@ impl Drm {
                 handle: dumb.handle,
                 ..Default::default()
             };
-            if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB as _, &mut map) } != 0 {
+            if drm_ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &mut map) != 0 {
                 release_buffers(fd, &fb, &handles, &maps, map_len);
                 return Err("MAP_DUMB failed".into());
             }
+            // SAFETY: `fd` is the open DRM fd, `dumb.size` was checked above,
+            // and `map.offset` is the kernel-provided mmap offset for `dumb.handle`.
             let m = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
@@ -420,6 +440,9 @@ impl Drm {
 
     pub fn back_buf(&mut self) -> &mut [u32] {
         let p = self.maps[1 - self.cur];
+        // SAFETY: `p` is a page-aligned (`mmap`) read/write dumb buffer whose
+        // byte size was validated in `Drm::open` to cover `pitch_px * height * 4`,
+        // and `&mut self` guarantees exclusive access while the slice lives.
         unsafe { std::slice::from_raw_parts_mut(p, self.pitch_px * self.height as usize) }
     }
 
@@ -439,11 +462,11 @@ impl Drm {
             mode: self.mode,
             ..Default::default()
         };
-        let mut rc = unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_SETCRTC as _, &mut sc) };
+        let mut rc = drm_ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &mut sc);
         if rc != 0 {
             sc.set_connectors_ptr = 0;
             sc.count_connectors = 0;
-            rc = unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_SETCRTC as _, &mut sc) };
+            rc = drm_ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &mut sc);
         }
         if rc != 0 {
             return Err("SETCRTC failed".into());
@@ -470,14 +493,16 @@ impl Drm {
                 events: libc::POLLIN,
                 revents: 0,
             };
+            // SAFETY: `pfd` is a valid stack `pollfd` and `nfds == 1`.
             if unsafe { libc::poll(&mut pfd, 1, 16) } <= 0 {
                 return;
             }
-            let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-            if n <= 0 {
+            let Ok(n) = (&self.file).read(&mut buf) else {
+                return;
+            };
+            if n == 0 {
                 return;
             }
-            let n = n as usize;
             let mut off = 0usize;
             const VBLANK_SIZE: usize = std::mem::size_of::<drm_event_vblank>();
             while off + 8 <= n {
@@ -490,10 +515,8 @@ impl Drm {
                     && len >= VBLANK_SIZE
                     && off + VBLANK_SIZE <= n
                 {
-                    let e = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(off) as *const drm_event_vblank)
-                    };
-                    if e.user_data == magic {
+                    let user_data = u64::from_ne_bytes(buf[off + 8..off + 16].try_into().unwrap());
+                    if user_data == magic {
                         return;
                     }
                 }
@@ -514,7 +537,7 @@ impl Drm {
                 user_data: MAGIC,
                 ..Default::default()
             };
-            if unsafe { libc::ioctl(fd, DRM_IOCTL_MODE_PAGE_FLIP as _, &mut pf) } == 0 {
+            if drm_ioctl(fd, DRM_IOCTL_MODE_PAGE_FLIP, &mut pf) == 0 {
                 self.wait_flip(MAGIC);
                 self.cur = next;
                 return;

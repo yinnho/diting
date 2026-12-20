@@ -3,7 +3,7 @@
 //! `cloneNode`, `compareDocumentPosition`), and `_nativeShadowRoots` WeakSet.
 
 pub(crate) use crate::webidl::core::v8_util::istr;
-mod hotpath;
+pub(super) mod hotpath;
 mod nl_fast;
 
 use crate::webidl::core::v8_util::{priv_get_arr, priv_set, set_prop_bool, webidl_cb};

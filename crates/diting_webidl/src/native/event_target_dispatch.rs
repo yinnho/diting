@@ -5,7 +5,7 @@ use super::event_target::{
     throw_dom, throw_type, E_CAPTURE, E_CB, E_INCUMBENT, E_ONCE, E_ON_PROP, E_PASSIVE, E_REMOVED,
 };
 use super::event_target_cdp::maybe_pause_event_listener;
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::Local;
 
 // ---- Event access (the only place dispatch touches event state) ---------
 
@@ -472,11 +472,7 @@ fn remove_entry_by<'a>(
     }
 }
 
-pub(super) unsafe extern "C" fn dispatch(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+crate::webidl::core::v8_util::webidl_cb!(pub(super) fn dispatch(scope, args, mut rv) {
     let prefix = "Failed to execute 'dispatchEvent' on 'EventTarget'";
     let Some(target) = receiver(scope, args.this().into()) else {
         throw_type(scope, "Illegal invocation");
@@ -814,5 +810,5 @@ pub(super) unsafe extern "C" fn dispatch(info: *const FunctionCallbackInfo) {
             }
         }
     }
-    ReturnValue::from_function_callback_info(info).set(v8::Boolean::new(scope, ret).into());
-}
+    rv.set_bool(ret);
+});

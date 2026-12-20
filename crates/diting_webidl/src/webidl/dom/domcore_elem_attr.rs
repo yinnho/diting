@@ -636,14 +636,13 @@ fn set_element_attr_impl(
 }
 
 #[inline(never)]
-unsafe fn fast_el_set_attr_slow(
+fn fast_el_set_attr_slow(
     recv: Local<v8::Object>,
-    name: *const v8::fast_api::FastApiOneByteString,
+    bytes: &[u8],
     val: Local<v8::Value>,
-    options: *mut v8::fast_api::FastApiCallbackOptions,
+    opts: &v8::fast_api::FastApiCallbackOptions,
 ) {
-    let opts = unsafe { &*options };
-    let bytes = unsafe { (&*name).as_bytes() };
+    // SAFETY: `opts` originates from an active V8 Fast API callback on this thread.
     v8::callback_scope!(unsafe scope, opts);
     let Some(name_s) = v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Normal)
     else {
@@ -652,21 +651,25 @@ unsafe fn fast_el_set_attr_slow(
     set_element_attr_impl(scope, None, recv, name_s.into(), val);
 }
 
+// SAFETY: V8 TurboFan invokes Fast API callbacks with valid handles, a non-null
+// `FastApiOneByteString` matching `SeqOneByteString`, and a valid `options` ptr.
 unsafe extern "C" fn fast_el_set_attr(
     recv: Local<v8::Object>,
     name: *const v8::fast_api::FastApiOneByteString,
     val: Local<v8::Value>,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
-    let bytes = unsafe { (&*name).as_bytes() };
-    if bytes.is_ascii() && !bytes.iter().any(|b| b.is_ascii_uppercase()) {
-        // SAFETY: `bytes.is_ascii()` guarantees valid UTF-8.
-        let n_s = unsafe { std::str::from_utf8_unchecked(bytes) };
-        if !is_special_set_attr(n_s) {
+    // SAFETY: `name` and `options` are non-null and valid for the duration of the call.
+    let (bytes, opts) = unsafe { ((&*name).as_bytes(), &*options) };
+    if let Ok(n_s) = std::str::from_utf8(bytes) {
+        if n_s.is_ascii()
+            && !n_s.bytes().any(|b| b.is_ascii_uppercase())
+            && !is_special_set_attr(n_s)
+        {
             if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(recv) {
                 if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 && nid >= 0 {
                     if let Ok(val_s) = Local::<v8::String>::try_from(val) {
-                        let opts = unsafe { &*options };
+                        // SAFETY: `opts` belongs to the currently entered isolate on this thread.
                         let isolate = unsafe { opts.isolate_unchecked() };
                         let mut buf = [0u8; 256];
                         if let Some(val_str) =
@@ -680,6 +683,7 @@ unsafe extern "C" fn fast_el_set_attr(
                                 if !w.has_reactions() && !w.sh {
                                     return;
                                 }
+                                // SAFETY: `opts` originates from this active Fast API callback.
                                 v8::callback_scope!(unsafe scope, opts);
                                 let global = resolve_elem_global_opt(scope, None, recv);
                                 if w.has_reactions() {
@@ -701,7 +705,7 @@ unsafe extern "C" fn fast_el_set_attr(
             }
         }
     }
-    unsafe { fast_el_set_attr_slow(recv, name, val, options) };
+    fast_el_set_attr_slow(recv, bytes, val, opts);
 }
 
 static FAST_EL_SET_ATTR_INFO: crate::webidl::finalize::finalize_window::SyncCFunctionInfo =
@@ -999,13 +1003,12 @@ webidl_cb!(pub(crate) fn cb_el_get_attr_names(scope, args, mut rv) {
 });
 
 #[inline(never)]
-unsafe fn fast_el_has_attr_slow(
+fn fast_el_has_attr_slow(
     recv: Local<v8::Object>,
-    name: *const v8::fast_api::FastApiOneByteString,
-    options: *mut v8::fast_api::FastApiCallbackOptions,
+    bytes: &[u8],
+    opts: &v8::fast_api::FastApiCallbackOptions,
 ) -> bool {
-    let opts = unsafe { &*options };
-    let bytes = unsafe { (&*name).as_bytes() };
+    // SAFETY: `opts` originates from an active V8 Fast API callback on this thread.
     v8::callback_scope!(unsafe scope, opts);
     let Some(n_js) = v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Normal) else {
         return false;
@@ -1034,28 +1037,31 @@ unsafe fn fast_el_has_attr_slow(
     call_method(scope, recv, "getAttribute", &[n_js.into()]).is_some_and(|v| !v.is_null())
 }
 
+// SAFETY: V8 TurboFan invokes Fast API callbacks with valid handles, a non-null
+// `FastApiOneByteString` matching `SeqOneByteString`, and a valid `options` ptr.
 unsafe extern "C" fn fast_el_has_attr(
     recv: Local<v8::Object>,
     name: *const v8::fast_api::FastApiOneByteString,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) -> bool {
-    let bytes = unsafe { (&*name).as_bytes() };
-    if bytes.is_ascii() && !bytes.iter().any(|b| b.is_ascii_uppercase()) {
-        if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(recv) {
-            if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 && nid >= 0 {
-                // SAFETY: `bytes.is_ascii()` guarantees valid UTF-8.
-                let n_s = unsafe { std::str::from_utf8_unchecked(bytes) };
-                let addr =
-                    unsafe { (&*options).isolate_unchecked() as *const v8::Isolate as usize };
-                if let Some(has) =
-                    crate::dom_direct::with_dom_tree_by_addr(addr, |h| h.has_attribute(nid, n_s))
-                {
-                    return has;
+    // SAFETY: `name` and `options` are non-null and valid for the duration of the call.
+    let (bytes, opts) = unsafe { ((&*name).as_bytes(), &*options) };
+    if let Ok(n_s) = std::str::from_utf8(bytes) {
+        if n_s.is_ascii() && !n_s.bytes().any(|b| b.is_ascii_uppercase()) {
+            if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(recv) {
+                if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 && nid >= 0 {
+                    // SAFETY: `opts` belongs to the currently entered isolate on this thread.
+                    let addr = unsafe { opts.isolate_unchecked() as *const v8::Isolate as usize };
+                    if let Some(has) = crate::dom_direct::with_dom_tree_by_addr(addr, |h| {
+                        h.has_attribute(nid, n_s)
+                    }) {
+                        return has;
+                    }
                 }
             }
         }
     }
-    unsafe { fast_el_has_attr_slow(recv, name, options) }
+    fast_el_has_attr_slow(recv, bytes, opts)
 }
 
 static FAST_EL_HAS_ATTR_INFO: crate::webidl::finalize::finalize_window::SyncCFunctionInfo =

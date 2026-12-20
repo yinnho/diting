@@ -12,7 +12,7 @@ use super::headers_api::{
     headers_make, headers_set_guard, install_headers_api,
 };
 use super::request_api::{
-    cb_req_ctor, cb_req_getter, cb_req_take, get_req_slot, read_req_slot_opt, set_req_slot,
+    cb_req_getter, cb_req_take, get_req_slot, read_req_slot_opt, set_req_slot,
 };
 use crate::webidl::core::convert::{dom_string, fail, illegal_invocation};
 use crate::webidl::core::v8_helpers::{rv_opt, set_istr};
@@ -328,13 +328,10 @@ fn build_response<'s>(
 // Callbacks
 // ---------------------------------------------------------------------------
 
-/// Wrapper around `request_api::cb_req_ctor` enforcing Fetch §5.4 `RequestInit.window`
-/// and independent body/stream ownership for `new Request(req)`.
-unsafe extern "C" fn cb_req_ctor_ext(info: *const v8::FunctionCallbackInfo) {
-    let info_ref = unsafe { &*info };
-    let parts = info_ref.get_parts();
-    let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info_ref, &parts);
-    v8::callback_scope!(unsafe scope, info_ref);
+webidl_cb!(
+    /// Wrapper around `request_api::req_ctor_impl` enforcing Fetch §5.4 `RequestInit.window`
+    /// and independent body/stream ownership for `new Request(req)`.
+    fn cb_req_ctor_ext(scope, args, mut rv) {
     let from_slot = read_req_slot_opt(scope, args.get(0));
     let from_rec = from_slot.and_then(|slot| {
         let rk = istr(scope, b"rec");
@@ -347,7 +344,7 @@ unsafe extern "C" fn cb_req_ctor_ext(info: *const v8::FunctionCallbackInfo) {
 
     let threw = {
         v8::tc_scope!(let tc, scope);
-        unsafe { cb_req_ctor(info) };
+        let _ = super::request_api::req_ctor_impl(tc, &args, &mut rv);
         if tc.has_caught() {
             tc.rethrow();
             true
@@ -397,7 +394,7 @@ unsafe extern "C" fn cb_req_ctor_ext(info: *const v8::FunctionCallbackInfo) {
         return;
     }
     req_ctor_post_fixup(scope, args.get(1), from_rec, was_used);
-}
+});
 
 webidl_cb!(fn cb_res_ctor(scope, args, mut rv) -> Option<()> {
     if !require_new(scope, &args, SPRE) {

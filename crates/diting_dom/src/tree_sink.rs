@@ -10,25 +10,21 @@ use diting_html5ever::{
 
 use crate::tree::{Attribute, DomTree, NodeData, NodeId, ShadowRootFlags, ShadowRootMode};
 
-pub struct DitingElemName<'a> {
-    _ref: Ref<'a, ()>,
-    name: *const QualName,
-}
+pub struct DitingElemName<'a>(Ref<'a, QualName>);
 
 impl<'a> fmt::Debug for DitingElemName<'a> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = unsafe { &*self.name };
-        write!(f, "{:?}", name)
+        write!(f, "{:?}", *self.0)
     }
 }
 
 impl<'a> ElemName for DitingElemName<'a> {
     fn ns(&self) -> &Namespace {
-        unsafe { &(*self.name).ns }
+        &self.0.ns
     }
 
     fn local_name(&self) -> &LocalName {
-        unsafe { &(*self.name).local }
+        &self.0.local
     }
 }
 
@@ -49,20 +45,18 @@ impl TreeSink for DomTree {
 
     fn elem_name<'a>(&'a self, target: &'a NodeId) -> DitingElemName<'a> {
         let borrow = self.borrow_inner();
-        let node = borrow
-            .nodes
-            .get(target.index())
-            .and_then(|n| n.as_ref())
-            .expect("elem_name called on invalid node");
-        let name_ptr: *const QualName = match &node.data {
-            NodeData::Element { name, .. } => name as *const QualName,
-            _ => panic!("elem_name called on non-element"),
-        };
-        let ref_guard = Ref::map(borrow, |_| &());
-        DitingElemName {
-            _ref: ref_guard,
-            name: name_ptr,
-        }
+        let idx = target.index();
+        DitingElemName(Ref::map(borrow, |inner| {
+            let node = inner
+                .nodes
+                .get(idx)
+                .and_then(|n| n.as_ref())
+                .expect("elem_name called on invalid node");
+            match &node.data {
+                NodeData::Element { name, .. } => name,
+                _ => panic!("elem_name called on non-element"),
+            }
+        }))
     }
 
     fn create_element(

@@ -2,7 +2,7 @@
 //! `.points` & `.animatedPoints`, and `SVGTransformList`.
 
 use crate::webidl::core::v8_helpers::{priv_set_fn, rv_opt};
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
+use v8::{FunctionCallbackArguments, Local, Name, ReturnValue};
 
 use super::svg_lists::{oor_list, parse_canonical_uint, reflect_get};
 use super::svg_values::{
@@ -535,18 +535,18 @@ webidl_cb!(fn cb_pl_replace_item(scope, global, args, mut rv) -> Option<()> {
     rv.set(mk_svg_point(scope, global, Some(store), false).into());
 });
 
-fn poly_points_impl(info: *const FunctionCallbackInfo, ro: bool) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+fn poly_points_impl<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    args: &FunctionCallbackArguments<'s>,
+    rv: &mut ReturnValue<'_, v8::Value>,
+    ro: bool,
+) {
     let cn = args
         .data()
         .to_string(scope)
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    let global = scope.get_current_context().global(scope);
     let Some(el) = check_svg_iface(scope, global, args.this().into(), &cn) else {
         return;
     };
@@ -569,13 +569,13 @@ fn poly_points_impl(info: *const FunctionCallbackInfo, ro: bool) {
     }
 }
 
-unsafe extern "C" fn cb_poly_points_get(info: *const FunctionCallbackInfo) {
-    poly_points_impl(info, false);
-}
+webidl_cb!(fn cb_poly_points_get(scope, global, args, mut rv) {
+    poly_points_impl(scope, global, &args, &mut rv, false);
+});
 
-unsafe extern "C" fn cb_poly_anim_points_get(info: *const FunctionCallbackInfo) {
-    poly_points_impl(info, true);
-}
+webidl_cb!(fn cb_poly_anim_points_get(scope, global, args, mut rv) {
+    poly_points_impl(scope, global, &args, &mut rv, true);
+});
 
 // ---------- SVGTransformList ------------------------------------------------
 

@@ -39,10 +39,7 @@
 //! constructor. Access goes through `EventView` below - the one surface
 //! shared with the accessors in `event.rs`.
 
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, FunctionTemplate, Local, PropertyAttribute,
-    ReturnValue,
-};
+use v8::{FunctionCallbackInfo, FunctionTemplate, Local, PropertyAttribute};
 
 type Cb = unsafe extern "C" fn(*const FunctionCallbackInfo);
 
@@ -495,21 +492,13 @@ pub(super) fn remove_entry<'a>(
 
 // ---- constructors / methods ---------------------------------------------
 
-unsafe extern "C" fn ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+crate::webidl::core::v8_util::webidl_cb!(fn ctor(scope, args) {
     if !args.is_construct_call() {
         throw_type(scope, "Failed to construct 'EventTarget': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
     }
-}
+});
 
-unsafe extern "C" fn add(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+crate::webidl::core::v8_util::webidl_cb!(fn add(scope, args) {
     let prefix = "Failed to execute 'addEventListener' on 'EventTarget'";
     let Some(target) = receiver(scope, args.this().into()) else {
         throw_type(scope, "Illegal invocation");
@@ -612,13 +601,9 @@ unsafe extern "C" fn add(info: *const FunctionCallbackInfo) {
             }
         }
     }
-}
+});
 
-unsafe extern "C" fn abort_remove(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+crate::webidl::core::v8_util::webidl_cb!(fn abort_remove(scope, args) {
     let Ok(d) = Local::<v8::Array>::try_from(args.data()) else {
         return;
     };
@@ -636,13 +621,9 @@ unsafe extern "C" fn abort_remove(info: *const FunctionCallbackInfo) {
     ) {
         remove_entry(scope, t, ty, cb, cap.is_true());
     }
-}
+});
 
-unsafe extern "C" fn remove(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+crate::webidl::core::v8_util::webidl_cb!(fn remove(scope, args) {
     let prefix = "Failed to execute 'removeEventListener' on 'EventTarget'";
     let Some(target) = receiver(scope, args.this().into()) else {
         throw_type(scope, "Illegal invocation");
@@ -683,27 +664,21 @@ unsafe extern "C" fn remove(info: *const FunctionCallbackInfo) {
         return;
     }
     remove_entry(scope, target, ty, cb, o.capture);
-}
+});
 
 // ---- when(type) ----------------------------------------------------------
 
-/// Promise executor: stash `resolve` into the holder array (callback data).
-unsafe extern "C" fn when_exec(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+crate::webidl::core::v8_util::webidl_cb!(
+    /// Promise executor: stash `resolve` into the holder array (callback data).
+    fn when_exec(scope, args) {
     if let Ok(holder) = Local::<v8::Array>::try_from(args.data()) {
         holder.set_index(scope, 0, args.get(0));
     }
-}
+});
 
-/// The one-shot listener: resolve the promise with the event.
-unsafe extern "C" fn when_resolve(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+crate::webidl::core::v8_util::webidl_cb!(
+    /// The one-shot listener: resolve the promise with the event.
+    fn when_resolve(scope, args) {
     let Ok(holder) = Local::<v8::Array>::try_from(args.data()) else {
         return;
     };
@@ -714,13 +689,9 @@ unsafe extern "C" fn when_resolve(info: *const FunctionCallbackInfo) {
         let u = v8::undefined(scope);
         res.call(scope, u.into(), &[args.get(0)]);
     }
-}
+});
 
-unsafe extern "C" fn when(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+crate::webidl::core::v8_util::webidl_cb!(fn when(scope, args, mut rv) {
     let prefix = "Failed to execute 'when' on 'EventTarget'";
     let Some(target) = receiver(scope, args.this().into()) else {
         throw_type(scope, "Illegal invocation");
@@ -777,8 +748,8 @@ unsafe extern "C" fn when(info: *const FunctionCallbackInfo) {
         signal: None,
     };
     add_entry(scope, target, ty, f.into(), &o);
-    ReturnValue::from_function_callback_info(info).set(promise.into());
-}
+    rv.set(promise.into());
+});
 
 fn target_has_non_passive<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -802,15 +773,11 @@ fn target_has_non_passive<'s>(
     false
 }
 
-/// `__diting_hasNonPassiveListener(target, type)`: returns `true` iff any
-/// EventTarget on `target`'s ancestor/document/window propagation path has an
-/// active non-passive listener (or inline `on<type>` attribute) for `type`.
-unsafe extern "C" fn has_non_passive_listener(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+crate::webidl::core::v8_util::webidl_cb!(
+    /// `__diting_hasNonPassiveListener(target, type)`: returns `true` iff any
+    /// EventTarget on `target`'s ancestor/document/window propagation path has an
+    /// active non-passive listener (or inline `on<type>` attribute) for `type`.
+    fn has_non_passive_listener(scope, args, mut rv) {
     let Ok(mut cur) = Local::<v8::Object>::try_from(args.get(0)) else {
         rv.set(v8::Boolean::new(scope, false).into());
         return;
@@ -886,19 +853,15 @@ unsafe extern "C" fn has_non_passive_listener(info: *const FunctionCallbackInfo)
         }
     }
     rv.set(v8::Boolean::new(scope, false).into());
-}
+});
 
 // ---- hooks registration (one-shot, JS side) -----------------------------
 
-unsafe extern "C" fn hooks_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+crate::webidl::core::v8_util::webidl_cb!(fn hooks_set(scope, args) {
     let global = scope.get_current_context().global(scope);
     let key = private(scope, "diting#event-hooks");
     global.set_private(scope, key, args.get(0));
-}
+});
 
 // ---- install -------------------------------------------------------------
 

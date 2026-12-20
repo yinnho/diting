@@ -655,7 +655,7 @@ pub(super) fn node_is_connected_get_impl(
 }
 
 #[inline]
-pub(super) fn node_text_content_get_impl_lazy(
+pub(crate) fn node_text_content_get_impl_lazy(
     scope: &mut v8::PinScope<'_, '_>,
     this: Local<'_, v8::Object>,
     known_brand: Option<i32>,

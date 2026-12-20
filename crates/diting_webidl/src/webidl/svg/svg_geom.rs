@@ -4,7 +4,7 @@
 use crate::webidl::core::v8_util::{
     as_obj, istr, priv_install_fn0, prop_bool, prop_obj, prop_to_str, webidl_cb,
 };
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyDescriptor};
+use v8::{FunctionCallbackArguments, Local, Name, PropertyDescriptor};
 
 use super::svg_lists::pl_item_flush;
 use super::svg_values::{
@@ -65,12 +65,12 @@ pub(crate) fn svg_point_store<'s>(
         .and_then(as_obj)
 }
 
-fn pt_set_coord(info: *const FunctionCallbackInfo, key: &str) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+fn pt_set_coord(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    args: &FunctionCallbackArguments<'_>,
+    key: &str,
+) {
     let this_v: Local<v8::Value> = args.this().into();
     let ro = svg_bag_get(scope, global, this_v)
         .and_then(|b| get_prop(scope, b, "ro"))
@@ -101,9 +101,9 @@ webidl_cb!(fn cb_svg_pt_x_get(scope, global, args, mut rv) {
     rv.set_double(x);
 });
 
-unsafe extern "C" fn cb_svg_pt_x_set(info: *const FunctionCallbackInfo) {
-    pt_set_coord(info, "x");
-}
+webidl_cb!(fn cb_svg_pt_x_set(scope, global, args) {
+    pt_set_coord(scope, global, &args, "x");
+});
 
 webidl_cb!(fn cb_svg_pt_y_get(scope, global, args, mut rv) {
     let y = svg_point_store(scope, global, args.this().into())
@@ -112,9 +112,9 @@ webidl_cb!(fn cb_svg_pt_y_get(scope, global, args, mut rv) {
     rv.set_double(y);
 });
 
-unsafe extern "C" fn cb_svg_pt_y_set(info: *const FunctionCallbackInfo) {
-    pt_set_coord(info, "y");
-}
+webidl_cb!(fn cb_svg_pt_y_set(scope, global, args) {
+    pt_set_coord(scope, global, &args, "y");
+});
 
 webidl_cb!(fn cb_svg_pt_matrix_transform(scope, global, args, mut rv) {
     let (x, y) = svg_point_store(scope, global, args.this().into())

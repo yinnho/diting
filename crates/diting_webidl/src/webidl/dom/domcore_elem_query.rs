@@ -5,7 +5,7 @@
 
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{istr, priv_call, webidl_cb};
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
+use v8::{FunctionCallbackArguments, Local, Name, ReturnValue};
 
 use super::dom_wrap_sel::wrap_nid_fast;
 use super::domcore_elem_aria::{
@@ -494,12 +494,12 @@ webidl_cb!(pub(crate) fn cb_el_by_class_name(scope, args, mut rv) {
     }
 });
 
-pub(crate) unsafe fn el_matches_entry(info: *const FunctionCallbackInfo, mth: &str) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+pub(crate) fn el_matches_entry(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: &FunctionCallbackArguments<'_>,
+    rv: &mut ReturnValue<'_, v8::Value>,
+    mth: &str,
+) {
     if mth == "matches"
         && !crate::webidl::finalize::finalize_ladders::check_min_args(
             scope,
@@ -604,9 +604,9 @@ pub(crate) unsafe fn el_matches_entry(info: *const FunctionCallbackInfo, mth: &s
     }
 }
 
-unsafe extern "C" fn cb_el_matches(info: *const FunctionCallbackInfo) {
-    unsafe { el_matches_entry(info, "matches") };
-}
+webidl_cb!(fn cb_el_matches(scope, args, mut rv) {
+    el_matches_entry(scope, &args, &mut rv, "matches");
+});
 
 webidl_cb!(fn cb_el_closest(scope, args, mut rv) -> Option<()> {
     if !crate::webidl::finalize::finalize_ladders::check_min_args(scope, args.length(), 1, "Element", "closest") {

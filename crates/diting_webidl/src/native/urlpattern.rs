@@ -14,7 +14,7 @@
 //! compiled pattern itself. Documented in the migration ledger.
 
 use diting_urlpattern as up;
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{FunctionCallbackInfo, Local};
 
 use super::matrix_conv::{illegal, throw_type};
 
@@ -42,8 +42,10 @@ fn write_state(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>, pat: u
     let ext = v8::External::new(scope, ptr as *mut std::ffi::c_void);
     this.set_internal_field(0, v8::Integer::new(scope, FAMILY).into());
     this.set_internal_field(1, ext.into());
-    let fin = move || unsafe {
-        drop(Box::from_raw(ptr));
+    let fin = move || {
+        // SAFETY: `ptr` was created via `Box::into_raw` above and this
+        // guaranteed GC finalizer runs at most once after the JS object dies.
+        unsafe { drop(Box::from_raw(ptr)) };
     };
     // dropping a rusty-v8 Weak cancels its finalizer, so the handle must
     // never be dropped: ManuallyDrop keeps the finalizer armed for the
@@ -160,11 +162,7 @@ fn read_ignore_case(scope: &mut v8::PinScope<'_, '_>, v: Local<v8::Value>) -> bo
 
 // ---- constructor ----------------------------------------------------------
 
-unsafe extern "C" fn ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+crate::webidl::core::v8_util::webidl_cb!(fn ctor(scope, args) {
     let pre = "Failed to construct 'URLPattern'";
     if !args.is_construct_call() {
         throw_type(scope, "Please use the 'new' operator, this DOM object constructor cannot be called as a function.", pre);
@@ -281,7 +279,7 @@ unsafe extern "C" fn ctor(info: *const FunctionCallbackInfo) {
         Ok(p) => write_state(scope, args.this(), p),
         Err(e) => throw_type(scope, &format!("{e}"), pre),
     }
-}
+});
 
 // ---- getters / methods ----------------------------------------------------
 
@@ -289,12 +287,7 @@ const COMPONENTS: [&str; 8] = [
     "protocol", "username", "password", "hostname", "port", "pathname", "search", "hash",
 ];
 
-unsafe extern "C" fn comp_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+crate::webidl::core::v8_util::webidl_cb!(fn comp_get(scope, args, mut rv) {
     let Some(p) = read_state(scope, args.this()) else {
         illegal(scope);
         return;
@@ -311,33 +304,23 @@ unsafe extern "C" fn comp_get(info: *const FunctionCallbackInfo) {
         _ => p.hash(),
     };
     rv.set(v8::String::new(scope, s).unwrap().into());
-}
+});
 
-unsafe extern "C" fn has_re_get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+crate::webidl::core::v8_util::webidl_cb!(fn has_re_get(scope, args, mut rv) {
     let Some(p) = read_state(scope, args.this()) else {
         illegal(scope);
         return;
     };
     rv.set(v8::Boolean::new(scope, p.has_regexp_groups()).into());
-}
+});
 
 // ---- test / exec ----------------------------------------------------------
 
-unsafe extern "C" fn test_exec(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+crate::webidl::core::v8_util::webidl_cb!(fn test_exec(scope, args, mut rv) {
     let is_test = args.data().int32_value(scope).unwrap_or(0) != 0;
     let name = if is_test { "test" } else { "exec" };
     let pre_owned = format!("Failed to execute '{name}' on 'URLPattern'");
     let pre = pre_owned.as_str();
-    let mut rv = ReturnValue::from_function_callback_info(info);
     let Some(p) = read_state(scope, args.this()) else {
         illegal(scope);
         return;
@@ -511,7 +494,7 @@ unsafe extern "C" fn test_exec(info: *const FunctionCallbackInfo) {
         out.set(scope, ck.into(), cobj.into());
     }
     rv.set(out.into());
-}
+});
 
 // ---- install --------------------------------------------------------------
 

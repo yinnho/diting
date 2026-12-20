@@ -3,7 +3,7 @@
 //!
 //! Replaces: `canvas_font.js`
 
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use crate::webidl::core::v8_util::prop_f64;
 use crate::webidl::dom::dom_shims_core::install_hidden_val;
@@ -559,12 +559,7 @@ enum SizeTok {
     Calc(f64, String),
 }
 
-unsafe extern "C" fn cb_diting_parse_font(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+crate::webidl::core::v8_util::webidl_cb!(fn cb_diting_parse_font(scope, args, mut rv) {
     let global = scope.get_current_context().global(scope);
     let input_s = {
         v8::tc_scope!(let tc, scope);
@@ -911,7 +906,7 @@ unsafe extern "C" fn cb_diting_parse_font(info: *const FunctionCallbackInfo) {
     set_prop(scope, out, "smallCaps", sc_v.into());
     set_prop(scope, out, "fams", fams_arr.into());
     rv.set(out.into());
-}
+});
 
 pub fn install_canvas_font(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let f = make_native_fn(scope, cb_diting_parse_font, "_ditingParseFont", 1, None).unwrap();

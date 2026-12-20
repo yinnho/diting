@@ -9,7 +9,7 @@ use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, as_set, idx_obj, priv_get_obj, prop_obj, prop_u32, webidl_cb,
 };
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
+use v8::{Local, Name};
 
 use super::computed_style::{
     cb_cs_lookup_fn, get_snapshot_obj, is_empty_computed_style, lookup_prop, normalize_pseudo_elt,
@@ -82,30 +82,21 @@ pub(crate) fn collect_custom_props(
     out
 }
 
-pub(crate) unsafe extern "C" fn cb_cs_item_checked(info_ptr: *const FunctionCallbackInfo) {
-    let is_empty = {
-        let info = unsafe { &*info_ptr };
-        let parts = info.get_parts();
-        let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-        let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-        v8::callback_scope!(unsafe scope, info);
-        let empty = match Local::<v8::Array>::try_from(args.data()) {
-            Ok(ctx) => is_empty_computed_style(scope, ctx),
-            Err(_) => true,
-        };
-        if empty {
-            rv.set(v8_str(scope, "").into());
-        }
-        empty
+webidl_cb!(pub(crate) fn cb_cs_item_checked(scope, args, mut rv) {
+    let is_empty = match Local::<v8::Array>::try_from(args.data()) {
+        Ok(ctx) => is_empty_computed_style(scope, ctx),
+        Err(_) => true,
     };
-    if !is_empty {
-        unsafe { super::computed_style_norm::cb_cs_item(info_ptr) };
+    if is_empty {
+        rv.set(v8_str(scope, "").into());
+    } else {
+        super::computed_style_norm::cs_item_impl(scope, &args, &mut rv);
     }
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_cs_get_prop_val(info: *const FunctionCallbackInfo) {
-    cb_cs_lookup_fn(info);
-}
+webidl_cb!(pub(crate) fn cb_cs_get_prop_val(scope, args, mut rv) -> Option<()> {
+    super::computed_style::cs_lookup_impl(scope, &args, &mut rv)?;
+});
 
 fn css_names_has(
     scope: &mut v8::PinScope<'_, '_>,

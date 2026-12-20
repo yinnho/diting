@@ -154,25 +154,29 @@ webidl_cb!(fn cb_el_class_name_get(scope, args, mut rv) {
 });
 
 #[inline(never)]
-unsafe fn fast_el_class_name_set_slow(
+fn fast_el_class_name_set_slow(
     recv: Local<v8::Object>,
     val_arg: Local<v8::Value>,
-    options: *mut v8::fast_api::FastApiCallbackOptions,
+    opts: &v8::fast_api::FastApiCallbackOptions,
 ) {
-    let opts = unsafe { &*options };
+    // SAFETY: `opts` originates from an active V8 Fast API callback on this thread.
     v8::callback_scope!(unsafe scope, opts);
     el_class_name_set_impl(scope, recv, val_arg);
 }
 
+// SAFETY: V8 TurboFan invokes Fast API callbacks with valid `Local` handles and
+// a non-null `FastApiCallbackOptions` pointer for the duration of the call.
 unsafe extern "C" fn fast_el_class_name_set(
     recv: Local<v8::Object>,
     val: Local<v8::Value>,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
+    // SAFETY: `options` is guaranteed non-null and valid for this Fast API call.
+    let opts = unsafe { &*options };
     if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(recv) {
         if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 && nid >= 0 {
             if let Ok(s) = Local::<v8::String>::try_from(val) {
-                let opts = unsafe { &*options };
+                // SAFETY: `opts` belongs to the currently entered isolate on this thread.
                 let isolate = unsafe { opts.isolate_unchecked() };
                 let mut buf = [0u8; 256];
                 if let Some(val_str) = crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf) {
@@ -185,6 +189,7 @@ unsafe extern "C" fn fast_el_class_name_set(
                         if !w.has_reactions() && !w.conn && !w.sh {
                             return;
                         }
+                        // SAFETY: `opts` originates from this active Fast API callback.
                         v8::callback_scope!(unsafe scope, opts);
                         super::domcore_elem_attr::finish_class_name_write(scope, recv, &w);
                         return;
@@ -193,7 +198,7 @@ unsafe extern "C" fn fast_el_class_name_set(
             }
         }
     }
-    unsafe { fast_el_class_name_set_slow(recv, val, options) };
+    fast_el_class_name_set_slow(recv, val, opts);
 }
 
 static FAST_EL_CLASS_NAME_SET_INFO: SyncCFunctionInfo =

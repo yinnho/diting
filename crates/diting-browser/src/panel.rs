@@ -25,15 +25,6 @@ mod on {
     const SHOW_PATH: &str = "/run/diting/show.html";
     const TOUCH: &str = "/dev/input/event2";
 
-    #[repr(C)]
-    struct InputEvent {
-        _sec: i64,
-        _usec: i64,
-        type_: u16,
-        code: u16,
-        value: i32,
-    }
-
     const EV_ABS: u16 = 0x03;
     const ABS_MT_TRACKING_ID: u16 = 0x39;
     const ABS_MT_POSITION_X: u16 = 0x35;
@@ -92,6 +83,8 @@ mod on {
             _flat: 0,
             _resolution: 0,
         };
+        // SAFETY: `fd` is an open Linux evdev descriptor and `ioc` is encoded
+        // as `EVIOCGABS(code)` matching `AbsInfo`'s C layout (`input_absinfo`).
         if unsafe { libc::ioctl(fd, ioc as _, &mut info) } != 0 {
             return None;
         }
@@ -167,10 +160,13 @@ mod on {
             let mut lift: Option<i32> = None;
             self.y_in_frame = false;
             for chunk in buf[..n].as_chunks::<24>().0 {
-                let ev = unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const InputEvent) };
-                match (ev.type_, ev.code) {
+                // Linux 64-bit `struct input_event`: [0..16] timeval, [16..18] type, [18..20] code, [20..24] value.
+                let ev_type = u16::from_ne_bytes([chunk[16], chunk[17]]);
+                let ev_code = u16::from_ne_bytes([chunk[18], chunk[19]]);
+                let ev_value = i32::from_ne_bytes([chunk[20], chunk[21], chunk[22], chunk[23]]);
+                match (ev_type, ev_code) {
                     (EV_ABS, ABS_MT_TRACKING_ID) => {
-                        if ev.value < 0 {
+                        if ev_value < 0 {
                             if self.down {
                                 let (x, y) = self.screen_xy();
                                 if !self.dragged {
@@ -201,22 +197,22 @@ mod on {
                         }
                     }
                     (EV_ABS, ABS_MT_POSITION_X) => {
-                        self.x = ev.value;
+                        self.x = ev_value;
                         if self.down {
                             self.note_origin();
-                            let sx = (ev.value as f32 * self.sx) as i32;
+                            let sx = (ev_value as f32 * self.sx) as i32;
                             if (sx - self.origin_x).abs() > 36 {
                                 self.dragged = true;
                             }
                         }
                     }
                     (EV_ABS, ABS_MT_POSITION_Y) => {
-                        self.y = ev.value;
+                        self.y = ev_value;
                         self.y_in_frame = true;
                         if self.fresh {
                             self.fresh = false;
-                            self.start_y = ev.value;
-                            self.last_y = ev.value;
+                            self.start_y = ev_value;
+                            self.last_y = ev_value;
                             self.note_origin();
                         } else if self.down {
                             let dy = self.y - self.last_y;
@@ -565,6 +561,7 @@ mod on {
                                     events: libc::POLLIN,
                                     revents: 0,
                                 };
+                                // SAFETY: `pfd` is a valid stack `pollfd` and `nfds == 1`.
                                 unsafe { libc::poll(&mut pfd, 1, 80) };
                             } else {
                                 tokio::time::sleep(Duration::from_millis(80)).await;

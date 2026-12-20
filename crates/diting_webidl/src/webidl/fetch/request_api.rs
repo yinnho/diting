@@ -123,8 +123,12 @@ fn read_req_enum(
 
 use super::blob_form::get_prop;
 
-webidl_cb!(pub(crate) fn cb_req_ctor(scope, args, mut rv) -> Option<()> {
-    if !require_new(scope, &args, RPRE) {
+pub(crate) fn req_ctor_impl(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: &v8::FunctionCallbackArguments<'_>,
+    rv: &mut v8::ReturnValue<'_, v8::Value>,
+) -> Option<()> {
+    if !require_new(scope, args, RPRE) {
         return None;
     }
     if !require_args(scope, args.length(), 1, RPRE) {
@@ -510,7 +514,8 @@ webidl_cb!(pub(crate) fn cb_req_ctor(scope, args, mut rv) -> Option<()> {
                 .and_then(|o| o.get(scope, snap_k.into()))
                 .filter(|v| v.is_object());
             let snap = inherited.or_else(|| {
-                let (co, cp) = crate::webidl::worker::worker_core::context_partition_key(scope, global);
+                let (co, cp) =
+                    crate::webidl::worker::worker_core::context_partition_key(scope, global);
                 let entry =
                     crate::worker_bridge::blob_registry_get_for_context(scope, &url, &co, &cp)?;
                 let sb = v8::Object::new(scope);
@@ -540,6 +545,11 @@ webidl_cb!(pub(crate) fn cb_req_ctor(scope, args, mut rv) -> Option<()> {
         }
     }
     rv.set(self_v);
+    Some(())
+}
+
+webidl_cb!(pub(crate) fn cb_req_ctor(scope, args, mut rv) -> Option<()> {
+    req_ctor_impl(scope, &args, &mut rv)?;
 });
 
 webidl_cb!(pub(crate) fn cb_req_getter(scope, args, mut rv) -> Option<()> {

@@ -13,7 +13,7 @@
 mod table;
 pub(crate) use table::*;
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local};
+use v8::{FunctionCallbackInfo, Local};
 
 use crate::webidl::core::dispatch::unwrap_platform_proxy;
 
@@ -42,8 +42,7 @@ pub(crate) fn v8_str_ascii_fast<'b>(
     s.write_one_byte_v2(isolate, 0, &mut buf[..len], v8::WriteFlags::empty());
     let slice = &buf[..len];
     if slice.is_ascii() {
-        // SAFETY: `is_ascii()` guarantees every byte is < 0x80 (valid UTF-8).
-        Some(unsafe { std::str::from_utf8_unchecked(slice) })
+        std::str::from_utf8(slice).ok()
     } else {
         None
     }
@@ -392,6 +391,17 @@ pub(crate) fn stamp_dom_packed(obj: Local<'_, v8::Object>, nid_opt: Option<i32>,
     obj.set_aligned_pointer_in_internal_field(0, packed as *const std::ffi::c_void, DOM_PTR_TAG);
 }
 
+/// Read the packed aligned-pointer payload from `InternalField(0)` of a
+/// 3-field DOM wrapper. Caller must check `internal_field_count() == DOM_PACKED_FIELD_COUNT`.
+#[inline(always)]
+fn read_dom_packed_field(obj: Local<'_, v8::Object>) -> usize {
+    debug_assert_eq!(obj.internal_field_count(), DOM_PACKED_FIELD_COUNT);
+    // SAFETY: Caller verified `internal_field_count() == DOM_PACKED_FIELD_COUNT`;
+    // every 3-field DOM wrapper stores a `DOM_PTR_TAG`-tagged aligned pointer in
+    // slot 0 via `stamp_dom_packed`, and `unpack_dom_aligned` checks `DOM_PACKED_MAGIC`.
+    unsafe { obj.get_aligned_pointer_from_internal_field(0, DOM_PTR_TAG) as usize }
+}
+
 /// Zero-`PinScope` 2-FFI fast path reading `(nid, brand)` from a packed 3-field
 /// native DOM wrapper. Returns `None` for non-packed objects, proxies (`count == 0`),
 /// legacy 2-field wrappers, or `Attr` (`has_nid == 0`).
@@ -400,7 +410,7 @@ pub(crate) fn dom_node_nid_and_brand_fast(obj: Local<'_, v8::Object>) -> Option<
     if obj.internal_field_count() != DOM_PACKED_FIELD_COUNT {
         return None;
     }
-    let packed = unsafe { obj.get_aligned_pointer_from_internal_field(0, DOM_PTR_TAG) } as usize;
+    let packed = read_dom_packed_field(obj);
     let (nid_opt, brand) = unpack_dom_aligned(packed)?;
     Some((nid_opt?, brand))
 }
@@ -411,7 +421,7 @@ pub(crate) fn dom_node_brand_fast(obj: Local<'_, v8::Object>) -> Option<i32> {
     if obj.internal_field_count() != DOM_PACKED_FIELD_COUNT {
         return None;
     }
-    let packed = unsafe { obj.get_aligned_pointer_from_internal_field(0, DOM_PTR_TAG) } as usize;
+    let packed = read_dom_packed_field(obj);
     unpack_dom_aligned(packed).map(|(_, brand)| brand)
 }
 
@@ -471,8 +481,7 @@ pub fn is_dom_wrapper_unwrapped(
 ) -> bool {
     let count = obj.internal_field_count();
     if count == DOM_PACKED_FIELD_COUNT {
-        let packed =
-            unsafe { obj.get_aligned_pointer_from_internal_field(0, DOM_PTR_TAG) } as usize;
+        let packed = read_dom_packed_field(obj);
         return (packed >> 45) == DOM_PACKED_MAGIC;
     }
     count == 2 && dom_node_brand_legacy2(scope, obj).is_some()
@@ -486,8 +495,7 @@ pub fn dom_node_brand_unwrapped(
 ) -> Option<i32> {
     let count = obj.internal_field_count();
     if count == DOM_PACKED_FIELD_COUNT {
-        let packed =
-            unsafe { obj.get_aligned_pointer_from_internal_field(0, DOM_PTR_TAG) } as usize;
+        let packed = read_dom_packed_field(obj);
         return unpack_dom_aligned(packed).map(|(_, brand)| brand);
     }
     if count == 2 {
@@ -504,8 +512,7 @@ pub(crate) fn dom_node_nid_and_brand_unwrapped(
 ) -> Option<(i32, i32)> {
     let count = obj.internal_field_count();
     if count == DOM_PACKED_FIELD_COUNT {
-        let packed =
-            unsafe { obj.get_aligned_pointer_from_internal_field(0, DOM_PTR_TAG) } as usize;
+        let packed = read_dom_packed_field(obj);
         let (nid_opt, brand) = unpack_dom_aligned(packed)?;
         return Some((nid_opt?, brand));
     }
@@ -525,8 +532,7 @@ pub(crate) fn dom_node_brand(
 ) -> Option<i32> {
     let count = obj.internal_field_count();
     if count == DOM_PACKED_FIELD_COUNT {
-        let packed =
-            unsafe { obj.get_aligned_pointer_from_internal_field(0, DOM_PTR_TAG) } as usize;
+        let packed = read_dom_packed_field(obj);
         return unpack_dom_aligned(packed).map(|(_, brand)| brand);
     }
     if count == 2 {
@@ -546,8 +552,7 @@ pub(crate) fn dom_node_nid_and_brand(
 ) -> Option<(i32, i32)> {
     let count = obj.internal_field_count();
     if count == DOM_PACKED_FIELD_COUNT {
-        let packed =
-            unsafe { obj.get_aligned_pointer_from_internal_field(0, DOM_PTR_TAG) } as usize;
+        let packed = read_dom_packed_field(obj);
         let (nid_opt, brand) = unpack_dom_aligned(packed)?;
         return Some((nid_opt?, brand));
     }
@@ -578,8 +583,7 @@ pub fn dom_node_nid_unwrapped(
 pub fn dom_node_nid(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) -> Option<i32> {
     let count = obj.internal_field_count();
     if count == DOM_PACKED_FIELD_COUNT {
-        let packed =
-            unsafe { obj.get_aligned_pointer_from_internal_field(0, DOM_PTR_TAG) } as usize;
+        let packed = read_dom_packed_field(obj);
         if let Some((nid_opt, _)) = unpack_dom_aligned(packed) {
             return nid_opt;
         }
@@ -612,8 +616,7 @@ pub fn dom_node_nid_val<'s>(
 ) -> Local<'s, v8::Value> {
     let count = obj.internal_field_count();
     if count == DOM_PACKED_FIELD_COUNT {
-        let packed =
-            unsafe { obj.get_aligned_pointer_from_internal_field(0, DOM_PTR_TAG) } as usize;
+        let packed = read_dom_packed_field(obj);
         if let Some((nid_opt, _)) = unpack_dom_aligned(packed) {
             return match nid_opt {
                 Some(nid) => v8::Integer::new(scope, nid).into(),
@@ -659,14 +662,11 @@ pub fn dom_node_nid_opt<'s>(
 // Private native allocators
 // ============================================================================
 
-/// Internal allocator callback backing every native DOM wrapper prototype.
-/// Never exposed on `globalThis`; allocates a 3-field packed wrapper and stamps
-/// the 48-bit aligned pointer `(nid, brand)` into `InternalField(0)`.
-pub(crate) unsafe extern "C" fn cb_dom_alloc(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+crate::webidl::core::v8_util::webidl_cb!(
+    /// Internal allocator callback backing every native DOM wrapper prototype.
+    /// Never exposed on `globalThis`; allocates a 3-field packed wrapper and stamps
+    /// the 48-bit aligned pointer `(nid, brand)` into `InternalField(0)`.
+    pub(crate) fn cb_dom_alloc(scope, args) {
     let this = args.this();
     let a0 = args.get(0);
     let a1 = args.get(1);
@@ -678,12 +678,14 @@ pub(crate) unsafe extern "C" fn cb_dom_alloc(info: *const FunctionCallbackInfo) 
     }
     this.set_internal_field(0, a0.into());
     this.set_internal_field(1, a1.into());
-}
+});
 
-/// Internal allocator callback for non-DOM illegal constructors (`NodeList`,
-/// `ImageBitmap`, `Selection`) that need 0 internal fields and an O(1) cached
-/// `initial_map` without passing a mint token to their public constructor.
-pub(crate) unsafe extern "C" fn cb_plain_alloc(_info: *const FunctionCallbackInfo) {}
+crate::webidl::core::v8_util::webidl_cb!(
+    /// Internal allocator callback for non-DOM illegal constructors (`NodeList`,
+    /// `ImageBitmap`, `Selection`) that need 0 internal fields and an O(1) cached
+    /// `initial_map` without passing a mint token to their public constructor.
+    pub(crate) fn cb_plain_alloc() {}
+);
 
 /// Build a C++ `ObjectTemplate` (+ paired constructor `Function` keeping its
 /// `prototype` alive) whose `.new_instance(scope)` allocates a 3-field packed

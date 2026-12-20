@@ -291,10 +291,13 @@ pub(super) fn modify_code_generation_callback<'s>(
     }
 }
 
+// SAFETY: V8 invokes `allow_wasm_code_generation_callback` on the isolate's
+// thread with valid `Context` and `String` handles for the duration of the call.
 pub(super) unsafe extern "C" fn allow_wasm_code_generation_callback(
     context: v8::Local<v8::Context>,
     source: v8::Local<v8::String>,
 ) -> bool {
+    // SAFETY: `context` belongs to the active V8 callback on this isolate thread.
     v8::callback_scope!(unsafe scope, context);
     if is_internal_codegen_bypass(scope) {
         return true;
@@ -376,9 +379,12 @@ pub(crate) unsafe extern "C" fn promise_reject_callback(message: v8::PromiseReje
 /// never outlive the call. No panics across this boundary — a missing active
 /// realm is a silent no-op.
 pub(crate) unsafe extern "C" fn spawn_callback(info: *const v8::FunctionCallbackInfo) {
+    // SAFETY: V8 passed `info` for the duration of this synchronous callback;
+    // `parts.isolate` points to the active isolate on the current thread.
     let info = unsafe { &*info };
     let parts = info.get_parts();
     let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+    // SAFETY: `parts.isolate` belongs to the live isolate invoking this callback.
     let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr(&parts.isolate) };
     let int_arg = |i: i32| {
         args.get(i)

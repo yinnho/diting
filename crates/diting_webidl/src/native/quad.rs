@@ -5,7 +5,7 @@
 //! getter is gone from modern Chrome (truth dq.boundsGone) — only
 //! getBounds() exists.
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{FunctionCallbackInfo, Local, PropertyAttribute};
 
 const FAMILY: i32 = 0x0D04;
 const NFIELDS: usize = 5;
@@ -173,11 +173,7 @@ fn num_prop(scope: &mut v8::PinScope<'_, '_>, obj: Local<v8::Object>, name: &str
     v.number_value(scope)
 }
 
-unsafe extern "C" fn ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+crate::webidl::core::v8_util::webidl_cb!(fn ctor(scope, args) {
     if !args.is_construct_call() {
         throw_type(scope, "Please use the 'new' operator, this DOM object constructor cannot be called as a function.", "Failed to construct 'DOMQuad'");
         return;
@@ -194,13 +190,9 @@ unsafe extern "C" fn ctor(info: *const FunctionCallbackInfo) {
         };
         args.this().set_internal_field(k as usize + 1, pt.into());
     }
-}
+});
 
-unsafe extern "C" fn get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+crate::webidl::core::v8_util::webidl_cb!(fn get(scope, args, mut rv) {
     let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
     if branded(scope, args.this()).is_none() {
         illegal(scope);
@@ -210,21 +202,15 @@ unsafe extern "C" fn get(info: *const FunctionCallbackInfo) {
         illegal(scope);
         return;
     };
-    let mut rv = ReturnValue::from_function_callback_info(info);
     rv.set(p.into());
-}
+});
 
-unsafe extern "C" fn method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+crate::webidl::core::v8_util::webidl_cb!(fn method(scope, args, mut rv) {
     let which = args.data().int32_value(scope).unwrap_or(0);
     if branded(scope, args.this()).is_none() {
         illegal(scope);
         return;
     }
-    let mut rv = ReturnValue::from_function_callback_info(info);
     match which {
         // getBounds
         0 => {
@@ -275,15 +261,10 @@ unsafe extern "C" fn method(info: *const FunctionCallbackInfo) {
             rv.set(out.into());
         }
     }
-}
+});
 
-unsafe extern "C" fn stat(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+crate::webidl::core::v8_util::webidl_cb!(fn stat(scope, args, mut rv) {
     let which = args.data().int32_value(scope).unwrap_or(0);
-    let mut rv = ReturnValue::from_function_callback_info(info);
     match which {
         // fromRect
         0 => {
@@ -349,7 +330,7 @@ unsafe extern "C" fn stat(info: *const FunctionCallbackInfo) {
             rv.set(q.into());
         }
     }
-}
+});
 
 fn builder<'s>(
     scope: &mut v8::PinScope<'s, '_, ()>,

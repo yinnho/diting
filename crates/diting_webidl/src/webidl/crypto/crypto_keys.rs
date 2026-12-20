@@ -59,8 +59,14 @@ pub(crate) const IMPORT_ALGS: [&str; 32] = [
 // ============================================================================
 
 pub(crate) fn as_resolver<'s>(v: Local<'s, v8::Value>) -> Option<Local<'s, v8::PromiseResolver>> {
-    v.is_object()
-        .then(|| unsafe { Local::<v8::PromiseResolver>::cast_unchecked(v) })
+    if v.is_object() {
+        // SAFETY: `as_resolver` is only called on values stored in internal
+        // crypto resolver slots populated exclusively by `v8::PromiseResolver::new`;
+        // `v8::PromiseResolver` does not implement `TryFrom<Local<Value>>`.
+        Some(unsafe { Local::<v8::PromiseResolver>::cast_unchecked(v) })
+    } else {
+        None
+    }
 }
 
 pub(crate) fn set_str(

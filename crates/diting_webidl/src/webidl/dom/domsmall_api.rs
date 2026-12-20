@@ -21,7 +21,7 @@ use crate::webidl::finalize::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot,
 };
 use crate::webidl::html::htmlelement_api::{get_own_desc, reseat_proto};
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
+use v8::{Local, Name};
 
 const PRIV_SMALL_EV: &[u8] = b"diting#small_ev";
 const PRIV_DT_TYPES_CACHE: &[u8] = b"diting#dt_types_cache";
@@ -422,11 +422,7 @@ webidl_cb!(fn cb_dt_clear_data(scope, args) -> Option<()> {
     }
 });
 
-unsafe extern "C" fn cb_dt_get_data(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+crate::webidl::core::v8_util::webidl_cb!(fn cb_dt_get_data(scope, args, mut rv) {
     let pre = "Failed to execute 'getData' on 'DataTransfer'";
     let Some(items) = get_dt_items(scope, args.this()) else {
         return;
@@ -439,7 +435,6 @@ unsafe extern "C" fn cb_dt_get_data(info: *const FunctionCallbackInfo) {
     };
     let mode = crate::webidl::html::datatransfer_fs::dt_mode(scope, args.this());
     if mode == "disabled" || mode == "protected" {
-        let mut rv = ReturnValue::from_function_callback_info(info);
         rv.set(v8::String::empty(scope).into());
         return;
     }
@@ -464,7 +459,6 @@ unsafe extern "C" fn cb_dt_get_data(info: *const FunctionCallbackInfo) {
             }
         }
     }
-    let mut rv = ReturnValue::from_function_callback_info(info);
     let Some(data_v) = found else {
         rv.set(v8::String::empty(scope).into());
         return;
@@ -486,7 +480,7 @@ unsafe extern "C" fn cb_dt_get_data(info: *const FunctionCallbackInfo) {
         return;
     }
     rv.set(data_v);
-}
+});
 
 webidl_cb!(fn cb_dt_set_data(scope, args) -> Option<()> {
     let pre = "Failed to execute 'setData' on 'DataTransfer'";

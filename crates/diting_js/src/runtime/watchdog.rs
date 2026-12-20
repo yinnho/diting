@@ -153,6 +153,8 @@ fn stack_dump_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+// SAFETY: Registered via `IsolateHandle::request_interrupt`; V8 invokes this on
+// the isolate thread with either null or a single-owner `Box<u64>` pointer.
 unsafe extern "C" fn dump_spin_stack(
     isolate: v8::UnsafeRawIsolatePtr,
     data: *mut std::ffi::c_void,
@@ -160,11 +162,13 @@ unsafe extern "C" fn dump_spin_stack(
     let requested_ms = if data.is_null() {
         None
     } else {
-        let ms = unsafe { *std::ptr::NonNull::new(data).unwrap().cast::<u64>().as_ptr() };
-        drop(unsafe { Box::from_raw(data as *mut u64) });
-        Some(ms)
+        // SAFETY: `request_interrupt` boxed a `u64` via `Box::into_raw` and
+        // V8 invokes the interrupt callback at most once for that pointer.
+        Some(*unsafe { Box::from_raw(data as *mut u64) })
     };
     let landed_ms = stack_dump_now_ms();
+    // SAFETY: V8 passes the active isolate pointer into its own interrupt
+    // callback on the isolate's thread for the duration of this call.
     let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(isolate) };
     let terminating = isolate.is_execution_terminating();
     let tag = match requested_ms {

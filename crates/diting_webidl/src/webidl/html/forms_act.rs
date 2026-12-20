@@ -5,7 +5,7 @@
 //! - `form_activation.js`
 
 use crate::webidl::core::v8_util::{priv_call, priv_get_bool, priv_get_fn};
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use crate::webidl::dom::dom_shims_core::install_hidden_val;
 use crate::webidl::dom::dom_wrap_sel::mk_fn;
@@ -713,14 +713,9 @@ webidl_cb!(fn cb_commit_pre_click_flip(scope, global, args) -> Option<()> {
     }
 });
 
-unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_post_click_activation(scope, global, args, mut rv) {
     let Some(el) = as_obj(args.get(0)) else {
-        ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
+        rv.set_null();
         return;
     };
     if call_global(scope, global, "__summaryActivation", &[el.into()])
@@ -728,7 +723,7 @@ unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo)
         .unwrap_or(false)
     {
         let s = v8_str(scope, "summary");
-        ReturnValue::from_function_callback_info(info).set(s.into());
+        rv.set(s.into());
         return;
     }
     let tag = elem_tag(scope, el);
@@ -751,7 +746,7 @@ unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo)
             let cur_open = prop_bool(scope, el, "open");
             set_prop_bool(scope, el, "open", !cur_open);
             let s = v8_str(scope, "summary");
-            ReturnValue::from_function_callback_info(info).set(s.into());
+            rv.set(s.into());
             return;
         }
     }
@@ -798,7 +793,7 @@ unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo)
             if !ctrl.strict_equals(el.into()) && !is_form_control_disabled_impl(scope, ctrl) {
                 let _ = call_method(scope, ctrl, "click", &[]);
                 let s = v8_str(scope, "label");
-                ReturnValue::from_function_callback_info(info).set(s.into());
+                rv.set(s.into());
                 return;
             }
         }
@@ -833,14 +828,14 @@ unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo)
                     };
                     let dl = elem_attr(scope, a, "download").unwrap_or_default();
                     if let Some(ops) = prop_obj(scope, global, "_OPS") {
-                        let rv = v8_str(scope, &resolved);
+                        let res_v = v8_str(scope, &resolved);
                         let dv = v8_str(scope, &format!("DOWNLOAD:{dl}"));
                         let empty = v8_str(scope, "");
                         let _ = call_method(
                             scope,
                             ops,
                             "op_navigate",
-                            &[rv.into(), dv.into(), empty.into()],
+                            &[res_v.into(), dv.into(), empty.into()],
                         );
                     }
                 } else {
@@ -888,13 +883,13 @@ unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo)
                                 res.unwrap_or_else(|| href.clone())
                             }
                         };
-                        let rv = v8_str(scope, &resolved);
+                        let res_v = v8_str(scope, &resolved);
                         let tr = v8::Boolean::new(scope, true);
                         let _ = priv_call(
                             scope,
                             global,
                             b"diting#g:loadIframeSrc",
-                            &[iframe_el.into(), rv.into(), tr.into()],
+                            &[iframe_el.into(), res_v.into(), tr.into()],
                         );
                     } else if priv_get_fn(scope, global, b"diting#g:locNav").is_some() {
                         let fl = v8::Boolean::new(scope, false);
@@ -910,7 +905,7 @@ unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo)
                     }
                 }
                 let s = v8_str(scope, "link");
-                ReturnValue::from_function_callback_info(info).set(s.into());
+                rv.set(s.into());
                 return;
             }
         }
@@ -928,7 +923,7 @@ unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo)
                 let _ = call_method(scope, form, "submit", &[]);
             }
             let s = v8_str(scope, "submit");
-            ReturnValue::from_function_callback_info(info).set(s.into());
+            rv.set(s.into());
             return;
         }
     }
@@ -941,12 +936,12 @@ unsafe extern "C" fn cb_post_click_activation(info: *const FunctionCallbackInfo)
                 let _ = call_method(scope, form, "reset", &[]);
             }
             let s = v8_str(scope, "reset");
-            ReturnValue::from_function_callback_info(info).set(s.into());
+            rv.set(s.into());
             return;
         }
     }
-    ReturnValue::from_function_callback_info(info).set(v8::null(scope).into());
-}
+    rv.set_null();
+});
 
 webidl_cb!(
     /// HTML §4.10.18.7 `HTMLFormElement.prototype.reset()`: fires a cancelable

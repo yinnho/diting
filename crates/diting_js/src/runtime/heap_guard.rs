@@ -74,6 +74,8 @@ impl RealmHeapGuard {
 /// `jsruntime.rs::near_heap_limit_callback` (MIT, 2018-2026 Deno authors).
 struct HeapCbSlot(Box<RefCell<dyn FnMut(usize, usize) -> usize>>);
 
+// SAFETY: Registered with V8 `add_near_heap_limit_callback` passing the pinned
+// `HeapCbSlot` pointer, which is always unregistered before slot replacement/drop.
 unsafe extern "C" fn near_heap_limit_thunk(
     data: *mut core::ffi::c_void,
     current_heap_limit: usize,

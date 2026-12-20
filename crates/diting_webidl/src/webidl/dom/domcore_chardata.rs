@@ -5,13 +5,11 @@
 
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::webidl_cb;
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::Local;
 
 use super::dom_shims_core::install_hidden_val;
 use super::dom_wrap_sel::wrap_nid_fast;
-use super::domcore_node::{
-    cb_dom_nid_ctor, cb_node_text_content_get, nid_i32, v8_text_str, wrap_node,
-};
+use super::domcore_node::{cb_dom_nid_ctor, nid_i32, v8_text_str, wrap_node};
 use super::domcore_node_ns::{
     cb_node_is_default_ns, cb_node_is_equal_node, cb_node_is_same_node, cb_node_lookup_ns_uri,
     cb_node_lookup_prefix,
@@ -228,23 +226,16 @@ fn utf16_slice_js<'s>(
         .unwrap_or_else(|| v8_str(scope, ""))
 }
 
-unsafe extern "C" fn cb_cd_data_get(info: *const FunctionCallbackInfo) {
-    {
-        let info_ref = unsafe { &*info };
-        let parts = info_ref.get_parts();
-        let args = FunctionCallbackArguments::from_function_callback_info_parts(info_ref, &parts);
-        let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info_ref);
-        v8::callback_scope!(unsafe scope, info_ref);
-        let pk = cd_u16_key(scope);
-        if let Some(v) = args.this().get_private(scope, pk) {
-            if v.is_string() {
-                rv.set(v);
-                return;
-            }
+webidl_cb!(fn cb_cd_data_get(scope, args, mut rv) {
+    let pk = cd_u16_key(scope);
+    if let Some(v) = args.this().get_private(scope, pk) {
+        if v.is_string() {
+            rv.set(v);
+            return;
         }
     }
-    unsafe { cb_node_text_content_get(info) };
-}
+    super::domcore_node::hotpath::node_text_content_get_impl_lazy(scope, args.this(), None, &mut rv);
+});
 
 pub(crate) fn set_character_data_raw(
     scope: &mut v8::PinScope<'_, '_>,

@@ -89,11 +89,11 @@ fn radio_list_arr<'s>(
 }
 
 #[inline(never)]
-unsafe fn fast_nl_len_get_slow(
+fn fast_nl_len_get_slow(
     recv: Local<v8::Object>,
-    options: *mut v8::fast_api::FastApiCallbackOptions,
+    opts: &v8::fast_api::FastApiCallbackOptions,
 ) -> u32 {
-    let opts = unsafe { &*options };
+    // SAFETY: `opts` originates from an active V8 Fast API callback on this thread.
     v8::callback_scope!(unsafe scope, opts);
     if let Some(len) = super::live_collections::live_nodelist_len(scope, recv) {
         return len;
@@ -111,19 +111,24 @@ unsafe fn fast_nl_len_get_slow(
     0
 }
 
+// SAFETY: V8 TurboFan invokes Fast API callbacks with valid handles and a
+// non-null `FastApiCallbackOptions` pointer for the duration of the call.
 unsafe extern "C" fn fast_nl_len_get(
     recv: Local<v8::Object>,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) -> u32 {
+    // SAFETY: `options` is guaranteed non-null and valid for this Fast API call.
+    let opts = unsafe { &*options };
     if let Some(owner_nid) = super::live_collections::native_child_nodes_owner_nid_fast(recv) {
-        let addr = unsafe { (&*options).isolate_unchecked() as *const v8::Isolate as usize };
+        // SAFETY: `opts` belongs to the currently entered isolate on this thread.
+        let addr = unsafe { opts.isolate_unchecked() as *const v8::Isolate as usize };
         if let Some(cnt) =
             crate::dom_direct::with_dom_tree_by_addr(addr, |h| h.child_count(owner_nid))
         {
             return cnt.max(0) as u32;
         }
     }
-    unsafe { fast_nl_len_get_slow(recv, options) }
+    fast_nl_len_get_slow(recv, opts)
 }
 
 static FAST_NL_LEN_GET_INFO: SyncCFunctionInfo =

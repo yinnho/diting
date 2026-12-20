@@ -7,7 +7,7 @@ use crate::webidl::core::v8_util::{
     as_arr, as_obj, priv_call, prop_bool, prop_f64, prop_fn, prop_i32, prop_obj, set_prop_str,
     webidl_cb,
 };
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
+use v8::{FunctionCallbackArguments, Local, Name};
 
 use super::domcore_node::{nid_val, wrap_node};
 use crate::layout_host::with_layout_host_ref;
@@ -270,10 +270,9 @@ webidl_cb!(fn cb_doc_close(scope, args) {
     def_own_hidden(scope, args.this(), "_writeStreamOpen", bf.into());
 });
 
-unsafe extern "C" fn cb_doc_has_focus(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    ReturnValue::<v8::Value>::from_function_callback_info(info).set_bool(true);
-}
+crate::webidl::core::v8_util::webidl_cb!(fn cb_doc_has_focus(_scope, mut rv) {
+    rv.set_bool(true);
+});
 
 webidl_cb!(fn cb_doc_exec_command(scope, args, mut rv) -> Option<()> {
     if !crate::webidl::finalize::finalize_ladders::check_min_args(scope, args.length(), 1, "Document", "execCommand")

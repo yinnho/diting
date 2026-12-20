@@ -138,11 +138,11 @@ pub(crate) fn nodelevel_fast_cfuncs() -> [&'static SyncCFunction; 2] {
 }
 
 #[inline(never)]
-unsafe fn fast_nl_node_type_get_slow(
+fn fast_nl_node_type_get_slow(
     recv: Local<v8::Object>,
-    options: *mut v8::fast_api::FastApiCallbackOptions,
+    opts: &v8::fast_api::FastApiCallbackOptions,
 ) -> i32 {
-    let opts = unsafe { &*options };
+    // SAFETY: `opts` originates from an active V8 Fast API callback on this thread.
     v8::callback_scope!(unsafe scope, opts);
     let Some(entry) = nl_resolve_entry_val(scope, recv, opts.data) else {
         return 0;
@@ -166,6 +166,8 @@ unsafe fn fast_nl_node_type_get_slow(
     0
 }
 
+// SAFETY: V8 TurboFan invokes Fast API callbacks with valid handles and a
+// non-null `FastApiCallbackOptions` pointer for the duration of the call.
 unsafe extern "C" fn fast_nl_node_type_get(
     recv: Local<v8::Object>,
     options: *mut v8::fast_api::FastApiCallbackOptions,
@@ -175,7 +177,9 @@ unsafe extern "C" fn fast_nl_node_type_get(
             return 1;
         }
     }
-    unsafe { fast_nl_node_type_get_slow(recv, options) }
+    // SAFETY: `options` is guaranteed non-null and valid for this Fast API call.
+    let opts = unsafe { &*options };
+    fast_nl_node_type_get_slow(recv, opts)
 }
 
 static FAST_NL_NODE_TYPE_GET_INFO: SyncCFunctionInfo =
@@ -194,11 +198,11 @@ pub(crate) static FAST_NL_NODE_TYPE_GET: SyncCFunction = SyncCFunction::new(
 );
 
 #[inline(never)]
-unsafe fn fast_nl_is_connected_get_slow(
+fn fast_nl_is_connected_get_slow(
     recv: Local<v8::Object>,
-    options: *mut v8::fast_api::FastApiCallbackOptions,
+    opts: &v8::fast_api::FastApiCallbackOptions,
 ) -> bool {
-    let opts = unsafe { &*options };
+    // SAFETY: `opts` originates from an active V8 Fast API callback on this thread.
     v8::callback_scope!(unsafe scope, opts);
     let Some(entry) = nl_resolve_entry_val(scope, recv, opts.data) else {
         return false;
@@ -248,13 +252,18 @@ unsafe fn fast_nl_is_connected_get_slow(
     false
 }
 
+// SAFETY: V8 TurboFan invokes Fast API callbacks with valid handles and a
+// non-null `FastApiCallbackOptions` pointer for the duration of the call.
 unsafe extern "C" fn fast_nl_is_connected_get(
     recv: Local<v8::Object>,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) -> bool {
+    // SAFETY: `options` is guaranteed non-null and valid for this Fast API call.
+    let opts = unsafe { &*options };
     if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(recv) {
         if (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
-            let addr = unsafe { (&*options).isolate_unchecked() as *const v8::Isolate as usize };
+            // SAFETY: `opts` belongs to the currently entered isolate on this thread.
+            let addr = unsafe { opts.isolate_unchecked() as *const v8::Isolate as usize };
             if crate::dom_wrapper::foreign_doc_state_by_addr(addr) == Some(0) {
                 if let Some(res) = crate::dom_direct::with_dom_tree_by_addr(addr, |h| {
                     if h.is_connected(nid) {
@@ -272,7 +281,7 @@ unsafe extern "C" fn fast_nl_is_connected_get(
             }
         }
     }
-    unsafe { fast_nl_is_connected_get_slow(recv, options) }
+    fast_nl_is_connected_get_slow(recv, opts)
 }
 
 static FAST_NL_IS_CONNECTED_GET_INFO: SyncCFunctionInfo =
@@ -304,54 +313,45 @@ pub(crate) fn nodelevel_fast_external_refs() -> [RawCb; 9] {
     ]
 }
 
-pub(crate) unsafe extern "C" fn cb_nl_node_type_get(info: *const v8::FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
+use crate::webidl::core::v8_util::webidl_cb;
+
+webidl_cb!(pub(crate) fn cb_nl_node_type_get(scope, args, mut rv) {
     let this = args.this();
     if let Some(b) = crate::dom_wrapper::dom_node_brand_fast(this) {
         if (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
-            let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
             rv.set_int32(1);
             return;
         }
     }
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
     nl_resolve_and_call_getter(scope, this, args.data(), &mut rv);
-}
+});
 
 #[inline]
-unsafe fn cb_nl_rel_fast(info: *const v8::FunctionCallbackInfo, mode: i32) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+fn cb_nl_rel_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: &v8::FunctionCallbackArguments<'_>,
+    rv: &mut ReturnValue<'_, v8::Value>,
+    mode: i32,
+) {
     let this = args.this();
     if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) {
         if (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
-            node_rel_get_impl_nid(scope, nid, mode, &mut rv);
+            node_rel_get_impl_nid(scope, nid, mode, rv);
             return;
         }
     }
-    nl_resolve_and_call_getter(scope, this, args.data(), &mut rv);
+    nl_resolve_and_call_getter(scope, this, args.data(), rv);
 }
 
-pub(crate) unsafe extern "C" fn cb_nl_first_child_get(info: *const v8::FunctionCallbackInfo) {
-    unsafe { cb_nl_rel_fast(info, 0) }
-}
+webidl_cb!(pub(crate) fn cb_nl_first_child_get(scope, args, mut rv) {
+    cb_nl_rel_fast(scope, &args, &mut rv, 0);
+});
 
-pub(crate) unsafe extern "C" fn cb_nl_last_child_get(info: *const v8::FunctionCallbackInfo) {
-    unsafe { cb_nl_rel_fast(info, 1) }
-}
+webidl_cb!(pub(crate) fn cb_nl_last_child_get(scope, args, mut rv) {
+    cb_nl_rel_fast(scope, &args, &mut rv, 1);
+});
 
-pub(crate) unsafe extern "C" fn cb_nl_next_sibling_get(info: *const v8::FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+webidl_cb!(pub(crate) fn cb_nl_next_sibling_get(scope, args, mut rv) {
     let this = args.this();
     if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) {
         if (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
@@ -374,18 +374,13 @@ pub(crate) unsafe extern "C" fn cb_nl_next_sibling_get(info: *const v8::Function
         }
     }
     nl_resolve_and_call_getter(scope, this, args.data(), &mut rv);
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_nl_prev_sibling_get(info: *const v8::FunctionCallbackInfo) {
-    unsafe { cb_nl_rel_fast(info, 3) }
-}
+webidl_cb!(pub(crate) fn cb_nl_prev_sibling_get(scope, args, mut rv) {
+    cb_nl_rel_fast(scope, &args, &mut rv, 3);
+});
 
-pub(crate) unsafe extern "C" fn cb_nl_parent_node_get(info: *const v8::FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+webidl_cb!(pub(crate) fn cb_nl_parent_node_get(scope, args, mut rv) {
     let this = args.this();
     if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) {
         if (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
@@ -394,14 +389,9 @@ pub(crate) unsafe extern "C" fn cb_nl_parent_node_get(info: *const v8::FunctionC
         }
     }
     nl_resolve_and_call_getter(scope, this, args.data(), &mut rv);
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_nl_child_nodes_get(info: *const v8::FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+webidl_cb!(pub(crate) fn cb_nl_child_nodes_get(scope, args, mut rv) {
     let this = args.this();
     if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) {
         if (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
@@ -416,14 +406,9 @@ pub(crate) unsafe extern "C" fn cb_nl_child_nodes_get(info: *const v8::FunctionC
         }
     }
     nl_resolve_and_call_getter(scope, this, args.data(), &mut rv);
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_nl_is_connected_get(info: *const v8::FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+webidl_cb!(pub(crate) fn cb_nl_is_connected_get(scope, args, mut rv) {
     let this = args.this();
     if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) {
         if (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0
@@ -449,14 +434,9 @@ pub(crate) unsafe extern "C" fn cb_nl_is_connected_get(info: *const v8::Function
         }
     }
     nl_resolve_and_call_getter(scope, this, args.data(), &mut rv);
-}
+});
 
-pub(crate) unsafe extern "C" fn cb_nl_text_content_get(info: *const v8::FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
+webidl_cb!(pub(crate) fn cb_nl_text_content_get(scope, args, mut rv) {
     let this = args.this();
     if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) {
         if (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 && nid >= 0 {
@@ -467,4 +447,4 @@ pub(crate) unsafe extern "C" fn cb_nl_text_content_get(info: *const v8::Function
         }
     }
     nl_resolve_and_call_getter(scope, this, args.data(), &mut rv);
-}
+});

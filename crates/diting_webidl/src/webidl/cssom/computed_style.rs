@@ -450,7 +450,11 @@ fn rendered_raw_prop(
         .map(|s| s.to_rust_string_lossy(scope))
 }
 
-webidl_cb!(pub(crate) fn cb_cs_lookup_fn(scope, args, mut rv) -> Option<()> {
+pub(crate) fn cs_lookup_impl(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: &v8::FunctionCallbackArguments<'_>,
+    rv: &mut v8::ReturnValue<'_, v8::Value>,
+) -> Option<()> {
     let ctx = as_arr(args.data())?;
     let arg0 = args.get(0);
     if !arg0.is_string() {
@@ -461,6 +465,11 @@ webidl_cb!(pub(crate) fn cb_cs_lookup_fn(scope, args, mut rv) -> Option<()> {
     let global = scope.get_current_context().global(scope);
     let val = lookup_prop(scope, global, ctx, &prop);
     rv.set(v8_str(scope, &val).into());
+    Some(())
+}
+
+webidl_cb!(pub(crate) fn cb_cs_lookup_fn(scope, args, mut rv) -> Option<()> {
+    cs_lookup_impl(scope, &args, &mut rv)?;
 });
 
 // `ctx` Array layout: [0: el, 1: target(style), 2: pseudoName_or_null, 3: snapshot, 4: lookup_fn]

@@ -9,7 +9,7 @@
 
 use super::matmath as mm;
 use super::matrix_conv::*;
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{FunctionCallbackInfo, Local};
 
 const IS_2D_SLOT: [usize; 6] = [0, 1, 4, 5, 12, 13];
 
@@ -58,11 +58,7 @@ const MEMBERS: [(&str, i32); 24] = [
     ("isIdentity", -2),
 ];
 
-unsafe extern "C" fn ctor(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+crate::webidl::core::v8_util::webidl_cb!(fn ctor(scope, args) {
     let mutable = args.data().int32_value(scope).unwrap_or(0) != 0;
     let name = if mutable {
         "DOMMatrix"
@@ -78,32 +74,23 @@ unsafe extern "C" fn ctor(info: *const FunctionCallbackInfo) {
         return;
     };
     write_state(scope, args.this(), &m, is2d);
-}
+});
 
-unsafe extern "C" fn get(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+crate::webidl::core::v8_util::webidl_cb!(fn get(scope, args, mut rv) {
     let mi = args.data().int32_value(scope).unwrap_or(0) as usize;
     let Some((m, is2d)) = read_state(scope, args.this()) else {
         illegal(scope);
         return;
     };
-    let mut rv = ReturnValue::from_function_callback_info(info);
     let (_, slot) = MEMBERS[mi];
     match slot {
         -1 => rv.set(v8::Boolean::new(scope, is2d).into()),
         -2 => rv.set(v8::Boolean::new(scope, mm::is_identity16(&m)).into()),
         i => rv.set(v8::Number::new(scope, m[i as usize]).into()),
     }
-}
+});
 
-unsafe extern "C" fn set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+crate::webidl::core::v8_util::webidl_cb!(fn set(scope, args) {
     let mi = args.data().int32_value(scope).unwrap_or(0) as usize;
     let Some((mut m, mut is2d)) = read_state(scope, args.this()) else {
         illegal(scope);
@@ -119,7 +106,7 @@ unsafe extern "C" fn set(info: *const FunctionCallbackInfo) {
         is2d = false;
     }
     write_state(scope, args.this(), &m, is2d);
-}
+});
 
 // ---- method machinery -----------------------------------------------------
 // Method ids on the RO prototype (install order = alphabetical per gen):
@@ -207,13 +194,17 @@ fn f64array<'s>(
     let bytes = if wide { 16 * 8 } else { 16 * 4 };
     let ab = v8::ArrayBuffer::new(scope, bytes);
     {
-        let data = ab.data()?;
-        unsafe {
-            for (i, v) in m.iter().enumerate() {
-                if wide {
-                    (data.as_ptr() as *mut f64).add(i).write(*v);
-                } else {
-                    (data.as_ptr() as *mut f32).add(i).write(*v as f32);
+        let store = ab.get_backing_store();
+        for (i, v) in m.iter().enumerate() {
+            if wide {
+                let raw = v.to_ne_bytes();
+                for (j, &b) in raw.iter().enumerate() {
+                    store[i * 8 + j].set(b);
+                }
+            } else {
+                let raw = (*v as f32).to_ne_bytes();
+                for (j, &b) in raw.iter().enumerate() {
+                    store[i * 4 + j].set(b);
                 }
             }
         }
@@ -303,11 +294,7 @@ fn matrix_to_json<'s>(
     obj.into()
 }
 
-unsafe extern "C" fn method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+crate::webidl::core::v8_util::webidl_cb!(fn method(scope, args, mut rv) {
     let data = args.data().int32_value(scope).unwrap_or(0);
     let mutable_leg = data >= 100;
     let mid = if mutable_leg {
@@ -349,7 +336,7 @@ unsafe extern "C" fn method(info: *const FunctionCallbackInfo) {
             let Some(o) = mint_matrix(scope, "DOMMatrix", &r, is2d && tz == 0.0) else {
                 return;
             };
-            rv_set(info, scope, o.into());
+            rv.set(o.into());
         }
         "scale" | "scaleNonUniform" => {
             let Some(sx) = arg_num(&args, 0, 1.0, scope, &ctx) else {
@@ -400,7 +387,7 @@ unsafe extern "C" fn method(info: *const FunctionCallbackInfo) {
             let Some(o) = mint_matrix(scope, "DOMMatrix", &r, r2d) else {
                 return;
             };
-            rv_set(info, scope, o.into());
+            rv.set(o.into());
         }
         "scale3d" => {
             let Some(s) = arg_num(&args, 0, 1.0, scope, &ctx) else {
@@ -421,14 +408,14 @@ unsafe extern "C" fn method(info: *const FunctionCallbackInfo) {
             let Some(o) = mint_matrix(scope, "DOMMatrix", &r, r2d) else {
                 return;
             };
-            rv_set(info, scope, o.into());
+            rv.set(o.into());
         }
         "rotate" => {
             if let Some((rm, r2d)) = rotate_impl(scope, &args, &ctx, &m, is2d) {
                 let Some(o) = mint_matrix(scope, "DOMMatrix", &rm, r2d) else {
                     return;
                 };
-                rv_set(info, scope, o.into());
+                rv.set(o.into());
             }
         }
         "rotateFromVector" => {
@@ -452,7 +439,7 @@ unsafe extern "C" fn method(info: *const FunctionCallbackInfo) {
             let Some(o) = mint_matrix(scope, "DOMMatrix", &out.0, out.1) else {
                 return;
             };
-            rv_set(info, scope, o.into());
+            rv.set(o.into());
         }
         "rotateAxisAngle" => {
             let Some(x) = arg_num(&args, 0, 0.0, scope, &ctx) else {
@@ -473,7 +460,7 @@ unsafe extern "C" fn method(info: *const FunctionCallbackInfo) {
             let Some(o) = mint_matrix(scope, "DOMMatrix", &out, r2d) else {
                 return;
             };
-            rv_set(info, scope, o.into());
+            rv.set(o.into());
         }
         "skewX" | "skewY" => {
             let Some(a) = arg_num(&args, 0, 0.0, scope, &ctx) else {
@@ -489,7 +476,7 @@ unsafe extern "C" fn method(info: *const FunctionCallbackInfo) {
             let Some(o) = mint_matrix(scope, "DOMMatrix", &out, is2d) else {
                 return;
             };
-            rv_set(info, scope, o.into());
+            rv.set(o.into());
         }
         "multiply" => {
             let Some(dict) = as_dict(scope, args.get(0), "DOMMatrixInit", &ctx) else {
@@ -502,7 +489,7 @@ unsafe extern "C" fn method(info: *const FunctionCallbackInfo) {
             let Some(o) = mint_matrix(scope, "DOMMatrix", &out, is2d && o2d) else {
                 return;
             };
-            rv_set(info, scope, o.into());
+            rv.set(o.into());
         }
         "flipX" => {
             let mut f = mm::id16();
@@ -511,7 +498,7 @@ unsafe extern "C" fn method(info: *const FunctionCallbackInfo) {
             let Some(o) = mint_matrix(scope, "DOMMatrix", &out, is2d) else {
                 return;
             };
-            rv_set(info, scope, o.into());
+            rv.set(o.into());
         }
         "flipY" => {
             let mut f = mm::id16();
@@ -520,21 +507,21 @@ unsafe extern "C" fn method(info: *const FunctionCallbackInfo) {
             let Some(o) = mint_matrix(scope, "DOMMatrix", &out, is2d) else {
                 return;
             };
-            rv_set(info, scope, o.into());
+            rv.set(o.into());
         }
         "inverse" => match mm::inverse16(&m) {
             Some(inv) => {
                 let Some(o) = mint_matrix(scope, "DOMMatrix", &inv, is2d) else {
                     return;
                 };
-                rv_set(info, scope, o.into());
+                rv.set(o.into());
             }
             None => {
                 let nan = [f64::NAN; 16];
                 let Some(o) = mint_matrix(scope, "DOMMatrix", &nan, false) else {
                     return;
                 };
-                rv_set(info, scope, o.into());
+                rv.set(o.into());
             }
         },
         "transformPoint" => {
@@ -554,23 +541,23 @@ unsafe extern "C" fn method(info: *const FunctionCallbackInfo) {
             let Some(o) = mint_point(scope, out) else {
                 return;
             };
-            rv_set(info, scope, o.into());
+            rv.set(o.into());
         }
         "toFloat32Array" => {
             let Some(v) = f64array(scope, &m, false) else {
                 return;
             };
-            rv_set(info, scope, v);
+            rv.set(v);
         }
         "toFloat64Array" => {
             let Some(v) = f64array(scope, &m, true) else {
                 return;
             };
-            rv_set(info, scope, v);
+            rv.set(v);
         }
         "toJSON" => {
             let v = matrix_to_json(scope, &m, is2d);
-            rv_set(info, scope, v);
+            rv.set(v);
         }
         "toString" => {
             let vals_2d = [m[0], m[1], m[4], m[5], m[12], m[13]];
@@ -596,7 +583,7 @@ unsafe extern "C" fn method(info: *const FunctionCallbackInfo) {
                 format!("matrix3d({})", parts.join(", "))
             };
             let v = v8::String::new(scope, &s).unwrap();
-            rv_set(info, scope, v.into());
+            rv.set(v.into());
         }
         // ---- mutating ops: mutate in place, return this ----
         "multiplySelf" | "preMultiplySelf" => {
@@ -612,7 +599,7 @@ unsafe extern "C" fn method(info: *const FunctionCallbackInfo) {
                 mm::mul(&om, &m)
             };
             write_state(scope, args.this(), &out, is2d && o2d);
-            rv_set(info, scope, args.this().into());
+            rv.set(args.this().into());
         }
         "translateSelf" => {
             let Some(tx) = arg_num(&args, 0, 0.0, scope, &ctx) else {
@@ -629,7 +616,7 @@ unsafe extern "C" fn method(info: *const FunctionCallbackInfo) {
                 mm::post_translate(&mut r, tx, ty, tz);
             }
             write_state(scope, args.this(), &r, is2d && tz == 0.0);
-            rv_set(info, scope, args.this().into());
+            rv.set(args.this().into());
         }
         "scaleSelf" => {
             let Some(sx) = arg_num(&args, 0, 1.0, scope, &ctx) else {
@@ -659,7 +646,7 @@ unsafe extern "C" fn method(info: *const FunctionCallbackInfo) {
             let mut r2d = is2d;
             do_scale(&mut r, &mut r2d, sx, syv, szv, oxv, oyv, ozv);
             write_state(scope, args.this(), &r, r2d);
-            rv_set(info, scope, args.this().into());
+            rv.set(args.this().into());
         }
         "scale3dSelf" => {
             let Some(s) = arg_num(&args, 0, 1.0, scope, &ctx) else {
@@ -678,12 +665,12 @@ unsafe extern "C" fn method(info: *const FunctionCallbackInfo) {
             let mut r2d = is2d;
             do_scale(&mut r, &mut r2d, s, s, s, ox, oy, oz);
             write_state(scope, args.this(), &r, r2d);
-            rv_set(info, scope, args.this().into());
+            rv.set(args.this().into());
         }
         "rotateSelf" => {
             if let Some((rm, r2d)) = rotate_impl(scope, &args, &ctx, &m, is2d) {
                 write_state(scope, args.this(), &rm, r2d);
-                rv_set(info, scope, args.this().into());
+                rv.set(args.this().into());
             }
         }
         "rotateFromVectorSelf" => {
@@ -704,7 +691,7 @@ unsafe extern "C" fn method(info: *const FunctionCallbackInfo) {
                 r = mm::mul(&r, &t);
             }
             write_state(scope, args.this(), &r, is2d);
-            rv_set(info, scope, args.this().into());
+            rv.set(args.this().into());
         }
         "rotateAxisAngleSelf" => {
             let Some(x) = arg_num(&args, 0, 0.0, scope, &ctx) else {
@@ -727,7 +714,7 @@ unsafe extern "C" fn method(info: *const FunctionCallbackInfo) {
                 is2d
             };
             write_state(scope, args.this(), &out, r2d);
-            rv_set(info, scope, args.this().into());
+            rv.set(args.this().into());
         }
         "skewXSelf" | "skewYSelf" => {
             let Some(a) = arg_num(&args, 0, 0.0, scope, &ctx) else {
@@ -741,14 +728,14 @@ unsafe extern "C" fn method(info: *const FunctionCallbackInfo) {
             }
             let out = mm::mul(&m, &t);
             write_state(scope, args.this(), &out, is2d);
-            rv_set(info, scope, args.this().into());
+            rv.set(args.this().into());
         }
         "invertSelf" => {
             match mm::inverse16(&m) {
                 Some(inv) => write_state(scope, args.this(), &inv, is2d),
                 None => write_state(scope, args.this(), &[f64::NAN; 16], false),
             }
-            rv_set(info, scope, args.this().into());
+            rv.set(args.this().into());
         }
         "setMatrixValue" => {
             if args.length() < 1 {
@@ -761,7 +748,7 @@ unsafe extern "C" fn method(info: *const FunctionCallbackInfo) {
             match mm::parse_transform_list(&s) {
                 Ok(p) => {
                     write_state(scope, args.this(), &p.m, p.is2d);
-                    rv_set(info, scope, args.this().into());
+                    rv.set(args.this().into());
                 }
                 Err(mm::ParseErr::Resolvable) => {
                     dom_fail(scope, "Values must be resolvable at parse time", &ctx)
@@ -773,13 +760,9 @@ unsafe extern "C" fn method(info: *const FunctionCallbackInfo) {
         }
         _ => illegal(scope),
     }
-}
+});
 
-unsafe extern "C" fn point_matrix_transform(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+crate::webidl::core::v8_util::webidl_cb!(fn point_matrix_transform(scope, args, mut rv) {
     let ctx = "Failed to execute 'matrixTransform' on 'DOMPointReadOnly'";
     let this = args.this();
     let branded = this.internal_field_count() == 5
@@ -816,19 +799,14 @@ unsafe extern "C" fn point_matrix_transform(info: *const FunctionCallbackInfo) {
     let Some(o) = mint_point(scope, out) else {
         return;
     };
-    rv_set(info, scope, o.into());
-}
-
-fn rv_set(info: &FunctionCallbackInfo, _scope: &mut v8::PinScope<'_, '_>, v: Local<v8::Value>) {
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    rv.set(v);
-}
+    rv.set(o.into());
+});
 
 /// rotate(): single-arg is a Z rotation that keeps is2D; with rotY/rotZ
 /// engaged (even explicit undefined -> NaN) it is the three-axis path.
 fn rotate_impl(
     scope: &mut v8::PinScope<'_, '_>,
-    args: &FunctionCallbackArguments,
+    args: &v8::FunctionCallbackArguments,
     ctx: &str,
     m: &mm::M16,
     is2d: bool,
@@ -868,11 +846,7 @@ fn read_matrix_init_opt(
     }
 }
 
-unsafe extern "C" fn stat(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+crate::webidl::core::v8_util::webidl_cb!(fn stat(scope, args, mut rv) {
     let data = args.data().int32_value(scope).unwrap_or(0);
     // encoding: mutable*10 + kind; kind 0=fromMatrix 1=fromFloat32 2=fromFloat64
     let mutable = data >= 10;
@@ -898,7 +872,7 @@ unsafe extern "C" fn stat(info: *const FunctionCallbackInfo) {
         let Some(o) = mint_matrix(scope, cls, &m, is2d) else {
             return;
         };
-        rv_set(info, scope, o.into());
+        rv.set(o.into());
         return;
     }
     // fromFloat32Array / fromFloat64Array: exact typed-array brand check.
@@ -949,7 +923,7 @@ unsafe extern "C" fn stat(info: *const FunctionCallbackInfo) {
         let Some(o) = mint_matrix(scope, cls, &m, true) else {
             return;
         };
-        rv_set(info, scope, o.into());
+        rv.set(o.into());
         return;
     }
     for (k, slot) in m.iter_mut().enumerate() {
@@ -962,8 +936,8 @@ unsafe extern "C" fn stat(info: *const FunctionCallbackInfo) {
     let Some(o) = mint_matrix(scope, cls, &m, false) else {
         return;
     };
-    rv_set(info, scope, o.into());
-}
+    rv.set(o.into());
+});
 
 /// Move prototype keys into Chrome's exact install order. V8 templates
 /// always place `constructor` after every template member; Chrome's IDL

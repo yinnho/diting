@@ -9,7 +9,7 @@ use crate::webidl::core::v8_util::{
     prop_u32, set_prop_i32, set_prop_str, webidl_cb,
 };
 use std::collections::HashSet;
-use v8::{self, FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::{self, Local};
 
 use super::css_rules_parse::{contains_bare_host, parse_array_index, replace_bare_host};
 use super::cssom_sheets::read_slot_obj;
@@ -873,12 +873,7 @@ webidl_cb!(pub(crate) fn cb_adopted_proxy_trap(scope, args, mut rv) -> Option<()
     }
 });
 
-pub(crate) unsafe extern "C" fn cb_adopted_set(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(pub(crate) fn cb_adopted_set(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(state) = read_slot_obj(scope, global, slot) else {
         return;
@@ -1016,7 +1011,7 @@ pub(crate) unsafe extern "C" fn cb_adopted_set(info: *const FunctionCallbackInfo
                         set_prop_str(scope, state, "lastText", &next_text);
                         crate::document::ext_sheet_put(scope, "\0adopted", &next_text);
                     }
-                    ReturnValue::from_function_callback_info(info).set(list);
+                    rv.set(list);
                     return;
                 }
             }
@@ -1040,12 +1035,12 @@ pub(crate) unsafe extern "C" fn cb_adopted_set(info: *const FunctionCallbackInfo
                         }
                     }
                 }
-                ReturnValue::from_function_callback_info(info).set(list);
+                rv.set(list);
                 return;
             }
         }
         adopted_sync_global(scope, global, state);
-        ReturnValue::from_function_callback_info(info).set(list);
+        rv.set(list);
         return;
     }
 
@@ -1062,14 +1057,14 @@ pub(crate) unsafe extern "C" fn cb_adopted_set(info: *const FunctionCallbackInfo
                 }
             }
             if all_known {
-                ReturnValue::from_function_callback_info(info).set(list);
+                rv.set(list);
                 return;
             }
         }
     }
     adopted_sync_global(scope, global, state);
-    ReturnValue::from_function_callback_info(info).set(list);
-}
+    rv.set(list);
+});
 
 fn adopted_sheet_is_active(
     scope: &mut v8::PinScope<'_, '_>,

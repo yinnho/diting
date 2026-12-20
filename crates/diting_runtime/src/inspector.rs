@@ -16,7 +16,7 @@ use v8::inspector::{
     Channel, ChannelImpl, StringBuffer, StringView, V8Inspector, V8InspectorClient,
     V8InspectorClientImpl, V8InspectorClientTrustLevel, V8InspectorSession,
 };
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{FunctionCallbackArguments, Local, PropertyAttribute, ReturnValue};
 
 /// A CDP protocol message destined for a V8 Inspector session while paused
 /// (or dispatched on the isolate thread).
@@ -141,6 +141,8 @@ impl InspectorInterruptHandle {
     }
 }
 
+// SAFETY: V8 invokes scheduled interrupt callbacks on the isolate thread with
+// the exact `Arc::into_raw` pointer passed to `request_interrupt`.
 unsafe extern "C" fn inspector_interrupt_cb(
     _isolate: v8::UnsafeRawIsolatePtr,
     data: *mut std::ffi::c_void,
@@ -148,6 +150,8 @@ unsafe extern "C" fn inspector_interrupt_cb(
     if data.is_null() {
         return;
     }
+    // SAFETY: `request_interrupt` passed `Arc::into_raw(Arc::clone(&self.shared))`,
+    // and V8 invokes each scheduled interrupt callback at most once.
     let shared = unsafe { Arc::from_raw(data as *const InspectorShared) };
     shared.drain_interrupt_queue();
 }
@@ -493,12 +497,11 @@ impl V8InspectorClientImpl for BridgeClient {
     }
 }
 
-unsafe extern "C" fn cb_inspector_schedule_pause(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
+fn cb_inspector_schedule_pause(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments<'_>,
+    mut rv: ReturnValue<'_, v8::Value>,
+) {
     let Some(shared) = scope.get_slot::<Arc<InspectorShared>>().cloned() else {
         rv.set_bool(false);
         return;
@@ -512,11 +515,11 @@ unsafe extern "C" fn cb_inspector_schedule_pause(info: *const FunctionCallbackIn
     rv.set_bool(shared.schedule_pause_on_session(group_id, &sid, &reason, &aux));
 }
 
-unsafe extern "C" fn cb_inspector_cancel_pause(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+fn cb_inspector_cancel_pause(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments<'_>,
+    _rv: ReturnValue<'_, v8::Value>,
+) {
     let Some(shared) = scope.get_slot::<Arc<InspectorShared>>().cloned() else {
         return;
     };
@@ -527,11 +530,11 @@ unsafe extern "C" fn cb_inspector_cancel_pause(info: *const FunctionCallbackInfo
     shared.cancel_pause_on_session(group_id, &sid);
 }
 
-unsafe extern "C" fn cb_inspector_emit(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
+fn cb_inspector_emit(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments<'_>,
+    _rv: ReturnValue<'_, v8::Value>,
+) {
     let Some(shared) = scope.get_slot::<Arc<InspectorShared>>().cloned() else {
         return;
     };
@@ -624,24 +627,22 @@ impl InspectorBridge {
             .context_created(local_ctx, context_group_id, name, aux);
 
         let global = local_ctx.global(scope);
-        for (fn_name, cb) in [
+        let fns: [(&str, Option<Local<v8::Function>>); 3] = [
             (
                 "__diting_inspector_schedule_pause",
-                cb_inspector_schedule_pause as unsafe extern "C" fn(*const FunctionCallbackInfo),
+                v8::Function::new(scope, cb_inspector_schedule_pause),
             ),
             (
                 "__diting_inspector_cancel_pause",
-                cb_inspector_cancel_pause as unsafe extern "C" fn(*const FunctionCallbackInfo),
+                v8::Function::new(scope, cb_inspector_cancel_pause),
             ),
             (
                 "__diting_inspector_emit",
-                cb_inspector_emit as unsafe extern "C" fn(*const FunctionCallbackInfo),
+                v8::Function::new(scope, cb_inspector_emit),
             ),
-        ] {
-            if let (Some(k), Some(f)) = (
-                v8::String::new(scope, fn_name),
-                v8::Function::new_raw(scope, cb),
-            ) {
+        ];
+        for (fn_name, func) in fns {
+            if let (Some(k), Some(f)) = (v8::String::new(scope, fn_name), func) {
                 let _ = global.define_own_property(
                     scope,
                     k.into(),

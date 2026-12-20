@@ -6,9 +6,7 @@ use crate::webidl::core::v8_util::{
     as_arr, as_map, as_obj, priv_set, prop_bool, prop_fn, prop_i32, prop_obj, prop_str_lossy,
     set_prop_bool, webidl_cb,
 };
-use v8::{
-    FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, PropertyAttribute, ReturnValue,
-};
+use v8::{FunctionCallbackArguments, Local, Name, PropertyAttribute, ReturnValue};
 
 use super::domcore_node::{
     foreign_doc_state, has_proto_fast, is_native_shadow_root, nid_val, wrap_node, FOREIGN_DOC_NONE,
@@ -1153,9 +1151,9 @@ webidl_cb!(fn cb_move_before_v2(scope, global, args) -> Option<()> {
     let _ = perform_atomic_move_before(scope, global, this, node, ref_opt);
 });
 
-unsafe extern "C" fn cb_el_webkit_matches(info: *const FunctionCallbackInfo) {
-    super::domcore_elem_query::el_matches_entry(info, "webkitMatchesSelector");
-}
+webidl_cb!(fn cb_el_webkit_matches(scope, args, mut rv) {
+    super::domcore_elem_query::el_matches_entry(scope, &args, &mut rv, "webkitMatchesSelector");
+});
 
 /// Late installer (called after `install_domcore` and `install_htmlelement_api`)
 /// installing spec-hardened `Document.prototype.adoptNode`, `moveBefore`,

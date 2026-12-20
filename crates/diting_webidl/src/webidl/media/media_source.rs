@@ -13,7 +13,7 @@ use crate::webidl::dom::dom_shims_core::install_hidden_val;
 use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot};
 use std::collections::HashMap;
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, PropertyAttribute, ReturnValue};
+use v8::{Local, PropertyAttribute};
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_can_play_type, cb_parse_media_type, cb_media_ranges, cb_time_ranges_bound, cb_sbl_ctor,
@@ -628,13 +628,7 @@ fn union_buffered_vec(
 // 0: static isTypeSupported, 1: addSourceBuffer, 2: removeSourceBuffer, 3: endOfStream,
 // 4: setLiveSeekableRange/clearLiveSeekableRange (noop), 5: _attachToElement,
 // 6: _unionBuffered, 7: _publishVideoDims, 8: _afterAppend
-unsafe extern "C" fn cb_ms_method(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    let mut rv = ReturnValue::<v8::Value>::from_function_callback_info(info);
-    v8::callback_scope!(unsafe scope, info);
-    let global = scope.get_current_context().global(scope);
+webidl_cb!(fn cb_ms_method(scope, global, args, mut rv) {
     let this = args.this();
     let op = args.data().int32_value(scope).unwrap_or(-1);
 
@@ -898,7 +892,7 @@ unsafe extern "C" fn cb_ms_method(info: *const FunctionCallbackInfo) {
         }
         _ => {}
     }
-}
+});
 
 use crate::webidl::core::v8_util::def_acc_prop;
 

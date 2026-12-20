@@ -202,6 +202,8 @@ pub fn release_to_os() {
         malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
     }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: `malloc_trim(0)` asks glibc to return free heap pages to the OS
+    // without touching any live Rust or C allocations.
     unsafe {
         libc::malloc_trim(0);
     }

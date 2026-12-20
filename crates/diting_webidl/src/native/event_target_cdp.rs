@@ -6,7 +6,7 @@
 //! 1500-line production file ceiling while preserving `external_refs()` slot
 //! indices identically.
 
-use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, ReturnValue};
+use v8::Local;
 
 use super::event_target::{
     current_incumbent, current_iso_world, flag, list, private, receiver, s, store, E_CAPTURE, E_CB,
@@ -167,12 +167,7 @@ pub(super) fn maybe_pause_event_listener<'a>(
     let _ = hook.call(scope, u.into(), &[target.into(), ty.into()]);
 }
 
-pub(super) unsafe extern "C" fn get_listeners(info: *const FunctionCallbackInfo) {
-    let info = unsafe { &*info };
-    let parts = info.get_parts();
-    let args = FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    v8::callback_scope!(unsafe scope, info);
-    let mut rv = ReturnValue::from_function_callback_info(info);
+crate::webidl::core::v8_util::webidl_cb!(pub(super) fn get_listeners(scope, args, mut rv) {
     let out = v8::Array::new(scope, 0);
     let Ok(target) = Local::<v8::Object>::try_from(args.get(0)) else {
         rv.set(out.into());
@@ -311,4 +306,4 @@ pub(super) unsafe extern "C" fn get_listeners(info: *const FunctionCallbackInfo)
         }
     }
     rv.set(out.into());
-}
+});
