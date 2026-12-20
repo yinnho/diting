@@ -66,54 +66,17 @@ pub(super) async fn binary_document_text(
     Some(text)
 }
 
-/// DOM+app probe for embedded documents (returns a JSON array of absolute
-/// URLs). Two families, both invisible to the navigation response:
+/// Embedded-document splicer for text/markdown fetches: probes two families
+/// invisible to the navigation response natively via V8 APIs:
 /// - HTML embeds: `<embed>/<object>/<iframe>` with a `.pdf` src or an
 ///   `application/pdf` type (PDFObject and friends put the URL in the DOM).
-/// - pdf.js viewers: no DOM trace at all — the document URL lives in the
-///   app's own options (`PDFViewerApplicationOptions.get("defaultUrl")`,
-///   the build default kept by virtually every deployment), the opened
-///   document's `PDFViewerApplication.url`/`_downloadUrl`, or the `?file=`
-///   query param. In our engine pdf.js initializes but never fetches its
-///   default document, so this config read is the only signal there is.
-const EMBEDDED_DOC_PROBE_JS: &str = r#"
-(function(){
-  var out = [], seen = {};
-  function add(u){
-    if (!u) return;
-    try { u = new URL(u, location.href).href } catch(e){ return }
-    u = u.split('#')[0];
-    if (u && !seen[u]) { seen[u] = 1; out.push(u); }
-  }
-  document.querySelectorAll('embed,object,iframe').forEach(function(el){
-    var u = (el.getAttribute('src') || el.getAttribute('data') || '').trim();
-    var t = (el.getAttribute('type') || '').toLowerCase();
-    if (!u || (!/\.pdf([?#]|$)/i.test(u) && t.indexOf('pdf') < 0)) return;
-    add(u);
-  });
-  try {
-    var q = new URLSearchParams(location.search).get('file');
-    if (q) add(q);
-  } catch(e){}
-  try {
-    var o = window.PDFViewerApplicationOptions;
-    var d = o && o.get && o.get('defaultUrl');
-    if (d) add(d);
-  } catch(e){}
-  try {
-    var a = window.PDFViewerApplication;
-    if (a) { if (a.url) add(a.url); if (a._downloadUrl) add(a._downloadUrl); }
-  } catch(e){}
-  return JSON.stringify(out);
-})()
-"#;
-
-/// Embedded-document splicer for text/markdown fetches: probe, dedupe,
-/// byte-fetch each candidate through [`binary_document_text`], join the
-/// survivors under labeled headers. Guarded by the request clock — a page
-/// that burned its budget on settle must not add 2× the fetch timeout on
-/// top. `None` when there is nothing to append (no hits, no extractable
-/// bytes, or over budget).
+/// - pdf.js viewers: `PDFViewerApplicationOptions.get("defaultUrl")`,
+///   `PDFViewerApplication.url`/`_downloadUrl`, or the `?file=` query param.
+///
+/// Dedupes candidates, byte-fetches each survivor through
+/// [`binary_document_text`], and joins them under labeled headers. Guarded by
+/// the request clock so a slow settle never doubles the fetch budget. Returns
+/// `None` when there is nothing to append.
 pub(super) async fn embedded_documents_text(
     req: &FetchRequest,
     page: &mut crate::page::Page,
@@ -127,9 +90,7 @@ pub(super) async fn embedded_documents_text(
     if started.elapsed().as_millis() as u64 >= EMBED_DOC_DEADLINE_MS {
         return None;
     }
-    let probe_val =
-        page.evaluate_with_timeout(EMBEDDED_DOC_PROBE_JS, std::time::Duration::from_secs(5));
-    let urls: Vec<String> = serde_json::from_str(probe_val.as_str()?).ok()?;
+    let urls = page.probe_embedded_document_urls(std::time::Duration::from_secs(5));
     let mut parts: Vec<String> = Vec::new();
     let mut attempts = 0usize;
     for url in urls {

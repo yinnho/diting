@@ -62,36 +62,10 @@ impl FetchWaitUntil {
 /// path detects the stub by phrase and re-navigates through the tunnel
 /// once. Phrase-matched (not just "short") so legitimately tiny pages
 /// (example.com) and still-empty SPA shells never pay the retry.
-const GEO_STUB_PROBE_JS: &str = r#"(function(){
-var root=document.body;if(!root)return false;
-var acc='',stack=[root];
-while(stack.length>0){
-  var n=stack.pop();if(!n)continue;
-  if(n.nodeType===3){
-    var d=n.data||'';
-    if(d){acc+=d;if(acc.trim().length>300)return false;}
-    continue;
-  }
-  if(n.nodeType!==1)continue;
-  var tag=(n.tagName||'').toLowerCase();
-  if(tag==='script'||tag==='style'||tag==='noscript'||tag==='template'||tag==='svg')continue;
-  if(n.hasAttribute('hidden')&&(n.getAttribute('hidden')||'').toLowerCase()!=='until-found')continue;
-  var cs=window.getComputedStyle?window.getComputedStyle(n):null;
-  if(cs&&(cs.display==='none'||cs.visibility==='hidden'||cs.visibility==='collapse'))continue;
-  var ch=n.childNodes;
-  for(var i=ch.length-1;i>=0;i--)stack.push(ch[i]);
-}
-var t=acc.trim().toLowerCase();
-if(!t||t.length>300)return false;
-var m=['not available','unavailable in your','unavailable in your country','blocked in your country','geo-restricted','geo restricted','access denied','403 forbidden','currently unavailable'];
-for(var j=0;j<m.length;j++){if(t.indexOf(m[j])>=0)return true;}
-return false;})()"#;
-
-/// True when the live page reads as a geo-block stub (see
-/// [`GEO_STUB_PROBE_JS`]). Server-rendered stubs are readable before any
-/// settle, so this costs one innerText walk on the committed document.
+/// True when the live page reads as a geo-block stub (walks `document.body`
+/// natively via V8 APIs with a 300-char early exit and phrase check).
 fn geo_block_stub(page: &mut crate::page::Page) -> bool {
-    page.evaluate(GEO_STUB_PROBE_JS).as_bool().unwrap_or(false)
+    page.is_geo_block_stub()
 }
 
 /// Same as fetch_url_text but injects search-session cookies before navigation.

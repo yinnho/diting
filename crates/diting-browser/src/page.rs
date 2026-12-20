@@ -194,6 +194,16 @@ impl Page {
         val.as_str().unwrap_or("").to_string()
     }
 
+    /// Detect whether the committed document body is a short geo-block stub natively.
+    pub fn is_geo_block_stub(&mut self) -> bool {
+        self.inner.is_geo_block_stub()
+    }
+
+    /// Collect candidate embedded PDF/document URLs natively via V8 APIs.
+    pub fn probe_embedded_document_urls(&mut self, timeout: Duration) -> Vec<String> {
+        self.inner.probe_embedded_document_urls(timeout)
+    }
+
     /// Export the live rendered DOM (flattened Shadow DOM + `<slot>` projection
     /// + optional loaded `<iframe>` subdocuments).
     pub fn export_rendered_dom(

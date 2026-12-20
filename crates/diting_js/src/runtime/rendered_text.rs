@@ -435,4 +435,216 @@ impl JsRuntime {
             ok
         })
     }
+
+    /// Detect whether the committed document body is a short geo-block stub
+    /// natively via V8 DOM/CSSOM APIs (replaces `GEO_STUB_PROBE_JS`).
+    pub fn is_geo_block_stub(&mut self) -> bool {
+        const MARKERS: &[&str] = &[
+            "not available",
+            "unavailable in your",
+            "unavailable in your country",
+            "blocked in your country",
+            "geo-restricted",
+            "geo restricted",
+            "access denied",
+            "403 forbidden",
+            "currently unavailable",
+        ];
+        self.recover_heap_limit();
+        self.runtime.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let global = tc.get_current_context().global(tc);
+            let Some(body) = get_obj(tc, global, "document").and_then(|d| get_obj(tc, d, "body"))
+            else {
+                return false;
+            };
+            let gcs = get_fn(tc, global, "getComputedStyle");
+            let mut acc = String::new();
+            let mut stack: Vec<Local<v8::Object>> = vec![body];
+            let mut steps = 0usize;
+            while let Some(n) = stack.pop() {
+                steps += 1;
+                if steps > 100_000 {
+                    break;
+                }
+                let nt = get_prop(tc, n, "nodeType")
+                    .and_then(|v| v.int32_value(tc))
+                    .unwrap_or(0);
+                if nt == 3 {
+                    if let Some(d) = get_str_opt(tc, n, "data") {
+                        if !d.is_empty() {
+                            acc.push_str(&d);
+                            if acc.trim().chars().count() > 300 {
+                                return false;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if nt != 1 {
+                    continue;
+                }
+                let tag = get_str_opt(tc, n, "tagName")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if matches!(
+                    tag.as_str(),
+                    "script" | "style" | "noscript" | "template" | "svg"
+                ) {
+                    continue;
+                }
+                if el_has_attr(tc, n, "hidden") {
+                    let hv = el_get_attr(tc, n, "hidden")
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if hv != "until-found" {
+                        continue;
+                    }
+                }
+                if let Some(f) = gcs {
+                    v8::tc_scope!(let ctc, tc);
+                    let cs = f
+                        .call(ctc, global.into(), &[n.into()])
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                    if ctc.has_caught() {
+                        ctc.reset();
+                    } else if let Some(cs) = cs {
+                        let disp = get_str_opt(ctc, cs, "display");
+                        let vis = get_str_opt(ctc, cs, "visibility");
+                        if disp.as_deref() == Some("none")
+                            || matches!(vis.as_deref(), Some("hidden" | "collapse"))
+                        {
+                            continue;
+                        }
+                    }
+                }
+                if let Some(ch) = get_obj(tc, n, "childNodes") {
+                    let len = get_prop(tc, ch, "length")
+                        .and_then(|v| v.uint32_value(tc))
+                        .unwrap_or(0);
+                    for i in (0..len).rev() {
+                        if let Some(c) = ch
+                            .get_index(tc, i)
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        {
+                            stack.push(c);
+                        }
+                    }
+                }
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+            let trimmed = acc.trim().to_ascii_lowercase();
+            if trimmed.is_empty() || trimmed.chars().count() > 300 {
+                return false;
+            }
+            MARKERS.iter().any(|m| trimmed.contains(m))
+        })
+    }
+
+    /// Collect candidate embedded PDF/document URLs from `<embed>`/`<object>`/
+    /// `<iframe>`, `?file=`, and pdf.js `PDFViewerApplication*` globals natively
+    /// via V8 APIs (replaces `EMBEDDED_DOC_PROBE_JS`).
+    pub fn probe_embedded_document_urls(&mut self, timeout: std::time::Duration) -> Vec<String> {
+        self.recover_heap_limit();
+        let token = self.arm_watchdog(timeout);
+        let urls = self.runtime.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let global = tc.get_current_context().global(tc);
+            let base_href = get_obj(tc, global, "location")
+                .and_then(|l| get_str_opt(tc, l, "href"))
+                .unwrap_or_default();
+            let base_url = url::Url::parse(&base_href).ok();
+            let mut out = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let mut add = |raw: &str| {
+                let s = raw.trim();
+                if s.is_empty() {
+                    return;
+                }
+                let resolved = match &base_url {
+                    Some(b) => b.join(s).ok(),
+                    None => url::Url::parse(s).ok(),
+                };
+                if let Some(mut u) = resolved {
+                    u.set_fragment(None);
+                    let href = u.to_string();
+                    if !href.is_empty() && seen.insert(href.clone()) {
+                        out.push(href);
+                    }
+                }
+            };
+            if let Some(doc) = get_obj(tc, global, "document") {
+                let sel = s_val(tc, "embed,object,iframe");
+                if let Some(list) = call_method(tc, doc, "querySelectorAll", &[sel.into()])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let len = get_prop(tc, list, "length")
+                        .and_then(|v| v.uint32_value(tc))
+                        .unwrap_or(0);
+                    for i in 0..len {
+                        let Some(el) = list
+                            .get_index(tc, i)
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        else {
+                            continue;
+                        };
+                        let u_raw = el_get_attr(tc, el, "src")
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| el_get_attr(tc, el, "data"))
+                            .unwrap_or_default();
+                        let u_trim = u_raw.trim();
+                        if u_trim.is_empty() {
+                            continue;
+                        }
+                        let ty = el_get_attr(tc, el, "type")
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                        let path_part = u_trim.split(['?', '#']).next().unwrap_or("");
+                        let looks_pdf = path_part.len() >= 4
+                            && path_part[path_part.len() - 4..].eq_ignore_ascii_case(".pdf");
+                        if looks_pdf || ty.contains("pdf") {
+                            add(u_trim);
+                        }
+                    }
+                }
+            }
+            if let Some(ref b) = base_url {
+                for (k, v) in b.query_pairs() {
+                    if k == "file" && !v.is_empty() {
+                        add(&v);
+                        break;
+                    }
+                }
+            }
+            if let Some(opts) = get_obj(tc, global, "PDFViewerApplicationOptions") {
+                v8::tc_scope!(let otc, tc);
+                let dk = s_val(otc, "defaultUrl");
+                if let Some(dv) = call_method(otc, opts, "get", &[dk.into()])
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(otc))
+                {
+                    add(&dv);
+                }
+                if otc.has_caught() {
+                    otc.reset();
+                }
+            }
+            if let Some(app) = get_obj(tc, global, "PDFViewerApplication") {
+                if let Some(u) = get_str_opt(tc, app, "url") {
+                    add(&u);
+                }
+                if let Some(u) = get_str_opt(tc, app, "_downloadUrl") {
+                    add(&u);
+                }
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+            out
+        });
+        self.disarm_watchdog(token);
+        urls
+    }
 }

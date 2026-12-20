@@ -112,6 +112,24 @@ impl Page {
         }
     }
 
+    /// Detect whether the committed page body is a short geo-block stub natively.
+    pub fn is_geo_block_stub(&mut self) -> bool {
+        self.materialize_deferred_realm();
+        match &mut self.js {
+            Some(js) => js.is_geo_block_stub(),
+            None => false,
+        }
+    }
+
+    /// Collect candidate embedded PDF/document URLs natively via V8 APIs.
+    pub fn probe_embedded_document_urls(&mut self, timeout: std::time::Duration) -> Vec<String> {
+        self.materialize_deferred_realm();
+        match &mut self.js {
+            Some(js) => js.probe_embedded_document_urls(timeout),
+            None => Vec::new(),
+        }
+    }
+
     /// Collect live post-settle media manifest URLs natively via V8 APIs.
     pub fn probe_media_urls(&mut self) -> Vec<String> {
         self.materialize_deferred_realm();
