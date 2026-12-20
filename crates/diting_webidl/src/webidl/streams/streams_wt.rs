@@ -1,4 +1,4 @@
-//! Phase D1k (split): Native `WritableStream`, `WritableStreamDefaultController`,
+//! Native `WritableStream`, `WritableStreamDefaultController`,
 //! `TransformStreamDefaultController`, and `TransformStream` installation.
 
 use crate::webidl::core::v8_helpers::rv_opt;

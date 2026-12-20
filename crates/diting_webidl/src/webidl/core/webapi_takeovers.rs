@@ -1,4 +1,4 @@
-//! Native Rust implementations of post-surface Web API takeovers (Phase D1a).
+//! Native Rust implementations of post-surface Web API takeovers.
 //!
 //! Retires 6 top-level JS files:
 //! - `range_lift.js` (`AbstractRange` / `NodeRange` property lift)

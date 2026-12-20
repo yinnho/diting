@@ -1,4 +1,4 @@
-//! Phase D1g: Console argument preview formatter and ImageData/OffscreenCanvas/ImageBitmap.
+//! Console argument preview formatter and ImageData/OffscreenCanvas/ImageBitmap.
 //!
 //! Replaces:
 //! - `console_format.js`

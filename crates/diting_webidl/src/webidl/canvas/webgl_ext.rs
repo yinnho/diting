@@ -1,4 +1,4 @@
-//! Native WebIDL WebGL extension state & handlers + `WebGLContextEvent` (Phase D1n-1).
+//! Native WebIDL WebGL extension state & handlers + `WebGLContextEvent`.
 //! Split partner of `webgl_d1n.rs` (replaces the extension half of `crates/diting_js/js/webgl.js`).
 
 use crate::webidl::core::convert::throw_type_error;

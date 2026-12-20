@@ -1,4 +1,4 @@
-//! Phase D1h: Screen/VisualViewport and CDP emulation knobs.
+//! Screen/VisualViewport and CDP emulation knobs.
 //!
 //! Replaces `screen_viewport.js` and `cdp_emulation.js`.
 

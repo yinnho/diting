@@ -1,4 +1,4 @@
-//! Phase D1g: WHATWG URL face and document URL/encoding helpers.
+//! WHATWG URL face and document URL/encoding helpers.
 //!
 //! Replaces:
 //! - `url_face.js`

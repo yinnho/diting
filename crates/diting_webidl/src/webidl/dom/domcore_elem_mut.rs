@@ -1,4 +1,4 @@
-//! Phase D2b: Native `Element` animation (`animate`, `getAnimations`) and
+//! Native `Element` animation (`animate`, `getAnimations`) and
 //! `ParentNode` / `ChildNode` mutators (`remove`, `append`, `prepend`,
 //! `replaceChildren`, `before`, `after`, `replaceWith`).
 //!

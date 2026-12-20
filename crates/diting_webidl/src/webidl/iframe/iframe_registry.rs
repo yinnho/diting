@@ -1,4 +1,4 @@
-//! Phase D1l: Native iframe browsing-context registry, frame events,
+//! Native iframe browsing-context registry, frame events,
 //! numeric `window[idx]` indexing, `srcdoc`/fetched frame script runner,
 //! and removal pruning.
 //!

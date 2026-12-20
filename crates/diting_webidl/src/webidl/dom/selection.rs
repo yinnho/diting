@@ -1,4 +1,4 @@
-//! Native WebIDL `Selection` and `getSelection` implementation (Phase D1n-1).
+//! Native WebIDL `Selection` and `getSelection` implementation.
 //! Replaces the Selection half of `crates/diting_js/js/range_selection.js`.
 
 use super::range::{

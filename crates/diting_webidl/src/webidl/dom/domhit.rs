@@ -1,4 +1,4 @@
-//! Phase D1j: DOM hit-testing candidate machinery (`__ditingPointArgs` and
+//! DOM hit-testing candidate machinery (`__ditingPointArgs` and
 //! `__ditingHitCandidates`), split out of `domhit_prep_d1j.rs`.
 
 use crate::webidl::core::v8_util::{

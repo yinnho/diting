@@ -1,4 +1,4 @@
-//! Native Rust implementations of 4 window/CSS/Location/UA JS files (Phase D1d):
+//! Native Rust implementations of 4 window/CSS/Location/UA JS files:
 //! - `css_static_face.js` (`CSS.supports`, `CSS.escape`, 64 `CSSUnitValue` factories)
 //! - `uadata.js` (`NavigatorUAData`)
 //! - `location_nav.js` (`__diting_locNavRaw`, `__diting_locNav`, `_locationObj` setters & `assign`/`replace`)

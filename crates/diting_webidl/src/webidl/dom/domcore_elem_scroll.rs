@@ -1,4 +1,4 @@
-//! Phase D2b split partner of `domcore_elem_box_d2.rs`:
+//! split partner of `domcore_elem_box.rs`:
 //! `scrollTop` / `scrollLeft` accessors, `scrollIntoView`, `scrollTo`, `scroll`,
 //! `scrollBy`, writing-mode/RTL logical-axis mapping, `scroll-margin`,
 //! `scroll-padding`, flat-tree traversal, and `scroll`/`scrollend` event dispatch.

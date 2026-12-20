@@ -123,3 +123,21 @@ pub(crate) fn priv_set_fn(
         priv_set(scope, target, priv_key, f.into());
     }
 }
+
+/// Exact ECMAScript `Math.round(x)` (half-towards-+Infinity, finite-safe).
+#[inline]
+pub(crate) fn js_round(x: f64) -> f64 {
+    if x.is_nan() || x == 0.0 {
+        return 0.0;
+    }
+    if !x.is_finite() {
+        return x;
+    }
+    let f = x.floor();
+    let r = if x - f >= 0.5 { f + 1.0 } else { f };
+    if r == 0.0 {
+        0.0
+    } else {
+        r
+    }
+}

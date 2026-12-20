@@ -1,4 +1,4 @@
-//! Phase D2b: Native `Node` tail methods (`getRootNode`, `normalize`, `isEqualNode`,
+//! Native `Node` tail methods (`getRootNode`, `normalize`, `isEqualNode`,
 //! `isSameNode`, `lookupNamespaceURI`, `lookupPrefix`, `isDefaultNamespace`),
 //! `CharacterData`, `Text`, `Comment`, `CDATASection`, `ProcessingInstruction`,
 //! and `_isValidPITarget`.

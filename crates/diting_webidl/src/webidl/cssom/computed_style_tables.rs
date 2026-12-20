@@ -1,4 +1,4 @@
-//! Phase D1q: Pure-Rust `.rodata` tables (480 Chrome 157 longhands, 148 CSS named colors,
+//! Pure-Rust `.rodata` tables (480 Chrome 157 longhands, 148 CSS named colors,
 //! initial values) and CSS color / keyword / shorthand normalizers for `getComputedStyle`.
 
 #[rustfmt::skip]

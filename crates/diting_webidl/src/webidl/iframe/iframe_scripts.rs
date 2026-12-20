@@ -1,6 +1,6 @@
 //! Iframe import maps, defer script ordering, `document.write` script splicing,
 //! `document.close()` script execution, and dynamic `<script>` execution inside
-//! `_IframeDocument` subdocuments (Phase D1l).
+//! `_IframeDocument` subdocuments.
 
 use v8::{self, Local};
 

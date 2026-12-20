@@ -1,5 +1,5 @@
 //! Pure-Rust ISO-BMFF (fMP4) demuxer walker and Chrome 145 media codec
-//! classifier for `media_source_d1n.rs` (Phase D1n-1).
+//! classifier for `media_source.rs`.
 
 use std::collections::HashMap;
 

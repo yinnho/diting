@@ -1,4 +1,4 @@
-//! Phase D1l: Native HTML Table DOM API family (`HTMLTableElement`,
+//! Native HTML Table DOM API family (`HTMLTableElement`,
 //! `HTMLTableRowElement`, `HTMLTableCellElement`, `HTMLTableSectionElement`,
 //! `HTMLTableColElement`, `HTMLTableCaptionElement`).
 //!

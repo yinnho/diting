@@ -1,4 +1,4 @@
-//! Phase D1k: Native `TextEncoder`, `TextDecoder`, `TextEncoderStream`, `TextDecoderStream`, `DecompressionStream`.
+//! Native `TextEncoder`, `TextDecoder`, `TextEncoderStream`, `TextDecoderStream`, `DecompressionStream`.
 //!
 //! Replaces: `text_codec.js`
 

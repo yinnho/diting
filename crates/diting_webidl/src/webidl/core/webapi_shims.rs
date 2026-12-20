@@ -1,4 +1,4 @@
-//! Native Rust implementations of 7 WebAPI / SVG / Speech / PI JS files (Phase D1c):
+//! Native Rust implementations of 7 WebAPI / SVG / Speech / PI JS files:
 //! - `cookie_gate.js` (`__cookieGate`)
 //! - `crypto_fallback.js` (`globalThis.crypto`: `getRandomValues`, `randomUUID`)
 //! - `selection_range.js` (dead fallback superseded by `range_selection.js`)

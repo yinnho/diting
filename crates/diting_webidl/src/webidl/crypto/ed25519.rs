@@ -1,4 +1,4 @@
-//! Phase D1j: WebCrypto SubtleCrypto Ed25519 / X25519 (OKP) and task-boundary sleep yield wrapper.
+//! WebCrypto SubtleCrypto Ed25519 / X25519 (OKP) and task-boundary sleep yield wrapper.
 //!
 //! Replaces: `ed25519.js`
 

@@ -1,4 +1,4 @@
-//! Phase D1l: Native Window & Document Named Property Access (#48 / #16):
+//! Native Window & Document Named Property Access (#48 / #16):
 //! WindowProperties gate Proxy (`__diting_namedHolder`), live multi-match
 //! `HTMLCollection` Proxy, `_namedBoot`, `_namedDelta`.
 //!

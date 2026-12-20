@@ -75,11 +75,7 @@ fn set_res_slot(
     }
 }
 
-pub(crate) fn set_str(scope: &mut v8::PinScope<'_, '_>, o: Local<v8::Object>, k: &str, v: &str) {
-    let ks = v8::String::new(scope, k).unwrap();
-    let vs: Local<v8::Value> = v8::String::new(scope, v).unwrap().into();
-    o.set(scope, ks.into(), vs);
-}
+pub(crate) use crate::webidl::core::v8_util::set_prop_str as set_str;
 
 pub(crate) fn get_str(scope: &mut v8::PinScope<'_, '_>, o: Local<v8::Object>, k: &str) -> String {
     let ks = v8::String::new(scope, k).unwrap();

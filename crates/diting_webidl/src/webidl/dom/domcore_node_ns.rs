@@ -1,4 +1,4 @@
-//! Phase D2b split: `Node.prototype.{isEqualNode, isSameNode, lookupNamespaceURI,
+//! split: `Node.prototype.{isEqualNode, isSameNode, lookupNamespaceURI,
 //! lookupPrefix, isDefaultNamespace}`, split out of `domcore_chardata_d2.rs`.
 
 use v8::Local;

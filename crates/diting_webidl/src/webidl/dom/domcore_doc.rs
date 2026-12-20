@@ -1,4 +1,4 @@
-//! Phase D2b: Native `Document` accessors, queries, node/event/range factories,
+//! Native `Document` accessors, queries, node/event/range factories,
 //! and `DOMImplementation`.
 
 use crate::webidl::core::v8_helpers::rv_opt;

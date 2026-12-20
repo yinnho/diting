@@ -1,4 +1,4 @@
-//! Phase D1i: Form control semantics and pre/post click activation machinery.
+//! Form control semantics and pre/post click activation machinery.
 //!
 //! Replaces:
 //! - `form_controls.js`

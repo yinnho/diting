@@ -1,4 +1,4 @@
-//! Native Rust implementation of `tail_members.js` Part 2 (Phase D1b):
+//! Native Rust implementation of `tail_members.js` Part 2:
 //! File/ImageData/Media/Performance/Geolocation, CSS/SVG/PutForwards,
 //! and the shared lazy per-instance vbag slot getter `cb_slot_lazy_get`.
 

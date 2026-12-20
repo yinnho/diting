@@ -1,4 +1,4 @@
-//! Phase D1g: DOMTokenList + REFERRER_POLICIES and wrapper lifetime machinery.
+//! DOMTokenList + REFERRER_POLICIES and wrapper lifetime machinery.
 //!
 //! Replaces:
 //! - `domtokenlist.js`

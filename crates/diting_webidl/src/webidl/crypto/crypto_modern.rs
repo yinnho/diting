@@ -4,7 +4,7 @@
 //! validation for modern algorithms).
 //!
 //! Kept in its own file via `#[path = "crypto_modern.rs"]` from
-//! `crypto_subtle_d1p.rs` so existing `crypto_*_d1p.rs` files stay well below
+//! `crypto_subtle.rs` so existing `crypto_*.rs` files stay well below
 //! the god-file cap without touching `webidl/mod.rs`.
 
 use v8::Local;

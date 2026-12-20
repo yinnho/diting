@@ -1,4 +1,4 @@
-//! Native Rust implementation of `tail_members.js` Part 4 (Phase D1b):
+//! Native Rust implementation of `tail_members.js` Part 4:
 //! `XSLTProcessor`, Chrome 157 `Iterator.prototype.{join, includes}`,
 //! `CSSPseudoElement` + `Element.prototype.pseudo`, and the unified
 //! `install_tail_members` entry point.

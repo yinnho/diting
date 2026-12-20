@@ -1,4 +1,4 @@
-//! Phase D2b: Native V8 bootstrap root (`install_bootstrap`), replacing `bootstrap.js`.
+//! Native V8 bootstrap root (`install_bootstrap`), replacing `bootstrap.js`.
 //!
 //! Establishes:
 //! - `_OPS` (captured `Deno.core.ops`), `_ditingMutationEpoch`, `_ditingEpochNow`,

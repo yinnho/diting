@@ -1,4 +1,4 @@
-//! Phase D1q: Native `SVGPointList`, `SVGPolygonElement`/`SVGPolylineElement`
+//! Native `SVGPointList`, `SVGPolygonElement`/`SVGPolylineElement`
 //! `.points` & `.animatedPoints`, and `SVGTransformList`.
 
 use crate::webidl::core::v8_helpers::{priv_set_fn, rv_opt};

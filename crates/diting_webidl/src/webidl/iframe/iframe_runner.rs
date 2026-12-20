@@ -1,4 +1,4 @@
-//! Phase D1l: Native `srcdoc` / fetched `<iframe>` subdocument script runner
+//! Native `srcdoc` / fetched `<iframe>` subdocument script runner
 //! (`_runSrcdocScripts`, `eval_in_frame`, `finish_srcdoc`), split out of
 //! `iframe_registry_d1l.rs`.
 

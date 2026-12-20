@@ -1,4 +1,4 @@
-//! Native WebIDL `HTMLSelectElement`/`HTMLOptionElement`/`HTMLLabelElement`/selection helpers (Phase D1n-2).
+//! Native WebIDL `HTMLSelectElement`/`HTMLOptionElement`/`HTMLLabelElement`/selection helpers.
 //! Split partner of `html_controls_d1n.rs`.
 
 use crate::webidl::core::convert::{throw_dom_exception, throw_type_error};

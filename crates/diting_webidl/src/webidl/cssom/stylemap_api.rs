@@ -14,11 +14,7 @@ use crate::webidl::finalize::finalize_core::{obj_helpers, ObjHelpers};
 use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn};
 use v8::{Local, Name, PropertyAttribute};
 
-fn set_str(scope: &mut v8::PinScope<'_, '_>, obj: Local<v8::Object>, k: &str, v: &str) {
-    let ks = v8::String::new(scope, k).unwrap();
-    let vs = v8::String::new(scope, v).unwrap();
-    obj.set(scope, ks.into(), vs.into());
-}
+use crate::webidl::core::v8_util::set_prop_str as set_str;
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_css_val_to_string, cb_ro_size, cb_ro_get, cb_ro_get_all, cb_ro_has, cb_ro_entries,
@@ -31,10 +27,10 @@ crate::webidl::core::v8_util::ext_refs!(=>
 //   [2] mp_proto (StylePropertyMap.prototype)
 //
 // Per-object private slots (v8::Private, zero JS WeakMap):
-//   "diting#css_val"  -> string on CSSStyleValue
-//   "diting#sm_data"  -> { el, map, computed } on StylePropertyMap*
-//   "diting#sm_attr"  -> cached StylePropertyMap on Element
-//   "diting#sm_comp"  -> cached StylePropertyMapReadOnly on Element
+//   "diting#css_val" -> string on CSSStyleValue
+//   "diting#sm_data" -> { el, map, computed } on StylePropertyMap*
+//   "diting#sm_attr" -> cached StylePropertyMap on Element
+//   "diting#sm_comp" -> cached StylePropertyMapReadOnly on Element
 
 use crate::webidl::core::v8_util::{
     as_fn, as_map, as_obj, ctx_obj, idx_str_lossy, istr, priv_get, priv_get_val_obj, priv_set,

@@ -1,4 +1,4 @@
-//! Phase D1e: DataTransfer and URLSearchParams.
+//! DataTransfer and URLSearchParams.
 //!
 //! Replaces:
 //! - `data_transfer.js`

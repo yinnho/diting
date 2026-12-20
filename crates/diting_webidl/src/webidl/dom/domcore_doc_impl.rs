@@ -1,4 +1,4 @@
-//! Phase D2b-2: `Document` leaf/event/range factories, `DOMImplementation` methods,
+//! `Document` leaf/event/range factories, `DOMImplementation` methods,
 //! and [`install_document`].
 //! Split partner of `domcore_doc_d2.rs`.
 

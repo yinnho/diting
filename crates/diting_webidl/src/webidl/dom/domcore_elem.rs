@@ -1,4 +1,4 @@
-//! Phase D2b: Native `Element` constructor, core attributes, HTML/text
+//! Native `Element` constructor, core attributes, HTML/text
 //! serialization (`innerHTML`/`outerHTML`/`innerText`), children/sibling walkers,
 //! `classList`/`style`, and attribute operations (`*Attribute*`, `toggleAttribute`).
 

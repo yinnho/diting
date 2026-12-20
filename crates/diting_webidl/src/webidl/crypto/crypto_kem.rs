@@ -1,4 +1,4 @@
-//! Phase D1p (split): Chrome 157 ML-KEM (`encapsulateBits` / `encapsulateKey` /
+//! Chrome 157 ML-KEM (`encapsulateBits` / `encapsulateKey` /
 //! `decapsulateBits` / `decapsulateKey`) and `SubtleCrypto.prototype.getPublicKey`.
 
 use v8::Local;

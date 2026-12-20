@@ -1,4 +1,4 @@
-//! Phase D1k: Document 24 missing Chrome 157 members, PermissionsPolicy/FeaturePolicy, and body setter.
+//! Document 24 missing Chrome 157 members, PermissionsPolicy/FeaturePolicy, and body setter.
 //!
 //! Replaces: `document_gaps.js`
 

@@ -1,4 +1,4 @@
-//! Core helpers, Rust CE state bridge, and upgrade/disconnect walks for `custom_elements_d1n` (Phase D1n-1).
+//! Core helpers, Rust CE state bridge, and upgrade/disconnect walks for `custom_elements`.
 
 use crate::webidl::core::convert::throw_type_error;
 pub(crate) use crate::webidl::core::v8_util::{pack_data, unpack_op, unpack_slot};

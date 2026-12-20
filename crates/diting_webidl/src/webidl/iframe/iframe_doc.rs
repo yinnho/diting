@@ -1,4 +1,4 @@
-//! Native WebIDL `_IframeDocument` implementation (Phase D1n-2).
+//! Native WebIDL `_IframeDocument` implementation.
 //! Split partner of `iframe_nav_d1n.rs` and `iframe_win_d1n.rs`.
 
 use super::iframe_nav::cb_frame_window_face;

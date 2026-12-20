@@ -1,4 +1,4 @@
-//! Phase D1i: Data-driven native bindings for blank canvas readout face,
+//! Data-driven native bindings for blank canvas readout face,
 //! WebGL extension objects, and SVG filter animated reflectors.
 //!
 //! Replaces:

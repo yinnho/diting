@@ -1,4 +1,4 @@
-//! Phase D1k (split): Native `CountQueuingStrategy`, `ByteLengthQueuingStrategy`,
+//! Native `CountQueuingStrategy`, `ByteLengthQueuingStrategy`,
 //! and shared WHATWG Streams QueuingStrategy validation helpers.
 
 use crate::webidl::core::v8_helpers::rv_opt;

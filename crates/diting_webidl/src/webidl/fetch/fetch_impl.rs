@@ -1,4 +1,4 @@
-//! Phase D1l: Native `globalThis.fetch` + `__ditingFetchShim` + `_initiatorHint`
+//! Native `globalThis.fetch` + `__ditingFetchShim` + `_initiatorHint`
 //! (sync URL parse gate, AbortSignal pre-check & race, data:/blob: local task
 //! hop, FormData/URLSearchParams/Blob/TypedArray body encoding, `#226`/`#240`
 //! settlement chain over `op_fetch_url`).

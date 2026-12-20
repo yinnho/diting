@@ -1,4 +1,4 @@
-//! Static Chrome WebGL1/WebGL2 constant, method, and extension tables (Phase D1n-1).
+//! Static Chrome WebGL1/WebGL2 constant, method, and extension tables.
 //!
 //! Extracted verbatim from the retired `crates/diting_js/js/webgl.js`.
 

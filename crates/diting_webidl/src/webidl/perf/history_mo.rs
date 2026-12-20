@@ -1,4 +1,4 @@
-//! Phase D1i: Functional History API and MutationObserver face.
+//! Functional History API and MutationObserver face.
 //!
 //! Replaces:
 //! - `history_api.js`

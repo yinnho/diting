@@ -1,4 +1,4 @@
-//! Native WebIDL `css_rules` implementation (Phase D1m-2).
+//! Native WebIDL `css_rules` implementation.
 //! Replaces `crates/diting_js/js/css_rules.js`.
 //!
 //! Covers:

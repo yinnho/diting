@@ -1,4 +1,4 @@
-//! Native WebIDL `BaseAudioContext` and `AnalyserNode` factory callbacks (Phase D1n-2).
+//! Native WebIDL `BaseAudioContext` and `AnalyserNode` factory callbacks.
 //! `AudioContext`, `OfflineAudioContext`, and Web Audio context installation live
 //! in `audio_ctx_live_d1n.rs`. Split partner of `audio_nodes_d1n.rs` and `audio_speech_d1n.rs`.
 

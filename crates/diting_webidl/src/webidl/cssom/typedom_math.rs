@@ -1,4 +1,4 @@
-//! Phase D1m-1: Native CSS Typed-OM arithmetic (`CSSNumericValue` add/sub/mul/
+//! Native CSS Typed-OM arithmetic (`CSSNumericValue` add/sub/mul/
 //! div/min/max/equals/to/toSum/type, `CSSNumericValue.parse`,
 //! `CSSStyleValue.parse`, `CSSMath*` accessors, `CSSNumericArray`, and
 //! `CSSStyleValue.prototype.toString`).

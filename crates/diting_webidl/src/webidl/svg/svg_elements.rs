@@ -1,4 +1,4 @@
-//! Phase D1q: Native SVG element faces (21 interfaces: `SVGMarkerElement`,
+//! Native SVG element faces (21 interfaces: `SVGMarkerElement`,
 //! `SVGAnimationElement`, `SVGTextContentElement`, `SVGFEDropShadowElement`,
 //! `SVGPatternElement`, `SVGElement`, `SVGGraphicsElement`, `SVGGradientElement`,
 //! `SVGAElement`, geometry & gradient & image/use/textPositioning faces) and

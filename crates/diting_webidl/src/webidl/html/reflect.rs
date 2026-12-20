@@ -13,7 +13,6 @@ use crate::webidl::finalize::finalize_core::{obj_helpers, ObjHelpers};
 use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn};
 use v8::{Local, Name, PropertyAttribute};
 
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub enum ReflectKind {
     String,

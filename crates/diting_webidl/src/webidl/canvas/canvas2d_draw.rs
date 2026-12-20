@@ -1,4 +1,4 @@
-//! Phase D1o: Native `CanvasRenderingContext2D` drawing, CSS color parser,
+//! Native `CanvasRenderingContext2D` drawing, CSS color parser,
 //! 2D affine transforms, Path2D forwarding, scanline rasterizer, clip masks,
 //! ImageData transfer, and `save`/`restore`.
 

@@ -1,4 +1,4 @@
-//! Phase D1f: ElementInternals (incl. 52-member ARIAMixin) and media late patches.
+//! ElementInternals (incl. 52-member ARIAMixin) and media late patches.
 //!
 //! Replaces:
 //! - `element_internals.js`

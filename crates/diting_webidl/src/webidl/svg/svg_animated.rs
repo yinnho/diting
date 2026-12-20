@@ -1,4 +1,4 @@
-//! Phase D1q: Native `SVGAnimated*` interfaces (10 types).
+//! Native `SVGAnimated*` interfaces (10 types).
 //! `SVGSVGElement` root prototype face lives in `svg_root_elem_d1q.rs`.
 
 use crate::webidl::core::v8_helpers::priv_set_fn;

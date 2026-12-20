@@ -1,4 +1,4 @@
-//! Phase D1p: Native IndexedDB state, error faces, key validation/comparison/encoding,
+//! Native IndexedDB state, error faces, key validation/comparison/encoding,
 //! key paths, and live `DOMStringList` Proxy.
 
 use crate::webidl::core::v8_helpers::rv_opt;

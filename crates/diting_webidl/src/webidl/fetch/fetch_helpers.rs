@@ -1,4 +1,4 @@
-//! Phase D1j: Fetch byte codecs, WHATWG data: URL parser, AbortSignal race, and timing helpers.
+//! Fetch byte codecs, WHATWG data: URL parser, AbortSignal race, and timing helpers.
 //!
 //! Replaces: `fetch_helpers.js`
 

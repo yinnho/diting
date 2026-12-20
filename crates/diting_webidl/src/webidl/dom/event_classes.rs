@@ -1,4 +1,4 @@
-//! Phase D1k: Native Event subclass ladder (`UIEvent`, `MouseEvent`, `KeyboardEvent`, `FocusEvent`,
+//! Native Event subclass ladder (`UIEvent`, `MouseEvent`, `KeyboardEvent`, `FocusEvent`,
 //! `InputEvent`, `ErrorEvent`, `WheelEvent`, `CompositionEvent`, `PopStateEvent`, `HashChangeEvent`,
 //! `MessageEvent`, `CloseEvent`, `ClipboardEvent`, `SubmitEvent`, `ToggleEvent`, `PromiseRejectionEvent`)
 //! plus private-slot event accessors and Deno unhandled-rejection routing.

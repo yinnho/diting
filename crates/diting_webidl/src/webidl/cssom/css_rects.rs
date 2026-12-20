@@ -1,4 +1,4 @@
-//! Phase D1f: CSS.registerProperty and Element/Range client rects.
+//! CSS.registerProperty and Element/Range client rects.
 //!
 //! Replaces:
 //! - `css_register.js`

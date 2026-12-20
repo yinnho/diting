@@ -1,4 +1,4 @@
-//! Phase D1n-3b: Native RTC satellite interfaces and `Symbol.toStringTag` branding
+//! Native RTC satellite interfaces and `Symbol.toStringTag` branding
 //! (`webrtc.js` part 3), plus top-level `install_webrtc`.
 
 use super::audio_nodes::def_acc_on;

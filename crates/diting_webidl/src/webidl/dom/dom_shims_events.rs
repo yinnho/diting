@@ -1,4 +1,4 @@
-//! Native Rust implementations of 4 DOM/event JS files (Phase D1d):
+//! Native Rust implementations of 4 DOM/event JS files:
 //! - `event_facade.js` (`_eventState`, `__diting_markTrusted`, `window.{add,remove}EventListener`/`dispatchEvent`)
 //! - `nodelist.js` (`NodeList`, `_nodeList`, `__diting_mkNodeList`)
 //! - `domattr.js` (`Attr`, `__diting_mkAttr`)

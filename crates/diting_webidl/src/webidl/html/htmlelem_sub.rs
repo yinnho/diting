@@ -1,4 +1,4 @@
-//! Phase D2a: `HTMLTemplateElement`, `HTMLSlotElement`, text-reflecting
+//! `HTMLTemplateElement`, `HTMLSlotElement`, text-reflecting
 //! properties, and `install_htmlelem_core` subclass wiring, split out of
 //! `htmlelem_core_d2.rs`.
 

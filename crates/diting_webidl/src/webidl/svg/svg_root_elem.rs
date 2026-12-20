@@ -1,4 +1,4 @@
-//! Phase D1q (part 2): Native `SVGSVGElement` root prototype face (34 members,
+//! Native `SVGSVGElement` root prototype face (34 members,
 //! 3 zoom constants, and enclosure/intersection hit-testing).
 //!
 //! Split out of `svg_animated_d1q.rs` to keep both modules well below the

@@ -1,4 +1,4 @@
-//! Phase D2b tree mutators and queries for `Node` (`appendChild`,
+//! tree mutators and queries for `Node` (`appendChild`,
 //! `removeChild`, `replaceChild`, `insertBefore`, `contains`, `hasChildNodes`,
 //! `cloneNode`, `compareDocumentPosition`).
 //!

@@ -1,4 +1,4 @@
-//! Native WebIDL `AudioParam`, `AudioListener`, `AudioNode`, and `AudioBuffer` (Phase D1n-2).
+//! Native WebIDL `AudioParam`, `AudioListener`, `AudioNode`, and `AudioBuffer`.
 //! Split partner of `audio_ctx_d1n.rs` and `audio_speech_d1n.rs`.
 
 use crate::webidl::core::v8_helpers::rv_opt;

@@ -1,4 +1,4 @@
-//! Phase D2a: Native `HTMLElement`, `_htmlInterface` (`__diting_htmlInterface`),
+//! Native `HTMLElement`, `_htmlInterface` (`__diting_htmlInterface`),
 //! core `HTML*Element` subclass minting, legacy reflected attributes, `HTMLAnchorElement`
 //! URL decomposition, `HTMLTemplateElement.content`, `HTMLSlotElement`, and `HTMLDialogElement`.
 //!

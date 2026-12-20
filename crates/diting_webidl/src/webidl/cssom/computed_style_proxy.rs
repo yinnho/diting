@@ -1,4 +1,4 @@
-//! Phase D1q: `v8::Proxy`-backed `CSSStyleDeclaration` surface and
+//! `v8::Proxy`-backed `CSSStyleDeclaration` surface and
 //! `Window.getComputedStyle` entry point.
 //!
 //! Split out of `computed_style_d1q.rs` so the computed-property lookup table

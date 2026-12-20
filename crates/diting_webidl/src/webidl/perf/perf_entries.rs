@@ -1,4 +1,4 @@
-//! Phase D1n-3a: Native PerformanceEntry hierarchy, EventCounts, and PerformanceObserver
+//! Native PerformanceEntry hierarchy, EventCounts, and PerformanceObserver
 //! (`performance.js` part 1).
 //!
 //! All per-instance state is stored in `v8::Private` slots so instances have

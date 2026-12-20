@@ -1,4 +1,4 @@
-//! Native WebIDL HTML Form Controls DOM API family (Phase D1n-2).
+//! Native WebIDL HTML Form Controls DOM API family.
 //! Replaces `crates/diting_js/js/html_controls.js` (together with `html_controls_sel_d1n.rs`).
 
 pub(crate) use super::html_controls_label::compute_ctrl_labels;

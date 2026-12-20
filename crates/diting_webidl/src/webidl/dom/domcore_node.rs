@@ -1,4 +1,4 @@
-//! Phase D2b: Native `Node` core accessors, tree mutators (`appendChild`,
+//! Native `Node` core accessors, tree mutators (`appendChild`,
 //! `removeChild`, `replaceChild`, `insertBefore`, `contains`, `hasChildNodes`,
 //! `cloneNode`, `compareDocumentPosition`), and `_nativeShadowRoots` WeakSet.
 

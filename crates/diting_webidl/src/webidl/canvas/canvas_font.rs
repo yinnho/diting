@@ -1,4 +1,4 @@
-//! Phase D1m-1: Native Canvas 2D `font` shorthand parser (`_ditingParseFont`)
+//! Native Canvas 2D `font` shorthand parser (`_ditingParseFont`)
 //! and per-context private slot `PRIV_C2D_FONT` (Chrome 145/157 k117a–k semantics).
 //!
 //! Replaces: `canvas_font.js`

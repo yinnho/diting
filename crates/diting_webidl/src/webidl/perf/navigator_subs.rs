@@ -1,4 +1,4 @@
-//! Sub-object methods and async callbacks for `navigator_persona_d1m.rs` (Phase D1m-2).
+//! Sub-object methods and async callbacks for `navigator_persona.rs`.
 
 use super::navigator_persona::mk_fn;
 use crate::webidl::core::convert::throw_type_error;

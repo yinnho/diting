@@ -1,4 +1,4 @@
-//! Phase D1l: Native Chrome 157 sync & streaming HTML insertion (`setHTML`,
+//! Native Chrome 157 sync & streaming HTML insertion (`setHTML`,
 //! `appendHTML`, `prependHTML`, `beforeHTML`, `afterHTML`, `replaceWithHTML`,
 //! `*Unsafe`, `stream*HTML*`, `Document.parseHTML`) + `TrustedTypePolicy`
 //! `createHTML`/`createScript`/`createScriptURL`.

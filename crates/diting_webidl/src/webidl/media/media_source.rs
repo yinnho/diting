@@ -1,4 +1,4 @@
-//! Native WebIDL `canPlayType`, `MediaSource`, `SourceBuffer`, and `TimeRanges` (Phase D1n-1).
+//! Native WebIDL `canPlayType`, `MediaSource`, `SourceBuffer`, and `TimeRanges`.
 //! Replaces `crates/diting_js/js/media_source.js` (backed by pure-Rust `mp4_scan_d1n.rs`).
 
 use super::mp4_scan::{

@@ -1,4 +1,4 @@
-//! Native WebIDL timer APIs (`setTimeout`/`setInterval`/`rAF`), stall predicates, and recover hooks (Phase D1n-2).
+//! Native WebIDL timer APIs (`setTimeout`/`setInterval`/`rAF`), stall predicates, and recover hooks.
 //! Replaces `crates/diting_js/js/timer_belt.js` (together with `timer_wheel_d1n.rs`).
 
 use super::timer_wheel::{

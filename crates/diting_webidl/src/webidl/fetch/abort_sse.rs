@@ -1,4 +1,4 @@
-//! Phase D1f: AbortSignal / AbortController and EventSource (SSE).
+//! AbortSignal / AbortController and EventSource (SSE).
 //!
 //! Replaces:
 //! - `abort_signals.js`

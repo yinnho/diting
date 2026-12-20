@@ -1,4 +1,4 @@
-//! Phase D1h: `structuredClone` helpers split out of `clone_worker_d1h.rs`.
+//! `structuredClone` helpers split out of `clone_worker.rs`.
 
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{

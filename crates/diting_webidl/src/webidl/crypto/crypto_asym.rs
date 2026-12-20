@@ -1,4 +1,4 @@
-//! Phase D1p: Native EC / RSA / ML-KEM key material, import & keygen, `CryptoKey` constructor,
+//! Native EC / RSA / ML-KEM key material, import & keygen, `CryptoKey` constructor,
 //! `__diting_subtle_hooks` (for `ed25519_d1j`), and structuredClone `CryptoKey` hook.
 
 use crate::webidl::core::v8_helpers::rv_opt;

@@ -1,4 +1,4 @@
-//! Phase D2a split partner: `Image` & `Audio` constructors/state loaders
+//! Split partner: `Image` & `Audio` constructors/state loaders
 //! (`__diting_imgState`, `__diting_attachImgState`) and body-window reflecting
 //! `on*` event handlers (`_BODY_WINDOW_EVENT_SET`, `_bodyWindowInline`,
 //! `__diting_installWindowOnHandlers`).

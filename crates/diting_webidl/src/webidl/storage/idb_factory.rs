@@ -1,4 +1,4 @@
-//! Phase D1p: Native `IDBFactory`, `globalThis.indexedDB`, and `install_indexeddb`.
+//! Native `IDBFactory`, `globalThis.indexedDB`, and `install_indexeddb`.
 
 use crate::webidl::core::v8_util::{
     as_arr, as_map, as_obj, as_str, idx_bool, idx_f64, idx_map, idx_obj, priv_get_obj, prop_arr,

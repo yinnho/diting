@@ -1,4 +1,4 @@
-//! Native Rust implementation of `tail_members.js` statics & transports (Phase D1b):
+//! Native Rust implementation of `tail_members.js` statics & transports:
 //! `HTMLScriptElement.supports`, `BluetoothUUID`, `IdentityProvider`, `MediaSource`,
 //! `RestrictionTarget`, WebRTC/WebTransport/GPU/ViewTransition/XHR, `AudioPlaybackStats`,
 //! plus shared branded constant & private-slot getter callbacks.

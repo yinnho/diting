@@ -1,4 +1,4 @@
-//! Phase D1p: Native `SubtleCrypto` `generateKey`, `sign`, `verify`, `encrypt`, and `decrypt`.
+//! Native `SubtleCrypto` `generateKey`, `sign`, `verify`, `encrypt`, and `decrypt`.
 
 use v8::Local;
 

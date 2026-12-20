@@ -1,4 +1,4 @@
-//! Phase D1n-3a: Native `XMLHttpRequestEventTarget`, `XMLHttpRequest`, and
+//! Native `XMLHttpRequestEventTarget`, `XMLHttpRequest`, and
 //! `__ditingSignerGateHold` (`xhr.js`).
 //!
 //! All internal XHR fields (`method`, `url`, `async`, `headers`, `responseHeaders`,

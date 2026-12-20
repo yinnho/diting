@@ -1,4 +1,4 @@
-//! Unified live `WindowProxy` for `<iframe>` elements (Phase D1n-2).
+//! Unified live `WindowProxy` for `<iframe>` elements.
 //!
 //! Preserves `WindowProxy` object identity across same-origin, `srcdoc`,
 //! cross-origin, and sandboxed navigations while dynamically enforcing

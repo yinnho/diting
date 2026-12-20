@@ -1,5 +1,5 @@
 //! Pure-Rust CSSOM scanner, normalizers, and `@counter-style` grammar validator
-//! for `css_rules_d1m.rs` (Phase D1m-2).
+//! for `css_rules.rs`.
 
 #[derive(Debug, Clone)]
 pub(crate) struct CssItem {

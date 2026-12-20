@@ -1,4 +1,4 @@
-//! Phase D2b split: atomic `moveBefore` helpers, fragment/pre-insertion validation,
+//! split: atomic `moveBefore` helpers, fragment/pre-insertion validation,
 //! WebIDL `Node` argument checking, `Document.prototype.adoptNode` spec wrapper,
 //! and `Element.prototype.webkitMatchesSelector` override.
 

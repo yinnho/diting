@@ -1,4 +1,4 @@
-//! Native WebIDL `Range` and `StaticRange` implementation (Phase D1n-1).
+//! Native WebIDL `Range` and `StaticRange` implementation.
 //! Replaces the Range/StaticRange half of `crates/diting_js/js/range_selection.js`.
 
 use super::range_ops::cb_range_method;

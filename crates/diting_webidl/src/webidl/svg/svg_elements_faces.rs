@@ -1,4 +1,4 @@
-//! Phase D1q-2: Prototype installer for the 21 SVG element faces and top-level
+//! Prototype installer for the 21 SVG element faces and top-level
 //! [`install_svg_root`].
 //! Split partner of `svg_elements_d1q.rs`.
 

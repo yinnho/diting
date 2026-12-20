@@ -1,4 +1,4 @@
-//! Phase D1e: DOM query, keyboard interaction handlers, UA helpers, and Blob URLs.
+//! DOM query, keyboard interaction handlers, UA helpers, and Blob URLs.
 //!
 //! Replaces:
 //! - `dom_query.js`

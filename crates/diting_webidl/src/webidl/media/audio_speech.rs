@@ -1,5 +1,5 @@
 //! Native WebIDL `OfflineAudioCompletionEvent`, `BiquadFilterNode`, `IIRFilterNode`,
-//! and `speechSynthesis` (78 macOS+Google voices + utterance queue) (Phase D1n-2).
+//! and `speechSynthesis` (78 macOS+Google voices + utterance queue).
 //! Replaces the second half of `crates/diting_js/js/audio.js` (together with `audio_ctx_d1n.rs`).
 
 use super::audio_ctx::install_audio_contexts;

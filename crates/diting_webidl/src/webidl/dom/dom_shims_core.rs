@@ -1,4 +1,4 @@
-//! Native Rust implementations of 10 DOM/form/input helper JS files (Phase D1c):
+//! Native Rust implementations of 10 DOM/form/input helper JS files:
 //! - `dom_op_tables.js` (`_DOM_MUTATION_COMMANDS`, `_domStrA1`, `_domNumA2`)
 //! - `shallow_clone.js` (`_shallowCloneNode`)
 //! - `mirror_select.js` (`_mirrorSelectLabel`)

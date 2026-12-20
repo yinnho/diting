@@ -1,4 +1,4 @@
-//! Phase D1n-3a: Native CSS animation lifecycle engine (`animation_lifecycle.js` part 1).
+//! Native CSS animation lifecycle engine (`animation_lifecycle.js` part 1).
 //!
 //! Owns the timer-armed CSS animation lifecycle (`animationstart`/`animationiteration`/
 //! `animationend`/`animationcancel`), per-epoch budget, stylesheet candidate selector

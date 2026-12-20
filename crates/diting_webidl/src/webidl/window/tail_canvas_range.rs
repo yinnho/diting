@@ -1,4 +1,4 @@
-//! Native Rust implementation of `tail_members.js` canvas & range faces (Phase D1b):
+//! Native Rust implementation of `tail_members.js` canvas & range faces:
 //! `HTMLCanvasElement`, `OffscreenCanvas`, `Path2D.roundRect`, `createValueRange`, and `OpaqueRange`.
 
 use super::tail_dom_canvas::{

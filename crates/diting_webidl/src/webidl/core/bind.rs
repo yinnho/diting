@@ -78,7 +78,6 @@ pub(crate) fn install_accessors(
 }
 
 /// Install `[Symbol.toStringTag]` on `proto` (`configurable: true, enumerable: false, writable: false`).
-#[allow(dead_code)]
 pub(crate) fn install_to_string_tag(
     scope: &mut v8::PinScope<'_, '_>,
     proto: Local<'_, v8::Object>,

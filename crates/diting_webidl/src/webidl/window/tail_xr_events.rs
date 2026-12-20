@@ -1,4 +1,4 @@
-//! Native Rust implementation of `tail_members.js` XR/AI/Media elements & paint events (Phase D1b):
+//! Native Rust implementation of `tail_members.js` XR/AI/Media elements & paint events:
 //! `<camera>`/`<microphone>`/`<usermedia>`, unminted Chrome 157 XR/AI/Nav faces,
 //! and `CanvasPaintEvent`/`ElementGeometryUpdateEvent`/`ElementImage`.
 

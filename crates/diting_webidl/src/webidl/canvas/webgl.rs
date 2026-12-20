@@ -1,4 +1,4 @@
-//! Native WebIDL WebGL1/WebGL2 prototypes, parameters, and accessors (Phase D1n-1).
+//! Native WebIDL WebGL1/WebGL2 prototypes, parameters, and accessors.
 //! Replaces `crates/diting_js/js/webgl.js` (together with `webgl_tables_d1n.rs` and `webgl_ext_d1n.rs`).
 
 use super::webgl_ext::{

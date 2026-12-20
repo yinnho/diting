@@ -1,4 +1,4 @@
-//! Phase D1n-3a: Native CSS transition lifecycle watcher (`animation_lifecycle.js` part 2).
+//! Native CSS transition lifecycle watcher (`animation_lifecycle.js` part 2).
 //!
 //! Tracks `opacity`/`color`/`background-color`/`transform` computed-style diffs across
 //! mutation batches, notifies Rust via `_dom("add_css_transition", ...)`, and dispatches

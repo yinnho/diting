@@ -1,4 +1,4 @@
-//! Phase D1p: Native `IDBDatabase` and `IDBIndex`.
+//! Native `IDBDatabase` and `IDBIndex`.
 
 use crate::webidl::core::v8_helpers::rv_opt;
 use v8::{Local, PropertyAttribute};

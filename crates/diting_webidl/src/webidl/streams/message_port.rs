@@ -1,4 +1,4 @@
-//! Phase D1k: Native `MessagePort` / `MessageChannel` with #237 at-least-once delivery recovery.
+//! Native `MessagePort` / `MessageChannel` with #237 at-least-once delivery recovery.
 //!
 //! Replaces: `message_port.js`
 

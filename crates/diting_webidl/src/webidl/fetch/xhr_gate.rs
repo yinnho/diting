@@ -1,4 +1,4 @@
-//! Phase D1n-3a: Native XHR signer-wait gate, local `data:`/`blob:` resolution, and
+//! Native XHR signer-wait gate, local `data:`/`blob:` resolution, and
 //! synchronous XHR transport (`xhr.js` part 2).
 
 use super::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};

@@ -1,4 +1,4 @@
-//! Phase D1k: Native `WebSocket` over `op_ws_*` with CDP event reporting.
+//! Native `WebSocket` over `op_ws_*` with CDP event reporting.
 //!
 //! Replaces: `websocket.js`
 

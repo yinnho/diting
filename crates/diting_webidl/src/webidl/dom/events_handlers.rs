@@ -1,4 +1,4 @@
-//! Phase D1g: GlobalEventHandlers `on*` belt and Pointer/Touch event family.
+//! GlobalEventHandlers `on*` belt and Pointer/Touch event family.
 //!
 //! Replaces:
 //! - `on_handlers.js`

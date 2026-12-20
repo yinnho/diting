@@ -1,4 +1,4 @@
-//! Phase D1n-3b: Native `Highlight`, `HighlightRegistry`, `CSS.highlights`,
+//! Native `Highlight`, `HighlightRegistry`, `CSS.highlights`,
 //! `CSS.paintWorklet`, `CSSStyleValue.prototype.toString`, and `CookieStore`
 //! (`web_api_gaps.js` part 3), plus top-level `install_web_api_gaps`.
 

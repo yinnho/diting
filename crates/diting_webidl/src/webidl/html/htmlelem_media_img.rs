@@ -1,4 +1,4 @@
-//! Phase D2a: Native `HTMLMediaElement` / `HTMLVideoElement` state & blob MP4
+//! Native `HTMLMediaElement` / `HTMLVideoElement` state & blob MP4
 //! metadata loader (`__ditingMediaMetaLoad`), `Image` & `Audio` constructors
 //! (`__diting_imgState`, `__diting_attachImgState`), body-window reflecting `on*`
 //! event handlers (`_BODY_WINDOW_EVENT_SET`, `_bodyWindowInline`,

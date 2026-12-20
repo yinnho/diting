@@ -1,4 +1,4 @@
-//! Phase D1q: Pure-Rust CSS color, keyword, and shorthand normalizers for `getComputedStyle`.
+//! Pure-Rust CSS color, keyword, and shorthand normalizers for `getComputedStyle`.
 
 use super::computed_style_tables::COMPUTED_PROPS_KEBAB;
 pub(crate) use super::css_color::css_computed_color;

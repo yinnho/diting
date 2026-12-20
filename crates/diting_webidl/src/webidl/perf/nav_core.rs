@@ -1,4 +1,4 @@
-//! Phase D1j: Navigation API core state, NavigationHistoryEntry, and run/intercept engine.
+//! Navigation API core state, NavigationHistoryEntry, and run/intercept engine.
 //!
 //! Part 1 of `navigation.js` replacement.
 

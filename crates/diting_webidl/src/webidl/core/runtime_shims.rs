@@ -1,4 +1,4 @@
-//! Native Rust implementations of core runtime & window shims (Phase D1a).
+//! Native Rust implementations of core runtime & window shims.
 //!
 //! Retires 10 top-level JS files:
 //! - `secure_context.js` (`globalThis.isSecureContext`)

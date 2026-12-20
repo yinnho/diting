@@ -1,4 +1,4 @@
-//! Phase D1p: Native KDF (`HKDF`, `PBKDF2`), `ECDH` bit derivation, and `subtleCipher`
+//! Native KDF (`HKDF`, `PBKDF2`), `ECDH` bit derivation, and `subtleCipher`
 //! (`RSA-OAEP`, `AES-KW`, `AES-GCM`, `AES-CBC`, `AES-CTR`).
 
 use v8::Local;

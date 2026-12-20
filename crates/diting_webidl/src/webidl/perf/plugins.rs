@@ -1,4 +1,4 @@
-//! Phase D1h: Plugin/MimeType/PluginArray/MimeTypeArray and PDF persona.
+//! Plugin/MimeType/PluginArray/MimeTypeArray and PDF persona.
 //!
 //! Replaces `plugins.js`.
 

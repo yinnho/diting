@@ -1,4 +1,4 @@
-//! Phase D1j: Navigation API public methods, history wrappers, and global installer.
+//! Navigation API public methods, history wrappers, and global installer.
 //!
 //! Part 2 of `navigation.js` replacement.
 

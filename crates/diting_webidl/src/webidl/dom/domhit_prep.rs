@@ -1,4 +1,4 @@
-//! Phase D1j: DOM hit-testing candidate machinery and dynamic insertion preparation pipeline.
+//! DOM hit-testing candidate machinery and dynamic insertion preparation pipeline.
 //!
 //! Replaces:
 //! - `domhit.js`

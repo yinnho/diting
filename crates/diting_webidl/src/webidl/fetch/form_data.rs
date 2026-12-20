@@ -1,4 +1,4 @@
-//! Phase D1e-2: `FormData` constructor, prototype methods, and iterator helpers.
+//! `FormData` constructor, prototype methods, and iterator helpers.
 //! Split partner of `blob_form_d1e.rs`.
 
 use crate::webidl::core::v8_helpers::rv_opt;

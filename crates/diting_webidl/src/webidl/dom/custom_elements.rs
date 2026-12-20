@@ -1,4 +1,4 @@
-//! Native WebIDL `custom_elements` implementation (Phase D1n-1).
+//! Native WebIDL `custom_elements` implementation.
 //! Replaces `crates/diting_js/js/custom_elements.js`.
 //!
 //! Covers:

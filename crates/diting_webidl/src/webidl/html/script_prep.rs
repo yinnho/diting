@@ -1,4 +1,4 @@
-//! Phase D1l: Native dynamic `<script>` preparation (`__prepareInsertedScript`,
+//! Native dynamic `<script>` preparation (`__prepareInsertedScript`,
 //! `_decodeDataScriptUrl`, in-order execution queue drain, import maps,
 //! retryable fetch, data:/blob: decoding, dynamic `import()`).
 //!

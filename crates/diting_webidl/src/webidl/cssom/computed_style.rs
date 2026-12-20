@@ -1,4 +1,4 @@
-//! Phase D1q: Native `Window.getComputedStyle` with per-realm Rust FIFO snapshot
+//! Native `Window.getComputedStyle` with per-realm Rust FIFO snapshot
 //! cache (`WebidlRealmState::cs_cache`) and `v8::Proxy`-backed `CSSStyleDeclaration` surface.
 //!
 //! Replaces `computed_style.js`.

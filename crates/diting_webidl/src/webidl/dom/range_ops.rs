@@ -1,5 +1,5 @@
 //! Range mutation, comparison, and extraction operations split out of
-//! `range_d1n.rs` (Phase D1n-1).
+//! `range.rs`.
 
 use super::range::{
     common_ancestor, latch_range_realm_from_doc, node_type, register_live_range_node,

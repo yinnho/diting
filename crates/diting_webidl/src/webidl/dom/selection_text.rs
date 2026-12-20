@@ -1,5 +1,5 @@
 //! Plain-text `Selection.prototype.toString()` serialization and cross-shadow
-//! range projection helpers split out of `selection_d1n.rs` (Phase D1n-1).
+//! range projection helpers split out of `selection.rs`.
 
 use super::range::{node_nid, rng_ancestor_nids, rng_cmp, rng_node_length, rng_root_nid, rng_same};
 use crate::webidl::core::v8_util::{

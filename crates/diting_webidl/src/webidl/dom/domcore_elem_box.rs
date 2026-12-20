@@ -1,4 +1,4 @@
-//! Phase D2b: Native `Element` box/scroll geometry (`offset*`, `client*`, `scroll*`,
+//! Native `Element` box/scroll geometry (`offset*`, `client*`, `scroll*`,
 //! `getBoundingClientRect`, `getClientRects`, `checkVisibility`, `role`,
 //! `scrollIntoView`, `scrollTo`, `scroll`, `scrollBy`).
 //! Animation (`animate`/`getAnimations`) and `ParentNode`/`ChildNode` mutators

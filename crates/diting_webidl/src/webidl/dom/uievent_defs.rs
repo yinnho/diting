@@ -712,21 +712,7 @@ pub(crate) fn tilt_to_spherical(tx: f64, ty: f64) -> (f64, f64) {
     (1.0_f64.atan2((t_x * t_x + t_y * t_y).sqrt()), az)
 }
 
-fn js_round(v: f64) -> f64 {
-    if v.is_nan() {
-        return 0.0;
-    }
-    if !v.is_finite() {
-        return v;
-    }
-    let f = v.floor();
-    let r = if v - f >= 0.5 { f + 1.0 } else { f };
-    if r == 0.0 {
-        0.0
-    } else {
-        r
-    }
-}
+use crate::webidl::core::v8_helpers::js_round;
 
 /// PointerEvent (altitudeAngle, azimuthAngle) -> (tiltX, tiltY) in integer degrees.
 pub(crate) fn spherical_to_tilt(alt: f64, az: f64) -> (f64, f64) {

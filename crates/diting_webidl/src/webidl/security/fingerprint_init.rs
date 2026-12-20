@@ -1,4 +1,4 @@
-//! Phase D1j: Persona fingerprint generator and per-realm `__diting_init` initializer.
+//! Persona fingerprint generator and per-realm `__diting_init` initializer.
 //!
 //! Replaces:
 //! - `fingerprint.js`

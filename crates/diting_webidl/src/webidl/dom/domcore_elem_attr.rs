@@ -1,4 +1,4 @@
-//! Phase D2b: Native `Element` attribute operations (`getAttribute`,
+//! Native `Element` attribute operations (`getAttribute`,
 //! `setAttribute`, `setAttributeNS`, `removeAttribute`, `removeAttributeNS`,
 //! `getAttributeNames`, `hasAttribute`, `hasAttributes`, `toggleAttribute`),
 //! split out of `domcore_elem_d2.rs`.

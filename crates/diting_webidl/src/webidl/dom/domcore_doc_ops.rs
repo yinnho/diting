@@ -1,4 +1,4 @@
-//! Phase D2b: Native `Document` dynamic markup insertion (`write`, `writeln`,
+//! Native `Document` dynamic markup insertion (`write`, `writeln`,
 //! `open`, `close`), `hasFocus`, `execCommand`, Storage Access API,
 //! `importNode`/`adoptNode`, `elementFromPoint`/`elementsFromPoint`, and
 //! `createAttribute`/`createAttributeNS`.

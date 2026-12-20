@@ -1,4 +1,4 @@
-//! Phase D1h: Sanitizer API.
+//! Sanitizer API.
 //!
 //! Replaces `sanitizer.js`.
 

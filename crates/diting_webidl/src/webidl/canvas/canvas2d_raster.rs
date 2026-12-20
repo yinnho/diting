@@ -1,4 +1,4 @@
-//! Phase D1o: Canvas2D state backing store, 2D affine matrix algebra,
+//! Canvas2D state backing store, 2D affine matrix algebra,
 //! scanline fill/stroke rasterizer, and `Path2D` subpath extraction.
 
 use std::cell::Cell;
@@ -14,19 +14,7 @@ use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
 pub(crate) const MAX_C2D_BYTES: usize = 128 * 1024 * 1024;
 const PRIV_C2D_ST: &[u8] = b"diting#c2d_st";
 
-/// Exact ECMAScript `Math.round(n)`.
-#[inline]
-pub(crate) fn js_round(n: f64) -> f64 {
-    if !n.is_finite() || n == 0.0 {
-        return 0.0;
-    }
-    let f = n.floor();
-    if n - f >= 0.5 {
-        f + 1.0
-    } else {
-        f
-    }
-}
+pub(crate) use crate::webidl::core::v8_helpers::js_round;
 
 pub(crate) fn c2d_state<'s>(
     scope: &mut v8::PinScope<'s, '_>,

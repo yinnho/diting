@@ -1,4 +1,4 @@
-//! Phase D1n-3b: Native RTC satellite full faces (`web_api_gaps.js` part 2).
+//! Native RTC satellite full faces (`web_api_gaps.js` part 2).
 //!
 //! Installs Chrome-probed whole prototype faces on `RTCDataChannel` and `RTCRtpTransceiver`
 //! (with `constructor` last), and rebinds `RTCTrackEvent` &

@@ -1,4 +1,4 @@
-//! Native Rust implementations of 4 CSS/DOM/list JS files (Phase D1e):
+//! Native Rust implementations of 4 CSS/DOM/list JS files:
 //! - `css_names.js` (`_cssCamelToKebab`, `_cssKebabToCamel`, `_CSS_PROPERTY_NAMES`, `_CSS_PROP_SET`, `__diting_cssNames`)
 //! - `css_decl_door.js` (`_cssDeclAccepted`)
 //! - `dataset_style.js` (`DOMStringMap`, `_domStringMapKey`, `_styleProxy`)

@@ -1,4 +1,4 @@
-//! Phase D1n-3b: Native `MediaStream`, `MediaStreamTrack`, `SpeechSynthesisUtterance`,
+//! Native `MediaStream`, `MediaStreamTrack`, `SpeechSynthesisUtterance`,
 //! `CacheStorage` (`globalThis.caches`), and `setHTMLUnsafe`/`getHTML`/`parseHTMLUnsafe`
 //! (`webrtc.js` part 1).
 

@@ -1,4 +1,4 @@
-//! Phase D1n-3a: Native `Performance` interface and `globalThis.performance` singleton
+//! Native `Performance` interface and `globalThis.performance` singleton
 //! (`performance.js` part 2).
 //!
 //! All internal fields (`marks`, `measures`, `navEntry`, `paintEntries`, `resources`,

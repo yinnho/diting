@@ -1,4 +1,4 @@
-//! Phase D1p+: Cycle-safe structured persistence for IndexedDB keys & values
+//! Cycle-safe structured persistence for IndexedDB keys & values
 //! across V8 realms and on-disk `OriginStorage` JSON snapshots.
 //!
 //! Encodes any IndexedDB-clonable JS value into a pure JSON-serializable V8 tuple

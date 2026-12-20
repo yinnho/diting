@@ -60,11 +60,7 @@ pub(crate) fn get_str_opt(
     v.is_string().then(|| v.to_rust_string_lossy(scope))
 }
 
-pub(crate) fn set_str(scope: &mut v8::PinScope<'_, '_>, o: Local<v8::Object>, k: &str, val: &str) {
-    let ks = v8::String::new(scope, k).unwrap();
-    let sv: Local<v8::Value> = v8::String::new(scope, val).unwrap().into();
-    o.set(scope, ks.into(), sv);
-}
+pub(crate) use crate::webidl::core::v8_util::set_prop_str as set_str;
 
 pub(crate) fn set_null(scope: &mut v8::PinScope<'_, '_>, o: Local<v8::Object>, k: &str) {
     let ks = v8::String::new(scope, k).unwrap();

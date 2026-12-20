@@ -1,4 +1,4 @@
-//! Phase D1l: Native CSS Media Queries (`MediaQueryList`, `matchMedia`,
+//! Native CSS Media Queries (`MediaQueryList`, `matchMedia`,
 //! `__diting_mqRecompute`, `__diting_mqFlush`, `_MQ_PERSONA_BOOL`,
 //! `_MQ_MOBILE_TABLE`, `_MQ_TOUCH_TABLE`).
 //!

@@ -1,4 +1,4 @@
-//! Native WebIDL `worker` implementation (Phase D1m-2).
+//! Native WebIDL `worker` implementation.
 //! Replaces `crates/diting_js/js/worker.js`.
 //!
 //! Covers:

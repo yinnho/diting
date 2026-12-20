@@ -1,4 +1,4 @@
-//! Native WebIDL `AudioContext`, `OfflineAudioContext`, and Web Audio context installer (Phase D1n-2).
+//! Native WebIDL `AudioContext`, `OfflineAudioContext`, and Web Audio context installer.
 //! Split partner of `audio_ctx_d1n.rs`.
 
 use super::audio_ctx::{

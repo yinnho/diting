@@ -1,4 +1,4 @@
-//! Native WebIDL sorted timer wheel and macrotask trampoline drain (Phase D1n-2).
+//! Native WebIDL sorted timer wheel and macrotask trampoline drain.
 //! Split partner of `timer_belt_d1n.rs`.
 
 use crate::webidl::core::v8_util::{

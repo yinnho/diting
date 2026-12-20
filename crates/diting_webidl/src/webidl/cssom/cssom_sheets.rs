@@ -1,4 +1,4 @@
-//! Phase D1h: StyleSheet/CSSStyleSheet (`cssom_sheets.js`).
+//! StyleSheet/CSSStyleSheet (`cssom_sheets.js`).
 //! Constructable `adoptedStyleSheets` lives in `adopted_sheets_d1h.rs`.
 
 use crate::webidl::core::v8_helpers::rv_opt;

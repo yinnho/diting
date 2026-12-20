@@ -1,4 +1,4 @@
-//! Phase D1k: Native `ReadableStream`, `ReadableStreamDefaultController`,
+//! Native `ReadableStream`, `ReadableStreamDefaultController`,
 //! `ReadableStreamDefaultReader`, `WritableStream`, `WritableStreamDefaultController`,
 //! `TransformStream`.
 //!

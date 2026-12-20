@@ -1,4 +1,4 @@
-//! Phase D2b: Native `Element` selector/collection queries (`querySelector*`,
+//! Native `Element` selector/collection queries (`querySelector*`,
 //! `getElementsBy*`, `matches`, `closest`), `insertAdjacent*`,
 //! `__diting_resolveInlineHandler`, `slot`/`tabIndex`/ARIA reflectors,
 //! and `attachShadow`/`shadowRoot`.

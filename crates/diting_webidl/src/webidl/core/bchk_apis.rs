@@ -1,4 +1,4 @@
-//! Phase D1m-1: Native `bchkAPIs` global faces, illegal-constructor interfaces,
+//! Native `bchkAPIs` global faces, illegal-constructor interfaces,
 //! singletons (`__diting_fragmentDirective`, `__diting_userActivation`,
 //! `__diting_keyboard`), `globalThis.chrome`, `Notification`, and WebGL stubs.
 //!

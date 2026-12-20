@@ -1,4 +1,4 @@
-//! Phase D2b: Native `DocumentFragment`, `DocumentType`, `HTMLDocument`,
+//! Native `DocumentFragment`, `DocumentType`, `HTMLDocument`,
 //! `ShadowRoot` (incl. `adoptedStyleSheets` & 刀66 members), `XMLDocument`,
 //! `MathMLElement`, `EventTarget` prototype linkage, `__diting_dom_deferred`
 //! drain, and [`install_domcore`].

@@ -1,4 +1,4 @@
-//! Phase D1k: Native `DOMParser`.
+//! Native `DOMParser`.
 //!
 //! Replaces: `domparser.js`
 

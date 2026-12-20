@@ -1,4 +1,4 @@
-//! Native WebIDL `navigator_persona` implementation (Phase D1m-2).
+//! Native WebIDL `navigator_persona` implementation.
 //! Replaces `crates/diting_js/js/navigator_persona.js`.
 //!
 //! Covers:

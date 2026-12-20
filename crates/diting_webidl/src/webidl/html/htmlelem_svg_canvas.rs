@@ -1,4 +1,4 @@
-//! Phase D2a: Native `SVGElement` inheritance skeleton, `__diting_domNative`,
+//! Native `SVGElement` inheritance skeleton, `__diting_domNative`,
 //! initial SVG element prototypes (`getBBox`/`getTotalLength`/`getPointAtLength`/
 //! `SVGAElement.relList`/`SVGStyleElement`/`viewBox`), and `HTMLCanvasElement`
 //! prototype methods & `width`/`height` buffer-resizing reflectors.

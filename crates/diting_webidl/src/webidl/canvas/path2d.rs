@@ -1,4 +1,4 @@
-//! Phase D1j: Native `Path2D` (2D canvas path geometry + SVG path-data parser).
+//! Native `Path2D` (2D canvas path geometry + SVG path-data parser).
 //!
 //! Replaces: `path2d.js`
 

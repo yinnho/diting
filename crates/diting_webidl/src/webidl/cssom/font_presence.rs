@@ -1,4 +1,4 @@
-//! Phase D1l: Native per-OS installed-font presence metrics + layout/local/font
+//! Native per-OS installed-font presence metrics + layout/local/font
 //! box measurement helpers + CSSOM View `offsetParent` walk.
 //!
 //! Replaces: `font_presence.js`
@@ -120,9 +120,7 @@ fn generic_font_scale(name: &str) -> Option<(f64, f64)> {
 
 use crate::webidl::core::v8_util::{parse_js_float_prefix, webidl_cb};
 
-fn js_round(x: f64) -> f64 {
-    (x + 0.5).floor()
-}
+use crate::webidl::core::v8_helpers::js_round;
 
 webidl_cb!(fn cb_installed_font_factor(scope, global, args, mut rv) {
     let name = args.get(0).to_rust_string_lossy(scope);

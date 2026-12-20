@@ -1,4 +1,4 @@
-//! Phase D1n-3b: Native `RTCPeerConnection` (`webrtc.js` part 2).
+//! Native `RTCPeerConnection` (`webrtc.js` part 2).
 //!
 //! Preserves Chrome 157's exact 46-member prototype order, zero own instance keys
 //! (state stored in `__diting_liftSlot(this)`), persona-seeded SDP & host UDP/TCP ICE

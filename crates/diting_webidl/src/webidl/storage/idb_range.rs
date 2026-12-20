@@ -1,4 +1,4 @@
-//! Phase D1p: Native `IDBKeyRange`, `IDBRecord`, structured-clone/event helpers,
+//! Native `IDBKeyRange`, `IDBRecord`, structured-clone/event helpers,
 //! `localStorage` schema persistence, and cross-connection open/park/drain.
 
 use crate::webidl::core::v8_helpers::rv_opt;

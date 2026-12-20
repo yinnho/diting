@@ -1,4 +1,4 @@
-//! Phase D1j: Native EventTarget host hooks.
+//! Native EventTarget host hooks.
 //!
 //! Replaces: `event_hooks.js`
 

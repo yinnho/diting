@@ -1,4 +1,4 @@
-//! Phase D1h (part 2): Constructable `adoptedStyleSheets` (`Document` & `ShadowRoot`).
+//! Constructable `adoptedStyleSheets` (`Document` & `ShadowRoot`).
 //!
 //! Split out of `cssom_sheets_d1h.rs` to keep both modules well below the
 //! 1,500-line module cap.

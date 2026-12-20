@@ -1,4 +1,4 @@
-//! Phase D1p: Native `IDBCursor`, `IDBCursorWithValue`, and store/index row & query helpers.
+//! Native `IDBCursor`, `IDBCursorWithValue`, and store/index row & query helpers.
 
 use crate::webidl::core::v8_helpers::rv_opt;
 use std::collections::HashSet;

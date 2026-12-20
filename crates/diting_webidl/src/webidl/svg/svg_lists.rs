@@ -1,4 +1,4 @@
-//! Phase D1q: Native `SVGStringList`, `SVGLengthList`, and `SVGNumberList`.
+//! Native `SVGStringList`, `SVGLengthList`, and `SVGNumberList`.
 
 use crate::webidl::core::v8_helpers::{priv_set_fn, rv_opt};
 use crate::webidl::core::v8_util::{

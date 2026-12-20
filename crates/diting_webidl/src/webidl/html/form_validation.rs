@@ -1,4 +1,4 @@
-//! Phase D1k: Native HTML Constraint Validation API (`ValidityState`, `validity`,
+//! Native HTML Constraint Validation API (`ValidityState`, `validity`,
 //! `validationMessage`, `willValidate`, `checkValidity`, `reportValidity`, `setCustomValidity`,
 //! `noValidate`, `formNoValidate`, `__interactiveValidate`).
 //!

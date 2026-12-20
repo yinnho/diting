@@ -1,4 +1,4 @@
-//! Phase D1e: Blob, File, and FormData (+ shared collection/iterable helpers).
+//! Blob, File, and FormData (+ shared collection/iterable helpers).
 //!
 //! Replaces:
 //! - `blob_file.js`

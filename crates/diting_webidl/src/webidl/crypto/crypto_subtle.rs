@@ -1,4 +1,4 @@
-//! Phase D1p: Native `SubtleCrypto` `deriveBits` / `deriveKey`, `wrapKey` / `unwrapKey`,
+//! Native `SubtleCrypto` `deriveBits` / `deriveKey`, `wrapKey` / `unwrapKey`,
 //! `SubtleCrypto` constructor + `supports`, and `crypto.subtle`.
 
 use v8::{Local, PropertyAttribute};

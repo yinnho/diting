@@ -1,4 +1,4 @@
-//! Phase D1o: Native `CanvasRenderingContext2D` interface installation, `font`
+//! Native `CanvasRenderingContext2D` interface installation, `font`
 //! prototype accessor, `__diting_canvasGetContext`, `__diting_canvasToDataURL`,
 //! `__diting_canvasToBlob`, and `__diting_flush_canvas_bitmaps`.
 

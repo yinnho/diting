@@ -1,4 +1,4 @@
-//! Phase D1h: DOM wrapper birth/identity machinery and input text-selection / date sanitization.
+//! DOM wrapper birth/identity machinery and input text-selection / date sanitization.
 //!
 //! Replaces:
 //! - `domwrap.js`

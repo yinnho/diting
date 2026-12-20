@@ -1,4 +1,4 @@
-//! Phase D1p: Native `CryptoKey` private slots, base64url helpers, `offThread` async bridge,
+//! Native `CryptoKey` private slots, base64url helpers, `offThread` async bridge,
 //! and shared Chrome 157 parameter / usage / JWK validation.
 
 use std::collections::HashSet;
@@ -7,7 +7,7 @@ use v8::Local;
 use crate::webidl::canvas::canvas2d_elem::get_ops_obj;
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, idx_bool, idx_fn, priv_get, priv_set, prop_arr, prop_fn, prop_obj,
-    set_prop_bool, set_prop_str, webidl_cb,
+    set_prop_bool, webidl_cb,
 };
 use crate::webidl::dom::event_hooks::is_instance_of_ctor;
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
@@ -69,14 +69,7 @@ pub(crate) fn as_resolver<'s>(v: Local<'s, v8::Value>) -> Option<Local<'s, v8::P
     }
 }
 
-pub(crate) fn set_str(
-    scope: &mut v8::PinScope<'_, '_>,
-    obj: Local<'_, v8::Object>,
-    key: &str,
-    val: &str,
-) {
-    set_prop_str(scope, obj, key, val);
-}
+pub(crate) use crate::webidl::core::v8_util::set_prop_str as set_str;
 
 pub(crate) fn set_bool(
     scope: &mut v8::PinScope<'_, '_>,

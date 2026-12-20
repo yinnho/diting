@@ -1,4 +1,4 @@
-//! Native Rust implementation of `tail_members.js` Part 3 (Phase D1b):
+//! Native Rust implementation of `tail_members.js` Part 3:
 //! Chrome 157 faces — WebTransport datagrams, `MediaStreamTrackProcessor`,
 //! `TrustedTypePolicy.createParserOptions`, and `AnimationTrigger` /
 //! `TimelineTrigger` / `TimelineTriggerRangeList`.

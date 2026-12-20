@@ -1,4 +1,4 @@
-//! Phase D1f: Location face, uncaught error reporting, console face, and window scroll family.
+//! Location face, uncaught error reporting, console face, and window scroll family.
 //!
 //! Replaces:
 //! - `location_face.js`

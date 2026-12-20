@@ -1,4 +1,4 @@
-//! Phase D1i: `innerText` UA tag tables, cascade pocket-read, and separator walk.
+//! `innerText` UA tag tables, cascade pocket-read, and separator walk.
 //!
 //! Replaces `inner_text.js`.
 

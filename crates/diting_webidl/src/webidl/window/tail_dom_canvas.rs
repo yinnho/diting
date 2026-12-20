@@ -1,4 +1,4 @@
-//! Native Rust implementation of `tail_members.js` Part 1 (Phase D1b):
+//! Native Rust implementation of `tail_members.js` Part 1:
 //! shared helpers, event handlers, legacy constants, AudioNode/AudioContext,
 //! and ChildNode/DOM/ShadowRoot faces.
 

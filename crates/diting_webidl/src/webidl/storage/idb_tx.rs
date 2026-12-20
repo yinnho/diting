@@ -1,4 +1,4 @@
-//! Phase D1p: Native `IDBRequest`, `IDBOpenDBRequest`, and `IDBTransaction`.
+//! Native `IDBRequest`, `IDBOpenDBRequest`, and `IDBTransaction`.
 
 use crate::webidl::core::v8_helpers::rv_opt;
 use v8::{Local, PropertyAttribute};

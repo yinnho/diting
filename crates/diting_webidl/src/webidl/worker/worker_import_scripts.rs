@@ -1,5 +1,5 @@
 //! Worker `importScripts()` synchronous loader and runtime split out of
-//! `worker_scope_d1m.rs` (Phase D1m-2).
+//! `worker_scope.rs`.
 
 use super::worker_classic::{eval_classic_worker_script, extract_data_url_mime, ClassicEvalResult};
 use super::worker_core::call_method;

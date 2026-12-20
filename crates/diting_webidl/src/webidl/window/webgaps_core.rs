@@ -1,4 +1,4 @@
-//! Phase D1n-3b: Native Web API gaps core (`web_api_gaps.js` part 1).
+//! Native Web API gaps core (`web_api_gaps.js` part 1).
 //!
 //! Covers `scheduler.{postTask, yield}`, `Blob.prototype.{stream, textStream}`,
 //! View Transitions (`startViewTransition` / `activeViewTransition`),

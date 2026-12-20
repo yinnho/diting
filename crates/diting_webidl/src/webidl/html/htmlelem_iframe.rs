@@ -1,4 +1,4 @@
-//! Phase D2a: Native `HTMLIFrameElement` (`_loadIframeSrc` /
+//! Native `HTMLIFrameElement` (`_loadIframeSrc` /
 //! `__diting_loadIframeSrc`, `src`, `srcdoc`, `contentDocument`, `contentWindow`).
 //!
 //! Split out of `htmlelem_form_iframe_d2.rs` so `HTMLFormElement` and

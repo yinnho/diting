@@ -1,4 +1,4 @@
-//! Phase D1q: Native SVG geometric value interfaces (`SVGPoint`, `SVGMatrix`,
+//! Native SVG geometric value interfaces (`SVGPoint`, `SVGMatrix`,
 //! `SVGTransform`, `SVGPreserveAspectRatio`).
 
 use crate::webidl::core::v8_util::{

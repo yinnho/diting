@@ -1,4 +1,4 @@
-//! Phase D1f split partner: `console` face (`console_face.js`) and `window`
+//! Split partner: `console` face (`console_face.js`) and `window`
 //! scroll family (`scroll_family.js`).
 
 use crate::webidl::core::v8_helpers::rv_opt;

@@ -1,4 +1,4 @@
-//! Native WebIDL `_IframeWindow`, prototype links, and `__iframeBlankLoad` (Phase D1n-2).
+//! Native WebIDL `_IframeWindow`, prototype links, and `__iframeBlankLoad`.
 //! Replaces `crates/diting_js/js/iframe_realm.js` (together with `iframe_doc_d1n.rs`).
 
 use super::iframe_doc::install_iframe_doc_and_xo;

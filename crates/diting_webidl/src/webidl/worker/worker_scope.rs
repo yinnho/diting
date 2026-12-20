@@ -1,5 +1,5 @@
 //! Worker scope masking, WorkerGlobalScope surface, scope chain proxy, and
-//! `importScripts` runtime for `worker_d1m.rs` (Phase D1m-2).
+//! `importScripts` runtime for `worker.rs`.
 
 use super::worker_classic::{install_worker_nav_loc_protos, stamp_worker_priv_state};
 use super::worker_core::{

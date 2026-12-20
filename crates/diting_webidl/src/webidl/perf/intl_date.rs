@@ -1,4 +1,4 @@
-//! Native WebIDL `intl_date_persona` implementation (Phase D1m-2).
+//! Native WebIDL `intl_date_persona` implementation.
 //! Replaces `crates/diting_js/js/intl_date_persona.js`.
 //!
 //! Covers:

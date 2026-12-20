@@ -1,4 +1,4 @@
-//! Phase D1k (split): Native `TransformStream` constructor, backpressure,
+//! Native `TransformStream` constructor, backpressure,
 //! and runtime callback dispatch.
 
 use v8::{self, FunctionCallbackArguments, Local};

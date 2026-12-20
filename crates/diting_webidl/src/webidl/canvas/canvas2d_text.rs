@@ -1,4 +1,4 @@
-//! Phase D1o: Native `TextMetrics`, `FontMetricsHost` bridge, and Canvas 2D text
+//! Native `TextMetrics`, `FontMetricsHost` bridge, and Canvas 2D text
 //! measurement & rasterization (`measureText`, `fillText`, `strokeText`).
 
 use crate::webidl::core::v8_helpers::{priv_set_fn, rv_opt};

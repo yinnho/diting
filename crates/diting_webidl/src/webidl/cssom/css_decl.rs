@@ -1,4 +1,4 @@
-//! Phase D1h: CSSStyleDeclaration native binding (Wave 9B-2: `NativeArena<CssDeclState>`).
+//! CSSStyleDeclaration native binding (Wave 9B-2: `NativeArena<CssDeclState>`).
 //!
 //! Stores CSS declarations and `!important` flags directly in per-realm Rust
 //! `NativeArena<CssDeclState>` (insertion-ordered `Vec<(String, String, bool)>`)

@@ -1,4 +1,4 @@
-//! Phase D1f: EventSource (SSE) native WebIDL implementation, split out of
+//! EventSource (SSE) native WebIDL implementation, split out of
 //! `abort_sse_d1f.rs`.
 
 use crate::webidl::core::v8_util::{

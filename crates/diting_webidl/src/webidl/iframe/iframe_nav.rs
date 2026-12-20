@@ -1,4 +1,4 @@
-//! Native WebIDL iframe `location`, `history`, and cross-origin Proxy (Phase D1n-2).
+//! Native WebIDL iframe `location`, `history`, and cross-origin Proxy.
 //! Split partner of `iframe_doc_d1n.rs` and `iframe_win_d1n.rs`.
 
 pub(crate) use super::iframe_proxy::{

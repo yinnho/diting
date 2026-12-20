@@ -1,4 +1,4 @@
-//! Phase D1n-3b: Pure-Rust XHR decoding (BOM + overrideMime + UTF-8 JSON),
+//! Pure-Rust XHR decoding (BOM + overrideMime + UTF-8 JSON),
 //! `responseXML` / `responseType="document"` DOM parsing, `blob:` HTTP Range
 //! slicing, send-body validation (`SharedArrayBuffer` / `toString()`),
 //! `window.stop()` abort hook, and shared XHR response-clearing/upload helpers.

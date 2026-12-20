@@ -1,4 +1,4 @@
-//! Phase D1p (split): Native `SubtleCrypto` `digest`, `importKey`, and `exportKey`.
+//! Native `SubtleCrypto` `digest`, `importKey`, and `exportKey`.
 
 use v8::Local;
 

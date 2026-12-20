@@ -1,4 +1,4 @@
-//! Phase D1m-1: Native XML well-formedness gates (`_checkXmlWellFormed`,
+//! Native XML well-formedness gates (`_checkXmlWellFormed`,
 //! `_xmlWellFormed`), pure-Rust XML entity decoder & tree builder
 //! (`_xmlBuildTree`), and `XMLSerializer`.
 //!

@@ -1,4 +1,4 @@
-//! Phase D1q: Native SVG scalar/rect value interfaces (`SVGLength`, `SVGAngle`,
+//! Native SVG scalar/rect value interfaces (`SVGLength`, `SVGAngle`,
 //! `SVGNumber`, `SVGRect`) and shared SVG WeakMap / prototype helpers.
 
 use crate::webidl::core::v8_util::{

@@ -1,4 +1,4 @@
-//! Native Rust implementations of 4 async/observer/messaging JS files (Phase D1d):
+//! Native Rust implementations of 4 async/observer/messaging JS files:
 //! - `fetch_probe.js` (`__fetchKeySeq`, `__inflightFetches`, `__probeInflightFetches`,
 //!   `__armFetchProbeHeartbeat`, `__diting_settle_quiet`)
 //! - `filereader.js` (`FileReader`)

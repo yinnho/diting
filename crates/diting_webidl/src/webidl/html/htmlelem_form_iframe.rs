@@ -1,4 +1,4 @@
-//! Phase D2a: Native `HTMLFormElement` (`_navigateFormSubmit`, `submit`,
+//! Native `HTMLFormElement` (`_navigateFormSubmit`, `submit`,
 //! `requestSubmit`, `reset`, `_formNamedProxy`) and `HTMLIFrameElement`
 //! (`_loadIframeSrc` / `__diting_loadIframeSrc`, `src`, `srcdoc`,
 //! `contentDocument`, `contentWindow`).

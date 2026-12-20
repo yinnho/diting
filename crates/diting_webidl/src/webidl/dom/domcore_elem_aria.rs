@@ -1,4 +1,4 @@
-//! Phase D2b split: `Element` attribute reflectors (`slot`, `tabIndex`,
+//! split: `Element` attribute reflectors (`slot`, `tabIndex`,
 //! `ARIAMixin`) and Shadow DOM (`attachShadow`, `shadowRoot`), split out of
 //! `domcore_elem_query_d2.rs` to stay below the production-line ceiling.
 

@@ -1,4 +1,4 @@
-//! Phase D1p: Native `IDBObjectStore`.
+//! Native `IDBObjectStore`.
 
 use v8::{Local, PropertyAttribute, ReturnValue};
 

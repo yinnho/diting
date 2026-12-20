@@ -1,5 +1,5 @@
 //! `CSSCounterStyleRule`, `CSSStyleSheet`, `CSSRuleList`, `MediaList`, and
-//! installer for `css_rules_d1m.rs` (Phase D1m-2).
+//! installer for `css_rules.rs`.
 
 use super::css_rules::{
     as_rule_list, build_rule, call_method, cb_rule_get, cb_rule_set, css_priv, detach_rule_tree,

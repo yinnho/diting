@@ -1,4 +1,4 @@
-//! Phase D1n-3a: Native `PerformanceServerTiming`, `EventCounts`,
+//! Native `PerformanceServerTiming`, `EventCounts`,
 //! `PerformanceObserverEntryList`, and `PerformanceObserver` (`performance.js` part 1b).
 
 use super::perf_entries::{

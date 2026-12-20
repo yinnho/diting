@@ -2,13 +2,7 @@
 //! (`getComputedStyle`, Canvas 2D, Web Animations), backed directly by
 //! [`diting_css::parse_color`] (zero duplicate color parser or named table).
 
-#[inline]
-pub(crate) fn js_round(x: f64) -> f64 {
-    if !x.is_finite() || x == 0.0 {
-        return x;
-    }
-    (x + 0.5).floor()
-}
+pub(crate) use crate::webidl::core::v8_helpers::js_round;
 
 pub(crate) fn format_cssom_color(c: [u8; 4]) -> String {
     let [r, g, b, a] = c;

@@ -1,4 +1,4 @@
-//! Phase D1j: Native WebCodecs `VideoFrame`.
+//! Native WebCodecs `VideoFrame`.
 //!
 //! Replaces: `videoframe.js`
 

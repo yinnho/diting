@@ -1,4 +1,4 @@
-//! Phase D1h: structuredClone and SharedWorker.
+//! structuredClone and SharedWorker.
 //!
 //! Replaces `structured_clone.js` and `sharedworker.js`.
 

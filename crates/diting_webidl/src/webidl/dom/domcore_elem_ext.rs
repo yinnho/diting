@@ -1,4 +1,4 @@
-//! Phase D2b: Native `Element` interaction (`click`, `focus`, `blur`), Popover API,
+//! Native `Element` interaction (`click`, `focus`, `blur`), Popover API,
 //! `attachInternals`, and `dataset` `v8::Proxy`.
 
 use crate::webidl::core::v8_helpers::rv_opt;
