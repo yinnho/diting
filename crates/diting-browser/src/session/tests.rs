@@ -3257,7 +3257,12 @@ async fn shutdown_flush_and_startup_restore_revive_every_live_session() {
     // threads — flags round-trip through the shell and the ids list
     // under their old names, but no page JS runs at boot.
     let mut mgr2 = manager_on(shared.clone());
-    assert_eq!(mgr2.restore_all(), 2);
+    {
+        let _env = crate::session::manager::RESTORE_SESSIONS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(mgr2.restore_all(), 2);
+    }
     let listed: Vec<SessionListEntry> = mgr2.list();
     for sid in [&hold, &ttl] {
         assert!(
@@ -3394,7 +3399,12 @@ async fn boot_restore_registers_dormant_shells_until_first_working_command() {
 
     // "Restart": the snapshot registers a shell, not a live thread.
     let mut mgr2 = manager_on(shared.clone());
-    assert_eq!(mgr2.restore_all(), 1);
+    {
+        let _env = crate::session::manager::RESTORE_SESSIONS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(mgr2.restore_all(), 1);
+    }
     assert!(mgr2.sessions.is_empty(), "boot spawns no page JS");
     let listed = mgr2.list();
     assert_eq!(listed.len(), 1);
@@ -3518,7 +3528,12 @@ async fn restored_non_persistent_sessions_do_not_zombie_revive() {
     assert_eq!(mgr.flush_for_shutdown().await, 2);
 
     let mut mgr2 = manager_on(shared.clone());
-    assert_eq!(mgr2.restore_all(), 2);
+    {
+        let _env = crate::session::manager::RESTORE_SESSIONS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(mgr2.restore_all(), 2);
+    }
     // Both restored shells idle-expire (ttl family, no keepalive). Since
     // the dormant-shell rework they live in `dormant`, not `sessions`.
     for sid in [&a, &b] {

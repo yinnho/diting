@@ -1,5 +1,4 @@
-//! Native `XMLHttpRequestEventTarget`, `XMLHttpRequest`, and
-//! `__ditingSignerGateHold` (`xhr.js`).
+//! Native `XMLHttpRequestEventTarget` and `XMLHttpRequest` (`xhr.js`).
 //!
 //! All internal XHR fields (`method`, `url`, `async`, `headers`, `responseHeaders`,
 //! `timeoutTimer`, `timedOut`, `aborted`, `overrideMime`) live in a WeakMap slot so
@@ -8,9 +7,8 @@
 
 use super::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::xhr_gate::{
-    apply_local_xhr, attach_xhr_worker_opts, cb_signer_gate_hold, cb_xhr_local_apply,
-    clone_headers_with_ct, dispatch_xhr_upload_events, has_xs_header, prepare_xhr_upload_body,
-    send_sync_xhr, signer_gate_hold, xhr_set_with_credentials,
+    apply_local_xhr, attach_xhr_worker_opts, cb_xhr_local_apply, clone_headers_with_ct,
+    dispatch_xhr_upload_events, prepare_xhr_upload_body, send_sync_xhr, xhr_set_with_credentials,
 };
 use super::xhr_resp::{
     cb_xhr_body_then, cb_xhr_hdr_foreach, cb_xhr_resp_catch, cb_xhr_resp_then,
@@ -111,8 +109,6 @@ pub(crate) fn throw_dom_exception(
     let e = v8::Exception::error(scope, s);
     scope.throw_exception(e);
 }
-
-pub(crate) use crate::webidl::core::v8_util::date_now;
 
 pub(crate) fn perf_now(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> f64 {
     prop_obj(scope, global, "performance")
@@ -567,32 +563,7 @@ webidl_cb!(fn cb_xhr_method(scope, global, args, mut rv) -> Option<()> {
 
             set_prop_str(scope, global, "_initiatorHint", "xmlhttprequest");
             let uv = v8_str(scope, &url);
-            let sg = prop_obj(scope, global, "__ditingSignerGate");
-            let mut gated = false;
-            if let Some(sg_obj) = sg {
-                if let Some(re) = prop_obj(scope, sg_obj, "re") {
-                    gated = {
-                        v8::tc_scope!(let tc, scope);
-                        call_method(tc, re, "test", &[uv.into()])
-                            .map(|v| v.boolean_value(tc))
-                            .unwrap_or(false)
-                    };
-                    if !gated {
-                        if let Some(hdrs) = prop_obj(scope, bag, "headers") {
-                            if has_xs_header(scope, hdrs) {
-                                let prev = prop_f64(scope, sg_obj, "signed").unwrap_or(0.0);
-                                set_prop_f64(scope, sg_obj, "signed", prev + 1.0);
-                            }
-                        }
-                    }
-                }
-            }
-
-            let delegated = if gated {
-                sg.and_then(|sg_obj| {
-                    signer_gate_hold(scope, global, this, uv.into(), body, sg_obj)
-                })
-            } else {
+            let delegated = {
                 let opts = v8::Object::new(scope);
                 if let Some(m) = get_prop(scope, bag, "method") {
                     set_prop(scope, opts, "method", m);
@@ -827,17 +798,6 @@ webidl_cb!(fn cb_xhr_method(scope, global, args, mut rv) -> Option<()> {
 });
 
 pub fn install_xhr(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    if let Some(f) = make_native_fn(
-        scope,
-        cb_signer_gate_hold,
-        "__ditingSignerGateHold",
-        4,
-        None,
-    ) {
-        let k = v8_str(scope, "__ditingSignerGateHold");
-        let _ = global.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
-    }
-
     let def_ev_handler = |sc: &mut v8::PinScope<'_, '_>,
                           proto_obj: Local<'_, v8::Object>,
                           name: &str,

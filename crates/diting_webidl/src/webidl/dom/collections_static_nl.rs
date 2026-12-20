@@ -121,7 +121,7 @@ unsafe extern "C" fn fast_nl_len_get(
     let opts = unsafe { &*options };
     if let Some(owner_nid) = super::live_collections::native_child_nodes_owner_nid_fast(recv) {
         // SAFETY: `opts` belongs to the currently entered isolate on this thread.
-        let addr = unsafe { opts.isolate_unchecked() as *const v8::Isolate as usize };
+        let addr = unsafe { diting_runtime::isolate_identity(opts.isolate_unchecked()) };
         if let Some(cnt) =
             crate::dom_direct::with_dom_tree_by_addr(addr, |h| h.child_count(owner_nid))
         {

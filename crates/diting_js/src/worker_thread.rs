@@ -1061,15 +1061,30 @@ fn run_dedicated_worker_thread(
                     Ok(mod_id) => {
                         active_js.store(true, Ordering::SeqCst);
                         let mut eval_fut = Box::pin(runtime.mod_evaluate(mod_id));
+                        let mut mod_native_timer: crate::runtime::NativeTimerSlot = None;
                         let mod_outcome = std::future::poll_fn(|cx| {
                             if ctrl.terminated.load(Ordering::SeqCst) {
                                 return Poll::Ready(Ok(()));
+                            }
+                            if let Some((_, ref mut sleep)) = mod_native_timer {
+                                if sleep.as_mut().poll(cx).is_ready() {
+                                    mod_native_timer = None;
+                                }
                             }
                             let _ = runtime.with_scope(poll_realm_worker_bridges);
                             let _ = runtime.poll_event_loop(cx);
                             match eval_fut.as_mut().poll(cx) {
                                 Poll::Ready(r) => Poll::Ready(r),
-                                Poll::Pending => Poll::Pending,
+                                Poll::Pending => {
+                                    if crate::runtime::arm_native_timer_slot(
+                                        &mut mod_native_timer,
+                                        runtime.next_native_timer_delay_ms(),
+                                        cx,
+                                    ) {
+                                        cx.waker().wake_by_ref();
+                                    }
+                                    Poll::Pending
+                                }
                             }
                         })
                         .await;
@@ -1166,6 +1181,7 @@ fn run_dedicated_worker_thread(
             let mut pending_cdp_evals: Vec<PendingCdpEval> = Vec::new();
             let mut notified: Pin<Box<tokio::sync::futures::Notified<'_>>> =
                 Box::pin(worker_notify.notified());
+            let mut worker_native_timer: crate::runtime::NativeTimerSlot = None;
 
             std::future::poll_fn(|cx| loop {
                 if ctrl.terminated.load(Ordering::SeqCst) || ctrl.closing.load(Ordering::SeqCst) {
@@ -1174,6 +1190,11 @@ fn run_dedicated_worker_thread(
 
                 while matches!(notified.as_mut().poll(cx), Poll::Ready(())) {
                     notified.set(worker_notify.notified());
+                }
+                if let Some((_, ref mut sleep)) = worker_native_timer {
+                    if sleep.as_mut().poll(cx).is_ready() {
+                        worker_native_timer = None;
+                    }
                 }
 
                 let mut did_inbound = false;
@@ -1329,11 +1350,21 @@ fn run_dedicated_worker_thread(
                     }
                     Err(_) => {}
                     Ok(activity) => {
-                        if did_inbound || bridged > 0 || activity.delivered {
+                        let next_timer_ms = runtime.next_native_timer_delay_ms();
+                        if did_inbound
+                            || bridged > 0
+                            || activity.delivered
+                            || crate::runtime::arm_native_timer_slot(
+                                &mut worker_native_timer,
+                                next_timer_ms,
+                                cx,
+                            )
+                        {
                             continue;
                         }
                         let quiescent = pending_cdp_evals.is_empty()
-                            && (activity.idle() || is_worker_turn_quiescent(&mut runtime));
+                            && ((activity.idle() && next_timer_ms.is_none())
+                                || is_worker_turn_quiescent(&mut runtime));
                         if quiescent {
                             let was_busy = ctrl.worker_busy.swap(false, Ordering::SeqCst);
                             if was_busy {

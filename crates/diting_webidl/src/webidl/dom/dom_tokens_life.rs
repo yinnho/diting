@@ -801,7 +801,13 @@ pub(crate) fn run_scan_op_native(
     };
     if !payload.a.is_empty() {
         match kind {
-            0 | 1 => wrapper_promote_nids(scope, &payload.a, hint_node),
+            0 | 1 => {
+                if payload.conn {
+                    wrapper_promote_nids(scope, &payload.a, hint_node);
+                } else if payload.moved_conn {
+                    wrapper_demote_nids(scope, &payload.a);
+                }
+            }
             2 => wrapper_demote_nids(scope, &payload.a),
             _ => {}
         }

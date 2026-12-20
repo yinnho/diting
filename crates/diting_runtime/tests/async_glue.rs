@@ -43,12 +43,13 @@ impl AfterNPolls {
 
 impl Future for AfterNPolls {
     type Output = AsyncOpOutcome;
-    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         if this.n == 0 {
             Poll::Ready(this.outcome.take().expect("polled after completion"))
         } else {
             this.n -= 1;
+            cx.waker().wake_by_ref();
             Poll::Pending
         }
     }

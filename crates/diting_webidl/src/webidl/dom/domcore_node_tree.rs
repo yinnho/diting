@@ -1402,7 +1402,7 @@ fn preserve_cdata_wrappers_in_clone(
                 let d_nid = nid_val(scope, dc);
                 if let Some(d_nid_i) = d_nid.int32_value(scope) {
                     if let Some(cd) = super::dom_wrap_sel::mint_cdata(scope, global, d_nid_i) {
-                        crate::dom_wrapper::wrapper_insert_strong(scope, d_nid_i, cd);
+                        crate::dom_wrapper::wrapper_birth(scope, d_nid_i, cd);
                         let _ = cdata_set.add(scope, d_nid);
                     }
                 }

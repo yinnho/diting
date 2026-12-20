@@ -553,7 +553,7 @@ webidl_cb!(fn cb_leaf_clone_node(scope, args, mut rv) {
                 crate::dom_direct::with_dom_tree(scope, |h| h.create_text_node(&data_s))
             {
                 if let Some(inst) = super::dom_wrap_sel::mint_cdata(scope, global, nid_i) {
-                    crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, inst);
+                    crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, inst);
                     rv.set(inst.into());
                 }
             }
@@ -565,7 +565,7 @@ webidl_cb!(fn cb_leaf_clone_node(scope, args, mut rv) {
                 crate::dom_direct::with_dom_tree(scope, |h| h.create_text_node(&data_s))
             {
                 if let Some(inst) = super::dom_wrap_sel::mint_pi(scope, global, nid_i, tgt) {
-                    crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, inst);
+                    crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, inst);
                     rv.set(inst.into());
                 }
             }

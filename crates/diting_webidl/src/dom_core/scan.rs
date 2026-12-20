@@ -224,6 +224,22 @@ pub(crate) fn scan_families(
             }
         });
     }
+    if dom.read_view().has_shadow_roots() {
+        let mut stack: Vec<NodeId> = Vec::new();
+        for &raw in &all {
+            if let Some(sr) = dom.shadow_root(NodeId::new(raw as u32)) {
+                stack.push(sr);
+            }
+        }
+        while let Some(sr) = stack.pop() {
+            for nid in dom.descendants_iter(sr) {
+                all.push(nid.raw() as i32);
+                if let Some(nested) = dom.shadow_root(nid) {
+                    stack.push(nested);
+                }
+            }
+        }
+    }
     let ce_candidates = shadow_including_elements(dom, root);
     let ce = insertion_ce_reactions(dom, &ce_candidates, conn, moved_conn, ce_states);
     let dce = if moved_conn {
@@ -285,6 +301,22 @@ pub(crate) fn scan_removal(
             _ => {}
         }
         elements.push(nid.raw() as i32);
+    }
+    if dom.read_view().has_shadow_roots() {
+        let mut stack: Vec<NodeId> = Vec::new();
+        for &raw in &all {
+            if let Some(sr) = dom.shadow_root(NodeId::new(raw as u32)) {
+                stack.push(sr);
+            }
+        }
+        while let Some(sr) = stack.pop() {
+            for nid in dom.descendants_iter(sr) {
+                all.push(nid.raw() as i32);
+                if let Some(nested) = dom.shadow_root(nid) {
+                    stack.push(nested);
+                }
+            }
+        }
     }
     let ce_candidates = shadow_including_elements(dom, root);
     DomScanPayload {

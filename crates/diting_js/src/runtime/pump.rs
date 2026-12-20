@@ -70,10 +70,11 @@ impl super::JsRuntime {
         // which is what makes those passes true task boundaries here.
         self.set_host_wait(true);
         let token = self.arm_watchdog_pump(task_budget);
+        let started = std::time::Instant::now();
         let result = {
             let mut heartbeat = |_rt: &mut Self| {
                 token.push_deadline(task_budget);
-                false
+                started.elapsed() >= budget
             };
             tokio::time::timeout(budget, self.run_event_loop_checked(Some(&mut heartbeat))).await
         };
@@ -108,16 +109,17 @@ impl super::JsRuntime {
         let task_budget = std::time::Duration::from_millis(self.pump_task_watchdog_ms());
         self.set_host_wait(true);
         let token = self.arm_watchdog_pump(task_budget);
+        let started = std::time::Instant::now();
         let result = {
             let mut heartbeat = |_rt: &mut Self| {
                 token.push_deadline(task_budget);
-                false
+                started.elapsed() >= budget
             };
             tokio::time::timeout(budget, self.run_event_loop_checked(Some(&mut heartbeat))).await
         };
         let fired = self.disarm_watchdog(token);
         self.set_host_wait(false);
-        matches!(result, Ok(Ok(_))) && !fired
+        matches!(result, Ok(Ok(false))) && !fired
     }
 
     /// Pump the event loop until `done_check` returns true (e.g. an IIFE

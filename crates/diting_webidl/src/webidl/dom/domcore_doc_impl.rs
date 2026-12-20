@@ -51,7 +51,7 @@ webidl_cb!(pub(crate) fn cb_doc_create_leaf(scope, args, mut rv) -> Option<()> {
             let s = ts.to_rust_string_lossy(scope);
             if let Some(nid_i) = crate::dom_direct::with_dom_tree(scope, |h| h.create_text_node(&s)) {
                 if let Some(inst) = super::dom_wrap_sel::mint_text(scope, global, nid_i) {
-                    crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, inst);
+                    crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, inst);
                     set_owner(scope, inst.into());
                     rv.set(inst.into());
                 }
@@ -64,7 +64,7 @@ webidl_cb!(pub(crate) fn cb_doc_create_leaf(scope, args, mut rv) -> Option<()> {
                 crate::dom_direct::with_dom_tree(scope, |h| h.create_comment_node(&s))
             {
                 if let Some(inst) = super::dom_wrap_sel::mint_comment(scope, global, nid_i) {
-                    crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, inst);
+                    crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, inst);
                     set_owner(scope, inst.into());
                     rv.set(inst.into());
                 }
@@ -96,7 +96,7 @@ webidl_cb!(pub(crate) fn cb_doc_create_leaf(scope, args, mut rv) -> Option<()> {
             }
             if let Some(nid_i) = crate::dom_direct::with_dom_tree(scope, |h| h.create_text_node(&s)) {
                 if let Some(inst) = super::dom_wrap_sel::mint_cdata(scope, global, nid_i) {
-                    crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, inst);
+                    crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, inst);
                     let cset = priv_get(scope, global, b"diting#g:cdataNids")
                         .and_then(|v| Local::<v8::Set>::try_from(v).ok())
                         .unwrap_or_else(|| {
@@ -138,7 +138,7 @@ webidl_cb!(pub(crate) fn cb_doc_create_leaf(scope, args, mut rv) -> Option<()> {
                 if let Some(inst) =
                     super::dom_wrap_sel::mint_pi(scope, global, nid_i, tgt_js.into())
                 {
-                    crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, inst);
+                    crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, inst);
                     set_owner(scope, inst.into());
                     rv.set(inst.into());
                 }
@@ -150,7 +150,7 @@ webidl_cb!(pub(crate) fn cb_doc_create_leaf(scope, args, mut rv) -> Option<()> {
             {
                 if let Some(frag) = super::dom_wrap_sel::mint_doc_fragment(scope, global, nid_i)
                 {
-                    crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, frag);
+                    crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, frag);
                     set_owner(scope, frag.into());
                     rv.set(frag.into());
                 }
@@ -453,7 +453,7 @@ webidl_cb!(pub(crate) fn cb_doc_impl_mth(scope, args, mut rv) -> Option<()> {
                     pub_s.into(),
                     sys_s.into(),
                 ) {
-                    crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, dt);
+                    crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, dt);
                     if let Some(od) = owner_doc {
                         def_own_hidden(scope, dt, "_ownerDocument", od);
                         crate::webidl::core::v8_util::owner_doc_set(scope, global, dt.into(), od);

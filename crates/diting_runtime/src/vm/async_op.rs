@@ -109,3 +109,11 @@ pub fn spawn_async_op_v8<T: AsyncV8Value + 'static>(
     });
     true
 }
+
+/// Wake the currently active realm's event-loop waker directly without
+/// spawning an `op_sleep(0)` future or allocating a JS `Promise`.
+pub fn wake_active_loop(isolate: &v8::Isolate) {
+    if let Some(realm) = active_realm_slots(isolate) {
+        realm.driver.borrow().wake_loop();
+    }
+}

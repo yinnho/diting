@@ -59,40 +59,6 @@ pub(super) fn env_init_script_from(path: Option<&str>) -> Option<String> {
     }
 }
 
-/// Engine-side signer-wait gate: `DITING_SIGNER_GATE=<url-regex>;<js-expr>;<wait-ms>`.
-pub(super) fn env_signer_gate_source() -> Option<String> {
-    signer_gate_source_from(std::env::var("DITING_SIGNER_GATE").ok().as_deref())
-}
-
-pub(super) fn signer_gate_source_from(raw: Option<&str>) -> Option<String> {
-    let raw = raw?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let mut parts = raw.split(';');
-    let pattern = parts.next().unwrap_or("").trim();
-    let signer = parts.next().unwrap_or("").trim();
-    let wait_ms: u64 = parts
-        .next()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(12_000);
-    if pattern.is_empty() || signer.is_empty() {
-        return None;
-    }
-    let pattern = serde_json::to_string(pattern).ok()?;
-    let signer = serde_json::to_string(signer).ok()?;
-    Some(format!(
-        "try{{Object.defineProperty(globalThis,'__ditingSignerGate',{{value:{{\
-re:new RegExp({p}),signer:new Function(\"return (\" + {s} + \");\"),\
-waitMs:{w},settleMs:2000,pollMs:50,seenAt:0,signed:0,\
-resigned:0,passthrough:0,softfail:0,dropped:0,unsigned:0\
-}},writable:true,configurable:true,enumerable:false}});}}catch(e){{}}",
-        p = pattern,
-        s = signer,
-        w = wait_ms
-    ))
-}
-
 /// Build the initial [`CspPolicyList`] for a committed document from HTTP
 /// `Content-Security-Policy` headers and `<head>` `<meta http-equiv="Content-Security-Policy">`
 /// elements.

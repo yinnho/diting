@@ -15,7 +15,7 @@ pub(crate) use super::domcore_doc_impl::install_document;
 use crate::dom_wrapper::{
     alloc_dom_node_from_template, cached_main_doc_create_fast, dom_brand_with_tag,
     dom_node_nid_unwrapped, known_html_tag_id, set_cached_main_doc_info,
-    set_cached_main_doc_is_html, wrapper_insert_strong, DOM_BRAND_ELEMENT, DOM_BRAND_HTML,
+    set_cached_main_doc_is_html, wrapper_insert_weak, DOM_BRAND_ELEMENT, DOM_BRAND_HTML,
     HTML_TAG_FORM, HTML_TAG_SELECT, HTML_TAG_TEMPLATE,
 };
 use crate::layout_host::with_layout_host_ref;
@@ -1076,7 +1076,7 @@ pub(crate) fn doc_create_elem_with_str<'s>(
                         if let Some(el) =
                             alloc_dom_node_from_template(scope, tmpl, nid_i32, brand_flags)
                         {
-                            wrapper_insert_strong(scope, nid_i32, el);
+                            wrapper_insert_weak(scope, nid_i32, el);
                             return Some(el.into());
                         }
                     }

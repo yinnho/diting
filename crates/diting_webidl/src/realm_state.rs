@@ -54,6 +54,13 @@ pub struct WebidlRealmState {
     pub(crate) css_decls: RefCell<NativeArena<CssDeclState>>,
     pub(crate) cs_cache: RefCell<ComputedStyleCache>,
     pub(crate) font_face_seq: Cell<u64>,
+    /// Native Rust event-loop readiness bit: `true` while `_mtQueue` has queued
+    /// macrotasks pending direct execution in `Vm::poll` / `Vm::poll_event_loop`.
+    pub(crate) native_mt_pending: Cell<bool>,
+    /// Earliest pending timer deadline in Unix-epoch milliseconds (`f64::INFINITY`
+    /// when `_timerHeap` is empty), driving a single reusable Tokio `Sleep` in
+    /// the host reactor with zero `op_sleep` / JS `Promise` / patrol churn.
+    pub(crate) native_timer_deadline_ms: Cell<f64>,
     pub(crate) worker_modules: RefCell<Option<Rc<RefCell<WorkerModuleRegistry>>>>,
     pub(crate) worklets: RefCell<Option<Rc<RefCell<WorkletRegistry>>>>,
 }
@@ -89,6 +96,8 @@ impl WebidlRealmState {
             css_decls: RefCell::new(NativeArena::new()),
             cs_cache: RefCell::new(ComputedStyleCache::new()),
             font_face_seq: Cell::new(1),
+            native_mt_pending: Cell::new(false),
+            native_timer_deadline_ms: Cell::new(f64::INFINITY),
             worker_modules: RefCell::new(None),
             worklets: RefCell::new(None),
         }
@@ -131,6 +140,8 @@ impl WebidlRealmState {
         self.form_data_iters.borrow_mut().clear();
         self.css_decls.borrow_mut().clear();
         self.cs_cache.borrow_mut().clear();
+        self.native_mt_pending.set(false);
+        self.native_timer_deadline_ms.set(f64::INFINITY);
         self.dom_tree.borrow_mut().take();
         *self.dom_core.borrow_mut() = Rc::new(DomCore::new());
         self.layout_host.borrow_mut().take();
@@ -168,6 +179,29 @@ impl RealmAttachment for WebidlRealmState {
         self.form_datas.borrow_mut().drain_gc();
         self.form_data_iters.borrow_mut().drain_gc();
         self.css_decls.borrow_mut().drain_gc();
+    }
+
+    fn pump_native_turn(&self, scope: &mut v8::PinScope<'_, '_>) -> bool {
+        let mt_ready = self.native_mt_pending.get();
+        let timer_dl = self.native_timer_deadline_ms.get();
+        let timer_ready =
+            timer_dl.is_finite() && timer_dl <= crate::webidl::perf::timer_wheel::now_epoch_ms();
+        if !mt_ready && !timer_ready {
+            return false;
+        }
+        crate::webidl::perf::timer_wheel::pump_native_turn_in(scope, self)
+    }
+
+    fn next_native_timer_delay_ms(&self) -> Option<u64> {
+        if self.native_mt_pending.get() {
+            return Some(0);
+        }
+        let dl = self.native_timer_deadline_ms.get();
+        if !dl.is_finite() {
+            return None;
+        }
+        let rem = (dl - crate::webidl::perf::timer_wheel::now_epoch_ms()).max(0.0);
+        Some(rem.ceil().min(u64::MAX as f64) as u64)
     }
 
     fn clear_with_scope(&self, scope: &mut v8::PinScope<'_, '_, ()>) {
@@ -222,14 +256,14 @@ pub(crate) fn with_active_realm_ref<R>(
     scope: &v8::Isolate,
     f: impl FnOnce(&WebidlRealmState) -> R,
 ) -> Option<R> {
-    let addr = scope as *const v8::Isolate as usize;
+    let addr = diting_runtime::isolate_identity(scope);
     with_active_realm_addr(addr, f)
 }
 
 /// Clone the active realm's [`WebidlRealmState`] from TLS if it matches `scope`.
 #[inline]
 pub(crate) fn active_realm_fast(scope: &v8::Isolate) -> Option<Rc<WebidlRealmState>> {
-    let addr = scope as *const v8::Isolate as usize;
+    let addr = diting_runtime::isolate_identity(scope);
     ACTIVE_WEBIDL_REALM.with(|cell| {
         let guard = cell.borrow();
         let (cached_addr, st) = guard.as_ref()?;

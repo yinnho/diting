@@ -2,12 +2,12 @@
 //! Split partner of `timer_belt_d1n.rs`.
 
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_f64, idx_fn, idx_i32, idx_obj, idx_u32,
-    priv_call, prop_bool, prop_f64, prop_fn, prop_obj, webidl_cb,
+    as_arr, as_fn, as_obj, idx_bool, idx_f64, idx_i32, idx_obj, idx_set, priv_call, prop_bool,
+    prop_f64, prop_fn, prop_obj,
 };
 use crate::webidl::core::value_families::call_method;
-use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{make_native_fn, read_patch_slot};
+use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
+use crate::webidl::finalize::finalize_window::read_patch_slot;
 use v8::Local;
 
 // State array indices (stored in one patch slot):
@@ -23,9 +23,45 @@ pub(crate) const ST_NOOP: u32 = 8; // pre-allocated noop fn
 
 pub(crate) const TIMER_FLOOR_MS: f64 = 4.0;
 
-crate::webidl::core::v8_util::ext_refs!(=>
-    cb_tb_wake_or_patrol, cb_tb_drain_step, cb_tb_mt_patrol,
-);
+#[inline]
+pub(crate) fn now_epoch_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0)
+}
+
+#[inline]
+pub(crate) fn set_native_mt_pending(scope: &mut v8::PinScope<'_, '_>, pending: bool) {
+    if crate::realm_state::with_active_realm_ref(scope, |st| {
+        st.native_mt_pending.set(pending);
+    })
+    .is_none()
+    {
+        if let Some(st) = crate::realm_state::ensure_realm_from_scope(scope) {
+            st.native_mt_pending.set(pending);
+        }
+    }
+    if pending {
+        diting_runtime::wake_active_loop(scope);
+    }
+}
+
+#[inline]
+pub(crate) fn set_native_timer_deadline(scope: &mut v8::PinScope<'_, '_>, deadline_ms: f64) {
+    if crate::realm_state::with_active_realm_ref(scope, |st| {
+        st.native_timer_deadline_ms.set(deadline_ms);
+    })
+    .is_none()
+    {
+        if let Some(st) = crate::realm_state::ensure_realm_from_scope(scope) {
+            st.native_timer_deadline_ms.set(deadline_ms);
+        }
+    }
+    if deadline_ms.is_finite() {
+        diting_runtime::wake_active_loop(scope);
+    }
+}
 
 pub(crate) fn st_arr<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -54,10 +90,7 @@ pub(crate) fn st_vec<'s>(
 }
 
 pub(crate) fn now_ms(_scope: &mut v8::PinScope<'_, '_>, _global: Local<'_, v8::Object>) -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs_f64() * 1000.0)
-        .unwrap_or(0.0)
+    now_epoch_ms()
 }
 
 pub(crate) const SC_TIMER_NESTING: u32 = 1;
@@ -65,16 +98,12 @@ const SC_TIMER_SEQ: u32 = 2;
 const SC_TIMER_BG: u32 = 8;
 const SC_MT_DEPTH: u32 = 9;
 const SC_MT_HEAD: u32 = 10;
-const SC_MT_DEFERS: u32 = 11;
 const SC_MT_TASK_MS: u32 = 12;
 const SC_MT_TASK_MAX: u32 = 13;
-const SC_MT_YIELD_MS: u32 = 14;
 const SC_MT_BEATS: u32 = 15;
 const SC_MT_ITEMS: u32 = 16;
-const SC_MT_GEN: u32 = 18;
 const SC_MT_STALE: u32 = 19;
 const SC_MT_LAST_BEAT: u32 = 20;
-const SC_MT_HOST_WAIT: u32 = 21;
 const SC_TIMER_ARMED: u32 = 27;
 const SC_MT_ARMED: u32 = 29;
 
@@ -309,94 +338,44 @@ pub(crate) fn timer_align(bg: i32, orig: f64, level: i32) -> f64 {
     (orig / step).ceil() * step
 }
 
-pub(crate) fn op_sleep<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    ms: f64,
-) -> Option<Local<'s, v8::Object>> {
-    let ops = prop_obj(scope, global, "_OPS")?;
-    let mv = v8::Number::new(scope, ms);
-    let pr = call_method(scope, ops, "op_sleep", &[mv.into()])?;
-    as_obj(pr)
-}
-
-pub(crate) fn promise_then_native(
+/// Eagerly discard cleared timeout / cancelled interval entries sitting at
+/// the top of `_timerHeap` so `clearTimeout(setTimeout(..., 60000))` drops to
+/// zero pending timers immediately instead of keeping the host reactor awake.
+pub(crate) fn prune_cleared_timer_heap_top(
     scope: &mut v8::PinScope<'_, '_>,
-    pr_obj: Local<'_, v8::Object>,
-    on_fulfilled: Local<'_, v8::Value>,
-    on_rejected: Local<'_, v8::Value>,
-) {
-    if let (Ok(pr), Ok(f1), Ok(f2)) = (
-        Local::<v8::Promise>::try_from(Local::<v8::Value>::from(pr_obj)),
-        Local::<v8::Function>::try_from(on_fulfilled),
-        Local::<v8::Function>::try_from(on_rejected),
-    ) {
-        let _ = pr.then2(scope, f1, f2);
-    } else {
-        let _ = call_method(scope, pr_obj, "then", &[on_fulfilled, on_rejected]);
-    }
-}
-
-pub(crate) fn timer_arm_patrol(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    slot_v: Local<'_, v8::Value>,
     st: Local<'_, v8::Array>,
+    heap: Local<'_, v8::Array>,
 ) {
-    let Some(sc) = st_obj(scope, st, ST_SCALARS) else {
-        return;
-    };
-    sc_set_bool(scope, sc, "timerPatrol", true);
-    let gen = sc_f64(scope, sc, "timerPatrolGen") + 1.0;
-    sc_set_f64(scope, sc, "timerPatrolGen", gen);
-    let cfg = v8::Array::new(scope, 3);
-    let k1 = v8::Integer::new(scope, 1);
-    let gv = v8::Number::new(scope, gen);
-    cfg.set_index(scope, 0, k1.into());
-    cfg.set_index(scope, 1, slot_v);
-    cfg.set_index(scope, 2, gv.into());
-    if let (Some(pr), Some(next)) = (
-        op_sleep(scope, global, 1500.0),
-        make_native_fn(scope, cb_tb_wake_or_patrol, "", 0, Some(cfg.into())),
-    ) {
-        promise_then_native(scope, pr, next.into(), next.into());
-    }
-}
-
-pub(crate) fn timer_patrol_fn(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    slot_v: Local<'_, v8::Value>,
-    st: Local<'_, v8::Array>,
-    gen_opt: Option<f64>,
-) {
-    let Some(sc) = st_obj(scope, st, ST_SCALARS) else {
-        return;
-    };
-    if let Some(g) = gen_opt {
-        if g != sc_f64(scope, sc, "timerPatrolGen") {
-            return;
+    let cleared = idx_set(scope, st, ST_CLEARED);
+    let intervals = idx_set(scope, st, ST_INTERVALS);
+    while let Some(top) = idx_obj(scope, heap, 0) {
+        let Some(fcfg) = top.get_index(scope, 3).and_then(as_arr) else {
+            break;
+        };
+        let is_iv = idx_bool(scope, fcfg, 1);
+        let Some(id_v) = fcfg.get_index(scope, 2) else {
+            break;
+        };
+        let is_dead = if is_iv {
+            intervals
+                .and_then(|s| s.has(scope, id_v))
+                .map(|has| !has)
+                .unwrap_or(false)
+        } else {
+            cleared
+                .filter(|s| s.size() > 0)
+                .and_then(|s| s.has(scope, id_v))
+                .unwrap_or(false)
+        };
+        if !is_dead {
+            break;
         }
-    }
-    sc_set_bool(scope, sc, "timerPatrol", false);
-    let p = sc_f64(scope, sc, "wheelPatrols") + 1.0;
-    sc_set_f64(scope, sc, "wheelPatrols", p);
-    let Some(heap) = st_vec(scope, st, ST_HEAP) else {
-        return;
-    };
-    if let Some(e) = idx_obj(scope, heap, 0) {
-        let ed = prop_f64(scope, e, "d").unwrap_or(f64::INFINITY);
-        if ed <= now_ms(scope, global) {
-            let armed = sc_f64(scope, sc, "timerArmed");
-            if armed != f64::INFINITY {
-                timer_wake(scope, global, slot_v, st, armed);
-            } else {
-                timer_arm_next(scope, global, slot_v, st);
+        let _ = timer_pop(scope, heap);
+        if !is_iv {
+            if let Some(cl) = cleared {
+                let _ = cl.delete(scope, id_v);
             }
         }
-    }
-    if heap.length() > 0 && !sc_bool(scope, sc, "timerPatrol") {
-        timer_arm_patrol(scope, global, slot_v, st);
     }
 }
 
@@ -557,63 +536,34 @@ pub(crate) fn timer_wake(
 
 pub(crate) fn timer_arm_next(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    slot_v: Local<'_, v8::Value>,
+    _global: Local<'_, v8::Object>,
+    _slot_v: Local<'_, v8::Value>,
     st: Local<'_, v8::Array>,
 ) {
     let Some(heap) = st_vec(scope, st, ST_HEAP) else {
+        set_native_timer_deadline(scope, f64::INFINITY);
         return;
     };
     let Some(sc) = st_obj(scope, st, ST_SCALARS) else {
+        set_native_timer_deadline(scope, f64::INFINITY);
         return;
     };
+    prune_cleared_timer_heap_top(scope, st, heap);
     let Some(e) = idx_obj(scope, heap, 0) else {
+        sc_set_f64(scope, sc, "timerArmed", f64::INFINITY);
+        sc_set_bool(scope, sc, "timerPatrol", false);
+        set_native_timer_deadline(scope, f64::INFINITY);
         return;
     };
     let ed = prop_f64(scope, e, "d").unwrap_or(f64::INFINITY);
     let prev = sc_f64(scope, sc, "timerArmed");
-    if ed >= prev {
-        return;
-    }
-    sc_set_f64(scope, sc, "timerArmed", ed);
-    let caught = {
-        v8::tc_scope!(let tc, scope);
-        if !sc_bool(tc, sc, "timerPatrol") && heap.length() > 0 {
-            timer_arm_patrol(tc, global, slot_v, st);
-        }
-        let wait = (ed - now_ms(tc, global)).max(0.0);
-        if let Some(pr) = op_sleep(tc, global, wait) {
-            let wcfg = v8::Array::new(tc, 3);
-            let k0 = v8::Integer::new(tc, 0);
-            let dv = v8::Number::new(tc, ed);
-            wcfg.set_index(tc, 0, k0.into());
-            wcfg.set_index(tc, 1, slot_v);
-            wcfg.set_index(tc, 2, dv.into());
-            let rcfg = v8::Array::new(tc, 2);
-            let k2 = v8::Integer::new(tc, 2);
-            rcfg.set_index(tc, 0, k2.into());
-            rcfg.set_index(tc, 1, slot_v);
-            if let (Some(wcb), Some(rcb)) = (
-                make_native_fn(tc, cb_tb_wake_or_patrol, "", 0, Some(wcfg.into())),
-                make_native_fn(tc, cb_tb_wake_or_patrol, "", 0, Some(rcfg.into())),
-            ) {
-                promise_then_native(tc, pr, wcb.into(), rcb.into());
-            }
-        }
-        if tc.has_caught() {
-            let ex = tc.exception();
-            tc.reset();
-            ex
-        } else {
-            None
-        }
+    let target = if ed < prev {
+        sc_set_f64(scope, sc, "timerArmed", ed);
+        ed
+    } else {
+        prev
     };
-    if let Some(err) = caught {
-        let t = sc_f64(scope, sc, "wheelThrows") + 1.0;
-        sc_set_f64(scope, sc, "wheelThrows", t);
-        sc_set_f64(scope, sc, "timerArmed", prev);
-        scope.throw_exception(err);
-    }
+    set_native_timer_deadline(scope, target);
 }
 
 pub(crate) fn schedule_after(
@@ -697,7 +647,7 @@ pub(crate) fn mt_compact(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Arr
 pub(crate) fn mt_arm(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
-    slot_v: Local<'_, v8::Value>,
+    _slot_v: Local<'_, v8::Value>,
     st: Local<'_, v8::Array>,
 ) {
     let Some(sc) = st_obj(scope, st, ST_SCALARS) else {
@@ -711,49 +661,7 @@ pub(crate) fn mt_arm(
     sc_set_f64(scope, sc, "mtGen", gen);
     let now = now_ms(scope, global);
     sc_set_f64(scope, sc, "mtLastBeat", now);
-
-    // Per-generation state: [slot_v, gen, tick, yt0, d0, d1, d2, ops, op_sleep_fn].
-    // Held only via JS function data (young-gen GC, zero patch-slot growth);
-    // any older generation exits immediately once `mtGen` advances.
-    let chain = v8::Array::new(scope, 9);
-    let gv = v8::Number::new(scope, gen);
-    let z_i = v8::Integer::new(scope, 0);
-    let z_f = v8::Number::new(scope, 0.0);
-    chain.set_index(scope, 0, st.into());
-    chain.set_index(scope, 1, gv.into());
-    chain.set_index(scope, 2, z_i.into());
-    chain.set_index(scope, 3, z_f.into());
-    if let Some(ops) = prop_obj(scope, global, "_OPS") {
-        chain.set_index(scope, 7, ops.into());
-        if let Some(sf) = prop_fn(scope, ops, "op_sleep") {
-            chain.set_index(scope, 8, sf.into());
-        }
-    }
-    for (idx, phase) in [(4u32, 0i32), (5u32, 1i32), (6u32, 2i32)] {
-        let step_cfg = v8::Array::new(scope, 2);
-        let pv = v8::Integer::new(scope, phase);
-        step_cfg.set_index(scope, 0, chain.into());
-        step_cfg.set_index(scope, 1, pv.into());
-        if let Some(f) = make_native_fn(scope, cb_tb_drain_step, "", 0, Some(step_cfg.into())) {
-            chain.set_index(scope, idx, f.into());
-        }
-    }
-
-    let noop = st
-        .get_index(scope, ST_NOOP)
-        .unwrap_or_else(|| v8::undefined(scope).into());
-    if let (Some(pr), Some(d0)) = (op_sleep(scope, global, 0.0), chain.get_index(scope, 4)) {
-        promise_then_native(scope, pr, d0, noop);
-    }
-    let pcfg = v8::Array::new(scope, 2);
-    pcfg.set_index(scope, 0, slot_v);
-    pcfg.set_index(scope, 1, gv.into());
-    if let (Some(pr), Some(pcb)) = (
-        op_sleep(scope, global, 1500.0),
-        make_native_fn(scope, cb_tb_mt_patrol, "", 0, Some(pcfg.into())),
-    ) {
-        promise_then_native(scope, pr, pcb.into(), noop);
-    }
+    set_native_mt_pending(scope, true);
 }
 
 pub(crate) fn run_as_macrotask(
@@ -775,9 +683,7 @@ pub(crate) fn run_as_macrotask(
     sc_set_idx_i32(scope, sc, SC_MT_STALE, st_cnt);
     let armed = idx_bool(scope, sc, SC_MT_ARMED);
     if armed {
-        // A macrotask is actively executing inside `cb_tb_drain_step`; its
-        // tail will enqueue the next beat when it returns, so never bump
-        // `mtGen` and kill the active drain chain mid-task.
+        set_native_mt_pending(scope, true);
         if sc_idx_i32(scope, sc, SC_MT_DEPTH) > 0 {
             return;
         }
@@ -791,159 +697,68 @@ pub(crate) fn run_as_macrotask(
     mt_arm(scope, global, slot_v, st);
 }
 
-// [kind, slot_v, arg] (0=timer_wake(d), 1=timer_patrol_fn(Some(gen)), 2=timer_patrol_fn(None))
-webidl_cb!(pub(crate) fn cb_tb_wake_or_patrol(scope, global, args) -> Option<()> {
-    let cfg = as_arr(args.data())?;
-    let kind = idx_i32(scope, cfg, 0).unwrap_or(-1);
-    let slot_v = cfg.get_index(scope, 1)?;
-    let st = st_arr(scope, slot_v)?;
-    match kind {
-        0 => {
-            let d = idx_f64(scope, cfg, 2).unwrap_or(0.0);
-            timer_wake(scope, global, slot_v, st, d);
-        }
-        1 => {
-            let g = idx_f64(scope, cfg, 2);
-            timer_patrol_fn(scope, global, slot_v, st, g);
-        }
-        2 => timer_patrol_fn(scope, global, slot_v, st, None),
-        _ => {}
-    }
-});
-
-webidl_cb!(pub(crate) fn cb_tb_mt_patrol(scope, global, args) -> Option<()> {
-    let cfg = as_arr(args.data())?;
-    let slot_v = cfg.get_index(scope, 0)?;
-    let st = st_arr(scope, slot_v)?;
-    let sc = st_obj(scope, st, ST_SCALARS)?;
-    let gen = idx_f64(scope, cfg, 1).unwrap_or(-1.0);
-    if sc_bool(scope, sc, "mtArmed")
-        && sc_idx_i32(scope, sc, SC_MT_DEPTH) == 0
-        && gen == sc_f64(scope, sc, "mtGen")
-        && (now_ms(scope, global) - sc_f64(scope, sc, "mtLastBeat")) > 1200.0
-    {
-        mt_arm(scope, global, slot_v, st);
-    }
-});
-
-fn schedule_chain_sleep(
+/// Rust-native event-loop turn driven directly by `Vm::poll` /
+/// `Vm::poll_event_loop` via `WebidlRealmState::pump_native_turn`:
+/// 1. Fires any due timers from `_timerHeap` (pushing callbacks to `_mtQueue`
+///    and updating the single reusable host deadline).
+/// 2. Executes at most ONE macrotask from `_mtQueue` so `Vm::poll_event_loop`
+///    runs a V8 microtask checkpoint after every task (exact HTML boundary,
+///    zero `op_sleep(0)` JS Promise round-trips, zero 1.5s patrol timers).
+pub(crate) fn pump_native_turn_in(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    chain: Local<'_, v8::Array>,
-    ms: f64,
-    next_idx: u32,
-    noop: Local<'_, v8::Value>,
-) {
-    let Some(next_fn) = idx_fn(scope, chain, next_idx) else {
-        return;
+    realm: &crate::realm_state::WebidlRealmState,
+) -> bool {
+    let global = scope.get_current_context().global(scope);
+    let Some((slot_v, st, sc)) = super::timer_belt::lookup_timer_belt(scope, global) else {
+        realm.native_mt_pending.set(false);
+        realm.native_timer_deadline_ms.set(f64::INFINITY);
+        return false;
     };
-    let pr_opt = if let (Some(ops), Some(sf)) = (
-        chain.get_index(scope, 7).filter(|v| v.is_object()),
-        idx_fn(scope, chain, 8),
-    ) {
-        let mv: Local<v8::Value> = if ms == 0.0 {
-            v8::Integer::new(scope, 0).into()
+
+    let mut did_work = false;
+    let dl = realm.native_timer_deadline_ms.get();
+    if dl.is_finite() && dl <= now_epoch_ms() {
+        let armed = sc_f64(scope, sc, "timerArmed");
+        if armed.is_finite() {
+            timer_wake(scope, global, slot_v, st, armed);
         } else {
-            v8::Number::new(scope, ms).into()
-        };
-        sf.call(scope, ops, &[mv])
-    } else {
-        op_sleep(scope, global, ms).map(Into::into)
-    };
-    let Some(pr_v) = pr_opt else {
-        return;
-    };
-    if let (Ok(pr), Ok(nf)) = (
-        Local::<v8::Promise>::try_from(pr_v),
-        Local::<v8::Function>::try_from(noop),
-    ) {
-        let _ = pr.then2(scope, next_fn, nf);
-    } else if let Some(pr_obj) = as_obj(pr_v) {
-        let _ = call_method(scope, pr_obj, "then", &[next_fn.into(), noop]);
+            timer_arm_next(scope, global, slot_v, st);
+        }
+        did_work = true;
+        if scope.is_execution_terminating() {
+            return true;
+        }
     }
+
+    if realm.native_mt_pending.get() && pump_one_macrotask(scope, global, st, sc, realm) {
+        did_work = true;
+    }
+    did_work
 }
 
-// Per-generation drain phase callback: data = [chain, phase (0|1|2)]
-// where chain = [slot_v, gen, tick, yt0, d0, d1, d2, ops, op_sleep_fn].
-webidl_cb!(pub(crate) fn cb_tb_drain_step(scope, global, args) -> Option<()> {
-    let step_cfg = as_arr(args.data())?;
-    let chain = idx_arr(scope, step_cfg, 0)?;
-    let phase = idx_i32(scope, step_cfg, 1).unwrap_or(0);
-    let slot_v = chain.get_index(scope, 0)?;
-    let my_gen = idx_f64(scope, chain, 1).unwrap_or(-1.0);
-    let st = st_arr(scope, slot_v)?;
-    let sc = st_obj(scope, st, ST_SCALARS)?;
-    if my_gen != sc_idx_f64(scope, sc, SC_MT_GEN) {
-        return None;
-    }
-    let noop = st
-        .get_index(scope, ST_NOOP)
-        .unwrap_or_else(|| v8::undefined(scope).into());
-    let q = st_vec(scope, st, ST_MT_QUEUE)?;
-
-    if phase == 2 {
-        let now = now_ms(scope, global);
-        let yt0 = idx_f64(scope, chain, 3).unwrap_or(0.0);
-        let dy = now - yt0;
-        if dy >= 1.0 {
-            let yms = sc_idx_f64(scope, sc, SC_MT_YIELD_MS) + dy;
-            sc_set_idx_f64(scope, sc, SC_MT_YIELD_MS, yms);
-        }
-    } else if phase == 1 {
-        let head0 = sc_idx_i32(scope, sc, SC_MT_HEAD) as u32;
-        let qlen = q.length().saturating_sub(head0);
-        let host_wait = sc_idx_i32(scope, sc, SC_MT_HOST_WAIT);
-        if host_wait > 0 && qlen > 0 {
-            let now = now_ms(scope, global);
-            sc_set_idx_f64(scope, sc, SC_MT_LAST_BEAT, now);
-            let z_i = v8::Integer::new(scope, 0);
-            let yt_v = v8::Number::new(scope, now);
-            chain.set_index(scope, 2, z_i.into());
-            chain.set_index(scope, 3, yt_v.into());
-            schedule_chain_sleep(scope, global, chain, 0.0, 6, noop);
-            return None;
-        }
-        let cur_tick = idx_u32(scope, chain, 2).unwrap_or(0);
-        let next_tick = cur_tick.wrapping_add(1);
-        let tv = v8::Integer::new_from_unsigned(scope, next_tick);
-        chain.set_index(scope, 2, tv.into());
-        let mask = if qlen > 256 { 255 } else { 63 };
-        if (next_tick & mask) == 0 {
-            let now = now_ms(scope, global);
-            sc_set_idx_f64(scope, sc, SC_MT_LAST_BEAT, now);
-            let yt_v = v8::Number::new(scope, now);
-            chain.set_index(scope, 3, yt_v.into());
-            schedule_chain_sleep(scope, global, chain, 0.0, 6, noop);
-            return None;
-        }
-    }
-
-    // Phase 0 (also fallthrough after phase 1 non-yield and phase 2)
-    let sample_clock = phase != 1 || idx_u32(scope, chain, 2).is_none_or(|t| (t & 15) == 0);
-    let t0_inst = std::time::Instant::now();
-    if sample_clock {
-        let now = now_ms(scope, global);
-        sc_set_idx_f64(scope, sc, SC_MT_LAST_BEAT, now);
-    }
-    let depth0 = sc_idx_i32(scope, sc, SC_MT_DEPTH);
-    if depth0 > 0 {
-        let def = sc_idx_i32(scope, sc, SC_MT_DEFERS) + 1;
-        sc_set_idx_i32(scope, sc, SC_MT_DEFERS, def);
-        let wait = if def > 8 { 4.0 } else { 0.0 };
-        if let (Some(pr), Some(d0)) = (op_sleep(scope, global, wait), chain.get_index(scope, 4)) {
-            promise_then_native(scope, pr, d0, noop);
-        }
-        return None;
-    }
-    if sc_idx_i32(scope, sc, SC_MT_DEFERS) != 0 {
-        sc_set_idx_i32(scope, sc, SC_MT_DEFERS, 0);
+fn pump_one_macrotask(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    st: Local<'_, v8::Array>,
+    sc: Local<'_, v8::Object>,
+    realm: &crate::realm_state::WebidlRealmState,
+) -> bool {
+    let Some(q) = st_vec(scope, st, ST_MT_QUEUE) else {
+        realm.native_mt_pending.set(false);
+        return false;
+    };
+    if sc_idx_i32(scope, sc, SC_MT_DEPTH) > 0 {
+        return false;
     }
     let head = sc_idx_i32(scope, sc, SC_MT_HEAD) as u32;
     if q.length() <= head {
         sc_set_bool(scope, sc, "mtArmed", false);
         mt_compact(scope, st);
-        return None;
+        realm.native_mt_pending.set(false);
+        return false;
     }
+    let t0_inst = std::time::Instant::now();
+    sc_set_idx_f64(scope, sc, SC_MT_LAST_BEAT, now_epoch_ms());
     let items = sc_idx_i32(scope, sc, SC_MT_ITEMS) + 1;
     sc_set_idx_i32(scope, sc, SC_MT_DEPTH, 1);
     sc_set_idx_i32(scope, sc, SC_MT_ITEMS, items);
@@ -1039,16 +854,17 @@ webidl_cb!(pub(crate) fn cb_tb_drain_step(scope, global, args) -> Option<()> {
             let loc = prop_obj(scope, global, "location")
                 .and_then(|l| get_prop(scope, l, "href"))
                 .unwrap_or_else(|| v8_str(scope, "").into());
-            let _ = crate::webidl::core::v8_util::priv_call(scope, global, b"diting#g:reportUncaughtError", &[err, loc]);
+            let _ = priv_call(scope, global, b"diting#g:reportUncaughtError", &[err, loc]);
         } else {
-            let _ = crate::webidl::core::v8_util::priv_call(scope, global, b"diting#g:reportUncaughtError", &[err]);
+            let _ = priv_call(scope, global, b"diting#g:reportUncaughtError", &[err]);
         }
     }
     let d_out = sc_idx_i32(scope, sc, SC_MT_DEPTH) - 1;
     sc_set_idx_i32(scope, sc, SC_MT_DEPTH, d_out);
     if !can_cont || scope.is_execution_terminating() {
         sc_set_bool(scope, sc, "mtArmed", false);
-        return None;
+        realm.native_mt_pending.set(false);
+        return true;
     }
     let dt = t0_inst.elapsed().as_secs_f64() * 1000.0;
     if dt >= 1.0 {
@@ -1057,8 +873,7 @@ webidl_cb!(pub(crate) fn cb_tb_drain_step(scope, global, args) -> Option<()> {
         if dt > sc_idx_f64(scope, sc, SC_MT_TASK_MAX) {
             sc_set_idx_f64(scope, sc, SC_MT_TASK_MAX, dt);
         }
-        let now_after = now_ms(scope, global);
-        sc_set_idx_f64(scope, sc, SC_MT_LAST_BEAT, now_after);
+        sc_set_idx_f64(scope, sc, SC_MT_LAST_BEAT, now_epoch_ms());
     }
     if dt > 500.0 {
         let tag = {
@@ -1118,39 +933,39 @@ webidl_cb!(pub(crate) fn cb_tb_drain_step(scope, global, args) -> Option<()> {
     let beats = sc_idx_i32(scope, sc, SC_MT_BEATS) + 1;
     sc_set_idx_i32(scope, sc, SC_MT_BEATS, beats);
 
-    if let Some(d1) = idx_fn(scope, chain, 5) {
-        scope.enqueue_microtask(d1);
+    let next_head = sc_idx_i32(scope, sc, SC_MT_HEAD) as u32;
+    if q.length() <= next_head {
+        sc_set_bool(scope, sc, "mtArmed", false);
+        mt_compact(scope, st);
+        realm.native_mt_pending.set(false);
+    } else {
+        mt_compact(scope, st);
+        realm.native_mt_pending.set(true);
     }
-});
+    true
+}
 
 /// True when the macrotask queue currently has a shallow, responsive batch of
-/// pending items and is not stalled.
-/// Used by task sources such as `fetch()` settlement (HTML §8.1.7.3) so async
-/// op completions do not preempt a shallow pending MessageChannel/timer turn,
-/// while never starving completed network responses behind a deep or sluggish
-/// SPA timer backlog (networking and timer task sources are distinct queues).
+/// pending items and is not stalled (pure-Rust fast path — zero JS object
+/// allocation per fetch settlement).
 pub(crate) fn mt_queue_pending(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> bool {
-    const MAX_FETCH_DEFER_QLEN: f64 = 8.0;
+    const MAX_FETCH_DEFER_QLEN: u32 = 8;
     const MAX_FETCH_DEFER_LAG_MS: f64 = 50.0;
-    let Some(state) = get_prop(scope, global, "__MT_STATE")
-        .filter(|v| v.is_function())
-        .and_then(|_| call_global(scope, global, "__MT_STATE", &[]))
-        .and_then(as_obj)
-    else {
+    let Some((_, st, sc)) = super::timer_belt::lookup_timer_belt(scope, global) else {
         return false;
     };
-    let qlen = prop_f64(scope, state, "qlen").unwrap_or(0.0);
-    if qlen <= 0.0 || qlen > MAX_FETCH_DEFER_QLEN {
+    let qlen = mt_qlen(scope, st);
+    if qlen == 0 || qlen > MAX_FETCH_DEFER_QLEN {
         return false;
     }
-    let lag = prop_f64(scope, state, "lag").unwrap_or(0.0);
+    let lag = (now_epoch_ms() - sc_idx_f64(scope, sc, SC_MT_LAST_BEAT)).max(0.0);
     if lag >= MAX_FETCH_DEFER_LAG_MS {
         return false;
     }
-    !priv_call(scope, global, b"diting#g:mt_stalled", &[]).is_some_and(|v| v.boolean_value(scope))
+    !(sc_bool(scope, sc, "mtArmed") && lag > 600.0)
 }
 
 // Helper/global functions: data = [slot_v, op]

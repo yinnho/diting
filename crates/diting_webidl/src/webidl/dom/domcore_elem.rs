@@ -180,7 +180,7 @@ unsafe extern "C" fn fast_el_class_name_set(
                 let isolate = unsafe { opts.isolate_unchecked() };
                 let mut buf = [0u8; 256];
                 if let Some(val_str) = crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf) {
-                    let addr = isolate as *const v8::Isolate as usize;
+                    let addr = diting_runtime::isolate_identity(isolate);
                     if let Some(w) =
                         crate::dom_core::with_dom_core_tree_host_by_addr(addr, |c, dom, h| {
                             c.set_attribute(dom, h, nid, "class", val_str, "")

@@ -132,10 +132,9 @@ use crate::dom_wrapper::{
     alloc_dom_node_from_ctor, alloc_dom_node_from_template, build_dom_obj_template,
     cached_html_tag_template, dom_brand_with_tag, dom_node_nid_val, known_html_tag_id,
     reset_cached_main_doc_info, store_html_tag_template, wrapper_birth, wrapper_get_fast,
-    wrapper_insert_strong, DOM_BRAND_CDATA, DOM_BRAND_COMMENT, DOM_BRAND_DOCTYPE,
-    DOM_BRAND_DOCUMENT, DOM_BRAND_ELEMENT, DOM_BRAND_FRAGMENT, DOM_BRAND_HTML, DOM_BRAND_MATHML,
-    DOM_BRAND_PI, DOM_BRAND_SHADOW_ROOT, DOM_BRAND_SVG, DOM_BRAND_TEXT, HTML_TAG_FORM,
-    HTML_TAG_SELECT,
+    wrapper_insert_weak, DOM_BRAND_CDATA, DOM_BRAND_COMMENT, DOM_BRAND_DOCTYPE, DOM_BRAND_DOCUMENT,
+    DOM_BRAND_ELEMENT, DOM_BRAND_FRAGMENT, DOM_BRAND_HTML, DOM_BRAND_MATHML, DOM_BRAND_PI,
+    DOM_BRAND_SHADOW_ROOT, DOM_BRAND_SVG, DOM_BRAND_TEXT, HTML_TAG_FORM, HTML_TAG_SELECT,
 };
 use crate::layout_host::DomWrapMeta;
 use crate::webidl::core::v8_util::{istr, read_slot_obj, webidl_cb};
@@ -731,7 +730,7 @@ fn wrap_new_html_elem_with_state<'s>(
         if let Some(tmpl) = cached_html_tag_template(scope, tag_id) {
             let brand = dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, tag_id);
             let el = alloc_dom_node_from_template(scope, tmpl, nid_i32, brand)?;
-            wrapper_insert_strong(scope, nid_i32, el);
+            wrapper_insert_weak(scope, nid_i32, el);
             return Some(el.into());
         }
     }
@@ -744,7 +743,7 @@ fn wrap_new_html_elem_with_state<'s>(
     } else {
         el
     };
-    wrapper_insert_strong(scope, nid_i32, n_obj);
+    wrapper_insert_weak(scope, nid_i32, n_obj);
     Some(n_obj.into())
 }
 
@@ -851,7 +850,7 @@ pub(crate) fn wrap_new_html_elem_direct_ex<'s>(
         if let Some(tmpl) = cached_html_tag_template(scope, tag_id) {
             let brand = dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, tag_id);
             if let Some(el) = alloc_dom_node_from_template(scope, tmpl, nid_i32, brand) {
-                wrapper_insert_strong(scope, nid_i32, el);
+                wrapper_insert_weak(scope, nid_i32, el);
                 return el.into();
             }
         }

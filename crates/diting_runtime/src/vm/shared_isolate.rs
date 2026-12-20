@@ -79,6 +79,18 @@ pub trait RealmAttachment: Any {
     fn deactivate(&self);
     /// Drain pending GC weak-callback queues (e.g. DOM wrapper finalizers).
     fn drain_gc(&self);
+    /// Pump due native timers and at most one native macrotask directly from
+    /// Rust inside `Vm::poll` / `Vm::poll_event_loop` (before microtask
+    /// checkpoint), eliminating per-task `op_sleep(0)` JS Promise trampolines.
+    /// Returns `true` when any timer or macrotask ran.
+    fn pump_native_turn(&self, _scope: &mut v8::PinScope<'_, '_>) -> bool {
+        false
+    }
+    /// Milliseconds until the next native macrotask (`Some(0)`) or earliest
+    /// pending timer deadline (`Some(ms)`), or `None` when both are empty.
+    fn next_native_timer_delay_ms(&self) -> Option<u64> {
+        None
+    }
     /// Clear all `v8::Global`-bearing child contexts while the isolate is entered.
     fn clear_with_scope(&self, scope: &mut v8::PinScope<'_, '_, ()>);
     /// Clear all `v8::Global`-bearing tables without entering V8.
@@ -175,11 +187,27 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
+/// Stable numeric identity of the underlying C++ `v8::Isolate*`.
+///
+/// `v8::Isolate` in `rusty_v8` is a `#[repr(transparent)]` wrapper around
+/// `NonNull<RealIsolate>`, and `CallbackScope`/`FastApiCallbackOptions` yield
+/// references to temporary stack wrappers rather than `&OwnedIsolate`. Taking
+/// `iso as *const v8::Isolate as usize` therefore compares stack addresses and
+/// misses TLS caches 100% of the time; this helper extracts the underlying C++
+/// `RealIsolate*` pointer value instead.
+#[inline]
+pub fn isolate_identity(iso: &v8::Isolate) -> usize {
+    const _: () =
+        assert!(std::mem::size_of::<v8::UnsafeRawIsolatePtr>() == std::mem::size_of::<usize>());
+    // SAFETY: `UnsafeRawIsolatePtr` is a pointer-sized transparent wrapper.
+    unsafe { std::mem::transmute::<v8::UnsafeRawIsolatePtr, usize>(iso.as_raw_isolate_ptr()) }
+}
+
 /// Fast path for [`with_op_state`]: matches `scope` against the thread-local
 /// active realm cache before falling back to V8 isolate slots.
 #[inline]
 pub fn active_op_state_fast(scope: &v8::Isolate) -> Option<Rc<RefCell<OpState>>> {
-    let addr = scope as *const v8::Isolate as usize;
+    let addr = isolate_identity(scope);
     ACTIVE_OP_STATE.with(|cell| {
         let guard = cell.borrow();
         let (cached_addr, state) = guard.as_ref()?;
@@ -242,7 +270,7 @@ pub fn get_or_init_realm_attachment(
     let att = init();
     *slots.attachment.borrow_mut() = Some(att.clone());
     let iso: &v8::Isolate = scope;
-    let addr = iso as *const v8::Isolate as usize;
+    let addr = isolate_identity(iso);
     ACTIVE_ATTACHMENT.with(|cell| {
         *cell.borrow_mut() = Some((addr, att.clone()));
     });
@@ -303,16 +331,18 @@ impl ActiveRealmGuard {
             std::mem::replace(&mut *g, realm.realm_id)
         };
         let prev = slot.borrow_mut().replace(realm.clone());
+        // SAFETY: `isolate` is a valid entered `v8::Isolate` pointer for this guard.
+        let iso_id = isolate_identity(unsafe { &*isolate });
         let next_op_state = realm
             .op_state
             .borrow()
             .as_ref()
-            .map(|st| (isolate as usize, st.clone()));
+            .map(|st| (iso_id, st.clone()));
         let next_attachment = realm
             .attachment
             .borrow()
             .as_ref()
-            .map(|a| (isolate as usize, a.clone()));
+            .map(|a| (iso_id, a.clone()));
         let prev_op_state =
             ACTIVE_OP_STATE.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), next_op_state));
         let prev_attachment = ACTIVE_ATTACHMENT
@@ -530,15 +560,7 @@ impl SharedIsolate {
                 v8::Isolate::new(params)
             }
         };
-        let fg_key = {
-            const _: () = assert!(
-                std::mem::size_of::<v8::UnsafeRawIsolatePtr>() == std::mem::size_of::<usize>()
-            );
-            // SAFETY: pointer-sized transparent wrapper, asserted above.
-            unsafe {
-                std::mem::transmute::<v8::UnsafeRawIsolatePtr, usize>(isolate.as_raw_isolate_ptr())
-            }
-        };
+        let fg_key = isolate_identity(&isolate);
         // Register BEFORE any other V8 call (deno #35408: allocations can trip
         // GC observers that post foreground tasks immediately).
         let fg_entry = crate::foreground::register(fg_key);

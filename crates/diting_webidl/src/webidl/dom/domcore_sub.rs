@@ -55,7 +55,7 @@ webidl_cb!(fn cb_doc_frag_ctor(scope, args) -> Option<()> {
         nid_i,
         crate::dom_wrapper::DOM_BRAND_FRAGMENT,
     );
-    crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, this);
+    crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, this);
 });
 
 webidl_cb!(fn cb_frag_by_id(scope, args, mut rv) -> Option<()> {

@@ -123,7 +123,7 @@ webidl_cb!(fn cb_xml_build_tree(scope, args, mut rv) {
                 rv.set_null();
                 return;
             };
-            crate::dom_wrapper::wrapper_insert_strong(tc, nid_i, cdata);
+            crate::dom_wrapper::wrapper_insert_weak(tc, nid_i, cdata);
             let cset = priv_get_set(tc, global, b"diting#g:cdataNids").unwrap_or_else(|| {
                 let s = v8::Set::new(tc);
                 priv_set(tc, global, b"diting#g:cdataNids", s.into());
@@ -152,7 +152,7 @@ webidl_cb!(fn cb_xml_build_tree(scope, args, mut rv) {
                     if let Some(pin) =
                         super::dom_wrap_sel::mint_pi(tc, global, pid_i, tv.into())
                     {
-                        crate::dom_wrapper::wrapper_insert_strong(tc, pid_i, pin);
+                        crate::dom_wrapper::wrapper_insert_weak(tc, pid_i, pin);
                         let _ = call_method(tc, parent, "appendChild", &[pin.into()]);
                     }
                 }

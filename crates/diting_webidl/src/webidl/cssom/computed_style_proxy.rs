@@ -7,12 +7,13 @@
 
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
-    as_arr, as_obj, as_set, idx_obj, priv_get_obj, prop_obj, prop_u32, webidl_cb,
+    as_arr, as_fn, as_obj, as_set, idx_fn, idx_obj, priv_get, priv_get_obj, priv_set, prop_obj,
+    prop_u32, webidl_cb,
 };
 use v8::{Local, Name};
 
 use super::computed_style::{
-    cb_cs_lookup_fn, get_snapshot_obj, is_empty_computed_style, lookup_prop, normalize_pseudo_elt,
+    get_snapshot_obj, is_empty_computed_style, lookup_prop, normalize_pseudo_elt,
     refresh_rendered_for_ctx,
 };
 use super::computed_style_norm::{cb_cs_px_set, cb_cs_readonly_throw, parse_canonical_uint};
@@ -142,29 +143,62 @@ webidl_cb!(pub(crate) fn cb_cs_px_get(scope, args, mut rv) {
             return;
         }
         "getPropertyValue" => {
-            rv_opt(&mut rv, v8::Function::builder_raw(cb_cs_get_prop_val)
+            if let Some(f) = idx_fn(scope, ctx, 5) {
+                rv.set(f.into());
+                return;
+            }
+            if let Some(f) = v8::Function::builder_raw(cb_cs_get_prop_val)
                 .data(ctx.into())
                 .constructor_behavior(v8::ConstructorBehavior::Throw)
-                .build(scope));
+                .build(scope)
+            {
+                ctx.set_index(scope, 5, f.into());
+                rv.set(f.into());
+            }
             return;
         }
         "getPropertyPriority" => {
-            rv_opt(&mut rv, v8::Function::builder_raw(crate::webidl::core::v8_util::cb_ret_empty_str)
-                .constructor_behavior(v8::ConstructorBehavior::Throw)
-                .build(scope));
+            if let Some(f) = priv_get(scope, global, b"diting#g:csGetPropPrio").and_then(as_fn) {
+                rv.set(f.into());
+                return;
+            }
+            if let Some(f) =
+                v8::Function::builder_raw(crate::webidl::core::v8_util::cb_ret_empty_str)
+                    .constructor_behavior(v8::ConstructorBehavior::Throw)
+                    .build(scope)
+            {
+                priv_set(scope, global, b"diting#g:csGetPropPrio", f.into());
+                rv.set(f.into());
+            }
             return;
         }
         "item" => {
-            rv_opt(&mut rv, v8::Function::builder_raw(cb_cs_item_checked)
+            if let Some(f) = idx_fn(scope, ctx, 6) {
+                rv.set(f.into());
+                return;
+            }
+            if let Some(f) = v8::Function::builder_raw(cb_cs_item_checked)
                 .data(ctx.into())
                 .constructor_behavior(v8::ConstructorBehavior::Throw)
-                .build(scope));
+                .build(scope)
+            {
+                ctx.set_index(scope, 6, f.into());
+                rv.set(f.into());
+            }
             return;
         }
         "setProperty" | "removeProperty" => {
-            rv_opt(&mut rv, v8::Function::builder_raw(cb_cs_readonly_throw)
+            if let Some(f) = priv_get(scope, global, b"diting#g:csReadonlyThrow").and_then(as_fn) {
+                rv.set(f.into());
+                return;
+            }
+            if let Some(f) = v8::Function::builder_raw(cb_cs_readonly_throw)
                 .constructor_behavior(v8::ConstructorBehavior::Throw)
-                .build(scope));
+                .build(scope)
+            {
+                priv_set(scope, global, b"diting#g:csReadonlyThrow", f.into());
+                rv.set(f.into());
+            }
             return;
         }
         "length" => {
@@ -354,7 +388,7 @@ webidl_cb!(pub(crate) fn cb_get_computed_style(scope, args, mut rv) {
         .unwrap_or_else(|| v8::Object::new(scope));
 
     let snapshot = get_snapshot_obj(scope, global, el, pseudo_opt.as_deref());
-    let ctx = v8::Array::new(scope, 5);
+    let ctx = v8::Array::new(scope, 7);
     ctx.set_index(scope, 0, el);
     ctx.set_index(scope, 1, style.into());
     let pv: Local<v8::Value> = match &pseudo_opt {
@@ -363,13 +397,6 @@ webidl_cb!(pub(crate) fn cb_get_computed_style(scope, args, mut rv) {
     };
     ctx.set_index(scope, 2, pv);
     ctx.set_index(scope, 3, snapshot.into());
-    if let Some(lfn) = v8::Function::builder_raw(cb_cs_lookup_fn)
-        .data(ctx.into())
-        .constructor_behavior(v8::ConstructorBehavior::Throw)
-        .build(scope)
-    {
-        ctx.set_index(scope, 4, lfn.into());
-    }
 
     let handler = v8::Object::new(scope);
     for (tname, tcb) in [

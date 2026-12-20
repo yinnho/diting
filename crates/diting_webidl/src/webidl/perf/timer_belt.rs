@@ -35,7 +35,7 @@ fn timer_belt_slot_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v
     v8::Private::for_api(scope, Some(k))
 }
 
-fn lookup_timer_belt<'s>(
+pub(crate) fn lookup_timer_belt<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<(
@@ -801,6 +801,14 @@ webidl_cb!(fn cb_tb_timer_api(scope, global, args, mut rv) -> Option<()> {
             if !was_iv && id_f <= sc_f64(scope, sc, "tid") {
                 if let Some(cl) = st_obj(scope, st, ST_CLEARED) {
                     let _ = call_method(scope, cl, "add", &[id_v.into()]);
+                }
+            }
+            if let Some(heap) = st_vec(scope, st, ST_HEAP) {
+                let len_before = heap.length();
+                super::timer_wheel::prune_cleared_timer_heap_top(scope, st, heap);
+                if heap.length() != len_before {
+                    sc_set_f64(scope, sc, "timerArmed", f64::INFINITY);
+                    timer_arm_next(scope, global, slot_v, st);
                 }
             }
         }

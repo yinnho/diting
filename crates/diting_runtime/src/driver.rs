@@ -18,11 +18,11 @@
 
 use crate::settle::SettleQueue;
 use crate::vm::Triplet;
-use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 
 /// The sync face's waker: every wake only sets a flag, and nothing in
@@ -42,25 +42,73 @@ impl Wake for WakeFlag {
     }
 }
 
-/// In-flight async ops. The isolate slot owns this (behind Rc<RefCell>):
-/// V8 function callbacks reach it with no closure capture — a raw
-/// `extern "C"` pointer has nowhere to put one (deno's ops do the same
-/// trick through their OpCtx external).
-pub struct OpDriver {
-    futures: Vec<Pin<Box<dyn Future<Output = Triplet>>>>,
+/// Per-slot waker backing wake-indexed `O(ready)` polling in [`OpDriver`].
+/// When an async op future's reactor fires (on any thread), it enqueues only
+/// its own `(slot_idx, generation)` into `ready` (deduplicated via `queued`),
+/// raises the advisory flag, and wakes the host's `loop_waker`.
+struct SlotWake {
+    slot_idx: usize,
+    generation: u64,
+    queued: AtomicBool,
+    ready: Arc<Mutex<VecDeque<(usize, u64)>>>,
+    loop_waker: Arc<Mutex<Option<Waker>>>,
     woken: Arc<WakeFlag>,
-    /// The loop task's waker — deno_core's `state.waker` cell law. A future
-    /// spawned from INSIDE a pass (a JS op call during the microtask drain)
-    /// is invisible until its first poll: a tokio `Sleep` registers with the
-    /// timer wheel at first poll, so nothing can wake the loop for it — the
-    /// loop parks forever if that spawn is the only pending work. deno_core
-    /// solves this with the driver task: every push into its FuturesUnordered
-    /// re-schedules the driver, whose completions wake the JS loop's
-    /// registered waker. We are single-task: the loop face registers its
-    /// waker here every pass, and every [`OpDriver::spawn`] wakes it — the
-    /// next pass first-polls the newborn future (registering its real wake
-    /// source), and the chain keeps flowing.
-    loop_waker: RefCell<Option<Waker>>,
+}
+
+impl SlotWake {
+    #[inline]
+    fn enqueue_and_wake(&self) {
+        if !self.queued.swap(true, Ordering::AcqRel) {
+            self.ready
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push_back((self.slot_idx, self.generation));
+        }
+        self.woken.0.store(true, Ordering::Release);
+        let w = self
+            .loop_waker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(w) = w {
+            w.wake();
+        }
+    }
+}
+
+impl Wake for SlotWake {
+    fn wake(self: Arc<Self>) {
+        self.enqueue_and_wake();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.enqueue_and_wake();
+    }
+}
+
+struct OpSlot {
+    generation: u64,
+    future: Pin<Box<dyn Future<Output = Triplet>>>,
+    waker: Waker,
+    wake_state: Arc<SlotWake>,
+}
+
+/// In-flight async ops driven via a wake-indexed slab (`O(ready)` per tick
+/// instead of polling every dormant future on every event-loop pass).
+///
+/// The isolate slot owns this (behind `Rc<RefCell>`): V8 function callbacks
+/// reach it with no closure capture.
+pub struct OpDriver {
+    slots: Vec<Option<OpSlot>>,
+    free: Vec<usize>,
+    live: usize,
+    next_gen: u64,
+    ready: Arc<Mutex<VecDeque<(usize, u64)>>>,
+    woken: Arc<WakeFlag>,
+    /// The loop task's waker — deno_core's `state.waker` cell law. Every
+    /// [`OpDriver::spawn`] and every per-slot [`SlotWake`] wakes this waker
+    /// so newborn and woken futures are polled on the next pass.
+    loop_waker: Arc<Mutex<Option<Waker>>>,
 }
 
 impl Default for OpDriver {
@@ -72,28 +120,86 @@ impl Default for OpDriver {
 impl OpDriver {
     pub fn new() -> Self {
         Self {
-            futures: Vec::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
+            live: 0,
+            next_gen: 1,
+            ready: Arc::new(Mutex::new(VecDeque::new())),
             woken: Arc::new(WakeFlag(AtomicBool::new(false))),
-            loop_waker: RefCell::new(None),
+            loop_waker: Arc::new(Mutex::new(None)),
         }
     }
 
     /// An async op starts. Its eventual output is exactly one settle
     /// triplet: the promise id it must settle, the outcome, the payload.
     pub fn spawn(&mut self, fut: impl Future<Output = Triplet> + 'static) {
-        self.futures.push(Box::pin(fut));
+        let generation = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+        let slot_idx = match self.free.pop() {
+            Some(idx) => idx,
+            None => {
+                let idx = self.slots.len();
+                self.slots.push(None);
+                idx
+            }
+        };
+        let wake_state = Arc::new(SlotWake {
+            slot_idx,
+            generation,
+            queued: AtomicBool::new(true),
+            ready: Arc::clone(&self.ready),
+            loop_waker: Arc::clone(&self.loop_waker),
+            woken: Arc::clone(&self.woken),
+        });
+        let waker = Waker::from(Arc::clone(&wake_state));
+        self.slots[slot_idx] = Some(OpSlot {
+            generation,
+            future: Box::pin(fut),
+            waker,
+            wake_state,
+        });
+        self.live += 1;
+        self.ready
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back((slot_idx, generation));
         // The push-wake law (see `loop_waker`): a newborn future needs a
         // first poll from the NEXT pass — this wake is what guarantees that
         // pass runs at all. Also sets the flag for poll-driven embedders.
         self.woken.0.store(true, Ordering::Release);
-        if let Some(w) = self.loop_waker.borrow().as_ref() {
-            w.wake_by_ref();
+        let w = self
+            .loop_waker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(w) = w {
+            w.wake();
         }
     }
 
     /// The loop face registers its waker at every pass — fresh, never stale.
     pub fn register_loop_waker(&self, waker: &Waker) {
-        *self.loop_waker.borrow_mut() = Some(waker.clone());
+        let mut slot = self
+            .loop_waker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.as_ref().is_none_or(|cur| !cur.will_wake(waker)) {
+            *slot = Some(waker.clone());
+        }
+    }
+
+    /// Wake the registered loop waker directly (used by native task queues
+    /// without allocating an `op_sleep(0)` future).
+    pub fn wake_loop(&self) {
+        self.woken.0.store(true, Ordering::Release);
+        let w = self
+            .loop_waker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(w) = w {
+            w.wake();
+        }
     }
 
     /// The advisory flag as a Waker — the sync loop face's registration.
@@ -103,7 +209,7 @@ impl OpDriver {
 
     /// Ops in flight (no completion yet).
     pub fn pending_ops(&self) -> usize {
-        self.futures.len()
+        self.live
     }
 
     /// True if any future called wake since the last take. Advisory only —
@@ -112,38 +218,56 @@ impl OpDriver {
         self.woken.0.swap(false, Ordering::AcqRel)
     }
 
-    /// One drive pass: poll every in-flight future once; completions enter
-    /// the queue in completion order (swap_remove pulls the tail into the
-    /// vacated slot, which this same pass then polls — each future is
-    /// polled exactly once). Returns how many completed.
-    ///
-    /// Called once per loop pass, before delivery. Rust-side work is
-    /// untouched by terminate (the interrupt only bites JS), which is
-    /// exactly why an op completing while the page is terminated parks in
-    /// the queue and survives to the revive.
+    /// One drive pass: poll only newly spawned or woken futures once each;
+    /// completions enter the queue in completion order. Returns how many
+    /// completed.
     pub fn drive(&mut self, queue: &mut SettleQueue<Triplet>) -> usize {
         let waker = Waker::from(self.woken.clone());
         self.drive_with(queue, &waker)
     }
 
-    /// The reactor face (10d): futures receive the CALLER's waker, so a
-    /// tokio timer or network read that the op body is parked on wakes the
-    /// host's event-loop task directly — the parked loop needs no polling
-    /// cadence of its own. The advisory flag stays untouched here; a
-    /// reactor host never reads it.
+    /// The reactor face (10d): registers the caller's waker as `loop_waker`
+    /// and polls ONLY slots whose per-slot waker fired (or that were freshly
+    /// spawned) since the previous pass — `O(ready)` instead of `O(N)`.
+    ///
+    /// Draining only the snapshot ready at pass entry guarantees a future that
+    /// re-wakes synchronously inside `poll` (e.g. [`AfterTicks`]) runs at most
+    /// once per pass and stays queued for the next pass.
     pub fn drive_with(&mut self, queue: &mut SettleQueue<Triplet>, waker: &Waker) -> usize {
-        let mut cx = Context::from_waker(waker);
-        let mut completed = 0;
-        let mut i = 0;
-        while i < self.futures.len() {
-            if let Poll::Ready(triplet) = self.futures[i].as_mut().poll(&mut cx) {
-                queue.push(triplet);
-                // The spent future is dropped here, not awaited further.
-                drop(self.futures.swap_remove(i));
-                completed += 1;
-            } else {
-                i += 1;
+        self.register_loop_waker(waker);
+        let batch: VecDeque<(usize, u64)> = {
+            let mut q = self
+                .ready
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if q.is_empty() {
+                return 0;
             }
+            std::mem::take(&mut *q)
+        };
+        let mut completed = 0;
+        for (idx, gen) in batch {
+            let Some(slot) = self.slots.get_mut(idx).and_then(Option::as_mut) else {
+                continue;
+            };
+            if slot.generation != gen {
+                continue;
+            }
+            slot.wake_state.queued.store(false, Ordering::Release);
+            let mut cx = Context::from_waker(&slot.waker);
+            if let Poll::Ready(triplet) = slot.future.as_mut().poll(&mut cx) {
+                queue.push(triplet);
+                self.slots[idx] = None;
+                self.free.push(idx);
+                self.live = self.live.saturating_sub(1);
+                completed += 1;
+            }
+        }
+        if self.live == 0 && self.slots.len() > 256 {
+            self.slots.clear();
+            self.slots.shrink_to_fit();
+            self.free.clear();
+            self.free.shrink_to_fit();
         }
         completed
     }
@@ -237,5 +361,50 @@ mod tests {
         })
         .unwrap();
         assert_eq!(seen, vec![10, 20], "completion order wins over spawn order");
+    }
+
+    #[test]
+    fn wake_indexed_driver_skips_unwoken_dormant_futures() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountDormant {
+            polls: Arc<AtomicUsize>,
+        }
+        impl Future for CountDormant {
+            type Output = Triplet;
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Triplet> {
+                self.polls.fetch_add(1, Ordering::Relaxed);
+                Poll::Pending
+            }
+        }
+
+        let mut d = OpDriver::new();
+        let mut q = SettleQueue::new();
+        let dormant_polls = Arc::new(AtomicUsize::new(0));
+        for _ in 0..64 {
+            d.spawn(CountDormant {
+                polls: Arc::clone(&dormant_polls),
+            });
+        }
+        // First drive first-polls all 64 newborn futures once.
+        assert_eq!(d.drive(&mut q), 0);
+        assert_eq!(dormant_polls.load(Ordering::Relaxed), 64);
+
+        // Now drive a 5-tick active future 5 times: NONE of the 64 dormant
+        // futures may be re-polled (O(ready) instead of O(N)).
+        d.spawn(AfterTicks {
+            ticks: 5,
+            triplet: Triplet::new(99, true, "done".into()),
+        });
+        for _ in 0..5 {
+            d.drive(&mut q);
+        }
+        assert_eq!(q.pending(), 1);
+        assert_eq!(d.pending_ops(), 64);
+        assert_eq!(
+            dormant_polls.load(Ordering::Relaxed),
+            64,
+            "dormant futures must never be re-polled while unwoken"
+        );
     }
 }

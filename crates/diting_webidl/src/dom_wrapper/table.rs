@@ -227,6 +227,7 @@ impl DomWrapperTable {
     }
 
     /// True iff `nid` is currently stored as a live `Weak` wrapper.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn is_weak(&self, nid: i32) -> bool {
         if let Some(idx) = Self::dense_index(nid) {
@@ -379,6 +380,10 @@ impl DomWrapperTable {
                 stack.push(c);
                 c = dom.next_sibling(c);
             }
+            let sr = dom.shadow_root_nid(n);
+            if sr >= 0 {
+                stack.push(sr);
+            }
         }
         false
     }
@@ -445,7 +450,7 @@ fn with_wrappers_ref_mut<'s, 'i, R>(
     scope: &mut v8::PinScope<'s, 'i>,
     f: impl FnOnce(&mut v8::PinScope<'s, 'i>, &RefCell<DomWrapperTable>) -> R,
 ) -> Option<R> {
-    let addr = (&*scope as &v8::Isolate) as *const v8::Isolate as usize;
+    let addr = diting_runtime::isolate_identity(scope);
     let mut f_opt = Some(f);
     if let Some(res) = crate::realm_state::with_active_realm_addr(addr, |st| {
         (f_opt.take().unwrap())(scope, &st.dom_wrappers)
@@ -919,27 +924,35 @@ pub(crate) fn wrapper_birth(
     if should_drain {
         drain_pending_gc(scope);
     }
-    let ancestor_is_weak = with_dom_tree_ref(scope, |dom| {
-        if dom.is_connected(nid) {
-            return false;
-        }
-        let tbl = table.borrow();
-        let mut cur = dom.parent_node(nid);
-        let mut hops = 0usize;
-        while cur >= 0 && hops < 256 {
-            if tbl.is_weak(cur) {
-                return true;
-            }
-            cur = dom.parent_node(cur);
-            hops += 1;
-        }
-        false
-    })
-    .unwrap_or(false);
-    if ancestor_is_weak {
+    let should_be_weak =
+        with_dom_tree_ref(scope, |dom| dom.is_detached_weak_candidate(nid)).unwrap_or(false);
+    if should_be_weak {
         table.borrow_mut().insert_weak(scope, nid, obj);
     } else {
         table.borrow_mut().insert_strong(scope, nid, obj);
+    }
+}
+
+#[inline]
+pub(crate) fn wrapper_insert_weak(
+    scope: &mut v8::PinScope<'_, '_>,
+    nid: i32,
+    obj: Local<'_, v8::Object>,
+) {
+    let need_drain = with_wrappers_ref_mut(scope, |scope, tbl| {
+        let mut t = tbl.borrow_mut();
+        if t.has_pending_gc() {
+            true
+        } else {
+            t.insert_weak(scope, nid, obj);
+            false
+        }
+    });
+    if need_drain == Some(true) {
+        drain_pending_gc(scope);
+        let _ = with_wrappers_ref_mut(scope, |scope, tbl| {
+            tbl.borrow_mut().insert_weak(scope, nid, obj);
+        });
     }
 }
 
@@ -1025,10 +1038,16 @@ pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealm
         let mut root = nid;
         for _ in 0..100_000 {
             let p = dom.parent_node(root);
-            if p < 0 {
-                break;
+            if p >= 0 {
+                root = p;
+                continue;
             }
-            root = p;
+            let host = dom.shadow_host_nid(root);
+            if host >= 0 {
+                root = host;
+                continue;
+            }
+            break;
         }
         if !checked_roots.insert(root) {
             continue;

@@ -347,7 +347,7 @@ unsafe extern "C" fn fast_tt_node_text_content_set(
                     if let Some(text_str) =
                         crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf)
                     {
-                        let addr = isolate as *const v8::Isolate as usize;
+                        let addr = diting_runtime::isolate_identity(isolate);
                         if crate::dom_core::with_dom_core_tree_host_by_addr(addr, |c, dom, h| {
                             c.set_element_text_fast_checked(dom, h, nid, text_str, &|cid| {
                                 crate::dom_wrapper::wrapper_is_live_by_addr(addr, cid)

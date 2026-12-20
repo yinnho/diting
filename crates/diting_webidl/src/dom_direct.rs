@@ -92,6 +92,43 @@ impl<'a> DirectDom<'a> {
     }
 
     #[inline]
+    pub(crate) fn is_detached_weak_candidate(self, nid: i32) -> bool {
+        if nid < 0 {
+            return false;
+        }
+        let id = NodeId::new(nid as u32);
+        if self.0.is_connected(id) || self.0.is_shadow_root(id) {
+            return false;
+        }
+        !self
+            .0
+            .with_node(id, |n| matches!(n.data, NodeData::Document))
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    pub(crate) fn shadow_root_nid(self, nid: i32) -> i32 {
+        if nid < 0 {
+            return -1;
+        }
+        self.0
+            .shadow_root(NodeId::new(nid as u32))
+            .map(|r| r.raw() as i32)
+            .unwrap_or(-1)
+    }
+
+    #[inline]
+    pub(crate) fn shadow_host_nid(self, nid: i32) -> i32 {
+        if nid < 0 {
+            return -1;
+        }
+        self.0
+            .shadow_host(NodeId::new(nid as u32))
+            .map(|h| h.raw() as i32)
+            .unwrap_or(-1)
+    }
+
+    #[inline]
     pub(crate) fn child_count(self, nid: i32) -> i32 {
         self.with_node_or(nid, 0, |n| n.child_count as i32)
     }

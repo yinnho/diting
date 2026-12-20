@@ -884,7 +884,7 @@ pub(crate) fn scan_append(
         (dom.is_connected(child_id), dom.is_connected(parent_id))
     };
     let watching = core.has_mo.get();
-    let deep_scan = parent_conn || watching || custom_elements_active(core);
+    let deep_scan = parent_conn || moved_conn || watching || custom_elements_active(core);
     let mv = move_removal_context(dom, child_id);
     let mut nd = if (mv.is_some() && moved_conn) || parent_conn {
         let mut reg = core.named_reg.borrow_mut();
@@ -989,7 +989,7 @@ pub(crate) fn scan_insert_before(
         .flatten()
         .unwrap_or(ref_id);
     let parent_conn = shadow_conn(dom, parent);
-    let deep_scan = parent_conn || core.has_mo.get() || custom_elements_active(core);
+    let deep_scan = parent_conn || moved_conn || core.has_mo.get() || custom_elements_active(core);
     let mv = move_removal_context(dom, new_id);
     let mut nd = {
         let mut reg = core.named_reg.borrow_mut();

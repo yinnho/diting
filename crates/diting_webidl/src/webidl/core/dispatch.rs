@@ -73,7 +73,7 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
         worker::service_worker, worker::service_worker_fetch, dom::custom_elements, canvas::webgl_ext,
         canvas::webgl, dom::range, dom::selection, media::media_source, iframe::iframe_doc, iframe::iframe_nav_api,
         iframe::iframe_nav, iframe::iframe_win, html::html_controls, html::html_controls_sel,
-        media::audio_nodes, media::audio_ctx, media::audio_speech, perf::timer_wheel, perf::timer_belt,
+        media::audio_nodes, media::audio_ctx, media::audio_speech, perf::timer_belt,
         anim::anim_lifecycle, anim::anim_transition, perf::perf_entries, perf::perf_observer,
         perf::perf_api, perf::perf_popup, fetch::xhr, fetch::xhr_gate, media::webrtc_media, storage::opfs,
         media::webrtc_pc, media::webrtc_sats, window::webgaps_core, window::webgaps_rtc,

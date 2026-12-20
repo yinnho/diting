@@ -47,6 +47,49 @@ mod remote_inspect;
 mod eval;
 pub use eval::{RuntimeReadiness, SettleTimerProbe};
 
+pub(crate) type NativeTimerSlot =
+    Option<(tokio::time::Instant, std::pin::Pin<Box<tokio::time::Sleep>>)>;
+
+/// Arm or reset a single reusable Tokio `Sleep` slot for the realm's earliest
+/// native timer deadline (`next_ms`). Returns `true` when the caller should
+/// immediately run another pass (ready macrotask / due timer).
+pub(crate) fn arm_native_timer_slot(
+    slot: &mut NativeTimerSlot,
+    next_ms: Option<u64>,
+    cx: &mut std::task::Context<'_>,
+) -> bool {
+    use std::future::Future;
+    let Some(ms) = next_ms else {
+        *slot = None;
+        return false;
+    };
+    if ms == 0 {
+        *slot = None;
+        return true;
+    }
+    let target = tokio::time::Instant::now() + std::time::Duration::from_millis(ms.min(86_400_000));
+    match slot.as_mut() {
+        Some((armed_at, sleep)) => {
+            if target < *armed_at
+                || target.saturating_duration_since(*armed_at) > std::time::Duration::from_millis(5)
+            {
+                *armed_at = target;
+                sleep.as_mut().reset(target);
+            }
+        }
+        None => {
+            *slot = Some((target, Box::pin(tokio::time::sleep_until(target))));
+        }
+    }
+    if let Some((_, ref mut sleep)) = slot {
+        if sleep.as_mut().poll(cx).is_ready() {
+            *slot = None;
+            return true;
+        }
+    }
+    false
+}
+
 // The Chrome RemoteObject wire shapes (number spelling, info_from_json/meta
 // constructors) — split from the module root (god-file ratchet).
 mod remote_eval;
@@ -692,11 +735,17 @@ impl JsRuntime {
         let notify = self.bridge_waker_notify.clone();
         let mut notified: std::pin::Pin<Box<tokio::sync::futures::Notified<'_>>> =
             Box::pin(notify.notified());
+        let mut native_timer: NativeTimerSlot = None;
         let mut stall_checked = false;
 
         let result: Result<bool, String> = std::future::poll_fn(|cx| {
             while matches!(notified.as_mut().poll(cx), std::task::Poll::Ready(())) {
                 notified.set(notify.notified());
+            }
+            if let Some((_, ref mut sleep)) = native_timer {
+                if sleep.as_mut().poll(cx).is_ready() {
+                    native_timer = None;
+                }
             }
             if stale.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 if !self.runtime.shared_isolate().borrow().is_wedged() {
@@ -739,6 +788,14 @@ impl JsRuntime {
                             cx.waker().wake_by_ref();
                             return std::task::Poll::Pending;
                         }
+                    }
+                    let next_timer_ms = self.runtime.next_native_timer_delay_ms();
+                    if arm_native_timer_slot(&mut native_timer, next_timer_ms, cx) {
+                        cx.waker().wake_by_ref();
+                        return std::task::Poll::Pending;
+                    }
+                    if next_timer_ms.is_some() {
+                        return std::task::Poll::Pending;
                     }
                     if activity.idle() {
                         let late_bridged = self.runtime.with_scope(|scope| {

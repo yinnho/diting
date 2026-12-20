@@ -653,7 +653,19 @@ fn lookup_prop_base(
             let kv = v8_str(scope, used_kebab);
             let lfn = ctx
                 .get_index(scope, 4)
-                .unwrap_or_else(|| v8::undefined(scope).into());
+                .filter(|v| v.is_function())
+                .unwrap_or_else(|| {
+                    if let Some(f) = v8::Function::builder_raw(cb_cs_lookup_fn)
+                        .data(ctx.into())
+                        .constructor_behavior(v8::ConstructorBehavior::Throw)
+                        .build(scope)
+                    {
+                        ctx.set_index(scope, 4, f.into());
+                        f.into()
+                    } else {
+                        v8::undefined(scope).into()
+                    }
+                });
             let used_v = used_fn.call(scope, global.into(), &[el, kv.into(), lfn]);
             if let Some(uv) = used_v.filter(|v| !v.is_null_or_undefined()) {
                 let raw_used = uv

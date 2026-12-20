@@ -263,7 +263,7 @@ unsafe extern "C" fn fast_nl_is_connected_get(
     if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(recv) {
         if (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
             // SAFETY: `opts` belongs to the currently entered isolate on this thread.
-            let addr = unsafe { opts.isolate_unchecked() as *const v8::Isolate as usize };
+            let addr = unsafe { diting_runtime::isolate_identity(opts.isolate_unchecked()) };
             if crate::dom_wrapper::foreign_doc_state_by_addr(addr) == Some(0) {
                 if let Some(res) = crate::dom_direct::with_dom_tree_by_addr(addr, |h| {
                     if h.is_connected(nid) {
@@ -355,7 +355,7 @@ webidl_cb!(pub(crate) fn cb_nl_next_sibling_get(scope, args, mut rv) {
     let this = args.this();
     if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) {
         if (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
-            let addr = (&*scope as &v8::Isolate) as *const v8::Isolate as usize;
+            let addr = diting_runtime::isolate_identity(scope);
             let rn = crate::dom_direct::with_dom_tree_by_addr(addr, |h| h.next_sibling(nid))
                 .or_else(|| crate::dom_direct::with_dom_tree_ref(scope, |h| h.next_sibling(nid)))
                 .unwrap_or(-1);

@@ -1278,3 +1278,164 @@ async fn parked_healthy_macrotask_chain_does_not_false_trigger_stall_recover() {
         "parked healthy macrotask chain must not false-trigger #240 stall re-arm"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_timer_kernel_quiesces_without_patrol_delay() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.evaluate(
+        "globalThis.__fired = 0; \
+         const longId = setTimeout(() => { globalThis.__fired += 100; }, 60000); \
+         clearTimeout(longId); \
+         setTimeout(() => { globalThis.__fired += 1; }, 10);",
+    )
+    .unwrap();
+    let t0 = std::time::Instant::now();
+    rt.run_event_loop_bounded(3000).await.unwrap();
+    let elapsed = t0.elapsed();
+    assert_eq!(
+        rt.evaluate("globalThis.__fired").unwrap().as_f64(),
+        Some(1.0)
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(800),
+        "native timer kernel must quiesce immediately after clearTimeout + 10ms timer (no 1.5s patrol), took {elapsed:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_macrotask_strict_microtask_boundary() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let script = r#"async () => {
+        const log = [];
+        const ch = new MessageChannel();
+        ch.port1.onmessage = (e) => {
+            log.push('mc:' + e.data);
+            Promise.resolve().then(() => log.push('micro:' + e.data));
+        };
+        ch.port2.postMessage(1);
+        ch.port2.postMessage(2);
+        setTimeout(() => {
+            log.push('t1');
+            Promise.resolve().then(() => log.push('micro:t1'));
+        }, 0);
+        setTimeout(() => {
+            log.push('t2');
+            Promise.resolve().then(() => log.push('micro:t2'));
+        }, 0);
+        await new Promise((r) => setTimeout(r, 30));
+        return log;
+    }"#;
+    let res = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap()
+        .value
+        .unwrap();
+    assert_eq!(
+        res,
+        serde_json::json!([
+            "mc:1", "micro:1", "mc:2", "micro:2", "t1", "micro:t1", "t2", "micro:t2"
+        ]),
+        "every native macrotask must flush microtasks before the next macrotask runs"
+    );
+}
+
+#[test]
+fn detached_dom_wrappers_are_weak_collected_and_connected_promote_strong() {
+    let dom = diting_dom::parse_html("<html><body><div id='host'></div></body></html>");
+    let mut rt = crate::runtime::JsRuntime::new();
+    rt.set_dom(dom.clone());
+    rt.set_url("http://example.com/test");
+    let baseline_nodes = dom.len();
+
+    // Allocate detached elements/text/fragments, attach ONE element with an
+    // expando to `#host`, and drop all JS references.
+    rt.evaluate(
+        r#"(() => {
+            for (let i = 0; i < 64; i++) {
+                const d = document.createElement('div');
+                d.appendChild(document.createTextNode('scratch-' + i));
+                const f = document.createDocumentFragment();
+                f.appendChild(document.createElement('span'));
+            }
+            const kept = document.createElement('p');
+            kept.__expando = 'preserved-across-gc';
+            document.getElementById('host').appendChild(kept);
+        })()"#,
+    )
+    .unwrap();
+    assert!(
+        dom.len() >= baseline_nodes + 128,
+        "detached scratch nodes should exist before GC"
+    );
+
+    // Run V8 GC + drain pending weak finalizers via a DOM call.
+    for _ in 0..4 {
+        rt.shrink_heap();
+        let _ = rt.evaluate("document.createElement('i')");
+    }
+    let after_gc = dom.len();
+    assert!(
+        after_gc <= baseline_nodes + 4,
+        "detached createElement/createTextNode/createDocumentFragment nodes must be Weak-collected (baseline={baseline_nodes}, after_gc={after_gc})"
+    );
+    assert_eq!(
+        rt.evaluate("document.getElementById('host').firstChild.__expando")
+            .unwrap(),
+        serde_json::json!("preserved-across-gc"),
+        "connected node must promote from Weak to Strong and preserve JS expando across GC"
+    );
+
+    // Moving a connected node into a detached parent must demote it back to Weak.
+    rt.evaluate(
+        r#"(() => {
+            const detached = document.createElement('section');
+            const p = document.getElementById('host').firstChild;
+            detached.appendChild(p);
+        })()"#,
+    )
+    .unwrap();
+    for _ in 0..4 {
+        rt.shrink_heap();
+        let _ = rt.evaluate("document.createElement('b')");
+    }
+    assert!(
+        dom.len() <= baseline_nodes + 3,
+        "connected node reparented into detached tree must demote to Weak and free on GC (baseline={baseline_nodes}, now={})",
+        dom.len()
+    );
+}
+
+#[test]
+fn get_computed_style_caches_method_functions() {
+    let mut rt = setup_runtime("<html><body><div id='a'></div><div id='b'></div></body></html>");
+    let res = rt
+        .evaluate(
+            r#"(() => {
+                const a = getComputedStyle(document.getElementById('a'));
+                const b = getComputedStyle(document.getElementById('b'));
+                return {
+                    sameGpv: a.getPropertyValue === a.getPropertyValue,
+                    sameItem: a.item === a.item,
+                    sharedPrio: a.getPropertyPriority === b.getPropertyPriority,
+                    sharedSet: a.setProperty === b.setProperty,
+                    sharedRemove: a.removeProperty === b.removeProperty,
+                    prioVal: a.getPropertyPriority('color'),
+                    gpvVal: typeof a.getPropertyValue('display'),
+                };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        res,
+        serde_json::json!({
+            "sameGpv": true,
+            "sameItem": true,
+            "sharedPrio": true,
+            "sharedSet": true,
+            "sharedRemove": true,
+            "prioVal": "",
+            "gpvVal": "string",
+        })
+    );
+}

@@ -655,7 +655,7 @@ webidl_cb!(fn cb_dp_doc_method(scope, global, args, mut rv) -> Option<()> {
                     });
                     let nid_v: Local<v8::Value> = v8::Integer::new(scope, nid_i).into();
                     let _ = cset.add(scope, nid_v);
-                    crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, cd);
+                    crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, cd);
                     crate::webidl::core::v8_util::owner_doc_set(scope, global, cd.into(), args.this().into());
                     rv.set(cd.into());
                 }
@@ -672,7 +672,7 @@ webidl_cb!(fn cb_dp_doc_method(scope, global, args, mut rv) -> Option<()> {
                 if let Some(pi) =
                     super::dom_wrap_sel::mint_pi(scope, global, nid_i, tv.into())
                 {
-                    crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, pi);
+                    crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, pi);
                     crate::webidl::core::v8_util::owner_doc_set(scope, global, pi.into(), args.this().into());
                     rv.set(pi.into());
                 }

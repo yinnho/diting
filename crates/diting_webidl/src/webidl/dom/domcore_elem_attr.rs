@@ -678,7 +678,7 @@ unsafe extern "C" fn fast_el_set_attr(
                         if let Some(val_str) =
                             crate::dom_wrapper::v8_str_ascii_fast(isolate, val_s, &mut buf)
                         {
-                            let addr = isolate as *const v8::Isolate as usize;
+                            let addr = diting_runtime::isolate_identity(isolate);
                             if let Some(w) = crate::dom_core::with_dom_core_tree_host_by_addr(
                                 addr,
                                 |c, dom, h| c.set_attribute(dom, h, nid, n_s, val_str, ""),
@@ -1054,7 +1054,8 @@ unsafe extern "C" fn fast_el_has_attr(
             if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(recv) {
                 if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 && nid >= 0 {
                     // SAFETY: `opts` belongs to the currently entered isolate on this thread.
-                    let addr = unsafe { opts.isolate_unchecked() as *const v8::Isolate as usize };
+                    let addr =
+                        unsafe { diting_runtime::isolate_identity(opts.isolate_unchecked()) };
                     if let Some(has) = crate::dom_direct::with_dom_tree_by_addr(addr, |h| {
                         h.has_attribute(nid, n_s)
                     }) {

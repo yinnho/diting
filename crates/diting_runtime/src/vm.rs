@@ -31,7 +31,9 @@ mod bake;
 pub mod code_cache;
 mod entry;
 mod shared_isolate;
-pub use async_op::{spawn_async_op, spawn_async_op_v8, AsyncOpOutcome, AsyncV8Value, Triplet};
+pub use async_op::{
+    spawn_async_op, spawn_async_op_v8, wake_active_loop, AsyncOpOutcome, AsyncV8Value, Triplet,
+};
 use bake::install_faces;
 pub use bake::{create_snapshot, create_snapshot_with_hooks, SnapshotHook};
 pub use code_cache::{stats as code_cache_stats, CodeCacheStats};
@@ -41,7 +43,7 @@ use entry::{
     read_rejection_handler,
 };
 pub use shared_isolate::{
-    active_op_state_fast, get_or_init_realm_attachment, inherit_realm_slots,
+    active_op_state_fast, get_or_init_realm_attachment, inherit_realm_slots, isolate_identity,
     realm_attachment_from_context, realm_attachment_from_scope, with_op_state, RealmAttachment,
     SharedIsolate,
 };
@@ -777,6 +779,21 @@ impl Vm {
         self.realm_slots.driver.borrow_mut().spawn(fut);
     }
 
+    /// Milliseconds until the next native macrotask (`Some(0)`) or earliest
+    /// pending timer deadline (`Some(ms)`), or `None` when both are empty.
+    pub fn next_native_timer_delay_ms(&self) -> Option<u64> {
+        self.realm_slots
+            .attachment
+            .borrow()
+            .as_ref()
+            .and_then(|att| att.next_native_timer_delay_ms())
+    }
+
+    /// Wake this VM's registered event-loop waker directly (no `op_sleep(0)`).
+    pub fn wake_loop(&self) {
+        self.realm_slots.driver.borrow().wake_loop();
+    }
+
     /// Async ops in flight (started, no completion yet).
     pub fn pending_ops(&self) -> usize {
         self.realm_slots.driver.borrow().pending_ops()
@@ -1151,12 +1168,23 @@ impl Vm {
             let mut shared_guard = shared.borrow_mut();
             shared_guard.enter_realm(ctx, realm_slots, |iso, ctx, _| {
                 let _ran_fg = crate::foreground::drain(&fg_entry);
-                let delivered =
+                let mut delivered =
                     queue.deliver(BATCH_CAP, |batch| deliver_batch(iso, ctx, sfn, batch));
                 let rej_res = if delivered.is_ok() {
                     {
                         v8::scope_with_context!(scope, iso, ctx);
                         perform_current_microtask_checkpoint(scope);
+                        if !scope.is_execution_terminating() {
+                            let att = realm_slots.attachment.borrow().clone();
+                            if let Some(ref att) = att {
+                                if att.pump_native_turn(scope) {
+                                    delivered = Ok(true);
+                                    if !scope.is_execution_terminating() {
+                                        perform_current_microtask_checkpoint(scope);
+                                    }
+                                }
+                            }
+                        }
                     }
                     dispatch_rejections_in(iso, ctx, &realm_slots.rejections)
                 } else {
@@ -1194,12 +1222,23 @@ impl Vm {
             let mut shared_guard = shared.borrow_mut();
             shared_guard.enter_realm(ctx, realm_slots, |iso, ctx, _| {
                 let _ran_fg = crate::foreground::drain(&fg_entry);
-                let delivered =
+                let mut delivered =
                     queue.deliver(BATCH_CAP, |batch| deliver_batch(iso, ctx, sfn, batch));
                 let rej_res = if delivered.is_ok() {
                     {
                         v8::scope_with_context!(scope, iso, ctx);
                         perform_current_microtask_checkpoint(scope);
+                        if !scope.is_execution_terminating() {
+                            let att = realm_slots.attachment.borrow().clone();
+                            if let Some(ref att) = att {
+                                if att.pump_native_turn(scope) {
+                                    delivered = Ok(true);
+                                    if !scope.is_execution_terminating() {
+                                        perform_current_microtask_checkpoint(scope);
+                                    }
+                                }
+                            }
+                        }
                     }
                     dispatch_rejections_in(iso, ctx, &realm_slots.rejections)
                 } else {

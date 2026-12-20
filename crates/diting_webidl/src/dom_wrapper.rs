@@ -1075,4 +1075,35 @@ mod tests {
             assert_eq!(dom_node_nid_and_brand(scope, proxy), None);
         });
     }
+
+    #[test]
+    fn isolate_identity_tls_cache_hits_inside_js_callback() {
+        let mut vm = Vm::new();
+        vm.set_op_state(std::rc::Rc::new(std::cell::RefCell::new(
+            diting_runtime::state::OpState::new(),
+        )));
+        let _realm = crate::attach_realm_state(&mut vm);
+        vm.with_scope(|scope| {
+            let probe = v8::Function::new(
+                scope,
+                |scope: &mut v8::PinScope<'_, '_>,
+                 _args: v8::FunctionCallbackArguments<'_>,
+                 mut rv: v8::ReturnValue<'_>| {
+                    let op_hit = diting_runtime::vm::active_op_state_fast(scope).is_some();
+                    let realm_hit =
+                        crate::realm_state::with_active_realm_ref(scope, |_| true).unwrap_or(false);
+                    rv.set_bool(op_hit && realm_hit);
+                },
+            )
+            .unwrap();
+            let global = scope.get_current_context().global(scope);
+            let k = v8::String::new(scope, "__probeTls").unwrap();
+            global.set(scope, k.into(), probe.into());
+        });
+        assert_eq!(
+            vm.eval_string("__probeTls()").unwrap(),
+            "true",
+            "isolate_identity must match inside V8 CallbackScope so TLS fast paths hit"
+        );
+    }
 }

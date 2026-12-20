@@ -664,7 +664,7 @@ webidl_cb!(pub(crate) fn cb_dom_nid_ctor(scope, args) -> Option<()> {
             crate::dom_wrapper::DOM_BRAND_COMMENT
         };
         crate::dom_wrapper::write_dom_fields(scope, this, nid_i, brand);
-        crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, this);
+        crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, this);
         return None;
     }
     svg_throw_type(
