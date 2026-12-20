@@ -1,24 +1,15 @@
-//! Per-domain page-rate limiting and per-session page budgets — the product
-//! shape that keeps diting a real-time retrieval tool for agents
-//! instead of a crawler.
+//! Optional per-domain page-rate limiting and per-session page budgets.
 //!
-//! The stance (see README "A browser, not a crawler"): an agent arrives with
-//! a question, reads a handful of pages, leaves with the answer. There is no
-//! site-walking API, robots.txt is honored by default, and these two budgets
-//! bound what any caller can do per minute / per session. They are deliberately
-//! generous for real work (an agent grinding through a doc site or a console
-//! fits easily) and deliberately fatal for the crawl pattern — same-domain
-//! page after page, minute after minute.
+//! Both caps are disabled by default (`0 = unlimited`) for self-hosted
+//! instances so long-running, multi-shop logged-in workflows are never cut off
+//! mid-run. Operators who want hard rate caps can enable either knob via
+//! `DITING_DOMAIN_RATE_PER_MIN` and `DITING_SESSION_PAGE_LIMIT`.
 //!
-//! Where the gate counts: page loads only, at the outermost entry per path
-//! (`smart_fetch`, `do_fetch`, click/eval/screenshot/download,
+//! Where the gate counts when enabled: page loads only, at the outermost entry
+//! per path (`smart_fetch`, `do_fetch`, click/eval/screenshot/download,
 //! search body-grabs, firecrawl scrapes, session navigations). Subresources
 //! a page pulls are the page's business and never counted. CDP is exempt:
 //! it is a raw automation surface by design, like Chrome's remote port.
-//!
-//! Operators own their instance: `DITING_DOMAIN_RATE_PER_MIN` and
-//! `DITING_SESSION_PAGE_LIMIT` (0 disables either). Hosted runs set
-//! tighter values; self-hosted defaults are the loose ones.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -32,7 +23,7 @@ fn per_minute() -> u32 {
         std::env::var("DITING_DOMAIN_RATE_PER_MIN")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(20)
+            .unwrap_or(0)
     })
 }
 
@@ -54,13 +45,16 @@ struct Window {
 static DOMAINS: LazyLock<Mutex<HashMap<String, Window>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Err with the stance message when `url`'s site is over the per-minute page
-/// budget. Records the attempt BEFORE the fetch runs: a rate limit that only
-/// counts successes is a rate limit you escape by hammering 404s. Invalid
-/// URLs and private/loopback hosts pass (they fail later at fetch, and the
-/// operator's own network is no one's to throttle).
+/// Err with the rate-limit message when `url`'s site is over the configured
+/// per-minute page budget. Disabled by default (`DITING_DOMAIN_RATE_PER_MIN=0`)
+/// so self-hosted multi-tab/multi-shop automation is never throttled; operators
+/// who want a cap can set a positive value. Records the attempt BEFORE the
+/// fetch runs. Invalid URLs and private/loopback hosts always pass.
 pub fn check_domain(url: &str) -> Result<(), String> {
-    let limit = per_minute();
+    check_domain_with_limit(url, per_minute())
+}
+
+fn check_domain_with_limit(url: &str, limit: u32) -> Result<(), String> {
     if limit == 0 {
         return Ok(());
     }
@@ -90,8 +84,8 @@ pub fn check_domain(url: &str) -> Result<(), String> {
     }
     if window.count >= limit {
         return Err(format!(
-            "rate limit: {site} is capped at {limit} pages/min — diting does real-time lookups for agents, not site crawling. \
-             Slow down, or self-host and tune DITING_DOMAIN_RATE_PER_MIN."
+            "rate limit: {site} is capped at {limit} pages/min — \
+             slow down, or raise/disable DITING_DOMAIN_RATE_PER_MIN (0 = unlimited)."
         ));
     }
     window.count += 1;
@@ -152,11 +146,11 @@ pub(crate) fn registrable_domain(host: &str) -> String {
 mod tests {
     use super::*;
 
-    fn n_ok(url: &str, n: u32) -> u32 {
-        // Count how many consecutive check_domain calls pass for `url`.
+    fn n_ok(url: &str, n: u32, limit: u32) -> u32 {
+        // Count how many consecutive check_domain_with_limit calls pass for `url`.
         let mut ok = 0;
         for _ in 0..n {
-            if check_domain(url).is_ok() {
+            if check_domain_with_limit(url, limit).is_ok() {
                 ok += 1;
             } else {
                 break;
@@ -166,43 +160,53 @@ mod tests {
     }
 
     #[test]
+    fn default_domain_rate_is_unlimited() {
+        for _ in 0..50 {
+            assert!(check_domain("https://unlimited-shop.example.com/item").is_ok());
+        }
+    }
+
+    #[test]
     fn subdomains_share_one_budget() {
-        // (test env default is 20/min) — www/api/random subdomains of one
-        // registrable domain drain the same window.
-        assert_eq!(n_ok("https://www.example.com/p1", 15), 15);
-        assert_eq!(n_ok("https://api.example.com/p2", 5), 5);
-        assert!(check_domain("https://other.example.com/p3").is_err());
+        // When an explicit positive limit is configured, www/api/other
+        // subdomains of one registrable domain drain the same window.
+        assert_eq!(n_ok("https://www.example.com/p1", 15, 20), 15);
+        assert_eq!(n_ok("https://api.example.com/p2", 5, 20), 5);
+        assert!(check_domain_with_limit("https://other.example.com/p3", 20).is_err());
     }
 
     #[test]
     fn two_part_suffix_buckets_split_registrants() {
         // Two registrants under .co.uk must not share a budget.
-        assert!(check_domain("https://shop-a.co.uk/x").is_ok());
-        assert!(check_domain("https://shop-b.co.uk/x").is_ok());
+        assert_eq!(n_ok("https://shop-a.co.uk/x", 2, 2), 2);
+        assert!(check_domain_with_limit("https://shop-a.co.uk/y", 2).is_err());
+        assert!(check_domain_with_limit("https://shop-b.co.uk/x", 2).is_ok());
     }
 
     #[test]
     fn distinct_sites_have_distinct_budgets() {
-        assert!(check_domain("https://aaa-examplesite.org/x").is_ok());
-        assert!(check_domain("https://bbb-examplesite.org/x").is_ok());
+        assert_eq!(n_ok("https://aaa-examplesite.org/x", 2, 2), 2);
+        assert!(check_domain_with_limit("https://aaa-examplesite.org/y", 2).is_err());
+        assert!(check_domain_with_limit("https://bbb-examplesite.org/x", 2).is_ok());
     }
 
     #[test]
     fn rejection_carries_the_stance() {
-        n_ok("https://rate-carpets.com/a", 20);
-        let err = check_domain("https://rate-carpets.com/b").unwrap_err();
+        assert_eq!(n_ok("https://rate-carpets.com/a", 20, 20), 20);
+        let err = check_domain_with_limit("https://rate-carpets.com/b", 20).unwrap_err();
         assert!(err.starts_with("rate limit:"));
         assert!(err.contains("rate-carpets.com"));
-        assert!(err.contains("not site crawling"));
         assert!(err.contains("DITING_DOMAIN_RATE_PER_MIN"));
     }
 
     #[test]
     fn private_and_non_http_pass_free() {
-        assert!(check_domain("http://127.0.0.1:8089/x").is_ok());
-        assert!(check_domain("http://localhost:1/x").is_ok());
-        assert!(check_domain("file:///etc/hosts").is_ok());
-        assert!(check_domain("not a url").is_ok());
+        assert!(check_domain_with_limit("http://127.0.0.1:8089/x", 1).is_ok());
+        assert!(check_domain_with_limit("http://127.0.0.1:8089/y", 1).is_ok());
+        assert!(check_domain_with_limit("http://localhost:1/x", 1).is_ok());
+        assert!(check_domain_with_limit("http://localhost:1/y", 1).is_ok());
+        assert!(check_domain_with_limit("file:///etc/hosts", 1).is_ok());
+        assert!(check_domain_with_limit("not a url", 1).is_ok());
     }
 
     #[test]
