@@ -635,12 +635,17 @@ async fn main() -> anyhow::Result<()> {
 
     // Periodically persist the process-global shared cookie jar and reap
     // expired/dead sessions so idle 32 MB-stack V8 threads cannot accumulate.
-    tokio::spawn(async move {
+    let (reaper_stop_tx, mut reaper_stop_rx) = tokio::sync::watch::channel(false);
+    let reaper_task = tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
         loop {
-            tick.tick().await;
-            let _ = tokio::task::spawn_blocking(server::persist_shared_cookies).await;
-            session::SessionManager::evict_expired_global().await;
+            tokio::select! {
+                _ = tick.tick() => {
+                    let _ = tokio::task::spawn_blocking(server::persist_shared_cookies).await;
+                    session::SessionManager::evict_expired_global().await;
+                }
+                _ = reaper_stop_rx.changed() => break,
+            }
         }
     });
 
@@ -648,10 +653,39 @@ async fn main() -> anyhow::Result<()> {
     // Reclaim one-shot startup/router/plugin-init allocations before idling.
     release_mem::release_to_os();
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    let shutdown_fired = std::sync::Arc::new(tokio::sync::Notify::new());
+    let shutdown_fired_bg = std::sync::Arc::clone(&shutdown_fired);
+    let mut serve_fut = std::pin::pin!(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                wait_for_shutdown_signal().await;
+                shutdown_fired_bg.notify_waiters();
+            })
+            .await
+    });
+    let serve_res = tokio::select! {
+        res = &mut serve_fut => Some(res),
+        _ = async {
+            shutdown_fired.notified().await;
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        } => {
+            tracing::warn!("shutdown drain exceeded 10s budget — proceeding to final state flush");
+            None
+        }
+    };
+
+    // Stop background cookie/session reaper before final persistence flush.
+    let _ = reaper_stop_tx.send(true);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), reaper_task).await;
+
+    // Flush live sessions, localStorage/IDB, route table, shared cookies, and
+    // SQLite AFTER HTTP handlers have stopped accepting and drained so final
+    // request mutations are never dropped.
+    flush_state_on_shutdown().await;
     plugin_mgr.shutdown_all().await;
+    if let Some(res) = serve_res {
+        res?;
+    }
     Ok(())
 }
 
@@ -785,7 +819,7 @@ pub(crate) fn build_core_router() -> Router {
 /// opens). The flush is budgeted: a session stuck mid-command keeps its
 /// last per-command snapshot instead of holding the process past the
 /// supervisor's kill timeout.
-async fn shutdown_signal() {
+async fn wait_for_shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -804,7 +838,11 @@ async fn shutdown_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
-    tracing::info!("shutdown signal — flushing live sessions for restart");
+    tracing::info!("shutdown signal — stopping HTTP accept and draining in-flight requests");
+}
+
+async fn flush_state_on_shutdown() {
+    tracing::info!("shutdown flush — persisting live sessions and browser state");
     let flushed = crate::session::SESSIONS
         .lock()
         .await
@@ -821,10 +859,13 @@ async fn shutdown_signal() {
     }
     // Flush pending localStorage/IndexedDB writes, debounced route table, and
     // shared cookie jar before process exit so final writes survive cleanly.
-    diting::diting_js::ops::flush_local_storage_now();
-    diting::route_table::flush_persisted_now();
-    server::persist_shared_cookies();
-    crate::store::shrink_memory();
+    let _ = tokio::task::spawn_blocking(|| {
+        diting::diting_js::ops::flush_local_storage_now();
+        diting::route_table::flush_persisted_now();
+        server::persist_shared_cookies();
+        crate::store::shrink_memory();
+    })
+    .await;
 }
 
 /// 调用方交 JSON 和模板名。浏览器用自己文件夹里的模板生成 HTML，并交给面板显示。
@@ -1220,6 +1261,7 @@ pub(crate) fn now_nanos() -> u128 {
         .as_nanos()
 }
 
+#[cfg(feature = "screenshot")]
 fn spawn_blocking<F, R>(f: F) -> tokio::task::JoinHandle<R>
 where
     F: FnOnce() -> R + Send + 'static,

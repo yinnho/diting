@@ -1203,6 +1203,7 @@ fn range_create_contextual_fragment_runs_scripts_and_honors_context() {
 #[test]
 fn round65_webmcp_brand_check_frozen_bridge_and_caps() {
     let mut rt = setup_runtime("<html><body><form id='f'></form></body></html>");
+    rt.expose_ops_for_test();
     rt.set_url("https://app.example/page");
     let v = rt
         .evaluate(

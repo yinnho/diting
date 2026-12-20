@@ -508,3 +508,96 @@ impl ToV8Object for FetchSettlement {
         }
     }
 }
+
+/// Send-clonable inputs both fetch drivers (the deferred async op and the
+/// sync-XHR op) hand to `fetch_url_walk`. Nothing here borrows OpState —
+/// the sync driver runs the walk on a worker thread, where the Rc/RefCell
+/// state cannot follow. Failure network events recorded mid-walk are
+/// collected here and replayed by the driver.
+pub(crate) struct FetchWalkDeps {
+    pub(crate) url: String,
+    pub(crate) method: String,
+    pub(crate) custom_headers: HashMap<String, String>,
+    pub(crate) body_bytes: Vec<u8>,
+    pub(crate) page_origin: String,
+    pub(crate) mode: String,
+    pub(crate) redirect_mode: String,
+    pub(crate) credentials: super::FetchCredentials,
+    pub(crate) cookie_jar: Option<std::sync::Arc<diting_net::cookies::CookieJar>>,
+    pub(crate) in_flight: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
+    pub(crate) in_flight_list:
+        Option<std::sync::Arc<std::sync::Mutex<Vec<diting_net::InFlightScripted>>>>,
+    pub(crate) http_client: Option<std::sync::Arc<diting_net::HttpClient>>,
+    pub(crate) proxy_url: Option<String>,
+    pub(crate) document_url: String,
+    pub(crate) referrer_policy: String,
+    pub(crate) referrer_init: String,
+    pub(crate) callbacks: Option<std::sync::Arc<diting_net::CallbackRegistry>>,
+    pub(crate) failures: Vec<super::fetch_ops::fetch_ops_preload::FetchFailure>,
+    /// Unix seconds at op entry (#229) — request dispatch, before the first
+    /// hop goes out.
+    pub(crate) started_unix: f64,
+    pub(crate) allow_stream: bool,
+    pub(crate) has_explicit_signal: bool,
+    pub(crate) cache_mode: String,
+    pub(crate) live_stream: Option<super::state::LiveFetchStream>,
+    pub(crate) intercept_tx:
+        Option<tokio::sync::mpsc::UnboundedSender<super::state::InterceptedRequest>>,
+    pub(crate) intercept_row_id: Option<String>,
+    pub(crate) intercept_resource_type: String,
+    pub(crate) sw_initial_hop: Option<(String, u16, String, String)>,
+    pub(crate) base_custom_headers: HashMap<String, String>,
+    pub(crate) hop_headers_replaced: bool,
+    pub(crate) cache_disabled: bool,
+    pub(crate) preflight_cache: std::sync::Arc<std::sync::Mutex<super::cors::CorsPreflightCache>>,
+    pub(crate) http_cache: std::sync::Arc<std::sync::Mutex<super::http_cache::HttpCache>>,
+    pub(crate) force_preflight: bool,
+    pub(crate) is_stream_upload: bool,
+    pub(crate) require_b64: bool,
+}
+
+impl FetchWalkDeps {
+    pub(crate) fn push_failure(
+        &mut self,
+        method: &str,
+        reason: String,
+        kind: diting_net::NetFailure,
+        final_url: &str,
+        redirects: &[diting_net::RedirectHop],
+    ) {
+        self.failures
+            .push(super::fetch_ops::fetch_ops_preload::FetchFailure {
+                url: self.url.clone(),
+                method: method.to_string(),
+                reason,
+                kind,
+                final_url: final_url.to_string(),
+                redirects: redirects.to_vec(),
+                started: self.started_unix,
+            });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn blocked_outcome(
+        &mut self,
+        method: &str,
+        error: String,
+        kind: diting_net::NetFailure,
+        fail_url: &str,
+        json_url: &str,
+        redirect_hops: &[diting_net::RedirectHop],
+        redirect_chain: &[String],
+        cors: bool,
+    ) -> super::fetch_ops::fetch_ops_preload::FetchWalkOutcome {
+        self.push_failure(method, error.clone(), kind, fail_url, redirect_hops);
+        let resp = if cors {
+            FetchOpResponse::cors_blocked(json_url, error, Some(redirect_chain.to_vec()))
+        } else {
+            FetchOpResponse::blocked_with_chain(json_url, error, redirect_chain.to_vec())
+        };
+        super::fetch_ops::fetch_ops_preload::FetchWalkOutcome {
+            resp,
+            network: None,
+        }
+    }
+}

@@ -559,27 +559,33 @@ webidl_cb!(fn cb_vf_ctor(scope, args, mut rv) {
             }
             bytes = vf_make_u8(scope, &view[..need]);
         }
-        let has_dw = get_prop(scope, o, "displayWidth").is_some_and(|v| !v.is_undefined());
-        let has_dh = get_prop(scope, o, "displayHeight").is_some_and(|v| !v.is_undefined());
+        let Some(dw_raw) = get_prop(scope, o, "displayWidth") else {
+            return;
+        };
+        let Some(dh_raw) = get_prop(scope, o, "displayHeight") else {
+            return;
+        };
+        let has_dw = !dw_raw.is_undefined();
+        let has_dh = !dh_raw.is_undefined();
         if has_dw || has_dh {
             if !has_dw {
-                throw_type_error(scope,
+                throw_type_error(
+                    scope,
                     "Failed to construct 'VideoFrame': displayHeight specified without displayWidth.",
                 );
                 return;
             }
             if !has_dh {
-                throw_type_error(scope,
+                throw_type_error(
+                    scope,
                     "Failed to construct 'VideoFrame': displayWidth specified without displayHeight.",
                 );
                 return;
             }
-            let dw_prop = get_prop(scope, o, "displayWidth").unwrap();
-            let Some(dwu) = vf_ul(scope, dw_prop, "displayWidth", init_name) else {
+            let Some(dwu) = vf_ul(scope, dw_raw, "displayWidth", init_name) else {
                 return;
             };
-            let dh_prop = get_prop(scope, o, "displayHeight").unwrap();
-            let Some(dhu) = vf_ul(scope, dh_prop, "displayHeight", init_name) else {
+            let Some(dhu) = vf_ul(scope, dh_raw, "displayHeight", init_name) else {
                 return;
             };
             dw = dwu;

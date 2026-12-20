@@ -5,7 +5,7 @@
 
 use super::tail_dom_canvas::{
     as_obj, check_brand, check_obj, def_m_i32, def_ro_i32, def_rw_if_missing, define_accessor,
-    ensure_to_string_tag, get_fn, get_obj, new_global, obj_create_proto, proto_of, require_args,
+    ensure_to_string_tag, get_fn, new_global, obj_create_proto, proto_of, require_args,
     seat_proto_str, to_number_or_fail,
 };
 use super::tail_transports::{def_brand_ro_const, def_priv_ro};
@@ -259,7 +259,7 @@ webidl_cb!(fn cb_tt_create_policy(scope, global, args, mut rv) -> Option<()> {
         });
     let is_dup = names_set.has(scope, name_s.into()).unwrap_or(false);
 
-    if let Some(ops) = get_obj(scope, global, "_OPS") {
+    if let Some(ops) = crate::webidl::core::v8_util::ops_obj(scope, global) {
         if let Some(chk_fn) = get_fn(scope, ops, "op_csp_tt_policy_check") {
             let framed = crate::webidl::security::csp_report::format_callsite_sample(scope, &name_rust);
             let fv = v8_str(scope, &framed);

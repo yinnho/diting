@@ -408,13 +408,10 @@ webidl_cb!(fn cb_mp_arm_run(scope, global, args) -> Option<()> {
     }
     if let Some(pend) = idx_arr(scope, rec, 7) {
         for i in 0..pend.length() {
-            if pend
-                .get_index(scope, i)
+            if crate::webidl::core::v8_util::own_index(scope, pend, i)
                 .is_some_and(|v| v.strict_equals(entry.into()))
             {
-                let iv = v8::Integer::new_from_unsigned(scope, i);
-                let one = v8::Integer::new(scope, 1);
-                let _ = call_method(scope, pend.into(), "splice", &[iv.into(), one.into()]);
+                crate::webidl::core::v8_util::arr_splice_remove_one(scope, pend, i);
                 break;
             }
         }

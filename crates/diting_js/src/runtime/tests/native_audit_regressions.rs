@@ -2638,6 +2638,7 @@ async fn round35_webidl_infinite_iterators_sparse_adopted_sheets_and_nv12_crop()
 #[tokio::test(flavor = "current_thread")]
 async fn round37_template_cycle_css_ownkeys_formdata_sparse_and_canvas_ops() {
     let mut rt = setup_runtime("<!doctype html><html><body><div id='d'></div></body></html>");
+    rt.expose_ops_for_test();
     let result = rt
         .call_function_on_remote(
             r#"() => {
@@ -2720,6 +2721,7 @@ async fn round37_template_cycle_css_ownkeys_formdata_sparse_and_canvas_ops() {
 #[tokio::test(flavor = "current_thread")]
 async fn round38_op_sleep_infinity_and_huge_ms_never_panic() {
     let mut rt = setup_runtime("<!doctype html><html><body></body></html>");
+    rt.expose_ops_for_test();
     let result = rt
         .call_function_on_remote(
             r#"async () => {
@@ -2887,4 +2889,204 @@ fn global_diting_slots_and_patch_slots_bounded() {
         )
         .unwrap();
     assert_eq!(cdp_ok, serde_json::json!(true));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn wave_a_p0_crash_ub_realm_iframe_ops_hardening() {
+    let mut rt = setup_runtime("<!doctype html><html><body></body></html>");
+    rt.set_url("https://host.example/app");
+    let res = rt
+        .call_function_on_remote(
+            r#"async () => {
+                // A5: globalThis._OPS must not be exposed to untrusted page JS.
+                const opsHidden = typeof globalThis._OPS === 'undefined'
+                    && Object.getOwnPropertyDescriptor(globalThis, '_OPS') === undefined;
+
+                // A1: Non-ASCII datetime-local sanitizer output must not panic/SIGABRT.
+                const origSan = window._ns_sanitizeDateValue;
+                window._ns_sanitizeDateValue = () => '2020-01-01T🎉🎉';
+                const inp = document.createElement('input');
+                inp.type = 'datetime-local';
+                inp.value = 'x';
+                const dtVal = inp.value;
+                window._ns_sanitizeDateValue = origSan;
+
+                // A1: VideoFrame displayWidth getter throwing on 2nd read must not panic
+                // (must only be read once per WebIDL).
+                let dwReads = 0;
+                const vfInit = {
+                    format: 'RGBA',
+                    codedWidth: 2,
+                    codedHeight: 2,
+                    timestamp: 0,
+                    get displayWidth() {
+                        dwReads++;
+                        if (dwReads > 1) throw new Error('second read');
+                        return 2;
+                    },
+                    displayHeight: 2,
+                };
+                const vf = new VideoFrame(new Uint8Array(16), vfInit);
+                const vfOk = vf.displayWidth === 2 && vf.displayHeight === 2 && dwReads === 1;
+                vf.close();
+
+                // A2: Array.prototype pollution must not crash ReadableStream/WritableStream.
+                const origShift = Array.prototype.shift;
+                const orig11 = Object.getOwnPropertyDescriptor(Array.prototype, '11');
+                let streamOk = false;
+                try {
+                    Array.prototype.shift = () => ({});
+                    Object.defineProperty(Array.prototype, '11', {
+                        configurable: true,
+                        get() { return {}; },
+                    });
+                    const rs = new ReadableStream({
+                        start(ctrl) {
+                            ctrl.enqueue('chunk1');
+                            ctrl.close();
+                        }
+                    });
+                    const rdr = rs.getReader();
+                    const r1 = await rdr.read();
+                    const r2 = await rdr.read();
+                    const written = [];
+                    const ws = new WritableStream({
+                        write(c) { written.push(c); }
+                    });
+                    const wtr = ws.getWriter();
+                    await wtr.write('w1');
+                    await wtr.close();
+                    streamOk = r1.value === 'chunk1' && !r1.done && r2.done && written[0] === 'w1';
+                } finally {
+                    Array.prototype.shift = origShift;
+                    if (orig11) Object.defineProperty(Array.prototype, '11', orig11);
+                    else delete Array.prototype['11'];
+                }
+
+                // A4: Sandboxed iframe cannot read top.document / top.localStorage / top.eval / _frameEl / frameElement.
+                window.__topSecret = 'secret';
+                const sb = document.createElement('iframe');
+                sb.setAttribute('sandbox', 'allow-scripts');
+                sb.srcdoc = `<script>
+                    window.__probe = {};
+                    const check = (name, fn) => {
+                        try { fn(); window.__probe[name] = 'LEAKED'; }
+                        catch (e) { window.__probe[name] = e && e.name ? e.name : 'ERR'; }
+                    };
+                    check('topDoc', () => top.document);
+                    check('topTopDoc', () => top.top.document);
+                    check('topStorage', () => top.localStorage);
+                    check('topEval', () => top.eval('1+1'));
+                    check('parentDoc', () => parent.document);
+                    window.__probe.frameElNull = window.frameElement === null;
+                    window.__probe.noPrivFrameEl = window._frameEl === undefined;
+                    window.__probe.noOps = typeof globalThis._OPS === 'undefined';
+                    window.__probe.topSameAsParent = top === parent;
+                </script>`;
+                document.body.appendChild(sb);
+                await new Promise(r => setTimeout(r, 30));
+                const sbProbe = sb._iframeWin && sb._iframeWin.window
+                    ? (function () {
+                        // Read via internal test hook? Instead postMessage back!
+                        return null;
+                    })()
+                    : null;
+
+                // Use postMessage from sandboxed iframe to report probe results safely.
+                const sbResult = await new Promise(resolve => {
+                    const onMsg = (ev) => {
+                        if (ev.data && ev.data.__sbProbe) {
+                            window.removeEventListener('message', onMsg);
+                            resolve(ev.data.__sbProbe);
+                        }
+                    };
+                    window.addEventListener('message', onMsg);
+                    const sb2 = document.createElement('iframe');
+                    sb2.setAttribute('sandbox', 'allow-scripts');
+                    sb2.srcdoc = `<script>
+                        const p = {};
+                        const check = (name, fn) => {
+                            try { fn(); p[name] = 'LEAKED'; }
+                            catch (e) { p[name] = e && e.name ? e.name : 'ERR'; }
+                        };
+                        check('topDoc', () => top.document);
+                        check('topTopDoc', () => top.top.document);
+                        check('topStorage', () => top.localStorage);
+                        check('topEval', () => top.eval('1+1'));
+                        check('parentDoc', () => parent.document);
+                        p.frameElNull = window.frameElement === null;
+                        p.noPrivFrameEl = window._frameEl === undefined;
+                        p.noOps = typeof globalThis._OPS === 'undefined';
+                        p.topSameAsParent = top === parent;
+                        top.postMessage({ __sbProbe: p }, '*');
+                    </script>`;
+                    document.body.appendChild(sb2);
+                });
+
+                // A4: Iframe string setTimeout runs in child context, not parent, and skips after detach.
+                window.__parentTimerRan = false;
+                const sf = document.createElement('iframe');
+                sf.srcdoc = `<script>
+                    window.__childMarker = 'in-child';
+                    window.__childTimerResult = null;
+                    setTimeout("window.__childTimerResult = (typeof __childMarker !== 'undefined' ? __childMarker : 'in-parent');", 0);
+                </script>`;
+                document.body.appendChild(sf);
+                await new Promise(r => setTimeout(r, 40));
+                const childTimerRanInChild = sf.contentWindow.__childTimerResult === 'in-child'
+                    && window.__childTimerResult === undefined;
+
+                const df = document.createElement('iframe');
+                df.srcdoc = `<script>
+                    setTimeout("window.__detachedRan = true; top.__parentTimerRan = true;", 15);
+                </script>`;
+                document.body.appendChild(df);
+                document.body.removeChild(df);
+                await new Promise(r => setTimeout(r, 40));
+                const detachedTimerSkipped = window.__parentTimerRan === false;
+
+                // A3: window.open('javascript:...') must use bare snapshot (no leaked main-window DOM/trustedTypes/localStorage).
+                window.__popupProbe = null;
+                window.open("javascript:opener.__popupProbe = { hasDoc: typeof document, hasLS: typeof localStorage, hasTT: typeof trustedTypes, hasOps: typeof _OPS };", "_blank");
+                await new Promise(r => setTimeout(r, 20));
+                const popupProbe = window.__popupProbe;
+
+                return {
+                    opsHidden,
+                    dtSafe: typeof dtVal === 'string',
+                    vfOk,
+                    streamOk,
+                    sbResult,
+                    childTimerRanInChild,
+                    detachedTimerSkipped,
+                    popupProbe,
+                };
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let v = res.value.expect("wave_a test returned value");
+    assert_eq!(v["opsHidden"], true, "{v}");
+    assert_eq!(v["dtSafe"], true, "{v}");
+    assert_eq!(v["vfOk"], true, "{v}");
+    assert_eq!(v["streamOk"], true, "{v}");
+    assert_eq!(v["sbResult"]["topDoc"], "SecurityError", "{v}");
+    assert_eq!(v["sbResult"]["topTopDoc"], "SecurityError", "{v}");
+    assert_eq!(v["sbResult"]["topStorage"], "SecurityError", "{v}");
+    assert_eq!(v["sbResult"]["topEval"], "SecurityError", "{v}");
+    assert_eq!(v["sbResult"]["parentDoc"], "SecurityError", "{v}");
+    assert_eq!(v["sbResult"]["frameElNull"], true, "{v}");
+    assert_eq!(v["sbResult"]["noPrivFrameEl"], true, "{v}");
+    assert_eq!(v["sbResult"]["noOps"], true, "{v}");
+    assert_eq!(v["sbResult"]["topSameAsParent"], true, "{v}");
+    assert_eq!(v["childTimerRanInChild"], true, "{v}");
+    assert_eq!(v["detachedTimerSkipped"], true, "{v}");
+    assert_eq!(v["popupProbe"]["hasDoc"], "undefined", "{v}");
+    assert_eq!(v["popupProbe"]["hasLS"], "undefined", "{v}");
+    assert_eq!(v["popupProbe"]["hasTT"], "undefined", "{v}");
+    assert_eq!(v["popupProbe"]["hasOps"], "undefined", "{v}");
 }

@@ -247,7 +247,8 @@ fn pipe_finalize(
 
     release_pipe_locks(scope, global, pst);
 
-    if let Some(res) = pst.get_index(scope, 14).and_then(as_resolver) {
+    if let Some(res) = crate::webidl::core::v8_util::own_index(scope, pst, 14).and_then(as_resolver)
+    {
         if res.get_promise(scope).state() == v8::PromiseState::Pending {
             if is_error {
                 let _ = res.reject(scope, error);

@@ -225,3 +225,73 @@ pub fn reentrancy_check(decl: &'static OpDecl) -> Option<ReentrancyGuard> {
 pub fn reentrancy_check(_decl: &'static OpDecl) -> Option<()> {
     None
 }
+
+#[cold]
+#[inline(never)]
+fn handle_ffi_panic(
+    info: *const v8::FunctionCallbackInfo,
+    name: &str,
+    payload: Box<dyn std::any::Any + Send>,
+) {
+    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
+    };
+    if name.is_empty() {
+        eprintln!("[diting-ffi-panic] V8 callback panicked: {msg}");
+    } else {
+        eprintln!("[diting-ffi-panic] V8 callback `{name}` panicked: {msg}");
+    }
+    if info.is_null() {
+        return;
+    }
+    // Best-effort: surface an internal JS Error so callers see a rejected/thrown
+    // failure rather than silent `undefined`, while never aborting the process.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `info` is the active `FunctionCallbackInfo` on this isolate thread.
+        let info_ref = unsafe { &*info };
+        // SAFETY: `info_ref` belongs to the active V8 callback invocation.
+        v8::callback_scope!(unsafe scope, info_ref);
+        if scope.is_execution_terminating() {
+            return;
+        }
+        let err_text = if name.is_empty() {
+            format!("Internal engine error: {msg}")
+        } else {
+            format!("Internal engine error in {name}: {msg}")
+        };
+        if let Some(s) = v8::String::new(scope, &err_text) {
+            let err = v8::Exception::error(scope, s);
+            scope.throw_exception(err);
+        }
+    }));
+}
+
+/// Guard any V8 `FunctionCallback` against unwinding across `extern "C"`.
+#[inline]
+pub fn guard_ffi_callback<F: FnOnce()>(info: *const v8::FunctionCallbackInfo, name: &str, f: F) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        handle_ffi_panic(info, name, payload);
+    }
+}
+
+/// Non-generic FFI panic wall for `webidl_cb!` callbacks: compiles a single
+/// `catch_unwind` landing pad in `diting_runtime` instead of monomorphizing
+/// one per callback (keeps `__eh_frame` compact and build times fast).
+#[inline(never)]
+pub fn guard_ffi_fn(info: *const v8::FunctionCallbackInfo, f: fn(*const v8::FunctionCallbackInfo)) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(info))) {
+        handle_ffi_panic(info, "", payload);
+    }
+}
+
+/// Guard a `SlowFnImpl` (`#[diting_op]` / `define_async_op!`) entry point.
+#[inline(never)]
+pub fn guard_op_ffi(info: *const v8::FunctionCallbackInfo, name: &str, slow_fn: SlowFnImpl) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| slow_fn(info))) {
+        handle_ffi_panic(info, name, payload);
+    }
+}

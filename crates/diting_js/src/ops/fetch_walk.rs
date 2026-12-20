@@ -7,15 +7,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use diting_net::cookies::CookieJar;
-use diting_net::HttpClient;
-
 use super::cors::{
     combined_cors_header_value, cors_preflight, cors_response_allows,
     cors_unsafe_request_header_names, is_cors_safelisted_method, request_origin,
 };
 use super::fetch_body_byte_limit;
-use super::fetch_gate::validate_fetch_url;
+use super::fetch_gate::validate_fetch_url_with_private;
 use super::fetch_intercept::{
     apply_page_hop_defaults, apply_sw_initial_hop, filter_hop_custom_headers,
     maybe_intercept_redirect_hop, prune_redirect_headers, RedirectInterceptState,
@@ -31,7 +28,7 @@ use super::http_cache::{
     apply_request_cache_headers, effective_cache_mode, CacheLookup, HttpCacheEntry,
 };
 use super::referrer::last_valid_referrer_token;
-use super::{select_request_client, FetchCredentials, FETCH_REDIRECT_LIMIT};
+use super::{FetchCredentials, FETCH_REDIRECT_LIMIT};
 use url::Url;
 
 /// op_fetch_url's terminal response. The manual redirect walk yields a live
@@ -47,100 +44,7 @@ enum OpFetchOutcome {
 pub(crate) use super::fetch_ops::fetch_ops_preload::{
     FetchFailure, FetchNetworkEvent, FetchWalkOutcome,
 };
-
-/// Send-clonable inputs both fetch drivers (the deferred async op and the
-/// sync-XHR op) hand to [`fetch_url_walk`]. Nothing here borrows OpState —
-/// the sync driver runs the walk on a worker thread, where the Rc/RefCell
-/// state cannot follow. Failure network events recorded mid-walk are
-/// collected here and replayed by the driver.
-pub(crate) struct FetchWalkDeps {
-    pub(crate) url: String,
-    pub(crate) method: String,
-    pub(crate) custom_headers: std::collections::HashMap<String, String>,
-    pub(crate) body_bytes: Vec<u8>,
-    pub(crate) page_origin: String,
-    pub(crate) mode: String,
-    pub(crate) redirect_mode: String,
-    pub(crate) credentials: FetchCredentials,
-    pub(crate) cookie_jar: Option<Arc<CookieJar>>,
-    pub(crate) in_flight: Option<Arc<std::sync::atomic::AtomicU32>>,
-    pub(crate) in_flight_list:
-        Option<std::sync::Arc<std::sync::Mutex<Vec<diting_net::InFlightScripted>>>>,
-    pub(crate) http_client: Option<Arc<HttpClient>>,
-    pub(crate) proxy_url: Option<String>,
-    pub(crate) document_url: String,
-    pub(crate) referrer_policy: String,
-    pub(crate) referrer_init: String,
-    pub(crate) callbacks: Option<std::sync::Arc<diting_net::CallbackRegistry>>,
-    pub(crate) failures: Vec<FetchFailure>,
-    /// Unix seconds at op entry (#229) — request dispatch, before the first
-    /// hop goes out. Threading this apart from the completion-time stamp is
-    /// what lets the HAR face reconstruct wire causality (a request that
-    /// left first but answered second must read as started earlier).
-    pub(crate) started_unix: f64,
-    pub(crate) allow_stream: bool,
-    pub(crate) has_explicit_signal: bool,
-    pub(crate) cache_mode: String,
-    pub(crate) live_stream: Option<super::state::LiveFetchStream>,
-    pub(crate) intercept_tx:
-        Option<tokio::sync::mpsc::UnboundedSender<super::state::InterceptedRequest>>,
-    pub(crate) intercept_row_id: Option<String>,
-    pub(crate) intercept_resource_type: String,
-    pub(crate) sw_initial_hop: Option<(String, u16, String, String)>,
-    pub(crate) base_custom_headers: std::collections::HashMap<String, String>,
-    pub(crate) hop_headers_replaced: bool,
-    pub(crate) cache_disabled: bool,
-    pub(crate) preflight_cache: std::sync::Arc<std::sync::Mutex<super::cors::CorsPreflightCache>>,
-    pub(crate) http_cache: std::sync::Arc<std::sync::Mutex<super::http_cache::HttpCache>>,
-    pub(crate) force_preflight: bool,
-    pub(crate) is_stream_upload: bool,
-    pub(crate) require_b64: bool,
-}
-
-impl FetchWalkDeps {
-    fn push_failure(
-        &mut self,
-        method: &str,
-        reason: String,
-        kind: diting_net::NetFailure,
-        final_url: &str,
-        redirects: &[diting_net::RedirectHop],
-    ) {
-        self.failures.push(FetchFailure {
-            url: self.url.clone(),
-            method: method.to_string(),
-            reason,
-            kind,
-            final_url: final_url.to_string(),
-            redirects: redirects.to_vec(),
-            started: self.started_unix,
-        });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn blocked_outcome(
-        &mut self,
-        method: &str,
-        error: String,
-        kind: diting_net::NetFailure,
-        fail_url: &str,
-        json_url: &str,
-        redirect_hops: &[diting_net::RedirectHop],
-        redirect_chain: &[String],
-        cors: bool,
-    ) -> FetchWalkOutcome {
-        self.push_failure(method, error.clone(), kind, fail_url, redirect_hops);
-        let resp = if cors {
-            FetchOpResponse::cors_blocked(json_url, error, Some(redirect_chain.to_vec()))
-        } else {
-            FetchOpResponse::blocked_with_chain(json_url, error, redirect_chain.to_vec())
-        };
-        FetchWalkOutcome {
-            resp,
-            network: None,
-        }
-    }
-}
+pub(crate) use super::fetch_types::FetchWalkDeps;
 
 /// The transport half of op_fetch_url, shared verbatim by the deferred async
 /// op and the sync-XHR op (obscura#908): client selection, CORS preflight,
@@ -188,15 +92,27 @@ pub(crate) async fn fetch_url_walk(
     let callbacks = deps.callbacks.clone();
     let proxy_url = deps.proxy_url.clone();
 
-    // Pages use their context-scoped client so sequential runtimes never
-    // share an async connection pool (upstream ab6fa0e, #453). The
-    // process-wide cache remains the fallback for runtimes with no owning
-    // HttpClient (e.g. a bare module-loader runtime).
-    let client = match &http_client {
-        Some(client) => client.request_client(&url).await,
-        None => select_request_client(&url, proxy_url.as_deref())
-            .await
-            .map_err(deno_error::JsErrorBox::generic)?,
+    let allow_private_network = http_client
+        .as_ref()
+        .is_some_and(|client| client.allow_private_network);
+    let pick_hop_client = |target_url: String| {
+        let http_client = http_client.clone();
+        let proxy_url = proxy_url.clone();
+        async move {
+            match &http_client {
+                Some(hc) => hc
+                    .request_client_vetted(&target_url)
+                    .await
+                    .map_err(|e| (e.to_string(), e.failure())),
+                None => super::fetch_client::select_request_client_with_private(
+                    &target_url,
+                    proxy_url.as_deref(),
+                    allow_private_network,
+                )
+                .await
+                .map_err(|e| (e, diting_net::NetFailure::Other)),
+            }
+        }
     };
 
     let req_method: diting_net::wire::Method =
@@ -243,9 +159,16 @@ pub(crate) async fn fetch_url_walk(
             || !unsafe_header_names.is_empty());
 
     if needs_preflight {
+        let pf_client = match pick_hop_client(url.clone()).await {
+            Ok(c) => c,
+            Err((msg, kind)) => {
+                deps.push_failure(&method, msg.clone(), kind, &url, &[]);
+                return Err(deno_error::JsErrorBox::generic(msg));
+            }
+        };
         cors_preflight(
             deps,
-            &client,
+            &pf_client,
             &http_client,
             &url,
             &method,
@@ -406,6 +329,21 @@ pub(crate) async fn fetch_url_walk(
             final_hop_headers = hop_headers;
             OpFetchOutcome::Buffered(cached, meta, true)
         } else {
+            // Pick and SSRF-vet the client per hop so redirect hops cannot
+            // reuse an unguarded auto-proxy client or bypass `pre_vet_auto_proxy_host`.
+            let client = match pick_hop_client(current_url.clone()).await {
+                Ok(c) => c,
+                Err((msg, kind)) => {
+                    deps.push_failure(
+                        current_method.as_str(),
+                        msg.clone(),
+                        kind,
+                        &current_url,
+                        &redirect_hops,
+                    );
+                    return Err(deno_error::JsErrorBox::generic(msg));
+                }
+            };
             let mut req = client
                 .request(current_method.clone(), &current_url)
                 .gzip(false)
@@ -715,7 +653,7 @@ pub(crate) async fn fetch_url_walk(
         };
 
         // Re-validate every redirect target against the SSRF policy.
-        if let Err(reason) = validate_fetch_url(&next_url) {
+        if let Err(reason) = validate_fetch_url_with_private(&next_url, allow_private_network) {
             let error = format!("Redirect to forbidden URL blocked: {}", reason);
             return Ok(deps.blocked_outcome(
                 current_method.as_str(),
@@ -962,9 +900,22 @@ pub(crate) async fn fetch_url_walk(
                     page_origin.as_str()
                 };
                 let cur_method_str = current_method.as_str().to_string();
+                let pf_client = match pick_hop_client(current_url.clone()).await {
+                    Ok(c) => c,
+                    Err((msg, kind)) => {
+                        deps.push_failure(
+                            current_method.as_str(),
+                            msg.clone(),
+                            kind,
+                            &current_url,
+                            &redirect_hops,
+                        );
+                        return Err(deno_error::JsErrorBox::generic(msg));
+                    }
+                };
                 cors_preflight(
                     deps,
-                    &client,
+                    &pf_client,
                     &http_client,
                     &current_url,
                     &cur_method_str,

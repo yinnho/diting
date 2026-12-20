@@ -748,6 +748,7 @@ async fn frame_ancestors_reports_and_sri_base64_polish() {
         (404, vec![], "not found".into())
     });
     let mut rt = setup_runtime("<html><body></body></html>");
+    rt.expose_ops_for_test();
     rt.set_url(&format!("http://127.0.0.1:{port}/parent.html"));
     rt.evaluate(&format!(
         r#"(() => {{

@@ -178,7 +178,8 @@ webidl_cb!(pub(crate) fn cb_sc_derive_bits(scope, global, args, mut rv) {
 
 webidl_cb!(fn cb_derive_key_cont(scope, args) -> Option<()> {
     let ctx = as_arr(args.data())?;
-    let resolver = ctx.get_index(scope, 0).and_then(as_resolver)?;
+    let resolver =
+        crate::webidl::core::v8_util::own_index(scope, ctx, 0).and_then(as_resolver)?;
     let self_obj = idx_obj(scope, ctx, 1)?;
     let raw = v8_str(scope, "raw-secret");
     let d_alg = ctx
@@ -360,7 +361,8 @@ webidl_cb!(pub(crate) fn cb_sc_derive_key(scope, global, args, mut rv) {
 
 webidl_cb!(fn cb_wrap_key_cont(scope, args) -> Option<()> {
     let ctx = as_arr(args.data())?;
-    let resolver = ctx.get_index(scope, 0).and_then(as_resolver)?;
+    let resolver =
+        crate::webidl::core::v8_util::own_index(scope, ctx, 0).and_then(as_resolver)?;
     let fmt = idx_str_lossy(scope, ctx, 1).unwrap_or_default();
     let alg = ctx
         .get_index(scope, 2)
@@ -498,7 +500,8 @@ fn finish_unwrap<'s>(
 
 webidl_cb!(fn cb_unwrap_key_cont(scope, args) -> Option<()> {
     let ctx = as_arr(args.data())?;
-    let resolver = ctx.get_index(scope, 0).and_then(as_resolver)?;
+    let resolver =
+        crate::webidl::core::v8_util::own_index(scope, ctx, 0).and_then(as_resolver)?;
     let self_obj = idx_obj(scope, ctx, 1)?;
     let fmt = idx_str_lossy(scope, ctx, 2).unwrap_or_default();
     let u_alg = ctx

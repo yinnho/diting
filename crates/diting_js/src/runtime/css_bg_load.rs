@@ -123,7 +123,7 @@ fn start_bg_direct_fetch<'s>(
     origin_v: Local<'s, v8::Value>,
     loaded: Local<'s, v8::Array>,
 ) -> Option<Local<'s, v8::Value>> {
-    let ops = get_obj(scope, global, "_OPS")?;
+    let ops = diting_webidl::ops_obj(scope, global)?;
     let hdr_obj = v8::Object::new(scope);
     let rt_v = s_val(scope, "Image");
     let dest_v = s_val(scope, "image");
@@ -279,7 +279,7 @@ fn cb_bg_sw_ab_done(
         push_loaded_bg(scope, loaded, abs_v, sw_b64_v.into());
     }
     let global = scope.get_current_context().global(scope);
-    if let Some(ops) = get_obj(scope, global, "_OPS") {
+    if let Some(ops) = diting_webidl::ops_obj(scope, global) {
         let meta = v8::Object::new(scope);
         let rt_v = s_val(scope, "Image");
         let st_v = v8::Integer::new(scope, rec_status);
@@ -380,7 +380,7 @@ fn cb_bg_sw_fail(
         return;
     };
     let global = scope.get_current_context().global(scope);
-    if let Some(ops) = get_obj(scope, global, "_OPS") {
+    if let Some(ops) = diting_webidl::ops_obj(scope, global) {
         let meta = v8::Object::new(scope);
         let rt_v = s_val(scope, "Image");
         set_prop(scope, meta, "__diting_resource_type", rt_v.into());

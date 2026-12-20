@@ -352,7 +352,7 @@ pub(crate) fn check_ws_iframe_csp(
 pub(crate) fn encode_ws_open_payload(
     protocols: &[String],
     target_addr_space: Option<&str>,
-    skip_doc_csp: bool,
+    _skip_doc_csp: bool,
     stream_mode: bool,
 ) -> String {
     let mut parr = String::from("[");
@@ -363,16 +363,13 @@ pub(crate) fn encode_ws_open_payload(
         parr.push_str(&json_escape_str(p));
     }
     parr.push(']');
-    if target_addr_space.is_none() && !skip_doc_csp && !stream_mode {
+    if target_addr_space.is_none() && !stream_mode {
         return parr;
     }
     let mut obj = format!("{{\"protocols\":{parr}");
     if let Some(tas) = target_addr_space {
         obj.push_str(",\"targetAddressSpace\":");
         obj.push_str(&json_escape_str(tas));
-    }
-    if skip_doc_csp {
-        obj.push_str(",\"skipDocCsp\":true");
     }
     if stream_mode {
         obj.push_str(",\"streamMode\":true");

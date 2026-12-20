@@ -218,7 +218,7 @@ fn iframe_ancestor_origins<'s>(
         }
         let orig = crate::webidl::iframe::iframe_nav::window_origin(scope, global, Some(w), "");
         origins.push(orig);
-        let next_win = prop_obj(scope, w, "_frameEl")
+        let next_win = crate::webidl::iframe::iframe_nav::frame_el_of_win(scope, w)
             .and_then(|fe| get_prop(scope, fe, "_parentWin"))
             .and_then(as_obj);
         cur_win = next_win;

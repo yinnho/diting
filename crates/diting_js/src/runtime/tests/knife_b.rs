@@ -260,6 +260,7 @@ async fn knife68_idb_family() {
         .unwrap_or_else(|e| e.into_inner());
     let _env = STORAGE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut rt = setup_runtime("<html><body></body></html>");
+    rt.expose_ops_for_test();
     rt.evaluate(
         "_OPS.op_idb_write(location.origin, JSON.stringify({__diting_op:'remove',key:'k68-db'}))",
     )
@@ -2382,6 +2383,7 @@ async fn knife85_readonly_state_faces() {
 #[tokio::test(flavor = "current_thread")]
 async fn knife86_idb_cross_connection_open_protocol() {
     let mut rt = setup_runtime("<html><body></body></html>");
+    rt.expose_ops_for_test();
     for n in ["k86-a", "k86-b", "k86-c", "k86-d"] {
         rt.evaluate(&format!(
             "_OPS.op_idb_write(location.origin, JSON.stringify({{__diting_op:'remove',key:'{}'}}))",

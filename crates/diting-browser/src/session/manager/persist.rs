@@ -358,6 +358,7 @@ impl SessionManager {
         let tasks: Vec<_> = self
             .sessions
             .iter()
+            .filter(|(_, s)| !s.cdp_context)
             .map(|(id, s)| {
                 (
                     id.clone(),

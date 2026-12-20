@@ -88,6 +88,11 @@ fn __t_tile(#[buffer] b: &[u8]) -> Result<Tile, deno_error::JsErrorBox> {
     })
 }
 
+#[diting_op]
+fn __t_panic_boom() -> i32 {
+    panic!("intentional op panic for FFI catch_unwind test");
+}
+
 fn vm_with_ops() -> Vm {
     let mut vm = Vm::new();
     let decls: Vec<OpDecl> = vec![
@@ -100,6 +105,7 @@ fn vm_with_ops() -> Vm {
         __t_rev(),
         __t_unit(),
         __t_tile(),
+        __t_panic_boom(),
     ];
     vm.install_ops(decls);
     vm
@@ -207,4 +213,20 @@ fn object_return_builds_a_plain_object() {
         panic!("expected TickThrew, got {err:?}");
     };
     assert!(msg.contains("empty tile"), "message was: {msg}");
+}
+
+#[test]
+fn wave_a1_panicking_op_is_caught_at_ffi_boundary() {
+    let mut vm = vm_with_ops();
+    let caught = vm
+        .eval_string(
+            "(() => { try { __t_panic_boom(); return 'NO_THROW'; } catch (e) { return String(e); } })()",
+        )
+        .unwrap();
+    assert!(
+        caught.contains("Internal engine error in __t_panic_boom"),
+        "expected FFI catch_unwind JS Error, got: {caught}"
+    );
+    // VM remains completely healthy for subsequent op calls after unwinding.
+    assert_eq!(vm.eval_string("__t_add(10, 32)").unwrap(), "42");
 }

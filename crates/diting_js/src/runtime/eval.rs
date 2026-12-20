@@ -788,9 +788,7 @@ impl super::JsRuntime {
             self.runtime.with_scope(|scope| {
                 v8::tc_scope!(let tc, scope);
                 let g = tc.get_current_context().global(tc);
-                let ops = v8::String::new(tc, "_OPS")
-                    .and_then(|k| g.get(tc, k.into()))
-                    .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok());
+                let ops = diting_webidl::ops_obj(tc, g);
                 let chk_fn = ops.and_then(|o| {
                     v8::String::new(tc, "op_csp_check_element")
                         .and_then(|k| o.get(tc, k.into()))

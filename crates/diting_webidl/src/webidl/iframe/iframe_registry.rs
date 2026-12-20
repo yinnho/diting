@@ -398,7 +398,8 @@ pub(crate) fn frame_load_allowed(
                 return false;
             }
         }
-        cur = prop_obj(scope, w, "parent");
+        cur = super::iframe_nav::frame_el_of_win(scope, w)
+            .and_then(|fe| prop_obj(scope, fe, "_parentWin"));
     }
     true
 }

@@ -119,8 +119,8 @@ fn wss_finish(
     let opened_settled = idx_bool(scope, st, 7);
     let rs_ctrl = idx_obj(scope, st, 9);
     let ws_ctrl = idx_obj(scope, st, 10);
-    let cw_res = st.get_index(scope, 11).and_then(as_resolver);
-    let closed_res = st.get_index(scope, 3).and_then(as_resolver);
+    let cw_res = crate::webidl::core::v8_util::own_index(scope, st, 11).and_then(as_resolver);
+    let closed_res = crate::webidl::core::v8_util::own_index(scope, st, 3).and_then(as_resolver);
     let mut had_pending_writes = false;
     let werr = wss_write_invalid_state_err(scope, st);
     if let Some(pw) = idx_arr(scope, st, 18) {
@@ -129,7 +129,9 @@ fn wss_finish(
             let fresh = v8::Array::new(scope, 0);
             st.set_index(scope, 18, fresh.into());
             for i in 0..pw.length() {
-                if let Some(res) = pw.get_index(scope, i).and_then(as_resolver) {
+                if let Some(res) =
+                    crate::webidl::core::v8_util::own_index(scope, pw, i).and_then(as_resolver)
+                {
                     if res.get_promise(scope).state() == v8::PromiseState::Pending {
                         let _ = res.reject(scope, werr);
                     }
@@ -199,7 +201,9 @@ fn wss_finish(
     );
     if !opened_settled {
         st.set_index(scope, 7, tv.into());
-        if let Some(ores) = st.get_index(scope, 2).and_then(as_resolver) {
+        if let Some(ores) =
+            crate::webidl::core::v8_util::own_index(scope, st, 2).and_then(as_resolver)
+        {
             let _ = ores.reject(scope, err);
         }
     }
@@ -555,7 +559,9 @@ webidl_cb!(fn cb_wss_pump_step(scope, global, args) -> Option<()> {
                 .map(Into::into)
                 .unwrap_or_else(|| v8::undefined(scope).into());
 
-            if let Some(ores) = st.get_index(scope, 2).and_then(as_resolver) {
+            if let Some(ores) =
+                crate::webidl::core::v8_util::own_index(scope, st, 2).and_then(as_resolver)
+            {
                 let open_info = v8::Object::new(scope);
                 set_prop(scope, open_info, "readable", readable);
                 set_prop(scope, open_info, "writable", writable);
@@ -587,7 +593,7 @@ webidl_cb!(fn cb_wss_pump_step(scope, global, args) -> Option<()> {
             if let Some(pw) = idx_arr(scope, st, 18) {
                 if pw.length() > 0 {
                     if let Some(res) =
-                        call_method(scope, pw.into(), "shift", &[]).and_then(as_resolver)
+                        crate::webidl::core::v8_util::arr_shift_own(scope, pw).and_then(as_resolver)
                     {
                         if res.get_promise(scope).state() == v8::PromiseState::Pending {
                             let u = v8::undefined(scope);
@@ -669,22 +675,13 @@ webidl_cb!(fn cb_wss_open_kick(scope, global, args) -> Option<()> {
         wss_finish(scope, global, st, 1006, "", false);
         return None;
     };
-    let mut payload_s = idx_str_lossy(scope, st, 17).unwrap_or_else(|| "[]".to_string());
-    match check_ws_iframe_csp(scope, global, iwin, &url_s) {
+    let payload_s = idx_str_lossy(scope, st, 17).unwrap_or_else(|| "[]".to_string());
+    let skip_doc_csp = match check_ws_iframe_csp(scope, global, iwin, &url_s) {
         Some(false) => {
             wss_finish(scope, global, st, 1006, "", false);
             return None;
         }
-        Some(true) => {
-            if !payload_s.contains("skipDocCsp") {
-                if payload_s.starts_with('[') {
-                    payload_s = format!("{{\"protocols\":{payload_s},\"skipDocCsp\":true}}");
-                } else if payload_s.ends_with('}') {
-                    payload_s.pop();
-                    payload_s.push_str(",\"skipDocCsp\":true}");
-                }
-            }
-        }
+        Some(true) => true,
         None => {
             let kv = v8_str(scope, "connect");
             let ev = v8_str(scope, "");
@@ -700,15 +697,22 @@ webidl_cb!(fn cb_wss_open_kick(scope, global, args) -> Option<()> {
                 wss_finish(scope, global, st, 1006, "", false);
                 return None;
             }
+            false
         }
-    }
+    };
     if is_ws_mixed_content_blocked(scope, global, iwin, &url_s) {
         wss_finish(scope, global, st, 1006, "", false);
         return None;
     }
     let pv = v8_str(scope, &payload_s);
-    let Some(op_p) = call_method(scope, ops, "op_ws_open", &[url_v, pv.into()]).and_then(as_obj)
-    else {
+    let op_p_opt = if skip_doc_csp {
+        diting_runtime::vm::with_ws_iframe_csp_verified(scope, |scope| {
+            call_method(scope, ops, "op_ws_open", &[url_v, pv.into()]).and_then(as_obj)
+        })
+    } else {
+        call_method(scope, ops, "op_ws_open", &[url_v, pv.into()]).and_then(as_obj)
+    };
+    let Some(op_p) = op_p_opt else {
         wss_finish(scope, global, st, 1006, "", false);
         return None;
     };
@@ -746,10 +750,12 @@ webidl_cb!(fn cb_wss_abort_handler(scope, global, args) -> Option<()> {
     let undef = v8::undefined(scope);
     st.set_index(scope, 6, undef.into());
     wss_detach_abort(scope, st);
-    if let Some(ores) = st.get_index(scope, 2).and_then(as_resolver) {
+    if let Some(ores) = crate::webidl::core::v8_util::own_index(scope, st, 2).and_then(as_resolver)
+    {
         let _ = ores.reject(scope, reason);
     }
-    if let Some(cres) = st.get_index(scope, 3).and_then(as_resolver) {
+    if let Some(cres) = crate::webidl::core::v8_util::own_index(scope, st, 3).and_then(as_resolver)
+    {
         let _ = cres.reject(scope, reason);
     }
 });

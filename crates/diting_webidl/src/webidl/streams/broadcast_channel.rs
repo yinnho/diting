@@ -144,13 +144,13 @@ fn remove_ro_live(
     let Some(live) = idx_arr(scope, ctx, 4) else {
         return;
     };
-    let idx = call_method(scope, live.into(), "indexOf", &[obs.into()])
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(-1);
-    if idx >= 0 {
-        let iv: Local<v8::Value> = v8::Integer::new(scope, idx).into();
-        let one: Local<v8::Value> = v8::Integer::new(scope, 1).into();
-        let _ = call_method(scope, live.into(), "splice", &[iv, one]);
+    for i in 0..live.length() {
+        if crate::webidl::core::v8_util::own_index(scope, live, i)
+            .is_some_and(|v| v.strict_equals(obs.into()))
+        {
+            crate::webidl::core::v8_util::arr_splice_remove_one(scope, live, i);
+            break;
+        }
     }
 }
 

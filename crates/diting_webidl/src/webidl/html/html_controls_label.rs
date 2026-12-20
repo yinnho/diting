@@ -114,11 +114,12 @@ fn strip_time_trailing_zeros(s: &str) -> String {
     };
     let clean = frac.trim_end_matches('0');
     if clean.is_empty() {
-        if prefix.len() == 8 && prefix.ends_with(":00") {
-            prefix[..5].to_string()
-        } else {
-            prefix.to_string()
+        if prefix.len() == 8 {
+            if let Some(hhmm) = prefix.strip_suffix(":00") {
+                return hhmm.to_string();
+            }
         }
+        prefix.to_string()
     } else {
         format!("{prefix}.{clean}")
     }

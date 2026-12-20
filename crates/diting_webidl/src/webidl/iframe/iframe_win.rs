@@ -178,19 +178,74 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
         set_prop(scope, dobj, "_win", this.into());
     }
     set_prop(scope, this, "_url", url);
+    crate::webidl::core::v8_util::priv_set(
+        scope,
+        this,
+        super::iframe_nav::PRIV_FRAME_EL,
+        owner_el,
+    );
     set_prop(scope, this, "self", this.into());
-    set_prop(scope, this, "top", global.into());
-    let parent_win: Local<v8::Value> = as_obj(owner_el)
+    let raw_parent_win: Local<v8::Object> = as_obj(owner_el)
         .and_then(|o| get_prop(scope, o, "_parentWin"))
         .filter(|v| v.boolean_value(scope))
-        .unwrap_or_else(|| global.into());
-    set_prop(scope, this, "parent", parent_win);
-    set_prop(scope, this, "window", this.into());
-    set_prop(scope, this, "frames", this.into());
-    set_prop(scope, this, "_frameEl", owner_el);
+        .and_then(as_obj)
+        .unwrap_or(global);
     let is_sb_opaque =
         as_obj(owner_el).is_some_and(|o| super::iframe_nav::is_sandboxed_opaque(scope, o));
-    if is_sb_opaque {
+    let url_s = url.to_rust_string_lossy(scope);
+    let is_data_url = url_s
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"data:"));
+    let inherits_origin = !is_sb_opaque
+        && !is_data_url
+        && (url_s.is_empty()
+            || url_s == "about:blank"
+            || url_s == "about:srcdoc"
+            || !url_s.contains("://"));
+    let parent_is_top = raw_parent_win.strict_equals(global.into());
+    let parent_same_with_top = if parent_is_top {
+        true
+    } else {
+        prop_obj(scope, raw_parent_win, "top").is_some_and(|tv| tv.strict_equals(global.into()))
+    };
+    let this_origin = super::iframe_nav::window_origin(scope, global, Some(this), "");
+    let top_origin = super::iframe_nav::window_origin(scope, global, None, "");
+    let same_origin_with_top = if is_sb_opaque {
+        false
+    } else if inherits_origin {
+        parent_same_with_top
+    } else {
+        !this_origin.is_empty() && this_origin != "null" && this_origin == top_origin
+    };
+    let same_origin_with_parent = if is_sb_opaque {
+        false
+    } else if parent_is_top {
+        same_origin_with_top
+    } else if inherits_origin {
+        true
+    } else {
+        let po = super::iframe_nav::window_origin(scope, global, Some(raw_parent_win), "");
+        !this_origin.is_empty() && this_origin != "null" && this_origin == po
+    };
+    let top_val: Local<v8::Value> = if same_origin_with_top {
+        global.into()
+    } else {
+        super::iframe_proxy::top_xo_window_proxy(scope, global).unwrap_or_else(|| global.into())
+    };
+    set_prop(scope, this, "top", top_val);
+    let parent_val: Local<v8::Value> = if parent_is_top {
+        top_val
+    } else if same_origin_with_parent {
+        raw_parent_win.into()
+    } else {
+        super::iframe_proxy::ensure_xo_window_proxy(scope, global, None, raw_parent_win)
+            .unwrap_or_else(|| raw_parent_win.into())
+    };
+    set_prop(scope, this, "parent", parent_val);
+    set_prop(scope, this, "window", this.into());
+    set_prop(scope, this, "frames", this.into());
+    if !same_origin_with_parent {
         let nl = v8::null(scope);
         set_prop(scope, this, "frameElement", nl.into());
     } else {
@@ -558,6 +613,14 @@ webidl_cb!(fn cb_post_msg_microtask(scope, global, args, mut rv) -> Option<()> {
                 rv_opt(&mut rv, cb.call(scope, recv.into(), &call_args));
             }
         }
+        2 => {
+            if let Some(code_v) = cfg.get_index(scope, 2) {
+                rv_opt(
+                    &mut rv,
+                    super::iframe_context::eval_in_child(scope, global, target_win, code_v),
+                );
+            }
+        }
         _ => {}
     }
     super::iframe_nav::restore_incumbent_window(scope, global, saved);
@@ -567,32 +630,52 @@ fn wrap_iframe_timer_cb<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     win: Local<'_, v8::Object>,
     cb: Local<'s, v8::Value>,
-) -> Local<'s, v8::Value> {
+    allow_string_eval: bool,
+) -> Option<Local<'s, v8::Value>> {
     if !cb.is_function() {
-        return cb;
+        if !allow_string_eval {
+            return Some(cb);
+        }
+        let is_trusted_script = as_obj(cb)
+            .and_then(|o| crate::webidl::html::html_insert::read_tt_kind(scope, o))
+            == Some(1);
+        let code_v: Local<v8::Value> = if is_trusted_script || cb.is_string() {
+            cb
+        } else {
+            cb.to_string(scope)?.into()
+        };
+        let cfg = v8::Array::new(scope, 3);
+        let k2 = v8::Integer::new(scope, 2);
+        cfg.set_index(scope, 0, k2.into());
+        cfg.set_index(scope, 1, win.into());
+        cfg.set_index(scope, 2, code_v);
+        return make_native_fn(scope, cb_post_msg_microtask, "", 0, Some(cfg.into()))
+            .map(Into::into);
     }
     let cfg = v8::Array::new(scope, 3);
     let k1 = v8::Integer::new(scope, 1);
     cfg.set_index(scope, 0, k1.into());
     cfg.set_index(scope, 1, win.into());
     cfg.set_index(scope, 2, cb);
-    make_native_fn(scope, cb_post_msg_microtask, "", 0, Some(cfg.into()))
-        .map(|f| {
-            if let Some(cbo) = as_obj(cb) {
-                if let Some(rg) =
-                    get_prop(scope, cbo, "__diting_realmGlobal").filter(|v| v.is_object())
-                {
-                    crate::webidl::html::htmlelem_core::def_own_hidden(
-                        scope,
-                        f.into(),
-                        "__diting_realmGlobal",
-                        rg,
-                    );
+    Some(
+        make_native_fn(scope, cb_post_msg_microtask, "", 0, Some(cfg.into()))
+            .map(|f| {
+                if let Some(cbo) = as_obj(cb) {
+                    if let Some(rg) =
+                        get_prop(scope, cbo, "__diting_realmGlobal").filter(|v| v.is_object())
+                    {
+                        crate::webidl::html::htmlelem_core::def_own_hidden(
+                            scope,
+                            f.into(),
+                            "__diting_realmGlobal",
+                            rg,
+                        );
+                    }
                 }
-            }
-            f.into()
-        })
-        .unwrap_or(cb)
+                f.into()
+            })
+            .unwrap_or(cb),
+    )
 }
 
 // _IframeWindow prototype methods:
@@ -763,7 +846,9 @@ webidl_cb!(fn cb_iframe_win_method(scope, global, args, mut rv) {
         }
         1 | 3 => {
             let fn_name = if op == 1 { "setTimeout" } else { "setInterval" };
-            let wrapped = wrap_iframe_timer_cb(scope, this, args.get(0));
+            let Some(wrapped) = wrap_iframe_timer_cb(scope, this, args.get(0), true) else {
+                return;
+            };
             let argc = args.length().max(1) as usize;
             let mut fargs = Vec::with_capacity(argc.max(2));
             fargs.push(wrapped);
@@ -783,7 +868,9 @@ webidl_cb!(fn cb_iframe_win_method(scope, global, args, mut rv) {
             let _ = call_global(scope, global, "clearInterval", &[args.get(0)]);
         }
         5 => {
-            let wrapped = wrap_iframe_timer_cb(scope, this, args.get(0));
+            let Some(wrapped) = wrap_iframe_timer_cb(scope, this, args.get(0), false) else {
+                return;
+            };
             rv_opt(&mut rv, call_global(scope, global, "requestAnimationFrame", &[wrapped]));
         }
         6 => {

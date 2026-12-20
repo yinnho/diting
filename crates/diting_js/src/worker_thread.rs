@@ -915,7 +915,7 @@ fn run_dedicated_worker_thread(
                 module_loader.set_http_client(hc.clone());
             }
 
-            let op_state = vm.install_ops_under(our_decls(), &["_OPS"]);
+            let op_state = vm.install_ops_private(our_decls());
             {
                 let mut ost = op_state.borrow_mut();
                 ost.put(state_rc.clone());

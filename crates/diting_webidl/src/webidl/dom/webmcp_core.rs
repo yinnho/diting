@@ -664,7 +664,9 @@ webidl_cb!(pub(super) fn cb_reg_early_abort(scope, args) -> Option<()> {
     let reason = idx_obj(scope, ctx, REG_SIGNAL)
         .and_then(|s| get_prop(scope, s, "reason"))
         .unwrap_or_else(|| v8::undefined(scope).into());
-    if let Some(res) = ctx.get_index(scope, REG_RESOLVER).and_then(as_resolver) {
+    if let Some(res) =
+        crate::webidl::core::v8_util::own_index(scope, ctx, REG_RESOLVER).and_then(as_resolver)
+    {
         let _ = res.reject(scope, reason);
     }
 });
@@ -679,7 +681,7 @@ webidl_cb!(pub(super) fn cb_reg_microtask(scope, global, args) -> Option<()> {
     let (Some(st), Some(rec), Some(resolver)) = (
         idx_arr(scope, ctx, REG_ST),
         idx_arr(scope, ctx, REG_REC),
-        ctx.get_index(scope, REG_RESOLVER).and_then(as_resolver),
+        crate::webidl::core::v8_util::own_index(scope, ctx, REG_RESOLVER).and_then(as_resolver),
     ) else {
         return None;
     };
@@ -876,7 +878,9 @@ fn inv_done(
     if !inv_finish_common(s, g, inv, status, extra) {
         return;
     }
-    if let Some(res) = inv.get_index(s, INV_RESOLVER).and_then(as_resolver) {
+    if let Some(res) =
+        crate::webidl::core::v8_util::own_index(s, inv, INV_RESOLVER).and_then(as_resolver)
+    {
         let _ = if resolve {
             res.resolve(s, val)
         } else {
@@ -900,7 +904,9 @@ fn inv_cancel_now(s: &mut Scope<'_, '_>, g: Obj<'_>, inv: Arr<'_>, reason: Val<'
     if !inv_finish_common(s, g, inv, "Canceled", None) {
         return;
     }
-    if let Some(res) = inv.get_index(s, INV_RESOLVER).and_then(as_resolver) {
+    if let Some(res) =
+        crate::webidl::core::v8_util::own_index(s, inv, INV_RESOLVER).and_then(as_resolver)
+    {
         let _ = res.reject(s, reason);
     }
     later(s, g, cb_inv_cancel_later, Some(inv.into()));

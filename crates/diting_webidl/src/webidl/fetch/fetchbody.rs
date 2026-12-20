@@ -861,8 +861,7 @@ webidl_cb!(fn cb_body_textstream_start(scope, args) -> Option<()> {
 
 webidl_cb!(fn cb_body_drain_reject(scope, args) -> Option<()> {
     let state = as_arr(args.data())?;
-    if let Some(resolver) = state
-        .get_index(scope, 2)
+    if let Some(resolver) = crate::webidl::core::v8_util::own_index(scope, state, 2)
         .and_then(crate::webidl::crypto::crypto_keys::as_resolver)
     {
         resolver.reject(scope, args.get(0));
@@ -873,8 +872,7 @@ webidl_cb!(fn cb_body_drain_step(scope, args) {
     let Some(state) = as_arr(args.data()) else {
         return;
     };
-    let Some(resolver) = state
-        .get_index(scope, 2)
+    let Some(resolver) = crate::webidl::core::v8_util::own_index(scope, state, 2)
         .and_then(crate::webidl::crypto::crypto_keys::as_resolver)
     else {
         return;

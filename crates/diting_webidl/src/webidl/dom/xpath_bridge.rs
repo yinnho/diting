@@ -512,8 +512,7 @@ pub(crate) fn resolve_map<'s>(
     pre: &str,
 ) -> Option<Local<'s, v8::Object>> {
     let global = scope.get_current_context().global(scope);
-    let ops_k = istr(scope, b"_OPS");
-    let ops = as_obj(global.get(scope, ops_k.into())?)?;
+    let ops = crate::webidl::core::v8_util::ops_obj(scope, global)?;
     let src_js: Local<v8::Value> = v8::String::new(scope, src).unwrap().into();
     let scanned = as_obj(call_method(scope, ops, "op_xpath_prefixes", &[src_js])?)?;
     let err_k = istr(scope, b"err");
@@ -660,8 +659,7 @@ pub(crate) fn run_native<'s>(
     };
 
     let global = scope.get_current_context().global(scope);
-    let ops_k = istr(scope, b"_OPS");
-    let ops = as_obj(global.get(scope, ops_k.into())?)?;
+    let ops = crate::webidl::core::v8_util::ops_obj(scope, global)?;
     let src_js: Local<v8::Value> = v8::String::new(scope, src).unwrap().into();
     let aname_js: Local<v8::Value> = v8::String::new(scope, &aname).unwrap().into();
     let parsed = as_obj(call_method(

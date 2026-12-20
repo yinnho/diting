@@ -44,7 +44,9 @@ pub(crate) fn settle_any_box_ok(
     val: Option<Local<'_, v8::Value>>,
 ) {
     if box_arr.length() == 2 {
-        if let Some(slot1) = box_arr.get_index(scope, 1).filter(|v| !v.is_function()) {
+        if let Some(slot1) =
+            crate::webidl::core::v8_util::own_index(scope, box_arr, 1).filter(|v| !v.is_function())
+        {
             if let Some(resolver) = as_resolver(slot1) {
                 if resolver.get_promise(scope).state() == v8::PromiseState::Pending {
                     let v = val.unwrap_or_else(|| v8::undefined(scope).into());
@@ -73,7 +75,9 @@ pub(crate) fn settle_any_box_err(
         }
     }
     if box_arr.length() == 2 {
-        if let Some(slot1) = box_arr.get_index(scope, 1).filter(|v| !v.is_function()) {
+        if let Some(slot1) =
+            crate::webidl::core::v8_util::own_index(scope, box_arr, 1).filter(|v| !v.is_function())
+        {
             if let Some(resolver) = as_resolver(slot1) {
                 if resolver.get_promise(scope).state() == v8::PromiseState::Pending {
                     let _ = resolver.reject(scope, err);
@@ -142,7 +146,7 @@ pub(crate) fn settle_pending_byob_on_cancel(
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     for i in 0..byob_q.length() {
         if let Some(res) = idx_arr(scope, byob_q, i)
-            .and_then(|d| d.get_index(scope, 8))
+            .and_then(|d| crate::webidl::core::v8_util::own_index(scope, d, 8))
             .and_then(as_resolver)
         {
             if res.get_promise(scope).state() == v8::PromiseState::Pending {
@@ -169,7 +173,7 @@ pub(crate) fn reject_pending_byob(
     rec.set_index(scope, 21, fresh.into());
     for i in 0..byob_q.length() {
         if let Some(res) = idx_arr(scope, byob_q, i)
-            .and_then(|d| d.get_index(scope, 8))
+            .and_then(|d| crate::webidl::core::v8_util::own_index(scope, d, 8))
             .and_then(as_resolver)
         {
             if res.get_promise(scope).state() == v8::PromiseState::Pending {

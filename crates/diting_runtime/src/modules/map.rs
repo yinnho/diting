@@ -418,8 +418,16 @@ impl ModuleMap {
         }
 
         let clean_base = strip_inline_module_marker(base_url);
-        let name_str = v8::String::new(scope, clean_base).expect("module name fits");
-        let source_str = v8::String::new(scope, code).expect("module source fits");
+        let Some(name_str) = safe_module_v8_str(scope, clean_base) else {
+            return Err(super::ModuleError::Loader(ModuleLoaderError::generic(
+                "Module name exceeds V8 string limit",
+            )));
+        };
+        let Some(source_str) = safe_module_v8_str(scope, code) else {
+            return Err(super::ModuleError::Loader(ModuleLoaderError::generic(
+                "Module source exceeds V8 string limit",
+            )));
+        };
         // is_module = true: the origin is what makes script_compiler treat
         // this as ESM (imports legal, strict mode implied).
         let origin = v8::ScriptOrigin::new(
@@ -455,15 +463,24 @@ impl ModuleMap {
         let maybe_module =
             crate::vm::code_cache::compile_module_cached(tc, code, source_str, &origin);
         if tc.has_caught() {
-            assert!(maybe_module.is_none());
             if tc.has_terminated() || tc.is_execution_terminating() {
                 return Err(super::ModuleError::Terminated);
             }
-            let exception = tc.exception().unwrap();
+            let Some(exception) = tc.exception() else {
+                tc.reset();
+                return Err(super::ModuleError::Terminated);
+            };
             tc.reset();
             return Ok(register_parse_err(tc, exception));
         }
-        let module = maybe_module.expect("compile succeeded with no module");
+        let Some(module) = maybe_module else {
+            if tc.has_terminated() || tc.is_execution_terminating() {
+                return Err(super::ModuleError::Terminated);
+            }
+            return Err(super::ModuleError::Loader(ModuleLoaderError::generic(
+                "V8 failed to compile module without an exception",
+            )));
+        };
 
         let requests_fixed = module.get_module_requests();
         // Pass 1 (HostGetSupportedImportAttributes): reject unsupported
@@ -471,9 +488,12 @@ impl ModuleMap {
         // validating `type` values across the module (WPT
         // `import-attributes/invalid-import-errors-order.html`).
         for i in 0..requests_fixed.length() {
-            let module_request =
-                v8::Local::<v8::ModuleRequest>::try_from(requests_fixed.get(tc, i).unwrap())
-                    .unwrap();
+            let Some(module_request) = requests_fixed
+                .get(tc, i)
+                .and_then(|d| v8::Local::<v8::ModuleRequest>::try_from(d).ok())
+            else {
+                continue;
+            };
             let pairs =
                 extract_import_attribute_pairs(tc, module_request.get_import_attributes(), true);
             for (key, _) in &pairs {
@@ -493,9 +513,12 @@ impl ModuleMap {
         // attribute value (both produce TypeError per HTML §8.1.3.8).
         let mut requests = Vec::with_capacity(requests_fixed.length());
         for i in 0..requests_fixed.length() {
-            let module_request =
-                v8::Local::<v8::ModuleRequest>::try_from(requests_fixed.get(tc, i).unwrap())
-                    .unwrap();
+            let Some(module_request) = requests_fixed
+                .get(tc, i)
+                .and_then(|d| v8::Local::<v8::ModuleRequest>::try_from(d).ok())
+            else {
+                continue;
+            };
             let specifier_key = module_request.get_specifier().to_rust_string_lossy(tc);
             let resolved = match self.loader.resolve(&specifier_key, base_url) {
                 Ok(u) => u,
@@ -579,7 +602,10 @@ impl ModuleMap {
             if tc.has_terminated() || tc.is_execution_terminating() {
                 return Err((None, String::new(), super::ModuleError::Terminated));
             }
-            let exception = tc.exception().unwrap();
+            let Some(exception) = tc.exception() else {
+                tc.reset();
+                return Err((None, String::new(), super::ModuleError::Terminated));
+            };
             tc.reset();
             let err_id = stash_module_error_in_js(tc, exception);
             let exc_g = v8::Global::new(tc, exception);
@@ -799,6 +825,16 @@ fn import_meta_resolve_callback(
 /// `import.meta` initialization: `url`, `main`, and `resolve(specifier)` per
 /// WHATWG HTML §8.1.3.8.2. Called once per module, on first access.
 pub extern "C" fn initialize_import_meta_object_callback(
+    context: v8::Local<v8::Context>,
+    module: v8::Local<v8::Module>,
+    meta: v8::Local<v8::Object>,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        initialize_import_meta_object_callback_inner(context, module, meta);
+    }));
+}
+
+fn initialize_import_meta_object_callback_inner(
     context: v8::Local<v8::Context>,
     module: v8::Local<v8::Module>,
     meta: v8::Local<v8::Object>,

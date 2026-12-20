@@ -105,6 +105,16 @@ pub fn warn_on_ua_tls_mismatch(ua: &str, tls_fingerprint: Option<&str>) -> bool 
     }
 }
 
+/// Resolve the effective User-Agent from `DITING_UA`, falling back to
+/// `chrome_target::UA_DEFAULT` (macOS) so standalone clients never send a
+/// mismatched Linux TLS fingerprint alongside the default macOS UA.
+pub fn effective_env_ua() -> String {
+    std::env::var("DITING_UA")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| diting_env::chrome_target::UA_DEFAULT.to_string())
+}
+
 /// Builder for the product tools' one-shot clients.
 pub fn chrome_client_builder() -> diting_wire::ClientBuilder {
     let builder = crate::client::client_builder_no_env_proxy();
@@ -113,7 +123,7 @@ pub fn chrome_client_builder() -> diting_wire::ClientBuilder {
     }
     let profile = parse_tls_fingerprint(DEFAULT_TLS_FINGERPRINT)
         .unwrap_or_else(diting_env::chrome_target::target_tls_profile);
-    let os = emulation_os_for_ua(&std::env::var("DITING_UA").unwrap_or_default());
+    let os = emulation_os_for_ua(&effective_env_ua());
     builder.emulation(
         diting_profiles::Emulation::builder()
             .profile(profile)

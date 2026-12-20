@@ -47,22 +47,7 @@ fn frame_el_lacks_allow_same_origin(
     scope: &mut v8::PinScope<'_, '_>,
     win: Local<'_, v8::Object>,
 ) -> bool {
-    let f_priv = istr(scope, b"_frameEl");
-    let fek = istr(scope, b"frameElement");
-    let fe_opt = win
-        .has_own_property(scope, f_priv.into())
-        .unwrap_or(false)
-        .then(|| win.get(scope, f_priv.into()))
-        .flatten()
-        .and_then(as_obj)
-        .or_else(|| {
-            win.has_own_property(scope, fek.into())
-                .unwrap_or(false)
-                .then(|| win.get(scope, fek.into()))
-                .flatten()
-                .and_then(as_obj)
-        });
-    let Some(fe) = fe_opt else {
+    let Some(fe) = crate::webidl::iframe::iframe_nav::frame_el_of_win(scope, win) else {
         return false;
     };
     let sb = istr(scope, b"sandbox");
@@ -79,11 +64,25 @@ fn frame_el_lacks_allow_same_origin(
         .any(|tok| tok.eq_ignore_ascii_case("allow-same-origin"))
 }
 
+fn raw_parent_win<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    cur: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    if let Some(fe) = crate::webidl::iframe::iframe_nav::frame_el_of_win(scope, cur) {
+        let pwk = istr(scope, b"_parentWin");
+        if let Some(pw) = fe.get(scope, pwk.into()).and_then(as_obj) {
+            return Some(pw);
+        }
+        return Some(scope.get_current_context().global(scope));
+    }
+    let pk = istr(scope, b"parent");
+    cur.get(scope, pk.into()).and_then(as_obj)
+}
+
 pub(crate) fn check_win_storage_access(
     scope: &mut v8::PinScope<'_, '_>,
     win: Local<'_, v8::Object>,
 ) -> Result<(), StorageAccessErr> {
-    let pk = istr(scope, b"parent");
     let fek = istr(scope, b"frameElement");
     let mut cur = win;
     let mut inherits = true;
@@ -92,11 +91,7 @@ pub(crate) fn check_win_storage_access(
             return Err(StorageAccessErr::Sandboxed);
         }
         let u = win_raw_url(scope, cur);
-        let f_priv = istr(scope, b"_frameEl");
-        let is_subframe = (cur.has_own_property(scope, f_priv.into()).unwrap_or(false)
-            && cur
-                .get(scope, f_priv.into())
-                .is_some_and(|v| !v.is_null_or_undefined()))
+        let is_subframe = crate::webidl::iframe::iframe_nav::frame_el_of_win(scope, cur).is_some()
             || (cur.has_own_property(scope, fek.into()).unwrap_or(false)
                 && cur
                     .get(scope, fek.into())
@@ -108,7 +103,7 @@ pub(crate) fn check_win_storage_access(
             inherits = false;
             break;
         }
-        let Some(next) = cur.get(scope, pk.into()).and_then(as_obj) else {
+        let Some(next) = raw_parent_win(scope, cur) else {
             break;
         };
         if next.strict_equals(cur.into()) {
@@ -156,7 +151,6 @@ pub(crate) fn resolve_win_origin(
     scope: &mut v8::PinScope<'_, '_>,
     win: Local<'_, v8::Object>,
 ) -> Option<String> {
-    let pk = istr(scope, b"parent");
     let mut cur = win;
     for _ in 0..16 {
         let u = win_raw_url(scope, cur);
@@ -169,7 +163,7 @@ pub(crate) fn resolve_win_origin(
             }
             return storage_origin(scope, cur);
         }
-        let Some(next) = cur.get(scope, pk.into()).and_then(as_obj) else {
+        let Some(next) = raw_parent_win(scope, cur) else {
             return storage_origin(scope, cur);
         };
         if next.strict_equals(cur.into()) {
@@ -196,10 +190,9 @@ pub(crate) fn win_storage_identity(
     let top_site = schemeful_site_for_origin(&top_origin);
     let frame_site = schemeful_site_for_origin(&frame_origin);
     let mut cross_site_ancestor = false;
-    let pk = istr(scope, b"parent");
     let mut cur = win;
     for _ in 0..16 {
-        let Some(next) = cur.get(scope, pk.into()).and_then(as_obj) else {
+        let Some(next) = raw_parent_win(scope, cur) else {
             break;
         };
         if next.strict_equals(cur.into()) || next.strict_equals(global.into()) {

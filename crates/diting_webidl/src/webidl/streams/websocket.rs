@@ -559,9 +559,11 @@ webidl_cb!(fn cb_ws_open_kick(scope, global, args) -> Option<()> {
         .unwrap_or_else(|| v8_str(scope, "").into());
     let url_s = url.to_rust_string_lossy(scope);
     let iwin = idx_obj(scope, ctx, 3);
-    let skip_ws_doc_csp =
-        crate::webidl::core::v8_util::get_priv_bool(scope, ws, crate::webidl::core::v8_util::PRIV_WS_WORKER_FLAG);
-    let mut pjson_v = pjson;
+    let mut skip_ws_doc_csp = crate::webidl::core::v8_util::get_priv_bool(
+        scope,
+        ws,
+        crate::webidl::core::v8_util::PRIV_WS_WORKER_FLAG,
+    );
     if !skip_ws_doc_csp {
         match super::ws_stream::check_ws_iframe_csp(scope, global, iwin, &url_s) {
             Some(false) => {
@@ -575,16 +577,7 @@ webidl_cb!(fn cb_ws_open_kick(scope, global, args) -> Option<()> {
                 return None;
             }
             Some(true) => {
-                let mut ps = pjson.to_rust_string_lossy(scope);
-                if !ps.contains("skipDocCsp") {
-                    if ps.starts_with('[') {
-                        ps = format!("{{\"protocols\":{ps},\"skipDocCsp\":true}}");
-                    } else if ps.ends_with('}') {
-                        ps.pop();
-                        ps.push_str(",\"skipDocCsp\":true}");
-                    }
-                    pjson_v = v8_str(scope, &ps).into();
-                }
+                skip_ws_doc_csp = true;
             }
             None => {
                 let kv = v8_str(scope, "connect");
@@ -620,7 +613,13 @@ webidl_cb!(fn cb_ws_open_kick(scope, global, args) -> Option<()> {
         );
         return None;
     }
-    let op_p = call_method(scope, ops, "op_ws_open", &[url, pjson_v]).and_then(as_obj)?;
+    let op_p = if skip_ws_doc_csp {
+        diting_runtime::vm::with_ws_iframe_csp_verified(scope, |scope| {
+            call_method(scope, ops, "op_ws_open", &[url, pjson]).and_then(as_obj)
+        })
+    } else {
+        call_method(scope, ops, "op_ws_open", &[url, pjson]).and_then(as_obj)
+    }?;
     let ok_ctx = v8::Array::new(scope, 3);
     let fv = v8::Boolean::new(scope, false);
     ok_ctx.set_index(scope, 0, ws.into());

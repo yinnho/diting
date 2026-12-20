@@ -95,8 +95,7 @@ fn storage_ensure_loaded(scope: &mut v8::PinScope<'_, '_>, backing: Local<v8::Ar
     let Some((_, skey)) = win_storage_identity(tc, global, owner_win) else {
         return;
     };
-    let ops_k = istr(tc, b"_OPS");
-    let Some(ops) = global.get(tc, ops_k.into()).and_then(as_obj) else {
+    let Some(ops) = crate::webidl::core::v8_util::ops_obj(tc, global) else {
         return;
     };
     let orig_v: Local<v8::Value> = v8::String::new(tc, &skey).unwrap().into();
@@ -172,8 +171,7 @@ fn storage_flush(
     let Some((_, skey)) = win_storage_identity(tc, global, owner_win) else {
         return;
     };
-    let ops_k = istr(tc, b"_OPS");
-    let Some(ops) = global.get(tc, ops_k.into()).and_then(as_obj) else {
+    let Some(ops) = crate::webidl::core::v8_util::ops_obj(tc, global) else {
         return;
     };
     let payload = v8::Object::new(tc);

@@ -349,6 +349,34 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
                     rv_opt(&mut rv, holder.get_index(scope, 0));
                     return None;
                 }
+                if ps == "top" || ps == "parent" {
+                    if cur_win.is_some_and(|t| t.strict_equals(global.into())) {
+                        rv_opt(&mut rv, holder.get_index(scope, 0));
+                        return None;
+                    }
+                    if let Some(t) = cur_win {
+                        if let Some(v) = t.get(scope, prop) {
+                            if v.strict_equals(global.into()) {
+                                let inc = super::iframe_nav::active_incumbent_window(scope, global);
+                                let caller_same_with_top = inc.is_none_or(|iw| {
+                                    super::iframe_nav::frame_el_of_win(scope, iw).is_some_and(|fe| {
+                                        super::iframe_nav::is_same_origin_with_host(
+                                            scope, global, fe,
+                                        )
+                                    })
+                                });
+                                if !caller_same_with_top {
+                                    if let Some(tp) = top_xo_window_proxy(scope, global) {
+                                        rv.set(tp);
+                                        return None;
+                                    }
+                                }
+                            }
+                            rv.set(v);
+                            return None;
+                        }
+                    }
+                }
                 if let Some(t) = cur_win {
                     if is_ascii_digits(ps) || is_xo_allowed(ps) {
                         if let Some(v) = t.get(scope, prop) {
@@ -420,6 +448,21 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
         _ => {}
     }
 });
+
+pub(crate) fn top_xo_window_proxy<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+) -> Option<Local<'s, v8::Value>> {
+    const PRIV_TOP_XO_PROXY: &[u8] = b"diting#g:topXoWinProxy";
+    if let Some(cached) = crate::webidl::core::v8_util::priv_get(scope, global, PRIV_TOP_XO_PROXY)
+        .filter(|v| v.is_object())
+    {
+        return Some(cached);
+    }
+    let proxy = ensure_xo_window_proxy(scope, global, None, global)?;
+    priv_set(scope, global, PRIV_TOP_XO_PROXY, proxy);
+    Some(proxy)
+}
 
 pub(crate) fn ensure_xo_window_proxy<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -510,6 +553,14 @@ pub(crate) fn window_proxy_for_receiver<'s>(
     receiver_win: Option<Local<'_, v8::Object>>,
 ) -> Local<'s, v8::Value> {
     let Some(sw) = sender_win else {
+        if let Some(rw) = receiver_win {
+            let rw_top = prop_obj(scope, rw, "top");
+            if rw_top.is_some_and(|t| !t.strict_equals(global.into())) {
+                if let Some(tp) = top_xo_window_proxy(scope, global) {
+                    return tp;
+                }
+            }
+        }
         return global.into();
     };
     if let Some(rw) = receiver_win {
@@ -569,10 +620,7 @@ pub(crate) fn is_iframe_win_live(
     if prop_bool(scope, win, "closed") {
         return false;
     }
-    let Some(fe) = get_prop(scope, win, "frameElement")
-        .filter(|v| v.is_object() && !v.is_null())
-        .and_then(as_obj)
-    else {
+    let Some(fe) = super::iframe_nav::frame_el_of_win(scope, win) else {
         return true;
     };
     if prop_bool(scope, fe, "isConnected") {

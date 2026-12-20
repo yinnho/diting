@@ -159,18 +159,22 @@ pub(crate) fn is_sandboxed_opaque(
         .any(|tok| tok.eq_ignore_ascii_case("allow-same-origin"))
 }
 
+pub(crate) const PRIV_FRAME_EL: &[u8] = b"diting#iframeFrameEl";
+
 pub(crate) fn frame_el_of_win<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     win: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
+    let win = super::iframe_context::unwrap_iframe_win(scope, Local::new(scope, win));
     if win.is_proxy() {
         let global = scope.get_current_context().global(scope);
         return super::iframe_proxy::unwrap_window_proxy_el(scope, global, win);
     }
-    get_prop(scope, win, "_frameEl")
-        .filter(|v| v.is_object() && !v.is_null())
-        .or_else(|| get_prop(scope, win, "frameElement").filter(|v| v.is_object() && !v.is_null()))
-        .and_then(as_obj)
+    crate::webidl::core::v8_util::priv_get_obj(scope, win, PRIV_FRAME_EL).or_else(|| {
+        get_prop(scope, win, "frameElement")
+            .filter(|v| v.is_object() && !v.is_null())
+            .and_then(as_obj)
+    })
 }
 
 pub(crate) fn window_origin(

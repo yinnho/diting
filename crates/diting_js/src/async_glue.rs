@@ -108,9 +108,9 @@ where
 macro_rules! define_async_op {
     ($vis:vis $decl_fn:ident, $entry_fn:ident, $impl_fn:ident, $name:literal, $arity:literal) => {
         // SAFETY: `extern "C"` ABI required by V8 `FunctionCallback`; delegates
-        // immediately to the safe-wrapper Rust impl with the same `info` pointer.
+        // immediately through `guard_op_ffi` so Rust panics never unwind across FFI.
         unsafe extern "C" fn $entry_fn(info: *const v8::FunctionCallbackInfo) {
-            $impl_fn(info);
+            diting_runtime::op_reg::guard_op_ffi(info, $name, $impl_fn);
         }
 
         $vis fn $decl_fn() -> OpDecl {
@@ -143,8 +143,11 @@ fn op_ws_open_impl(info: *const v8::FunctionCallbackInfo) -> usize {
     dispatch_async_op_string(info, |scope, args, opctx| {
         let url = to_string(scope, &args.get(1));
         let protocols_json = to_string(scope, &args.get(2));
+        let skip_doc_csp = diting_runtime::vm::is_ws_iframe_csp_verified(scope);
         let gs_cell = opctx.state.borrow().borrow::<SharedState>().clone();
-        Ok(async move { Ok(super::ws::op_ws_open_body(gs_cell, url, protocols_json).await) })
+        Ok(async move {
+            Ok(super::ws::op_ws_open_body(gs_cell, url, protocols_json, skip_doc_csp).await)
+        })
     })
 }
 define_async_op!(pub op_ws_open_decl, op_ws_open_entry, op_ws_open_impl, "op_ws_open", 2);

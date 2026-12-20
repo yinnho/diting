@@ -1507,6 +1507,7 @@ fn elements_from_point_grid_scan_fast_and_live_after_mutation() {
     }
     html.push_str("</body></html>");
     let mut rt = setup_runtime(&html);
+    rt.expose_ops_for_test();
     let out = rt
         .evaluate(
             r#"

@@ -387,7 +387,12 @@ pub(crate) async fn op_sse_open_body(
         Ok(u) => u,
         Err(_) => return sse_err_json(&format!("invalid URL '{url}'"), true),
     };
-    if let Err(e) = super::ops::validate_fetch_url(&parsed) {
+    let allow_private_init = gs_cell
+        .borrow()
+        .http_client
+        .as_ref()
+        .is_some_and(|hc| hc.allow_private_network);
+    if let Err(e) = super::ops::validate_fetch_url_with_private(&parsed, allow_private_init) {
         return sse_err_json(&e, true);
     }
     let norm_url = parsed.as_str();
@@ -465,34 +470,49 @@ pub(crate) async fn op_sse_open_body(
                     .is_some_and(|hc| hc.allow_private_network)
                     || diting_net::env_allows_private_network();
                 let explicit_proxy = http_client.as_ref().and_then(|hc| hc.proxy_url()).is_some();
+                let mut force_direct = false;
                 if !allow_priv
                     && !explicit_proxy
                     && diting_env::env_knobs::should_auto_proxy(cur_url.as_str())
                     && diting_env::env_knobs::proxy_from_env().is_some()
                 {
-                    if let diting_net::client::ssrf::AutoProxyVet::Blocked(_) =
-                        diting_net::client::ssrf::pre_vet_auto_proxy_host(&cur_url, false).await
-                    {
-                        let _ = send_inbound(
-                            &in_tx,
-                            &inbound_bytes_task,
-                            &mut abort_rx,
-                            SseInbound::Error { fatal: true },
-                        )
-                        .await;
-                        return;
+                    match diting_net::client::ssrf::pre_vet_auto_proxy_host(&cur_url, false).await {
+                        diting_net::client::ssrf::AutoProxyVet::Blocked(_) => {
+                            let _ = send_inbound(
+                                &in_tx,
+                                &inbound_bytes_task,
+                                &mut abort_rx,
+                                SseInbound::Error { fatal: true },
+                            )
+                            .await;
+                            return;
+                        }
+                        diting_net::client::ssrf::AutoProxyVet::DeferredDns => {
+                            // Never route an unvetted host through the unguarded
+                            // auto-proxy; force the direct SsrfGuardResolver client.
+                            force_direct = true;
+                        }
+                        diting_net::client::ssrf::AutoProxyVet::Allowed => {}
                     }
                 }
                 // Route through the owning HttpClient's unified proxy router
                 // (or fall back to the shared request client honoring dynamic
                 // auto-proxy rules when no HttpClient is attached).
                 let client = match &http_client {
+                    Some(hc) if force_direct => hc.direct_request_client().await,
                     Some(hc) => hc.request_client(cur_url.as_str()).await,
                     None => {
-                        let auto_proxy = diting_env::env_knobs::should_auto_proxy(cur_url.as_str())
-                            .then(diting_env::env_knobs::proxy_from_env)
-                            .flatten();
-                        match super::ops::cached_request_client(auto_proxy.as_deref()) {
+                        let auto_proxy = if force_direct {
+                            None
+                        } else {
+                            diting_env::env_knobs::should_auto_proxy(cur_url.as_str())
+                                .then(diting_env::env_knobs::proxy_from_env)
+                                .flatten()
+                        };
+                        match super::ops::cached_request_client_with_private(
+                            auto_proxy.as_deref(),
+                            allow_priv,
+                        ) {
                             Ok(c) => c,
                             Err(_) => {
                                 let _ = send_inbound(
@@ -617,7 +637,7 @@ pub(crate) async fn op_sse_open_body(
                         .await;
                         return;
                     };
-                    if super::ops::validate_fetch_url(&next_url).is_err()
+                    if super::ops::validate_fetch_url_with_private(&next_url, allow_priv).is_err()
                         || !csp.allows_connect(doc_url_parsed.as_ref(), &next_url)
                         || blocked_urls.iter().any(|p| {
                             p == "*"

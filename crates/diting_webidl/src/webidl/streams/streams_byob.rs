@@ -90,11 +90,11 @@ fn drain_byte_queue_into(
             break;
         }
         prev_len = qlen;
-        let Some(head) = call_method(scope, q.into(), "shift", &[]) else {
+        let Some(head) = crate::webidl::core::v8_util::arr_shift_own(scope, q) else {
             break;
         };
         if let Some(qs) = idx_arr(scope, rec, 14) {
-            let _ = call_method(scope, qs.into(), "shift", &[]);
+            let _ = crate::webidl::core::v8_util::arr_shift_own(scope, qs);
         }
         let head_abv = Local::<v8::ArrayBufferView>::try_from(head).ok();
         let orig_ab = head_abv.as_ref().and_then(|abv| abv.buffer(scope));
@@ -175,7 +175,9 @@ fn commit_pull_into_descriptor(
         return;
     }
 
-    let Some(resolver) = desc.get_index(scope, 8).and_then(as_resolver) else {
+    let Some(resolver) =
+        crate::webidl::core::v8_util::own_index(scope, desc, 8).and_then(as_resolver)
+    else {
         return;
     };
     let view_len = bytes_filled - (bytes_filled % elem_size.max(1));
@@ -258,7 +260,7 @@ pub(crate) fn try_fill_byob_from_enqueue(
             // WHATWG ReadableByteStreamControllerEnqueue: discard autoAllocate descriptor
             // so caller's chunk is delivered directly without copying into the larger buffer.
             invalidate_byob_request(scope, rec);
-            let _ = call_method(scope, byob_q.into(), "shift", &[]);
+            let _ = crate::webidl::core::v8_util::arr_shift_own(scope, byob_q);
             return false;
         }
     }
@@ -279,7 +281,7 @@ pub(crate) fn try_fill_byob_from_enqueue(
             .get_index(scope, 0)
             .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
         else {
-            let _ = call_method(scope, byob_q.into(), "shift", &[]);
+            let _ = crate::webidl::core::v8_util::arr_shift_own(scope, byob_q);
             continue;
         };
         let byte_offset = idx_u32(scope, desc, 2).unwrap_or(0) as usize;
@@ -302,7 +304,7 @@ pub(crate) fn try_fill_byob_from_enqueue(
             v8::Integer::new_from_unsigned(scope, filled as u32).into(),
         );
         if filled >= min_fill {
-            let _ = call_method(scope, byob_q.into(), "shift", &[]);
+            let _ = crate::webidl::core::v8_util::arr_shift_own(scope, byob_q);
             to_commit.push(desc);
         } else {
             break;
@@ -968,11 +970,11 @@ webidl_cb!(fn cb_byob_req_method(scope, args) -> Option<()> {
             v8::Integer::new_from_unsigned(scope, new_filled as u32).into(),
         );
         if is_closed {
-            let _ = call_method(scope, byob_q.into(), "shift", &[]);
+            let _ = crate::webidl::core::v8_util::arr_shift_own(scope, byob_q);
             commit_pull_into_descriptor(scope, global, rec, desc, true);
             settle_pending_byob_on_close(scope, global, rec);
         } else if new_filled >= min_fill {
-            let _ = call_method(scope, byob_q.into(), "shift", &[]);
+            let _ = crate::webidl::core::v8_util::arr_shift_own(scope, byob_q);
             commit_pull_into_descriptor(scope, global, rec, desc, false);
         }
         rs_pull_if_needed(scope, global, rec);
@@ -1054,11 +1056,11 @@ webidl_cb!(fn cb_byob_req_method(scope, args) -> Option<()> {
             v8::Integer::new_from_unsigned(scope, new_filled as u32).into(),
         );
         if is_closed {
-            let _ = call_method(scope, byob_q.into(), "shift", &[]);
+            let _ = crate::webidl::core::v8_util::arr_shift_own(scope, byob_q);
             commit_pull_into_descriptor(scope, global, rec, desc, true);
             settle_pending_byob_on_close(scope, global, rec);
         } else if new_filled >= min_fill {
-            let _ = call_method(scope, byob_q.into(), "shift", &[]);
+            let _ = crate::webidl::core::v8_util::arr_shift_own(scope, byob_q);
             commit_pull_into_descriptor(scope, global, rec, desc, false);
         }
         rs_pull_if_needed(scope, global, rec);

@@ -31,7 +31,7 @@ use crate::state::OpState;
 use super::{
     allow_wasm_code_generation_callback, ensure_v8, modify_code_generation_callback,
     promise_reject_callback, InFunctionCtorSlot, InternalCodegenBypassSlot, IsolateEnterGuard,
-    TrustedFunctionArgsSlot,
+    TrustedFunctionArgsSlot, WsIframeCspVerifiedSlot,
 };
 
 /// V8 heap threshold (16 MiB) above which disposing a context on a shared
@@ -572,6 +572,7 @@ impl SharedIsolate {
         )));
         isolate.set_slot::<TrustedFunctionArgsSlot>(TrustedFunctionArgsSlot(Rc::new(Cell::new(0))));
         isolate.set_slot::<InFunctionCtorSlot>(InFunctionCtorSlot(Rc::new(Cell::new(0))));
+        isolate.set_slot::<WsIframeCspVerifiedSlot>(WsIframeCspVerifiedSlot(Rc::new(Cell::new(0))));
 
         // Active-realm pointer pushed/restored by `ActiveRealmGuard`.
         let active_realm = Rc::new(RefCell::new(None));
@@ -864,9 +865,14 @@ impl SharedIsolate {
                     let undef: v8::Local<v8::Value> = v8::undefined(cs).into();
                     cs.set_continuation_preserved_embedder_data(undef);
                     let local_ctx = cs.get_current_context();
-                    // Sever `globalThis._OPS` before detaching slots so late
-                    // host/GC callbacks in this dying realm cannot reach ops.
+                    // Sever both private `diting#g:ops` and any test-exposed
+                    // `globalThis._OPS` before detaching slots so late host/GC
+                    // callbacks in this dying realm cannot reach ops.
                     let global = local_ctx.global(cs);
+                    if let Some(pk_name) = v8::String::new(cs, super::PRIV_OPS_KEY) {
+                        let pk = v8::Private::for_api(cs, Some(pk_name));
+                        let _ = global.delete_private(cs, pk);
+                    }
                     if let Some(k) = v8::String::new(cs, "_OPS") {
                         let _ = global.delete(cs, k.into());
                     }

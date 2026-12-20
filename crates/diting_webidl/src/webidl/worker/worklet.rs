@@ -543,26 +543,11 @@ fn ensure_audio_worklet_realm(
         borrow.next_aw_id
     };
     let main_ctx = scope.get_current_context();
-    let tok = main_ctx.get_security_token(scope);
-    let ops_val = get_prop(scope, global, "_OPS");
+    let ops_val = crate::webidl::core::v8_util::ops_obj(scope, global);
 
-    let global_tmpl = v8::ObjectTemplate::new(scope);
-    let mq = main_ctx
-        .get_microtask_queue()
-        .map(|q| (q as *const v8::MicrotaskQueue).cast_mut());
-    let wctx = v8::Context::new(
-        scope,
-        v8::ContextOptions {
-            global_template: Some(global_tmpl),
-            microtask_queue: mq,
-            ..Default::default()
-        },
-    );
-    diting_runtime::vm::inherit_realm_slots(main_ctx, wctx);
-    wctx.set_security_token(tok);
-    // Delegate eval/Function to `allow_code_gen_from_strings_callback`
-    // (`trusted_types_d2::evaluate_codegen_from_strings`) with NO `trustedTypes`.
-    wctx.set_allow_generation_from_strings(false);
+    // Use the bare ECMAScript-only snapshot context so AudioWorklet never
+    // inherits main-window `window`/`document`/`trustedTypes`/`localStorage`.
+    let wctx = crate::webidl::core::v8_util::new_bare_child_context(scope, main_ctx);
 
     let wctx_g = v8::Global::new(scope, wctx);
     {
@@ -571,8 +556,12 @@ fn ensure_audio_worklet_realm(
         let wscope = &mut v8::ContextScope::new(hs, wctx_l);
         let wg = wctx_l.global(wscope);
         if let Some(ops_v) = ops_val {
-            let ok = v8_str(wscope, "_OPS");
-            let _ = wg.define_own_property(wscope, ok.into(), ops_v, PropertyAttribute::DONT_ENUM);
+            crate::webidl::core::v8_util::priv_set(
+                wscope,
+                wg,
+                crate::webidl::core::v8_util::PRIV_OPS,
+                ops_v.into(),
+            );
         }
         let zero = v8::Integer::new(wscope, 0);
         if let Some(proc_ctor) = make_ctor(

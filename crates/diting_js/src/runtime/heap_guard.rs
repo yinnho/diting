@@ -86,11 +86,14 @@ unsafe extern "C" fn near_heap_limit_thunk(
     current_heap_limit: usize,
     initial_heap_limit: usize,
 ) -> usize {
-    // SAFETY: `data` is the HeapCbSlot's slot-storage pointer, handed to V8
-    // by rearm_heap_limit_guard below; the slot outlives every callback
-    // firing because removal always precedes slot replacement.
-    let slot = unsafe { &*(data as *const HeapCbSlot) };
-    (slot.0.borrow_mut())(current_heap_limit, initial_heap_limit)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `data` is the HeapCbSlot's slot-storage pointer, handed to V8
+        // by rearm_heap_limit_guard below; the slot outlives every callback
+        // firing because removal always precedes slot replacement.
+        let slot = unsafe { &*(data as *const HeapCbSlot) };
+        (slot.0.borrow_mut())(current_heap_limit, initial_heap_limit)
+    }))
+    .unwrap_or(current_heap_limit)
 }
 
 /// Install the isolate-wide near-heap-limit callback AT MOST ONCE per

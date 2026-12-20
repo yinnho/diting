@@ -597,12 +597,18 @@ impl SessionManager {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&n| n > 0)
             .unwrap_or(64);
-        if self.sessions.len() >= max_sessions {
+        let rest_count = |sessions: &HashMap<String, BrowserSession>| {
+            sessions.values().filter(|s| !s.cdp_context).count()
+        };
+        if rest_count(&self.sessions) >= max_sessions {
             let _ = self.evict_expired_with_waits();
-            while self.sessions.len() >= max_sessions {
+            while rest_count(&self.sessions) >= max_sessions {
+                // Never LRU-evict live CDP/WebDriver-owned tabs behind
+                // `cdp::Hub` / `WdHub`'s back; only evict REST sessions here.
                 let Some((victim, victim_persistent)) = self
                     .sessions
                     .iter()
+                    .filter(|(_, s)| !s.cdp_context)
                     .min_by_key(|(_, s)| {
                         (s.nav_frame.in_flight.load(Ordering::Relaxed), s.last_active)
                     })
@@ -1257,6 +1263,7 @@ impl SessionManager {
         let mut out: Vec<SessionListEntry> = self
             .sessions
             .iter()
+            .filter(|(_, s)| !s.cdp_context)
             .map(|(id, s)| SessionListEntry {
                 session_id: id.clone(),
                 idle_secs: s.last_active.elapsed().as_secs(),
@@ -1363,5 +1370,17 @@ mod evict_idle_tests {
         let (became_idle, waits) = mgr.evict_expired_with_waits();
         assert!(!became_idle);
         assert!(waits.is_empty());
+    }
+
+    #[test]
+    fn wave_a8_cdp_context_sessions_hidden_from_rest_list() {
+        let mut mgr = SessionManager::new();
+        let (s_rest, _rx1) = stub_session(false);
+        let (mut s_cdp, _rx2) = stub_session(false);
+        s_cdp.cdp_context = true;
+        mgr.sessions.insert("s_rest".to_string(), s_rest);
+        mgr.sessions.insert("cdp_tab_1".to_string(), s_cdp);
+        let listed: Vec<String> = mgr.list().into_iter().map(|e| e.session_id).collect();
+        assert_eq!(listed, vec!["s_rest".to_string()]);
     }
 }

@@ -356,7 +356,9 @@ pub(crate) fn ctrl_enqueue_impl<'s>(
     }
     if let Some(pending) = idx_arr(scope, rec, 6) {
         if pending.length() > 0 {
-            if let Some(w) = call_method(scope, pending.into(), "shift", &[]).and_then(as_arr) {
+            if let Some(w) =
+                crate::webidl::core::v8_util::arr_shift_own(scope, pending).and_then(as_arr)
+            {
                 settle_pending_read_ok(scope, w, chunk, false);
                 let global = scope.get_current_context().global(scope);
                 rs_pull_if_needed(scope, global, rec);

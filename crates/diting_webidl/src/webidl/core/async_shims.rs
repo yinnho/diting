@@ -87,9 +87,8 @@ fn call_fetch_take_control(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
     if scope.is_execution_terminating() {
         return;
     }
-    let ok = istr(scope, b"_OPS");
     let tk = istr(scope, b"op_fetch_take");
-    let Some(ops) = global.get(scope, ok.into()).and_then(as_obj) else {
+    let Some(ops) = crate::webidl::core::v8_util::ops_obj(scope, global) else {
         return;
     };
     let Some(take_fn) = ops.get(scope, tk.into()).and_then(as_fn) else {
@@ -141,9 +140,8 @@ webidl_cb!(fn cb_probe_inflight_fetches(scope, global, _) -> Option<()> {
         clear_fetch_settlements(scope, global);
         return None;
     }
-    let ok = istr(scope, b"_OPS");
     let tk = istr(scope, b"op_fetch_take");
-    let ops = global.get(scope, ok.into()).and_then(as_obj)?;
+    let ops = crate::webidl::core::v8_util::ops_obj(scope, global)?;
     let take_fn = ops.get(scope, tk.into()).and_then(as_fn)?;
     let fsk = istr(scope, b"_fetchStage");
     let stage_fn = global.get(scope, fsk.into()).and_then(as_fn);

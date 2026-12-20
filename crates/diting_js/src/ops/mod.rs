@@ -93,8 +93,7 @@ mod crypto_secret;
 mod referrer;
 pub use referrer::{fetch_referer, last_valid_referrer_token, resolve_referrer_policy_from};
 mod fetch_client;
-pub use fetch_client::cached_request_client;
-pub(crate) use fetch_client::select_request_client;
+pub use fetch_client::{cached_request_client, cached_request_client_with_private};
 pub(crate) use fetch_client::{clear_fetch_client_cache, clear_runtime_fetch_client_cache};
 mod cssom_used;
 mod cssom_value;
@@ -104,7 +103,7 @@ pub(crate) use crypto_secret::{
     op_random_bytes, op_subtle_aes_cbc, op_subtle_aes_ctr, op_subtle_aes_gcm, op_subtle_aes_kw,
     op_subtle_digest, op_subtle_hkdf, op_subtle_hmac, pbkdf2_derive,
 };
-pub use fetch_gate::validate_fetch_url;
+pub use fetch_gate::{validate_fetch_url, validate_fetch_url_with_private};
 pub(crate) use image_info::op_image_info;
 mod crypto_rsa;
 pub(crate) use crypto_rsa::{

@@ -882,6 +882,7 @@ pub(crate) async fn op_ws_open_body(
     gs_cell: SharedState,
     url: String,
     protocols_json: String,
+    skip_doc_csp: bool,
 ) -> String {
     if tokio::runtime::Handle::try_current().is_err() {
         return ws_error_json("no async runtime (bare test isolate)");
@@ -907,9 +908,15 @@ pub(crate) async fn op_ws_open_body(
 
     // Same scheme gate as fetch — the translated http(s) form is what the
     // validator (and the cookie jar) understand.
+    let allow_private_init = gs_cell
+        .borrow()
+        .http_client
+        .as_ref()
+        .is_some_and(|hc| hc.allow_private_network);
     let translated_url = translate_ws_url(&parsed);
     if let Some(ref translated) = translated_url {
-        if let Err(e) = super::ops::validate_fetch_url(translated) {
+        if let Err(e) = super::ops::validate_fetch_url_with_private(translated, allow_private_init)
+        {
             return ws_error_json(&e);
         }
     }
@@ -934,7 +941,7 @@ pub(crate) async fn op_ws_open_body(
                 "blocked by Network.setBlockedURLs pattern: {pattern}"
             ));
         }
-        if !open_opts.skip_doc_csp {
+        if !skip_doc_csp {
             let doc_url_parsed = url::Url::parse(&gs.document.url()).ok();
             if !gs
                 .csp
@@ -968,7 +975,7 @@ pub(crate) async fn op_ws_open_body(
     // a handshake through the proxy tunnel or to a variant-table domain
     // carries the international variant
     // (diting_net::client::INTERNATIONAL_LANGUAGE) unless explicitly pinned.
-    let (ua, accept_language, extra_headers, allow_private, ignore_cert_errors, proxy_url) =
+    let (ua, accept_language, extra_headers, allow_private, ignore_cert_errors, mut proxy_url) =
         match &http_client {
             Some(c) => {
                 let mut lang = c.accept_language.read().await.clone();
@@ -1011,10 +1018,16 @@ pub(crate) async fn op_ws_open_body(
         && proxy_url.is_some()
     {
         if let Some(ref translated) = translated_url {
-            if let diting_net::client::ssrf::AutoProxyVet::Blocked(reason) =
-                diting_net::client::ssrf::pre_vet_auto_proxy_host(translated, false).await
-            {
-                return ws_error_json(&reason);
+            match diting_net::client::ssrf::pre_vet_auto_proxy_host(translated, false).await {
+                diting_net::client::ssrf::AutoProxyVet::Blocked(reason) => {
+                    return ws_error_json(&reason);
+                }
+                diting_net::client::ssrf::AutoProxyVet::DeferredDns => {
+                    // Never tunnel an unvetted host through the unguarded auto-proxy;
+                    // drop proxy_url so the direct dialer runs post-DNS SSRF checks.
+                    proxy_url = None;
+                }
+                diting_net::client::ssrf::AutoProxyVet::Allowed => {}
             }
         }
     }

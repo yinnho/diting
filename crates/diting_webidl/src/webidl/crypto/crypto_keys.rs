@@ -59,10 +59,13 @@ pub(crate) const IMPORT_ALGS: [&str; 32] = [
 // ============================================================================
 
 pub(crate) fn as_resolver<'s>(v: Local<'s, v8::Value>) -> Option<Local<'s, v8::PromiseResolver>> {
-    if v.is_object() {
-        // SAFETY: `as_resolver` is only called on values stored in internal
-        // crypto resolver slots populated exclusively by `v8::PromiseResolver::new`;
-        // `v8::PromiseResolver` does not implement `TryFrom<Local<Value>>`.
+    // In V8 C++, `v8::Promise::Resolver` and `v8::Promise` share the exact same
+    // heap object (`i::JSPromise`), and `v.is_promise()` performs V8's runtime
+    // type check — preventing C++ type confusion on arbitrary JS objects even
+    // if an internal slot were ever corrupted.
+    if v.is_promise() {
+        // SAFETY: `v.is_promise()` guarantees `v` is an `i::JSPromise`, which
+        // has identical representation to `v8::PromiseResolver`.
         Some(unsafe { Local::<v8::PromiseResolver>::cast_unchecked(v) })
     } else {
         None
@@ -436,7 +439,8 @@ pub(crate) fn read_usages_arg<'s>(
 
 webidl_cb!(fn cb_offthread_ok(scope, args) -> Option<()> {
     let ctx = as_arr(args.data())?;
-    let resolver = ctx.get_index(scope, 0).and_then(as_resolver)?;
+    let resolver =
+        crate::webidl::core::v8_util::own_index(scope, ctx, 0).and_then(as_resolver)?;
     let global = scope.get_current_context().global(scope);
     let b64 = args.get(0).to_rust_string_lossy(scope);
     let Some(bytes) = b64_decode_std(&b64) else {
@@ -466,7 +470,8 @@ webidl_cb!(fn cb_offthread_ok(scope, args) -> Option<()> {
 
 webidl_cb!(fn cb_offthread_err(scope, args) -> Option<()> {
     let ctx = as_arr(args.data())?;
-    let resolver = ctx.get_index(scope, 0).and_then(as_resolver)?;
+    let resolver =
+        crate::webidl::core::v8_util::own_index(scope, ctx, 0).and_then(as_resolver)?;
     let force_empty = idx_bool(scope, ctx, 2);
     let global = scope.get_current_context().global(scope);
     let msg = if force_empty {

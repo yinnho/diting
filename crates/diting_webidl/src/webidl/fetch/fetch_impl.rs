@@ -692,7 +692,7 @@ webidl_cb!(fn cb_fetch_entry(scope, args, mut rv) -> Option<()> {
         || get_prop(scope, global, "window").is_some_and(|w| this_v.strict_equals(w))
         || crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global)
             .is_some_and(|iw| this_v.strict_equals(iw.into()))
-        || get_prop(scope, this_v, "_frameEl").is_some_and(|v| !v.is_null_or_undefined())
+        || crate::webidl::iframe::iframe_nav::frame_el_of_win(scope, this_v).is_some()
         || get_prop(scope, this_v, "_iframeEl").is_some_and(|v| !v.is_null_or_undefined())
         || get_prop(scope, this_v, "_url")
             .filter(|v| v.is_string())

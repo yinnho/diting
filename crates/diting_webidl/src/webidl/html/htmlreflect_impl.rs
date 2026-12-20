@@ -473,11 +473,8 @@ match tag {
                 return None;
             }
             let global = scope.get_current_context().global(scope);
-            let ok = istr(scope, b"_OPS");
             let nid = crate::dom_wrapper::dom_node_nid_val(scope, el);
-            let cleared = global
-                .get(scope, ok.into())
-                .and_then(as_obj)
+            let cleared = crate::webidl::core::v8_util::ops_obj(scope, global)
                 .and_then(|ops| call_m(scope, ops, "op_script_async_cleared_q", &[nid]))
                 .map(|v| v.boolean_value(scope))
                 .unwrap_or(false);
@@ -802,9 +799,8 @@ webidl_cb!(pub(crate) fn cb_hr_set(scope, args) -> Option<()> {
     match tag {
         0 => {
             let global = scope.get_current_context().global(scope);
-            let ok = istr(scope, b"_OPS");
             let nid = crate::dom_wrapper::dom_node_nid_val(scope, el);
-            if let Some(ops) = global.get(scope, ok.into()).and_then(as_obj) {
+            if let Some(ops) = crate::webidl::core::v8_util::ops_obj(scope, global) {
                 let _ = call_m(scope, ops, "op_script_async_clear", &[nid]);
             }
             if v.boolean_value(scope) {

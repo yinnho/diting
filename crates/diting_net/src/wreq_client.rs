@@ -198,7 +198,7 @@ impl StealthHttpClient {
             // anti-bot signal ("shape coherence"). Pages pass the OS derived from
             // the context's resolved UA explicitly; this env fallback applies only
             // to callers that construct the client standalone (search engines).
-            emulation_os_for_ua(&std::env::var("DITING_UA").unwrap_or_default())
+            emulation_os_for_ua(&wreq_client_profile::effective_env_ua())
         }
     }
 
@@ -1733,5 +1733,27 @@ mod pool_tests {
         crate::flush_runtime_pools(id2);
         drop(rt2);
         assert_eq!(pool_count_for(&route, os, emu), 0);
+    }
+
+    #[test]
+    fn wave_a7_default_stealth_os_matches_default_ua() {
+        // When DITING_UA is unset/empty, standalone Stealth TLS OS must align
+        // with `UA_DEFAULT` (macOS) rather than silently falling back to Linux.
+        let default_ua = diting_env::chrome_target::UA_DEFAULT;
+        assert_eq!(
+            emulation_os_for_ua(default_ua),
+            diting_profiles::Platform::MacOS
+        );
+        let prev = std::env::var_os("DITING_UA");
+        std::env::remove_var("DITING_UA");
+        let resolved = wreq_client_profile::effective_env_ua();
+        if let Some(v) = prev {
+            std::env::set_var("DITING_UA", v);
+        }
+        assert_eq!(resolved, default_ua);
+        assert_eq!(
+            emulation_os_for_ua(&resolved),
+            diting_profiles::Platform::MacOS
+        );
     }
 }

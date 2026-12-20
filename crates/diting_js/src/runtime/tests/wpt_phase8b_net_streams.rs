@@ -26,6 +26,7 @@ async fn dialog_hook_form_planned_nav_and_proxy_ownkeys() {
             </form>
         </body></html>"#,
     );
+    rt.expose_ops_for_test();
     super::common::expose_priv_hooks_rw(
         &mut rt,
         &[("__diting_checkElementCsp", b"diting#g:checkElementCsp")],
@@ -234,6 +235,7 @@ async fn wire_headers_reason_phrase_compression_dup_cl_and_rt_meta() {
 
     let mut rt = setup_runtime("<html><body></body></html>");
     rt.set_url(&format!("http://127.0.0.1:{}/page", port));
+    rt.expose_ops_for_test();
     super::common::expose_priv_hooks_rw(
         &mut rt,
         &[

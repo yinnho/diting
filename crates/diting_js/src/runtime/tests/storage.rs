@@ -131,6 +131,7 @@ async fn idb_open_dispatches_upgrade_then_success_and_skips_on_reopen() {
     let mut rt = setup_runtime("<html><body></body></html>");
     // Disk-backed localStorage outlives the process; a meta row a previous
     // run persisted would make open() skip the upgrade path under test.
+    rt.expose_ops_for_test();
     rt.evaluate(
         "_OPS.op_idb_write(location.origin, JSON.stringify({__diting_op:'remove',key:'probe-db'}))",
     )
@@ -183,6 +184,7 @@ async fn idb_open_dispatches_upgrade_then_success_and_skips_on_reopen() {
 #[tokio::test(flavor = "current_thread")]
 async fn idb_close_is_per_connection_not_per_database() {
     let mut rt = setup_runtime("<html><body></body></html>");
+    rt.expose_ops_for_test();
     rt.evaluate(
         "_OPS.op_idb_write(location.origin, JSON.stringify({__diting_op:'remove',key:'close-db'}))",
     )
@@ -239,6 +241,7 @@ async fn idb_close_is_per_connection_not_per_database() {
 #[tokio::test(flavor = "current_thread")]
 async fn idb_open_request_exposes_versionchange_tx_during_upgrade() {
     let mut rt = setup_runtime("<html><body></body></html>");
+    rt.expose_ops_for_test();
     rt.evaluate(
         "_OPS.op_idb_write(location.origin, JSON.stringify({__diting_op:'remove',key:'reqtx-db'}))",
     )
@@ -286,6 +289,7 @@ async fn idb_store_data_survives_across_transactions() {
     let mut rt = setup_runtime("<html><body></body></html>");
     // localStorage outlives the process (disk-backed), so a meta row a
     // previous run left behind would make open() skip the upgrade path.
+    rt.expose_ops_for_test();
     rt.evaluate(
         "_OPS.op_idb_write(location.origin, JSON.stringify({__diting_op:'remove',key:'tx-db'}))",
     )
@@ -341,6 +345,7 @@ async fn idb_store_data_survives_across_transactions() {
 #[tokio::test(flavor = "current_thread")]
 async fn idb_error_contracts_version_constraint_and_keypath() {
     let mut rt = setup_runtime("<html><body></body></html>");
+    rt.expose_ops_for_test();
     rt.evaluate(
         "_OPS.op_idb_write(location.origin, JSON.stringify({__diting_op:'remove',key:'err-db'}))",
     )
@@ -401,6 +406,7 @@ async fn idb_error_contracts_version_constraint_and_keypath() {
 #[tokio::test(flavor = "current_thread")]
 async fn idb_interfaces_are_exposed_with_prototypes() {
     let mut rt = setup_runtime("<html><body></body></html>");
+    rt.expose_ops_for_test();
     rt.evaluate(
         "_OPS.op_idb_write(location.origin, JSON.stringify({__diting_op:'remove',key:'iface-db'}))",
     )
@@ -483,6 +489,7 @@ async fn idb_interfaces_are_exposed_with_prototypes() {
 #[tokio::test(flavor = "current_thread")]
 async fn idb_proto_ops_forward_and_gate_idb() {
     let mut rt = setup_runtime("<html><body></body></html>");
+    rt.expose_ops_for_test();
     rt.evaluate("_OPS.op_idb_write(location.origin, JSON.stringify({__diting_op:'remove',key:'proto-ops'}))")
         .unwrap();
     rt.evaluate(
@@ -560,6 +567,7 @@ async fn idb_proto_ops_forward_and_gate_idb() {
 #[tokio::test(flavor = "current_thread")]
 async fn idb_cursor_guard_and_arity_follow_chrome() {
     let mut rt = setup_runtime("<html><body></body></html>");
+    rt.expose_ops_for_test();
     rt.evaluate("_OPS.op_idb_write(location.origin, JSON.stringify({__diting_op:'remove',key:'cursor-guard'}))")
         .unwrap();
     rt.evaluate(r#"
@@ -776,6 +784,7 @@ fn storage_matches_chrome_truth() {
 async fn idb_metadata_is_isolated_from_local_storage_and_clear() {
     let _env = STORAGE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut rt = setup_runtime("<html><body></body></html>");
+    rt.expose_ops_for_test();
     rt.evaluate(
         "_OPS.op_idb_write(location.origin, JSON.stringify({__diting_op:'remove',key:'iso-db'}))",
     )

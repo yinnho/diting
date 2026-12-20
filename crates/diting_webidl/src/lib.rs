@@ -31,6 +31,7 @@ pub use realm_state::{
     set_dom_tree_ref, set_layout_host, set_realm_shared, WebidlRealmState,
 };
 pub use vm_bridge::{SettleStateSnapshot, VmWebidlExt};
+pub use webidl::core::v8_util::{ops_obj, PRIV_OPS};
 
 /// Read a hidden `v8::Private` internal slot on `global` (invisible to JS,
 /// snapshot-safe, replaces `globalThis.__diting_*` Rust-to-Rust globals).

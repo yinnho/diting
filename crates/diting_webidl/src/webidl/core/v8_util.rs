@@ -31,17 +31,23 @@ macro_rules! webidl_cb {
         // SAFETY: Registered with V8 as a `FunctionCallback`; V8 guarantees
         // `info` is a valid, non-null `FunctionCallbackInfo` pointer for this call.
         $vis unsafe extern "C" fn $name(info: *const ::v8::FunctionCallbackInfo) {
-            // SAFETY: V8 invokes native `FunctionCallback` entries with a valid,
-            // non-null `FunctionCallbackInfo` for the duration of the call.
-            let $info = unsafe { &*info };
-            $($body)*
+            fn __inner(info: *const ::v8::FunctionCallbackInfo) {
+                // SAFETY: V8 invokes native `FunctionCallback` entries with a valid,
+                // non-null `FunctionCallbackInfo` for the duration of the call.
+                let $info = unsafe { &*info };
+                $($body)*
+            }
+            ::diting_runtime::op_reg::guard_ffi_fn(info, __inner);
         }
     };
     ($(#[$meta:meta])* $vis:vis fn $name:ident() { $($body:tt)* }) => {
         $(#[$meta])*
-        // SAFETY: Registered with V8 as a no-op `FunctionCallback`; `_info` is never dereferenced.
-        $vis unsafe extern "C" fn $name(_info: *const ::v8::FunctionCallbackInfo) {
-            $($body)*
+        // SAFETY: Registered with V8 as a `FunctionCallback`; `_info` is never dereferenced.
+        $vis unsafe extern "C" fn $name(info: *const ::v8::FunctionCallbackInfo) {
+            fn __inner(_info: *const ::v8::FunctionCallbackInfo) {
+                $($body)*
+            }
+            ::diting_runtime::op_reg::guard_ffi_fn(info, __inner);
         }
     };
     ($(#[$meta:meta])* $vis:vis fn $name:ident($scope:ident) { $($body:tt)* }) => {
@@ -157,6 +163,149 @@ pub(crate) fn as_fn<'s>(val: impl Into<Local<'s, v8::Value>>) -> Option<Local<'s
 #[inline]
 pub(crate) fn as_arr<'s>(val: impl Into<Local<'s, v8::Value>>) -> Option<Local<'s, v8::Array>> {
     Local::<v8::Array>::try_from(val.into()).ok()
+}
+
+#[inline]
+fn idx_name<'s>(scope: &mut v8::PinScope<'s, '_>, mut idx: u32) -> Local<'s, v8::Name> {
+    let mut buf = [0u8; 10];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (idx % 10) as u8;
+        idx /= 10;
+        if idx == 0 {
+            break;
+        }
+    }
+    v8::String::new_from_one_byte(scope, &buf[pos..], v8::NewStringType::Normal)
+        .unwrap_or_else(|| v8::String::empty(scope))
+        .into()
+}
+
+/// Read an own element at `idx` from an internal `v8::Array` without walking
+/// `Array.prototype` when a slot is a hole.
+#[inline]
+pub(crate) fn own_index<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    arr: Local<'_, v8::Array>,
+    idx: u32,
+) -> Option<Local<'s, v8::Value>> {
+    let key = idx_name(scope, idx);
+    if !arr.has_own_property(scope, key).unwrap_or(false) {
+        return None;
+    }
+    arr.get_index(scope, idx)
+}
+
+/// Shift element 0 out of an internal `v8::Array` without invoking
+/// `Array.prototype.shift` or touching inherited prototype slots/setters.
+pub(crate) fn arr_shift_own<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    arr: Local<'_, v8::Array>,
+) -> Option<Local<'s, v8::Value>> {
+    let len = arr.length();
+    if len == 0 {
+        return None;
+    }
+    let first = own_index(scope, arr, 0);
+    for i in 1..len {
+        let dst_key = idx_name(scope, i - 1);
+        if let Some(v) = own_index(scope, arr, i) {
+            let _ = arr.create_data_property(scope, dst_key, v);
+        } else {
+            let _ = arr.delete_index(scope, i - 1);
+        }
+    }
+    let _ = arr.delete_index(scope, len - 1);
+    let len_key = istr(scope, b"length");
+    let new_len = v8::Integer::new_from_unsigned(scope, len - 1);
+    let _ = arr.set(scope, len_key.into(), new_len.into());
+    first
+}
+
+/// Remove a single element at `idx` from an internal `v8::Array` without
+/// invoking `Array.prototype.splice` or touching inherited prototype slots.
+pub(crate) fn arr_splice_remove_one(
+    scope: &mut v8::PinScope<'_, '_>,
+    arr: Local<'_, v8::Array>,
+    idx: u32,
+) {
+    let len = arr.length();
+    if idx >= len {
+        return;
+    }
+    for i in (idx + 1)..len {
+        let dst_key = idx_name(scope, i - 1);
+        if let Some(v) = own_index(scope, arr, i) {
+            let _ = arr.create_data_property(scope, dst_key, v);
+        } else {
+            let _ = arr.delete_index(scope, i - 1);
+        }
+    }
+    let _ = arr.delete_index(scope, len - 1);
+    let len_key = istr(scope, b"length");
+    let new_len = v8::Integer::new_from_unsigned(scope, len - 1);
+    let _ = arr.set(scope, len_key.into(), new_len.into());
+}
+
+/// Non-scriptable `v8::Private` slot holding the internal ops namespace.
+pub const PRIV_OPS: &[u8] = b"diting#g:ops";
+
+/// Read the engine-internal ops namespace stored in `v8::Private` (`diting#g:ops`)
+/// on `global` (or its owning top global for child iframe contexts), falling back
+/// to a test-installed `global._OPS` only when no private slot is present.
+#[inline]
+pub fn ops_obj<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    priv_get_obj(scope, global, PRIV_OPS)
+        .or_else(|| {
+            crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+                .and_then(|tg| priv_get_obj(scope, tg, PRIV_OPS))
+        })
+        .or_else(|| {
+            let k = istr(scope, b"_OPS");
+            global.get(scope, k.into()).and_then(as_obj)
+        })
+}
+
+/// Create a bare ECMAScript-only child `v8::Context` backed by
+/// `BARE_CONTEXT_SNAPSHOT_INDEX` (falling back to an empty `v8::Context::new`
+/// on non-snapshot isolates), inheriting `main_ctx`'s `RealmSlots`, security
+/// token, microtask queue, and routing `eval`/`new Function` through V8's
+/// codegen-from-strings callback (CSP / Trusted Types gate).
+pub(crate) fn new_bare_child_context<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    main_ctx: Local<'_, v8::Context>,
+) -> Local<'s, v8::Context> {
+    let tok = main_ctx.get_security_token(scope);
+    let mq = main_ctx
+        .get_microtask_queue()
+        .map(|q| (q as *const v8::MicrotaskQueue).cast_mut());
+    let child_ctx = v8::Context::from_snapshot(
+        scope,
+        diting_runtime::vm::BARE_CONTEXT_SNAPSHOT_INDEX,
+        v8::ContextOptions {
+            microtask_queue: mq,
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|| {
+        let global_tmpl = v8::ObjectTemplate::new(scope);
+        v8::Context::new(
+            scope,
+            v8::ContextOptions {
+                global_template: Some(global_tmpl),
+                microtask_queue: mq,
+                ..Default::default()
+            },
+        )
+    });
+    diting_runtime::vm::inherit_realm_slots(main_ctx, child_ctx);
+    child_ctx.set_security_token(tok);
+    child_ctx.set_allow_generation_from_strings(false);
+    child_ctx
 }
 
 /// Checked downcast from a V8 value/object handle to `v8::String`.

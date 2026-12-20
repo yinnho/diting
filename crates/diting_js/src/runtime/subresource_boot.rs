@@ -349,7 +349,7 @@ fn cb_subres_start(
         return;
     };
     let global = scope.get_current_context().global(scope);
-    let Some(ops) = get_obj(scope, global, "_OPS") else {
+    let Some(ops) = diting_webidl::ops_obj(scope, global) else {
         return;
     };
     let Some(url_v) = ctx.get_index(scope, 2) else {
@@ -497,7 +497,7 @@ fn cb_subres_done(
                         .and_then(|p| get_prop(scope, p, "bodyBase64"))
                         .filter(|v| v.is_string() && v.boolean_value(scope))
                     {
-                        if let Some(ops) = get_obj(scope, global, "_OPS") {
+                        if let Some(ops) = diting_webidl::ops_obj(scope, global) {
                             v8::tc_scope!(let tc, scope);
                             if let Some(info) = call_method(tc, ops, "op_image_info", &[b64_v])
                                 .and_then(|v| as_obj_or_parse_json(tc, v))
@@ -575,7 +575,7 @@ impl JsRuntime {
             if proto != "http:" && proto != "https:" {
                 return;
             }
-            let Some(ops) = get_obj(tc, global, "_OPS") else {
+            let Some(ops) = diting_webidl::ops_obj(tc, global) else {
                 return;
             };
             if get_fn(tc, ops, "op_fetch_url").is_none() {

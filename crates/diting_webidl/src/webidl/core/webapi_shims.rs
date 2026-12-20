@@ -127,9 +127,8 @@ webidl_cb!(fn cb_crypto_get_random_values(scope, global, args, mut rv) -> Option
         return None;
     }
     let global = scope.get_current_context().global(scope);
-    let ok = istr(scope, b"_OPS");
     let rk = istr(scope, b"op_random_bytes");
-    let ops = global.get(scope, ok.into()).and_then(as_obj)?;
+    let ops = crate::webidl::core::v8_util::ops_obj(scope, global)?;
     let rf = ops.get(scope, rk.into()).and_then(as_fn)?;
     let len_v = v8::Integer::new_from_unsigned(scope, byte_len as u32);
     let bytes_v = rf.call(scope, ops.into(), &[len_v.into()])?;
@@ -158,9 +157,8 @@ webidl_cb!(fn cb_crypto_random_uuid(scope, global, args, mut rv) -> Option<()> {
     if !check_crypto_receiver(scope, global, args.this().into()) {
         return None;
     }
-    let ok = istr(scope, b"_OPS");
     let rk = istr(scope, b"op_random_bytes");
-    let ops = global.get(scope, ok.into()).and_then(as_obj)?;
+    let ops = crate::webidl::core::v8_util::ops_obj(scope, global)?;
     let rf = ops.get(scope, rk.into()).and_then(as_fn)?;
     let sixteen = v8::Integer::new(scope, 16);
     let bytes_v = rf.call(scope, ops.into(), &[sixteen.into()])?;

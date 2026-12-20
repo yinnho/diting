@@ -7006,6 +7006,14 @@ async fn round53_sw_isolation_and_eventsource_cors_enforcement() {
                     body
                 );
                 let _ = s.write_all(resp.as_bytes());
+            } else if first.starts_with("GET /sw.js ") {
+                let body = "/* victim-secret-sw */\nself.addEventListener('fetch', () => {});";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
             } else if first.starts_with("GET /sse-no-cors ") {
                 let body = "data: secret-data\n\n";
                 let resp = format!(
@@ -7034,20 +7042,36 @@ async fn round53_sw_isolation_and_eventsource_cors_enforcement() {
         }
     });
 
-    // 1. Register a legitimate ServiceWorker on origin B.
+    // 1. Register a legitimate ServiceWorker on origin B via standard Web API
+    //    (and verify untrusted page JS cannot reach internal `_OPS`).
     let mut p = test_page();
     let victim_scope = format!("http://127.0.0.1:{port_b}/");
     let victim_script = format!("http://127.0.0.1:{port_b}/sw.js");
     p.navigate(&format!("http://127.0.0.1:{port_b}/victim"))
         .await
         .unwrap();
-    p.evaluate(&format!(
-        "_OPS.op_sw_store_reg({victim_scope:?}, {victim_script:?}, '/* victim-secret-sw */');"
-    ));
-    assert!(
-        p.evaluate("_OPS.op_sw_list_regs()")
-            .to_string()
-            .contains("victim-secret-sw"),
+    assert_eq!(p.evaluate("typeof globalThis._OPS"), "undefined");
+    p.evaluate(
+        "window.__swReg = 'pending'; \
+         navigator.serviceWorker.register('/sw.js').then(\
+             r => { window.__swReg = r.scope; }, \
+             e => { window.__swReg = 'ERR:' + e; }\
+         );",
+    );
+    p.pump_event_loop_slice(250).await;
+    assert_eq!(
+        p.evaluate("window.__swReg"),
+        victim_scope,
+        "same-origin SW registration must succeed on origin B"
+    );
+    p.evaluate(
+        "window.__swList = null; \
+         navigator.serviceWorker.getRegistrations().then(rs => { window.__swList = rs.map(r => r.scope); });",
+    );
+    p.pump_event_loop_slice(100).await;
+    assert_eq!(
+        p.evaluate("window.__swList"),
+        serde_json::json!([victim_scope]),
         "same-origin SW must be visible on origin B"
     );
 
@@ -7055,18 +7079,27 @@ async fn round53_sw_isolation_and_eventsource_cors_enforcement() {
     p.navigate(&format!("http://127.0.0.1:{port_a}/attacker"))
         .await
         .unwrap();
+    p.evaluate(
+        "window.__swListA = null; \
+         navigator.serviceWorker.getRegistrations().then(rs => { window.__swListA = rs.map(r => r.scope); });",
+    );
+    p.evaluate(&format!(
+        "window.__swCrossReg = 'pending'; \
+         navigator.serviceWorker.register({victim_script:?}, {{ scope: {victim_scope:?} }}).then(\
+             () => {{ window.__swCrossReg = 'ALLOWED'; }}, \
+             e => {{ window.__swCrossReg = e.name || 'ERR'; }}\
+         );"
+    ));
+    p.pump_event_loop_slice(150).await;
     assert_eq!(
-        p.evaluate("_OPS.op_sw_list_regs()"),
+        p.evaluate("window.__swListA"),
         serde_json::json!([]),
         "cross-origin A must not read origin B's SW registrations"
     );
-    p.evaluate(&format!(
-        "_OPS.op_sw_store_reg({victim_scope:?}, {victim_script:?}, '/* PWNED */');"
-    ));
     assert_eq!(
-        p.evaluate(&format!("_OPS.op_sw_remove_reg({victim_scope:?})")),
-        false,
-        "cross-origin A must not remove origin B's SW"
+        p.evaluate("window.__swCrossReg"),
+        "SecurityError",
+        "cross-origin A must not register/overwrite origin B's SW"
     );
 
     // 3. Cross-origin EventSource CORS enforcement from origin A -> origin B.
@@ -7095,10 +7128,15 @@ async fn round53_sw_isolation_and_eventsource_cors_enforcement() {
     p.navigate(&format!("http://127.0.0.1:{port_b}/victim"))
         .await
         .unwrap();
-    let list_b = p.evaluate("_OPS.op_sw_list_regs()");
-    let list_b_str = list_b.to_string();
-    assert!(list_b_str.contains("victim-secret-sw"));
-    assert!(!list_b_str.contains("PWNED"));
+    p.evaluate(
+        "window.__swListB = null; \
+         navigator.serviceWorker.getRegistrations().then(rs => { window.__swListB = rs.map(r => r.scope); });",
+    );
+    p.pump_event_loop_slice(100).await;
+    assert_eq!(
+        p.evaluate("window.__swListB"),
+        serde_json::json!([victim_scope])
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

@@ -211,38 +211,9 @@ pub(crate) fn ensure_child_context_for_win<'s>(
     };
 
     let main_ctx = scope.get_current_context();
-    let tok = main_ctx.get_security_token(scope);
-    let mq = main_ctx
-        .get_microtask_queue()
-        .map(|q| (q as *const v8::MicrotaskQueue).cast_mut());
-    // Deserialize the bare ECMAScript-only snapshot context when running on a
-    // snapshot-backed isolate (so zero main-window WebIDL own properties shadow
-    // `_IframeWindow`), falling back to a fresh bare context on non-snapshot
-    // isolates (`Vm::new`).
-    let child_ctx = v8::Context::from_snapshot(
-        scope,
-        diting_runtime::vm::BARE_CONTEXT_SNAPSHOT_INDEX,
-        v8::ContextOptions {
-            microtask_queue: mq,
-            ..Default::default()
-        },
-    )
-    .unwrap_or_else(|| {
-        let global_tmpl = v8::ObjectTemplate::new(scope);
-        v8::Context::new(
-            scope,
-            v8::ContextOptions {
-                global_template: Some(global_tmpl),
-                microtask_queue: mq,
-                ..Default::default()
-            },
-        )
-    });
-    diting_runtime::vm::inherit_realm_slots(main_ctx, child_ctx);
-    child_ctx.set_security_token(tok);
-    // Route `eval` / `new Function` inside the iframe through our CSP /
-    // Trusted Types gate (`trusted_types::evaluate_codegen_from_strings`).
-    child_ctx.set_allow_generation_from_strings(false);
+    // Deserialize the bare ECMAScript-only snapshot context (zero main-window
+    // WebIDL own properties, CSP/TT codegen gate enabled).
+    let child_ctx = crate::webidl::core::v8_util::new_bare_child_context(scope, main_ctx);
 
     let child_ctx_g = v8::Global::new(scope, child_ctx);
     {

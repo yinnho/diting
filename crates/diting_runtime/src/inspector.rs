@@ -147,13 +147,15 @@ unsafe extern "C" fn inspector_interrupt_cb(
     _isolate: v8::UnsafeRawIsolatePtr,
     data: *mut std::ffi::c_void,
 ) {
-    if data.is_null() {
-        return;
-    }
-    // SAFETY: `request_interrupt` passed `Arc::into_raw(Arc::clone(&self.shared))`,
-    // and V8 invokes each scheduled interrupt callback at most once.
-    let shared = unsafe { Arc::from_raw(data as *const InspectorShared) };
-    shared.drain_interrupt_queue();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if data.is_null() {
+            return;
+        }
+        // SAFETY: `request_interrupt` passed `Arc::into_raw(Arc::clone(&self.shared))`,
+        // and V8 invokes each scheduled interrupt callback at most once.
+        let shared = unsafe { Arc::from_raw(data as *const InspectorShared) };
+        shared.drain_interrupt_queue();
+    }));
 }
 
 /// Shared state between `Vm`, `ChannelImpl`, `V8InspectorClientImpl`, and the

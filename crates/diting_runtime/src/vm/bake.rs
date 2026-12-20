@@ -11,7 +11,7 @@ use crate::snapshot;
 
 use super::{
     ensure_v8, promise_reject_callback, spawn_callback, ActiveRealmSlot, InFunctionCtorSlot,
-    InternalCodegenBypassSlot, RealmSlots, TrustedFunctionArgsSlot,
+    InternalCodegenBypassSlot, RealmSlots, TrustedFunctionArgsSlot, WsIframeCspVerifiedSlot,
 };
 
 /// The JS face of settlement — our own promise table, ring-shaped.
@@ -170,6 +170,7 @@ pub fn create_snapshot_with_hooks(
     isolate.set_slot::<InternalCodegenBypassSlot>(InternalCodegenBypassSlot(Rc::new(Cell::new(0))));
     isolate.set_slot::<TrustedFunctionArgsSlot>(TrustedFunctionArgsSlot(Rc::new(Cell::new(0))));
     isolate.set_slot::<InFunctionCtorSlot>(InFunctionCtorSlot(Rc::new(Cell::new(0))));
+    isolate.set_slot::<WsIframeCspVerifiedSlot>(WsIframeCspVerifiedSlot(Rc::new(Cell::new(0))));
     isolate.set_promise_reject_callback(promise_reject_callback);
 
     let context = {

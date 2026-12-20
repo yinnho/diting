@@ -151,21 +151,7 @@ fn eval_in_blank_popup(
     opener_enabled: bool,
 ) {
     let main_ctx = scope.get_current_context();
-    let tok = main_ctx.get_security_token(scope);
-    let mq = main_ctx
-        .get_microtask_queue()
-        .map(|q| (q as *const v8::MicrotaskQueue).cast_mut());
-    let global_tmpl = v8::ObjectTemplate::new(scope);
-    let pctx = v8::Context::new(
-        scope,
-        v8::ContextOptions {
-            global_template: Some(global_tmpl),
-            microtask_queue: mq,
-            ..Default::default()
-        },
-    );
-    diting_runtime::vm::inherit_realm_slots(main_ctx, pctx);
-    pctx.set_security_token(tok);
+    let pctx = crate::webidl::core::v8_util::new_bare_child_context(scope, main_ctx);
     let pctx_g = v8::Global::new(scope, pctx);
     let global_g = v8::Global::new(scope, global);
     let console_g = get_prop(scope, global, "console").map(|v| v8::Global::new(scope, v));

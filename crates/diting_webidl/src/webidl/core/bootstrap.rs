@@ -24,11 +24,28 @@ use crate::webidl::finalize::finalize_window::{alloc_patch_slot, make_native_fn,
 use crate::webidl::svg::svg_values::svg_throw_type;
 
 crate::webidl::core::v8_util::ext_refs!(=>
-    cb_scrollbar_hit, cb_iframe_host_geom, cb_is_scroll_container, cb_fn_to_string,
-    cb_mark_native, cb_mark_native_proto, cb_def_fn, cb_hide_own_fn, cb_acc_fn, cb_acc_get,
-    cb_acc_set, cb_acc_ro_fn, cb_acc_ro_get, cb_dom_deferred_fn, cb_window_has_instance,
-    cb_report_error_or_reorder,
+    cb_scrollbar_hit, cb_iframe_host_geom, cb_is_scroll_container, cb_emit_cdp_event,
+    cb_fn_to_string, cb_mark_native, cb_mark_native_proto, cb_def_fn, cb_hide_own_fn, cb_acc_fn,
+    cb_acc_get, cb_acc_set, cb_acc_ro_fn, cb_acc_ro_get, cb_dom_deferred_fn,
+    cb_window_has_instance, cb_report_error_or_reorder,
 );
+
+// Narrow CDP-only event sink (`__diting_cdp.emitCdpEvent(msg)`): forwards only
+// internal NUL-prefixed CDP protocol/console-arg strings to `op_console_msg('debug', ...)`
+// so CDP DOM observers survive `console.debug` clobbering without exposing `_OPS`.
+webidl_cb!(fn cb_emit_cdp_event(scope, global, args) -> Option<()> {
+    let msg = args.get(0);
+    if !msg.is_string() {
+        return None;
+    }
+    let s = msg.to_rust_string_lossy(scope);
+    if !s.starts_with('\0') {
+        return None;
+    }
+    let ops = crate::webidl::core::v8_util::ops_obj(scope, global)?;
+    let lv = v8_str(scope, "debug");
+    let _ = call_method(scope, ops, "op_console_msg", &[lv.into(), msg]);
+});
 
 // `bs_state` Array layout in `__diting_patch_slots`:
 // 0: _origToString (Function.prototype.toString)
@@ -659,8 +676,9 @@ pub fn install_bootstrap(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
         install_hidden_val(scope, global, "_markNativeProto", mnp.into());
     }
 
-    // _OPS + typed CDP/input layout helpers (replacing legacy `_domRaw`/`_dom`)
-    install_hidden_val(scope, global, "_OPS", ops);
+    // Store internal ops table exclusively in a non-scriptable `v8::Private`
+    // slot (`diting#g:ops`) so untrusted page JS cannot call engine ops directly.
+    priv_set(scope, global, b"diting#g:ops", ops);
     if let Some(sh) = make_native_fn(scope, cb_scrollbar_hit, "scrollbarHit", 4, None) {
         priv_set(scope, global, b"diting#g:scrollbarHit", sh.into());
         cdp_ns_set(scope, global, "scrollbarHit", sh.into());
@@ -670,6 +688,9 @@ pub fn install_bootstrap(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
     }
     if let Some(sc) = make_native_fn(scope, cb_is_scroll_container, "isScrollContainer", 2, None) {
         cdp_ns_set(scope, global, "isScrollContainer", sc.into());
+    }
+    if let Some(em) = make_native_fn(scope, cb_emit_cdp_event, "emitCdpEvent", 1, None) {
+        cdp_ns_set(scope, global, "emitCdpEvent", em.into());
     }
 
     // __def, __hideOwn, __accPrivs, __acc, __accRo, _domDeferred, __ditingReorderProto

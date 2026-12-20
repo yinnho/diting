@@ -20,7 +20,7 @@
 // the same connection pool.
 const MAX_FETCH_CLIENTS: usize = 64;
 
-type FetchClientKey = (Option<tokio::runtime::Id>, String);
+type FetchClientKey = (Option<tokio::runtime::Id>, String, bool);
 
 pub(super) struct BoundedClientCache<V> {
     clients: std::collections::HashMap<FetchClientKey, V>,
@@ -60,8 +60,9 @@ impl<V> BoundedClientCache<V> {
     }
 
     fn retain_not_runtime(&mut self, runtime_id: tokio::runtime::Id) {
-        self.clients.retain(|(rid, _), _| *rid != Some(runtime_id));
-        self.order.retain(|(rid, _)| *rid != Some(runtime_id));
+        self.clients
+            .retain(|(rid, _, _), _| *rid != Some(runtime_id));
+        self.order.retain(|(rid, _, _)| *rid != Some(runtime_id));
         if self.clients.is_empty() {
             self.clients.shrink_to_fit();
             self.order.shrink_to_fit();
@@ -107,8 +108,19 @@ pub(crate) fn clear_runtime_fetch_client_cache(runtime_id: tokio::runtime::Id) {
 /// `current_thread` runtimes never share Hyper H2 connection drivers, capped at
 /// `MAX_FETCH_CLIENTS` entries with FIFO eviction.
 pub fn cached_request_client(proxy_url: Option<&str>) -> Result<diting_net::wire::Client, String> {
+    cached_request_client_with_private(proxy_url, false)
+}
+
+pub fn cached_request_client_with_private(
+    proxy_url: Option<&str>,
+    allow_private_network: bool,
+) -> Result<diting_net::wire::Client, String> {
     let runtime_id = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
-    let key = (runtime_id, proxy_url.unwrap_or("").to_string());
+    let key = (
+        runtime_id,
+        proxy_url.unwrap_or("").to_string(),
+        allow_private_network,
+    );
     let cache = FETCH_CLIENT_CACHE
         .get_or_init(|| std::sync::RwLock::new(BoundedClientCache::new(MAX_FETCH_CLIENTS)));
     if let Ok(read) = cache.read() {
@@ -116,7 +128,7 @@ pub fn cached_request_client(proxy_url: Option<&str>) -> Result<diting_net::wire
             return Ok(client.clone());
         }
     }
-    let client = build_request_client(proxy_url)?;
+    let client = build_request_client(proxy_url, allow_private_network)?;
     if let Ok(mut write) = cache.write() {
         write.insert(key, client.clone());
     }
@@ -133,8 +145,17 @@ pub(crate) async fn select_request_client(
     cached_request_client(proxy_url)
 }
 
+pub(crate) async fn select_request_client_with_private(
+    _url: &str,
+    proxy_url: Option<&str>,
+    allow_private_network: bool,
+) -> Result<diting_net::wire::Client, String> {
+    cached_request_client_with_private(proxy_url, allow_private_network)
+}
+
 pub(super) fn build_request_client(
     proxy_url: Option<&str>,
+    allow_private_network: bool,
 ) -> Result<diting_net::wire::Client, String> {
     // Redirects are followed manually below so each hop can be re-validated
     // against the same SSRF policy as the initial URL (GHSA-8v6v-g4rh-jmcm).
@@ -188,7 +209,7 @@ pub(super) fn build_request_client(
         // rebinding cannot bypass SSRF when no HttpClient is attached.
         builder = builder.dns_resolver(std::sync::Arc::new(
             diting_net::client::ssrf::SsrfGuardResolver::new(std::sync::Arc::new(
-                std::sync::atomic::AtomicBool::new(false),
+                std::sync::atomic::AtomicBool::new(allow_private_network),
             )),
         ));
     }
@@ -203,7 +224,7 @@ mod tests {
 
     #[test]
     fn fetch_client_cache_enforces_cap_with_fifo_eviction() {
-        let k = |s: &str| (None, s.to_string());
+        let k = |s: &str| (None, s.to_string(), false);
         let mut cache = BoundedClientCache::new(3);
         cache.insert(k("p0"), 0usize);
         cache.insert(k("p1"), 1usize);
@@ -243,7 +264,7 @@ mod tests {
 
     #[test]
     fn clear_fetch_client_cache_empties_entries_and_rebuilds_on_demand() {
-        let k = |s: &str| (None, s.to_string());
+        let k = |s: &str| (None, s.to_string(), false);
         let mut cache = BoundedClientCache::new(3);
         cache.insert(k("p0"), 0usize);
         cache.insert(k("p1"), 1usize);

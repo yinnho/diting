@@ -674,6 +674,33 @@ impl HttpClient {
         }
     }
 
+    /// Return the direct (non-proxy, `SsrfGuardResolver`-protected) client.
+    pub async fn direct_request_client(&self) -> Client {
+        self.get_direct_client().await.clone()
+    }
+
+    /// Per-hop SSRF-vetted request client: explicit operator proxies pass
+    /// through as configured, while auto-proxy hops run `pre_vet_auto_proxy_host`
+    /// and downgrade to the direct `SsrfGuardResolver` client on `DeferredDns`
+    /// (or error on `Blocked`) so redirect hops cannot escape SSRF protection.
+    pub async fn request_client_vetted(&self, url: &str) -> Result<Client, NetError> {
+        let Ok(u) = url::Url::parse(url) else {
+            return Ok(self.get_direct_client().await.clone());
+        };
+        if self.proxy_url.is_some() {
+            return Ok(self.get_client_for(&u).await.0.clone());
+        }
+        let (client, via_proxy) = self.get_client_for(&u).await;
+        if !via_proxy {
+            return Ok(client.clone());
+        }
+        match ssrf::pre_vet_auto_proxy_host(&u, self.allow_private_network).await {
+            ssrf::AutoProxyVet::Allowed => Ok(client.clone()),
+            ssrf::AutoProxyVet::Blocked(msg) => Err(NetError::Network(msg)),
+            ssrf::AutoProxyVet::DeferredDns => Ok(self.get_direct_client().await.clone()),
+        }
+    }
+
     /// Currently-flying script-initiated fetch()/XHR hops (per-redirect-hop,
     /// like the counter). Readers compute `age_ms` from `dispatched_at_ms`.
     pub fn scripted_in_flight(&self) -> Vec<InFlightScripted> {
@@ -1003,7 +1030,7 @@ impl HttpClient {
             // route-following Accept-Language below.
             let is_idempotent = matches!(method, Method::GET | Method::HEAD);
             let subresource_initiator = (!is_navigation).then_some(referrer).flatten();
-            let (mut hop_plan, route_client, backup_client, via_proxy) = self
+            let (mut hop_plan, mut route_client, mut backup_client, mut via_proxy) = self
                 .plan_and_clients_for(
                     &current_url,
                     subresource_initiator,
@@ -1018,6 +1045,22 @@ impl HttpClient {
                 let vet =
                     ssrf::pre_vet_auto_proxy_host(&current_url, self.allow_private_network).await;
                 hop_plan = ssrf::apply_auto_proxy_vet_to_plan(hop_plan, vet)?;
+                match hop_plan {
+                    crate::hedge::HopPlan::Single { via_proxy: false } => {
+                        route_client = self.get_direct_client().await;
+                        backup_client = None;
+                        via_proxy = false;
+                    }
+                    crate::hedge::HopPlan::FailoverOnly {
+                        primary_via_proxy: false,
+                    } if via_proxy => {
+                        let prev_proxy = route_client;
+                        route_client = self.get_direct_client().await;
+                        backup_client = Some(prev_proxy);
+                        via_proxy = false;
+                    }
+                    _ => {}
+                }
             }
             let redirect_crossed_site = redirects
                 .iter()

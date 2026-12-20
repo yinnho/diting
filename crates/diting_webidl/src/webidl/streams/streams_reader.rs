@@ -78,7 +78,7 @@ pub(crate) fn settle_pending_read_ok<'s>(
     } else {
         mk_iter_res(scope, val, done)
     };
-    if let Some(first) = entry.get_index(scope, 0) {
+    if let Some(first) = crate::webidl::core::v8_util::own_index(scope, entry, 0) {
         if let Some(res_fn) = as_fn(first) {
             let undef: Local<v8::Value> = v8::undefined(scope).into();
             let _ = res_fn.call(scope, undef, &[item.into()]);
@@ -98,7 +98,7 @@ pub(crate) fn settle_pending_read_err(
     entry: Local<'_, v8::Array>,
     err: Local<'_, v8::Value>,
 ) {
-    if let Some(first) = entry.get_index(scope, 0) {
+    if let Some(first) = crate::webidl::core::v8_util::own_index(scope, entry, 0) {
         if !first.is_function() {
             if let Some(resolver) = as_resolver(first) {
                 if resolver.get_promise(scope).state() == v8::PromiseState::Pending {
@@ -244,10 +244,10 @@ fn rs_read_core<'s>(
     rec.set_index(scope, 10, tv.into());
     if let Some(q) = idx_arr(scope, rec, 1) {
         if q.length() > 0 {
-            let v = call_method(scope, q.into(), "shift", &[])
+            let v = crate::webidl::core::v8_util::arr_shift_own(scope, q)
                 .unwrap_or_else(|| v8::undefined(scope).into());
             if let Some(qs) = idx_arr(scope, rec, 14) {
-                let sz = call_method(scope, qs.into(), "shift", &[])
+                let sz = crate::webidl::core::v8_util::arr_shift_own(scope, qs)
                     .and_then(|x| x.number_value(scope))
                     .unwrap_or(1.0);
                 let cur_tot = idx_f64(scope, rec, 15).unwrap_or(0.0);
@@ -331,9 +331,9 @@ pub(crate) fn rs_try_dequeue_sync<'s>(
     if q.length() == 0 {
         return None;
     }
-    let v = call_method(scope, q.into(), "shift", &[])?;
+    let v = crate::webidl::core::v8_util::arr_shift_own(scope, q)?;
     if let Some(qs) = idx_arr(scope, rec, 14) {
-        let sz = call_method(scope, qs.into(), "shift", &[])
+        let sz = crate::webidl::core::v8_util::arr_shift_own(scope, qs)
             .and_then(|x| x.number_value(scope))
             .unwrap_or(0.0);
         let cur_tot = idx_f64(scope, rec, 15).unwrap_or(0.0);

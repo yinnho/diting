@@ -203,6 +203,12 @@ unsafe extern "C" fn dump_spin_stack(
     isolate: v8::UnsafeRawIsolatePtr,
     data: *mut std::ffi::c_void,
 ) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dump_spin_stack_inner(isolate, data);
+    }));
+}
+
+fn dump_spin_stack_inner(isolate: v8::UnsafeRawIsolatePtr, data: *mut std::ffi::c_void) {
     let requested_ms = if data.is_null() {
         None
     } else {

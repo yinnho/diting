@@ -12,7 +12,7 @@ use diting_ops::diting_op;
 use diting_runtime::state::OpState;
 
 use super::cors::request_origin;
-use super::fetch_gate::{gate_failure, validate_fetch_url};
+use super::fetch_gate::{gate_failure, validate_fetch_url_with_private};
 use super::fetch_intercept::{
     is_internal_diting_header, is_unsafe_port_only_error, pause_initial_hop,
     run_post_walk_intercept, run_sync_walk_with_intercept, InitialInterceptOutcome,
@@ -107,13 +107,19 @@ pub(super) fn gather_fetch_parts(
         .header_ci("__diting_resource_type")
         .and_then(super::fetch_stream::resource_type_sec_fetch_dest);
     let req_wid = headers.header_ci("__diting_worker_wid").map(str::to_string);
-    let intercept_active = {
+    let (intercept_active, allow_private_network) = {
         let gs = state.borrow::<SharedState>().clone();
         let gs = gs.borrow();
-        gs.intercept_enabled && gs.intercept_tx.is_some()
+        (
+            gs.intercept_enabled && gs.intercept_tx.is_some(),
+            gs.http_client
+                .as_ref()
+                .is_some_and(|hc| hc.allow_private_network),
+        )
     };
     let blocked_err = match url::Url::parse(url) {
-        Ok(parsed_url) => match validate_fetch_url(&parsed_url) {
+        Ok(parsed_url) => match validate_fetch_url_with_private(&parsed_url, allow_private_network)
+        {
             Err(e) if !(intercept_active && is_unsafe_port_only_error(&parsed_url, &e)) => {
                 Some((e, gate_failure(&parsed_url)))
             }

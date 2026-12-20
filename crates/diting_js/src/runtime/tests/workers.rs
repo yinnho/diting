@@ -687,7 +687,9 @@ async fn test_post_message_target_origin_gates_delivery() {
                 const w = ifr.contentWindow; \
                 ifr._iframeWin.addEventListener('message', function(e){ \
                     window.__leak = window.__leak || []; \
-                    window.__leak.push(e.data + '@' + e.origin + ':' + (e.source === window)); \
+                    let blocked = false; \
+                    try { void e.source.document; } catch (err) { blocked = err && err.name === 'SecurityError'; } \
+                    window.__leak.push(e.data + '@' + e.origin + ':' + (e.source === ifr._iframeWin.parent && blocked)); \
                 }); \
                 window.__leak = []; \
                 w.postMessage('secret', 'https://trusted.example'); \

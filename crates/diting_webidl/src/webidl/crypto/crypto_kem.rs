@@ -168,7 +168,8 @@ fn kem_bytes<'s>(
 
 webidl_cb!(pub(crate) fn cb_secret_shared_err(scope, args) -> Option<()> {
     let ctx = as_arr(args.data())?;
-    let resolver = ctx.get_index(scope, 0).and_then(as_resolver)?;
+    let resolver =
+        crate::webidl::core::v8_util::own_index(scope, ctx, 0).and_then(as_resolver)?;
     let method = idx_str_lossy(scope, ctx, 1).unwrap_or_default();
     let global = scope.get_current_context().global(scope);
     let e = args.get(0);
@@ -285,7 +286,8 @@ webidl_cb!(pub(crate) fn cb_sc_encapsulate_bits(scope, global, args, mut rv) {
 
 webidl_cb!(pub(crate) fn cb_encap_key_cont(scope, args) -> Option<()> {
     let ctx = as_arr(args.data())?;
-    let resolver = ctx.get_index(scope, 0).and_then(as_resolver)?;
+    let resolver =
+        crate::webidl::core::v8_util::own_index(scope, ctx, 0).and_then(as_resolver)?;
     let ct_ab = ctx
         .get_index(scope, 1)
         .unwrap_or_else(|| v8::undefined(scope).into());

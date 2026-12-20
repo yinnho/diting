@@ -224,17 +224,15 @@ pub(crate) fn classify_ip_address_space(ip: IpAddr) -> AddressSpace {
 pub(crate) struct WsOpenOptions {
     pub(crate) protocols: Vec<String>,
     pub(crate) target_address_space: Option<AddressSpace>,
-    pub(crate) skip_doc_csp: bool,
     pub(crate) stream_mode: bool,
 }
 
 /// Decodes either the legacy JSON string-array form (`["p1","p2"]`) or the
-/// extended JSON object form (`{"protocols":[...],"targetAddressSpace":"local","skipDocCsp":true,"streamMode":true}`).
+/// extended JSON object form (`{"protocols":[...],"targetAddressSpace":"local","streamMode":true}`).
 pub(crate) fn parse_ws_open_options(raw: &str) -> WsOpenOptions {
     let mut out = WsOpenOptions {
         protocols: Vec::new(),
         target_address_space: None,
-        skip_doc_csp: false,
         stream_mode: false,
     };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
@@ -258,9 +256,6 @@ pub(crate) fn parse_ws_open_options(raw: &str) -> WsOpenOptions {
             }
             if let Some(tas) = map.get("targetAddressSpace").and_then(|v| v.as_str()) {
                 out.target_address_space = AddressSpace::parse(tas);
-            }
-            if let Some(skip) = map.get("skipDocCsp").and_then(|v| v.as_bool()) {
-                out.skip_doc_csp = skip;
             }
             if let Some(sm) = map.get("streamMode").and_then(|v| v.as_bool()) {
                 out.stream_mode = sm;
@@ -561,4 +556,17 @@ pub(crate) async fn run_stream_mode_loop<S>(
         }
     })
     .await;
+}
+
+#[cfg(test)]
+mod wave_a5_tests {
+    use super::parse_ws_open_options;
+
+    #[test]
+    fn json_skip_doc_csp_is_ignored() {
+        let opts =
+            parse_ws_open_options(r#"{"protocols":["chat"],"skipDocCsp":true,"streamMode":true}"#);
+        assert_eq!(opts.protocols, vec!["chat".to_string()]);
+        assert!(opts.stream_mode);
+    }
 }

@@ -19,7 +19,14 @@ pub(crate) fn gate_failure(url: &url::Url) -> diting_net::NetFailure {
 /// auto-follows redirects, so validating the resolved specifier covers
 /// every hop a fetch can actually take.
 pub fn validate_fetch_url(url: &url::Url) -> Result<(), String> {
-    let policy = check_fetch_url(url);
+    validate_fetch_url_with_private(url, false)
+}
+
+pub fn validate_fetch_url_with_private(
+    url: &url::Url,
+    allow_private_network: bool,
+) -> Result<(), String> {
+    let policy = check_fetch_url(url, allow_private_network);
     // A browser refuses a restricted port whoever the host is, so this does
     // not answer to the private-network switch. Where the URL is also
     // refused for another reason, that reason's words stay: they carry the
@@ -35,7 +42,7 @@ fn is_web(url: &url::Url) -> bool {
     matches!(url.scheme(), "http" | "https")
 }
 
-fn check_fetch_url(url: &url::Url) -> Result<(), String> {
+fn check_fetch_url(url: &url::Url, allow_private_network: bool) -> Result<(), String> {
     let scheme = url.scheme();
     // file:// is rejected up front for page-reachable fetch/XHR, matching the
     // deny-by-default navigation posture (upstream obscura #708: the old gate
@@ -52,7 +59,7 @@ fn check_fetch_url(url: &url::Url) -> Result<(), String> {
         return Err("net::ERR_FAILED".to_string());
     }
 
-    if diting_net::env_allows_private_network() {
+    if allow_private_network || diting_net::env_allows_private_network() {
         return Ok(());
     }
 

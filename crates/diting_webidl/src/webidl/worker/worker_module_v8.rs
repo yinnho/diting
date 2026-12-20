@@ -1095,19 +1095,10 @@ fn populate_worker_context(
     main_ctx: Local<'_, v8::Context>,
     wself_raw: Local<'_, v8::Object>,
 ) -> Option<(v8::Global<v8::Context>, v8::Global<v8::Object>)> {
-    let global_tmpl = v8::ObjectTemplate::new(scope);
-    let mq = main_ctx
-        .get_microtask_queue()
-        .map(|q| (q as *const v8::MicrotaskQueue).cast_mut());
-    let ctx_opts = v8::ContextOptions {
-        global_template: Some(global_tmpl),
-        microtask_queue: mq,
-        ..Default::default()
-    };
-    let wctx = v8::Context::new(scope, ctx_opts);
-    diting_runtime::vm::inherit_realm_slots(main_ctx, wctx);
-    let tok = main_ctx.get_security_token(scope);
-    wctx.set_security_token(tok);
+    // Use the bare ECMAScript-only snapshot context so module workers never
+    // inherit main-window DOM globals and still route `eval`/`Function` through
+    // the CSP / Trusted Types codegen gate.
+    let wctx = crate::webidl::core::v8_util::new_bare_child_context(scope, main_ctx);
     let proto_opt = wself_raw.get_prototype(scope);
     let keys_args = v8::GetPropertyNamesArgsBuilder::new()
         .mode(v8::KeyCollectionMode::OwnOnly)
@@ -1138,12 +1129,22 @@ fn populate_worker_context(
         }
     }
 
+    let main_global = main_ctx.global(scope);
+    let ops_val = crate::webidl::core::v8_util::ops_obj(scope, main_global);
     let wctx_g = v8::Global::new(scope, wctx);
     let wglobal_g = {
         v8::scope!(let hs, scope);
         let wctx_l = Local::new(hs, &wctx_g);
         let wscope = &mut v8::ContextScope::new(hs, wctx_l);
         let wg = wctx_l.global(wscope);
+        if let Some(ops_v) = ops_val {
+            crate::webidl::core::v8_util::priv_set(
+                wscope,
+                wg,
+                crate::webidl::core::v8_util::PRIV_OPS,
+                ops_v.into(),
+            );
+        }
         if let Some(proto) = proto_opt {
             let _ = wg.set_prototype(wscope, proto);
         }

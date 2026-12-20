@@ -1088,7 +1088,9 @@ fn ex_settle(s: &mut Scope<'_, '_>, g: Obj<'_>, ex: Arr<'_>, resolve: bool, val:
             tc.reset();
         }
     }
-    if let Some(res) = ex.get_index(s, EX_RESOLVER).and_then(as_resolver) {
+    if let Some(res) =
+        crate::webidl::core::v8_util::own_index(s, ex, EX_RESOLVER).and_then(as_resolver)
+    {
         let _ = if resolve {
             res.resolve(s, val)
         } else {

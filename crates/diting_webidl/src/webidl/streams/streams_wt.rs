@@ -367,7 +367,8 @@ fn ws_advance_queue_if_needed(scope: &mut v8::PinScope<'_, '_>, ws_rec: Local<'_
     if wq.length() == 0 {
         return;
     }
-    let Some(entry) = call_method(scope, wq.into(), "shift", &[]).and_then(as_arr) else {
+    let Some(entry) = crate::webidl::core::v8_util::arr_shift_own(scope, wq).and_then(as_arr)
+    else {
         return;
     };
     let is_close = idx_bool(scope, entry, 0);

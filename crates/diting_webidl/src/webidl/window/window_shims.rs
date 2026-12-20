@@ -94,7 +94,6 @@ const CSS_UNIT_FACTORIES: [&str; 64] = [
 webidl_cb!(fn cb_css_supports(scope, global, args, mut rv) -> Option<()> {
     let res = {
         v8::tc_scope!(let tc, scope);
-        let ok = istr(tc, b"_OPS");
         let fk = istr(tc, b"op_css_supports");
         let a = args.get(0);
         let b = args.get(1);
@@ -110,9 +109,7 @@ webidl_cb!(fn cb_css_supports(scope, global, args, mut rv) -> Option<()> {
                 .unwrap_or_default()
         };
         let qs = v8::String::new(tc, &query)?;
-        let val = global
-            .get(tc, ok.into())
-            .and_then(as_obj)
+        let val = crate::webidl::core::v8_util::ops_obj(tc, global)
             .and_then(|ops| {
                 let f = as_fn(ops.get(tc, fk.into())?)?;
                 f.call(tc, ops.into(), &[qs.into()])
@@ -561,8 +558,7 @@ fn loc_go_raw(
     let vk = istr(scope, b"__virtualUrl");
     let rs = v8::String::new(scope, &r).unwrap();
     global.set(scope, vk.into(), rs.into());
-    let ok = istr(scope, b"_OPS");
-    let ops = global.get(scope, ok.into()).and_then(as_obj);
+    let ops = crate::webidl::core::v8_util::ops_obj(scope, global);
     if !from_click {
         if let Some(ops) = ops {
             v8::tc_scope!(let tc, scope);
@@ -840,11 +836,10 @@ fn call_dialog<'s>(
             .map(|s| s.to_rust_string_lossy(scope))
             .unwrap_or_default()
     };
-    let ok = istr(scope, b"_OPS");
     let fk = istr(scope, b"op_dialog");
     v8::tc_scope!(let tc, scope);
     let parsed = (|| {
-        let ops = as_obj(global.get(tc, ok.into())?)?;
+        let ops = crate::webidl::core::v8_util::ops_obj(tc, global)?;
         let f = as_fn(ops.get(tc, fk.into())?)?;
         let ks = v8::String::new(tc, kind).unwrap();
         let ms = v8::String::new(tc, &arg_str).unwrap();
@@ -943,9 +938,8 @@ webidl_cb!(fn cb_win_open(scope, global, args, mut rv) {
     };
     {
         v8::tc_scope!(let tc, scope);
-        let ok = istr(tc, b"_OPS");
         let ck = istr(tc, b"op_console_msg");
-        if let Some(ops) = global.get(tc, ok.into()).and_then(as_obj) {
+        if let Some(ops) = crate::webidl::core::v8_util::ops_obj(tc, global) {
             if let Some(cf) = ops.get(tc, ck.into()).and_then(as_fn) {
                 let payload = v8::Object::new(tc);
                 let params = v8::Object::new(tc);

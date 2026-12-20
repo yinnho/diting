@@ -550,10 +550,7 @@ pub(crate) fn ops_obj<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let k = istr(scope, b"_OPS");
-    global
-        .get(scope, k.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    crate::webidl::core::v8_util::ops_obj(scope, global)
 }
 
 #[inline]

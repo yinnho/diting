@@ -526,7 +526,7 @@ impl JsRuntime {
         }
 
         let t_ops = std::time::Instant::now();
-        let op_state = runtime.install_ops_under(our_decls(), &["_OPS"]);
+        let op_state = runtime.install_ops_private(our_decls());
         {
             let mut ost = op_state.borrow_mut();
             ost.put(state_clone);
@@ -836,6 +836,26 @@ impl JsRuntime {
     pub(crate) fn cs_cache_has_elem_nid(&mut self, nid: u32) -> bool {
         self.runtime
             .with_scope(|scope| diting_webidl::webidl::cs_cache_has_elem_nid(scope, nid))
+    }
+
+    /// Test-only helper: alias the non-scriptable `v8::Private` `diting#g:ops`
+    /// namespace onto `globalThis._OPS` for unit tests that explicitly probe
+    /// or mock internal ops from JS.
+    #[cfg(test)]
+    pub(crate) fn expose_ops_for_test(&mut self) {
+        self.runtime.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            if let Some(ops) = diting_webidl::ops_obj(scope, g) {
+                if let Some(k) = v8::String::new(scope, "_OPS") {
+                    let _ = g.define_own_property(
+                        scope,
+                        k.into(),
+                        ops.into(),
+                        v8::PropertyAttribute::DONT_ENUM,
+                    );
+                }
+            }
+        });
     }
 
     /// Attach the native V8 Inspector to this realm's isolate and return the

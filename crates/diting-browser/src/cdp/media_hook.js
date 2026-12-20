@@ -430,6 +430,7 @@ if (typeof console === 'object' && console && !globalThis.__diting_console_wrapp
     }
     return { type: t, description: String(a) };
   };
+  var _origDebug = typeof console.debug === 'function' ? console.debug : null;
   for (var _ci = 0; _ci < _cMethods.length; _ci++) {
     (function(m) {
       var orig = console[m];
@@ -440,8 +441,10 @@ if (typeof console === 'object' && console && !globalThis.__diting_console_wrapp
           var arr = [];
           for (var j = 0; j < arguments.length; j++) arr.push(_toRemoteArg(arguments[j]));
           try {
-            if (globalThis._OPS && typeof globalThis._OPS.op_console_msg === 'function') {
-              globalThis._OPS.op_console_msg('debug', '\x00__diting_cargs__:' + JSON.stringify(arr));
+            if (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.emitCdpEvent === 'function') {
+              globalThis.__diting_cdp.emitCdpEvent('\x00__diting_cargs__:' + JSON.stringify(arr));
+            } else if (_origDebug) {
+              _origDebug.call(console, '\x00__diting_cargs__:' + JSON.stringify(arr));
             }
           } catch (e) {}
           var prev = globalThis.__diting_cdp_cargs;

@@ -378,7 +378,11 @@ fn expand(func: ItemFn) -> syn::Result<proc_macro2::TokenStream> {
                 extern "C" fn v8_fn_ptr(
                     info: *const ::v8::FunctionCallbackInfo,
                 ) {
-                    Self::slow_function_impl(info);
+                    ::diting_runtime::op_reg::guard_op_ffi(
+                        info,
+                        #name_str,
+                        Self::slow_function_impl,
+                    );
                 }
                 #[allow(clippy::too_many_arguments)]
                 fn call(#(#call_inputs,)*) #ret_ty {

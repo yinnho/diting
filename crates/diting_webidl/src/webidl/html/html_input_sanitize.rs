@@ -609,7 +609,7 @@ pub(crate) fn normalize_datetime_local_frac(s: &str) -> String {
     let Some((date_part, time_part)) = s.split_once('T') else {
         return s.to_string();
     };
-    if time_part.len() <= 5 {
+    if time_part.len() <= 5 || !time_part.is_char_boundary(5) {
         return s.to_string();
     }
     let hhmm = &time_part[..5];

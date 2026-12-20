@@ -120,6 +120,9 @@ pub(crate) fn get_prop<'s>(
     obj: Local<'_, v8::Object>,
     name: &str,
 ) -> Option<Local<'s, v8::Value>> {
+    if name == "_OPS" {
+        return crate::webidl::core::v8_util::ops_obj(scope, obj).map(Into::into);
+    }
     let k = v8_str(scope, name);
     obj.get(scope, k.into())
 }
@@ -164,7 +167,9 @@ fn promise_resolve<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     val: Local<'_, v8::Value>,
 ) -> Local<'s, v8::Value> {
-    let resolver = v8::PromiseResolver::new(scope).unwrap();
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return v8::undefined(scope).into();
+    };
     let _ = resolver.resolve(scope, val);
     resolver.get_promise(scope).into()
 }
@@ -173,7 +178,9 @@ fn promise_resolve<'s>(
 fn promise_reject_illegal<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Value> {
     let msg = v8_str(scope, "Illegal invocation");
     let err = v8::Exception::type_error(scope, msg);
-    let resolver = v8::PromiseResolver::new(scope).unwrap();
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return v8::undefined(scope).into();
+    };
     let _ = resolver.reject(scope, err);
     resolver.get_promise(scope).into()
 }

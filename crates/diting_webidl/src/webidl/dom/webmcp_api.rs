@@ -504,7 +504,7 @@ fn frame_el_of<'s>(s: &mut Scope<'s, '_>, doc: Obj<'_>) -> Option<Obj<'s>> {
     v8::tc_scope!(let tc, s);
     let res = prop_obj(tc, doc, "_iframeEl").or_else(|| {
         let w = prop_obj(tc, doc, "defaultView")?;
-        prop_obj(tc, w, "_frameEl").or_else(|| prop_obj(tc, w, "frameElement"))
+        crate::webidl::iframe::iframe_nav::frame_el_of_win(tc, w)
     });
     if tc.has_caught() {
         tc.reset();
