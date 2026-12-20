@@ -44,11 +44,27 @@ pub static SESSIONS: std::sync::LazyLock<tokio::sync::Mutex<SessionManager>> =
 /// How often a pending reply re-checks its session thread's zombie verdict.
 const ZOMBIE_POLL: Duration = Duration::from_millis(250);
 
+/// Extra grace window before failing an *innocent* sibling session sharing a
+/// worker thread with another realm that just tripped `ZOMBIE_VERDICT_AFTER`.
+/// Lets transient slow ops on the culprit finish without dropping innocent tabs.
+const SIBLING_ZOMBIE_GRACE: Duration = if cfg!(test) {
+    Duration::from_millis(400)
+} else {
+    Duration::from_secs(5)
+};
+
 fn zombie_error(session_id: &str) -> SessionError {
     SessionError::ThreadDied(format!(
         "session {session_id} is a zombie: page JS is spinning in an optimized loop that \
          ignored the watchdog's terminate (rusty_v8 #2088 shape); the session was dropped — \
          create a new one"
+    ))
+}
+
+fn sibling_wedged_error(session_id: &str) -> SessionError {
+    SessionError::ThreadDied(format!(
+        "session {session_id} is blocked because a sibling session on its shared worker thread \
+         is wedged; retry to revive on a healthy worker"
     ))
 }
 
@@ -98,7 +114,7 @@ pub(crate) async fn close_session_and_wait(session_id: &str) -> bool {
         };
         if no_active_sessions {
             diting::flush_idle_global_caches();
-            crate::store::shrink_memory();
+            let _ = tokio::task::spawn_blocking(crate::store::shrink_memory).await;
             crate::release_mem::release_to_os();
         }
     }
@@ -106,36 +122,58 @@ pub(crate) async fn close_session_and_wait(session_id: &str) -> bool {
 }
 
 /// Await a session's reply, giving up once the engine declares its thread a
-/// zombie (the watchdog's terminate never landed, see
-/// `diting::diting_js::runtime::is_zombie_thread`). Without this a page that
-/// swallows the terminate parks the request — and, for callers holding the
-/// manager lock, every session's requests — until the process is killed.
-pub(super) async fn await_reply<R>(
+/// zombie. When `nav_frame` supplies a non-zero `realm_id`, zombie verdicts
+/// attributed to a *different* sibling realm on the same shared worker grant a
+/// bounded [`SIBLING_ZOMBIE_GRACE`] window before failing with a distinct
+/// sibling-blocked error so innocent sessions are not falsely blamed or
+/// immediately killed on transient culprit spikes.
+pub(super) async fn await_reply_for_realm<R>(
     session_id: &str,
     thread: std::thread::ThreadId,
+    nav_frame: Option<&NavFrameShared>,
     rx: &mut oneshot::Receiver<R>,
 ) -> Result<R, SessionError> {
+    let mut sibling_wedged_since: Option<Instant> = None;
     loop {
         tokio::select! {
             r = &mut *rx => {
                 return r.map_err(|_| SessionError::ThreadDied("session thread died".to_string()));
             }
             _ = tokio::time::sleep(ZOMBIE_POLL) => {
-                if diting::diting_js::runtime::is_zombie_thread(thread) {
+                let realm_id = nav_frame.map(NavFrameShared::realm_id).unwrap_or(0);
+                if diting::diting_js::runtime::is_zombie_realm(thread, realm_id) {
                     return Err(zombie_error(session_id));
+                }
+                if diting::diting_js::runtime::is_zombie_thread(thread) {
+                    let since = *sibling_wedged_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= SIBLING_ZOMBIE_GRACE {
+                        return Err(sibling_wedged_error(session_id));
+                    }
+                } else {
+                    sibling_wedged_since = None;
                 }
             }
         }
     }
 }
 
-/// Drop a zombie session from the map after a reply gave up on it. The
-/// queued Close (and the dropped channel) make the thread exit should the
-/// spin ever end; until then it is unreachable either way.
-async fn evict_zombie(session_id: &str, err: &SessionError) {
+#[cfg(test)]
+pub(super) async fn await_reply<R>(
+    session_id: &str,
+    thread: std::thread::ThreadId,
+    rx: &mut oneshot::Receiver<R>,
+) -> Result<R, SessionError> {
+    await_reply_for_realm(session_id, thread, None, rx).await
+}
+
+/// Drop a zombie session from the map after a reply gave up on it. Culprit
+/// realms are always dropped; persistent innocent siblings stuck behind a
+/// permanently wedged sibling also drop their dead handle (keeping their
+/// snapshot so the next command revives on a fresh healthy worker).
+pub(super) async fn evict_zombie(session_id: &str, err: &SessionError) {
     if matches!(err, SessionError::ThreadDied(_)) {
         let mut mgr = SESSIONS.lock().await;
-        mgr.evict_if_zombie(session_id);
+        mgr.evict_after_thread_died(session_id);
     }
 }
 
@@ -274,7 +312,7 @@ where
     E: Into<SessionError> + Send + 'static,
     F: FnOnce(oneshot::Sender<Result<T, E>>) -> SessionCommand,
 {
-    let (cmd_tx, thread) = {
+    let (cmd_tx, thread, nav_frame) = {
         let mut mgr = SESSIONS.lock().await;
         mgr.prepare_send(session_id, true)?
     };
@@ -292,13 +330,14 @@ where
             pause_eval::notify_enqueued();
         }
     }
-    let reply = match await_reply(session_id, thread, &mut reply_rx).await {
-        Ok(r) => r,
-        Err(e) => {
-            evict_zombie(session_id, &e).await;
-            return Err(e);
-        }
-    };
+    let reply =
+        match await_reply_for_realm(session_id, thread, Some(&nav_frame), &mut reply_rx).await {
+            Ok(r) => r,
+            Err(e) => {
+                evict_zombie(session_id, &e).await;
+                return Err(e);
+            }
+        };
     let result: Result<T, SessionError> = reply.map_err(Into::into);
     if result.is_ok() && should_persist {
         persist::persist_after_success_unlocked(session_id).await;
@@ -357,7 +396,7 @@ where
     E: Into<SessionError> + Send + 'static,
     F: FnOnce(oneshot::Sender<Result<T, E>>) -> SessionCommand,
 {
-    let (cmd_tx, thread) = {
+    let (cmd_tx, thread, nav_frame) = {
         let mut mgr = SESSIONS.lock().await;
         mgr.prepare_send(session_id, false)?
     };
@@ -374,13 +413,14 @@ where
             pause_eval::notify_enqueued();
         }
     }
-    let reply = match await_reply(session_id, thread, &mut reply_rx).await {
-        Ok(r) => r,
-        Err(e) => {
-            evict_zombie(session_id, &e).await;
-            return Err(e);
-        }
-    };
+    let reply =
+        match await_reply_for_realm(session_id, thread, Some(&nav_frame), &mut reply_rx).await {
+            Ok(r) => r,
+            Err(e) => {
+                evict_zombie(session_id, &e).await;
+                return Err(e);
+            }
+        };
     let result: Result<T, SessionError> = reply.map_err(Into::into);
     // A read-only probe never refreshes login state either — the snapshot
     // already reflects the last working command.
@@ -430,7 +470,18 @@ impl SessionManager {
                 break (n, id);
             }
         };
-        self.snapshots.bump_counter_watermark(n.saturating_add(1));
+        let next_watermark = n.saturating_add(1);
+        if let SnapshotStore::Global = self.snapshots {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    crate::store::bump_session_counter_watermark(next_watermark);
+                });
+            } else {
+                self.snapshots.bump_counter_watermark(next_watermark);
+            }
+        } else {
+            self.snapshots.bump_counter_watermark(next_watermark);
+        }
         id
     }
 
@@ -602,7 +653,8 @@ impl SessionManager {
             nav_shared: std::sync::Arc::clone(&nav_shared),
             cmd_rx,
         };
-        let thread = pool::spawn_session(launch, false);
+        let dedicated = pool::is_session_quarantined(session_id);
+        let thread = pool::spawn_session(launch, dedicated);
 
         self.sessions.insert(
             session_id.to_string(),
@@ -759,13 +811,20 @@ impl SessionManager {
     /// overnight must not immortalize a session it never drives
     /// (hosted-incident 10-14, P0). A dormant shell answers probes with
     /// [`SessionError::Dormant`] and promotes on working commands only.
-    fn prepare_send(
+    pub(super) fn prepare_send(
         &mut self,
         session_id: &str,
         renew: bool,
-    ) -> Result<(mpsc::UnboundedSender<SessionCommand>, std::thread::ThreadId), SessionError> {
-        // A zombie (its isolate swallowed the watchdog's terminate) never
-        // reads its channel again: refuse and drop it instead of queueing.
+    ) -> Result<
+        (
+            mpsc::UnboundedSender<SessionCommand>,
+            std::thread::ThreadId,
+            std::sync::Arc<NavFrameShared>,
+        ),
+        SessionError,
+    > {
+        // A culprit zombie (its isolate swallowed the watchdog's terminate)
+        // never reads its channel again: refuse and drop it instead of queueing.
         if self.evict_if_zombie(session_id) {
             return Err(zombie_error(session_id));
         }
@@ -808,7 +867,11 @@ impl SessionManager {
                 if renew {
                     session.last_active = Instant::now();
                 }
-                return Ok((session.cmd_tx.clone(), session.thread));
+                return Ok((
+                    session.cmd_tx.clone(),
+                    session.thread,
+                    std::sync::Arc::clone(&session.nav_frame),
+                ));
             } else {
                 // Idle-expired on access — same policy as send(): a persistent
                 // session falls through to revival, anything else is Expired.
@@ -824,7 +887,11 @@ impl SessionManager {
         }
         if self.revive_session(session_id) {
             if let Some(session) = self.sessions.get(session_id) {
-                return Ok((session.cmd_tx.clone(), session.thread));
+                return Ok((
+                    session.cmd_tx.clone(),
+                    session.thread,
+                    std::sync::Arc::clone(&session.nav_frame),
+                ));
             }
         }
         Err(SessionError::NotFound(format!(
@@ -893,9 +960,10 @@ impl SessionManager {
         make_cmd: impl FnOnce(oneshot::Sender<Result<T, E>>) -> SessionCommand,
     ) -> Option<Result<T, E>> {
         let session = self.sessions.get(session_id)?;
+        let nav_frame = std::sync::Arc::clone(&session.nav_frame);
         let (reply_tx, mut reply_rx) = oneshot::channel();
         session.cmd_tx.send(make_cmd(reply_tx)).ok()?;
-        await_reply(session_id, session.thread, &mut reply_rx)
+        await_reply_for_realm(session_id, session.thread, Some(&nav_frame), &mut reply_rx)
             .await
             .ok()
     }
@@ -915,6 +983,7 @@ impl SessionManager {
             .get(session_id)
             .ok_or_else(|| SessionError::NotFound(format!("session not found: {}", session_id)))?;
         let thread = session.thread;
+        let nav_frame = std::sync::Arc::clone(&session.nav_frame);
         let (reply_tx, mut reply_rx) = oneshot::channel();
         let cmd = make_cmd(reply_tx);
         let should_persist = cmd.should_persist_after_success();
@@ -923,10 +992,12 @@ impl SessionManager {
             .send(cmd)
             .map_err(|_| SessionError::ThreadDied("session thread died".to_string()))?;
 
-        let reply = match await_reply(session_id, thread, &mut reply_rx).await {
+        let reply = match await_reply_for_realm(session_id, thread, Some(&nav_frame), &mut reply_rx)
+            .await
+        {
             Ok(r) => r,
             Err(e) => {
-                self.evict_if_zombie(session_id);
+                self.evict_after_thread_died(session_id);
                 return Err(e);
             }
         };
@@ -945,31 +1016,57 @@ impl SessionManager {
         self.close_inner(session_id, true);
     }
 
-    /// Drop `session_id` if the engine has declared its thread a zombie.
-    /// Keeps the persistent snapshot: the login state is fine, only this
-    /// page's isolate is lost, so the next working command revives a fresh
-    /// thread under the same id. Returns whether it was evicted.
+    /// Drop `session_id` if the engine has declared THIS session's realm a
+    /// zombie culprit (or its standalone isolate is a zombie). Innocent
+    /// sibling sessions sharing a worker thread with a wedged culprit are NOT
+    /// summarily dropped here. Keeps the persistent snapshot so the next
+    /// working command revives cleanly on a fresh worker.
     pub(super) fn evict_if_zombie(&mut self, session_id: &str) -> bool {
-        let zombie = self
-            .sessions
-            .get(session_id)
-            .is_some_and(|s| diting::diting_js::runtime::is_zombie_thread(s.thread));
+        let zombie = self.sessions.get(session_id).is_some_and(|s| {
+            diting::diting_js::runtime::is_zombie_realm(s.thread, s.nav_frame.realm_id())
+        });
         if zombie {
-            tracing::warn!("session {session_id}: zombie thread (terminate swallowed) — dropped");
+            tracing::warn!("session {session_id}: zombie realm (terminate swallowed) — dropped");
             self.close_inner(session_id, false);
         }
         zombie
     }
 
-    fn close_inner_with_wait(
+    /// Post-`ThreadDied` cleanup after `await_reply_for_realm` gave up: drops
+    /// culprit realms immediately, and for persistent innocent siblings stuck
+    /// behind a wedged sibling past [`SIBLING_ZOMBIE_GRACE`] drops their stale
+    /// handle (preserving the snapshot) so the next request auto-revives on a
+    /// healthy worker.
+    fn evict_after_thread_died(&mut self, session_id: &str) -> bool {
+        if self.evict_if_zombie(session_id) {
+            return true;
+        }
+        let persistent_collateral = self.sessions.get(session_id).is_some_and(|s| {
+            s.persistent && diting::diting_js::runtime::is_zombie_thread(s.thread)
+        });
+        if persistent_collateral {
+            tracing::warn!(
+                "session {session_id}: sibling wedged shared worker past grace — detaching persistent handle for clean revive"
+            );
+            self.close_inner(session_id, false);
+            return true;
+        }
+        false
+    }
+
+    fn close_inner_with_wait_inner(
         &mut self,
         session_id: &str,
         drop_snapshot: bool,
+        delete_snapshot_inline: bool,
     ) -> Option<oneshot::Receiver<()>> {
         pause_eval::terminate_execution(session_id);
         pause_eval::clear_pause_handle(session_id);
         pause_eval::clear_isolate_handle(session_id);
         pause_eval::clear_session_worker_handles(session_id);
+        if drop_snapshot {
+            pool::clear_session_quarantine(session_id);
+        }
         self.dormant.remove(session_id);
         let wait = if let Some(session) = self.sessions.remove(session_id) {
             if drop_snapshot {
@@ -984,10 +1081,18 @@ impl SessionManager {
         } else {
             None
         };
-        if drop_snapshot {
+        if drop_snapshot && delete_snapshot_inline {
             self.snapshots.delete(session_id);
         }
         wait
+    }
+
+    fn close_inner_with_wait(
+        &mut self,
+        session_id: &str,
+        drop_snapshot: bool,
+    ) -> Option<oneshot::Receiver<()>> {
+        self.close_inner_with_wait_inner(session_id, drop_snapshot, true)
     }
 
     pub(super) fn close_inner(&mut self, session_id: &str, drop_snapshot: bool) {
@@ -1002,6 +1107,7 @@ impl SessionManager {
         pause_eval::clear_pause_handle(session_id);
         pause_eval::clear_isolate_handle(session_id);
         pause_eval::clear_session_worker_handles(session_id);
+        pool::clear_session_quarantine(session_id);
         if let Some(session) = self.sessions.remove(session_id) {
             session.drop_snapshot_on_close.store(true, Ordering::SeqCst);
             self.snapshots.delete(session_id);
@@ -1035,11 +1141,14 @@ impl SessionManager {
         self.begin_close(session_id).finish().await
     }
 
-    /// Reap expired/dead sessions, returning `(became_idle, close_waits)` where
-    /// `became_idle` is true when active sessions transitioned from non-empty
-    /// to zero and `close_waits` are the `Close` acknowledgment channels of the
-    /// evicted workers.
-    fn evict_expired_with_waits(&mut self) -> (bool, Vec<oneshot::Receiver<()>>) {
+    /// Reap expired/dead sessions, returning `(became_idle, close_waits,
+    /// snapshots_to_delete)`. When `run_sqlite_inline` is `false` (used by
+    /// `evict_expired_global`), snapshot deletes and `snapshots.purge` are
+    /// deferred to a `spawn_blocking` task outside the `SESSIONS` mutex.
+    fn evict_expired_with_waits_inner(
+        &mut self,
+        run_sqlite_inline: bool,
+    ) -> (bool, Vec<oneshot::Receiver<()>>, Vec<String>) {
         let had_live = !self.sessions.is_empty();
         let expired: Vec<(String, bool)> = self
             .sessions
@@ -1048,9 +1157,14 @@ impl SessionManager {
             .map(|(id, s)| (id.clone(), s.persistent))
             .collect();
         let mut waits = Vec::with_capacity(expired.len());
+        let mut to_delete = Vec::new();
         for (id, persistent) in expired {
-            if let Some(rx) = self.close_inner_with_wait(&id, !persistent) {
+            let drop_snap = !persistent;
+            if let Some(rx) = self.close_inner_with_wait_inner(&id, drop_snap, run_sqlite_inline) {
                 waits.push(rx);
+            }
+            if drop_snap && !run_sqlite_inline {
+                to_delete.push(id);
             }
         }
         // Dormant shells idle out with the same policy as live ones — a
@@ -1063,10 +1177,21 @@ impl SessionManager {
             .map(|(id, d)| (id.clone(), d.persistent))
             .collect();
         for (id, persistent) in expired_dormant {
-            self.close_inner(&id, !persistent);
+            let drop_snap = !persistent;
+            let _ = self.close_inner_with_wait_inner(&id, drop_snap, run_sqlite_inline);
+            if drop_snap && !run_sqlite_inline {
+                to_delete.push(id);
+            }
         }
-        self.snapshots.purge(SNAPSHOT_MAX_AGE_SECS);
-        (had_live && self.sessions.is_empty(), waits)
+        if run_sqlite_inline {
+            self.snapshots.purge(SNAPSHOT_MAX_AGE_SECS);
+        }
+        (had_live && self.sessions.is_empty(), waits, to_delete)
+    }
+
+    fn evict_expired_with_waits(&mut self) -> (bool, Vec<oneshot::Receiver<()>>) {
+        let (became_idle, waits, _) = self.evict_expired_with_waits_inner(true);
+        (became_idle, waits)
     }
 
     /// Evict expired sessions. Persistent sessions keep their snapshot: the
@@ -1090,10 +1215,19 @@ impl SessionManager {
     /// evicted workers to finish tearing down their isolates before flushing
     /// idle global caches and releasing pages to the OS.
     pub async fn evict_expired_global() {
-        let (became_idle, waits) = {
+        let (became_idle, waits, to_delete, snapshots) = {
             let mut mgr = SESSIONS.lock().await;
-            mgr.evict_expired_with_waits()
+            let snapshots = mgr.snapshots.clone();
+            let (became_idle, waits, to_delete) = mgr.evict_expired_with_waits_inner(false);
+            (became_idle, waits, to_delete, snapshots)
         };
+        let _ = tokio::task::spawn_blocking(move || {
+            for id in &to_delete {
+                snapshots.delete(id);
+            }
+            snapshots.purge(SNAPSHOT_MAX_AGE_SECS);
+        })
+        .await;
         if !became_idle {
             return;
         }
@@ -1107,7 +1241,7 @@ impl SessionManager {
         };
         if still_empty {
             diting::flush_idle_global_caches();
-            crate::store::shrink_memory();
+            let _ = tokio::task::spawn_blocking(crate::store::shrink_memory).await;
             crate::release_mem::release_to_os();
         }
     }

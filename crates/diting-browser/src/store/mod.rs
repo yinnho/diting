@@ -27,6 +27,34 @@ pub const REST_OWNER: &str = "rest";
 const DEFAULT_PAGE_TTL_HOURS: i64 = 24 * 30;
 const DEFAULT_SEARCH_TTL_HOURS: i64 = 24 * 7;
 const PURGE_INTERVAL_SECS: i64 = 600;
+const DEFAULT_MAX_CACHED_PAGES: usize = 2_000;
+const DEFAULT_MAX_CACHED_PAGE_BYTES: i64 = 64 * 1024 * 1024;
+const DEFAULT_MAX_CACHED_SEARCHES: usize = 1_000;
+
+fn max_cached_pages() -> usize {
+    std::env::var("DITING_STORE_MAX_PAGES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_CACHED_PAGES)
+}
+
+fn max_cached_page_bytes() -> i64 {
+    std::env::var("DITING_STORE_MAX_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|&mb| mb > 0)
+        .map(|mb| mb.saturating_mul(1024 * 1024))
+        .unwrap_or(DEFAULT_MAX_CACHED_PAGE_BYTES)
+}
+
+fn max_cached_searches() -> usize {
+    std::env::var("DITING_STORE_MAX_SEARCHES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_CACHED_SEARCHES)
+}
 
 static STORE: OnceLock<Mutex<Option<Store>>> = OnceLock::new();
 static LAST_PURGE: AtomicI64 = AtomicI64::new(0);
@@ -261,6 +289,7 @@ impl Store {
                 }
             }
             let conn = Connection::open(path).map_err(|e| e.to_string())?;
+            let _ = conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;");
             let _: String = conn
                 .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
                 .map_err(|e| e.to_string())?;
@@ -402,6 +431,9 @@ impl Store {
             )
             .unwrap_or_default();
         let changed = (!prev.0.is_empty()).then(|| prev.0 != hash);
+        // Combine page UPSERT + contentless FTS5 delete/insert into ONE
+        // transaction to avoid 3x WAL amplification and keep pages/FTS atomic.
+        let started_tx = self.conn.execute_batch("BEGIN IMMEDIATE").is_ok();
         let res = self.conn.query_row(
             "INSERT INTO pages (owner, url, norm_url, title, content, tier, truncated,
                                 content_hash, prev_hash, prev_fetched_at, fetched_at, expires_at)
@@ -431,16 +463,29 @@ impl Store {
         );
         match res {
             Ok(id) => {
-                let _ = self
+                let fts_ok = self
                     .conn
-                    .execute("DELETE FROM pages_fts WHERE rowid = ?1", params![id]);
-                let _ = self.conn.execute(
-                    "INSERT INTO pages_fts (rowid, title, content, url) VALUES (?1, ?2, ?3, ?4)",
-                    params![id, split_cjk(title), split_cjk(stored_content), norm],
-                );
+                    .execute("DELETE FROM pages_fts WHERE rowid = ?1", params![id])
+                    .and_then(|_| {
+                        self.conn.execute(
+                            "INSERT INTO pages_fts (rowid, title, content, url) VALUES (?1, ?2, ?3, ?4)",
+                            params![id, split_cjk(title), split_cjk(stored_content), norm],
+                        )
+                    })
+                    .is_ok();
+                if started_tx {
+                    if fts_ok {
+                        let _ = self.conn.execute_batch("COMMIT");
+                    } else {
+                        let _ = self.conn.execute_batch("ROLLBACK");
+                    }
+                }
                 (hash, changed)
             }
             Err(e) => {
+                if started_tx {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                }
                 tracing::debug!("store: page upsert failed: {e}");
                 (String::new(), None)
             }
@@ -532,8 +577,10 @@ impl Store {
             .ok()
     }
 
-    /// Drop expired rows (FTS first — contentless index has no row of its own
-    /// to cascade). Throttled so the write path pays this at most every 10 min.
+    /// Drop expired rows and enforce row/byte retention caps (FTS first —
+    /// contentless index has no row of its own to cascade), then optimize FTS5,
+    /// incrementally vacuum freed pages, and truncate the WAL. Throttled so
+    /// the write path pays this at most every 10 min.
     fn purge_expired(&self) {
         let ts = now();
         let last = LAST_PURGE.load(Ordering::Relaxed);
@@ -541,6 +588,28 @@ impl Store {
             return;
         }
         LAST_PURGE.store(ts, Ordering::Relaxed);
+        self.enforce_retention_bounds(
+            ts,
+            max_cached_pages(),
+            max_cached_page_bytes(),
+            max_cached_searches(),
+        );
+    }
+
+    /// Unthrottled retention pass used by [`purge_expired`] and unit tests.
+    /// Returns total rows removed across `pages` and `searches`.
+    fn enforce_retention_bounds(
+        &self,
+        ts: i64,
+        max_pages: usize,
+        max_page_bytes: i64,
+        max_searches: usize,
+    ) -> usize {
+        let mut removed_pages = 0usize;
+        let mut removed_searches = 0usize;
+        let started_tx = self.conn.execute_batch("BEGIN IMMEDIATE").is_ok();
+
+        // 1. Delete TTL-expired rows.
         if let Err(e) = self.conn.execute(
             "DELETE FROM pages_fts WHERE rowid IN
                  (SELECT id FROM pages WHERE expires_at < ?1)",
@@ -548,12 +617,114 @@ impl Store {
         ) {
             tracing::debug!("store: fts purge failed: {e}");
         }
-        let _ = self
+        if let Ok(n) = self
             .conn
-            .execute("DELETE FROM pages WHERE expires_at < ?1", params![ts]);
-        let _ = self
+            .execute("DELETE FROM pages WHERE expires_at < ?1", params![ts])
+        {
+            removed_pages += n;
+        }
+        if let Ok(n) = self
             .conn
-            .execute("DELETE FROM searches WHERE expires_at < ?1", params![ts]);
+            .execute("DELETE FROM searches WHERE expires_at < ?1", params![ts])
+        {
+            removed_searches += n;
+        }
+
+        // 2. Enforce row-count cap on `pages` (evict oldest fetched_at first).
+        let page_count: usize = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM pages", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            .max(0) as usize;
+        if page_count > max_pages {
+            let excess = (page_count - max_pages) as i64;
+            let _ = self.conn.execute(
+                "DELETE FROM pages_fts WHERE rowid IN (
+                     SELECT id FROM pages ORDER BY fetched_at ASC, id ASC LIMIT ?1
+                 )",
+                params![excess],
+            );
+            if let Ok(n) = self.conn.execute(
+                "DELETE FROM pages WHERE id IN (
+                     SELECT id FROM pages ORDER BY fetched_at ASC, id ASC LIMIT ?1
+                 )",
+                params![excess],
+            ) {
+                removed_pages += n;
+            }
+        }
+
+        // 3. Enforce total content-byte cap on `pages` (evict oldest first).
+        let total_bytes: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(LENGTH(CAST(content AS BLOB))), 0) FROM pages",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if total_bytes > max_page_bytes {
+            let mut over = total_bytes - max_page_bytes;
+            let mut victims = Vec::new();
+            if let Ok(mut stmt) = self.conn.prepare(
+                "SELECT id, LENGTH(CAST(content AS BLOB)) FROM pages ORDER BY fetched_at ASC, id ASC",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))) {
+                    for row in rows.flatten() {
+                        victims.push(row.0);
+                        over -= row.1;
+                        if over <= 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            for id in victims {
+                let _ = self
+                    .conn
+                    .execute("DELETE FROM pages_fts WHERE rowid = ?1", params![id]);
+                if let Ok(n) = self
+                    .conn
+                    .execute("DELETE FROM pages WHERE id = ?1", params![id])
+                {
+                    removed_pages += n;
+                }
+            }
+        }
+
+        // 4. Enforce row-count cap on `searches` (evict oldest searched_at first).
+        let search_count: usize = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM searches", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            .max(0) as usize;
+        if search_count > max_searches {
+            let excess = (search_count - max_searches) as i64;
+            if let Ok(n) = self.conn.execute(
+                "DELETE FROM searches WHERE id IN (
+                     SELECT id FROM searches ORDER BY searched_at ASC, id ASC LIMIT ?1
+                 )",
+                params![excess],
+            ) {
+                removed_searches += n;
+            }
+        }
+
+        if started_tx {
+            let _ = self.conn.execute_batch("COMMIT");
+        }
+
+        if removed_pages > 0 {
+            let _ = self
+                .conn
+                .execute("INSERT INTO pages_fts(pages_fts) VALUES('optimize')", []);
+        }
+        if removed_pages > 0 || removed_searches > 0 {
+            let _ = self
+                .conn
+                .execute_batch("PRAGMA incremental_vacuum(512); PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+        removed_pages + removed_searches
     }
 
     // Persistent-session snapshots (feedback ③). Keyed by bare session id —
@@ -787,7 +958,9 @@ impl Store {
 
     fn shrink_memory(&self) -> Result<(), String> {
         self.conn
-            .execute_batch("PRAGMA shrink_memory;")
+            .execute_batch(
+                "PRAGMA incremental_vacuum(256); PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;",
+            )
             .map_err(|e| e.to_string())
     }
 }

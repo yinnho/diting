@@ -5589,6 +5589,58 @@ async fn test_await_reply_gives_up_on_zombie_thread() {
     stuck.join().unwrap();
 }
 
+#[tokio::test]
+async fn await_reply_distinguishes_culprit_realm_from_innocent_sibling() {
+    let tid = std::thread::spawn(|| {}).thread().id();
+    let culprit_frame = super::state::NavFrameShared::default();
+    culprit_frame.set_realm_id(101);
+    let sibling_frame = super::state::NavFrameShared::default();
+    sibling_frame.set_realm_id(202);
+
+    // Only realm 101 is wedged; sibling 202 is NOT the culprit.
+    diting::diting_js::runtime::set_zombie_realm_for_test(tid, 101, true);
+
+    // 1. Culprit fails immediately with zombie error.
+    let (_tx_c, mut rx_c) = tokio::sync::oneshot::channel::<u32>();
+    let err_c =
+        super::manager::await_reply_for_realm("s_culprit", tid, Some(&culprit_frame), &mut rx_c)
+            .await
+            .unwrap_err();
+    assert!(
+        matches!(err_c, SessionError::ThreadDied(ref m) if m.contains("zombie")),
+        "culprit must get zombie error, got {err_c:?}"
+    );
+
+    // 2. If culprit clears within SIBLING_ZOMBIE_GRACE and sibling replies,
+    //    innocent sibling succeeds cleanly.
+    let (tx_ok, mut rx_ok) = tokio::sync::oneshot::channel::<u32>();
+    let clear_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        diting::diting_js::runtime::set_zombie_realm_for_test(tid, 101, false);
+        let _ = tx_ok.send(77);
+    });
+    let ok_val =
+        super::manager::await_reply_for_realm("s_sibling", tid, Some(&sibling_frame), &mut rx_ok)
+            .await
+            .expect("innocent sibling must succeed if culprit unwinds within grace");
+    assert_eq!(ok_val, 77);
+    clear_task.await.unwrap();
+
+    // 3. If culprit stays wedged past SIBLING_ZOMBIE_GRACE, innocent sibling
+    //    fails with sibling-blocked diagnostic (never blaming itself as zombie).
+    diting::diting_js::runtime::set_zombie_realm_for_test(tid, 101, true);
+    let (_tx_s, mut rx_s) = tokio::sync::oneshot::channel::<u32>();
+    let err_s =
+        super::manager::await_reply_for_realm("s_sibling", tid, Some(&sibling_frame), &mut rx_s)
+            .await
+            .unwrap_err();
+    diting::diting_js::runtime::set_zombie_realm_for_test(tid, 101, false);
+    assert!(
+        matches!(err_s, SessionError::ThreadDied(ref m) if m.contains("sibling session") && !m.contains("is a zombie")),
+        "innocent sibling must report sibling-wedged error, got {err_s:?}"
+    );
+}
+
 /// A console call made through the CDP-shaped commands (`EvalRemote`,
 /// `CallOn`) reaches the CDP reply *and* the HTTP console ring. The
 /// engine queue is emptied once, by `drain_console`, and both consumers

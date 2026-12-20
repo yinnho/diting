@@ -266,7 +266,6 @@ fn op_subtle_async_impl(info: *const v8::FunctionCallbackInfo) -> usize {
             use std::sync::{Arc, OnceLock};
             use tokio::sync::Semaphore;
 
-            const MAX_SUBTLE_CONCURRENCY: usize = 4;
             const MAX_SUBTLE_PENDING: usize = 64;
             static SUBTLE_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
             static SUBTLE_PENDING: AtomicUsize = AtomicUsize::new(0);
@@ -281,9 +280,13 @@ fn op_subtle_async_impl(info: *const v8::FunctionCallbackInfo) -> usize {
             if prev >= MAX_SUBTLE_PENDING {
                 return Err("too many concurrent WebCrypto operations".to_string());
             }
-            let sem = Arc::clone(
-                SUBTLE_SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_SUBTLE_CONCURRENCY))),
-            );
+            let sem = Arc::clone(SUBTLE_SEM.get_or_init(|| {
+                let cap = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(8)
+                    .clamp(4, 16);
+                Arc::new(Semaphore::new(cap))
+            }));
             let _permit = sem
                 .acquire_owned()
                 .await

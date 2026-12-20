@@ -544,10 +544,8 @@ async fn scrape_with_session(
     let wait_for_ms = req.wait_for.unwrap_or(0).min(60_000);
     let screenshot_full_page = req.screenshot_full_page;
 
-    // run_on_local_runtime creates its own current-thread runtime (V8 is !Send),
-    // so it must run on a blocking thread — same pattern as do_click/do_eval/
-    // do_screenshot. Otherwise "cannot start a runtime from within a runtime".
-    let outcome = tokio::task::spawn_blocking(move || {
+    // Acquire V8_PAGE_SEM asynchronously before entering Tokio's blocking pool.
+    let outcome = crate::server::spawn_v8_page(move || {
         crate::server::run_on_local_runtime(move |_rt| {
             Box::pin(async move {
             // The deadline is enforced INSIDE the local runtime. An outer
@@ -826,7 +824,7 @@ async fn scrape_with_session(
     .await;
 
     match outcome {
-        Ok(Ok(outcome)) => {
+        Ok(outcome) => {
             // Only strip+convert when markdown was requested — strip_non_content
             // allocates a lowercased copy + same-capacity output, wasted on a
             // screenshot-only or html-only request.
@@ -870,8 +868,7 @@ async fn scrape_with_session(
                 }),
             )
         }
-        Ok(Err(e)) => scrape_failure(&req.url, failure_code(&e), e.to_string()),
-        Err(e) => scrape_failure(&req.url, 500, e.to_string()),
+        Err(e) => scrape_failure(&req.url, failure_code(&e), e.to_string()),
     }
 }
 /// Encode a Rust string as a JSON string literal (also a valid JS string literal).

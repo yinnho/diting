@@ -1300,14 +1300,10 @@ pub async fn smart_fetch(mut req: crate::FetchRequest) -> Result<FetchResponse, 
     let req_backup = www_candidate.as_ref().map(|_| req.clone());
 
     tracing::info!("smart_fetch: Tier 2 (browser) for {}", req.url);
-    let tier2_res = match tokio::task::spawn_blocking(move || {
+    let tier2_res = crate::server::spawn_v8_page(move || {
         crate::server::do_fetch_with_prefetch(req, prefetched_doc)
     })
-    .await
-    {
-        Ok(res) => res,
-        Err(e) => Err(anyhow::anyhow!("Tier 2 fetch task panicked: {}", e)),
-    };
+    .await;
 
     match tier2_res {
         // Same redirect-hop re-check as Tier 1 (#175). The browser tier
@@ -1337,11 +1333,10 @@ pub async fn smart_fetch(mut req: crate::FetchRequest) -> Result<FetchResponse, 
                     if let Some(rem) = rem_ms {
                         retry_req.timeout_ms = Some(rem);
                     }
-                    let resp = tokio::task::spawn_blocking(move || {
+                    let resp = crate::server::spawn_v8_page(move || {
                         crate::server::do_fetch_with_prefetch(retry_req, None)
                     })
-                    .await
-                    .map_err(|je| anyhow::anyhow!("Tier 2 www fallback task panicked: {je}"))??;
+                    .await?;
                     crate::robots::assert_allowed_walk(&resp.url, &resp.redirected_from)
                         .await
                         .map_err(anyhow::Error::msg)?;

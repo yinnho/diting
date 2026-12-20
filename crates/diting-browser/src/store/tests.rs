@@ -360,3 +360,98 @@ fn session_counter_watermark_is_monotonic_across_reopens() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn enforce_retention_bounds_caps_pages_bytes_and_searches_with_incremental_vacuum() {
+    let dir = std::env::temp_dir().join(format!("agx-ret-test-{}", uuid::Uuid::new_v4()));
+    let path = dir.join("cache.db");
+    let st = Store::open(&path).expect("open store");
+
+    let auto_vac: i64 = st
+        .conn
+        .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+        .expect("query auto_vacuum");
+    assert_eq!(
+        auto_vac, 2,
+        "store must configure PRAGMA auto_vacuum=INCREMENTAL (2)"
+    );
+
+    // Insert 10 pages (~100 bytes each) with monotonically increasing fetched_at
+    // and 8 cached searches.
+    let base_ts = now();
+    for i in 0..10i64 {
+        let url = format!("https://ret.example.test/page-{i}");
+        let body = format!("## Section {i}\n\ntoken_{i} {}", "x".repeat(75));
+        st.record_fetch("owner", &url, &format!("Title {i}"), &body, "fast", false);
+        st.conn
+            .execute(
+                "UPDATE pages SET fetched_at = ?1, expires_at = ?2 WHERE url = ?3",
+                rusqlite::params![base_ts + i, base_ts + 86_400, url],
+            )
+            .unwrap();
+    }
+    for i in 0..8i64 {
+        let q = format!("query-{i}");
+        st.record_search("owner", &q, "general", "[]", 0);
+        st.conn
+            .execute(
+                "UPDATE searches SET searched_at = ?1, expires_at = ?2 WHERE query = ?3",
+                rusqlite::params![base_ts + i, base_ts + 86_400, q],
+            )
+            .unwrap();
+    }
+
+    // Cap at max_pages=5, max_page_bytes=320 (~3 pages), max_searches=3.
+    let removed = st.enforce_retention_bounds(base_ts + 20, 5, 320, 3);
+    assert!(
+        removed >= 12,
+        "expected oldest pages + searches evicted, got {removed}"
+    );
+
+    let page_count: i64 = st
+        .conn
+        .query_row("SELECT COUNT(*) FROM pages", [], |r| r.get(0))
+        .unwrap();
+    let fts_count: i64 = st
+        .conn
+        .query_row("SELECT COUNT(*) FROM pages_fts", [], |r| r.get(0))
+        .unwrap();
+    let total_bytes: i64 = st
+        .conn
+        .query_row(
+            "SELECT COALESCE(SUM(LENGTH(CAST(content AS BLOB))), 0) FROM pages",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let search_count: i64 = st
+        .conn
+        .query_row("SELECT COUNT(*) FROM searches", [], |r| r.get(0))
+        .unwrap();
+
+    assert!(
+        (1..=3).contains(&page_count),
+        "unexpected page_count={page_count}"
+    );
+    assert_eq!(
+        fts_count, page_count,
+        "pages_fts must stay in lockstep with pages"
+    );
+    assert!(total_bytes <= 320, "page byte cap breached: {total_bytes}");
+    assert_eq!(
+        search_count, 3,
+        "search row cap must retain exactly 3 newest rows"
+    );
+
+    // Newest page survives and stays searchable via FTS; oldest is gone.
+    assert!(st
+        .section_for_hit("owner", "https://ret.example.test/page-9", &["token_9"])
+        .is_some());
+    assert!(st
+        .section_for_hit("owner", "https://ret.example.test/page-0", &["token_0"])
+        .is_none());
+    st.shrink_memory()
+        .expect("shrink_memory with incremental_vacuum must succeed");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -37,8 +37,13 @@ pub struct WatchdogToken {
     /// report the wedge too.
     wedge_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The isolate's own thread (every arm site runs on it). The post-fire
-    /// grace registers it in [`ZOMBIE_THREADS`]; a late resurface clears it.
+    /// grace registers `(owner, realm_id)` in [`ZOMBIE_THREADS`]; a late
+    /// resurface clears its own mark.
     owner: std::thread::ThreadId,
+    /// Realm ID on a `SharedIsolate` (`0` for standalone/isolate-wide watchdogs).
+    realm_id: u64,
+    /// Set true only when this watchdog actually inserted a zombie verdict.
+    marked_zombie: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// [`WatchdogToken::push_deadline`]: a later deadline, as nanos past
     /// `base` (0 = never pushed). The scheduler re-reads it when the current
     /// deadline expires, so a push costs one atomic op — no re-arm ceremony.
@@ -59,39 +64,78 @@ pub struct WatchdogToken {
     stopped: bool,
 }
 
-/// Threads whose isolate swallowed a terminate (rusty_v8 #2088 shape): the
-/// post-fire grace ran out without the owner coming back. Nothing can unwind
-/// such a thread, but whoever waits on it can stop waiting — the session
-/// layer checks this while awaiting a command reply, so one poisoned page
-/// fails its request instead of hanging it (and the manager lock) forever.
+/// `(thread, realm_id)` verdicts whose isolate swallowed a terminate
+/// (rusty_v8 #2088 shape). `realm_id == 0` denotes a standalone/isolate-wide
+/// verdict; non-zero identifies the exact culprit realm on a `SharedIsolate`
+/// so innocent sibling sessions are neither falsely blamed nor instantly killed.
 static ZOMBIE_THREADS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashSet<std::thread::ThreadId>>,
+    std::sync::Mutex<std::collections::HashMap<(std::thread::ThreadId, u64), usize>>,
 > = std::sync::LazyLock::new(Default::default);
 
-/// Whether `thread`'s isolate is currently declared a zombie (see
-/// [`ZOMBIE_THREADS`]). Cheap: one uncontended lock + a set probe.
+/// Whether ANY realm on `thread` is currently declared a zombie.
 pub fn is_zombie_thread(thread: std::thread::ThreadId) -> bool {
-    zombies().contains(&thread)
+    zombies()
+        .iter()
+        .any(|(&(t, _), &cnt)| t == thread && cnt > 0)
 }
 
-/// Poison-recovering guard on [`ZOMBIE_THREADS`] (#336): a poisoned set
-/// must not read as "nobody is a zombie" forever — the set's insert/remove
-/// critical sections leave it intact.
-fn zombies() -> std::sync::MutexGuard<'static, std::collections::HashSet<std::thread::ThreadId>> {
+/// Whether `realm_id` on `thread` is itself the culprit of an active zombie
+/// verdict (or the isolate has a standalone `realm_id == 0` verdict).
+pub fn is_zombie_realm(thread: std::thread::ThreadId, realm_id: u64) -> bool {
+    if realm_id == 0 {
+        return is_zombie_thread(thread);
+    }
+    let z = zombies();
+    z.get(&(thread, realm_id)).copied().unwrap_or(0) > 0
+        || z.get(&(thread, 0)).copied().unwrap_or(0) > 0
+}
+
+fn zombies(
+) -> std::sync::MutexGuard<'static, std::collections::HashMap<(std::thread::ThreadId, u64), usize>>
+{
     ZOMBIE_THREADS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Test seam for the product's session layer (its reply wait keys on the
-/// verdict): declare or lift `thread` without driving a real spin.
+fn mark_zombie_realm(thread: std::thread::ThreadId, realm_id: u64) {
+    let mut z = zombies();
+    *z.entry((thread, realm_id)).or_insert(0) += 1;
+}
+
+fn unmark_zombie_realm(thread: std::thread::ThreadId, realm_id: u64) -> bool {
+    let mut z = zombies();
+    if let Some(cnt) = z.get_mut(&(thread, realm_id)) {
+        if *cnt > 1 {
+            *cnt -= 1;
+            return false;
+        }
+        z.remove(&(thread, realm_id));
+        return true;
+    }
+    false
+}
+
+/// Test seam for the product's session layer: declare or lift an isolate-wide
+/// verdict on `thread` without driving a real spin.
 #[doc(hidden)]
 pub fn set_zombie_thread_for_test(thread: std::thread::ThreadId, zombie: bool) {
     let mut z = zombies();
     if zombie {
-        z.insert(thread);
+        z.insert((thread, 0), 1);
     } else {
-        z.remove(&thread);
+        z.retain(|&(t, _), _| t != thread);
+    }
+}
+
+/// Test seam for per-realm zombie attribution on a `SharedIsolate`.
+#[doc(hidden)]
+pub fn set_zombie_realm_for_test(thread: std::thread::ThreadId, realm_id: u64, zombie: bool) {
+    let mut z = zombies();
+    if zombie {
+        z.insert((thread, realm_id), 1);
+    } else {
+        z.remove(&(thread, realm_id));
     }
 }
 
@@ -293,6 +337,7 @@ struct ArmedEntry {
     pushed: std::sync::Arc<std::sync::atomic::AtomicU64>,
     base: std::time::Instant,
     owner: std::thread::ThreadId,
+    marked_zombie: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// When armed on a `SharedIsolate`, `(gate, owner_realm_id)` restricts
     /// `terminate_execution()` to turns where `owner_realm_id` is actually
     /// inside V8, preventing cross-await timers from terminating sibling realms.
@@ -591,8 +636,14 @@ fn run_fired_watchdog(
         ),
     );
     // An owner resurfacing right after this is fine: its
-    // cancel_and_join clears the mark only after joining us.
-    zombies().insert(entry.owner);
+    // cancel_and_join clears its own mark only after joining us.
+    let zombie_realm_id = entry.realm_gate.as_ref().map(|(_, id)| *id).unwrap_or(0);
+    if !entry
+        .marked_zombie
+        .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        mark_zombie_realm(entry.owner, zombie_realm_id);
+    }
     // Keep knocking (1s cadence) until the owner is back: free
     // for a true #2088 spin, and a heal-and-continue spin that
     // outlived the grace still gets cut at its next JS entry.
@@ -649,6 +700,8 @@ fn spawn_watchdog_with_gate(
     let stale_flag = stale.clone();
     let resurfaced = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let owner = std::thread::current().id();
+    let realm_id = realm_gate.as_ref().map(|(_, id)| *id).unwrap_or(0);
+    let marked_zombie = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let base = std::time::Instant::now();
     let pushed = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let id = NEXT_WATCHDOG_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -661,6 +714,7 @@ fn spawn_watchdog_with_gate(
         pushed: pushed.clone(),
         base,
         owner,
+        marked_zombie: marked_zombie.clone(),
         realm_gate,
     };
 
@@ -692,6 +746,8 @@ fn spawn_watchdog_with_gate(
         sampler_stop,
         wedge_flag,
         owner,
+        realm_id,
+        marked_zombie,
         pushed,
         base,
         handle: token_handle,
@@ -893,12 +949,13 @@ impl WatchdogToken {
             // A zombie-verdict entry, if one landed, stays: without a join
             // there is no proof the thread is gone, and waiters must keep
             // failing fast on this realm instead of hanging behind it.
-        } else if self.fired.load(std::sync::atomic::Ordering::SeqCst) {
+        } else if self
+            .marked_zombie
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
             // Late resurface after a zombie verdict (the spin did end on its
-            // own): the thread is live again. Its waiters already gave up, so
-            // this only matters for the next command — which must not be
-            // refused against a thread that is serving.
-            if zombies().remove(&self.owner) {
+            // own): lift only this watchdog's `(owner, realm_id)` verdict.
+            if unmark_zombie_realm(self.owner, self.realm_id) {
                 let _ = std::io::Write::write_all(
                     &mut std::io::stderr(),
                     b"[watchdog] zombie verdict lifted: the isolate resurfaced late\n",
@@ -954,6 +1011,12 @@ impl super::JsRuntime {
     /// else the caller's own await budget — the settle half of the same eval
     /// already waits that long, so a legitimate long synchronous script must
     /// not be killed earlier than the budget its caller explicitly set.
+    /// Unique non-zero `Vm` realm ID used for per-realm watchdog & zombie
+    /// attribution on a `SharedIsolate`.
+    pub fn vm_realm_id(&self) -> u64 {
+        self.runtime.active_realm_gate().1
+    }
+
     pub(crate) fn eval_watchdog_duration(await_budget_ms: u64) -> std::time::Duration {
         std::time::Duration::from_millis(await_budget_ms)
             .clamp(std::time::Duration::from_secs(10), MAX_WATCHDOG_DURATION)
@@ -1445,5 +1508,37 @@ mod cancel_grace_tests {
             !rt.disarm_watchdog(wd),
             "pushed watchdog must not fire before extended deadline"
         );
+    }
+
+    #[test]
+    fn zombie_verdict_is_realm_attributed_and_refcounted() {
+        let tid = std::thread::spawn(|| {}).thread().id();
+        assert!(!is_zombie_thread(tid));
+        assert!(!is_zombie_realm(tid, 101));
+
+        mark_zombie_realm(tid, 101);
+        mark_zombie_realm(tid, 101);
+        mark_zombie_realm(tid, 202);
+
+        assert!(is_zombie_thread(tid));
+        assert!(is_zombie_realm(tid, 101));
+        assert!(is_zombie_realm(tid, 202));
+        assert!(
+            !is_zombie_realm(tid, 303),
+            "innocent sibling realm 303 must not be marked as culprit"
+        );
+
+        // First unmark decrements 101 from 2 -> 1 without clearing it.
+        assert!(!unmark_zombie_realm(tid, 101));
+        assert!(is_zombie_realm(tid, 101));
+
+        // Second unmark clears 101 while 202 keeps the thread marked.
+        assert!(unmark_zombie_realm(tid, 101));
+        assert!(!is_zombie_realm(tid, 101));
+        assert!(is_zombie_thread(tid));
+
+        // Clearing 202 lifts the thread verdict completely.
+        assert!(unmark_zombie_realm(tid, 202));
+        assert!(!is_zombie_thread(tid));
     }
 }

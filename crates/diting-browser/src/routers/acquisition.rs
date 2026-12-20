@@ -11,7 +11,7 @@ use crate::render::smart_fetch;
 use crate::robots;
 use crate::server::{self, do_click, do_eval, do_search, SearchError};
 use crate::store;
-use crate::{cache_ttl_secs, download, spawn_blocking, AppError};
+use crate::{cache_ttl_secs, download, AppError};
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct FetchRequest {
@@ -560,7 +560,14 @@ pub(crate) async fn fetch_handler(
         return Ok((StatusCode::OK, Json(cached)));
     }
     let mut resp = smart_fetch(req).await?;
-    if let Some((hash, changed)) = store::record_fetch(store::REST_OWNER, &resp) {
+    let (resp_back, receipt) = tokio::task::spawn_blocking(move || {
+        let receipt = store::record_fetch(store::REST_OWNER, &resp);
+        (resp, receipt)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("store fetch record panicked: {e}")))?;
+    resp = resp_back;
+    if let Some((hash, changed)) = receipt {
         if !hash.is_empty() {
             resp.content_hash = Some(hash);
             resp.changed_since_prev = changed;
@@ -778,7 +785,7 @@ pub(crate) async fn click_handler(
     robots::assert_allowed(&req.url)
         .await
         .map_err(AppError::Forbidden)?;
-    let resp = spawn_blocking(move || do_click(req)).await??;
+    let resp = server::spawn_v8_page(move || do_click(req)).await?;
     // Redirect hops (#175): the page navigated on its own — the effective
     // URL must clear the same gate. No hops observable here (session
     // navigations), so the final URL is the check.
@@ -805,7 +812,7 @@ pub(crate) async fn eval_handler(
     robots::assert_allowed(&req.url)
         .await
         .map_err(AppError::Forbidden)?;
-    let resp = spawn_blocking(move || do_eval(req)).await??;
+    let resp = server::spawn_v8_page(move || do_eval(req)).await?;
     // Redirect hops (#175), including script-driven navigation: the drained
     // effective URL is where the script ran, so it clears the gate too.
     robots::assert_allowed(&resp.url)
@@ -826,7 +833,12 @@ pub(crate) async fn search_handler(
         SearchError::Other(msg) => AppError::Internal(msg),
         SearchError::BadRequest(msg) => AppError::BadRequest(msg),
     })?;
-    store::record_search(store::REST_OWNER, &resp.query, &categories, &resp);
+    let resp = tokio::task::spawn_blocking(move || {
+        store::record_search(store::REST_OWNER, &resp.query, &categories, &resp);
+        resp
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("store search record panicked: {e}")))?;
     Ok((StatusCode::OK, Json(resp)))
 }
 
@@ -837,7 +849,7 @@ pub(crate) async fn download_handler(
         .await
         .map_err(AppError::Forbidden)?;
     let resp = download::do_download(req).await?;
-    server::persist_shared_cookies();
+    let _ = tokio::task::spawn_blocking(server::persist_shared_cookies).await;
     Ok((StatusCode::OK, Json(resp)))
 }
 

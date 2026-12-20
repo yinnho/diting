@@ -318,6 +318,10 @@ pub(crate) struct NavFrameShared {
     /// Current #70 background timer level (`0` foreground, `1` 1Hz, `2` 1/min),
     /// published by the actor for lock-free observability and regression tests.
     timer_background: std::sync::atomic::AtomicU8,
+    /// Current `SharedIsolate` realm id (`0` before JS runtime init or standalone),
+    /// published by `SessionActor::sync_isolate_handle` so zombie attribution
+    /// targets the offending realm rather than innocent siblings on the worker.
+    realm_id: std::sync::atomic::AtomicU64,
     /// True while a navigation owns the page (raised before the load
     /// starts, lowered after it lands or fails).
     pub(super) in_flight: std::sync::atomic::AtomicBool,
@@ -352,6 +356,7 @@ impl NavFrameShared {
         Self {
             live_url: std::sync::RwLock::new(initial),
             timer_background: std::sync::atomic::AtomicU8::new(0),
+            realm_id: std::sync::atomic::AtomicU64::new(0),
             in_flight: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "screenshot")]
             state: std::sync::Mutex::new(std::sync::Arc::new(NavFrameSnapshot::default())),
@@ -361,6 +366,15 @@ impl NavFrameShared {
     pub(super) fn set_timer_background(&self, level: u8) {
         self.timer_background
             .store(level, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(super) fn set_realm_id(&self, id: u64) {
+        self.realm_id
+            .store(id, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(super) fn realm_id(&self) -> u64 {
+        self.realm_id.load(std::sync::atomic::Ordering::Acquire)
     }
 
     #[cfg(test)]

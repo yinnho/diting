@@ -36,7 +36,10 @@ use shared_scope::current_shared_isolate;
 pub use shared_scope::{
     cancel_current_shared_isolate_termination, enter_shared_isolate_scope, SharedIsolateScope,
 };
-pub use watchdog::{is_zombie_thread, set_zombie_thread_for_test, spawn_watchdog, WatchdogToken};
+pub use watchdog::{
+    is_zombie_realm, is_zombie_thread, set_zombie_realm_for_test, set_zombie_thread_for_test,
+    spawn_watchdog, WatchdogToken,
+};
 
 // Native V8 remote-object inspection, serialization, and eval/call helpers.
 mod remote_inspect;

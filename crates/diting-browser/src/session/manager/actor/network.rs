@@ -217,6 +217,7 @@ impl SessionActor {
     pub(super) fn sync_isolate_handle(&mut self) {
         if let Some(js) = self.page.inner.js.as_mut() {
             let realm_id = js.realm_id();
+            self.nav_shared.set_realm_id(js.vm_realm_id());
             if self.last_registered_realm != Some(realm_id) {
                 super::super::pause_eval::clear_session_worker_handles(&self.session_id);
                 let (handle, active_js, cdp_terminated) = js.isolate_interrupt_state();

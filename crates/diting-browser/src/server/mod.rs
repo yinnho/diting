@@ -44,7 +44,7 @@ pub use browser::{
 };
 pub(crate) use browser::{
     cookie_list_from_json, inject_cookies, normalize_cookie_entry, run_on_local_runtime,
-    shared_cookie_jar, strip_domain_attr_for_host_prefix, v8_stack_size,
+    shared_cookie_jar, spawn_v8_page, strip_domain_attr_for_host_prefix, v8_stack_size,
 };
 // cookie_store_path: diting doctor reports the jar's location (#65).
 pub(crate) use browser::cookie_store_path;

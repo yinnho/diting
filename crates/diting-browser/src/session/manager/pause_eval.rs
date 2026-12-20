@@ -427,7 +427,6 @@ fn dispatch_pause_eval_blocking(
         "method": "Runtime.evaluate",
         "params": {
             "expression": script,
-            "contextId": 1,
             "returnByValue": true,
             "silent": true,
             "timeout": 10000,

@@ -368,17 +368,19 @@ impl SessionManager {
                     s.use_proxy,
                     s.keepalive,
                     s.timeout.as_secs(),
+                    Arc::clone(&s.nav_frame),
                 )
             })
             .collect();
         let total = tasks.len();
         let mut futs = FuturesUnordered::new();
-        for (id, account, persistent, cmd_tx, thread, use_proxy, keepalive, ttl) in tasks {
+        for (id, account, persistent, cmd_tx, thread, use_proxy, keepalive, ttl, nav_frame) in tasks
+        {
             let snapshots = snapshots.clone();
             futs.push(async move {
                 let res = tokio::time::timeout(
                     PER_SESSION_FLUSH_BUDGET,
-                    raw_send_detached(&id, &cmd_tx, thread, |reply| {
+                    raw_send_detached(&id, &cmd_tx, thread, Some(&nav_frame), |reply| {
                         SessionCommand::LoginSnapshot { reply }
                     }),
                 )
@@ -801,11 +803,12 @@ async fn raw_send_detached<T>(
     session_id: &str,
     cmd_tx: &tokio::sync::mpsc::UnboundedSender<SessionCommand>,
     thread: std::thread::ThreadId,
+    nav_frame: Option<&super::super::state::NavFrameShared>,
     make_cmd: impl FnOnce(oneshot::Sender<T>) -> SessionCommand,
 ) -> Option<T> {
     let (reply_tx, mut reply_rx) = oneshot::channel();
     cmd_tx.send(make_cmd(reply_tx)).ok()?;
-    super::await_reply(session_id, thread, &mut reply_rx)
+    super::await_reply_for_realm(session_id, thread, nav_frame, &mut reply_rx)
         .await
         .ok()
 }
@@ -815,9 +818,9 @@ async fn raw_send_detached<T>(
 /// session never blocks unrelated `/session/*`, `/cdp`, `/webdriver`, or
 /// `/status` requests.
 pub(crate) async fn clone_session_unlocked(session_id: &str) -> Result<Value, SessionError> {
-    let (cmd_tx, thread, meta) = {
+    let (cmd_tx, thread, nav_frame, meta) = {
         let mut mgr = super::SESSIONS.lock().await;
-        let (cmd_tx, thread) = mgr.prepare_send(session_id, true)?;
+        let (cmd_tx, thread, nav_frame) = mgr.prepare_send(session_id, true)?;
         let s = mgr
             .sessions
             .get(session_id)
@@ -829,20 +832,23 @@ pub(crate) async fn clone_session_unlocked(session_id: &str) -> Result<Value, Se
             timeout: s.timeout,
             account: s.account.clone(),
         };
-        (cmd_tx, thread, meta)
+        (cmd_tx, thread, nav_frame, meta)
     };
     let (reply_tx, mut reply_rx) = oneshot::channel();
     cmd_tx
         .send(SessionCommand::LoginSnapshot { reply: reply_tx })
         .map_err(|_| SessionError::ThreadDied("session thread died".to_string()))?;
-    let data = match super::await_reply(session_id, thread, &mut reply_rx).await {
-        Ok(Ok(d)) => d,
-        Ok(Err(e)) => return Err(e.into()),
-        Err(e) => {
-            super::evict_zombie(session_id, &e).await;
-            return Err(e);
-        }
-    };
+    let data =
+        match super::await_reply_for_realm(session_id, thread, Some(&nav_frame), &mut reply_rx)
+            .await
+        {
+            Ok(Ok(d)) => d,
+            Ok(Err(e)) => return Err(e.into()),
+            Err(e) => {
+                super::evict_zombie(session_id, &e).await;
+                return Err(e);
+            }
+        };
     let mut mgr = super::SESSIONS.lock().await;
     Ok(mgr.finish_clone_session(session_id, data, meta))
 }
@@ -882,6 +888,7 @@ pub(super) async fn persist_after_success_unlocked(session_id: &str) {
                 s.timeout.as_secs(),
                 s.drop_snapshot_on_close.clone(),
                 s.persist_lock.clone(),
+                Arc::clone(&s.nav_frame),
                 snapshots,
             ))
         })
@@ -896,6 +903,7 @@ pub(super) async fn persist_after_success_unlocked(session_id: &str) {
         ttl,
         drop_snapshot_on_close,
         persist_lock,
+        nav_frame,
         snapshots,
     )) = meta
     else {
@@ -914,7 +922,7 @@ pub(super) async fn persist_after_success_unlocked(session_id: &str) {
         return;
     }
 
-    let Some(data) = raw_send_detached(session_id, &cmd_tx, thread, |reply| {
+    let Some(data) = raw_send_detached(session_id, &cmd_tx, thread, Some(&nav_frame), |reply| {
         SessionCommand::LoginSnapshot { reply }
     })
     .await

@@ -209,10 +209,10 @@ where
     // burst of N requests built N isolates at once (OOM). Nested calls from
     // inside a page thread (e.g. a probe fetch) skip the gate so a full
     // gate can never deadlock on itself.
-    let _permit = if IN_V8_PAGE.with(|f| f.get()) {
+    let _permit = if IN_V8_PAGE.with(|f| f.get()) || PAGE_PERMIT_HELD.with(|f| f.get()) {
         None
     } else {
-        Some(V8_PAGE_GATE.acquire())
+        Some(acquire_page_permit_blocking())
     };
     let handle = std::thread::Builder::new()
         .stack_size(v8_stack_size())
@@ -229,55 +229,69 @@ where
 
 thread_local! {
     static IN_V8_PAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PAGE_PERMIT_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Counting gate for [`run_on_local_runtime`]. Blocking (callers are already
-/// on `spawn_blocking` threads); `DITING_MAX_PAGES` sizes it (default:
-/// 2 × available cores, min 4).
-struct PageGate {
-    used: std::sync::Mutex<usize>,
-    cv: std::sync::Condvar,
-    max: usize,
+/// Async semaphore gating concurrent stateless V8 page executions
+/// (`DITING_MAX_PAGES`, default `2 × cores`, min 4). Acquiring asynchronously
+/// before `spawn_blocking` ensures queued requests park as lightweight futures
+/// instead of occupying Tokio's blocking thread pool.
+static V8_PAGE_SEM: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| {
+        let max = std::env::var("DITING_MAX_PAGES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get() * 2)
+                    .unwrap_or(8)
+                    .max(4)
+            });
+        Arc::new(tokio::sync::Semaphore::new(max))
+    });
+
+fn acquire_page_permit_blocking() -> tokio::sync::OwnedSemaphorePermit {
+    let sem = Arc::clone(&*V8_PAGE_SEM);
+    if let Ok(p) = Arc::clone(&sem).try_acquire_owned() {
+        return p;
+    }
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) => tokio::task::block_in_place(|| h.block_on(sem.acquire_owned())),
+        Err(_) => tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("v8 page gate runtime")
+            .block_on(sem.acquire_owned()),
+    }
+    .expect("V8 page semaphore closed")
 }
 
-struct PagePermit(&'static PageGate);
-
-impl PageGate {
-    fn acquire(&'static self) -> PagePermit {
-        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
-        while *used >= self.max {
-            used = self.cv.wait(used).unwrap_or_else(|e| e.into_inner());
+/// Acquire a [`V8_PAGE_SEM`] permit asynchronously BEFORE entering Tokio's
+/// blocking thread pool, preventing bursts of stateless `/fetch` / `/click` /
+/// `/eval` / `/screenshot` requests from starving DNS and SQLite blocking work.
+pub(crate) async fn spawn_v8_page<F, T>(f: F) -> Result<T>
+where
+    F: FnOnce() -> Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    let _permit = V8_PAGE_SEM
+        .acquire()
+        .await
+        .map_err(|_| anyhow::anyhow!("V8 page gate closed"))?;
+    tokio::task::spawn_blocking(move || {
+        PAGE_PERMIT_HELD.with(|flag| flag.set(true));
+        struct ResetPermitHeld;
+        impl Drop for ResetPermitHeld {
+            fn drop(&mut self) {
+                PAGE_PERMIT_HELD.with(|flag| flag.set(false));
+            }
         }
-        *used += 1;
-        PagePermit(self)
-    }
+        let _reset = ResetPermitHeld;
+        f()
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("V8 page task panicked: {e}"))?
 }
-
-impl Drop for PagePermit {
-    fn drop(&mut self) {
-        let mut used = self.0.used.lock().unwrap_or_else(|e| e.into_inner());
-        *used = used.saturating_sub(1);
-        self.0.cv.notify_one();
-    }
-}
-
-static V8_PAGE_GATE: std::sync::LazyLock<PageGate> = std::sync::LazyLock::new(|| {
-    let max = std::env::var("DITING_MAX_PAGES")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(|n| n.get() * 2)
-                .unwrap_or(8)
-                .max(4)
-        });
-    PageGate {
-        used: std::sync::Mutex::new(0),
-        cv: std::sync::Condvar::new(),
-        max,
-    }
-});
 
 fn run_on_local_runtime_on_thread<F, T>(f: F) -> Result<T>
 where
@@ -501,5 +515,24 @@ mod tests {
             jar.get_cookie_header(&url).contains("__Host-sid=abc"),
             "stripped __Host- cookie must be accepted by CookieJar"
         );
+    }
+
+    #[tokio::test]
+    async fn spawn_v8_page_sets_and_resets_permit_held_guard() {
+        let held_inside = spawn_v8_page(|| Ok(PAGE_PERMIT_HELD.with(|f| f.get())))
+            .await
+            .expect("spawn_v8_page must succeed");
+        assert!(
+            held_inside,
+            "PAGE_PERMIT_HELD must be true inside spawn_v8_page so run_on_local_runtime skips double-acquire"
+        );
+        // Even if the closure panics, the Drop guard resets PAGE_PERMIT_HELD
+        // and releases the semaphore permit.
+        let panicked = spawn_v8_page::<_, ()>(|| panic!("intentional test panic")).await;
+        assert!(panicked.is_err());
+        let after = spawn_v8_page(|| Ok(123usize))
+            .await
+            .expect("semaphore permit must be released after panic");
+        assert_eq!(after, 123);
     }
 }

@@ -455,9 +455,11 @@ pub(super) async fn run_session_actor_task(
                     // for a clean revive if the operator wants one).
                     if actor.page.inner.heap_guard_strikes() >= 3 {
                         tracing::warn!(
+                            session = %actor.session_id,
                             url = %actor.page.url(),
-                            "realm dropped: heap guard struck 3 times — isolate released, session task exiting"
+                            "realm dropped: heap guard struck 3 times — isolate cordoned, session quarantined for dedicated worker on revive"
                         );
+                        super::pool::quarantine_session_for_dedicated_worker(&actor.session_id);
                         worker_ctx.cordon();
                         break;
                     }

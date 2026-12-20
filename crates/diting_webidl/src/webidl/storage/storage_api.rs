@@ -100,7 +100,7 @@ fn storage_ensure_loaded(scope: &mut v8::PinScope<'_, '_>, backing: Local<v8::Ar
         return;
     };
     let orig_v: Local<v8::Value> = v8::String::new(tc, &skey).unwrap().into();
-    let cur_epoch = call_method(tc, ops, "op_storage_epoch", &[])
+    let cur_epoch = call_method(tc, ops, "op_storage_epoch", &[orig_v])
         .and_then(|v| v.number_value(tc))
         .unwrap_or(0.0);
     let epochs_map = storage_ctx_array(tc, global)

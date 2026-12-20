@@ -7,7 +7,7 @@ use diting_ops::diting_op;
 use diting_runtime::op_glue::{v8_str_map_obj, EncodeError, FromV8Arg, ToV8Object};
 use diting_runtime::state::OpState;
 
-use crate::storage_disk::{read_storage_entries, write_storage_entries};
+use crate::storage_disk::{maybe_prune_storage_dirs, read_storage_entries, write_storage_entries};
 
 #[cfg(feature = "screenshot")]
 use super::JsState;
@@ -209,16 +209,28 @@ pub(super) fn op_set_cookie_for(
 // each other. sessionStorage deliberately stays memory-only — per-tab
 // lifetime is the spec'd behavior. Both locks recover from poison (#336):
 // they are process-wide, and the guarded sections are single insert/get calls.
-/// Global cap on distinct origins retained in-memory per process-wide storage
+/// Global cap on distinct disk-backed origins retained in-memory per storage
 /// table (`LOCAL_STORAGE` / `IDB_STORAGE`), with LRU eviction keeping active
 /// origins resident while bounding multi-origin memory growth.
 const MAX_STORAGE_ORIGINS: usize = 64;
-/// Global total-byte cap across all in-memory origins per table (64 MiB),
+/// Global total-byte cap across disk-backed origins per table (64 MiB),
 /// still allowing any single active origin up to `MAX_ORIGIN_STORAGE_BYTES`.
 const MAX_TOTAL_STORAGE_BYTES: usize = 64 * 1024 * 1024;
+/// Separate cap for memory-only partitioned buckets (`account:*`, `wd:*`,
+/// `cdp:*` — keys containing `"::"`) so disk-backed browsing can never evict
+/// live account, WebDriver, or incognito CDP storage.
+const MAX_PARTITIONED_ORIGINS: usize = 512;
+const MAX_PARTITIONED_STORAGE_BYTES: usize = 128 * 1024 * 1024;
+/// Cap on per-key epoch tracking entries before folding into `base_epoch`.
+const MAX_STORAGE_EPOCH_KEYS: usize = 4096;
 /// Cap on `*_LOADED` disk-probe sets so visiting thousands of empty origins
 /// cannot accumulate unbounded origin strings in memory.
 const MAX_STORAGE_LOADED: usize = MAX_STORAGE_ORIGINS * 4;
+
+#[inline]
+fn is_partitioned_key(key: &str) -> bool {
+    key.contains("::")
+}
 
 struct StorageBucket {
     entries: HashMap<String, String>,
@@ -230,10 +242,16 @@ type EvictedOrigins = Vec<(String, HashMap<String, String>)>;
 
 pub(super) struct OriginStorageCache {
     buckets: HashMap<String, StorageBucket>,
+    disk_origins: usize,
     total_bytes: usize,
+    part_origins: usize,
+    part_bytes: usize,
     tick: u64,
     max_origins: usize,
     max_total_bytes: usize,
+    base_epoch: u64,
+    next_epoch: u64,
+    key_epochs: HashMap<String, u64>,
 }
 
 impl OriginStorageCache {
@@ -244,16 +262,92 @@ impl OriginStorageCache {
     fn with_limits(max_origins: usize, max_total_bytes: usize) -> Self {
         Self {
             buckets: HashMap::new(),
+            disk_origins: 0,
             total_bytes: 0,
+            part_origins: 0,
+            part_bytes: 0,
             tick: 0,
             max_origins,
             max_total_bytes,
+            base_epoch: 1,
+            next_epoch: 2,
+            key_epochs: HashMap::new(),
         }
     }
 
     fn next_tick(&mut self) -> u64 {
         self.tick = self.tick.wrapping_add(1);
         self.tick
+    }
+
+    fn alloc_epoch(&mut self) -> u64 {
+        let ep = self.next_epoch;
+        self.next_epoch = self.next_epoch.saturating_add(1).max(2);
+        ep
+    }
+
+    fn epoch_for(&self, key: &str) -> u64 {
+        self.key_epochs.get(key).copied().unwrap_or(self.base_epoch)
+    }
+
+    fn bump_key_epoch(&mut self, key: &str) -> u64 {
+        let ep = self.alloc_epoch();
+        if self.key_epochs.len() >= MAX_STORAGE_EPOCH_KEYS && !self.key_epochs.contains_key(key) {
+            self.base_epoch = ep;
+            self.key_epochs.clear();
+            let next = self.alloc_epoch();
+            self.key_epochs.insert(key.to_string(), next);
+            return next;
+        }
+        self.key_epochs.insert(key.to_string(), ep);
+        ep
+    }
+
+    fn bump_prefix_epochs(&mut self, prefix: &str) {
+        let ep = self.alloc_epoch();
+        let matched: Vec<String> = self
+            .key_epochs
+            .keys()
+            .filter(|k| k.starts_with(prefix))
+            .cloned()
+            .collect();
+        for k in matched {
+            self.key_epochs.insert(k, ep);
+        }
+    }
+
+    fn account_insert(&mut self, key: &str, bytes: usize) {
+        if is_partitioned_key(key) {
+            self.part_origins = self.part_origins.saturating_add(1);
+            self.part_bytes = self.part_bytes.saturating_add(bytes);
+        } else {
+            self.disk_origins = self.disk_origins.saturating_add(1);
+            self.total_bytes = self.total_bytes.saturating_add(bytes);
+        }
+    }
+
+    fn account_remove(&mut self, key: &str, bytes: usize) {
+        if is_partitioned_key(key) {
+            self.part_origins = self.part_origins.saturating_sub(1);
+            self.part_bytes = self.part_bytes.saturating_sub(bytes);
+        } else {
+            self.disk_origins = self.disk_origins.saturating_sub(1);
+            self.total_bytes = self.total_bytes.saturating_sub(bytes);
+        }
+    }
+
+    fn account_replace_bytes(&mut self, key: &str, old_bytes: usize, new_bytes: usize) {
+        if is_partitioned_key(key) {
+            self.part_bytes = self
+                .part_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
+        } else {
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
+        }
     }
 
     fn get_touch(&mut self, key: &str) -> Option<&HashMap<String, String>> {
@@ -273,39 +367,44 @@ impl OriginStorageCache {
 
     fn evict_lru_except(&mut self, protected: &str) -> EvictedOrigins {
         let mut evicted = Vec::new();
-        while self.buckets.len() > self.max_origins || self.total_bytes > self.max_total_bytes {
-            let victim = self
-                .buckets
-                .iter()
-                .filter(|(k, _)| k.as_str() != protected)
-                .min_by_key(|(k, b)| (b.last_used, k.as_str()))
-                .map(|(k, _)| k.clone());
-            let Some(victim_key) = victim else {
-                break;
-            };
-            if let Some(removed) = self.buckets.remove(&victim_key) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
-                evicted.push((victim_key, removed.entries));
+        let target_part = is_partitioned_key(protected);
+        if target_part {
+            while self.part_origins > MAX_PARTITIONED_ORIGINS
+                || self.part_bytes > MAX_PARTITIONED_STORAGE_BYTES
+            {
+                let victim = self
+                    .buckets
+                    .iter()
+                    .filter(|(k, _)| is_partitioned_key(k) && k.as_str() != protected)
+                    .min_by_key(|(k, b)| (b.last_used, k.as_str()))
+                    .map(|(k, _)| k.clone());
+                let Some(victim_key) = victim else {
+                    break;
+                };
+                if let Some(removed) = self.buckets.remove(&victim_key) {
+                    self.account_remove(&victim_key, removed.bytes);
+                    evicted.push((victim_key, removed.entries));
+                }
+            }
+        } else {
+            // Disk-backed LRU NEVER evicts memory-only partitioned buckets (`::`).
+            while self.disk_origins > self.max_origins || self.total_bytes > self.max_total_bytes {
+                let victim = self
+                    .buckets
+                    .iter()
+                    .filter(|(k, _)| !is_partitioned_key(k) && k.as_str() != protected)
+                    .min_by_key(|(k, b)| (b.last_used, k.as_str()))
+                    .map(|(k, _)| k.clone());
+                let Some(victim_key) = victim else {
+                    break;
+                };
+                if let Some(removed) = self.buckets.remove(&victim_key) {
+                    self.account_remove(&victim_key, removed.bytes);
+                    evicted.push((victim_key, removed.entries));
+                }
             }
         }
         evicted
-    }
-
-    fn insert_loaded(&mut self, key: String, entries: HashMap<String, String>) -> EvictedOrigins {
-        let tick = self.next_tick();
-        let bytes = bucket_bytes(&entries);
-        if let Some(prev) = self.buckets.insert(
-            key.clone(),
-            StorageBucket {
-                entries,
-                bytes,
-                last_used: tick,
-            },
-        ) {
-            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
-        }
-        self.total_bytes = self.total_bytes.saturating_add(bytes);
-        self.evict_lru_except(&key)
     }
 
     fn merge_loaded(
@@ -315,28 +414,31 @@ impl OriginStorageCache {
         overwrite_existing: bool,
     ) -> EvictedOrigins {
         let tick = self.next_tick();
-        let bucket = self
-            .buckets
-            .entry(key.clone())
-            .or_insert_with(|| StorageBucket {
-                entries: HashMap::new(),
-                bytes: 0,
-                last_used: tick,
-            });
-        let old_bytes = bucket.bytes;
-        for (k, v) in entries {
-            if overwrite_existing {
-                bucket.entries.insert(k, v);
-            } else {
-                bucket.entries.entry(k).or_insert(v);
+        if let Some(bucket) = self.buckets.get_mut(&key) {
+            let old_bytes = bucket.bytes;
+            for (k, v) in entries {
+                if overwrite_existing {
+                    bucket.entries.insert(k, v);
+                } else {
+                    bucket.entries.entry(k).or_insert(v);
+                }
             }
+            bucket.bytes = bucket_bytes(&bucket.entries);
+            bucket.last_used = tick;
+            let new_bytes = bucket.bytes;
+            self.account_replace_bytes(&key, old_bytes, new_bytes);
+        } else {
+            let bytes = bucket_bytes(&entries);
+            self.buckets.insert(
+                key.clone(),
+                StorageBucket {
+                    entries,
+                    bytes,
+                    last_used: tick,
+                },
+            );
+            self.account_insert(&key, bytes);
         }
-        bucket.bytes = bucket_bytes(&bucket.entries);
-        bucket.last_used = tick;
-        self.total_bytes = self
-            .total_bytes
-            .saturating_sub(old_bytes)
-            .saturating_add(bucket.bytes);
         self.evict_lru_except(&key)
     }
 
@@ -349,10 +451,9 @@ impl OriginStorageCache {
             let old_bytes = bucket.bytes;
             bucket.bytes = bucket_bytes(&bucket.entries);
             bucket.last_used = tick;
-            self.total_bytes = self
-                .total_bytes
-                .saturating_sub(old_bytes)
-                .saturating_add(bucket.bytes);
+            let new_bytes = bucket.bytes;
+            self.account_replace_bytes(key, old_bytes, new_bytes);
+            self.bump_key_epoch(key);
             let evicted = self.evict_lru_except(key);
             return (true, evicted);
         }
@@ -369,7 +470,8 @@ impl OriginStorageCache {
                 last_used: tick,
             },
         );
-        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.account_insert(key, bytes);
+        self.bump_key_epoch(key);
         let evicted = self.evict_lru_except(key);
         (true, evicted)
     }
@@ -378,14 +480,17 @@ impl OriginStorageCache {
     where
         F: FnMut(&str) -> bool,
     {
-        self.buckets.retain(|k, b| {
-            if keep(k) {
-                true
-            } else {
-                self.total_bytes = self.total_bytes.saturating_sub(b.bytes);
-                false
+        let mut drop_keys = Vec::new();
+        for k in self.buckets.keys() {
+            if !keep(k) {
+                drop_keys.push(k.clone());
             }
-        });
+        }
+        for k in drop_keys {
+            if let Some(b) = self.buckets.remove(&k) {
+                self.account_remove(&k, b.bytes);
+            }
+        }
     }
 
     fn compact_repack(&mut self) {
@@ -393,7 +498,10 @@ impl OriginStorageCache {
             if self.buckets.capacity() > 0 {
                 self.buckets = HashMap::new();
             }
+            self.disk_origins = 0;
             self.total_bytes = 0;
+            self.part_origins = 0;
+            self.part_bytes = 0;
             return;
         }
         let non_empty = self
@@ -403,11 +511,14 @@ impl OriginStorageCache {
             .count();
         if non_empty == 0 {
             self.buckets = HashMap::new();
+            self.disk_origins = 0;
             self.total_bytes = 0;
+            self.part_origins = 0;
+            self.part_bytes = 0;
             return;
         }
         let mut fresh = HashMap::with_capacity(non_empty);
-        let mut total = 0usize;
+        let (mut disk_n, mut disk_b, mut part_n, mut part_b) = (0usize, 0usize, 0usize, 0usize);
         for (origin, bucket) in self.buckets.drain() {
             if bucket.entries.is_empty() {
                 continue;
@@ -417,7 +528,13 @@ impl OriginStorageCache {
                 entries.insert(String::from(k.as_str()), String::from(v.as_str()));
             }
             let bytes = bucket_bytes(&entries);
-            total = total.saturating_add(bytes);
+            if is_partitioned_key(&origin) {
+                part_n = part_n.saturating_add(1);
+                part_b = part_b.saturating_add(bytes);
+            } else {
+                disk_n = disk_n.saturating_add(1);
+                disk_b = disk_b.saturating_add(bytes);
+            }
             fresh.insert(
                 String::from(origin.as_str()),
                 StorageBucket {
@@ -428,30 +545,45 @@ impl OriginStorageCache {
             );
         }
         self.buckets = fresh;
-        self.total_bytes = total;
+        self.disk_origins = disk_n;
+        self.total_bytes = disk_b;
+        self.part_origins = part_n;
+        self.part_bytes = part_b;
     }
 
     #[cfg(test)]
     fn clear(&mut self) {
         self.buckets.clear();
+        self.disk_origins = 0;
         self.total_bytes = 0;
+        self.part_origins = 0;
+        self.part_bytes = 0;
         self.tick = 0;
+        let next = self.alloc_epoch();
+        self.base_epoch = next;
+        self.key_epochs.clear();
     }
 }
 
 pub(super) static LOCAL_STORAGE: std::sync::LazyLock<std::sync::Mutex<OriginStorageCache>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(OriginStorageCache::new()));
-static LOCAL_STORAGE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-fn bump_local_storage_epoch() -> u64 {
-    LOCAL_STORAGE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
-}
 pub(super) static LOCAL_STORAGE_LOADED: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
 pub(super) static IDB_STORAGE: std::sync::LazyLock<std::sync::Mutex<OriginStorageCache>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(OriginStorageCache::new()));
 pub(super) static IDB_STORAGE_LOADED: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
+
+/// Dirty disk-backed buckets evicted from the in-memory LRU cache while still
+/// awaiting background flush. Keeps V8 threads 100% free of synchronous disk
+/// writes while `storage_load_locked` / `idb_load_locked` read them back first
+/// to preserve read-your-own-writes consistency.
+static PENDING_EVICTED_LOCAL: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<std::path::PathBuf, HashMap<String, String>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+static PENDING_EVICTED_IDB: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<std::path::PathBuf, HashMap<String, String>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 const LEGACY_IDB_PREFIX: &str = "__diting_idb__";
 
@@ -575,7 +707,7 @@ fn finalize_evicted_local(evicted: Vec<(String, HashMap<String, String>)>, drop_
             loaded.remove(k);
         }
     }
-    let mut to_write = Vec::new();
+    let mut to_queue = Vec::new();
     {
         let mut dirty = STORAGE_DIRTY
             .0
@@ -583,17 +715,21 @@ fn finalize_evicted_local(evicted: Vec<(String, HashMap<String, String>)>, drop_
             .unwrap_or_else(PoisonError::into_inner);
         for (k, entries) in evicted {
             if let Some(path) = dirty.remove(&k) {
-                to_write.push((path, entries));
+                to_queue.push((path, entries));
             }
         }
     }
-    if !to_write.is_empty() {
-        let _io = STORAGE_FLUSH_IO
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        for (path, entries) in to_write {
-            let _ = write_storage_entries(&path, &entries);
+    if !to_queue.is_empty() {
+        ensure_storage_flusher();
+        {
+            let mut pending = PENDING_EVICTED_LOCAL
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (path, entries) in to_queue {
+                pending.insert(path, entries);
+            }
         }
+        STORAGE_DIRTY.1.notify_one();
     }
 }
 
@@ -609,26 +745,53 @@ fn finalize_evicted_idb(evicted: Vec<(String, HashMap<String, String>)>, drop_fr
             loaded.remove(k);
         }
     }
-    let mut to_write = Vec::new();
+    let mut to_queue = Vec::new();
     {
         let mut dirty = IDB_DIRTY.lock().unwrap_or_else(PoisonError::into_inner);
         for (k, entries) in evicted {
             if let Some(path) = dirty.remove(&k) {
-                to_write.push((path, entries));
+                to_queue.push((path, entries));
             }
         }
     }
-    if !to_write.is_empty() {
-        let _io = STORAGE_FLUSH_IO
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        for (path, entries) in to_write {
-            let _ = write_storage_entries(&path, &entries);
+    if !to_queue.is_empty() {
+        ensure_storage_flusher();
+        {
+            let mut pending = PENDING_EVICTED_IDB
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (path, entries) in to_queue {
+                pending.insert(path, entries);
+            }
         }
+        STORAGE_DIRTY.1.notify_one();
     }
 }
 
 pub(super) fn storage_load_locked(origin: &str) {
+    {
+        let loaded = LOCAL_STORAGE_LOADED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if loaded.contains(origin) {
+            return;
+        }
+    }
+    let Some(path) = storage_file(origin) else {
+        let mut loaded = LOCAL_STORAGE_LOADED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        loaded.insert(origin.to_string());
+        return;
+    };
+    // Read outside `LOCAL_STORAGE_LOADED` so concurrent V8 threads never block
+    // behind disk I/O for another origin. Check pending evicted writes first to
+    // guarantee read-your-own-writes before the background flusher lands.
+    let from_pending = PENDING_EVICTED_LOCAL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&path);
+    let loaded_entries = from_pending.or_else(|| read_storage_entries(&path));
     let (evicted_local, evicted_idb) = {
         let mut loaded = LOCAL_STORAGE_LOADED
             .lock()
@@ -640,10 +803,7 @@ pub(super) fn storage_load_locked(origin: &str) {
         if !loaded.insert(origin.to_string()) {
             return;
         }
-        let Some(path) = storage_file(origin) else {
-            return;
-        };
-        let Some(mut entries) = read_storage_entries(&path) else {
+        let Some(mut entries) = loaded_entries else {
             return;
         };
         let mut migrated_idb = HashMap::new();
@@ -655,10 +815,12 @@ pub(super) fn storage_load_locked(origin: &str) {
                 true
             }
         });
+        // `overwrite_existing = false` so any concurrent in-memory write that
+        // landed while we were reading disk is preserved.
         let evicted_local = LOCAL_STORAGE
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert_loaded(origin.to_string(), entries);
+            .merge_loaded(origin.to_string(), entries, false);
         for (k, _) in &evicted_local {
             loaded.remove(k);
         }
@@ -678,6 +840,26 @@ pub(super) fn storage_load_locked(origin: &str) {
 
 fn idb_load_locked(origin: &str) {
     storage_load_locked(origin);
+    {
+        let loaded = IDB_STORAGE_LOADED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if loaded.contains(origin) {
+            return;
+        }
+    }
+    let Some(path) = idb_storage_file(origin) else {
+        let mut loaded = IDB_STORAGE_LOADED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        loaded.insert(origin.to_string());
+        return;
+    };
+    let from_pending = PENDING_EVICTED_IDB
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&path);
+    let loaded_entries = from_pending.or_else(|| read_storage_entries(&path));
     let evicted_idb = {
         let mut loaded = IDB_STORAGE_LOADED
             .lock()
@@ -689,16 +871,13 @@ fn idb_load_locked(origin: &str) {
         if !loaded.insert(origin.to_string()) {
             return;
         }
-        let Some(path) = idb_storage_file(origin) else {
-            return;
-        };
-        let Some(entries) = read_storage_entries(&path) else {
+        let Some(entries) = loaded_entries else {
             return;
         };
         let evicted = IDB_STORAGE
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .merge_loaded(origin.to_string(), entries, true);
+            .merge_loaded(origin.to_string(), entries, false);
         for (k, _) in &evicted {
             loaded.remove(k);
         }
@@ -821,8 +1000,21 @@ impl FromV8Arg for StorageWrite {
 }
 
 #[diting_op]
-pub(super) fn op_storage_epoch() -> f64 {
-    LOCAL_STORAGE_EPOCH.load(std::sync::atomic::Ordering::Acquire) as f64
+pub(super) fn op_storage_epoch(state: &OpState, #[string] origin: &str) -> f64 {
+    let (doc_url, partition) = {
+        let shared = state.borrow::<SharedState>();
+        let gs = shared.borrow();
+        (gs.document.url(), gs.storage_partition.clone())
+    };
+    if !storage_key_allowed_for_doc(&doc_url, origin) {
+        return 0.0;
+    }
+    let key = match partition {
+        Some(part) => format!("{part}::{origin}"),
+        None => origin.to_string(),
+    };
+    let map = LOCAL_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+    map.epoch_for(&key) as f64
 }
 
 #[diting_op]
@@ -930,7 +1122,7 @@ pub(super) fn op_storage_write(
         if !ok {
             return 0.0;
         }
-        (bump_local_storage_epoch(), evicted)
+        (map.epoch_for(&key), evicted)
     };
     finalize_evicted_local(evicted, true);
     if let Some(path) = storage_path {
@@ -1044,6 +1236,14 @@ fn ensure_storage_flusher() {
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .is_empty()
+                            && PENDING_EVICTED_LOCAL
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .is_empty()
+                            && PENDING_EVICTED_IDB
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .is_empty()
                     })
                     .unwrap_or_else(PoisonError::into_inner);
                 drop(guard);
@@ -1089,6 +1289,16 @@ pub fn flush_local_storage_now() {
 fn flush_local_storage_with_io_lock(
     _io: &std::sync::MutexGuard<'_, ()>,
 ) -> (HashSet<String>, HashSet<String>) {
+    let pending_local = std::mem::take(
+        &mut *PENDING_EVICTED_LOCAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+    );
+    let pending_idb = std::mem::take(
+        &mut *PENDING_EVICTED_IDB
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+    );
     let dirty = std::mem::take(
         &mut *STORAGE_DIRTY
             .0
@@ -1096,6 +1306,27 @@ fn flush_local_storage_with_io_lock(
             .unwrap_or_else(PoisonError::into_inner),
     );
     let idb_dirty = std::mem::take(&mut *IDB_DIRTY.lock().unwrap_or_else(PoisonError::into_inner));
+    let dirty_local_paths: HashSet<&std::path::Path> =
+        dirty.values().map(|p| p.as_path()).collect();
+    let dirty_idb_paths: HashSet<&std::path::Path> =
+        idb_dirty.values().map(|p| p.as_path()).collect();
+    let mut any_wrote = false;
+    for (path, entries) in pending_local {
+        if dirty_local_paths.contains(path.as_path()) {
+            continue;
+        }
+        if write_storage_entries(&path, &entries) {
+            any_wrote = true;
+        }
+    }
+    for (path, entries) in pending_idb {
+        if dirty_idb_paths.contains(path.as_path()) {
+            continue;
+        }
+        if write_storage_entries(&path, &entries) {
+            any_wrote = true;
+        }
+    }
     let mut failed_local = HashSet::new();
     let mut failed_idb = HashSet::new();
     for (origin, path) in dirty {
@@ -1108,7 +1339,9 @@ fn flush_local_storage_with_io_lock(
                 None => continue,
             }
         };
-        if !write_storage_entries(&path, &snapshot) {
+        if write_storage_entries(&path, &snapshot) {
+            any_wrote = true;
+        } else {
             failed_local.insert(origin);
         }
     }
@@ -1120,9 +1353,16 @@ fn flush_local_storage_with_io_lock(
                 None => continue,
             }
         };
-        if !write_storage_entries(&path, &snapshot) {
+        if write_storage_entries(&path, &snapshot) {
+            any_wrote = true;
+        } else {
             failed_idb.insert(origin);
         }
+    }
+    if any_wrote && !diting_env::env_knobs::ephemeral() {
+        let root = diting_env::env_knobs::storage_data_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        maybe_prune_storage_dirs(&root);
     }
     (failed_local, failed_idb)
 }
@@ -1202,11 +1442,11 @@ pub(crate) fn flush_and_evict_idle_storage() {
 /// Drop every in-memory localStorage entry whose key begins with `prefix`
 /// (called when a CDP BrowserContext is disposed or a CDP socket closes).
 pub fn clear_storage_partition(prefix: &str) {
-    LOCAL_STORAGE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .retain_keys(|k| !k.starts_with(prefix));
-    bump_local_storage_epoch();
+    {
+        let mut map = LOCAL_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+        map.retain_keys(|k| !k.starts_with(prefix));
+        map.bump_prefix_epochs(prefix);
+    }
     IDB_STORAGE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -1219,13 +1459,16 @@ pub(crate) fn reset_local_storage_for_tests() {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clear();
-    bump_local_storage_epoch();
     LOCAL_STORAGE_LOADED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clear();
     STORAGE_DIRTY
         .0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+    PENDING_EVICTED_LOCAL
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clear();
@@ -1238,6 +1481,10 @@ pub(crate) fn reset_local_storage_for_tests() {
         .unwrap_or_else(PoisonError::into_inner)
         .clear();
     IDB_DIRTY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+    PENDING_EVICTED_IDB
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clear();
@@ -1690,5 +1937,139 @@ mod tests {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(origin);
+    }
+
+    #[test]
+    fn per_origin_epoch_isolation_partition_lru_and_pending_evicted_ryow() {
+        use super::{
+            OriginStorageCache, LOCAL_STORAGE, LOCAL_STORAGE_LOADED, MAX_STORAGE_ORIGINS,
+            PENDING_EVICTED_LOCAL,
+        };
+
+        // 1. Per-key epoch isolation: writing origin A never invalidates origin B's epoch.
+        let mut cache = OriginStorageCache::with_limits(4, 1024 * 1024);
+        let a = "https://shop-a.example";
+        let b = "https://shop-b.example";
+        let (ok, _) = cache.apply_write(a, &set_w("k", "1"));
+        assert!(ok);
+        let (ok, _) = cache.apply_write(b, &set_w("k", "1"));
+        assert!(ok);
+        let epoch_a0 = cache.epoch_for(a);
+        let epoch_b0 = cache.epoch_for(b);
+        let (ok, _) = cache.apply_write(a, &set_w("k", "2"));
+        assert!(ok);
+        assert!(
+            cache.epoch_for(a) > epoch_a0,
+            "origin A epoch must advance on write"
+        );
+        assert_eq!(
+            cache.epoch_for(b),
+            epoch_b0,
+            "writing origin A must not invalidate sibling origin B's cache epoch"
+        );
+
+        // 2. Disk-backed LRU pressure MUST NEVER evict memory-only partitioned buckets
+        // (account/webdriver/cdp partitions contain "::").
+        let mut part_cache = OriginStorageCache::new();
+        let acc_key = "account:default:shop1::https://seller.example";
+        let wd_key = "wd:sess1::https://seller.example";
+        let cdp_key = "cdp:ctx1::https://seller.example";
+        for k in [acc_key, wd_key, cdp_key] {
+            let (ok, evicted) = part_cache.apply_write(k, &set_w("token", "keep-me"));
+            assert!(ok);
+            assert!(evicted.is_empty());
+        }
+        for i in 0..(MAX_STORAGE_ORIGINS + 32) {
+            let origin = format!("https://anon-site-{i}.example");
+            let (ok, _) = part_cache.apply_write(&origin, &set_w("k", "v"));
+            assert!(ok);
+        }
+        assert!(
+            part_cache.disk_origins <= MAX_STORAGE_ORIGINS,
+            "disk-backed origins must remain bounded at MAX_STORAGE_ORIGINS"
+        );
+        for k in [acc_key, wd_key, cdp_key] {
+            assert_eq!(
+                part_cache
+                    .get(k)
+                    .and_then(|m| m.get("token"))
+                    .map(String::as_str),
+                Some("keep-me"),
+                "partitioned bucket {k} must never be evicted by disk-backed LRU churn"
+            );
+        }
+
+        // 3. Evicted dirty bucket queued in PENDING_EVICTED_LOCAL is recovered
+        // immediately on storage_load_locked (read-your-own-writes without blocking
+        // V8 threads on disk flush).
+        use super::{storage_file, storage_load_locked};
+        use std::sync::PoisonError;
+        let _ephemeral = diting_env::env_knobs::EPHEMERAL_ENV_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let temp_dir = std::env::temp_dir().join(format!(
+            "diting-ryow-wave2-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let prev_dir = std::env::var_os("DITING_STORAGE_DIR");
+        let prev_eph = std::env::var_os("DITING_EPHEMERAL");
+        std::env::remove_var("DITING_EPHEMERAL");
+        std::env::set_var("DITING_STORAGE_DIR", &temp_dir);
+
+        let origin = "https://pending-ryow-wave2.example";
+        let ls_path = storage_file(origin).expect("disk-backed path");
+        {
+            LOCAL_STORAGE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain_keys(|k| k != origin);
+            LOCAL_STORAGE_LOADED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(origin);
+            let mut entries = HashMap::new();
+            entries.insert("fresh".to_string(), "before-flush".to_string());
+            PENDING_EVICTED_LOCAL
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(ls_path.clone(), entries);
+        }
+        storage_load_locked(origin);
+        assert_eq!(
+            LOCAL_STORAGE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(origin)
+                .and_then(|m| m.get("fresh"))
+                .map(String::as_str),
+            Some("before-flush"),
+            "storage_load_locked must serve evicted-but-unflushed entries from PENDING_EVICTED_LOCAL"
+        );
+        LOCAL_STORAGE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain_keys(|k| k != origin);
+        LOCAL_STORAGE_LOADED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(origin);
+        PENDING_EVICTED_LOCAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&ls_path);
+        match prev_dir {
+            Some(v) => std::env::set_var("DITING_STORAGE_DIR", v),
+            None => std::env::remove_var("DITING_STORAGE_DIR"),
+        }
+        match prev_eph {
+            Some(v) => std::env::set_var("DITING_EPHEMERAL", v),
+            None => std::env::remove_var("DITING_EPHEMERAL"),
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

@@ -225,6 +225,44 @@ fn fake_ip_mode() -> Option<bool> {
 static FAKE_IP_CACHE: std::sync::Mutex<Option<(std::time::Instant, bool)>> =
     std::sync::Mutex::new(None);
 
+/// Dedicated process-global runtime for blocking OS DNS (`libc::getaddrinfo`)
+/// lookups so slow or hung DNS queries (30–75s) can NEVER occupy or starve any
+/// V8 session worker runtime's blocking pool or the main HTTP server runtime.
+static DNS_RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .max_blocking_threads(64)
+        .thread_keep_alive(Duration::from_secs(10))
+        .thread_name("diting-dns")
+        .build()
+        .expect("failed to build dedicated DNS runtime")
+});
+
+/// Run OS DNS resolution on [`DNS_RUNTIME`] with a caller-side timeout so
+/// dropping a timed-out lookup never strands a blocking thread on the caller's
+/// Tokio runtime.
+pub(crate) async fn isolated_lookup_host(
+    host: String,
+    timeout: Duration,
+) -> std::io::Result<Vec<SocketAddr>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    DNS_RUNTIME.spawn(async move {
+        let res = tokio::net::lookup_host((host.as_str(), 0))
+            .await
+            .map(|iter| iter.collect::<Vec<SocketAddr>>());
+        let _ = tx.send(res);
+    });
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err(std::io::Error::other("DNS resolver worker channel closed")),
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "DNS resolution timed out",
+        )),
+    }
+}
+
 static AUTO_PROXY_VET_CACHE: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, AutoProxyVet)>>,
 > = std::sync::OnceLock::new();
@@ -266,17 +304,9 @@ async fn fake_ip_dns_active() -> bool {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let probe = format!("aginx-probe-{nanos:x}.example.com");
-    let verdict = match tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        tokio::net::lookup_host((probe.as_str(), 0)),
-    )
-    .await
-    {
-        Ok(Ok(addrs)) => {
-            let addrs: Vec<SocketAddr> = addrs.collect();
-            !addrs.is_empty() && addrs.iter().all(|sa| in_fake_ip_range(sa.ip()))
-        }
-        _ => false,
+    let verdict = match isolated_lookup_host(probe, std::time::Duration::from_secs(3)).await {
+        Ok(addrs) => !addrs.is_empty() && addrs.iter().all(|sa| in_fake_ip_range(sa.ip())),
+        Err(_) => false,
     };
     if let Ok(mut slot) = FAKE_IP_CACHE.lock() {
         *slot = Some((std::time::Instant::now(), verdict));
@@ -346,13 +376,8 @@ pub async fn pre_vet_auto_proxy_host(url: &url::Url, allow_private_network: bool
             }
         }
     }
-    let verdict = match tokio::time::timeout(
-        Duration::from_millis(800),
-        tokio::net::lookup_host((host, 0)),
-    )
-    .await
-    {
-        Ok(Ok(addrs)) => {
+    let verdict = match isolated_lookup_host(host.to_string(), Duration::from_millis(800)).await {
+        Ok(addrs) => {
             let mut blocked_msg = None;
             for sa in addrs {
                 if forbidden_after_dns(sa.ip()).await {
@@ -370,7 +395,7 @@ pub async fn pre_vet_auto_proxy_host(url: &url::Url, allow_private_network: bool
                 None => AutoProxyVet::Allowed,
             }
         }
-        _ => AutoProxyVet::DeferredDns,
+        Err(_) => AutoProxyVet::DeferredDns,
     };
     if let Ok(mut map) = cache.lock() {
         if map.len() >= 256 {
@@ -438,19 +463,19 @@ impl Resolve for SsrfGuardResolver {
         let allow = self.allow_flag.load(Ordering::Relaxed) || env_allows_private_network();
         let host = name.as_str().to_string();
         Box::pin(async move {
-            let addrs: Vec<SocketAddr> = tokio::time::timeout(
-                Duration::from_secs(10),
-                tokio::net::lookup_host((host.as_str(), 0)),
-            )
-            .await
-            .map_err(|_| -> Box<dyn std::error::Error + Send + Sync> {
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("DNS resolution timed out for '{host}'"),
-                ))
-            })?
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?
-            .collect();
+            let addrs: Vec<SocketAddr> =
+                isolated_lookup_host(host.clone(), Duration::from_secs(10))
+                    .await
+                    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                        if e.kind() == std::io::ErrorKind::TimedOut {
+                            Box::new(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                format!("DNS resolution timed out for '{host}'"),
+                            ))
+                        } else {
+                            Box::new(e)
+                        }
+                    })?;
             if !allow {
                 let mut bad = None;
                 for sa in &addrs {
@@ -632,5 +657,62 @@ mod fake_ip_tests {
             assert!(cache.lock().unwrap().is_empty());
         }
         assert!(FAKE_IP_CACHE.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn isolated_lookup_host_bypasses_saturated_caller_blocking_pool() {
+        // Build a caller runtime with only 1 blocking thread, saturate it, and
+        // verify `isolated_lookup_host` still resolves localhost immediately via
+        // the dedicated `DNS_RUNTIME` without blocking on the caller pool.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let entered = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let r2 = Arc::clone(&release);
+        let e2 = Arc::clone(&entered);
+
+        let addrs = rt.block_on(async move {
+            let blocker = tokio::task::spawn_blocking(move || {
+                {
+                    let mut g = e2.0.lock().unwrap();
+                    *g = true;
+                    e2.1.notify_all();
+                }
+                let mut g = r2.0.lock().unwrap();
+                while !*g {
+                    g = r2.1.wait(g).unwrap();
+                }
+            });
+            // Wait until the caller's sole blocking thread is occupied.
+            {
+                let mut g = entered.0.lock().unwrap();
+                while !*g {
+                    g = entered.1.wait(g).unwrap();
+                }
+            }
+            let started = std::time::Instant::now();
+            let res = isolated_lookup_host("localhost".to_string(), Duration::from_secs(3))
+                .await
+                .expect("isolated DNS must succeed even when caller blocking pool is full");
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "isolated DNS unexpectedly stalled: {:?}",
+                started.elapsed()
+            );
+            {
+                let mut g = release.0.lock().unwrap();
+                *g = true;
+                release.1.notify_all();
+            }
+            let _ = blocker.await;
+            res
+        });
+        assert!(
+            addrs.iter().any(|sa| sa.ip().is_loopback()),
+            "expected loopback address for localhost, got {addrs:?}"
+        );
     }
 }

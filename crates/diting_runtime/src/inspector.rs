@@ -116,7 +116,7 @@ impl InspectorInterruptHandle {
         if !self.shared.active_js.load(Ordering::SeqCst) && !is_paused {
             return false;
         }
-        self.shared.cdp_terminated.store(true, Ordering::SeqCst);
+        self.shared.mark_cdp_terminated(self.context_group_id);
         let handle = self
             .shared
             .isolate_handle
@@ -157,6 +157,13 @@ unsafe extern "C" fn inspector_interrupt_cb(
 }
 
 /// Shared state between `Vm`, `ChannelImpl`, `V8InspectorClientImpl`, and the
+struct SendRawIsolatePtr(v8::UnsafeRawIsolatePtr);
+// SAFETY: Stored inside `InspectorShared` only to be dereferenced synchronously
+// on the isolate's own thread during `V8InspectorClientImpl` callbacks while
+// `InspectorBridge` (and its owning `OwnedIsolate`) is alive; cleared on drop.
+unsafe impl Send for SendRawIsolatePtr {}
+unsafe impl Sync for SendRawIsolatePtr {}
+
 /// CDP face's pause/interrupt bypass channels.
 pub(crate) struct InspectorShared {
     pending_replies: Mutex<HashMap<i32, mpsc::Sender<String>>>,
@@ -168,13 +175,19 @@ pub(crate) struct InspectorShared {
     /// ONLY dereferenced synchronously on the isolate's own thread while
     /// `InspectorBridge` is alive.
     inspector_ptr: AtomicUsize,
+    /// Raw pointer to the owning `v8::Isolate`, used only inside
+    /// `ensure_default_context_in_group` on the isolate's own thread.
+    raw_isolate: Mutex<Option<SendRawIsolatePtr>>,
+    /// Per-context-group default `v8::Global<v8::Context>` so `Runtime.evaluate`
+    /// without an explicit `contextId` resolves to that group's context.
+    default_contexts: Mutex<HashMap<i32, v8::Global<v8::Context>>>,
     sessions: Mutex<HashMap<(i32, String), SessionBox>>,
     dispatch_depth: AtomicUsize,
     deferred_disconnects: Mutex<Vec<(i32, String)>>,
     isolate_handle: Mutex<Option<v8::IsolateHandle>>,
     interrupt_queue: Mutex<VecDeque<(i32, InspectorCommand)>>,
     active_js: Arc<AtomicBool>,
-    cdp_terminated: Arc<AtomicBool>,
+    cdp_terminated_groups: Mutex<HashSet<i32>>,
 }
 
 fn split_session_prefix(raw: &str) -> (&str, &str) {
@@ -188,9 +201,9 @@ fn split_session_prefix(raw: &str) -> (&str, &str) {
 
 impl InspectorShared {
     fn new(
+        raw_isolate: v8::UnsafeRawIsolatePtr,
         isolate_handle: v8::IsolateHandle,
         active_js: Arc<AtomicBool>,
-        cdp_terminated: Arc<AtomicBool>,
     ) -> Self {
         let (pause_tx, pause_rx) = mpsc::channel();
         Self {
@@ -200,14 +213,36 @@ impl InspectorShared {
             pause_tx,
             paused: Arc::new(AtomicBool::new(false)),
             inspector_ptr: AtomicUsize::new(0),
+            raw_isolate: Mutex::new(Some(SendRawIsolatePtr(raw_isolate))),
+            default_contexts: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             dispatch_depth: AtomicUsize::new(0),
             deferred_disconnects: Mutex::new(Vec::new()),
             isolate_handle: Mutex::new(Some(isolate_handle)),
             interrupt_queue: Mutex::new(VecDeque::new()),
             active_js,
-            cdp_terminated,
+            cdp_terminated_groups: Mutex::new(HashSet::new()),
         }
+    }
+
+    fn mark_cdp_terminated(&self, context_group_id: i32) {
+        if let Ok(mut g) = self.cdp_terminated_groups.lock() {
+            g.insert(context_group_id);
+        }
+    }
+
+    fn is_cdp_terminated(&self, context_group_id: i32) -> bool {
+        self.cdp_terminated_groups
+            .lock()
+            .map(|g| g.contains(&context_group_id))
+            .unwrap_or(false)
+    }
+
+    fn take_cdp_terminated(&self, context_group_id: i32) -> bool {
+        self.cdp_terminated_groups
+            .lock()
+            .map(|mut g| g.remove(&context_group_id))
+            .unwrap_or(false)
     }
 
     fn emit_notification(&self, context_group_id: i32, msg: String) {
@@ -495,6 +530,27 @@ impl V8InspectorClientImpl for BridgeClient {
     fn quit_message_loop_on_pause(&self) {
         self.shared.paused.store(false, Ordering::SeqCst);
     }
+
+    fn ensure_default_context_in_group(
+        &self,
+        context_group_id: i32,
+    ) -> Option<Local<'_, v8::Context>> {
+        let raw_iso = self.shared.raw_isolate.lock().ok()?.as_ref()?.0;
+        let global_ctx = self
+            .shared
+            .default_contexts
+            .lock()
+            .ok()?
+            .get(&context_group_id)?
+            .clone();
+        // SAFETY: V8 Inspector invokes `ensure_default_context_in_group`
+        // synchronously on the isolate's own thread inside a C++ HandleScope
+        // while `InspectorBridge` and its `OwnedIsolate` are alive.
+        let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(raw_iso) };
+        v8::callback_scope!(unsafe scope, &mut isolate);
+        let local = Local::new(scope, &global_ctx);
+        Some(unsafe { local.extend_lifetime_unchecked() })
+    }
 }
 
 fn cb_inspector_schedule_pause(
@@ -563,6 +619,12 @@ pub(crate) struct InspectorBridge {
 impl Drop for InspectorBridge {
     fn drop(&mut self) {
         self.shared.inspector_ptr.store(0, Ordering::SeqCst);
+        if let Ok(mut raw) = self.shared.raw_isolate.lock() {
+            *raw = None;
+        }
+        if let Ok(mut ctxs) = self.shared.default_contexts.lock() {
+            ctxs.clear();
+        }
         if let Ok(mut map) = self.shared.sessions.lock() {
             map.clear();
         }
@@ -582,17 +644,10 @@ impl Drop for InspectorBridge {
 impl InspectorBridge {
     /// Create a `V8Inspector` for `isolate`. Individual contexts register via
     /// [`Self::register_context`] under their unique `context_group_id`.
-    pub(crate) fn create(
-        isolate: &mut v8::OwnedIsolate,
-        active_js: Arc<AtomicBool>,
-        cdp_terminated: Arc<AtomicBool>,
-    ) -> Self {
+    pub(crate) fn create(isolate: &mut v8::OwnedIsolate, active_js: Arc<AtomicBool>) -> Self {
+        let raw_isolate = unsafe { isolate.as_raw_isolate_ptr() };
         let isolate_handle = isolate.thread_safe_handle();
-        let shared = Arc::new(InspectorShared::new(
-            isolate_handle,
-            active_js,
-            cdp_terminated,
-        ));
+        let shared = Arc::new(InspectorShared::new(raw_isolate, isolate_handle, active_js));
         isolate.set_slot::<Arc<InspectorShared>>(shared.clone());
         let client = V8InspectorClient::new(Box::new(BridgeClient {
             shared: shared.clone(),
@@ -618,6 +673,9 @@ impl InspectorBridge {
     ) {
         if !self.registered_groups.insert(context_group_id) {
             return;
+        }
+        if let Ok(mut ctxs) = self.shared.default_contexts.lock() {
+            ctxs.insert(context_group_id, context.clone());
         }
         v8::scope_with_context!(scope, isolate, context);
         let local_ctx = Local::new(scope, context);
@@ -663,12 +721,21 @@ impl InspectorBridge {
         if self.registered_groups.remove(&context_group_id) {
             self._inspector.context_destroyed(local_ctx);
         }
+        if let Ok(mut ctxs) = self.shared.default_contexts.lock() {
+            ctxs.remove(&context_group_id);
+        }
         if let Ok(mut map) = self.shared.sessions.lock() {
             map.retain(|(gid, _), _| *gid != context_group_id);
         }
         if let Ok(mut sinks) = self.shared.notif_sinks.lock() {
             sinks.remove(&context_group_id);
         }
+        let _ = self.shared.take_cdp_terminated(context_group_id);
+    }
+
+    /// Consume any pending CDP termination flag scoped strictly to `context_group_id`.
+    pub(crate) fn take_cdp_terminated(&self, context_group_id: i32) -> bool {
+        self.shared.take_cdp_terminated(context_group_id)
     }
 
     /// Synchronously dispatch a CDP protocol JSON message on the isolate thread
@@ -691,7 +758,7 @@ impl InspectorBridge {
         if let Ok(reply) = rx.try_recv() {
             return Ok(reply);
         }
-        if self.shared.cdp_terminated.load(Ordering::SeqCst) {
+        if self.shared.is_cdp_terminated(context_group_id) {
             if let Ok(mut pending) = self.shared.pending_replies.lock() {
                 pending.remove(&call_id);
             }

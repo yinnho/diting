@@ -258,12 +258,17 @@ pub(crate) async fn do_search_with_registry_and_plugins(
         return Ok(cached);
     }
 
-    // Step 0.5: persistent-layer hit (skip when custom plugin providers are active so
-    // additive plugin providers are queried live).
+    // Step 0.5: persistent-layer hit (offloaded from Tokio async worker).
     if req.fetch_top == 0 && plugin_catalog.is_empty() {
-        if let Some((results_json, _ts)) =
-            crate::store::lookup_search(crate::store::REST_OWNER, &req.q, &req.categories)
-        {
+        let q_lookup = req.q.clone();
+        let cat_lookup = req.categories.clone();
+        let persisted = tokio::task::spawn_blocking(move || {
+            crate::store::lookup_search(crate::store::REST_OWNER, &q_lookup, &cat_lookup)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some((results_json, _ts)) = persisted {
             if let Ok(mut items) =
                 serde_json::from_str::<Vec<crate::SearchResultItem>>(&results_json)
             {
@@ -450,7 +455,7 @@ pub(crate) async fn do_search_with_registry_and_plugins(
             let sem_clone = sem.clone();
             handles.push(tokio::spawn(async move {
                 let _permit = sem_clone.acquire_owned().await.ok();
-                let res = tokio::task::spawn_blocking(move || {
+                let res = crate::server::spawn_v8_page(move || {
                     fetch_url_text_with_cookies(url, use_proxy, wait, max_chars, &cookies)
                 })
                 .await;
@@ -458,10 +463,9 @@ pub(crate) async fn do_search_with_registry_and_plugins(
             }));
         }
         for h in handles {
-            let (i, inner) = h
+            let (i, res) = h
                 .await
                 .map_err(|e| SearchError::Other(format!("fetch task panicked: {e}")))?;
-            let res = inner.map_err(|e| SearchError::Other(format!("fetch task panicked: {e}")))?;
             match res {
                 Ok((content, truncated, final_url)) => {
                     // Redirect-hop re-check (#175): a result whose fetch
@@ -501,19 +505,34 @@ pub(crate) async fn do_search_with_registry_and_plugins(
         engine_errors,
         fallback_engines,
     };
-    // Section-locate hits against cached page samples: a snippet prefixed
-    // `[§ heading]` tells the agent WHERE on the page the match landed —
-    // the store already holds the markdown (fetch's default format), so
-    // this is one indexed lookup per top item. Items without a cached
-    // sample keep their engine snippet unchanged.
+    // Section-locate hits against cached page samples (single blocking hop off
+    // the Tokio async worker thread).
     {
-        let terms: Vec<&str> = resp.query.split_whitespace().collect();
-        for item in resp.results.iter_mut().take(10) {
-            if item.image_url.is_some() || item.snippet.starts_with("[§ ") {
-                continue;
-            }
-            if let Some(section) = crate::store::section_for_hit(&item.url, &terms) {
-                if !section.is_empty() {
+        let targets: Vec<(usize, String)> = resp
+            .results
+            .iter()
+            .take(10)
+            .enumerate()
+            .filter(|(_, item)| item.image_url.is_none() && !item.snippet.starts_with("[§ "))
+            .map(|(idx, item)| (idx, item.url.clone()))
+            .collect();
+        if !targets.is_empty() {
+            let query_owned = resp.query.clone();
+            let sections = tokio::task::spawn_blocking(move || {
+                let terms: Vec<&str> = query_owned.split_whitespace().collect();
+                targets
+                    .into_iter()
+                    .filter_map(|(idx, url)| {
+                        crate::store::section_for_hit(&url, &terms)
+                            .filter(|s| !s.is_empty())
+                            .map(|section| (idx, section))
+                    })
+                    .collect::<Vec<(usize, String)>>()
+            })
+            .await
+            .unwrap_or_default();
+            for (idx, section) in sections {
+                if let Some(item) = resp.results.get_mut(idx) {
                     item.snippet = format!("[§ {section}] {}", item.snippet);
                 }
             }

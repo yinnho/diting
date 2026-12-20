@@ -1257,46 +1257,55 @@ pub(super) fn op_fetch_url_sync(
     let watchdog_fired = state
         .try_borrow::<crate::runtime::StaleTerminationFlag>()
         .map(|flag| flag.0.clone());
-    // Cancels the worker's walk when this op returns on ANY path (result,
-    // watchdog, deadline): the sender is dropped with the op frame. Without
-    // it an abandoned sync XHR kept its thread, runtime and socket alive for
-    // the walk's own (multi-hop) timeouts.
-    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
-    let walk_budget = std::time::Duration::from_millis(timeout_ms.saturating_add(1_000));
-    std::thread::Builder::new()
-        .name("sync-xhr".to_string())
-        .spawn(move || {
-            let result = match tokio::runtime::Builder::new_current_thread()
+    // Shared bounded sync-XHR runtime + concurrency semaphore: avoids spawning
+    // a new OS thread + Tokio runtime per synchronous XHR while keeping the
+    // transport completely decoupled from the parked V8 thread's runtime.
+    static SYNC_XHR_RUNTIME: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
+        std::sync::OnceLock::new();
+    static SYNC_XHR_SEM: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    let max_sync = std::env::var("DITING_MAX_SYNC_XHR")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 256))
+        .unwrap_or(32);
+    let sem = std::sync::Arc::clone(
+        SYNC_XHR_SEM.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(max_sync))),
+    );
+    let permit = sem.try_acquire_owned().map_err(|_| {
+        deno_error::JsErrorBox::generic(
+            "Too many concurrent synchronous XMLHttpRequests".to_string(),
+        )
+    })?;
+    let rt = SYNC_XHR_RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .max_blocking_threads(16)
+                .thread_name("sync-xhr-rt")
                 .enable_all()
                 .build()
-            {
-                Ok(rt) => {
-                    let res = rt.block_on(async {
-                        tokio::select! {
-                            r = run_sync_walk_with_intercept(&mut deps) => r,
-                            _ = cancel_rx => Err(deno_error::JsErrorBox::generic(
-                                "sync XHR abandoned by the page thread",
-                            )),
-                            _ = tokio::time::sleep(walk_budget) => Err(deno_error::JsErrorBox::generic(
-                                "sync XHR walk timed out",
-                            )),
-                        }
-                    });
-                    let rt_id = rt.handle().id();
-                    crate::flush_runtime_caches(rt_id);
-                    diting_net::flush_runtime_pools(rt_id);
-                    rt.shutdown_background();
-                    res
-                }
-                Err(e) => Err(deno_error::JsErrorBox::generic(format!(
-                    "sync XHR transport runtime: {}",
-                    e
-                ))),
-            };
-            let failures = deps.failures;
-            let _ = tx.send((result, failures));
+                .map_err(|e| format!("sync XHR transport runtime: {e}"))
         })
-        .map_err(|e| deno_error::JsErrorBox::generic(format!("sync XHR worker: {}", e)))?;
+        .as_ref()
+        .map_err(|e| deno_error::JsErrorBox::generic(e.clone()))?;
+
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let walk_budget = std::time::Duration::from_millis(timeout_ms.saturating_add(1_000));
+    rt.spawn(async move {
+        let _permit = permit;
+        let result = tokio::select! {
+            r = run_sync_walk_with_intercept(&mut deps) => r,
+            _ = cancel_rx => Err(deno_error::JsErrorBox::generic(
+                "sync XHR abandoned by the page thread",
+            )),
+            _ = tokio::time::sleep(walk_budget) => Err(deno_error::JsErrorBox::generic(
+                "sync XHR walk timed out",
+            )),
+        };
+        let failures = deps.failures;
+        let _ = tx.send((result, failures));
+    });
     let _cancel_on_return = cancel_tx;
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);

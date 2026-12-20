@@ -729,12 +729,13 @@ impl Vm {
         let local = self
             .cdp_terminated
             .swap(false, std::sync::atomic::Ordering::SeqCst);
-        let shared = self
+        let insp = self
             .shared
             .borrow()
-            .cdp_terminated
-            .swap(false, std::sync::atomic::Ordering::SeqCst);
-        local || shared
+            .inspector
+            .as_ref()
+            .is_some_and(|b| b.take_cdp_terminated(self.context_group_id));
+        local || insp
     }
 
     /// Dispatch a CDP protocol JSON message directly into the V8 Inspector

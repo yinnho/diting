@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::robots;
 use crate::server;
-use crate::{spawn_blocking, AppError};
+use crate::AppError;
 
 /// /screenshot request: render a page's JS-rendered DOM to a PNG.
 #[cfg(feature = "screenshot")]
@@ -405,7 +405,7 @@ pub(crate) async fn screenshot_handler(
     }
     // V8 (deno_core) holds !Send state, so drive the whole capture on a
     // current-thread runtime on a blocking thread — same pattern as do_eval.
-    let resp = spawn_blocking(move || server::do_screenshot(req)).await??;
+    let resp = server::spawn_v8_page(move || server::do_screenshot(req)).await?;
     if !html_mode {
         // Redirect hops (#175): the render followed redirects itself; the
         // effective URL (resp.url) must clear the same gate the requested one did.
@@ -473,7 +473,7 @@ pub(crate) async fn video_handler(
             .await
             .map_err(AppError::Forbidden)?;
     }
-    let resp = spawn_blocking(move || server::do_video(req)).await??;
+    let resp = server::spawn_v8_page(move || server::do_video(req)).await?;
     if !html_mode {
         // Redirect hops (#175) — see screenshot_handler.
         robots::assert_allowed(&resp.url)
@@ -502,7 +502,7 @@ pub(crate) async fn pdf_handler(
     robots::assert_allowed(&req.url)
         .await
         .map_err(AppError::Forbidden)?;
-    let resp = spawn_blocking(move || server::do_pdf(req)).await??;
+    let resp = server::spawn_v8_page(move || server::do_pdf(req)).await?;
     // Redirect hops (#175) — see screenshot_handler.
     robots::assert_allowed(&resp.url)
         .await

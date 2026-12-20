@@ -449,7 +449,6 @@ pub struct SharedIsolate {
     pub(crate) fg_entry: Arc<ForegroundEntry>,
     pub(crate) fg_key: usize,
     pub(crate) active_js: Arc<AtomicBool>,
-    pub(crate) cdp_terminated: Arc<AtomicBool>,
     /// `Option` so [`Self::mark_wedged`] can leak the isolate cleanly on drop
     /// (#332 watchdog wedge protection) without `ManuallyDrop` UB.
     isolate: Option<v8::OwnedIsolate>,
@@ -578,7 +577,6 @@ impl SharedIsolate {
             fg_entry,
             fg_key,
             active_js: Arc::new(AtomicBool::new(false)),
-            cdp_terminated: Arc::new(AtomicBool::new(false)),
             isolate: Some(isolate),
         })))
     }
@@ -737,14 +735,12 @@ impl SharedIsolate {
             isolate,
             inspector,
             active_js,
-            cdp_terminated,
             ..
         } = self;
         let iso = isolate.as_mut().expect("SharedIsolate has been disposed");
         let _enter = IsolateEnterGuard::new(iso);
-        let bridge = inspector.get_or_insert_with(|| {
-            InspectorBridge::create(iso, active_js.clone(), cdp_terminated.clone())
-        });
+        let bridge =
+            inspector.get_or_insert_with(|| InspectorBridge::create(iso, active_js.clone()));
         bridge.register_context(iso, context, context_group_id);
         bridge
     }
@@ -766,7 +762,6 @@ impl SharedIsolate {
             active_realm_gate,
             active_contexts,
             active_js,
-            cdp_terminated,
             ..
         } = self;
         let iso = isolate.as_mut().expect("SharedIsolate has been disposed");
@@ -780,9 +775,8 @@ impl SharedIsolate {
             *active_contexts > 1,
         );
         let _cped = TurnExitCpedGuard::new(iso, context, !_realm.was_nested());
-        let bridge = inspector.get_or_insert_with(|| {
-            InspectorBridge::create(iso, active_js.clone(), cdp_terminated.clone())
-        });
+        let bridge =
+            inspector.get_or_insert_with(|| InspectorBridge::create(iso, active_js.clone()));
         bridge.register_context(iso, context, context_group_id);
         let res = bridge.dispatch_for_group(context_group_id, call_id, message);
         bridge.drain_interrupt_queue();
@@ -1470,5 +1464,75 @@ mod tests {
             res_b2.contains("\"B!\""),
             "unexpected inspector B reply after A dropped: {res_b2}"
         );
+    }
+
+    #[test]
+    fn inspector_default_context_and_terminate_are_isolated_per_context_group() {
+        let shared = SharedIsolate::new();
+        let mut vm_a = Vm::new_in_shared_isolate(shared.clone());
+        let mut vm_b = Vm::new_in_shared_isolate(shared);
+
+        vm_a.attach_inspector(Arc::new(|_| {}));
+        vm_b.attach_inspector(Arc::new(|_| {}));
+        vm_a.eval_string("globalThis.tag = 'ctx-A'").unwrap();
+        vm_b.eval_string("globalThis.tag = 'ctx-B'").unwrap();
+
+        // Runtime.evaluate WITHOUT explicit `contextId` must resolve to each
+        // group's own default context via `ensure_default_context_in_group`.
+        let res_a = vm_a
+            .inspector_dispatch(
+                10,
+                r#"{"id":10,"method":"Runtime.evaluate","params":{"expression":"globalThis.tag","returnByValue":true}}"#,
+            )
+            .unwrap();
+        let res_b = vm_b
+            .inspector_dispatch(
+                11,
+                r#"{"id":11,"method":"Runtime.evaluate","params":{"expression":"globalThis.tag","returnByValue":true}}"#,
+            )
+            .unwrap();
+        assert!(
+            res_a.contains("\"ctx-A\""),
+            "default context A mismatch: {res_a}"
+        );
+        assert!(
+            res_b.contains("\"ctx-B\""),
+            "default context B mismatch: {res_b}"
+        );
+
+        // Terminating vm_a's live JS loop via vm_a's inspector interrupt handle
+        // must mark ONLY vm_a as cdp_terminated and must NEVER leak to sibling vm_b.
+        let handle_a = vm_a
+            .inspector_interrupt_handle()
+            .expect("vm_a inspector interrupt handle");
+        let _ = vm_b.inspector_interrupt_handle();
+        let stopper = std::thread::spawn(move || {
+            for _ in 0..200 {
+                if handle_a.terminate_execution() {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            false
+        });
+        assert!(
+            vm_a.execute_script("spin.js", "while (true) {}").is_err(),
+            "infinite loop in vm_a must be terminated"
+        );
+        assert!(
+            stopper.join().unwrap(),
+            "interrupt handle must terminate active JS"
+        );
+        vm_a.revive();
+
+        assert!(
+            vm_a.take_cdp_terminated(),
+            "vm_a must observe its own cdp_terminated flag"
+        );
+        assert!(
+            !vm_b.take_cdp_terminated(),
+            "sibling vm_b must NOT inherit vm_a's cdp_terminated flag"
+        );
+        assert_eq!(vm_b.eval_string("1 + 1").unwrap(), "2");
     }
 }

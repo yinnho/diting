@@ -330,6 +330,42 @@ static NEXT_WORKER_ID: AtomicU64 = AtomicU64::new(1);
 
 static POOL: LazyLock<IsolateWorkerPool<SessionLaunch>> = LazyLock::new(IsolateWorkerPool::new);
 
+/// Bounded set of session IDs that tripped the 3-strike heap guard while on a
+/// shared isolate worker. If revived, they are quarantined onto a dedicated
+/// 1:1 isolate worker so a leaking page cannot starve sibling shops again.
+const MAX_QUARANTINED_SESSIONS: usize = 256;
+
+static QUARANTINED_SESSIONS: LazyLock<Mutex<std::collections::VecDeque<String>>> =
+    LazyLock::new(|| Mutex::new(std::collections::VecDeque::new()));
+
+pub(super) fn quarantine_session_for_dedicated_worker(session_id: &str) {
+    let mut q = QUARANTINED_SESSIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if q.iter().any(|s| s == session_id) {
+        return;
+    }
+    if q.len() >= MAX_QUARANTINED_SESSIONS {
+        q.pop_front();
+    }
+    q.push_back(session_id.to_string());
+}
+
+pub(super) fn is_session_quarantined(session_id: &str) -> bool {
+    QUARANTINED_SESSIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|s| s == session_id)
+}
+
+pub(super) fn clear_session_quarantine(session_id: &str) {
+    QUARANTINED_SESSIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|s| s != session_id);
+}
+
 /// Schedule `launch` onto an isolate worker thread and return that OS thread's
 /// [`std::thread::ThreadId`].
 ///
@@ -400,6 +436,15 @@ impl Drop for SessionCompletionGuard {
             }
             let _ = shutdown_tx.send(());
         } else {
+            // If this session exited abnormally or cordoned the worker (e.g.
+            // 3-strike heap guard), reclaim its dead heap immediately so
+            // surviving sibling contexts on the shared isolate don't trip the
+            // heap ceiling on their very next allocation.
+            if !self.normal_exit || self.shared.is_cordoned() {
+                if let Some(scope) = self.iso_scope.borrow().as_ref() {
+                    scope.shrink_heap();
+                }
+            }
             diting::clear_thread_caches();
             crate::release_mem::release_to_os();
             if let Some(tx) = reply {
@@ -418,7 +463,7 @@ fn run_isolate_worker(
 ) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .max_blocking_threads(4)
+        .max_blocking_threads(16)
         .thread_keep_alive(Duration::from_secs(2))
         .build()
         .expect("failed to build isolate worker runtime");
@@ -503,7 +548,10 @@ fn run_isolate_worker(
         .map(|v| v != "0" && !v.is_empty())
         .unwrap_or(false)
     {
-        eprintln!("isolate worker {worker_id} ended");
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!("isolate worker {worker_id} ended\n"),
+        );
     }
     crate::release_mem::release_to_os();
     // Acknowledge Close on the last session only after Page, V8 OwnedIsolate,
@@ -754,5 +802,35 @@ mod tests {
             ctx_b.try_claim_shared_shrink(Duration::ZERO),
             "elapsed interval allows the next shared shrink"
         );
+    }
+
+    #[test]
+    fn quarantined_session_forces_dedicated_worker_until_cleared() {
+        let sid = "s_wave2_quarantine_test";
+        clear_session_quarantine(sid);
+        assert!(!is_session_quarantined(sid));
+
+        quarantine_session_for_dedicated_worker(sid);
+        assert!(is_session_quarantined(sid));
+
+        // Passing `dedicated = is_session_quarantined(sid)` puts the session
+        // onto a cordoned 1:1 dedicated worker instead of sharing an existing pool worker.
+        let pool: IsolateWorkerPool<String> = IsolateWorkerPool::new();
+        let workers: Arc<Mutex<Vec<MockWorker>>> = Arc::new(Mutex::new(Vec::new()));
+        let t_shared = spawn_mock(&pool, &workers, "normal_1", false, 4);
+        let t_quarantined = spawn_mock(&pool, &workers, sid, is_session_quarantined(sid), 4);
+        assert_ne!(
+            t_shared, t_quarantined,
+            "quarantined session must be isolated onto its own dedicated worker"
+        );
+        {
+            let ws = workers.lock().unwrap();
+            assert!(!ws[0].shared.is_cordoned());
+            assert!(ws[1].shared.is_cordoned());
+            assert!(!ws[1].use_shared_isolate);
+        }
+
+        clear_session_quarantine(sid);
+        assert!(!is_session_quarantined(sid));
     }
 }

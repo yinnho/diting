@@ -527,7 +527,9 @@ async fn main() -> anyhow::Result<()> {
             .flush_for_shutdown()
             .await;
         diting::diting_js::ops::flush_local_storage_now();
+        diting::route_table::flush_persisted_now();
         server::persist_shared_cookies();
+        crate::store::shrink_memory();
         return Ok(());
     }
 
@@ -817,10 +819,12 @@ async fn shutdown_signal() {
             "shutdown: local store disabled (DITING_STORE=0) — no session snapshots written"
         );
     }
-    // Flush pending localStorage/IndexedDB writes and the shared cookie jar
-    // before process exit so changes in the final 250ms debounce window survive.
+    // Flush pending localStorage/IndexedDB writes, debounced route table, and
+    // shared cookie jar before process exit so final writes survive cleanly.
     diting::diting_js::ops::flush_local_storage_now();
+    diting::route_table::flush_persisted_now();
     server::persist_shared_cookies();
+    crate::store::shrink_memory();
 }
 
 /// 调用方交 JSON 和模板名。浏览器用自己文件夹里的模板生成 HTML，并交给面板显示。
@@ -1115,27 +1119,21 @@ async fn doctor_handler(Query(params): Query<DoctorParams>) -> impl IntoResponse
         // extract) on a local runtime; spawn_blocking because it is !Send and
         // cannot run inside the tokio runtime.
         let start = std::time::Instant::now();
-        let result = tokio::task::spawn_blocking(move || do_fetch(req)).await;
+        let result = server::spawn_v8_page(move || do_fetch(req)).await;
         let latency_ms = start.elapsed().as_millis() as u64;
         match result {
-            Ok(Ok(resp)) => serde_json::json!({
+            Ok(resp) => serde_json::json!({
                 "url": probe_url,
                 "ok": true,
                 "latency_ms": latency_ms,
                 "title": resp.title,
                 "content_chars": resp.content.chars().count(),
             }),
-            Ok(Err(e)) => serde_json::json!({
-                "url": probe_url,
-                "ok": false,
-                "latency_ms": latency_ms,
-                "error": format!("{:?}", e),
-            }),
             Err(e) => serde_json::json!({
                 "url": probe_url,
                 "ok": false,
                 "latency_ms": latency_ms,
-                "error": format!("task panicked: {}", e),
+                "error": format!("{:?}", e),
             }),
         }
     } else {

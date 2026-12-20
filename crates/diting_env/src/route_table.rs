@@ -281,11 +281,11 @@ fn load_table() -> HashMap<String, DirectFailState> {
     map
 }
 
-fn write_persisted_body(body: String) {
+fn write_persisted_to_path(path: &PathBuf, body: &str) {
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let Some(path) = table_path() else {
-        return;
-    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
     if std::fs::write(&tmp, body.as_bytes()).is_err() {
@@ -296,8 +296,59 @@ fn write_persisted_body(body: String) {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
     }
-    if std::fs::rename(&tmp, &path).is_err() {
+    if std::fs::rename(&tmp, path).is_err() {
         let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Pending debounced `route-table.json` payload drained by a dedicated
+/// background thread so direct/proxy flips never perform synchronous disk I/O
+/// on V8 or network worker threads.
+type RouteFlushSlot = (Mutex<Option<(PathBuf, String)>>, std::sync::Condvar);
+
+static ROUTE_FLUSH_PENDING: OnceLock<RouteFlushSlot> = OnceLock::new();
+static ROUTE_FLUSH_IO: Mutex<()> = Mutex::new(());
+const ROUTE_FLUSH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(250);
+
+fn route_flush_slot() -> &'static RouteFlushSlot {
+    ROUTE_FLUSH_PENDING.get_or_init(|| (Mutex::new(None), std::sync::Condvar::new()))
+}
+
+fn ensure_route_flusher() {
+    static FLUSHER: std::sync::Once = std::sync::Once::new();
+    FLUSHER.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("route-table-flush".to_string())
+            .spawn(|| loop {
+                let (lock, cv) = route_flush_slot();
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let guard = cv
+                    .wait_while(guard, |slot| slot.is_none())
+                    .unwrap_or_else(|e| e.into_inner());
+                drop(guard);
+                std::thread::sleep(ROUTE_FLUSH_DEBOUNCE);
+                flush_persisted_now();
+            });
+    });
+}
+
+fn schedule_persist(path: PathBuf, body: String) {
+    ensure_route_flusher();
+    let (lock, cv) = route_flush_slot();
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some((path, body));
+    cv.notify_one();
+}
+
+/// Synchronously flush any pending debounced `route-table.json` update to disk
+/// (called by the background flusher, shutdown hooks, and tests).
+pub fn flush_persisted_now() {
+    let _io = ROUTE_FLUSH_IO.lock().unwrap_or_else(|e| e.into_inner());
+    let pending = {
+        let (lock, _) = route_flush_slot();
+        lock.lock().unwrap_or_else(|e| e.into_inner()).take()
+    };
+    if let Some((path, body)) = pending {
+        write_persisted_to_path(&path, &body);
     }
 }
 
@@ -310,15 +361,15 @@ fn with_table<R>(f: impl FnOnce(&mut HashMap<String, DirectFailState>) -> R) -> 
 }
 
 fn mutate_table(f: impl FnOnce(&mut HashMap<String, DirectFailState>, u64) -> bool) {
-    let body = with_table(|m| {
-        if f(m, now_secs()) && table_path().is_some() {
-            serde_json::to_string(m).ok()
+    let pending = with_table(|m| {
+        if f(m, now_secs()) {
+            table_path().and_then(|p| serde_json::to_string(m).ok().map(|b| (p, b)))
         } else {
             None
         }
     });
-    if let Some(body) = body {
-        write_persisted_body(body);
+    if let Some((path, body)) = pending {
+        schedule_persist(path, body);
     }
 }
 
@@ -505,6 +556,36 @@ mod tests {
         let corrupt: HashMap<String, DirectFailState> =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap_or_default();
         assert!(corrupt.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn debounced_schedule_persist_and_flush_now_writes_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "diting-route-table-debounce-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let path = dir.join("route-table.json");
+        let mut m = HashMap::new();
+        note_direct_outcome(&mut m, "shop.example", false, 2000);
+        note_direct_outcome(&mut m, "shop.example", false, 2001);
+        let body = serde_json::to_string(&m).unwrap();
+
+        schedule_persist(path.clone(), body);
+        flush_persisted_now();
+
+        let raw = std::fs::read_to_string(&path).expect("flushed route-table.json must exist");
+        let back: HashMap<String, DirectFailState> =
+            serde_json::from_str(&raw).expect("flushed route-table.json must be valid JSON");
+        assert_eq!(back, m);
+        assert!(
+            !path.with_extension("json.tmp").exists(),
+            "atomic rename must not leave tmp file behind"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
