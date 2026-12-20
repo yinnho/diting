@@ -183,6 +183,16 @@ pub(super) struct BusyMark {
     pub(super) exempt_elapsed: tokio::time::Duration,
 }
 
+/// Origin-gated Web Storage seed applied inside [`Page::init_js`] before the
+/// document's own scripts run (session revive, account restore, and
+/// `session_create { storage }`).
+#[derive(Clone, Debug, Default)]
+pub struct PendingInitialStorage {
+    pub origin: Option<String>,
+    pub local_storage: std::collections::HashMap<String, String>,
+    pub session_storage: std::collections::HashMap<String, String>,
+}
+
 pub struct Page {
     pub id: String,
     /// Upstream frame-realm identifier: one Page can host sub-frame realms
@@ -200,6 +210,12 @@ pub struct Page {
     /// after rebuild — otherwise a same-origin navigation or a second target's
     /// evaluate wipes the store (upstream #678).
     session_storage: Option<(String, std::collections::HashMap<String, String>)>,
+    /// Pre-navigation Web Storage seed (`localStorage` + `sessionStorage`)
+    /// applied inside [`Page::init_js`] BEFORE the committed document's scripts
+    /// run so SPA boot auth guards see restored tokens instead of bouncing to
+    /// login. When `origin` is `Some`, non-matching landings leave it pending
+    /// for a later navigation (#141).
+    pub(super) pending_initial_storage: Option<PendingInitialStorage>,
     /// Console calls drained out of the realm when it was suspended. Without
     /// this buffer, anything logged since the last drain died with the realm
     /// on a target switch or storm-control park, and the client saw an empty
@@ -517,6 +533,7 @@ impl Page {
             network_event_counter: 0,
             network_seq: 0,
             session_storage: None,
+            pending_initial_storage: None,
             suspended_console: Vec::new(),
             viewport_override: None,
             layout_policy: LayoutPolicy::Mock,

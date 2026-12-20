@@ -92,6 +92,11 @@ pub fn flush_idle_global_caches() {
     diting_webidl::webidl::clear_inherited_local_worker_csp();
 }
 
+/// Drop pooled JS fetch clients bound to `runtime_id` before that runtime exits.
+pub fn flush_runtime_caches(runtime_id: tokio::runtime::Id) {
+    ops::clear_runtime_fetch_client_cache(runtime_id);
+}
+
 /// Serializes this crate's tests that read or mutate
 /// `DITING_ALLOW_PRIVATE_NETWORK` — process env is shared across parallel
 /// test threads. Each engine crate's test binary is its own process since

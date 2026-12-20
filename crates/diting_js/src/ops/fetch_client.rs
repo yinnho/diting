@@ -18,11 +18,13 @@
 // that adds ~150ms of pure waste. With the cache, the first fetch on a
 // given proxy pays the build cost once and every subsequent fetch reuses
 // the same connection pool.
-const MAX_FETCH_CLIENTS: usize = 16;
+const MAX_FETCH_CLIENTS: usize = 64;
+
+type FetchClientKey = (Option<tokio::runtime::Id>, String);
 
 pub(super) struct BoundedClientCache<V> {
-    clients: std::collections::HashMap<String, V>,
-    order: std::collections::VecDeque<String>,
+    clients: std::collections::HashMap<FetchClientKey, V>,
+    order: std::collections::VecDeque<FetchClientKey>,
     max_entries: usize,
 }
 
@@ -35,11 +37,11 @@ impl<V> BoundedClientCache<V> {
         }
     }
 
-    fn get(&self, key: &str) -> Option<&V> {
+    fn get(&self, key: &FetchClientKey) -> Option<&V> {
         self.clients.get(key)
     }
 
-    fn insert(&mut self, key: String, val: V) {
+    fn insert(&mut self, key: FetchClientKey, val: V) {
         if self.max_entries == 0 || self.clients.contains_key(&key) {
             return;
         }
@@ -55,6 +57,15 @@ impl<V> BoundedClientCache<V> {
         }
         self.clients.insert(key.clone(), val);
         self.order.push_back(key);
+    }
+
+    fn retain_not_runtime(&mut self, runtime_id: tokio::runtime::Id) {
+        self.clients.retain(|(rid, _), _| *rid != Some(runtime_id));
+        self.order.retain(|(rid, _)| *rid != Some(runtime_id));
+        if self.clients.is_empty() {
+            self.clients.shrink_to_fit();
+            self.order.shrink_to_fit();
+        }
     }
 
     fn clear(&mut self) {
@@ -80,12 +91,24 @@ pub(crate) fn clear_fetch_client_cache() {
     }
 }
 
+/// Drop pooled HTTP clients belonging to `runtime_id` before that runtime exits.
+pub(crate) fn clear_runtime_fetch_client_cache(runtime_id: tokio::runtime::Id) {
+    if let Some(lock) = FETCH_CLIENT_CACHE.get() {
+        let mut write = lock
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        write.retain_not_runtime(runtime_id);
+    }
+}
+
 /// Shared HTTP client cache for any code in diting-js that needs a
 /// diting_net::wire::Client (op_fetch_url for JS-side fetch/XHR, the ES module
-/// loader for dynamic imports). Keyed by proxy URL ("" = direct), capped at
-/// `MAX_FETCH_CLIENTS` distinct proxy pools with FIFO eviction.
+/// loader for dynamic imports). Keyed by `(runtime_id, proxy_url)` so separate
+/// `current_thread` runtimes never share Hyper H2 connection drivers, capped at
+/// `MAX_FETCH_CLIENTS` entries with FIFO eviction.
 pub fn cached_request_client(proxy_url: Option<&str>) -> Result<diting_net::wire::Client, String> {
-    let key = proxy_url.unwrap_or("").to_string();
+    let runtime_id = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
+    let key = (runtime_id, proxy_url.unwrap_or("").to_string());
     let cache = FETCH_CLIENT_CACHE
         .get_or_init(|| std::sync::RwLock::new(BoundedClientCache::new(MAX_FETCH_CLIENTS)));
     if let Ok(read) = cache.read() {
@@ -180,23 +203,24 @@ mod tests {
 
     #[test]
     fn fetch_client_cache_enforces_cap_with_fifo_eviction() {
+        let k = |s: &str| (None, s.to_string());
         let mut cache = BoundedClientCache::new(3);
-        cache.insert("p0".to_string(), 0usize);
-        cache.insert("p1".to_string(), 1usize);
-        cache.insert("p2".to_string(), 2usize);
+        cache.insert(k("p0"), 0usize);
+        cache.insert(k("p1"), 1usize);
+        cache.insert(k("p2"), 2usize);
         // Duplicate insert must not evict or duplicate order entries.
-        cache.insert("p0".to_string(), 99usize);
+        cache.insert(k("p0"), 99usize);
         assert_eq!(cache.clients.len(), 3);
         assert_eq!(cache.order.len(), 3);
-        assert_eq!(cache.get("p0"), Some(&0));
+        assert_eq!(cache.get(&k("p0")), Some(&0));
 
         // Inserting a 4th distinct key evicts the oldest ("p0").
-        cache.insert("p3".to_string(), 3usize);
+        cache.insert(k("p3"), 3usize);
         assert_eq!(cache.clients.len(), 3);
-        assert!(cache.get("p0").is_none());
-        assert_eq!(cache.get("p1"), Some(&1));
-        assert_eq!(cache.get("p2"), Some(&2));
-        assert_eq!(cache.get("p3"), Some(&3));
+        assert!(cache.get(&k("p0")).is_none());
+        assert_eq!(cache.get(&k("p1")), Some(&1));
+        assert_eq!(cache.get(&k("p2")), Some(&2));
+        assert_eq!(cache.get(&k("p3")), Some(&3));
 
         // Process-global FETCH_CLIENT_CACHE stays capped at MAX_FETCH_CLIENTS.
         for i in 0..(MAX_FETCH_CLIENTS + 4) {
@@ -219,9 +243,10 @@ mod tests {
 
     #[test]
     fn clear_fetch_client_cache_empties_entries_and_rebuilds_on_demand() {
+        let k = |s: &str| (None, s.to_string());
         let mut cache = BoundedClientCache::new(3);
-        cache.insert("p0".to_string(), 0usize);
-        cache.insert("p1".to_string(), 1usize);
+        cache.insert(k("p0"), 0usize);
+        cache.insert(k("p1"), 1usize);
         cache.clear();
         assert!(cache.clients.is_empty());
         assert!(cache.order.is_empty());

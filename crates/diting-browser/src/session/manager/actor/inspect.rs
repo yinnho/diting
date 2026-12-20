@@ -73,17 +73,40 @@ impl SessionActor {
 
     pub(super) async fn on_storage(&mut self, reply: oneshot::Sender<Result<String, String>>) {
         let Self { page, .. } = self;
-        let collect = "(function(){ var ls={}, ss={}; \
-                                try { for (var i=0;i<localStorage.length;i++){ var k=localStorage.key(i); ls[k]=localStorage.getItem(k); } } catch(e) {} \
-                                try { for (var i=0;i<sessionStorage.length;i++){ var k=sessionStorage.key(i); ss[k]=sessionStorage.getItem(k); } } catch(e) {} \
-                                return {local_storage: ls, session_storage: ss}; })()";
-        let v = page.evaluate_with_timeout(collect, std::time::Duration::from_secs(5));
+        let (ls, ss) = page.inner.snapshot_web_storage();
         let payload = serde_json::json!({
             "url": page.url(),
-            "local_storage": v.get("local_storage").cloned().unwrap_or(serde_json::json!({})),
-            "session_storage": v.get("session_storage").cloned().unwrap_or(serde_json::json!({})),
+            "local_storage": ls,
+            "session_storage": ss,
         });
         let _ = reply.send(Ok(payload.to_string()));
+    }
+
+    pub(super) fn on_login_snapshot(
+        &mut self,
+        reply: oneshot::Sender<Result<super::super::super::commands::LoginSnapshotData, String>>,
+    ) {
+        let Self { page, .. } = self;
+        let url = page.url();
+        let cookies_v2 = page.context.cookie_jar.get_all_cookies();
+        let cookies = cookies_v2
+            .iter()
+            .map(diting::diting_net::cookies::CookieInfo::to_set_cookie_line)
+            .collect();
+        let (local_storage, session_storage) = page.inner.snapshot_web_storage();
+        let viewport = page.viewport_override();
+        let (accept, dialog_prompt_text) = page.inner.dialog_policy();
+        let dialog_policy = if accept { "accept" } else { "dismiss" }.to_string();
+        let _ = reply.send(Ok(super::super::super::commands::LoginSnapshotData {
+            url,
+            cookies,
+            cookies_v2,
+            local_storage,
+            session_storage,
+            viewport,
+            dialog_policy,
+            dialog_prompt_text,
+        }));
     }
 
     pub(super) async fn on_console(

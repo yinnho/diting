@@ -66,15 +66,7 @@ pub fn jar_for(owner: &str, name: &str) -> Arc<CookieJar> {
     let jar = Arc::new(CookieJar::new());
     if let Some((text, _)) = crate::store::load_account(owner, name) {
         if let Ok(record) = serde_json::from_str::<serde_json::Value>(&text) {
-            let cookies: Vec<String> = record["cookies"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            seed_jar(&jar, &cookies);
+            seed_jar_from_record(&jar, &record);
         }
     }
     LIVE_JARS
@@ -85,12 +77,38 @@ pub fn jar_for(owner: &str, name: &str) -> Arc<CookieJar> {
         .clone()
 }
 
+/// Seed a jar from a persisted account record: first apply legacy/imported
+/// Set-Cookie lines (`cookies`), then overlay structured `cookies_v2`
+/// (`CookieInfo`) so `host_only`, `__Host-*`, `expires_f64`, and all flags
+/// survive restarts losslessly without losing freshly merged imports.
+fn seed_jar_from_record(jar: &CookieJar, record: &serde_json::Value) {
+    let cookies: Vec<String> = record["cookies"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    seed_jar(jar, &cookies);
+    if let Some(raw_v2) = record.get("cookies_v2") {
+        if let Ok(v2) =
+            serde_json::from_value::<Vec<diting::diting_net::cookies::CookieInfo>>(raw_v2.clone())
+        {
+            if !v2.is_empty() {
+                jar.set_cookies_from_cdp_checked(v2);
+            }
+        }
+    }
+}
+
 /// Seed a jar from full Set-Cookie strings (the `Cookies` command's export
 /// form). `CookieJar::set_cookie` applies RFC 6265 domain acceptance against
 /// the request URL, so each entry is anchored at its own `Domain=` attribute
 /// — that's what keeps `.taobao.com`-style sibling-domain logins alive.
 /// Entries without a `Domain=` can't be re-anchored and are skipped (the
-/// export form always carries it).
+/// export form always carries it). `__Host-*` lines strip their synthetic
+/// `Domain=` attribute after anchoring so RFC 6265bis prefix rules accept them.
 fn seed_jar(jar: &CookieJar, cookies: &[String]) {
     for c in cookies {
         let domain = c
@@ -105,7 +123,8 @@ fn seed_jar(jar: &CookieJar, cookies: &[String]) {
         let Ok(url) = url::Url::parse(&format!("https://{domain}/")) else {
             continue;
         };
-        jar.set_cookie_seeded(c, &url);
+        let line = crate::server::strip_domain_attr_for_host_prefix(c);
+        jar.set_cookie_seeded(&line, &url);
     }
 }
 
@@ -168,6 +187,22 @@ fn merge_cookies(rec: &mut serde_json::Value, cookies: &[String]) -> usize {
     merged.extend(cookies.iter().cloned().map(serde_json::Value::String));
     let n = merged.len();
     rec["cookies"] = serde_json::Value::Array(merged);
+    // Keep `cookies_v2` coherent with manual imports: drop any older structured
+    // entry shadowed by a freshly imported `(name, domain, path)` so `jar_for`
+    // does not overwrite the new import on restart.
+    if let Some(arr) = rec.get_mut("cookies_v2").and_then(|v| v.as_array_mut()) {
+        arr.retain(|entry| {
+            let name = entry.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let domain = entry
+                .get("domain")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim_start_matches('.')
+                .to_ascii_lowercase();
+            let path = entry.get("path").and_then(|v| v.as_str()).unwrap_or("/");
+            !fresh.contains(&(name.to_string(), domain, path.to_string()))
+        });
+    }
     n
 }
 
@@ -1204,6 +1239,57 @@ mod tests {
         assert!(
             !header.contains("dead="),
             "expired entry must not replay: {header}"
+        );
+    }
+
+    #[test]
+    fn seed_jar_preserves_host_prefix_and_cookies_v2_preserves_host_only() {
+        let jar = CookieJar::new();
+        let shop_url = url::Url::parse("https://myseller.taobao.com/home").unwrap();
+        let sub_url = url::Url::parse("https://sub.myseller.taobao.com/home").unwrap();
+
+        // 1. Exported `__Host-` line carries synthetic `Domain=` — seed_jar
+        // must strip it after anchoring so RFC 6265bis accepts the cookie.
+        seed_jar(
+            &jar,
+            &[
+                "__Host-auth=tok123; Domain=myseller.taobao.com; Path=/; Secure; HttpOnly"
+                    .to_string(),
+            ],
+        );
+        assert!(
+            jar.get_cookie_header(&shop_url)
+                .contains("__Host-auth=tok123"),
+            "__Host- cookie must survive export/seed round-trip"
+        );
+        assert!(
+            !jar.get_cookie_header(&sub_url).contains("__Host-auth"),
+            "__Host- cookie must stay host-only"
+        );
+
+        // 2. Structured `cookies_v2` preserves `host_only: true` on ordinary
+        // host-only login cookies even when legacy `cookies` also lists them.
+        let src_jar = CookieJar::new();
+        src_jar.set_cookie("PASS_ID=secret; Path=/; Secure; HttpOnly", &shop_url);
+        src_jar.set_cookie("__Host-csrf=xyz; Path=/; Secure", &shop_url);
+        let record = serde_json::json!({
+            "version": 1,
+            "cookies": src_jar.export_set_cookie_lines(),
+            "cookies_v2": src_jar.get_all_cookies(),
+        });
+        let restored = CookieJar::new();
+        seed_jar_from_record(&restored, &record);
+        let hdr_shop = restored.get_cookie_header(&shop_url);
+        assert!(hdr_shop.contains("PASS_ID=secret"), "got: {hdr_shop}");
+        assert!(hdr_shop.contains("__Host-csrf=xyz"), "got: {hdr_shop}");
+        let hdr_sub = restored.get_cookie_header(&sub_url);
+        assert!(
+            !hdr_sub.contains("PASS_ID="),
+            "host_only cookie must not widen to subdomains on restore: {hdr_sub}"
+        );
+        assert!(
+            !hdr_sub.contains("__Host-csrf="),
+            "__Host- cookie must not widen to subdomains on restore: {hdr_sub}"
         );
     }
 

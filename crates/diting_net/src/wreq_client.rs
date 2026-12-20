@@ -31,9 +31,18 @@ enum StealthPoolRoute {
 }
 
 /// Identity key for process-global [`STEALTH_POOLS`]: includes every
-/// client-level option baked into `diting_wire::Client` so distinct TLS
-/// profiles, OS platforms, proxies, SSRF postures, or custom CA stores never
-/// bleed across sessions.
+/// client-level option baked into `diting_wire::Client` PLUS the owning Tokio
+/// runtime's [`tokio::runtime::Id`].
+///
+/// Keying by `runtime_id` is load-bearing: `diting_wire::Client` spawns Hyper
+/// HTTP/2 background connection drivers onto the caller's current Tokio
+/// runtime (`TokioExecutor`). Isolate worker threads (`diting-iso-wN`) and
+/// stateless `v8-page` threads each own a separate `current_thread` runtime —
+/// sharing one pooled `Client` across runtimes pins Worker B's HTTPS/H2
+/// requests onto Worker A's reactor (stalling whenever Worker A runs V8 JS and
+/// poisoning the pool permanently if Worker A or a `v8-page` thread exits).
+/// Sibling sessions on the SAME worker share one `runtime_id` and keep reusing
+/// a single BoringSSL `SslConnector` + H2 pool.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct StealthPoolKey {
     route: StealthPoolRoute,
@@ -41,6 +50,7 @@ struct StealthPoolKey {
     emulation: diting_profiles::Profile,
     ssl_cert_file: Option<std::ffi::OsString>,
     ssl_cert_dir: Option<std::ffi::OsString>,
+    runtime_id: Option<tokio::runtime::Id>,
 }
 
 type StealthPoolMap = Mutex<HashMap<StealthPoolKey, diting_wire::Client>>;
@@ -55,6 +65,18 @@ pub(crate) fn flush_idle_pools() {
     let mut pools = STEALTH_POOLS.lock().unwrap_or_else(|p| p.into_inner());
     pools.clear();
     pools.shrink_to_fit();
+}
+
+/// Drop cached stealth `diting_wire::Client` entries owned by `runtime_id`.
+/// Called before a `current_thread` worker or stateless `v8-page` runtime shuts
+/// down so its BoringSSL contexts and Hyper H2 pools release immediately
+/// without disturbing live sibling runtimes.
+pub(crate) fn flush_runtime_pools(runtime_id: tokio::runtime::Id) {
+    let mut pools = STEALTH_POOLS.lock().unwrap_or_else(|p| p.into_inner());
+    pools.retain(|k, _| k.runtime_id != Some(runtime_id));
+    if pools.is_empty() {
+        pools.shrink_to_fit();
+    }
 }
 
 pub struct StealthHttpClient {
@@ -214,13 +236,15 @@ impl StealthHttpClient {
         os: diting_profiles::Platform,
         emulation: diting_profiles::Profile,
     ) -> diting_wire::Client {
-        const MAX_POOLS: usize = 64;
+        const MAX_POOLS: usize = 128;
+        let runtime_id = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
         let key = StealthPoolKey {
             route: route.clone(),
             os,
             emulation,
             ssl_cert_file: std::env::var_os("SSL_CERT_FILE").filter(|s| !s.is_empty()),
             ssl_cert_dir: std::env::var_os("SSL_CERT_DIR").filter(|s| !s.is_empty()),
+            runtime_id,
         };
         {
             let pools = STEALTH_POOLS.lock().unwrap_or_else(|p| p.into_inner());
@@ -1561,5 +1585,107 @@ mod pool_tests {
         assert_eq!(pool_count_for(&route_priv, os, emu), 1);
 
         server.abort();
+    }
+
+    #[test]
+    fn stealth_pools_isolate_separate_current_thread_runtimes_and_flush_on_exit() {
+        let _guard = crate::POOL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let os = diting_profiles::Platform::MacOS;
+        let emu = diting_profiles::Profile::Chrome136;
+        let route = StealthPoolRoute::Direct {
+            allow_private_network: true,
+        };
+        crate::flush_idle_pools();
+
+        let rt1 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let rt2 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let id1 = rt1.handle().id();
+        let id2 = rt2.handle().id();
+        assert_ne!(id1, id2);
+
+        rt1.block_on(async {
+            let c1 = StealthHttpClient::with_proxy_and_emulation(
+                Arc::new(CookieJar::new()),
+                None,
+                Some(os),
+                emu,
+            );
+            c1.allow_private_network.store(true, Ordering::Relaxed);
+            let _ = c1.resolve_direct_client();
+            // Second session on the SAME worker runtime reuses the same slot.
+            let c1b = StealthHttpClient::with_proxy_and_emulation(
+                Arc::new(CookieJar::new()),
+                None,
+                Some(os),
+                emu,
+            );
+            c1b.allow_private_network.store(true, Ordering::Relaxed);
+            let _ = c1b.resolve_direct_client();
+        });
+        assert_eq!(pool_count_for(&route, os, emu), 1);
+
+        // Separate worker runtime gets its own isolated pool entry (never
+        // inheriting rt1's H2 connection drivers).
+        rt2.block_on(async {
+            let c2 = StealthHttpClient::with_proxy_and_emulation(
+                Arc::new(CookieJar::new()),
+                None,
+                Some(os),
+                emu,
+            );
+            c2.allow_private_network.store(true, Ordering::Relaxed);
+            let _ = c2.resolve_direct_client();
+        });
+        assert_eq!(
+            pool_count_for(&route, os, emu),
+            2,
+            "separate current_thread runtimes must not share a STEALTH_POOLS entry"
+        );
+
+        // Shutting down rt1 flushes only rt1's pool entry while rt2 stays intact.
+        crate::flush_runtime_pools(id1);
+        drop(rt1);
+        assert_eq!(pool_count_for(&route, os, emu), 1);
+
+        // rt2's pool entry still serves live HTTP traffic after rt1 is gone.
+        rt2.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let srv = tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                }
+            });
+            let c2 = StealthHttpClient::with_proxy_and_emulation(
+                Arc::new(CookieJar::new()),
+                None,
+                Some(os),
+                emu,
+            );
+            c2.allow_private_network.store(true, Ordering::Relaxed);
+            let url = Url::parse(&format!("http://127.0.0.1:{port}/rt2")).unwrap();
+            let resp = c2.fetch(&url).await.expect("rt2 fetch after rt1 exit");
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.body, b"ok");
+            srv.abort();
+        });
+
+        crate::flush_runtime_pools(id2);
+        drop(rt2);
+        assert_eq!(pool_count_for(&route, os, emu), 0);
     }
 }

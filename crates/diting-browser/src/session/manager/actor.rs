@@ -30,7 +30,7 @@ use super::super::interact::{
     click_by_index, click_xy, drag_xy, extract_indexed_state, input_by_index,
     set_files_by_selector, ElementRefMeta,
 };
-use super::super::record::{inject_storage_js, RecordedAction};
+use super::super::record::RecordedAction;
 use super::super::snapshot::extract_snapshot;
 use super::super::state::{drain_console_publish, publish_network, NavFrameShared};
 use super::pool::{with_active_session, SessionLaunch, WorkerTaskContext};
@@ -108,34 +108,42 @@ fn trim_recorder(recorder: &mut Vec<RecordedAction>) {
     }
 }
 
-/// Drain `pending` web-storage into the current page, origin-gated
-/// (issue #141). A blob carrying an `"origin"` key (record- or
-/// snapshot-sourced — captured storage always knows where it came from)
-/// waits for a page of that origin: about:blank and wrong-site landings
-/// leave it pending for the next successful navigation. A blob without
-/// `"origin"` (hand-written session_create storage) injects on first
-/// landing, the pre-existing contract. Consumed even when the injection
-/// itself fails: a retry on the same origin would fail identically, and
-/// the session should just start logged out, like any fresh visit.
-fn try_inject_storage(page: &mut crate::page::Page, pending: &mut Option<Value>) {
-    let Some(blob) = pending else { return };
-    let want = blob
+/// Parse a storage seed JSON blob (`{"origin"?, "local_storage"?, "session_storage"?}`)
+/// into `(origin, local_storage, session_storage)` for pre-script injection inside
+/// `Page::init_js`.
+fn parse_storage_seed(
+    blob: &Value,
+) -> (
+    Option<String>,
+    HashMap<String, String>,
+    HashMap<String, String>,
+) {
+    let origin = blob
         .get("origin")
         .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
         .map(str::to_string);
-    if let Some(want) = want {
-        let here = crate::account::url_origin(&page.url());
-        if here.as_deref() != Some(want.as_str()) {
-            return;
-        }
-    }
-    if let Some(js) = inject_storage_js(blob) {
-        let v = page.evaluate_with_timeout(&js, std::time::Duration::from_secs(5));
-        if let Some(n) = v.as_i64() {
-            tracing::info!("session: restored {n} storage entries");
-        }
-    }
-    *pending = None;
+    let parse_map = |key: &str| -> HashMap<String, String> {
+        blob.get(key)
+            .and_then(Value::as_object)
+            .map(|obj| {
+                obj.iter()
+                    .map(|(k, v)| {
+                        let s = match v {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        };
+                        (k.clone(), s)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    (
+        origin,
+        parse_map("local_storage"),
+        parse_map("session_storage"),
+    )
 }
 
 struct WorkerActiveSessionReg {
@@ -167,6 +175,7 @@ pub(super) async fn run_session_actor_task(
         start_url,
         use_proxy,
         cookies,
+        cookies_v2,
         storage,
         account,
         cookie_jar,
@@ -240,10 +249,24 @@ pub(super) async fn run_session_actor_task(
                     let target = start_url.as_deref().unwrap_or("");
                     crate::server::inject_cookies(&browser, &cookies, target);
                 }
+                if !cookies_v2.is_empty() {
+                    browser.cookie_jar().set_cookies_from_cdp_checked(cookies_v2);
+                }
                 let mut page = browser.new_page().await.expect("failed to create session page");
                 // An interactive session paints, hits, and reads real rects.
                 page.inner
                     .set_layout_policy(diting::diting_browser::LayoutPolicy::OnDemand);
+
+                // Stage initial localStorage/sessionStorage BEFORE `page.goto`
+                // so `Page::init_js` injects them before the first `<script>`
+                // runs — otherwise SPA auth guards see empty sessionStorage on
+                // boot and bounce to the login page. Origin-gated (#141): a
+                // start_url-less session sitting on about:blank keeps the seed
+                // pending until the matching origin commits.
+                if let Some(ref blob) = storage {
+                    let (origin, ls, ss) = parse_storage_seed(blob);
+                    page.inner.set_pending_initial_storage(origin, ls, ss);
+                }
 
                 // Pin the persona's hardware seed before the first
                 // navigation: init_js re-bakes the seed into the JS runtime
@@ -348,19 +371,6 @@ pub(super) async fn run_session_actor_task(
                 }
                 crate::release_mem::release_to_os();
 
-                // Inject storage after landing so the entries are scoped to
-                // the page's origin — this is what cookies can't carry (the
-                // xinzao-class login token lives in localStorage, not the
-                // cookie jar). Injection failure is non-fatal: an entry key
-                // collision or a storage write error just means the session
-                // starts logged out, like any fresh visit. Record-sourced
-                // blobs carry their capture origin and wait for a matching
-                // landing (see try_inject_storage): a start_url-less session
-                // sits on about:blank first, where a one-shot injection used
-                // to fire into the void (issue #141's second hole).
-                let mut pending_storage = storage;
-                try_inject_storage(&mut page, &mut pending_storage);
-
                 // Element index → _nid mapping (rebuilt on each /state call).
                 let element_map: HashMap<usize, ElementRefMeta> = HashMap::new();
 
@@ -422,7 +432,6 @@ pub(super) async fn run_session_actor_task(
                     pages_loaded,
                     last_nav_error,
                     last_nav_failure: None,
-                    pending_storage,
                     element_map,
                     pending_replay,
                     cdp_init_scripts: Vec::new(),
@@ -693,7 +702,6 @@ pub(super) async fn run_session_actor_task(
                         SessionCommand::ClickXY { x, y, button, click_count, reply } => actor.on_click_xy(x, y, button, click_count, reply).await,
                         SessionCommand::Drag { from_x, from_y, to_x, to_y, steps, delay_ms, humanize, reply } => actor.on_drag(from_x, from_y, to_x, to_y, steps, delay_ms, humanize, reply).await,
                         SessionCommand::Scroll { direction, amount, reply } => actor.on_scroll(direction, amount, reply).await,
-                        SessionCommand::GetViewport { reply } => actor.on_get_viewport(reply).await,
                         SessionCommand::Viewport { width, height, mobile, reply } => actor.on_viewport(width, height, mobile, reply).await,
                         SessionCommand::Eval { script, timeout_ms, reply } => actor.on_eval(script, timeout_ms, reply).await,
                         SessionCommand::EvalRemote { script, await_promise, return_by_value, timeout_ms, reply } => actor.on_eval_remote(script, await_promise, return_by_value, timeout_ms, reply).await,
@@ -737,6 +745,7 @@ pub(super) async fn run_session_actor_task(
                         SessionCommand::Wait { selector, predicate, timeout_ms, reply } => actor.on_wait(selector, predicate, timeout_ms, reply).await,
                         SessionCommand::Challenges { reply } => actor.on_challenges(reply).await,
                         SessionCommand::Verdict { reply } => actor.on_verdict(reply).await,
+                        SessionCommand::LoginSnapshot { reply } => actor.on_login_snapshot(reply),
                         SessionCommand::StartWorkerEval {
                             wid,
                             expr,
@@ -843,8 +852,6 @@ struct SessionActor {
     last_nav_error: Option<String>,
     /// How the failed navigation's request failed, for the face that tells it.
     last_nav_failure: Option<diting::diting_net::NetFailure>,
-    /// Origin-gated storage blob waiting for its landing (#141).
-    pending_storage: Option<Value>,
     /// Element index → _nid mapping (rebuilt on each /state call).
     element_map: HashMap<usize, ElementRefMeta>,
     /// Commands parked while a navigation owned the page (#193).
@@ -932,7 +939,6 @@ impl SessionActor {
             pages_loaded,
             last_nav_error,
             last_nav_failure,
-            pending_storage,
             element_map,
             pending_replay,
             nav_shared,
@@ -1048,14 +1054,6 @@ impl SessionActor {
                         element_map.clear();
                         *pages_loaded += 1;
                         *last_nav_error = None;
-                        // A pending origin-gated storage
-                        // blob may belong to exactly this
-                        // landing (issue #141): the
-                        // start_url-less session that
-                        // idled on about:blank, or a
-                        // login wizard's Navigate to the
-                        // captured site.
-                        try_inject_storage(page, pending_storage);
                         Ok(SessionNavResponse {
                             url: final_url,
                             title,
@@ -1439,15 +1437,6 @@ impl SessionActor {
             amount,
         });
         let _ = reply.send(Ok(true));
-    }
-
-    #[allow(clippy::type_complexity)] // mirrors viewport_override's tuple
-    async fn on_get_viewport(
-        &mut self,
-        reply: oneshot::Sender<Result<Option<(f32, f32, bool)>, String>>,
-    ) {
-        let Self { page, .. } = self;
-        let _ = reply.send(Ok(page.viewport_override()));
     }
 
     async fn on_viewport(

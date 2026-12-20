@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::sync::oneshot;
 
-use super::super::commands::SessionCommand;
+use super::super::commands::{LoginSnapshotData, SessionCommand};
 use super::super::state::{
     DormantSession, SessionError, PER_SESSION_FLUSH_BUDGET, SESSION_TIMEOUT, SHUTDOWN_FLUSH_BUDGET,
     SNAPSHOT_MAX_AGE_SECS,
@@ -25,15 +25,74 @@ const MAX_DORMANT_SESSIONS: usize = 256;
 /// extra snapshot RPCs inside the debounce window.
 const NON_PERSISTENT_SNAPSHOT_DEBOUNCE: Duration = Duration::from_secs(5);
 
-fn storage_matches_cookie_origin(cookies: &Value, storage: &Value) -> bool {
-    let cookie_origin = cookies["url"].as_str().and_then(crate::account::url_origin);
-    let storage_origin = storage["url"].as_str().and_then(crate::account::url_origin);
-    cookie_origin == storage_origin
-}
-
 fn snapshot_age_valid(saved_at: i64) -> bool {
     let age = (crate::now_secs() as i64).saturating_sub(saved_at);
     (-300..=SNAPSHOT_MAX_AGE_SECS).contains(&age)
+}
+
+/// Build the persisted JSON envelope from an atomic [`LoginSnapshotData`].
+/// Includes both `cookies` (legacy Set-Cookie lines for backwards compatibility
+/// and account domain summaries) and `cookies_v2` (lossless `CookieInfo`
+/// preserving `host_only`, `__Host-*`, `expires_f64`, and all flags).
+fn build_login_state_value(
+    data: &LoginSnapshotData,
+    use_proxy: bool,
+    keepalive: bool,
+    ttl: u64,
+    persistent: Option<bool>,
+) -> Value {
+    let mut state = serde_json::json!({
+        "version": 1,
+        "url": if data.url.is_empty() { "about:blank" } else { data.url.as_str() },
+        "cookies": data.cookies,
+        "cookies_v2": data.cookies_v2,
+        "local_storage": data.local_storage,
+        "session_storage": data.session_storage,
+        "viewport": data.viewport.map(|(w, h, mobile)| serde_json::json!(
+            {"width": w as u32, "height": h as u32, "mobile": mobile}
+        )).unwrap_or(Value::Null),
+        "dialog": {
+            "policy": data.dialog_policy,
+            "prompt_text": data.dialog_prompt_text,
+        },
+        "use_proxy": use_proxy,
+        "keepalive": keepalive,
+        "ttl_secs": ttl,
+    });
+    if let Some(p) = persistent {
+        state["persistent"] = serde_json::json!(p);
+    }
+    state
+}
+
+/// Enforce [`MAX_SNAPSHOT_BYTES`] without silently losing freshly rotated login
+/// cookies: when a merchant SPA's `localStorage`/`sessionStorage` pushes the
+/// record past 4 MiB, strip the oversized storage maps first and persist the
+/// cookies + URL + viewport + dialog policy intact.
+fn bound_login_state_value(session_id: &str, mut state: Value) -> Option<(Value, String)> {
+    let serialized = state.to_string();
+    if serialized.len() <= MAX_SNAPSHOT_BYTES {
+        return Some((state, serialized));
+    }
+    let orig_len = serialized.len();
+    state["local_storage"] = serde_json::json!({});
+    state["session_storage"] = serde_json::json!({});
+    let trimmed = state.to_string();
+    if trimmed.len() <= MAX_SNAPSHOT_BYTES {
+        tracing::warn!(
+            session = session_id,
+            orig_bytes = orig_len,
+            trimmed_bytes = trimmed.len(),
+            "login-state snapshot exceeded {MAX_SNAPSHOT_BYTES}B; trimmed web storage to preserve login cookies"
+        );
+        return Some((state, trimmed));
+    }
+    tracing::warn!(
+        session = session_id,
+        bytes = trimmed.len(),
+        "skipping oversized login-state snapshot (> {MAX_SNAPSHOT_BYTES} bytes even after stripping web storage)"
+    );
+    None
 }
 
 impl SessionManager {
@@ -41,17 +100,21 @@ impl SessionManager {
     /// the snapshot store. Best-effort: any read failure just skips the
     /// save (the next successful command retries).
     pub(super) async fn capture_snapshot(&mut self, session_id: &str) {
-        let Some(mut state) = self.read_login_state(session_id).await else {
+        let Some(state) = self.read_login_state(session_id).await else {
             return;
         };
-        // #88: a shutdown flush snapshots non-persistent sessions too. The
-        // flag rides along so revival restores the session the operator
-        // had — a plain ttl session must not come back immortal.
+        let persistent = self.sessions.get(session_id).map(|s| s.persistent);
+        let mut state = state;
+        if let Some(p) = persistent {
+            state["persistent"] = serde_json::json!(p);
+        }
+        let Some((_, serialized)) = bound_login_state_value(session_id, state) else {
+            return;
+        };
         if let Some(s) = self.sessions.get_mut(session_id) {
-            state["persistent"] = serde_json::json!(s.persistent);
             s.last_snapshot_at = Some(std::time::Instant::now());
         }
-        self.snapshots.save(session_id, &state.to_string());
+        self.snapshots.save(session_id, &serialized);
     }
 
     /// Same read, but into the account store — the write-back target for
@@ -62,7 +125,10 @@ impl SessionManager {
     /// a persona draw or verify teach landing mid-read cannot be clobbered
     /// by this save — the plain load→merge→save it replaced had that gap.
     pub(super) async fn capture_account(&mut self, owner: &str, name: &str, session_id: &str) {
-        let Some(mut record) = self.read_login_state(session_id).await else {
+        let Some(record) = self.read_login_state(session_id).await else {
+            return;
+        };
+        let Some((mut record, _)) = bound_login_state_value(session_id, record) else {
             return;
         };
         if let Err(e) = crate::store::mutate_account(owner, name, |rec| {
@@ -78,71 +144,22 @@ impl SessionManager {
         }
     }
 
-    /// The login-state read shared by both persistence paths: cookies,
-    /// web storage, dialog policy and viewport pin, plus the session's
-    /// proxy/keepalive/ttl flags. None when any read failed.
+    /// The login-state read shared by both persistence paths: cookies (legacy +
+    /// lossless `cookies_v2`), web storage, dialog policy and viewport pin,
+    /// plus the session's proxy/keepalive/ttl flags — captured atomically in
+    /// one native actor round-trip. None when the read failed.
     async fn read_login_state(&self, session_id: &str) -> Option<Value> {
         let (use_proxy, keepalive, ttl) = match self.sessions.get(session_id) {
             Some(s) => (s.use_proxy, s.keepalive, s.timeout.as_secs()),
             None => return None,
         };
-        let cookies = self
-            .raw_send(session_id, |reply| SessionCommand::Cookies { reply })
+        let data = self
+            .raw_send(session_id, |reply| SessionCommand::LoginSnapshot { reply })
             .await
             .and_then(Result::ok)?;
-        let storage = self
-            .raw_send(session_id, |reply| SessionCommand::Storage { reply })
-            .await
-            .and_then(Result::ok)?;
-        let dialog = self
-            .raw_send(session_id, |reply| SessionCommand::Dialog {
-                action: "list".to_string(),
-                prompt_text: None,
-                reply,
-            })
-            .await
-            .and_then(Result::ok)?;
-        let viewport: Option<Option<(f32, f32, bool)>> = self
-            .raw_send(session_id, |reply| SessionCommand::GetViewport { reply })
-            .await
-            .and_then(Result::ok);
-
-        let parse = |text: String| serde_json::from_str::<Value>(&text).ok();
-        let (cookies, storage, dialog) = (parse(cookies)?, parse(storage)?, parse(dialog)?);
-        let cookie_list: Vec<String> = cookies["cookies"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let (local_storage, session_storage) = if storage_matches_cookie_origin(&cookies, &storage)
-        {
-            (
-                storage["local_storage"].clone(),
-                storage["session_storage"].clone(),
-            )
-        } else {
-            (serde_json::json!({}), serde_json::json!({}))
-        };
-        Some(serde_json::json!({
-            "version": 1,
-            "url": cookies["url"].as_str().unwrap_or("about:blank"),
-            "cookies": cookie_list,
-            "local_storage": local_storage,
-            "session_storage": session_storage,
-            "viewport": viewport.flatten().map(|(w, h, mobile)| serde_json::json!(
-                {"width": w as u32, "height": h as u32, "mobile": mobile}
-            )).unwrap_or(Value::Null),
-            "dialog": {
-                "policy": dialog["policy"].as_str().unwrap_or("dismiss"),
-                "prompt_text": dialog["prompt_text"],
-            },
-            "use_proxy": use_proxy,
-            "keepalive": keepalive,
-            "ttl_secs": ttl,
-        }))
+        Some(build_login_state_value(
+            &data, use_proxy, keepalive, ttl, None,
+        ))
     }
 
     /// Bring a snapshotted session back under the same id: false when there
@@ -170,6 +187,10 @@ impl SessionManager {
                     .filter_map(|v| v.as_str().map(str::to_string))
                     .collect()
             })
+            .unwrap_or_default();
+        let cookies_v2: Vec<diting::diting_net::cookies::CookieInfo> = snap
+            .get("cookies_v2")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
         let ls = snap["local_storage"].clone();
         let ss = snap["session_storage"].clone();
@@ -207,6 +228,7 @@ impl SessionManager {
             snap["url"].as_str(),
             snap["use_proxy"].as_bool().unwrap_or(false),
             cookies,
+            cookies_v2,
             injected,
             snap["ttl_secs"].as_u64(),
             pin,
@@ -241,48 +263,121 @@ impl SessionManager {
     }
 
     /// #88, shutdown half: an upgrade must not cost live sessions. Every
-    /// live session — persistent or not — is persisted before the process
-    /// exits: account sessions get one final account-store write-back,
-    /// anonymous ones a snapshot under their id. Bounded per session and
-    /// overall, so a session stuck mid-command (navigation deadline) keeps
-    /// whatever its last per-command snapshot held instead of holding the
-    /// process past the supervisor's kill timeout. Returns how many
-    /// sessions were persisted.
+    /// live session — persistent or not — is persisted CONCURRENTLY before the
+    /// process exits so healthy sessions flush within milliseconds even if one
+    /// sibling session is stuck mid-navigation and a supervisor kills the
+    /// process after 5–10s. Account sessions get one final account-store
+    /// write-back; anonymous ones a snapshot under their id. Bounded per
+    /// session and overall. Returns how many sessions were persisted.
     pub(crate) async fn flush_for_shutdown(&mut self) -> usize {
+        use futures::stream::{FuturesUnordered, StreamExt as _};
+
         // #65: with the store off every capture is a no-op write — counting
         // them reported "25 sessions persisted" while nothing reached disk.
         if !crate::store::is_enabled() {
             return 0;
         }
         self.evict_expired();
-        let deadline = std::time::Instant::now() + SHUTDOWN_FLUSH_BUDGET;
-        let ids: Vec<String> = self.sessions.keys().cloned().collect();
-        let mut flushed = 0usize;
-        for id in ids {
-            if std::time::Instant::now() >= deadline {
-                tracing::warn!(
-                    flushed,
-                    total = self.session_count(),
-                    "shutdown flush budget spent — remaining sessions keep their last snapshot"
-                );
-                break;
-            }
-            let Some(account) = self.sessions.get(&id).map(|s| s.account.clone()) else {
-                continue;
-            };
-            let one = tokio::time::timeout(PER_SESSION_FLUSH_BUDGET, async {
-                match &account {
-                    Some((owner, name)) => self.capture_account(owner, name, &id).await,
-                    None => self.capture_snapshot(&id).await,
-                }
+        let snapshots = self.snapshots.clone();
+        let tasks: Vec<_> = self
+            .sessions
+            .iter()
+            .map(|(id, s)| {
+                (
+                    id.clone(),
+                    s.account.clone(),
+                    s.persistent,
+                    s.cmd_tx.clone(),
+                    s.thread,
+                    s.use_proxy,
+                    s.keepalive,
+                    s.timeout.as_secs(),
+                )
             })
-            .await;
-            match one {
-                Ok(()) => flushed += 1,
-                Err(_elapsed) => tracing::warn!(
-                    session = %id,
-                    "shutdown flush timed out — keeping the last per-command snapshot"
-                ),
+            .collect();
+        let total = tasks.len();
+        let mut futs = FuturesUnordered::new();
+        for (id, account, persistent, cmd_tx, thread, use_proxy, keepalive, ttl) in tasks {
+            let snapshots = snapshots.clone();
+            futs.push(async move {
+                let res = tokio::time::timeout(
+                    PER_SESSION_FLUSH_BUDGET,
+                    raw_send_detached(&id, &cmd_tx, thread, |reply| {
+                        SessionCommand::LoginSnapshot { reply }
+                    }),
+                )
+                .await;
+                let data = match res {
+                    Ok(Some(Ok(d))) => d,
+                    Ok(_) => return (id, false),
+                    Err(_elapsed) => {
+                        tracing::warn!(
+                            session = %id,
+                            "shutdown flush timed out — keeping the last per-command snapshot"
+                        );
+                        return (id, false);
+                    }
+                };
+                let state = build_login_state_value(
+                    &data,
+                    use_proxy,
+                    keepalive,
+                    ttl,
+                    account.is_none().then_some(persistent),
+                );
+                let Some((mut state, serialized)) = bound_login_state_value(&id, state) else {
+                    return (id, false);
+                };
+                match account {
+                    Some((owner, name)) => {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Err(e) = crate::store::mutate_account(&owner, &name, |rec| {
+                                if rec.get("verify").is_some_and(|v| v.is_object()) {
+                                    state["verify"] = rec["verify"].clone();
+                                }
+                                if rec.get("persona").is_some_and(|v| v.is_object()) {
+                                    state["persona"] = rec["persona"].clone();
+                                }
+                                *rec = state;
+                            }) {
+                                tracing::debug!("account shutdown save failed for {name}: {e}");
+                            }
+                        })
+                        .await;
+                    }
+                    None => {
+                        let sid = id.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            snapshots.save(&sid, &serialized);
+                        })
+                        .await;
+                    }
+                }
+                (id, true)
+            });
+        }
+
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_FLUSH_BUDGET;
+        let mut flushed = 0usize;
+        loop {
+            match tokio::time::timeout_at(deadline, futs.next()).await {
+                Ok(Some((id, ok))) => {
+                    if ok {
+                        flushed += 1;
+                        if let Some(s) = self.sessions.get_mut(&id) {
+                            s.last_snapshot_at = Some(std::time::Instant::now());
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(_elapsed) => {
+                    tracing::warn!(
+                        flushed,
+                        total,
+                        "shutdown flush budget spent — remaining sessions keep their last snapshot"
+                    );
+                    break;
+                }
             }
         }
         flushed
@@ -451,30 +546,9 @@ impl SessionManager {
     /// replaces the manual cookies→create round-trip where a hand-edited
     /// cookie string could clobber a working login (real-device feedback ⑩).
     pub async fn clone_session(&mut self, session_id: &str) -> Result<Value, SessionError> {
-        let cookies_text = self
-            .send(session_id, |reply| SessionCommand::Cookies { reply })
+        let data = self
+            .send(session_id, |reply| SessionCommand::LoginSnapshot { reply })
             .await?;
-        let storage_text = self
-            .send(session_id, |reply| SessionCommand::Storage { reply })
-            .await?;
-        let dialog_text = self
-            .send(session_id, |reply| SessionCommand::Dialog {
-                action: "list".to_string(),
-                prompt_text: None,
-                reply,
-            })
-            .await?;
-        let viewport = self
-            .send(session_id, |reply| SessionCommand::GetViewport { reply })
-            .await?;
-
-        let parse = |text: String, what: &str| -> Result<Value, SessionError> {
-            serde_json::from_str(&text)
-                .map_err(|e| SessionError::Command(format!("{} snapshot parse error: {}", what, e)))
-        };
-        let cookies = parse(cookies_text, "cookies")?;
-        let storage = parse(storage_text, "storage")?;
-        let dialog = parse(dialog_text, "dialog")?;
 
         let (use_proxy, keepalive, persistent, timeout, account) = {
             let s = self.sessions.get(session_id).ok_or_else(|| {
@@ -489,43 +563,37 @@ impl SessionManager {
             )
         };
 
-        let url = cookies["url"].as_str().unwrap_or("about:blank").to_string();
-        let cookie_list: Vec<String> = cookies["cookies"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let (ls, ss) = if storage_matches_cookie_origin(&cookies, &storage) {
-            (
-                storage["local_storage"].clone(),
-                storage["session_storage"].clone(),
-            )
+        let url = if data.url.is_empty() {
+            "about:blank".to_string()
         } else {
-            (serde_json::json!({}), serde_json::json!({}))
+            data.url
         };
-        let injected = if ls.as_object().is_none_or(|m| m.is_empty())
-            && ss.as_object().is_none_or(|m| m.is_empty())
-        {
+        let injected = if data.local_storage.is_empty() && data.session_storage.is_empty() {
             None
         } else {
             // Gate the clone on where the storage was actually read: the
             // same pending-injection contract as record replay (issue #141).
             // An about:blank capture keeps today's unconditional behavior.
-            let mut blob = serde_json::json!({ "local_storage": ls, "session_storage": ss });
+            let mut blob = serde_json::json!({
+                "local_storage": data.local_storage,
+                "session_storage": data.session_storage,
+            });
             if let Some(o) = crate::account::url_origin(&url) {
                 blob["origin"] = Value::String(o);
             }
             Some(blob)
         };
-        let pin = viewport.map(|(w, h, mobile)| (Some(w as u32), Some(h as u32), mobile));
+        let pin = data
+            .viewport
+            .map(|(w, h, mobile)| (Some(w as u32), Some(h as u32), mobile));
 
-        let new_id = self.create(
+        let new_id = self.allocate_session_id();
+        self.spawn_session(
+            &new_id,
             Some(&url),
             use_proxy,
-            cookie_list,
+            data.cookies,
+            data.cookies_v2,
             injected,
             Some(timeout.as_secs()),
             pin,
@@ -535,12 +603,16 @@ impl SessionManager {
             // jar (two tabs, one profile). An anonymous source stays None.
             // Cloned: the name is echoed into the response below.
             account.clone(),
+            None,
+            None,
+            None,
+            None,
         );
 
         // Copy a non-default dialog policy over (fire-and-forget, same
         // enqueue-ahead pattern as the viewport pin inside create).
-        let accept = dialog["policy"].as_str() == Some("accept");
-        let prompt_text = dialog["prompt_text"].as_str().map(str::to_string);
+        let accept = data.dialog_policy == "accept";
+        let prompt_text = data.dialog_prompt_text;
         if accept || prompt_text.is_some() {
             if let Some(s) = self.sessions.get(&new_id) {
                 let (tx, _rx) = oneshot::channel();
@@ -556,7 +628,7 @@ impl SessionManager {
             "session_id": new_id,
             "cloned_from": session_id,
             "url": url,
-            "viewport": viewport
+            "viewport": data.viewport
                 .map(|(w, h, mobile)| serde_json::json!({"width": w as u32, "height": h as u32, "mobile": mobile}))
                 .unwrap_or(Value::Null),
         });
@@ -651,81 +723,23 @@ pub(super) async fn persist_after_success_unlocked(session_id: &str) {
         return;
     };
 
-    let cookies = raw_send_detached(session_id, &cmd_tx, thread, |reply| {
-        SessionCommand::Cookies { reply }
+    let Some(data) = raw_send_detached(session_id, &cmd_tx, thread, |reply| {
+        SessionCommand::LoginSnapshot { reply }
     })
     .await
-    .and_then(Result::ok);
-    let storage = raw_send_detached(session_id, &cmd_tx, thread, |reply| {
-        SessionCommand::Storage { reply }
-    })
-    .await
-    .and_then(Result::ok);
-    let dialog = raw_send_detached(session_id, &cmd_tx, thread, |reply| {
-        SessionCommand::Dialog {
-            action: "list".to_string(),
-            prompt_text: None,
-            reply,
-        }
-    })
-    .await
-    .and_then(Result::ok);
-    let viewport: Option<Option<(f32, f32, bool)>> =
-        raw_send_detached(session_id, &cmd_tx, thread, |reply| {
-            SessionCommand::GetViewport { reply }
-        })
-        .await
-        .and_then(Result::ok);
-
-    let (Some(cookies), Some(storage), Some(dialog)) = (cookies, storage, dialog) else {
+    .and_then(Result::ok) else {
         return;
     };
-    let parse = |text: String| serde_json::from_str::<Value>(&text).ok();
-    let (Some(cookies), Some(storage), Some(dialog)) =
-        (parse(cookies), parse(storage), parse(dialog))
-    else {
+    let state = build_login_state_value(
+        &data,
+        use_proxy,
+        keepalive,
+        ttl,
+        account.is_none().then_some(persistent),
+    );
+    let Some((mut state, serialized)) = bound_login_state_value(session_id, state) else {
         return;
     };
-    let cookie_list: Vec<String> = cookies["cookies"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    let (local_storage, session_storage) = if storage_matches_cookie_origin(&cookies, &storage) {
-        (
-            storage["local_storage"].clone(),
-            storage["session_storage"].clone(),
-        )
-    } else {
-        (serde_json::json!({}), serde_json::json!({}))
-    };
-    let mut state = serde_json::json!({
-        "version": 1,
-        "url": cookies["url"].as_str().unwrap_or("about:blank"),
-        "cookies": cookie_list,
-        "local_storage": local_storage,
-        "session_storage": session_storage,
-        "viewport": viewport.flatten().map(|(w, h, mobile)| serde_json::json!(
-            {"width": w as u32, "height": h as u32, "mobile": mobile}
-        )).unwrap_or(Value::Null),
-        "dialog": {
-            "policy": dialog["policy"].as_str().unwrap_or("dismiss"),
-            "prompt_text": dialog["prompt_text"],
-        },
-        "use_proxy": use_proxy,
-        "keepalive": keepalive,
-        "ttl_secs": ttl,
-    });
-    if state.to_string().len() > MAX_SNAPSHOT_BYTES {
-        tracing::warn!(
-            session = session_id,
-            "skipping oversized login-state snapshot (> {MAX_SNAPSHOT_BYTES} bytes)"
-        );
-        return;
-    }
 
     match account {
         Some((owner, name)) => {
@@ -736,24 +750,24 @@ pub(super) async fn persist_after_success_unlocked(session_id: &str) {
             if !still_live {
                 return;
             }
-            if let Err(e) = crate::store::mutate_account_if_exists(&owner, &name, |rec| {
-                if rec.get("verify").is_some_and(|v| v.is_object()) {
-                    state["verify"] = rec["verify"].clone();
+            // Run synchronous SQLite RMW off the Tokio async worker thread so
+            // multi-MB account writes never stall unrelated HTTP handlers.
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(e) = crate::store::mutate_account_if_exists(&owner, &name, |rec| {
+                    if rec.get("verify").is_some_and(|v| v.is_object()) {
+                        state["verify"] = rec["verify"].clone();
+                    }
+                    if rec.get("persona").is_some_and(|v| v.is_object()) {
+                        state["persona"] = rec["persona"].clone();
+                    }
+                    *rec = state;
+                }) {
+                    tracing::debug!("account save failed for {name}: {e}");
                 }
-                if rec.get("persona").is_some_and(|v| v.is_object()) {
-                    state["persona"] = rec["persona"].clone();
-                }
-                *rec = state;
-            }) {
-                tracing::debug!("account save failed for {name}: {e}");
-            }
+            })
+            .await;
         }
         None => {
-            state["persistent"] = serde_json::json!(persistent);
-            let serialized = state.to_string();
-            if serialized.len() > MAX_SNAPSHOT_BYTES {
-                return;
-            }
             // Check liveness and clone the store handle under a brief lock,
             // then run SQLite I/O off-lock via `spawn_blocking` so concurrent
             // sessions never stall behind multi-MB snapshot writes.
@@ -819,5 +833,46 @@ mod restore_mode_tests {
             );
         }
         std::env::remove_var("DITING_RESTORE_SESSIONS");
+    }
+
+    #[test]
+    fn bound_login_state_trims_oversized_storage_and_preserves_cookies() {
+        let mut ls = std::collections::HashMap::new();
+        ls.insert(
+            "sku_cache".to_string(),
+            "x".repeat(MAX_SNAPSHOT_BYTES + 1024),
+        );
+        let mut ss = std::collections::HashMap::new();
+        ss.insert("draft".to_string(), "y".repeat(4096));
+        let cookie = diting::diting_net::cookies::CookieInfo {
+            name: "__Host-auth".to_string(),
+            value: "tok-live".to_string(),
+            domain: "myseller.taobao.com".to_string(),
+            path: "/".to_string(),
+            secure: true,
+            http_only: true,
+            same_site: "Lax".to_string(),
+            expires: None,
+            expires_f64: None,
+            host_only: Some(true),
+        };
+        let data = LoginSnapshotData {
+            url: "https://myseller.taobao.com/home".to_string(),
+            cookies: vec![cookie.to_set_cookie_line()],
+            cookies_v2: vec![cookie],
+            local_storage: ls,
+            session_storage: ss,
+            viewport: None,
+            dialog_policy: "dismiss".to_string(),
+            dialog_prompt_text: None,
+        };
+        let state = build_login_state_value(&data, false, true, 480, Some(true));
+        let (bounded, serialized) = bound_login_state_value("s_big", state)
+            .expect("oversized storage must still save cookies");
+        assert!(serialized.len() <= MAX_SNAPSHOT_BYTES);
+        assert_eq!(bounded["local_storage"], serde_json::json!({}));
+        assert_eq!(bounded["session_storage"], serde_json::json!({}));
+        assert_eq!(bounded["cookies_v2"][0]["name"], "__Host-auth");
+        assert_eq!(bounded["cookies_v2"][0]["hostOnly"], true);
     }
 }

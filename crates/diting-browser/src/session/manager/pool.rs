@@ -33,6 +33,7 @@ pub(super) struct SessionLaunch {
     pub(super) start_url: Option<String>,
     pub(super) use_proxy: bool,
     pub(super) cookies: Vec<String>,
+    pub(super) cookies_v2: Vec<diting::diting_net::cookies::CookieInfo>,
     pub(super) storage: Option<Value>,
     pub(super) account: Option<(String, String)>,
     pub(super) cookie_jar: Option<Arc<diting::diting_net::CookieJar>>,
@@ -488,6 +489,10 @@ fn run_isolate_worker(
         reply
     });
 
+    // Evict this worker runtime's pooled HTTP/TLS clients before shutting down
+    // the runtime so Hyper H2 drivers spawned on this thread are never left
+    // behind in `STEALTH_POOLS` / `FETCH_CLIENT_CACHE`.
+    diting::flush_runtime_pools(rt.handle().id());
     // Wait briefly for short-lived blocking/DNS tasks to finish cleanly
     // instead of keeping blocking pool threads alive for 10s in the background.
     rt.shutdown_timeout(Duration::from_millis(50));

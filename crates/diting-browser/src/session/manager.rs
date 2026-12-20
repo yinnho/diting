@@ -279,6 +279,7 @@ where
     };
     let (reply_tx, mut reply_rx) = oneshot::channel();
     let cmd = make_cmd(reply_tx);
+    let should_persist = cmd.should_persist_after_success();
     match pause_eval::try_handle_paused(session_id, cmd) {
         None => {
             pause_eval::notify_enqueued();
@@ -298,7 +299,7 @@ where
         }
     };
     let result: Result<T, SessionError> = reply.map_err(Into::into);
-    if result.is_ok() {
+    if result.is_ok() && should_persist {
         persist::persist_after_success_unlocked(session_id).await;
     }
     result
@@ -462,6 +463,7 @@ impl SessionManager {
             start_url,
             use_proxy,
             cookies,
+            Vec::new(),
             storage,
             ttl_secs,
             pin_viewport,
@@ -509,6 +511,7 @@ impl SessionManager {
             start_url,
             false,
             Vec::new(),
+            Vec::new(),
             None,
             None,
             None,
@@ -532,6 +535,7 @@ impl SessionManager {
         start_url: Option<&str>,
         use_proxy: bool,
         cookies: Vec<String>,
+        cookies_v2: Vec<diting::diting_net::cookies::CookieInfo>,
         storage: Option<Value>,
         ttl_secs: Option<u64>,
         pin_viewport: Option<(Option<u32>, Option<u32>, bool)>,
@@ -588,6 +592,7 @@ impl SessionManager {
             start_url: start_url.map(str::to_string),
             use_proxy,
             cookies,
+            cookies_v2,
             storage,
             account: account.clone(),
             cookie_jar,
@@ -907,9 +912,11 @@ impl SessionManager {
             .ok_or_else(|| SessionError::NotFound(format!("session not found: {}", session_id)))?;
         let thread = session.thread;
         let (reply_tx, mut reply_rx) = oneshot::channel();
+        let cmd = make_cmd(reply_tx);
+        let should_persist = cmd.should_persist_after_success();
         session
             .cmd_tx
-            .send(make_cmd(reply_tx))
+            .send(cmd)
             .map_err(|_| SessionError::ThreadDied("session thread died".to_string()))?;
 
         let reply = match await_reply(session_id, thread, &mut reply_rx).await {
@@ -920,7 +927,7 @@ impl SessionManager {
             }
         };
         let result: Result<T, SessionError> = reply.map_err(Into::into);
-        if result.is_ok() {
+        if result.is_ok() && should_persist {
             self.persist_after_success(session_id).await;
         }
         result

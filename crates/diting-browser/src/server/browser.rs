@@ -300,6 +300,7 @@ where
     // lookups from cancelled ad/tracker subresources) never block the response
     // or hold a `V8_PAGE_GATE` slot for up to 30 seconds.
     drop(local);
+    diting::flush_runtime_pools(runtime.handle().id());
     runtime.shutdown_background();
     diting::clear_thread_caches();
     crate::release_mem::release_to_os();
@@ -327,6 +328,34 @@ pub(crate) fn inject_cookies(browser: &Browser, cookies: &[String], target_url: 
     }
 }
 
+/// Strip synthetic `Domain=` attributes from `__Host-*` Set-Cookie export lines
+/// after the caller has already extracted the anchor host URL. RFC 6265bis
+/// forbids any `Domain` attribute on `__Host-` cookies, so exported lines
+/// (`__Host-sid=x; Domain=shop.example.com; Path=/; Secure`) would otherwise be
+/// silently dropped on session revive / account reload / import.
+pub(crate) fn strip_domain_attr_for_host_prefix(entry: &str) -> String {
+    let mut parts = entry.split(';');
+    let Some(first) = parts.next() else {
+        return entry.to_string();
+    };
+    let name = first.split_once('=').map(|(n, _)| n.trim()).unwrap_or("");
+    if name.len() < 7 || !name[..7].eq_ignore_ascii_case("__host-") {
+        return entry.to_string();
+    }
+    let mut out = first.to_string();
+    for attr in parts {
+        let trimmed = attr.trim();
+        let is_domain = trimmed
+            .split_once('=')
+            .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("domain"));
+        if !is_domain {
+            out.push(';');
+            out.push_str(attr);
+        }
+    }
+    out
+}
+
 /// Split a caller-supplied cookie entry into its full Set-Cookie form and
 /// the URL to anchor it at. The jar validates `Domain` against the anchor
 /// host (RFC 6265 §5.3), so an entry declaring `Domain=.tmall.com` must
@@ -340,7 +369,7 @@ pub(crate) fn normalize_cookie_entry(entry: &str, target_url: &str) -> (String, 
         let anchor = cookie_domain_attr(entry)
             .map(|d| format!("https://{}/", d.trim_start_matches('.')))
             .unwrap_or_else(|| target_url.to_string());
-        (entry.to_string(), anchor)
+        (strip_domain_attr_for_host_prefix(entry), anchor)
     } else {
         let host = url::Url::parse(target_url)
             .ok()
@@ -447,6 +476,30 @@ mod tests {
             started.elapsed() < std::time::Duration::from_millis(800),
             "orphaned spawn_blocking (e.g. cancelled subresource DNS) must not block runtime teardown, took {:?}",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn normalize_cookie_entry_strips_domain_for_host_prefix_cookies() {
+        let (full, anchor) = normalize_cookie_entry(
+            "__Host-sid=abc; Domain=shop.example.com; Path=/; Secure; HttpOnly",
+            "https://other.example.com/",
+        );
+        assert_eq!(anchor, "https://shop.example.com/");
+        assert!(
+            !full.to_ascii_lowercase().contains("domain="),
+            "Domain attribute must be stripped for __Host- cookies: {full}"
+        );
+        assert!(full.contains("__Host-sid=abc"));
+        assert!(full.contains("Secure"));
+        assert!(full.contains("Path=/"));
+
+        let jar = CookieJar::new();
+        let url = url::Url::parse(&anchor).unwrap();
+        jar.set_cookie(&full, &url);
+        assert!(
+            jar.get_cookie_header(&url).contains("__Host-sid=abc"),
+            "stripped __Host- cookie must be accepted by CookieJar"
         );
     }
 }

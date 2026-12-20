@@ -224,6 +224,7 @@ impl Page {
         self.busy_probe_pending = false;
         self.busy_mark = None;
         self.restore_session_storage();
+        self.apply_pending_initial_storage();
         self.apply_viewport_override();
         self.apply_emulated_media();
         self.apply_touch_override();
@@ -298,6 +299,62 @@ impl Page {
             return;
         };
         js.restore_session_storage(&origin, &entries);
+    }
+
+    /// Stage initial Web Storage (`localStorage` + `sessionStorage`) to be
+    /// injected inside [`Self::init_js`] BEFORE page scripts execute. If the
+    /// seed carries an explicit `origin`, it remains pending across `about:blank`
+    /// or non-matching redirects until a document of that origin commits (#141).
+    pub fn set_pending_initial_storage(
+        &mut self,
+        origin: Option<String>,
+        local_storage: std::collections::HashMap<String, String>,
+        session_storage: std::collections::HashMap<String, String>,
+    ) {
+        if local_storage.is_empty() && session_storage.is_empty() {
+            self.pending_initial_storage = None;
+            return;
+        }
+        self.pending_initial_storage = Some(super::PendingInitialStorage {
+            origin,
+            local_storage,
+            session_storage,
+        });
+    }
+
+    /// Apply any staged initial Web Storage into the freshly initialized realm
+    /// before `<script>` tags execute. Consumed once applied.
+    fn apply_pending_initial_storage(&mut self) {
+        let Some(seed) = self.pending_initial_storage.as_ref() else {
+            return;
+        };
+        let Some(js) = self.js.as_mut() else {
+            return;
+        };
+        if js.restore_web_storage(
+            seed.origin.as_deref(),
+            &seed.local_storage,
+            &seed.session_storage,
+        ) {
+            self.pending_initial_storage = None;
+        }
+    }
+
+    /// Capture live `localStorage` and `sessionStorage` natively without
+    /// compiling JS. Returns empty maps if no JS realm is active.
+    pub fn snapshot_web_storage(
+        &mut self,
+    ) -> (
+        std::collections::HashMap<String, String>,
+        std::collections::HashMap<String, String>,
+    ) {
+        let Some(js) = self.js.as_mut() else {
+            return (
+                std::collections::HashMap::new(),
+                std::collections::HashMap::new(),
+            );
+        };
+        js.snapshot_web_storage()
     }
 
     pub fn suspend_js(&mut self) {

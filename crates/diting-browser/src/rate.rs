@@ -42,7 +42,7 @@ pub fn session_page_limit() -> u32 {
         std::env::var("DITING_SESSION_PAGE_LIMIT")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(200)
+            .unwrap_or(0)
     })
 }
 
@@ -115,18 +115,20 @@ pub fn check_domain(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Err when a session has spent its page budget. Called before session
-/// navigations and navigation-causing clicks; reads (state/scroll/eval on
-/// the current page) stay free — the budget bounds how many *pages* a
-/// session walks, not how long an agent works one page.
+/// Err when a session has spent its configured page budget. Disabled by
+/// default (`DITING_SESSION_PAGE_LIMIT=0`) so 24-hour logged-in workflows are
+/// never cut off; operators who want a hard cap can set a positive limit.
 pub fn check_page_budget(loaded: u32) -> Result<(), String> {
-    let limit = session_page_limit();
+    check_page_budget_with_limit(loaded, session_page_limit())
+}
+
+fn check_page_budget_with_limit(loaded: u32, limit: u32) -> Result<(), String> {
     if limit == 0 || loaded < limit {
         return Ok(());
     }
     Err(format!(
-        "rate limit: session page budget exhausted ({limit} pages) — diting sessions are for interactive agent work, not bulk page walks. \
-         Open a new session, or self-host and tune DITING_SESSION_PAGE_LIMIT."
+        "rate limit: session page budget exhausted ({limit} pages) — \
+         open a new session, or raise/disable DITING_SESSION_PAGE_LIMIT (0 = unlimited)."
     ))
 }
 
@@ -205,11 +207,16 @@ mod tests {
 
     #[test]
     fn page_budget_message() {
-        let err = check_page_budget(200).unwrap_err();
+        // Unlimited by default so long-lived logged-in sessions never hit 429.
+        assert!(check_page_budget(0).is_ok());
+        assert!(check_page_budget(200).is_ok());
+        assert!(check_page_budget(10_000).is_ok());
+        // Explicit positive cap still enforces and names the env knob.
+        let err = check_page_budget_with_limit(200, 200).unwrap_err();
         assert!(err.starts_with("rate limit:"));
         assert!(err.contains("DITING_SESSION_PAGE_LIMIT"));
-        assert!(check_page_budget(199).is_ok());
-        assert!(check_page_budget(0).is_ok());
+        assert!(check_page_budget_with_limit(199, 200).is_ok());
+        assert!(check_page_budget_with_limit(0, 200).is_ok());
     }
 
     #[test]

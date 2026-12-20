@@ -33,7 +33,8 @@ pub(crate) enum Flavor {
     Direct { ssrf_private: bool },
 }
 
-type PoolMap = Mutex<HashMap<(Flavor, bool), Arc<Client>>>;
+type PoolKey = (Flavor, bool, Option<tokio::runtime::Id>);
+type PoolMap = Mutex<HashMap<PoolKey, Arc<Client>>>;
 
 static POOLS: std::sync::LazyLock<PoolMap> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -46,6 +47,16 @@ impl super::HttpClient {
         let mut pools = POOLS.lock().unwrap_or_else(|p| p.into_inner());
         pools.clear();
         pools.shrink_to_fit();
+    }
+
+    /// Drop pooled plain wire clients bound to `runtime_id` before that
+    /// Tokio runtime shuts down.
+    pub(crate) fn flush_runtime_shared_pools(runtime_id: tokio::runtime::Id) {
+        let mut pools = POOLS.lock().unwrap_or_else(|p| p.into_inner());
+        pools.retain(|(_, _, rid), _| *rid != Some(runtime_id));
+        if pools.is_empty() {
+            pools.shrink_to_fit();
+        }
     }
 }
 
@@ -60,11 +71,12 @@ pub(crate) fn enabled() -> bool {
 /// Lookup (or first-build) a shared wire client for this flavor. `None`
 /// when the knob is off — callers then build their private one as before.
 pub(crate) fn shared_client(flavor: Flavor, chrome: bool) -> Option<Arc<Client>> {
-    const MAX_POOLS: usize = 64;
+    const MAX_POOLS: usize = 128;
     if !enabled() {
         return None;
     }
-    let key = (flavor.clone(), chrome);
+    let runtime_id = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
+    let key = (flavor.clone(), chrome, runtime_id);
     {
         let pools = POOLS.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(existing) = pools.get(&key) {
@@ -153,7 +165,11 @@ mod tests {
         let _guard = crate::POOL_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let key = (Flavor::Proxied("socks5://127.0.0.1:19999".into()), false);
+        let key = (
+            Flavor::Proxied("socks5://127.0.0.1:19999".into()),
+            false,
+            None,
+        );
         let client = Arc::new(build(key.0.clone(), key.1));
         {
             let mut pools = POOLS.lock().unwrap_or_else(|p| p.into_inner());

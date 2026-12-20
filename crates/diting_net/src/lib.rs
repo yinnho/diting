@@ -87,6 +87,18 @@ pub fn flush_idle_pools() {
     client::ssrf::clear_caches();
 }
 
+/// Re-exported Tokio runtime identifier for per-runtime pool teardown (`diting` facade).
+pub use tokio::runtime::Id as RuntimeId;
+
+/// Drop pooled HTTP/TLS clients (`STEALTH_POOLS` and `shared_pool::POOLS`)
+/// owned by `runtime_id`. Call before shutting down a `current_thread` worker
+/// or stateless `v8-page` runtime so its Hyper H2 drivers and BoringSSL
+/// contexts are released immediately without disturbing sibling runtimes.
+pub fn flush_runtime_pools(runtime_id: RuntimeId) {
+    wreq_client::flush_runtime_pools(runtime_id);
+    client::HttpClient::flush_runtime_shared_pools(runtime_id);
+}
+
 /// Per-response wire metadata captured directly from `diting_wire::Response`
 /// before body buffering/decompression, used by Fetch/XHR and Resource Timing.
 #[derive(Debug, Clone, Default)]

@@ -6265,3 +6265,164 @@ async fn multi_session_soak_flat_latency_and_bounded_state() {
         "soak latency degraded sharply across waves: {wave_ms:?} ms"
     );
 }
+
+/// Regression: revived sessions must inject `sessionStorage` and `localStorage`
+/// inside `Page::init_js` BEFORE the committed document's `<script>` tags run.
+/// Previously `try_inject_storage` ran AFTER `page.goto()`, so SPAs checking
+/// `sessionStorage` at boot saw an empty store and redirected to `/login`.
+#[tokio::test]
+async fn revive_injects_session_storage_before_page_boot_scripts_run() {
+    let _net = crate::server::test_util::net_env_guard();
+    let html = concat!(
+        "<!doctype html><html><body>",
+        "<script>",
+        "window.__boot_auth = sessionStorage.getItem('auth_tok') || 'MISSING';",
+        "window.__boot_shop = localStorage.getItem('shop_id') || 'MISSING';",
+        "</script>",
+        "<p>shop</p></body></html>",
+    );
+    let (port, _hits) = crate::server::test_util::recording_server(&[("GET /dashboard", html)]);
+    let url = format!("http://127.0.0.1:{port}/dashboard");
+    let shared: std::sync::Arc<std::sync::Mutex<HashMap<String, (String, i64)>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+
+    // First process: open persistent session and populate sessionStorage + localStorage.
+    let sid = {
+        let mut mgr = manager_on(shared.clone());
+        let id = mgr.create(
+            Some(&url),
+            false,
+            vec![],
+            None,
+            None,
+            None,
+            false,
+            true,
+            None,
+        );
+        mgr.send(&id, |reply| SessionCommand::Eval {
+            script: "sessionStorage.setItem('auth_tok', 'tok-999'); localStorage.setItem('shop_id', 'tmall-7'); 'ok'"
+                .to_string(),
+            timeout_ms: None,
+            reply,
+        })
+        .await
+        .unwrap();
+        // Simulate restart: drop live manager without explicit close (keeps snapshot).
+        assert!(mgr.flush_for_shutdown().await >= 1);
+        id
+    };
+
+    // Second process: revive under the same id; boot `<script>` MUST see both
+    // `sessionStorage.auth_tok` and `localStorage.shop_id` on initial load!
+    let mut mgr2 = manager_on(shared.clone());
+    let seen = mgr2
+        .send(&sid, |reply| SessionCommand::Eval {
+            script: "window.__boot_auth + '|' + window.__boot_shop".to_string(),
+            timeout_ms: None,
+            reply,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        seen.as_str().unwrap_or(""),
+        "tok-999|tmall-7",
+        "boot <script> must see restored sessionStorage & localStorage before executing"
+    );
+    assert!(mgr2.close_and_wait(&sid).await);
+}
+
+/// Regression: `host_only` and `__Host-` cookies must survive snapshot revive
+/// losslessly via `cookies_v2` without getting dropped or widened to subdomains.
+#[tokio::test]
+async fn revive_preserves_host_only_and_host_prefix_cookies_losslessly() {
+    let shared: std::sync::Arc<std::sync::Mutex<HashMap<String, (String, i64)>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let mut mgr = manager_on(shared.clone());
+
+    let host_only_cookie = diting::diting_net::cookies::CookieInfo {
+        name: "PASS_ID".to_string(),
+        value: "pdd-secret".to_string(),
+        domain: "mms.pinduoduo.com".to_string(),
+        path: "/".to_string(),
+        secure: true,
+        http_only: true,
+        same_site: "Lax".to_string(),
+        expires: None,
+        expires_f64: None,
+        host_only: Some(true),
+    };
+    let host_prefix_cookie = diting::diting_net::cookies::CookieInfo {
+        name: "__Host-csrf".to_string(),
+        value: "csrf-42".to_string(),
+        domain: "mms.pinduoduo.com".to_string(),
+        path: "/".to_string(),
+        secure: true,
+        http_only: false,
+        same_site: "Strict".to_string(),
+        expires: None,
+        expires_f64: None,
+        host_only: Some(true),
+    };
+    let snap = serde_json::json!({
+        "version": 1,
+        "url": "about:blank",
+        "cookies": [
+            host_only_cookie.to_set_cookie_line(),
+            host_prefix_cookie.to_set_cookie_line(),
+        ],
+        "cookies_v2": [host_only_cookie, host_prefix_cookie],
+        "local_storage": {},
+        "session_storage": {},
+        "viewport": null,
+        "dialog": {"policy": "dismiss", "prompt_text": null},
+        "use_proxy": false,
+        "keepalive": true,
+        "ttl_secs": 480,
+        "persistent": true,
+    });
+    shared.lock().unwrap().insert(
+        "s_9001".to_string(),
+        (snap.to_string(), crate::now_secs() as i64),
+    );
+
+    // Trigger revival via a working command, then inspect metadata.
+    let _ = mgr
+        .send("s_9001", |reply| SessionCommand::Eval {
+            script: "'awake'".to_string(),
+            timeout_ms: None,
+            reply,
+        })
+        .await
+        .unwrap();
+    let meta_raw = mgr
+        .send("s_9001", |reply| SessionCommand::CookieMeta { reply })
+        .await
+        .unwrap();
+    let meta: Value = serde_json::from_str(&meta_raw).unwrap();
+    let cookies = meta["cookies"].as_array().expect("cookies array");
+
+    let pass = cookies
+        .iter()
+        .find(|c| c["name"] == "PASS_ID" && c["domain"] == "mms.pinduoduo.com")
+        .expect("PASS_ID must survive revive");
+    assert_eq!(
+        pass["hostOnly"],
+        serde_json::json!(true),
+        "PASS_ID must stay host_only"
+    );
+    assert_eq!(pass["httpOnly"], serde_json::json!(true));
+
+    let csrf = cookies
+        .iter()
+        .find(|c| c["name"] == "__Host-csrf" && c["domain"] == "mms.pinduoduo.com")
+        .expect("__Host-csrf must survive revive");
+    assert_eq!(
+        csrf["hostOnly"],
+        serde_json::json!(true),
+        "__Host-csrf must stay host_only"
+    );
+    assert_eq!(csrf["secure"], serde_json::json!(true));
+
+    assert!(mgr.close_and_wait("s_9001").await);
+}

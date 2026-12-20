@@ -6,6 +6,125 @@
 
 use diting_webidl::VmWebidlExt;
 
+fn read_location_origin(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: v8::Local<'_, v8::Object>,
+) -> Option<String> {
+    v8::tc_scope!(let tc, scope);
+    let origin = v8::String::new(tc, "location")
+        .and_then(|k| global.get(tc, k.into()))
+        .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+        .and_then(|loc| {
+            let ok = v8::String::new(tc, "origin")?;
+            loc.get(tc, ok.into()).filter(|v| v.is_string())
+        })
+        .map(|v| v.to_rust_string_lossy(tc));
+    if tc.has_caught() {
+        tc.reset();
+        return None;
+    }
+    origin
+}
+
+fn read_storage_map(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: v8::Local<'_, v8::Object>,
+    prop: &str,
+) -> std::collections::HashMap<String, String> {
+    v8::tc_scope!(let tc, scope);
+    let mut store = std::collections::HashMap::new();
+    let Some(storage) = v8::String::new(tc, prop)
+        .and_then(|k| global.get(tc, k.into()))
+        .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+    else {
+        if tc.has_caught() {
+            tc.reset();
+        }
+        return store;
+    };
+    let len = v8::String::new(tc, "length")
+        .and_then(|k| storage.get(tc, k.into()))
+        .and_then(|v| v.uint32_value(tc))
+        .unwrap_or(0);
+    if tc.has_caught() {
+        tc.reset();
+        return store;
+    }
+    if len == 0 {
+        return store;
+    }
+    store.reserve(len as usize);
+    if let (Some(key_fn), Some(get_fn)) = (
+        v8::String::new(tc, "key")
+            .and_then(|k| storage.get(tc, k.into()))
+            .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok()),
+        v8::String::new(tc, "getItem")
+            .and_then(|k| storage.get(tc, k.into()))
+            .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok()),
+    ) {
+        for i in 0..len {
+            let iv: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(tc, i).into();
+            let Some(kv) = key_fn
+                .call(tc, storage.into(), &[iv])
+                .filter(|v| v.is_string())
+            else {
+                if tc.has_caught() {
+                    tc.reset();
+                }
+                continue;
+            };
+            if let Some(vv) = get_fn
+                .call(tc, storage.into(), &[kv])
+                .filter(|v| v.is_string())
+            {
+                store.insert(kv.to_rust_string_lossy(tc), vv.to_rust_string_lossy(tc));
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+        }
+    }
+    if tc.has_caught() {
+        tc.reset();
+    }
+    store
+}
+
+fn write_storage_map(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: v8::Local<'_, v8::Object>,
+    prop: &str,
+    entries: &std::collections::HashMap<String, String>,
+) {
+    v8::tc_scope!(let tc, scope);
+    let Some(storage) = v8::String::new(tc, prop)
+        .and_then(|k| global.get(tc, k.into()))
+        .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+    else {
+        if tc.has_caught() {
+            tc.reset();
+        }
+        return;
+    };
+    let Some(set_fn) = v8::String::new(tc, "setItem")
+        .and_then(|k| storage.get(tc, k.into()))
+        .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+    else {
+        if tc.has_caught() {
+            tc.reset();
+        }
+        return;
+    };
+    for (k, v) in entries {
+        if let (Some(kv), Some(vv)) = (v8::String::new(tc, k), v8::String::new(tc, v)) {
+            let _ = set_fn.call(tc, storage.into(), &[kv.into(), vv.into()]);
+            if tc.has_caught() {
+                tc.reset();
+            }
+        }
+    }
+}
+
 /// Snapshot of JS runtime readiness signals owned by `diting_js`, keeping
 /// internal realm globals (`__diting_settle_quiet`, `__MT_STATE`,
 /// `__diting_inflightIframes`) encapsulated inside the engine runtime.
@@ -376,52 +495,27 @@ impl super::JsRuntime {
         &mut self,
     ) -> Option<(String, std::collections::HashMap<String, String>)> {
         self.runtime.with_scope(|scope| {
-            v8::tc_scope!(let tc, scope);
-            let g = tc.get_current_context().global(tc);
-            let origin = v8::String::new(tc, "location")
-                .and_then(|k| g.get(tc, k.into()))
-                .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
-                .and_then(|loc| {
-                    let ok = v8::String::new(tc, "origin")?;
-                    loc.get(tc, ok.into()).filter(|v| v.is_string())
-                })
-                .map(|v| v.to_rust_string_lossy(tc))?;
-            let ss = v8::String::new(tc, "sessionStorage")
-                .and_then(|k| g.get(tc, k.into()))
-                .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())?;
-            let len = v8::String::new(tc, "length")
-                .and_then(|k| ss.get(tc, k.into()))
-                .and_then(|v| v.uint32_value(tc))
-                .unwrap_or(0);
-            let mut store = std::collections::HashMap::with_capacity(len as usize);
-            if len > 0 {
-                if let (Some(key_fn), Some(get_fn)) = (
-                    v8::String::new(tc, "key")
-                        .and_then(|k| ss.get(tc, k.into()))
-                        .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok()),
-                    v8::String::new(tc, "getItem")
-                        .and_then(|k| ss.get(tc, k.into()))
-                        .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok()),
-                ) {
-                    for i in 0..len {
-                        let iv: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(tc, i).into();
-                        let Some(kv) = key_fn.call(tc, ss.into(), &[iv]).filter(|v| v.is_string())
-                        else {
-                            continue;
-                        };
-                        if let Some(vv) =
-                            get_fn.call(tc, ss.into(), &[kv]).filter(|v| v.is_string())
-                        {
-                            store.insert(kv.to_rust_string_lossy(tc), vv.to_rust_string_lossy(tc));
-                        }
-                    }
-                }
-            }
-            if tc.has_caught() {
-                tc.reset();
-                return None;
-            }
+            let g = scope.get_current_context().global(scope);
+            let origin = read_location_origin(scope, g)?;
+            let store = read_storage_map(scope, g, "sessionStorage");
             Some((origin, store))
+        })
+    }
+
+    /// Snapshot both `localStorage` and `sessionStorage` natively without
+    /// compiling JS. Returns `(local_storage, session_storage)`; opaque origins
+    /// where storage access throws `SecurityError` yield empty maps cleanly.
+    pub fn snapshot_web_storage(
+        &mut self,
+    ) -> (
+        std::collections::HashMap<String, String>,
+        std::collections::HashMap<String, String>,
+    ) {
+        self.runtime.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            let ls = read_storage_map(scope, g, "localStorage");
+            let ss = read_storage_map(scope, g, "sessionStorage");
+            (ls, ss)
         })
     }
 
@@ -434,41 +528,40 @@ impl super::JsRuntime {
         if entries.is_empty() {
             return;
         }
+        let empty = std::collections::HashMap::new();
+        let _ = self.restore_web_storage(Some(expected_origin), &empty, entries);
+    }
+
+    /// Re-seed `localStorage` and `sessionStorage` natively before page scripts
+    /// execute. When `expected_origin` is `Some(want)`, only injects if
+    /// `location.origin == want` (returning `false` so the caller can keep the
+    /// seed pending for a subsequent matching navigation, issue #141). When
+    /// `expected_origin` is `None`, injects unconditionally on the first
+    /// landing and returns `true`.
+    pub fn restore_web_storage(
+        &mut self,
+        expected_origin: Option<&str>,
+        local_storage: &std::collections::HashMap<String, String>,
+        session_storage: &std::collections::HashMap<String, String>,
+    ) -> bool {
+        if local_storage.is_empty() && session_storage.is_empty() {
+            return true;
+        }
         self.runtime.with_scope(|scope| {
-            v8::tc_scope!(let tc, scope);
-            let g = tc.get_current_context().global(tc);
-            let new_origin = v8::String::new(tc, "location")
-                .and_then(|k| g.get(tc, k.into()))
-                .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
-                .and_then(|loc| {
-                    let ok = v8::String::new(tc, "origin")?;
-                    loc.get(tc, ok.into()).filter(|v| v.is_string())
-                })
-                .map(|v| v.to_rust_string_lossy(tc));
-            if new_origin.as_deref() != Some(expected_origin) {
-                return;
-            }
-            let Some(ss) = v8::String::new(tc, "sessionStorage")
-                .and_then(|k| g.get(tc, k.into()))
-                .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
-            else {
-                return;
-            };
-            let Some(set_fn) = v8::String::new(tc, "setItem")
-                .and_then(|k| ss.get(tc, k.into()))
-                .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
-            else {
-                return;
-            };
-            for (k, v) in entries {
-                if let (Some(kv), Some(vv)) = (v8::String::new(tc, k), v8::String::new(tc, v)) {
-                    let _ = set_fn.call(tc, ss.into(), &[kv.into(), vv.into()]);
+            let g = scope.get_current_context().global(scope);
+            if let Some(want) = expected_origin {
+                if read_location_origin(scope, g).as_deref() != Some(want) {
+                    return false;
                 }
             }
-            if tc.has_caught() {
-                tc.reset();
+            if !local_storage.is_empty() {
+                write_storage_map(scope, g, "localStorage", local_storage);
             }
-        });
+            if !session_storage.is_empty() {
+                write_storage_map(scope, g, "sessionStorage", session_storage);
+            }
+            true
+        })
     }
 
     /// Pure-Rust incremental parser CSP sweep up to `ceiling` (replacing the O(N²)

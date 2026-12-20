@@ -895,6 +895,14 @@ fn run_dedicated_worker_thread(
         sup.parent_notify.notify_one();
         return;
     };
+    struct WorkerRuntimePoolGuard(tokio::runtime::Id);
+    impl Drop for WorkerRuntimePoolGuard {
+        fn drop(&mut self) {
+            crate::flush_runtime_caches(self.0);
+            diting_net::flush_runtime_pools(self.0);
+        }
+    }
+    let _rt_pool_guard = WorkerRuntimePoolGuard(rt.handle().id());
 
     let worker_idx = WORKER_NET_SEQ.fetch_add(1, Ordering::Relaxed);
     let worker_seq_base = worker_idx.saturating_mul(1_000_000_000);

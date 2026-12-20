@@ -1282,6 +1282,9 @@ pub(super) fn op_fetch_url_sync(
                             )),
                         }
                     });
+                    let rt_id = rt.handle().id();
+                    crate::flush_runtime_caches(rt_id);
+                    diting_net::flush_runtime_pools(rt_id);
                     rt.shutdown_background();
                     res
                 }

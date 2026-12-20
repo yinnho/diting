@@ -65,6 +65,13 @@ impl Browser {
     pub fn cookies(&self) -> CookieStore {
         CookieStore::new(self.cookie_jar.clone())
     }
+
+    /// Direct handle on the underlying `CookieJar` for lossless structured
+    /// cookie restore (`cookies_v2`, preserving `host_only` and `__Host-`
+    /// prefixes across session revival and cloning).
+    pub fn cookie_jar(&self) -> Arc<CookieJar> {
+        self.cookie_jar.clone()
+    }
 }
 
 #[derive(Default)]

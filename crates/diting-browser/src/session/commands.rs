@@ -253,8 +253,19 @@ pub enum HandleParts {
     },
 }
 
-/// GetViewport's read-back: the pinned (width, height, mobile), or None.
-type ViewportOverrideReply = oneshot::Sender<Result<Option<(f32, f32, bool)>, String>>;
+/// Atomic, zero-JS-compile login-state capture returned by
+/// [`SessionCommand::LoginSnapshot`] in a single actor round-trip.
+#[derive(Debug, Clone)]
+pub struct LoginSnapshotData {
+    pub url: String,
+    pub cookies: Vec<String>,
+    pub cookies_v2: Vec<diting::diting_net::cookies::CookieInfo>,
+    pub local_storage: std::collections::HashMap<String, String>,
+    pub session_storage: std::collections::HashMap<String, String>,
+    pub viewport: Option<(f32, f32, bool)>,
+    pub dialog_policy: String,
+    pub dialog_prompt_text: Option<String>,
+}
 
 /// Everything `Runtime.callFunctionOn`/`DOM.*` needs to run one remote
 /// call — the declaration, the receiver and arguments as the wire spelled
@@ -420,9 +431,6 @@ pub enum SessionCommand {
         mobile: bool,
         reply: oneshot::Sender<Result<Value, String>>,
     },
-    /// Read back the pinned viewport (session_clone's source side); None
-    /// when the session never called Viewport.
-    GetViewport { reply: ViewportOverrideReply },
     /// Export the session's cookies as a JSON string
     /// `{"url":...,"cookies":["name=value; Domain=...; Path=...; ...", ...]}`.
     /// Full Set-Cookie form so a clone opened on a sibling domain keeps its
@@ -695,6 +703,12 @@ pub enum SessionCommand {
         scale: f32,
         reply: SubdocRasterReply,
     },
+    /// Atomic native login-state capture for snapshot persistence, account
+    /// write-back, and session cloning (replaces 4 sequential RPCs and avoids
+    /// V8 script compilation).
+    LoginSnapshot {
+        reply: oneshot::Sender<Result<LoginSnapshotData, String>>,
+    },
     /// Dispatch a CDP `Runtime.evaluate` / `Runtime.callFunctionOn` expression
     /// directly onto a Dedicated Worker's independent `v8::Isolate` thread without
     /// blocking the owning Page's session actor.
@@ -706,6 +720,42 @@ pub enum SessionCommand {
         await_promise: bool,
         reply: oneshot::Sender<Result<oneshot::Receiver<Result<String, String>>, String>>,
     },
+}
+
+impl SessionCommand {
+    /// Whether completing this command may have mutated login state (cookies,
+    /// storage, URL, viewport, or dialog policy) and therefore warrants
+    /// refreshing the persisted snapshot / account record. Pure inspection
+    /// reads (`Network`, `Cookies`, `Storage`, `Console`, `Verdict`, etc.)
+    /// skip the post-command persistence round-trip.
+    pub(super) fn should_persist_after_success(&self) -> bool {
+        match self {
+            SessionCommand::State { .. }
+            | SessionCommand::Snapshot { .. }
+            | SessionCommand::Url { .. }
+            | SessionCommand::Cookies { .. }
+            | SessionCommand::CookieMeta { .. }
+            | SessionCommand::CookieTrace { .. }
+            | SessionCommand::Storage { .. }
+            | SessionCommand::Console { .. }
+            | SessionCommand::Export { .. }
+            | SessionCommand::Network { .. }
+            | SessionCommand::Har { .. }
+            | SessionCommand::Screenshot { .. }
+            | SessionCommand::Challenges { .. }
+            | SessionCommand::Verdict { .. }
+            | SessionCommand::NavigationHistory { .. }
+            | SessionCommand::PageMetrics { .. }
+            | SessionCommand::ResponseBody { .. }
+            | SessionCommand::RequestPostData { .. }
+            | SessionCommand::NetWatchHits { .. }
+            | SessionCommand::LoginSnapshot { .. } => false,
+            #[cfg(feature = "screenshot")]
+            SessionCommand::SubdocRaster { .. } => false,
+            SessionCommand::Dialog { action, .. } if action == "list" => false,
+            _ => true,
+        }
+    }
 }
 
 #[cfg(feature = "screenshot")]

@@ -69,3 +69,12 @@ pub fn flush_idle_global_caches() {
     #[cfg(feature = "screenshot")]
     diting_layout::clear_raster_cache();
 }
+
+/// Drop pooled HTTP/TLS clients (`STEALTH_POOLS`, `shared_pool::POOLS`, and
+/// `FETCH_CLIENT_CACHE`) owned by `runtime_id`. Call before shutting down a
+/// `current_thread` worker or stateless `v8-page` runtime so dead Hyper H2
+/// drivers never linger in process-global pools.
+pub fn flush_runtime_pools(runtime_id: diting_net::RuntimeId) {
+    diting_js::flush_runtime_caches(runtime_id);
+    diting_net::flush_runtime_pools(runtime_id);
+}

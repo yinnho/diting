@@ -661,7 +661,8 @@ pub(crate) fn build_sync_import_fetcher(
                     .build()
                     .map_err(|e| e.to_string())
                     .and_then(|rt| {
-                        rt.block_on(async move {
+                        let rt_id = rt.handle().id();
+                        let out = rt.block_on(async move {
                             tokio::select! {
                                 r = fetch_worker_http_script(
                                     &sup_cl,
@@ -677,7 +678,10 @@ pub(crate) fn build_sync_import_fetcher(
                                 ) => r.map(|r| (r.code, r.effective_url)),
                                 _ = cancel_rx => Err("importScripts cancelled".to_string()),
                             }
-                        })
+                        });
+                        crate::flush_runtime_caches(rt_id);
+                        diting_net::flush_runtime_pools(rt_id);
+                        out
                     });
                 let _ = tx.send(res);
             })
