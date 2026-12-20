@@ -95,6 +95,9 @@ fn parse_cookie_param(raw: &Value) -> Result<CookieInfo, Failure> {
     let raw_expires = optional_number(raw, "expires")?.filter(|e| e.is_finite() && *e >= 0.0);
     let expires = raw_expires.map(|e| e.floor() as i64);
     let host_only = optional_boolean(raw, "hostOnly")?;
+    if crate::server::validate_cookie_syntax(&name, &value, &domain, &path).is_err() {
+        return Err(invalid_params());
+    }
     Ok(CookieInfo {
         name,
         value,

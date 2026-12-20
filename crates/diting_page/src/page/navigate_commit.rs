@@ -325,11 +325,27 @@ impl Page {
                         .map(str::to_string)
                 })
                 .unwrap_or_else(|| "download".to_string());
-            self.pending_downloads.push(super::PageDownload {
+            const MAX_PENDING_DOWNLOADS: usize = 32;
+            const MAX_PENDING_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
+            let dl = super::PageDownload {
                 url: response.url.to_string(),
                 suggested_filename,
                 bytes: response.body,
-            });
+            };
+            while self.pending_downloads.len() >= MAX_PENDING_DOWNLOADS {
+                self.pending_downloads.remove(0);
+            }
+            let mut total_bytes: usize = self
+                .pending_downloads
+                .iter()
+                .map(|d| d.bytes.len())
+                .sum::<usize>()
+                .saturating_add(dl.bytes.len());
+            while total_bytes > MAX_PENDING_DOWNLOAD_BYTES && !self.pending_downloads.is_empty() {
+                let dropped = self.pending_downloads.remove(0);
+                total_bytes = total_bytes.saturating_sub(dropped.bytes.len());
+            }
+            self.pending_downloads.push(dl);
             // Keep the live document intact; undo any `__virtualUrl` preview
             // set by `location.assign` before the attachment response arrived.
             if let Some(js) = self.js.as_mut() {

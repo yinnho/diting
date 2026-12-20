@@ -488,13 +488,18 @@ impl JsRuntime {
                         continue;
                     };
                     if let Some(bg) = get_str_opt(tc, cs, "backgroundImage") {
+                        const MAX_CSS_BG_SEEN: usize = 4096;
                         for abs in extract_css_bg_urls(&bg, base.as_ref()) {
                             if bg_urls.len() >= MAX_BG_URLS {
                                 break;
                             }
-                            if self.css_bg_seen.insert(abs.clone()) {
-                                bg_urls.push(abs);
+                            if self.css_bg_seen.contains(&abs)
+                                || self.css_bg_seen.len() >= MAX_CSS_BG_SEEN
+                            {
+                                continue;
                             }
+                            self.css_bg_seen.insert(abs.clone());
+                            bg_urls.push(abs);
                         }
                     }
                 }
@@ -694,10 +699,15 @@ impl JsRuntime {
                         }
                     }
                     if let Some(bg) = get_str_opt(tc, cs, "backgroundImage") {
+                        const MAX_CSS_BG_SEEN: usize = 4096;
                         for abs in extract_css_bg_urls(&bg, base.as_ref()) {
-                            if self.css_bg_seen.insert(abs.clone()) {
-                                bg_urls.push(abs);
+                            if self.css_bg_seen.contains(&abs)
+                                || self.css_bg_seen.len() >= MAX_CSS_BG_SEEN
+                            {
+                                continue;
                             }
+                            self.css_bg_seen.insert(abs.clone());
+                            bg_urls.push(abs);
                         }
                     }
                 }

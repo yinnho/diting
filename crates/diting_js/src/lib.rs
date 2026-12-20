@@ -91,6 +91,7 @@ pub fn flush_idle_global_caches() {
     ops::clear_fetch_client_cache();
     ops::flush_and_evict_idle_storage();
     diting_webidl::webidl::clear_inherited_local_worker_csp();
+    diting_runtime::clear_code_cache();
 }
 
 /// Drop pooled JS fetch clients bound to `runtime_id` before that runtime exits.

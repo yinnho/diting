@@ -34,10 +34,52 @@ pub(crate) enum Flavor {
 }
 
 type PoolKey = (Flavor, bool, Option<tokio::runtime::Id>);
-type PoolMap = Mutex<HashMap<PoolKey, Arc<Client>>>;
 
-static POOLS: std::sync::LazyLock<PoolMap> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+struct SharedPoolCache {
+    entries: HashMap<PoolKey, (Arc<Client>, u64)>,
+    clock: u64,
+}
+
+impl SharedPoolCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            clock: 0,
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn get_touch(&mut self, key: &PoolKey) -> Option<Arc<Client>> {
+        let tick = self.next_tick();
+        if let Some((client, last_used)) = self.entries.get_mut(key) {
+            *last_used = tick;
+            return Some(client.clone());
+        }
+        None
+    }
+
+    fn insert_lru(&mut self, key: PoolKey, client: Arc<Client>, max: usize) {
+        let tick = self.next_tick();
+        if self.entries.len() >= max && !self.entries.contains_key(&key) {
+            if let Some(evict) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&evict);
+            }
+        }
+        self.entries.insert(key, (client, tick));
+    }
+}
+
+static POOLS: std::sync::LazyLock<Mutex<SharedPoolCache>> =
+    std::sync::LazyLock::new(|| Mutex::new(SharedPoolCache::new()));
 
 impl super::HttpClient {
     /// Drop all idle pooled plain wire clients from `shared_pool::POOLS`,
@@ -45,17 +87,19 @@ impl super::HttpClient {
     /// Subsequent requests transparently rebuild pooled clients on demand.
     pub(crate) fn flush_shared_pools() {
         let mut pools = POOLS.lock().unwrap_or_else(|p| p.into_inner());
-        pools.clear();
-        pools.shrink_to_fit();
+        pools.entries.clear();
+        pools.entries.shrink_to_fit();
     }
 
     /// Drop pooled plain wire clients bound to `runtime_id` before that
     /// Tokio runtime shuts down.
     pub(crate) fn flush_runtime_shared_pools(runtime_id: tokio::runtime::Id) {
         let mut pools = POOLS.lock().unwrap_or_else(|p| p.into_inner());
-        pools.retain(|(_, _, rid), _| *rid != Some(runtime_id));
-        if pools.is_empty() {
-            pools.shrink_to_fit();
+        pools
+            .entries
+            .retain(|(_, _, rid), _| *rid != Some(runtime_id));
+        if pools.entries.is_empty() {
+            pools.entries.shrink_to_fit();
         }
     }
 }
@@ -78,24 +122,19 @@ pub(crate) fn shared_client(flavor: Flavor, chrome: bool) -> Option<Arc<Client>>
     let runtime_id = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
     let key = (flavor.clone(), chrome, runtime_id);
     {
-        let pools = POOLS.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(existing) = pools.get(&key) {
-            return Some(existing.clone());
+        let mut pools = POOLS.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = pools.get_touch(&key) {
+            return Some(existing);
         }
     }
     // Build outside the global mutex so TLS/connector construction never
     // blocks concurrent lookups on other flavors.
     let built = Arc::new(build(flavor, chrome));
     let mut pools = POOLS.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(existing) = pools.get(&key) {
-        return Some(existing.clone());
+    if let Some(existing) = pools.get_touch(&key) {
+        return Some(existing);
     }
-    if pools.len() >= MAX_POOLS {
-        if let Some(evict) = pools.keys().next().cloned() {
-            pools.remove(&evict);
-        }
-    }
-    pools.insert(key, built.clone());
+    pools.insert_lru(key, built.clone(), MAX_POOLS);
     Some(built)
 }
 
@@ -173,14 +212,51 @@ mod tests {
         let client = Arc::new(build(key.0.clone(), key.1));
         {
             let mut pools = POOLS.lock().unwrap_or_else(|p| p.into_inner());
-            pools.insert(key.clone(), client);
-            assert!(pools.contains_key(&key));
+            pools.insert_lru(key.clone(), client, 128);
+            assert!(pools.entries.contains_key(&key));
         }
         crate::flush_idle_pools();
         let pools = POOLS.lock().unwrap_or_else(|p| p.into_inner());
         assert!(
-            !pools.contains_key(&key),
+            !pools.entries.contains_key(&key),
             "flush_idle_pools must evict cached entries from shared_pool::POOLS"
         );
+    }
+
+    #[test]
+    fn shared_pool_lru_evicts_least_recently_used_entry() {
+        let mut cache = SharedPoolCache::new();
+        let k1 = (
+            Flavor::Proxied("socks5://127.0.0.1:1001".into()),
+            false,
+            None,
+        );
+        let k2 = (
+            Flavor::Proxied("socks5://127.0.0.1:1002".into()),
+            false,
+            None,
+        );
+        let k3 = (
+            Flavor::Proxied("socks5://127.0.0.1:1003".into()),
+            false,
+            None,
+        );
+        let c1 = Arc::new(build(k1.0.clone(), false));
+        let c2 = Arc::new(build(k2.0.clone(), false));
+        let c3 = Arc::new(build(k3.0.clone(), false));
+        cache.insert_lru(k1.clone(), c1, 2);
+        cache.insert_lru(k2.clone(), c2, 2);
+        // Touch k1 so k2 becomes the LRU victim.
+        assert!(cache.get_touch(&k1).is_some());
+        cache.insert_lru(k3.clone(), c3, 2);
+        assert!(
+            cache.entries.contains_key(&k1),
+            "hot k1 must survive LRU eviction"
+        );
+        assert!(
+            !cache.entries.contains_key(&k2),
+            "cold k2 must be evicted first"
+        );
+        assert!(cache.entries.contains_key(&k3));
     }
 }

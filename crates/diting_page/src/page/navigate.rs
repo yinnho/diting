@@ -352,9 +352,15 @@ impl Page {
         };
         if result.is_err() {
             // The attempt did not commit this draft (or a later chain hop
-            // staged a referrer it never navigated). Drop it so the live
-            // document stays the one the realm shows.
+            // staged a referrer it never navigated). Drop it and any in-flight
+            // preload state so timed-out navigations never leak prefetched
+            // script/module handles into the next navigation.
             self.pending_document = None;
+            self.preloaded_scripts.clear();
+            self.preloaded_module_graph = None;
+            if let Some(js) = self.js.as_ref() {
+                js.clear_pending_module_preloads();
+            }
         }
         result
     }

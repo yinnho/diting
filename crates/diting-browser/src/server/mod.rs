@@ -34,6 +34,7 @@ mod pdf_text;
 /// bookkeeping, shared proxy retry leg.
 pub(crate) mod route_fallback;
 mod search;
+pub(crate) mod validation;
 
 // Façade re-exports — names exist for other modules / future callers even when
 // this file itself does not mention them again.
@@ -67,6 +68,10 @@ pub(crate) use search::search_engine_health;
 pub use search::{do_search, SearchError};
 #[cfg(test)]
 pub(crate) use search::{do_search_with_registry, do_search_with_registry_and_plugins};
+pub(crate) use validation::{
+    is_http_or_https, validate_cookie_fields, validate_cookie_syntax, validate_nav_url,
+    validate_url_framing, CookieValidationError,
+};
 
 /// Bounded TTL cache shared by `/fetch` and `/search`.
 pub(crate) struct TtlCache<V> {
@@ -121,6 +126,41 @@ impl<V: Clone> TtlCache<V> {
             }
         }
         cache.insert(key.to_string(), (crate::now_secs(), val.clone()));
+    }
+
+    pub(crate) fn clear(&self) {
+        if let Ok(mut cache) = self.entries.lock() {
+            cache.clear();
+            cache.shrink_to_fit();
+        }
+    }
+}
+
+type IdleCacheClearers = std::sync::Mutex<Vec<fn()>>;
+
+static IDLE_CACHE_CLEARERS: std::sync::LazyLock<IdleCacheClearers> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+
+/// Register a process-wide cache clearer invoked by [`clear_idle_caches`]
+/// when active sessions drop to zero (keeps face caches decoupled from core).
+pub(crate) fn register_idle_cache_clearer(clearer: fn()) {
+    let mut list = IDLE_CACHE_CLEARERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !list.iter().any(|f| std::ptr::fn_addr_eq(*f, clearer)) {
+        list.push(clearer);
+    }
+}
+
+/// Clear registered process-global HTTP/search response caches when the daemon
+/// transitions to zero active sessions so idle memory returns to the OS.
+pub(crate) fn clear_idle_caches() {
+    let clearers: Vec<fn()> = IDLE_CACHE_CLEARERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    for f in clearers {
+        f();
     }
 }
 

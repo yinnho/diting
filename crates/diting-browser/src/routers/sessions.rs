@@ -265,6 +265,10 @@ const MAX_SET_FILES: usize = 64;
 pub(crate) async fn session_create_handler(
     Json(req): Json<SessionCreateRequest>,
 ) -> Result<impl IntoResponse, AppError> {
+    if let Some(url) = req.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        crate::server::validate_nav_url(url, true)
+            .map_err(|msg| AppError::BadRequest(msg.to_string()))?;
+    }
     if req.cookies.len() > MAX_SESSION_COOKIES {
         return Err(AppError::BadRequest(format!(
             "too many cookies ({} > max {MAX_SESSION_COOKIES})",
@@ -430,6 +434,8 @@ pub(crate) async fn session_navigate_handler(
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(req): Json<SessionNavigateRequest>,
 ) -> Result<impl IntoResponse, AppError> {
+    crate::server::validate_nav_url(&req.url, true)
+        .map_err(|msg| AppError::BadRequest(msg.to_string()))?;
     let wait_until = req
         .wait_until
         .map(crate::server::FetchWaitUntil::into_engine_wait_until);

@@ -54,12 +54,23 @@ AUTHORING = ROOT / "crates/diting_authoring/src"
 
 # The faces: doors hold routing/parameter structs only (R3), and nothing may
 # import them (R1b) — main.rs is the bin root doing assembly, so it may.
-FACE_MODULES = ("routers", "firecrawl_compat", "doctor_cli", "cdp")
+FACE_MODULES = (
+    "routers",
+    "firecrawl_compat",
+    "firecrawl_routes",
+    "doctor_cli",
+    "cdp",
+    "webdriver",
+    "mcp",
+)
 FACE_PATHS = (
     PRODUCT / "routers",
     PRODUCT / "firecrawl_compat.rs",
+    PRODUCT / "firecrawl_routes.rs",
     PRODUCT / "doctor_cli.rs",
     PRODUCT / "cdp",
+    PRODUCT / "webdriver.rs",
+    PRODUCT / "mcp.rs",
     PRODUCT / "main.rs",
 )
 

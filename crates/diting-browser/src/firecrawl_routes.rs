@@ -12,14 +12,8 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::render::smart_fetch;
-use crate::server::{do_search, SearchError};
+use crate::server::{do_search, is_http_or_https, SearchError};
 use crate::{AppError, FetchRequest, OutputFormat, SearchRequest};
-
-fn is_http_or_https(raw: &str) -> bool {
-    Url::parse(raw.trim())
-        .map(|u| matches!(u.scheme(), "http" | "https"))
-        .unwrap_or(false)
-}
 
 const MAX_SEARCH_LIMIT: usize = 20;
 const MAX_HYDRATE_RESULTS: usize = 5;

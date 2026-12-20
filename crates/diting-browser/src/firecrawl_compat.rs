@@ -157,12 +157,9 @@ const MAX_TOTAL_WAIT_MS: u64 = 60_000;
 const SCRAPE_EVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Validate that a scrape target or action-triggered navigation URL uses an
-/// explicit `http:` or `https:` scheme — blocks `file://`, `data:`, `javascript:`,
-/// etc. from reading local files or escaping the HTTP surface.
+/// explicit `http:` or `https:` scheme — delegates to the shared face validator.
 pub(crate) fn is_http_or_https(raw: &str) -> bool {
-    url::Url::parse(raw.trim())
-        .map(|u| matches!(u.scheme(), "http" | "https"))
-        .unwrap_or(false)
+    crate::server::is_http_or_https(raw)
 }
 
 fn effective_selector(req: &ScrapeRequest) -> Option<String> {

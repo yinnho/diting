@@ -324,11 +324,14 @@ impl JsRuntime {
     }
 
     pub fn push_resource_timings(&self, recs: Vec<crate::ops::ResourceTimingRecord>) {
-        self.state
-            .borrow_mut()
-            .resource_timings
-            .borrow_mut()
-            .extend(recs);
+        const MAX_RESOURCE_TIMINGS: usize = 2048;
+        let state = self.state.borrow_mut();
+        let mut list = state.resource_timings.borrow_mut();
+        list.extend(recs);
+        if list.len() > MAX_RESOURCE_TIMINGS {
+            let excess = list.len() - MAX_RESOURCE_TIMINGS;
+            list.drain(..excess);
+        }
     }
 
     pub fn take_pending_navigation(&self) -> Option<(String, String, String)> {

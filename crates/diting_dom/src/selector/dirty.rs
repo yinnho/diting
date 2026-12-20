@@ -9,6 +9,11 @@ use std::collections::HashSet;
 use crate::tree::NodeId;
 
 const ZONE_ANCHOR_CAP: usize = 2048;
+/// Cap on per-window dirty vectors (`roots`, `purge_roots`, `classes`, `ids`,
+/// `attrs`). Exceeding it degrades cleanly to a full rebuild (`full = true`)
+/// and drops accumulated stamps so sustained DOM churn without style sync
+/// never grows memory unboundedly.
+const DIRTY_VEC_CAP: usize = 4096;
 
 /// Mutations the incremental matcher needs to know about, stamped by the
 /// tree at every structural change and by the `note_*` hooks at attribute,
@@ -70,14 +75,41 @@ pub(crate) struct MatchDirty {
 }
 
 impl MatchDirty {
+    fn overflow_to_full(&mut self) {
+        self.full = true;
+        self.roots.clear();
+        self.purge_roots.clear();
+        self.classes.clear();
+        self.ids.clear();
+        self.attrs.clear();
+        self.elem_zones.clear();
+        self.parent_zones.clear();
+        self.elem_zone_full = true;
+        self.parent_zone_full = true;
+    }
+
     pub(crate) fn inserted(&mut self, root: NodeId) {
-        self.roots.push(root);
         self.structure = true;
+        if self.full {
+            return;
+        }
+        if self.roots.len() >= DIRTY_VEC_CAP {
+            self.overflow_to_full();
+            return;
+        }
+        self.roots.push(root);
     }
 
     pub(crate) fn detached(&mut self, root: NodeId) {
-        self.purge_roots.push(root);
         self.structure = true;
+        if self.full {
+            return;
+        }
+        if self.purge_roots.len() >= DIRTY_VEC_CAP {
+            self.overflow_to_full();
+            return;
+        }
+        self.purge_roots.push(root);
     }
 
     /// Anchor the element zone at a written element and the parent zone at
@@ -85,6 +117,9 @@ impl MatchDirty {
     /// checking the cap so repeated writes/inserts on one container do not
     /// overflow into a document-wide re-match.
     pub(crate) fn attr_zone(&mut self, elem: NodeId, parent: Option<NodeId>) {
+        if self.full {
+            return;
+        }
         if !self.elem_zone_full {
             if self.elem_zones.len() < ZONE_ANCHOR_CAP {
                 self.elem_zones.insert(elem);
@@ -99,6 +134,9 @@ impl MatchDirty {
 
     /// Anchor the parent zone at `parent` (inserts, detaches, text edits).
     pub(crate) fn parent_zone(&mut self, parent: NodeId) {
+        if self.full {
+            return;
+        }
         if !self.parent_zone_full {
             if self.parent_zones.len() < ZONE_ANCHOR_CAP {
                 self.parent_zones.insert(parent);
@@ -111,7 +149,14 @@ impl MatchDirty {
     /// One attribute write, old value read before it landed. A
     /// byte-identical rewrite changes nothing a selector can see.
     pub(crate) fn attr_change(&mut self, name: &str, old: Option<&str>, new: Option<&str>) {
-        if old == new {
+        if self.full || old == new {
+            return;
+        }
+        if self.attrs.len() >= DIRTY_VEC_CAP
+            || self.classes.len() >= DIRTY_VEC_CAP
+            || self.ids.len() >= DIRTY_VEC_CAP
+        {
+            self.overflow_to_full();
             return;
         }
         let lower = name.to_ascii_lowercase();
@@ -152,5 +197,35 @@ impl MatchDirty {
             _ => {}
         }
         self.attrs.push(lower);
+        if self.attrs.len() > DIRTY_VEC_CAP
+            || self.classes.len() > DIRTY_VEC_CAP
+            || self.ids.len() > DIRTY_VEC_CAP
+        {
+            self.overflow_to_full();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dirty_vec_overflow_degrades_to_full_and_releases_vecs() {
+        let mut d = MatchDirty::default();
+        for i in 0..=DIRTY_VEC_CAP {
+            d.inserted(NodeId::new(i as u32));
+        }
+        assert!(d.full);
+        assert!(d.roots.is_empty());
+        assert!(d.elem_zones.is_empty());
+
+        let mut d2 = MatchDirty::default();
+        for i in 0..=DIRTY_VEC_CAP {
+            d2.attr_change("class", Some(&format!("a{i}")), Some(&format!("b{i}")));
+        }
+        assert!(d2.full);
+        assert!(d2.classes.is_empty());
+        assert!(d2.attrs.is_empty());
     }
 }

@@ -95,36 +95,7 @@ async fn reap_stale_wd_sessions(hub: &WdHub) {
 }
 
 fn wd_nav_url_allowed(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("about:blank") {
-        return true;
-    }
-    url::Url::parse(trimmed)
-        .map(|u| matches!(u.scheme(), "http" | "https" | "data"))
-        .unwrap_or(false)
-}
-
-fn wd_cookie_host_matches(host: &str, cookie_domain: &str) -> bool {
-    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    let d = cookie_domain
-        .trim()
-        .trim_start_matches('.')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if h.is_empty() || d.is_empty() {
-        return false;
-    }
-    if h == d {
-        return true;
-    }
-    let unbracketed = h
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(&h);
-    if unbracketed.parse::<std::net::IpAddr>().is_ok() {
-        return false;
-    }
-    h.len() > d.len() && h.ends_with(&d) && h.as_bytes()[h.len() - d.len() - 1] == b'.'
+    crate::server::validate_nav_url(raw, false).is_ok()
 }
 
 pub(crate) fn routes() -> Router {
@@ -1285,23 +1256,6 @@ async fn add_cookie(
     };
     let value = c.get("value").and_then(Value::as_str).unwrap_or("");
     let path = c.get("path").and_then(Value::as_str).unwrap_or("/");
-    let has_ctl = |s: &str| s.bytes().any(|b| b < 0x20 || b == 0x7f);
-    if has_ctl(name)
-        || has_ctl(value)
-        || has_ctl(path)
-        || name.contains(';')
-        || name.contains('=')
-        || name.bytes().any(|b| b.is_ascii_whitespace())
-        || value.contains(';')
-        || path.contains(';')
-        || path.len() > 4096
-    {
-        return wd_err(
-            StatusCode::BAD_REQUEST,
-            "invalid argument",
-            "cookie contains invalid characters",
-        );
-    }
     let cur_href = eval_val(&engine, "location.href".into())
         .await
         .ok()
@@ -1323,56 +1277,32 @@ async fn add_cookie(
                 .and_then(|u| u.host_str().map(str::to_string))
         })
         .unwrap_or_default();
-    let domain = raw_domain.trim_start_matches('.').to_ascii_lowercase();
-    if domain.is_empty()
-        || has_ctl(&domain)
-        || domain.contains(';')
-        || diting::diting_net::site::is_known_public_suffix(&domain)
-    {
-        return wd_err(
-            StatusCode::BAD_REQUEST,
-            "invalid cookie domain",
-            "cookie domain is missing, malformed, or a public suffix",
-        );
-    }
-    if let Some(ref active_url) = cur_http_url {
-        let active_host = active_url.host_str().unwrap_or("");
-        if !wd_cookie_host_matches(active_host, &domain) {
-            return wd_err(
-                StatusCode::BAD_REQUEST,
-                "invalid cookie domain",
-                "cookie domain does not match active document host",
-            );
-        }
-    }
     let secure = c.get("secure").and_then(Value::as_bool).unwrap_or(false);
     let same_site = c
         .get("sameSite")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    if same_site.eq_ignore_ascii_case("none") && !secure {
-        return wd_err(
-            StatusCode::BAD_REQUEST,
-            "invalid argument",
-            "SameSite=None cookies require Secure",
-        );
-    }
     let host_only = explicit_domain.is_none();
-    if name.starts_with("__Secure-") && !secure {
-        return wd_err(
-            StatusCode::BAD_REQUEST,
-            "invalid argument",
-            "__Secure- cookies require Secure",
-        );
-    }
-    if name.starts_with("__Host-") && (!secure || !host_only || path != "/") {
-        return wd_err(
-            StatusCode::BAD_REQUEST,
-            "invalid argument",
-            "__Host- cookies require Secure, Path=/, and no Domain attribute",
-        );
-    }
+    let active_host = cur_http_url.as_ref().and_then(|u| u.host_str());
+    let domain = match crate::server::validate_cookie_fields(
+        name,
+        value,
+        &raw_domain,
+        path,
+        secure,
+        host_only,
+        &same_site,
+        active_host,
+    ) {
+        Ok(d) => d,
+        Err(crate::server::CookieValidationError::InvalidArgument(msg)) => {
+            return wd_err(StatusCode::BAD_REQUEST, "invalid argument", msg);
+        }
+        Err(crate::server::CookieValidationError::InvalidDomain(msg)) => {
+            return wd_err(StatusCode::BAD_REQUEST, "invalid cookie domain", msg);
+        }
+    };
     let expires = c.get("expiry").and_then(Value::as_i64);
     let info = diting::diting_net::cookies::CookieInfo {
         name: name.to_string(),

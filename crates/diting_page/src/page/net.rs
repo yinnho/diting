@@ -1081,6 +1081,7 @@ impl Page {
             self.history.truncate(self.history_index + 1);
             self.history.push(unreachable_url.to_string());
             self.history_index = self.history.len() - 1;
+            self.clamp_history_cap();
         }
         self.init_js();
         if let Some(js) = self.js.as_mut() {

@@ -157,6 +157,12 @@ impl CodeCache {
         );
     }
 
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.total_bytes = 0;
+    }
+
     fn record_rejection(&mut self, key: &CacheKey, fresh: Option<Vec<u8>>) {
         self.rejections += 1;
         self.evict(key);
@@ -177,6 +183,15 @@ pub fn stats() -> CodeCacheStats {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard.stats()
+}
+
+/// Drop all cached V8 script/module bytecode blobs from the process-wide code
+/// cache (called when active sessions reach zero so idle daemons release RAM).
+pub fn clear() {
+    let mut guard = global_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.clear();
 }
 
 /// Standard 128-bit MurmurHash3 (x64_128) in pure safe Rust.
@@ -714,6 +729,11 @@ mod tests {
         assert!(small.get(&k(10)).is_none());
         assert!(small.get(&k(11)).is_some());
         assert!(small.get(&k(12)).is_some());
+
+        small.clear();
+        assert_eq!(small.stats().entries, 0);
+        assert_eq!(small.stats().bytes, 0);
+        assert!(small.get(&k(11)).is_none());
     }
 
     #[test]

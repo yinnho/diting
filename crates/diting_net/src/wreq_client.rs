@@ -53,18 +53,59 @@ struct StealthPoolKey {
     runtime_id: Option<tokio::runtime::Id>,
 }
 
-type StealthPoolMap = Mutex<HashMap<StealthPoolKey, diting_wire::Client>>;
+struct StealthPoolCache {
+    entries: HashMap<StealthPoolKey, (diting_wire::Client, u64)>,
+    clock: u64,
+}
 
-static STEALTH_POOLS: std::sync::LazyLock<StealthPoolMap> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+impl StealthPoolCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            clock: 0,
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn get_touch(&mut self, key: &StealthPoolKey) -> Option<diting_wire::Client> {
+        let tick = self.next_tick();
+        if let Some((client, last_used)) = self.entries.get_mut(key) {
+            *last_used = tick;
+            return Some(client.clone());
+        }
+        None
+    }
+
+    fn insert_lru(&mut self, key: StealthPoolKey, client: diting_wire::Client, max: usize) {
+        let tick = self.next_tick();
+        if self.entries.len() >= max && !self.entries.contains_key(&key) {
+            if let Some(evict) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&evict);
+            }
+        }
+        self.entries.insert(key, (client, tick));
+    }
+}
+
+static STEALTH_POOLS: std::sync::LazyLock<Mutex<StealthPoolCache>> =
+    std::sync::LazyLock::new(|| Mutex::new(StealthPoolCache::new()));
 
 /// Drop all cached stealth `diting_wire::Client` entries from [`STEALTH_POOLS`],
 /// releasing idle BoringSSL `SSL_CTX`s, TLS session caches, and H2 connection
 /// pools. Subsequent requests transparently rebuild pooled clients on demand.
 pub(crate) fn flush_idle_pools() {
     let mut pools = STEALTH_POOLS.lock().unwrap_or_else(|p| p.into_inner());
-    pools.clear();
-    pools.shrink_to_fit();
+    pools.entries.clear();
+    pools.entries.shrink_to_fit();
 }
 
 /// Drop cached stealth `diting_wire::Client` entries owned by `runtime_id`.
@@ -73,9 +114,11 @@ pub(crate) fn flush_idle_pools() {
 /// without disturbing live sibling runtimes.
 pub(crate) fn flush_runtime_pools(runtime_id: tokio::runtime::Id) {
     let mut pools = STEALTH_POOLS.lock().unwrap_or_else(|p| p.into_inner());
-    pools.retain(|k, _| k.runtime_id != Some(runtime_id));
-    if pools.is_empty() {
-        pools.shrink_to_fit();
+    pools
+        .entries
+        .retain(|k, _| k.runtime_id != Some(runtime_id));
+    if pools.entries.is_empty() {
+        pools.entries.shrink_to_fit();
     }
 }
 
@@ -247,9 +290,9 @@ impl StealthHttpClient {
             runtime_id,
         };
         {
-            let pools = STEALTH_POOLS.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(existing) = pools.get(&key) {
-                return existing.clone();
+            let mut pools = STEALTH_POOLS.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(existing) = pools.get_touch(&key) {
+                return existing;
             }
         }
         // Build outside the global mutex so BoringSSL context construction
@@ -268,15 +311,10 @@ impl StealthHttpClient {
             ),
         };
         let mut pools = STEALTH_POOLS.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(existing) = pools.get(&key) {
-            return existing.clone();
+        if let Some(existing) = pools.get_touch(&key) {
+            return existing;
         }
-        if pools.len() >= MAX_POOLS {
-            if let Some(evict) = pools.keys().next().cloned() {
-                pools.remove(&evict);
-            }
-        }
-        pools.insert(key, built.clone());
+        pools.insert_lru(key, built.clone(), MAX_POOLS);
         built
     }
 
@@ -1449,6 +1487,7 @@ mod pool_tests {
     ) -> usize {
         let pools = STEALTH_POOLS.lock().unwrap_or_else(|p| p.into_inner());
         pools
+            .entries
             .keys()
             .filter(|k| &k.route == route && k.os == os && k.emulation == emulation)
             .count()

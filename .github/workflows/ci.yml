@@ -34,7 +34,21 @@ jobs:
           # a stale cache self-heals on a key bump, so never reuse this key
           # across v8 asset changes.
           # v4: _ptrcomp librusty_v8.a ABI change in OUT_DIR (v8_enable_pointer_compression).
-          key: test-screenshot-v4
+          # v5 (2026-12-20): refresh poisoned v4 cache + self-heal step below.
+          key: test-screenshot-v5
+      - name: Heal missing cached rusty_v8 archive
+        # Swatinem/rust-cache occasionally replays v8's build-script fingerprint
+        # without OUT_DIR/librusty_v8.a, causing `could not find native static
+        # library rusty_v8`. Drop only v8's build dir + fingerprint when absent
+        # so cargo re-runs v8's build script cleanly without losing other caches.
+        run: |
+          for d in target/debug/build/v8-*/out; do
+            [ -d "$d" ] || continue
+            if [ ! -f "$d/librusty_v8.a" ]; then
+              rm -rf target/debug/build/v8-* target/debug/.fingerprint/v8-*
+              break
+            fi
+          done
       - name: Test
         # #64 ⑤-3: nextest over libtest = per-process isolation (feature
         # bleed between tests in one binary dies), retries (.config/
@@ -101,6 +115,15 @@ jobs:
           # jobs; same v8 OUT_DIR poisoning caveat as the test job applies.
           # v4: _ptrcomp librusty_v8.a ABI change in OUT_DIR (v8_enable_pointer_compression).
           key: clippy-v4
+      - name: Heal missing cached rusty_v8 archive
+        run: |
+          for d in target/debug/build/v8-*/out; do
+            [ -d "$d" ] || continue
+            if [ ! -f "$d/librusty_v8.a" ]; then
+              rm -rf target/debug/build/v8-* target/debug/.fingerprint/v8-*
+              break
+            fi
+          done
       - name: Clippy
         run: cargo clippy --workspace --all-targets --features stealth,screenshot -- -D warnings
       - name: Feature-combination compile gates

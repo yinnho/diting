@@ -585,7 +585,17 @@ const MAX_CACHED_SEARCH_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_SEARCH_CACHE_MB: usize = 16;
 
 static SEARCH_CACHE: std::sync::LazyLock<super::TtlCache<SearchResponse>> =
-    std::sync::LazyLock::new(|| super::TtlCache::new(SEARCH_CACHE_CAPACITY));
+    std::sync::LazyLock::new(|| {
+        super::register_idle_cache_clearer(clear_search_cache);
+        super::TtlCache::new(SEARCH_CACHE_CAPACITY)
+    });
+
+fn clear_search_cache() {
+    let _write_guard = SEARCH_CACHE_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    SEARCH_CACHE.clear();
+}
 /// Serializes byte-budget eviction + insert so concurrent `/search` puts never
 /// interleave between reclaiming space and inserting into `SEARCH_CACHE`.
 static SEARCH_CACHE_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

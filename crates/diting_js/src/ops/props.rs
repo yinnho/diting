@@ -88,12 +88,13 @@ pub(crate) fn op_register_property(
     if let Some(shared) = shared {
         let gs = shared.borrow();
         {
+            const MAX_REGISTERED_PROPS: usize = 512;
             let mut list = gs.registered_props.borrow_mut();
             if let Some(entry) = list.iter_mut().find(|e| e.0 == name) {
                 entry.1 = syntax.to_string();
                 entry.2 = inherits;
                 entry.3 = init_opt;
-            } else {
+            } else if list.len() < MAX_REGISTERED_PROPS {
                 list.push((name.to_string(), syntax.to_string(), inherits, init_opt));
             }
         }

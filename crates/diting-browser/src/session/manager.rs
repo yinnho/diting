@@ -114,6 +114,7 @@ pub(crate) async fn close_session_and_wait(session_id: &str) -> bool {
         };
         if no_active_sessions {
             diting::flush_idle_global_caches();
+            crate::server::clear_idle_caches();
             let _ = tokio::task::spawn_blocking(crate::store::shrink_memory).await;
             crate::release_mem::release_to_os();
         }
@@ -1204,6 +1205,7 @@ impl SessionManager {
         let (became_idle, _waits) = self.evict_expired_with_waits();
         if became_idle {
             diting::flush_idle_global_caches();
+            crate::server::clear_idle_caches();
             crate::store::shrink_memory();
             crate::release_mem::release_to_os();
         }
@@ -1241,6 +1243,7 @@ impl SessionManager {
         };
         if still_empty {
             diting::flush_idle_global_caches();
+            crate::server::clear_idle_caches();
             let _ = tokio::task::spawn_blocking(crate::store::shrink_memory).await;
             crate::release_mem::release_to_os();
         }

@@ -188,13 +188,5 @@ pub(super) fn validate_target_filter(params: &Value) -> Result<(), Failure> {
 }
 
 pub(super) fn validate_target_url(url: &str) -> Result<(), Failure> {
-    let max_url_len = if url.starts_with("data:") {
-        2 * 1024 * 1024
-    } else {
-        64 * 1024
-    };
-    if url.len() > max_url_len || url.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err(invalid("Invalid target URL"));
-    }
-    Ok(())
+    crate::server::validate_url_framing(url).map_err(|_| invalid("Invalid target URL"))
 }

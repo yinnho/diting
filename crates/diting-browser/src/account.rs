@@ -47,9 +47,68 @@ pub fn validate_name(name: &str) -> Result<(), String> {
 /// registry outlives idle session eviction: a session that idles out and a
 /// later `session_create {account}` pick up the same warm jar, no re-seed
 /// from disk needed.
-type JarMap = Mutex<HashMap<(String, String), Arc<CookieJar>>>;
-static LIVE_JARS: std::sync::LazyLock<JarMap> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Hard cap on resident live account jars in [`LIVE_JARS`]. When exceeded,
+/// the least-recently-used *inactive* jar (`Arc::strong_count == 1`, not held
+/// by any live session) is evicted so rotating thousands of accounts cannot
+/// grow memory unboundedly while active and recently-used accounts stay warm.
+const MAX_LIVE_JARS: usize = 256;
+
+struct LiveJarCache {
+    entries: HashMap<(String, String), (Arc<CookieJar>, u64)>,
+    clock: u64,
+}
+
+impl LiveJarCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            clock: 0,
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn get_touch(&mut self, key: &(String, String)) -> Option<Arc<CookieJar>> {
+        let tick = self.next_tick();
+        if let Some((jar, ts)) = self.entries.get_mut(key) {
+            *ts = tick;
+            return Some(jar.clone());
+        }
+        None
+    }
+
+    fn insert_lru(
+        &mut self,
+        key: (String, String),
+        jar: Arc<CookieJar>,
+        max: usize,
+    ) -> Arc<CookieJar> {
+        let tick = self.next_tick();
+        if let Some((existing, ts)) = self.entries.get_mut(&key) {
+            *ts = tick;
+            return existing.clone();
+        }
+        if self.entries.len() >= max {
+            if let Some(victim) = self
+                .entries
+                .iter()
+                .filter(|(_, (j, _))| Arc::strong_count(j) == 1)
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&victim);
+            }
+        }
+        self.entries.insert(key, (jar.clone(), tick));
+        jar
+    }
+}
+
+static LIVE_JARS: std::sync::LazyLock<Mutex<LiveJarCache>> =
+    std::sync::LazyLock::new(|| Mutex::new(LiveJarCache::new()));
 
 /// Get-or-create the live jar for `(owner, name)`. Keys use the canonical
 /// owner ([`crate::store::norm_owner`]) so every face lands on one jar per
@@ -60,8 +119,12 @@ static LIVE_JARS: std::sync::LazyLock<JarMap> =
 pub fn jar_for(owner: &str, name: &str) -> Arc<CookieJar> {
     validate_name(name).expect("account name validated at the API boundary");
     let key = (crate::store::norm_owner(owner), name.to_string());
-    if let Some(jar) = LIVE_JARS.lock().expect("live jar map poisoned").get(&key) {
-        return jar.clone();
+    if let Some(jar) = LIVE_JARS
+        .lock()
+        .expect("live jar map poisoned")
+        .get_touch(&key)
+    {
+        return jar;
     }
     let jar = Arc::new(CookieJar::new());
     if let Some((text, _)) = crate::store::load_account(owner, name) {
@@ -72,9 +135,7 @@ pub fn jar_for(owner: &str, name: &str) -> Arc<CookieJar> {
     LIVE_JARS
         .lock()
         .expect("live jar map poisoned")
-        .entry(key)
-        .or_insert(jar)
-        .clone()
+        .insert_lru(key, jar, MAX_LIVE_JARS)
 }
 
 /// Seed a jar from a persisted account record: first apply legacy/imported
@@ -158,8 +219,7 @@ pub fn import_cookies(owner: &str, name: &str, cookies: &[String]) -> Result<usi
     let live = LIVE_JARS
         .lock()
         .expect("live jar map poisoned")
-        .get(&key)
-        .cloned();
+        .get_touch(&key);
     if let Some(jar) = live {
         seed_jar(&jar, cookies);
     }
@@ -274,7 +334,7 @@ pub fn storage_partition_for(owner: &str, name: &str) -> String {
 pub fn delete(owner: &str, name: &str) -> bool {
     let key = (crate::store::norm_owner(owner), name.to_string());
     let mut live = LIVE_JARS.lock().expect("live jar map poisoned");
-    live.remove(&key);
+    live.entries.remove(&key);
     drop(live);
     let prefix = format!("{}::", storage_partition_for(owner, name));
     diting::diting_js::ops::clear_storage_partition(&prefix);
@@ -1096,7 +1156,30 @@ mod tests {
         LIVE_JARS
             .lock()
             .unwrap()
+            .entries
             .retain(|(o, _), _| o.starts_with("keep:"));
+    }
+
+    #[test]
+    fn live_jar_cache_evicts_lru_inactive_and_spares_active_jars() {
+        let mut cache = LiveJarCache::new();
+        let active_k = ("o".to_string(), "active".to_string());
+        let cold_k = ("o".to_string(), "cold".to_string());
+        let new_k = ("o".to_string(), "new".to_string());
+        let held_active = cache.insert_lru(active_k.clone(), Arc::new(CookieJar::new()), 2);
+        // Drop the returned Arc for `cold` so only the cache holds it (strong_count == 1).
+        let _ = cache.insert_lru(cold_k.clone(), Arc::new(CookieJar::new()), 2);
+        let _ = cache.insert_lru(new_k.clone(), Arc::new(CookieJar::new()), 2);
+        assert!(
+            cache.entries.contains_key(&active_k),
+            "active jar held by a live session must not be evicted"
+        );
+        assert!(
+            !cache.entries.contains_key(&cold_k),
+            "inactive LRU jar must be evicted at capacity"
+        );
+        assert!(cache.entries.contains_key(&new_k));
+        drop(held_active);
     }
 
     #[test]

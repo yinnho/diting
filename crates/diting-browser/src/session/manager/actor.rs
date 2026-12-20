@@ -224,7 +224,11 @@ pub(super) async fn run_session_actor_task(
                             )
                             .expect("failed to build session browser")
                         } else {
-                            crate::server::build_browser(use_proxy, "", None)
+                            // Isolate anonymous interactive sessions from the
+                            // process-global stateless SHARED_COOKIE_JAR so
+                            // concurrent anonymous windows never overwrite each
+                            // other's cookies or leak credentials into /fetch.
+                            crate::server::build_browser_with_jar(use_proxy, "", None, false)
                                 .expect("failed to build session browser")
                         },
                         None,
@@ -1452,46 +1456,6 @@ impl SessionActor {
             amount,
         });
         let _ = reply.send(Ok(true));
-    }
-
-    async fn on_viewport(
-        &mut self,
-        width: Option<u32>,
-        height: Option<u32>,
-        mobile: bool,
-        reply: oneshot::Sender<Result<Value, String>>,
-    ) {
-        let Self { page, recorder, .. } = self;
-        // Unspecified dimensions keep the current ones
-        // (Chrome's setDeviceMetricsOverride rule), so
-        // read the live values before overriding.
-        let probe = "(function(){return [innerWidth, innerHeight]})()";
-        let current = {
-            let v = page.evaluate_with_timeout(probe, crate::page::INTERACTION_EVAL_TIMEOUT);
-            match (
-                v.get(0).and_then(Value::as_f64),
-                v.get(1).and_then(Value::as_f64),
-            ) {
-                (Some(w), Some(h)) if w > 0.0 && h > 0.0 => (w as f32, h as f32),
-                _ => (1920.0, 1000.0),
-            }
-        };
-        let w = width.map(|v| v.clamp(1, 16384) as f32).unwrap_or(current.0);
-        let h = height
-            .map(|v| v.clamp(1, 16384) as f32)
-            .unwrap_or(current.1);
-        page.set_viewport_override(w, h, mobile, None);
-        let val = serde_json::json!({
-            "width": w as u32,
-            "height": h as u32,
-            "mobile": mobile,
-        });
-        recorder.push(RecordedAction::Viewport {
-            width: Some(w as u32),
-            height: Some(h as u32),
-            mobile,
-        });
-        let _ = reply.send(Ok(val));
     }
 }
 

@@ -89,6 +89,18 @@ impl Page {
         true
     }
 
+    /// Hard upper bound on per-page session history entries so 24/7
+    /// long-lived sessions never accumulate unbounded URL histories.
+    pub(super) const MAX_HISTORY_ENTRIES: usize = 512;
+
+    pub(super) fn clamp_history_cap(&mut self) {
+        if self.history.len() > Self::MAX_HISTORY_ENTRIES {
+            let excess = self.history.len() - Self::MAX_HISTORY_ENTRIES;
+            self.history.drain(..excess);
+            self.history_index = self.history_index.saturating_sub(excess);
+        }
+    }
+
     /// Append the current URL to the history stack, truncating any forward
     /// entries past the cursor (matches real Chrome: navigating after a
     /// goBack clobbers the forward history).
@@ -105,6 +117,7 @@ impl Page {
         }
         self.history.push(url);
         self.history_index = self.history.len() - 1;
+        self.clamp_history_cap();
     }
 
     /// Replace the active session-history entry in place (`history.replaceState`,
@@ -185,6 +198,7 @@ impl Page {
         if !rebuilt.is_empty() {
             self.history_index = (idx + blank_offset).min(rebuilt.len() - 1);
             self.history = rebuilt;
+            self.clamp_history_cap();
         }
     }
 
@@ -194,5 +208,30 @@ impl Page {
         if idx < self.history.len() {
             self.history_index = idx;
         }
+    }
+}
+
+#[cfg(test)]
+mod cap_tests {
+    use super::*;
+    use crate::context::BrowserContext;
+
+    #[test]
+    fn history_is_capped_and_preserves_cursor_alignment() {
+        let ctx = std::sync::Arc::new(BrowserContext::with_options(
+            "cap-test".to_string(),
+            None,
+            false,
+        ));
+        let mut p = Page::new("cap-page".to_string(), ctx);
+        for i in 0..(Page::MAX_HISTORY_ENTRIES + 40) {
+            p.push_history(format!("https://example.com/p/{i}"));
+        }
+        assert_eq!(p.history.len(), Page::MAX_HISTORY_ENTRIES);
+        assert_eq!(p.history_index, Page::MAX_HISTORY_ENTRIES - 1);
+        assert_eq!(
+            p.history[p.history_index],
+            format!("https://example.com/p/{}", Page::MAX_HISTORY_ENTRIES + 39)
+        );
     }
 }

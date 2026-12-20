@@ -625,7 +625,17 @@ const MAX_CACHED_CONTENT_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_FETCH_CACHE_MB: usize = 32;
 
 static FETCH_CACHE: std::sync::LazyLock<crate::server::TtlCache<FetchResponse>> =
-    std::sync::LazyLock::new(|| crate::server::TtlCache::new(CACHE_CAPACITY));
+    std::sync::LazyLock::new(|| {
+        crate::server::register_idle_cache_clearer(clear_fetch_cache);
+        crate::server::TtlCache::new(CACHE_CAPACITY)
+    });
+
+fn clear_fetch_cache() {
+    let _write_guard = FETCH_CACHE_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    FETCH_CACHE.clear();
+}
 /// Serializes byte-budget eviction + insert so concurrent `/fetch` puts never
 /// interleave between reclaiming space and inserting into `FETCH_CACHE`.
 static FETCH_CACHE_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -978,8 +988,13 @@ mod tests {
         );
     }
 
+    static FETCH_CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn cache_put_then_get_hits() {
+        let _guard = FETCH_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let key = format!("test_put_get:{}", crate::now_secs());
         fetch_cache_put(&key, &resp("https://e.com"));
         let got = fetch_cache_get(&key);
@@ -989,12 +1004,18 @@ mod tests {
 
     #[test]
     fn cache_get_miss_for_unknown_key() {
+        let _guard = FETCH_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let key = format!("test_miss:{}:{}", crate::now_secs(), std::process::id());
         assert!(fetch_cache_get(&key).is_none());
     }
 
     #[test]
     fn cache_evicts_oldest_when_over_capacity() {
+        let _guard = FETCH_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // Clear the shared global cache so other tests' entries don't interfere.
         if let Ok(mut cache) = FETCH_CACHE.entries.lock() {
             cache.clear();
@@ -1018,6 +1039,9 @@ mod tests {
 
     #[test]
     fn cache_expired_entry_removed_on_get() {
+        let _guard = FETCH_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // Insert with a timestamp far in the past to simulate expiry.
         let key = format!("test_expired:{}", crate::now_secs());
         if let Ok(mut cache) = FETCH_CACHE.entries.lock() {
@@ -1029,6 +1053,18 @@ mod tests {
         if let Ok(cache) = FETCH_CACHE.entries.lock() {
             assert!(!cache.contains_key(&key));
         }
+    }
+
+    #[test]
+    fn clear_idle_caches_drops_fetch_cache_entries() {
+        let _guard = FETCH_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let key = format!("test_idle_clear:{}", crate::now_secs());
+        fetch_cache_put(&key, &resp("https://idle-clear.example"));
+        assert!(fetch_cache_get(&key).is_some());
+        crate::server::clear_idle_caches();
+        assert!(fetch_cache_get(&key).is_none());
     }
 
     // v0.3.1 Windows report P2-4: guessed parameter names (count/limit/num)

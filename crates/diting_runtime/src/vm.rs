@@ -36,7 +36,7 @@ pub use async_op::{
 };
 use bake::install_faces;
 pub use bake::{create_snapshot, create_snapshot_with_hooks, SnapshotHook};
-pub use code_cache::{stats as code_cache_stats, CodeCacheStats};
+pub use code_cache::{clear as clear_code_cache, stats as code_cache_stats, CodeCacheStats};
 pub use entry::LifecycleTarget;
 use entry::{
     deliver_batch, drive_side_es_modules_batch, eval_string_impl, execute_script_impl,

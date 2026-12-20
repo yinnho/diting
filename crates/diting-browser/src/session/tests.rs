@@ -6914,3 +6914,91 @@ async fn eviction_vs_explicit_close_sets_drop_snapshot_flag_accurately() {
         "explicit close must set drop_snapshot_on_close=true"
     );
 }
+
+#[tokio::test]
+async fn anonymous_sessions_isolate_cookie_jars_from_each_other_and_shared_jar() {
+    let _net = crate::server::test_util::net_env_guard();
+    let (port, _hits) = crate::server::test_util::recording_server(&[(
+        "GET /shop",
+        "<!doctype html><html><body>anon-jar-iso</body></html>",
+    )]);
+    let url = format!("http://127.0.0.1:{port}/shop");
+    let parsed = url::Url::parse(&url).unwrap();
+
+    let mut mgr = SessionManager::new();
+    let sid_a = mgr.create(
+        Some(&url),
+        false,
+        vec![],
+        None,
+        None,
+        None,
+        false,
+        false,
+        None,
+    );
+    let sid_b = mgr.create(
+        Some(&url),
+        false,
+        vec![],
+        None,
+        None,
+        None,
+        false,
+        false,
+        None,
+    );
+
+    mgr.send(&sid_a, |reply| SessionCommand::Eval {
+        script: "document.cookie = 'anon_tok=shop_alpha; Path=/'; true".to_string(),
+        timeout_ms: None,
+        reply,
+    })
+    .await
+    .unwrap();
+    mgr.send(&sid_b, |reply| SessionCommand::Eval {
+        script: "document.cookie = 'anon_tok=shop_beta; Path=/'; true".to_string(),
+        timeout_ms: None,
+        reply,
+    })
+    .await
+    .unwrap();
+
+    let a_cookie = mgr
+        .send(&sid_a, |reply| SessionCommand::Eval {
+            script: "document.cookie".to_string(),
+            timeout_ms: None,
+            reply,
+        })
+        .await
+        .unwrap();
+    let b_cookie = mgr
+        .send(&sid_b, |reply| SessionCommand::Eval {
+            script: "document.cookie".to_string(),
+            timeout_ms: None,
+            reply,
+        })
+        .await
+        .unwrap();
+    let a_str = a_cookie.as_str().unwrap_or("");
+    let b_str = b_cookie.as_str().unwrap_or("");
+    assert!(a_str.contains("anon_tok=shop_alpha"), "got {a_cookie}");
+    assert!(
+        !a_str.contains("shop_beta"),
+        "session B leaked into A: {a_cookie}"
+    );
+    assert!(b_str.contains("anon_tok=shop_beta"), "got {b_cookie}");
+    assert!(
+        !b_str.contains("shop_alpha"),
+        "session A leaked into B: {b_cookie}"
+    );
+
+    let shared = crate::server::shared_cookie_jar_for_tests().get_cookie_header(&parsed);
+    assert!(
+        !shared.contains("shop_alpha") && !shared.contains("shop_beta"),
+        "anonymous session cookies leaked into SHARED_COOKIE_JAR: {shared}"
+    );
+
+    let _ = mgr.close_and_wait(&sid_a).await;
+    let _ = mgr.close_and_wait(&sid_b).await;
+}
