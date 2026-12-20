@@ -3,7 +3,7 @@
         xmlns:xhtml="http://www.w3.org/1999/xhtml">
   <url>
     <loc>https://diting.aginx.net/</loc>
-    <lastmod>2026-12-17</lastmod>
+    <lastmod>2026-12-20</lastmod>
     <priority>1.0</priority>
     <xhtml:link rel="alternate" hreflang="zh-CN" href="https://diting.aginx.net/"/>
     <xhtml:link rel="alternate" hreflang="en" href="https://diting.aginx.net/en.html"/>
@@ -11,7 +11,7 @@
   </url>
   <url>
     <loc>https://diting.aginx.net/en.html</loc>
-    <lastmod>2026-12-17</lastmod>
+    <lastmod>2026-12-20</lastmod>
     <priority>1.0</priority>
     <xhtml:link rel="alternate" hreflang="zh-CN" href="https://diting.aginx.net/"/>
     <xhtml:link rel="alternate" hreflang="en" href="https://diting.aginx.net/en.html"/>
@@ -19,7 +19,7 @@
   </url>
   <url>
     <loc>https://diting.aginx.net/wpt.html</loc>
-    <lastmod>2026-12-17</lastmod>
+    <lastmod>2026-12-20</lastmod>
     <priority>0.95</priority>
   </url>
   <url>
