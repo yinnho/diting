@@ -1131,7 +1131,7 @@ webidl_cb!(pub(crate) fn cb_el_scroll_into_view(scope, args, mut rv) {
     let this = args.this();
     let arg = args.get(0);
     let global = scope.get_current_context().global(scope);
-    set_prop(scope, global, "__diting_click_target", this.into());
+    crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:clickTarget", this.into());
 
     let opts = (!arg.is_null() && arg.is_object())
         .then(|| Local::<v8::Object>::try_from(arg).ok())

@@ -153,7 +153,7 @@ webidl_cb!(fn cb_el_focus(scope, args) {
     let prev_state: (i32, bool, bool) =
         crate::dom_direct::with_dom_tree_ref(scope, |d| d.focus_state()).unwrap_or((-1, false, true));
 
-    if get_prop(scope, global, "__diting_focused").is_some_and(|v| v.strict_equals(this.into())) {
+    if crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:focused").is_some_and(|v| v.strict_equals(this.into())) {
         if let (Some(fv), Some(nid)) = (explicit_fv, crate::dom_wrapper::dom_node_nid(scope, this)) {
             let wk = if !fv { -2 } else { -1 };
             crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
@@ -163,12 +163,12 @@ webidl_cb!(fn cb_el_focus(scope, args) {
         return;
     }
     let prev_focused =
-        get_prop(scope, global, "__diting_focused").filter(|v| v.boolean_value(scope));
+        crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:focused").filter(|v| v.boolean_value(scope));
     if let Some(prev) = prev_focused {
         let _ = call_global(scope, global, "_fireBlurFamily", &[prev, this.into()]);
     }
-    set_prop(scope, global, "__diting_focused", this.into());
-    set_prop(scope, global, "__diting_click_target", this.into());
+    crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:focused", this.into());
+    crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:clickTarget", this.into());
     if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, this) {
         crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| d.set_focused(nid, true));
         // Set `:focus-visible` state BEFORE synchronously dispatching `focus` and
@@ -237,7 +237,7 @@ webidl_cb!(fn cb_el_focus(scope, args) {
 webidl_cb!(fn cb_el_blur(scope, args) {
     let this = args.this();
     let global = scope.get_current_context().global(scope);
-    if get_prop(scope, global, "__diting_focused").is_some_and(|v| v.strict_equals(this.into())) {
+    if crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:focused").is_some_and(|v| v.strict_equals(this.into())) {
         let _ = call_global(scope, global, "_fireBlurFamily", &[this.into()]);
     }
 });

@@ -1094,8 +1094,18 @@ pub fn install_bchk_apis(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
     let chrome = v8::Object::new(scope);
     let lt_fn = mk_ctor(scope, cb_chrome_load_times, "", 0, undef);
     let csi_fn = mk_ctor(scope, cb_chrome_csi, "", 0, undef);
-    let _ = call_global(scope, global, "__diting_markNative", &[lt_fn.into()]);
-    let _ = call_global(scope, global, "__diting_markNative", &[csi_fn.into()]);
+    let _ = crate::webidl::core::v8_util::priv_call(
+        scope,
+        global,
+        b"diting#g:markNative",
+        &[lt_fn.into()],
+    );
+    let _ = crate::webidl::core::v8_util::priv_call(
+        scope,
+        global,
+        b"diting#g:markNative",
+        &[csi_fn.into()],
+    );
     set_prop(scope, chrome, "loadTimes", lt_fn.into());
     set_prop(scope, chrome, "csi", csi_fn.into());
 
@@ -1143,8 +1153,18 @@ pub fn install_bchk_apis(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
     if let Some(np) = prop_obj(scope, n_ctor.into(), "prototype") {
         def_proto_acc(scope, np, "image", 45, false);
     }
-    let _ = call_global(scope, global, "__diting_markNative", &[n_ctor.into()]);
-    let _ = call_global(scope, global, "__diting_markNative", &[req_p.into()]);
+    let _ = crate::webidl::core::v8_util::priv_call(
+        scope,
+        global,
+        b"diting#g:markNative",
+        &[n_ctor.into()],
+    );
+    let _ = crate::webidl::core::v8_util::priv_call(
+        scope,
+        global,
+        b"diting#g:markNative",
+        &[req_p.into()],
+    );
     set_prop(scope, global, "Notification", n_ctor.into());
 
     // WebGLRenderingContext / WebGL2RenderingContext illegal-ctor stubs

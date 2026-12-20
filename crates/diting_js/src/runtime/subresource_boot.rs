@@ -218,7 +218,9 @@ fn check_element_csp(
     kind: &str,
     url: &str,
 ) -> bool {
-    let Some(chk) = get_fn(scope, global, "__diting_checkElementCsp") else {
+    let Some(chk) = diting_webidl::global_priv_get(scope, global, b"diting#g:checkElementCsp")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    else {
         return true;
     };
     v8::tc_scope!(let tc, scope);
@@ -482,7 +484,9 @@ fn cb_subres_done(
         }
     }
     if is_img {
-        if let Some(img_map) = get_obj(scope, global, "__diting_imgState") {
+        if let Some(img_map) = diting_webidl::global_priv_get(scope, global, b"diting#g:imgState")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
             if let Some(st) = call_method(scope, img_map, "get", &[el.into()])
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
@@ -884,7 +888,10 @@ impl JsRuntime {
                 let scheme_low = it.url.get(..6).unwrap_or(&it.url).to_ascii_lowercase();
                 if scheme_low.starts_with("data:") || scheme_low.starts_with("blob:") {
                     if is_img {
-                        if let Some(img_map) = get_obj(tc, global, "__diting_imgState") {
+                        if let Some(img_map) =
+                            diting_webidl::global_priv_get(tc, global, b"diting#g:imgState")
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        {
                             if let Some(st) = call_method(tc, img_map, "get", &[it.el.into()])
                                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                             {

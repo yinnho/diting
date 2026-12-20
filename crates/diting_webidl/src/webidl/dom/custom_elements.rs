@@ -1003,7 +1003,12 @@ pub fn install_custom_elements(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         0,
         slot,
     );
-    let _ = call_global(scope, global, "__diting_markNative", &[reg_get.into()]);
+    let _ = crate::webidl::core::v8_util::priv_call(
+        scope,
+        global,
+        b"diting#g:markNative",
+        &[reg_get.into()],
+    );
     let rk = v8_str(scope, "customElementRegistry");
     for cls in ["Document", "Element", "ShadowRoot"] {
         if let Some(proto) = prop_obj(scope, global, cls)
@@ -1031,13 +1036,23 @@ pub fn install_custom_elements(scope: &mut v8::PinScope<'_, '_>, global: Local<v
             st.set_index(scope, ST_ORIG_CREATE, orig);
             let f = mk_fn(scope, cb_doc_wrap, "createElement", 1, pack_data(slot, 0));
             set_prop(scope, doc_proto, "createElement", f.into());
-            let _ = call_global(scope, global, "__diting_markNative", &[f.into()]);
+            let _ = crate::webidl::core::v8_util::priv_call(
+                scope,
+                global,
+                b"diting#g:markNative",
+                &[f.into()],
+            );
         }
         if let Some(orig) = get_prop(scope, doc_proto, "createElementNS") {
             st.set_index(scope, ST_ORIG_NS, orig);
             let f = mk_fn(scope, cb_doc_wrap, "createElementNS", 2, pack_data(slot, 1));
             set_prop(scope, doc_proto, "createElementNS", f.into());
-            let _ = call_global(scope, global, "__diting_markNative", &[f.into()]);
+            let _ = crate::webidl::core::v8_util::priv_call(
+                scope,
+                global,
+                b"diting#g:markNative",
+                &[f.into()],
+            );
         }
     }
     if let Some(el_proto) = prop_obj(scope, global, "Element")
@@ -1048,7 +1063,12 @@ pub fn install_custom_elements(scope: &mut v8::PinScope<'_, '_>, global: Local<v
             st.set_index(scope, ST_ORIG_SHADOW, orig);
             let f = mk_fn(scope, cb_doc_wrap, "attachShadow", 1, pack_data(slot, 2));
             set_prop(scope, el_proto, "attachShadow", f.into());
-            let _ = call_global(scope, global, "__diting_markNative", &[f.into()]);
+            let _ = crate::webidl::core::v8_util::priv_call(
+                scope,
+                global,
+                b"diting#g:markNative",
+                &[f.into()],
+            );
         }
     }
 

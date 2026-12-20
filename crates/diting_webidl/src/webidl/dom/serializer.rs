@@ -13,7 +13,7 @@ use v8::{self, Local};
 
 use super::dom_shims_core::install_hidden_val;
 use super::dom_wrap_sel::{mk_ctor, mk_fn};
-use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
+use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::make_native_fn;
 use crate::webidl::window::tail_dom_canvas::alloc_patch_slot;
 
@@ -840,7 +840,12 @@ pub(crate) fn restore_xml_serializer_method(
             &[proto.into(), ks.into(), desc.into()],
         );
     }
-    let _ = call_global(scope, global, "__diting_markNative", &[ser_fn.into()]);
+    let _ = crate::webidl::core::v8_util::priv_call(
+        scope,
+        global,
+        b"diting#g:markNative",
+        &[ser_fn.into()],
+    );
 }
 
 webidl_cb!(fn cb_xml_serializer_ctor(scope, args, mut rv) {
@@ -983,7 +988,17 @@ pub fn install_serializer(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
             &[proto.into(), ks.into(), desc.into()],
         );
     }
-    let _ = call_global(scope, global, "__diting_markNative", &[ctor.into()]);
-    let _ = call_global(scope, global, "__diting_markNative", &[ser_fn.into()]);
+    let _ = crate::webidl::core::v8_util::priv_call(
+        scope,
+        global,
+        b"diting#g:markNative",
+        &[ctor.into()],
+    );
+    let _ = crate::webidl::core::v8_util::priv_call(
+        scope,
+        global,
+        b"diting#g:markNative",
+        &[ser_fn.into()],
+    );
     set_prop(scope, global, "XMLSerializer", ctor.into());
 }

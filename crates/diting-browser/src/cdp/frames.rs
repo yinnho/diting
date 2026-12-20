@@ -186,7 +186,7 @@ pub(super) async fn get_frame_tree(hub: SharedHub, session: &str) -> Result<Valu
     };
     if let Some((engine, target_id)) = probe {
         if let Ok(val) = send_command(&engine, |reply| SessionCommand::Eval {
-            script: "(function(){ return typeof globalThis.__diting_listFrames === 'function' ? globalThis.__diting_listFrames() : []; })()".to_string(),
+            script: "(function(){ var c = globalThis.__diting_cdp; return c && typeof c.listFrames === 'function' ? c.listFrames() : []; })()".to_string(),
             timeout_ms: Some(1500),
             reply,
         })
@@ -634,7 +634,7 @@ pub(super) fn wrap_eval_for_frame(
     let prelude = child_init_prelude(init_scripts);
     format!(
         "(function(){{\
-            var __f = globalThis.__diting_findIframeById && globalThis.__diting_findIframeById({fid_lit});\
+            var __c = globalThis.__diting_cdp; var __f = __c && __c.findIframeById && __c.findIframeById({fid_lit});\
             if (!__f) throw new Error('Execution context was destroyed');\
             if (!__f._iframeDoc || !__f._iframeWin) {{ try {{ void __f.contentDocument; }} catch (__e) {{}} try {{ void __f.contentWindow; }} catch (__e) {{}} }}\
             var __d = __f._iframeDoc || __f.contentDocument;\
@@ -667,7 +667,7 @@ pub(super) fn wrap_call_on_for_frame(
     let prelude = child_init_prelude(init_scripts);
     format!(
         "function(){{\
-            var __f = globalThis.__diting_findIframeById && globalThis.__diting_findIframeById({fid_lit});\
+            var __c = globalThis.__diting_cdp; var __f = __c && __c.findIframeById && __c.findIframeById({fid_lit});\
             if (!__f) throw new Error('Execution context was destroyed');\
             if (!__f._iframeDoc || !__f._iframeWin) {{ try {{ void __f.contentDocument; }} catch (__e) {{}} try {{ void __f.contentWindow; }} catch (__e) {{}} }}\
             var __d = __f._iframeDoc || __f.contentDocument;\
@@ -689,7 +689,7 @@ pub(super) fn wrap_call_on_for_frame(
     )
 }
 
-pub(super) const ISOLATED_WORLD_HELPER: &str = "var __gw = globalThis.__diting_iso_worlds || (globalThis.__diting_iso_worlds = Object.create(null));\
+pub(super) const ISOLATED_WORLD_HELPER: &str = "var __gw = globalThis.__diting_cdp.iso_worlds || (globalThis.__diting_cdp.iso_worlds = Object.create(null));\
     var __getIso = function(id, hostWin, hostDoc) {\
         if (__gw[id]) return __gw[id];\
         var hw = hostWin || globalThis;\
@@ -775,7 +775,7 @@ pub(super) fn wrap_eval_for_isolated_world(
         let fid_lit = serde_json::to_string(fid).unwrap_or_else(|_| "\"\"".into());
         return format!(
             "(function(){{\
-                var __f = globalThis.__diting_findIframeById && globalThis.__diting_findIframeById({fid_lit});\
+                var __c = globalThis.__diting_cdp; var __f = __c && __c.findIframeById && __c.findIframeById({fid_lit});\
                 if (!__f) throw new Error('Execution context was destroyed');\
                 if (!__f._iframeDoc || !__f._iframeWin) {{ try {{ void __f.contentDocument; }} catch (__e) {{}} try {{ void __f.contentWindow; }} catch (__e) {{}} }}\
                 var __d = __f._iframeDoc || __f.contentDocument;\
@@ -831,7 +831,7 @@ pub(super) fn wrap_call_on_for_isolated_world(
         let fid_lit = serde_json::to_string(fid).unwrap_or_else(|_| "\"\"".into());
         return format!(
             "function(){{\
-                var __f = globalThis.__diting_findIframeById && globalThis.__diting_findIframeById({fid_lit});\
+                var __c = globalThis.__diting_cdp; var __f = __c && __c.findIframeById && __c.findIframeById({fid_lit});\
                 if (!__f) throw new Error('Execution context was destroyed');\
                 if (!__f._iframeDoc || !__f._iframeWin) {{ try {{ void __f.contentDocument; }} catch (__e) {{}} try {{ void __f.contentWindow; }} catch (__e) {{}} }}\
                 var __d = __f._iframeDoc || __f.contentDocument;\

@@ -673,8 +673,8 @@ fn frame_id_inner(s: &mut Scope<'_, '_>, g: Obj<'_>, doc: Obj<'_>) -> Option<Str
     if get_prop(s, w, "top").is_some_and(|t| t.strict_equals(w.into())) {
         return Some(String::new());
     }
-    let list_fn = prop_fn(s, g, "__diting_listFrames")?;
-    let find_fn = prop_fn(s, g, "__diting_findIframeById")?;
+    let list_fn = crate::webidl::core::v8_util::priv_get_fn(s, g, b"diting#g:listFrames")?;
+    let find_fn = crate::webidl::core::v8_util::priv_get_fn(s, g, b"diting#g:findIframeById")?;
     let list = as_arr(list_fn.call(s, g.into(), &[])?)?;
     for i in 0..list.length() {
         let Some(fid_v) = idx_obj(s, list, i).and_then(|f| get_prop(s, f, "frameId")) else {

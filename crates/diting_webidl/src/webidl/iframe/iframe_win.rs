@@ -874,12 +874,12 @@ webidl_cb!(fn cb_iframe_blank_load(scope, global, args) -> Option<()> {
         }
     };
     if let Some(ex) = caught {
-        if get_prop(scope, global, "__diting_reportUncaughtError")
-            .map(|v| v.is_function())
-            .unwrap_or(false)
-        {
-            let _ = call_global(scope, global, "__diting_reportUncaughtError", &[ex]);
-        }
+        let _ = crate::webidl::core::v8_util::priv_call(
+            scope,
+            global,
+            b"diting#g:reportUncaughtError",
+            &[ex],
+        );
     }
 });
 

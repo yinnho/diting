@@ -361,7 +361,12 @@ pub(crate) fn upgrade_element(
         }
         let bt = v8::Boolean::new(tc, true);
         crate::webidl::html::htmlelem_core::def_own_hidden(tc, el, "_ceFailed", bt.into());
-        let _ = call_global(tc, global, "__diting_reportUncaughtError", &[ex]);
+        let _ = crate::webidl::core::v8_util::priv_call(
+            tc,
+            global,
+            b"diting#g:reportUncaughtError",
+            &[ex],
+        );
         if tc.has_caught() {
             tc.reset();
         }

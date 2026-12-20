@@ -823,18 +823,18 @@ impl JsRuntime {
         self.runtime.with_scope(|scope| {
             v8::tc_scope!(let tc, scope);
             let g = tc.get_current_context().global(tc);
-            if let Some(f) = v8::String::new(tc, "__diting_flushCspViolations")
-                .and_then(|k| g.get(tc, k.into()))
-                .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
-            {
-                if let Some(n) = nid {
-                    let nv: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(tc, n).into();
-                    let lv: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(tc, line).into();
-                    let cv: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(tc, col).into();
-                    let _ = f.call(tc, g.into(), &[nv, lv, cv]);
-                } else {
-                    let _ = f.call(tc, g.into(), &[]);
-                }
+            if let Some(n) = nid {
+                let nv: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(tc, n).into();
+                let lv: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(tc, line).into();
+                let cv: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(tc, col).into();
+                let _ = diting_webidl::global_priv_call(
+                    tc,
+                    g,
+                    b"diting#g:flushCspViolations",
+                    &[nv, lv, cv],
+                );
+            } else {
+                let _ = diting_webidl::global_priv_call(tc, g, b"diting#g:flushCspViolations", &[]);
             }
             if tc.has_caught() {
                 tc.reset();
@@ -847,12 +847,7 @@ impl JsRuntime {
         self.runtime.with_scope(|scope| {
             v8::tc_scope!(let tc, scope);
             let g = tc.get_current_context().global(tc);
-            if let Some(f) = v8::String::new(tc, "__diting_flushCspViolations")
-                .and_then(|k| g.get(tc, k.into()))
-                .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
-            {
-                let _ = f.call(tc, g.into(), &[]);
-            }
+            let _ = diting_webidl::global_priv_call(tc, g, b"diting#g:flushCspViolations", &[]);
             let nv: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(tc, nid).into();
             let _ = diting_webidl::global_priv_call(tc, g, b"diting#g:sweepParserCsp", &[nv]);
             if tc.has_caught() {
@@ -902,12 +897,7 @@ impl JsRuntime {
             }
             diting_webidl::global_priv_set(tc, g, b"diting#g:parserStylePos", pos_obj.into());
             diting_webidl::global_priv_set(tc, g, b"diting#g:parserStyledNids", styled_set.into());
-            if let Some(f) = v8::String::new(tc, "__diting_flushCspViolations")
-                .and_then(|k| g.get(tc, k.into()))
-                .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
-            {
-                let _ = f.call(tc, g.into(), &[]);
-            }
+            let _ = diting_webidl::global_priv_call(tc, g, b"diting#g:flushCspViolations", &[]);
             if tc.has_caught() {
                 tc.reset();
             }
@@ -921,12 +911,7 @@ impl JsRuntime {
             v8::tc_scope!(let tc, scope);
             let g = tc.get_current_context().global(tc);
             if flush_csp {
-                if let Some(f) = v8::String::new(tc, "__diting_flushCspViolations")
-                    .and_then(|k| g.get(tc, k.into()))
-                    .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
-                {
-                    let _ = f.call(tc, g.into(), &[]);
-                }
+                let _ = diting_webidl::global_priv_call(tc, g, b"diting#g:flushCspViolations", &[]);
             }
             if let Some(f) = v8::String::new(tc, "__fireParserScriptEvent")
                 .and_then(|k| g.get(tc, k.into()))

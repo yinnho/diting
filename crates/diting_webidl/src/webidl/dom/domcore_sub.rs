@@ -296,7 +296,7 @@ webidl_cb!(fn cb_sr_get(scope, args, mut rv) {
         }
         7 => {
             let global = scope.get_current_context().global(scope);
-            let focused = get_prop(scope, global, "__diting_focused")
+            let focused = crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:focused")
                 .filter(|v| v.boolean_value(scope))
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok());
             if let Some(mut cur) = focused {

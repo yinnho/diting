@@ -23,7 +23,9 @@ pub(super) fn mark_trusted<'s>(
     global: Local<'_, v8::Object>,
     ev: Local<'s, v8::Object>,
 ) -> Local<'s, v8::Object> {
-    if let Some(f) = get_fn(scope, global, "__diting_markTrusted") {
+    if let Some(f) = diting_webidl::global_priv_get(scope, global, b"diting#g:markTrusted")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
         v8::tc_scope!(let tc, scope);
         if let Some(res) = f
             .call(tc, global.into(), &[ev.into()])

@@ -880,7 +880,7 @@ webidl_cb!(fn cb_fetch_entry(scope, args, mut rv) -> Option<()> {
                 &[kind_v.into(), url_v.into(), emp_v.into()],
             )
             .is_some_and(|v| !v.boolean_value(scope));
-            if let Some(flush) = prop_fn(scope, global, "__diting_flushCspViolations") {
+            if let Some(flush) = crate::webidl::core::v8_util::priv_get_fn(scope, global, b"diting#g:flushCspViolations") {
                 let _ = flush.call(scope, global.into(), &[]);
             }
             if csp_denied {

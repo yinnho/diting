@@ -23,7 +23,7 @@ use crate::webidl::cssom::font_presence::{
     clean_f32_coord, clean_rect4, display_none_rust, font_box_wh, has_element_child_fast,
     inline_px_rust, is_iframe_doc_fast,
 };
-use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
+use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, v8_str};
 use crate::webidl::svg::svg_values::{svg_dacc, svg_dmth};
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -651,7 +651,7 @@ webidl_cb!(fn cb_el_gbcr(scope, args, mut rv) {
     }
     let this = args.this();
     let global = scope.get_current_context().global(scope);
-    set_prop(scope, global, "__diting_click_target", this.into());
+    crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:clickTarget", this.into());
 
     // 1. Fabricated iframe documents measure in the iframe's own viewport.
     let nid_opt = nid_i32(scope, this);

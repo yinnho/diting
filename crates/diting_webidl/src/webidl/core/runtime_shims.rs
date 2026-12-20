@@ -540,7 +540,8 @@ webidl_cb!(fn cb_raf_frame(scope, _args) -> Option<()> {
         }
     }
     pending.clear();
-    let rk = istr(scope, b"__diting_reportUncaughtError");
+    let report_fn =
+        crate::webidl::core::v8_util::priv_get_fn(scope, global, b"diting#g:reportUncaughtError");
     let raf_ts_k = istr(scope, b"diting:raf_ts");
     let raf_ts_sym = v8::Private::for_api(scope, Some(raf_ts_k));
     let _ = global.set_private(scope, raf_ts_sym, ts);
@@ -552,7 +553,7 @@ webidl_cb!(fn cb_raf_frame(scope, _args) -> Option<()> {
             let exc = tc.exception();
             tc.reset();
             if let Some(e) = exc {
-                if let Some(rf) = global.get(&tc, rk.into()).and_then(as_fn) {
+                if let Some(rf) = report_fn {
                     let _ = rf.call(&tc, global.into(), &[e]);
                 }
             }

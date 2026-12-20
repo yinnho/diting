@@ -177,7 +177,7 @@ const CDP_DRAG_HELPERS: &str = r#"
       shiftKey: (m & 8) !== 0,
       dataTransfer: dt
     });
-    return globalThis.__diting_markTrusted ? globalThis.__diting_markTrusted(ev) : ev;
+    return (globalThis.__diting_cdp && globalThis.__diting_cdp.markTrusted) ? globalThis.__diting_cdp.markTrusted(ev) : ev;
   }
 
   function getContentEditableHost(el) {
@@ -252,7 +252,7 @@ const CDP_DRAG_HELPERS: &str = r#"
     } catch (_) {
       bi = new Event('beforeinput', { bubbles: true, cancelable: true, composed: true });
     }
-    if (globalThis.__diting_markTrusted) globalThis.__diting_markTrusted(bi);
+    if (globalThis.__diting_cdp && globalThis.__diting_cdp.markTrusted) globalThis.__diting_cdp.markTrusted(bi);
     if (!host.dispatchEvent(bi)) return;
 
     var sel = typeof getSelection === 'function' ? getSelection() : null;
@@ -326,7 +326,7 @@ const CDP_DRAG_HELPERS: &str = r#"
     } catch (_) {
       inp = new Event('input', { bubbles: true, cancelable: false, composed: true });
     }
-    if (globalThis.__diting_markTrusted) globalThis.__diting_markTrusted(inp);
+    if (globalThis.__diting_cdp && globalThis.__diting_cdp.markTrusted) globalThis.__diting_cdp.markTrusted(inp);
     host.dispatchEvent(inp);
   }
 
@@ -359,7 +359,7 @@ const CDP_DRAG_HELPERS: &str = r#"
       return;
     }
 
-    var hit = globalThis.__diting_hitTarget ? globalThis.__diting_hitTarget(x, y) : null;
+    var hit = (globalThis.__diting_cdp && globalThis.__diting_cdp.hitTarget) ? globalThis.__diting_cdp.hitTarget(x, y) : null;
     var target = (hit && hit.el) || document.body || document.documentElement;
     if (!target) return;
     var ex = hit ? hit.x : x;
@@ -440,9 +440,9 @@ const CDP_DRAG_HELPERS: &str = r#"
             target.files = droppedFiles;
             var ie = new Event('input', { bubbles: true, composed: true });
             var ce = new Event('change', { bubbles: true });
-            if (globalThis.__diting_markTrusted) {
-              globalThis.__diting_markTrusted(ie);
-              globalThis.__diting_markTrusted(ce);
+            if (globalThis.__diting_cdp && globalThis.__diting_cdp.markTrusted) {
+              globalThis.__diting_cdp.markTrusted(ie);
+              globalThis.__diting_cdp.markTrusted(ce);
             }
             target.dispatchEvent(ie);
             target.dispatchEvent(ce);
@@ -458,7 +458,7 @@ const CDP_DRAG_HELPERS: &str = r#"
             try { target.setSelectionRange(pos, pos); } catch (_) {}
           }
           var tie = new Event('input', { bubbles: true, composed: true });
-          if (globalThis.__diting_markTrusted) globalThis.__diting_markTrusted(tie);
+          if (globalThis.__diting_cdp && globalThis.__diting_cdp.markTrusted) globalThis.__diting_cdp.markTrusted(tie);
           target.dispatchEvent(tie);
         } else {
           var ceHost2 = getContentEditableHost(target);

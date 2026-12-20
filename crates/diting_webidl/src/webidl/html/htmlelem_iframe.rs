@@ -343,7 +343,12 @@ pub(crate) fn load_iframe_request_impl(
             let _ = call_global(tc, global, "_runSrcdocScripts", &[el.into(), seq_v.into()]);
             if let Some(ex) = tc.exception() {
                 tc.reset();
-                let _ = call_global(tc, global, "__diting_reportUncaughtError", &[ex]);
+                let _ = crate::webidl::core::v8_util::priv_call(
+                    tc,
+                    global,
+                    b"diting#g:reportUncaughtError",
+                    &[ex],
+                );
             }
             return;
         }
@@ -494,7 +499,12 @@ pub(crate) fn load_iframe_request_impl(
                 let _ = call_global(tc, global, "_runSrcdocScripts", &[el.into(), seq_v.into()]);
                 if let Some(ex) = tc.exception() {
                     tc.reset();
-                    let _ = call_global(tc, global, "__diting_reportUncaughtError", &[ex]);
+                    let _ = crate::webidl::core::v8_util::priv_call(
+                        tc,
+                        global,
+                        b"diting#g:reportUncaughtError",
+                        &[ex],
+                    );
                 }
             }
             Err(_) => {

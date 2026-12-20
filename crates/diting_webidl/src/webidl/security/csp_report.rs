@@ -1304,18 +1304,22 @@ pub(crate) fn install_reporting_interfaces_if_missing(
 pub fn install_csp_report(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     install_reporting_interfaces(scope, global);
     install_wasm_compile_streaming(scope, global);
-    for (name, cb, len) in [
+    for (priv_key, name, cb, len) in [
         (
-            "__diting_flushCspViolations",
+            b"diting#g:flushCspViolations" as &[u8],
+            "flushCspViolations",
             cb_flush_csp_violations as RawCb,
             0,
         ),
-        ("__diting_checkElementCsp", cb_check_element_csp as RawCb, 3),
+        (
+            b"diting#g:checkElementCsp" as &[u8],
+            "checkElementCsp",
+            cb_check_element_csp as RawCb,
+            3,
+        ),
     ] {
         if let Some(f) = make_native_fn(scope, cb, name, len, None) {
-            let k = v8_str(scope, name);
-            let _ =
-                global.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
+            priv_set(scope, global, priv_key, f.into());
         }
     }
     if let Some(f) = make_native_fn(

@@ -691,10 +691,15 @@ pub fn install_error_report(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     if let Some(f) = make_native_fn(
         scope,
         cb_report_uncaught_error,
-        "__diting_reportUncaughtError",
+        "reportUncaughtError",
         2,
         None,
     ) {
-        set_prop(scope, global, "__diting_reportUncaughtError", f.into());
+        crate::webidl::core::v8_util::priv_set(
+            scope,
+            global,
+            b"diting#g:reportUncaughtError",
+            f.into(),
+        );
     }
 }

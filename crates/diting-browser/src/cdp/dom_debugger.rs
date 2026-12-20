@@ -206,8 +206,8 @@ pub(super) async fn handle_page(
   var stash = wantHandlers ? (globalThis.__diting_tmp_ev_handlers = []) : null;
   var out = [];
   function collectOnTarget(cur) {{
-    var list = (typeof globalThis.__diting_getEventListeners === 'function')
-      ? globalThis.__diting_getEventListeners(cur, pierce)
+    var list = (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.getEventListeners === 'function')
+      ? globalThis.__diting_cdp.getEventListeners(cur, pierce)
       : [];
     var isNode = !!(cur && typeof cur.nodeType === 'number');
     var bid = isNode ? dom.id(cur) : 0;

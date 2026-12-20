@@ -270,7 +270,7 @@ fn clicking_label_wrapping_range_input_terminates() {
             range.click();
             // Trusted-path arm: the CDP Input domain drives the same
             // activation sequence through this entry point.
-            globalThis.__diting_dispatchTrustedClick(
+            globalThis.__diting_cdp.dispatchTrustedClick(
                 hue, new MouseEvent('click', {bubbles: true, cancelable: true}), false);
             return [labelClicks, rangeClicks];
         "#,

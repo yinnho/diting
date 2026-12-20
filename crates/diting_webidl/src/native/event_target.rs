@@ -908,8 +908,9 @@ pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
     global.set_private(scope, hpk, hs.into());
     // internal CDP DOMDebugger.getEventListeners introspection helper
     let gl = v8::Function::new_raw(scope, get_listeners as Cb).unwrap();
-    let gk = s(scope, "__diting_getEventListeners");
-    global.define_own_property(scope, gk.into(), gl.into(), PropertyAttribute::DONT_ENUM);
+    let gk = s(scope, "diting#g:getEventListeners");
+    let gpk = v8::Private::for_api(scope, Some(gk));
+    global.set_private(scope, gpk, gl.into());
     // internal passive-listener check for wheel/touchstart/touchmove cancelable
     let hnp = v8::Function::new_raw(scope, has_non_passive_listener as Cb).unwrap();
     let hnpk = s(scope, "diting#g:hasNonPassiveListener");

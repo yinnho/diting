@@ -121,7 +121,9 @@ webidl_cb!(pub(crate) fn cb_img_fetch_start(scope, args, mut rv) -> Option<()> {
     let full_url = ctx.get_index(scope, 2)?;
     let page_origin = ctx.get_index(scope, 3)?;
     let global = scope.get_current_context().global(scope);
-    if let Some(check) = prop_fn(scope, global, "__diting_checkElementCsp") {
+    if let Some(check) =
+        crate::webidl::core::v8_util::priv_get_fn(scope, global, b"diting#g:checkElementCsp")
+    {
         let kind_v = v8_str(scope, "img");
         v8::tc_scope!(let tc, scope);
         let allowed = check
@@ -658,7 +660,7 @@ pub(crate) fn install_image_audio_and_body_win(
         if let Some(gf) = make_native_fn(scope, cb_img_state_lookup, "get", 1, None) {
             let bridge = v8::Object::new(scope);
             set_prop(scope, bridge, "get", gf.into());
-            install_hidden_val(scope, global, "__diting_imgState", bridge.into());
+            priv_set(scope, global, b"diting#g:imgState", bridge.into());
         }
         priv_set_fn(
             scope,

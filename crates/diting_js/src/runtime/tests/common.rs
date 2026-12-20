@@ -27,6 +27,55 @@ pub(super) fn expose_priv_hooks(rt: &mut JsRuntime, pairs: &[(&str, &[u8])]) {
     });
 }
 
+/// Test-only helper: bind read/write accessors on `globalThis.<js_name>` backed
+/// by `v8::Private` `priv_key`, so unit tests can spy on internal Rust-to-Rust
+/// hooks without keeping them exposed on `globalThis` in production.
+pub(super) fn expose_priv_hooks_rw(rt: &mut JsRuntime, pairs: &[(&str, &[u8])]) {
+    rt.runtime.with_scope(|scope| {
+        let g = scope.get_current_context().global(scope);
+        for &(js_name, priv_key) in pairs {
+            let Some(k) = v8::String::new(scope, js_name) else {
+                continue;
+            };
+            let Some(pk_v) =
+                v8::String::new_from_one_byte(scope, priv_key, v8::NewStringType::Normal)
+            else {
+                continue;
+            };
+            let getter = v8::Function::builder(
+                |scope: &mut v8::PinScope,
+                 args: v8::FunctionCallbackArguments,
+                 mut rv: v8::ReturnValue| {
+                    let g = scope.get_current_context().global(scope);
+                    let key = args.data().to_rust_string_lossy(scope);
+                    if let Some(v) = diting_webidl::global_priv_get(scope, g, key.as_bytes()) {
+                        rv.set(v);
+                    }
+                },
+            )
+            .data(pk_v.into())
+            .build(scope);
+            let setter = v8::Function::builder(
+                |scope: &mut v8::PinScope,
+                 args: v8::FunctionCallbackArguments,
+                 _rv: v8::ReturnValue| {
+                    let g = scope.get_current_context().global(scope);
+                    let key = args.data().to_rust_string_lossy(scope);
+                    diting_webidl::global_priv_set(scope, g, key.as_bytes(), args.get(0));
+                },
+            )
+            .data(pk_v.into())
+            .build(scope);
+            if let (Some(gf), Some(sf)) = (getter, setter) {
+                let mut desc = v8::PropertyDescriptor::new_from_get_set(gf.into(), sf.into());
+                desc.set_enumerable(false);
+                desc.set_configurable(true);
+                let _ = g.define_property(scope, k.into(), &desc);
+            }
+        }
+    });
+}
+
 pub(super) fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }

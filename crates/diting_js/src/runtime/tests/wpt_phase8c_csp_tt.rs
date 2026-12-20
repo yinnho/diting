@@ -100,6 +100,16 @@ async fn spv_event_constructor_reporting_observer_and_report_delivery() {
         "ep1=\"https://app.example/reports\"",
         "",
     );
+    super::common::expose_priv_hooks(
+        &mut rt,
+        &[
+            (
+                "__diting_flushCspViolations",
+                b"diting#g:flushCspViolations",
+            ),
+            ("__diting_checkElementCsp", b"diting#g:checkElementCsp"),
+        ],
+    );
     let out = rt
         .evaluate(
             r#"(() => {                 // 1. SecurityPolicyViolationEvent constructor & validation

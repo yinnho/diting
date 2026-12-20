@@ -277,7 +277,7 @@ webidl_cb!(pub(crate) fn cb_console_create_task(scope, args, mut rv) {
                 }
             };
             if let Some(e) = exc_opt {
-                let _ = call_global(scope, global, "__diting_reportUncaughtError", &[e]);
+                let _ = crate::webidl::core::v8_util::priv_call(scope, global, b"diting#g:reportUncaughtError", &[e]);
             }
         },
     )

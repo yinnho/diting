@@ -30,7 +30,9 @@ crate::webidl::core::v8_util::ext_refs!(=>
 );
 
 fn flush_csp_violations(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    if let Some(f) = prop_fn(scope, global, "__diting_flushCspViolations") {
+    if let Some(f) =
+        crate::webidl::core::v8_util::priv_get_fn(scope, global, b"diting#g:flushCspViolations")
+    {
         v8::tc_scope!(let tc, scope);
         let _ = f.call(tc, global.into(), &[]);
         if tc.has_caught() {

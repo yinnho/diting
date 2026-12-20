@@ -565,9 +565,9 @@ fn resolve_focus_delegate<'s>(
 }
 
 fn clear_focus_without_blur(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let prev = prop_obj(scope, global, "__diting_focused");
+    let prev = crate::webidl::core::v8_util::priv_get_obj(scope, global, b"diting#g:focused");
     let nl = v8::null(scope);
-    set_prop(scope, global, "__diting_focused", nl.into());
+    crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:focused", nl.into());
     if let Some(el) = prev {
         if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) {
             crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
@@ -578,7 +578,8 @@ fn clear_focus_without_blur(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, 
 }
 
 fn apply_focus_fixup_if_invalid(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let Some(cur) = prop_obj(scope, global, "__diting_focused") else {
+    let Some(cur) = crate::webidl::core::v8_util::priv_get_obj(scope, global, b"diting#g:focused")
+    else {
         return;
     };
     let connected = prop_bool(scope, cur, "isConnected");
@@ -622,15 +623,18 @@ fn focus_dialog_element_directly(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) {
-    if get_prop(scope, global, "__diting_focused").is_some_and(|v| v.strict_equals(el.into())) {
+    if crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:focused")
+        .is_some_and(|v| v.strict_equals(el.into()))
+    {
         return;
     }
-    let prev = get_prop(scope, global, "__diting_focused").filter(|v| v.boolean_value(scope));
+    let prev = crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:focused")
+        .filter(|v| v.boolean_value(scope));
     if let Some(p) = prev {
         let _ = call_global(scope, global, "_fireBlurFamily", &[p, el.into()]);
     }
-    set_prop(scope, global, "__diting_focused", el.into());
-    set_prop(scope, global, "__diting_click_target", el.into());
+    crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:focused", el.into());
+    crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:clickTarget", el.into());
 }
 
 fn dialog_save_prev_focus(
@@ -638,7 +642,7 @@ fn dialog_save_prev_focus(
     global: Local<'_, v8::Object>,
     dialog: Local<'_, v8::Object>,
 ) {
-    let prev = get_prop(scope, global, "__diting_focused")
+    let prev = crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:focused")
         .filter(|v| v.is_object())
         .or_else(|| {
             prop_obj(scope, dialog, "ownerDocument")
@@ -693,7 +697,7 @@ fn dialog_restore_focus(
     let prev = prop_obj(scope, dialog, "_dialogPreviouslyFocused");
     let nl = v8::null(scope);
     def_own_hidden(scope, dialog, "_dialogPreviouslyFocused", nl.into());
-    let cur = prop_obj(scope, global, "__diting_focused");
+    let cur = crate::webidl::core::v8_util::priv_get_obj(scope, global, b"diting#g:focused");
     // HTML §4.11.4: only restore focus if the currently focused area is inside
     // the dialog (or no element / body is focused).
     let cur_inside = match cur {

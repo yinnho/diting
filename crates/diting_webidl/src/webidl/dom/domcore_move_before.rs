@@ -650,7 +650,9 @@ fn schedule_move_before_focus_fixup(
             let Some(f_el) = as_obj(args.data()) else {
                 return;
             };
-            if !get_prop(sc, g, "__diting_focused").is_some_and(|v| v.strict_equals(f_el.into())) {
+            if !crate::webidl::core::v8_util::priv_get(sc, g, b"diting#g:focused")
+                .is_some_and(|v| v.strict_equals(f_el.into()))
+            {
                 return;
             }
             let mut unfocusable = !prop_bool(sc, f_el, "isConnected");
@@ -717,8 +719,9 @@ pub(crate) fn perform_atomic_move_before<'s>(
     let old_parent = prop_obj(scope, node, "parentNode");
     let saved_nonces = collect_subtree_nonces(scope, node);
     let saved_selected_opts = collect_selected_options(scope, node);
-    let moved_focused = prop_obj(scope, global, "__diting_focused")
-        .filter(|f| super::range_ops::is_shadow_including_descendant(scope, *f, node));
+    let moved_focused =
+        crate::webidl::core::v8_util::priv_get_obj(scope, global, b"diting#g:focused")
+            .filter(|f| super::range_ops::is_shadow_including_descendant(scope, *f, node));
     let nl: Local<v8::Value> = v8::null(scope).into();
     let old_prev = prop_obj(scope, node, "previousSibling")
         .map(|o| nid_val(scope, o))

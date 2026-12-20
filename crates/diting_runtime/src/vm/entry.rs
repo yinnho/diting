@@ -366,9 +366,12 @@ pub(super) fn dispatch_lifecycle_event_in(
         }
         return;
     };
-    if let Some(mk) = v8::String::new(tc, "__diting_markTrusted") {
+    if let Some(mk) =
+        v8::String::new_from_one_byte(tc, b"diting#g:markTrusted", v8::NewStringType::Internalized)
+    {
+        let pk = v8::Private::for_api(tc, Some(mk));
         if let Some(mf) = global
-            .get(tc, mk.into())
+            .get_private(tc, pk)
             .and_then(|v| v.try_cast::<v8::Function>().ok())
         {
             let _ = mf.call(tc, global.into(), &[ev.into()]);

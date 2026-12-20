@@ -44,18 +44,18 @@ pub(in crate::cdp) fn mouse_down_js(
                 globalThis.__diting_mouse_down = {{scrollbar:true,button:0}};\
                 return;\
             }}\
-            var hit = globalThis.__diting_hitTarget ? globalThis.__diting_hitTarget({x},{y}) : null;\
-            var target = (hit && hit.el) || globalThis.__diting_click_target || document.activeElement || document.body;\
+            var hit = (globalThis.__diting_cdp && globalThis.__diting_cdp.hitTarget) ? globalThis.__diting_cdp.hitTarget({x},{y}) : null;\
+            var target = (hit && hit.el) || (globalThis.__diting_cdp && globalThis.__diting_cdp.clickTarget) || document.activeElement || document.body;\
             if (!target) return;\
             var ex = hit ? hit.x : {x}, ey = hit ? hit.y : {y};\
             if (globalThis.__diting_hoverMove) globalThis.__diting_hoverMove(hit ? hit.el : null, ex, ey);\
             if (globalThis.__diting_pressActive) globalThis.__diting_pressActive(target);\
-            globalThis.__diting_click_target = target;\
+            if (globalThis.__diting_cdp) globalThis.__diting_cdp.clickTarget = target;\
             globalThis.__diting_mouse_down = {{target:target,button:{button_code},clickCount:{click_count}}};\
             globalThis.__diting_inFrameScope(globalThis.__diting_frameScopeOf(target), function(win) {{\
-                var pd = globalThis.__diting_markTrusted(new PointerEvent('pointerdown', {{bubbles:true,cancelable:true,composed:true,view:win,clientX:ex,clientY:ey,button:{button_code},buttons:{buttons},pointerId:1,pointerType:'mouse',isPrimary:true,pressure:{buttons}!==0?0.5:0,width:1,height:1}}));\
+                var pd = globalThis.__diting_cdp.markTrusted(new PointerEvent('pointerdown', {{bubbles:true,cancelable:true,composed:true,view:win,clientX:ex,clientY:ey,button:{button_code},buttons:{buttons},pointerId:1,pointerType:'mouse',isPrimary:true,pressure:{buttons}!==0?0.5:0,width:1,height:1}}));\
                 if (target.dispatchEvent(pd)) {{\
-                    var evt = globalThis.__diting_markTrusted(new MouseEvent('mousedown', {{bubbles:true,cancelable:true,view:win,clientX:ex,clientY:ey,button:{button_code},buttons:{buttons},detail:{click_count},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
+                    var evt = globalThis.__diting_cdp.markTrusted(new MouseEvent('mousedown', {{bubbles:true,cancelable:true,view:win,clientX:ex,clientY:ey,button:{button_code},buttons:{buttons},detail:{click_count},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
                     if (target.dispatchEvent(evt)) {{ globalThis.__diting_focusTextEntry(target); if ({button_code} === 0) globalThis.__diting_rangeMouseDown(target, ex, ey); }}\
                 }}\
             }});\
@@ -77,16 +77,16 @@ pub(in crate::cdp) fn mouse_move_js(x: f64, y: f64, buttons: u64, modifiers: u64
     let (x, y) = (js_coord(x), js_coord(y));
     format!(
         "(function() {{\
-            var cap = globalThis.__diting_pointerCaptureFor ? globalThis.__diting_pointerCaptureFor(1) : null;\
-            var hit = cap ? {{el:cap, x:{x}, y:{y}}} : (globalThis.__diting_hitTarget ? globalThis.__diting_hitTarget({x},{y}) : null);\
+            var cap = (globalThis.__diting_cdp && globalThis.__diting_cdp.pointerCaptureFor) ? globalThis.__diting_cdp.pointerCaptureFor(1) : null;\
+            var hit = cap ? {{el:cap, x:{x}, y:{y}}} : ((globalThis.__diting_cdp && globalThis.__diting_cdp.hitTarget) ? globalThis.__diting_cdp.hitTarget({x},{y}) : null);\
             var target = (hit && hit.el) || document.body;\
             if (!target) return;\
             var ex = hit ? hit.x : {x}, ey = hit ? hit.y : {y};\
             if (globalThis.__diting_hoverMove) globalThis.__diting_hoverMove(hit ? hit.el : null, ex, ey);\
             globalThis.__diting_inFrameScope(globalThis.__diting_frameScopeOf(target), function(win) {{\
-                var pm = globalThis.__diting_markTrusted(new PointerEvent('pointermove', {{bubbles:true,cancelable:true,composed:true,view:win,clientX:ex,clientY:ey,button:0,buttons:{buttons},pointerId:1,pointerType:'mouse',isPrimary:true,pressure:{buttons}!==0?0.5:0,width:1,height:1}}));\
+                var pm = globalThis.__diting_cdp.markTrusted(new PointerEvent('pointermove', {{bubbles:true,cancelable:true,composed:true,view:win,clientX:ex,clientY:ey,button:0,buttons:{buttons},pointerId:1,pointerType:'mouse',isPrimary:true,pressure:{buttons}!==0?0.5:0,width:1,height:1}}));\
                 target.dispatchEvent(pm);\
-                var evt = globalThis.__diting_markTrusted(new MouseEvent('mousemove', {{bubbles:true,cancelable:true,view:win,clientX:ex,clientY:ey,button:0,buttons:{buttons},detail:0,altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
+                var evt = globalThis.__diting_cdp.markTrusted(new MouseEvent('mousemove', {{bubbles:true,cancelable:true,view:win,clientX:ex,clientY:ey,button:0,buttons:{buttons},detail:0,altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
                 target.dispatchEvent(evt);\
             }});\
         }})()",
@@ -111,9 +111,9 @@ pub(in crate::cdp) fn mouse_up_js(
     let (x, y) = (js_coord(x), js_coord(y));
     format!(
         "(function() {{\
-            var cap = globalThis.__diting_pointerCaptureFor ? globalThis.__diting_pointerCaptureFor(1) : null;\
-            var hit = cap ? {{el:cap, x:{x}, y:{y}}} : (globalThis.__diting_hitTarget ? globalThis.__diting_hitTarget({x},{y}) : null);\
-            var target = (hit && hit.el) || globalThis.__diting_click_target || document.activeElement || document.body;\
+            var cap = (globalThis.__diting_cdp && globalThis.__diting_cdp.pointerCaptureFor) ? globalThis.__diting_cdp.pointerCaptureFor(1) : null;\
+            var hit = cap ? {{el:cap, x:{x}, y:{y}}} : ((globalThis.__diting_cdp && globalThis.__diting_cdp.hitTarget) ? globalThis.__diting_cdp.hitTarget({x},{y}) : null);\
+            var target = (hit && hit.el) || (globalThis.__diting_cdp && globalThis.__diting_cdp.clickTarget) || document.activeElement || document.body;\
             if (!target) return;\
             var ex = hit ? hit.x : {x}, ey = hit ? hit.y : {y};\
             var down = globalThis.__diting_mouse_down;\
@@ -122,9 +122,9 @@ pub(in crate::cdp) fn mouse_up_js(
             if (globalThis.__diting_hoverMove) globalThis.__diting_hoverMove(hit ? hit.el : null, ex, ey);\
             if (globalThis.__diting_pressActive) globalThis.__diting_pressActive(null);\
             globalThis.__diting_inFrameScope(globalThis.__diting_frameScopeOf(target), function(win) {{\
-                var pu = globalThis.__diting_markTrusted(new PointerEvent('pointerup', {{bubbles:true,cancelable:true,composed:true,view:win,clientX:ex,clientY:ey,button:{button_code},buttons:0,pointerId:1,pointerType:'mouse',isPrimary:true,pressure:0,width:1,height:1}}));\
+                var pu = globalThis.__diting_cdp.markTrusted(new PointerEvent('pointerup', {{bubbles:true,cancelable:true,composed:true,view:win,clientX:ex,clientY:ey,button:{button_code},buttons:0,pointerId:1,pointerType:'mouse',isPrimary:true,pressure:0,width:1,height:1}}));\
                 target.dispatchEvent(pu);\
-                var evt = globalThis.__diting_markTrusted(new MouseEvent('mouseup', {{bubbles:true,cancelable:true,view:win,clientX:ex,clientY:ey,button:{button_code},buttons:0,detail:{click_count},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
+                var evt = globalThis.__diting_cdp.markTrusted(new MouseEvent('mouseup', {{bubbles:true,cancelable:true,view:win,clientX:ex,clientY:ey,button:{button_code},buttons:0,detail:{click_count},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
                 target.dispatchEvent(evt);\
                 var rd = globalThis.__diting_range_down; globalThis.__diting_range_down = null;\
                 if (rd && rd.el && String(rd.el.value) !== rd.old) rd.el.dispatchEvent(new Event('change', {{bubbles:true}}));\
@@ -135,18 +135,18 @@ pub(in crate::cdp) fn mouse_up_js(
                 }}\
                 if (!clickTarget) return;\
                 if ({button_code} !== 0) {{\
-                    var aux = globalThis.__diting_markTrusted(new MouseEvent('auxclick', {{bubbles:true,cancelable:true,composed:true,view:win,clientX:ex,clientY:ey,button:{button_code},buttons:0,detail:{click_count},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
+                    var aux = globalThis.__diting_cdp.markTrusted(new MouseEvent('auxclick', {{bubbles:true,cancelable:true,composed:true,view:win,clientX:ex,clientY:ey,button:{button_code},buttons:0,detail:{click_count},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
                     clickTarget.dispatchEvent(aux);\
                     return;\
                 }}\
-                var click = globalThis.__diting_markTrusted(new MouseEvent('click', {{bubbles:true,cancelable:true,view:win,clientX:ex,clientY:ey,button:0,buttons:0,detail:{click_count},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
-                globalThis.__diting_dispatchTrustedClick(clickTarget, click, {click_count} >= 3);\
+                var click = globalThis.__diting_cdp.markTrusted(new MouseEvent('click', {{bubbles:true,cancelable:true,view:win,clientX:ex,clientY:ey,button:0,buttons:0,detail:{click_count},altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
+                globalThis.__diting_cdp.dispatchTrustedClick(clickTarget, click, {click_count} >= 3);\
                 if ({click_count} === 2) {{\
-                    var dbl = globalThis.__diting_markTrusted(new MouseEvent('dblclick', {{bubbles:true,cancelable:true,view:win,clientX:ex,clientY:ey,button:0,buttons:0,detail:2,altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
+                    var dbl = globalThis.__diting_cdp.markTrusted(new MouseEvent('dblclick', {{bubbles:true,cancelable:true,view:win,clientX:ex,clientY:ey,button:0,buttons:0,detail:2,altKey:{alt_key},ctrlKey:{ctrl_key},metaKey:{meta_key},shiftKey:{shift_key}}}));\
                     clickTarget.dispatchEvent(dbl);\
                 }}\
             }});\
-            if (cap && globalThis.__diting_pointerCaptureRelease) globalThis.__diting_pointerCaptureRelease(1);\
+            if (cap && globalThis.__diting_cdp && globalThis.__diting_cdp.pointerCaptureRelease) globalThis.__diting_cdp.pointerCaptureRelease(1);\
         }})()",
         x = x,
         y = y,
@@ -160,7 +160,6 @@ pub(in crate::cdp) fn mouse_up_js(
 }
 
 pub(in crate::cdp) const INPUT_HELPERS: &str = r#"(function() {
-globalThis.__diting_markTrusted = globalThis.__diting_markTrusted || function(ev) { return ev; };
 globalThis.__diting_setFieldValue = globalThis.__diting_setFieldValue || function(el, field, value) {
   try {
     let proto = Object.getPrototypeOf(el);
@@ -196,8 +195,8 @@ globalThis.__diting_setInputFiles = function(el, specs) {
   });
   el._files = __diting_makeFileList(files);
   // Native file selection fires trusted input/change (#60).
-  try { el.dispatchEvent(globalThis.__diting_markTrusted(new Event("input", { bubbles: true }))); } catch (_e) {}
-  try { el.dispatchEvent(globalThis.__diting_markTrusted(new Event("change", { bubbles: true }))); } catch (_e) {}
+  try { el.dispatchEvent(globalThis.__diting_cdp.markTrusted(new Event("input", { bubbles: true }))); } catch (_e) {}
+  try { el.dispatchEvent(globalThis.__diting_cdp.markTrusted(new Event("change", { bubbles: true }))); } catch (_e) {}
 };
 // Chrome's mousedown default action for text-entry controls: focus and
 // place the caret. A real click hit-tests the text and puts the caret at
@@ -247,7 +246,7 @@ globalThis.__diting_rangeMouseDown = globalThis.__diting_rangeMouseDown || funct
     v = Math.max(min, Math.min(max, v));
     const old = String(t.value ?? "");
     globalThis.__diting_setFieldValue(t, "value", String(v));
-    t.dispatchEvent(globalThis.__diting_markTrusted(new Event("input", { bubbles: true })));
+    t.dispatchEvent(globalThis.__diting_cdp.markTrusted(new Event("input", { bubbles: true })));
     globalThis.__diting_range_down = { el: t, old: old };
   } catch (_e) {}
 };
@@ -276,7 +275,7 @@ globalThis.__diting_enterDefault = globalThis.__diting_enterDefault || function(
 // at the iframe element (its spec contract). Returns {el, x, y} with the
 // coordinates translated into the deepest frame's own viewport (iframe-doc
 // gBCR is iframe-local, no stitching — obscura #976 sub-run semantics).
-globalThis.__diting_hitTarget = globalThis.__diting_hitTarget || function(x, y) {
+if (globalThis.__diting_cdp && !globalThis.__diting_cdp.hitTarget) globalThis.__diting_cdp.hitTarget = function(x, y) {
   // Non-finite coordinates (a CDP event missing x/y) are no hit: the public
   // elementFromPoint throws on them like Chrome, the input chain must not.
   if (!isFinite(x) || !isFinite(y)) return null;
@@ -413,7 +412,7 @@ function __htLocalXY(el, x, y) {
 // out/over (bubbling, cancelable) and enter/leave chains (non-bubbling;
 // leave fires innermost-first going up, enter outermost-first coming down).
 function __htFireOverOut(kind, el, rt, x, y, win) {
-  var ev = globalThis.__diting_markTrusted(kind.indexOf('pointer') === 0
+  var ev = globalThis.__diting_cdp.markTrusted(kind.indexOf('pointer') === 0
     ? new PointerEvent(kind, {bubbles:true, cancelable:true, composed:true, view:win, clientX:x, clientY:y, button:0, buttons:0, pointerId:1, pointerType:'mouse', isPrimary:true, pressure:0, width:1, height:1, relatedTarget:rt})
     : new MouseEvent(kind, {bubbles:true, cancelable:true, composed:true, view:win, clientX:x, clientY:y, button:0, buttons:0, detail:0, relatedTarget:rt}));
   el.dispatchEvent(ev);
@@ -424,7 +423,7 @@ function __htFireEnterLeave(kind, chain, rt, x, y, enter) {
     var el = order[i];
     var scope = globalThis.__diting_frameScopeOf(el);
     globalThis.__diting_inFrameScope(scope, function (win) {
-      var ev = globalThis.__diting_markTrusted(kind.indexOf('pointer') === 0
+      var ev = globalThis.__diting_cdp.markTrusted(kind.indexOf('pointer') === 0
         ? new PointerEvent(kind, {bubbles:false, cancelable:false, composed:true, view:win, clientX:x, clientY:y, button:0, buttons:0, pointerId:1, pointerType:'mouse', isPrimary:true, pressure:0, width:1, height:1, relatedTarget:rt})
         : new MouseEvent(kind, {bubbles:false, cancelable:false, composed:true, view:win, clientX:x, clientY:y, button:0, buttons:0, detail:0, relatedTarget:rt}));
       el.dispatchEvent(ev);
@@ -444,7 +443,7 @@ globalThis.__diting_hoverMove = globalThis.__diting_hoverMove || function(nextEl
   // document viewport.
   var fireable = (prev && prev.isConnected !== false) ? prev : null;
   globalThis.__diting_hoverEl = nextEl;
-  if (globalThis.__diting_setHoverTree) globalThis.__diting_setHoverTree(fireable, nextEl);
+  if (globalThis.__diting_cdp && globalThis.__diting_cdp.setHoverTree) globalThis.__diting_cdp.setHoverTree(fireable, nextEl);
   var aChain = fireable ? __htChain(fireable) : [];
   var bChain = nextEl ? __htChain(nextEl) : [];
   if (!aChain.length && !bChain.length) return;
@@ -487,7 +486,7 @@ globalThis.__diting_hoverMove = globalThis.__diting_hoverMove || function(nextEl
 globalThis.__diting_pressActive = globalThis.__diting_pressActive || function(el) {
   var prev = globalThis.__diting_activeEl;
   globalThis.__diting_activeEl = el || null;
-  if (globalThis.__diting_setActiveTree) globalThis.__diting_setActiveTree(prev, el || null);
+  if (globalThis.__diting_cdp && globalThis.__diting_cdp.setActiveTree) globalThis.__diting_cdp.setActiveTree(prev, el || null);
 };
 // Touch synthesis (CDP Input.dispatchTouchEvent, #156): Chrome drives the
 // pointer family per point (pointerType 'touch', pointerId = the point's
@@ -502,7 +501,7 @@ globalThis.__diting_pressActive = globalThis.__diting_pressActive || function(el
 // listed point's hit target — per-point targets are future polish.
 globalThis.__diting_scrollbarMouseDown = globalThis.__diting_scrollbarMouseDown || function(x, y) {
   try {
-    var hitFn = globalThis.__diting_scrollbarHit;
+    var hitFn = globalThis.__diting_cdp && globalThis.__diting_cdp.scrollbarHit;
     if (!isFinite(x) || !isFinite(y) || typeof hitFn !== "function") return false;
     var doc = document, win = globalThis, lx = x, ly = y, ivpArg = "";
     var applyHit = function(el, isRoot, winRef, h) {
@@ -580,7 +579,7 @@ globalThis.__diting_touchDispatch = globalThis.__diting_touchDispatch || functio
     if (!ids().length) S.multi = false;
   }
   var p0 = changed.length ? changed[0] : pts[0];
-  var hit = globalThis.__diting_hitTarget ? globalThis.__diting_hitTarget(p0.x, p0.y) : null;
+  var hit = (globalThis.__diting_cdp && globalThis.__diting_cdp.hitTarget) ? globalThis.__diting_cdp.hitTarget(p0.x, p0.y) : null;
   var target = (hit && hit.el) || document.body;
   if (!target) return;
   var ptrName = kind === 'touchStart' ? 'pointerdown' : kind === 'touchMove' ? 'pointermove' : kind === 'touchEnd' ? 'pointerup' : 'pointercancel';
@@ -596,12 +595,12 @@ globalThis.__diting_touchDispatch = globalThis.__diting_touchDispatch || functio
     // Pointer family first — Chrome fires pointerdown before touchstart.
     for (var n = 0; n < changed.length; n++) {
       var st = changed[n];
-      target.dispatchEvent(globalThis.__diting_markTrusted(new PointerEvent(ptrName, {bubbles:true, cancelable:true, composed:true, view:win,
+      target.dispatchEvent(globalThis.__diting_cdp.markTrusted(new PointerEvent(ptrName, {bubbles:true, cancelable:true, composed:true, view:win,
         clientX:st.x, clientY:st.y, button:0, buttons:isEnd?0:1,
         pointerId:st.p.id, pointerType:'touch', isPrimary:st.p.id === primaryId,
         pressure:isEnd?0:(st.p.f || 0.5), width:(st.p.rx || 1)*2, height:(st.p.ry || 1)*2})));
     }
-    target.dispatchEvent(globalThis.__diting_markTrusted(new TouchEvent(tName, {bubbles:true, cancelable:true, composed:true, view:win,
+    target.dispatchEvent(globalThis.__diting_cdp.markTrusted(new TouchEvent(tName, {bubbles:true, cancelable:true, composed:true, view:win,
       touches: all.map(mk), targetTouches: all.map(mk), changedTouches: changed.map(mk)})));
     if (isEnd && globalThis.__diting_pressActive) globalThis.__diting_pressActive(null);
     // Tap: one finger, never left the slop radius (kTouchSlop = 8), none
@@ -611,10 +610,10 @@ globalThis.__diting_touchDispatch = globalThis.__diting_touchDispatch || functio
       var dx = g.x - g.sx, dy = g.y - g.sy;
       if (dx*dx + dy*dy <= 64) {
         globalThis.__diting_focusTextEntry(target);
-        target.dispatchEvent(globalThis.__diting_markTrusted(new MouseEvent('mousedown', {bubbles:true, cancelable:true, view:win, clientX:g.x, clientY:g.y, button:0, buttons:1, detail:1})));
-        target.dispatchEvent(globalThis.__diting_markTrusted(new MouseEvent('mouseup', {bubbles:true, cancelable:true, view:win, clientX:g.x, clientY:g.y, button:0, buttons:0, detail:1})));
-        var click = globalThis.__diting_markTrusted(new MouseEvent('click', {bubbles:true, cancelable:true, view:win, clientX:g.x, clientY:g.y, button:0, buttons:0, detail:1}));
-        globalThis.__diting_dispatchTrustedClick(target, click, false);
+        target.dispatchEvent(globalThis.__diting_cdp.markTrusted(new MouseEvent('mousedown', {bubbles:true, cancelable:true, view:win, clientX:g.x, clientY:g.y, button:0, buttons:1, detail:1})));
+        target.dispatchEvent(globalThis.__diting_cdp.markTrusted(new MouseEvent('mouseup', {bubbles:true, cancelable:true, view:win, clientX:g.x, clientY:g.y, button:0, buttons:0, detail:1})));
+        var click = globalThis.__diting_cdp.markTrusted(new MouseEvent('click', {bubbles:true, cancelable:true, view:win, clientX:g.x, clientY:g.y, button:0, buttons:0, detail:1}));
+        globalThis.__diting_cdp.dispatchTrustedClick(target, click, false);
       }
     }
   });

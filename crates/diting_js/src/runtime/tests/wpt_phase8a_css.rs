@@ -597,6 +597,13 @@ async fn phase8a_cluster7_hit_test_selectors_and_csp_hook() {
             <div id="spec" class="other cls"></div>
         </body></html>"#,
     );
+    super::common::expose_priv_hooks_rw(
+        &mut rt,
+        &[(
+            "__diting_flushCspViolations",
+            b"diting#g:flushCspViolations",
+        )],
+    );
     let res = rt
         .call_function_on_remote(
             r#"async () => {
@@ -632,15 +639,16 @@ async fn phase8a_cluster7_hit_test_selectors_and_csp_hook() {
                 out.afterDefineColor = getComputedStyle(xw).color;
                 out.isSpecificityBg = getComputedStyle(document.getElementById('spec')).backgroundColor;
 
-                // 6. Cross-coder CSP hook: globalThis.__diting_flushCspViolations invoked after style CSP check
+                // 6. Cross-coder CSP hook: private flushCspViolations invoked after style CSP check
                 let flushed = 0;
+                const origFlush = globalThis.__diting_flushCspViolations;
                 globalThis.__diting_flushCspViolations = () => { flushed++; };
                 const st = document.createElement('style');
                 st.textContent = 'body {}';
                 document.head.appendChild(st);
                 await new Promise(r => setTimeout(r, 30));
                 out.cspFlushed = flushed > 0;
-                delete globalThis.__diting_flushCspViolations;
+                globalThis.__diting_flushCspViolations = origFlush;
                 return out;
             }"#,
             None,

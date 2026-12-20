@@ -616,7 +616,10 @@ fn set_element_attr_impl(
     if matches!(n_s, "type" | "name" | "form") {
         crate::webidl::html::forms_act::enforce_radio_group_exclusivity(scope, this);
     } else if n_s == "disabled" {
-        if let Some(foc) = get_prop(scope, global, "__diting_focused").filter(|v| v.is_object()) {
+        if let Some(foc) =
+            crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:focused")
+                .filter(|v| v.is_object())
+        {
             if call_global(scope, global, "_isFormControlDisabled", &[foc])
                 .is_some_and(|v| v.boolean_value(scope))
             {

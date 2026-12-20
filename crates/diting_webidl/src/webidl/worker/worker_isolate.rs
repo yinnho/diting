@@ -1111,11 +1111,16 @@ pub fn dress_dedicated_worker_global_scope(
     if let Some(err_fn) = make_native_fn(
         scope,
         cb_worker_report_uncaught_error,
-        "__diting_reportUncaughtError",
+        "reportUncaughtError",
         2,
         None,
     ) {
-        define_hidden_overwrite(scope, global, "__diting_reportUncaughtError", err_fn.into());
+        crate::webidl::core::v8_util::priv_set(
+            scope,
+            global,
+            b"diting#g:reportUncaughtError",
+            err_fn.into(),
+        );
     }
 }
 

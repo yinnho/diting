@@ -832,7 +832,12 @@ pub fn install_html_controls(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         if let Some(f) = make_native_fn(scope, cb_input_step, name, 0, Some(dv.into())) {
             let k = v8_str(scope, name);
             let _ = p_in.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
-            let _ = call_global(scope, global, "__diting_markNative", &[f.into()]);
+            let _ = crate::webidl::core::v8_util::priv_call(
+                scope,
+                global,
+                b"diting#g:markNative",
+                &[f.into()],
+            );
         }
     }
 
@@ -847,13 +852,23 @@ pub fn install_html_controls(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     if let Some(f) = make_native_fn(scope, cb_select_opt_acc, "add", 1, Some(s1.into())) {
         let k = v8_str(scope, "add");
         let _ = p_sel.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
-        let _ = call_global(scope, global, "__diting_markNative", &[f.into()]);
+        let _ = crate::webidl::core::v8_util::priv_call(
+            scope,
+            global,
+            b"diting#g:markNative",
+            &[f.into()],
+        );
     }
     let s19 = v8::Integer::new(scope, 19);
     if let Some(f) = make_native_fn(scope, cb_select_opt_acc, "remove", 0, Some(s19.into())) {
         let k = v8_str(scope, "remove");
         let _ = p_sel.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
-        let _ = call_global(scope, global, "__diting_markNative", &[f.into()]);
+        let _ = crate::webidl::core::v8_util::priv_call(
+            scope,
+            global,
+            b"diting#g:markNative",
+            &[f.into()],
+        );
     }
     for (name, gop, sop) in [
         ("selectedIndex", 2, Some(3)),
@@ -958,7 +973,12 @@ pub fn install_html_controls(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
                 let k = v8_str(scope, name);
                 let _ =
                     proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
-                let _ = call_global(scope, global, "__diting_markNative", &[f.into()]);
+                let _ = crate::webidl::core::v8_util::priv_call(
+                    scope,
+                    global,
+                    b"diting#g:markNative",
+                    &[f.into()],
+                );
             }
         }
     }
@@ -996,8 +1016,7 @@ pub fn install_html_controls(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     if let Some(hi) = priv_get(scope, global, b"diting#g:htmlInterface") {
         install_hidden_val(scope, global, "_htmlInterface", hi);
     }
-    if let Some(mf) = make_native_fn(scope, cb_mark_user_edit, "_markUserEdit", 2, None) {
-        install_hidden_val(scope, global, "__diting_markUserEdit", mf.into());
-        super::htmlelem_core::push_hide_list(scope, global, "__diting_markUserEdit");
+    if let Some(mf) = make_native_fn(scope, cb_mark_user_edit, "markUserEdit", 2, None) {
+        crate::webidl::core::v8_util::cdp_ns_set(scope, global, "markUserEdit", mf.into());
     }
 }

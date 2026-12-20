@@ -368,10 +368,12 @@ fn fire_observer(
             .is_none()
         {
             if let Some(exc) = tc.exception() {
-                let rk = istr(tc, b"__diting_reportUncaughtError");
-                if let Some(rep) = global.get(tc, rk.into()).and_then(as_fn) {
-                    let _ = rep.call(tc, global.into(), &[exc]);
-                }
+                let _ = crate::webidl::core::v8_util::priv_call(
+                    tc,
+                    global,
+                    b"diting#g:reportUncaughtError",
+                    &[exc],
+                );
             }
         }
     }

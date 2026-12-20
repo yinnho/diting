@@ -632,5 +632,10 @@ pub fn install_sharedworker(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     let s_err = v8_str(scope, "onerror");
     acc_arr.set_index(scope, 0, s_err.into());
     let _ = call_global(scope, global, "__acc", &[ctor.into(), acc_arr.into()]);
-    let _ = call_global(scope, global, "__diting_markNative", &[ctor.into()]);
+    let _ = crate::webidl::core::v8_util::priv_call(
+        scope,
+        global,
+        b"diting#g:markNative",
+        &[ctor.into()],
+    );
 }

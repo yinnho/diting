@@ -17,7 +17,7 @@ use v8::{
     PropertyFilter,
 };
 
-use super::v8_util::{priv_get, priv_set, webidl_cb};
+use super::v8_util::{cdp_ns_set, priv_get, priv_set, webidl_cb};
 use crate::webidl::dom::dom_shims_core::install_hidden_val;
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot};
@@ -638,7 +638,7 @@ pub fn install_bootstrap(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
         let _ = fn_proto.define_property(scope, tsk, &tsd);
     }
 
-    // _markNative / __diting_markNative & _markNativeProto
+    // _markNative / __diting_cdp.markNative & _markNativeProto
     if let Some(mn) = v8::Function::builder_raw(cb_mark_native)
         .length(2)
         .constructor_behavior(v8::ConstructorBehavior::Throw)
@@ -646,7 +646,8 @@ pub fn install_bootstrap(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
     {
         let nm = v8_str(scope, "_markNative");
         mn.set_name(nm);
-        install_hidden_val(scope, global, "__diting_markNative", mn.into());
+        priv_set(scope, global, b"diting#g:markNative", mn.into());
+        cdp_ns_set(scope, global, "markNative", mn.into());
     }
     if let Some(mnp) = make_native_fn(
         scope,
@@ -660,24 +661,15 @@ pub fn install_bootstrap(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
 
     // _OPS + typed CDP/input layout helpers (replacing legacy `_domRaw`/`_dom`)
     install_hidden_val(scope, global, "_OPS", ops);
-    def_hidden_fn(scope, global, "__diting_scrollbarHit", 4, cb_scrollbar_hit);
-    if let Some(ig) = make_native_fn(
-        scope,
-        cb_iframe_host_geom,
-        "__diting_iframeHostGeom",
-        2,
-        None,
-    ) {
-        install_hidden_val(scope, global, "__diting_iframeHostGeom", ig.into());
+    if let Some(sh) = make_native_fn(scope, cb_scrollbar_hit, "scrollbarHit", 4, None) {
+        priv_set(scope, global, b"diting#g:scrollbarHit", sh.into());
+        cdp_ns_set(scope, global, "scrollbarHit", sh.into());
     }
-    if let Some(sc) = make_native_fn(
-        scope,
-        cb_is_scroll_container,
-        "__diting_isScrollContainer",
-        2,
-        None,
-    ) {
-        install_hidden_val(scope, global, "__diting_isScrollContainer", sc.into());
+    if let Some(ig) = make_native_fn(scope, cb_iframe_host_geom, "iframeHostGeom", 2, None) {
+        cdp_ns_set(scope, global, "iframeHostGeom", ig.into());
+    }
+    if let Some(sc) = make_native_fn(scope, cb_is_scroll_container, "isScrollContainer", 2, None) {
+        cdp_ns_set(scope, global, "isScrollContainer", sc.into());
     }
 
     // __def, __hideOwn, __accPrivs, __acc, __accRo, _domDeferred, __ditingReorderProto

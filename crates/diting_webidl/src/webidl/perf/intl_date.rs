@@ -22,7 +22,7 @@ use crate::webidl::core::v8_util::{
     webidl_cb,
 };
 use crate::webidl::dom::dom_shims_core::install_hidden_val as def_hidden_prop;
-use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
+use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
 use v8::Local;
 
 use crate::webidl::core::v8_util::mk_i32_fn as mk_fn;
@@ -1042,10 +1042,10 @@ fn wrap_method<'s>(
     set_prop(scope, handler, "apply", apply_fn.into());
     let wrapped = v8::Proxy::new(scope, orig.into(), handler)?;
     set_prop(scope, proto, name, wrapped.into());
-    let _ = call_global(
+    let _ = crate::webidl::core::v8_util::priv_call(
         scope,
         global,
-        "__diting_markNative",
+        b"diting#g:markNative",
         &[wrapped.into(), orig.into()],
     );
     Some(orig.into())
@@ -1098,10 +1098,10 @@ pub fn install_intl_date_persona(scope: &mut v8::PinScope<'_, '_>, global: Local
         if let Some(wrapped) = v8::Proxy::new(scope, orig_dtf.into(), h) {
             set_prop(scope, intl, "DateTimeFormat", wrapped.into());
             set_proto_ctor(scope, orig_dtf.into(), wrapped.into());
-            let _ = call_global(
+            let _ = crate::webidl::core::v8_util::priv_call(
                 scope,
                 global,
-                "__diting_markNative",
+                b"diting#g:markNative",
                 &[wrapped.into(), orig_dtf.into()],
             );
         }
@@ -1133,10 +1133,10 @@ pub fn install_intl_date_persona(scope: &mut v8::PinScope<'_, '_>, global: Local
         if let Some(wrapped) = v8::Proxy::new(scope, orig_date.into(), h) {
             set_prop(scope, global, "Date", wrapped.into());
             set_proto_ctor(scope, orig_date.into(), wrapped.into());
-            let _ = call_global(
+            let _ = crate::webidl::core::v8_util::priv_call(
                 scope,
                 global,
-                "__diting_markNative",
+                b"diting#g:markNative",
                 &[wrapped.into(), orig_date.into()],
             );
         }
@@ -1160,10 +1160,10 @@ pub fn install_intl_date_persona(scope: &mut v8::PinScope<'_, '_>, global: Local
                 if let Some(proto) = prop_obj(scope, orig.into(), "prototype") {
                     let _ = wrap_method(scope, global, proto, "resolvedOptions", slot, 32);
                 }
-                let _ = call_global(
+                let _ = crate::webidl::core::v8_util::priv_call(
                     scope,
                     global,
-                    "__diting_markNative",
+                    b"diting#g:markNative",
                     &[wrapped.into(), orig.into()],
                 );
             }

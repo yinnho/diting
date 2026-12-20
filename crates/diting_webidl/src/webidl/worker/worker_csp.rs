@@ -272,13 +272,13 @@ pub(crate) fn report_doc_csp_report_only(
     _target_url: &str,
 ) {
     if let Some(flush_fn) =
-        get_prop(scope, global, "__diting_flushCspViolations").filter(|v| v.is_function())
+        crate::webidl::core::v8_util::priv_get_fn(scope, global, b"diting#g:flushCspViolations")
     {
         let _ = crate::webidl::fetch::blob_form::call_global(
             scope,
             global,
             "queueMicrotask",
-            &[flush_fn],
+            &[flush_fn.into()],
         );
     }
 }

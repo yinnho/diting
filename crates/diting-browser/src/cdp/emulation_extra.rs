@@ -199,7 +199,7 @@ pub(super) async fn handle_page(
                 page_of(&guard, session)?.engine_session.clone()
             };
             let js = format!(
-                "globalThis.__diting_setIdleOverride && globalThis.__diting_setIdleOverride({active}, {unlocked});"
+                "globalThis.__diting_cdp && globalThis.__diting_cdp.setIdleOverride && globalThis.__diting_cdp.setIdleOverride({active}, {unlocked});"
             );
             let _ = eval_silent(&engine, &js).await;
             Ok(ack(id, session))
@@ -211,7 +211,7 @@ pub(super) async fn handle_page(
             };
             let _ = eval_silent(
                 &engine,
-                "globalThis.__diting_clearIdleOverride && globalThis.__diting_clearIdleOverride();",
+                "globalThis.__diting_cdp && globalThis.__diting_cdp.clearIdleOverride && globalThis.__diting_cdp.clearIdleOverride();",
             )
             .await;
             Ok(ack(id, session))

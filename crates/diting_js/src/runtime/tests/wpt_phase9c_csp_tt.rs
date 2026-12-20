@@ -852,6 +852,10 @@ fn phase10c_tt_sinks_attr_value_doc_write_meta_csp_and_window_brand() {
         "",
         "",
     );
+    super::common::expose_priv_hooks(
+        &mut rt,
+        &[("__diting_checkElementCsp", b"diting#g:checkElementCsp")],
+    );
     let out = rt
         .evaluate(
             r#"(() => {

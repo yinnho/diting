@@ -642,8 +642,10 @@ pub fn install_iframe_registry(scope: &mut v8::PinScope<'_, '_>, global: Local<'
     let f_srcdoc = mk_fn(scope, cb_run_srcdoc_cb, "_runSrcdocScripts", 2, slot_v);
 
     priv_set(scope, global, b"diting#g:frameEvent", f_ev.into());
-    install_hidden_val(scope, global, "__diting_findIframeById", f_find.into());
-    install_hidden_val(scope, global, "__diting_listFrames", f_list.into());
+    priv_set(scope, global, b"diting#g:findIframeById", f_find.into());
+    crate::webidl::core::v8_util::cdp_ns_set(scope, global, "findIframeById", f_find.into());
+    priv_set(scope, global, b"diting#g:listFrames", f_list.into());
+    crate::webidl::core::v8_util::cdp_ns_set(scope, global, "listFrames", f_list.into());
     priv_set(
         scope,
         global,

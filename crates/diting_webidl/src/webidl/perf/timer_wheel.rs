@@ -489,7 +489,12 @@ pub(crate) fn timer_wake(
                 if let Some(err) = caught {
                     let t = sc_f64(scope, sc, "wheelThrows") + 1.0;
                     sc_set_f64(scope, sc, "wheelThrows", t);
-                    let _ = call_global(scope, global, "__diting_reportUncaughtError", &[err]);
+                    let _ = crate::webidl::core::v8_util::priv_call(
+                        scope,
+                        global,
+                        b"diting#g:reportUncaughtError",
+                        &[err],
+                    );
                 }
             }
         }
@@ -539,7 +544,12 @@ pub(crate) fn timer_wake(
         if let Some(err) = caught {
             let t = sc_f64(scope, sc, "wheelThrows") + 1.0;
             sc_set_f64(scope, sc, "wheelThrows", t);
-            let _ = call_global(scope, global, "__diting_reportUncaughtError", &[err]);
+            let _ = crate::webidl::core::v8_util::priv_call(
+                scope,
+                global,
+                b"diting#g:reportUncaughtError",
+                &[err],
+            );
         }
     }
     timer_arm_next(scope, global, slot_v, st);
@@ -1027,9 +1037,9 @@ webidl_cb!(pub(crate) fn cb_tb_drain_step(scope, global, args) -> Option<()> {
             let loc = prop_obj(scope, global, "location")
                 .and_then(|l| get_prop(scope, l, "href"))
                 .unwrap_or_else(|| v8_str(scope, "").into());
-            let _ = call_global(scope, global, "__diting_reportUncaughtError", &[err, loc]);
+            let _ = crate::webidl::core::v8_util::priv_call(scope, global, b"diting#g:reportUncaughtError", &[err, loc]);
         } else {
-            let _ = call_global(scope, global, "__diting_reportUncaughtError", &[err]);
+            let _ = crate::webidl::core::v8_util::priv_call(scope, global, b"diting#g:reportUncaughtError", &[err]);
         }
     }
     let d_out = sc_idx_i32(scope, sc, SC_MT_DEPTH) - 1;

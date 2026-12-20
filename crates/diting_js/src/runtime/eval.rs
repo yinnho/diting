@@ -697,9 +697,9 @@ impl super::JsRuntime {
                         .and_then(|k| o.get(tc, k.into()))
                         .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
                 });
-                let flush_fn = v8::String::new(tc, "__diting_flushCspViolations")
-                    .and_then(|k| g.get(tc, k.into()))
-                    .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok());
+                let flush_fn =
+                    diting_webidl::global_priv_get(tc, g, b"diting#g:flushCspViolations")
+                        .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok());
                 let Some(k_mh) = v8::String::new(tc, "_ditingMarkupHandlerChecked") else {
                     return;
                 };

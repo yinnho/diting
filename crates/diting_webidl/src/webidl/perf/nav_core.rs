@@ -393,7 +393,12 @@ pub(crate) fn dispatch_history_navigate_event(
     let Some(ev) = ne_ctor.new_instance(scope, &[ev_name.into(), init.into()]) else {
         return true;
     };
-    let _ = call_global(scope, global, "__diting_markTrusted", &[ev.into()]);
+    let _ = crate::webidl::core::v8_util::priv_call(
+        scope,
+        global,
+        b"diting#g:markTrusted",
+        &[ev.into()],
+    );
     nav_dispatch_trusted(scope, global, nav, ev.into())
 }
 
@@ -466,7 +471,12 @@ fn nav_fire(
             }
         }
     }
-    let _ = call_global(scope, global, "__diting_markTrusted", &[ev.into()]);
+    let _ = crate::webidl::core::v8_util::priv_call(
+        scope,
+        global,
+        b"diting#g:markTrusted",
+        &[ev.into()],
+    );
     let _ = nav_dispatch_trusted(scope, global, nav, ev.into());
 }
 
@@ -955,7 +965,12 @@ where
     def_ro(scope, ev, "intercept", ic_fn.into(), false, false);
     def_ro(scope, ev, "scroll", noop.into(), false, false);
 
-    let _ = call_global(scope, global, "__diting_markTrusted", &[ev.into()]);
+    let _ = crate::webidl::core::v8_util::priv_call(
+        scope,
+        global,
+        b"diting#g:markTrusted",
+        &[ev.into()],
+    );
     let not_prev = nav_dispatch_trusted(scope, global, nav, ev.into());
     let prevented = !not_prev;
     let intercepted = idx_bool(scope, intercepted_flag, 0);

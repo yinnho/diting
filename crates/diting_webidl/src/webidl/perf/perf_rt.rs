@@ -1117,21 +1117,25 @@ pub(crate) fn build_rust_resource_rec<'s>(
     rec
 }
 
-/// Install `globalThis.__diting_recordFetchTimingEx` and upgrade
+/// Install private `diting#g:recordFetchTimingEx` and upgrade
 /// `globalThis.__recordFetchTiming` to delegate directly to it.
 pub(crate) fn install_perf_rt(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let Some(f_ex) = make_native_fn(
         scope,
         cb_record_fetch_timing_ex,
-        "__diting_recordFetchTimingEx",
+        "recordFetchTimingEx",
         5,
         None,
     ) else {
         return;
     };
-    install_hidden_val(scope, global, "__diting_recordFetchTimingEx", f_ex.into());
-    // Install `__recordFetchTiming` only if `fetch_helpers_d1j` did not already
-    // install its delegating trampoline to `globalThis.__diting_recordFetchTimingEx`.
+    crate::webidl::core::v8_util::priv_set(
+        scope,
+        global,
+        b"diting#g:recordFetchTimingEx",
+        f_ex.into(),
+    );
+    // Install `__recordFetchTiming` directly onto the native timing recorder.
     install_hidden_val(scope, global, "__recordFetchTiming", f_ex.into());
     crate::webidl::dom::domcore_move_before::install_domcore_overrides(scope, global);
     crate::webidl::streams::ws_stream::install_ws_stream(scope, global);

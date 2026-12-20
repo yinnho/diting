@@ -680,7 +680,7 @@ webidl_cb!(pub(super) fn cb_fetch_post_resp(scope, global, args, mut rv) {
                 .iter()
                 .filter(|h| !h.is_empty())
                 .all(|hop| op_check_el(scope, ops, redir_kind, hop, &extra_s));
-            if let Some(fl) = prop_fn(scope, global, "__diting_flushCspViolations") {
+            if let Some(fl) = crate::webidl::core::v8_util::priv_get_fn(scope, global, b"diting#g:flushCspViolations") {
                 let _ = fl.call(scope, global.into(), &[]);
             }
             if !ok_redir {
@@ -1050,7 +1050,7 @@ webidl_cb!(pub(in super::super) fn cb_op_fetch_url_sync_wrap(scope, global, args
                     &fin,
                     &format!("__orig_url__{url_str}"),
                 );
-                if let Some(fl) = prop_fn(tc, global, "__diting_flushCspViolations") {
+                if let Some(fl) = crate::webidl::core::v8_util::priv_get_fn(tc, global, b"diting#g:flushCspViolations") {
                     let _ = fl.call(tc, global.into(), &[]);
                 }
                 if !ok {
@@ -1171,22 +1171,25 @@ fn handle_prefetch_link_el(
         .and_then(|v| v.number_value(scope))
         .unwrap_or(1.0)
         .max(1.0);
-    let allowed =
-        if has_doc_csp_local(scope, ops) && prop_fn(scope, ops, "op_csp_check_element").is_some() {
-            v8::tc_scope!(let tc, scope);
-            let r = op_check_el(tc, ops, "prefetch", &abs_url, "");
-            if let Some(fl) = prop_fn(tc, global, "__diting_flushCspViolations") {
-                let _ = fl.call(tc, global.into(), &[el.into()]);
-            }
-            if tc.has_caught() {
-                tc.reset();
-                true
-            } else {
-                r
-            }
-        } else {
+    let allowed = if has_doc_csp_local(scope, ops)
+        && prop_fn(scope, ops, "op_csp_check_element").is_some()
+    {
+        v8::tc_scope!(let tc, scope);
+        let r = op_check_el(tc, ops, "prefetch", &abs_url, "");
+        if let Some(fl) =
+            crate::webidl::core::v8_util::priv_get_fn(tc, global, b"diting#g:flushCspViolations")
+        {
+            let _ = fl.call(tc, global.into(), &[el.into()]);
+        }
+        if tc.has_caught() {
+            tc.reset();
             true
-        };
+        } else {
+            r
+        }
+    } else {
+        true
+    };
     let abs_v8 = v8_str(scope, &abs_url);
     let cfg = v8::Array::new(scope, 3);
     cfg.set_index(scope, 0, el.into());

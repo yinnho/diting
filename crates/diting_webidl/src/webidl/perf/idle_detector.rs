@@ -467,15 +467,10 @@ pub fn install_idle_detector(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         }
     }
 
-    for (is_clear, name, arity) in [
-        (0, "__diting_setIdleOverride", 2),
-        (1, "__diting_clearIdleOverride", 0),
-    ] {
+    for (is_clear, name, arity) in [(0, "setIdleOverride", 2), (1, "clearIdleOverride", 0)] {
         let iv: Local<v8::Value> = v8::Integer::new(scope, is_clear).into();
         if let Some(f) = make_native_fn(scope, cb_idle_override_op, name, arity, Some(iv)) {
-            let k = v8::String::new(scope, name).unwrap();
-            let _ =
-                global.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
+            crate::webidl::core::v8_util::cdp_ns_set(scope, global, name, f.into());
         }
     }
 }

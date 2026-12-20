@@ -6,7 +6,7 @@ use v8::{self, Local};
 
 use crate::webidl::core::convert::{throw_dom_exception, throw_type_error};
 use crate::webidl::dom::dom_wrap_sel::{def_acc_data, mk_fn};
-use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
+use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
 use crate::webidl::perf::nav_core::{nav_meta_for, PRIV_NAV_WRAPPER};
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -162,7 +162,12 @@ fn fnav_fire_currententrychange(
         let ks = v8_str(scope, k);
         let _ = ev.define_own_property(scope, ks.into(), v, v8::PropertyAttribute::READ_ONLY);
     }
-    let _ = call_global(scope, global, "__diting_markTrusted", &[ev.into()]);
+    let _ = crate::webidl::core::v8_util::priv_call(
+        scope,
+        global,
+        b"diting#g:markTrusted",
+        &[ev.into()],
+    );
     let orig_disp = prop_obj(scope, global, "EventTarget")
         .and_then(|c| get_prop(scope, c, "prototype"))
         .and_then(as_obj)

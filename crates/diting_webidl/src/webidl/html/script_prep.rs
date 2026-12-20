@@ -147,9 +147,19 @@ fn global_eval_code(
     pop_script_ctx(scope, ops);
     if let Some(e) = caught {
         if let Some(u) = url {
-            let _ = call_global(scope, global, "__diting_reportUncaughtError", &[e, u]);
+            let _ = crate::webidl::core::v8_util::priv_call(
+                scope,
+                global,
+                b"diting#g:reportUncaughtError",
+                &[e, u],
+            );
         } else {
-            let _ = call_global(scope, global, "__diting_reportUncaughtError", &[e]);
+            let _ = crate::webidl::core::v8_util::priv_call(
+                scope,
+                global,
+                b"diting#g:reportUncaughtError",
+                &[e],
+            );
         }
     }
     let _ = call_method(scope, ops, "op_current_script_swap", &[prev]);
@@ -165,7 +175,12 @@ fn dispatch_simple_event(
     if let Some(ec) = prop_fn(tc, global, "Event") {
         let ty = v8_str(tc, ev_type);
         if let Some(ev) = ec.new_instance(tc, &[ty.into()]) {
-            let _ = call_global(tc, global, "__diting_markTrusted", &[ev.into()]);
+            let _ = crate::webidl::core::v8_util::priv_call(
+                tc,
+                global,
+                b"diting#g:markTrusted",
+                &[ev.into()],
+            );
             let _ = call_method(tc, target, "dispatchEvent", &[ev.into()]);
         }
     }
@@ -870,7 +885,7 @@ webidl_cb!(fn cb_sp_async_step(scope, args) -> Option<()> {
                 let err = args.get(0);
                 if !crate::webidl::iframe::iframe_scripts::is_dynamic_module_fetch_error(scope, err) {
                     let _ =
-                        call_global(scope, global, "__diting_reportUncaughtError", &[err, url_v]);
+                        crate::webidl::core::v8_util::priv_call(scope, global, b"diting#g:reportUncaughtError", &[err, url_v]);
                     if !crate::webidl::iframe::iframe_scripts::is_script_moved_from_prep_doc(
                         scope, global, script, None,
                     ) {
@@ -896,7 +911,7 @@ webidl_cb!(fn cb_sp_async_step(scope, args) -> Option<()> {
                     return None;
                 }
             }
-            let _ = call_global(scope, global, "__diting_reportUncaughtError", &[err]);
+            let _ = crate::webidl::core::v8_util::priv_call(scope, global, b"diting#g:reportUncaughtError", &[err]);
         }
         _ => {}
     }

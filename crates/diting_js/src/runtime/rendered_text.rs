@@ -379,10 +379,13 @@ impl JsRuntime {
             else {
                 return;
             };
-            if let Some(report) = get_fn(tc, global, "__diting_reportUncaughtError") {
-                let fv = s_val(tc, filename);
-                let _ = report.call(tc, global.into(), &[e, fv.into()]);
-            }
+            let fv = s_val(tc, filename);
+            let _ = diting_webidl::global_priv_call(
+                tc,
+                global,
+                b"diting#g:reportUncaughtError",
+                &[e, fv.into()],
+            );
             if tc.has_caught() {
                 tc.reset();
             }
@@ -396,7 +399,10 @@ impl JsRuntime {
         self.runtime.with_scope(|scope| {
             v8::tc_scope!(let tc, scope);
             let global = tc.get_current_context().global(tc);
-            if let Some(report) = get_fn(tc, global, "__diting_reportUncaughtError") {
+            if let Some(report) =
+                diting_webidl::global_priv_get(tc, global, b"diting#g:reportUncaughtError")
+                    .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+            {
                 let mv = s_val(tc, message);
                 let err = v8::Exception::syntax_error(tc, mv);
                 let fv = s_val(tc, filename);

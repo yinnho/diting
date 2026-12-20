@@ -21,7 +21,8 @@ if (globalThis.__diting_cdpInputV2) return;
 globalThis.__diting_cdpInputV2 = true;
 
 function __mapIntoIframe(ifr, parentDoc, vx, vy) {
-  if (ifr && typeof __diting_iframeHostGeom === 'function') {
+  var __ihg = globalThis.__diting_cdp && globalThis.__diting_cdp.iframeHostGeom;
+  if (ifr && typeof __ihg === 'function') {
     var parentArg = '';
     var sx = 0, sy = 0;
     if (parentDoc && parentDoc._iframeEl && typeof _ditingIframeViewport === 'function') {
@@ -34,7 +35,7 @@ function __mapIntoIframe(ifr, parentDoc, vx, vy) {
       sy = window.scrollY || 0;
     }
     try {
-      var g = __diting_iframeHostGeom(ifr, parentArg);
+      var g = __ihg(ifr, parentArg);
       if (g && g.length >= 15) {
         var bx = g[0], by = g[1], cw = g[2], ch = g[3];
         var a = g[4], b = g[5], c = g[6], d = g[7], ex = g[8], ey = g[9];
@@ -98,7 +99,7 @@ function __mapToElFrame(el, rx, ry) {
 
 globalThis.__diting_mapToElFrame = __mapToElFrame;
 
-globalThis.__diting_hitTarget = function(x, y) {
+if (globalThis.__diting_cdp) globalThis.__diting_cdp.hitTarget = function(x, y) {
   if (!isFinite(x) || !isFinite(y)) return null;
   globalThis.__diting_lastRootXY = [x, y];
   var doc = document, cx = x, cy = y, el = null;
@@ -146,7 +147,7 @@ globalThis.__diting_focusTextEntry = function(target) {
     fEl = fEl.parentNode;
   }
   if (!fEl || fEl._isIframeDocRoot) fEl = null;
-  globalThis.__diting_focused = frames[0];
+  if (globalThis.__diting_cdp) globalThis.__diting_cdp.focused = frames[0];
   for (var i = 0; i < frames.length; i++) {
     var doc = frames[i]._iframeDoc;
     if (doc) {
@@ -156,10 +157,10 @@ globalThis.__diting_focusTextEntry = function(target) {
   }
   if (fEl) {
     globalThis.__diting_inFrameScope(globalThis.__diting_frameScopeOf(fEl), function(win) {
-      try { fEl.dispatchEvent(globalThis.__diting_markTrusted(new FocusEvent('focus', { bubbles: false, view: win }))); } catch (_) {
+      try { fEl.dispatchEvent(globalThis.__diting_cdp.markTrusted(new FocusEvent('focus', { bubbles: false, view: win }))); } catch (_) {
         try { fEl.dispatchEvent(new Event('focus', { bubbles: false })); } catch (_e) {}
       }
-      try { fEl.dispatchEvent(globalThis.__diting_markTrusted(new FocusEvent('focusin', { bubbles: true, view: win }))); } catch (_) {}
+      try { fEl.dispatchEvent(globalThis.__diting_cdp.markTrusted(new FocusEvent('focusin', { bubbles: true, view: win }))); } catch (_) {}
     });
     if (fEl.localName === 'input' || fEl.localName === 'textarea') {
       var v = fEl.value;
@@ -173,13 +174,14 @@ globalThis.__diting_focusTextEntry = function(target) {
 function __isScrollableEl(cur, inIframe) {
   if (!cur || cur.nodeType !== 1) return false;
   if (cur.localName === 'html' || cur.localName === 'body') return false;
-  if (typeof __diting_isScrollContainer === 'function') {
+  var __isc = globalThis.__diting_cdp && globalThis.__diting_cdp.isScrollContainer;
+  if (typeof __isc === 'function') {
     var a2 = '';
     if (inIframe && typeof _ditingIframeViewport === 'function') {
       var ivp = _ditingIframeViewport(cur);
       if (ivp && ivp.arg) a2 = ivp.arg;
     }
-    if (__diting_isScrollContainer(cur, a2)) return true;
+    if (__isc(cur, a2)) return true;
   }
   var ov = (cur.style && (cur.style.overflow || cur.style.overflowY || cur.style.overflowX)) || '';
   if (ov === 'auto' || ov === 'scroll') return true;
@@ -191,7 +193,7 @@ function __isScrollableEl(cur, inIframe) {
 }
 
 globalThis.__diting_cdpWheel = function(x, y, dx, dy) {
-  var hit = globalThis.__diting_hitTarget ? globalThis.__diting_hitTarget(x, y) : null;
+  var hit = globalThis.__diting_cdp.hitTarget ? globalThis.__diting_cdp.hitTarget(x, y) : null;
   var target = (hit && hit.el) || document.body || document.documentElement;
   if (!target) return;
   var ex = hit ? hit.x : x, ey = hit ? hit.y : y;
@@ -215,7 +217,7 @@ globalThis.__diting_cdpWheel = function(x, y, dx, dy) {
   var prevWX = window.scrollX || 0, prevWY = window.scrollY || 0;
   var prevented = false;
   globalThis.__diting_inFrameScope(scope, function(win) {
-    var ev = globalThis.__diting_markTrusted(new WheelEvent('wheel', {
+    var ev = globalThis.__diting_cdp.markTrusted(new WheelEvent('wheel', {
       bubbles: true, cancelable: true, view: win,
       clientX: ex, clientY: ey, deltaX: dx, deltaY: dy
     }));
@@ -249,7 +251,7 @@ globalThis.__diting_cdpWheel = function(x, y, dx, dy) {
 };
 
 globalThis.__diting_cdpDrag = function(domType, x, y, items) {
-  var hit = globalThis.__diting_hitTarget ? globalThis.__diting_hitTarget(x, y) : null;
+  var hit = globalThis.__diting_cdp.hitTarget ? globalThis.__diting_cdp.hitTarget(x, y) : null;
   var target = (hit && hit.el) || document.body || document.documentElement;
   if (!target) return;
   var ex = hit ? hit.x : x, ey = hit ? hit.y : y;
@@ -285,7 +287,7 @@ globalThis.__diting_cdpDrag = function(domType, x, y, items) {
       } catch (_e) {}
     }
     try { Object.defineProperty(ev, 'dataTransfer', { value: dt, configurable: true }); } catch (_) {}
-    target.dispatchEvent(globalThis.__diting_markTrusted(ev));
+    target.dispatchEvent(globalThis.__diting_cdp.markTrusted(ev));
   });
 };
 
@@ -303,7 +305,7 @@ globalThis.__diting_cdpTouch = function(kind, pts) {
       var st = S.active[id];
       if (!st) {
         if (Object.keys(S.active).length >= 64) continue;
-        var hit = globalThis.__diting_hitTarget ? globalThis.__diting_hitTarget(p.x, p.y) : null;
+        var hit = globalThis.__diting_cdp.hitTarget ? globalThis.__diting_cdp.hitTarget(p.x, p.y) : null;
         var tgt = (hit && hit.el) || document.body || document.documentElement;
         var xy = tgt ? __mapToElFrame(tgt, p.x, p.y) : [p.x, p.y];
         st = { id: id, target: tgt, rootX: p.x, rootY: p.y, cx: xy[0], cy: xy[1], rx: p.rx || 1, ry: p.ry || 1, rot: p.rot || 0, f: p.f || 0 };
@@ -333,7 +335,7 @@ globalThis.__diting_cdpTouch = function(kind, pts) {
       }
       if (!sm) {
         if (Object.keys(S.active).length >= 64) continue;
-        var hm = globalThis.__diting_hitTarget ? globalThis.__diting_hitTarget(pm.x, pm.y) : null;
+        var hm = globalThis.__diting_cdp.hitTarget ? globalThis.__diting_cdp.hitTarget(pm.x, pm.y) : null;
         var tm = (hm && hm.el) || document.body || document.documentElement;
         sm = { id: mid, target: tm, rootX: pm.x, rootY: pm.y, cx: pm.x, cy: pm.y, rx: pm.rx || 1, ry: pm.ry || 1, rot: pm.rot || 0, f: pm.f || 0 };
         S.active[mid] = sm;
@@ -421,7 +423,7 @@ globalThis.__diting_cdpTouch = function(kind, pts) {
     for (var n = 0; n < changed.length; n++) {
       var sc2 = changed[n];
       try {
-        target.dispatchEvent(globalThis.__diting_markTrusted(new PointerEvent(ptrName, {
+        target.dispatchEvent(globalThis.__diting_cdp.markTrusted(new PointerEvent(ptrName, {
           bubbles: true, cancelable: true, composed: true, view: win,
           clientX: sc2.cx, clientY: sc2.cy, button: 0, buttons: isEnd ? 0 : 1,
           pointerId: sc2.id, pointerType: 'touch', isPrimary: n === 0,
@@ -445,7 +447,7 @@ globalThis.__diting_cdpTouch = function(kind, pts) {
         Object.defineProperty(ev, 'changedTouches', { value: changedTouches });
       } catch (_e) {}
     }
-    target.dispatchEvent(globalThis.__diting_markTrusted(ev));
+    target.dispatchEvent(globalThis.__diting_cdp.markTrusted(ev));
   });
 };
 })();

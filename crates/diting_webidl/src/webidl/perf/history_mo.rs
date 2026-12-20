@@ -960,7 +960,7 @@ webidl_cb!(fn cb_mo_flush(scope, global, _) -> Option<()> {
             }
         };
         if let Some(ex) = caught {
-            let _ = call_global(scope, global, "__diting_reportUncaughtError", &[ex]);
+            let _ = crate::webidl::core::v8_util::priv_call(scope, global, b"diting#g:reportUncaughtError", &[ex]);
         }
     }
 });
@@ -1066,7 +1066,12 @@ pub fn install_mutation_observer(scope: &mut v8::PinScope<'_, '_>, global: Local
     }
     set_prop(scope, global, "MutationObserver", ctor.into());
     set_prop(scope, global, "WebKitMutationObserver", ctor.into());
-    let _ = call_global(scope, global, "__diting_markNative", &[ctor.into()]);
+    let _ = crate::webidl::core::v8_util::priv_call(
+        scope,
+        global,
+        b"diting#g:markNative",
+        &[ctor.into()],
+    );
 
     let f_flush = mk_fn(scope, cb_mo_flush, "__moFlush", 0, undef);
     let f_arm = mk_fn(scope, cb_mo_arm, "__moArm", 0, undef);

@@ -26,6 +26,10 @@ async fn dialog_hook_form_planned_nav_and_proxy_ownkeys() {
             </form>
         </body></html>"#,
     );
+    super::common::expose_priv_hooks_rw(
+        &mut rt,
+        &[("__diting_checkElementCsp", b"diting#g:checkElementCsp")],
+    );
     let res = rt
         .call_function_on_remote(
             r#"async () => {
@@ -60,13 +64,14 @@ async fn dialog_hook_form_planned_nav_and_proxy_ownkeys() {
 
                 // 4. CSP form-action hook blocks submission
                 const cspChecks = [];
+                const origCsp = globalThis.__diting_checkElementCsp;
                 globalThis.__diting_checkElementCsp = (dir, url) => {
                     cspChecks.push([dir, url]);
                     return false;
                 };
                 form.submit();
                 await new Promise(r => setTimeout(r, 30));
-                delete globalThis.__diting_checkElementCsp;
+                globalThis.__diting_checkElementCsp = origCsp;
                 _OPS.op_fetch_url = origFetch;
 
                 return { modalCalls, hasIndexed, hasNamed, leakedInternal, loadedUrls, cspChecks };
@@ -229,6 +234,19 @@ async fn wire_headers_reason_phrase_compression_dup_cl_and_rt_meta() {
 
     let mut rt = setup_runtime("<html><body></body></html>");
     rt.set_url(&format!("http://127.0.0.1:{}/page", port));
+    super::common::expose_priv_hooks_rw(
+        &mut rt,
+        &[
+            (
+                "__diting_flushCspViolations",
+                b"diting#g:flushCspViolations",
+            ),
+            (
+                "__diting_recordFetchTimingEx",
+                b"diting#g:recordFetchTimingEx",
+            ),
+        ],
+    );
     let result = rt
         .call_function_on_remote(
             r#"async () => {

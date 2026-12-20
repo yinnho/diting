@@ -563,7 +563,7 @@ pub(super) async fn handle(
                 let host_js = if let Some(ref fid) = frame_id_opt {
                     let fid_lit = serde_json::to_string(fid).unwrap_or_else(|_| "\"\"".into());
                     format!(
-                        "(function(){{ var f = globalThis.__diting_findIframeById && globalThis.__diting_findIframeById({fid_lit}); return (f && (f._iframeWin || f.contentWindow)) || globalThis; }})()"
+                        "(function(){{ var __c = globalThis.__diting_cdp; var f = __c && __c.findIframeById && __c.findIframeById({fid_lit}); return (f && (f._iframeWin || f.contentWindow)) || globalThis; }})()"
                     )
                 } else {
                     "globalThis".to_string()
@@ -798,7 +798,7 @@ pub(super) async fn handle(
                     serde_json::to_string(frame_id).map_err(|e| Failure::from(e.to_string()))?;
                 format!(
                     "(function(){{\
-                        var f = globalThis.__diting_findIframeById && globalThis.__diting_findIframeById({fid_lit});\
+                        var __c = globalThis.__diting_cdp; var f = __c && __c.findIframeById && __c.findIframeById({fid_lit});\
                         if (!f || !f._iframeDoc) throw new Error('No frame for given id found');\
                         var d = f._iframeDoc;\
                         globalThis.__diting_in_parser_mutation = true;\

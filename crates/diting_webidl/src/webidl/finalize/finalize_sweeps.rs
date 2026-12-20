@@ -521,7 +521,12 @@ pub fn apply_interface_sweep(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
             continue;
         }
         if let Some((ctor_obj, proto)) = get_proto(scope, global, n) {
-            call_global_fn1(scope, global, "__diting_markNative", ctor_obj.into());
+            let _ = crate::webidl::core::v8_util::priv_call(
+                scope,
+                global,
+                b"diting#g:markNative",
+                &[ctor_obj.into()],
+            );
             if !seen_protos.has(scope, proto.into()).unwrap_or(false) {
                 let _ = seen_protos.add(scope, proto.into());
                 call_global_fn1(scope, global, "_markNativeProto", proto.into());

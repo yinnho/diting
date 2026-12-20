@@ -571,9 +571,8 @@ pub fn install_domhit(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Ob
 
     let fn_cands = mk_fn(scope, cb_hit_candidates, "__ditingHitCandidates", 2, data);
     let fn_args = make_native_fn(scope, cb_point_args, "__ditingPointArgs", 4, None).unwrap();
-    let fn_hit = make_native_fn(scope, cb_hit_target, "__diting_hitTarget", 2, None).unwrap();
+    let fn_hit = make_native_fn(scope, cb_hit_target, "hitTarget", 2, None).unwrap();
     install_hidden_val(scope, global, "__ditingHitCandidates", fn_cands.into());
     install_hidden_val(scope, global, "__ditingPointArgs", fn_args.into());
-    install_hidden_val(scope, global, "__diting_hitTarget", fn_hit.into());
-    crate::webidl::core::value_families::push_hide_list(scope, global, "__diting_hitTarget");
+    crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:hitTarget", fn_hit.into());
 }

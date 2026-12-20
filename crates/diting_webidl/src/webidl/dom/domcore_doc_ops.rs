@@ -330,7 +330,7 @@ webidl_cb!(fn cb_doc_exec_command(scope, args, mut rv) -> Option<()> {
     set_bool(scope, bi_init, "cancelable", true);
     let bi_t = v8_str(scope, "beforeinput");
     if let Some(bi_raw) = ie_ctor.new_instance(scope, &[bi_t.into(), bi_init.into()]) {
-        let bi = call_global(scope, global, "__diting_markTrusted", &[bi_raw.into()])
+        let bi = crate::webidl::core::v8_util::priv_call(scope, global, b"diting#g:markTrusted", &[bi_raw.into()])
             .unwrap_or_else(|| bi_raw.into());
         if !call_method(scope, el, "dispatchEvent", &[bi]).is_some_and(|v| v.boolean_value(scope)) {
             rv.set_bool(true);
@@ -371,7 +371,7 @@ webidl_cb!(fn cb_doc_exec_command(scope, args, mut rv) -> Option<()> {
     set_bool(scope, in_init, "bubbles", true);
     let in_t = v8_str(scope, "input");
     if let Some(in_raw) = ie_ctor.new_instance(scope, &[in_t.into(), in_init.into()]) {
-        let in_ev = call_global(scope, global, "__diting_markTrusted", &[in_raw.into()])
+        let in_ev = crate::webidl::core::v8_util::priv_call(scope, global, b"diting#g:markTrusted", &[in_raw.into()])
             .unwrap_or_else(|| in_raw.into());
         let _ = call_method(scope, el, "dispatchEvent", &[in_ev]);
     }

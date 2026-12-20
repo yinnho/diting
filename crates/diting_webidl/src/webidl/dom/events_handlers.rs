@@ -9,8 +9,8 @@ use v8::{self, Local, Name};
 
 use super::dom_shims_core::install_hidden_val;
 use crate::webidl::core::convert::{throw_type_error, unsigned_long};
-use crate::webidl::core::value_families::{push_hide_list, reflect_construct, require_args};
-use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
+use crate::webidl::core::value_families::{reflect_construct, require_args};
+use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
 use crate::webidl::window::tail_chrome157::make_ctor;
 use crate::webidl::window::tail_dom_canvas::{define_accessor, proto_of};
@@ -434,7 +434,12 @@ webidl_cb!(fn cb_el_release_ptr_cap(scope, args) -> Option<()> {
         .get(scope, id)
         .is_some_and(|v| v.strict_equals(args.this().into()))
     {
-        let _ = call_global(scope, global, "__diting_pointerCaptureRelease", &[id]);
+        let _ = crate::webidl::core::v8_util::priv_call(
+            scope,
+            global,
+            b"diting#g:pointerCaptureRelease",
+            &[id],
+        );
     }
 });
 
@@ -683,19 +688,25 @@ pub fn install_pointer_touch(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         if !has_spc {
             let caps = v8::Map::new(scope);
             priv_set(scope, global, b"diting#s:ptr_caps", caps.into());
-            if let Some(f) =
-                make_native_fn(scope, cb_ptr_cap_for, "__diting_pointerCaptureFor", 1, None)
-            {
-                set_prop(scope, global, "__diting_pointerCaptureFor", f.into());
+            if let Some(f) = make_native_fn(scope, cb_ptr_cap_for, "pointerCaptureFor", 1, None) {
+                priv_set(scope, global, b"diting#g:pointerCaptureFor", f.into());
+                crate::webidl::core::v8_util::cdp_ns_set(
+                    scope,
+                    global,
+                    "pointerCaptureFor",
+                    f.into(),
+                );
             }
-            if let Some(f) = make_native_fn(
-                scope,
-                cb_ptr_cap_release,
-                "__diting_pointerCaptureRelease",
-                1,
-                None,
-            ) {
-                set_prop(scope, global, "__diting_pointerCaptureRelease", f.into());
+            if let Some(f) =
+                make_native_fn(scope, cb_ptr_cap_release, "pointerCaptureRelease", 1, None)
+            {
+                priv_set(scope, global, b"diting#g:pointerCaptureRelease", f.into());
+                crate::webidl::core::v8_util::cdp_ns_set(
+                    scope,
+                    global,
+                    "pointerCaptureRelease",
+                    f.into(),
+                );
             }
             for (name, cb) in [
                 ("setPointerCapture", cb_el_set_ptr_cap as RawCb),
@@ -762,9 +773,6 @@ pub fn install_pointer_touch(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
             false,
         );
     }
-
-    push_hide_list(scope, global, "__diting_pointerCaptureFor");
-    push_hide_list(scope, global, "__diting_pointerCaptureRelease");
 }
 
 pub(crate) fn iframe_doc_is_fully_active(
@@ -882,7 +890,12 @@ pub(crate) fn release_pointer_capture_subtree(
         i += 2;
     }
     for pid in to_release {
-        let _ = call_global(scope, global, "__diting_pointerCaptureRelease", &[pid]);
+        let _ = crate::webidl::core::v8_util::priv_call(
+            scope,
+            global,
+            b"diting#g:pointerCaptureRelease",
+            &[pid],
+        );
     }
 }
 

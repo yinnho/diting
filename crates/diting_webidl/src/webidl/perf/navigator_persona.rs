@@ -872,12 +872,18 @@ pub fn install_navigator_persona(scope: &mut v8::PinScope<'_, '_>, global: Local
             cur = get_prop(scope, obj, seg).unwrap_or_else(|| v8::undefined(scope).into());
         }
         if cur.is_function() {
-            let _ = call_global(scope, global, "__diting_markNative", &[cur]);
+            let _ = crate::webidl::core::v8_util::priv_call(
+                scope,
+                global,
+                b"diting#g:markNative",
+                &[cur],
+            );
         }
     }
 
     // Preserve `_markNative` hidden export if not already present on globalThis
-    if let Some(mk) = get_prop(scope, global, "__diting_markNative") {
+    if let Some(mk) = crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:markNative")
+    {
         def_hidden_prop(scope, global, "_markNative", mk);
     }
 }

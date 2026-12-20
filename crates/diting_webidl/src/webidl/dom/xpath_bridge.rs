@@ -435,15 +435,6 @@ fn make_result<'s>(
     Some(r.into())
 }
 
-fn global_fn<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    name: &str,
-) -> Option<Local<'s, v8::Function>> {
-    let k = v8::String::new(scope, name).unwrap();
-    global.get(scope, k.into()).and_then(as_fn)
-}
-
 fn wrap_nodes<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     list: Local<'_, v8::Array>,
@@ -538,7 +529,11 @@ pub(crate) fn resolve_map<'s>(
     let map = v8::Object::new(scope);
     if let Some(pfs) = scanned.get(scope, ok_k.into()).and_then(as_arr) {
         let lnu_k = istr(scope, b"lookupNamespaceURI");
-        let report_fn = global_fn(scope, global, "__diting_reportUncaughtError");
+        let report_fn = crate::webidl::core::v8_util::priv_get_fn(
+            scope,
+            global,
+            b"diting#g:reportUncaughtError",
+        );
         let report_err = |sc: &mut v8::PinScope<'_, '_>, err: Local<v8::Value>| {
             if let Some(rf) = report_fn {
                 let _ = rf.call(sc, global.into(), &[err]);

@@ -248,7 +248,9 @@ fn check_form_action_csp(
     global: Local<'_, v8::Object>,
     target_url: &str,
 ) -> bool {
-    let Some(hook) = prop_fn(scope, global, "__diting_checkElementCsp") else {
+    let Some(hook) =
+        crate::webidl::core::v8_util::priv_get_fn(scope, global, b"diting#g:checkElementCsp")
+    else {
         return true;
     };
     let dir_v = v8_str(scope, "form-action");

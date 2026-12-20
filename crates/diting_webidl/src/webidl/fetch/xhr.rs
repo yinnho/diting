@@ -455,7 +455,7 @@ webidl_cb!(fn cb_xhr_method(scope, global, args, mut rv) -> Option<()> {
                         )
                     })
                     .is_some_and(|v| !v.boolean_value(scope));
-            if let Some(flush_fn) = prop_fn(scope, global, "__diting_flushCspViolations") {
+            if let Some(flush_fn) = crate::webidl::core::v8_util::priv_get_fn(scope, global, b"diting#g:flushCspViolations") {
                 let _ = flush_fn.call(scope, global.into(), &[]);
             }
             if !is_worker_xhr_csp

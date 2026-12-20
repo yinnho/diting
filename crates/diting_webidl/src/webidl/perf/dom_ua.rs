@@ -409,7 +409,7 @@ webidl_cb!(fn cb_tab_navigate(scope, global, args, mut rv) {
         rv.set_bool(false);
         return;
     }
-    let cur = get_prop(scope, global, "__diting_focused");
+    let cur = crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:focused");
     let mut idx: isize = -1;
     if let Some(cur_v) = cur {
         for (i, el) in order.iter().enumerate() {

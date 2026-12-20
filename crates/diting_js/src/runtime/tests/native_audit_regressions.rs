@@ -2859,9 +2859,32 @@ fn global_diting_slots_and_patch_slots_bounded() {
         "__diting_patch_slots must live in v8::Private, not globalThis"
     );
     assert!(
-        diting_globals.len() <= 29,
-        "globalThis.__diting_* exceeded H4 cap (<= 29): {} {:?}",
+        diting_globals.iter().any(|n| n == "__diting_cdp"),
+        "expected consolidated __diting_cdp bridge on globalThis: {diting_globals:?}"
+    );
+    assert!(
+        diting_globals.len() <= 6,
+        "globalThis.__diting_* exceeded H5 cap (<= 6): {} {:?}",
         diting_globals.len(),
         diting_globals
     );
+    let cdp_ok = rt
+        .evaluate(
+            "(() => { \
+                const d = Object.getOwnPropertyDescriptor(globalThis, '__diting_cdp'); \
+                return !!d && !d.enumerable && !d.writable && !d.configurable \
+                    && Object.isFrozen(globalThis.__diting_cdp) \
+                    && Object.getPrototypeOf(globalThis.__diting_cdp) === null \
+                    && typeof globalThis.__diting_checkElementCsp === 'undefined' \
+                    && typeof globalThis.__diting_flushCspViolations === 'undefined' \
+                    && typeof globalThis.__diting_reportUncaughtError === 'undefined' \
+                    && typeof globalThis.__diting_imgState === 'undefined' \
+                    && typeof globalThis.__diting_markTrusted === 'undefined' \
+                    && typeof globalThis.__diting_cdp.markTrusted === 'function' \
+                    && typeof globalThis.__diting_cdp.hitTarget === 'function' \
+                    && typeof globalThis.__diting_cdp.getEventListeners === 'function'; \
+            })()",
+        )
+        .unwrap();
+    assert_eq!(cdp_ok, serde_json::json!(true));
 }

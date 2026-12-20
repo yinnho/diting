@@ -513,7 +513,7 @@ pub(super) async fn handle(
                     out.push(new File([bytes], name, opts));\
                 }}\
                 node.files = out;\
-                var mk = globalThis.__diting_markTrusted || function(e) {{ return e; }};\
+                var mk = (globalThis.__diting_cdp && globalThis.__diting_cdp.markTrusted) || function(e) {{ return e; }};\
                 node.dispatchEvent(mk(new Event('input', {{ bubbles: true }})));\
                 node.dispatchEvent(mk(new Event('change', {{ bubbles: true }})));\
                 return {{ __next: dom.reg.backendNext }};"
@@ -932,7 +932,7 @@ pub(super) async fn handle(
             let script = format!(
                 "(function(){{\
                     var dom = ({NODE_JS})({dom_next});\
-                    var found = (globalThis.__diting_findIframeById && globalThis.__diting_findIframeById({tf_lit})) || null;\
+                    var __c = globalThis.__diting_cdp; var found = (__c && __c.findIframeById && __c.findIframeById({tf_lit})) || null;\
                     if (!found) {{\
                         var iframes = document.querySelectorAll('iframe,frame');\
                         for (var i = 0; i < iframes.length; i++) {{\

@@ -680,11 +680,11 @@ fn test_hover_pseudo_styles_react_to_hover_state() {
             const menu = document.querySelector(".menu");
             const before = getComputedStyle(a).backgroundColor;
             const menuHidden = getComputedStyle(menu).display;
-            globalThis.__diting_setHoverTree(null, a);
+            globalThis.__diting_cdp.setHoverTree(null, a);
             const hoveredBg = getComputedStyle(a).backgroundColor;
             const menuShown = getComputedStyle(menu).display;
             const matchesA = a.matches(":hover");
-            globalThis.__diting_setHoverTree(a, null);
+            globalThis.__diting_cdp.setHoverTree(a, null);
             return [before, hoveredBg, menuHidden, menuShown, matchesA,
                     getComputedStyle(a).backgroundColor, getComputedStyle(menu).display];
         "#,
@@ -830,9 +830,9 @@ fn test_active_pseudo_styles_react_to_press_state() {
             r#"
             const a = document.getElementById("a");
             const before = getComputedStyle(a).color;
-            globalThis.__diting_setActiveTree(null, a);
+            globalThis.__diting_cdp.setActiveTree(null, a);
             const activeColor = getComputedStyle(a).color;
-            globalThis.__diting_setActiveTree(a, null);
+            globalThis.__diting_cdp.setActiveTree(a, null);
             return [before, activeColor, getComputedStyle(a).color];
         "#,
         )
@@ -1023,8 +1023,8 @@ fn pointer_touch_family_capture_and_hidden_registry() {
             var before = h.hasPointerCapture(7);
             h.setPointerCapture(7);
             var during = h.hasPointerCapture(7);
-            var forId = globalThis.__diting_pointerCaptureFor(7) === h;
-            globalThis.__diting_pointerCaptureRelease(7);
+            var forId = globalThis.__diting_cdp.pointerCaptureFor(7) === h;
+            globalThis.__diting_cdp.pointerCaptureRelease(7);
             return JSON.stringify({
                 pe: [pe.pointerId, pe.pointerType, pe.isPrimary, pe instanceof MouseEvent],
                 te: [te.touches.length, te.touches[0].identifier, te.touches[0].clientX, te instanceof UIEvent],
@@ -1061,15 +1061,10 @@ fn pointer_touch_family_capture_and_hidden_registry() {
         }
         out
     });
-    for name in [
-        "__diting_pointerCaptureFor",
-        "__diting_pointerCaptureRelease",
-    ] {
-        assert!(
-            hide_list.iter().any(|s| s == name),
-            "expected {name} in private hide_list"
-        );
-    }
+    assert!(
+        hide_list.iter().any(|s| s == "__diting_cdp"),
+        "expected __diting_cdp in private hide_list"
+    );
 }
 
 /// M4 knife 3: the EventTarget family's INHERITANCE face. Chrome truth

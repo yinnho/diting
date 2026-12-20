@@ -257,7 +257,12 @@ pub(crate) fn install_navigate_event_ctor(
             let _ = proto.define_own_property(scope, k, f.into(), PropertyAttribute::NONE);
         }
     }
-    let _ = call_global(scope, global, "__diting_markNative", &[ctor_obj.into()]);
+    let _ = crate::webidl::core::v8_util::priv_call(
+        scope,
+        global,
+        b"diting#g:markNative",
+        &[ctor_obj.into()],
+    );
     let nk: Local<Name> = v8_str(scope, "NavigateEvent").into();
     let _ = global.define_own_property(scope, nk, ctor_obj.into(), PropertyAttribute::DONT_ENUM);
 }
@@ -1271,10 +1276,6 @@ pub(crate) fn install_world_membrane(
     let gf = make_native_fn(scope, cb_iso_worlds_get, "", 0, None);
     let sf = make_native_fn(scope, cb_iso_worlds_set, "", 1, None);
     if let (Some(gf), Some(sf)) = (gf, sf) {
-        let mut desc = PropertyDescriptor::new_from_get_set(gf.into(), sf.into());
-        desc.set_enumerable(false);
-        desc.set_configurable(true);
-        let k: Local<Name> = v8_str(scope, "__diting_iso_worlds").into();
-        let _ = global.define_property(scope, k, &desc);
+        crate::webidl::core::v8_util::cdp_ns_set_accessor(scope, global, "iso_worlds", gf, sf);
     }
 }

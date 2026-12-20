@@ -12,7 +12,7 @@ use v8::{self, Local};
 
 use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::dom::dom_wrap_sel::mk_fn;
-use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
+use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::RawCb;
 
 /// One Chrome-captured blank canvas data URL entry.
@@ -357,7 +357,12 @@ fn gl_ext_proto_for<'s>(
             let packed: Local<v8::Value> =
                 v8::Integer::new(scope, ((ext_idx as i32) << 10) | (mi as i32)).into();
             let f = mk_fn(scope, cb_gl_ext_method, mem.name, mem.val, packed);
-            let _ = call_global(scope, global, "__diting_markNative", &[f.into()]);
+            let _ = crate::webidl::core::v8_util::priv_call(
+                scope,
+                global,
+                b"diting#g:markNative",
+                &[f.into()],
+            );
             let mut d = v8::PropertyDescriptor::new_from_value_writable(f.into(), true);
             d.set_enumerable(true);
             d.set_configurable(true);
@@ -856,11 +861,17 @@ fn def_marked_acc<'s>(
     data: Local<'s, v8::Value>,
 ) {
     let g = mk_fn(scope, get_cb, &format!("get {name}"), 0, data);
-    let _ = call_global(scope, global, "__diting_markNative", &[g.into()]);
+    let _ =
+        crate::webidl::core::v8_util::priv_call(scope, global, b"diting#g:markNative", &[g.into()]);
     let s_val: Local<v8::Value> = match set_cb {
         Some(scb) => {
             let s = mk_fn(scope, scb, &format!("set {name}"), 1, data);
-            let _ = call_global(scope, global, "__diting_markNative", &[s.into()]);
+            let _ = crate::webidl::core::v8_util::priv_call(
+                scope,
+                global,
+                b"diting#g:markNative",
+                &[s.into()],
+            );
             s.into()
         }
         None => v8::undefined(scope).into(),

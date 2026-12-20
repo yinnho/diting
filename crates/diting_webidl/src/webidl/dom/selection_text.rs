@@ -857,7 +857,9 @@ pub(crate) fn has_live_ranges(
     {
         return true;
     }
-    if get_prop(scope, global, "__diting_focused").is_some_and(|v| v.is_object() && !v.is_null()) {
+    if crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:focused")
+        .is_some_and(|v| v.is_object() && !v.is_null())
+    {
         return true;
     }
     super::events_handlers::has_active_pointer_captures(scope, global)
@@ -982,10 +984,12 @@ pub(crate) fn adjust_ranges_for_pre_remove(
     // active pointer capture inside the removed subtree. Atomic `moveBefore`
     // sets `__diting_inMoveBefore` to preserve both.
     if !priv_get_bool(scope, global, b"diting#g:inMoveBefore") {
-        if let Some(focused) = prop_obj(scope, global, "__diting_focused") {
+        if let Some(focused) =
+            crate::webidl::core::v8_util::priv_get_obj(scope, global, b"diting#g:focused")
+        {
             if super::range_ops::is_shadow_including_descendant(scope, focused, child) {
                 let nl: Local<v8::Value> = v8::null(scope).into();
-                set_prop(scope, global, "__diting_focused", nl);
+                crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:focused", nl);
                 if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, focused) {
                     crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
                         d.set_focused(nid, false)

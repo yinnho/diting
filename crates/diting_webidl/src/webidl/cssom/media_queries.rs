@@ -1188,6 +1188,11 @@ pub fn install_media_queries(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
     let f_flush = mk_fn(scope, cb_mq_flush, "", 0, slot_v);
     priv_set(scope, global, b"diting#g:mqFlush", f_flush.into());
     let f_mm = mk_fn(scope, cb_match_media, "matchMedia", 1, slot_v);
-    let _ = call_global(scope, global, "__diting_markNative", &[f_mm.into()]);
+    let _ = crate::webidl::core::v8_util::priv_call(
+        scope,
+        global,
+        b"diting#g:markNative",
+        &[f_mm.into()],
+    );
     set_prop(scope, global, "matchMedia", f_mm.into());
 }

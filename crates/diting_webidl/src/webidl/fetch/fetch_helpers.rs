@@ -596,7 +596,7 @@ webidl_cb!(fn cb_record_fetch_timing(scope, global, args) -> Option<()> {
     if init_s == "__skip__" {
         return None;
     }
-    if let Some(ex_fn) = prop_fn(scope, global, "__diting_recordFetchTimingEx") {
+    if let Some(ex_fn) = crate::webidl::core::v8_util::priv_get_fn(scope, global, b"diting#g:recordFetchTimingEx") {
         let _ = ex_fn.call(
             scope,
             global.into(),

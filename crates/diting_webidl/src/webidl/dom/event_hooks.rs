@@ -216,7 +216,7 @@ webidl_cb!(fn cb_eh_report(scope, global, args) {
         );
         return;
     }
-    let _ = call_global(scope, global, "__diting_reportUncaughtError", &[err]);
+    let _ = crate::webidl::core::v8_util::priv_call(scope, global, b"diting#g:reportUncaughtError", &[err]);
 });
 
 fn shadow_host_of_obj<'s>(

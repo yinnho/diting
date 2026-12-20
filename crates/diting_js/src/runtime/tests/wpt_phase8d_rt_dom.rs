@@ -210,6 +210,10 @@ fn wpt_phase8d_passive_events_and_event_target() {
             ),
         ],
     );
+    super::common::expose_priv_hooks_rw(
+        &mut rt,
+        &[("__diting_checkElementCsp", b"diting#g:checkElementCsp")],
+    );
     let res = eval_json(
         &mut rt,
         r##"
@@ -255,13 +259,14 @@ fn wpt_phase8d_passive_events_and_event_target() {
         const btn = document.createElement("button");
         btn.setAttribute("onclick", "window.__cspRan = 1");
         let cspCalls = [];
+        const origCsp = globalThis.__diting_checkElementCsp;
         globalThis.__diting_checkElementCsp = (kind, url, code) => {
             cspCalls.push([kind, url, code]);
             return false;
         };
         out.blockedHandler = globalThis.__diting_resolveInlineHandler(btn, "onclick");
         out.cspCalls = cspCalls;
-        delete globalThis.__diting_checkElementCsp;
+        globalThis.__diting_checkElementCsp = origCsp;
         "##,
     );
 

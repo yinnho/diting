@@ -392,11 +392,14 @@ webidl_cb!(fn cb_hover_active_bridge(scope, args) -> Option<()> {
 });
 
 pub fn install_hover_bridges(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    for (flag, name) in [(0, "__diting_setHoverTree"), (1, "__diting_setActiveTree")] {
+    for (flag, name, priv_key) in [
+        (0, "setHoverTree", b"diting#g:setHoverTree" as &[u8]),
+        (1, "setActiveTree", b"diting#g:setActiveTree" as &[u8]),
+    ] {
         let d = v8::Integer::new(scope, flag);
         if let Some(f) = make_native_fn(scope, cb_hover_active_bridge, name, 2, Some(d.into())) {
-            let k = v8::String::new(scope, name).unwrap();
-            global.set(scope, k.into(), f.into());
+            crate::webidl::core::v8_util::priv_set(scope, global, priv_key, f.into());
+            crate::webidl::core::v8_util::cdp_ns_set(scope, global, name, f.into());
         }
     }
 }

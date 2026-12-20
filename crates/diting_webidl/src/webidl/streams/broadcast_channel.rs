@@ -298,10 +298,12 @@ fn ro_fire_batch(
     if tc.has_caught() {
         let exc = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
         tc.reset();
-        let rk = v8_str(tc, "__diting_reportUncaughtError");
-        if let Some(rf) = global.get(tc, rk.into()).and_then(as_fn) {
-            let _ = rf.call(tc, global.into(), &[exc]);
-        }
+        let _ = crate::webidl::core::v8_util::priv_call(
+            tc,
+            global,
+            b"diting#g:reportUncaughtError",
+            &[exc],
+        );
     }
     true
 }

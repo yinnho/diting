@@ -390,7 +390,7 @@ async fn collect_visible_iframes(
   if (!list || !list.length) return [];
   var out = [];
   var sx = window.scrollX || 0, sy = window.scrollY || 0;
-  var geomFn = globalThis.__diting_iframeHostGeom || null;
+  var geomFn = (globalThis.__diting_cdp && globalThis.__diting_cdp.iframeHostGeom) || null;
   for (var i = 0; i < list.length; i++) {{
     var f = list[i];
     var doc = null;

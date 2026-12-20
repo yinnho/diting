@@ -339,7 +339,7 @@ webidl_cb!(fn cb_is_form_control_disabled(scope, args, mut rv) {
 
 webidl_cb!(fn cb_fire_blur_family(scope, global, args) -> Option<()> {
     let null_v = v8::null(scope);
-    set_prop(scope, global, "__diting_focused", null_v.into());
+    crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:focused", null_v.into());
     let el = as_obj(args.get(0))?;
     if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) {
         crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| d.set_focused(nid, false));
@@ -430,7 +430,7 @@ webidl_cb!(fn cb_dispatch_trusted_click(scope, global, args, mut rv) {
                     if let Some(fel) = flip_changed {
                         let connected = prop_bool(tc, fel, "isConnected");
                         if connected {
-                            let mk = prop_fn(tc, global, "__diting_markTrusted");
+                            let mk = crate::webidl::core::v8_util::priv_get_fn(tc, global, b"diting#g:markTrusted");
                             if let Some(ev_ctor) = prop_fn(tc, global, "Event") {
                                 for ename in ["input", "change"] {
                                     v8::tc_scope!(let tc2, tc);
@@ -1068,7 +1068,7 @@ pub fn install_form_controls(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     let f_click = mk_fn(
         scope,
         cb_dispatch_trusted_click,
-        "__diting_dispatchTrustedClick",
+        "dispatchTrustedClick",
         3,
         undef,
     );
@@ -1082,12 +1082,13 @@ pub fn install_form_controls(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     let f_blur = mk_fn(scope, cb_fire_blur_family, "_fireBlurFamily", 1, undef);
     let lbl_sel = v8_str(scope, LABELABLE_SELECTOR);
 
-    set_prop(
+    crate::webidl::core::v8_util::priv_set(
         scope,
         global,
-        "__diting_dispatchTrustedClick",
+        b"diting#g:dispatchTrustedClick",
         f_click.into(),
     );
+    crate::webidl::core::v8_util::cdp_ns_set(scope, global, "dispatchTrustedClick", f_click.into());
     install_hidden_val(scope, global, "_LABELABLE", lbl_sel.into());
     install_hidden_val(scope, global, "_fireBlurFamily", f_blur.into());
     install_hidden_val(scope, global, "_isFormControlDisabled", f_dis.into());

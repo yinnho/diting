@@ -18,7 +18,7 @@ use v8::{self, Local, PropertyAttribute};
 
 use super::storage_api::storage_origin;
 use crate::webidl::core::convert::new_dom_exception;
-use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
+use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
 use crate::webidl::window::tail_dom_canvas::{alloc_patch_slot, proto_of, read_patch_slot};
 
@@ -1064,7 +1064,12 @@ fn def_method(
     if let Some(f) = make_native_fn(scope, cb, name, arity, Some(dv.into())) {
         let k = v8_str(scope, name);
         let _ = proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
-        let _ = call_global(scope, global, "__diting_markNative", &[f.into()]);
+        let _ = crate::webidl::core::v8_util::priv_call(
+            scope,
+            global,
+            b"diting#g:markNative",
+            &[f.into()],
+        );
     }
 }
 

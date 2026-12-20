@@ -9,7 +9,8 @@ use super::finalize_core::{
 use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::core::v8_helpers::{priv_set_fn, rv_opt};
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_obj, as_str, idx_bool, istr, priv_get, priv_get_obj, priv_set, webidl_cb,
+    as_arr, as_fn, as_obj, as_str, cb_cdp_priv_get, cb_cdp_priv_set, finalize_cdp_ns, idx_bool,
+    istr, priv_get, priv_get_fn, priv_get_obj, priv_set, webidl_cb,
 };
 use v8::{FunctionCallbackInfo, Local, Name, PropertyAttribute};
 
@@ -26,6 +27,8 @@ pub(crate) fn window_external_refs() -> Vec<RawCb> {
         cb_window_accessors,
         cb_win_acc_forward,
         cb_win_replaceable_set,
+        cb_cdp_priv_get,
+        cb_cdp_priv_set,
         crate::webidl::dom::event_subclasses::cb_post_click_activation_v2,
         super::finalize_sweeps::cb_win_slot_doc_get,
         super::finalize_sweeps::cb_win_slot_doc_set,
@@ -245,8 +248,7 @@ pub(crate) fn mark_native(
     global: Local<'_, v8::Object>,
     f: Local<'_, v8::Function>,
 ) {
-    let mk = istr(scope, b"__diting_markNative");
-    if let Some(mfn) = global.get(scope, mk.into()).and_then(as_fn) {
+    if let Some(mfn) = priv_get_fn(scope, global, b"diting#g:markNative") {
         v8::tc_scope!(let tc, scope);
         let _ = mfn.call(tc, global.into(), &[f.into()]);
     }
@@ -786,8 +788,7 @@ pub fn apply_native_final_sweep(scope: &mut v8::PinScope<'_, '_>, global: Local<
     let Some(h) = obj_helpers(scope, global) else {
         return;
     };
-    let mk = istr(scope, b"__diting_markNative");
-    let Some(mark_fn) = global.get(scope, mk.into()).and_then(as_fn) else {
+    let Some(mark_fn) = priv_get_fn(scope, global, b"diting#g:markNative") else {
         return;
     };
     let Some((_, fn_proto)) = get_proto(scope, global, "Function") else {
@@ -926,4 +927,5 @@ pub fn apply_native_final_sweep(scope: &mut v8::PinScope<'_, '_>, global: Local<
             }
         }
     }
+    finalize_cdp_ns(scope, global);
 }

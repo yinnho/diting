@@ -10,7 +10,7 @@ use v8::{self, FunctionCallbackArguments, Local};
 
 use super::dom_wrap_sel::{def_acc_data, mk_ctor, mk_fn};
 use crate::webidl::core::convert::throw_type_error;
-use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
+use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::make_native_fn;
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -857,19 +857,39 @@ pub fn install_event_classes(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
 
     let te = make_ev_subclass(scope, global, "ToggleEvent", 1, 14, "Event");
     install_evx_accessors(scope, te.into(), &["oldState", "newState"], false);
-    let _ = call_global(scope, global, "__diting_markNative", &[te.into()]);
+    let _ = crate::webidl::core::v8_util::priv_call(
+        scope,
+        global,
+        b"diting#g:markNative",
+        &[te.into()],
+    );
 
     let pre = make_ev_subclass(scope, global, "PromiseRejectionEvent", 2, 15, "Event");
     install_evx_accessors(scope, pre.into(), &["promise", "reason"], false);
-    let _ = call_global(scope, global, "__diting_markNative", &[pre.into()]);
+    let _ = crate::webidl::core::v8_util::priv_call(
+        scope,
+        global,
+        b"diting#g:markNative",
+        &[pre.into()],
+    );
 
     let fde = make_ev_subclass(scope, global, "FormDataEvent", 2, 16, "Event");
     install_evx_accessors(scope, fde.into(), &["formData"], false);
-    let _ = call_global(scope, global, "__diting_markNative", &[fde.into()]);
+    let _ = crate::webidl::core::v8_util::priv_call(
+        scope,
+        global,
+        b"diting#g:markNative",
+        &[fde.into()],
+    );
 
     let gpe = make_ev_subclass(scope, global, "GamepadEvent", 1, 17, "Event");
     install_evx_accessors(scope, gpe.into(), &["gamepad"], false);
-    let _ = call_global(scope, global, "__diting_markNative", &[gpe.into()]);
+    let _ = crate::webidl::core::v8_util::priv_call(
+        scope,
+        global,
+        b"diting#g:markNative",
+        &[gpe.into()],
+    );
 
     let dme = make_ev_subclass(scope, global, "DeviceMotionEvent", 1, 18, "Event");
     install_evx_accessors(
@@ -883,7 +903,12 @@ pub fn install_event_classes(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
         ],
         false,
     );
-    let _ = call_global(scope, global, "__diting_markNative", &[dme.into()]);
+    let _ = crate::webidl::core::v8_util::priv_call(
+        scope,
+        global,
+        b"diting#g:markNative",
+        &[dme.into()],
+    );
 
     let doe = make_ev_subclass(scope, global, "DeviceOrientationEvent", 1, 19, "Event");
     install_evx_accessors(
@@ -892,5 +917,10 @@ pub fn install_event_classes(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
         &["alpha", "beta", "gamma", "absolute"],
         false,
     );
-    let _ = call_global(scope, global, "__diting_markNative", &[doe.into()]);
+    let _ = crate::webidl::core::v8_util::priv_call(
+        scope,
+        global,
+        b"diting#g:markNative",
+        &[doe.into()],
+    );
 }

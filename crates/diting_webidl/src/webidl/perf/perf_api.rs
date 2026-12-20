@@ -847,18 +847,14 @@ pub fn install_performance(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
         let k: Local<v8::Name> = v8_str(scope, "__documentReadyState__").into();
         let _ = global.define_property(scope, k, &desc);
     }
-    // Hidden accessor on `globalThis.__diting_popups` to augment CDP popup
+    // Hidden accessor on `globalThis.__diting_cdp.popups` to augment CDP popup
     // handles with retained `Array`, `performance`, and lazy `onload` timing
     // without modifying `window.open` on non-CDP realms.
     if let (Some(gf), Some(sf)) = (
         make_native_fn(scope, cb_popups_get, "", 0, None),
         make_native_fn(scope, cb_popups_set, "", 1, None),
     ) {
-        let mut desc = v8::PropertyDescriptor::new_from_get_set(gf.into(), sf.into());
-        desc.set_enumerable(false);
-        desc.set_configurable(true);
-        let k: Local<v8::Name> = v8_str(scope, "__diting_popups").into();
-        let _ = global.define_property(scope, k, &desc);
+        crate::webidl::core::v8_util::cdp_ns_set_accessor(scope, global, "popups", gf, sf);
     }
     super::perf_rt::install_perf_rt(scope, global);
 }

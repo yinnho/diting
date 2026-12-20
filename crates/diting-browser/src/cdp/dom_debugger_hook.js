@@ -11,8 +11,8 @@
   };
 
   function markNative(fn) {
-    if (typeof globalThis.__diting_markNative === 'function') {
-      try { globalThis.__diting_markNative(fn); } catch (_) {}
+    if (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.markNative === 'function') {
+      try { globalThis.__diting_cdp.markNative(fn); } catch (_) {}
     }
     return fn;
   }

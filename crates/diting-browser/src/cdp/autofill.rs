@@ -118,10 +118,10 @@ pub(super) async fn trigger(hub: &SharedHub, session: &str, params: &Value) -> R
     ctrl.value = val;
     globalThis.__diting_autofilled.add(ctrl);
     var inpEv = new Event('input', {{ bubbles: true, composed: true }});
-    if (typeof globalThis.__diting_markTrusted === 'function') globalThis.__diting_markTrusted(inpEv);
+    if (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.markTrusted === 'function') globalThis.__diting_cdp.markTrusted(inpEv);
     ctrl.dispatchEvent(inpEv);
     var chgEv = new Event('change', {{ bubbles: true, composed: false }});
-    if (typeof globalThis.__diting_markTrusted === 'function') globalThis.__diting_markTrusted(chgEv);
+    if (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.markTrusted === 'function') globalThis.__diting_cdp.markTrusted(chgEv);
     ctrl.dispatchEvent(chgEv);
   }}
 }})();"#

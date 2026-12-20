@@ -173,7 +173,12 @@ fn recover_mt_termination_in(
                 if let Some(err) = caught {
                     let t = sc_f64(scope, sc, "wheelThrows") + 1.0;
                     sc_set_f64(scope, sc, "wheelThrows", t);
-                    let _ = call_global(scope, global, "__diting_reportUncaughtError", &[err]);
+                    let _ = crate::webidl::core::v8_util::priv_call(
+                        scope,
+                        global,
+                        b"diting#g:reportUncaughtError",
+                        &[err],
+                    );
                 }
             }
             timer_arm_next(scope, global, slot_v, st);
@@ -838,7 +843,7 @@ webidl_cb!(fn cb_tb_run_mt(scope, global, args) -> Option<()> {
         }
     };
     if let Some(err) = caught {
-        let _ = call_global(scope, global, "__diting_reportUncaughtError", &[err]);
+        let _ = crate::webidl::core::v8_util::priv_call(scope, global, b"diting#g:reportUncaughtError", &[err]);
     }
 });
 
@@ -1045,7 +1050,12 @@ pub fn install_timer_belt(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
         let packed = v8::Integer::new(scope, (slot_idx << 3) | op);
         if let Some(f) = make_native_fn(scope, cb_tb_timer_api, name, len, Some(packed.into())) {
             set_prop(scope, global, name, f.into());
-            let _ = call_global(scope, global, "__diting_markNative", &[f.into()]);
+            let _ = crate::webidl::core::v8_util::priv_call(
+                scope,
+                global,
+                b"diting#g:markNative",
+                &[f.into()],
+            );
         }
     }
 
@@ -1061,7 +1071,12 @@ pub fn install_timer_belt(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
         Some(d0.into()),
     ) {
         set_prop(scope, global, "requestAnimationFrame", raf.into());
-        let _ = call_global(scope, global, "__diting_markNative", &[raf.into()]);
+        let _ = crate::webidl::core::v8_util::priv_call(
+            scope,
+            global,
+            b"diting#g:markNative",
+            &[raf.into()],
+        );
     }
     if let Some(wraf) = make_native_fn(
         scope,
@@ -1071,7 +1086,12 @@ pub fn install_timer_belt(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
         Some(d2.into()),
     ) {
         set_prop(scope, global, "webkitRequestAnimationFrame", wraf.into());
-        let _ = call_global(scope, global, "__diting_markNative", &[wraf.into()]);
+        let _ = crate::webidl::core::v8_util::priv_call(
+            scope,
+            global,
+            b"diting#g:markNative",
+            &[wraf.into()],
+        );
     }
     if let Some(caf) = make_native_fn(
         scope,
@@ -1081,7 +1101,12 @@ pub fn install_timer_belt(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
         Some(d1.into()),
     ) {
         set_prop(scope, global, "cancelAnimationFrame", caf.into());
-        let _ = call_global(scope, global, "__diting_markNative", &[caf.into()]);
+        let _ = crate::webidl::core::v8_util::priv_call(
+            scope,
+            global,
+            b"diting#g:markNative",
+            &[caf.into()],
+        );
     }
     let has_qm = prop_bool(scope, global, "queueMicrotask");
     if !has_qm {
@@ -1090,7 +1115,8 @@ pub fn install_timer_belt(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
         }
     }
     if let Some(qm) = get_prop(scope, global, "queueMicrotask") {
-        let _ = call_global(scope, global, "__diting_markNative", &[qm]);
+        let _ =
+            crate::webidl::core::v8_util::priv_call(scope, global, b"diting#g:markNative", &[qm]);
     }
 
     // Hidden exports matching timer_belt.js @@EXPORTS

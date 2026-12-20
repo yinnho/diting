@@ -590,7 +590,7 @@ webidl_cb!(fn cb_iframe_doc_acc(scope, global, args, mut rv) {
                 rv.set(ae);
                 return;
             }
-            if let Some(focused) = get_prop(scope, global, "__diting_focused")
+            if let Some(focused) = crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:focused")
                 .filter(|v| v.is_object() && !v.is_null())
                 .and_then(as_obj)
             {

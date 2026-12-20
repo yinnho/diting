@@ -132,7 +132,9 @@ fn scrollbar_mouse_down(
     if !x.is_finite() || !y.is_finite() {
         return false;
     }
-    let Some(hit_fn) = get_fn(scope, global, "__diting_scrollbarHit") else {
+    let Some(hit_fn) = diting_webidl::global_priv_get(scope, global, b"diting#g:scrollbarHit")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    else {
         return false;
     };
     let Some(mut doc) = get_obj(scope, global, "document") else {
@@ -445,12 +447,11 @@ fn hover_move(
         .map(|n| n.into())
         .unwrap_or_else(|| v8::null(scope).into());
     set_prop(scope, global, "__diting_hoverEl", next_val);
-    if let Some(f) = get_fn(scope, global, "__diting_setHoverTree") {
-        let fv: Local<v8::Value> = fireable
-            .map(|p| p.into())
-            .unwrap_or_else(|| v8::null(scope).into());
-        let _ = f.call(scope, global.into(), &[fv, next_val]);
-    }
+    let fv: Local<v8::Value> = fireable
+        .map(|p| p.into())
+        .unwrap_or_else(|| v8::null(scope).into());
+    let _ =
+        diting_webidl::global_priv_call(scope, global, b"diting#g:setHoverTree", &[fv, next_val]);
     let a_chain = fireable.map(|p| ht_chain(scope, p)).unwrap_or_default();
     let b_chain = next_el.map(|n| ht_chain(scope, n)).unwrap_or_default();
     if a_chain.is_empty() && b_chain.is_empty() {
@@ -547,9 +548,8 @@ fn press_active(
         .map(|o| o.into())
         .unwrap_or_else(|| v8::null(scope).into());
     set_prop(scope, global, "__diting_activeEl", next);
-    if let Some(f) = get_fn(scope, global, "__diting_setActiveTree") {
-        let _ = f.call(scope, global.into(), &[prev, next]);
-    }
+    let _ =
+        diting_webidl::global_priv_call(scope, global, b"diting#g:setActiveTree", &[prev, next]);
 }
 
 fn range_mouse_down(
@@ -652,7 +652,10 @@ impl JsRuntime {
                     let hit = hit_target(tc, global, ev.x, ev.y);
                     let target = hit
                         .map(|(e, _, _)| e)
-                        .or_else(|| get_obj(tc, global, "__diting_click_target"))
+                        .or_else(|| {
+                            diting_webidl::global_priv_get(tc, global, b"diting#g:clickTarget")
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        })
                         .or_else(|| doc.and_then(|d| get_obj(tc, d, "activeElement")))
                         .or_else(|| doc.and_then(|d| get_obj(tc, d, "body")));
                     let Some(target) = target else {
@@ -661,7 +664,12 @@ impl JsRuntime {
                     let (ex, ey) = hit.map(|(_, hx, hy)| (hx, hy)).unwrap_or((ev.x, ev.y));
                     hover_move(tc, global, hit.map(|(e, _, _)| e), ex, ey);
                     press_active(tc, global, Some(target));
-                    set_prop(tc, global, "__diting_click_target", target.into());
+                    diting_webidl::global_priv_set(
+                        tc,
+                        global,
+                        b"diting#g:clickTarget",
+                        target.into(),
+                    );
                     let md = v8::Object::new(tc);
                     let btn_v = v8::Integer::new(tc, ev.button_code as i32);
                     let cc_v = v8::Integer::new(tc, ev.click_count as i32);
@@ -725,12 +733,14 @@ impl JsRuntime {
                     });
                 }
                 NativeMouseKind::Move => {
-                    let cap = get_fn(tc, global, "__diting_pointerCaptureFor")
-                        .and_then(|f| {
-                            let one = v8::Integer::new(tc, 1);
-                            f.call(tc, global.into(), &[one.into()])
-                        })
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                    let one = v8::Integer::new(tc, 1);
+                    let cap = diting_webidl::global_priv_call(
+                        tc,
+                        global,
+                        b"diting#g:pointerCaptureFor",
+                        &[one.into()],
+                    )
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok());
                     let hit = match cap {
                         Some(c) => Some((c, ev.x, ev.y)),
                         None => hit_target(tc, global, ev.x, ev.y),
@@ -786,19 +796,24 @@ impl JsRuntime {
                     });
                 }
                 NativeMouseKind::Up => {
-                    let cap = get_fn(tc, global, "__diting_pointerCaptureFor")
-                        .and_then(|f| {
-                            let one = v8::Integer::new(tc, 1);
-                            f.call(tc, global.into(), &[one.into()])
-                        })
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                    let one = v8::Integer::new(tc, 1);
+                    let cap = diting_webidl::global_priv_call(
+                        tc,
+                        global,
+                        b"diting#g:pointerCaptureFor",
+                        &[one.into()],
+                    )
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok());
                     let hit = match cap {
                         Some(c) => Some((c, ev.x, ev.y)),
                         None => hit_target(tc, global, ev.x, ev.y),
                     };
                     let target = hit
                         .map(|(e, _, _)| e)
-                        .or_else(|| get_obj(tc, global, "__diting_click_target"))
+                        .or_else(|| {
+                            diting_webidl::global_priv_get(tc, global, b"diting#g:clickTarget")
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        })
                         .or_else(|| doc.and_then(|d| get_obj(tc, d, "activeElement")))
                         .or_else(|| doc.and_then(|d| get_obj(tc, d, "body")));
                     let Some(target) = target else {
@@ -938,7 +953,13 @@ impl JsRuntime {
                             ev.modifiers,
                             None,
                         ) {
-                            if let Some(dt) = get_fn(s, global, "__diting_dispatchTrustedClick") {
+                            if let Some(dt) = diting_webidl::global_priv_get(
+                                s,
+                                global,
+                                b"diting#g:dispatchTrustedClick",
+                            )
+                            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                            {
                                 let multi = v8::Boolean::new(s, ev.click_count >= 3);
                                 let _ = dt.call(
                                     s,
@@ -974,10 +995,13 @@ impl JsRuntime {
                         }
                     });
                     if cap.is_some() {
-                        if let Some(rel_fn) = get_fn(tc, global, "__diting_pointerCaptureRelease") {
-                            let one = v8::Integer::new(tc, 1);
-                            let _ = rel_fn.call(tc, global.into(), &[one.into()]);
-                        }
+                        let one = v8::Integer::new(tc, 1);
+                        let _ = diting_webidl::global_priv_call(
+                            tc,
+                            global,
+                            b"diting#g:pointerCaptureRelease",
+                            &[one.into()],
+                        );
                     }
                 }
             }

@@ -314,3 +314,112 @@ pub(crate) fn priv_has_val(
         .ok()
         .is_some_and(|obj| priv_has(scope, obj, name))
 }
+
+// ---------------------------------------------------------------------------
+// Unified frozen hidden CDP bridge namespace (`globalThis.__diting_cdp`)
+// ---------------------------------------------------------------------------
+
+const PRIV_CDP_NS: &[u8] = b"diting#g:cdpNs";
+
+super::webidl_cb!(pub(crate) fn cb_cdp_priv_get(scope, global, args, mut rv) {
+    let key = args.data().to_rust_string_lossy(scope);
+    if let Some(v) = priv_get(scope, global, key.as_bytes()) {
+        rv.set(v);
+    } else {
+        rv.set_undefined();
+    }
+});
+
+super::webidl_cb!(pub(crate) fn cb_cdp_priv_set(scope, global, args) {
+    let key = args.data().to_rust_string_lossy(scope);
+    priv_set(scope, global, key.as_bytes(), args.get(0));
+});
+
+/// Return (or lazily create) the realm's internal CDP bridge object stored in
+/// `v8::Private` `diting#g:cdpNs`. Frozen and exposed once at snapshot
+/// finalization as `globalThis.__diting_cdp`.
+pub(crate) fn ensure_cdp_ns<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Local<'s, v8::Object> {
+    if let Some(ns) = priv_get_obj(scope, global, PRIV_CDP_NS) {
+        return ns;
+    }
+    let nl = v8::null(scope);
+    let ns = v8::Object::with_prototype_and_properties(scope, nl.into(), &[], &[]);
+    priv_set(scope, global, PRIV_CDP_NS, ns.into());
+    ns
+}
+
+/// Register a data property (typically a native helper function) on the
+/// unified `globalThis.__diting_cdp` bridge namespace.
+pub(crate) fn cdp_ns_set(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    prop: &str,
+    val: Local<'_, v8::Value>,
+) {
+    let ns = ensure_cdp_ns(scope, global);
+    if let Some(k) = v8::String::new(scope, prop) {
+        let _ = ns.define_own_property(scope, k.into(), val, v8::PropertyAttribute::NONE);
+    }
+}
+
+/// Register a custom getter/setter accessor property on `globalThis.__diting_cdp`.
+pub(crate) fn cdp_ns_set_accessor(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    prop: &str,
+    get: Local<'_, v8::Function>,
+    set: Local<'_, v8::Function>,
+) {
+    let ns = ensure_cdp_ns(scope, global);
+    if let Some(k) = v8::String::new(scope, prop) {
+        let mut desc = v8::PropertyDescriptor::new_from_get_set(get.into(), set.into());
+        desc.set_enumerable(true);
+        desc.set_configurable(true);
+        let _ = ns.define_property(scope, k.into(), &desc);
+    }
+}
+
+/// Register a mutable accessor on `globalThis.__diting_cdp.<prop>` backed by
+/// hidden `v8::Private` slot `priv_key` on `global`. Because ECMAScript
+/// `Object.freeze` preserves accessor setters while locking configurability,
+/// CDP JS can read/write `globalThis.__diting_cdp.<prop>` even after freeze.
+pub(crate) fn cdp_ns_set_priv_accessor(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    prop: &str,
+    priv_key: &[u8],
+) {
+    let pk_str: Local<v8::Value> = istr(scope, priv_key).into();
+    let Some(gf) = make_native_fn(scope, cb_cdp_priv_get, "", 0, Some(pk_str)) else {
+        return;
+    };
+    let Some(sf) = make_native_fn(scope, cb_cdp_priv_set, "", 1, Some(pk_str)) else {
+        return;
+    };
+    cdp_ns_set_accessor(scope, global, prop, gf, sf);
+}
+
+/// Populate late/native CDP bridge entries, freeze the bridge object, and
+/// install it on `globalThis.__diting_cdp` as a non-enumerable, read-only,
+/// non-configurable own property.
+pub(crate) fn finalize_cdp_ns(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+    if let Some(gl) = priv_get(scope, global, b"diting#g:getEventListeners") {
+        cdp_ns_set(scope, global, "getEventListeners", gl);
+    }
+    cdp_ns_set_priv_accessor(scope, global, "clickTarget", b"diting#g:clickTarget");
+    cdp_ns_set_priv_accessor(scope, global, "focused", b"diting#g:focused");
+    cdp_ns_set_priv_accessor(scope, global, "hitTarget", b"diting#g:hitTarget");
+
+    let ns = ensure_cdp_ns(scope, global);
+    let _ = ns.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+    if let Some(k) = v8::String::new(scope, "__diting_cdp") {
+        let attrs = v8::PropertyAttribute::DONT_ENUM
+            | v8::PropertyAttribute::READ_ONLY
+            | v8::PropertyAttribute::DONT_DELETE;
+        let _ = global.define_own_property(scope, k.into(), ns.into(), attrs);
+    }
+    crate::webidl::core::value_families::push_hide_list(scope, global, "__diting_cdp");
+}

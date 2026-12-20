@@ -1004,7 +1004,7 @@ webidl_cb!(pub(crate) fn cb_resolve_inline_handler(scope, args, mut rv) {
         return;
     };
     let global = scope.get_current_context().global(scope);
-    if let Some(csp_fn) = get_prop(scope, global, "__diting_checkElementCsp")
+    if let Some(csp_fn) = crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:checkElementCsp")
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {
         let kind_v = v8_str(scope, "script-attr");

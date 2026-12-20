@@ -194,11 +194,16 @@ fn report_module_uncaught_error(
     url: &str,
 ) {
     let global = scope.get_current_context().global(scope);
-    let Some(key) = v8::String::new(scope, "__diting_reportUncaughtError") else {
+    let Some(key) = v8::String::new_from_one_byte(
+        scope,
+        b"diting#g:reportUncaughtError",
+        v8::NewStringType::Internalized,
+    ) else {
         return;
     };
+    let pk = v8::Private::for_api(scope, Some(key));
     let Some(report_fn) = global
-        .get(scope, key.into())
+        .get_private(scope, pk)
         .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
     else {
         return;

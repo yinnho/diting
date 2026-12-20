@@ -288,13 +288,13 @@ async fn wpt_phase9b_show_picker_user_activation_and_content_visibility() {
 
         // Trusted Escape keydown does NOT trigger user activation.
         const esc = new KeyboardEvent("keydown", { key: "Escape", bubbles: true });
-        __diting_markTrusted(esc);
+        globalThis.__diting_cdp.markTrusted(esc);
         btn.dispatchEvent(esc);
         out.escActive = navigator.userActivation.isActive;
 
         // Trusted click triggers user activation.
         const clk = new MouseEvent("click", { bubbles: true });
-        __diting_markTrusted(clk);
+        globalThis.__diting_cdp.markTrusted(clk);
         btn.dispatchEvent(clk);
         out.trustedHasBeenActive = navigator.userActivation.hasBeenActive;
         out.trustedIsActive = navigator.userActivation.isActive;
@@ -309,7 +309,7 @@ async fn wpt_phase9b_show_picker_user_activation_and_content_visibility() {
 
         // Changing content-visibility to visible allows showPicker() after fresh activation.
         const clk2 = new MouseEvent("click", { bubbles: true });
-        __diting_markTrusted(clk2);
+        globalThis.__diting_cdp.markTrusted(clk2);
         btn.dispatchEvent(clk2);
         wrap.style.contentVisibility = "visible";
         try {

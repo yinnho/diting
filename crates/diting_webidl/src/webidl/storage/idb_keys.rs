@@ -5,7 +5,7 @@ use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::priv_get_arr;
 use v8::{Local, Name, PropertyAttribute};
 
-use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
+use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
 use crate::webidl::media::audio_nodes::def_acc_on;
 
@@ -1293,7 +1293,12 @@ pub(crate) fn idb_str_list<'s>(
             nv.into(),
             PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
         );
-        let _ = call_global(scope, global, "__diting_markNative", &[f.into()]);
+        let _ = crate::webidl::core::v8_util::priv_call(
+            scope,
+            global,
+            b"diting#g:markNative",
+            &[f.into()],
+        );
     }
 
     let ctx = v8::Array::new(scope, 4);

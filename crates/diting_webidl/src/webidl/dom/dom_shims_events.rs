@@ -45,8 +45,9 @@ pub fn install_event_facade(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     let es_val = priv_get(scope, global, b"diting#g:event_state")
         .unwrap_or_else(|| v8::undefined(scope).into());
     install_hidden_val(scope, global, "_eventState", es_val);
-    if let Some(mt) = make_native_fn(scope, cb_mark_trusted, "__diting_markTrusted", 1, None) {
-        set_istr(scope, global, b"__diting_markTrusted", mt.into());
+    if let Some(mt) = make_native_fn(scope, cb_mark_trusted, "markTrusted", 1, None) {
+        priv_set(scope, global, b"diting#g:markTrusted", mt.into());
+        crate::webidl::core::v8_util::cdp_ns_set(scope, global, "markTrusted", mt.into());
     }
     if let Some(etp) = proto_of(scope, global, "EventTarget") {
         for m in ["addEventListener", "removeEventListener", "dispatchEvent"] {

@@ -587,12 +587,9 @@ pub fn apply_window_order(
     const HIDDEN_RUNTIME_GLOBALS: &[&str] = &[
         "__diting_objects",
         "__documentReadyState__",
-        "__diting_popups",
-        "__diting_iso_worlds",
         "__parserScriptOrder",
         "__parserScriptIdx",
         "__parserScriptCeiling",
-        "__diting_click_target",
     ];
     let Some(h) = obj_helpers(scope, global) else {
         return;

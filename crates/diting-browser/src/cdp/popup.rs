@@ -29,7 +29,7 @@ var _send = function(m, p) { _emit(_pfx + JSON.stringify({ method: m, params: p 
 var _seq = 0;
 var _popups = Object.create(null);
 var _namedPopups = Object.create(null);
-globalThis.__diting_popups = _popups;
+if (globalThis.__diting_cdp) globalThis.__diting_cdp.popups = _popups;
 function _resolve(u) {
   if (u === undefined || u === null || u === '' || u === 'about:blank') return 'about:blank';
   try { return new URL(String(u), location.href).href; } catch (e) { return String(u); }

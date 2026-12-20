@@ -131,7 +131,9 @@ fn flush_csp_for_el(
     global: Local<'_, v8::Object>,
     args: &[Local<'_, v8::Value>],
 ) {
-    if let Some(f) = prop_fn(scope, global, "__diting_flushCspViolations") {
+    if let Some(f) =
+        crate::webidl::core::v8_util::priv_get_fn(scope, global, b"diting#g:flushCspViolations")
+    {
         let _ = f.call(scope, global.into(), args);
     }
 }
@@ -366,7 +368,7 @@ webidl_cb!(fn cb_set_attribute_wrap(scope, global, args, mut rv) -> Option<()> {
                 let _hg = SetAttrHandlerGuard;
                 v8::tc_scope!(let tc, scope);
                 let (kind_sa, empty) = (v8_str(tc, "script-attr"), v8_str(tc, ""));
-                let ok = if let Some(chk) = prop_fn(tc, global, "__diting_checkElementCsp") {
+                let ok = if let Some(chk) = crate::webidl::core::v8_util::priv_get_fn(tc, global, b"diting#g:checkElementCsp") {
                     chk.call(tc, global.into(), &[kind_sa.into(), empty.into(), val_v8.into()])
                         .is_some_and(|v| v.boolean_value(tc))
                 } else if let Some(op_chk) = prop_fn(tc, ops, "op_csp_check_element") {
