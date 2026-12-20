@@ -305,7 +305,7 @@ async fn interactive_js_dialogs_confirm_and_prompt() {
     });
     client
         .ws
-        .send(Message::Text(eval_msg.to_string()))
+        .send(Message::Text(eval_msg.to_string().into()))
         .await
         .expect("send eval");
 
@@ -330,7 +330,8 @@ async fn interactive_js_dialogs_confirm_and_prompt() {
                 "params": { "accept": true },
                 "sessionId": session,
             })
-            .to_string(),
+            .to_string()
+            .into(),
         ))
         .await
         .expect("answer confirm");
@@ -356,7 +357,8 @@ async fn interactive_js_dialogs_confirm_and_prompt() {
                 "params": { "accept": true, "promptText": "ada" },
                 "sessionId": session,
             })
-            .to_string(),
+            .to_string()
+            .into(),
         ))
         .await
         .expect("answer prompt");

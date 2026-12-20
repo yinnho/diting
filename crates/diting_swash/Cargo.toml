@@ -25,10 +25,10 @@ std = ["skrifa/std", "zeno?/std", "yazi?/std"]
 name = "diting_swash"
 path = "src/lib.rs"
 
-# Upstream took skrifa ">= 0.31.1, <= 0.44"; pinned to the line we ride
-# (0.44 is in the lock) — the fontations train moves when we move it.
+# Upstream took skrifa ">= 0.31.1, <= 0.44"; bumped to 0.50 on our fontations
+# train (#83).
 [dependencies]
-skrifa = { version = "0.44", default-features = false }
+skrifa = { version = "0.50", default-features = false }
 yazi = { version = "0.2.1", optional = true, default-features = false }
 zeno = { version = "0.3.3", optional = true, default-features = false }
 

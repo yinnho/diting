@@ -152,7 +152,7 @@ impl Client {
             msg["sessionId"] = json!(session);
         }
         self.ws
-            .send(Message::Text(msg.to_string()))
+            .send(Message::Text(msg.to_string().into()))
             .await
             .expect("send");
         let frame = self
@@ -321,7 +321,7 @@ impl Client {
     /// next one that is no event. Those are kept.
     async fn raw(&mut self, text: &str) -> Option<Value> {
         self.ws
-            .send(Message::Text(text.to_string()))
+            .send(Message::Text(text.to_string().into()))
             .await
             .expect("send");
         loop {

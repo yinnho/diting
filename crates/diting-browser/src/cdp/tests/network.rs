@@ -709,7 +709,8 @@ async fn a_navigation_that_fails_keeps_the_documents_contexts() {
                 "params": { "url": format!("http://{addr}/aborted-nav") },
                 "sessionId": session,
             })
-            .to_string(),
+            .to_string()
+            .into(),
         ))
         .await
         .expect("send navigate");

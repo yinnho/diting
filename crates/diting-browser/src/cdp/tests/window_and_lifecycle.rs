@@ -784,7 +784,7 @@ async fn fetch_interception_and_network_extra_headers_playwright_route_pattern()
     });
     client
         .ws
-        .send(Message::Text(msg.to_string()))
+        .send(Message::Text(msg.to_string().into()))
         .await
         .unwrap();
 
@@ -840,7 +840,8 @@ async fn fetch_interception_and_network_extra_headers_playwright_route_pattern()
                 },
                 "sessionId": session
             })
-            .to_string(),
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();
@@ -893,7 +894,8 @@ async fn fetch_interception_and_network_extra_headers_playwright_route_pattern()
                 },
                 "sessionId": session
             })
-            .to_string(),
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();

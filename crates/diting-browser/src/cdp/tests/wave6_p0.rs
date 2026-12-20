@@ -14,7 +14,7 @@ async fn send_only(client: &mut Client, id: u64, method: &str, params: Value, se
     let msg = json!({ "id": id, "method": method, "params": params, "sessionId": session });
     client
         .ws
-        .send(Message::Text(msg.to_string()))
+        .send(Message::Text(msg.to_string().into()))
         .await
         .expect("send");
 }
