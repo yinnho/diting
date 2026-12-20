@@ -4,17 +4,17 @@
 //! overload resolution, dictionary reading with Chrome's exact error
 //! wording, the eight component getters, test/exec input processing and
 //! the exec result object shape. Instances are runtime-only (never baked),
-//! so state is a boxed compiled pattern behind a v8 External plus a
-//! guaranteed finalizer; identity is the family tag in internal field 0.
-//!
-//! Known small compromise: the Weak handle itself is mem::forgotten so the
-//! finalizer survives (dropping a Weak cancels its finalizer, and
-//! re-adopting it inside the guaranteed finalizer would touch a possibly-
-//! dying isolate). Cost: the ~48-byte WeakData per instance, never the
-//! compiled pattern itself. Documented in the migration ledger.
+//! backed by a per-realm generational `NativeArena<UrlPattern>` so every
+//! compiled pattern and its `v8::Weak` handle are deterministically freed on
+//! GC or realm/isolate teardown with zero raw-pointer fabrication.
+
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use diting_urlpattern as up;
 use v8::{FunctionCallbackInfo, Local};
+
+use crate::arena::{ArenaHandle, NativeArena};
 
 use super::matrix_conv::{illegal, throw_type};
 
@@ -37,28 +37,28 @@ pub(crate) fn external_refs() -> Vec<v8::ExternalReference> {
 
 // ---- state ----------------------------------------------------------------
 
+type FallbackArena = Rc<RefCell<NativeArena<up::UrlPattern>>>;
+
 fn write_state(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>, pat: up::UrlPattern) {
-    let ptr = Box::into_raw(Box::new(pat));
-    let ext = v8::External::new(scope, ptr as *mut std::ffi::c_void);
-    this.set_internal_field(0, v8::Integer::new(scope, FAMILY).into());
-    this.set_internal_field(1, ext.into());
-    let fin = move || {
-        // SAFETY: `ptr` was created via `Box::into_raw` above and this
-        // guaranteed GC finalizer runs at most once after the JS object dies.
-        unsafe { drop(Box::from_raw(ptr)) };
+    let handle = if let Some(realm) = crate::realm_state::ensure_realm_from_scope(scope) {
+        let h = realm.url_patterns.borrow_mut().alloc(scope, this, pat);
+        h
+    } else {
+        let arena = if let Some(a) = scope.get_slot::<FallbackArena>() {
+            a.clone()
+        } else {
+            let a = Rc::new(RefCell::new(NativeArena::new()));
+            scope.set_slot::<FallbackArena>(a.clone());
+            a
+        };
+        let h = arena.borrow_mut().alloc(scope, this, pat);
+        h
     };
-    // dropping a rusty-v8 Weak cancels its finalizer, so the handle must
-    // never be dropped: ManuallyDrop keeps the finalizer armed for the
-    // object lifetime. v8 reclaims the WeakData bookkeeping at context
-    // teardown; the UrlPattern box itself is reclaimed by the finalizer.
-    let weak = v8::Weak::with_guaranteed_finalizer(scope, this, Box::new(fin));
-    let _pinned = std::mem::ManuallyDrop::new(weak);
+    this.set_internal_field(0, v8::Integer::new(scope, FAMILY).into());
+    this.set_internal_field(1, v8::Integer::new(scope, handle.raw()).into());
 }
 
-fn read_state(
-    scope: &mut v8::PinScope<'_, '_>,
-    this: Local<v8::Object>,
-) -> Option<&'static up::UrlPattern> {
+fn read_handle(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>) -> Option<ArenaHandle> {
     if this.internal_field_count() != NFIELDS {
         return None;
     }
@@ -66,16 +66,22 @@ fn read_state(
     if tag.int32_value(scope)? != FAMILY {
         return None;
     }
-    let ext: Local<v8::Value> = this.get_internal_field(scope, 1)?.try_into().ok()?;
-    let ext = Local::<v8::External>::try_from(ext).ok()?;
-    let ptr = ext.value() as *const up::UrlPattern;
-    if ptr.is_null() {
-        return None;
+    let raw_v: Local<v8::Value> = this.get_internal_field(scope, 1)?.try_into().ok()?;
+    ArenaHandle::from_raw(raw_v.int32_value(scope)?)
+}
+
+fn with_pattern<R>(
+    scope: &v8::PinScope<'_, '_>,
+    handle: ArenaHandle,
+    f: impl FnOnce(&up::UrlPattern) -> R,
+) -> Option<R> {
+    if let Some(realm) = crate::realm_state::realm_from_scope(scope) {
+        let borrow = realm.url_patterns.borrow();
+        return borrow.get(handle).map(f);
     }
-    // SAFETY: the pointer is written once at construction and the box is
-    // dropped only by the GC finalizer, which cannot run while a live
-    // reference reached it here.
-    Some(unsafe { &*ptr })
+    let arena = scope.get_slot::<FallbackArena>()?;
+    let borrow = arena.borrow();
+    borrow.get(handle).map(f)
 }
 
 // ---- small helpers --------------------------------------------------------
@@ -288,30 +294,42 @@ const COMPONENTS: [&str; 8] = [
 ];
 
 crate::webidl::core::v8_util::webidl_cb!(fn comp_get(scope, args, mut rv) {
-    let Some(p) = read_state(scope, args.this()) else {
+    let Some(handle) = read_handle(scope, args.this()) else {
         illegal(scope);
         return;
     };
     let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
-    let s = match idx {
-        0 => p.protocol(),
-        1 => p.username(),
-        2 => p.password(),
-        3 => p.hostname(),
-        4 => p.port(),
-        5 => p.pathname(),
-        6 => p.search(),
-        _ => p.hash(),
-    };
-    rv.set(v8::String::new(scope, s).unwrap().into());
-});
-
-crate::webidl::core::v8_util::webidl_cb!(fn has_re_get(scope, args, mut rv) {
-    let Some(p) = read_state(scope, args.this()) else {
+    let Some(s) = with_pattern(scope, handle, |p| {
+        match idx {
+            0 => p.protocol(),
+            1 => p.username(),
+            2 => p.password(),
+            3 => p.hostname(),
+            4 => p.port(),
+            5 => p.pathname(),
+            6 => p.search(),
+            _ => p.hash(),
+        }
+        .to_string()
+    }) else {
         illegal(scope);
         return;
     };
-    rv.set(v8::Boolean::new(scope, p.has_regexp_groups()).into());
+    if let Some(sv) = v8::String::new(scope, &s) {
+        rv.set(sv.into());
+    }
+});
+
+crate::webidl::core::v8_util::webidl_cb!(fn has_re_get(scope, args, mut rv) {
+    let Some(handle) = read_handle(scope, args.this()) else {
+        illegal(scope);
+        return;
+    };
+    let Some(has_re) = with_pattern(scope, handle, |p| p.has_regexp_groups()) else {
+        illegal(scope);
+        return;
+    };
+    rv.set(v8::Boolean::new(scope, has_re).into());
 });
 
 // ---- test / exec ----------------------------------------------------------
@@ -321,10 +339,14 @@ crate::webidl::core::v8_util::webidl_cb!(fn test_exec(scope, args, mut rv) {
     let name = if is_test { "test" } else { "exec" };
     let pre_owned = format!("Failed to execute '{name}' on 'URLPattern'");
     let pre = pre_owned.as_str();
-    let Some(p) = read_state(scope, args.this()) else {
+    let Some(handle) = read_handle(scope, args.this()) else {
         illegal(scope);
         return;
     };
+    if with_pattern(scope, handle, |_| ()).is_none() {
+        illegal(scope);
+        return;
+    }
     let input = {
         let v = args.get(0);
         if v.is_null() {
@@ -442,7 +464,7 @@ crate::webidl::core::v8_util::webidl_cb!(fn test_exec(scope, args, mut rv) {
         }
     };
 
-    let result = p.exec(mi).ok().flatten();
+    let result = with_pattern(scope, handle, |p| p.exec(mi).ok().flatten()).flatten();
     if is_test {
         rv.set(v8::Boolean::new(scope, result.is_some()).into());
         return;

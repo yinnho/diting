@@ -603,7 +603,7 @@ pub(crate) fn prepare_iframe_dynamic_script(
                     attach_iframe_module_error_handler(scope, mod_p, win, doc, Some(script), false);
             }
         } else {
-            eval_in_frame(scope, global, el, doc, win, seq, script.into(), &tc);
+            eval_in_frame(scope, global, el, doc, win, seq, script.into(), &tc, None);
         }
         return;
     };
@@ -771,7 +771,18 @@ pub(crate) fn handle_dyn_iframe_script_fetch(
                 dispatch_script_event(scope, global, s_el, "load");
             }
         } else {
-            eval_in_frame(scope, global, el, doc, win, seq, s_el.into(), &body);
+            let url_opt = (!final_u.is_empty()).then_some(final_u.as_str());
+            eval_in_frame(
+                scope,
+                global,
+                el,
+                doc,
+                win,
+                seq,
+                s_el.into(),
+                &body,
+                url_opt,
+            );
             dispatch_script_event(scope, global, s_el, "load");
         }
     } else {
@@ -848,7 +859,7 @@ pub(crate) fn run_iframe_close_scripts(
             continue;
         }
         let tc = prop_str(scope, s, "textContent").unwrap_or_default();
-        eval_in_frame(scope, global, el, doc, win, seq, s.into(), &tc);
+        eval_in_frame(scope, global, el, doc, win, seq, s.into(), &tc, None);
     }
     if has_async_scripts
         || prop_arr(scope, doc, "_pendingWrittenScripts").is_some_and(|a| a.length() > 0)

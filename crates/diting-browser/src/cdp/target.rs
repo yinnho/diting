@@ -617,9 +617,7 @@ pub(super) async fn close_http_target(hub: SharedHub, target: &str) -> bool {
         }
         hub.close_pages(&[target.to_string()], 0, &mut out)
     };
-    for (outbox, frame) in out.spill {
-        let _ = outbox.send(frame);
-    }
+    super::hub::drain_spill(out.spill);
     close_engine(hub, engine).await;
     true
 }

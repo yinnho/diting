@@ -234,6 +234,13 @@ pub(crate) fn scan_families(
         while let Some(sr) = stack.pop() {
             for nid in dom.descendants_iter(sr) {
                 all.push(nid.raw() as i32);
+                dom.with_node(nid, |node| {
+                    if let NodeData::Element { name, .. } = &node.data {
+                        if matches!(name.local.as_str(), "iframe" | "frame") {
+                            iframes.push(nid.raw() as i32);
+                        }
+                    }
+                });
                 if let Some(nested) = dom.shadow_root(nid) {
                     stack.push(nested);
                 }
@@ -312,6 +319,17 @@ pub(crate) fn scan_removal(
         while let Some(sr) = stack.pop() {
             for nid in dom.descendants_iter(sr) {
                 all.push(nid.raw() as i32);
+                if let Some(node) = dom.get_node(nid) {
+                    if let NodeData::Element { name, .. } = &node.data {
+                        match name.local.as_str() {
+                            "dialog" => has_dialog = true,
+                            "link" => has_link = true,
+                            "details" => has_details = true,
+                            _ => {}
+                        }
+                        elements.push(nid.raw() as i32);
+                    }
+                }
                 if let Some(nested) = dom.shadow_root(nid) {
                     stack.push(nested);
                 }

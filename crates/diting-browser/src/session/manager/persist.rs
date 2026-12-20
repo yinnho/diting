@@ -207,16 +207,24 @@ impl SessionManager {
         let Some((mut record, _)) = bound_login_state_value(session_id, record) else {
             return;
         };
-        if let Err(e) = crate::store::mutate_account(owner, name, |rec| {
-            if rec.get("verify").is_some_and(|v| v.is_object()) {
-                record["verify"] = rec["verify"].clone();
-            }
-            if rec.get("persona").is_some_and(|v| v.is_object()) {
-                record["persona"] = rec["persona"].clone();
-            }
-            *rec = record;
-        }) {
-            tracing::debug!("account save failed for {name}: {e}");
+        let owner_s = owner.to_string();
+        let name_s = name.to_string();
+        let res = tokio::task::spawn_blocking(move || {
+            crate::store::mutate_account(&owner_s, &name_s, |rec| {
+                if rec.get("verify").is_some_and(|v| v.is_object()) {
+                    record["verify"] = rec["verify"].clone();
+                }
+                if rec.get("persona").is_some_and(|v| v.is_object()) {
+                    record["persona"] = rec["persona"].clone();
+                }
+                *rec = record;
+            })
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::debug!("account save failed for {name}: {e}"),
+            Err(e) => tracing::debug!("account save task failed for {name}: {e}"),
         }
     }
 
@@ -327,7 +335,7 @@ impl SessionManager {
         if accept || prompt_text.is_some() {
             if let Some(s) = self.sessions.get(session_id) {
                 let (tx, _rx) = oneshot::channel();
-                let _ = s.cmd_tx.send(SessionCommand::Dialog {
+                let _ = s.cmd_tx.try_send(SessionCommand::Dialog {
                     action: if accept { "accept" } else { "dismiss" }.to_string(),
                     prompt_text,
                     reply: tx,
@@ -742,7 +750,7 @@ impl SessionManager {
         if accept || prompt_text.is_some() {
             if let Some(s) = self.sessions.get(&new_id) {
                 let (tx, _rx) = oneshot::channel();
-                let _ = s.cmd_tx.send(SessionCommand::Dialog {
+                let _ = s.cmd_tx.try_send(SessionCommand::Dialog {
                     action: if accept { "accept" } else { "dismiss" }.to_string(),
                     prompt_text,
                     reply: tx,
@@ -802,13 +810,13 @@ impl SessionManager {
 
 async fn raw_send_detached<T>(
     session_id: &str,
-    cmd_tx: &tokio::sync::mpsc::UnboundedSender<SessionCommand>,
+    cmd_tx: &tokio::sync::mpsc::Sender<SessionCommand>,
     thread: std::thread::ThreadId,
     nav_frame: Option<&super::super::state::NavFrameShared>,
     make_cmd: impl FnOnce(oneshot::Sender<T>) -> SessionCommand,
 ) -> Option<T> {
     let (reply_tx, mut reply_rx) = oneshot::channel();
-    cmd_tx.send(make_cmd(reply_tx)).ok()?;
+    cmd_tx.try_send(make_cmd(reply_tx)).ok()?;
     super::await_reply_for_realm(session_id, thread, nav_frame, &mut reply_rx)
         .await
         .ok()
@@ -837,8 +845,8 @@ pub(crate) async fn clone_session_unlocked(session_id: &str) -> Result<Value, Se
     };
     let (reply_tx, mut reply_rx) = oneshot::channel();
     cmd_tx
-        .send(SessionCommand::LoginSnapshot { reply: reply_tx })
-        .map_err(|_| SessionError::ThreadDied("session thread died".to_string()))?;
+        .try_send(SessionCommand::LoginSnapshot { reply: reply_tx })
+        .map_err(super::map_cmd_try_send_err)?;
     let data =
         match super::await_reply_for_realm(session_id, thread, Some(&nav_frame), &mut reply_rx)
             .await

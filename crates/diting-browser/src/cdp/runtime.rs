@@ -540,20 +540,17 @@ pub(super) const EITHER: &str = "Either nodeId, backendNodeId or objectId must b
 /// `node_dom.js` across CDP `DOM.*` / `Accessibility.*` / `CSS.*` scripts.
 pub(super) fn dom_preamble(fresh_expr: &str) -> String {
     format!(
-        "var __di = globalThis.__diting_cdp_dom_init; \
+        "var __di = globalThis.__diting_cdp && globalThis.__diting_cdp.domInit; \
          if (typeof __di !== 'function') return {{ {VERDICT}: '{DOM_HELPER_SENTINEL}' }}; \
          var dom = __di({fresh_expr});"
     )
 }
 
-/// Compile and cache `node_dom.js` once per V8 realm as a non-enumerable
-/// `globalThis.__diting_cdp_dom_init` initializer (survives `document.open()`,
-/// invisible to `Object.keys(globalThis)`).
+/// Compile and cache `node_dom.js` once per V8 realm inside the frozen,
+/// write-once `globalThis.__diting_cdp.domInit` slot (off writable
+/// `globalThis`, survives `document.open()`, invisible to `Object.keys`).
 pub(super) async fn install_dom_helper(engine: &str) -> Result<(), String> {
-    let script = format!(
-        "Object.defineProperty(globalThis, '__diting_cdp_dom_init', \
-         {{ value: ({NODE_JS}), writable: true, configurable: true, enumerable: false }}); true"
-    );
+    let script = format!("globalThis.__diting_cdp.domInit = ({NODE_JS}); true");
     let (outcome, _, _, _) = send_command(engine, |reply| SessionCommand::EvalRemote {
         script,
         await_promise: false,
@@ -744,7 +741,7 @@ pub(super) async fn dom_call(
         .cloned()
         .unwrap_or(Value::Null);
     let init_guard = if as_handle {
-        "var __di = globalThis.__diting_cdp_dom_init; \
+        "var __di = globalThis.__diting_cdp && globalThis.__diting_cdp.domInit; \
          if (typeof __di !== 'function') return undefined; \
          var dom = __di(__fresh);"
             .to_string()

@@ -129,7 +129,7 @@ mod tests {
     #[test]
     fn round41_dom_storage_derives_authoritative_origin_and_blocks_spoofing() {
         let mut hub = Hub::default();
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
         hub.clients.insert(
             1,
             ClientSlot {

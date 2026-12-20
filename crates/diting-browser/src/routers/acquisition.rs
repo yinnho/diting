@@ -792,6 +792,8 @@ pub(crate) async fn click_handler(
     }
     // /click fetches the URL autonomously before acting on it — same robots
     // gate as /fetch (see robots.rs for the contract).
+    crate::server::validate_nav_url(&req.url, true)
+        .map_err(|msg| AppError::BadRequest(msg.to_string()))?;
     robots::assert_allowed(&req.url)
         .await
         .map_err(AppError::Forbidden)?;
@@ -819,6 +821,8 @@ pub(crate) async fn eval_handler(
     }
     // /eval fetches the URL autonomously to run the script on it — same
     // robots gate as /fetch (see robots.rs for the contract).
+    crate::server::validate_nav_url(&req.url, true)
+        .map_err(|msg| AppError::BadRequest(msg.to_string()))?;
     robots::assert_allowed(&req.url)
         .await
         .map_err(AppError::Forbidden)?;

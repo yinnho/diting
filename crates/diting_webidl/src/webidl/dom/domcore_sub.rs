@@ -7,7 +7,8 @@
 
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
-    owner_doc_get, priv_get, priv_get_bool, priv_get_set, priv_set, priv_set_bool, webidl_cb,
+    owner_doc_get, priv_call, priv_get, priv_get_bool, priv_get_set, priv_set, priv_set_bool,
+    webidl_cb,
 };
 use v8::{Local, Name, PropertyDescriptor};
 
@@ -445,11 +446,88 @@ fn set_sr_html_and_notify(
     if let Some(nid_i) = nid_i32(scope, this) {
         let allow_dsd = cmd_name == "set_html_unsafe";
         let sv_rust = sv.to_rust_string_lossy(scope);
-        if let Some(hw) = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
-            c.set_inner_html(dom, h, nid_i, &sv_rust, allow_dsd)
-        }) {
+        let had_frames = get_prop(scope, global, "length")
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0)
+            > 0
+            || priv_get(scope, global, b"diting#g:iframeDocCount")
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(0)
+                > 0;
+        if let Some((hw, removed_frames, inserted_frames)) =
+            crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+                let collect_frames =
+                    |dom: &diting_dom::DomTree, sr_id: diting_dom::NodeId| -> Vec<i32> {
+                        crate::dom_core::scan::shadow_including_elements(dom, sr_id)
+                            .into_iter()
+                            .filter(|&id| {
+                                id != sr_id
+                                && dom
+                                    .with_node(id, |node| {
+                                        matches!(
+                                            &node.data,
+                                            diting_dom::NodeData::Element { name, .. }
+                                                if matches!(name.local.as_str(), "iframe" | "frame")
+                                        )
+                                    })
+                                    .unwrap_or(false)
+                            })
+                            .map(|id| id.raw() as i32)
+                            .collect()
+                    };
+                let removed_frames = if had_frames && nid_i >= 0 {
+                    collect_frames(dom, diting_dom::NodeId::new(nid_i as u32))
+                } else {
+                    Vec::new()
+                };
+                let hw = c.set_inner_html(dom, h, nid_i, &sv_rust, allow_dsd);
+                let inserted_frames = if nid_i >= 0 {
+                    let sr_id = diting_dom::NodeId::new(nid_i as u32);
+                    if dom.shadow_including_root(sr_id) == Some(dom.document()) {
+                        collect_frames(dom, sr_id)
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+                (hw, removed_frames, inserted_frames)
+            })
+        {
             if !hw.sc.is_empty() {
                 enqueue_slotchange_i32s(scope, global, &hw.sc);
+            }
+            if !removed_frames.is_empty() {
+                let pruned = v8::Array::new(scope, removed_frames.len() as i32);
+                for (i, fid) in removed_frames.iter().enumerate() {
+                    let fv = v8::Integer::new(scope, *fid);
+                    pruned.set_index(scope, i as u32, fv.into());
+                }
+                let payload = v8::Object::new(scope);
+                set_prop(scope, payload, "e", pruned.into());
+                let _ = priv_call(
+                    scope,
+                    global,
+                    b"diting#g:pruneRemovedFrames",
+                    &[payload.into()],
+                );
+            }
+            if !inserted_frames.is_empty() {
+                let f_arr = v8::Array::new(scope, inserted_frames.len() as i32);
+                for (i, fid) in inserted_frames.iter().enumerate() {
+                    let fv = v8::Integer::new(scope, *fid);
+                    f_arr.set_index(scope, i as u32, fv.into());
+                }
+                let scan_obj = v8::Object::new(scope);
+                set_prop(scope, scan_obj, "f", f_arr.into());
+                let tr = v8::Boolean::new(scope, true);
+                set_prop(scope, scan_obj, "c", tr.into());
+                super::domcore_scan::register_iframes_in_host(
+                    scope,
+                    global,
+                    this.into(),
+                    scan_obj.into(),
+                );
             }
         }
     }

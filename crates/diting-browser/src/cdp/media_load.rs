@@ -62,9 +62,7 @@ fn broadcast_net(hub: &Hub, target: &str, method: &str, params: Value) {
     for (client, level) in sessions {
         deliver(hub, &mut out, 0, (client, level), method, params.clone());
     }
-    for (outbox, frame) in out.spill {
-        let _ = outbox.send(frame);
-    }
+    super::hub::drain_spill(out.spill);
 }
 
 async fn finish_js(engine: &str, req_id: &str, ok: bool, text: &str) {
@@ -754,9 +752,7 @@ pub(super) fn spawn_parser_media_loads(
                 super::navigation::emit_deferred_load(&mut guard, &target_id, 0, &mut out);
             }
         }
-        for (outbox, frame) in out.spill {
-            let _ = outbox.send(frame);
-        }
+        super::hub::drain_spill(out.spill);
     });
 }
 
@@ -985,8 +981,6 @@ pub(super) fn spawn_body_stylesheet_resume(
                 }
             }
         }
-        for (outbox, frame) in out.spill {
-            let _ = outbox.send(frame);
-        }
+        super::hub::drain_spill(out.spill);
     });
 }

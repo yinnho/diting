@@ -19,10 +19,7 @@ use crate::session::{send_command, SessionCommand};
 const AX_HELPER_SENTINEL: &str = "__diting_no_ax_helper";
 
 async fn install_ax_helper(engine: &str) -> Result<(), String> {
-    let script = format!(
-        "Object.defineProperty(globalThis, '__diting_cdp_ax_init', \
-         {{ value: ({AX_JS}), writable: true, configurable: true, enumerable: false }}); true"
-    );
+    let script = format!("globalThis.__diting_cdp.axInit = ({AX_JS}); true");
     let (outcome, _, _, _) = send_command(engine, |reply| SessionCommand::EvalRemote {
         script,
         await_promise: false,
@@ -43,7 +40,7 @@ async fn install_ax_helper(engine: &str) -> Result<(), String> {
 
 fn ax_preamble(frame_lit: &str) -> String {
     format!(
-        "var __ai = globalThis.__diting_cdp_ax_init; \
+        "var __ai = globalThis.__diting_cdp && globalThis.__diting_cdp.axInit; \
          if (typeof __ai !== 'function') return {{ {VERDICT}: '{AX_HELPER_SENTINEL}' }}; \
          var ax = __ai(dom, {frame_lit});"
     )

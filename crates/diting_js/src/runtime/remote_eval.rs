@@ -214,163 +214,15 @@ impl JsRuntime {
         frame_nid: Option<u32>,
         input: EvalInput,
     ) -> Result<EvalOutcome, String> {
-        let swapped = match frame_nid {
-            None => false,
-            Some(nid) => {
-                if !self.frame_swap(nid)? {
-                    return Err(format!(
-                        "frame eval: iframe nid={} content not ready (detached or cross-origin)",
-                        nid
-                    ));
-                }
-                true
-            }
-        };
-        let result = self
-            .evaluate_remote_outcome_inner(
-                expression,
-                return_by_value,
-                await_promise,
-                await_budget_ms,
-                input,
-            )
-            .await;
-        if swapped {
-            self.frame_restore();
-        }
-        result
-    }
-
-    /// Swap the main realm's global bindings for iframe `nid`'s content
-    /// window natively via V8 API (zero JS compilation).
-    fn frame_swap(&mut self, nid: u32) -> Result<bool, String> {
-        Ok(self.runtime.with_scope(|scope| {
-            v8::tc_scope!(let tc, scope);
-            let global = tc.get_current_context().global(tc);
-            let Some(nid_i) = i32::try_from(nid).ok() else {
-                return false;
-            };
-            let Some(el) =
-                Local::<v8::Object>::try_from(diting_webidl::wrap_nid_value(tc, global, nid_i))
-                    .ok()
-            else {
-                return false;
-            };
-            let connected =
-                get_obj_prop(tc, el, "isConnected").is_some_and(|v| v.boolean_value(tc));
-            if !connected || tc.has_caught() {
-                tc.reset();
-                return false;
-            }
-            let doc = get_obj_prop(tc, el, "_iframeDoc")
-                .filter(|v| v.boolean_value(tc))
-                .or_else(|| {
-                    get_obj_prop(tc, el, "contentDocument").filter(|v| v.boolean_value(tc))
-                });
-            let win = get_obj_prop(tc, el, "contentWindow")
-                .filter(|v| v.boolean_value(tc))
-                .or_else(|| get_obj_prop(tc, el, "_iframeWin").filter(|v| v.boolean_value(tc)));
-            if tc.has_caught() {
-                tc.reset();
-                return false;
-            }
-            let (Some(doc), Some(win)) = (doc, win) else {
-                return false;
-            };
-            let Some(win_obj) = Local::<v8::Object>::try_from(win).ok() else {
-                return false;
-            };
-
-            let sl = get_obj_prop(tc, global, "__ditingWinSlot")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-            let saved = v8::Array::new(tc, 5);
-            let undef: Local<v8::Value> = v8::undefined(tc).into();
-            for (idx, name) in ["document", "window", "self", "frames"].iter().enumerate() {
-                let v = get_obj_prop(tc, global, name).unwrap_or(undef);
-                let _ = saved.set_index(tc, idx as u32, v);
-            }
-            if let Some(sl_obj) = sl {
-                let sl_saved = v8::Object::new(tc);
-                for (short, full) in [
-                    ("d", "document"),
-                    ("w", "window"),
-                    ("s", "self"),
-                    ("f", "frames"),
-                ] {
-                    let v = get_obj_prop(tc, sl_obj, full).unwrap_or(undef);
-                    set_obj_prop(tc, sl_saved, short, v);
-                }
-                let _ = saved.set_index(tc, 4, sl_saved.into());
-                set_obj_prop(tc, sl_obj, "document", doc);
-                set_obj_prop(tc, sl_obj, "window", win);
-                set_obj_prop(tc, sl_obj, "self", win);
-                set_obj_prop(tc, sl_obj, "frames", win);
-            } else {
-                let _ = saved.set_index(tc, 4, v8::null(tc).into());
-            }
-            set_obj_prop(tc, global, "__diting_frame_saved", saved.into());
-            set_obj_prop(tc, global, "document", doc);
-            set_obj_prop(tc, global, "window", win);
-            set_obj_prop(tc, global, "self", win);
-            set_obj_prop(tc, global, "frames", win);
-            if let Some(loc_key) = v8::String::new(tc, "__diting_frame_location") {
-                let loc_val = get_obj_prop(tc, win_obj, "location").unwrap_or(undef);
-                let _ = global.define_own_property(
-                    tc,
-                    loc_key.into(),
-                    loc_val,
-                    v8::PropertyAttribute::DONT_ENUM,
-                );
-            }
-            if tc.has_caught() {
-                tc.reset();
-                return false;
-            }
-            true
-        }))
-    }
-
-    /// Restore the globals stashed by [`frame_swap`] natively via V8 API.
-    fn frame_restore(&mut self) {
-        self.runtime.with_scope(|scope| {
-            v8::tc_scope!(let tc, scope);
-            let global = tc.get_current_context().global(tc);
-            let Some(saved) = get_obj_prop(tc, global, "__diting_frame_saved")
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-            else {
-                return;
-            };
-            let sl = get_obj_prop(tc, global, "__ditingWinSlot")
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-            if let (Some(sl_obj), Some(s4)) = (
-                sl,
-                saved
-                    .get_index(tc, 4)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-            ) {
-                let undef: Local<v8::Value> = v8::undefined(tc).into();
-                for (short, full) in [
-                    ("d", "document"),
-                    ("w", "window"),
-                    ("s", "self"),
-                    ("f", "frames"),
-                ] {
-                    let v = get_obj_prop(tc, s4, short).unwrap_or(undef);
-                    set_obj_prop(tc, sl_obj, full, v);
-                }
-            }
-            let undef: Local<v8::Value> = v8::undefined(tc).into();
-            for (idx, name) in ["document", "window", "self", "frames"].iter().enumerate() {
-                let v = saved.get_index(tc, idx as u32).unwrap_or(undef);
-                set_obj_prop(tc, global, name, v);
-            }
-            del_obj_prop(tc, global, "__diting_frame_saved");
-            del_obj_prop(tc, global, "__diting_frame_location");
-            if tc.has_caught() {
-                tracing::warn!("frame restore threw in V8");
-                tc.reset();
-            }
-        });
+        self.evaluate_remote_outcome_inner(
+            expression,
+            return_by_value,
+            await_promise,
+            await_budget_ms,
+            frame_nid,
+            input,
+        )
+        .await
     }
 
     async fn evaluate_remote_outcome_inner(
@@ -379,6 +231,7 @@ impl JsRuntime {
         return_by_value: bool,
         await_promise: bool,
         await_budget_ms: u64,
+        frame_nid: Option<u32>,
         input: EvalInput,
     ) -> Result<EvalOutcome, String> {
         self.object_counter += 1;
@@ -386,10 +239,27 @@ impl JsRuntime {
 
         self.heal_before_entry();
         let eval_wd = self.arm_watchdog(Self::eval_watchdog_duration(await_budget_ms));
-        let exec = self
-            .runtime
-            .with_active_scope(|scope| eval_script_native(scope, expression, input));
+        let exec_res: Result<NativeExecOutcome, String> =
+            self.runtime.with_active_scope(|scope| match frame_nid {
+                None => Ok(eval_script_native(scope, expression, input)),
+                Some(nid) => {
+                    let Some(nid_i) = i32::try_from(nid).ok() else {
+                        return Err(format!(
+                            "frame eval: iframe nid={nid} content not ready (detached or cross-origin)"
+                        ));
+                    };
+                    diting_webidl::with_iframe_child_context(scope, nid_i, |cscope| {
+                        eval_script_native(cscope, expression, input)
+                    })
+                    .ok_or_else(|| {
+                        format!(
+                            "frame eval: iframe nid={nid} content not ready (detached or cross-origin)"
+                        )
+                    })
+                }
+            });
         let eval_fired = self.disarm_watchdog(eval_wd);
+        let exec = exec_res?;
         if self.runtime.take_cdp_terminated() {
             self.runtime.revive();
             return Err("Execution was terminated".to_string());
@@ -636,31 +506,15 @@ impl JsRuntime {
         await_promise: bool,
         frame_nid: Option<u32>,
     ) -> Result<EvalOutcome, String> {
-        let swapped = match frame_nid {
-            None => false,
-            Some(nid) => {
-                if !self.frame_swap(nid)? {
-                    return Err(format!(
-                        "frame callFunctionOn: iframe nid={} content not ready (detached or cross-origin)",
-                        nid
-                    ));
-                }
-                true
-            }
-        };
-        let result = self
-            .call_function_on_remote_outcome_inner(
-                function_declaration,
-                object_id,
-                arguments,
-                return_by_value,
-                await_promise,
-            )
-            .await;
-        if swapped {
-            self.frame_restore();
-        }
-        result
+        self.call_function_on_remote_outcome_inner(
+            function_declaration,
+            object_id,
+            arguments,
+            return_by_value,
+            await_promise,
+            frame_nid,
+        )
+        .await
     }
 
     async fn call_function_on_remote_outcome_inner(
@@ -670,6 +524,7 @@ impl JsRuntime {
         arguments: &[serde_json::Value],
         return_by_value: bool,
         await_promise: bool,
+        frame_nid: Option<u32>,
     ) -> Result<EvalOutcome, String> {
         let resolved_this = self.resolve_this(object_id);
         let arg_globals = self.build_args_native(arguments)?;
@@ -679,34 +534,72 @@ impl JsRuntime {
 
         self.heal_before_entry();
         let call_wd = self.arm_watchdog(Self::eval_watchdog_duration(DEFAULT_AWAIT_BUDGET_MS));
-        let exec = self.runtime.with_active_scope(|scope| {
-            let global = scope.get_current_context().global(scope);
-            let this_val: Local<v8::Value> = match &resolved_this {
-                ResolvedThis::Held(key) => get_or_create_objects_table(scope)
-                    .and_then(|t| get_obj_prop(scope, t, key))
-                    .unwrap_or_else(|| global.into()),
-                ResolvedThis::NodeId(nid) => {
-                    v8::tc_scope!(let tc, scope);
-                    let res = get_obj_prop(tc, global, "_cacheLive")
-                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                        .and_then(|f| {
-                            let n = v8::Number::new(tc, *nid as f64);
-                            f.call(tc, global.into(), &[n.into()])
-                        });
-                    if tc.has_caught() {
-                        tc.reset();
-                        v8::null(tc).into()
-                    } else {
-                        res.unwrap_or_else(|| v8::null(tc).into())
+        let exec_res: Result<NativeExecOutcome, String> =
+            self.runtime.with_active_scope(|scope| {
+                let global = scope.get_current_context().global(scope);
+                let explicit_this: Option<Local<v8::Value>> = match &resolved_this {
+                    ResolvedThis::Held(key) => {
+                        get_or_create_objects_table(scope).and_then(|t| get_obj_prop(scope, t, key))
+                    }
+                    ResolvedThis::NodeId(nid) => {
+                        v8::tc_scope!(let tc, scope);
+                        let res = get_obj_prop(tc, global, "_cacheLive")
+                            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                            .and_then(|f| {
+                                let n = v8::Number::new(tc, *nid as f64);
+                                f.call(tc, global.into(), &[n.into()])
+                            });
+                        if tc.has_caught() {
+                            tc.reset();
+                            Some(v8::null(tc).into())
+                        } else {
+                            Some(res.unwrap_or_else(|| v8::null(tc).into()))
+                        }
+                    }
+                    ResolvedThis::Global => None,
+                };
+                match frame_nid {
+                    None => {
+                        let this_val = explicit_this.unwrap_or_else(|| global.into());
+                        let local_args: Vec<Local<v8::Value>> =
+                            arg_globals.iter().map(|g| Local::new(scope, g)).collect();
+                        Ok(call_function_native(
+                            scope,
+                            function_declaration,
+                            this_val,
+                            &local_args,
+                        ))
+                    }
+                    Some(nid) => {
+                        let Some(nid_i) = i32::try_from(nid).ok() else {
+                            return Err(format!(
+                                "frame callFunctionOn: iframe nid={nid} content not ready (detached or cross-origin)"
+                            ));
+                        };
+                        diting_webidl::with_iframe_child_context(scope, nid_i, |cscope| {
+                            let child_global = cscope.get_current_context().global(cscope);
+                            let this_val = explicit_this
+                                .map(|v| Local::new(cscope, v))
+                                .unwrap_or_else(|| child_global.into());
+                            let local_args: Vec<Local<v8::Value>> =
+                                arg_globals.iter().map(|g| Local::new(cscope, g)).collect();
+                            call_function_native(
+                                cscope,
+                                function_declaration,
+                                this_val,
+                                &local_args,
+                            )
+                        })
+                        .ok_or_else(|| {
+                            format!(
+                                "frame callFunctionOn: iframe nid={nid} content not ready (detached or cross-origin)"
+                            )
+                        })
                     }
                 }
-                ResolvedThis::Global => global.into(),
-            };
-            let local_args: Vec<Local<v8::Value>> =
-                arg_globals.iter().map(|g| Local::new(scope, g)).collect();
-            call_function_native(scope, function_declaration, this_val, &local_args)
-        });
+            });
         let call_fired = self.disarm_watchdog(call_wd);
+        let exec = exec_res?;
         if self.runtime.take_cdp_terminated() {
             self.runtime.revive();
             return Err("Execution was terminated".to_string());

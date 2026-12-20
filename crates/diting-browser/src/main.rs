@@ -526,10 +526,13 @@ async fn main() -> anyhow::Result<()> {
             .await
             .flush_for_shutdown()
             .await;
-        diting::diting_js::ops::flush_local_storage_now();
-        diting::route_table::flush_persisted_now();
-        server::persist_shared_cookies();
-        crate::store::shrink_memory();
+        let _ = tokio::task::spawn_blocking(|| {
+            diting::diting_js::ops::flush_local_storage_now();
+            diting::route_table::flush_persisted_now();
+            server::persist_shared_cookies();
+            crate::store::shrink_memory();
+        })
+        .await;
         return Ok(());
     }
 

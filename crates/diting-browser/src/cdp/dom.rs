@@ -431,55 +431,64 @@ pub(super) async fn handle(
                     paths.len()
                 )));
             }
-            let mut total_bytes: u64 = 0;
-            let mut specs = Vec::with_capacity(paths.len());
-            for raw_path in paths {
-                let path = std::path::Path::new(raw_path);
-                let canon = super::drag_extra::check_host_file_read_allowed(path, false)
-                    .map_err(Failure::from)?;
-                let file = std::fs::File::open(&canon)
-                    .map_err(|e| Failure::from(format!("Failed to read file {raw_path}: {e}")))?;
-                let meta = file
-                    .metadata()
-                    .map_err(|e| Failure::from(format!("Failed to stat file {raw_path}: {e}")))?;
-                if !meta.is_file() {
-                    return Err(Failure::from(format!(
-                        "Path is not a regular file: {raw_path}"
-                    )));
+            let owned_paths: Vec<String> = paths.into_iter().map(str::to_string).collect();
+            let specs = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, Failure> {
+                let mut total_bytes: u64 = 0;
+                let mut specs = Vec::with_capacity(owned_paths.len());
+                for raw_path in &owned_paths {
+                    let path = std::path::Path::new(raw_path);
+                    let canon = super::drag_extra::check_host_file_read_allowed(path, false)
+                        .map_err(Failure::from)?;
+                    let file = std::fs::File::open(&canon).map_err(|e| {
+                        Failure::from(format!("Failed to read file {raw_path}: {e}"))
+                    })?;
+                    let meta = file.metadata().map_err(|e| {
+                        Failure::from(format!("Failed to stat file {raw_path}: {e}"))
+                    })?;
+                    if !meta.is_file() {
+                        return Err(Failure::from(format!(
+                            "Path is not a regular file: {raw_path}"
+                        )));
+                    }
+                    let remaining = MAX_FILE_INPUT_BYTES.saturating_sub(total_bytes);
+                    if meta.len() > remaining {
+                        return Err(Failure::from(format!(
+                            "Selected files exceed {MAX_FILE_INPUT_BYTES} byte limit"
+                        )));
+                    }
+                    let mut bytes = Vec::new();
+                    file.take(remaining.saturating_add(1))
+                        .read_to_end(&mut bytes)
+                        .map_err(|e| {
+                            Failure::from(format!("Failed to read file {raw_path}: {e}"))
+                        })?;
+                    total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                    if total_bytes > MAX_FILE_INPUT_BYTES {
+                        return Err(Failure::from(format!(
+                            "Selected files exceed {MAX_FILE_INPUT_BYTES} byte limit"
+                        )));
+                    }
+                    let last_modified = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as i64);
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file")
+                        .to_string();
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    specs.push(json!({
+                        "name": name,
+                        "content_base64": b64,
+                        "last_modified": last_modified,
+                    }));
                 }
-                let remaining = MAX_FILE_INPUT_BYTES.saturating_sub(total_bytes);
-                if meta.len() > remaining {
-                    return Err(Failure::from(format!(
-                        "Selected files exceed {MAX_FILE_INPUT_BYTES} byte limit"
-                    )));
-                }
-                let mut bytes = Vec::new();
-                file.take(remaining.saturating_add(1))
-                    .read_to_end(&mut bytes)
-                    .map_err(|e| Failure::from(format!("Failed to read file {raw_path}: {e}")))?;
-                total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-                if total_bytes > MAX_FILE_INPUT_BYTES {
-                    return Err(Failure::from(format!(
-                        "Selected files exceed {MAX_FILE_INPUT_BYTES} byte limit"
-                    )));
-                }
-                let last_modified = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis() as i64);
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("file")
-                    .to_string();
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                specs.push(json!({
-                    "name": name,
-                    "content_base64": b64,
-                    "last_modified": last_modified,
-                }));
-            }
+                Ok(specs)
+            })
+            .await
+            .map_err(|e| Failure::from(format!("File read worker failed: {e}")))??;
             let specs_lit = serde_json::to_string(&specs).unwrap_or_else(|_| "[]".into());
             let body = format!(
                 "\

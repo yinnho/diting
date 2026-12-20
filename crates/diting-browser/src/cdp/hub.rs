@@ -429,10 +429,13 @@ impl Drop for InFlightPageGuard {
     }
 }
 
+/// Bounded per-WebSocket CDP outbox capacity.
+pub(super) const CDP_OUTBOX_CAPACITY: usize = 4096;
+
 /// An open socket. `outbox` is how another socket's command reaches it:
 /// dropping the hub's copy closes the socket, after what is queued goes out.
 pub(super) struct ClientSlot {
-    pub(super) outbox: mpsc::UnboundedSender<String>,
+    pub(super) outbox: mpsc::Sender<String>,
     pub(super) auto_attach: bool,
     pub(super) auto_attach_tabs: bool,
     pub(super) auto_attach_shared_worker: bool,
@@ -754,7 +757,8 @@ impl SessionSlot {
 }
 
 /// For other sockets, each with the outbox that reaches it.
-type Spill = Vec<(mpsc::UnboundedSender<String>, String)>;
+pub(super) type Spill = Vec<(mpsc::Sender<String>, String)>;
+pub(super) use super::push::drain_spill;
 
 /// What one command leaves behind.
 #[derive(Default)]
@@ -782,8 +786,8 @@ impl Hub {
     pub(super) fn open(
         &mut self,
         page: Option<String>,
-    ) -> (u64, Option<String>, mpsc::UnboundedReceiver<String>) {
-        let (outbox, inbox) = mpsc::unbounded_channel();
+    ) -> (u64, Option<String>, mpsc::Receiver<String>) {
+        let (outbox, inbox) = mpsc::channel(CDP_OUTBOX_CAPACITY);
         self.next_client += 1;
         let client = self.next_client;
         self.clients.insert(

@@ -261,7 +261,9 @@ pub(crate) fn ensure_child_context_for_win<'s>(
             let tmpl = v8::FunctionTemplate::builder_raw(cb_child_method_forward)
                 .data(orig_fn.into())
                 .length(len)
+                .constructor_behavior(v8::ConstructorBehavior::Throw)
                 .build(cscope);
+            tmpl.remove_prototype();
             if let Some(f) = tmpl.get_function(cscope) {
                 f.set_name(name_v);
                 let _ = child_proto.define_own_property(
@@ -288,10 +290,18 @@ pub(crate) fn ensure_child_context_for_win<'s>(
             top_global.into(),
         );
 
-        // Define `window`, `self`, `frames` directly on the child global proxy
-        // so `this === window && window === self && window === globalThis &&
+        // Define `window` as [LegacyUnforgeable] (non-writable, non-configurable)
+        // and `self`/`frames` as replaceable aliases directly on the child global
+        // proxy so `this === window && window === self && window === globalThis &&
         // frames === window` holds natively inside the child context.
-        for alias in ["window", "self", "frames"] {
+        let win_k = v8_str(cscope, "window");
+        let _ = child_proxy.define_own_property(
+            cscope,
+            win_k.into(),
+            child_proxy.into(),
+            PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_DELETE,
+        );
+        for alias in ["self", "frames"] {
             let k = v8_str(cscope, alias);
             let _ = child_proxy.define_own_property(
                 cscope,
@@ -300,6 +310,12 @@ pub(crate) fn ensure_child_context_for_win<'s>(
                 PropertyAttribute::NONE,
             );
         }
+        // Mirror `name` and `[PutForwards=href]` `location` accessors directly onto
+        // `child_proxy` backed by `win`'s private slots so reads/writes from inside
+        // the child context and via `iframe.contentWindow` stay 100% synchronized
+        // and `location = url` triggers navigation instead of shadowing.
+        super::iframe_win::install_window_name_accessor(cscope, top_global, child_proxy, win);
+        super::iframe_win::install_window_location_accessor(cscope, top_global, child_proxy, win);
     }
 
     {
@@ -329,14 +345,43 @@ pub(crate) fn exec_script_in_child<'s>(
     parent_global: Local<'_, v8::Object>,
     win: Local<'_, v8::Object>,
     code_str: &str,
+    script_url: Option<&str>,
 ) -> Option<Local<'s, v8::Value>> {
     if code_str.trim().is_empty() {
         return None;
     }
+    let origin_str = script_url
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            crate::webidl::fetch::blob_form::get_prop(scope, win, "_url")
+                .filter(|v| v.boolean_value(scope))
+                .map(|v| v.to_rust_string_lossy(scope))
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
     let child_ctx = ensure_child_context_for_win(scope, parent_global, win)?;
     let cscope = &mut v8::ContextScope::new(scope, child_ctx);
     let src = v8::String::new(cscope, code_str)?;
-    let script = v8::Script::compile(cscope, src, None)?;
+    let script = if !origin_str.is_empty() {
+        let name = v8_str(cscope, &origin_str);
+        let origin = v8::ScriptOrigin::new(
+            cscope,
+            name.into(),
+            0,
+            0,
+            false,
+            -1,
+            None,
+            false,
+            false,
+            false,
+            None,
+        );
+        v8::Script::compile(cscope, src, Some(&origin))?
+    } else {
+        v8::Script::compile(cscope, src, None)?
+    };
     script.run(cscope)
 }
 
@@ -476,6 +521,94 @@ fn dispose_for_win_depth(scope: &mut v8::PinScope<'_, '_>, win: Local<'_, v8::Ob
     if let Some(reg) = iframe_ctx_reg(scope) {
         reg.borrow_mut().dispose_id(scope, id);
     }
+}
+
+webidl_cb!(fn cb_deferred_dispose_win(scope, args) -> Option<()> {
+    let win = as_obj(args.data())?;
+    dispose_for_win(scope, win);
+});
+
+/// Dispose the child `v8::Context` for `win`, deferring to a microtask if
+/// `win`'s own child context is currently entered on the V8 stack (e.g.
+/// `window.close()` called from inside the iframe itself).
+pub(crate) fn dispose_for_win_safe(scope: &mut v8::PinScope<'_, '_>, win: Local<'_, v8::Object>) {
+    let win = unwrap_iframe_win(scope, Local::new(scope, win));
+    let cur_ctx = scope.get_current_context();
+    let is_active = existing_child_context_for_win(scope, win)
+        .is_some_and(|c| c.global(scope).strict_equals(cur_ctx.global(scope).into()));
+    if is_active {
+        if let Some(cb) = crate::webidl::finalize::finalize_window::make_native_fn(
+            scope,
+            cb_deferred_dispose_win,
+            "",
+            0,
+            Some(win.into()),
+        ) {
+            scope.enqueue_microtask(cb);
+            return;
+        }
+    }
+    dispose_for_win(scope, win);
+}
+
+/// Resolve an attached iframe element `nid` to its real child `v8::Context`,
+/// enter that context with the incumbent window set to the iframe's backing
+/// window, run `f`, and immediately restore the incumbent window before return.
+///
+/// Returns `None` if `nid` is missing, detached, not an iframe, or its content
+/// window/document cannot be materialized.
+pub(crate) fn with_iframe_child_context<R>(
+    scope: &mut v8::PinScope<'_, '_>,
+    nid: i32,
+    f: impl FnOnce(&mut v8::PinScope<'_, '_>) -> R,
+) -> Option<R> {
+    let global = scope.get_current_context().global(scope);
+    let el = {
+        v8::tc_scope!(let tc, scope);
+        let el = as_obj(crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(
+            tc, global, nid,
+        ))?;
+        if !prop_bool(tc, el, "isConnected") || tc.has_caught() {
+            tc.reset();
+            return None;
+        }
+        el
+    };
+    let win = {
+        v8::tc_scope!(let tc, scope);
+        let has_doc = crate::webidl::fetch::blob_form::get_prop(tc, el, "_iframeDoc")
+            .filter(|v| v.boolean_value(tc))
+            .or_else(|| {
+                crate::webidl::fetch::blob_form::get_prop(tc, el, "contentDocument")
+                    .filter(|v| v.boolean_value(tc))
+            })
+            .is_some();
+        let raw_win = crate::webidl::fetch::blob_form::get_prop(tc, el, "_iframeWin")
+            .and_then(as_obj)
+            .or_else(|| {
+                let _ = crate::webidl::fetch::blob_form::get_prop(tc, el, "contentWindow");
+                crate::webidl::fetch::blob_form::get_prop(tc, el, "_iframeWin").and_then(as_obj)
+            });
+        if tc.has_caught() {
+            tc.reset();
+            return None;
+        }
+        if !has_doc {
+            return None;
+        }
+        raw_win?
+    };
+    if !super::iframe_proxy::is_iframe_win_live(scope, win) {
+        return None;
+    }
+    let child_ctx = ensure_child_context_for_win(scope, global, win)?;
+    let saved_inc = super::iframe_nav::swap_incumbent_window(scope, global, win.into());
+    let out = {
+        let cscope = &mut v8::ContextScope::new(scope, child_ctx);
+        f(cscope)
+    };
+    super::iframe_nav::restore_incumbent_window(scope, global, saved_inc);
+    Some(out)
 }
 
 /// Count of live child iframe `v8::Context` instances in the current realm.

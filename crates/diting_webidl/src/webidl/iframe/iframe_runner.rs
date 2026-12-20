@@ -130,7 +130,7 @@ fn finish_srcdoc(
                     .filter(|s| !s.trim().is_empty())
                 {
                     let nl = v8::null(scope);
-                    eval_in_frame(scope, global, el, doc, win, seq, nl.into(), &code);
+                    eval_in_frame(scope, global, el, doc, win, seq, nl.into(), &code, None);
                 }
             }
             if is_seq_live(scope, el, seq) {
@@ -323,6 +323,7 @@ pub(crate) fn eval_in_frame(
     seq: Local<'_, v8::Value>,
     current_script: Local<'_, v8::Value>,
     code: &str,
+    script_url: Option<&str>,
 ) {
     if !is_seq_live(scope, el, seq) {
         return;
@@ -337,7 +338,7 @@ pub(crate) fn eval_in_frame(
     }
     let caught = {
         v8::tc_scope!(let tc, scope);
-        let _ = super::iframe_win::exec_script_in_iframe_window(tc, global, win, code);
+        let _ = super::iframe_win::exec_script_in_iframe_window(tc, global, win, code, script_url);
         if tc.has_caught() {
             let ex = tc.exception();
             tc.reset();
@@ -437,7 +438,7 @@ fn run_srcdoc_step(
                 }
                 continue;
             }
-            eval_in_frame(scope, global, el, doc, win, seq, s.into(), &tc_str);
+            eval_in_frame(scope, global, el, doc, win, seq, s.into(), &tc_str, None);
             if super::iframe_scripts::splice_pending_written_scripts(scope, doc, scripts, idx) {
                 slen = prop_u32(scope, scripts, "length").unwrap_or(slen);
             }
@@ -815,7 +816,8 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
                         Some(s) => s.into(),
                         None => v8::null(scope).into(),
                     };
-                    eval_in_frame(scope, global, el, doc, win, seq, cs, &body);
+                    let url_opt = (!final_u.is_empty()).then_some(final_u.as_str());
+                    eval_in_frame(scope, global, el, doc, win, seq, cs, &body, url_opt);
                     if let Some(s) = s_el {
                         dispatch_script_event(scope, global, s, "load");
                     }

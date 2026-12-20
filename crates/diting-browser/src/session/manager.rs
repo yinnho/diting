@@ -307,6 +307,18 @@ pub(crate) async fn wait_cooperative(
 /// [`SessionManager::dispatch`] runs inline). Multi-step orchestrators
 /// (create/clone, the account wizard, listings) still hold the lock — they
 /// interleave several calls against one consistent map.
+fn map_cmd_try_send_err(err: mpsc::error::TrySendError<SessionCommand>) -> SessionError {
+    match err {
+        mpsc::error::TrySendError::Full(_) => SessionError::Command(format!(
+            "session command queue full (max {} pending commands)",
+            super::state::SESSION_CMD_CAPACITY
+        )),
+        mpsc::error::TrySendError::Closed(_) => {
+            SessionError::ThreadDied("session thread died".to_string())
+        }
+    }
+}
+
 pub(crate) async fn send_command<T, E, F>(session_id: &str, make_cmd: F) -> Result<T, SessionError>
 where
     T: Send + 'static,
@@ -325,9 +337,7 @@ where
             pause_eval::notify_enqueued();
         }
         Some(cmd) => {
-            cmd_tx
-                .send(cmd)
-                .map_err(|_| SessionError::ThreadDied("session thread died".to_string()))?;
+            cmd_tx.try_send(cmd).map_err(map_cmd_try_send_err)?;
             pause_eval::notify_enqueued();
         }
     }
@@ -408,9 +418,7 @@ where
             pause_eval::notify_enqueued();
         }
         Some(cmd) => {
-            cmd_tx
-                .send(cmd)
-                .map_err(|_| SessionError::ThreadDied("session thread died".to_string()))?;
+            cmd_tx.try_send(cmd).map_err(map_cmd_try_send_err)?;
             pause_eval::notify_enqueued();
         }
     }
@@ -626,7 +634,8 @@ impl SessionManager {
         );
 
         crate::release_mem::ensure_nofile_limit();
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = mpsc::channel(super::state::SESSION_CMD_CAPACITY);
+        let close_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         // #195: shared nav-state + live URL snapshot for O(1) listing and
         // channel-layer old-frame answers (NavFrameShared). Seeded with
@@ -658,15 +667,19 @@ impl SessionManager {
             storage_partition,
             proxy_url,
             nav_shared: std::sync::Arc::clone(&nav_shared),
+            close_requested: std::sync::Arc::clone(&close_requested),
             cmd_rx,
         };
-        let dedicated = pool::is_session_quarantined(session_id);
+        // Isolate CDP context tabs onto dedicated 1:1 V8 isolates so V8
+        // Debugger.pause / breakpoints can never freeze co-located REST tabs.
+        let dedicated = cdp_context || pool::is_session_quarantined(session_id);
         let thread = pool::spawn_session(launch, dedicated);
 
         self.sessions.insert(
             session_id.to_string(),
             BrowserSession {
                 cmd_tx: cmd_tx.clone(),
+                close_requested,
                 last_active: Instant::now(),
                 timeout,
                 keepalive,
@@ -689,7 +702,7 @@ impl SessionManager {
         // override lives on the Page, so it survives every later navigation.
         if let Some((w, h, mobile)) = pin_viewport {
             let (tx, _rx) = oneshot::channel();
-            let _ = cmd_tx.send(SessionCommand::Viewport {
+            let _ = cmd_tx.try_send(SessionCommand::Viewport {
                 width: w,
                 height: h,
                 mobile,
@@ -824,7 +837,7 @@ impl SessionManager {
         renew: bool,
     ) -> Result<
         (
-            mpsc::UnboundedSender<SessionCommand>,
+            mpsc::Sender<SessionCommand>,
             std::thread::ThreadId,
             std::sync::Arc<NavFrameShared>,
         ),
@@ -969,7 +982,7 @@ impl SessionManager {
         let session = self.sessions.get(session_id)?;
         let nav_frame = std::sync::Arc::clone(&session.nav_frame);
         let (reply_tx, mut reply_rx) = oneshot::channel();
-        session.cmd_tx.send(make_cmd(reply_tx)).ok()?;
+        session.cmd_tx.try_send(make_cmd(reply_tx)).ok()?;
         await_reply_for_realm(session_id, session.thread, Some(&nav_frame), &mut reply_rx)
             .await
             .ok()
@@ -994,10 +1007,7 @@ impl SessionManager {
         let (reply_tx, mut reply_rx) = oneshot::channel();
         let cmd = make_cmd(reply_tx);
         let should_persist = cmd.should_persist_after_success();
-        session
-            .cmd_tx
-            .send(cmd)
-            .map_err(|_| SessionError::ThreadDied("session thread died".to_string()))?;
+        session.cmd_tx.try_send(cmd).map_err(map_cmd_try_send_err)?;
 
         let reply = match await_reply_for_realm(session_id, thread, Some(&nav_frame), &mut reply_rx)
             .await
@@ -1076,13 +1086,14 @@ impl SessionManager {
         }
         self.dormant.remove(session_id);
         let wait = if let Some(session) = self.sessions.remove(session_id) {
+            session.close_requested.store(true, Ordering::SeqCst);
             if drop_snapshot {
                 session.drop_snapshot_on_close.store(true, Ordering::SeqCst);
             }
             let (tx, rx) = oneshot::channel();
             session
                 .cmd_tx
-                .send(SessionCommand::Close { reply: tx })
+                .try_send(SessionCommand::Close { reply: tx })
                 .ok()
                 .map(|()| rx)
         } else {
@@ -1116,15 +1127,16 @@ impl SessionManager {
         pause_eval::clear_session_worker_handles(session_id);
         pool::clear_session_quarantine(session_id);
         if let Some(session) = self.sessions.remove(session_id) {
+            session.close_requested.store(true, Ordering::SeqCst);
             session.drop_snapshot_on_close.store(true, Ordering::SeqCst);
             self.snapshots.delete(session_id);
             let (tx, rx) = oneshot::channel();
             if session
                 .cmd_tx
-                .send(SessionCommand::Close { reply: tx })
+                .try_send(SessionCommand::Close { reply: tx })
                 .is_err()
             {
-                return CloseWait::Done(true); // thread already gone
+                return CloseWait::Done(true); // thread already gone or queue saturated (close_requested set)
             }
             CloseWait::Pending(rx)
         } else if self.dormant.remove(session_id).is_some() {
@@ -1308,8 +1320,8 @@ impl SessionManager {
 mod evict_idle_tests {
     use super::*;
 
-    fn stub_session(expired: bool) -> (BrowserSession, mpsc::UnboundedReceiver<SessionCommand>) {
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    fn stub_session(expired: bool) -> (BrowserSession, mpsc::Receiver<SessionCommand>) {
+        let (cmd_tx, cmd_rx) = mpsc::channel(crate::session::state::SESSION_CMD_CAPACITY);
         let last_active = if expired {
             Instant::now()
                 .checked_sub(Duration::from_secs(60))
@@ -1319,6 +1331,7 @@ mod evict_idle_tests {
         };
         let session = BrowserSession {
             cmd_tx,
+            close_requested: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             last_active,
             timeout: Duration::from_secs(10),
             keepalive: false,

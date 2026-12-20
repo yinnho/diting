@@ -261,12 +261,6 @@ webidl_cb!(fn cb_loc_replace(scope, global, args) {
 });
 
 webidl_cb!(fn cb_global_loc_get(scope, global, args, mut rv) {
-    if let Some(fl) = get_prop(scope, global, "__diting_frame_location") {
-        if fl.boolean_value(scope) {
-            rv.set(fl);
-            return;
-        }
-    }
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     rv_opt(&mut rv, read_patch_slot(scope, global, slot));
 });

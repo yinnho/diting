@@ -565,11 +565,10 @@ fn read_fs_entry_rec(path: &Path, depth: usize, budget: &mut DragFsBudget) -> Op
         .unwrap_or_default()
         .to_string();
     if meta.is_dir() {
-        let canon = std::fs::canonicalize(path).ok()?;
-        if !budget.visited_dirs.insert(canon.clone()) {
+        if !budget.visited_dirs.insert(canon_entry.clone()) {
             return None;
         }
-        let mut entries: Vec<_> = std::fs::read_dir(path)
+        let mut entries: Vec<_> = std::fs::read_dir(&canon_entry)
             .ok()?
             .filter_map(|e| e.ok())
             .collect();
@@ -583,7 +582,7 @@ fn read_fs_entry_rec(path: &Path, depth: usize, budget: &mut DragFsBudget) -> Op
                 children.push(child_v);
             }
         }
-        budget.visited_dirs.remove(&canon);
+        budget.visited_dirs.remove(&canon_entry);
         Some(json!({
             "isDirectory": true,
             "name": name,
@@ -599,7 +598,7 @@ fn read_fs_entry_rec(path: &Path, depth: usize, budget: &mut DragFsBudget) -> Op
         if file_len > remaining {
             return None;
         }
-        let file = std::fs::File::open(path).ok()?;
+        let file = std::fs::File::open(&canon_entry).ok()?;
         let fd_meta = file.metadata().ok()?;
         if !fd_meta.is_file() {
             return None;
@@ -625,7 +624,7 @@ fn read_fs_entry_rec(path: &Path, depth: usize, budget: &mut DragFsBudget) -> Op
         let mut obj = json!({
             "isDirectory": false,
             "name": name,
-            "mimeType": infer_mime_type(path),
+            "mimeType": infer_mime_type(&canon_entry),
             "b64": base64::engine::general_purpose::STANDARD.encode(&bytes),
         });
         if let Some(lm) = last_modified {

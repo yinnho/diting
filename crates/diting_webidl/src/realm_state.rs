@@ -53,6 +53,7 @@ pub struct WebidlRealmState {
     pub(crate) form_datas: RefCell<NativeArena<FormDataState>>,
     pub(crate) form_data_iters: RefCell<NativeArena<FormDataIterState>>,
     pub(crate) css_decls: RefCell<NativeArena<CssDeclState>>,
+    pub(crate) url_patterns: RefCell<NativeArena<diting_urlpattern::UrlPattern>>,
     pub(crate) cs_cache: RefCell<ComputedStyleCache>,
     pub(crate) font_face_seq: Cell<u64>,
     /// Native Rust event-loop readiness bit: `true` while `_mtQueue` has queued
@@ -96,6 +97,7 @@ impl WebidlRealmState {
             form_datas: RefCell::new(NativeArena::new()),
             form_data_iters: RefCell::new(NativeArena::new()),
             css_decls: RefCell::new(NativeArena::new()),
+            url_patterns: RefCell::new(NativeArena::new()),
             cs_cache: RefCell::new(ComputedStyleCache::new()),
             font_face_seq: Cell::new(1),
             native_mt_pending: Cell::new(false),
@@ -142,6 +144,7 @@ impl WebidlRealmState {
         self.form_datas.borrow_mut().clear();
         self.form_data_iters.borrow_mut().clear();
         self.css_decls.borrow_mut().clear();
+        self.url_patterns.borrow_mut().clear();
         self.cs_cache.borrow_mut().clear();
         self.native_mt_pending.set(false);
         self.native_timer_deadline_ms.set(f64::INFINITY);
@@ -182,6 +185,7 @@ impl RealmAttachment for WebidlRealmState {
         self.form_datas.borrow_mut().drain_gc();
         self.form_data_iters.borrow_mut().drain_gc();
         self.css_decls.borrow_mut().drain_gc();
+        self.url_patterns.borrow_mut().drain_gc();
     }
 
     fn pump_native_turn(&self, scope: &mut v8::PinScope<'_, '_>) -> bool {

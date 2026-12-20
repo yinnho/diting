@@ -697,9 +697,7 @@ fn drain(
                     }
                     pmap.insert(request_id, request);
                 }
-                for (outbox, frame) in out.spill {
-                    let _ = outbox.send(frame);
-                }
+                super::hub::drain_spill(out.spill);
                 continue;
             }
 
@@ -1223,9 +1221,7 @@ fn drain(
                 }
                 pmap.insert(request_id.clone(), request);
             }
-            for (outbox, frame) in out.spill {
-                let _ = outbox.send(frame);
-            }
+            super::hub::drain_spill(out.spill);
         }
     });
 }

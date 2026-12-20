@@ -2310,7 +2310,7 @@ async fn navigate_in_flight_serves_old_frame_and_defers_other_commands() {
         .get(&sid)
         .unwrap()
         .cmd_tx
-        .send(SessionCommand::Navigate {
+        .try_send(SessionCommand::Navigate {
             url: format!("http://127.0.0.1:{port}/b.html"),
             wait_until: None,
             reply: nav_tx,
@@ -2324,7 +2324,7 @@ async fn navigate_in_flight_serves_old_frame_and_defers_other_commands() {
         .get(&sid)
         .unwrap()
         .cmd_tx
-        .send(SessionCommand::Eval {
+        .try_send(SessionCommand::Eval {
             script: "document.title".to_string(),
             timeout_ms: None,
             reply: eval_tx,
@@ -2472,7 +2472,7 @@ async fn sync_js_hold_still_serves_default_screenshot_polls() {
             .get(&sid)
             .unwrap()
             .cmd_tx
-            .send(SessionCommand::Navigate {
+            .try_send(SessionCommand::Navigate {
                 url: format!("http://127.0.0.1:{port}/c.html"),
                 wait_until: None,
                 reply: nav_tx,
@@ -6539,7 +6539,7 @@ async fn list_reports_live_url_while_session_is_busy_in_eval_and_tracks_pushstat
         .get(&sid)
         .unwrap()
         .cmd_tx
-        .send(SessionCommand::Eval {
+        .try_send(SessionCommand::Eval {
             script: "const t0 = Date.now(); while (Date.now() - t0 < 450) {} 'done'".to_string(),
             timeout_ms: Some(5_000),
             reply: spin_tx,

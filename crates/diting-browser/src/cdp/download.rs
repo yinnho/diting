@@ -543,9 +543,7 @@ pub(super) fn on_download(
                     || progress_params.clone(),
                 );
             }
-            for (outbox, frame) in finish_out.spill {
-                let _ = outbox.send(frame);
-            }
+            super::hub::drain_spill(finish_out.spill);
         });
     }
 

@@ -1147,9 +1147,14 @@ async fn run_flow_inner(
                 None => None,
             };
             if let Some((owner, name)) = &account {
+                let owner_s = owner.clone();
+                let name_s = name.clone();
                 let hint =
                     crate::account::resolve_ua_hint(c.get("persona_ua").and_then(|v| v.as_str()));
-                let _ = crate::account::persona_for(owner, name, hint.as_deref());
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = crate::account::persona_for(&owner_s, &name_s, hint.as_deref());
+                })
+                .await;
             }
             mgr.create(
                 c.get("url").and_then(|v| v.as_str()),

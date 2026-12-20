@@ -595,12 +595,9 @@ fn setup_iframe_csp_on_srcdoc<'s>(
         if let Some(h) = obj_helpers(itc, global) {
             let fname = elem_attr_str(itc, el, "name");
             let name_k: Local<Name> = v8_str(itc, "name").into();
-            let nd = get_own_desc(itc, &h, win, name_k);
-            if nd.is_none_or(|d| prop_bool(itc, d, "configurable")) {
-                let wname = truthy_str(itc, win, "name");
-                let nv = v8_str(itc, if !wname.is_empty() { &wname } else { &fname });
-                let _ =
-                    win.define_own_property(itc, name_k, nv.into(), PropertyAttribute::DONT_DELETE);
+            if truthy_str(itc, win, "name").is_empty() && !fname.is_empty() {
+                let nv = v8_str(itc, &fname);
+                let _ = win.set(itc, name_k.into(), nv.into());
             }
             let loc_k: Local<Name> = v8_str(itc, "location").into();
             if let Some(ld) = get_own_desc(itc, &h, win, loc_k) {

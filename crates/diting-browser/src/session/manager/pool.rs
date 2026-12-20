@@ -41,7 +41,8 @@ pub(super) struct SessionLaunch {
     pub(super) storage_partition: Option<String>,
     pub(super) proxy_url: Option<String>,
     pub(super) nav_shared: Arc<NavFrameShared>,
-    pub(super) cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
+    pub(super) close_requested: Arc<AtomicBool>,
+    pub(super) cmd_rx: mpsc::Receiver<SessionCommand>,
 }
 
 /// Lock-free / shared worker metadata exposed to both the pool registry and

@@ -335,6 +335,18 @@ super::webidl_cb!(pub(crate) fn cb_cdp_priv_set(scope, global, args) {
     priv_set(scope, global, key.as_bytes(), args.get(0));
 });
 
+super::webidl_cb!(pub(crate) fn cb_cdp_priv_set_once(scope, global, args) {
+    let val = args.get(0);
+    if !val.is_function() {
+        return;
+    }
+    let key = args.data().to_rust_string_lossy(scope);
+    if priv_get(scope, global, key.as_bytes()).is_some_and(|v| v.is_function()) {
+        return;
+    }
+    priv_set(scope, global, key.as_bytes(), val);
+});
+
 /// Return (or lazily create) the realm's internal CDP bridge object stored in
 /// `v8::Private` `diting#g:cdpNs`. Frozen and exposed once at snapshot
 /// finalization as `globalThis.__diting_cdp`.
@@ -402,6 +414,25 @@ pub(crate) fn cdp_ns_set_priv_accessor(
     cdp_ns_set_accessor(scope, global, prop, gf, sf);
 }
 
+/// Register a write-once function accessor on `globalThis.__diting_cdp.<prop>`
+/// backed by hidden `v8::Private` slot `priv_key` on `global`. Once installed
+/// by CDP, untrusted page scripts cannot overwrite or tamper with the helper.
+pub(crate) fn cdp_ns_set_write_once_priv_accessor(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    prop: &str,
+    priv_key: &[u8],
+) {
+    let pk_str: Local<v8::Value> = istr(scope, priv_key).into();
+    let Some(gf) = make_native_fn(scope, cb_cdp_priv_get, "", 0, Some(pk_str)) else {
+        return;
+    };
+    let Some(sf) = make_native_fn(scope, cb_cdp_priv_set_once, "", 1, Some(pk_str)) else {
+        return;
+    };
+    cdp_ns_set_accessor(scope, global, prop, gf, sf);
+}
+
 /// Populate late/native CDP bridge entries, freeze the bridge object, and
 /// install it on `globalThis.__diting_cdp` as a non-enumerable, read-only,
 /// non-configurable own property.
@@ -412,6 +443,8 @@ pub(crate) fn finalize_cdp_ns(scope: &mut v8::PinScope<'_, '_>, global: Local<'_
     cdp_ns_set_priv_accessor(scope, global, "clickTarget", b"diting#g:clickTarget");
     cdp_ns_set_priv_accessor(scope, global, "focused", b"diting#g:focused");
     cdp_ns_set_priv_accessor(scope, global, "hitTarget", b"diting#g:hitTarget");
+    cdp_ns_set_write_once_priv_accessor(scope, global, "domInit", b"diting#g:cdpDomInit");
+    cdp_ns_set_write_once_priv_accessor(scope, global, "axInit", b"diting#g:cdpAxInit");
 
     let ns = ensure_cdp_ns(scope, global);
     let _ = ns.set_integrity_level(scope, v8::IntegrityLevel::Frozen);

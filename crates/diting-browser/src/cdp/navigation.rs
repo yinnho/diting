@@ -1006,9 +1006,7 @@ pub(super) async fn navigate_target_bg(hub: SharedHub, target_id: String, url: S
             );
         }
     }
-    for (outbox, frame) in out.spill {
-        let _ = outbox.send(frame);
-    }
+    super::hub::drain_spill(out.spill);
     if committed {
         super::inspector_v8::restore_after_navigation(&hub, &target_id).await;
         super::dom_debugger::sync_target(&hub, &target_id).await;

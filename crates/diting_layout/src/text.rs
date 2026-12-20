@@ -136,6 +136,7 @@ thread_local! {
     static ADVANCE_CACHE: RefCell<AdvanceCache> = RefCell::new(HashMap::new());
 }
 
+const NORMAL_LH_RATIOS_MAX: usize = 256;
 const ADVANCE_CACHE_BUCKET_MAX: usize = 512;
 const ADVANCE_CACHE_BUCKETS_MAX: usize = 32;
 
@@ -679,7 +680,11 @@ impl FontBook {
                     .map(|m| m.ascent + m.descent + m.line_gap)
                     .unwrap_or(1.2),
             ];
-            memo.borrow_mut().insert(fp, r);
+            let mut m = memo.borrow_mut();
+            if m.len() >= NORMAL_LH_RATIOS_MAX {
+                m.clear();
+            }
+            m.insert(fp, r);
             r
         });
         font_size * ratios[usize::from(bold)]

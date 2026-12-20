@@ -290,9 +290,7 @@ async fn ensure_attached_target(
                 }
                 continue;
             }
-            for (outbox, frame) in out.spill {
-                let _ = outbox.send(frame);
-            }
+            super::hub::drain_spill(out.spill);
             if method == "Debugger.paused" {
                 if let Some(n) = &paused_notify {
                     n.notify_waiters();

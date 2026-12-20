@@ -105,6 +105,20 @@ pub fn wrap_elem_nid<'s>(
     webidl::dom::dom_wrap_sel::wrap_el_nid_fast(scope, global, nid)
 }
 
+/// Run `f` inside the real child `v8::Context` for an attached `<iframe>`
+/// element identified by `nid` (with incumbent window scoped to the iframe for
+/// the duration of `f` and restored immediately before return).
+///
+/// Returns `None` if `nid` is missing, detached, not an iframe, or its content
+/// window/document cannot be materialized.
+pub fn with_iframe_child_context<R>(
+    scope: &mut v8::PinScope<'_, '_>,
+    nid: i32,
+    f: impl FnOnce(&mut v8::PinScope<'_, '_>) -> R,
+) -> Option<R> {
+    webidl::iframe::iframe_context::with_iframe_child_context(scope, nid, f)
+}
+
 fn collect_external_references() -> Vec<v8::ExternalReference> {
     let mut v = Vec::new();
     v.extend(native::external_refs());

@@ -39,6 +39,11 @@ pub(crate) const SESSION_TIMEOUT: Duration = Duration::from_secs(480); // 8 minu
 /// Ring buffer size for a session's console log (see the Console command).
 const CONSOLE_RING_CAP: usize = 500;
 
+/// Bounded per-session command channel capacity so flooding a slow/busy session
+/// cannot grow RAM unboundedly. Explicit `Close` also raises `close_requested`
+/// out-of-band so close preemption works even at full queue capacity.
+pub(super) const SESSION_CMD_CAPACITY: usize = 512;
+
 /// Snapshots older than this are dropped instead of revived — a login
 /// re-injected days later is more surprise than service. Purged lazily on
 /// revival attempts and in the eviction sweep.
@@ -429,7 +434,8 @@ impl NavFrameShared {
 }
 
 pub(super) struct BrowserSession {
-    pub(super) cmd_tx: mpsc::UnboundedSender<SessionCommand>,
+    pub(super) cmd_tx: mpsc::Sender<SessionCommand>,
+    pub(super) close_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(super) last_active: Instant,
     pub(super) timeout: Duration,
     /// keepalive sessions are exempt from the idle reaper — a long workflow
@@ -523,7 +529,7 @@ impl SnapshotStore {
             SnapshotStore::Memory(m) => {
                 let now = crate::now_secs() as i64;
                 m.lock()
-                    .expect("snapshot map poisoned")
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(id.to_string(), (snapshot.to_string(), now));
             }
         }
@@ -532,7 +538,11 @@ impl SnapshotStore {
     pub(super) fn load(&self, id: &str) -> Option<(String, i64)> {
         match self {
             SnapshotStore::Global => crate::store::load_session_snapshot(id),
-            SnapshotStore::Memory(m) => m.lock().expect("snapshot map poisoned").get(id).cloned(),
+            SnapshotStore::Memory(m) => m
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(id)
+                .cloned(),
         }
     }
 
@@ -542,7 +552,9 @@ impl SnapshotStore {
                 crate::store::delete_session_snapshot(id);
             }
             SnapshotStore::Memory(m) => {
-                m.lock().expect("snapshot map poisoned").remove(id);
+                m.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(id);
             }
         }
     }
@@ -553,7 +565,7 @@ impl SnapshotStore {
             SnapshotStore::Memory(m) => {
                 let now = crate::now_secs() as i64;
                 m.lock()
-                    .expect("snapshot map poisoned")
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .retain(|_, (_, at)| now - *at <= max_age_secs);
             }
         }
@@ -567,7 +579,7 @@ impl SnapshotStore {
             SnapshotStore::Memory(m) => {
                 let mut ids: Vec<String> = m
                     .lock()
-                    .expect("snapshot map poisoned")
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .keys()
                     .cloned()
                     .collect();
@@ -582,7 +594,7 @@ impl SnapshotStore {
             SnapshotStore::Global => crate::store::load_session_counter_watermark(),
             SnapshotStore::Memory(m) => m
                 .lock()
-                .expect("snapshot map poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .keys()
                 .filter_map(|id| parse_session_num(id))
                 .max()

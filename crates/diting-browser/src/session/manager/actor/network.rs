@@ -47,7 +47,7 @@ impl SessionActor {
         url: String,
         park: bool,
         reply: NavigateCdpReply,
-        cmd_rx: &mut mpsc::UnboundedReceiver<SessionCommand>,
+        cmd_rx: &mut mpsc::Receiver<SessionCommand>,
     ) {
         let (tx, rx) = oneshot::channel();
         self.last_nav_failure = None;

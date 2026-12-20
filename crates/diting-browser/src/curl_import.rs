@@ -415,7 +415,13 @@ pub async fn create_session_from_curl(
     // (teach-once: an account that already drew a persona keeps it). Runs
     // before mgr.create so the session thread reads the persona back.
     if let Some((owner, name)) = &account {
-        crate::account::persona_for(owner, name, ua.as_deref());
+        let owner_s = owner.clone();
+        let name_s = name.clone();
+        let ua_s = ua.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::account::persona_for(&owner_s, &name_s, ua_s.as_deref());
+        })
+        .await;
     }
 
     let mut mgr = crate::session::SESSIONS.lock().await;

@@ -916,9 +916,7 @@ async fn open_popup_target(
             }
         }
     }
-    for (outbox, frame) in out.spill {
-        let _ = outbox.send(frame);
-    }
+    super::hub::drain_spill(out.spill);
     if let Some((w, h)) = win_sync {
         super::window::sync_engine_viewport(&engine, w, h).await;
     }

@@ -11,8 +11,8 @@ use super::iframe_nav::{
 };
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
-    as_arr, as_obj, idx_arr, idx_bool, idx_i32, idx_obj, priv_get_obj, priv_set, prop_bool,
-    prop_obj, set_prop_bool, webidl_cb,
+    as_arr, as_obj, idx_arr, idx_i32, idx_obj, priv_get_obj, priv_set, prop_bool, prop_obj,
+    set_prop_bool, webidl_cb,
 };
 use crate::webidl::core::value_families::call_method;
 use crate::webidl::fetch::blob_form::{get_prop, set_prop};
@@ -113,35 +113,116 @@ webidl_cb!(pub(crate) fn cb_xo_loc_replace(scope, args) -> Option<()> {
     }
 });
 
-// data: [holder, is_set_bool]
+fn is_protected_window_prop(prop: &str) -> bool {
+    matches!(
+        prop,
+        "window"
+            | "self"
+            | "frames"
+            | "globalThis"
+            | "document"
+            | "location"
+            | "top"
+            | "_url"
+            | "_parentWin"
+            | "_iframeWin"
+            | "_iframeDoc"
+            | "_iframeWinProxy"
+    )
+}
+
+// data: [holder, op]
+// op: 0=get, 1=set, 2=has, 3=getOwnPropertyDescriptor, 4=deleteProperty, 5=defineProperty, 6=getPrototypeOf, 7=ownKeys
 webidl_cb!(pub(crate) fn cb_xo_loc_trap(scope, global, args, mut rv) -> Option<()> {
     let cfg = read_patch_slot(scope, args.data()).and_then(as_arr)?;
     let holder = idx_arr(scope, cfg, 0)?;
     let target = live_win_from_holder(scope, holder)?;
-    let is_set = idx_bool(scope, cfg, 1);
+    let op = idx_i32(scope, cfg, 1).unwrap_or(-1);
     let prop = args.get(1);
-    if !is_set {
-        if prop.is_string() {
-            let ps = prop.to_rust_string_lossy(scope);
-            if ps == "replace" {
-                rv_opt(&mut rv, make_native_fn(scope, cb_xo_loc_replace, "replace", 1, Some(holder.into())));
-                return None;
-            }
-            if ps == "then" {
+    let prop_str = if prop.is_string() {
+        Some(prop.to_rust_string_lossy(scope))
+    } else {
+        None
+    };
+    match op {
+        0 => {
+            if prop.is_symbol() {
                 rv.set_undefined();
                 return None;
             }
-        }
-        throw_xo_sec_err(scope, global);
-    } else {
-        if prop.is_string() && prop.to_rust_string_lossy(scope) == "href" {
-            if let Some(loc) = prop_obj(scope, target, "location") {
-                set_prop(scope, loc, "href", args.get(2));
+            if let Some(ps) = prop_str.as_deref() {
+                if ps == "replace" {
+                    rv_opt(
+                        &mut rv,
+                        make_native_fn(scope, cb_xo_loc_replace, "replace", 1, Some(holder.into())),
+                    );
+                    return None;
+                }
+                if ps == "then" {
+                    rv.set_undefined();
+                    return None;
+                }
             }
-            rv.set_bool(true);
-            return None;
+            throw_xo_sec_err(scope, global);
         }
-        throw_xo_sec_err(scope, global);
+        1 => {
+            if prop_str.as_deref() == Some("href") {
+                if let Some(loc) = prop_obj(scope, target, "location") {
+                    set_prop(scope, loc, "href", args.get(2));
+                }
+                rv.set_bool(true);
+                return None;
+            }
+            throw_xo_sec_err(scope, global);
+        }
+        2 => {
+            let ok = matches!(prop_str.as_deref(), Some("href" | "replace"));
+            rv.set_bool(ok);
+        }
+        3 => {
+            if prop.is_symbol() {
+                rv.set_undefined();
+                return None;
+            }
+            if let Some(ps) = prop_str.as_deref() {
+                if ps == "replace" || ps == "href" {
+                    let desc = v8::Object::new(scope);
+                    let tr = v8::Boolean::new(scope, true);
+                    let fl = v8::Boolean::new(scope, false);
+                    set_prop(scope, desc, "configurable", tr.into());
+                    set_prop(scope, desc, "enumerable", fl.into());
+                    set_prop(scope, desc, "writable", fl.into());
+                    if ps == "replace" {
+                        if let Some(rf) = make_native_fn(
+                            scope,
+                            cb_xo_loc_replace,
+                            "replace",
+                            1,
+                            Some(holder.into()),
+                        ) {
+                            set_prop(scope, desc, "value", rf.into());
+                        }
+                    } else {
+                        let und = v8::undefined(scope);
+                        set_prop(scope, desc, "value", und.into());
+                    }
+                    rv.set(desc.into());
+                    return None;
+                }
+            }
+            throw_xo_sec_err(scope, global);
+        }
+        4 | 5 => throw_xo_sec_err(scope, global),
+        6 => rv.set_null(),
+        7 => {
+            let keys = v8::Array::new(scope, 2);
+            let hk = crate::webidl::fetch::blob_form::v8_str(scope, "href");
+            let rk = crate::webidl::fetch::blob_form::v8_str(scope, "replace");
+            keys.set_index(scope, 0, hk.into());
+            keys.set_index(scope, 1, rk.into());
+            rv.set(keys.into());
+        }
+        _ => {}
     }
 });
 
@@ -254,7 +335,7 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
                 }
             }
             1 => {
-                let set_target = if matches!(prop_str.as_deref(), Some("_url" | "name")) {
+                let set_target = if prop_str.as_deref() == Some("_url") {
                     cur_win
                 } else {
                     t
@@ -302,6 +383,25 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
                 rv.set_undefined();
             }
             4 => {
+                if prop_str.as_deref().is_some_and(is_protected_window_prop) {
+                    rv.set_bool(false);
+                    return None;
+                }
+                if let Some(oc) = prop_obj(scope, global, "Object") {
+                    if let Some(d) = call_method(
+                        scope,
+                        oc,
+                        "getOwnPropertyDescriptor",
+                        &[t.into(), prop],
+                    )
+                    .and_then(as_obj)
+                    {
+                        if !prop_bool(scope, d, "configurable") {
+                            rv.set_bool(false);
+                            return None;
+                        }
+                    }
+                }
                 let ok = t.delete(scope, prop).unwrap_or(false);
                 if ok && child_g.is_some() {
                     if let Ok(name_k) = Local::<v8::Name>::try_from(prop) {
@@ -315,9 +415,38 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
                 rv.set_bool(ok);
             }
             5 => {
+                if matches!(
+                    prop_str.as_deref(),
+                    Some("window" | "document" | "location" | "top")
+                ) {
+                    rv.set_bool(false);
+                    return None;
+                }
+                let desc_v = args.get(2);
+                let mut effective_desc = desc_v;
+                if let Some(dobj) = as_obj(desc_v) {
+                    let ck = crate::webidl::fetch::blob_form::v8_str(scope, "configurable");
+                    if dobj.has(scope, ck.into()).unwrap_or(false) {
+                        if !prop_bool(scope, dobj, "configurable") {
+                            // HTML WindowProxy.[[DefineOwnProperty]]: reject
+                            // configurable:false without mutating `t` (also
+                            // satisfies JSProxy invariant on dummy_target).
+                            rv.set_bool(false);
+                            return None;
+                        }
+                    } else if let Some(oc) = prop_obj(scope, global, "Object") {
+                        // Omitted `configurable` on a new property defaults to
+                        // configurable:true on WindowProxy so subsequent
+                        // getOwnPropertyDescriptor / redefine stays consistent.
+                        let cloned = v8::Object::new(scope);
+                        let _ = call_method(scope, oc, "assign", &[cloned.into(), dobj.into()]);
+                        set_prop_bool(scope, cloned, "configurable", true);
+                        effective_desc = cloned.into();
+                    }
+                }
                 let ok = prop_obj(scope, global, "Reflect")
                     .and_then(|r| {
-                        call_method(scope, r, "defineProperty", &[t.into(), prop, args.get(2)])
+                        call_method(scope, r, "defineProperty", &[t.into(), prop, effective_desc])
                     })
                     .is_some_and(|v| v.boolean_value(scope));
                 rv.set_bool(ok);
@@ -336,6 +465,10 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
 
     match op {
         0 => {
+            if prop.is_symbol() {
+                rv.set_undefined();
+                return None;
+            }
             if let Some(ps) = prop_str.as_deref() {
                 if ps == "then" {
                     rv.set_undefined();
@@ -427,6 +560,10 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
             rv.set_bool(ok);
         }
         3 => {
+            if prop.is_symbol() {
+                rv.set_undefined();
+                return None;
+            }
             if let Some(ps) = prop_str.as_deref() {
                 if is_xo_allowed(ps) {
                     let desc = v8::Object::new(scope);
@@ -487,19 +624,23 @@ pub(crate) fn ensure_xo_window_proxy<'s>(
     holder.set_index(scope, 2, target.into());
 
     let loc_handler = v8::Object::new(scope);
-    let loc_get_cfg = v8::Array::new(scope, 2);
-    loc_get_cfg.set_index(scope, 0, holder.into());
-    let fl = v8::Boolean::new(scope, false);
-    loc_get_cfg.set_index(scope, 1, fl.into());
-    if let Some(f) = make_native_fn(scope, cb_xo_loc_trap, "get", 2, Some(loc_get_cfg.into())) {
-        set_prop(scope, loc_handler, "get", f.into());
-    }
-    let loc_set_cfg = v8::Array::new(scope, 2);
-    loc_set_cfg.set_index(scope, 0, holder.into());
-    let tr = v8::Boolean::new(scope, true);
-    loc_set_cfg.set_index(scope, 1, tr.into());
-    if let Some(f) = make_native_fn(scope, cb_xo_loc_trap, "set", 3, Some(loc_set_cfg.into())) {
-        set_prop(scope, loc_handler, "set", f.into());
+    for (tname, len, op) in [
+        ("get", 2, 0),
+        ("set", 3, 1),
+        ("has", 2, 2),
+        ("getOwnPropertyDescriptor", 2, 3),
+        ("deleteProperty", 2, 4),
+        ("defineProperty", 3, 5),
+        ("getPrototypeOf", 1, 6),
+        ("ownKeys", 0, 7),
+    ] {
+        let loc_cfg = v8::Array::new(scope, 2);
+        loc_cfg.set_index(scope, 0, holder.into());
+        let ov = v8::Integer::new(scope, op);
+        loc_cfg.set_index(scope, 1, ov.into());
+        if let Some(f) = make_native_fn(scope, cb_xo_loc_trap, tname, len, Some(loc_cfg.into())) {
+            set_prop(scope, loc_handler, tname, f.into());
+        }
     }
     let loc_target = v8::Object::new(scope);
     let xo_loc = v8::Proxy::new(scope, loc_target, loc_handler)?;
@@ -609,8 +750,9 @@ pub(crate) fn exec_script_in_iframe_window<'s>(
     global: Local<'_, v8::Object>,
     w: Local<'_, v8::Object>,
     code_str: &str,
+    script_url: Option<&str>,
 ) -> Option<Local<'s, v8::Value>> {
-    super::iframe_context::exec_script_in_child(scope, global, w, code_str)
+    super::iframe_context::exec_script_in_child(scope, global, w, code_str, script_url)
 }
 
 pub(crate) fn is_iframe_win_live(

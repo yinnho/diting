@@ -167,6 +167,12 @@ pub struct AccountImportBrowserRequest {
 pub(crate) async fn account_import_browser_handler(
     Json(req): Json<AccountImportBrowserRequest>,
 ) -> Result<impl IntoResponse, AppError> {
+    if !diting::diting_net::client::allow_file_access() {
+        return Err(AppError::Forbidden(
+            "browser profile import requires DITING_ALLOW_FILE_ACCESS=1 (or --allow-file-access)"
+                .into(),
+        ));
+    }
     account::validate_name(&req.name).map_err(AppError::BadRequest)?;
     let browser =
         crate::browser_import::Browser::parse(&req.browser).map_err(AppError::BadRequest)?;

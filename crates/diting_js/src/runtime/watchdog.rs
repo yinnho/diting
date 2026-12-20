@@ -98,8 +98,19 @@ fn zombies(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+const MAX_ZOMBIE_ENTRIES: usize = 512;
+
 fn mark_zombie_realm(thread: std::thread::ThreadId, realm_id: u64) {
     let mut z = zombies();
+    if z.len() >= MAX_ZOMBIE_ENTRIES && !z.contains_key(&(thread, realm_id)) {
+        z.retain(|_, cnt| *cnt > 0);
+        while z.len() >= MAX_ZOMBIE_ENTRIES {
+            let Some(victim) = z.keys().copied().min_by_key(|&(_, rid)| (rid == 0, rid)) else {
+                break;
+            };
+            z.remove(&victim);
+        }
+    }
     *z.entry((thread, realm_id)).or_insert(0) += 1;
 }
 
@@ -190,6 +201,13 @@ const WATCHDOG_CANCEL_POLL: std::time::Duration = std::time::Duration::from_micr
 /// `data` points at a boxed `u64` request timestamp (ms since epoch) owned by
 /// the requester; null means fire-time (the box would be unowned anyway).
 /// Off by default; strictly an engine-debugging aid.
+/// Most recent sample request timestamp (epoch ms) for the optional
+/// `DITING_WATCHDOG_STACK_DUMP=1` debug sampler. Stored in an atomic instead of
+/// `Box::into_raw` so un-fired interrupts never leak memory on isolate teardown.
+static LAST_STACK_SAMPLE_REQ_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+const STACK_DUMP_SAMPLE_TAG: usize = 1;
+
 fn stack_dump_now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -198,7 +216,8 @@ fn stack_dump_now_ms() -> u64 {
 }
 
 // SAFETY: Registered via `IsolateHandle::request_interrupt`; V8 invokes this on
-// the isolate thread with either null or a single-owner `Box<u64>` pointer.
+// the isolate thread with either null (fire-time) or `STACK_DUMP_SAMPLE_TAG`
+// (never dereferenced).
 unsafe extern "C" fn dump_spin_stack(
     isolate: v8::UnsafeRawIsolatePtr,
     data: *mut std::ffi::c_void,
@@ -212,9 +231,7 @@ fn dump_spin_stack_inner(isolate: v8::UnsafeRawIsolatePtr, data: *mut std::ffi::
     let requested_ms = if data.is_null() {
         None
     } else {
-        // SAFETY: `request_interrupt` boxed a `u64` via `Box::into_raw` and
-        // V8 invokes the interrupt callback at most once for that pointer.
-        Some(*unsafe { Box::from_raw(data as *mut u64) })
+        Some(LAST_STACK_SAMPLE_REQ_MS.load(std::sync::atomic::Ordering::Relaxed))
     };
     let landed_ms = stack_dump_now_ms();
     // SAFETY: V8 passes the active isolate pointer into its own interrupt
@@ -693,8 +710,12 @@ fn spawn_watchdog_with_gate(
         let sampler_stop = stop.clone();
         std::thread::spawn(move || {
             while !sampler_stop.load(std::sync::atomic::Ordering::Relaxed) {
-                let req = Box::into_raw(Box::new(stack_dump_now_ms()));
-                sampler_handle.request_interrupt(dump_spin_stack, req.cast());
+                LAST_STACK_SAMPLE_REQ_MS
+                    .store(stack_dump_now_ms(), std::sync::atomic::Ordering::Relaxed);
+                sampler_handle.request_interrupt(
+                    dump_spin_stack,
+                    std::ptr::without_provenance_mut(STACK_DUMP_SAMPLE_TAG),
+                );
                 std::thread::sleep(std::time::Duration::from_millis(250));
             }
         });

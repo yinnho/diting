@@ -7,6 +7,23 @@
 use serde_json::json;
 use tokio::sync::mpsc;
 
+/// Non-blocking bounded delivery for cross-socket CDP event frames. Drops
+/// frames cleanly with a warning if a slow client's outbox reaches capacity.
+pub(super) fn drain_spill(spill: super::hub::Spill) {
+    let mut dropped = 0usize;
+    for (outbox, frame) in spill {
+        if let Err(mpsc::error::TrySendError::Full(_)) = outbox.try_send(frame) {
+            dropped += 1;
+        }
+    }
+    if dropped > 0 {
+        tracing::warn!(
+            "cdp outbox full ({} frames); dropped {dropped} event frame(s) for slow client",
+            super::hub::CDP_OUTBOX_CAPACITY
+        );
+    }
+}
+
 use crate::session::{send_command, SessionCommand, SessionEvent};
 
 use super::network_events::network_frames;
@@ -239,9 +256,7 @@ pub(super) async fn follow(
             if let Some(eng) = write_nav_engine {
                 super::reset_dom_registry_on_write_nav(&eng).await;
             }
-            for (outbox, frame) in out.spill {
-                let _ = outbox.send(frame);
-            }
+            super::hub::drain_spill(out.spill);
         }
     });
     Some(sink)
@@ -356,9 +371,7 @@ async fn parser_tail_settled(
         (loader, load_now)
     };
     let _ = load_now;
-    for (outbox, frame) in out.spill {
-        let _ = outbox.send(frame);
-    }
+    super::hub::drain_spill(out.spill);
     super::media_load::spawn_parser_media_loads(
         hub.clone(),
         target.to_string(),

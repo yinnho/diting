@@ -191,31 +191,38 @@ pub async fn do_download(req: DownloadRequest) -> Result<DownloadResponse> {
                     .unwrap_or_else(|| DEFAULT_FILENAME.to_string())
             }),
     };
-    let root = download_dir()?;
-    let dir = match req.dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(sub) => {
-            let dir = root.join(resolve_download_subdir(sub)?);
-            std::fs::create_dir_all(&dir)
-                .with_context(|| format!("create download subdir {}", dir.display()))?;
-            verify_contained_dir(&root, &dir)?;
-            dir
-        }
-        None => root,
-    };
-    let final_path = dir.join(&filename);
-    let part_path = dir.join(format!("{}.part", filename));
-    reject_symlink_path(&part_path)?;
-    reject_symlink_path(&final_path)?;
-
-    // Resume: if a partial file exists under the resolved name, re-issue a
-    // ranged GET and continue from its length. 206 → append; 416 → rejected;
-    // 200 → server ignored Range, restart from zero below. The offset is the
-    // length of `.part` — the file the 206 body gets appended to — never of
-    // an older finished file that happens to share the name.
-    let existing_len = std::fs::symlink_metadata(&part_path)
-        .ok()
-        .filter(|m| m.is_file() && m.len() > 0 && m.len() < MAX_FILE_BYTES)
-        .map(|m| m.len());
+    let sub_opt = req
+        .dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let fname_for_fs = filename.clone();
+    let (final_path, part_path, existing_len) =
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let root = download_dir()?;
+            let dir = match sub_opt.as_deref() {
+                Some(sub) => {
+                    let dir = root.join(resolve_download_subdir(sub)?);
+                    std::fs::create_dir_all(&dir)
+                        .with_context(|| format!("create download subdir {}", dir.display()))?;
+                    verify_contained_dir(&root, &dir)?;
+                    dir
+                }
+                None => root,
+            };
+            let final_path = dir.join(&fname_for_fs);
+            let part_path = dir.join(format!("{}.part", fname_for_fs));
+            reject_symlink_path(&part_path)?;
+            reject_symlink_path(&final_path)?;
+            let existing_len = std::fs::symlink_metadata(&part_path)
+                .ok()
+                .filter(|m| m.is_file() && m.len() > 0 && m.len() < MAX_FILE_BYTES)
+                .map(|m| m.len());
+            Ok((final_path, part_path, existing_len))
+        })
+        .await
+        .map_err(|e| anyhow!("download dir preparation task failed: {e}"))??;
     if req.resume {
         if let Some(len) = existing_len {
             let rc = client.request_client(current.as_str()).await;

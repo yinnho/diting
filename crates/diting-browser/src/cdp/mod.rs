@@ -294,7 +294,7 @@ async fn run_socket(
     mut socket: WebSocket,
     client: u64,
     home: Option<String>,
-    mut inbox: mpsc::UnboundedReceiver<String>,
+    mut inbox: mpsc::Receiver<String>,
 ) {
     let (results_tx, mut results_rx) = mpsc::unbounded_channel::<Out>();
     let mut dispatcher = envelope::SocketDispatcher::default();
@@ -328,9 +328,7 @@ async fn run_socket(
                         break;
                     }
                 }
-                for (outbox, frame) in out.spill {
-                    let _ = outbox.send(frame);
-                }
+                hub::drain_spill(out.spill);
                 if !open || out.close_socket {
                     break 'outer;
                 }
@@ -356,9 +354,7 @@ async fn run_socket(
         }
     }
     let (engine, cleanups, spill, disposed_contexts) = hub.lock().await.close_client(client);
-    for (outbox, frame) in spill {
-        let _ = outbox.send(frame);
-    }
+    hub::drain_spill(spill);
     apply_detach_emulation_cleanups(cleanups).await;
     target::close_engine(hub.clone(), engine).await;
     diting::diting_js::ops::clear_storage_partition(&format!("cdp:{client}:"));

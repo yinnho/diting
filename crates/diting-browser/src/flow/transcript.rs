@@ -326,32 +326,40 @@ pub(super) async fn exec_transcript_frames_step(
                 .and_then(|v| v.parse::<f64>().ok())
         })
         .collect();
-    let mut frames: Vec<std::path::PathBuf> = match std::fs::read_dir(&dir) {
-        Ok(rd) => rd
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jpg"))
-            .collect(),
-        Err(_) => Vec::new(),
-    };
-    // Numeric frame order, not lexicographic: %04d padding runs out at
-    // 10k frames (~83min at fps=2), past which frame_10000 sorts before
-    // frame_9999 bytewise and the OCR lines arrive out of order — the
-    // merge walks cues assuming frame order.
-    frames.sort_by_key(|p| {
-        p.file_stem()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.rsplit('_').next())
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0)
-    });
+    let dir_for_scan = dir.clone();
+    let frames: Vec<std::path::PathBuf> = tokio::task::spawn_blocking(move || {
+        let mut frames: Vec<std::path::PathBuf> = match std::fs::read_dir(&dir_for_scan) {
+            Ok(rd) => rd
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jpg"))
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        // Numeric frame order, not lexicographic: %04d padding runs out at
+        // 10k frames (~83min at fps=2), past which frame_10000 sorts before
+        // frame_9999 bytewise and the OCR lines arrive out of order — the
+        // merge walks cues assuming frame order.
+        frames.sort_by_key(|p| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.rsplit('_').next())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0)
+        });
+        frames
+    })
+    .await
+    .unwrap_or_default();
     if frames.is_empty() {
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_rm = dir.clone();
+        let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&dir_rm)).await;
         return Err(format!(
             "transcript_frames: no frames extracted from {input:?}"
         ));
     }
     if pts_s.len() != frames.len() {
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir_rm = dir.clone();
+        let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&dir_rm)).await;
         return Err(format!(
             "transcript_frames: frame/timestamp mismatch — {} frames, {} showinfo timestamps \
              (ffmpeg build prints showinfo differently?)",
@@ -389,7 +397,8 @@ pub(super) async fn exec_transcript_frames_step(
         }
     }
     let n = frames.len();
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir_rm = dir.clone();
+    let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&dir_rm)).await;
     Ok(json!({
         "ok": true,
         "input": input,

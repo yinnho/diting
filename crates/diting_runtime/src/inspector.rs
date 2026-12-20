@@ -90,8 +90,7 @@ impl InspectorInterruptHandle {
                 .map_err(|_| "inspector interrupt queue poisoned".to_string())?;
             q.push_back((self.context_group_id, cmd));
         }
-        let raw = Arc::into_raw(self.shared.clone()) as *mut std::ffi::c_void;
-        handle.request_interrupt(inspector_interrupt_cb, raw);
+        handle.request_interrupt(inspector_interrupt_cb, std::ptr::null_mut());
         Ok(())
     }
 
@@ -141,20 +140,18 @@ impl InspectorInterruptHandle {
     }
 }
 
-// SAFETY: V8 invokes scheduled interrupt callbacks on the isolate thread with
-// the exact `Arc::into_raw` pointer passed to `request_interrupt`.
+// SAFETY: V8 invokes scheduled interrupt callbacks on the isolate thread while
+// the isolate (and its `Arc<InspectorShared>` slot) is alive. Zero `Arc::into_raw`
+// allocation means un-fired interrupts never leak on isolate teardown.
 unsafe extern "C" fn inspector_interrupt_cb(
-    _isolate: v8::UnsafeRawIsolatePtr,
-    data: *mut std::ffi::c_void,
+    isolate: v8::UnsafeRawIsolatePtr,
+    _data: *mut std::ffi::c_void,
 ) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if data.is_null() {
-            return;
+        let iso = unsafe { v8::Isolate::ref_from_raw_isolate_ptr(&isolate) };
+        if let Some(shared) = iso.get_slot::<Arc<InspectorShared>>().cloned() {
+            shared.drain_interrupt_queue();
         }
-        // SAFETY: `request_interrupt` passed `Arc::into_raw(Arc::clone(&self.shared))`,
-        // and V8 invokes each scheduled interrupt callback at most once.
-        let shared = unsafe { Arc::from_raw(data as *const InspectorShared) };
-        shared.drain_interrupt_queue();
     }));
 }
 
@@ -199,6 +196,26 @@ fn split_session_prefix(raw: &str) -> (&str, &str) {
         }
     }
     ("default", raw)
+}
+
+/// RAII guard keeping `InspectorShared::dispatch_depth > 0` while any raw
+/// `*const V8InspectorSession` pointer is dereferenced on the isolate thread,
+/// deferring session removals even across re-entrant callbacks or panics.
+struct DispatchDepthGuard<'a>(&'a InspectorShared);
+
+impl<'a> DispatchDepthGuard<'a> {
+    #[inline]
+    fn enter(shared: &'a InspectorShared) -> Self {
+        shared.dispatch_depth.fetch_add(1, Ordering::SeqCst);
+        Self(shared)
+    }
+}
+
+impl Drop for DispatchDepthGuard<'_> {
+    fn drop(&mut self) {
+        self.0.dispatch_depth.fetch_sub(1, Ordering::SeqCst);
+        self.0.flush_deferred_disconnects();
+    }
 }
 
 impl InspectorShared {
@@ -318,6 +335,7 @@ impl InspectorShared {
     }
 
     fn resume_all_sessions(&self) {
+        let _guard = DispatchDepthGuard::enter(self);
         let ptrs: Vec<*const V8InspectorSession> = self
             .sessions
             .lock()
@@ -329,17 +347,14 @@ impl InspectorShared {
             .unwrap_or_default();
         let disable_msg = br#"{"id":-999998,"method":"Debugger.disable","params":{}}"#;
         let resume_msg = br#"{"id":-999999,"method":"Debugger.resume","params":{}}"#;
-        self.dispatch_depth.fetch_add(1, Ordering::SeqCst);
         for ptr in ptrs {
-            // SAFETY: `ptr` stays valid while `dispatch_depth > 0` prevents disconnects.
+            // SAFETY: `ptr` stays valid while `_guard` keeps `dispatch_depth > 0`.
             let sess = unsafe { &*ptr };
             sess.dispatch_protocol_message(StringView::from(resume_msg.as_slice()));
             if self.paused.load(Ordering::SeqCst) {
                 sess.dispatch_protocol_message(StringView::from(disable_msg.as_slice()));
             }
         }
-        self.dispatch_depth.fetch_sub(1, Ordering::SeqCst);
-        self.flush_deferred_disconnects();
     }
 
     fn dispatch_cmd_on_isolate_thread(
@@ -372,20 +387,18 @@ impl InspectorShared {
             let _ = cmd.reply.send(r#"{"result":{}}"#.to_string());
             return;
         }
+        let _guard = DispatchDepthGuard::enter(self);
         let Some(ptr) = self.ensure_session_ptr(context_group_id, session_key) else {
             return;
         };
         if let Ok(mut pending) = self.pending_replies.lock() {
             pending.insert(cmd.call_id, cmd.reply);
         }
-        self.dispatch_depth.fetch_add(1, Ordering::SeqCst);
         // SAFETY: `ptr` points to a `SessionBox` in `self.sessions`, and
-        // `dispatch_depth > 0` defers any removal until this call returns.
+        // `_guard` keeps `dispatch_depth > 0` so any removal is deferred.
         let session = unsafe { &*ptr };
         let view = StringView::from(body.as_bytes());
         session.dispatch_protocol_message(view);
-        self.dispatch_depth.fetch_sub(1, Ordering::SeqCst);
-        self.flush_deferred_disconnects();
     }
 
     pub(crate) fn drain_interrupt_queue(self: &Arc<Self>) {
@@ -413,6 +426,7 @@ impl InspectorShared {
         if self.inspector_ptr.load(Ordering::SeqCst) == 0 {
             return false;
         }
+        let _guard = DispatchDepthGuard::enter(self);
         let ptr_opt = self.sessions.lock().ok().and_then(|map| {
             map.get(&(context_group_id, session_key.to_string()))
                 .map(|sb| (&*sb.0) as *const V8InspectorSession)
@@ -420,7 +434,8 @@ impl InspectorShared {
         let Some(ptr) = ptr_opt else {
             return false;
         };
-        // SAFETY: called synchronously on the isolate thread while `session_key` lives.
+        // SAFETY: called synchronously on the isolate thread while `_guard`
+        // keeps `dispatch_depth > 0` so `session_key` cannot be disconnected.
         let sess = unsafe { &*ptr };
         sess.schedule_pause_on_next_statement(
             StringView::from(reason.as_bytes()),
@@ -433,12 +448,14 @@ impl InspectorShared {
         if self.inspector_ptr.load(Ordering::SeqCst) == 0 {
             return;
         }
+        let _guard = DispatchDepthGuard::enter(self);
         let ptr_opt = self.sessions.lock().ok().and_then(|map| {
             map.get(&(context_group_id, session_key.to_string()))
                 .map(|sb| (&*sb.0) as *const V8InspectorSession)
         });
         if let Some(ptr) = ptr_opt {
-            // SAFETY: called synchronously on the isolate thread.
+            // SAFETY: called synchronously on the isolate thread while `_guard`
+            // keeps `dispatch_depth > 0` so `session_key` cannot be disconnected.
             let sess = unsafe { &*ptr };
             sess.cancel_pause_on_next_statement();
         }

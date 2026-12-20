@@ -885,23 +885,29 @@ pub async fn render_timeline_video(
     let mut fade_out = 0.0_f64;
     let mut total_audio_bytes: usize = 0;
     let mut audio_inputs: Vec<StagedAudio> = Vec::new();
-    let mut stage_audio = |idx: usize,
-                           bytes: Vec<u8>,
-                           demuxer: &'static str,
-                           delay_ms: u64,
-                           volume: f32,
-                           looped: bool|
-     -> Result<StagedAudio, VideoError> {
-        total_audio_bytes = total_audio_bytes.saturating_add(bytes.len());
-        if total_audio_bytes > MAX_TOTAL_AUDIO_BYTES {
+    #[allow(clippy::too_many_arguments)]
+    async fn stage_audio(
+        temp_dir: &TempDirGuard,
+        total_audio_bytes: &mut usize,
+        idx: usize,
+        bytes: Vec<u8>,
+        demuxer: &'static str,
+        delay_ms: u64,
+        volume: f32,
+        looped: bool,
+    ) -> Result<StagedAudio, VideoError> {
+        *total_audio_bytes = total_audio_bytes.saturating_add(bytes.len());
+        if *total_audio_bytes > MAX_TOTAL_AUDIO_BYTES {
             return Err(VideoError::AudioFetchFailed(format!(
                 "total audio exceeds {MAX_TOTAL_AUDIO_BYTES} byte cap"
             )));
         }
         let path = temp_dir.child(&format!("a{idx}"));
-        std::fs::write(&path, &bytes)
+        let write_path = path.clone();
+        tokio::task::spawn_blocking(move || std::fs::write(&write_path, &bytes))
+            .await
+            .map_err(|e| VideoError::AudioFetchFailed(format!("audio temp write join: {e}")))?
             .map_err(|e| VideoError::AudioFetchFailed(format!("audio temp write: {e}")))?;
-        drop(bytes);
         Ok(StagedAudio {
             path,
             demuxer,
@@ -909,17 +915,20 @@ pub async fn render_timeline_video(
             volume,
             looped,
         })
-    };
+    }
     if let Some(a) = &opts.audio {
         let (bytes, demuxer) = fetch_audio(page, &a.url).await?;
         let staged = stage_audio(
+            &temp_dir,
+            &mut total_audio_bytes,
             audio_inputs.len(),
             bytes,
             demuxer,
             0,
             sanitize_audio_volume(a.volume),
             a.loop_audio,
-        )?;
+        )
+        .await?;
         audio_inputs.push(staged);
         if a.fade_out_secs.is_finite() {
             fade_out = (a.fade_out_secs.max(0.0) as f64).min(total);
@@ -928,13 +937,16 @@ pub async fn render_timeline_video(
     for clip in &opts.narration {
         let (bytes, demuxer) = fetch_audio(page, &clip.url).await?;
         let staged = stage_audio(
+            &temp_dir,
+            &mut total_audio_bytes,
             audio_inputs.len(),
             bytes,
             demuxer,
             sanitize_clip_delay_ms(clip.start_secs, total),
             sanitize_audio_volume(clip.volume),
             false,
-        )?;
+        )
+        .await?;
         audio_inputs.push(staged);
     }
 
@@ -951,8 +963,8 @@ pub async fn render_timeline_video(
         .filter(|s| !s.is_empty());
     // Enforce MAX_SUBTITLE_BYTES BEFORE parsing or rasterizing cues so an
     // oversized inline payload cannot burn CPU/RAM ahead of the cap check.
-    let subtitles_path: Option<std::path::PathBuf> = srt_text
-        .map(|srt| {
+    let subtitles_path: Option<std::path::PathBuf> = match srt_text {
+        Some(srt) => {
             if srt.len() > MAX_SUBTITLE_BYTES {
                 return Err(VideoError::SubtitleStaging(format!(
                     "subtitles_srt is {} bytes (cap {})",
@@ -961,11 +973,16 @@ pub async fn render_timeline_video(
                 )));
             }
             let p = temp_dir.child("subtitles.srt");
-            std::fs::write(&p, srt)
+            let write_p = p.clone();
+            let owned_srt = srt.to_string();
+            tokio::task::spawn_blocking(move || std::fs::write(&write_p, owned_srt))
+                .await
+                .map_err(|e| VideoError::SubtitleStaging(format!("subtitle temp write join: {e}")))?
                 .map_err(|e| VideoError::SubtitleStaging(format!("subtitle temp write: {e}")))?;
-            Ok(p)
-        })
-        .transpose()?;
+            Some(p)
+        }
+        None => None,
+    };
     let mut hardsub = match (opts.burn_subtitles.unwrap_or(true), srt_text) {
         (true, Some(srt)) => Hardsub::parse(srt),
         _ => Hardsub::none(),

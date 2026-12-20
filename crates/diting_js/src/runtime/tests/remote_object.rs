@@ -298,7 +298,7 @@ async fn test_call_function_frame_nid_scopes_this_arg() {
         .unwrap();
     let outcome = rt
         .call_function_on_remote_outcome(
-            "() => document === __probeIframe.contentDocument",
+            "function() { return document === parent.__probeIframe.contentDocument && this === window && !('__probeIframe' in globalThis); }",
             None,
             &[],
             true,

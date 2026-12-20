@@ -146,9 +146,7 @@ fn drain(
                 let _ = pause.resolver.send((default_accept, None));
                 continue;
             }
-            for (outbox, frame) in out.spill {
-                let _ = outbox.send(frame);
-            }
+            super::hub::drain_spill(out.spill);
         }
     });
 }

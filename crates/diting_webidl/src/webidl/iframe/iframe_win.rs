@@ -18,12 +18,131 @@ use crate::webidl::finalize::finalize_window::{make_native_fn, read_patch_slot};
 use v8::{Local, PropertyAttribute};
 
 const PRIV_FRAME_ON: &[u8] = b"diting#frameOn";
+const PRIV_IFRAME_NAME: &[u8] = b"diting#iframeName";
+const PRIV_IFRAME_LOC: &[u8] = b"diting#iframeLoc";
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_iframe_win_ctor, cb_iframe_win_vp, cb_iframe_win_eval, cb_iframe_win_function,
     cb_iframe_win_forced_get, cb_iframe_win_on_get, cb_iframe_win_on_set, cb_iframe_win_method,
+    cb_iframe_win_name_get, cb_iframe_win_name_set, cb_iframe_win_loc_get, cb_iframe_win_loc_set,
     cb_post_msg_microtask, cb_iframe_blank_load, cb_iframe_blank_reset, cb_aria_qsa,
 );
+
+webidl_cb!(fn cb_iframe_win_name_get(scope, args, mut rv) -> Option<()> {
+    let win = read_patch_slot(scope, args.data()).and_then(as_obj)?;
+    if let Some(v) = crate::webidl::core::v8_util::priv_get(scope, win, PRIV_IFRAME_NAME) {
+        rv.set(v);
+    } else {
+        rv.set(v8_str(scope, "").into());
+    }
+});
+
+webidl_cb!(fn cb_iframe_win_name_set(scope, args) -> Option<()> {
+    let win = read_patch_slot(scope, args.data()).and_then(as_obj)?;
+    let s = args.get(0).to_string(scope)?;
+    priv_set(scope, win, PRIV_IFRAME_NAME, s.into());
+});
+
+webidl_cb!(fn cb_iframe_win_loc_get(scope, args, mut rv) -> Option<()> {
+    let win = read_patch_slot(scope, args.data()).and_then(as_obj)?;
+    if let Some(loc) = priv_get_obj(scope, win, PRIV_IFRAME_LOC) {
+        rv.set(loc.into());
+    }
+});
+
+webidl_cb!(fn cb_iframe_win_loc_set(scope, args) -> Option<()> {
+    let win = read_patch_slot(scope, args.data()).and_then(as_obj)?;
+    let v = args.get(0);
+    if let Some(loc) = priv_get_obj(scope, win, PRIV_IFRAME_LOC) {
+        set_prop(scope, loc, "href", v);
+    }
+});
+
+pub(crate) fn install_window_name_accessor(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    target: Local<'_, v8::Object>,
+    backing_win: Local<'_, v8::Object>,
+) {
+    let Some(oc) = prop_obj(scope, global, "Object") else {
+        return;
+    };
+    let bw = Local::new(scope, backing_win);
+    let (Some(gf), Some(sf)) = (
+        make_native_fn(
+            scope,
+            cb_iframe_win_name_get,
+            "get name",
+            0,
+            Some(bw.into()),
+        ),
+        make_native_fn(
+            scope,
+            cb_iframe_win_name_set,
+            "set name",
+            1,
+            Some(bw.into()),
+        ),
+    ) else {
+        return;
+    };
+    let desc = v8::Object::new(scope);
+    let tr = v8::Boolean::new(scope, true);
+    set_prop(scope, desc, "get", gf.into());
+    set_prop(scope, desc, "set", sf.into());
+    set_prop(scope, desc, "enumerable", tr.into());
+    set_prop(scope, desc, "configurable", tr.into());
+    let nk = v8_str(scope, "name");
+    let _ = call_method(
+        scope,
+        oc,
+        "defineProperty",
+        &[target.into(), nk.into(), desc.into()],
+    );
+}
+
+pub(crate) fn install_window_location_accessor(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    target: Local<'_, v8::Object>,
+    backing_win: Local<'_, v8::Object>,
+) {
+    let Some(oc) = prop_obj(scope, global, "Object") else {
+        return;
+    };
+    let bw = Local::new(scope, backing_win);
+    let (Some(gf), Some(sf)) = (
+        make_native_fn(
+            scope,
+            cb_iframe_win_loc_get,
+            "get location",
+            0,
+            Some(bw.into()),
+        ),
+        make_native_fn(
+            scope,
+            cb_iframe_win_loc_set,
+            "set location",
+            1,
+            Some(bw.into()),
+        ),
+    ) else {
+        return;
+    };
+    let desc = v8::Object::new(scope);
+    let tr = v8::Boolean::new(scope, true);
+    set_prop(scope, desc, "get", gf.into());
+    set_prop(scope, desc, "set", sf.into());
+    set_prop(scope, desc, "enumerable", tr.into());
+    set_prop(scope, desc, "configurable", tr.into());
+    let lk = v8_str(scope, "location");
+    let _ = call_method(
+        scope,
+        oc,
+        "defineProperty",
+        &[target.into(), lk.into(), desc.into()],
+    );
+}
 
 webidl_cb!(fn cb_iframe_win_vp(scope, global, args, mut rv) -> Option<()> {
     let cfg = read_patch_slot(scope, args.data()).and_then(as_arr)?;
@@ -264,7 +383,8 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
         })
         .filter(|v| v.boolean_value(scope))
         .unwrap_or_else(|| v8_str(scope, "").into());
-    set_prop(scope, this, "name", name_val);
+    priv_set(scope, this, PRIV_IFRAME_NAME, name_val);
+    install_window_name_accessor(scope, global, this, this);
     set_prop_bool(scope, this, "closed", false);
 
     for k in [
@@ -315,7 +435,8 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
     }
 
     let loc = make_frame_location(scope, global, this, owner_el);
-    set_prop(scope, this, "location", loc.into());
+    priv_set(scope, this, PRIV_IFRAME_LOC, loc.into());
+    install_window_location_accessor(scope, global, this, this);
     let origin_s = super::iframe_nav::window_origin(scope, global, Some(this), "null");
     set_prop_str(scope, this, "origin", &origin_s);
     if let Some(oc) = obj_ctor {
@@ -874,7 +995,14 @@ webidl_cb!(fn cb_iframe_win_method(scope, global, args, mut rv) {
             rv_opt(&mut rv, call_global(scope, global, "requestAnimationFrame", &[wrapped]));
         }
         6 => {
-            rv_opt(&mut rv, call_global(scope, global, "getComputedStyle", &[args.get(0)]));
+            if args.length() >= 2 {
+                rv_opt(
+                    &mut rv,
+                    call_global(scope, global, "getComputedStyle", &[args.get(0), args.get(1)]),
+                );
+            } else {
+                rv_opt(&mut rv, call_global(scope, global, "getComputedStyle", &[args.get(0)]));
+            }
         }
         7 => {
             rv_opt(&mut rv, super::iframe_registry::iframe_match_media(scope, global, this, args.get(0)));
@@ -892,6 +1020,8 @@ webidl_cb!(fn cb_iframe_win_method(scope, global, args, mut rv) {
         }
         10 => {
             set_prop_bool(scope, this, "closed", true);
+            crate::webidl::streams::websocket::close_iframe_owned_websockets(scope, this);
+            super::iframe_context::dispose_for_win_safe(scope, this);
         }
         11 => {}
         12 | 13 => {

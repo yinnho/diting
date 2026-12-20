@@ -417,8 +417,21 @@ pub(crate) fn load_iframe_request_impl(
     let _ = call_global(scope, global, "_registerIframe", &[el.into(), pwin]);
 
     let trimmed_url = full_url.trim_start();
-    if is_get && (trimmed_url.is_empty() || trimmed_url.eq_ignore_ascii_case("about:blank")) {
-        finish_empty_iframe_load(scope, global, el, "about:blank");
+    let is_about_blank = trimmed_url.is_empty()
+        || (trimmed_url.len() >= 11
+            && trimmed_url.is_char_boundary(11)
+            && trimmed_url[..11].eq_ignore_ascii_case("about:blank")
+            && matches!(
+                trimmed_url.as_bytes().get(11),
+                None | Some(b'?') | Some(b'#')
+            ));
+    if is_get && is_about_blank {
+        let blank_url = if trimmed_url.is_empty() {
+            "about:blank"
+        } else {
+            trimmed_url
+        };
+        finish_empty_iframe_load(scope, global, el, blank_url);
         return;
     }
     if is_get

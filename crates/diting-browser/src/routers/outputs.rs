@@ -399,6 +399,8 @@ pub(crate) async fn screenshot_handler(
     // trip the scheme gate anyway.
     let html_mode = req.html.as_deref().is_some_and(|h| !h.trim().is_empty());
     if !html_mode {
+        crate::server::validate_nav_url(&req.url, true)
+            .map_err(|msg| AppError::BadRequest(msg.to_string()))?;
         robots::assert_allowed(&req.url)
             .await
             .map_err(AppError::Forbidden)?;
@@ -469,6 +471,8 @@ pub(crate) async fn video_handler(
     // /screenshot's html mode.
     let html_mode = req.html.as_deref().is_some_and(|h| !h.trim().is_empty());
     if !html_mode {
+        crate::server::validate_nav_url(&req.url, true)
+            .map_err(|msg| AppError::BadRequest(msg.to_string()))?;
         robots::assert_allowed(&req.url)
             .await
             .map_err(AppError::Forbidden)?;
@@ -499,6 +503,8 @@ pub(crate) async fn pdf_handler(
     req.height = req.height.clamp(1, 16384);
     req.max_pages = req.max_pages.clamp(1, 1000);
     req.jpeg_quality = req.jpeg_quality.clamp(1, 100);
+    crate::server::validate_nav_url(&req.url, true)
+        .map_err(|msg| AppError::BadRequest(msg.to_string()))?;
     robots::assert_allowed(&req.url)
         .await
         .map_err(AppError::Forbidden)?;

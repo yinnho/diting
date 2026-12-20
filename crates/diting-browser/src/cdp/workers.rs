@@ -336,9 +336,7 @@ pub(super) fn on_worker_created(hub: &mut Hub, parent_target: &str, params: &Val
         }
     }
 
-    for (outbox, frame) in out.spill {
-        let _ = outbox.send(frame);
-    }
+    super::hub::drain_spill(out.spill);
 }
 
 /// Handle `__diting_worker_req`: emit an early `Network.requestWillBeSent` on
@@ -412,9 +410,7 @@ pub(super) fn on_worker_request_will_be_sent(hub: &mut Hub, parent_target: &str,
             frame.clone(),
         );
     }
-    for (outbox, frame) in out.spill {
-        let _ = outbox.send(frame);
-    }
+    super::hub::drain_spill(out.spill);
 }
 
 /// Handle `__diting_worker_console`: emit `Runtime.consoleAPICalled` strictly
@@ -473,9 +469,7 @@ pub(super) fn on_worker_console(hub: &mut Hub, parent_target: &str, params: &Val
             );
         }
     }
-    for (outbox, frame) in out.spill {
-        let _ = outbox.send(frame);
-    }
+    super::hub::drain_spill(out.spill);
 }
 
 /// Auto-attach every live `shared_worker` target to `client`/`session`.
@@ -538,9 +532,7 @@ pub(super) fn on_worker_destroyed(hub: &mut Hub, parent_target: &str, params: &V
     }
     let mut out = Out::default();
     destroy_workers(hub, &doomed, 0, &mut out);
-    for (outbox, frame) in out.spill {
-        let _ = outbox.send(frame);
-    }
+    super::hub::drain_spill(out.spill);
 }
 
 /// Destroy all dedicated workers belonging to `parent_target`, and drop

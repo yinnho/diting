@@ -78,13 +78,24 @@ pub(crate) fn challenge_skip_remaining(host: &str, now: u64) -> u64 {
     }
 }
 
+const MAX_CHALLENGE_SKIPS: usize = 256;
+
 pub(crate) fn note_dual_path_challenge(host: &str) {
     let now = crate::now_secs();
     let mut map = challenge_skips().lock().unwrap_or_else(|e| e.into_inner());
     map.insert(host.to_string(), now.saturating_add(CHALLENGE_SKIP_SECS));
-    // Cap map size the same way direct_fails does.
     if map.len() > 64 {
         map.retain(|_, until| *until > now);
+    }
+    while map.len() > MAX_CHALLENGE_SKIPS {
+        let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, until)| **until)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        map.remove(&oldest);
     }
 }
 

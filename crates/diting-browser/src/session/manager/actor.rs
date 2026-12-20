@@ -14,6 +14,7 @@ pub(crate) use cdp_cookies::to_cdp_cookie;
 mod emulate;
 mod eval_remote;
 mod failure;
+mod helpers;
 mod inspect;
 mod network;
 mod page_op;
@@ -35,136 +36,17 @@ use super::super::snapshot::extract_snapshot;
 use super::super::state::{drain_console_publish, publish_network, NavFrameShared};
 use super::pool::{with_active_session, SessionLaunch, WorkerTaskContext};
 
-/// Bounds on `SessionActor.recorder` so long-running sessions or repeated large
-/// `SetContent`/`Eval` payloads cannot pin unbounded heap memory.
-const MAX_RECORDER_ENTRIES: usize = 512;
-const MAX_RECORDER_BYTES: usize = 2 * 1024 * 1024;
-const MAX_RECORDED_SET_CONTENT_BYTES: usize = 64 * 1024;
+use helpers::{parse_storage_seed, trim_recorder, truncate_recorded_html, WorkerActiveSessionReg};
+#[cfg(test)]
+use helpers::{
+    recorded_action_bytes, MAX_RECORDED_SET_CONTENT_BYTES, MAX_RECORDER_BYTES, MAX_RECORDER_ENTRIES,
+};
 
 /// Evict the cached default-path viewport PNG after this many idle seconds
 /// without commands (well above `live.html`'s 5s/10s poll intervals so active
 /// viewers keep hitting the cache, while parked tabs reclaim the PNG).
 #[cfg(feature = "screenshot")]
 const BAND_FRAME_IDLE_EVICT_SECS: u64 = 30;
-
-fn truncate_recorded_html(html: String) -> String {
-    if html.len() <= MAX_RECORDED_SET_CONTENT_BYTES {
-        return html;
-    }
-    let mut cut = MAX_RECORDED_SET_CONTENT_BYTES;
-    while cut > 0 && !html.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    format!(
-        "{}<!-- truncated ({} bytes total) -->",
-        &html[..cut],
-        html.len()
-    )
-}
-
-fn recorded_action_bytes(action: &RecordedAction) -> usize {
-    match action {
-        RecordedAction::Create { .. } => 0,
-        RecordedAction::Navigate { url, .. } => url.len(),
-        RecordedAction::SetContent { html, .. } => html.len(),
-        RecordedAction::Input { text, .. } => text.len(),
-        RecordedAction::Eval { script } => script.len(),
-        RecordedAction::SetFiles {
-            selector, names, ..
-        } => {
-            selector.as_ref().map_or(0, String::len) + names.iter().map(String::len).sum::<usize>()
-        }
-        RecordedAction::Scroll { direction, .. } => direction.len(),
-        RecordedAction::Click { .. }
-        | RecordedAction::ClickXY { .. }
-        | RecordedAction::Drag { .. }
-        | RecordedAction::Viewport { .. } => 64,
-    }
-}
-
-fn trim_recorder(recorder: &mut Vec<RecordedAction>) {
-    // Keep entry 0 (RecordedAction::Create): replay/export needs it to rebuild
-    // the session.
-    if recorder.len() > MAX_RECORDER_ENTRIES {
-        let drop_n = recorder.len() - MAX_RECORDER_ENTRIES;
-        recorder.drain(1..1 + drop_n);
-    }
-    let mut total_bytes: usize = recorder.iter().skip(1).map(recorded_action_bytes).sum();
-    if total_bytes > MAX_RECORDER_BYTES {
-        let mut drop_n = 0usize;
-        for action in recorder.iter().skip(1) {
-            if total_bytes <= MAX_RECORDER_BYTES {
-                break;
-            }
-            total_bytes = total_bytes.saturating_sub(recorded_action_bytes(action));
-            drop_n += 1;
-        }
-        if drop_n > 0 {
-            recorder.drain(1..1 + drop_n);
-        }
-    }
-    if recorder.capacity() > MAX_RECORDER_ENTRIES * 2 {
-        recorder.shrink_to(MAX_RECORDER_ENTRIES);
-    }
-}
-
-/// Parse a storage seed JSON blob (`{"origin"?, "local_storage"?, "session_storage"?}`)
-/// into `(origin, local_storage, session_storage)` for pre-script injection inside
-/// `Page::init_js`.
-fn parse_storage_seed(
-    blob: &Value,
-) -> (
-    Option<String>,
-    HashMap<String, String>,
-    HashMap<String, String>,
-) {
-    let origin = blob
-        .get("origin")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let parse_map = |key: &str| -> HashMap<String, String> {
-        blob.get(key)
-            .and_then(Value::as_object)
-            .map(|obj| {
-                obj.iter()
-                    .map(|(k, v)| {
-                        let s = match v {
-                            Value::String(s) => s.clone(),
-                            other => other.to_string(),
-                        };
-                        (k.clone(), s)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    (
-        origin,
-        parse_map("local_storage"),
-        parse_map("session_storage"),
-    )
-}
-
-struct WorkerActiveSessionReg {
-    session_id: String,
-}
-
-impl WorkerActiveSessionReg {
-    fn register(
-        session_id: String,
-        active_slot: std::sync::Arc<std::sync::Mutex<Option<String>>>,
-    ) -> Self {
-        super::pause_eval::register_worker_active_session(&session_id, active_slot);
-        Self { session_id }
-    }
-}
-
-impl Drop for WorkerActiveSessionReg {
-    fn drop(&mut self) {
-        super::pause_eval::clear_worker_active_session(&self.session_id);
-    }
-}
 
 pub(super) async fn run_session_actor_task(
     launch: SessionLaunch,
@@ -183,6 +65,7 @@ pub(super) async fn run_session_actor_task(
         storage_partition,
         proxy_url,
         nav_shared,
+        close_requested,
         mut cmd_rx,
     } = launch;
     let active_slot = std::sync::Arc::clone(worker_ctx.active_session_id());
@@ -201,20 +84,36 @@ pub(super) async fn run_session_actor_task(
                 // the record): its UA goes to the browser, its fp_seed pins
                 // the page's JS hardware identity below — one stable device
                 // per identity, not one shared fingerprint with two logins.
-                let (browser, persona) = match &account {
+                let (browser, persona, account_storage) = match &account {
                     Some((owner, name)) => {
-                        let hint = crate::account::resolve_ua_hint(None);
-                        let persona = crate::account::persona_for(owner, name, hint.as_deref());
+                        let owner_s = owner.clone();
+                        let name_s = name.clone();
+                        let need_storage = storage.is_none();
+                        let (persona, jar, rec_storage) = tokio::task::spawn_blocking(move || {
+                            let hint = crate::account::resolve_ua_hint(None);
+                            let persona =
+                                crate::account::persona_for(&owner_s, &name_s, hint.as_deref());
+                            let jar = crate::account::jar_for(&owner_s, &name_s);
+                            let rec_storage = if need_storage {
+                                crate::account::record_storage(&owner_s, &name_s)
+                            } else {
+                                None
+                            };
+                            (persona, jar, rec_storage)
+                        })
+                        .await
+                        .expect("account bootstrap task failed");
                         (
                             crate::server::build_browser_for_account(
                                 use_proxy,
                                 "",
                                 None,
-                                crate::account::jar_for(owner, name),
+                                jar,
                                 Some(persona.user_agent.as_str()),
                             )
                             .expect("failed to build session browser"),
                             Some(persona),
+                            rec_storage,
                         )
                     }
                     None => (
@@ -232,6 +131,7 @@ pub(super) async fn run_session_actor_task(
                                 .expect("failed to build session browser")
                         },
                         None,
+                        None,
                     ),
                 };
                 // Storage replay (issue #141): the account record's captured
@@ -239,11 +139,7 @@ pub(super) async fn run_session_actor_task(
                 // gave none — cookies alone can't carry a localStorage-token
                 // login, so post-restart account sessions used to come back
                 // logged out. Explicit caller storage always wins.
-                let storage = storage.or_else(|| {
-                    account
-                        .as_ref()
-                        .and_then(|(owner, name)| crate::account::record_storage(owner, name))
-                });
+                let storage = storage.or(account_storage);
                 // Inject cookies before navigation so a session can start
                 // already logged-in (cookies gathered from a prior session via
                 // the Cookies command, or hand-exported). Mirrors /fetch. When
@@ -444,10 +340,31 @@ pub(super) async fn run_session_actor_task(
                     next_await_id: 1,
                     cache_disabled: false,
                     last_registered_realm: None,
+                    close_requested,
                 };
                 actor.sync_isolate_handle();
                 let mut close_reply: Option<oneshot::Sender<()>> = None;
                 loop {
+                    if actor.close_requested.load(std::sync::atomic::Ordering::Acquire) {
+                        while let Some(queued) = actor.pending_replay.pop_front() {
+                            if let SessionCommand::Close { reply } = queued {
+                                close_reply = Some(reply);
+                                break;
+                            }
+                        }
+                        if close_reply.is_none() {
+                            while let Ok(queued) = cmd_rx.try_recv() {
+                                if let SessionCommand::Close { reply } = queued {
+                                    close_reply = Some(reply);
+                                    break;
+                                }
+                            }
+                        }
+                        actor.page.inner.set_preload_scripts(Vec::new());
+                        actor.pending_replay.clear();
+                        super::pause_eval::clear_session_worker_handles(&actor.session_id);
+                        break;
+                    }
                     // hosted-incident 10-14: a realm the heap guard has
                     // terminated three times is unmanageable — each trip
                     // already lent 512MB, pressure-GC'd, terminated and
@@ -739,7 +656,20 @@ pub(super) async fn run_session_actor_task(
                             worker_ctx.cordon();
                             actor.on_attach_inspector(sink, reply);
                         }
-                        SessionCommand::V8Inspector { call_id, message, reply } => actor.on_v8_inspector(call_id, message, reply),
+                        SessionCommand::V8Inspector { call_id, message, reply } => {
+                            if worker_ctx.active_sessions() > 1
+                                && (message.contains("\"Debugger.pause\"")
+                                    || message.contains("\"Debugger.setBreakpoint")
+                                    || message.contains("\"Debugger.setInstrumentationBreakpoint\""))
+                            {
+                                let _ = reply.send(Err(
+                                    "Debugger pause/breakpoint refused while sibling sessions share this V8 isolate"
+                                        .to_string(),
+                                ));
+                            } else {
+                                actor.on_v8_inspector(call_id, message, reply);
+                            }
+                        }
                         SessionCommand::Emulate { op, reply } => actor.on_emulate(op, reply).await,
                         SessionCommand::Page { op, reply } => actor.on_page_op(op, reply).await,
                         SessionCommand::PageMetrics { reply } => actor.on_page_metrics(reply).await,
@@ -789,6 +719,8 @@ pub(super) async fn run_session_actor_task(
                             let _ = reply.send(res);
                         }
                         SessionCommand::Close { reply } => {
+                            actor.page.inner.set_preload_scripts(Vec::new());
+                            actor.pending_replay.clear();
                             super::pause_eval::clear_session_worker_handles(&actor.session_id);
                             close_reply = Some(reply);
                             break;
@@ -881,6 +813,7 @@ struct SessionActor {
     next_await_id: u64,
     cache_disabled: bool,
     last_registered_realm: Option<i64>,
+    close_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Drop for SessionActor {
@@ -945,7 +878,7 @@ impl SessionActor {
         url: String,
         wait_until: Option<diting::diting_browser::lifecycle::WaitUntil>,
         reply: oneshot::Sender<Result<SessionNavResponse, String>>,
-        cmd_rx: &mut mpsc::UnboundedReceiver<SessionCommand>,
+        cmd_rx: &mut mpsc::Receiver<SessionCommand>,
     ) {
         let Self {
             page,
@@ -956,6 +889,7 @@ impl SessionActor {
             element_map,
             pending_replay,
             nav_shared,
+            close_requested,
             ..
         } = self;
         // Budget first (local, free), then the per-domain
@@ -1014,7 +948,10 @@ impl SessionActor {
                                 match incoming {
                                     None => break Err(crate::error::Error::Navigation("session closed".into())),
                                     Some(SessionCommand::Close { reply }) => {
-                                        nav_deferred.push(SessionCommand::Close { reply });
+                                        close_requested.store(true, std::sync::atomic::Ordering::SeqCst);
+                                        nav_deferred.clear();
+                                        pending_replay.clear();
+                                        pending_replay.push_front(SessionCommand::Close { reply });
                                         break Err(crate::error::Error::Navigation("session closed".into()));
                                     }
                                     #[cfg(feature = "screenshot")]
@@ -1100,7 +1037,9 @@ impl SessionActor {
         if nav_ok {
             crate::release_mem::release_to_os();
         }
-        pending_replay.extend(nav_deferred);
+        if !close_requested.load(std::sync::atomic::Ordering::Acquire) {
+            pending_replay.extend(nav_deferred);
+        }
     }
 
     async fn on_set_preload(

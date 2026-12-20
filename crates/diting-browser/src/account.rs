@@ -121,7 +121,7 @@ pub fn jar_for(owner: &str, name: &str) -> Arc<CookieJar> {
     let key = (crate::store::norm_owner(owner), name.to_string());
     if let Some(jar) = LIVE_JARS
         .lock()
-        .expect("live jar map poisoned")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get_touch(&key)
     {
         return jar;
@@ -134,7 +134,7 @@ pub fn jar_for(owner: &str, name: &str) -> Arc<CookieJar> {
     }
     LIVE_JARS
         .lock()
-        .expect("live jar map poisoned")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert_lru(key, jar, MAX_LIVE_JARS)
 }
 
@@ -218,7 +218,7 @@ pub fn import_cookies(owner: &str, name: &str, cookies: &[String]) -> Result<usi
     let key = (crate::store::norm_owner(owner), name.to_string());
     let live = LIVE_JARS
         .lock()
-        .expect("live jar map poisoned")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get_touch(&key);
     if let Some(jar) = live {
         seed_jar(&jar, cookies);
@@ -333,7 +333,9 @@ pub fn storage_partition_for(owner: &str, name: &str) -> String {
 /// Cookie/storage values are credentials — delete means gone.
 pub fn delete(owner: &str, name: &str) -> bool {
     let key = (crate::store::norm_owner(owner), name.to_string());
-    let mut live = LIVE_JARS.lock().expect("live jar map poisoned");
+    let mut live = LIVE_JARS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     live.entries.remove(&key);
     drop(live);
     let prefix = format!("{}::", storage_partition_for(owner, name));
@@ -660,9 +662,18 @@ pub async fn verify(
     // Field-scoped atomic write — the scratch session's own per-command
     // cookie write-backs must survive this save (they run while the probe
     // below navigates; the loaded `record` copy is already stale by then).
-    let _ = crate::store::mutate_account(owner, name, |rec| {
-        rec["verify"] = serde_json::json!({ "url": vurl, "predicate": pred });
-    });
+    {
+        let owner_s = owner.to_string();
+        let name_s = name.to_string();
+        let vurl_s = vurl.clone();
+        let pred_s = pred.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = crate::store::mutate_account(&owner_s, &name_s, |rec| {
+                rec["verify"] = serde_json::json!({ "url": vurl_s, "predicate": pred_s });
+            });
+        })
+        .await;
+    }
 
     let use_proxy = record["use_proxy"].as_bool().unwrap_or(false);
     let sid = {
@@ -691,19 +702,37 @@ pub async fn verify(
             // Keep the learned spec, drop the stale last_result — the check
             // itself failed, which is not a logout verdict. Field-scoped:
             // the probe session's cookie refresh survives this save.
-            let _ = crate::store::mutate_account(owner, name, |rec| {
-                rec["verify"] = serde_json::json!({ "url": vurl, "predicate": pred });
-            });
+            let owner_s = owner.to_string();
+            let name_s = name.to_string();
+            let vurl_s = vurl.clone();
+            let pred_s = pred.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::store::mutate_account(&owner_s, &name_s, |rec| {
+                    rec["verify"] = serde_json::json!({ "url": vurl_s, "predicate": pred_s });
+                });
+            })
+            .await;
             return Err(format!("verify probe failed: {e}"));
         }
     };
-    crate::store::mutate_account(owner, name, |rec| {
-        rec["verify"] = serde_json::json!({
-            "url": vurl,
-            "predicate": pred,
-            "last_result": verdict,
-        });
-    })?;
+    {
+        let owner_s = owner.to_string();
+        let name_s = name.to_string();
+        let vurl_s = vurl.clone();
+        let pred_s = pred.clone();
+        let verdict_s = verdict.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::store::mutate_account(&owner_s, &name_s, |rec| {
+                rec["verify"] = serde_json::json!({
+                    "url": vurl_s,
+                    "predicate": pred_s,
+                    "last_result": verdict_s,
+                });
+            })
+        })
+        .await
+        .map_err(|e| format!("account verify persist task failed: {e}"))??;
+    }
     Ok(serde_json::json!({
         "name": name,
         "logged_in": verdict["logged_in"],

@@ -407,8 +407,8 @@ pub(super) async fn handle_page(
                     r#"(function(){{
   window.__diting_fc_intercept = true;
   window.__diting_fc_queue = window.__diting_fc_queue || [];
-  if (typeof globalThis.__diting_cdp_dom_init !== 'function') {{
-    Object.defineProperty(globalThis, '__diting_cdp_dom_init', {{ value: ({node_js}), writable: true, configurable: true, enumerable: false }});
+  if (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.domInit !== 'function') {{
+    globalThis.__diting_cdp.domInit = ({node_js});
   }}
   if (!window.__diting_fc_hooked) {{
     window.__diting_fc_hooked = true;
@@ -419,7 +419,7 @@ pub(super) async fn handle_page(
       var fn = function() {{
         if (window.__diting_fc_intercept && this && this.tagName === 'INPUT' && (this.type || '').toLowerCase() === 'file') {{
           var mode = this.multiple ? 'selectMultiple' : 'selectSingle';
-          var dom = globalThis.__diting_cdp_dom || globalThis.__diting_cdp_dom_init(1);
+          var dom = globalThis.__diting_cdp_dom || (globalThis.__diting_cdp && globalThis.__diting_cdp.domInit(1));
           var bid = (dom && dom.id) ? dom.id(this) : 0;
           if (window.__diting_fc_queue.length < 64) window.__diting_fc_queue.push({{ mode: mode, backendNodeId: bid }});
           return;
@@ -439,7 +439,7 @@ pub(super) async fn handle_page(
         var showFn = function() {{
           if (window.__diting_fc_intercept && this && this.tagName === 'INPUT' && (this.type || '').toLowerCase() === 'file') {{
             var mode = this.multiple ? 'selectMultiple' : 'selectSingle';
-            var dom = globalThis.__diting_cdp_dom || globalThis.__diting_cdp_dom_init(1);
+            var dom = globalThis.__diting_cdp_dom || (globalThis.__diting_cdp && globalThis.__diting_cdp.domInit(1));
             var bid = (dom && dom.id) ? dom.id(this) : 0;
             if (window.__diting_fc_queue.length < 64) window.__diting_fc_queue.push({{ mode: mode, backendNodeId: bid }});
             return;

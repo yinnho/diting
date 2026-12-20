@@ -9,8 +9,8 @@ use super::finalize_core::{
 use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::core::v8_helpers::{priv_set_fn, rv_opt};
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_obj, as_str, cb_cdp_priv_get, cb_cdp_priv_set, finalize_cdp_ns, idx_bool,
-    istr, priv_get, priv_get_fn, priv_get_obj, priv_set, webidl_cb,
+    as_arr, as_fn, as_obj, as_str, cb_cdp_priv_get, cb_cdp_priv_set, cb_cdp_priv_set_once,
+    finalize_cdp_ns, idx_bool, istr, priv_get, priv_get_fn, priv_get_obj, priv_set, webidl_cb,
 };
 use v8::{FunctionCallbackInfo, Local, Name, PropertyAttribute};
 
@@ -29,6 +29,7 @@ pub(crate) fn window_external_refs() -> Vec<RawCb> {
         cb_win_replaceable_set,
         cb_cdp_priv_get,
         cb_cdp_priv_set,
+        cb_cdp_priv_set_once,
         crate::webidl::dom::event_subclasses::cb_post_click_activation_v2,
         super::finalize_sweeps::cb_win_slot_doc_get,
         super::finalize_sweeps::cb_win_slot_doc_set,

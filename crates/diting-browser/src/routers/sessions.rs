@@ -285,8 +285,13 @@ pub(crate) async fn session_create_handler(
     // Teach persona before the session thread reads it (same shape as
     // import/curl): explicit persona_ua, else DITING_UA / Darwin Mac pin.
     if let Some((owner, name)) = &account {
+        let owner_s = owner.clone();
+        let name_s = name.clone();
         let hint = account::resolve_ua_hint(req.persona_ua.as_deref());
-        let _ = account::persona_for(owner, name, hint.as_deref());
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = account::persona_for(&owner_s, &name_s, hint.as_deref());
+        })
+        .await;
     }
     let mut mgr = session::SESSIONS.lock().await;
     mgr.evict_expired();

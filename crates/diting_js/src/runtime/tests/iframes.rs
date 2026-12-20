@@ -2,63 +2,197 @@
 use super::super::*;
 use super::common::setup_runtime;
 
-// Frame-scoped eval (batch 167): the single-realm engine emulates a child
-// frame's execution context by swapping the main realm's global bindings
-// (document/window/self/frames/location) for the iframe's content window
-// for the duration of the call, then restoring them — including when the
-// eval throws and across an awaited promise's pump.
+// Frame-scoped eval (Wave B1): evaluates directly inside the iframe's real
+// child `v8::Context` — sees top-level `let`/`var`/`function` declared in the
+// frame, gets independent ES intrinsics, and never mutates the parent global
+// across an awaited promise pump.
 #[tokio::test(flavor = "current_thread")]
 async fn test_evaluate_frame_nid_scopes_to_iframe_and_restores() {
-    let mut rt = setup_runtime(
-        r#"<html><body><iframe id="f"></iframe><div id="main-marker"></div></body></html>"#,
-    );
+    let mut rt = setup_runtime(r#"<html><body><div id="main-marker"></div></body></html>"#);
+    rt.evaluate(
+        r#"globalThis.__probeIframe = document.createElement('iframe');
+           __probeIframe.id = 'f';
+           __probeIframe.setAttribute('srcdoc', '<script>let frameSecret = 41; function bump(n){ return frameSecret + n; }</script>');
+           document.body.appendChild(__probeIframe);"#,
+    )
+    .unwrap();
+    rt.resolve_promises_until(|_| false, 50).await;
     let nid = rt
         .with_dom(|dom| dom.query_selector_all("#f").unwrap()[0].index() as u32)
         .unwrap();
-    rt.evaluate("globalThis.__probeIframe = document.getElementById('f')")
+
+    // Sync path: runs inside the child v8::Context with child lexical bindings,
+    // document/window/self/frames/location, and independent Object intrinsic.
+    let outcome = rt
+        .evaluate_remote_outcome(
+            "document === parent.__probeIframe.contentDocument && self === window && frames === window && window === globalThis && location === parent.__probeIframe.contentWindow.location && bump(1) === 42 && Object !== parent.Object && typeof __probeIframe === 'undefined'",
+            true,
+            false,
+            DEFAULT_AWAIT_BUDGET_MS,
+            Some(nid),
+            EvalInput::Forgiving,
+        )
+        .await
         .unwrap();
-
-    // Sync path: document/window/self/frames/location all resolve to the
-    // iframe's.
-    let outcome = rt
-            .evaluate_remote_outcome(
-                "document === __probeIframe.contentDocument && window === __probeIframe.contentWindow && self === window && frames === window && location === __probeIframe.contentWindow.location",
-                true,
-                false,
-                DEFAULT_AWAIT_BUDGET_MS,
-                Some(nid),
-
-            EvalInput::Forgiving,
-
-            )
-            .await
-            .unwrap();
+    assert!(
+        outcome.exception.is_none(),
+        "sync exc: {:?}",
+        outcome.exception
+    );
     assert_eq!(outcome.info.value, Some(serde_json::json!(true)));
 
-    // Awaited path: the swap must survive the promise pump.
+    // Awaited path: executes inside child context without mutating parent globals.
     let outcome = rt
-            .evaluate_remote_outcome(
-                "Promise.resolve(document === __probeIframe.contentDocument && location === __probeIframe.contentWindow.location)",
-                true,
-                true,
-                DEFAULT_AWAIT_BUDGET_MS,
-                Some(nid),
-
+        .evaluate_remote_outcome(
+            "Promise.resolve(document === parent.__probeIframe.contentDocument && location === parent.__probeIframe.contentWindow.location && parent.document.getElementById('main-marker') !== null)",
+            true,
+            true,
+            DEFAULT_AWAIT_BUDGET_MS,
+            Some(nid),
             EvalInput::Forgiving,
-
-            )
-            .await
-            .unwrap();
+        )
+        .await
+        .unwrap();
     assert_eq!(outcome.info.value, Some(serde_json::json!(true)));
 
-    // Restore happened on the success path: main document is back and the
-    // stash slots are gone.
+    // Parent realm was never mutated and no frame stash slots exist.
     let restored = rt
-            .evaluate(
-                "document.getElementById('main-marker') !== null && !('__diting_frame_saved' in globalThis) && !('__diting_frame_location' in globalThis)",
-            )
-            .unwrap();
+        .evaluate(
+            "document.getElementById('main-marker') !== null && !('__diting_frame_saved' in globalThis) && !('__diting_frame_location' in globalThis)",
+        )
+        .unwrap();
     assert_eq!(restored, serde_json::json!(true));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn wave_b1_iframe_edge_cases_all_seven_fixes() {
+    let mut rt = setup_runtime(r#"<html><body><div id="host"></div></body></html>"#);
+    rt.evaluate(
+        r#"(() => {
+            window.__f1 = document.createElement('iframe');
+            window.__f1.setAttribute('srcdoc', '<script>window.name = "inner";</script>');
+            document.body.appendChild(window.__f1);
+
+            window.__f2 = document.createElement('iframe');
+            document.body.appendChild(window.__f2);
+
+            window.__f3 = document.createElement('iframe');
+            window.__f3.setAttribute('srcdoc', '<script>var errStack = (new Error("boom")).stack || "";</script>');
+            document.body.appendChild(window.__f3);
+
+            const host = document.getElementById('host');
+            window.__sr = host.attachShadow({ mode: 'open' });
+            window.__sr.innerHTML = '<iframe id="shf" srcdoc="<script>var x = 1;</script>"></iframe>';
+
+            window.__sb = document.createElement('iframe');
+            window.__sb.setAttribute('sandbox', 'allow-scripts');
+            window.__sb.setAttribute('srcdoc', '<script>var secret = 1;</script>');
+            document.body.appendChild(window.__sb);
+        })()"#,
+    )
+    .unwrap();
+    rt.resolve_promises_until(|_| false, 100).await;
+
+    let out = rt
+        .evaluate(
+            r#"JSON.stringify((() => { try {
+                const f1 = window.__f1;
+                const f2 = window.__f2;
+                const f3 = window.__f3;
+                const sr = window.__sr;
+                const sb = window.__sb;
+
+                // 1. window.name bidirectional sync between child context and contentWindow
+                const nameAfterChild = f1.contentWindow.name;
+                f1.contentWindow.name = 'outer';
+                const nameFromChild = f1.contentWindow.eval('window.name');
+                const nameFromParent = f1.contentWindow.name;
+
+                // 2. about:blank contentWindow.location = url navigates instead of shadowing with string
+                f2.contentWindow.location = 'about:blank#moved';
+                const locType = typeof f2.contentWindow.location;
+                const locHref = f2.contentWindow.location && f2.contentWindow.location.href;
+
+                // 3. ScriptOrigin populated on child iframe scripts
+                const hasOriginInStack = f3.contentWindow.eval('errStack').includes('about:srcdoc');
+
+                // 4. ShadowRoot innerHTML / host removal + window.close() dispose child contexts
+                const shf = sr.querySelector('#shf');
+                const shReady = shf && shf.contentWindow && shf.contentWindow.eval('x') === 1;
+                sr.innerHTML = '';
+                const shPruned = shf._iframeWin === null;
+
+                // 5. WindowProxy defineProperty / deleteProperty / cross-origin Symbol + xo_loc traps
+                const defineDefaultOk = (() => {
+                    Object.defineProperty(f1.contentWindow, 'customProp', { value: 42 });
+                    return f1.contentWindow.customProp === 42;
+                })();
+                const defineNonConfigRejected = !Reflect.defineProperty(
+                    f1.contentWindow,
+                    'nonConfigProp',
+                    { value: 99, configurable: false },
+                ) && !('nonConfigProp' in f1.contentWindow);
+                const deleteDocRejected = !Reflect.deleteProperty(f1.contentWindow, 'document')
+                    && !Reflect.deleteProperty(f1.contentWindow, '_url')
+                    && f1.contentWindow.document !== undefined;
+
+                // Cross-origin sandboxed iframe: Symbol access returns undefined, xo_loc traps work
+                const xoWin = sb.contentWindow;
+                const xoSymbolOk = xoWin[Symbol.toStringTag] === undefined
+                    && Object.getOwnPropertyDescriptor(xoWin, Symbol.toStringTag) === undefined;
+                const xoLoc = xoWin.location;
+                const xoLocProtoNull = Object.getPrototypeOf(xoLoc) === null;
+                const xoLocHasHref = ('href' in xoLoc) && ('replace' in xoLoc) && !('origin' in xoLoc);
+                const xoLocKeys = Object.getOwnPropertyNames(xoLoc).sort().join(',');
+                let xoLocDefThrew = false;
+                try { Object.defineProperty(xoLoc, 'x', { value: 1 }); } catch (e) { xoLocDefThrew = e.name === 'SecurityError'; }
+
+                // 6. Spec details: child bound methods not constructable, window non-writable/non-configurable, getComputedStyle 2nd arg
+                let newSetTimeoutThrew = false;
+                try { f1.contentWindow.eval('new setTimeout()'); } catch (e) { newSetTimeoutThrew = (e instanceof f1.contentWindow.TypeError) && e.name === 'TypeError'; }
+                const winDesc = f1.contentWindow.eval('Object.getOwnPropertyDescriptor(globalThis, "window")');
+                const winLocked = winDesc && winDesc.writable === false && winDesc.configurable === false;
+                const gcsPseudoOk = typeof f1.contentWindow.getComputedStyle(f1.contentDocument.body, '::before') === 'object';
+
+                // window.close() marks closed and disposes child context
+                f2.contentWindow.close();
+                const closedFlag = f2.contentWindow.closed === true;
+
+                return {
+                    nameAfterChild, nameFromChild, nameFromParent,
+                    locType, locHref, hasOriginInStack,
+                    shReady, shPruned,
+                    defineDefaultOk, defineNonConfigRejected, deleteDocRejected,
+                    xoSymbolOk, xoLocProtoNull, xoLocHasHref, xoLocKeys, xoLocDefThrew,
+                    newSetTimeoutThrew, winLocked, gcsPseudoOk, closedFlag,
+                };
+            } catch (e) { return { err: String(e), stack: String(e && e.stack) }; } })())"#,
+        )
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(out.as_str().unwrap()).unwrap();
+    assert_eq!(v["nameAfterChild"], "inner", "v={v}");
+    assert_eq!(v["nameFromChild"], "outer", "v={v}");
+    assert_eq!(v["nameFromParent"], "outer", "v={v}");
+    assert_eq!(v["locType"], "object", "v={v}");
+    assert!(
+        v["locHref"].as_str().unwrap_or("").contains("#moved"),
+        "expected location navigation, got v={v}"
+    );
+    assert_eq!(v["hasOriginInStack"], true, "v={v}");
+    assert_eq!(v["shReady"], true, "v={v}");
+    assert_eq!(v["shPruned"], true, "v={v}");
+    assert_eq!(v["defineDefaultOk"], true, "v={v}");
+    assert_eq!(v["defineNonConfigRejected"], true, "v={v}");
+    assert_eq!(v["deleteDocRejected"], true, "v={v}");
+    assert_eq!(v["xoSymbolOk"], true, "v={v}");
+    assert_eq!(v["xoLocProtoNull"], true, "v={v}");
+    assert_eq!(v["xoLocHasHref"], true, "v={v}");
+    assert_eq!(v["xoLocKeys"], "href,replace", "v={v}");
+    assert_eq!(v["xoLocDefThrew"], true, "v={v}");
+    assert_eq!(v["newSetTimeoutThrew"], true, "v={v}");
+    assert_eq!(v["winLocked"], true, "v={v}");
+    assert_eq!(v["gcsPseudoOk"], true, "v={v}");
+    assert_eq!(v["closedFlag"], true, "v={v}");
 }
 
 #[tokio::test(flavor = "current_thread")]

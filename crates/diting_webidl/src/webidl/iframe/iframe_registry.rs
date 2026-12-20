@@ -617,8 +617,8 @@ pub fn install_iframe_registry(scope: &mut v8::PinScope<'_, '_>, global: Local<'
     state.set_index(scope, 1, frame_regs.into());
     state.set_index(scope, 2, by_id.into());
     crate::webidl::dom::domcore_node::cache_ir_state(scope, global, state);
-    if let Some(ops) = get_prop(scope, global, "_OPS") {
-        state.set_index(scope, 3, ops);
+    if let Some(ops) = crate::webidl::core::v8_util::ops_obj(scope, global) {
+        state.set_index(scope, 3, ops.into());
     }
     let slot = alloc_patch_slot(scope, global, state.into());
     let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();
