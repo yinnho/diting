@@ -106,27 +106,74 @@ jobs:
         shell: bash
         run: |
           if [ "${{ matrix.alpine }}" = "true" ]; then
+            curl -fsSL https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz | sudo tar -xJ -C /opt
+            curl -fsSL https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.25.1/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz \
+              | sudo tar -xJ -C /opt/zig-x86_64-linux-0.16.0 --strip-components=1 cargo-zigbuild-x86_64-unknown-linux-musl/cargo-zigbuild
             docker run --rm \
               -v "$PWD:/work" \
+              -v /opt/zig-x86_64-linux-0.16.0:/opt/zig:ro \
               -w /work \
               -e HOST_UID="$(id -u)" \
               -e HOST_GID="$(id -g)" \
               -e LIBCLANG_PATH=/usr/lib \
-              -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=cc \
-              -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static" \
+              -e HOST_CC=cc \
+              -e HOST_CXX=c++ \
               rust:1-alpine sh -euxc '
                 trap "chown -R ${HOST_UID}:${HOST_GID} target Cargo.lock 2>/dev/null || true" EXIT
                 apk add --no-cache build-base cmake clang clang-dev llvm-dev perl pkgconf linux-headers musl-dev git ca-certificates
-                cargo build --release -p diting-browser --features stealth,screenshot --target x86_64-unknown-linux-musl
+                export PATH="/opt/zig:$PATH"
+                # Host build.rs scripts (no --target) link dynamically with Alpine cc (-crt-static)
+                # so bindgen (btls-sys) can dlopen libclang.so, while target crates (--target)
+                # link statically (+crt-static) via zig (bundled musl libc.a + libc++.a + libunwind.a).
+                printf "%s\n" \
+                  "#!/bin/sh" \
+                  "rustc=\"\$1\"; shift" \
+                  "is_meta=0; has_target=0" \
+                  "for arg in \"\$@\"; do" \
+                  "  case \"\$arg\" in" \
+                  "    -vV|-V|--version) is_meta=1 ;;" \
+                  "    --target) has_target=1 ;;" \
+                  "  esac" \
+                  "done" \
+                  "if [ \"\$is_meta\" = \"1\" ]; then" \
+                  "  exec \"\$rustc\" \"\$@\"" \
+                  "elif [ \"\$has_target\" = \"1\" ]; then" \
+                  "  exec \"\$rustc\" \"\$@\" -C target-feature=+crt-static" \
+                  "else" \
+                  "  exec \"\$rustc\" \"\$@\" -C linker=cc -C target-feature=-crt-static" \
+                  "fi" \
+                  >/tmp/musl-rustc-wrap.sh
+                chmod +x /tmp/musl-rustc-wrap.sh
+                export RUSTC_WRAPPER=/tmp/musl-rustc-wrap.sh
+                cargo zigbuild --release -p diting-browser --features stealth,screenshot --target x86_64-unknown-linux-musl
               '
             bin="target/${{ matrix.target }}/release/diting"
             file "$bin"
-            if ldd "$bin" 2>&1 | grep -Eq "libc\.so|libstdc\+\+\.so|libgcc_s\.so|ld-linux"; then
+            if ldd "$bin" 2>&1 | grep -Eq "libc\.so|libstdc\+\+\.so|libgcc_s\.so|ld-linux|ld-musl"; then
               echo "ERROR: x86_64 musl binary is not statically linked" >&2
               ldd "$bin" >&2 || true
               exit 1
             fi
             "$bin" --version
+            # Smoke-test real V8 snapshot boot + JS eval on glibc Ubuntu 24.04 (zero Alpine libs).
+            DITING_BIND=127.0.0.1:18999 "$bin" >/tmp/diting-musl-smoke.log 2>&1 &
+            dpid=$!
+            trap 'kill "$dpid" 2>/dev/null || true' EXIT
+            for _ in $(seq 1 30); do
+              if curl -sf http://127.0.0.1:18999/health >/dev/null; then break; fi
+              sleep 0.5
+            done
+            sid=$(curl -sf -X POST http://127.0.0.1:18999/session/create \
+              -H 'Content-Type: application/json' -d '{"url":"about:blank"}' \
+              | python3 -c 'import sys,json; print(json.load(sys.stdin)["session_id"])')
+            res=$(curl -sf -X POST "http://127.0.0.1:18999/session/${sid}/eval" \
+              -H 'Content-Type: application/json' -d '{"script":"1 + 41"}' \
+              | python3 -c 'import sys,json; print(str(json.load(sys.stdin)["result"]).strip())')
+            kill "$dpid" 2>/dev/null || true
+            wait "$dpid" 2>/dev/null || true
+            trap - EXIT
+            echo "x86_64 musl V8 eval smoke result: $res"
+            [ "$res" = "42" ] || { cat /tmp/diting-musl-smoke.log >&2; exit 1; }
           elif [ "${{ matrix.zig }}" = "true" ]; then
             cargo zigbuild --release -p diting-browser --features stealth,screenshot --target ${{ matrix.target }}
           else
