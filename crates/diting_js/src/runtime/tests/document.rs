@@ -1138,3 +1138,147 @@ async fn get_element_by_id_ignores_detached_nodes_after_inner_html() {
         .unwrap();
     assert_eq!(out.as_str().unwrap(), "[false,false,true,1,null]");
 }
+
+/// HTML Living Standard §2.6.2.1 `HTMLAllCollection` (`document.all`):
+/// undetectable (`typeof === "undefined"`, falsy, `== null`, `!== undefined`),
+/// indexed access (`document.all[0]`), named access (`document.all.a`),
+/// legacy caller (`document.all("a")`, `document.all(0)`, `document.all()`),
+/// multi-match `HTMLCollection`, direct `DomTree` read bypassing user-overridden
+/// `document.getElementsByTagName`, and secondary documents surviving `shrink_heap()`.
+#[tokio::test(flavor = "current_thread")]
+async fn document_all_html_all_collection_full_contract() {
+    let mut rt = setup_runtime(
+        "<html><head><title>t</title></head><body>\
+         <div id='onlyId' name='divName'></div>\
+         <input name='dup'><input name='dup'>\
+         </body></html>",
+    );
+    let out = rt
+        .evaluate(
+            r#"(function () {
+        let gbtHits = 0;
+        const origGbt = Document.prototype.getElementsByTagName;
+        Object.defineProperty(document, 'getElementsByTagName', {
+            configurable: true,
+            get() { gbtHits++; return origGbt; }
+        });
+
+        const el = document.createElement('input');
+        el.name = 'a';
+        document.body.append(el);
+        const callA = (new Function('x', 'return document.all(x)'))('a');
+        const propA = document.all.a;
+        const itemA = document.all.item('a');
+        const namedA = document.all.namedItem('a');
+        const inA = 'a' in document.all;
+        const lenBefore = document.all.length;
+        const idx0 = document.all[0];
+        const call0 = document.all(0);
+        const callUndef = document.all();
+        const divNameMiss = document.all.divName === undefined && document.all('divName') === null;
+        const onlyIdHit = document.all.onlyId === document.getElementById('onlyId')
+            && document.all('onlyId') === document.getElementById('onlyId');
+        const dupProp = document.all.dup;
+        const dupCall = document.all('dup');
+        const dupOk = (dupProp instanceof HTMLCollection) && dupProp.length === 2
+            && (dupCall instanceof HTMLCollection) && dupCall.length === 2;
+        const iterLen = Array.from(document.all).length;
+        document.body.removeChild(el);
+        const afterRm = document.all.a === undefined && document.all('a') === null;
+
+        return JSON.stringify({
+            typeofAll: typeof document.all,
+            boolAll: Boolean(document.all),
+            eqNull: document.all == null,
+            eqUndef: document.all == undefined,
+            strictUndef: document.all === undefined,
+            strictNull: document.all === null,
+            instOf: document.all instanceof HTMLAllCollection,
+            tag: Object.prototype.toString.call(document.all),
+            callIsEl: callA === el,
+            propIsEl: propA === el,
+            itemIsEl: itemA === el,
+            namedIsEl: namedA === el,
+            inA,
+            idx0Html: idx0 === document.documentElement,
+            call0Html: call0 === document.documentElement,
+            callUndefNull: callUndef === null,
+            divNameMiss,
+            onlyIdHit,
+            dupOk,
+            iterMatches: iterLen === lenBefore && lenBefore > 0,
+            afterRm,
+            gbtHits,
+        });
+    })()"#,
+        )
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(out.as_str().unwrap()).unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "typeofAll": "undefined",
+            "boolAll": false,
+            "eqNull": true,
+            "eqUndef": true,
+            "strictUndef": false,
+            "strictNull": false,
+            "instOf": true,
+            "tag": "[object HTMLAllCollection]",
+            "callIsEl": true,
+            "propIsEl": true,
+            "itemIsEl": true,
+            "namedIsEl": true,
+            "inA": true,
+            "idx0Html": true,
+            "call0Html": true,
+            "callUndefNull": true,
+            "divNameMiss": true,
+            "onlyIdHit": true,
+            "dupOk": true,
+            "iterMatches": true,
+            "afterRm": true,
+            "gbtHits": 0,
+        }),
+        "document.all contract mismatch: {v}"
+    );
+
+    // Secondary document created AFTER full GC (`shrink_heap` / `low_memory_notification`)
+    // must still build a real undetectable callable HTMLAllCollection (no %GetUndetectable
+    // bytecode flush fragility).
+    rt.shrink_heap();
+    let sec = rt
+        .evaluate(
+            r#"(function () {
+        const d2 = document.implementation.createHTMLDocument('sec');
+        const inp = d2.createElement('input');
+        inp.name = 'k';
+        d2.body.appendChild(inp);
+        const f = d2.all;
+        return JSON.stringify({
+            typeofAll: typeof f,
+            boolAll: Boolean(f),
+            isUndef: f === undefined,
+            lenOk: f.length >= 4,
+            propK: f.k === inp,
+            callK: f('k') === inp,
+            sameCached: d2.all === f,
+        });
+    })()"#,
+        )
+        .unwrap();
+    let sv: serde_json::Value = serde_json::from_str(sec.as_str().unwrap()).unwrap();
+    assert_eq!(
+        sv,
+        serde_json::json!({
+            "typeofAll": "undefined",
+            "boolAll": false,
+            "isUndef": false,
+            "lenOk": true,
+            "propK": true,
+            "callK": true,
+            "sameCached": true,
+        }),
+        "secondary document.all after shrink_heap failed: {sv}"
+    );
+}

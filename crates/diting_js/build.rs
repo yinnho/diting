@@ -59,9 +59,7 @@ fn main() {
         diting_webidl::webidl::install_dom_html_apis(cs, global);
         diting_webidl::webidl::install_crypto_net_perf(cs, global);
         diting_webidl::webidl::apply_surface_stage(cs, global);
-        diting_runtime::v8::V8::set_flags_from_string("--allow-natives-syntax");
         diting_webidl::webidl::apply_interface_sweep_stage(cs, global);
-        diting_runtime::v8::V8::set_flags_from_string("--no-allow-natives-syntax");
         diting_webidl::webidl::install_cssom_svg_gaps(cs, global);
         diting_webidl::webidl::install_tail_and_security(cs, global);
         diting_webidl::webidl::apply_prototype_ladders_and_mixins(cs, global);

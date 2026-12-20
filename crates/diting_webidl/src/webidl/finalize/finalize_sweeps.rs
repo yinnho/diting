@@ -6,16 +6,16 @@
 
 use super::finalize_core::{get_own_desc, get_proto, is_configurable, obj_helpers, own_prop_names};
 use super::finalize_window::{define_accessor, make_native_fn};
+use super::html_all::{
+    cb_all_item, cb_all_length_get, cb_all_named_item, cb_doc_all_get, cb_install_all,
+};
 use crate::webidl::core::v8_helpers::{priv_set_fn, rv_opt, set_istr};
 use crate::webidl::core::v8_util::{
-    as_fn, as_obj, as_str, idx_fn, istr, priv_get, priv_get_arr, priv_get_fn, priv_get_obj,
-    priv_set, webidl_cb,
+    as_fn, as_obj, as_str, istr, priv_get, priv_get_arr, priv_get_fn, priv_get_obj, priv_set,
+    webidl_cb,
 };
 use std::collections::HashSet;
 use v8::{Local, Name, PropertyAttribute};
-
-const PRIV_DOC_ALL: &[u8] = b"diting#docAll";
-const PRIV_ALL_DOC: &[u8] = b"diting#allDoc";
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_win_slot_get, cb_win_slot_set, cb_win_doc_get, cb_install_all,
@@ -161,8 +161,6 @@ pub fn apply_snapshot_sweeps(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
 const PRIV_WIN_SLOT: &[u8] = b"diting#s:win_slot";
 const PRIV_WIN_SLOT_HIDE: &[u8] = b"diting#s:win_slot_hide";
 const PRIV_WIN_ORIG_DOC_GET: &[u8] = b"diting#s:win_orig_doc_get";
-const PRIV_DOC_ALL_ST: &[u8] = b"diting#s:doc_all_st";
-const PRIV_UNDETECTABLE_MK: &[u8] = b"diting#s:undetectable_mk";
 
 webidl_cb!(fn cb_win_slot_get(scope, global, args, mut rv) -> Option<()> {
     let this_v: Local<v8::Value> = args.this().into();
@@ -260,231 +258,6 @@ webidl_cb!(fn cb_win_doc_get(scope, global, _args, mut rv) -> Option<()> {
                 }
             }
             rv.set(res);
-        }
-    }
-});
-
-fn all_doc_of<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    this: Local<'_, v8::Value>,
-) -> Option<Local<'s, v8::Object>> {
-    if let Some(o) = as_obj(this) {
-        if let Some(doc) = priv_get_obj(scope, o, PRIV_ALL_DOC) {
-            return Some(doc);
-        }
-    }
-    let dk = istr(scope, b"document");
-    as_obj(global.get(scope, dk.into())?)
-}
-
-fn get_all_elements<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    doc: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    let gk = istr(scope, b"getElementsByTagName");
-    let gfn = as_fn(doc.get(scope, gk.into())?)?;
-    let star = istr(scope, b"*");
-    let res = gfn.call(scope, doc.into(), &[star.into()])?;
-    as_obj(res)
-}
-
-fn all_named_lookup<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    doc: Local<'_, v8::Object>,
-    name_str: Local<'_, v8::String>,
-) -> Option<Local<'s, v8::Value>> {
-    let id_k = istr(scope, b"getElementById");
-    if let Some(id_fn) = doc.get(scope, id_k.into()).and_then(as_fn) {
-        if let Some(v) = id_fn.call(scope, doc.into(), &[name_str.into()]) {
-            if !v.is_null_or_undefined() {
-                return Some(v);
-            }
-        }
-    }
-    let nm_k = istr(scope, b"getElementsByName");
-    if let Some(nm_fn) = doc.get(scope, nm_k.into()).and_then(as_fn) {
-        if let Some(list) = nm_fn
-            .call(scope, doc.into(), &[name_str.into()])
-            .and_then(as_obj)
-        {
-            if let Some(v) = list.get_index(scope, 0) {
-                if !v.is_undefined() {
-                    return Some(v);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn parse_array_index_prop_name(s: &str) -> Option<u32> {
-    if s.is_empty() || (s.len() > 1 && s.starts_with('0')) || !s.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    s.parse::<u32>().ok().filter(|&n| n < u32::MAX)
-}
-
-webidl_cb!(fn cb_doc_all_get(scope, global, args, mut rv) -> Option<()> {
-    let st = priv_get_arr(scope, global, PRIV_DOC_ALL_ST)?;
-    let this = args.this();
-    let dk = istr(scope, b"document");
-    if global
-        .get(scope, dk.into())
-        .is_some_and(|d| d.strict_equals(this.into()))
-    {
-        rv_opt(&mut rv, st.get_index(scope, 0));
-        return None;
-    }
-    if let Some(cached) = priv_get(scope, this, PRIV_DOC_ALL).filter(|v| !v.is_undefined()) {
-        rv.set(cached);
-        return None;
-    }
-    if let Some(factory) = idx_fn(scope, st, 1) {
-        if let Some(new_all) = factory.call(scope, global.into(), &[]).and_then(as_obj) {
-            if let Some(proto) = st.get_index(scope, 2) {
-                let _ = new_all.set_prototype(scope, proto);
-            }
-            priv_set(scope, this, PRIV_DOC_ALL, new_all.into());
-            priv_set(scope, new_all, PRIV_ALL_DOC, this.into());
-            rv.set(new_all.into());
-            return None;
-        }
-    }
-    rv_opt(&mut rv, st.get_index(scope, 0));
-});
-
-webidl_cb!(fn cb_all_length_get(scope, global, args, mut rv) {
-    if let Some(doc) = all_doc_of(scope, global, args.this().into()) {
-        if let Some(list) = get_all_elements(scope, doc) {
-            let lk = istr(scope, b"length");
-            if let Some(val) = list.get(scope, lk.into()) {
-                rv.set(val);
-                return;
-            }
-        }
-    }
-    rv.set_int32(0);
-});
-
-webidl_cb!(fn cb_all_item(scope, args, mut rv) -> Option<()> {
-    if args.length() < 1 || args.get(0).is_undefined() {
-        rv.set_null();
-        return None;
-    }
-    let name_s = args.get(0).to_string(scope)?;
-    let s = name_s.to_rust_string_lossy(scope);
-    let global = scope.get_current_context().global(scope);
-    if let Some(doc) = all_doc_of(scope, global, args.this().into()) {
-        if let Some(idx) = parse_array_index_prop_name(&s) {
-            if let Some(list) = get_all_elements(scope, doc) {
-                if let Some(val) = list.get_index(scope, idx) {
-                    if !val.is_undefined() {
-                        rv.set(val);
-                        return None;
-                    }
-                }
-            }
-            rv.set_null();
-            return None;
-        }
-        if let Some(hit) = all_named_lookup(scope, doc, name_s) {
-            rv.set(hit);
-            return None;
-        }
-    }
-    rv.set_null();
-});
-
-webidl_cb!(fn cb_all_named_item(scope, args, mut rv) -> Option<()> {
-    if args.length() < 1 {
-        crate::webidl::core::convert::fail(
-            scope,
-            "1 argument required, but only 0 present.",
-            Some("Failed to execute 'namedItem' on 'HTMLAllCollection'"),
-        );
-        return None;
-    }
-    let n_str = args.get(0).to_string(scope)?;
-    let global = scope.get_current_context().global(scope);
-    if let Some(doc) = all_doc_of(scope, global, args.this().into()) {
-        if let Some(hit) = all_named_lookup(scope, doc, n_str) {
-            rv.set(hit);
-            return None;
-        }
-    }
-    rv.set_null();
-});
-
-webidl_cb!(fn cb_install_all(scope, global, args) -> Option<()> {
-    let h = obj_helpers(scope, global)?;
-    let (_, p) = get_proto(scope, global, "HTMLAllCollection")?;
-    let (u_obj, factory_val): (Local<v8::Object>, Local<v8::Value>) =
-        if args.length() >= 2 && args.get(0).is_object() {
-            let u = as_obj(args.get(0))?;
-            (u, args.get(1))
-        } else {
-            let mk_fn = priv_get_fn(scope, global, PRIV_UNDETECTABLE_MK)?;
-            let u = mk_fn.call(scope, global.into(), &[]).and_then(as_obj)?;
-            (u, mk_fn.into())
-        };
-    let st = v8::Array::new(scope, 3);
-    st.set_index(scope, 0, u_obj.into());
-    st.set_index(scope, 1, factory_val);
-    st.set_index(scope, 2, p.into());
-    priv_set(scope, global, PRIV_DOC_ALL_ST, st.into());
-
-    if let Some(lg) = make_native_fn(scope, cb_all_length_get, "get length", 0, None) {
-        let lk: Local<Name> = istr(scope, b"length").into();
-        define_accessor(scope, &h, p, lk, Some(lg), None, true, true);
-    }
-    if let Some(item_fn) = make_native_fn(scope, cb_all_item, "item", 0, None) {
-        let ik: Local<Name> = istr(scope, b"item").into();
-        let _ = p.define_own_property(scope, ik, item_fn.into(), PropertyAttribute::NONE);
-    }
-    if let Some(ni_fn) = make_native_fn(scope, cb_all_named_item, "namedItem", 1, None) {
-        let nk: Local<Name> = istr(scope, b"namedItem").into();
-        let _ = p.define_own_property(scope, nk, ni_fn.into(), PropertyAttribute::NONE);
-    }
-
-    // constructor last.
-    let ck: Local<Name> = istr(scope, b"constructor").into();
-    if let Some(cd) = get_own_desc(scope, &h, p, ck) {
-        if is_configurable(scope, cd) {
-            v8::tc_scope!(let tc, scope);
-            let _ = p.delete(tc, ck.into());
-            let _ = h
-                .def
-                .call(tc, h.object.into(), &[p.into(), ck.into(), cd.into()]);
-        }
-    }
-
-    let _ = u_obj.set_prototype(scope, p.into());
-    if let Some((_, doc_p)) = get_proto(scope, global, "Document") {
-        if let Some(ag) = make_native_fn(scope, cb_doc_all_get, "get all", 0, None) {
-            let ak: Local<Name> = istr(scope, b"all").into();
-            define_accessor(scope, &h, doc_p, ak, Some(ag), None, true, true);
-            let nm = own_prop_names(scope, &h, doc_p);
-            if let Some(si) = nm.iter().position(|n| n == "scrollingElement") {
-                for n in &nm[si..] {
-                    if n == "all" {
-                        continue;
-                    }
-                    let tk: Local<Name> = v8::String::new(scope, n).unwrap().into();
-                    if let Some(td) = get_own_desc(scope, &h, doc_p, tk) {
-                        if is_configurable(scope, td) {
-                            v8::tc_scope!(let tc, scope);
-                            let _ = doc_p.delete(tc, tk.into());
-                            let _ = h.def.call(
-                                tc,
-                                h.object.into(),
-                                &[doc_p.into(), tk.into(), td.into()],
-                            );
-                        }
-                    }
-                }
-            }
         }
     }
 });
@@ -787,18 +560,9 @@ pub fn apply_interface_sweep(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         }
     }
 
-    // 9. Expose native __diting_install_all with a snapshot-baked undetectable
-    // factory so JsRuntime::new never toggles --allow-natives-syntax at runtime.
-    {
-        v8::tc_scope!(let tc, scope);
-        let src = istr(tc, b"(function(){return %GetUndetectable();})");
-        if let Some(mk_fn) = v8::Script::compile(tc, src, None)
-            .and_then(|s| s.run(tc))
-            .and_then(as_fn)
-        {
-            priv_set(tc, global, PRIV_UNDETECTABLE_MK, mk_fn.into());
-        }
-    }
+    // 9. Expose native `install_all` hook; creates the real undetectable
+    // `HTMLAllCollection` via `v8::ObjectTemplate::MarkAsUndetectable()` at
+    // realm init (no `%GetUndetectable()` or `--allow-natives-syntax` needed).
     priv_set_fn(
         scope,
         global,

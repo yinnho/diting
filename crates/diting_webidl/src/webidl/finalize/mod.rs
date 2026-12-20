@@ -6,3 +6,4 @@ pub(crate) mod finalize_patches;
 pub(crate) mod finalize_surface;
 pub(crate) mod finalize_sweeps;
 pub(crate) mod finalize_window;
+pub(crate) mod html_all;

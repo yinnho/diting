@@ -106,9 +106,12 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
     refs.extend_from_slice(crate::webidl::html::forms_act::RESET_EXTERNAL_REFS);
     extend_mod_refs!(refs; anim::anim_interp, worker::worklet, perf::js_nav, streams::ws_stream);
     refs.extend(crate::dom_wrapper::dom_wrapper_external_refs());
-    refs.into_iter()
+    let mut out: Vec<v8::ExternalReference> = refs
+        .into_iter()
         .map(|f| v8::ExternalReference { function: f })
-        .collect()
+        .collect();
+    out.extend(crate::webidl::finalize::html_all::html_all_external_refs());
+    out
 }
 
 #[inline]
