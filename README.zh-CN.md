@@ -23,7 +23,7 @@
 
 ```bash
 brew install yinnho/tap/diting
-# 或五平台通用安装脚本：
+# 或四平台通用安装脚本：
 curl -fsSL https://diting.aginx.net/install.sh -o install.sh && sh install.sh
 DITING_BIND=127.0.0.1:8089 diting  # → HTTP、CDP、Firecrawl v1/v2 与原生 WebMCP 共用 :8089
 diting mcp                         # → 内置 MCP JSON-RPC 2.0 stdio 服务（15 工具，零 Node.js）
@@ -137,7 +137,7 @@ Agent 的总成本 = 信息引擎效率 × 模型效率。这里是引擎那一�
 ## 快速开始
 
 ```bash
-# 一行安装器：macOS（Apple Silicon / Intel）、Linux（x86_64 / arm64）、Windows（git-bash）
+# 一行安装器：macOS（Apple Silicon）、Linux（x86_64 / arm64）、Windows（git-bash）
 curl -fsSL https://raw.githubusercontent.com/yinnho/diting/main/install.sh -o install.sh
 less install.sh && sh install.sh
 

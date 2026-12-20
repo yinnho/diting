@@ -18,11 +18,11 @@ curl -s http://127.0.0.1:8089/health
 # Homebrew（macOS / Linux 首选）
 brew install yinnho/tap/diting
 
-# 或一行安装器（macOS / Linux / Windows 五平台通用）：自动识别平台、下载、校验 sha256、放进 PATH、跑自检
+# 或一行安装器（macOS / Linux / Windows 四平台通用）：自动识别平台、下载、校验 sha256、放进 PATH、跑自检
 curl -fsSL https://diting.aginx.net/install.sh -o install.sh && sh install.sh
 
 # 或预编译二进制：去 https://github.com/yinnho/diting/releases/latest
-# 选对应平台（macOS arm64/x64、Linux x64/arm64-musl、Windows x64），下载 -> 校验 sha256 -> 放进 PATH
+# 选对应平台（macOS Apple Silicon arm64、Linux x64/arm64-musl、Windows x64），下载 -> 校验 sha256 -> 放进 PATH
 
 # 或源码（要 Rust 工具链）
 git clone https://github.com/yinnho/diting && cd diting && cargo build --release -p diting-browser --features stealth,screenshot

@@ -8,7 +8,7 @@ Diting is a local, self-hosted Rust + V8 web & information engine for AI agents:
 brew install yinnho/tap/diting
 ```
 
-## Option B — Universal 5-platform installer (macOS / Linux / Windows git-bash)
+## Option B — Universal 4-platform installer (macOS arm64 / Linux / Windows git-bash)
 
 The installer detects your platform, verifies the SHA-256 digest, installs `diting` on `PATH`, and runs `diting doctor`:
 
@@ -18,13 +18,13 @@ less install.sh && sh install.sh
 ```
 
 Or download `diting-<version>-<target>.tar.gz` (or `.zip` on Windows) from https://github.com/yinnho/diting/releases/latest
-(`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, `x86_64-pc-windows-msvc`).
+(`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, `x86_64-pc-windows-msvc`).
 
 ## Start as local HTTP / CDP / Firecrawl server
 
 ```bash
 DITING_BIND=127.0.0.1:8089 diting &
-curl -sS http://127.0.0.1:8089/health   # → {"status":"ok","engine":"diting","version":"0.16.0",...}
+curl -sS http://127.0.0.1:8089/health   # → {"status":"ok","engine":"diting","version":"0.17.0",...}
 ```
 
 ## Or connect directly as an MCP stdio server (15 tools, zero Node.js)

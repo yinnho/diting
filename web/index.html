@@ -248,7 +248,7 @@ footer a { color: var(--accent); }
         <code id="install-cmd">brew install yinnho/tap/diting &amp;&amp; DITING_BIND=127.0.0.1:8089 diting</code>
         <button class="copy-btn" onclick="copyInstall()" id="copy-btn">Copy</button>
       </div>
-      <div class="install-hint">Or <a href="https://diting.aginx.net/install.sh">install.sh</a> (5 platforms) · <code>diting mcp</code> (15 tools, zero Node.js) · <a href="https://github.com/yinnho/diting/releases/tag/v0.17.0">v0.17.0 releases</a> · <a href="/wpt.html">47-suite WPT scorecard</a></div>
+      <div class="install-hint">Or <a href="https://diting.aginx.net/install.sh">install.sh</a> (4 platforms) · <code>diting mcp</code> (15 tools, zero Node.js) · <a href="https://github.com/yinnho/diting/releases/tag/v0.17.0">v0.17.0 releases</a> · <a href="/wpt.html">47-suite WPT scorecard</a></div>
     </div>
 
     <div class="stats">
@@ -507,7 +507,7 @@ footer a { color: var(--accent); }
       </div>
       <div class="sp-card">
         <h4>📄 Transparent Receipts &amp; Open Builds</h4>
-        <p>Every response reports serving tier, redirect chain, and content hash. Five-platform release binaries build transparently via GitHub Actions from Apache-2.0 source.</p>
+        <p>Every response reports serving tier, redirect chain, and content hash. Four-platform release binaries build transparently via GitHub Actions from Apache-2.0 source.</p>
       </div>
     </div>
   </div>
@@ -520,7 +520,7 @@ footer a { color: var(--accent); }
 
     <div class="step">
       <div class="h"><span class="num">1</span> Install and start Diting</div>
-      <pre><span class="c"># macOS (arm64 / x86_64), Linux (x86_64 / arm64-musl), Windows (git-bash)</span>
+      <pre><span class="c"># macOS (Apple Silicon arm64), Linux (x86_64 / arm64-musl), Windows (git-bash)</span>
 curl -fsSL https://raw.githubusercontent.com/yinnho/diting/main/install.sh -o install.sh
 less install.sh &amp;&amp; sh install.sh
 diting &amp;
@@ -612,14 +612,13 @@ function copyInstall() {
       inputSchema: {
         type: 'object',
         properties: {
-          platform: { type: 'string', enum: ['macos-arm64', 'macos-x86_64', 'linux-x86_64', 'linux-arm64', 'windows-x86_64'] },
+          platform: { type: 'string', enum: ['macos-arm64', 'linux-x86_64', 'linux-arm64', 'windows-x86_64'] },
         },
       },
       execute: async (input) => {
         const plat = (input && input.platform) || 'macos-arm64';
         const targets = {
           'macos-arm64': 'aarch64-apple-darwin',
-          'macos-x86_64': 'x86_64-apple-darwin',
           'linux-x86_64': 'x86_64-unknown-linux-gnu',
           'linux-arm64': 'aarch64-unknown-linux-musl',
           'windows-x86_64': 'x86_64-pc-windows-msvc',

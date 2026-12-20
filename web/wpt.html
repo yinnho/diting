@@ -504,14 +504,13 @@ render();
       inputSchema: {
         type: 'object',
         properties: {
-          platform: { type: 'string', enum: ['macos-arm64', 'macos-x86_64', 'linux-x86_64', 'linux-arm64', 'windows-x86_64'] },
+          platform: { type: 'string', enum: ['macos-arm64', 'linux-x86_64', 'linux-arm64', 'windows-x86_64'] },
         },
       },
       execute: async (input) => {
         const plat = (input && input.platform) || 'macos-arm64';
         const targets = {
           'macos-arm64': 'aarch64-apple-darwin',
-          'macos-x86_64': 'x86_64-apple-darwin',
           'linux-x86_64': 'x86_64-unknown-linux-gnu',
           'linux-arm64': 'aarch64-unknown-linux-musl',
           'windows-x86_64': 'x86_64-pc-windows-msvc',

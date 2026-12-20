@@ -39,7 +39,14 @@ if [ "$target" = "aarch64-unknown-linux-gnu" ]; then
     target="aarch64-unknown-linux-musl"
 fi
 case "$target" in
-    aarch64-apple-darwin|x86_64-apple-darwin|x86_64-unknown-linux-gnu|x86_64-pc-windows-msvc|aarch64-unknown-linux-musl) ;;
+    aarch64-apple-darwin|x86_64-unknown-linux-gnu|x86_64-pc-windows-msvc|aarch64-unknown-linux-musl) ;;
+    x86_64-apple-darwin)
+        if [ -z "${DITING_VERSION:-${VERSION:-}}" ]; then
+            say "no prebuilt binary for Intel macOS (x86_64-apple-darwin) after v0.17.0"
+            say "  build from source: cargo build --release -p diting-browser --features stealth,screenshot"
+            say "  or pin v0.17.0:    DITING_VERSION=v0.17.0 sh install.sh"
+            exit 1
+        fi ;;
     *) say "no prebuilt binary for $target"; exit 1 ;;
 esac
 

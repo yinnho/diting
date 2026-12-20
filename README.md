@@ -18,7 +18,7 @@ English | [中文](README.zh-CN.md)
 
 ```bash
 brew install yinnho/tap/diting
-# or universal 5-platform installer:
+# or universal 4-platform installer:
 curl -fsSL https://diting.aginx.net/install.sh -o install.sh && sh install.sh
 DITING_BIND=127.0.0.1:8089 diting  # → HTTP, CDP, Firecrawl v1/v2 & native WebMCP on :8089
 diting mcp                         # → built-in MCP JSON-RPC 2.0 stdio server (15 tools, zero Node.js)
@@ -132,7 +132,7 @@ Measured on the full 1,928-task [Lexbench-Headless-Browser](https://github.com/l
 ## Quick start
 
 ```bash
-# One-line installer: macOS (Apple Silicon / Intel), Linux (x86_64 / arm64), Windows (git-bash)
+# One-line installer: macOS (Apple Silicon), Linux (x86_64 / arm64), Windows (git-bash)
 curl -fsSL https://raw.githubusercontent.com/yinnho/diting/main/install.sh -o install.sh
 less install.sh && sh install.sh
 
