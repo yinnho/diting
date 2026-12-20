@@ -15,7 +15,6 @@ pub(crate) use fetch_hook::{
     bake_ops_fetch_hooks, ensure_ops_fetch_hooked, record_inserted_subresource_meta,
     record_pending_iframe_csp, record_pending_img_meta,
 };
-pub(crate) use iframe_csp::hoist_iframe_lexical_decls;
 
 use super::{
     cb_report_to_json, check_element_csp, get_priv, mk_runtime_fn, push_typed_report_to_observers,

@@ -32,7 +32,10 @@ webidl_cb!(fn cb_iframe_fn_apply(scope, global, args, mut rv) -> Option<()> {
     let host_global_v = pack.get_index(scope, 2)?;
     let this_arg = args.get(1);
     let arg_list = args.get(2);
-    let recv = if this_arg.strict_equals(win_v) {
+    let unwrapped_this = as_obj(this_arg)
+        .map(|o| Local::<v8::Value>::from(super::iframe_context::unwrap_iframe_win(scope, o)))
+        .unwrap_or(this_arg);
+    let recv = if unwrapped_this.strict_equals(win_v) {
         host_global_v
     } else {
         this_arg
@@ -519,6 +522,9 @@ pub(crate) fn install_iframe_globals_native(
         let (Some(k), Some(d_val)) = (entry.get_index(scope, 0), entry.get_index(scope, 1)) else {
             continue;
         };
+        if k.is_string() && k.to_rust_string_lossy(scope) == "onerror" {
+            continue;
+        }
         if win.has(scope, k).unwrap_or(true) {
             continue;
         }
@@ -601,172 +607,6 @@ pub(crate) fn make_iframe_doc_ctor_proxy<'s>(
     let proxy = v8::Proxy::new(scope, base_ctor, handler)?;
     let _ = pack.set_index(scope, 1, proxy.into());
     Some(proxy.into())
-}
-
-// ---------------------------------------------------------------------------
-// Iframe scope proxy (replaces __diting_mkIframeScopeProxy in iframe_proxy_d1n.rs)
-// ---------------------------------------------------------------------------
-
-// pack: [0] host, [1] et, [2] objProto, [3] winProto
-webidl_cb!(fn cb_iframe_scope_has(scope, global, args, mut rv) {
-    let Some(pack) = as_arr(args.data()) else {
-        rv.set_bool(false);
-        return;
-    };
-    let Some(target) = as_obj(args.get(0)) else {
-        rv.set_bool(false);
-        return;
-    };
-    let k = args.get(1);
-    let Some(host) = idx_obj(scope, pack, 0) else {
-        rv.set_bool(false);
-        return;
-    };
-    let Some(obj_proto) = idx_obj(scope, pack, 2) else {
-        rv.set_bool(false);
-        return;
-    };
-    let desc = prop_obj(scope, global, "Object")
-        .and_then(|oc| {
-            call_method(
-                scope,
-                oc,
-                "getOwnPropertyDescriptor",
-                &[target.into(), k],
-            )
-        })
-        .and_then(as_obj);
-    if let Some(d) = desc {
-        if !prop_bool(scope, d, "configurable") {
-            rv.set_bool(true);
-            return;
-        }
-    }
-    let ks = if k.is_string() {
-        Some(k.to_rust_string_lossy(scope))
-    } else {
-        None
-    };
-    if ks.as_deref() == Some("eval") {
-        rv.set_bool(false);
-        return;
-    }
-    if k.is_symbol() || obj_proto.has(scope, k).unwrap_or(false) {
-        rv.set(v8::Boolean::new(scope, desc.is_some()).into());
-        return;
-    }
-    if !target.has(scope, k).unwrap_or(false) {
-        rv.set_bool(false);
-        return;
-    }
-    if matches!(
-        ks.as_deref(),
-        Some(
-            "addEventListener"
-                | "removeEventListener"
-                | "dispatchEvent"
-                | "localStorage"
-                | "sessionStorage"
-        )
-    ) {
-        rv.set_bool(true);
-        return;
-    }
-    if !host.has(scope, k).unwrap_or(false) {
-        rv.set_bool(true);
-        return;
-    }
-    let tv = target.get(scope, k);
-    let hv = host.get(scope, k);
-    let diff = match (tv, hv) {
-        (Some(a), Some(b)) => !a.strict_equals(b),
-        _ => true,
-    };
-    rv.set_bool(diff);
-});
-
-webidl_cb!(fn cb_iframe_scope_get(scope, args, mut rv) -> Option<()> {
-    let pack = as_arr(args.data())?;
-    let target = as_obj(args.get(0))?;
-    let k = args.get(1);
-    let et_v = pack.get_index(scope, 1)?;
-    let ks = if k.is_string() {
-        Some(k.to_rust_string_lossy(scope))
-    } else {
-        None
-    };
-    if matches!(
-        ks.as_deref(),
-        Some("window" | "self" | "frames" | "globalThis")
-    ) {
-        rv.set(et_v);
-        return None;
-    }
-    let v = target.get(scope, k)?;
-    if v.is_function() {
-        let obj_proto = idx_obj(scope, pack, 2);
-        let win_proto = idx_obj(scope, pack, 3);
-        let in_win_proto = win_proto.is_some_and(|wp| wp.has(scope, k).unwrap_or(false));
-        let in_obj_proto = obj_proto.is_some_and(|op| op.has(scope, k).unwrap_or(false));
-        if in_win_proto && !in_obj_proto {
-            let bind_this = if matches!(
-                ks.as_deref(),
-                Some("addEventListener" | "removeEventListener" | "dispatchEvent")
-            ) {
-                et_v
-            } else {
-                target.into()
-            };
-            if let Some(vo) = as_obj(v) {
-                if let Some(bound) = call_method(scope, vo, "bind", &[bind_this]) {
-                    rv.set(bound);
-                    return None;
-                }
-            }
-        }
-    }
-    rv.set(v);
-});
-
-webidl_cb!(fn cb_iframe_scope_set(scope, global, args, mut rv) {
-    let target = args.get(0);
-    let k = args.get(1);
-    let val = args.get(2);
-    if let Some(reflect) = prop_obj(scope, global, "Reflect") {
-        if let Some(res) = call_method(scope, reflect, "set", &[target, k, val, target]) {
-            rv.set(res);
-            return;
-        }
-    }
-    rv.set_bool(false);
-});
-
-pub(crate) fn make_iframe_scope_proxy_native<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    host: Local<'_, v8::Object>,
-    win: Local<'_, v8::Object>,
-    win_et: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    let obj_proto = prop_obj(scope, host, "Object")
-        .and_then(|o| get_prop(scope, o, "prototype"))
-        .unwrap_or_else(|| v8::null(scope).into());
-    let win_proto = win
-        .get_prototype(scope)
-        .unwrap_or_else(|| v8::null(scope).into());
-    let pack = v8::Array::new(scope, 4);
-    let _ = pack.set_index(scope, 0, host.into());
-    let _ = pack.set_index(scope, 1, win_et.into());
-    let _ = pack.set_index(scope, 2, obj_proto);
-    let _ = pack.set_index(scope, 3, win_proto);
-
-    let handler = v8::Object::new(scope);
-    let f_has = mk_fn(scope, cb_iframe_scope_has, "has", 2, pack.into());
-    let f_get = mk_fn(scope, cb_iframe_scope_get, "get", 2, pack.into());
-    let f_set = mk_fn(scope, cb_iframe_scope_set, "set", 3, pack.into());
-    set_prop(scope, handler, "has", f_has.into());
-    set_prop(scope, handler, "get", f_get.into());
-    set_prop(scope, handler, "set", f_set.into());
-    v8::Proxy::new(scope, win, handler).map(Local::<v8::Object>::from)
 }
 
 // ---------------------------------------------------------------------------

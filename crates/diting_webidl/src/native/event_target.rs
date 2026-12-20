@@ -154,6 +154,11 @@ pub(super) fn receiver<'a>(
     }
     let obj = Local::<v8::Object>::try_from(this).ok()?;
     let global = scope.get_current_context().global(scope);
+    if let Some(win) = crate::webidl::iframe::iframe_context::win_for_child_global(scope, obj) {
+        return Some(
+            crate::webidl::iframe::iframe_proxy::event_target_for_iframe_win(scope, global, win),
+        );
+    }
     let key = private(scope, "diting#et-proto");
     let et_proto = global.get_private(scope, key)?;
     let mut cur = obj.get_prototype(scope);
@@ -278,6 +283,16 @@ pub(super) fn store<'a>(
     target: Local<'a, v8::Object>,
     create: bool,
 ) -> Option<Local<'a, v8::Object>> {
+    let target = if let Some(win) =
+        crate::webidl::iframe::iframe_context::win_for_child_global(scope, target)
+    {
+        let top_global =
+            crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, target)
+                .unwrap_or_else(|| scope.get_current_context().global(scope));
+        crate::webidl::iframe::iframe_proxy::event_target_for_iframe_win(scope, top_global, win)
+    } else {
+        target
+    };
     let key = private(scope, "diting#et-listeners");
     if let Some(o) = target
         .get_private(scope, key)

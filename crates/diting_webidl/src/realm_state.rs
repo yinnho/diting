@@ -28,6 +28,7 @@ use crate::webidl::fetch::blob_form::BlobState;
 use crate::webidl::fetch::form_data::{FormDataIterState, FormDataState};
 use crate::webidl::fetch::headers_api::{HeadersIterState, HeadersState};
 use crate::webidl::html::transfer_usp::{UrlSearchParamsState, UspIterState};
+use crate::webidl::iframe::iframe_context::IframeContextRegistry;
 use crate::webidl::worker::worker_module_v8::WorkerModuleRegistry;
 use crate::webidl::worker::worklet::WorkletRegistry;
 
@@ -63,6 +64,7 @@ pub struct WebidlRealmState {
     pub(crate) native_timer_deadline_ms: Cell<f64>,
     pub(crate) worker_modules: RefCell<Option<Rc<RefCell<WorkerModuleRegistry>>>>,
     pub(crate) worklets: RefCell<Option<Rc<RefCell<WorkletRegistry>>>>,
+    pub(crate) iframe_contexts: RefCell<Option<Rc<RefCell<IframeContextRegistry>>>>,
 }
 
 impl Default for WebidlRealmState {
@@ -100,6 +102,7 @@ impl WebidlRealmState {
             native_timer_deadline_ms: Cell::new(f64::INFINITY),
             worker_modules: RefCell::new(None),
             worklets: RefCell::new(None),
+            iframe_contexts: RefCell::new(None),
         }
     }
 
@@ -211,6 +214,9 @@ impl RealmAttachment for WebidlRealmState {
         if let Some(reg) = self.worklets.borrow_mut().take() {
             reg.borrow_mut().clear_with_scope(scope);
         }
+        if let Some(reg) = self.iframe_contexts.borrow_mut().take() {
+            reg.borrow_mut().clear_with_scope(scope);
+        }
         self.clear_common();
     }
 
@@ -219,6 +225,9 @@ impl RealmAttachment for WebidlRealmState {
             reg.borrow_mut().clear();
         }
         if let Some(reg) = self.worklets.borrow_mut().take() {
+            reg.borrow_mut().clear();
+        }
+        if let Some(reg) = self.iframe_contexts.borrow_mut().take() {
             reg.borrow_mut().clear();
         }
         self.clear_common();

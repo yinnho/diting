@@ -295,18 +295,6 @@ webidl_cb!(fn cb_tt_fn_ctor_wrap(scope, args, mut rv) {
         all_trusted = false;
         call_args.push(a);
     }
-    if call_args.len() == 13
-        && call_args[10].is_string()
-        && call_args[11].is_string()
-        && call_args[12].is_string()
-        && call_args[10].to_rust_string_lossy(scope) == "__scope"
-        && call_args[11].to_rust_string_lossy(scope) == "__win"
-    {
-        let body_s = call_args[12].to_rust_string_lossy(scope);
-        if let Some(patched) = crate::webidl::security::csp_report::hoist_iframe_lexical_decls(&body_s) {
-            call_args[12] = v8_str(scope, &patched).into();
-        }
-    }
     let mut invoke = |s: &mut v8::PinScope<'_, '_>| {
         if args.is_construct_call() {
             let nt = args.new_target();
@@ -607,7 +595,11 @@ fn wrap_js_url_cfg<'s>(
     a.into()
 }
 
-fn wrap_function_ctor_family(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+pub(crate) fn wrap_function_ctor_family_in_context(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    use_patch_slots: bool,
+) {
     let mut targets: Vec<(Option<&str>, Local<v8::Function>, Local<v8::Object>)> = Vec::new();
     if let Some(fctor) = prop_fn(scope, global, "Function") {
         if let Some(fproto) = prop_obj(scope, fctor.into(), "prototype") {
@@ -641,10 +633,14 @@ fn wrap_function_ctor_family(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
     for (global_key, orig_ctor, proto) in targets {
         let cname =
             prop_str(scope, orig_ctor.into(), "name").unwrap_or_else(|| "Function".to_string());
-        let slot = alloc_patch_slot(scope, global, orig_ctor.into());
+        let data: Local<v8::Value> = if use_patch_slots {
+            alloc_patch_slot(scope, global, orig_ctor.into())
+        } else {
+            orig_ctor.into()
+        };
         let name_v = v8_str(scope, &cname);
         let tmpl = v8::FunctionTemplate::builder_raw(cb_tt_fn_ctor_wrap)
-            .data(slot)
+            .data(data)
             .length(1)
             .build(scope);
         tmpl.set_class_name(name_v);
@@ -979,7 +975,7 @@ pub fn install_trusted_types_sinks(
         }
     }
 
-    wrap_function_ctor_family(scope, global);
+    wrap_function_ctor_family_in_context(scope, global, true);
 
     for iface in ["HTMLElement", "SVGElement", "MathMLElement"] {
         if let Some(proto) = get_proto_obj(scope, global, iface) {

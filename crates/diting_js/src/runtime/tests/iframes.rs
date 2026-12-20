@@ -1735,3 +1735,288 @@ async fn test_iframe_hoists_past_128_top_level_decls_into_window_and_modules() {
     assert_eq!(v["modSeen"]["wv159"], serde_json::json!(159), "{v}");
     assert_eq!(v["modSeen"]["wf159"], serde_json::json!(159), "{v}");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_iframe_real_child_v8_context_intrinsics_lexical_env_and_isolation() {
+    let mut rt = setup_runtime("<!doctype html><html><body><div id='slot'></div></body></html>");
+    rt.set_url("https://example.test/page");
+
+    let script = r##"async () => {
+        const slot = document.getElementById('slot');
+        const f1 = document.createElement('iframe');
+        f1.setAttribute('srcdoc', `<!doctype html><body>
+            <script>
+                Array.prototype.__childOnly = 'f1-only';
+                Object.prototype.__childObjOnly = 123;
+                let lexCounter = 10;
+                const LEX_BASE = 5;
+                class LexWidget {
+                    value() { return lexCounter + LEX_BASE; }
+                }
+                window.__identity = {
+                    thisEqWin: this === window,
+                    selfEqWin: self === window,
+                    framesEqWin: frames === window,
+                    gtEqWin: globalThis === window,
+                    instWin: window instanceof Window,
+                    instET: window instanceof EventTarget,
+                    toStr: Object.prototype.toString.call(window),
+                };
+            </script>
+            <script>
+                lexCounter += 7;
+                window.__lexRes = {
+                    sum: lexCounter + LEX_BASE,
+                    widget: new LexWidget().value(),
+                    lexNotOnWindow: !('lexCounter' in window) && !('LEX_BASE' in window) && !('LexWidget' in window),
+                };
+            </script>
+            <script type="module">
+                window.__modLex = {
+                    sum: lexCounter + LEX_BASE,
+                    widget: new LexWidget().value(),
+                    modArrIsChild: ([] instanceof Array),
+                };
+            </script>
+            <script>
+                "use strict";
+                var fromChild = 88;
+                function childFn(x) { return x + (typeof fromParent === 'number' ? fromParent : -1); }
+                addEventListener('ping', e => { window.__heardPing = e.detail; });
+                addEventListener('message', e => {
+                    if (e.data === 'self-msg') {
+                        window.__selfPostOk = (e.source === window);
+                    }
+                });
+                postMessage('self-msg', '*');
+            </script>
+        </body>`);
+        const f2 = document.createElement('iframe');
+        f2.setAttribute('srcdoc', '<!doctype html><body><script>window.__f2ArrPolluted = Array.prototype.__childOnly || null;</script></body>');
+        slot.appendChild(f1);
+        slot.appendChild(f2);
+        await new Promise(r => setTimeout(r, 80));
+
+        const w1 = f1.contentWindow;
+        const w2 = f2.contentWindow;
+        w1.fromParent = 77;
+        let parentHeardPing = false;
+        window.addEventListener('ping', () => { parentHeardPing = true; });
+        w1.dispatchEvent(new CustomEvent('ping', { detail: 'pong' }));
+
+        const childArr = w1.eval('[]');
+        const childErr = w1.eval('new TypeError("boom")');
+        const childFnCtor = new w1.Function('return Array');
+
+        return {
+            intrinsicsDistinct: {
+                Object: w1.Object !== window.Object,
+                Array: w1.Array !== window.Array && w1.Array !== w2.Array,
+                Function: w1.Function !== window.Function,
+                Promise: w1.Promise !== window.Promise,
+                Error: w1.Error !== window.Error,
+                TypeError: w1.TypeError !== window.TypeError,
+                RegExp: w1.RegExp !== window.RegExp,
+                Date: w1.Date !== window.Date,
+                Map: w1.Map !== window.Map,
+                Set: w1.Set !== window.Set,
+                Uint8Array: w1.Uint8Array !== window.Uint8Array,
+                eval: w1.eval !== window.eval && w1.eval === w1.eval,
+            },
+            instanceofChecks: {
+                childArrIsChild: childArr instanceof w1.Array,
+                childArrNotParent: !(childArr instanceof window.Array),
+                childErrIsChild: childErr instanceof w1.TypeError,
+                childErrNotParent: !(childErr instanceof window.TypeError),
+                fnCtorReturnsChildArr: childFnCtor() === w1.Array,
+                fnCtorIsChildFn: childFnCtor instanceof w1.Function,
+                fnCtorNotParentFn: !(childFnCtor instanceof window.Function),
+            },
+            pollutionIsolated: {
+                parentArrClean: Array.prototype.__childOnly === undefined,
+                parentObjClean: ({}).__childObjOnly === undefined,
+                siblingClean: w2.__f2ArrPolluted === null,
+            },
+            identity: w1.__identity,
+            lexRes: w1.__lexRes,
+            modLex: w1.__modLex,
+            bidirectional: {
+                fromChild: w1.fromChild,
+                childFnRes: w1.childFn(1),
+                heardPing: w1.__heardPing,
+                parentHeardPing,
+                selfPostOk: w1.__selfPostOk,
+            },
+        };
+    }"##;
+    let res = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap();
+    let v = res.value.unwrap();
+    for k in [
+        "Object",
+        "Array",
+        "Function",
+        "Promise",
+        "Error",
+        "TypeError",
+        "RegExp",
+        "Date",
+        "Map",
+        "Set",
+        "Uint8Array",
+        "eval",
+    ] {
+        assert_eq!(
+            v["intrinsicsDistinct"][k],
+            serde_json::json!(true),
+            "intrinsic {k}: {v}"
+        );
+    }
+    assert_eq!(
+        v["instanceofChecks"],
+        serde_json::json!({
+            "childArrIsChild": true,
+            "childArrNotParent": true,
+            "childErrIsChild": true,
+            "childErrNotParent": true,
+            "fnCtorReturnsChildArr": true,
+            "fnCtorIsChildFn": true,
+            "fnCtorNotParentFn": true,
+        }),
+        "{v}"
+    );
+    assert_eq!(
+        v["pollutionIsolated"],
+        serde_json::json!({
+            "parentArrClean": true,
+            "parentObjClean": true,
+            "siblingClean": true,
+        }),
+        "{v}"
+    );
+    assert_eq!(
+        v["identity"],
+        serde_json::json!({
+            "thisEqWin": true,
+            "selfEqWin": true,
+            "framesEqWin": true,
+            "gtEqWin": true,
+            "instWin": true,
+            "instET": true,
+            "toStr": "[object Window]",
+        }),
+        "{v}"
+    );
+    assert_eq!(
+        v["lexRes"],
+        serde_json::json!({ "sum": 22, "widget": 22, "lexNotOnWindow": true }),
+        "{v}"
+    );
+    assert_eq!(
+        v["modLex"],
+        serde_json::json!({ "sum": 22, "widget": 22, "modArrIsChild": true }),
+        "{v}"
+    );
+    assert_eq!(
+        v["bidirectional"],
+        serde_json::json!({
+            "fromChild": 88,
+            "childFnRes": 78,
+            "heardPing": "pong",
+            "parentHeardPing": false,
+            "selfPostOk": true,
+        }),
+        "{v}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_iframe_child_context_csp_eval_and_lifecycle_disposal() {
+    let mut rt = setup_runtime("<!doctype html><html><body><div id='slot'></div></body></html>");
+    rt.set_url("https://example.test/page");
+    assert_eq!(rt.live_iframe_context_count(), 0);
+
+    // 1. Per-iframe CSP blocks eval() and new Function() inside child context
+    //    with genuine child-realm EvalError while sibling iframe without CSP works.
+    let csp_script = r##"async () => {
+        const slot = document.getElementById('slot');
+        const blocked = document.createElement('iframe');
+        blocked.setAttribute(
+            'srcdoc',
+            '<meta http-equiv="Content-Security-Policy" content="script-src \'unsafe-inline\'">' +
+            '<script>' +
+            '  window.__spv = [];' +
+            '  addEventListener("securitypolicyviolation", e => window.__spv.push(e.effectiveDirective));' +
+            '  try { eval("1+1"); window.__evalBlocked = false; } catch (e) { window.__evalBlocked = (e instanceof EvalError); }' +
+            '  try { new Function("return 1"); window.__fnBlocked = false; } catch (e) { window.__fnBlocked = (e instanceof EvalError); }' +
+            '</script>'
+        );
+        const nested = document.createElement('iframe');
+        nested.id = 'outer';
+        nested.setAttribute(
+            'srcdoc',
+            '<body><iframe srcdoc="<script>window.__leaf = eval(\'2+3\');</script>"></iframe><script>window.__outer = eval(\'1+1\');</script></body>'
+        );
+        slot.appendChild(blocked);
+        slot.appendChild(nested);
+        await new Promise(r => setTimeout(r, 80));
+
+        let parentCallBlockedWithChildEvalError = false;
+        try {
+            blocked.contentWindow.eval('2+2');
+        } catch (e) {
+            parentCallBlockedWithChildEvalError = (e instanceof blocked.contentWindow.EvalError);
+        }
+        return {
+            evalBlocked: blocked.contentWindow.__evalBlocked,
+            fnBlocked: blocked.contentWindow.__fnBlocked,
+            parentCallBlockedWithChildEvalError,
+            spvCount: blocked.contentWindow.__spv.length,
+            outerEval: nested.contentWindow.__outer,
+            leafEval: nested.contentWindow.frames[0].__leaf,
+        };
+    }"##;
+    let res = rt
+        .call_function_on_remote(csp_script, None, &[], true, true)
+        .await
+        .unwrap();
+    let v = res.value.unwrap();
+    assert_eq!(v["evalBlocked"], serde_json::json!(true), "{v}");
+    assert_eq!(v["fnBlocked"], serde_json::json!(true), "{v}");
+    assert_eq!(
+        v["parentCallBlockedWithChildEvalError"],
+        serde_json::json!(true),
+        "{v}"
+    );
+    assert!(
+        v["spvCount"].as_u64().unwrap_or(0) >= 2,
+        "expected >=2 SPV events: {v}"
+    );
+    assert_eq!(v["outerEval"], serde_json::json!(2), "{v}");
+    assert_eq!(v["leafEval"], serde_json::json!(5), "{v}");
+
+    // 3 live child contexts: `blocked`, `outer`, and `outer`'s nested leaf.
+    assert_eq!(rt.live_iframe_context_count(), 3);
+
+    // 2. Navigating `outer` replaces its child context AND recursively disposes
+    //    its old nested leaf context (total drops 3 -> 2).
+    let nav_script = r##"async () => {
+        const outer = document.getElementById('outer');
+        outer.setAttribute('srcdoc', '<script>window.__reloaded = 99;</script>');
+        await new Promise(r => setTimeout(r, 60));
+        return outer.contentWindow.__reloaded;
+    }"##;
+    let nav_res = rt
+        .call_function_on_remote(nav_script, None, &[], true, true)
+        .await
+        .unwrap();
+    assert_eq!(nav_res.value, Some(serde_json::json!(99)));
+    assert_eq!(rt.live_iframe_context_count(), 2);
+
+    // 3. Removing all iframes disposes every remaining child context down to 0.
+    rt.evaluate("document.getElementById('slot').innerHTML = '';")
+        .unwrap();
+    assert_eq!(rt.live_iframe_context_count(), 0);
+}

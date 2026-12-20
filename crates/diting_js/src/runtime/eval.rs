@@ -177,6 +177,12 @@ impl super::JsRuntime {
         self.runtime.has_pending_iframe_loads()
     }
 
+    /// Number of live per-iframe child `v8::Context` instances in this realm.
+    #[cfg(test)]
+    pub(crate) fn live_iframe_context_count(&mut self) -> usize {
+        self.runtime.live_iframe_context_count()
+    }
+
     /// Probe the JS timer-wheel (`armedIn`, `heap`), macrotask/fetch quiescence,
     /// and `document.readyState` in one native call for `wait_dom_stable` and
     /// `wait_network_idle`.

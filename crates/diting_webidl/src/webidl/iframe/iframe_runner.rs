@@ -4,7 +4,7 @@
 
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_i32, idx_obj, idx_str, idx_str_lossy, idx_u32,
+    as_arr, as_obj, idx_arr, idx_bool, idx_i32, idx_obj, idx_str, idx_str_lossy, idx_u32,
     priv_call, priv_get, priv_set, prop_bool, prop_fn, prop_i32, prop_map, prop_obj, prop_str,
     prop_u32, set_prop_bool, set_prop_str, webidl_cb,
 };
@@ -153,65 +153,6 @@ fn finish_srcdoc(
     }
 }
 
-#[rustfmt::skip]
-const IFRAME_MOD_BINDINGS: &[&str] = &[
-    "window", "self", "globalThis", "document", "location", "frames", "parent", "top",
-    "frameElement", "history", "localStorage", "sessionStorage", "addEventListener",
-    "removeEventListener", "dispatchEvent", "postMessage", "innerWidth", "innerHeight",
-    "origin", "name",
-];
-
-fn is_valid_mod_param_ident(s: &str) -> bool {
-    let b = s.as_bytes();
-    if b.is_empty() || !(b[0].is_ascii_alphabetic() || b[0] == b'_' || b[0] == b'$') {
-        return false;
-    }
-    if !b[1..]
-        .iter()
-        .all(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'$')
-    {
-        return false;
-    }
-    !is_js_reserved_word(s)
-        && !matches!(
-            s,
-            "arguments" | "eval" | "__import_meta" | "__worker_import" | "__exports"
-        )
-}
-
-#[rustfmt::skip]
-pub(crate) fn is_js_reserved_word(s: &str) -> bool {
-    matches!(
-        s,
-        "await" | "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger"
-        | "default" | "delete" | "do" | "else" | "enum" | "export" | "extends" | "false"
-        | "finally" | "for" | "function" | "if" | "import" | "in" | "instanceof" | "let" | "new"
-        | "null" | "return" | "static" | "super" | "switch" | "this" | "throw" | "true" | "try"
-        | "typeof" | "var" | "void" | "while" | "with" | "yield"
-    )
-}
-
-const PRIV_ASYNC_FN_CTOR: &str = "diting:async_fn_ctor";
-
-pub(crate) fn bake_async_fn_ctor(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let k = v8_str(scope, PRIV_ASYNC_FN_CTOR);
-    let pk = v8::Private::for_api(scope, Some(k));
-    if global.get_private(scope, pk).and_then(as_fn).is_some() {
-        return;
-    }
-    v8::tc_scope!(let tc, scope);
-    let expr = v8_str(tc, "(async function(){}).constructor");
-    if let Some(f) = v8::Script::compile(tc, expr, None)
-        .and_then(|s| s.run(tc))
-        .and_then(as_fn)
-    {
-        let _ = global.set_private(tc, pk, f.into());
-    }
-    if tc.has_caught() {
-        tc.reset();
-    }
-}
-
 pub(crate) fn resolve_iframe_module_url(spec: &str, base_url: &str) -> String {
     if spec.starts_with("http://")
         || spec.starts_with("https://")
@@ -268,103 +209,6 @@ pub(crate) fn eval_module_in_frame<'s>(
     let transformed = super::iframe_mod_attrs::transform_iframe_module_source(code);
     let body = format!("\"use strict\";\n{transformed}\nreturn __exports;");
 
-    let async_ctor = {
-        let k = v8_str(scope, PRIV_ASYNC_FN_CTOR);
-        let pk = v8::Private::for_api(scope, Some(k));
-        global.get_private(scope, pk).and_then(as_fn).or_else(|| {
-            v8::tc_scope!(let tc, scope);
-            let expr = v8_str(tc, "(async function(){}).constructor");
-            let f = v8::Script::compile(tc, expr, None)
-                .and_then(|s| s.run(tc))
-                .and_then(as_fn)?;
-            let _ = global.set_private(tc, pk, f.into());
-            Some(f)
-        })
-    }?;
-
-    // Collect standard iframe realm bindings plus any user-defined own enumerable
-    // JS identifiers on `win` (skipping the ~350 host-mirrored Proxy wrappers so
-    // globals set by earlier classic scripts in the iframe are always visible).
-    let mut extra_names: Vec<String> = Vec::new();
-    let mut extra_vals: Vec<Local<v8::Value>> = Vec::new();
-    const MAX_IFRAME_MODULE_EXTRA_BINDINGS: usize = 4096;
-    if let Some(keys) = win.get_own_property_names(
-        scope,
-        v8::GetPropertyNamesArgsBuilder::new()
-            .mode(v8::KeyCollectionMode::OwnOnly)
-            .property_filter(v8::PropertyFilter::ONLY_ENUMERABLE | v8::PropertyFilter::SKIP_SYMBOLS)
-            .build(),
-    ) {
-        for ki in 0..keys.length() {
-            if extra_names.len() >= MAX_IFRAME_MODULE_EXTRA_BINDINGS {
-                break;
-            }
-            let Some(kv) = keys.get_index(scope, ki) else {
-                continue;
-            };
-            let ks = kv.to_rust_string_lossy(scope);
-            if !is_valid_mod_param_ident(&ks) || IFRAME_MOD_BINDINGS.contains(&ks.as_str()) {
-                continue;
-            }
-            let Ok(k_name) = Local::<v8::Name>::try_from(kv) else {
-                continue;
-            };
-            let g_has = global.has_own_property(scope, k_name).unwrap_or(false);
-            let Some(wv) = win.get(scope, kv) else {
-                continue;
-            };
-            if g_has {
-                if wv.is_proxy() {
-                    continue;
-                }
-                if let Some(gv) = global.get(scope, kv) {
-                    if wv.strict_equals(gv) {
-                        continue;
-                    }
-                }
-            }
-            extra_names.push(ks);
-            extra_vals.push(wv);
-        }
-    }
-
-    let mut param_vals: Vec<Local<v8::Value>> =
-        Vec::with_capacity(IFRAME_MOD_BINDINGS.len() + extra_names.len() + 4);
-    for &p in IFRAME_MOD_BINDINGS {
-        param_vals.push(v8_str(scope, p).into());
-    }
-    for k in &extra_names {
-        param_vals.push(v8_str(scope, k).into());
-    }
-    param_vals.push(v8_str(scope, "__import_meta").into());
-    param_vals.push(v8_str(scope, "__worker_import").into());
-    param_vals.push(v8_str(scope, "__exports").into());
-    param_vals.push(v8_str(scope, &body).into());
-
-    let compiled = {
-        v8::tc_scope!(let tc, scope);
-        let fn_obj = async_ctor.new_instance(tc, &param_vals);
-        if tc.has_caught() {
-            let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-            tc.reset();
-            Err(ex)
-        } else {
-            Ok(fn_obj.and_then(|o| as_fn(Local::<v8::Value>::from(o))))
-        }
-    };
-    let async_fn = match compiled {
-        Ok(Some(f)) => f,
-        Err(ex) => {
-            let p = iframe_promise_reject(scope, global, ex)?;
-            if let Some(ck) = cache_key {
-                let ckv = v8_str(scope, ck);
-                let _ = mod_cache.set(scope, ckv.into(), p);
-            }
-            return Some(p);
-        }
-        Ok(None) => return None,
-    };
-
     // Build `import.meta = { url, resolve(spec) }`
     let url_v = v8_str(scope, module_url);
     let import_meta = v8::Object::new(scope);
@@ -407,57 +251,6 @@ pub(crate) fn eval_module_in_frame<'s>(
     tag_desc.set_configurable(false);
     let _ = exports_obj.define_property(scope, sym_tag.into(), &tag_desc);
 
-    let win_view = super::iframe_proxy::event_target_for_iframe_win(scope, global, win);
-    let undef: Local<v8::Value> = v8::undefined(scope).into();
-    let bind_win_method = |sc: &mut v8::PinScope<'s, '_>, name: &str| -> Local<'s, v8::Value> {
-        let Some(v) = get_prop(sc, win, name) else {
-            return undef;
-        };
-        if let Some(f) = as_fn(v) {
-            let recv: Local<v8::Value> = if matches!(
-                name,
-                "addEventListener" | "removeEventListener" | "dispatchEvent"
-            ) {
-                win_view.into()
-            } else {
-                win.into()
-            };
-            if let Some(bound) = call_method(sc, f.into(), "bind", &[recv]) {
-                return bound;
-            }
-        }
-        v
-    };
-
-    let mut call_args: Vec<Local<v8::Value>> =
-        Vec::with_capacity(IFRAME_MOD_BINDINGS.len() + extra_names.len() + 3);
-    for &p in IFRAME_MOD_BINDINGS {
-        let val = match p {
-            "window" | "self" | "globalThis" | "frames" => win_view.into(),
-            "document" => doc.into(),
-            "parent" => get_prop(scope, win, "parent")
-                .filter(|v| v.boolean_value(scope))
-                .unwrap_or_else(|| global.into()),
-            "top" => global.into(),
-            "frameElement" => el.into(),
-            "history" => get_prop(scope, win, "history")
-                .filter(|v| v.boolean_value(scope))
-                .or_else(|| get_prop(scope, global, "history"))
-                .unwrap_or(undef),
-            "addEventListener" | "removeEventListener" | "dispatchEvent" | "postMessage" => {
-                bind_win_method(scope, p)
-            }
-            _ => get_prop(scope, win, p).unwrap_or(undef),
-        };
-        call_args.push(val);
-    }
-    for v in extra_vals {
-        call_args.push(v);
-    }
-    call_args.push(import_meta.into());
-    call_args.push(iframe_import_fn.into());
-    call_args.push(exports_obj.into());
-
     let prev_cs = get_prop(scope, doc, "_currentScript").unwrap_or_else(|| v8::null(scope).into());
     let saved_inc = super::iframe_nav::swap_incumbent_window(scope, global, win.into());
     let nl: Local<v8::Value> = v8::null(scope).into();
@@ -465,16 +258,17 @@ pub(crate) fn eval_module_in_frame<'s>(
     if !super::iframe_nav::is_sandboxed_opaque(scope, el) {
         set_prop(scope, win, "frameElement", el.into());
     }
-    let run_promise = {
-        v8::tc_scope!(let tc, scope);
-        let res = async_fn.call(tc, undef, &call_args);
-        if tc.has_caught() {
-            let ex = tc.exception().unwrap_or(undef);
-            tc.reset();
-            iframe_promise_reject(tc, global, ex)
-        } else {
-            res
-        }
+    let run_promise = match super::iframe_context::compile_and_call_module_in_child(
+        scope,
+        global,
+        win,
+        &body,
+        import_meta.into(),
+        iframe_import_fn.into(),
+        exports_obj.into(),
+    ) {
+        Ok(res) => res,
+        Err(ex) => iframe_promise_reject(scope, global, ex),
     };
     set_prop(scope, doc, "_currentScript", prev_cs);
     super::iframe_nav::restore_incumbent_window(scope, global, saved_inc);

@@ -1069,6 +1069,18 @@ fn evaluate_iframe_codegen<'s>(
         codegen_allowed: false,
         modified_source: None,
     };
+    let is_ts_source = as_obj(source).is_some_and(|o| read_tt_kind(scope, o) == Some(1));
+    if !is_ts_source {
+        let csp_s = prop_str(scope, iframe_csp, "csp").unwrap_or_default();
+        let csp_ro_s = prop_str(scope, iframe_csp, "cspRo").unwrap_or_default();
+        let has_meta = prop_obj(scope, iframe_csp, "metaPolicies")
+            .and_then(|m| get_prop(scope, m, "length"))
+            .and_then(|v| v.uint32_value(scope))
+            .is_some_and(|n| n > 0);
+        if csp_s.is_empty() && csp_ro_s.is_empty() && !has_meta {
+            return allow_as_is();
+        }
+    }
     let eval_csp_check = |scope: &mut v8::PinScope<'_, '_>, is_ts: bool, sample: &str| -> bool {
         let (file, line, col) = capture_js_callsite(scope);
         let opts = v8::Object::new(scope);
@@ -1208,13 +1220,46 @@ pub(crate) fn evaluate_codegen_from_strings<'s>(
     if source.is_string() && is_engine_eval_trampoline(scope) {
         return allow_as_is();
     }
-    let global = scope.get_current_context().global(scope);
-    if let Some(sw_meta) = find_active_shared_worker_meta(scope, global) {
-        return evaluate_shared_worker_codegen(scope, sw_meta, source, is_code_like);
-    }
-    if let Some((iframe_csp, doc, win)) = find_active_iframe_eval_ctx(scope, global) {
-        return evaluate_iframe_codegen(scope, global, iframe_csp, doc, win, source, is_code_like);
-    }
+    let cur_global = scope.get_current_context().global(scope);
+    let global = if let Some(child_win) =
+        crate::webidl::iframe::iframe_context::win_for_child_global(scope, cur_global)
+    {
+        let top_global =
+            crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, cur_global)
+                .unwrap_or(cur_global);
+        if priv_get_bool(scope, top_global, b"diting#g:inJsUrlEval") {
+            return allow_as_is();
+        }
+        if let Some(iframe_csp) = prop_obj(scope, child_win, "__diting_iframeCsp") {
+            let doc = prop_obj(scope, child_win, "document").unwrap_or(child_win);
+            return evaluate_iframe_codegen(
+                scope,
+                top_global,
+                iframe_csp,
+                doc,
+                child_win,
+                source,
+                is_code_like,
+            );
+        }
+        top_global
+    } else {
+        if let Some(sw_meta) = find_active_shared_worker_meta(scope, cur_global) {
+            return evaluate_shared_worker_codegen(scope, sw_meta, source, is_code_like);
+        }
+        if let Some((iframe_csp, doc, win)) = find_active_iframe_eval_ctx(scope, cur_global) {
+            return evaluate_iframe_codegen(
+                scope,
+                cur_global,
+                iframe_csp,
+                doc,
+                win,
+                source,
+                is_code_like,
+            );
+        }
+        cur_global
+    };
 
     // 1. Direct `TrustedScript` passed to `eval(ts)`: unwrap even with no CSP.
     if let Some(obj) = as_obj(source) {
@@ -1299,7 +1344,41 @@ pub(crate) fn evaluate_wasm_codegen(
     scope: &mut v8::PinScope<'_, '_>,
     source: Local<'_, v8::String>,
 ) -> bool {
-    let global = scope.get_current_context().global(scope);
+    let cur_global = scope.get_current_context().global(scope);
+    let global =
+        crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, cur_global)
+            .unwrap_or(cur_global);
+    if let Some(child_win) =
+        crate::webidl::iframe::iframe_context::win_for_child_global(scope, cur_global)
+    {
+        if let Some(iframe_csp) = prop_obj(scope, child_win, "__diting_iframeCsp") {
+            let doc = prop_obj(scope, child_win, "document").unwrap_or(child_win);
+            let sample = source.to_rust_string_lossy(scope);
+            let (file, line, col) = capture_js_callsite(scope);
+            let opts = v8::Object::new(scope);
+            let kv = v8_str(scope, "eval");
+            let iv = v8::Boolean::new(scope, false);
+            let wv = v8::Boolean::new(scope, true);
+            let sv = v8_str(scope, &sample);
+            let sf = v8_str(scope, &file);
+            let ln = v8::Integer::new_from_unsigned(scope, line);
+            let cn = v8::Integer::new_from_unsigned(scope, col);
+            set_prop(scope, opts, "kind", kv.into());
+            set_prop(scope, opts, "isInline", iv.into());
+            set_prop(scope, opts, "isWasm", wv.into());
+            set_prop(scope, opts, "inlineCode", sv.into());
+            set_prop(scope, opts, "sourceFile", sf.into());
+            set_prop(scope, opts, "lineNumber", ln.into());
+            set_prop(scope, opts, "columnNumber", cn.into());
+            if let Some(res) =
+                eval_iframe_csp_action(scope, global, iframe_csp, doc, child_win, doc, opts)
+            {
+                queue_iframe_csp_violations(scope, global, doc, child_win, doc, res);
+                return !prop_bool(scope, res, "blocked");
+            }
+            return true;
+        }
+    }
     if let Some(sw_meta) = find_active_shared_worker_meta(scope, global) {
         let sample = source.to_rust_string_lossy(scope);
         return sw_check_eval(scope, sw_meta, true, false, &sample);

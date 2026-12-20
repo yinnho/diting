@@ -146,6 +146,13 @@ pub fn create_snapshot(scripts: &[(&str, &str)], consts: &[&'static v8::OneByteC
     create_snapshot_with_hooks(scripts, consts, &[])
 }
 
+/// Snapshot index (for `v8::Context::from_snapshot`) of the bare ECMAScript-only
+/// context baked alongside the default main-window context (`Context[0]`).
+/// Child iframe realms deserialize this clean context so no main-window WebIDL
+/// own properties (`document`, `history`, `WebSocket`, `trustedTypes`, ...)
+/// shadow `_IframeWindow` on the child global's prototype chain.
+pub const BARE_CONTEXT_SNAPSHOT_INDEX: usize = 0;
+
 /// Same as [`create_snapshot`], additionally invoking each `(after_script, hook)`
 /// in pure Rust right after `after_script` finishes executing.
 pub fn create_snapshot_with_hooks(
@@ -219,6 +226,15 @@ pub fn create_snapshot_with_hooks(
         cs.set_default_context(local);
     }
     drop(context);
+    {
+        // Bake a bare ECMAScript-only context at `BARE_CONTEXT_SNAPSHOT_INDEX`
+        // for fast, clean per-iframe child realms (genuine per-realm V8
+        // intrinsics without main-window WebIDL own properties).
+        v8::scope!(let scope, &mut isolate);
+        let bare_ctx = v8::Context::new(scope, Default::default());
+        let bare_idx = scope.add_context(bare_ctx);
+        assert_eq!(bare_idx, BARE_CONTEXT_SNAPSHOT_INDEX);
+    }
 
     let startup_data = isolate
         .create_blob(v8::FunctionCodeHandling::Keep)

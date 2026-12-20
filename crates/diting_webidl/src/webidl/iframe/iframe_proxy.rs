@@ -11,16 +11,15 @@ use super::iframe_nav::{
 };
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_i32, idx_obj, priv_get_fn, priv_get_obj,
-    priv_set, prop_bool, prop_fn, prop_obj, set_prop_bool, webidl_cb,
+    as_arr, as_obj, idx_arr, idx_bool, idx_i32, idx_obj, priv_get_obj, priv_set, prop_bool,
+    prop_obj, set_prop_bool, webidl_cb,
 };
 use crate::webidl::core::value_families::call_method;
-use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
+use crate::webidl::fetch::blob_form::{get_prop, set_prop};
 use crate::webidl::finalize::finalize_window::{make_native_fn, read_patch_slot};
 use v8::Local;
 
 const PRIV_WIN_PROXY_EL: &[u8] = b"diting#winProxyEl";
-const PRIV_IFRAME_SCOPE: &[u8] = b"diting#iframeScope";
 
 fn live_win_from_holder<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -73,7 +72,7 @@ pub(crate) fn unwrap_window_proxy_el<'s>(
 fn should_bind_window_proxy_method(prop: &str) -> bool {
     matches!(
         prop,
-        "postMessage" | "eval" | "setTimeout" | "clearTimeout" | "setInterval" | "clearInterval"
+        "postMessage" | "setTimeout" | "clearTimeout" | "setInterval" | "clearInterval"
         | "requestAnimationFrame" | "cancelAnimationFrame" | "getComputedStyle" | "matchMedia"
         | "getSelection" | "fetch" | "close" | "focus" | "blur" | "scrollTo" | "scrollBy"
         | "scroll"
@@ -149,9 +148,37 @@ webidl_cb!(pub(crate) fn cb_xo_loc_trap(scope, global, args, mut rv) -> Option<(
 webidl_cb!(pub(crate) fn cb_xo_empty_keys(scope, global, args, mut rv) {
     if let Some(holder) = read_patch_slot(scope, args.data()).and_then(as_arr) {
         if holder_is_same_origin(scope, global, holder) {
-            if let Some(t) = live_win_from_holder(scope, holder) {
+            if let Some(cur_win) = live_win_from_holder(scope, holder) {
                 if let Some(refl) = prop_obj(scope, global, "Reflect") {
-                    if let Some(keys) = call_method(scope, refl, "ownKeys", &[t.into()]) {
+                    if let Some(child_g) =
+                        super::iframe_context::child_global_for_win(scope, global, cur_win)
+                    {
+                        let child_keys = call_method(scope, refl, "ownKeys", &[child_g.into()])
+                            .and_then(as_arr);
+                        let win_keys = call_method(scope, refl, "ownKeys", &[cur_win.into()])
+                            .and_then(as_arr);
+                        if let (Some(ck), Some(wk)) = (child_keys, win_keys) {
+                            let seen = v8::Set::new(scope);
+                            let merged = v8::Array::new(scope, 0);
+                            let mut out_idx = 0u32;
+                            for arr in [ck, wk] {
+                                for i in 0..arr.length() {
+                                    let Some(k) = arr.get_index(scope, i) else {
+                                        continue;
+                                    };
+                                    if seen.has(scope, k).unwrap_or(false) {
+                                        continue;
+                                    }
+                                    let _ = seen.add(scope, k);
+                                    merged.set_index(scope, out_idx, k);
+                                    out_idx += 1;
+                                }
+                            }
+                            rv.set(merged.into());
+                            return;
+                        }
+                    }
+                    if let Some(keys) = call_method(scope, refl, "ownKeys", &[cur_win.into()]) {
                         rv.set(keys);
                         return;
                     }
@@ -178,7 +205,9 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
     let same_origin = holder_is_same_origin(scope, global, holder);
 
     if same_origin {
-        let t = cur_win?;
+        let cur_win = cur_win?;
+        let child_g = super::iframe_context::child_global_for_win(scope, global, cur_win);
+        let t = child_g.unwrap_or(cur_win);
         match op {
             0 => {
                 if matches!(
@@ -190,14 +219,32 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
                         return None;
                     }
                 }
+                if child_g.is_some()
+                    && matches!(
+                        prop_str.as_deref(),
+                        Some("addEventListener" | "removeEventListener" | "dispatchEvent" | "when")
+                    )
+                {
+                    let has_own = Local::<v8::Name>::try_from(prop)
+                        .ok()
+                        .and_then(|nk| t.has_own_property(scope, nk))
+                        .unwrap_or(false);
+                    if !has_own {
+                        if let Some(v) = cur_win.get(scope, prop) {
+                            rv.set(v);
+                            return None;
+                        }
+                    }
+                }
                 if let Some(v) = t.get(scope, prop) {
-                    if v.is_function()
+                    if child_g.is_none()
+                        && v.is_function()
                         && prop_str
                             .as_deref()
                             .is_some_and(should_bind_window_proxy_method)
                     {
                         if let Some(f) = as_obj(v) {
-                            if let Some(bound) = call_method(scope, f, "bind", &[t.into()]) {
+                            if let Some(bound) = call_method(scope, f, "bind", &[cur_win.into()]) {
                                 rv.set(bound);
                                 return None;
                             }
@@ -216,20 +263,50 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
             }
             3 => {
                 if let Some(oc) = prop_obj(scope, global, "Object") {
-                    if let Some(d) =
-                        call_method(scope, oc, "getOwnPropertyDescriptor", &[t.into(), prop])
-                    {
-                        if let Some(dobj) = as_obj(d) {
-                            set_prop_bool(scope, dobj, "configurable", true);
-                            rv.set(dobj.into());
-                            return None;
+                    let desc = call_method(
+                        scope,
+                        oc,
+                        "getOwnPropertyDescriptor",
+                        &[t.into(), prop],
+                    )
+                    .and_then(as_obj)
+                    .or_else(|| {
+                        child_g?;
+                        call_method(
+                            scope,
+                            oc,
+                            "getOwnPropertyDescriptor",
+                            &[cur_win.into(), prop],
+                        )
+                        .and_then(as_obj)
+                    });
+                    if let Some(dobj) = desc {
+                        if matches!(
+                            prop_str.as_deref(),
+                            Some("window" | "self" | "frames" | "globalThis")
+                        ) {
+                            if let Some(p) = holder.get_index(scope, 0) {
+                                set_prop(scope, dobj, "value", p);
+                            }
                         }
+                        set_prop_bool(scope, dobj, "configurable", true);
+                        rv.set(dobj.into());
+                        return None;
                     }
                 }
                 rv.set_undefined();
             }
             4 => {
                 let ok = t.delete(scope, prop).unwrap_or(false);
+                if ok && child_g.is_some() {
+                    if let Ok(name_k) = Local::<v8::Name>::try_from(prop) {
+                        if cur_win.has_own_property(scope, name_k).unwrap_or(false) {
+                            let ok2 = cur_win.delete(scope, prop).unwrap_or(false);
+                            rv.set_bool(ok2);
+                            return None;
+                        }
+                    }
+                }
                 rv.set_bool(ok);
             }
             5 => {
@@ -241,7 +318,7 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
                 rv.set_bool(ok);
             }
             6 => {
-                if let Some(proto) = t.get_prototype(scope) {
+                if let Some(proto) = cur_win.get_prototype(scope) {
                     rv.set(proto);
                 } else {
                     rv.set_null();
@@ -425,11 +502,18 @@ pub(crate) fn window_proxy_for_receiver<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
     sender_win: Option<Local<'s, v8::Object>>,
-    _receiver_win: Option<Local<'_, v8::Object>>,
+    receiver_win: Option<Local<'_, v8::Object>>,
 ) -> Local<'s, v8::Value> {
     let Some(sw) = sender_win else {
         return global.into();
     };
+    if let Some(rw) = receiver_win {
+        if sw.strict_equals(rw.into()) {
+            if let Some(cg) = super::iframe_context::existing_child_global_for_win(scope, sw) {
+                return cg.into();
+            }
+        }
+    }
     if let Some(fe) = frame_el_of_win(scope, sw) {
         if let Some(proxy) = frame_window_face_for(scope, global, fe) {
             return proxy;
@@ -450,470 +534,27 @@ webidl_cb!(pub(crate) fn cb_frame_window_face(scope, global, args, mut rv) {
     }
 });
 
-fn get_or_create_iframe_scope_proxy<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    win: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    if let Some(existing) = priv_get_obj(scope, win, PRIV_IFRAME_SCOPE) {
-        return Some(existing);
-    }
-    let win_et = event_target_for_iframe_win(scope, global, win);
-    let proxy =
-        super::iframe_win_native::make_iframe_scope_proxy_native(scope, global, win, win_et)?;
-    priv_set(scope, win, PRIV_IFRAME_SCOPE, proxy.into());
-    Some(proxy)
-}
-
-fn extract_top_level_decls(code: &str) -> (Vec<String>, Vec<String>) {
-    const MAX_HOIST_DECLS: usize = 4096;
-    let bytes = code.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut depth = 0i32;
-    let mut fns = Vec::new();
-    let mut vars = Vec::new();
-    let mut seen_fns = std::collections::HashSet::new();
-    let mut seen_vars = std::collections::HashSet::new();
-    let is_id_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b == b'$';
-    let is_id_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
-    while i < len {
-        let b = bytes[i];
-        if b == b'/' && i + 1 < len {
-            if bytes[i + 1] == b'/' {
-                i += 2;
-                while i < len && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            if bytes[i + 1] == b'*' {
-                i += 2;
-                while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(len);
-                continue;
-            }
-        }
-        if b == b'\'' || b == b'"' || b == b'`' {
-            let q = b;
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' {
-                    i = (i + 2).min(len);
-                    continue;
-                }
-                if bytes[i] == q {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        match b {
-            b'{' | b'(' | b'[' => {
-                depth += 1;
-                i += 1;
-            }
-            b'}' | b')' | b']' => {
-                depth = (depth - 1).max(0);
-                i += 1;
-            }
-            _ if depth == 0 && is_id_start(b) => {
-                let start = i;
-                while i < len && is_id_cont(bytes[i]) {
-                    i += 1;
-                }
-                let word = &code[start..i];
-                if word == "function" {
-                    let mut j = i;
-                    while j < len && bytes[j].is_ascii_whitespace() {
-                        j += 1;
-                    }
-                    if j < len && bytes[j] == b'*' {
-                        j += 1;
-                        while j < len && bytes[j].is_ascii_whitespace() {
-                            j += 1;
-                        }
-                    }
-                    if j < len && is_id_start(bytes[j]) {
-                        let ns = j;
-                        while j < len && is_id_cont(bytes[j]) {
-                            j += 1;
-                        }
-                        let name = &code[ns..j];
-                        let mut k = j;
-                        while k < len && bytes[k].is_ascii_whitespace() {
-                            k += 1;
-                        }
-                        if k < len
-                            && bytes[k] == b'('
-                            && fns.len() < MAX_HOIST_DECLS
-                            && seen_fns.insert(name)
-                        {
-                            fns.push(name.to_string());
-                        }
-                    }
-                } else if word == "var" {
-                    let mut j = i;
-                    let mut d = 0i32;
-                    let mut expect_ident = true;
-                    while j < len {
-                        let c = bytes[j];
-                        if c == b'/' && j + 1 < len {
-                            if bytes[j + 1] == b'/' {
-                                j += 2;
-                                while j < len && bytes[j] != b'\n' {
-                                    j += 1;
-                                }
-                                continue;
-                            }
-                            if bytes[j + 1] == b'*' {
-                                j += 2;
-                                while j + 1 < len && !(bytes[j] == b'*' && bytes[j + 1] == b'/') {
-                                    j += 1;
-                                }
-                                j = (j + 2).min(len);
-                                continue;
-                            }
-                        }
-                        if c == b'\'' || c == b'"' || c == b'`' {
-                            j += 1;
-                            while j < len {
-                                if bytes[j] == b'\\' {
-                                    j = (j + 2).min(len);
-                                    continue;
-                                }
-                                if bytes[j] == c {
-                                    j += 1;
-                                    break;
-                                }
-                                j += 1;
-                            }
-                            continue;
-                        }
-                        if c == b'{' || c == b'(' || c == b'[' {
-                            d += 1;
-                            j += 1;
-                            continue;
-                        }
-                        if c == b'}' || c == b')' || c == b']' {
-                            d = (d - 1).max(0);
-                            j += 1;
-                            continue;
-                        }
-                        if d == 0 {
-                            if c == b';' {
-                                j += 1;
-                                break;
-                            }
-                            if c == b',' {
-                                expect_ident = true;
-                                j += 1;
-                                continue;
-                            }
-                            if c == b'=' {
-                                expect_ident = false;
-                                j += 1;
-                                continue;
-                            }
-                            if expect_ident && is_id_start(c) {
-                                let ns = j;
-                                while j < len && is_id_cont(bytes[j]) {
-                                    j += 1;
-                                }
-                                let name = &code[ns..j];
-                                if vars.len() < MAX_HOIST_DECLS && seen_vars.insert(name) {
-                                    vars.push(name.to_string());
-                                }
-                                expect_ident = false;
-                                continue;
-                            }
-                            if !expect_ident && c == b'\n' {
-                                // Stop at newline unless continuation comma follows
-                                let mut k = j + 1;
-                                while k < len && bytes[k].is_ascii_whitespace() {
-                                    k += 1;
-                                }
-                                if k < len && bytes[k] != b',' {
-                                    break;
-                                }
-                            }
-                        }
-                        j += 1;
-                    }
-                    i = j;
-                }
-            }
-            _ => i += 1,
-        }
-    }
-    (fns, vars)
-}
-
-fn has_leading_use_strict(code: &str) -> bool {
-    let bytes = code.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    while i < len {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        if b == b'/' && i + 1 < len {
-            if bytes[i + 1] == b'/' {
-                i += 2;
-                while i < len && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            if bytes[i + 1] == b'*' {
-                i += 2;
-                while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(len);
-                continue;
-            }
-        }
-        let rest = &code[i..];
-        if rest.starts_with("\"use strict\"") || rest.starts_with("'use strict'") {
-            return true;
-        }
-        break;
-    }
-    false
-}
-
 pub(crate) fn eval_code_in_iframe_window<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     w: Local<'_, v8::Object>,
     code: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
-    let helper = match priv_get_fn(scope, global, b"diting#g:iframeEvalHelper") {
-        Some(h) => h,
-        None => {
-            let fc = prop_fn(scope, global, "Function")?;
-            let params: [Local<v8::Value>; 15] = [
-                v8_str(scope, "window").into(),
-                v8_str(scope, "document").into(),
-                v8_str(scope, "self").into(),
-                v8_str(scope, "location").into(),
-                v8_str(scope, "frames").into(),
-                v8_str(scope, "parent").into(),
-                v8_str(scope, "top").into(),
-                v8_str(scope, "frameElement").into(),
-                v8_str(scope, "globalThis").into(),
-                v8_str(scope, "history").into(),
-                v8_str(scope, "__scope").into(),
-                v8_str(scope, "__win").into(),
-                v8_str(scope, "__hoist").into(),
-                v8_str(scope, "code").into(),
-                v8_str(
-                    scope,
-                    "with (__scope) { var __diting_r = eval(code); if (__hoist) { for (var __diting_i = 0; __diting_i < __hoist.length; __diting_i++) { var __diting_k = __hoist[__diting_i]; try { var __diting_v = eval(__diting_k); if (typeof __diting_v === 'function') __win[__diting_k] = __diting_v; } catch (_) {} } } return __diting_r; }",
-                )
-                .into(),
-            ];
-            let h = diting_runtime::vm::with_internal_codegen_allowed(scope, |s| {
-                fc.new_instance(s, &params)
-                    .and_then(|o| as_fn(Local::<v8::Value>::from(o)))
-            })?;
-            priv_set(scope, global, b"diting#g:iframeEvalHelper", h.into());
-            h
-        }
-    };
-    let scope_arg: Local<v8::Value> = get_or_create_iframe_scope_proxy(scope, global, w)
-        .map(Into::into)
-        .unwrap_or_else(|| w.into());
-    let d = get_prop(scope, w, "document").unwrap_or_else(|| v8::undefined(scope).into());
-    let loc = get_prop(scope, w, "location").unwrap_or_else(|| v8::undefined(scope).into());
-    let par = get_prop(scope, w, "parent")
-        .filter(|v| v.boolean_value(scope))
-        .unwrap_or_else(|| global.into());
-    let fe = get_prop(scope, w, "frameElement").unwrap_or_else(|| v8::null(scope).into());
-    let hist = get_prop(scope, w, "history")
-        .filter(|v| v.boolean_value(scope))
-        .or_else(|| get_prop(scope, global, "history"))
-        .unwrap_or_else(|| v8::undefined(scope).into());
-    let hoist_arg: Local<v8::Value> = if code.is_string() {
-        let code_s = code.to_rust_string_lossy(scope);
-        let (names, _) = extract_top_level_decls(&code_s);
-        if names.is_empty() {
-            v8::null(scope).into()
-        } else {
-            let arr = v8::Array::new(scope, names.len() as i32);
-            for (idx, n) in names.iter().enumerate() {
-                let nv = v8_str(scope, n);
-                arr.set_index(scope, idx as u32, nv.into());
-            }
-            arr.into()
-        }
-    } else {
-        v8::null(scope).into()
-    };
-    let win_view = event_target_for_iframe_win(scope, global, w);
-    let argv = [
-        win_view.into(),
-        d,
-        win_view.into(),
-        loc,
-        win_view.into(),
-        par,
-        global.into(),
-        fe,
-        win_view.into(),
-        hist,
-        scope_arg,
-        w.into(),
-        hoist_arg,
-        code,
-    ];
-    helper.call(scope, win_view.into(), &argv)
+    super::iframe_context::eval_in_child(scope, global, w, code)
 }
 
-/// Compile and execute a classic `<script>` inside an iframe window without
-/// calling `eval(code)` at runtime, so a parent document CSP that omits
-/// `'unsafe-eval'` never throws `EvalError` on the engine's own iframe script
-/// runner while `eval()`/`new Function()` calls *inside* the iframe script
-/// remain subject to V8's codegen gate.
+/// Compile and execute a classic `<script>` natively inside the iframe's child
+/// `v8::Context` (real per-realm intrinsics, native global lexical environment
+/// across sibling `<script>`s, zero `with(__scope)` / regex hoisting, and
+/// `eval()` / `new Function()` inside the script still gated by V8's codegen
+/// callback).
 pub(crate) fn exec_script_in_iframe_window<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     w: Local<'_, v8::Object>,
     code_str: &str,
 ) -> Option<Local<'s, v8::Value>> {
-    if code_str.trim().is_empty() {
-        return None;
-    }
-    let fc = prop_fn(scope, global, "Function")?;
-    let is_strict = has_leading_use_strict(code_str);
-    let (fns, vars) = extract_top_level_decls(code_str);
-    let mut body = String::with_capacity(code_str.len() + (fns.len() + vars.len()) * 64 + 96);
-    let reserved = |n: &str| {
-        matches!(
-            n,
-            "window"
-                | "document"
-                | "self"
-                | "location"
-                | "frames"
-                | "parent"
-                | "top"
-                | "frameElement"
-                | "globalThis"
-                | "history"
-                | "__scope"
-                | "__win"
-        )
-    };
-    if is_strict {
-        // Run inside an inner strict IIFE nested in `with (__scope)` so `"use strict"`
-        // stays active (e.g., `eval` / `this` / undeclared-assignment checks), bare
-        // globals still resolve through `__scope`, and inner strict `var`/`function`
-        // declarations hoist cleanly onto `__win` without recursing into `__scope`.
-        body.push_str("with (__scope) { (function() {\n");
-        body.push_str(code_str);
-        body.push_str("\n;");
-        for name in &fns {
-            if reserved(name) {
-                continue;
-            }
-            body.push_str("try{if(typeof ");
-            body.push_str(name);
-            body.push_str("==='function')__win.");
-            body.push_str(name);
-            body.push('=');
-            body.push_str(name);
-            body.push_str(";}catch(_){}");
-        }
-        for name in &vars {
-            if reserved(name) || fns.iter().any(|f| f == name) {
-                continue;
-            }
-            body.push_str("try{if(!Object.prototype.hasOwnProperty.call(__win,'");
-            body.push_str(name);
-            body.push_str("')){Object.defineProperty(__win,'");
-            body.push_str(name);
-            body.push_str("',{configurable:true,enumerable:true,get:function(){return ");
-            body.push_str(name);
-            body.push_str(";},set:function(v){");
-            body.push_str(name);
-            body.push_str("=v;}});}}catch(_){}");
-        }
-        body.push_str("\n}).call(this); }");
-    } else {
-        body.push_str("with (__scope) {\n");
-        body.push_str(code_str);
-        body.push_str("\n}\n;");
-        // Hoist OUTSIDE `with (__scope) { ... }` so identifiers resolve directly to
-        // the function's local variable environment and never recurse through `__scope`.
-        for name in &fns {
-            if reserved(name) {
-                continue;
-            }
-            body.push_str("try{if(typeof ");
-            body.push_str(name);
-            body.push_str("==='function')__win.");
-            body.push_str(name);
-            body.push('=');
-            body.push_str(name);
-            body.push_str(";}catch(_){}");
-        }
-    }
-    let params: [Local<v8::Value>; 13] = [
-        v8_str(scope, "window").into(),
-        v8_str(scope, "document").into(),
-        v8_str(scope, "self").into(),
-        v8_str(scope, "location").into(),
-        v8_str(scope, "frames").into(),
-        v8_str(scope, "parent").into(),
-        v8_str(scope, "top").into(),
-        v8_str(scope, "frameElement").into(),
-        v8_str(scope, "globalThis").into(),
-        v8_str(scope, "history").into(),
-        v8_str(scope, "__scope").into(),
-        v8_str(scope, "__win").into(),
-        v8_str(scope, &body).into(),
-    ];
-    let compiled = diting_runtime::vm::with_internal_codegen_allowed(scope, |s| {
-        fc.new_instance(s, &params)
-            .and_then(|o| as_fn(Local::<v8::Value>::from(o)))
-    })?;
-    let scope_arg: Local<v8::Value> = get_or_create_iframe_scope_proxy(scope, global, w)
-        .map(Into::into)
-        .unwrap_or_else(|| w.into());
-    let d = get_prop(scope, w, "document").unwrap_or_else(|| v8::undefined(scope).into());
-    let loc = get_prop(scope, w, "location").unwrap_or_else(|| v8::undefined(scope).into());
-    let par = get_prop(scope, w, "parent")
-        .filter(|v| v.boolean_value(scope))
-        .unwrap_or_else(|| global.into());
-    let fe = get_prop(scope, w, "frameElement").unwrap_or_else(|| v8::null(scope).into());
-    let hist = get_prop(scope, w, "history")
-        .filter(|v| v.boolean_value(scope))
-        .or_else(|| get_prop(scope, global, "history"))
-        .unwrap_or_else(|| v8::undefined(scope).into());
-    let win_view = event_target_for_iframe_win(scope, global, w);
-    let argv = [
-        win_view.into(),
-        d,
-        win_view.into(),
-        loc,
-        win_view.into(),
-        par,
-        global.into(),
-        fe,
-        win_view.into(),
-        hist,
-        scope_arg,
-        w.into(),
-    ];
-    compiled.call(scope, win_view.into(), &argv)
+    super::iframe_context::exec_script_in_child(scope, global, w, code_str)
 }
 
 pub(crate) fn is_iframe_win_live(

@@ -35,7 +35,9 @@ pub use async_op::{
     spawn_async_op, spawn_async_op_v8, wake_active_loop, AsyncOpOutcome, AsyncV8Value, Triplet,
 };
 use bake::install_faces;
-pub use bake::{create_snapshot, create_snapshot_with_hooks, SnapshotHook};
+pub use bake::{
+    create_snapshot, create_snapshot_with_hooks, SnapshotHook, BARE_CONTEXT_SNAPSHOT_INDEX,
+};
 pub use code_cache::{clear as clear_code_cache, stats as code_cache_stats, CodeCacheStats};
 pub use entry::LifecycleTarget;
 use entry::{

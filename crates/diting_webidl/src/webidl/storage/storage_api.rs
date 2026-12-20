@@ -832,7 +832,7 @@ webidl_cb!(fn cb_win_storage_get(scope, global, args, mut rv) -> Option<()> {
         "sessionStorage"
     };
 
-    let this_obj = args.this();
+    let this_obj = crate::webidl::iframe::iframe_context::unwrap_iframe_win(scope, args.this());
     let fe_k = istr(scope, b"frameElement");
     let win_k = istr(scope, b"window");
     let target_win = if this_obj.strict_equals(global.into())

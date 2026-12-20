@@ -177,7 +177,10 @@ pub(crate) fn report_iframe_uncaught_error(
         };
         let filename = prop_str(tc, win, "_url").unwrap_or_default();
         let win_et = super::iframe_proxy::event_target_for_iframe_win(tc, global, win);
-        let onerr_fn = prop_fn(tc, win, "onerror").or_else(|| prop_fn(tc, win_et, "onerror"));
+        let onerr_fn = super::iframe_context::existing_child_global_for_win(tc, win)
+            .and_then(|cg| prop_fn(tc, cg, "onerror"))
+            .or_else(|| prop_fn(tc, win_et, "onerror"))
+            .or_else(|| prop_fn(tc, win, "onerror"));
         let msg_v = v8_str(tc, &msg_str);
         let file_v = v8_str(tc, &filename);
         let z = v8::Integer::new(tc, 0);

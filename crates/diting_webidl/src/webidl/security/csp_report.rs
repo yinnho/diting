@@ -1288,8 +1288,7 @@ fn install_reporting_interfaces(scope: &mut v8::PinScope<'_, '_>, global: Local<
 
 pub use extra::install_wasm_compile_streaming;
 pub(crate) use extra::{
-    ensure_ops_fetch_hooked, hoist_iframe_lexical_decls, record_inserted_subresource_meta,
-    record_pending_iframe_csp,
+    ensure_ops_fetch_hooked, record_inserted_subresource_meta, record_pending_iframe_csp,
 };
 
 pub(crate) fn install_reporting_interfaces_if_missing(
@@ -1348,5 +1347,4 @@ pub fn install_csp_report(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
     extra::install_csp_extra_wrappers(scope, global);
     extra::sync_reporting_frame_globals(scope, global);
     extra::bake_ops_fetch_hooks(scope, global);
-    crate::webidl::iframe::iframe_runner::bake_async_fn_ctor(scope, global);
 }

@@ -471,24 +471,30 @@ pub(crate) fn set_element_html_native_with_cmd(
         super::domcore_sub::enqueue_slotchange_i32s(scope, global, &hw.sc);
     }
     if let Some(ps) = pre_scan {
-        if let Some(e_arr) =
-            get_prop(scope, ps, "e").and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        if let Some(f_arr) =
+            get_prop(scope, ps, "f").and_then(|v| Local::<v8::Array>::try_from(v).ok())
         {
-            if e_arr.length() > 1 {
-                let sliced = v8::Array::new(scope, (e_arr.length() - 1) as i32);
-                for i in 1..e_arr.length() {
-                    if let Some(ev) = e_arr.get_index(scope, i) {
-                        sliced.set_index(scope, i - 1, ev);
+            if f_arr.length() > 0 {
+                let pruned = v8::Array::new(scope, 0);
+                let mut out_idx = 0u32;
+                for i in 0..f_arr.length() {
+                    if let Some(fv) = f_arr.get_index(scope, i) {
+                        if fv.int32_value(scope) != Some(nid_i) {
+                            pruned.set_index(scope, out_idx, fv);
+                            out_idx += 1;
+                        }
                     }
                 }
-                let payload = v8::Object::new(scope);
-                set_prop(scope, payload, "e", sliced.into());
-                let _ = priv_call(
-                    scope,
-                    global,
-                    b"diting#g:pruneRemovedFrames",
-                    &[payload.into()],
-                );
+                if out_idx > 0 {
+                    let payload = v8::Object::new(scope);
+                    set_prop(scope, payload, "e", pruned.into());
+                    let _ = priv_call(
+                        scope,
+                        global,
+                        b"diting#g:pruneRemovedFrames",
+                        &[payload.into()],
+                    );
+                }
             }
         }
     }

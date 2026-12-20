@@ -50,45 +50,20 @@ pub(crate) use super::iframe_proxy::{
 // data: win
 webidl_cb!(fn cb_iframe_win_eval(scope, global, args, mut rv) -> Option<()> {
     let code = args.get(0);
-    if !code.is_string() {
-        rv.set(code);
-        return None;
-    }
     let w = read_patch_slot(scope, args.data()).and_then(as_obj)?;
     rv_opt(&mut rv, eval_code_in_iframe_window(scope, global, w, code));
 });
 
-// data: win — `new iframeWindow.Function(p1, ..., body)` evaluated in the
-// iframe window scope so `window`, `document`, `frameElement`, etc. resolve to
-// the iframe realm rather than the host realm.
+// data: win — `new iframeWindow.Function(p1, ..., body)` delegated directly
+// into the iframe's real child `v8::Context` `Function` constructor.
 webidl_cb!(fn cb_iframe_win_function(scope, global, args, mut rv) -> Option<()> {
     let w = read_patch_slot(scope, args.data()).and_then(as_obj)?;
-    let n = args.length();
-    let src = if n <= 0 {
-        "(function anonymous(\n) {\n\n})".to_string()
-    } else if n == 1 {
-        let body = args.get(0).to_string(scope)?;
-        format!(
-            "(function anonymous(\n) {{\n{}\n}})",
-            body.to_rust_string_lossy(scope)
-        )
-    } else {
-        let mut params = String::new();
-        for i in 0..(n - 1) {
-            if i > 0 {
-                params.push(',');
-            }
-            let p = args.get(i).to_string(scope)?;
-            params.push_str(&p.to_rust_string_lossy(scope));
-        }
-        let body = (args.get(n - 1).to_string(scope))?;
-        format!(
-            "(function anonymous({params}\n) {{\n{}\n}})",
-            body.to_rust_string_lossy(scope)
-        )
-    };
-    let code = v8_str(scope, &src);
-    if let Some(res) = eval_code_in_iframe_window(scope, global, w, code.into()) {
+    let n = args.length().max(0) as usize;
+    let mut fn_args = Vec::with_capacity(n);
+    for i in 0..n {
+        fn_args.push(args.get(i as i32));
+    }
+    if let Some(res) = super::iframe_context::construct_function_in_child(scope, global, w, &fn_args) {
         if let Some(fn_obj) = as_obj(res) {
             crate::webidl::html::htmlelem_core::def_own_hidden(
                 scope,
@@ -115,7 +90,7 @@ webidl_cb!(fn cb_iframe_win_forced_get(scope, global, args, mut rv) -> Option<()
             }
         }
         1 | 2 => {
-            let this = args.this();
+            let this = super::iframe_context::unwrap_iframe_win(scope, args.this());
             if let Some(doc) = get_prop(scope, this, "document")
                 .filter(|v| v.is_object() && !v.is_null())
                 .and_then(as_obj)
@@ -147,7 +122,8 @@ webidl_cb!(fn cb_iframe_win_forced_get(scope, global, args, mut rv) -> Option<()
 // data: prop_name (V8 String)
 webidl_cb!(fn cb_iframe_win_on_get(scope, args, mut rv) {
     let k = args.data().to_rust_string_lossy(scope);
-    if let Some(m) = priv_get_obj(scope, args.this(), PRIV_FRAME_ON) {
+    let target = super::iframe_context::unwrap_iframe_win(scope, args.this());
+    if let Some(m) = priv_get_obj(scope, target, PRIV_FRAME_ON) {
         if let Some(v) = get_prop(scope, m, &k) {
             if !v.is_undefined() {
                 rv.set(v);
@@ -160,11 +136,12 @@ webidl_cb!(fn cb_iframe_win_on_get(scope, args, mut rv) {
 
 webidl_cb!(fn cb_iframe_win_on_set(scope, args) {
     let k = args.data().to_rust_string_lossy(scope);
-    let m = match priv_get_obj(scope, args.this(), PRIV_FRAME_ON) {
+    let target = super::iframe_context::unwrap_iframe_win(scope, args.this());
+    let m = match priv_get_obj(scope, target, PRIV_FRAME_ON) {
         Some(obj) => obj,
         None => {
             let obj = v8::Object::new(scope);
-            priv_set(scope, args.this(), PRIV_FRAME_ON, obj.into());
+            priv_set(scope, target, PRIV_FRAME_ON, obj.into());
             obj
         }
     };
@@ -576,7 +553,9 @@ webidl_cb!(fn cb_post_msg_microtask(scope, global, args, mut rv) -> Option<()> {
                 for i in 0..argc {
                     call_args.push(args.get(i as i32));
                 }
-                rv_opt(&mut rv, cb.call(scope, target_win.into(), &call_args));
+                let recv = super::iframe_context::existing_child_global_for_win(scope, target_win)
+                    .unwrap_or(target_win);
+                rv_opt(&mut rv, cb.call(scope, recv.into(), &call_args));
             }
         }
         _ => {}
@@ -621,7 +600,12 @@ fn wrap_iframe_timer_cb<'s>(
 // 5: requestAnimationFrame, 6: getComputedStyle, 7: matchMedia, 8: getSelection,
 // 9: fetch, 10: close, 11: focus/blur
 webidl_cb!(fn cb_iframe_win_method(scope, global, args, mut rv) {
-    let this = args.this();
+    let raw_this = args.this();
+    let this = if raw_this.strict_equals(global.into()) {
+        super::iframe_nav::active_incumbent_window(scope, global).unwrap_or(raw_this)
+    } else {
+        super::iframe_context::unwrap_iframe_win(scope, raw_this)
+    };
     let op = args.data().int32_value(scope).unwrap_or(-1);
 
     match op {
@@ -926,6 +910,14 @@ pub fn install_iframe_realm(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
             }
         }
         seal_iface(scope, win_ctor, win_proto);
+        let tag_sym = v8::Symbol::get_to_string_tag(scope);
+        let win_tag = v8_str(scope, "Window");
+        let _ = win_proto.define_own_property(
+            scope,
+            tag_sym.into(),
+            win_tag.into(),
+            PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
+        );
 
         // Prototype chains: _IframeDocument -> Document, Window -> EventTarget, _IframeWindow -> Window
         if let Some(dp) =

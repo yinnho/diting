@@ -109,6 +109,7 @@ fn build_iframe_doc_win_ct(
     }
     if let Some(old_win) = prop_obj(scope, el, "_iframeWin") {
         crate::webidl::streams::websocket::close_iframe_owned_websockets(scope, old_win);
+        crate::webidl::iframe::iframe_context::dispose_for_win(scope, old_win);
     }
     if let Some(proxy) = prop_obj(scope, el, "_iframeWinProxy") {
         crate::webidl::iframe::iframe_proxy::clear_window_proxy_listeners(scope, proxy);

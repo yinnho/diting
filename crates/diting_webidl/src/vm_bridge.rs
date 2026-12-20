@@ -34,6 +34,7 @@ pub trait VmWebidlExt {
     fn inflight_fetches(&mut self) -> u64;
     fn settle_quiet(&mut self, window_ms: u64) -> bool;
     fn has_pending_iframe_loads(&mut self) -> bool;
+    fn live_iframe_context_count(&mut self) -> usize;
     fn probe_settle_state(&mut self, soon_window_ms: u64) -> SettleStateSnapshot;
 }
 
@@ -126,6 +127,10 @@ impl VmWebidlExt for Vm {
             let global = scope.get_current_context().global(scope);
             crate::webidl::core::async_shims::pending_iframe_loads_native(scope, global)
         })
+    }
+
+    fn live_iframe_context_count(&mut self) -> usize {
+        self.with_scope(|scope| crate::webidl::iframe::iframe_context::live_context_count(scope))
     }
 
     fn probe_settle_state(&mut self, soon_window_ms: u64) -> SettleStateSnapshot {
