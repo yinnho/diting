@@ -20,16 +20,16 @@ use crate::document::{Document, RealmSharedHandles, ResourceTimingRecord, Script
 use crate::dom_core::DomCore;
 use crate::dom_wrapper::DomWrapperTable;
 use crate::layout_host::LayoutStyleHostHandle;
-use crate::webidl::blob_form_d1e::BlobState;
-use crate::webidl::computed_style_d1q::ComputedStyleCache;
-use crate::webidl::css_decl_d1h::CssDeclState;
-use crate::webidl::dom_tokens_life_d1g::DomTokenListState;
-use crate::webidl::form_data_d1e::{FormDataIterState, FormDataState};
-use crate::webidl::headers_api::{HeadersIterState, HeadersState};
-use crate::webidl::transfer_usp_d1e::{UrlSearchParamsState, UspIterState};
-use crate::webidl::url_core::UrlComponents;
-use crate::webidl::worker_module_v8_d1m::WorkerModuleRegistry;
-use crate::webidl::worklet_d2::WorkletRegistry;
+use crate::webidl::core::url_core::UrlComponents;
+use crate::webidl::cssom::computed_style::ComputedStyleCache;
+use crate::webidl::cssom::css_decl::CssDeclState;
+use crate::webidl::dom::dom_tokens_life::DomTokenListState;
+use crate::webidl::fetch::blob_form::BlobState;
+use crate::webidl::fetch::form_data::{FormDataIterState, FormDataState};
+use crate::webidl::fetch::headers_api::{HeadersIterState, HeadersState};
+use crate::webidl::html::transfer_usp::{UrlSearchParamsState, UspIterState};
+use crate::webidl::worker::worker_module_v8::WorkerModuleRegistry;
+use crate::webidl::worker::worklet::WorkletRegistry;
 
 /// All WebIDL/DOM per-realm state owned by one browsing-context `Vm`.
 pub struct WebidlRealmState {

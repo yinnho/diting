@@ -1,0 +1,13 @@
+//! WebIDL `canvas` domain bindings.
+
+pub(crate) mod canvas2d_draw;
+pub(crate) mod canvas2d_elem;
+pub(crate) mod canvas2d_raster;
+pub(crate) mod canvas2d_text;
+pub(crate) mod canvas_api;
+pub(crate) mod canvas_font;
+pub(crate) mod path2d;
+pub(crate) mod videoframe;
+pub(crate) mod webgl;
+pub(crate) mod webgl_ext;
+pub(crate) mod webgl_tables;

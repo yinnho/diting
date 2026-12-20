@@ -551,7 +551,7 @@ unsafe extern "C" fn add(info: *const FunctionCallbackInfo) {
     } // EventListener? - inert registration
     if o.passive.is_none() {
         let ty_s = ty.to_rust_string_lossy(scope);
-        if crate::webidl::event_hooks_d1j::is_default_passive_target(scope, target, &ty_s) {
+        if crate::webidl::dom::event_hooks::is_default_passive_target(scope, target, &ty_s) {
             o.passive = Some(true);
         }
     }

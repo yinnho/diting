@@ -40,7 +40,7 @@ pub fn global_priv_get<'s>(
     global: v8::Local<'_, v8::Object>,
     key: &[u8],
 ) -> Option<v8::Local<'s, v8::Value>> {
-    webidl::v8_util::priv_get(scope, global, key)
+    webidl::core::v8_util::priv_get(scope, global, key)
 }
 
 /// Write a hidden `v8::Private` internal slot on `global`.
@@ -51,7 +51,7 @@ pub fn global_priv_set(
     key: &[u8],
     val: v8::Local<'_, v8::Value>,
 ) {
-    webidl::v8_util::priv_set(scope, global, key, val);
+    webidl::core::v8_util::priv_set(scope, global, key, val);
 }
 
 /// Call a function stored at hidden `v8::Private` internal slot `key` on `global`.
@@ -62,7 +62,7 @@ pub fn global_priv_call<'s>(
     key: &[u8],
     args: &[v8::Local<'_, v8::Value>],
 ) -> Option<v8::Local<'s, v8::Value>> {
-    webidl::v8_util::priv_call(scope, global, key, args)
+    webidl::core::v8_util::priv_call(scope, global, key, args)
 }
 
 /// Delete a hidden `v8::Private` internal slot `key` on `global`.
@@ -72,7 +72,7 @@ pub fn global_priv_delete(
     global: v8::Local<'_, v8::Object>,
     key: &[u8],
 ) {
-    webidl::v8_util::priv_delete(scope, global, key);
+    webidl::core::v8_util::priv_delete(scope, global, key);
 }
 
 fn collect_external_references() -> Vec<v8::ExternalReference> {
@@ -95,15 +95,15 @@ pub fn init_runtime() {
         diting_runtime::register_runtime_hooks(diting_runtime::RuntimeHooks {
             install_native_faces: Some(native::install),
             evaluate_codegen_from_strings: Some(
-                webidl::trusted_types_d2::evaluate_codegen_from_strings,
+                webidl::security::trusted_types::evaluate_codegen_from_strings,
             ),
-            evaluate_wasm_codegen: Some(webidl::trusted_types_d2::evaluate_wasm_codegen),
+            evaluate_wasm_codegen: Some(webidl::security::trusted_types::evaluate_wasm_codegen),
             try_worker_dynamic_import: Some(
-                webidl::worker_module_v8_d1m::try_worker_dynamic_import,
+                webidl::worker::worker_module_v8::try_worker_dynamic_import,
             ),
-            check_worker_csp: Some(webidl::worker_csp_d1m::check_worker_csp_rust),
+            check_worker_csp: Some(webidl::worker::worker_csp::check_worker_csp_rust),
             try_init_worker_import_meta: Some(
-                webidl::worker_module_v8_d1m::try_init_worker_import_meta,
+                webidl::worker::worker_module_v8::try_init_worker_import_meta,
             ),
         });
     });

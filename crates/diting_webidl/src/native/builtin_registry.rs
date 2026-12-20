@@ -169,7 +169,7 @@ fn quota_parse_opt_double(
         return Some(None);
     }
     if v.is_symbol() {
-        crate::webidl::convert::throw_type_error(
+        crate::webidl::core::convert::throw_type_error(
             scope,
             "Failed to construct 'QuotaExceededError': Cannot convert a Symbol value to a number",
         );
@@ -177,7 +177,7 @@ fn quota_parse_opt_double(
     }
     let n = v.number_value(scope)?;
     if !n.is_finite() {
-        crate::webidl::convert::throw_type_error(
+        crate::webidl::core::convert::throw_type_error(
             scope,
             &format!(
                 "Failed to construct 'QuotaExceededError': The provided double value for '{key}' is non-finite."
@@ -208,7 +208,7 @@ fn quota_exceeded_ctor<'s, 'i>(
     let msg_str = if msg_arg.is_undefined() {
         String::new()
     } else if msg_arg.is_symbol() {
-        crate::webidl::convert::throw_type_error(
+        crate::webidl::core::convert::throw_type_error(
             scope,
             "Failed to construct 'QuotaExceededError': Cannot convert a Symbol value to a string",
         );
@@ -224,7 +224,7 @@ fn quota_exceeded_ctor<'s, 'i>(
     let opts_arg = args.get(1);
     if !opts_arg.is_null_or_undefined() {
         let Ok(opts) = Local::<v8::Object>::try_from(opts_arg) else {
-            crate::webidl::convert::throw_type_error(
+            crate::webidl::core::convert::throw_type_error(
                 scope,
                 "Failed to construct 'QuotaExceededError': The provided value is not of type 'QuotaExceededErrorOptions'.",
             );

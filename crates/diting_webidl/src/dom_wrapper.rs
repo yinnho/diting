@@ -15,7 +15,7 @@ pub(crate) use table::*;
 
 use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local};
 
-use crate::webidl::dispatch::unwrap_platform_proxy;
+use crate::webidl::core::dispatch::unwrap_platform_proxy;
 
 type RawCb = unsafe extern "C" fn(*const FunctionCallbackInfo);
 

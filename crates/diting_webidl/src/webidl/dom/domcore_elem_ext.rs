@@ -1,0 +1,848 @@
+//! Phase D2b: Native `Element` interaction (`click`, `focus`, `blur`), Popover API,
+//! `attachInternals`, and `dataset` `v8::Proxy`.
+
+use crate::webidl::core::v8_helpers::rv_opt;
+use v8::Local;
+
+use super::domcore_elem_box::install_element_box_and_mutators;
+use super::domcore_elem_query::install_element_aria_and_shadow;
+use super::domcore_node::nid_i32;
+use crate::webidl::core::v8_util::{
+    as_arr, as_map, as_obj, idx_bool, idx_obj, idx_u32, priv_get_val_obj, priv_set, prop_bool,
+    prop_fn, prop_obj, prop_str_lossy, prop_u32, webidl_cb,
+};
+use crate::webidl::crypto::crypto_keys::{set_bool, set_str};
+use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
+use crate::webidl::finalize::finalize_window::{
+    alloc_patch_slot, make_native_fn, read_patch_slot, RawCb,
+};
+use crate::webidl::html::htmlelem_core::def_own_hidden;
+use crate::webidl::svg::svg_lists::reflect_get;
+use crate::webidl::svg::svg_values::{set_num, svg_dacc, svg_dmth, svg_throw_dom};
+
+const PRIV_DATASET_ELEM: &[u8] = b"diting#dataset_elem";
+
+crate::webidl::core::v8_util::ext_refs!(=>
+    cb_el_click, cb_el_focus, cb_el_blur, cb_popover_get, cb_popover_set, cb_show_popover,
+    cb_hide_popover, cb_toggle_popover, cb_popover_timer, cb_attach_internals, cb_dataset_get,
+    cb_ds_px_get, cb_ds_px_set, cb_ds_px_has, cb_ds_px_del, cb_ds_px_keys, cb_ds_px_gopd,
+);
+
+// ---------- click / focus / blur --------------------------------------------
+
+webidl_cb!(fn cb_el_click(scope, args) {
+    let this = args.this();
+    let global = scope.get_current_context().global(scope);
+    if call_global(scope, global, "_isFormControlDisabled", &[this.into()])
+        .is_some_and(|v| v.boolean_value(scope))
+    {
+        return;
+    }
+    let is_input = get_prop(scope, this, "tagName")
+        .and_then(|v| v.to_string(scope))
+        .is_some_and(|s| s.to_rust_string_lossy(scope) == "INPUT");
+    if is_input {
+        let tk = v8_str(scope, "type");
+        let is_file = call_method(scope, this, "getAttribute", &[tk.into()])
+            .filter(|v| v.boolean_value(scope))
+            .and_then(|v| v.to_string(scope))
+            .is_some_and(|s| s.to_rust_string_lossy(scope).eq_ignore_ascii_case("file"));
+        if is_file {
+            let gen = prop_obj(scope, global, "__ditingFileChooser")
+                .and_then(|o| get_prop(scope, o, "gen"))
+                .and_then(|v| v.number_value(scope))
+                .filter(|n| !n.is_nan())
+                .map(|n| n + 1.0)
+                .unwrap_or(1.0);
+            let now = prop_obj(scope, global, "Date")
+                .and_then(|d| call_method(scope, d, "now", &[]))
+                .and_then(|v| v.number_value(scope))
+                .unwrap_or(0.0);
+            let rec = v8::Object::new(scope);
+            set_prop(scope, rec, "el", this.into());
+            set_num(scope, rec, "at", now);
+            set_num(scope, rec, "gen", gen);
+            set_prop(scope, global, "__ditingFileChooser", rec.into());
+        }
+    }
+    if prop_bool(scope, this, "_ditingClickInProgress") {
+        return;
+    }
+    let bt = v8::Boolean::new(scope, true);
+    def_own_hidden(scope, this, "_ditingClickInProgress", bt.into());
+    {
+        v8::tc_scope!(let tc, scope);
+        let flip = call_global(tc, global, "_preClickFlip", &[this.into()])
+            .unwrap_or_else(|| v8::null(tc).into());
+        if let Some(me_ctor) = prop_fn(tc, global, "MouseEvent") {
+            let init = v8::Object::new(tc);
+            set_bool(tc, init, "bubbles", true);
+            set_bool(tc, init, "cancelable", true);
+            let ct = v8_str(tc, "click");
+            if let Some(ev) = me_ctor.new_instance(tc, &[ct.into(), init.into()]) {
+                if let Some(dispatched) = call_method(tc, this, "dispatchEvent", &[ev.into()]) {
+                    if !dispatched.boolean_value(tc) {
+                        let _ = call_global(tc, global, "_cancelPreClickFlip", &[flip]);
+                    } else {
+                        let _ = call_global(tc, global, "_commitPreClickFlip", &[flip]);
+                        let reverted = as_obj(flip)
+                            .filter(|_| flip.boolean_value(tc))
+                            .and_then(|fo| {
+                                let el_o = prop_obj(tc, fo, "el")?;
+                                let cur_c = get_prop(tc, el_o, "checked")?;
+                                let old_c = get_prop(tc, fo, "oldChecked")?;
+                                Some(!cur_c.strict_equals(old_c))
+                            })
+                            .unwrap_or(false);
+                        if !reverted {
+                            let _ = call_global(tc, global, "_postClickActivation", &[this.into()]);
+                        }
+                    }
+                }
+            }
+        }
+        set_bool(tc, this, "_ditingClickInProgress", false);
+        if tc.has_caught() {
+            tc.rethrow();
+        }
+    }
+});
+
+webidl_cb!(fn cb_el_focus(scope, args) {
+    let this = args.this();
+    let global = scope.get_current_context().global(scope);
+    if call_global(scope, global, "_isFormControlDisabled", &[this.into()])
+        .is_some_and(|v| v.boolean_value(scope))
+    {
+        return;
+    }
+    // HTML §4.10.4: focusing a non-focusable <label> forwards focus to its labeled control.
+    if prop_str_lossy(scope, this, "localName").as_deref() == Some("label") {
+        let tk = v8_str(scope, "tabindex");
+        let has_valid_tabindex = call_method(scope, this, "getAttribute", &[tk.into()])
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .is_some_and(|s| {
+                let t = s.trim_start_matches([' ', '\t', '\n', '\x0c', '\r']);
+                let rest = t
+                    .strip_prefix('-')
+                    .or_else(|| t.strip_prefix('+'))
+                    .unwrap_or(t);
+                rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+            });
+        let is_hidden = prop_obj(scope, this, "style")
+            .and_then(|st| get_prop(scope, st, "display"))
+            .map(|v| v.to_rust_string_lossy(scope))
+            .is_some_and(|d| d.eq_ignore_ascii_case("none"));
+        if !has_valid_tabindex || is_hidden {
+            if let Some(ctrl) = prop_obj(scope, this, "control") {
+                let _ = call_method(scope, ctrl, "focus", &[args.get(0)]);
+            }
+            return;
+        }
+    }
+    let opt_arg = args.get(0);
+    let explicit_fv = if opt_arg.is_object() && !opt_arg.is_null() {
+        as_obj(opt_arg)
+            .and_then(|o| get_prop(scope, o, "focusVisible"))
+            .filter(|v| !v.is_undefined())
+            .map(|v| v.boolean_value(scope))
+    } else {
+        None
+    };
+    let prev_state: (i32, bool, bool) =
+        crate::dom_direct::with_dom_tree_ref(scope, |d| d.focus_state()).unwrap_or((-1, false, true));
+
+    if get_prop(scope, global, "__diting_focused").is_some_and(|v| v.strict_equals(this.into())) {
+        if let (Some(fv), Some(nid)) = (explicit_fv, crate::dom_wrapper::dom_node_nid(scope, this)) {
+            let wk = if !fv { -2 } else { -1 };
+            crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                d.set_focus_visible(nid, true, fv, wk)
+            });
+        }
+        return;
+    }
+    let prev_focused =
+        get_prop(scope, global, "__diting_focused").filter(|v| v.boolean_value(scope));
+    if let Some(prev) = prev_focused {
+        let _ = call_global(scope, global, "_fireBlurFamily", &[prev, this.into()]);
+    }
+    set_prop(scope, global, "__diting_focused", this.into());
+    set_prop(scope, global, "__diting_click_target", this.into());
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, this) {
+        crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| d.set_focused(nid, true));
+        // Set `:focus-visible` state BEFORE synchronously dispatching `focus` and
+        // `focusin` so event listeners reading `getComputedStyle(el)` or
+        // `el.matches(":focus-visible")` observe the updated state immediately.
+        let visible = match explicit_fv {
+            Some(v) => v,
+            None => {
+                if prev_state.0 == nid {
+                    prev_state.1 || crate::webidl::cssom::adopted_sheets::is_text_entry_element(scope, this)
+                } else {
+                    crate::webidl::cssom::adopted_sheets::is_text_entry_element(scope, this) || prev_state.2
+                }
+            }
+        };
+        let wk = if explicit_fv == Some(false) { -2 } else { -1 };
+        crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+            d.set_focus_visible(nid, true, visible, wk)
+        });
+    }
+
+    if call_global(scope, global, "_ns_isTextEntry", &[this.into()])
+        .is_some_and(|v| v.boolean_value(scope))
+        && super::dom_wrap_sel::sel_start_get(scope, this).is_none()
+    {
+        let vlen = get_prop(scope, this, "value")
+            .filter(|v| !v.is_null_or_undefined())
+            .and_then(|v| v.to_string(scope))
+            .map(|s| s.length() as u32)
+            .unwrap_or(0);
+        super::dom_wrap_sel::sel_start_set(scope, this, vlen);
+        super::dom_wrap_sel::sel_end_set(scope, this, vlen);
+        let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
+    }
+    if let Some(fe_ctor) = prop_fn(scope, global, "FocusEvent") {
+        let rel = prev_focused.unwrap_or_else(|| v8::null(scope).into());
+        let init1 = v8::Object::new(scope);
+        set_bool(scope, init1, "bubbles", false);
+        set_bool(scope, init1, "composed", true);
+        set_prop(scope, init1, "relatedTarget", rel);
+        let ft = v8_str(scope, "focus");
+        if let Some(ev1) = fe_ctor.new_instance(scope, &[ft.into(), init1.into()]) {
+            let _ = call_method(scope, this, "dispatchEvent", &[ev1.into()]);
+        }
+        let init = v8::Object::new(scope);
+        set_bool(scope, init, "bubbles", true);
+        set_bool(scope, init, "composed", true);
+        set_prop(scope, init, "relatedTarget", rel);
+        let fit = v8_str(scope, "focusin");
+        if let Some(ev2) = fe_ctor.new_instance(scope, &[fit.into(), init.into()]) {
+            let _ = call_method(scope, this, "dispatchEvent", &[ev2.into()]);
+        }
+    }
+    let prevent = as_obj(args.get(0))
+        .and_then(|o| get_prop(scope, o, "preventScroll"))
+        .is_some_and(|v| v.boolean_value(scope));
+    if !prevent {
+        v8::tc_scope!(let tc, scope);
+        let opts = v8::Object::new(tc);
+        set_str(tc, opts, "block", "nearest");
+        set_str(tc, opts, "inline", "nearest");
+        let _ = call_method(tc, this, "scrollIntoView", &[opts.into()]);
+    }
+});
+
+webidl_cb!(fn cb_el_blur(scope, args) {
+    let this = args.this();
+    let global = scope.get_current_context().global(scope);
+    if get_prop(scope, global, "__diting_focused").is_some_and(|v| v.strict_equals(this.into())) {
+        let _ = call_global(scope, global, "_fireBlurFamily", &[this.into()]);
+    }
+});
+
+// ---------- Popover API -----------------------------------------------------
+
+fn popover_attr_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    _global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Value>> {
+    let pk = v8_str(scope, "popover");
+    let v = call_method(scope, el, "getAttribute", &[pk.into()])?;
+    if !v.is_null() {
+        return Some(v);
+    }
+    if let Some(nid_i) = nid_i32(scope, el) {
+        let names = crate::dom_direct::with_dom_tree_ref(scope, |h| h.attribute_names(nid_i))
+            .unwrap_or_default();
+        for name in names {
+            if name.eq_ignore_ascii_case("popover") {
+                let nv = v8_str(scope, &name);
+                let hit = call_method(scope, el, "getAttribute", &[nv.into()])?;
+                return if hit.is_null() { None } else { Some(hit) };
+            }
+        }
+    }
+    None
+}
+
+fn popover_remove_attr(
+    scope: &mut v8::PinScope<'_, '_>,
+    _global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) {
+    let pk = v8_str(scope, "popover");
+    if call_method(scope, el, "getAttribute", &[pk.into()]).is_some_and(|v| !v.is_null()) {
+        let _ = call_method(scope, el, "removeAttribute", &[pk.into()]);
+        return;
+    }
+    if let Some(nid_i) = nid_i32(scope, el) {
+        let names = crate::dom_direct::with_dom_tree_ref(scope, |h| h.attribute_names(nid_i))
+            .unwrap_or_default();
+        for name in names {
+            if name.eq_ignore_ascii_case("popover") {
+                let nv = v8_str(scope, &name);
+                let _ = call_method(scope, el, "removeAttribute", &[nv.into()]);
+                return;
+            }
+        }
+    }
+}
+
+fn check_popover_validity(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    expected_showing: bool,
+) -> Option<bool> {
+    if get_prop(scope, el, "popover").is_none_or(|v| v.is_null()) {
+        svg_throw_dom(
+            scope,
+            "Not supported on elements that don't have a valid value for the popover attribute",
+            "NotSupportedError",
+        );
+        return None;
+    }
+    let showing = get_prop(scope, el, "_popoverState")
+        .and_then(|v| v.to_string(scope))
+        .is_some_and(|s| s.to_rust_string_lossy(scope) == "showing");
+    if (expected_showing && !showing) || (!expected_showing && showing) {
+        return Some(false);
+    }
+    if !prop_bool(scope, el, "isConnected") {
+        svg_throw_dom(
+            scope,
+            "Invalid on popover elements which aren't connected",
+            "InvalidStateError",
+        );
+        return None;
+    }
+    Some(true)
+}
+
+fn make_pop_toggle_ev<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    ev_type: &str,
+    old_s: &str,
+    new_s: &str,
+    cancelable: bool,
+) -> Option<Local<'s, v8::Object>> {
+    let te = prop_fn(scope, global, "ToggleEvent")?;
+    let init = v8::Object::new(scope);
+    set_str(scope, init, "oldState", old_s);
+    set_str(scope, init, "newState", new_s);
+    if cancelable {
+        set_bool(scope, init, "cancelable", true);
+    }
+    let tv = v8_str(scope, ev_type);
+    te.new_instance(scope, &[tv.into(), init.into()])
+}
+
+fn bump_popover_toggle_gen(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> u32 {
+    let cur = prop_u32(scope, el, "_popoverToggleGen").unwrap_or(0);
+    let next = cur.wrapping_add(1).max(1);
+    let nv = v8::Integer::new_from_unsigned(scope, next);
+    def_own_hidden(scope, el, "_popoverToggleGen", nv.into());
+    next
+}
+
+fn schedule_popover_toggle(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    opening: bool,
+) {
+    let gen_id = bump_popover_toggle_gen(scope, el);
+    let arr = v8::Array::new(scope, 3);
+    arr.set_index(scope, 0, el.into());
+    let bv = v8::Boolean::new(scope, opening);
+    arr.set_index(scope, 1, bv.into());
+    let gv = v8::Integer::new_from_unsigned(scope, gen_id);
+    arr.set_index(scope, 2, gv.into());
+    if let Some(cb) = v8::Function::builder_raw(cb_popover_timer)
+        .data(arr.into())
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope)
+    {
+        let z = v8::Integer::new(scope, 0);
+        let _ = call_global(scope, global, "setTimeout", &[cb.into(), z.into()]);
+    }
+}
+
+webidl_cb!(fn cb_popover_timer(scope, args) -> Option<()> {
+    let arr = as_arr(args.data())?;
+    let el = idx_obj(scope, arr, 0)?;
+    let expected_gen = idx_u32(scope, arr, 2).unwrap_or(0);
+    let cur_gen = prop_u32(scope, el, "_popoverToggleGen").unwrap_or(0);
+    if expected_gen != 0 && cur_gen != expected_gen {
+        return None;
+    }
+    let opening = idx_bool(scope, arr, 1);
+    let global = scope.get_current_context().global(scope);
+    v8::tc_scope!(let tc, scope);
+    let (o, n) = if opening {
+        ("closed", "open")
+    } else {
+        ("open", "closed")
+    };
+    if let Some(ev) = make_pop_toggle_ev(tc, global, "toggle", o, n, false) {
+        let _ = call_method(tc, el, "dispatchEvent", &[ev.into()]);
+    }
+});
+
+fn sync_popover_open(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    open: bool,
+) {
+    if let Some(nid_i) = nid_i32(scope, el) {
+        crate::dom_direct::mutate_dom_and_invalidate(scope, |d| d.set_popover_open(nid_i, open));
+    }
+    crate::webidl::core::bootstrap::bump_mutation_epoch(scope, global);
+}
+
+pub(crate) fn popover_type_maybe_changed(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    prev_type: Local<'_, v8::Value>,
+) {
+    let new_type = get_prop(scope, el, "popover").unwrap_or_else(|| v8::null(scope).into());
+    let showing = get_prop(scope, el, "_popoverState")
+        .and_then(|v| v.to_string(scope))
+        .is_some_and(|s| s.to_rust_string_lossy(scope) == "showing");
+    if showing && !prev_type.strict_equals(new_type) {
+        if let Some(bev) =
+            make_pop_toggle_ev(scope, global, "beforetoggle", "open", "closed", false)
+        {
+            let _ = call_method(scope, el, "dispatchEvent", &[bev.into()]);
+        }
+        let hs = v8_str(scope, "hidden");
+        def_own_hidden(scope, el, "_popoverState", hs.into());
+        sync_popover_open(scope, global, el, false);
+        schedule_popover_toggle(scope, global, el, false);
+    } else if !showing && new_type.is_null() && !prev_type.is_null() {
+        // Removing the `popover` attribute clears the element's PopoverData,
+        // cancelling any stale queued popover toggle task.
+        let _ = bump_popover_toggle_gen(scope, el);
+    }
+}
+
+webidl_cb!(fn cb_popover_get(scope, global, args, mut rv) {
+    let Some(raw) = popover_attr_value(scope, global, args.this()) else {
+        rv.set_null();
+        return;
+    };
+    let s = raw
+        .to_string(scope)
+        .map(|x| x.to_rust_string_lossy(scope).to_ascii_lowercase())
+        .unwrap_or_default();
+    let out = match s.as_str() {
+        "auto" | "hint" | "manual" => s.as_str(),
+        "" => "auto",
+        _ => "manual",
+    };
+    rv.set(v8_str(scope, out).into());
+});
+
+webidl_cb!(fn cb_popover_set(scope, args) -> Option<()> {
+    let this = args.this();
+    let v = args.get(0);
+    let global = scope.get_current_context().global(scope);
+    if v.is_null_or_undefined() {
+        popover_remove_attr(scope, global, this);
+        return None;
+    }
+    let vs = v.to_string(scope)?;
+    let pk = v8_str(scope, "popover");
+    let _ = call_method(scope, this, "setAttribute", &[pk.into(), vs.into()]);
+});
+
+webidl_cb!(fn cb_show_popover(scope, args) {
+    let this = args.this();
+    if check_popover_validity(scope, this, false) != Some(true) {
+        return;
+    }
+    let global = scope.get_current_context().global(scope);
+    if let Some(bev) = make_pop_toggle_ev(scope, global, "beforetoggle", "closed", "open", true) {
+        if !call_method(scope, this, "dispatchEvent", &[bev.into()])
+            .is_some_and(|v| v.boolean_value(scope))
+        {
+            return;
+        }
+    }
+    if check_popover_validity(scope, this, false) != Some(true) {
+        return;
+    }
+    let sh = v8_str(scope, "showing");
+    def_own_hidden(scope, this, "_popoverState", sh.into());
+    sync_popover_open(scope, global, this, true);
+    schedule_popover_toggle(scope, global, this, true);
+});
+
+webidl_cb!(fn cb_hide_popover(scope, args) {
+    let this = args.this();
+    if check_popover_validity(scope, this, true) != Some(true) {
+        return;
+    }
+    let global = scope.get_current_context().global(scope);
+    if let Some(bev) = make_pop_toggle_ev(scope, global, "beforetoggle", "open", "closed", false) {
+        let _ = call_method(scope, this, "dispatchEvent", &[bev.into()]);
+    }
+    let hd = v8_str(scope, "hidden");
+    def_own_hidden(scope, this, "_popoverState", hd.into());
+    sync_popover_open(scope, global, this, false);
+    schedule_popover_toggle(scope, global, this, false);
+});
+
+webidl_cb!(fn cb_toggle_popover(scope, args, mut rv) {
+    let this = args.this();
+    let mut force = args.get(0);
+    if let Some(oo) = as_obj(force) {
+        force = get_prop(scope, oo, "force").unwrap_or_else(|| v8::undefined(scope).into());
+    }
+    let showing = get_prop(scope, this, "_popoverState")
+        .and_then(|v| v.to_string(scope))
+        .is_some_and(|s| s.to_rust_string_lossy(scope) == "showing");
+    if showing && (force.is_null_or_undefined() || force.is_false()) {
+        if call_method(scope, this, "hidePopover", &[]).is_none() {
+            return;
+        }
+    } else if (force.is_null_or_undefined() || force.is_true())
+        && call_method(scope, this, "showPopover", &[]).is_none()
+    {
+        return;
+    }
+    let now_showing = get_prop(scope, this, "_popoverState")
+        .and_then(|v| v.to_string(scope))
+        .is_some_and(|s| s.to_rust_string_lossy(scope) == "showing");
+    rv.set_bool(now_showing);
+});
+
+// ---------- attachInternals & dataset Proxy ---------------------------------
+
+webidl_cb!(fn cb_attach_internals(scope, args, mut rv) {
+    let this = args.this();
+    let global = scope.get_current_context().global(scope);
+    let reg = prop_obj(scope, global, "customElements")
+        .and_then(|ce| get_prop(scope, ce, "_registry"))
+        .and_then(as_map);
+    let ln = get_prop(scope, this, "localName").unwrap_or_else(|| v8_str(scope, "").into());
+    let has_def = reg
+        .and_then(|r| r.get(scope, ln))
+        .is_some_and(|v| !v.is_null_or_undefined() && v.boolean_value(scope));
+    if !has_def {
+        svg_throw_dom(
+            scope,
+            "Failed to execute 'attachInternals' on 'HTMLElement': Unable to attach ElementInternals to non-custom elements.",
+            "NotSupportedError",
+        );
+        return;
+    }
+    let isk = v8_str(scope, "is");
+    if call_method(scope, this, "getAttribute", &[isk.into()])
+        .is_some_and(|v| v.boolean_value(scope))
+    {
+        svg_throw_dom(
+            scope,
+            "Failed to execute 'attachInternals' on 'HTMLElement': Unable to attach ElementInternals to a customized built-in element.",
+            "NotSupportedError",
+        );
+        return;
+    }
+    if prop_bool(scope, this, "_internalsAttached") {
+        svg_throw_dom(
+            scope,
+            "Failed to execute 'attachInternals' on 'HTMLElement': ElementInternals for the specified element was already attached.",
+            "NotSupportedError",
+        );
+        return;
+    }
+    let bt = v8::Boolean::new(scope, true);
+    def_own_hidden(scope, this, "_internalsAttached", bt.into());
+    if let Some(ei_ctor) = prop_fn(scope, global, "ElementInternals") {
+        rv_opt(&mut rv, ei_ctor.new_instance(scope, &[this.into()]));
+    }
+});
+
+fn camel_to_data_attr(k: &str) -> String {
+    let mut out = String::with_capacity(5 + k.len() + 4);
+    out.push_str("data-");
+    for c in k.chars() {
+        if c.is_ascii_uppercase() {
+            out.push('-');
+            out.push(c.to_ascii_lowercase());
+        } else {
+            for lc in c.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+    out
+}
+
+fn data_attr_to_camel(attr: &str) -> String {
+    let rest = &attr[5..];
+    let mut out = String::with_capacity(rest.len());
+    let mut it = rest.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '-' {
+            if let Some(&nx) = it.peek() {
+                if nx.is_ascii_lowercase() {
+                    out.push(nx.to_ascii_uppercase());
+                    it.next();
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn has_hyphen_ascii_lower(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    (0..bytes.len().saturating_sub(1))
+        .any(|i| bytes[i] == b'-' && bytes[i + 1].is_ascii_lowercase())
+}
+
+fn ds_elem<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    target: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Object>> {
+    priv_get_val_obj(scope, target, PRIV_DATASET_ELEM)
+}
+
+webidl_cb!(fn cb_ds_px_get(scope, args, mut rv) {
+    let target = args.get(0);
+    let k = args.get(1);
+    let receiver = args.get(2);
+    if k.is_string() {
+        if let (Some(el), Some(ks)) = (ds_elem(scope, target), k.to_string(scope)) {
+            let key_str = ks.to_rust_string_lossy(scope);
+            if !has_hyphen_ascii_lower(&key_str) {
+                let an = camel_to_data_attr(&key_str);
+                let attr = v8_str(scope, &an);
+                if let Some(v) =
+                    call_method(scope, el, "getAttribute", &[attr.into()]).filter(|x| !x.is_null())
+                {
+                    rv.set(v);
+                    return;
+                }
+            }
+        }
+    }
+    let global = scope.get_current_context().global(scope);
+    if let Some(to) = as_obj(target) {
+        rv_opt(&mut rv, reflect_get(scope, global, to, k, receiver));
+    }
+});
+
+webidl_cb!(fn cb_ds_px_set(scope, args, mut rv) {
+    let target = args.get(0);
+    let k = args.get(1);
+    let v = args.get(2);
+    if !k.is_string() {
+        let global = scope.get_current_context().global(scope);
+        if let Some(refl) = prop_obj(scope, global, "Reflect") {
+            rv_opt(&mut rv, call_method(scope, refl, "set", &[target, k, v, args.get(3)]));
+        }
+        return;
+    }
+    if let (Some(el), Some(ks), Some(vs)) = (
+        ds_elem(scope, target),
+        k.to_string(scope),
+        v.to_string(scope),
+    ) {
+        let key_str = ks.to_rust_string_lossy(scope);
+        let bytes = key_str.as_bytes();
+        for i in 0..bytes.len().saturating_sub(1) {
+            if bytes[i] == b'-' && bytes[i + 1].is_ascii_lowercase() {
+                svg_throw_dom(
+                    scope,
+                    "Failed to set a named property on 'DOMStringMap': property name cannot contain a hyphen followed by a lowercase ASCII letter.",
+                    "SyntaxError",
+                );
+                return;
+            }
+        }
+        let an = camel_to_data_attr(&key_str);
+        if an.bytes().any(|b| {
+            b <= 0x20 || matches!(b, b'"' | b'\'' | b'>' | b'/' | b'=' | b'<' | b'&' | 0x7f)
+        }) {
+            svg_throw_dom(
+                scope,
+                "Failed to set a named property on 'DOMStringMap': not a valid XML Name.",
+                "InvalidCharacterError",
+            );
+            return;
+        }
+        let attr = v8_str(scope, &an);
+        if call_method(scope, el, "setAttribute", &[attr.into(), vs.into()]).is_none() {
+            return;
+        }
+        rv.set_bool(true);
+    }
+});
+
+webidl_cb!(fn cb_ds_px_has(scope, args, mut rv) {
+    let target = args.get(0);
+    let k = args.get(1);
+    if k.is_string() {
+        if let (Some(el), Some(ks)) = (ds_elem(scope, target), k.to_string(scope)) {
+            let key_str = ks.to_rust_string_lossy(scope);
+            if !has_hyphen_ascii_lower(&key_str) {
+                let an = camel_to_data_attr(&key_str);
+                let attr = v8_str(scope, &an);
+                if call_method(scope, el, "getAttribute", &[attr.into()])
+                    .is_some_and(|x| !x.is_null())
+                {
+                    rv.set_bool(true);
+                    return;
+                }
+            }
+        }
+    }
+    let global = scope.get_current_context().global(scope);
+    let ok = prop_obj(scope, global, "Reflect")
+        .and_then(|r| call_method(scope, r, "has", &[target, k]))
+        .is_some_and(|x| x.boolean_value(scope));
+    rv.set_bool(ok);
+});
+
+webidl_cb!(fn cb_ds_px_del(scope, args, mut rv) {
+    let target = args.get(0);
+    let k = args.get(1);
+    if !k.is_string() {
+        let global = scope.get_current_context().global(scope);
+        if let Some(refl) = prop_obj(scope, global, "Reflect") {
+            rv_opt(&mut rv, call_method(scope, refl, "deleteProperty", &[target, k]));
+        }
+        return;
+    }
+    if let (Some(el), Some(ks)) = (ds_elem(scope, target), k.to_string(scope)) {
+        let key_str = ks.to_rust_string_lossy(scope);
+        if has_hyphen_ascii_lower(&key_str) {
+            rv.set_bool(true);
+            return;
+        }
+        let an = camel_to_data_attr(&key_str);
+        let attr = v8_str(scope, &an);
+        if call_method(scope, el, "removeAttribute", &[attr.into()]).is_none() {
+            return;
+        }
+        rv.set_bool(true);
+    }
+});
+
+webidl_cb!(fn cb_ds_px_keys(scope, args, mut rv) {
+    let out = v8::Array::new(scope, 0);
+    if let Some(el) = ds_elem(scope, args.get(0)) {
+        if let Some(nid_i) = nid_i32(scope, el) {
+            let names = crate::dom_direct::with_dom_tree_ref(scope, |h| h.attribute_names(nid_i)).unwrap_or_default();
+            let mut oi = 0u32;
+            for s in names {
+                if s.starts_with("data-") {
+                    let cv = v8_str(scope, &data_attr_to_camel(&s));
+                    out.set_index(scope, oi, cv.into());
+                    oi += 1;
+                }
+            }
+        }
+    }
+    rv.set(out.into());
+});
+
+webidl_cb!(fn cb_ds_px_gopd(scope, args, mut rv) {
+    let target = args.get(0);
+    let k = args.get(1);
+    if k.is_string() {
+        if let (Some(el), Some(ks)) = (ds_elem(scope, target), k.to_string(scope)) {
+            let key_str = ks.to_rust_string_lossy(scope);
+            if !has_hyphen_ascii_lower(&key_str) {
+                let an = camel_to_data_attr(&key_str);
+                let attr = v8_str(scope, &an);
+                if let Some(v) =
+                    call_method(scope, el, "getAttribute", &[attr.into()]).filter(|x| !x.is_null())
+                {
+                    let d = v8::Object::new(scope);
+                    set_prop(scope, d, "value", v);
+                    set_bool(scope, d, "writable", true);
+                    set_bool(scope, d, "enumerable", true);
+                    set_bool(scope, d, "configurable", true);
+                    rv.set(d.into());
+                    return;
+                }
+            }
+        }
+    }
+    let global = scope.get_current_context().global(scope);
+    if let Some(refl) = prop_obj(scope, global, "Reflect") {
+        rv_opt(&mut rv, call_method(scope, refl, "getOwnPropertyDescriptor", &[target, k]));
+    }
+});
+
+// data slot: `shared_handler_obj`
+webidl_cb!(fn cb_dataset_get(scope, args, mut rv) -> Option<()> {
+    let this = args.this();
+    if let Some(ds) = get_prop(scope, this, "_dataset").filter(|v| v.boolean_value(scope)) {
+        rv.set(ds);
+        return None;
+    }
+    let handler = read_patch_slot(scope, args.data()).and_then(as_obj)?;
+    let global = scope.get_current_context().global(scope);
+    let dsm_ctor = prop_fn(scope, global, "DOMStringMap")?;
+    let key =
+        get_prop(scope, global, "_domStringMapKey").unwrap_or_else(|| v8::undefined(scope).into());
+    let target = dsm_ctor.new_instance(scope, &[key])?;
+    priv_set(scope, target, PRIV_DATASET_ELEM, this.into());
+    if let Some(px) = crate::webidl::core::dispatch::new_platform_proxy(scope, target, handler) {
+        def_own_hidden(scope, this, "_dataset", px.into());
+        rv.set(px.into());
+    }
+});
+
+pub(crate) fn install_element_ext(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    ep: Local<'_, v8::Object>,
+) {
+    svg_dmth(scope, ep, "click", 0, cb_el_click, None);
+    svg_dmth(scope, ep, "focus", 0, cb_el_focus, None);
+    svg_dmth(scope, ep, "blur", 0, cb_el_blur, None);
+    svg_dacc(
+        scope,
+        ep,
+        "popover",
+        cb_popover_get,
+        Some(cb_popover_set),
+        None,
+    );
+    svg_dmth(scope, ep, "showPopover", 0, cb_show_popover, None);
+    svg_dmth(scope, ep, "hidePopover", 0, cb_hide_popover, None);
+    svg_dmth(scope, ep, "togglePopover", 0, cb_toggle_popover, None);
+    svg_dmth(scope, ep, "attachInternals", 0, cb_attach_internals, None);
+
+    // dataset Proxy infrastructure
+    let h = v8::Object::new(scope);
+    for (tn, arity, cb) in [
+        ("get", 3, cb_ds_px_get as RawCb),
+        ("set", 4, cb_ds_px_set as RawCb),
+        ("has", 2, cb_ds_px_has as RawCb),
+        ("deleteProperty", 2, cb_ds_px_del as RawCb),
+        ("ownKeys", 1, cb_ds_px_keys as RawCb),
+        ("getOwnPropertyDescriptor", 2, cb_ds_px_gopd as RawCb),
+    ] {
+        if let Some(f) = make_native_fn(scope, cb, tn, arity, None) {
+            set_prop(scope, h, tn, f.into());
+        }
+    }
+    let h_slot = alloc_patch_slot(scope, global, h.into());
+    svg_dacc(scope, ep, "dataset", cb_dataset_get, None, Some(h_slot));
+
+    install_element_box_and_mutators(scope, global, ep);
+    install_element_aria_and_shadow(scope, global, ep);
+}

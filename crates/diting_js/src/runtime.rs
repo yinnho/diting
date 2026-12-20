@@ -703,7 +703,7 @@ impl JsRuntime {
             }
             let poll_t0 = std::time::Instant::now();
             let _ = self.runtime.with_scope(|scope| {
-                diting_webidl::webidl::worker_threaded_d1r::poll_realm_worker_bridges(scope)
+                diting_webidl::webidl::worker_runtime::poll_realm_worker_bridges(scope)
             });
             let poll_result = self.runtime.poll_event_loop(cx);
             self.v8_active_ns
@@ -730,7 +730,7 @@ impl JsRuntime {
                 Ok(_) if stop.as_mut().is_some_and(|f| f(self)) => std::task::Poll::Ready(Ok(true)),
                 Ok(activity) if activity.idle() => {
                     let late_bridged = self.runtime.with_scope(|scope| {
-                        diting_webidl::webidl::worker_threaded_d1r::poll_realm_worker_bridges(scope)
+                        diting_webidl::webidl::worker_runtime::poll_realm_worker_bridges(scope)
                     });
                     if late_bridged > 0 {
                         cx.waker().wake_by_ref();
@@ -763,9 +763,8 @@ impl JsRuntime {
 
     #[cfg(test)]
     pub(crate) fn cs_cache_has_elem_nid(&mut self, nid: u32) -> bool {
-        self.runtime.with_scope(|scope| {
-            diting_webidl::webidl::computed_style_d1q::cs_cache_has_elem_nid(scope, nid)
-        })
+        self.runtime
+            .with_scope(|scope| diting_webidl::webidl::cs_cache_has_elem_nid(scope, nid))
     }
 
     /// Attach the native V8 Inspector to this realm's isolate and return the

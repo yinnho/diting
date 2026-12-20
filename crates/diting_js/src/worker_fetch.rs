@@ -30,8 +30,8 @@ impl Drop for SyncImportThreadGuard {
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use diting_net::ResourceType;
-use diting_webidl::webidl::script_prep_d1l::decode_data_text_url_rust;
-use diting_webidl::webidl::worker_threaded_d1r::SyncImportFetcher;
+use diting_webidl::webidl::decode_data_text_url_rust;
+use diting_webidl::webidl::worker_runtime::SyncImportFetcher;
 use diting_webidl::worker_bridge::WorkerSpawnSpec;
 
 use crate::module_loader::is_javascript_mime_essence;

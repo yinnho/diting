@@ -89,7 +89,7 @@ pub fn flush_idle_global_caches() {
     font_metrics_cache::clear_metrics_cache();
     ops::clear_fetch_client_cache();
     ops::flush_and_evict_idle_storage();
-    diting_webidl::webidl::worker_csp_d1m::clear_inherited_local_worker_csp();
+    diting_webidl::webidl::clear_inherited_local_worker_csp();
 }
 
 /// Serializes this crate's tests that read or mutate

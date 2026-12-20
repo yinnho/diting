@@ -56,7 +56,7 @@ for name in files:
         if "--check" not in sys.argv:
             open(path, "w", encoding="utf8").write(out)
 
-rs_ua_path = os.path.join(ROOT, "crates/diting_webidl/src/webidl/dom_ua_d1e.rs")
+rs_ua_path = os.path.join(ROOT, "crates/diting_webidl/src/webidl/perf/dom_ua.rs")
 if os.path.exists(rs_ua_path):
     src = open(rs_ua_path, encoding="utf8").read()
     out = src
@@ -65,17 +65,17 @@ if os.path.exists(rs_ua_path):
     totals[1] += n2
     totals[2] += n3
     if out != src:
-        changed.append("crates/diting_webidl/src/webidl/dom_ua_d1e.rs")
+        changed.append("crates/diting_webidl/src/webidl/perf/dom_ua.rs")
         if "--check" not in sys.argv:
             open(rs_ua_path, "w", encoding="utf8").write(out)
 
-rs_nav_path = os.path.join(ROOT, "crates/diting_webidl/src/webidl/navigator_persona_d1m.rs")
+rs_nav_path = os.path.join(ROOT, "crates/diting_webidl/src/webidl/perf/navigator_persona.rs")
 if os.path.exists(rs_nav_path):
     src = open(rs_nav_path, encoding="utf8").read()
     out, n1 = re.subn(RS_UA_PAT, r"\g<1>%d\g<2>" % major, src)
     totals[0] += n1
     if out != src:
-        changed.append("crates/diting_webidl/src/webidl/navigator_persona_d1m.rs")
+        changed.append("crates/diting_webidl/src/webidl/perf/navigator_persona.rs")
         if "--check" not in sys.argv:
             open(rs_nav_path, "w", encoding="utf8").write(out)
 

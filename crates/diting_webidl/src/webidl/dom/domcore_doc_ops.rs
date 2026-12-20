@@ -1,0 +1,734 @@
+//! Phase D2b: Native `Document` dynamic markup insertion (`write`, `writeln`,
+//! `open`, `close`), `hasFocus`, `execCommand`, Storage Access API,
+//! `importNode`/`adoptNode`, `elementFromPoint`/`elementsFromPoint`, and
+//! `createAttribute`/`createAttributeNS`.
+
+use crate::webidl::core::v8_util::{
+    as_arr, as_obj, priv_call, prop_bool, prop_f64, prop_fn, prop_i32, prop_obj, set_prop_str,
+    webidl_cb,
+};
+use v8::{FunctionCallbackArguments, FunctionCallbackInfo, Local, Name, ReturnValue};
+
+use super::domcore_node::{nid_val, wrap_node};
+use crate::layout_host::with_layout_host_ref;
+use crate::webidl::crypto::crypto_keys::set_bool;
+use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
+use crate::webidl::html::htmlelem_core::def_own_hidden;
+use crate::webidl::svg::svg_values::{svg_dmth, svg_throw_dom};
+
+crate::webidl::core::v8_util::ext_refs!(=>
+    cb_doc_write, cb_doc_writeln, cb_doc_open, cb_doc_close, cb_doc_has_focus,
+    cb_doc_exec_command, cb_doc_storage_access, cb_doc_import_node, cb_doc_adopt_node,
+    cb_doc_elem_from_point, cb_doc_elems_from_point, cb_doc_create_attr, cb_doc_create_attr_ns,
+);
+
+// ---------- write / writeln / open / close / execCommand / misc -------------
+
+fn join_write_args(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    args: &FunctionCallbackArguments<'_>,
+    sink_name: &str,
+) -> Option<String> {
+    let mut out = String::new();
+    for i in 0..args.length() {
+        let (s, _) = crate::webidl::security::trusted_types::get_trusted_type_compliant_string(
+            scope,
+            global,
+            0,
+            args.get(i),
+            sink_name,
+        )?;
+        out.push_str(&s.to_rust_string_lossy(scope));
+    }
+    Some(out)
+}
+
+fn is_head_element(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>) -> bool {
+    get_prop(scope, el, "tagName")
+        .and_then(|v| v.to_string(scope))
+        .is_some_and(|s| s.to_rust_string_lossy(scope).eq_ignore_ascii_case("HEAD"))
+}
+
+/// HTML5 §13.2.6.4.4 ("in head"): metadata elements, comments, and ASCII
+/// whitespace stay inside `<head>`; any other element or non-whitespace text
+/// closes `<head>` and enters `<body>`.
+fn node_allowed_in_head(scope: &mut v8::PinScope<'_, '_>, node: Local<v8::Object>) -> bool {
+    let ntype = prop_i32(scope, node, "nodeType").unwrap_or(0);
+    match ntype {
+        8 => true,
+        3 => get_prop(scope, node, "textContent")
+            .and_then(|v| v.to_string(scope))
+            .is_some_and(|s| {
+                s.to_rust_string_lossy(scope)
+                    .bytes()
+                    .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c'))
+            }),
+        1 => get_prop(scope, node, "tagName")
+            .and_then(|v| v.to_string(scope))
+            .is_some_and(|s| {
+                matches!(
+                    s.to_rust_string_lossy(scope).to_ascii_uppercase().as_str(),
+                    "BASE"
+                        | "BASEFONT"
+                        | "BGSOUND"
+                        | "LINK"
+                        | "META"
+                        | "NOFRAMES"
+                        | "NOSCRIPT"
+                        | "SCRIPT"
+                        | "STYLE"
+                        | "TEMPLATE"
+                        | "TITLE"
+                )
+            }),
+        _ => false,
+    }
+}
+
+webidl_cb!(fn cb_doc_write(scope, global, args) -> Option<()> {
+    let html = join_write_args(scope, global, &args, "Document write")?;
+    if html.is_empty() {
+        return None;
+    }
+    let this = args.this();
+    let body = prop_obj(scope, this, "body")?;
+    let cur_script = crate::document::current_script_nid(scope);
+    if cur_script == 0
+        && !prop_bool(scope, this, "_writeStreamOpen")
+        && call_method(scope, this, "open", &[]).is_none()
+    {
+        return None;
+    }
+    let placements = with_layout_host_ref(scope, |h| h.document_write(Some(&html))).unwrap_or_default();
+
+    let script_nid_i = crate::document::current_script_nid(scope);
+    let script_nid = script_nid_i as f64;
+    let mut after_opt: Option<Local<v8::Object>> = None;
+    if script_nid_i != 0 {
+        let same_scr = prop_f64(scope, this, "_writeAnchorScript").is_some_and(|n| n == script_nid);
+        let anchor_nid = if same_scr {
+            get_prop(scope, this, "_writeAnchorNid")
+                .filter(|v| v.boolean_value(scope))
+                .and_then(|v| v.number_value(scope))
+                .unwrap_or(script_nid)
+        } else {
+            script_nid
+        };
+        let anv = v8::Number::new(scope, anchor_nid);
+        if let Some(ao) = as_obj(wrap_node(scope, global, anv.into())) {
+            if prop_bool(scope, ao, "parentNode") && prop_bool(scope, ao, "isConnected") {
+                after_opt = Some(ao);
+            }
+        }
+        if after_opt.is_none() && anchor_nid != script_nid {
+            let snv = v8::Number::new(scope, script_nid);
+            if let Some(so) = as_obj(wrap_node(scope, global, snv.into())) {
+                if prop_bool(scope, so, "parentNode") && prop_bool(scope, so, "isConnected") {
+                    after_opt = Some(so);
+                }
+            }
+        }
+    }
+
+    for (p_nid, n_nid) in placements {
+        let nnv = v8::Integer::new(scope, n_nid);
+        let node_v = wrap_node(scope, global, nnv.into());
+        let Some(node_o) = as_obj(node_v) else {
+            continue;
+        };
+        if !node_v.boolean_value(scope) {
+            continue;
+        }
+        if p_nid != 0 {
+            let pnv = v8::Integer::new(scope, p_nid);
+            if let Some(po) = as_obj(wrap_node(scope, global, pnv.into())) {
+                if po.boolean_value(scope) {
+                    let _ = call_method(scope, po, "appendChild", &[node_o.into()]);
+                }
+            }
+            continue;
+        }
+        let mut inserted_after = false;
+        if let Some(after) = after_opt {
+            if let Some(ap) = get_prop(scope, after, "parentNode")
+                .filter(|_| prop_bool(scope, after, "isConnected"))
+                .and_then(as_obj)
+            {
+                inserted_after = true;
+                let body_nid = nid_val(scope, body).number_value(scope).unwrap_or(0.0);
+                if is_head_element(scope, ap) && !node_allowed_in_head(scope, node_o) {
+                    // HTML5 §13.2.6.4.4 / §13.2.6.4.6: non-metadata markup written by
+                    // a `<script>` in `<head>` implicitly closes `<head>` and enters
+                    // the start of `<body>` (in call order, ahead of body markup).
+                    let head_body_ref = get_prop(scope, this, "_writeHeadBodyAnchorNid")
+                        .filter(|v| v.boolean_value(scope))
+                        .and_then(|v| v.number_value(scope))
+                        .and_then(|nid| {
+                            let nv = v8::Number::new(scope, nid);
+                            as_obj(wrap_node(scope, global, nv.into()))
+                        })
+                        .filter(|ha| {
+                            prop_obj(scope, *ha, "parentNode")
+                                .and_then(|p| nid_val(scope, p).number_value(scope))
+                                .is_some_and(|pn| pn == body_nid && body_nid != 0.0)
+                        });
+                    let ref_node = match head_body_ref {
+                        Some(ha) => get_prop(scope, ha, "nextSibling")
+                            .unwrap_or_else(|| v8::null(scope).into()),
+                        None => get_prop(scope, body, "firstChild")
+                            .unwrap_or_else(|| v8::null(scope).into()),
+                    };
+                    let _ = call_method(scope, body, "insertBefore", &[node_o.into(), ref_node]);
+                    let nn = nid_val(scope, node_o);
+                    def_own_hidden(scope, this, "_writeHeadBodyAnchorNid", nn);
+                    after_opt = Some(node_o);
+                } else {
+                    let ns = get_prop(scope, after, "nextSibling")
+                        .unwrap_or_else(|| v8::null(scope).into());
+                    let _ = call_method(scope, ap, "insertBefore", &[node_o.into(), ns]);
+                    let after_nid = nid_val(scope, after).number_value(scope).unwrap_or(0.0);
+                    let ap_nid = nid_val(scope, ap).number_value(scope).unwrap_or(0.0);
+                    let head_anchor =
+                        prop_f64(scope, this, "_writeHeadBodyAnchorNid").unwrap_or(0.0);
+                    if head_anchor != 0.0
+                        && after_nid == head_anchor
+                        && ap_nid == body_nid
+                        && body_nid != 0.0
+                    {
+                        let nn = nid_val(scope, node_o);
+                        def_own_hidden(scope, this, "_writeHeadBodyAnchorNid", nn);
+                    }
+                    after_opt = Some(node_o);
+                }
+            }
+        }
+        if !inserted_after {
+            let _ = call_method(scope, body, "appendChild", &[node_o.into()]);
+            after_opt = Some(node_o);
+        }
+    }
+    if script_nid != 0.0 {
+        if let Some(after) = after_opt {
+            let sv = v8::Number::new(scope, script_nid);
+            def_own_hidden(scope, this, "_writeAnchorScript", sv.into());
+            let an = nid_val(scope, after);
+            def_own_hidden(scope, this, "_writeAnchorNid", an);
+        }
+    }
+});
+
+webidl_cb!(fn cb_doc_writeln(scope, global, args) {
+    let Some(mut html) = join_write_args(scope, global, &args, "Document writeln") else {
+        return;
+    };
+    html.push('\n');
+    let hv = v8_str(scope, &html);
+    let _ = call_method(scope, args.this(), "write", &[hv.into()]);
+});
+
+webidl_cb!(fn cb_doc_open(scope, args, mut rv) -> Option<()> {
+    let this = args.this();
+    let emp = v8_str(scope, "");
+    let ik: Local<Name> = v8_str(scope, "innerHTML").into();
+    for slot_name in ["documentElement", "head", "body"] {
+        if let Some(el) = prop_obj(scope, this, slot_name) {
+            v8::tc_scope!(let tc, scope);
+            if let Some(names) = call_method(tc, el, "getAttributeNames", &[]).and_then(as_arr) {
+                let len = names.length();
+                for i in 0..len {
+                    if let Some(name) = names.get_index(tc, i) {
+                        let _ = call_method(tc, el, "removeAttribute", &[name]);
+                    }
+                }
+            }
+            if slot_name != "documentElement" {
+                let _ = el.set(tc, ik.into(), emp.into());
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+        }
+    }
+    let global = scope.get_current_context().global(scope);
+    let _ = with_layout_host_ref(scope, |h| h.document_write(None))?;
+    let null_v: Local<v8::Value> = v8::null(scope).into();
+    let fresh_fi = v8::Object::with_prototype_and_properties(scope, null_v, &[], &[]);
+    let fik: Local<Name> = v8_str(scope, "_fileInputs").into();
+    let _ = global.set(scope, fik.into(), fresh_fi.into());
+    let z = v8::Integer::new(scope, 0);
+    let bt = v8::Boolean::new(scope, true);
+    def_own_hidden(scope, this, "_writeAnchorScript", z.into());
+    def_own_hidden(scope, this, "_writeAnchorNid", z.into());
+    def_own_hidden(scope, this, "_writeHeadBodyAnchorNid", z.into());
+    def_own_hidden(scope, this, "_writeStreamOpen", bt.into());
+    rv.set(this.into());
+});
+
+webidl_cb!(fn cb_doc_close(scope, args) {
+    let bf = v8::Boolean::new(scope, false);
+    def_own_hidden(scope, args.this(), "_writeStreamOpen", bf.into());
+});
+
+unsafe extern "C" fn cb_doc_has_focus(info: *const FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    ReturnValue::<v8::Value>::from_function_callback_info(info).set_bool(true);
+}
+
+webidl_cb!(fn cb_doc_exec_command(scope, args, mut rv) -> Option<()> {
+    if !crate::webidl::finalize::finalize_ladders::check_min_args(scope, args.length(), 1, "Document", "execCommand")
+    {
+        return None;
+    }
+    let cmd_arg = args.get(0);
+    let cmd = if cmd_arg.boolean_value(scope) {
+        let s = cmd_arg.to_string(scope)?;
+        s.to_rust_string_lossy(scope).to_ascii_lowercase()
+    } else {
+        String::new()
+    };
+    let val = args.get(2);
+    let global = scope.get_current_context().global(scope);
+    if cmd == "inserthtml" {
+        crate::webidl::security::trusted_types::get_trusted_type_compliant_string(
+            scope,
+            global,
+            0,
+            val,
+            "Document execCommand",
+        )?;
+        rv.set_bool(false);
+        return None;
+    }
+    if cmd != "inserttext" || val.is_null_or_undefined() {
+        rv.set_bool(false);
+        return None;
+    }
+    let this = args.this();
+    let Some(el) = prop_obj(scope, this, "activeElement") else {
+        rv.set_bool(false);
+        return None;
+    };
+    if !call_global(scope, global, "_ns_isTextEntry", &[el.into()])
+        .is_some_and(|v| v.boolean_value(scope))
+        || prop_bool(scope, el, "disabled")
+        || prop_bool(scope, el, "readOnly")
+    {
+        rv.set_bool(false);
+        return None;
+    }
+    let txt_js = val.to_string(scope)?;
+    let txt_rust = txt_js.to_rust_string_lossy(scope);
+    let Some(ie_ctor) = prop_fn(scope, global, "InputEvent") else {
+        rv.set_bool(false);
+        return None;
+    };
+    let it_s = v8_str(scope, "insertText");
+    let bi_init = v8::Object::new(scope);
+    set_prop(scope, bi_init, "inputType", it_s.into());
+    set_prop(scope, bi_init, "data", txt_js.into());
+    set_bool(scope, bi_init, "bubbles", true);
+    set_bool(scope, bi_init, "cancelable", true);
+    let bi_t = v8_str(scope, "beforeinput");
+    if let Some(bi_raw) = ie_ctor.new_instance(scope, &[bi_t.into(), bi_init.into()]) {
+        let bi = call_global(scope, global, "__diting_markTrusted", &[bi_raw.into()])
+            .unwrap_or_else(|| bi_raw.into());
+        if !call_method(scope, el, "dispatchEvent", &[bi]).is_some_and(|v| v.boolean_value(scope)) {
+            rv.set_bool(true);
+            return None;
+        }
+    }
+    let cur_js = get_prop(scope, el, "value")
+        .filter(|v| !v.is_null_or_undefined())
+        .and_then(|v| v.to_string(scope))
+        .unwrap_or_else(|| v8_str(scope, ""));
+    let mut u16s = vec![0u16; cur_js.length()];
+    cur_js.write_v2(scope, 0, &mut u16s, v8::WriteFlags::empty());
+    let s_off = super::dom_wrap_sel::sel_start_get(scope, el)
+        .map(|u| (u as usize).min(u16s.len()))
+        .unwrap_or(u16s.len());
+    let e_off = super::dom_wrap_sel::sel_end_get(scope, el)
+        .map(|u| (u as usize).clamp(s_off, u16s.len()))
+        .unwrap_or(u16s.len());
+    let new_val = format!(
+        "{}{}{}",
+        String::from_utf16_lossy(&u16s[..s_off]),
+        txt_rust,
+        String::from_utf16_lossy(&u16s[e_off..])
+    );
+    let nvv = v8_str(scope, &new_val);
+    let vk: Local<Name> = v8_str(scope, "value").into();
+    let _ = el.set(scope, vk.into(), nvv.into());
+    let caret = v8::Integer::new_from_unsigned(scope, (s_off + txt_js.length()) as u32);
+    let _ = call_method(
+        scope,
+        el,
+        "setSelectionRange",
+        &[caret.into(), caret.into()],
+    );
+    let in_init = v8::Object::new(scope);
+    set_prop(scope, in_init, "inputType", it_s.into());
+    set_prop(scope, in_init, "data", txt_js.into());
+    set_bool(scope, in_init, "bubbles", true);
+    let in_t = v8_str(scope, "input");
+    if let Some(in_raw) = ie_ctor.new_instance(scope, &[in_t.into(), in_init.into()]) {
+        let in_ev = call_global(scope, global, "__diting_markTrusted", &[in_raw.into()])
+            .unwrap_or_else(|| in_raw.into());
+        let _ = call_method(scope, el, "dispatchEvent", &[in_ev]);
+    }
+    rv.set_bool(true);
+});
+
+// mode: 0 = hasStorageAccess (-> true), 1 = requestStorageAccess (-> undefined)
+webidl_cb!(fn cb_doc_storage_access(scope, args, mut rv) {
+    if let Some(res) = v8::PromiseResolver::new(scope) {
+        let v: Local<v8::Value> = if args.data().int32_value(scope).unwrap_or(0) == 0 {
+            v8::Boolean::new(scope, true).into()
+        } else {
+            v8::undefined(scope).into()
+        };
+        let _ = res.resolve(scope, v);
+        rv.set(res.get_promise(scope).into());
+    }
+});
+
+webidl_cb!(fn cb_doc_import_node(scope, args, mut rv) {
+    if !crate::webidl::finalize::finalize_ladders::check_min_args(scope, args.length(), 1, "Document", "importNode") {
+        return;
+    }
+    let Some(no) = as_obj(args.get(0)) else {
+        rv.set_null();
+        return;
+    };
+    let global = scope.get_current_context().global(scope);
+    let nt = prop_i32(scope, no, "nodeType").unwrap_or(0);
+    if nt == 9 {
+        svg_throw_dom(
+            scope,
+            "Failed to execute 'importNode' on 'Document': The node provided is a document, which may not be imported.",
+            "NotSupportedError",
+        );
+        return;
+    }
+    if nt == 2 {
+        let name_v = get_prop(scope, no, "name").unwrap_or_else(|| v8_str(scope, "").into());
+        let val_v = get_prop(scope, no, "value").unwrap_or_else(|| v8_str(scope, "").into());
+        let ns_v = get_prop(scope, no, "namespaceURI").unwrap_or_else(|| v8::null(scope).into());
+        let pfx_v = get_prop(scope, no, "prefix").unwrap_or_else(|| v8::null(scope).into());
+        let ln_v = get_prop(scope, no, "localName").unwrap_or(name_v);
+        if let Some(attr) = priv_call(
+            scope,
+            global,
+            b"diting#g:mkAttr",
+            &[name_v, val_v, ns_v, pfx_v],
+        ) {
+            if let Some(slot_o) =
+                crate::webidl::core::v8_util::lift_slot_val(scope, attr)
+            {
+                set_prop(scope, slot_o, "localName", ln_v);
+            }
+            crate::webidl::core::v8_util::owner_doc_set(scope, global, attr, args.this().into());
+            rv.set(attr);
+            return;
+        }
+    }
+    let dv = v8::Boolean::new(scope, args.get(1).boolean_value(scope));
+    let Some(c) = call_method(scope, no, "cloneNode", &[dv.into()]) else {
+        return;
+    };
+    if c.boolean_value(scope) {
+        let _ = crate::webidl::window::face::adopt_node_impl(scope, global, args.this(), c);
+        rv.set(c);
+    } else {
+        rv.set_null();
+    }
+});
+
+webidl_cb!(fn cb_doc_adopt_node(scope, global, args, mut rv) {
+    let target_doc = args.this();
+    let node_arg = args.get(0);
+    if let Some(no) = as_obj(node_arg) {
+        if let Some(old_doc) = crate::webidl::iframe::iframe_scripts::node_owning_doc(scope, global, no) {
+            if !old_doc.strict_equals(target_doc.into()) {
+                crate::webidl::iframe::iframe_scripts::mark_subtree_moved_between_docs(
+                    scope, global, no, old_doc, target_doc,
+                );
+            }
+        }
+    }
+    let out = crate::webidl::window::face::adopt_node_impl(scope, global, target_doc, node_arg);
+    rv.set(out);
+});
+
+webidl_cb!(fn cb_doc_elem_from_point(scope, args, mut rv) {
+    let this = args.this();
+    let global = scope.get_current_context().global(scope);
+    let fn_s = v8_str(scope, "elementFromPoint");
+    let argc_v = v8::Integer::new(scope, args.length());
+    let x = args.get(0);
+    let y = args.get(1);
+    if call_global(
+        scope,
+        global,
+        "__ditingPointArgs",
+        &[fn_s.into(), argc_v.into(), x, y],
+    )
+    .is_none()
+    {
+        return;
+    }
+    let Some(hc_fn) = prop_fn(scope, global, "__ditingHitCandidates") else {
+        rv.set_null();
+        return;
+    };
+    let Some(cands_v) = hc_fn.call(scope, this.into(), &[x, y]) else {
+        return;
+    };
+    if cands_v.is_null() {
+        rv.set_null();
+        return;
+    }
+    if let Some(arr) = as_arr(cands_v) {
+        if arr.length() > 0 {
+            if let Some(c0) = arr.get_index(scope, 0) {
+                rv.set(c0);
+                return;
+            }
+        }
+    }
+    let fb = get_prop(scope, this, "body")
+        .filter(|v| v.boolean_value(scope))
+        .or_else(|| get_prop(scope, this, "documentElement").filter(|v| v.boolean_value(scope)))
+        .unwrap_or_else(|| v8::null(scope).into());
+    rv.set(fb);
+});
+
+webidl_cb!(fn cb_doc_elems_from_point(scope, args, mut rv) {
+    let this = args.this();
+    let global = scope.get_current_context().global(scope);
+    let fn_s = v8_str(scope, "elementsFromPoint");
+    let argc_v = v8::Integer::new(scope, args.length());
+    let x = args.get(0);
+    let y = args.get(1);
+    if call_global(
+        scope,
+        global,
+        "__ditingPointArgs",
+        &[fn_s.into(), argc_v.into(), x, y],
+    )
+    .is_none()
+    {
+        return;
+    }
+    let Some(hc_fn) = prop_fn(scope, global, "__ditingHitCandidates") else {
+        rv.set(v8::Array::new(scope, 0).into());
+        return;
+    };
+    let Some(cands_v) = hc_fn.call(scope, this.into(), &[x, y]) else {
+        return;
+    };
+    if cands_v.is_null() {
+        rv.set(v8::Array::new(scope, 0).into());
+        return;
+    }
+    let Some(arr) = as_arr(cands_v) else {
+        rv.set(v8::Array::new(scope, 0).into());
+        return;
+    };
+    let px = x.number_value(scope).unwrap_or(0.0);
+    let py = y.number_value(scope).unwrap_or(0.0);
+    let body_contains_pt = |sc: &mut v8::PinScope<'_, '_>, b: Local<'_, v8::Object>| -> bool {
+        let Some(r) = call_method(sc, b, "getBoundingClientRect", &[]).and_then(as_obj) else {
+            return true;
+        };
+        let rl = prop_f64(sc, r, "left").unwrap_or(0.0);
+        let rt = prop_f64(sc, r, "top").unwrap_or(0.0);
+        let rr = prop_f64(sc, r, "right").unwrap_or(0.0);
+        let rb = prop_f64(sc, r, "bottom").unwrap_or(0.0);
+        if rr <= rl || rb <= rt {
+            return false;
+        }
+        px >= rl && px < rr && py >= rt && py < rb
+    };
+    if let Some(b_v) = get_prop(scope, this, "body").filter(|v| v.boolean_value(scope)) {
+        if let Some(b_o) = as_obj(b_v) {
+            if body_contains_pt(scope, b_o) {
+                let mut present = false;
+                for i in 0..arr.length() {
+                    if arr
+                        .get_index(scope, i)
+                        .is_some_and(|v| v.strict_equals(b_v))
+                    {
+                        present = true;
+                        break;
+                    }
+                }
+                if !present {
+                    let len = arr.length();
+                    arr.set_index(scope, len, b_v);
+                }
+            }
+        }
+    }
+    if let Some(de) = get_prop(scope, this, "documentElement").filter(|v| v.boolean_value(scope)) {
+        let mut present = false;
+        for i in 0..arr.length() {
+            if arr.get_index(scope, i).is_some_and(|v| v.strict_equals(de)) {
+                present = true;
+                break;
+            }
+        }
+        if !present {
+            let len = arr.length();
+            arr.set_index(scope, len, de);
+        }
+    }
+    rv.set(arr.into());
+});
+
+webidl_cb!(fn cb_doc_create_attr(scope, args, mut rv) -> Option<()> {
+    if !crate::webidl::finalize::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        1,
+        "Document",
+        "createAttribute",
+    ) {
+        return None;
+    }
+    let s = args.get(0).to_string(scope)?;
+    let raw = s.to_rust_string_lossy(scope);
+    if !super::dom_names::is_valid_attribute_name(&raw) {
+        svg_throw_dom(
+            scope,
+            &format!("The local name provided ('{raw}') contains an invalid character."),
+            "InvalidCharacterError",
+        );
+        return None;
+    }
+    let name = if super::live_collections::is_html_document(scope, args.this()) {
+        raw.to_ascii_lowercase()
+    } else {
+        raw
+    };
+    let global = scope.get_current_context().global(scope);
+    let nv = v8_str(scope, &name);
+    let emp = v8_str(scope, "");
+    let nl = v8::null(scope);
+    if let Some(attr) = priv_call(
+        scope,
+        global,
+        b"diting#g:mkAttr",
+        &[nv.into(), emp.into(), nl.into(), nl.into()],
+    ) {
+        crate::webidl::core::v8_util::owner_doc_set(scope, global, attr, args.this().into());
+        rv.set(attr);
+    }
+});
+
+webidl_cb!(fn cb_doc_create_attr_ns(scope, args, mut rv) -> Option<()> {
+    if !crate::webidl::finalize::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        2,
+        "Document",
+        "createAttributeNS",
+    ) {
+        return None;
+    }
+    let ns_arg = args.get(0);
+    let ns_opt = if ns_arg.is_null_or_undefined() {
+        None
+    } else {
+        let s = ns_arg.to_string(scope)?;
+        let rs = s.to_rust_string_lossy(scope);
+        if rs.is_empty() {
+            None
+        } else {
+            Some(rs)
+        }
+    };
+    let qs = args.get(1).to_string(scope)?;
+    let qn = qs.to_rust_string_lossy(scope);
+    let (norm_ns, prefix_opt, local_name) = super::dom_names::validate_and_extract_attr(scope, ns_opt, &qn)?;
+    let global = scope.get_current_context().global(scope);
+    let ns_v: Local<v8::Value> = match norm_ns.as_deref() {
+        Some(n) => v8_str(scope, n).into(),
+        None => v8::null(scope).into(),
+    };
+    let qnv = v8_str(scope, &qn);
+    let emp = v8_str(scope, "");
+    let pv: Local<v8::Value> = match prefix_opt.as_deref() {
+        Some(p) => v8_str(scope, p).into(),
+        None => v8::null(scope).into(),
+    };
+    if let Some(attr) = priv_call(
+        scope,
+        global,
+        b"diting#g:mkAttr",
+        &[qnv.into(), emp.into(), ns_v, pv],
+    ) {
+        if let Some(slot_o) =
+            crate::webidl::core::v8_util::lift_slot_val(scope, attr)
+        {
+            set_prop_str(scope, slot_o, "localName", &local_name);
+        }
+        crate::webidl::core::v8_util::owner_doc_set(scope, global, attr, args.this().into());
+        rv.set(attr);
+    }
+});
+
+pub(crate) fn install_document_ops(scope: &mut v8::PinScope<'_, '_>, dp: Local<'_, v8::Object>) {
+    svg_dmth(scope, dp, "write", 0, cb_doc_write, None);
+    svg_dmth(scope, dp, "writeln", 0, cb_doc_writeln, None);
+    svg_dmth(scope, dp, "open", 0, cb_doc_open, None);
+    svg_dmth(scope, dp, "close", 0, cb_doc_close, None);
+    svg_dmth(scope, dp, "hasFocus", 0, cb_doc_has_focus, None);
+    svg_dmth(scope, dp, "execCommand", 3, cb_doc_exec_command, None);
+
+    let i0 = v8::Integer::new(scope, 0);
+    let i1 = v8::Integer::new(scope, 1);
+    svg_dmth(
+        scope,
+        dp,
+        "hasStorageAccess",
+        0,
+        cb_doc_storage_access,
+        Some(i0.into()),
+    );
+    svg_dmth(
+        scope,
+        dp,
+        "requestStorageAccess",
+        0,
+        cb_doc_storage_access,
+        Some(i1.into()),
+    );
+    svg_dmth(scope, dp, "importNode", 1, cb_doc_import_node, None);
+    svg_dmth(scope, dp, "adoptNode", 1, cb_doc_adopt_node, None);
+    svg_dmth(
+        scope,
+        dp,
+        "elementFromPoint",
+        2,
+        cb_doc_elem_from_point,
+        None,
+    );
+    svg_dmth(
+        scope,
+        dp,
+        "elementsFromPoint",
+        2,
+        cb_doc_elems_from_point,
+        None,
+    );
+    svg_dmth(scope, dp, "createAttribute", 1, cb_doc_create_attr, None);
+    svg_dmth(
+        scope,
+        dp,
+        "createAttributeNS",
+        2,
+        cb_doc_create_attr_ns,
+        None,
+    );
+}

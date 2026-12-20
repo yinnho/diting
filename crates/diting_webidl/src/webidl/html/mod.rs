@@ -1,0 +1,30 @@
+//! WebIDL `html` domain bindings.
+
+pub(crate) mod datatransfer_fs;
+pub(crate) mod dom_form_shims;
+pub(crate) mod editctx_api;
+pub(crate) mod form_validation;
+pub(crate) mod forms_act;
+pub(crate) mod html_controls;
+pub(crate) mod html_controls_label;
+pub(crate) mod html_controls_sel;
+pub(crate) mod html_dialog;
+pub(crate) mod html_form_submit;
+pub(crate) mod html_input_sanitize;
+pub(crate) mod html_insert;
+pub(crate) mod html_table;
+pub(crate) mod htmlelem_core;
+pub(crate) mod htmlelem_form_iframe;
+pub(crate) mod htmlelem_iframe;
+pub(crate) mod htmlelem_img_win;
+pub(crate) mod htmlelem_media_img;
+pub(crate) mod htmlelem_sub;
+pub(crate) mod htmlelem_svg_canvas;
+pub(crate) mod htmlelement_api;
+pub(crate) mod htmlelement_install;
+pub(crate) mod htmlreflect_api;
+pub(crate) mod htmlreflect_impl;
+pub(crate) mod reflect;
+pub(crate) mod reflect_elem_specs;
+pub(crate) mod script_prep;
+pub(crate) mod transfer_usp;

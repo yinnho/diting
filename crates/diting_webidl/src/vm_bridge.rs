@@ -41,7 +41,7 @@ impl VmWebidlExt for Vm {
     fn set_mt_host_wait(&mut self, on: bool) {
         self.with_scope(|scope| {
             let global = scope.get_current_context().global(scope);
-            crate::webidl::timer_belt_d1n::set_mt_host_wait_native(scope, global, on);
+            crate::webidl::perf::timer_belt::set_mt_host_wait_native(scope, global, on);
         });
     }
 
@@ -49,7 +49,7 @@ impl VmWebidlExt for Vm {
         self.with_scope(|scope| {
             v8::tc_scope!(let tc, scope);
             let global = tc.get_current_context().global(tc);
-            crate::webidl::timer_belt_d1n::set_timer_background_native(tc, global, level);
+            crate::webidl::perf::timer_belt::set_timer_background_native(tc, global, level);
             if tc.has_caught() {
                 tc.reset();
             }
@@ -60,7 +60,7 @@ impl VmWebidlExt for Vm {
         self.with_active_js_scope(|scope| {
             v8::tc_scope!(let tc, scope);
             let global = tc.get_current_context().global(tc);
-            crate::webidl::timer_belt_d1n::recover_mt_termination_native(tc, global);
+            crate::webidl::perf::timer_belt::recover_mt_termination_native(tc, global);
             if tc.has_caught() {
                 tc.reset();
             }
@@ -71,7 +71,7 @@ impl VmWebidlExt for Vm {
         self.with_scope(|scope| {
             v8::tc_scope!(let tc, scope);
             let global = tc.get_current_context().global(tc);
-            let stalled = crate::webidl::timer_belt_d1n::is_event_loop_stalled_native(tc, global);
+            let stalled = crate::webidl::perf::timer_belt::is_event_loop_stalled_native(tc, global);
             if tc.has_caught() {
                 tc.reset();
                 return false;
@@ -84,7 +84,7 @@ impl VmWebidlExt for Vm {
         self.with_scope(|scope| {
             v8::tc_scope!(let tc, scope);
             let global = tc.get_current_context().global(tc);
-            let out = crate::webidl::timer_belt_d1n::mt_dump_native(tc, global);
+            let out = crate::webidl::perf::timer_belt::mt_dump_native(tc, global);
             if tc.has_caught() {
                 tc.reset();
                 return None;
@@ -96,14 +96,14 @@ impl VmWebidlExt for Vm {
     fn macrotask_backlog(&mut self) -> u64 {
         self.with_scope(|scope| {
             let global = scope.get_current_context().global(scope);
-            crate::webidl::timer_belt_d1n::macrotask_backlog_native(scope, global)
+            crate::webidl::perf::timer_belt::macrotask_backlog_native(scope, global)
         })
     }
 
     fn inflight_fetches(&mut self) -> u64 {
         self.with_scope(|scope| {
             let global = scope.get_current_context().global(scope);
-            crate::webidl::async_shims_d1d::inflight_fetches_native(scope, global)
+            crate::webidl::core::async_shims::inflight_fetches_native(scope, global)
         })
     }
 
@@ -112,7 +112,7 @@ impl VmWebidlExt for Vm {
             v8::tc_scope!(let tc, scope);
             let global = tc.get_current_context().global(tc);
             let q =
-                crate::webidl::async_shims_d1d::settle_quiet_native(tc, global, window_ms as f64);
+                crate::webidl::core::async_shims::settle_quiet_native(tc, global, window_ms as f64);
             if tc.has_caught() {
                 tc.reset();
                 return false;
@@ -124,7 +124,7 @@ impl VmWebidlExt for Vm {
     fn has_pending_iframe_loads(&mut self) -> bool {
         self.with_scope(|scope| {
             let global = scope.get_current_context().global(scope);
-            crate::webidl::async_shims_d1d::pending_iframe_loads_native(scope, global)
+            crate::webidl::core::async_shims::pending_iframe_loads_native(scope, global)
         })
     }
 
@@ -132,7 +132,7 @@ impl VmWebidlExt for Vm {
         self.with_scope(|scope| {
             v8::tc_scope!(let tc, scope);
             let global = tc.get_current_context().global(tc);
-            let snap = crate::webidl::async_shims_d1d::probe_settle_state_native(
+            let snap = crate::webidl::core::async_shims::probe_settle_state_native(
                 tc,
                 global,
                 soon_window_ms as f64,

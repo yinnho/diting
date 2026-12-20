@@ -1,0 +1,860 @@
+//! Phase D1e: DOM query, keyboard interaction handlers, UA helpers, and Blob URLs.
+//!
+//! Replaces:
+//! - `dom_query.js`
+//! - `interaction_handlers.js`
+//! - `ua_helpers.js`
+//! - `blob_urls.js`
+
+use crate::webidl::core::v8_helpers::{def_hidden_fn, priv_set_fn};
+use crate::webidl::core::v8_util::priv_get;
+use v8::{self, Local};
+
+use crate::webidl::core::convert::throw_type_error;
+use crate::webidl::core::value_families::is_instance_of_global;
+use crate::webidl::dom::dom_shims_core::install_hidden_val;
+use crate::webidl::finalize::finalize_window::make_native_fn;
+
+crate::webidl::core::v8_util::ext_refs!(=>
+    cb_get_elements_by_class_name, cb_parser_script_hidden, cb_parser_visible_ids,
+    cb_dialog_escape_close, cb_tab_navigate, cb_platform_from_ua, cb_uadata_platform_from_ua,
+    cb_chrome_major_from_ua, cb_brand_list, cb_nearest_build, cb_create_object_url,
+    cb_revoke_object_url,
+);
+
+// ============================================================================
+// Small local helpers
+// ============================================================================
+
+use crate::webidl::fetch::blob_form::v8_str;
+
+use crate::webidl::fetch::blob_form::get_prop;
+
+use crate::webidl::fetch::blob_form::set_prop;
+
+#[inline]
+fn del_prop(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    key: Local<'_, v8::Value>,
+) {
+    let _ = obj.delete(scope, key);
+}
+
+use crate::webidl::fetch::blob_form::call_method;
+
+use crate::webidl::core::v8_util::{
+    as_fn, as_map, as_obj, prop_arr, prop_bool, prop_fn, prop_i32, prop_obj, prop_str, prop_to_str,
+    prop_u32, set_prop_str, webidl_cb,
+};
+use crate::webidl::fetch::blob_form::call_global;
+
+#[inline]
+fn js_parse_int_10(s: &str) -> Option<i64> {
+    let s = s.trim_start();
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut idx = 0;
+    let neg = if bytes[0] == b'-' {
+        idx = 1;
+        true
+    } else if bytes[0] == b'+' {
+        idx = 1;
+        false
+    } else {
+        false
+    };
+    let start = idx;
+    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+        idx += 1;
+    }
+    if idx == start {
+        return None;
+    }
+    let mut val: i64 = 0;
+    for &b in &bytes[start..idx] {
+        val = val.saturating_mul(10).saturating_add((b - b'0') as i64);
+    }
+    Some(if neg { -val } else { val })
+}
+
+// ============================================================================
+// 1. dom_query.js
+// ============================================================================
+
+fn map_lookup_idx(
+    scope: &mut v8::PinScope<'_, '_>,
+    map_val: Local<'_, v8::Value>,
+    key: Local<'_, v8::Value>,
+) -> Option<f64> {
+    let v = if let Some(m) = as_map(map_val) {
+        m.get(scope, key)?
+    } else {
+        let obj = as_obj(map_val)?;
+        call_method(scope, obj, "get", &[key])?
+    };
+    if v.is_undefined() {
+        None
+    } else {
+        v.number_value(scope)
+    }
+}
+
+webidl_cb!(fn cb_get_elements_by_class_name(scope, global, args, mut rv) -> Option<()> {
+    let root_val = args.get(0);
+    let class_js = args.get(1).to_string(scope)?;
+    let root = as_obj(root_val)?;
+    if let Some(res) = crate::webidl::dom::live_collections::make_live_html_collection(
+        scope,
+        global,
+        root,
+        "className",
+        Some(class_js.into()),
+        None,
+    ) {
+        rv.set(res);
+    }
+});
+
+webidl_cb!(fn cb_parser_script_hidden(scope, global, args, mut rv) {
+    let Some(ceil_v) = get_prop(scope, global, "__parserScriptCeiling") else {
+        rv.set_bool(false);
+        return;
+    };
+    if ceil_v.is_null_or_undefined() {
+        rv.set_bool(false);
+        return;
+    }
+    let ceil = ceil_v.number_value(scope).unwrap_or(-1.0);
+    if ceil < 0.0 {
+        rv.set_bool(false);
+        return;
+    }
+    let Some(map_v) = get_prop(scope, global, "__parserScriptIdx") else {
+        rv.set_bool(false);
+        return;
+    };
+    if !map_v.boolean_value(scope) {
+        rv.set_bool(false);
+        return;
+    }
+    let hidden = map_lookup_idx(scope, map_v, args.get(0)).is_some_and(|idx| idx > ceil);
+    rv.set_bool(hidden);
+});
+
+webidl_cb!(fn cb_parser_visible_ids(scope, global, args, mut rv) {
+    let ids_val = args.get(0);
+    let ceil_v = get_prop(scope, global, "__parserScriptCeiling");
+    let map_v = get_prop(scope, global, "__parserScriptIdx");
+    let Some(ceil_v) = ceil_v else {
+        rv.set(ids_val);
+        return;
+    };
+    if ceil_v.is_null_or_undefined() {
+        rv.set(ids_val);
+        return;
+    }
+    let ceil = ceil_v.number_value(scope).unwrap_or(-1.0);
+    let Some(map_v) = map_v else {
+        rv.set(ids_val);
+        return;
+    };
+    if ceil < 0.0 || !map_v.boolean_value(scope) {
+        rv.set(ids_val);
+        return;
+    }
+    let Some(ids_obj) = as_obj(ids_val) else {
+        rv.set(ids_val);
+        return;
+    };
+    let len = prop_u32(scope, ids_obj, "length").unwrap_or(0);
+    let mut out: Vec<Local<'_, v8::Value>> = Vec::with_capacity((len as usize).min(4_096));
+    for i in 0..len {
+        if (i & 1023) == 1023 && scope.is_execution_terminating() {
+            break;
+        }
+        let Some(id_v) = ids_obj.get_index(scope, i) else {
+            continue;
+        };
+        let visible = match map_lookup_idx(scope, map_v, id_v) {
+            None => true,
+            Some(idx) => idx <= ceil,
+        };
+        if visible {
+            out.push(id_v);
+        }
+    }
+    let arr = v8::Array::new_with_elements(scope, &out);
+    rv.set(arr.into());
+});
+
+pub fn install_dom_query(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
+    if let Some(f1) = make_native_fn(
+        scope,
+        cb_get_elements_by_class_name,
+        "_getElementsByClassName",
+        2,
+        None,
+    ) {
+        install_hidden_val(scope, global, "_getElementsByClassName", f1.into());
+    }
+    if let Some(f2) = make_native_fn(
+        scope,
+        cb_parser_script_hidden,
+        "_parserScriptHidden",
+        1,
+        None,
+    ) {
+        install_hidden_val(scope, global, "_parserScriptHidden", f2.into());
+    }
+    def_hidden_fn(scope, global, "_parserVisibleIds", 1, cb_parser_visible_ids);
+}
+
+// ============================================================================
+// 2. interaction_handlers.js
+// ============================================================================
+
+webidl_cb!(fn cb_dialog_escape_close(scope, global, _, mut rv) {
+    let Some(doc_v) = get_prop(scope, global, "document") else {
+        rv.set_bool(false);
+        return;
+    };
+    let Some(doc) = as_obj(doc_v) else {
+        rv.set_bool(false);
+        return;
+    };
+    let mut cur = get_prop(scope, doc, "activeElement");
+    let mut dlg: Option<Local<'_, v8::Object>> = None;
+    let open_k = v8_str(scope, "open");
+    let mut steps = 0usize;
+    while let Some(v) = cur {
+        if steps >= 16_384 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
+            break;
+        }
+        steps += 1;
+        let Some(el) = as_obj(v) else {
+            break;
+        };
+        let is_dialog = get_prop(scope, el, "localName")
+            .and_then(|x| x.to_string(scope))
+            .is_some_and(|s| s.to_rust_string_lossy(scope) == "dialog");
+        if is_dialog {
+            let has_open = prop_fn(scope, el, "hasAttribute")
+                .and_then(|f| f.call(scope, el.into(), &[open_k.into()]))
+                .is_some_and(|r| r.boolean_value(scope));
+            let is_modal = prop_bool(scope, el, "_dialogModal");
+            if has_open && is_modal {
+                dlg = Some(el);
+                break;
+            }
+        }
+        cur = get_prop(scope, el, "parentElement");
+    }
+    if dlg.is_none() {
+        let sel = v8_str(scope, "dialog[open]");
+        if let Some(all_v) = call_method(scope, doc, "querySelectorAll", &[sel.into()]) {
+            if let Some(all) = as_obj(all_v) {
+                let len = prop_u32(scope, all, "length").unwrap_or(0);
+                for i in (0..len).rev() {
+                    if let Some(item_v) = all.get_index(scope, i) {
+                        if let Some(item) = as_obj(item_v) {
+                            if prop_bool(scope, item, "_dialogModal") {
+                                dlg = Some(item);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let Some(dlg_obj) = dlg else {
+        rv.set_bool(false);
+        return;
+    };
+    let Some(rc_v) = get_prop(scope, dlg_obj, "requestClose") else {
+        rv.set_bool(false);
+        return;
+    };
+    let Some(rc_fn) = as_fn(rc_v) else {
+        rv.set_bool(false);
+        return;
+    };
+    let _ = rc_fn.call(scope, dlg_obj.into(), &[]);
+    rv.set_bool(true);
+});
+
+fn is_element_hidden(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> bool {
+    let mut cur = Some(el);
+    let mut steps = 0usize;
+    while let Some(n) = cur {
+        if steps >= 16_384 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
+            break;
+        }
+        steps += 1;
+        let nt = prop_i32(scope, n, "nodeType").unwrap_or(0);
+        if nt != 1 {
+            break;
+        }
+        if let Some(cs_v) = call_global(scope, global, "getComputedStyle", &[n.into()]) {
+            if let Some(cs) = as_obj(cs_v) {
+                let disp = prop_to_str(scope, cs, "display").unwrap_or_default();
+                let vis = prop_to_str(scope, cs, "visibility").unwrap_or_default();
+                if disp == "none" || vis == "hidden" {
+                    return true;
+                }
+            }
+        }
+        cur = prop_obj(scope, n, "parentElement");
+    }
+    false
+}
+
+webidl_cb!(fn cb_tab_navigate(scope, global, args, mut rv) {
+    let shift = args.get(0).boolean_value(scope);
+
+    let Some(doc_v) = get_prop(scope, global, "document") else {
+        rv.set_bool(false);
+        return;
+    };
+    let Some(doc) = as_obj(doc_v) else {
+        rv.set_bool(false);
+        return;
+    };
+    let sel = v8_str(
+        scope,
+        "a[href], area[href], button, input, select, textarea, iframe, [tabindex]",
+    );
+    let nodes_val = {
+        v8::tc_scope!(let tc, scope);
+        let r = call_method(tc, doc, "querySelectorAll", &[sel.into()]);
+        if tc.has_caught() {
+            tc.reset();
+            None
+        } else {
+            r
+        }
+    };
+    let Some(nodes_val) = nodes_val else {
+        rv.set_bool(false);
+        return;
+    };
+    let Some(nodes) = as_obj(nodes_val) else {
+        rv.set_bool(false);
+        return;
+    };
+    let len = prop_u32(scope, nodes, "length").unwrap_or(0);
+
+    let mut positives: Vec<(i64, u32, Local<'_, v8::Object>)> = Vec::new();
+    let mut naturals: Vec<Local<'_, v8::Object>> = Vec::new();
+    let ti_k = v8_str(scope, "tabindex");
+
+    for i in 0..len {
+        let Some(el_v) = nodes.get_index(scope, i) else {
+            continue;
+        };
+        let Some(el) = as_obj(el_v) else {
+            continue;
+        };
+        if call_global(scope, global, "_isFormControlDisabled", &[el.into()])
+            .is_some_and(|v| v.boolean_value(scope))
+        {
+            continue;
+        }
+        let tag = prop_to_str(scope, el, "tagName").unwrap_or_default();
+        if tag == "INPUT" {
+            let ty = get_prop(scope, el, "type")
+                .filter(|v| v.boolean_value(scope))
+                .and_then(|v| v.to_string(scope))
+                .map(|s| s.to_rust_string_lossy(scope).to_ascii_lowercase())
+                .unwrap_or_default();
+            if ty == "hidden" {
+                continue;
+            }
+        }
+        let mut ti: Option<i64> = None;
+        if let Some(raw) = call_method(scope, el, "getAttribute", &[ti_k.into()]) {
+            if !raw.is_null_or_undefined() {
+                if let Some(raw_s) = raw.to_string(scope) {
+                    ti = js_parse_int_10(&raw_s.to_rust_string_lossy(scope));
+                }
+            }
+        }
+        if ti == Some(-1) {
+            continue;
+        }
+        if is_element_hidden(scope, global, el) {
+            continue;
+        }
+        if matches!(ti, Some(t) if t > 0) {
+            positives.push((ti.unwrap(), i, el));
+        } else {
+            naturals.push(el);
+        }
+    }
+    positives.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut order: Vec<Local<'_, v8::Object>> =
+        Vec::with_capacity(positives.len() + naturals.len());
+    for (_, _, el) in positives {
+        order.push(el);
+    }
+    order.extend(naturals);
+    if order.is_empty() {
+        rv.set_bool(false);
+        return;
+    }
+    let cur = get_prop(scope, global, "__diting_focused");
+    let mut idx: isize = -1;
+    if let Some(cur_v) = cur {
+        for (i, el) in order.iter().enumerate() {
+            if el.strict_equals(cur_v) {
+                idx = i as isize;
+                break;
+            }
+        }
+    }
+    let n = order.len();
+    let next = if idx == -1 {
+        if shift {
+            n - 1
+        } else {
+            0
+        }
+    } else if shift {
+        ((idx as usize) + n - 1) % n
+    } else {
+        ((idx as usize) + 1) % n
+    };
+    let _ = call_method(scope, order[next], "focus", &[]);
+    rv.set_bool(true);
+});
+
+pub fn install_interaction_handlers(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
+    priv_set_fn(
+        scope,
+        global,
+        b"diting#g:dialogEscapeClose",
+        "dialogEscapeClose",
+        0,
+        cb_dialog_escape_close,
+    );
+    priv_set_fn(
+        scope,
+        global,
+        b"diting#g:tabNavigate",
+        "tabNavigate",
+        1,
+        cb_tab_navigate,
+    );
+}
+
+// ============================================================================
+// 3. ua_helpers.js
+// ============================================================================
+
+const GREASE_CHARS: [&str; 11] = [" ", "(", ":", "-", ".", "/", ")", ";", "=", "?", "_"];
+const GREASE_VERS: [&str; 3] = ["8", "99", "24"];
+const ORD3: [[usize; 3]; 6] = [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+];
+
+// Real build.patch per Chrome major, taken from Google's Chrome for Testing known-good
+// list (tools/webplatform/chrome/cft-builds.json; tools/webplatform/check_versions.py
+// checks every entry in this table).
+#[rustfmt::skip]
+pub const DITING_FULL_BUILD: [(&str, &str); 30] = [
+    ("130", "6723.116"), ("131", "6778.264"), ("132", "6834.159"), ("133", "6943.141"),
+    ("134", "6998.165"), ("135", "7049.114"), ("136", "7103.113"), ("137", "7151.119"),
+    ("138", "7204.183"), ("139", "7258.154"), ("140", "7339.207"), ("141", "7390.122"),
+    ("142", "7444.175"), ("143", "7499.192"), ("144", "7559.133"), ("145", "7632.117"),
+    ("146", "7680.165"), ("147", "7727.117"), ("148", "7778.178"), ("149", "7827.155"),
+    ("150", "7871.124"), ("151", "7922.138"), ("152", "7977.82"), ("153", "8010.52"),
+    ("154", "8037.92"), ("155", "8059.84"), ("156", "8078.73"), ("157", "8103.38"),
+    ("158", "8127.2"), ("159", "8129.0"),
+];
+
+fn current_ua_string(scope: &mut v8::PinScope<'_, '_>) -> String {
+    let global = scope.get_current_context().global(scope);
+    priv_get(scope, global, b"diting#g:ua")
+        .filter(|v| v.boolean_value(scope))
+        .and_then(|v| v.to_string(scope))
+        .map(|s| s.to_rust_string_lossy(scope))
+        .unwrap_or_default()
+}
+
+webidl_cb!(fn cb_platform_from_ua(scope, mut rv) {
+    let ua = current_ua_string(scope);
+    let out = if ua.contains("Windows") {
+        "Win32"
+    } else if ua.contains("Macintosh") || ua.contains("Mac OS X") {
+        "MacIntel"
+    } else if ua.contains("iPhone") || ua.contains("iPad") {
+        "iPhone"
+    } else if ua.contains("Android") {
+        "Linux armv8l"
+    } else {
+        "Linux x86_64"
+    };
+    rv.set(v8_str(scope, out).into());
+});
+
+webidl_cb!(fn cb_uadata_platform_from_ua(scope, mut rv) {
+    let ua = current_ua_string(scope);
+    let out = if ua.contains("Windows") {
+        "Windows"
+    } else if ua.contains("Macintosh") || ua.contains("Mac OS X") {
+        "macOS"
+    } else if ua.contains("Android") {
+        "Android"
+    } else {
+        "Linux"
+    };
+    rv.set(v8_str(scope, out).into());
+});
+
+webidl_cb!(fn cb_chrome_major_from_ua(scope, mut rv) {
+    let ua = current_ua_string(scope);
+    let major = ua
+        .find("Chrome/")
+        .and_then(|pos| {
+            let rest = &ua[pos + "Chrome/".len()..];
+            let end = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if end > 0 {
+                Some(&rest[..end])
+            } else {
+                None
+            }
+        })
+        .unwrap_or("157");
+    rv.set(v8_str(scope, major).into());
+});
+
+fn make_brand_obj<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    brand: &str,
+    version: &str,
+) -> Local<'s, v8::Value> {
+    let obj = v8::Object::new(scope);
+    let b = v8_str(scope, brand);
+    let v = v8_str(scope, version);
+    set_prop(scope, obj, "brand", b.into());
+    set_prop(scope, obj, "version", v.into());
+    obj.into()
+}
+
+webidl_cb!(fn cb_brand_list(scope, args, mut rv) {
+    let maj = args.get(0).number_value(scope).unwrap_or(157.0) as i64;
+    let maj_s = maj.to_string();
+    let c0 = GREASE_CHARS[maj.rem_euclid(11) as usize];
+    let c1 = GREASE_CHARS[(maj + 1).rem_euclid(11) as usize];
+    let grease_brand = format!("Not{c0}A{c1}Brand");
+    let grease_ver = GREASE_VERS[maj.rem_euclid(3) as usize];
+
+    let list = [
+        make_brand_obj(scope, &grease_brand, grease_ver),
+        make_brand_obj(scope, "Chromium", &maj_s),
+        make_brand_obj(scope, "Google Chrome", &maj_s),
+    ];
+    let o = ORD3[maj.rem_euclid(6) as usize];
+    let out = v8::Array::new(scope, 3);
+    for i in 0..3 {
+        let _ = out.set_index(scope, o[i] as u32, list[i]);
+    }
+    rv.set(out.into());
+});
+
+webidl_cb!(fn cb_nearest_build(scope, args, mut rv) {
+    let maj = args.get(0).number_value(scope).unwrap_or(f64::NAN);
+    let mut best: Option<&str> = None;
+    let mut best_d = f64::INFINITY;
+    for &(k, v) in &DITING_FULL_BUILD {
+        if let Ok(kn) = k.parse::<f64>() {
+            let d = (kn - maj).abs();
+            if d < best_d {
+                best_d = d;
+                best = Some(v);
+            }
+        }
+    }
+    match best {
+        Some(b) => rv.set(v8_str(scope, b).into()),
+        None => rv.set_null(),
+    }
+});
+
+pub fn install_ua_helpers(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
+    let tbl = v8::Object::new(scope);
+    for &(k, v) in &DITING_FULL_BUILD {
+        set_prop_str(scope, tbl, k, v);
+    }
+    install_hidden_val(scope, global, "__DITING_FULL_BUILD", tbl.into());
+
+    def_hidden_fn(scope, global, "__ditingBrandList", 1, cb_brand_list);
+    if let Some(f) = make_native_fn(
+        scope,
+        cb_chrome_major_from_ua,
+        "__ditingChromeMajorFromUA",
+        0,
+        None,
+    ) {
+        install_hidden_val(scope, global, "__ditingChromeMajorFromUA", f.into());
+    }
+    def_hidden_fn(scope, global, "__ditingNearestBuild", 1, cb_nearest_build);
+    if let Some(f) = make_native_fn(
+        scope,
+        cb_platform_from_ua,
+        "__ditingPlatformFromUA",
+        0,
+        None,
+    ) {
+        install_hidden_val(scope, global, "__ditingPlatformFromUA", f.into());
+    }
+    if let Some(f) = make_native_fn(
+        scope,
+        cb_uadata_platform_from_ua,
+        "__ditingUADataPlatformFromUA",
+        0,
+        None,
+    ) {
+        install_hidden_val(scope, global, "__ditingUADataPlatformFromUA", f.into());
+    }
+}
+
+// ============================================================================
+// 4. blob_urls.js
+// ============================================================================
+
+fn js_math_random(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> f64 {
+    if let Some(m) = get_prop(scope, global, "Math") {
+        if let Some(m_obj) = as_obj(m) {
+            if let Some(r) = call_method(scope, m_obj, "random", &[]) {
+                if let Some(n) = r.number_value(scope) {
+                    return n;
+                }
+            }
+        }
+    }
+    0.0
+}
+
+pub(crate) fn blob_caller_context(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> (String, String) {
+    let worker_origin = prop_obj(scope, global, "__ditingWinSlot")
+        .and_then(|ws| get_prop(scope, ws, "self"))
+        .filter(|s| s.is_object() && !s.strict_equals(global.into()))
+        .and_then(as_obj)
+        .and_then(|so| get_prop(scope, so, "origin"))
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope));
+    let (ctx_origin, ctx_part) =
+        crate::webidl::worker::worker_core::context_partition_key(scope, global);
+    if let Some(wo) = worker_origin {
+        if wo == "null" && ctx_origin != "null" {
+            return ("null".to_string(), "opaque:inline-worker".to_string());
+        }
+        return (wo, ctx_part);
+    }
+    let origin = if !ctx_origin.is_empty() && ctx_origin != "null" {
+        ctx_origin
+    } else {
+        prop_obj(scope, global, "location")
+            .and_then(|loc| get_prop(scope, loc, "origin"))
+            .filter(|v| v.boolean_value(scope))
+            .and_then(|v| v.to_string(scope))
+            .map(|s| s.to_rust_string_lossy(scope))
+            .filter(|s| !s.is_empty() && s != "null")
+            .or_else(|| prop_str(scope, global, "origin").filter(|s| !s.is_empty() && s != "null"))
+            .unwrap_or_else(|| "null".to_string())
+    };
+    (origin, ctx_part)
+}
+
+fn mint_blob_url<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    origin: &str,
+) -> Local<'s, v8::String> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    const VAR: &[u8; 4] = b"89ab";
+    let mut u = String::with_capacity(36);
+    while u.len() < 36 {
+        match u.len() {
+            8 | 13 | 18 | 23 => u.push('-'),
+            14 => u.push('4'),
+            19 => {
+                let idx = (js_math_random(scope, global) * 4.0)
+                    .floor()
+                    .clamp(0.0, 3.0) as usize;
+                u.push(VAR[idx] as char);
+            }
+            _ => {
+                let idx = (js_math_random(scope, global) * 16.0)
+                    .floor()
+                    .clamp(0.0, 15.0) as usize;
+                u.push(HEX[idx] as char);
+            }
+        }
+    }
+    let full = format!("blob:{origin}/{u}");
+    v8_str(scope, &full)
+}
+
+const MAX_LOCAL_BLOB_OBJS: u32 = 512;
+
+fn extract_blob_raw_bytes(
+    scope: &mut v8::PinScope<'_, '_>,
+    blob_obj: Local<'_, v8::Object>,
+) -> Vec<u8> {
+    get_prop(scope, blob_obj, "_bytes")
+        .and_then(crate::webidl::core::v8_util::bytes_from_buffer_source)
+        .unwrap_or_default()
+}
+
+webidl_cb!(fn cb_create_object_url(scope, global, args, mut rv) {
+    if args.length() == 0 {
+        throw_type_error(
+            scope,
+            "Failed to execute 'createObjectURL' on 'URL': 1 argument required, but only 0 present.",
+        );
+        return;
+    }
+    let blob_val = args.get(0);
+    let (caller_origin, caller_part) = blob_caller_context(scope, global);
+    if blob_val.is_object() && is_instance_of_global(scope, global, blob_val, "MediaSource") {
+        let id = mint_blob_url(scope, global, &caller_origin);
+        let ms_map = match prop_obj(scope, global, "__mediaSources") {
+            Some(m) => m,
+            None => {
+                let m = v8::Object::new(scope);
+                set_prop(scope, global, "__mediaSources", m.into());
+                m
+            }
+        };
+        let _ = ms_map.set(scope, id.into(), blob_val);
+        rv.set(id.into());
+        return;
+    }
+    let Some(blob_obj) = as_obj(blob_val) else {
+        throw_type_error(
+            scope,
+            "Failed to execute 'createObjectURL' on 'URL': parameter 1 is not of type 'Blob'.",
+        );
+        return;
+    };
+    let is_blob = get_prop(scope, blob_obj, "text").is_some_and(|v| v.is_function());
+    if !is_blob {
+        throw_type_error(
+            scope,
+            "Failed to execute 'createObjectURL' on 'URL': parameter 1 is not of type 'Blob'.",
+        );
+        return;
+    }
+
+    let id = mint_blob_url(scope, global, &caller_origin);
+    let id_rust = id.to_rust_string_lossy(scope);
+
+    if let Some(objs) = prop_obj(scope, global, "__blobObjs") {
+        let fifo = prop_arr(scope, global, "__blobFifo").unwrap_or_else(|| {
+            let arr = v8::Array::new(scope, 0);
+            install_hidden_val(scope, global, "__blobFifo", arr.into());
+            arr
+        });
+        while fifo.length() >= MAX_LOCAL_BLOB_OBJS {
+            let Some(evicted) = call_method(scope, fifo.into(), "shift", &[]) else {
+                break;
+            };
+            if evicted.is_undefined() {
+                break;
+            }
+            del_prop(scope, objs, evicted);
+        }
+        let len = fifo.length();
+        fifo.set_index(scope, len, id.into());
+        let _ = objs.set(scope, id.into(), blob_val);
+    }
+
+    let raw_bytes = extract_blob_raw_bytes(scope, blob_obj);
+    let mime_rust = prop_str(scope, blob_obj, "type").unwrap_or_default();
+    crate::worker_bridge::blob_registry_insert_for_context(
+        scope,
+        &id_rust,
+        raw_bytes,
+        &mime_rust,
+        &caller_origin,
+        &caller_part,
+    );
+
+    rv.set(id.into());
+});
+
+webidl_cb!(fn cb_revoke_object_url(scope, global, args) {
+    let url = args.get(0);
+    let (caller_origin, caller_part) = blob_caller_context(scope, global);
+
+    let mut allowed_local = true;
+    if let Some(url_s) = url.to_string(scope) {
+        let url_rust = url_s.to_rust_string_lossy(scope);
+        if url_rust.contains('#') {
+            allowed_local = false;
+        }
+        let url_orig = crate::worker_bridge::extract_blob_url_origin(&url_rust);
+        if !crate::worker_bridge::blob_access_allowed(&url_orig, "", &caller_origin, "") {
+            allowed_local = false;
+        }
+        if allowed_local {
+            crate::worker_bridge::blob_registry_remove_for_context(
+                scope,
+                &url_rust,
+                &caller_origin,
+                &caller_part,
+            );
+        }
+    }
+    if allowed_local {
+        if let Some(s) = get_prop(scope, global, "__blobObjs") {
+            if let Some(obj) = as_obj(s) {
+                del_prop(scope, obj, url);
+            }
+        }
+        if let Some(s) = get_prop(scope, global, "__mediaSources") {
+            if let Some(obj) = as_obj(s) {
+                del_prop(scope, obj, url);
+            }
+        }
+    }
+});
+
+pub fn install_blob_urls(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
+    let null_v = v8::null(scope);
+    set_prop(scope, global, "opener", null_v.into());
+
+    if !prop_bool(scope, global, "__blobObjs") {
+        let obj = v8::Object::new(scope);
+        set_prop(scope, global, "__blobObjs", obj.into());
+    }
+    if let Some(url_v) = get_prop(scope, global, "URL") {
+        if let Some(url_obj) = as_obj(url_v) {
+            if let Some(f) = make_native_fn(scope, cb_create_object_url, "createObjectURL", 1, None)
+            {
+                set_prop(scope, url_obj, "createObjectURL", f.into());
+            }
+            if let Some(f) = make_native_fn(scope, cb_revoke_object_url, "revokeObjectURL", 1, None)
+            {
+                set_prop(scope, url_obj, "revokeObjectURL", f.into());
+            }
+        }
+    }
+}

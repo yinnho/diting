@@ -114,7 +114,7 @@ fn activate_window_user_activation(
     let par_k = s(scope, "parent");
     let tr = v8::Boolean::new(scope, true);
     let mut cur: Option<Local<v8::Object>> =
-        crate::webidl::iframe_scripts_d1l::node_owning_doc(scope, global, target)
+        crate::webidl::iframe::iframe_scripts::node_owning_doc(scope, global, target)
             .and_then(|doc| {
                 let dvk = s(scope, "defaultView");
                 doc.get(scope, dvk.into())
@@ -239,7 +239,7 @@ fn invoke<'a>(
     let is_beforeunload = ty_str == "beforeunload";
     let is_win_error = ty_str == "error"
         && (target.strict_equals(global_for_ty.into())
-            || crate::webidl::event_hooks_d1j::is_iframe_win_target(scope, global_for_ty, target));
+            || crate::webidl::dom::event_hooks::is_iframe_win_target(scope, global_for_ty, target));
     let has_synced_on_prop = !legacy_on_handler
         && snapshot
             .iter()
@@ -586,7 +586,7 @@ pub(super) unsafe extern "C" fn dispatch(info: *const FunctionCallbackInfo) {
             v8::undefined(scope).into()
         };
         let orig_target_in_shadow =
-            crate::webidl::event_hooks_d1j::is_in_shadow_tree(scope, target);
+            crate::webidl::dom::event_hooks::is_in_shadow_tree(scope, target);
         // Origin observation: fires once per dispatch, right after the target is
         // stamped (mouse offsetX/Y resolution for Nodes).
         if let Some(h) = h {
@@ -613,15 +613,15 @@ pub(super) unsafe extern "C" fn dispatch(info: *const FunctionCallbackInfo) {
             }
         }
         let has_shadow = orig_target_in_shadow
-            || crate::webidl::event_hooks_d1j::path_has_shadow_root(scope, &path);
+            || crate::webidl::dom::event_hooks::path_has_shadow_root(scope, &path);
         if !orig_target_in_shadow {
             final_rel_override =
-                crate::webidl::event_hooks_d1j::pre_dispatch_retarget_related(scope, evo, target);
+                crate::webidl::dom::event_hooks::pre_dispatch_retarget_related(scope, evo, target);
         }
         // Snapshot per-entry shadow membership before any listener moves nodes.
         let path_in_shadow: Vec<bool> = if has_shadow {
             path.iter()
-                .map(|&n| crate::webidl::event_hooks_d1j::is_in_shadow_tree(scope, n))
+                .map(|&n| crate::webidl::dom::event_hooks::is_in_shadow_tree(scope, n))
                 .collect()
         } else {
             Vec::new()
@@ -629,8 +629,8 @@ pub(super) unsafe extern "C" fn dispatch(info: *const FunctionCallbackInfo) {
         if has_shadow {
             if let Some(&last_item) = path.last() {
                 let last_rt =
-                    crate::webidl::event_hooks_d1j::retarget_for_current(scope, target, last_item);
-                clear_targets = crate::webidl::event_hooks_d1j::is_in_shadow_tree(scope, last_rt);
+                    crate::webidl::dom::event_hooks::retarget_for_current(scope, target, last_item);
+                clear_targets = crate::webidl::dom::event_hooks::is_in_shadow_tree(scope, last_rt);
             }
         }
         // the path is the event's composedPath() for the duration of the dispatch
@@ -683,20 +683,20 @@ pub(super) unsafe extern "C" fn dispatch(info: *const FunctionCallbackInfo) {
                     break;
                 }
                 let cur = path[i];
-                if crate::webidl::event_hooks_d1j::should_suppress_related_target_at(
+                if crate::webidl::dom::event_hooks::should_suppress_related_target_at(
                     scope, evo, target, cur,
                 ) {
                     continue;
                 }
-                let rt = crate::webidl::event_hooks_d1j::retarget_for_current(scope, target, cur);
-                let vis = crate::webidl::event_hooks_d1j::visible_composed_path_for_current(
+                let rt = crate::webidl::dom::event_hooks::retarget_for_current(scope, target, cur);
+                let vis = crate::webidl::dom::event_hooks::visible_composed_path_for_current(
                     scope, &path, cur,
                 );
                 ev.set(scope, S_TARGET, rt.into());
                 ev.set(scope, S_PATH, vis.into());
                 if has_win_event {
                     let hide = path_in_shadow[i]
-                        || crate::webidl::event_hooks_d1j::is_in_shadow_tree(scope, rt);
+                        || crate::webidl::dom::event_hooks::is_in_shadow_tree(scope, rt);
                     let _ = global.set_private(
                         scope,
                         cur_ev_key,
@@ -712,11 +712,11 @@ pub(super) unsafe extern "C" fn dispatch(info: *const FunctionCallbackInfo) {
             }
             // target: path[0]
             if !ev.truthy(scope, S_STOPPED)
-                && !crate::webidl::event_hooks_d1j::should_suppress_related_target_at(
+                && !crate::webidl::dom::event_hooks::should_suppress_related_target_at(
                     scope, evo, target, path[0],
                 )
             {
-                let vis = crate::webidl::event_hooks_d1j::visible_composed_path_for_current(
+                let vis = crate::webidl::dom::event_hooks::visible_composed_path_for_current(
                     scope, &path, path[0],
                 );
                 ev.set(scope, S_TARGET, target.into());
@@ -744,21 +744,21 @@ pub(super) unsafe extern "C" fn dispatch(info: *const FunctionCallbackInfo) {
                         break;
                     }
                     let cur = path[i];
-                    if crate::webidl::event_hooks_d1j::should_suppress_related_target_at(
+                    if crate::webidl::dom::event_hooks::should_suppress_related_target_at(
                         scope, evo, target, cur,
                     ) {
                         continue;
                     }
                     let rt =
-                        crate::webidl::event_hooks_d1j::retarget_for_current(scope, target, cur);
-                    let vis = crate::webidl::event_hooks_d1j::visible_composed_path_for_current(
+                        crate::webidl::dom::event_hooks::retarget_for_current(scope, target, cur);
+                    let vis = crate::webidl::dom::event_hooks::visible_composed_path_for_current(
                         scope, &path, cur,
                     );
                     ev.set(scope, S_TARGET, rt.into());
                     ev.set(scope, S_PATH, vis.into());
                     if has_win_event {
                         let hide = path_in_shadow[i]
-                            || crate::webidl::event_hooks_d1j::is_in_shadow_tree(scope, rt);
+                            || crate::webidl::dom::event_hooks::is_in_shadow_tree(scope, rt);
                         let _ = global.set_private(
                             scope,
                             cur_ev_key,
@@ -771,7 +771,7 @@ pub(super) unsafe extern "C" fn dispatch(info: *const FunctionCallbackInfo) {
             }
             if let Some(&root_item) = path.last() {
                 let final_rt =
-                    crate::webidl::event_hooks_d1j::retarget_for_current(scope, target, root_item);
+                    crate::webidl::dom::event_hooks::retarget_for_current(scope, target, root_item);
                 ev.set(scope, S_TARGET, final_rt.into());
             }
         }
@@ -794,9 +794,9 @@ pub(super) unsafe extern "C" fn dispatch(info: *const FunctionCallbackInfo) {
     ev.set_bool(scope, S_DISPATCHED, false);
     if clear_targets {
         ev.set(scope, S_TARGET, nul.into());
-        crate::webidl::event_hooks_d1j::set_event_related_target(scope, evo, nul.into());
+        crate::webidl::dom::event_hooks::set_event_related_target(scope, evo, nul.into());
     } else if let Some(rel_ov) = final_rel_override {
-        crate::webidl::event_hooks_d1j::set_event_related_target(scope, evo, rel_ov.into());
+        crate::webidl::dom::event_hooks::set_event_related_target(scope, evo, rel_ov.into());
     }
     let canceled = ev.truthy(scope, S_PREVENTED);
     // Activation epilogue: commit/cancel the flip and run post-click

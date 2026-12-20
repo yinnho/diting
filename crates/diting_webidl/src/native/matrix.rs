@@ -580,7 +580,7 @@ unsafe extern "C" fn method(info: *const FunctionCallbackInfo) {
                 m.iter().all(|n| n.is_finite())
             };
             if !all_finite {
-                let exc = crate::webidl::convert::new_dom_exception(
+                let exc = crate::webidl::core::convert::new_dom_exception(
                     scope,
                     &format!("{ctx}: Matrix contains non-finite values."),
                     "InvalidStateError",

@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use diting_net::{CallbackRegistry, CookieJar, HttpClient};
 use diting_runtime::vm::{LoopError, Vm};
-use diting_webidl::webidl::worker_threaded_d1r::{
+use diting_webidl::webidl::worker_runtime::{
     close_dedicated_worker_scope_ports_and_children, dispatch_dedicated_worker_inbound_message,
     dress_dedicated_worker_global_scope, eval_dedicated_classic_top_level,
     poll_realm_worker_bridges, report_dedicated_worker_exception, start_dedicated_worker_cdp_eval,

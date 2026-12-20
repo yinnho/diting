@@ -1,0 +1,486 @@
+//! Native Rust implementation of `tail_members.js` statics & transports (Phase D1b):
+//! `HTMLScriptElement.supports`, `BluetoothUUID`, `IdentityProvider`, `MediaSource`,
+//! `RestrictionTarget`, WebRTC/WebTransport/GPU/ViewTransition/XHR, `AudioPlaybackStats`,
+//! plus shared branded constant & private-slot getter callbacks.
+
+use super::tail_dom_canvas::{
+    alloc_pair_slot, check_brand, check_obj, def_m_i32, def_ro_const_unchecked, def_ro_i32,
+    define_accessor, define_method_on, ensure_to_string_tag, get_fn, install_ro_const,
+    obj_create_proto, proto_of, reject_type_err, require_args, seat_ctor_last,
+};
+use super::tail_media_css::def_slot_lazy;
+use crate::webidl::core::convert::{
+    illegal_invocation as illegal, new_dom_exception, throw_dom_exception, throw_type_error as fail,
+};
+use crate::webidl::core::v8_helpers::rv_opt;
+use crate::webidl::core::v8_util::{
+    priv_get, priv_get_obj, priv_set, read_slot_arr, rejected_promise, webidl_cb,
+};
+use crate::webidl::core::value_families::is_instance_of_global;
+use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
+use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::html::htmlelement_api::has_own;
+use v8::{Local, Name};
+
+const PRIV_APS_SLOTS: &[u8] = b"diting#aps_slots";
+const PRIV_APS_CTX: &[u8] = b"diting#aps_ctx";
+
+crate::webidl::core::v8_util::ext_refs!(=>
+    cb_brand_ro_const, cb_priv_ro_get, cb_bt_uuid, cb_tail_static, cb_transport_misc, cb_aps_op,
+);
+
+// ---------------------------------------------------------------------------
+// Shared branded constant & private slot getters (used across tail_*.rs)
+// ---------------------------------------------------------------------------
+
+pub(crate) fn def_brand_ro_const(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<v8::Object>,
+    cn: &str,
+    name: &str,
+    val: Local<v8::Value>,
+) {
+    if let Some(p) = proto_of(scope, global, cn) {
+        let cns = v8_str(scope, cn);
+        let slot = alloc_pair_slot(scope, global, cns.into(), val);
+        def_ro_i32(scope, p, name, cb_brand_ro_const, slot);
+    }
+}
+
+pub(crate) fn def_brand_method_const(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<v8::Object>,
+    cn: &str,
+    name: &str,
+    len: i32,
+    val: Local<v8::Value>,
+) {
+    if let Some(p) = proto_of(scope, global, cn) {
+        let cns = v8_str(scope, cn);
+        let slot = alloc_pair_slot(scope, global, cns.into(), val);
+        def_m_i32(scope, p, name, len, cb_brand_ro_const, slot);
+    }
+}
+
+pub(crate) fn def_priv_ro(
+    scope: &mut v8::PinScope<'_, '_>,
+    proto: Local<v8::Object>,
+    name: &str,
+    priv_name: &str,
+    key: &str,
+    brand: Option<&str>,
+) {
+    let tag = format!("{priv_name}\0{key}\0{}", brand.unwrap_or(""));
+    let tv: Local<v8::Value> = v8_str(scope, &tag).into();
+    if let Some(g) = make_native_fn(scope, cb_priv_ro_get, &format!("get {name}"), 0, Some(tv)) {
+        let nk: Local<Name> = v8_str(scope, name).into();
+        define_accessor(scope, proto, nk, Some(g), None);
+    }
+}
+
+webidl_cb!(fn cb_brand_ro_const(scope, global, args, mut rv) -> Option<()> {
+    let idx = args.data().int32_value(scope).unwrap_or(-1);
+    let pair = read_slot_arr(scope, global, idx)?;
+    let cn = pair
+        .get_index(scope, 0)
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    if check_brand(scope, global, args.this().into(), &cn) {
+        rv_opt(&mut rv, pair.get_index(scope, 1));
+    }
+});
+
+webidl_cb!(fn cb_priv_ro_get(scope, global, args, mut rv) {
+    let raw = args.data().to_rust_string_lossy(scope);
+    let mut it = raw.split('\0');
+    let (Some(priv_name), Some(key), Some(brand)) = (it.next(), it.next(), it.next()) else {
+        illegal(scope);
+        return;
+    };
+    if !brand.is_empty() && !check_brand(scope, global, args.this().into(), brand) {
+        return;
+    }
+    let Some(rec) = priv_get_obj(scope, args.this(), priv_name.as_bytes()) else {
+        illegal(scope);
+        return;
+    };
+    rv_opt(&mut rv, get_prop(scope, rec, key));
+});
+
+// ---------------------------------------------------------------------------
+// 1. Statics (HTMLScriptElement, BluetoothUUID, IdentityProvider, RestrictionTarget)
+// ---------------------------------------------------------------------------
+
+fn is_lower_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, &c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == b'-'
+            } else {
+                c.is_ascii_digit() || (b'a'..=b'f').contains(&c)
+            }
+        })
+}
+
+const BT_METHODS: [&str; 4] = [
+    "canonicalUUID",
+    "getService",
+    "getCharacteristic",
+    "getDescriptor",
+];
+
+webidl_cb!(fn cb_bt_uuid(scope, args, mut rv) -> Option<()> {
+    let kind = args.data().int32_value(scope).unwrap_or(0) as usize;
+    let m = BT_METHODS.get(kind).copied().unwrap_or("canonicalUUID");
+    if !require_args(scope, &args, 1, m, "BluetoothUUID") {
+        return None;
+    }
+    let alias = args.get(0);
+    let numeric = if kind == 0 {
+        let n = alias.number_value(scope).unwrap_or(f64::NAN);
+        (n.is_finite() && n >= 0.0 && n <= f64::from(u32::MAX) && n.fract() == 0.0)
+            .then_some(n as u32)
+    } else if alias.is_number() {
+        let n = alias.number_value(scope).unwrap_or(0.0);
+        Some(if n.is_finite() {
+            (n.trunc() as i64) as u32
+        } else {
+            0
+        })
+    } else {
+        None
+    };
+    if let Some(u) = numeric {
+        rv.set(v8_str(scope, &format!("{u:08x}-0000-1000-8000-00805f9b34fb")).into());
+        return None;
+    }
+    let ss = alias.to_string(scope)?;
+    let s = ss.to_rust_string_lossy(scope);
+    if is_lower_uuid(&s) {
+        rv.set(ss.into());
+    } else {
+        fail(
+            scope,
+            &format!("Failed to execute '{m}' on 'BluetoothUUID': Invalid UUID: '{s}'."),
+        );
+    }
+});
+
+// 0=HTMLScriptElement.supports, 1=IdentityProvider.getUserInfo,
+// 2=IdentityProvider.resolve, 3=RestrictionTarget.fromElement
+webidl_cb!(fn cb_tail_static(scope, global, args, mut rv) -> Option<()> {
+    match args.data().int32_value(scope).unwrap_or(-1) {
+        0 => {
+            if !require_args(scope, &args, 1, "supports", "HTMLScriptElement") {
+                return None;
+            }
+            if let Some(ts) = args.get(0).to_string(scope) {
+                let ok = matches!(
+                    ts.to_rust_string_lossy(scope).as_str(),
+                    "classic" | "module" | "importmap" | "speculationrules"
+                );
+                rv.set_bool(ok);
+            }
+        }
+        1 => {
+            let p = if args.length() < 1 {
+                reject_type_err(
+                    scope,
+                    "Failed to execute 'getUserInfo' on 'IdentityProvider': 1 argument required, but only 0 present.",
+                )
+            } else {
+                let exc = new_dom_exception(
+                    scope,
+                    "Failed to execute getUserInfo: not signed in",
+                    "NetworkError",
+                );
+                rejected_promise(scope, exc)
+            };
+            rv_opt(&mut rv, p);
+        }
+        2 => {
+            let _ = require_args(scope, &args, 1, "resolve", "IdentityProvider");
+        }
+        3 => {
+            let p = if args.length() < 1 {
+                reject_type_err(
+                    scope,
+                    "Failed to execute 'fromElement' on 'RestrictionTarget': 1 argument required, but only 0 present.",
+                )
+            } else if is_instance_of_global(scope, global, args.get(0), "Element") {
+                let resolver = v8::PromiseResolver::new(scope)?;
+                let inst = proto_of(scope, global, "RestrictionTarget")
+                    .and_then(|p| obj_create_proto(scope, p))
+                    .unwrap_or_else(|| v8::Object::new(scope));
+                resolver.resolve(scope, inst.into());
+                Some(resolver.get_promise(scope).into())
+            } else {
+                reject_type_err(
+                    scope,
+                    "Failed to execute 'fromElement' on 'RestrictionTarget': parameter 1 is not of type 'Element'.",
+                )
+            };
+            rv_opt(&mut rv, p);
+        }
+        _ => {}
+    }
+});
+
+// ---------------------------------------------------------------------------
+// 2. Transports, Misc Prototypes & AudioPlaybackStats
+// ---------------------------------------------------------------------------
+
+const ITER_NAMES: [&str; 3] = ["entries", "keys", "values"];
+
+// 0=[], 1={}, 2=Object.toString, 3..=5=RTCStatsReport iterators,
+// 6=RTCPeerConnectionIceEvent.candidate, 7=noop_obj, 8=ViewTransition.waitUntil,
+// 9/10=XMLHttpRequest.{setAttributionReporting,setPrivateToken}
+webidl_cb!(fn cb_transport_misc(scope, global, args, mut rv) {
+    let this = args.this();
+    if !check_obj(scope, this.into()) {
+        return;
+    }
+    let kind = args.data().int32_value(scope).unwrap_or(-1);
+    match kind {
+        0 => rv.set(v8::Array::new(scope, 0).into()),
+        1 => rv.set(v8::Object::new(scope).into()),
+        2 => {
+            rv_opt(&mut rv, proto_of(scope, global, "Object")
+                .and_then(|op| get_fn(scope, op, "toString"))
+                .and_then(|tf| tf.call(scope, this.into(), &[])));
+        }
+        3..=5 => {
+            let name = ITER_NAMES[(kind - 3) as usize];
+            let res = if is_instance_of_global(scope, global, this.into(), "Map") {
+                proto_of(scope, global, "Map")
+                    .and_then(|mp| get_fn(scope, mp, name))
+                    .and_then(|f| f.call(scope, this.into(), &[]))
+            } else {
+                let arr = v8::Array::new(scope, 0);
+                call_method(scope, arr.into(), name, &[])
+            };
+            rv_opt(&mut rv, res);
+        }
+        6 => {
+            let val = get_prop(scope, this, "_candidate")
+                .filter(|v| !v.is_undefined())
+                .unwrap_or_else(|| v8::null(scope).into());
+            rv.set(val);
+        }
+        7 => {}
+        8 => {
+            let _ = require_args(scope, &args, 1, "waitUntil", "ViewTransition");
+        }
+        9 | 10 => {
+            let n = if kind == 9 {
+                "setAttributionReporting"
+            } else {
+                "setPrivateToken"
+            };
+            if !require_args(scope, &args, 1, n, "XMLHttpRequest") {
+                return;
+            }
+            if get_prop(scope, this, "readyState")
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(-1)
+                != 1
+            {
+                throw_dom_exception(
+                    scope,
+                    &format!("Failed to execute '{n}' on 'XMLHttpRequest': The object's state must be OPENED."),
+                    "InvalidStateError",
+                );
+            }
+        }
+        _ => {}
+    }
+});
+
+const APS_KEYS: [&str; 6] = [
+    "underrunDuration",
+    "underrunEvents",
+    "totalDuration",
+    "averageLatency",
+    "minimumLatency",
+    "maximumLatency",
+];
+
+// Data = (slot << 4) | op:
+// 0..=5 AudioPlaybackStats getters, 6 resetLatency, 7 toJSON, 8 AudioContext.playbackStats
+webidl_cb!(fn cb_aps_op(scope, global, args, mut rv) -> Option<()> {
+    let packed = args.data().int32_value(scope).unwrap_or(-1);
+    let op = (packed & 0xf) as usize;
+    let this = args.this();
+    if op == 8 {
+        if !check_brand(scope, global, this.into(), "AudioContext") {
+            return None;
+        }
+        if let Some(existing) = priv_get(scope, this, PRIV_APS_CTX) {
+            rv.set(existing);
+            return None;
+        }
+        let obj = proto_of(scope, global, "AudioPlaybackStats").and_then(|p| obj_create_proto(scope, p))?;
+        let rec = v8::Object::new(scope);
+        let z = v8::Integer::new(scope, 0);
+        for key in APS_KEYS {
+            set_prop(scope, rec, key, z.into());
+        }
+        priv_set(scope, obj, PRIV_APS_SLOTS, rec.into());
+        priv_set(scope, this, PRIV_APS_CTX, obj.into());
+        rv.set(obj.into());
+        return None;
+    }
+    let Some(rec) = priv_get_obj(scope, this, PRIV_APS_SLOTS) else {
+        illegal(scope);
+        return None;
+    };
+    match op {
+        0..=5 => {
+            rv_opt(&mut rv, get_prop(scope, rec, APS_KEYS[op]));
+        }
+        6 => {
+            let z = v8::Integer::new(scope, 0);
+            for key in &APS_KEYS[3..6] {
+                set_prop(scope, rec, key, z.into());
+            }
+        }
+        7 => {
+            let out = v8::Object::new(scope);
+            for key in APS_KEYS {
+                if let Some(v) = get_prop(scope, rec, key) {
+                    set_prop(scope, out, key, v);
+                }
+            }
+            rv.set(out.into());
+        }
+        _ => {}
+    }
+});
+
+// ---------------------------------------------------------------------------
+// Installer
+// ---------------------------------------------------------------------------
+
+pub(crate) fn install_tail_transports(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
+    for (i, m) in BT_METHODS.iter().enumerate() {
+        if let Some(c) = get_fn(scope, global, "BluetoothUUID") {
+            let co: Local<v8::Object> = c.into();
+            if !has_own(scope, co, m) {
+                let d = v8::Integer::new(scope, i as i32);
+                define_method_on(scope, co, m, cb_bt_uuid, 1, Some(d.into()));
+            }
+        }
+    }
+    for &(cn, name, len, cb, data) in &[
+        (
+            "HTMLScriptElement",
+            "supports",
+            1,
+            cb_tail_static as RawCb,
+            Some(0),
+        ),
+        (
+            "IdentityProvider",
+            "close",
+            0,
+            crate::webidl::core::v8_util::cb_noop as RawCb,
+            None,
+        ),
+        (
+            "IdentityProvider",
+            "getUserInfo",
+            1,
+            cb_tail_static as RawCb,
+            Some(1),
+        ),
+        (
+            "IdentityProvider",
+            "resolve",
+            1,
+            cb_tail_static as RawCb,
+            Some(2),
+        ),
+        (
+            "RestrictionTarget",
+            "fromElement",
+            1,
+            cb_tail_static as RawCb,
+            Some(3),
+        ),
+    ] {
+        if let Some(c) = get_fn(scope, global, cn) {
+            let co: Local<v8::Object> = c.into();
+            if !has_own(scope, co, name) {
+                let d = data.map(|i| v8::Integer::new(scope, i).into());
+                define_method_on(scope, co, name, cb, len, d);
+            }
+        }
+    }
+    if let Some(c) = get_fn(scope, global, "MediaSource") {
+        let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+        def_ro_const_unchecked(scope, global, c.into(), "canConstructInDedicatedWorker", tv);
+    }
+
+    let nv: Local<v8::Value> = v8::null(scope).into();
+    let empty: Local<v8::Value> = v8::String::empty(scope).into();
+    for &(cn, name, is_empty) in &[
+        ("RTCDtlsTransport", "iceTransport", false),
+        ("RTCSctpTransport", "transport", false),
+        ("RTCSctpTransport", "maxChannels", false),
+        ("WebTransport", "protocol", true),
+        ("ViewTransition", "transitionRoot", false),
+        ("ToggleEvent", "source", false),
+    ] {
+        if let Some(p) = proto_of(scope, global, cn) {
+            install_ro_const(scope, global, p, name, if is_empty { empty } else { nv });
+        }
+    }
+    for &(cn, name, kind) in &[
+        ("WebTransport", "incomingUnidirectionalStreams", 1),
+        ("WebTransport", "incomingBidirectionalStreams", 2),
+        ("GPUAdapter", "features", 3),
+        ("GPUAdapter", "limits", 4),
+        ("GPUAdapter", "info", 5),
+        ("WritableStreamDefaultController", "signal", 6),
+        ("ViewTransition", "types", 7),
+    ] {
+        if let Some(p) = proto_of(scope, global, cn) {
+            def_slot_lazy(scope, p, name, kind);
+        }
+    }
+    for &(cn, name, len, kind) in &[
+        ("RTCDtlsTransport", "getRemoteCertificates", 0, 0),
+        ("RTCEncodedAudioFrame", "getMetadata", 0, 1),
+        ("RTCEncodedAudioFrame", "toString", 0, 2),
+        ("RTCStatsReport", "entries", 0, 3),
+        ("RTCStatsReport", "keys", 0, 4),
+        ("RTCStatsReport", "values", 0, 5),
+        ("ServiceWorkerContainer", "startMessages", 0, 7),
+        ("ViewTransition", "waitUntil", 1, 8),
+        ("XMLHttpRequest", "setAttributionReporting", 1, 9),
+        ("XMLHttpRequest", "setPrivateToken", 1, 10),
+    ] {
+        if let Some(p) = proto_of(scope, global, cn) {
+            def_m_i32(scope, p, name, len, cb_transport_misc, kind);
+        }
+    }
+    if let Some(p) = proto_of(scope, global, "RTCPeerConnectionIceEvent") {
+        def_ro_i32(scope, p, "candidate", cb_transport_misc, 6);
+    }
+
+    if let (Some(aps_p), Some(ac_p)) = (
+        proto_of(scope, global, "AudioPlaybackStats"),
+        proto_of(scope, global, "AudioContext"),
+    ) {
+        for (i, key) in APS_KEYS.iter().enumerate() {
+            def_ro_i32(scope, aps_p, key, cb_aps_op, i as i32);
+        }
+        for (op, name) in [(6, "resetLatency"), (7, "toJSON")] {
+            def_m_i32(scope, aps_p, name, 0, cb_aps_op, op);
+        }
+        seat_ctor_last(scope, global, aps_p);
+        ensure_to_string_tag(scope, aps_p, "AudioPlaybackStats");
+        def_ro_i32(scope, ac_p, "playbackStats", cb_aps_op, 8);
+    }
+}

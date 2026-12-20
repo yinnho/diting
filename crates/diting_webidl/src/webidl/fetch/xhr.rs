@@ -1,0 +1,1009 @@
+//! Phase D1n-3a: Native `XMLHttpRequestEventTarget`, `XMLHttpRequest`, and
+//! `__ditingSignerGateHold` (`xhr.js`).
+//!
+//! All internal XHR fields (`method`, `url`, `async`, `headers`, `responseHeaders`,
+//! `timeoutTimer`, `timedOut`, `aborted`, `overrideMime`) live in a WeakMap slot so
+//! instances expose zero internal own keys, while public lifted attributes ride
+//! `__diting_liftSlot(this)` and prototype accessors.
+
+use super::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
+use super::xhr_gate::{
+    apply_local_xhr, attach_xhr_worker_opts, cb_signer_gate_hold, cb_xhr_local_apply,
+    clone_headers_with_ct, dispatch_xhr_upload_events, has_xs_header, prepare_xhr_upload_body,
+    send_sync_xhr, signer_gate_hold, xhr_set_with_credentials,
+};
+use super::xhr_resp::{
+    cb_xhr_body_then, cb_xhr_hdr_foreach, cb_xhr_resp_catch, cb_xhr_resp_then,
+    cb_xhr_timeout_timer, schedule_xhr_timeout_timer,
+};
+use crate::webidl::core::v8_helpers::rv_opt;
+use crate::webidl::core::value_families::{build_sub_iface, seal_iface};
+use crate::webidl::finalize::finalize_window::make_native_fn;
+use v8::{Local, PropertyAttribute};
+
+const XHR_CONSTS: [(&str, i32); 5] = [
+    ("UNSENT", 0),
+    ("OPENED", 1),
+    ("HEADERS_RECEIVED", 2),
+    ("LOADING", 3),
+    ("DONE", 4),
+];
+
+crate::webidl::core::v8_util::ext_refs!(=>
+    cb_xhr_ctor, cb_xhr_method, cb_xhr_timeout_timer, cb_xhr_resp_then, cb_xhr_body_then,
+    cb_xhr_resp_catch, cb_xhr_hdr_foreach, cb_xhr_event_handler,
+);
+
+const PRIV_XHR_BAG: &[u8] = b"diting#xhr_bag";
+
+fn xhr_upload_brand_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = v8_str(scope, "diting:xhr_upload_brand");
+    v8::Private::for_api(scope, Some(k))
+}
+
+// data: "<0|1>\0<0|1>\0<prop_name>" (is_setter, xhr_only, prop_name)
+webidl_cb!(fn cb_xhr_event_handler(scope, args, mut rv) -> Option<()> {
+    let spec = args.data().to_rust_string_lossy(scope);
+    let mut parts = spec.splitn(3, '\0');
+    let is_setter = parts.next() == Some("1");
+    let xhr_only = parts.next() == Some("1");
+    let prop_name = parts.next()?;
+    let this = args.this();
+    let is_xhr = xhr_bag(scope, this).is_some();
+    let is_valid = if xhr_only {
+        is_xhr
+    } else {
+        let up_key = xhr_upload_brand_key(scope);
+        is_xhr || this.get_private(scope, up_key).is_some_and(|v| v.is_true())
+    };
+    if !is_valid {
+        crate::webidl::core::convert::throw_type_error(scope, "Illegal invocation");
+        return None;
+    }
+    let pk_s = v8_str(scope, &format!("diting:xhr_evh_{prop_name}"));
+    let pk = v8::Private::for_api(scope, Some(pk_s));
+    if is_setter {
+        let v = args.get(0);
+        let stored: Local<v8::Value> = if v.is_function() {
+            v
+        } else {
+            v8::null(scope).into()
+        };
+        let _ = this.set_private(scope, pk, stored);
+    } else {
+        let val = this
+            .get_private(scope, pk)
+            .filter(|v| v.is_function())
+            .unwrap_or_else(|| v8::null(scope).into());
+        rv.set(val);
+    }
+});
+
+use crate::webidl::core::v8_util::{
+    as_obj, priv_get_obj, priv_set, prop_bool, prop_f64, prop_fn, prop_i32, prop_obj, prop_str,
+    prop_str_lossy, set_prop_bool, set_prop_f64, set_prop_i32, set_prop_str, webidl_cb,
+};
+
+pub(crate) use crate::webidl::core::v8_util::lift_slot;
+
+pub(crate) fn xhr_bag<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    xhr: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    priv_get_obj(scope, xhr, PRIV_XHR_BAG)
+}
+
+pub(crate) fn throw_dom_exception(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    msg: &str,
+    name: &str,
+) {
+    if let Some(ctor) = prop_fn(scope, global, "DOMException") {
+        let mv = v8_str(scope, msg);
+        let nv = v8_str(scope, name);
+        if let Some(err) = ctor.new_instance(scope, &[mv.into(), nv.into()]) {
+            scope.throw_exception(err.into());
+            return;
+        }
+    }
+    let s = v8_str(scope, msg);
+    let e = v8::Exception::error(scope, s);
+    scope.throw_exception(e);
+}
+
+pub(crate) use crate::webidl::core::v8_util::date_now;
+
+pub(crate) fn perf_now(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> f64 {
+    prop_obj(scope, global, "performance")
+        .and_then(|p| call_method(scope, p, "now", &[]))
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(0.0)
+}
+
+pub(crate) fn fire_xhr_event(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    xhr: Local<'_, v8::Object>,
+    ev_type: &str,
+) {
+    let ctor_name = if ev_type == "readystatechange" {
+        "Event"
+    } else {
+        "ProgressEvent"
+    };
+    if let Some(ctor) = prop_fn(scope, global, ctor_name) {
+        let tv = v8_str(scope, ev_type);
+        if let Some(ev) = ctor.new_instance(scope, &[tv.into()]) {
+            let _ = call_method(scope, xhr, "dispatchEvent", &[ev.into()]);
+        }
+    }
+}
+
+pub(crate) fn fire_xhr_progress_event(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    xhr: Local<'_, v8::Object>,
+    ev_type: &str,
+    loaded: f64,
+    total: f64,
+    length_computable: bool,
+) {
+    if let Some(ctor) = prop_fn(scope, global, "ProgressEvent") {
+        let tv = v8_str(scope, ev_type);
+        let init = v8::Object::new(scope);
+        let lv = v8::Number::new(scope, loaded);
+        let totv = v8::Number::new(scope, total);
+        let lcv = v8::Boolean::new(scope, length_computable);
+        set_prop(scope, init, "loaded", lv.into());
+        set_prop(scope, init, "total", totv.into());
+        set_prop(scope, init, "lengthComputable", lcv.into());
+        if let Some(ev) = ctor.new_instance(scope, &[tv.into(), init.into()]) {
+            let _ = call_method(scope, xhr, "dispatchEvent", &[ev.into()]);
+        }
+    }
+}
+
+pub(crate) fn set_ready_state(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    xhr: Local<'_, v8::Object>,
+    state: i32,
+) {
+    if let Some(xs) = lift_slot(scope, global, xhr) {
+        set_prop_i32(scope, xs, "readyState", state);
+    }
+    fire_xhr_event(scope, global, xhr, "readystatechange");
+}
+
+pub(crate) fn clear_timeout_timer(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    bag: Local<'_, v8::Object>,
+) {
+    if let Some(tid) = get_prop(scope, bag, "timeoutTimer").filter(|v| v.boolean_value(scope)) {
+        let _ = call_global(scope, global, "clearTimeout", &[tid]);
+        let null_v: Local<v8::Value> = v8::null(scope).into();
+        set_prop(scope, bag, "timeoutTimer", null_v);
+    }
+}
+
+pub(crate) fn header_ci(
+    scope: &mut v8::PinScope<'_, '_>,
+    hdrs: Local<'_, v8::Object>,
+    want_lower: &str,
+) -> Option<String> {
+    let keys = hdrs.get_own_property_names(scope, Default::default())?;
+    for i in 0..keys.length() {
+        let Some(k) = keys.get_index(scope, i) else {
+            continue;
+        };
+        let ks = k.to_rust_string_lossy(scope);
+        if ks.to_ascii_lowercase() == want_lower {
+            if let Some(v) = hdrs.get(scope, k) {
+                if !v.is_null_or_undefined() {
+                    return Some(v.to_rust_string_lossy(scope));
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) use super::xhr_helpers::xhr_query_in_doc_charset;
+
+webidl_cb!(fn cb_xhr_ctor(scope, args) -> Option<()> {
+    if !args.is_construct_call() {
+        crate::webidl::core::convert::throw_type_error(
+            scope,
+            "Failed to construct 'XMLHttpRequest': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+        );
+        return None;
+    }
+    let global = scope.get_current_context().global(scope);
+    let this = args.this();
+    let xs = lift_slot(scope, global, this)?;
+    let z = v8::Integer::new(scope, 0);
+    let emp = v8_str(scope, "");
+    let null_v: Local<v8::Value> = v8::null(scope).into();
+    let f = v8::Boolean::new(scope, false);
+    let t = v8::Boolean::new(scope, true);
+
+    set_prop(scope, xs, "readyState", z.into());
+    set_prop(scope, xs, "status", z.into());
+    set_prop(scope, xs, "statusText", emp.into());
+    set_prop(scope, xs, "responseText", emp.into());
+    set_prop(scope, xs, "responseXML", null_v);
+    set_prop(scope, xs, "responseURL", emp.into());
+    set_prop(scope, xs, "response", emp.into());
+
+    set_prop(scope, xs, "responseType", emp.into());
+    set_prop(scope, xs, "timeout", z.into());
+    set_prop(scope, xs, "withCredentials", f.into());
+
+    if let (Some(u_proto), Some(oc)) = (
+        prop_obj(scope, global, "XMLHttpRequestUpload")
+            .and_then(|c| get_prop(scope, c, "prototype")),
+        prop_obj(scope, global, "Object"),
+    ) {
+        if let Some(u) = call_method(scope, oc, "create", &[u_proto]) {
+            if let Some(uo) = as_obj(u) {
+                let up_key = xhr_upload_brand_key(scope);
+                let _ = uo.set_private(scope, up_key, t.into());
+            }
+            set_prop(scope, xs, "upload", u);
+        }
+    }
+
+    let bag = v8::Object::new(scope);
+    set_prop_str(scope, bag, "method", "GET");
+    set_prop(scope, bag, "url", emp.into());
+    set_prop(scope, bag, "async", t.into());
+    let h1 = v8::Object::new(scope);
+    let h2 = v8::Object::new(scope);
+    set_prop(scope, bag, "headers", h1.into());
+    set_prop(scope, bag, "responseHeaders", h2.into());
+    set_prop(scope, bag, "timeoutTimer", null_v);
+    set_prop(scope, bag, "timedOut", f.into());
+    set_prop(scope, bag, "aborted", f.into());
+    set_prop(scope, bag, "seq", z.into());
+    let inc_v: Local<v8::Value> = crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global)
+        .map(Into::into)
+        .unwrap_or(null_v);
+    set_prop(scope, bag, "incumbentWin", inc_v);
+    priv_set(scope, this, PRIV_XHR_BAG, bag.into());
+});
+
+webidl_cb!(fn cb_xhr_method(scope, global, args, mut rv) -> Option<()> {
+    let op = args.data().int32_value(scope)?;
+    let arity_spec = match op {
+        0 => Some(("open", 2)),
+        1 => Some(("setRequestHeader", 2)),
+        2 => Some(("getResponseHeader", 1)),
+        4 => Some(("overrideMimeType", 1)),
+        _ => None,
+    };
+    if let Some((mth, min_args)) = arity_spec {
+        if !crate::webidl::finalize::finalize_ladders::check_min_args(
+            scope,
+            args.length(),
+            min_args,
+            "XMLHttpRequest",
+            mth,
+        ) {
+            return None;
+        }
+    }
+    let this = args.this();
+    let Some(bag) = xhr_bag(scope, this) else {
+        crate::webidl::core::convert::throw_type_error(scope, "Illegal invocation");
+        return None;
+    };
+    match op {
+        0 => {
+            // open(method, url, async_)
+            super::xhr_helpers::xhr_open_impl(scope, global, this, bag, &args);
+        }
+        1 => {
+            // setRequestHeader(name, value)
+            super::xhr_helpers::xhr_set_request_header_impl(scope, global, this, bag, &args);
+        }
+        2 => {
+            // getResponseHeader(name)
+            if args.length() < 1 {
+                crate::webidl::core::convert::throw_type_error(
+                    scope,
+                    "Failed to execute 'getResponseHeader' on 'XMLHttpRequest': 1 argument required, but only 0 present.",
+                );
+                return None;
+            }
+            let name_s = args.get(0).to_string(scope)?;
+            let want = name_s.to_rust_string_lossy(scope).to_ascii_lowercase();
+            if let Some(rh) = prop_obj(scope, bag, "responseHeaders") {
+                if let Some(val) = header_ci(scope, rh, &want) {
+                    rv.set(v8_str(scope, &val).into());
+                    return None;
+                }
+            }
+            rv.set_null();
+        }
+        3 => {
+            // getAllResponseHeaders()
+            let out = super::xhr_gate::format_all_response_headers(scope, bag);
+            rv.set(v8_str(scope, &out).into());
+        }
+        4 => {
+            // overrideMimeType(mime)
+            let rs = prop_i32(scope, this, "readyState").unwrap_or(0);
+            if rs == 3 || rs == 4 {
+                throw_dom_exception(
+                    scope,
+                    global,
+                    "Failed to execute 'overrideMimeType' on 'XMLHttpRequest': MimeType cannot be overridden when the state is LOADING or DONE.",
+                    "InvalidStateError",
+                );
+                return None;
+            }
+            if args.length() < 1 {
+                crate::webidl::core::convert::throw_type_error(
+                    scope,
+                    "Failed to execute 'overrideMimeType' on 'XMLHttpRequest': 1 argument required, but only 0 present.",
+                );
+                return None;
+            }
+            if let Some(ms) = args.get(0).to_string(scope) {
+                let raw = ms.to_rust_string_lossy(scope);
+                let (eff_mime, eff_cs) = super::xhr_helpers::xhr_parse_override_mime(&raw);
+                let mv = v8_str(scope, &eff_mime);
+                let csv = v8_str(scope, &eff_cs);
+                set_prop(scope, bag, "overrideMime", mv.into());
+                set_prop(scope, bag, "overrideCharset", csv.into());
+            }
+        }
+        5 => {
+            // send(body)
+            let rs = prop_i32(scope, this, "readyState").unwrap_or(0);
+            let sent = prop_bool(scope, bag, "sent");
+            if rs != 1 || sent {
+                throw_dom_exception(
+                    scope,
+                    global,
+                    "Failed to execute 'send' on 'XMLHttpRequest': The object's state must be OPENED.",
+                    "InvalidStateError",
+                );
+                return None;
+            }
+            if prop_bool(scope, bag, "aborted") {
+                return None;
+            }
+            let raw_body = args.get(0);
+            // WebIDL argument conversion runs BEFORE GET/HEAD body ignoring and before setting sent flag.
+            if !super::xhr_helpers::xhr_validate_send_body(scope, global, raw_body) {
+                return None;
+            }
+            set_prop_bool(scope, bag, "sent", true);
+            let iurl = crate::webidl::perf::perf_rt::capture_initiator_url(scope, global);
+            set_prop_str(scope, bag, "_initiatorUrl", &iurl);
+            let xs = lift_slot(scope, global, this)?;
+            let Some(url_v) = get_prop(scope, bag, "url").filter(|v| v.is_string()) else {
+                throw_dom_exception(
+                    scope,
+                    global,
+                    "Failed to execute 'send' on 'XMLHttpRequest': The object may not be sent yet.",
+                    "InvalidStateError",
+                );
+                return None;
+            };
+            let bag_inc = get_prop(scope, bag, "incumbentWin")
+                .filter(|v| v.is_object() && !v.is_null())
+                .and_then(as_obj)
+                .or_else(|| crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global));
+            let raw_url_s = url_v.to_rust_string_lossy(scope);
+            let mut url = if get_prop(scope, bag, "rawUrl")
+                .filter(|v| v.is_string())
+                .is_some_and(|v| v.to_rust_string_lossy(scope) == raw_url_s)
+            {
+                prop_str(scope, bag, "resolvedUrl")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(raw_url_s)
+            } else {
+                raw_url_s
+            };
+            if !url.starts_with("data:") && !url.starts_with("blob:") {
+                let base_s = crate::webidl::iframe::iframe_nav::window_base_url(scope, global, bag_inc);
+                v8::tc_scope!(let tc, scope);
+                if let Some(uc) = prop_fn(tc, global, "URL") {
+                    let uv = v8_str(tc, &url);
+                    let bv = v8_str(tc, &base_s);
+                    if let Some(u) = uc.new_instance(tc, &[uv.into(), bv.into()]) {
+                        if let Some(href) = get_prop(tc, u, "href") {
+                            url = href.to_rust_string_lossy(tc);
+                        }
+                    }
+                }
+            }
+
+            let method_cur =
+                prop_str_lossy(scope, bag, "method").unwrap_or_else(|| "GET".to_string());
+            let body: Local<v8::Value> = if method_cur.eq_ignore_ascii_case("GET")
+                || method_cur.eq_ignore_ascii_case("HEAD")
+            {
+                v8::undefined(scope).into()
+            } else {
+                raw_body
+            };
+            let rtype_s = prop_str_lossy(scope, xs, "responseType").unwrap_or_default();
+            let empty_resp = super::xhr_helpers::xhr_empty_response_for_type(scope, &rtype_s);
+            set_prop(scope, xs, "response", empty_resp);
+            let is_async = prop_bool(scope, bag, "async");
+            // CSP3 `connect-src` gate for local `data:`/`blob:` and synchronous XHR
+            // (worker XHRs enforce the worker's own response CSP instead).
+            let is_worker_xhr_csp =
+                crate::webidl::core::v8_util::get_priv_bool(scope, this, crate::webidl::core::v8_util::PRIV_XHR_IS_WORKER);
+            let ops_opt = prop_obj(scope, global, "_OPS");
+            let csp_blocked = !is_worker_xhr_csp
+                && ops_opt
+                    .and_then(|ops| {
+                        let kv = v8_str(scope, "connect");
+                        let uv = v8_str(scope, &url);
+                        let ev = v8_str(scope, "");
+                        call_method(
+                            scope,
+                            ops,
+                            "op_csp_allows_url",
+                            &[kv.into(), uv.into(), ev.into()],
+                        )
+                    })
+                    .is_some_and(|v| !v.boolean_value(scope));
+            if let Some(flush_fn) = prop_fn(scope, global, "__diting_flushCspViolations") {
+                let _ = flush_fn.call(scope, global.into(), &[]);
+            }
+            if !is_worker_xhr_csp
+                && (!is_async
+                    || url.starts_with("data:")
+                    || url.starts_with("blob:")
+                    || csp_blocked)
+            {
+                if let Some(ops) = ops_opt {
+                    crate::webidl::worker::worker_csp::report_doc_csp_report_only(
+                        scope, global, ops, "connect", &url,
+                    );
+                }
+            }
+            let cur_seq = prop_i32(scope, bag, "seq").unwrap_or(0);
+            let seq_v = v8::Integer::new(scope, cur_seq);
+            if csp_blocked {
+                if is_async {
+                    fire_xhr_event(scope, global, this, "loadstart");
+                    let ccfg = v8::Array::new(scope, 3);
+                    ccfg.set_index(scope, 0, this.into());
+                    ccfg.set_index(scope, 1, bag.into());
+                    ccfg.set_index(scope, 2, seq_v.into());
+                    if let Some(on_catch) =
+                        make_native_fn(scope, cb_xhr_resp_catch, "", 0, Some(ccfg.into()))
+                    {
+                        let z = v8::Integer::new(scope, 0);
+                        let _ =
+                            call_global(scope, global, "setTimeout", &[on_catch.into(), z.into()]);
+                    }
+                } else {
+                    set_prop_i32(scope, xs, "status", 0);
+                    set_ready_state(scope, global, this, 4);
+                    fire_xhr_event(scope, global, this, "error");
+                    fire_xhr_event(scope, global, this, "loadend");
+                    throw_dom_exception(
+                        scope,
+                        global,
+                        "Failed to execute 'send' on 'XMLHttpRequest': Refused to connect because it violates Content Security Policy.",
+                        "NetworkError",
+                    );
+                }
+                return None;
+            }
+            if url.starts_with("data:") || url.starts_with("blob:") {
+                let rt_t0 = perf_now(scope, global);
+                if is_async {
+                    fire_xhr_event(scope, global, this, "loadstart");
+                    if prop_bool(scope, bag, "aborted")
+                        || prop_i32(scope, bag, "seq") != Some(cur_seq)
+                    {
+                        return None;
+                    }
+                    let cfg = v8::Array::new(scope, 5);
+                    cfg.set_index(scope, 0, this.into());
+                    cfg.set_index(scope, 1, bag.into());
+                    let uv = v8_str(scope, &url);
+                    cfg.set_index(scope, 2, uv.into());
+                    let t0v = v8::Number::new(scope, rt_t0);
+                    cfg.set_index(scope, 3, t0v.into());
+                    cfg.set_index(scope, 4, seq_v.into());
+                    if let Some(cb) =
+                        make_native_fn(scope, cb_xhr_local_apply, "", 0, Some(cfg.into()))
+                    {
+                        let z = v8::Integer::new(scope, 0);
+                        let _ = call_global(scope, global, "setTimeout", &[cb.into(), z.into()]);
+                    }
+                } else {
+                    apply_local_xhr(scope, global, this, bag, &url, rt_t0);
+                }
+                return None;
+            }
+
+            if !is_async {
+                send_sync_xhr(scope, global, this, bag, xs, &url, body);
+                return None;
+            }
+
+            let (eff_body, default_ct, upload_total, is_utf8_body) =
+                prepare_xhr_upload_body(scope, global, body);
+            let upload_has_listeners =
+                super::xhr_helpers::xhr_upload_has_listeners(scope, global, this);
+            let upload_active = upload_total.is_some() && upload_has_listeners;
+            set_prop_bool(scope, bag, "uploadActive", upload_active);
+            if let Some(total) = upload_total {
+                set_prop_f64(scope, bag, "uploadTotal", total as f64);
+            }
+            fire_xhr_event(scope, global, this, "loadstart");
+            if prop_bool(scope, bag, "aborted") || prop_i32(scope, bag, "seq") != Some(cur_seq) {
+                return None;
+            }
+            if upload_active {
+                if let Some(total) = upload_total {
+                    if !dispatch_xhr_upload_events(scope, global, this, bag, total)
+                        || prop_i32(scope, bag, "seq") != Some(cur_seq)
+                    {
+                        return None;
+                    }
+                }
+            }
+
+            let timeout = prop_f64(scope, this, "timeout").unwrap_or(0.0);
+            let send_t0 = perf_now(scope, global);
+            set_prop_f64(scope, bag, "sendStartMs", send_t0);
+            super::xhr_helpers::xhr_register_stop_hook(scope, global, this, bag);
+            if timeout > 0.0 {
+                schedule_xhr_timeout_timer(scope, global, this, bag, cur_seq, timeout);
+            }
+
+            set_prop_str(scope, global, "_initiatorHint", "xmlhttprequest");
+            let uv = v8_str(scope, &url);
+            let sg = prop_obj(scope, global, "__ditingSignerGate");
+            let mut gated = false;
+            if let Some(sg_obj) = sg {
+                if let Some(re) = prop_obj(scope, sg_obj, "re") {
+                    gated = {
+                        v8::tc_scope!(let tc, scope);
+                        call_method(tc, re, "test", &[uv.into()])
+                            .map(|v| v.boolean_value(tc))
+                            .unwrap_or(false)
+                    };
+                    if !gated {
+                        if let Some(hdrs) = prop_obj(scope, bag, "headers") {
+                            if has_xs_header(scope, hdrs) {
+                                let prev = prop_f64(scope, sg_obj, "signed").unwrap_or(0.0);
+                                set_prop_f64(scope, sg_obj, "signed", prev + 1.0);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let delegated = if gated {
+                sg.and_then(|sg_obj| {
+                    signer_gate_hold(scope, global, this, uv.into(), body, sg_obj)
+                })
+            } else {
+                let opts = v8::Object::new(scope);
+                if let Some(m) = get_prop(scope, bag, "method") {
+                    set_prop(scope, opts, "method", m);
+                }
+                if let Some(h) = prop_obj(scope, bag, "headers") {
+                    let hdrs_for_fetch =
+                        clone_headers_with_ct(scope, h, default_ct.as_deref(), is_utf8_body);
+                    set_prop(scope, opts, "headers", hdrs_for_fetch.into());
+                }
+                set_prop(scope, opts, "body", eff_body);
+                set_prop_str(scope, opts, "mode", "cors");
+                let creds = if prop_bool(scope, this, "withCredentials") {
+                    "include"
+                } else {
+                    "same-origin"
+                };
+                set_prop_str(scope, opts, "credentials", creds);
+                attach_xhr_worker_opts(scope, global, this, bag, opts);
+                if upload_active {
+                    crate::webidl::core::v8_util::set_priv_bool(
+                        scope,
+                        opts,
+                        crate::webidl::core::v8_util::PRIV_FETCH_FORCE_PREFLIGHT,
+                        true,
+                    );
+                }
+                let saved_inc = bag_inc.map(|inc| {
+                    crate::webidl::iframe::iframe_nav::swap_incumbent_window(scope, global, inc.into())
+                });
+                let res = call_global(
+                    scope,
+                    global,
+                    "__ditingFetchShim",
+                    &[uv.into(), opts.into()],
+                );
+                if let Some(s) = saved_inc {
+                    crate::webidl::iframe::iframe_nav::restore_incumbent_window(scope, global, s);
+                }
+                res
+            };
+            let null_v: Local<v8::Value> = v8::null(scope).into();
+            set_prop(scope, global, "_initiatorHint", null_v);
+
+            if let Some(del_obj) = delegated.and_then(as_obj) {
+                let rcfg = v8::Array::new(scope, 4);
+                rcfg.set_index(scope, 0, this.into());
+                rcfg.set_index(scope, 1, bag.into());
+                rcfg.set_index(scope, 2, uv.into());
+                rcfg.set_index(scope, 3, seq_v.into());
+                let ccfg = v8::Array::new(scope, 3);
+                ccfg.set_index(scope, 0, this.into());
+                ccfg.set_index(scope, 1, bag.into());
+                ccfg.set_index(scope, 2, seq_v.into());
+                if let (Some(on_then), Some(on_catch)) = (
+                    make_native_fn(scope, cb_xhr_resp_then, "", 1, Some(rcfg.into())),
+                    make_native_fn(scope, cb_xhr_resp_catch, "", 1, Some(ccfg.into())),
+                ) {
+                    if let Some(p2) =
+                        call_method(scope, del_obj, "then", &[on_then.into()]).and_then(as_obj)
+                    {
+                        let _ = call_method(scope, p2, "catch", &[on_catch.into()]);
+                    }
+                }
+            }
+        }
+        6 => {
+            // abort()
+            clear_timeout_timer(scope, global, bag);
+            super::xhr_helpers::xhr_abort_impl(scope, global, this, bag);
+        }
+        7 => {
+            // get _url
+            rv_opt(&mut rv, get_prop(scope, bag, "url"));
+        }
+        8 => {
+            // set _url
+            set_prop(scope, bag, "url", args.get(0));
+        }
+        9 => {
+            // get responseType
+            let v = lift_slot(scope, global, this)
+                .and_then(|xs| get_prop(scope, xs, "responseType"))
+                .filter(|v| v.is_string())
+                .unwrap_or_else(|| v8_str(scope, "").into());
+            rv.set(v);
+        }
+        10 => {
+            // set responseType (WebIDL enum validation ignores unknown values before state checks)
+            let val_s = args.get(0).to_string(scope)?;
+            let val = val_s.to_rust_string_lossy(scope);
+            if !matches!(
+                val.as_str(),
+                "" | "arraybuffer" | "blob" | "document" | "json" | "text"
+            ) {
+                return None;
+            }
+            let rs = prop_i32(scope, this, "readyState").unwrap_or(0);
+            if rs >= 3 {
+                throw_dom_exception(
+                    scope,
+                    global,
+                    "Failed to set the 'responseType' property on 'XMLHttpRequest': The object's state must not be LOADING or DONE.",
+                    "InvalidStateError",
+                );
+                return None;
+            }
+            let is_async = prop_bool(scope, bag, "async");
+            let is_worker_xhr =
+                crate::webidl::core::v8_util::get_priv_bool(scope, this, crate::webidl::core::v8_util::PRIV_XHR_IS_WORKER);
+            if !is_async
+                && !is_worker_xhr
+                && get_prop(scope, global, "document").is_some_and(|v| !v.is_null_or_undefined())
+            {
+                throw_dom_exception(
+                    scope,
+                    global,
+                    "Failed to set the 'responseType' property on 'XMLHttpRequest': The response type cannot be changed for synchronous requests made from a document.",
+                    "InvalidAccessError",
+                );
+                return None;
+            }
+            if let Some(xs) = lift_slot(scope, global, this) {
+                set_prop_str(scope, xs, "responseType", &val);
+                let empty_v = super::xhr_helpers::xhr_empty_response_for_type(scope, &val);
+                set_prop(scope, xs, "response", empty_v);
+            }
+        }
+        11 => {
+            // get timeout
+            let v = lift_slot(scope, global, this)
+                .and_then(|xs| get_prop(scope, xs, "timeout"))
+                .filter(|v| v.is_number())
+                .unwrap_or_else(|| v8::Integer::new(scope, 0).into());
+            rv.set(v);
+        }
+        12 => {
+            // set timeout
+            let is_async = prop_bool(scope, bag, "async");
+            let is_worker_xhr =
+                crate::webidl::core::v8_util::get_priv_bool(scope, this, crate::webidl::core::v8_util::PRIV_XHR_IS_WORKER);
+            if !is_async
+                && !is_worker_xhr
+                && get_prop(scope, global, "document").is_some_and(|v| !v.is_null_or_undefined())
+            {
+                throw_dom_exception(
+                    scope,
+                    global,
+                    "Failed to set the 'timeout' property on 'XMLHttpRequest': Timeouts cannot be set for synchronous requests made from a document.",
+                    "InvalidAccessError",
+                );
+                return None;
+            }
+            let n = args.get(0).uint32_value(scope).unwrap_or(0);
+            if let Some(xs) = lift_slot(scope, global, this) {
+                let nv = v8::Integer::new_from_unsigned(scope, n);
+                set_prop(scope, xs, "timeout", nv.into());
+            }
+            let sent = prop_bool(scope, bag, "sent");
+            let aborted = prop_bool(scope, bag, "aborted");
+            let rs = prop_i32(scope, this, "readyState").unwrap_or(0);
+            if sent && !aborted && is_async && rs < 4 {
+                clear_timeout_timer(scope, global, bag);
+                if n > 0 {
+                    let start_ms = prop_f64(scope, bag, "sendStartMs")
+                        .unwrap_or_else(|| perf_now(scope, global));
+                    let elapsed = (perf_now(scope, global) - start_ms).max(0.0);
+                    let rem = (f64::from(n) - elapsed).max(0.0);
+                    let cur_seq = prop_i32(scope, bag, "seq").unwrap_or(0);
+                    schedule_xhr_timeout_timer(scope, global, this, bag, cur_seq, rem);
+                }
+            }
+        }
+        13 => {
+            // get withCredentials
+            let v = lift_slot(scope, global, this)
+                .and_then(|xs| get_prop(scope, xs, "withCredentials"))
+                .is_some_and(|v| v.boolean_value(scope));
+            rv.set_bool(v);
+        }
+        14 => {
+            // set withCredentials
+            xhr_set_with_credentials(scope, global, this, bag, args.get(0));
+        }
+        15 => {
+            // get responseText
+            let xs = lift_slot(scope, global, this)?;
+            let rtype = prop_str_lossy(scope, xs, "responseType").unwrap_or_default();
+            if !rtype.is_empty() && rtype != "text" {
+                throw_dom_exception(
+                    scope,
+                    global,
+                    "Failed to read the 'responseText' property from 'XMLHttpRequest': The value is only accessible if the object's 'responseType' is '' or 'text'.",
+                    "InvalidStateError",
+                );
+                return None;
+            }
+            let v = get_prop(scope, xs, "responseText").unwrap_or_else(|| v8_str(scope, "").into());
+            rv.set(v);
+        }
+        16 => {
+            // get responseXML
+            let xs = lift_slot(scope, global, this)?;
+            let rtype = prop_str_lossy(scope, xs, "responseType").unwrap_or_default();
+            if !rtype.is_empty() && rtype != "document" {
+                throw_dom_exception(
+                    scope,
+                    global,
+                    "Failed to read the 'responseXML' property from 'XMLHttpRequest': The value is only accessible if the object's 'responseType' is '' or 'document'.",
+                    "InvalidStateError",
+                );
+                return None;
+            }
+            let v = get_prop(scope, xs, "responseXML").unwrap_or_else(|| v8::null(scope).into());
+            rv.set(v);
+        }
+        17..=22 => {
+            // Brand-checked read-only getters for lifted XHR attributes.
+            let prop = match op {
+                17 => "readyState",
+                18 => "status",
+                19 => "statusText",
+                20 => "responseURL",
+                21 => "response",
+                _ => "upload",
+            };
+            if let Some(xs) = lift_slot(scope, global, this) {
+                rv_opt(&mut rv, get_prop(scope, xs, prop));
+            }
+        }
+        _ => {}
+    }
+});
+
+pub fn install_xhr(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+    if let Some(f) = make_native_fn(
+        scope,
+        cb_signer_gate_hold,
+        "__ditingSignerGateHold",
+        4,
+        None,
+    ) {
+        let k = v8_str(scope, "__ditingSignerGateHold");
+        let _ = global.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
+    }
+
+    let def_ev_handler = |sc: &mut v8::PinScope<'_, '_>,
+                          proto_obj: Local<'_, v8::Object>,
+                          name: &str,
+                          xhr_only: bool| {
+        let nv = v8_str(sc, name);
+        let tv = v8::Boolean::new(sc, true);
+        let xo = if xhr_only { '1' } else { '0' };
+        let gd: Local<v8::Value> = v8_str(sc, &format!("0\0{xo}\0{name}")).into();
+        let sd: Local<v8::Value> = v8_str(sc, &format!("1\0{xo}\0{name}")).into();
+        if let (Some(gf), Some(sf), Some(oc)) = (
+            make_native_fn(
+                sc,
+                cb_xhr_event_handler,
+                &format!("get {name}"),
+                0,
+                Some(gd),
+            ),
+            make_native_fn(
+                sc,
+                cb_xhr_event_handler,
+                &format!("set {name}"),
+                1,
+                Some(sd),
+            ),
+            prop_obj(sc, global, "Object"),
+        ) {
+            let desc = v8::Object::new(sc);
+            set_prop(sc, desc, "get", gf.into());
+            set_prop(sc, desc, "set", sf.into());
+            set_prop(sc, desc, "enumerable", tv.into());
+            set_prop(sc, desc, "configurable", tv.into());
+            let _ = call_method(
+                sc,
+                oc,
+                "defineProperty",
+                &[proto_obj.into(), nv.into(), desc.into()],
+            );
+        }
+    };
+
+    // XMLHttpRequestEventTarget extends EventTarget
+    if let Some((et_ctor, et_proto)) = build_sub_iface(
+        scope,
+        global,
+        "XMLHttpRequestEventTarget",
+        0,
+        "EventTarget",
+        crate::webidl::core::dispatch::cb_illegal_ctor,
+        None,
+    ) {
+        seal_iface(scope, et_ctor, et_proto);
+        let _ = call_global(scope, global, "_markNative", &[et_ctor.into()]);
+        for name in [
+            "onloadstart",
+            "onprogress",
+            "onabort",
+            "onerror",
+            "onload",
+            "ontimeout",
+            "onloadend",
+        ] {
+            def_ev_handler(scope, et_proto, name, false);
+        }
+    }
+
+    // XMLHttpRequest extends XMLHttpRequestEventTarget
+    if let Some((ctor, proto)) = build_sub_iface(
+        scope,
+        global,
+        "XMLHttpRequest",
+        0,
+        "XMLHttpRequestEventTarget",
+        cb_xhr_ctor,
+        None,
+    ) {
+        for (name, val) in XHR_CONSTS {
+            let k = v8_str(scope, name);
+            let v = v8::Integer::new(scope, val);
+            let _ = ctor.define_own_property(scope, k.into(), v.into(), PropertyAttribute::NONE);
+            let _ =
+                proto.define_own_property(scope, k.into(), v.into(), PropertyAttribute::READ_ONLY);
+        }
+        for (name, len, op, mark) in [
+            ("open", 2, 0, true),
+            ("setRequestHeader", 2, 1, true),
+            ("getResponseHeader", 1, 2, true),
+            ("getAllResponseHeaders", 0, 3, true),
+            ("overrideMimeType", 1, 4, false),
+            ("send", 0, 5, true),
+            ("abort", 0, 6, true),
+        ] {
+            let os: Local<v8::Value> = v8::Integer::new(scope, op).into();
+            if let Some(f) = make_native_fn(scope, cb_xhr_method, name, len, Some(os)) {
+                let k = v8_str(scope, name);
+                let _ =
+                    proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
+                if mark {
+                    let _ = call_global(scope, global, "_markNative", &[f.into()]);
+                }
+            }
+        }
+        for (prop_name, g_op, s_op, enumerable) in [
+            ("_url", 7, 8, false),
+            ("responseType", 9, 10, true),
+            ("timeout", 11, 12, true),
+            ("withCredentials", 13, 14, true),
+        ] {
+            let ug: Local<v8::Value> = v8::Integer::new(scope, g_op).into();
+            let us: Local<v8::Value> = v8::Integer::new(scope, s_op).into();
+            let gn = format!("get {prop_name}");
+            let sn = format!("set {prop_name}");
+            if let (Some(gf), Some(sf)) = (
+                make_native_fn(scope, cb_xhr_method, &gn, 0, Some(ug)),
+                make_native_fn(scope, cb_xhr_method, &sn, 1, Some(us)),
+            ) {
+                if let Some(oc) = prop_obj(scope, global, "Object") {
+                    let desc = v8::Object::new(scope);
+                    let ev = v8::Boolean::new(scope, enumerable);
+                    let t = v8::Boolean::new(scope, true);
+                    set_prop(scope, desc, "get", gf.into());
+                    set_prop(scope, desc, "set", sf.into());
+                    set_prop(scope, desc, "enumerable", ev.into());
+                    set_prop(scope, desc, "configurable", t.into());
+                    let uk = v8_str(scope, prop_name);
+                    let _ = call_method(
+                        scope,
+                        oc,
+                        "defineProperty",
+                        &[proto.into(), uk.into(), desc.into()],
+                    );
+                }
+            }
+        }
+        for (prop_name, g_op) in [
+            ("responseText", 15),
+            ("responseXML", 16),
+            ("readyState", 17),
+            ("status", 18),
+            ("statusText", 19),
+            ("responseURL", 20),
+            ("response", 21),
+            ("upload", 22),
+        ] {
+            let ug: Local<v8::Value> = v8::Integer::new(scope, g_op).into();
+            let gn = format!("get {prop_name}");
+            if let (Some(gf), Some(oc)) = (
+                make_native_fn(scope, cb_xhr_method, &gn, 0, Some(ug)),
+                prop_obj(scope, global, "Object"),
+            ) {
+                let desc = v8::Object::new(scope);
+                let t = v8::Boolean::new(scope, true);
+                set_prop(scope, desc, "get", gf.into());
+                set_prop(scope, desc, "enumerable", t.into());
+                set_prop(scope, desc, "configurable", t.into());
+                let uk = v8_str(scope, prop_name);
+                let _ = call_method(
+                    scope,
+                    oc,
+                    "defineProperty",
+                    &[proto.into(), uk.into(), desc.into()],
+                );
+            }
+        }
+        seal_iface(scope, ctor, proto);
+        def_ev_handler(scope, proto, "onreadystatechange", true);
+        let _ = call_global(scope, global, "_markNative", &[ctor.into()]);
+    }
+    super::xhr_resp::patch_xhr_and_formdata_idl(scope, global);
+}

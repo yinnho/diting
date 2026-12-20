@@ -1,7 +1,7 @@
 //! Pure algorithms of the WebMCP imperative API (`document.modelContext`).
 //!
 //! No V8 and no DOM in here: the engine binding lives in
-//! `webidl::webmcp_api`, which calls these helpers. Everything is derived from
+//! `webidl::dom::webmcp_api`, which calls these helpers. Everything is derived from
 //! the WebMCP draft and the observable behaviour pinned by the web-platform
 //! tests, and is unit-tested below.
 

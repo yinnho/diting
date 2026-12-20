@@ -16,8 +16,11 @@
 use std::sync::Arc;
 use v8::Local;
 
-use crate::webidl::blob_form_d1e::{call_method, get_prop, set_prop, v8_str};
-use crate::webidl::convert::{new_dom_exception, throw_dom_exception, throw_type_error};
+use crate::webidl::core::convert::{new_dom_exception, throw_dom_exception, throw_type_error};
+use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
+use crate::webidl::storage::opfs;
+use crate::webidl::streams::message_port;
+use crate::webidl::worker::worker_net;
 use crate::worker_bridge::CrossThreadPortEndpoint;
 
 pub type NodeId = usize;
@@ -407,7 +410,7 @@ fn parse_transfer_list<'s>(
                         );
                         return None;
                     }
-                    if crate::webidl::message_port_d1k::is_port_neutered(scope, global, po) {
+                    if message_port::is_port_neutered(scope, global, po) {
                         throw_dom_exception(
                             scope,
                             "Failed to execute 'postMessage': MessagePort in transfer list is already detached.",
@@ -692,9 +695,7 @@ impl WireEncoder {
         }
 
         // OPFS FileSystemHandle (verified via unforgeable v8::Private slots)
-        if let Some((origin, path, kind)) =
-            crate::webidl::opfs_d1q::read_opfs_handle_meta(scope, obj)
-        {
+        if let Some((origin, path, kind)) = opfs::read_opfs_handle_meta(scope, obj) {
             let id = self
                 .alloc_and_mark(
                     scope,
@@ -843,7 +844,7 @@ impl WireEncoder {
             || get_prop(scope, global, "MessagePort")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 .is_some_and(|mc| val.instance_of(scope, mc).unwrap_or(false))
-            || crate::webidl::worker_net_d1m::is_uncloneable_platform_obj(scope, global, obj, val)
+            || worker_net::is_uncloneable_platform_obj(scope, global, obj, val)
         {
             throw_dom_exception(
                 scope,
@@ -1167,9 +1168,8 @@ pub fn serialize_wire_value<'s>(
 
     // Bridge transferred MessagePorts into cross-thread endpoints (capturing any
     // pre-transfer queued messages before neutering the sender ports).
-    let bridged_ports = crate::webidl::message_port_d1k::bridge_ports_for_cross_thread_transfer(
-        scope, global, &tx.ports,
-    )?;
+    let bridged_ports =
+        message_port::bridge_ports_for_cross_thread_transfer(scope, global, &tx.ports)?;
 
     // Commit ArrayBuffer detachment on sender Isolate.
     for ab in tx.abs {
@@ -1196,13 +1196,11 @@ pub fn deserialize_wire_value<'s>(
     let mut built: Vec<Option<Local<'s, v8::Value>>> = vec![None; payload.nodes.len()];
     let mut rx_ports: Vec<Local<'s, v8::Object>> = Vec::with_capacity(payload.ports.len());
     for ep in &payload.ports {
-        rx_ports.push(
-            crate::webidl::message_port_d1k::materialize_cross_thread_port(
-                scope,
-                global,
-                ep.clone(),
-            )?,
-        );
+        rx_ports.push(message_port::materialize_cross_thread_port(
+            scope,
+            global,
+            ep.clone(),
+        )?);
     }
     let root_val = decode_val(
         scope,
@@ -1372,7 +1370,7 @@ fn decode_leaf_node<'s>(
             new_dom_exception(scope, &msg_str, name)
         }
         WireNode::OpfsHandle { origin, path, kind } => {
-            crate::webidl::opfs_d1q::mint_opfs_handle_value(scope, global, origin, path, kind)?
+            opfs::mint_opfs_handle_value(scope, global, origin, path, kind)?
         }
         WireNode::TransferredPort(port_idx) => (*rx_ports.get(*port_idx)?).into(),
         _ => return None,
