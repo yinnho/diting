@@ -319,7 +319,8 @@ pub fn raise_nofile_limit() -> Option<(u64, u64)> {
 
 /// Report the current process resident set size (RSS) in bytes directly from
 /// the OS kernel (`task_info(MACH_TASK_BASIC_INFO)` on macOS,
-/// `/proc/self/statm` on Linux) without spawning external utilities.
+/// `/proc/self/statm` on Linux, `K32GetProcessMemoryInfo` on Windows) without
+/// spawning external utilities.
 #[cfg(target_os = "macos")]
 pub fn current_rss_bytes() -> Option<u64> {
     #[repr(C)]
@@ -376,8 +377,60 @@ pub fn current_rss_bytes() -> Option<u64> {
     }
 }
 
+/// Report the current process resident set size (RSS) in bytes on Windows
+/// via `K32GetProcessMemoryInfo` (`WorkingSetSize`, in `kernel32.dll` since
+/// Windows 7 / Server 2008 R2, requiring no extra `psapi` link dependency).
+#[cfg(target_os = "windows")]
+pub fn current_rss_bytes() -> Option<u64> {
+    #[allow(dead_code)] // Win32 PROCESS_MEMORY_COUNTERS ABI layout
+    #[repr(C)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut std::ffi::c_void,
+            ppsmem_counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+    let cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+    let mut info = ProcessMemoryCounters {
+        cb,
+        page_fault_count: 0,
+        peak_working_set_size: 0,
+        working_set_size: 0,
+        quota_peak_paged_pool_usage: 0,
+        quota_paged_pool_usage: 0,
+        quota_peak_non_paged_pool_usage: 0,
+        quota_non_paged_pool_usage: 0,
+        pagefile_usage: 0,
+        peak_pagefile_usage: 0,
+    };
+    // SAFETY: `GetCurrentProcess` returns the current process pseudo-handle
+    // (always valid, needs no close) and `K32GetProcessMemoryInfo` writes at
+    // most `cb` bytes into `info`, returning non-zero on success.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut info, cb) };
+    if ok != 0 {
+        Some(info.working_set_size as u64)
+    } else {
+        None
+    }
+}
+
 /// Fallback on platforms without direct self-RSS introspection.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 pub fn current_rss_bytes() -> Option<u64> {
     None
 }
@@ -442,7 +495,7 @@ mod tests {
         release_to_os();
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     #[test]
     fn current_rss_bytes_reports_nonzero_footprint() {
         let rss = current_rss_bytes().expect("kernel RSS must be readable");
