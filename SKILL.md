@@ -168,7 +168,7 @@ POST /fetch
 ## Capabilities & boundaries
 
 - **Built-in pure-CPU renderer & coordinate input**: Diting's owned CSS + Taffy layout + CPU rasterizer renders text, `<canvas>` bitmaps, `<iframe>` subdocuments, classic scrollbars, and on-demand `<img>` / CSS `background-image` subresources without Chromium. `screenshot` with `selector` returns `selector_rects` (CSS-px page coords) and crops directly to elements; prefer ref-based `/session/{id}/click` and `/input` first, and use `/session/{id}/click_xy` or humanized `/session/{id}/drag` when coordinate pointer events (e.g. canvas, sliders, closed Shadow DOM) are required.
-- **Sessions idle-recycle after 8 minutes**: working commands (`/navigate`, `/click`, `/input`, `/eval`) renew the idle TTL automatically (`keepalive:true` or `persistent:true` on `/session/create` extends survival across idle windows and restarts).
+- **Sessions idle-recycle after 8 minutes**: working commands (`/navigate`, `/click`, `/input`, `/eval`) renew the idle TTL automatically (`keepalive:true` or `persistent:true` on `/session/create` extends survival across idle windows and restarts with monotonic session IDs, lossless `__Host-`/`host_only` cookies, and pre-script `localStorage`/`sessionStorage` revival). Both `DITING_SESSION_PAGE_LIMIT` and `DITING_DOMAIN_RATE_PER_MIN` default to `0` (unlimited) for 24-hour self-hosted workflows and can be enabled via positive env values.
 - **`/search` CAPTCHAs**: engines back off progressively
   (5min→10min→30min→1h) and report structured `captcha_events`.
 - **SSRF protection**: non-http(s) schemes and private/loopback IPs are
