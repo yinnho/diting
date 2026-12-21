@@ -2154,3 +2154,161 @@ async fn test_iframe_child_context_csp_eval_and_lifecycle_disposal() {
         .unwrap();
     assert_eq!(rt.live_iframe_context_count(), 0);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_iframe_and_domparser_replace_child_and_webidl_non_constructible_methods() {
+    let mut rt = setup_runtime(
+        r#"<!doctype html><html><head><title>Host</title></head><body><div id="app">hello</div></body></html>"#,
+    );
+    let script = r##"async () => {
+        // 1. html2canvas fn.toIFrame pattern: iframe.contentDocument.replaceChild(clone, docEl)
+        const ifr = document.createElement('iframe');
+        document.body.appendChild(ifr);
+        const idoc = ifr.contentDocument;
+        const oldRoot = idoc.documentElement;
+        const clone = document.documentElement.cloneNode(true);
+        const replaced = idoc.replaceChild(clone, oldRoot);
+
+        // Verify root, head, body, parentNode, ownerDocument, hasChildNodes, and oldRoot detachment
+        const replaceOk =
+            replaced === oldRoot &&
+            idoc.documentElement === clone &&
+            idoc.body !== null &&
+            idoc.body.querySelector('#app').textContent === 'hello' &&
+            idoc.head !== null &&
+            clone.parentNode === idoc &&
+            clone.ownerDocument === idoc &&
+            idoc.body.ownerDocument === idoc &&
+            oldRoot.parentNode === null &&
+            idoc.hasChildNodes() === true;
+
+        // NotFoundError when replacing a non-child node
+        let notFoundErr = '';
+        try {
+            idoc.replaceChild(document.createElement('html'), oldRoot);
+        } catch (e) {
+            notFoundErr = e.name;
+        }
+
+        // insertBefore(doctype, documentElement) + replaceChild(doctype) + removeChild + appendChild(newRoot)
+        if (idoc.doctype) idoc.removeChild(idoc.doctype);
+        const dt = document.implementation.createDocumentType('html', '', '');
+        const insDt = idoc.insertBefore(dt, idoc.documentElement);
+        const dt2 = document.implementation.createDocumentType('html', '', '');
+        const repDt = idoc.replaceChild(dt2, dt);
+        const dtOk = insDt === dt && repDt === dt && idoc.doctype === dt2 && idoc.firstChild === dt2;
+        const remDt = idoc.removeChild(dt2);
+        const remRoot = idoc.removeChild(clone);
+        const emptyHasChildren = idoc.hasChildNodes();
+        const fresh = document.createElement('html');
+        const freshBody = document.createElement('body');
+        freshBody.textContent = 'fresh-body';
+        fresh.appendChild(freshBody);
+        idoc.appendChild(fresh);
+        const reappendOk =
+            remDt === dt2 &&
+            remRoot === clone &&
+            emptyHasChildren === false &&
+            idoc.documentElement === fresh &&
+            idoc.body === freshBody &&
+            fresh.parentNode === idoc &&
+            idoc.hasChildNodes() === true;
+
+        // 2. DOMParser document replaceChild
+        const pdoc = new DOMParser().parseFromString('<html><body><p>old</p></body></html>', 'text/html');
+        const pOld = pdoc.documentElement;
+        const pNew = pdoc.createElement('html');
+        const pBody = pdoc.createElement('body');
+        pBody.textContent = 'new-dp';
+        pNew.appendChild(pBody);
+        const pRet = pdoc.replaceChild(pNew, pOld);
+        const dpReplaceOk =
+            pRet === pOld &&
+            pdoc.documentElement === pNew &&
+            pdoc.body.textContent === 'new-dp' &&
+            pNew.ownerDocument === pdoc;
+
+        // 3. Detached/cross-realm node brand check in replaceChild / insertBefore / removeChild
+        const hdoc = document.implementation.createHTMLDocument('detached');
+        const detachedEl = hdoc.createElement('span');
+        const detached2 = hdoc.createElement('em');
+        const box = document.createElement('div');
+        box.appendChild(detachedEl);
+        box.replaceChild(detached2, detachedEl);
+        const detachedSwapOk = box.firstChild === detached2 && detachedEl.parentNode === null;
+
+        // 4. WebIDL §3.7.4: prototype operations & accessors MUST NOT carry `.prototype` or be constructible
+        const builtins = new Set([
+            'Object','Function','Array','String','Number','Boolean','Symbol','BigInt','RegExp','Date',
+            'Error','TypeError','RangeError','SyntaxError','ReferenceError','URIError','EvalError',
+            'AggregateError','Map','Set','WeakMap','WeakSet','Promise','Proxy','ArrayBuffer',
+            'SharedArrayBuffer','DataView','Int8Array','Uint8Array','Uint8ClampedArray','Int16Array',
+            'Uint16Array','Int32Array','Uint32Array','Float32Array','Float64Array','BigInt64Array',
+            'BigUint64Array','Float16Array','FinalizationRegistry','WeakRef','Iterator',
+            'DisposableStack','AsyncDisposableStack','SuppressedError'
+        ]);
+        const bogusProto = [];
+        for (const g of Object.getOwnPropertyNames(window)) {
+            if (builtins.has(g)) continue;
+            let ctor;
+            try { ctor = window[g]; } catch { continue; }
+            if (typeof ctor !== 'function' || !ctor.prototype) continue;
+            const p = ctor.prototype;
+            for (const k of Object.getOwnPropertyNames(p)) {
+                if (k === 'constructor') continue;
+                const d = Object.getOwnPropertyDescriptor(p, k);
+                if (d && typeof d.value === 'function' && 'prototype' in d.value) bogusProto.push(g + '.' + k);
+                if (d && typeof d.get === 'function' && 'prototype' in d.get) bogusProto.push(g + '.get ' + k);
+                if (d && typeof d.set === 'function' && 'prototype' in d.set) bogusProto.push(g + '.set ' + k);
+            }
+        }
+        let newAelThrew = false;
+        try { new EventTarget.prototype.addEventListener(); } catch (e) { newAelThrew = e instanceof TypeError; }
+        let newRelThrew = false;
+        try { new EventTarget.prototype.removeEventListener(); } catch (e) { newRelThrew = e instanceof TypeError; }
+
+        // Micro-frontend Proxy sandbox pattern: bind functions without `.prototype` to real window
+        const sandbox = new Proxy(window, {
+            get(target, prop) {
+                const v = target[prop];
+                return typeof v === 'function' && !v.prototype ? v.bind(target) : v;
+            }
+        });
+        let fired = 0;
+        const onPing = () => { fired++; };
+        sandbox.addEventListener('x-proxy-ping', onPing);
+        sandbox.dispatchEvent(new Event('x-proxy-ping'));
+        sandbox.removeEventListener('x-proxy-ping', onPing);
+        sandbox.dispatchEvent(new Event('x-proxy-ping'));
+
+        ifr.remove();
+        return {
+            replaceOk,
+            notFoundErr,
+            dtOk,
+            reappendOk,
+            dpReplaceOk,
+            detachedSwapOk,
+            bogusProtoCount: bogusProto.length,
+            bogusProtoSample: bogusProto.slice(0, 10),
+            newAelThrew,
+            newRelThrew,
+            fired,
+        };
+    }"##;
+    let res = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap();
+    let v = res.value.unwrap();
+    assert_eq!(v["replaceOk"], serde_json::json!(true), "{v}");
+    assert_eq!(v["notFoundErr"], serde_json::json!("NotFoundError"), "{v}");
+    assert_eq!(v["dtOk"], serde_json::json!(true), "{v}");
+    assert_eq!(v["reappendOk"], serde_json::json!(true), "{v}");
+    assert_eq!(v["dpReplaceOk"], serde_json::json!(true), "{v}");
+    assert_eq!(v["detachedSwapOk"], serde_json::json!(true), "{v}");
+    assert_eq!(v["bogusProtoCount"], serde_json::json!(0), "{v}");
+    assert_eq!(v["newAelThrew"], serde_json::json!(true), "{v}");
+    assert_eq!(v["newRelThrew"], serde_json::json!(true), "{v}");
+    assert_eq!(v["fired"], serde_json::json!(1), "{v}");
+}

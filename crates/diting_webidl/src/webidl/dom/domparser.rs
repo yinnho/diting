@@ -852,6 +852,97 @@ webidl_cb!(fn cb_dp_doc_method(scope, global, args, mut rv) -> Option<()> {
         23 => {}
         // 24: dispatchEvent
         24 => rv.set_bool(true),
+        // 26: replaceChild
+        26 => {
+            if args.length() < 2 {
+                throw_type_error(
+                    scope,
+                    &format!(
+                        "Failed to execute 'replaceChild' on 'Node': 2 arguments required, but only {} present.",
+                        args.length()
+                    ),
+                );
+                return None;
+            }
+            let new_v = args.get(0);
+            let old_v = args.get(1);
+            let Some(new_o) = (!new_v.is_null_or_undefined()).then(|| as_obj(new_v)).flatten()
+            else {
+                throw_type_error(
+                    scope,
+                    "Failed to execute 'replaceChild' on 'Node': parameter 1 is not of type 'Node'.",
+                );
+                return None;
+            };
+            let Some(nt) = prop_i32(scope, new_o, "nodeType") else {
+                throw_type_error(
+                    scope,
+                    "Failed to execute 'replaceChild' on 'Node': parameter 1 is not of type 'Node'.",
+                );
+                return None;
+            };
+            let Some(old_o) = (!old_v.is_null_or_undefined()).then(|| as_obj(old_v)).flatten()
+            else {
+                throw_type_error(
+                    scope,
+                    "Failed to execute 'replaceChild' on 'Node': parameter 2 is not of type 'Node'.",
+                );
+                return None;
+            };
+            if prop_i32(scope, old_o, "nodeType").is_none() {
+                throw_type_error(
+                    scope,
+                    "Failed to execute 'replaceChild' on 'Node': parameter 2 is not of type 'Node'.",
+                );
+                return None;
+            }
+            let Some(r) = root else {
+                throw_dom_exception(
+                    scope,
+                    "Failed to execute 'replaceChild' on 'Node': The node to be replaced is not a child of this node.",
+                    "NotFoundError",
+                );
+                return None;
+            };
+            if !old_v.strict_equals(r.into()) {
+                throw_dom_exception(
+                    scope,
+                    "Failed to execute 'replaceChild' on 'Node': The node to be replaced is not a child of this node.",
+                    "NotFoundError",
+                );
+                return None;
+            }
+            if new_v.strict_equals(old_v) {
+                rv.set(old_v);
+                return None;
+            }
+            if new_v.strict_equals(args.this().into()) {
+                throw_dom_exception(
+                    scope,
+                    "Failed to execute 'replaceChild' on 'Node': The new child element contains the parent.",
+                    "HierarchyRequestError",
+                );
+                return None;
+            }
+            if !matches!(nt, 1 | 7 | 8 | 10 | 11) {
+                throw_dom_exception(
+                    scope,
+                    "Failed to execute 'replaceChild' on 'Node': Nodes of this type may not be inserted inside nodes of type '#document'.",
+                    "HierarchyRequestError",
+                );
+                return None;
+            }
+            if nt == 1 {
+                ctx.set_index(scope, 1, new_v);
+                set_prop(scope, args.this(), "_root", new_v);
+                stamp_owner_doc(scope, global, new_o, args.this());
+            } else {
+                let nv = v8::null(scope);
+                ctx.set_index(scope, 1, nv.into());
+                def_own_null_root(scope, args.this());
+            }
+            rv.set(old_v);
+        }
         _ => {}
     }
 });
@@ -1124,6 +1215,7 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
         ("appendChild", 1, 18),
         ("removeChild", 1, 19),
         ("insertBefore", 2, 20),
+        ("replaceChild", 2, 26),
         ("cloneNode", 1, 21),
         ("contains", 1, 22),
         ("addEventListener", 0, 23),

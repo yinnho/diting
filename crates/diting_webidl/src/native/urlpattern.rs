@@ -86,7 +86,7 @@ fn with_pattern<R>(
 
 // ---- small helpers --------------------------------------------------------
 
-fn builder<'s>(
+fn ctor_builder<'s>(
     scope: &mut v8::PinScope<'s, '_, ()>,
     cb: Cb,
     data: i32,
@@ -97,6 +97,22 @@ fn builder<'s>(
         .data(d.into())
         .length(len)
         .build(scope)
+}
+
+fn builder<'s>(
+    scope: &mut v8::PinScope<'s, '_, ()>,
+    cb: Cb,
+    data: i32,
+    len: i32,
+) -> Local<'s, v8::FunctionTemplate> {
+    let d = v8::Integer::new(scope, data);
+    let t = v8::FunctionTemplate::builder_raw(cb)
+        .data(d.into())
+        .length(len)
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope);
+    t.remove_prototype();
+    t
 }
 
 fn is_obj(v: Local<v8::Value>) -> bool {
@@ -521,7 +537,7 @@ crate::webidl::core::v8_util::webidl_cb!(fn test_exec(scope, args, mut rv) {
 // ---- install --------------------------------------------------------------
 
 pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let t = builder(scope, ctor, 0, 0);
+    let t = ctor_builder(scope, ctor, 0, 0);
     let nm = v8::String::new(scope, "URLPattern").unwrap();
     t.set_class_name(nm);
     t.instance_template(scope).set_internal_field_count(NFIELDS);

@@ -724,13 +724,17 @@ pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
             let g = FunctionTemplate::builder_raw(getter)
                 .data(v8::Integer::new(scope, enc(ii, mi)).into())
                 .length(0)
+                .constructor_behavior(v8::ConstructorBehavior::Throw)
                 .build(scope);
+            g.remove_prototype();
             g.set_class_name(s(scope, &format!("get {}", m.name)));
             let st = if m.set {
                 let f = FunctionTemplate::builder_raw(setter)
                     .data(v8::Integer::new(scope, enc(ii, mi)).into())
                     .length(1)
+                    .constructor_behavior(v8::ConstructorBehavior::Throw)
                     .build(scope);
+                f.remove_prototype();
                 f.set_class_name(s(scope, &format!("set {}", m.name)));
                 Some(f)
             } else {
@@ -761,7 +765,9 @@ pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
             let f = FunctionTemplate::builder_raw(method)
                 .data(v8::Integer::new(scope, enc(ii, mi)).into())
                 .length(m.len)
+                .constructor_behavior(v8::ConstructorBehavior::Throw)
                 .build(scope);
+            f.remove_prototype();
             f.set_class_name(s(scope, m.name));
             proto.set_with_attr(s(scope, m.name).into(), f.into(), PropertyAttribute::NONE);
         }
@@ -783,7 +789,11 @@ pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
     }
     // The shared isTrusted getter + descriptor, and the intrinsic
     // Object.defineProperty used to stamp it per instance.
-    let itg = FunctionTemplate::builder_raw(it_get).length(0).build(scope);
+    let itg = FunctionTemplate::builder_raw(it_get)
+        .length(0)
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope);
+    itg.remove_prototype();
     itg.set_class_name(s(scope, "get isTrusted"));
     let itgf = itg
         .get_function(scope)

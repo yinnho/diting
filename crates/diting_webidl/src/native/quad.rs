@@ -332,7 +332,7 @@ crate::webidl::core::v8_util::webidl_cb!(fn stat(scope, args, mut rv) {
     }
 });
 
-fn builder<'s>(
+fn ctor_builder<'s>(
     scope: &mut v8::PinScope<'s, '_, ()>,
     cb: Cb,
     data: i32,
@@ -345,9 +345,25 @@ fn builder<'s>(
         .build(scope)
 }
 
+fn builder<'s>(
+    scope: &mut v8::PinScope<'s, '_, ()>,
+    cb: Cb,
+    data: i32,
+    len: i32,
+) -> Local<'s, v8::FunctionTemplate> {
+    let d = v8::Integer::new(scope, data);
+    let t = v8::FunctionTemplate::builder_raw(cb)
+        .data(d.into())
+        .length(len)
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope);
+    t.remove_prototype();
+    t
+}
+
 pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let tag_key = v8::Symbol::get_to_string_tag(scope);
-    let t = builder(scope, ctor, 0, 0);
+    let t = ctor_builder(scope, ctor, 0, 0);
     let nm = v8::String::new(scope, "DOMQuad").unwrap();
     t.set_class_name(nm);
     t.instance_template(scope).set_internal_field_count(NFIELDS);

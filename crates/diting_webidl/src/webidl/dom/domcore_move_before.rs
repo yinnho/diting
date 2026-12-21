@@ -35,6 +35,9 @@ pub(crate) fn is_dom_node(
     let Some(obj) = as_obj(val) else {
         return false;
     };
+    if dom_node_brand(scope, obj).is_some() {
+        return true;
+    }
     if crate::webidl::core::value_families::is_instance_of_global(scope, global, val, "Node") {
         return true;
     }

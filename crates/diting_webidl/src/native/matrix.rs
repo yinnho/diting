@@ -964,7 +964,7 @@ fn reorder_tail(scope: &mut v8::PinScope<'_, '_>, proto: Local<v8::Object>, tail
     }
 }
 
-fn builder<'s>(
+fn ctor_builder<'s>(
     scope: &mut v8::PinScope<'s, '_, ()>,
     cb: Cb,
     data: i32,
@@ -977,6 +977,22 @@ fn builder<'s>(
         .build(scope)
 }
 
+fn builder<'s>(
+    scope: &mut v8::PinScope<'s, '_, ()>,
+    cb: Cb,
+    data: i32,
+    len: i32,
+) -> Local<'s, v8::FunctionTemplate> {
+    let d = v8::Integer::new(scope, data);
+    let t = v8::FunctionTemplate::builder_raw(cb)
+        .data(d.into())
+        .length(len)
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope);
+    t.remove_prototype();
+    t
+}
+
 fn name_of<'s>(scope: &mut v8::PinScope<'s, '_, ()>, s: &str) -> Local<'s, v8::String> {
     v8::String::new(scope, s).unwrap()
 }
@@ -985,7 +1001,7 @@ pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
     let tag_key = v8::Symbol::get_to_string_tag(scope);
 
     // --- DOMMatrixReadOnly ---
-    let ro_t = builder(scope, ctor, 0, 0);
+    let ro_t = ctor_builder(scope, ctor, 0, 0);
     let ro_nm = name_of(scope, "DOMMatrixReadOnly");
     ro_t.set_class_name(ro_nm);
     ro_t.instance_template(scope)
@@ -1024,7 +1040,7 @@ pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
     }
 
     // --- DOMMatrix ---
-    let mu_t = builder(scope, ctor, 1, 0);
+    let mu_t = ctor_builder(scope, ctor, 1, 0);
     let mu_nm = name_of(scope, "DOMMatrix");
     mu_t.set_class_name(mu_nm);
     mu_t.instance_template(scope)

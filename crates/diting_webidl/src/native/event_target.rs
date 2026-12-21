@@ -597,10 +597,12 @@ crate::webidl::core::v8_util::webidl_cb!(fn add(scope, args) {
                 v8::Boolean::new(scope, o.capture).into(),
             ],
         );
-        let f = FunctionTemplate::builder_raw(abort_remove)
+        let ft = FunctionTemplate::builder_raw(abort_remove)
             .data(data.into())
-            .build(scope)
-            .get_function(scope);
+            .constructor_behavior(v8::ConstructorBehavior::Throw)
+            .build(scope);
+        ft.remove_prototype();
+        let f = ft.get_function(scope);
         if let (Ok(so), Some(f)) = (Local::<v8::Object>::try_from(sig), f) {
             let k = s(scope, "addEventListener");
             if let Some(add_fn) = so
@@ -739,21 +741,23 @@ crate::webidl::core::v8_util::webidl_cb!(fn when(scope, args, mut rv) {
         return;
     };
     let holder = v8::Array::new(scope, 1);
-    let Some(exec) = FunctionTemplate::builder_raw(when_exec)
+    let exec_t = FunctionTemplate::builder_raw(when_exec)
         .data(holder.into())
-        .build(scope)
-        .get_function(scope)
-    else {
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope);
+    exec_t.remove_prototype();
+    let Some(exec) = exec_t.get_function(scope) else {
         return;
     };
     let Some(promise) = pc.new_instance(scope, &[exec.into()]) else {
         return;
     };
-    let Some(f) = FunctionTemplate::builder_raw(when_resolve)
+    let ft = FunctionTemplate::builder_raw(when_resolve)
         .data(holder.into())
-        .build(scope)
-        .get_function(scope)
-    else {
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope);
+    ft.remove_prototype();
+    let Some(f) = ft.get_function(scope) else {
         return;
     };
     let o = Opts {
@@ -899,7 +903,11 @@ pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
         ("removeEventListener", remove as Cb, 2),
         ("when", when as Cb, 1),
     ] {
-        let f = FunctionTemplate::builder_raw(cb).length(len).build(scope);
+        let f = FunctionTemplate::builder_raw(cb)
+            .length(len)
+            .constructor_behavior(v8::ConstructorBehavior::Throw)
+            .build(scope);
+        f.remove_prototype();
         let fname = s(scope, n);
         f.set_class_name(fname);
         proto.set_with_attr(fname.into(), f.into(), PropertyAttribute::NONE);

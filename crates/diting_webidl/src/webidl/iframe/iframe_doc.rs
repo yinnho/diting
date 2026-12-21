@@ -334,21 +334,28 @@ fn populate_iframe_doc_html(
         set_prop_bool(scope, old_root, "_isIframeDocRoot", false);
     }
     let doctype_val: Local<v8::Value> = if let Some(dt_name) = extract_doctype_name(html) {
-        let dt = v8::Object::new(scope);
         let nv = v8_str(scope, &dt_name);
         let emp = v8_str(scope, "");
-        let nt10 = v8::Integer::new(scope, 10);
-        let null_v = v8::null(scope);
-        let empty_cn = v8::Array::new(scope, 0);
-        set_prop(scope, dt, "name", nv.into());
-        set_prop(scope, dt, "nodeName", nv.into());
-        set_prop(scope, dt, "nodeValue", null_v.into());
-        set_prop(scope, dt, "childNodes", empty_cn.into());
-        set_prop(scope, dt, "publicId", emp.into());
-        set_prop(scope, dt, "systemId", emp.into());
-        set_prop(scope, dt, "nodeType", nt10.into());
-        set_prop(scope, dt, "ownerDocument", this.into());
-        dt.into()
+        if let Some(nid_i) =
+            crate::dom_direct::with_dom_tree_ref(scope, |d| d.create_doctype(&dt_name, "", ""))
+        {
+            if let Some(dt) = crate::webidl::dom::dom_wrap_sel::mint_doctype(
+                scope,
+                global,
+                nid_i,
+                nv.into(),
+                emp.into(),
+                emp.into(),
+            ) {
+                crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, dt);
+                crate::webidl::core::v8_util::owner_doc_set(scope, global, dt.into(), this.into());
+                dt.into()
+            } else {
+                v8::null(scope).into()
+            }
+        } else {
+            v8::null(scope).into()
+        }
     } else {
         v8::null(scope).into()
     };

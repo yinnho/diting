@@ -172,6 +172,10 @@ fn check_is_child(
     let same = if pnid.is_int32() && cnid.is_int32() {
         let p_i = pnid.int32_value(scope).unwrap_or(-1);
         p_i >= 0 && parent_nid_fast(scope, cnid) == Some(p_i)
+    } else if !pnid.is_number() && is_iframe_doc_obj(scope, parent) {
+        let cv: Local<v8::Value> = child.into();
+        get_prop(scope, parent, "_root").is_some_and(|r| r.strict_equals(cv))
+            || get_prop(scope, parent, "_doctype").is_some_and(|d| d.strict_equals(cv))
     } else {
         match get_prop(scope, child, "parentNode") {
             Some(p) if p.is_object() => {
@@ -409,6 +413,105 @@ fn is_iframe_doc_obj(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object
         && get_prop(scope, obj, "_iframeEl").is_some_and(|v| !v.is_undefined())
 }
 
+fn detach_iframe_doc_child(
+    scope: &mut v8::PinScope<'_, '_>,
+    doc: Local<'_, v8::Object>,
+    child: Local<'_, v8::Object>,
+) -> bool {
+    let c_v: Local<v8::Value> = child.into();
+    let nl: Local<v8::Value> = v8::null(scope).into();
+    if get_prop(scope, doc, "_root").is_some_and(|r| r.strict_equals(c_v)) {
+        let fl = v8::Boolean::new(scope, false);
+        crate::webidl::fetch::blob_form::set_prop(scope, child, "_isIframeDocRoot", fl.into());
+        crate::webidl::fetch::blob_form::set_prop(scope, child, "_ownerDoc", nl);
+        crate::webidl::fetch::blob_form::set_prop(scope, doc, "_root", nl);
+        crate::webidl::fetch::blob_form::set_prop(scope, doc, "_head", nl);
+        crate::webidl::fetch::blob_form::set_prop(scope, doc, "_body", nl);
+        return true;
+    }
+    if get_prop(scope, doc, "_doctype").is_some_and(|d| d.strict_equals(c_v)) {
+        crate::webidl::fetch::blob_form::set_prop(scope, doc, "_doctype", nl);
+        return true;
+    }
+    false
+}
+
+fn attach_iframe_doc_child(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+    child: Local<'_, v8::Object>,
+) {
+    let c_v: Local<v8::Value> = child.into();
+    if let Some(old_p) = get_prop(scope, child, "parentNode")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .filter(|p| !p.strict_equals(doc.into()))
+    {
+        let _ = call_method(scope, old_p, "removeChild", &[c_v]);
+    }
+    note_cross_doc_move_before_reparent(scope, global, doc, child);
+    let ct = node_type_fast(scope, child);
+    if ct == 10 {
+        crate::webidl::fetch::blob_form::set_prop(scope, doc, "_doctype", c_v);
+        crate::webidl::core::v8_util::owner_doc_set(scope, global, c_v, doc.into());
+    } else if ct == 1 {
+        let tr = v8::Boolean::new(scope, true);
+        crate::webidl::fetch::blob_form::set_prop(scope, child, "_isIframeDocRoot", tr.into());
+        crate::webidl::fetch::blob_form::set_prop(scope, child, "_ownerDoc", doc.into());
+        crate::webidl::fetch::blob_form::set_prop(scope, doc, "_root", c_v);
+        let mut head_v: Local<v8::Value> = v8::null(scope).into();
+        let mut body_v: Local<v8::Value> = v8::null(scope).into();
+        if let Some(ch) =
+            get_prop(scope, child, "children").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let clen = get_prop(scope, ch, "length")
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0);
+            for i in 0..clen {
+                if let Some(el) = ch
+                    .get_index(scope, i)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let tn = get_prop(scope, el, "tagName")
+                        .map(|v| v.to_rust_string_lossy(scope))
+                        .unwrap_or_default();
+                    if tn.eq_ignore_ascii_case("HEAD") && head_v.is_null() {
+                        head_v = el.into();
+                    } else if (tn.eq_ignore_ascii_case("BODY")
+                        || tn.eq_ignore_ascii_case("FRAMESET"))
+                        && body_v.is_null()
+                    {
+                        body_v = el.into();
+                    }
+                }
+            }
+        }
+        crate::webidl::fetch::blob_form::set_prop(scope, doc, "_head", head_v);
+        crate::webidl::fetch::blob_form::set_prop(scope, doc, "_body", body_v);
+        crate::webidl::core::v8_util::owner_doc_set(scope, global, c_v, doc.into());
+    }
+}
+
+fn attach_iframe_doc_node_or_frag(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+    child: Local<'_, v8::Object>,
+    is_elem: bool,
+) {
+    if is_unwrappable_fragment(scope, global, child, is_elem) {
+        let kids = get_prop(scope, child, "childNodes")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .map(|cn| collect_array_like(scope, cn))
+            .unwrap_or_default();
+        for k in kids {
+            attach_iframe_doc_child(scope, global, doc, k);
+        }
+    } else {
+        attach_iframe_doc_child(scope, global, doc, child);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_child_single(
     scope: &mut v8::PinScope<'_, '_>,
@@ -527,51 +630,9 @@ pub(crate) fn node_append_child_direct<'s>(
         ) {
             return;
         }
-        let ct = get_prop(scope, c, "nodeType")
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0);
-        if ct == 10 {
-            crate::webidl::fetch::blob_form::set_prop(scope, this, "_doctype", c_v);
-            rv.set(c_v);
-            return;
-        }
-        if ct == 1 {
-            let tr = v8::Boolean::new(scope, true);
-            crate::webidl::fetch::blob_form::set_prop(scope, c, "_isIframeDocRoot", tr.into());
-            crate::webidl::fetch::blob_form::set_prop(scope, this, "_root", c_v);
-            let mut head_v: Local<v8::Value> = v8::null(scope).into();
-            let mut body_v: Local<v8::Value> = v8::null(scope).into();
-            if let Some(ch) =
-                get_prop(scope, c, "children").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let clen = get_prop(scope, ch, "length")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
-                for i in 0..clen {
-                    if let Some(el) = ch
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        let tn = get_prop(scope, el, "tagName")
-                            .map(|v| v.to_rust_string_lossy(scope))
-                            .unwrap_or_default();
-                        if tn.eq_ignore_ascii_case("HEAD") && head_v.is_null() {
-                            head_v = el.into();
-                        } else if (tn.eq_ignore_ascii_case("BODY")
-                            || tn.eq_ignore_ascii_case("FRAMESET"))
-                            && body_v.is_null()
-                        {
-                            body_v = el.into();
-                        }
-                    }
-                }
-            }
-            crate::webidl::fetch::blob_form::set_prop(scope, this, "_head", head_v);
-            crate::webidl::fetch::blob_form::set_prop(scope, this, "_body", body_v);
-            crate::webidl::core::v8_util::owner_doc_set(scope, global, c_v, this.into());
-            rv.set(c_v);
-            return;
-        }
+        attach_iframe_doc_node_or_frag(scope, global, this, c, c_is_elem);
+        rv.set(c_v);
+        return;
     }
     if is_unwrappable_fragment(scope, global, c, c_is_elem) {
         if let (Some((p_id, p_b)), Some((c_id, c_b))) = (p_nb, dom_node_nid_and_brand(scope, c)) {
@@ -665,18 +726,7 @@ webidl_cb!(pub(crate) fn cb_node_remove_child(scope, global, args, mut rv) -> Op
     let this = args.this();
     let pnid = nid_val(scope, this);
     if !pnid.is_number() && is_iframe_doc_obj(scope, this) {
-        let nl: Local<v8::Value> = v8::null(scope).into();
-        if get_prop(scope, this, "_root").is_some_and(|r| r.strict_equals(c_v)) {
-            let fl = v8::Boolean::new(scope, false);
-            crate::webidl::fetch::blob_form::set_prop(scope, c, "_isIframeDocRoot", fl.into());
-            crate::webidl::fetch::blob_form::set_prop(scope, this, "_root", nl);
-            crate::webidl::fetch::blob_form::set_prop(scope, this, "_head", nl);
-            crate::webidl::fetch::blob_form::set_prop(scope, this, "_body", nl);
-            rv.set(c_v);
-            return None;
-        }
-        if get_prop(scope, this, "_doctype").is_some_and(|d| d.strict_equals(c_v)) {
-            crate::webidl::fetch::blob_form::set_prop(scope, this, "_doctype", nl);
+        if detach_iframe_doc_child(scope, this, c) {
             rv.set(c_v);
             return None;
         }
@@ -859,6 +909,20 @@ webidl_cb!(pub(crate) fn cb_node_replace_child(scope, global, args, mut rv) -> O
         rv.set(old_v);
         return None;
     }
+    if !nid_val(scope, this).is_number() && is_iframe_doc_obj(scope, this) {
+        if !detach_iframe_doc_child(scope, this, old_c) {
+            throw_dom_in_node_realm(
+                scope,
+                this,
+                "Failed to execute 'replaceChild' on 'Node': The node is not a child of this node.",
+                "NotFoundError",
+            );
+            return None;
+        }
+        attach_iframe_doc_child(scope, global, this, new_c);
+        rv.set(old_v);
+        return None;
+    }
     let nnid = nid_val(scope, new_c);
     let onid = nid_val(scope, old_c);
     super::treewalker_api::pre_remove_node_iterators(scope, global, old_c);
@@ -1017,6 +1081,11 @@ pub(crate) fn node_insert_before_direct<'s>(
         return;
     };
     let n_is_elem = ep.is_some_and(|p| has_proto_fast(scope, n_o, p));
+    if !nid_val(scope, this).is_number() && is_iframe_doc_obj(scope, this) {
+        attach_iframe_doc_node_or_frag(scope, global, this, n_o, n_is_elem);
+        rv.set(n_v);
+        return;
+    }
     if is_unwrappable_fragment(scope, global, n_o, n_is_elem) {
         let kids = get_prop(scope, n_o, "childNodes")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -1169,6 +1238,14 @@ webidl_cb!(pub(crate) fn cb_node_contains(scope, args, mut rv) {
 });
 
 webidl_cb!(pub(crate) fn cb_node_has_child_nodes(scope, args, mut rv) {
+    if is_iframe_doc_obj(scope, args.this()) {
+        let has = get_prop(scope, args.this(), "_root")
+            .is_some_and(|v| v.is_object() && !v.is_null())
+            || get_prop(scope, args.this(), "_doctype")
+                .is_some_and(|v| v.is_object() && !v.is_null());
+        rv.set_bool(has);
+        return;
+    }
     let a1 = nid_val(scope, args.this());
     if let Some(nid) = a1.int32_value(scope).filter(|&n| n >= 0) {
         let has = crate::dom_direct::with_dom_tree_ref(scope, |h| h.first_child(nid) >= 0).unwrap_or(false);

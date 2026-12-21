@@ -185,6 +185,7 @@ pub(crate) fn make_native_fn_fast<'s>(
         b = b.data(d);
     }
     let tmpl = b.build_fast(scope, overloads);
+    tmpl.remove_prototype();
     let f = tmpl.get_function(scope)?;
     let ns = v8::String::new(scope, name).unwrap();
     f.set_name(ns);

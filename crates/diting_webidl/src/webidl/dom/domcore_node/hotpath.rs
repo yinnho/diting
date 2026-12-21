@@ -996,6 +996,14 @@ pub(super) fn node_has_child_nodes_impl(
         rv.set_bool(ok);
         return;
     }
+    if get_prop(scope, this, "nodeType").and_then(|v| v.int32_value(scope)) == Some(9)
+        && get_prop(scope, this, "_iframeEl").is_some_and(|v| !v.is_undefined())
+    {
+        let has = get_prop(scope, this, "_root").is_some_and(|v| v.is_object() && !v.is_null())
+            || get_prop(scope, this, "_doctype").is_some_and(|v| v.is_object() && !v.is_null());
+        rv.set_bool(has);
+        return;
+    }
     let a1 = nid_val(scope, this);
     if !crate::webidl::core::bootstrap::check_dom_numeric_arg_val(scope, a1) {
         return;

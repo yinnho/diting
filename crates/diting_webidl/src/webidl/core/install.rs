@@ -50,7 +50,7 @@ fn key_name<'s>(scope: &mut v8::PinScope<'s, '_, ()>, key: MemberKey) -> Local<'
     }
 }
 
-fn fn_tmpl<'s>(
+fn ctor_tmpl<'s>(
     scope: &mut v8::PinScope<'s, '_, ()>,
     cb: RawCb,
     data: i32,
@@ -61,6 +61,22 @@ fn fn_tmpl<'s>(
         .data(d.into())
         .length(len)
         .build(scope)
+}
+
+fn fn_tmpl<'s>(
+    scope: &mut v8::PinScope<'s, '_, ()>,
+    cb: RawCb,
+    data: i32,
+    len: i32,
+) -> Local<'s, FunctionTemplate> {
+    let d = v8::Integer::new(scope, data);
+    let t = FunctionTemplate::builder_raw(cb)
+        .data(d.into())
+        .length(len)
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope);
+    t.remove_prototype();
+    t
 }
 
 fn fn_label(prefix: &str, key: MemberKey) -> String {
@@ -248,7 +264,7 @@ pub fn install_segment(
                 (cb_ctor as RawCb, i32::from(arity))
             }
         };
-        let t = fn_tmpl(scope, ctor_cb, encode_ref(segment, ii as u32), ctor_arity);
+        let t = ctor_tmpl(scope, ctor_cb, encode_ref(segment, ii as u32), ctor_arity);
         let nm = v8::String::new(scope, it.name).unwrap();
         t.set_class_name(nm);
         if let Some(p) = it.parent {
