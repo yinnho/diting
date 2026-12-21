@@ -185,7 +185,7 @@ pub(super) async fn get_frame_tree(hub: SharedHub, session: &str) -> Result<Valu
         }
     };
     if let Some((engine, target_id)) = probe {
-        if let Ok(val) = send_command(&engine, |reply| SessionCommand::Eval {
+        if let Ok(val) = send_command(&engine, |reply| SessionCommand::EvalPrivileged {
             script: "(function(){ var c = globalThis.__diting_cdp; return c && typeof c.listFrames === 'function' ? c.listFrames() : []; })()".to_string(),
             timeout_ms: Some(1500),
             reply,

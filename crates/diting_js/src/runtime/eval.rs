@@ -243,29 +243,43 @@ impl super::JsRuntime {
     }
 
     pub fn evaluate(&mut self, expression: &str) -> Result<serde_json::Value, String> {
+        self.evaluate_inner(expression, false)
+    }
+
+    /// Host-privileged variant of [`Self::evaluate`] for trusted internal
+    /// CDP/MCP bridge scripts only (never untrusted user/page expressions).
+    pub fn evaluate_privileged(&mut self, expression: &str) -> Result<serde_json::Value, String> {
+        self.evaluate_inner(expression, true)
+    }
+
+    fn evaluate_inner(
+        &mut self,
+        expression: &str,
+        privileged: bool,
+    ) -> Result<serde_json::Value, String> {
         self.recover_heap_limit();
-        let exec = self.runtime.with_active_scope(|scope| {
-            diting_runtime::vm::with_cdp_bridge_privileged(|| {
-                super::remote_inspect::eval_script_native(
-                    scope,
-                    expression,
-                    super::EvalInput::Forgiving,
-                )
+        let run_eval = |rt: &mut crate::runtime::SerializedDropRuntime| {
+            rt.with_active_scope(|scope| {
+                let f = || {
+                    super::remote_inspect::eval_script_native(
+                        scope,
+                        expression,
+                        super::EvalInput::Forgiving,
+                    )
+                };
+                if privileged {
+                    diting_runtime::vm::with_cdp_bridge_privileged(f)
+                } else {
+                    diting_runtime::vm::without_cdp_bridge_privileged(f)
+                }
             })
-        });
+        };
+        let exec = run_eval(&mut self.runtime);
         let exec = match exec {
             super::remote_inspect::NativeExecOutcome::Terminated => {
                 tracing::warn!("cleared stray V8 termination flag before <eval>");
                 self.runtime.revive();
-                self.runtime.with_active_scope(|scope| {
-                    diting_runtime::vm::with_cdp_bridge_privileged(|| {
-                        super::remote_inspect::eval_script_native(
-                            scope,
-                            expression,
-                            super::EvalInput::Forgiving,
-                        )
-                    })
-                })
+                run_eval(&mut self.runtime)
             }
             other => other,
         };
@@ -284,19 +298,43 @@ impl super::JsRuntime {
         expression: &str,
         timeout: std::time::Duration,
     ) -> Result<serde_json::Value, String> {
+        self.evaluate_with_timeout_inner(expression, timeout, false)
+    }
+
+    /// Host-privileged variant of [`Self::evaluate_with_timeout`] for trusted
+    /// internal CDP/MCP bridge scripts only.
+    pub fn evaluate_with_timeout_privileged(
+        &mut self,
+        expression: &str,
+        timeout: std::time::Duration,
+    ) -> Result<serde_json::Value, String> {
+        self.evaluate_with_timeout_inner(expression, timeout, true)
+    }
+
+    fn evaluate_with_timeout_inner(
+        &mut self,
+        expression: &str,
+        timeout: std::time::Duration,
+        privileged: bool,
+    ) -> Result<serde_json::Value, String> {
         if timeout.is_zero() {
-            return self.evaluate(expression);
+            return self.evaluate_inner(expression, privileged);
         }
         self.heal_before_entry();
         let token = self.arm_watchdog(timeout);
         let exec = self.runtime.with_active_scope(|scope| {
-            diting_runtime::vm::with_cdp_bridge_privileged(|| {
+            let f = || {
                 super::remote_inspect::eval_script_native(
                     scope,
                     expression,
                     super::EvalInput::Forgiving,
                 )
-            })
+            };
+            if privileged {
+                diting_runtime::vm::with_cdp_bridge_privileged(f)
+            } else {
+                diting_runtime::vm::without_cdp_bridge_privileged(f)
+            }
         });
         let fired = self.disarm_watchdog(token);
         if fired || matches!(exec, super::remote_inspect::NativeExecOutcome::Terminated) {

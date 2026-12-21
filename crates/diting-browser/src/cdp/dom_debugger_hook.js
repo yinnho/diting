@@ -3,6 +3,7 @@
 
   var state = {
     cfg: { frameId: '', eventSessions: [], xhrSessions: [], domSessions: [] },
+    dom: null,
     xhrHooked: false,
     domHooked: false,
     inHook: false,
@@ -185,7 +186,7 @@
   }
 
   function bindDomBreakpoints() {
-    var dom = globalThis.__diting_cdp_dom;
+    var dom = state.dom;
     if (!dom || !state.cfg || !state.cfg.domSessions) return;
     for (var i = 0; i < state.cfg.domSessions.length; i++) {
       var ds = state.cfg.domSessions[i];
@@ -287,7 +288,7 @@
   }
 
   function willRemoveNode(child) {
-    var dom = globalThis.__diting_cdp_dom;
+    var dom = state.dom;
     var sessions = state.cfg && state.cfg.domSessions;
     if (!dom || !sessions || !sessions.length || !child || !child.parentNode) return;
     bindDomBreakpoints();
@@ -336,7 +337,7 @@
   }
 
   function willInsertNode(parent) {
-    var dom = globalThis.__diting_cdp_dom;
+    var dom = state.dom;
     var sessions = state.cfg && state.cfg.domSessions;
     if (!dom || !sessions || !sessions.length || !parent) return;
     bindDomBreakpoints();
@@ -364,7 +365,7 @@
   }
 
   function willModifyAttribute(el) {
-    var dom = globalThis.__diting_cdp_dom;
+    var dom = state.dom;
     var sessions = state.cfg && state.cfg.domSessions;
     if (!dom || !sessions || !sessions.length || !el) return;
     bindDomBreakpoints();
@@ -383,7 +384,7 @@
   }
 
   function didModifyCharacterData(textNode) {
-    var dom = globalThis.__diting_cdp_dom;
+    var dom = state.dom;
     var sessions = state.cfg && state.cfg.domSessions;
     if (!dom || !sessions || !sessions.length || !textNode) return;
     bindDomBreakpoints();
@@ -597,6 +598,9 @@
   var api = {
     applyConfig: function(cfg) {
       claimInspector();
+      if (globalThis.__diting_cdp && globalThis.__diting_cdp.dom) {
+        state.dom = globalThis.__diting_cdp.dom;
+      }
       state.cfg = cfg || { frameId: '', eventSessions: [], xhrSessions: [], domSessions: [] };
       if (state.cfg.eventSessions && state.cfg.eventSessions.length > 0) {
         Object.defineProperty(globalThis, '__diting_before_event_listener', {

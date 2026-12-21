@@ -553,12 +553,19 @@ webidl_cb!(fn cb_tb_global_fn(scope, global, args, mut rv) -> Option<()> {
     }
 });
 
-webidl_cb!(fn cb_tb_str_eval(scope, global, args) {
-    if let Some(ev) = prop_fn(scope, global, "eval") {
-        let code = args.data();
-        diting_runtime::vm::with_internal_codegen_allowed(scope, |s| {
-            let _ = ev.call(s, global.into(), &[code]);
-        });
+webidl_cb!(fn cb_tb_str_eval(scope, _global, args) {
+    let Some(src) = args.data().to_string(scope) else {
+        return;
+    };
+    // Compile-only internal gate: `setTimeout`/`setInterval` already enforced
+    // CSP/Trusted Types when the timer was scheduled; executing `script.run`
+    // outside `with_internal_codegen_allowed` ensures nested `eval()` /
+    // `new Function()` / `WebAssembly.compile()` remain fully gated.
+    let compiled = diting_runtime::vm::with_internal_codegen_allowed(scope, |s| {
+        v8::Script::compile(s, src, None)
+    });
+    if let Some(script) = compiled {
+        let _ = script.run(scope);
     }
 });
 

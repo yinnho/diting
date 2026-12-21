@@ -23,11 +23,9 @@ try {
   ['undefined','NaN','Infinity','eval','window','self','globalThis'].forEach(function(k){ _b.add(k); });
   globalThis.__diting_builtins = _b;
 } catch (e) {}
-var _emit = (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.mintEventEmitter === 'function')
-  ? globalThis.__diting_cdp.mintEventEmitter()
+var _send = (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.mintEventJsonEmitter === 'function')
+  ? globalThis.__diting_cdp.mintEventJsonEmitter()
   : function() {};
-var _pfx = "\u0000__diting_cdp_ev__:";
-var _send = function(m, p) { _emit(_pfx + JSON.stringify({ method: m, params: p })); };
 var _seq = 0;
 var _popups = Object.create(null);
 var _namedPopups = Object.create(null);
@@ -789,7 +787,7 @@ async fn open_popup_target(
                         }}\
                     }}\
                     if (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.emitCdpEvent === 'function') {{\
-                        globalThis.__diting_cdp.emitCdpEvent({pfx_lit} + JSON.stringify({{ method: '__diting_popup_session_seeded', params: {{}} }}));\
+                        globalThis.__diting_cdp.emitCdpEvent({pfx_lit} + '{{\"method\":\"__diting_popup_session_seeded\",\"params\":{{}}}}');\
                     }}\
                 }} catch (e) {{}}\
             }})();"

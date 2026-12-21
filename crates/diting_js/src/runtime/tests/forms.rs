@@ -259,7 +259,7 @@ fn clicking_label_wrapping_range_input_terminates() {
         </body></html>"#,
     );
     let result = rt
-        .evaluate(
+        .evaluate_privileged(
             r#"
             let rangeClicks = 0, labelClicks = 0;
             const hue = document.getElementById('hue');

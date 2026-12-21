@@ -585,7 +585,6 @@ pub fn apply_window_order(
     freeze: bool,
 ) {
     const HIDDEN_RUNTIME_GLOBALS: &[&str] = &[
-        "__diting_objects",
         "__documentReadyState__",
         "__parserScriptOrder",
         "__parserScriptIdx",

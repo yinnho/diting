@@ -588,12 +588,22 @@ fn cb_inspector_claim(
     rv: ReturnValue<'_, v8::Value>,
 ) {
     crate::op_reg::guard_v8_fn(scope, args, rv, |scope, _args, mut rv| {
-        if !crate::vm::is_cdp_bridge_privileged() {
+        let global = scope.get_current_context().global(scope);
+        let claim_pk = v8::String::new(scope, "diting#g:inspectorClaimed")
+            .map(|k| v8::Private::for_api(scope, Some(k)));
+        let already_claimed = claim_pk
+            .and_then(|pk| global.get_private(scope, pk))
+            .is_some_and(|v| v.boolean_value(scope));
+        if !crate::vm::is_cdp_bridge_privileged() || already_claimed {
             if let Some(msg) = v8::String::new(scope, "Illegal invocation") {
                 let err = v8::Exception::type_error(scope, msg);
                 scope.throw_exception(err);
             }
             return;
+        }
+        if let Some(pk) = claim_pk {
+            let tr = v8::Boolean::new(scope, true);
+            let _ = global.set_private(scope, pk, tr.into());
         }
         let nl = v8::null(scope);
         let bag = v8::Object::with_prototype_and_properties(scope, nl.into(), &[], &[]);

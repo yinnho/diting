@@ -463,15 +463,18 @@ async fn dispatch_tool(app: &Router, name: &str, args: Value) -> ToolOutcome {
                 }\
                 return [];\
             })()";
-            finish_http(
-                oneshot_json(
-                    app,
-                    Method::POST,
-                    &format!("/session/{sid}/eval"),
-                    Some(json!({ "script": script, "timeout_ms": 5000 })),
-                )
-                .await,
-            )
+            match crate::session::send_command(sid, |reply| {
+                crate::session::SessionCommand::EvalPrivileged {
+                    script: script.to_string(),
+                    timeout_ms: Some(5000),
+                    reply,
+                }
+            })
+            .await
+            {
+                Ok(val) => ToolOutcome::Ok(json!({ "result": val }).to_string()),
+                Err(e) => ToolOutcome::ToolError(e.to_string()),
+            }
         }
         "diting_webmcp_call" => {
             let sid = match valid_session_id(&args) {
@@ -518,15 +521,18 @@ async fn dispatch_tool(app: &Router, name: &str, args: Value) -> ToolOutcome {
                     return out;\
                 }})()"
             );
-            finish_http(
-                oneshot_json(
-                    app,
-                    Method::POST,
-                    &format!("/session/{sid}/eval"),
-                    Some(json!({ "script": script, "timeout_ms": timeout_ms })),
-                )
-                .await,
-            )
+            match crate::session::send_command(sid, |reply| {
+                crate::session::SessionCommand::EvalPrivileged {
+                    script,
+                    timeout_ms: Some(timeout_ms),
+                    reply,
+                }
+            })
+            .await
+            {
+                Ok(val) => ToolOutcome::Ok(json!({ "result": val }).to_string()),
+                Err(e) => ToolOutcome::ToolError(e.to_string()),
+            }
         }
         "diting_flow_run" => {
             if args.get("flow").is_none() && args.get("name").is_none() {

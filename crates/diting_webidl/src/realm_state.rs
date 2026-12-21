@@ -72,6 +72,10 @@ pub struct WebidlRealmState {
     /// into `dead_codec_ids` for reclamation on the next codec allocation.
     pub(crate) codec_weaks: Rc<RefCell<std::collections::HashMap<i32, v8::Weak<v8::Object>>>>,
     pub(crate) dead_codec_ids: Rc<RefCell<Vec<i32>>>,
+    /// Nesting depth while executing inside a cross-origin or opaque-sandboxed
+    /// child iframe context (`is_xo_or_sb`). When `> 0`, V8 codegen/Wasm
+    /// callbacks deny attempts to compile code inside the parent/main realm.
+    pub(crate) xo_child_depth: Cell<u32>,
 }
 
 impl Default for WebidlRealmState {
@@ -114,6 +118,7 @@ impl WebidlRealmState {
             sw_contexts: RefCell::new(std::collections::HashMap::new()),
             codec_weaks: Rc::new(RefCell::new(std::collections::HashMap::new())),
             dead_codec_ids: Rc::new(RefCell::new(Vec::new())),
+            xo_child_depth: Cell::new(0),
         }
     }
 
@@ -395,4 +400,38 @@ pub fn set_document_ref(vm: &Vm, doc: Rc<Document>) {
             st.set_document(doc);
         }
     }
+}
+
+/// True when the active realm is currently executing inside a cross-origin or
+/// opaque-sandboxed child `<iframe>` context.
+#[inline]
+pub(crate) fn is_in_xo_child(scope: &v8::PinScope<'_, '_>) -> bool {
+    realm_from_scope(scope).is_some_and(|r| r.xo_child_depth.get() > 0)
+}
+
+/// RAII scope guard incrementing `xo_child_depth` while `is_xo` is true so
+/// parent-realm `Function`/`eval`/`WebAssembly` codegen is denied if a
+/// cross-origin/sandboxed iframe reaches a parent constructor.
+pub(crate) struct XoChildGuard(Rc<WebidlRealmState>);
+
+impl Drop for XoChildGuard {
+    fn drop(&mut self) {
+        self.0
+            .xo_child_depth
+            .set(self.0.xo_child_depth.get().saturating_sub(1));
+    }
+}
+
+pub(crate) fn enter_xo_child_guard(
+    scope: &v8::PinScope<'_, '_>,
+    is_xo: bool,
+) -> Option<XoChildGuard> {
+    if !is_xo {
+        return None;
+    }
+    ensure_realm_from_scope(scope).map(|r| {
+        r.xo_child_depth
+            .set(r.xo_child_depth.get().saturating_add(1));
+        XoChildGuard(r)
+    })
 }

@@ -1048,9 +1048,12 @@ webidl_cb!(pub(crate) fn cb_resolve_inline_handler(scope, args, mut rv) {
     let fn_val = {
         v8::tc_scope!(let tc, scope);
         let raw_src = src_v.to_rust_string_lossy(tc);
-        let wrapped = format!("(function(event){{\n{raw_src}\n}})");
+        // Compile the inline handler body directly via V8's `compile_function`
+        // rather than interpolating into `(function(event){...})`: prevents
+        // syntax breakout (`}); evil(); (function(){`) and guarantees zero JS
+        // executes while internal codegen bypass is active.
         let compiled = diting_runtime::vm::with_internal_codegen_allowed(tc, |s| {
-            let src_s = v8_str(s, &wrapped);
+            let src_s = v8_str(s, &raw_src);
             let name_s = v8_str(s, "<inline-handler>");
             let origin = v8::ScriptOrigin::new(
                 s,
@@ -1065,7 +1068,17 @@ webidl_cb!(pub(crate) fn cb_resolve_inline_handler(scope, args, mut rv) {
                 false,
                 None,
             );
-            v8::Script::compile(s, src_s, Some(&origin)).and_then(|sc| sc.run(s))
+            let mut source = v8::script_compiler::Source::new(src_s, Some(&origin));
+            let arg_name = v8_str(s, "event");
+            v8::script_compiler::compile_function(
+                s,
+                &mut source,
+                &[arg_name],
+                &[],
+                v8::script_compiler::CompileOptions::NoCompileOptions,
+                v8::script_compiler::NoCacheReason::NoReason,
+            )
+            .map(Local::<v8::Value>::from)
         });
         if tc.has_caught() {
             compile_err = tc.exception();

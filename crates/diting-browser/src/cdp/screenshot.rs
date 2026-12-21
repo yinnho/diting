@@ -444,7 +444,7 @@ async fn collect_visible_iframes(
   return out;
 }})()"#
     );
-    let val = send_command(engine_session, |reply| SessionCommand::Eval {
+    let val = send_command(engine_session, |reply| SessionCommand::EvalPrivileged {
         script,
         timeout_ms: Some(2000),
         reply,

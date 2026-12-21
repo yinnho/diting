@@ -490,6 +490,21 @@ super::webidl_cb!(pub(crate) fn cb_cdp_priv_set(scope, global, args) {
     priv_set(scope, global, key.as_bytes(), args.get(0));
 });
 
+super::webidl_cb!(pub(crate) fn cb_cdp_objects_table(scope, global, _args, mut rv) {
+    if !diting_runtime::vm::is_cdp_bridge_privileged() {
+        rv.set_undefined();
+        return;
+    }
+    if let Some(existing) = priv_get_obj(scope, global, b"diting#g:objects") {
+        rv.set(existing.into());
+        return;
+    }
+    let nl: Local<v8::Value> = v8::null(scope).into();
+    let table = v8::Object::with_prototype_and_properties(scope, nl, &[], &[]);
+    priv_set(scope, global, b"diting#g:objects", table.into());
+    rv.set(table.into());
+});
+
 super::webidl_cb!(pub(crate) fn cb_cdp_priv_set_once(scope, global, args) {
     if !diting_runtime::vm::is_cdp_bridge_privileged() {
         return;
@@ -619,6 +634,7 @@ pub(crate) fn finalize_cdp_ns(scope: &mut v8::PinScope<'_, '_>, global: Local<'_
     cdp_ns_set_priv_accessor(scope, global, "clickTarget", b"diting#g:clickTarget");
     cdp_ns_set_priv_accessor(scope, global, "focused", b"diting#g:focused");
     cdp_ns_set_priv_accessor(scope, global, "hitTarget", b"diting#g:hitTarget");
+    cdp_ns_set_priv_accessor(scope, global, "dom", b"diting#g:cdpDom");
     cdp_ns_set_write_once_priv_accessor(scope, global, "domInit", b"diting#g:cdpDomInit");
     cdp_ns_set_write_once_priv_accessor(scope, global, "axInit", b"diting#g:cdpAxInit");
     for (name, len, cb) in [
@@ -645,6 +661,7 @@ pub(crate) fn finalize_cdp_ns(scope: &mut v8::PinScope<'_, '_>, global: Local<'_
         ),
         ("iframeHandles", 1, cb_cdp_iframe_handles),
         ("wrapNodeById", 1, cb_cdp_wrap_node_by_id),
+        ("objectsTable", 0, cb_cdp_objects_table),
     ] {
         if let Some(f) = make_native_fn(scope, cb, name, len, None) {
             cdp_ns_set(scope, global, name, f.into());

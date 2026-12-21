@@ -94,7 +94,7 @@ async fn wave_b1_iframe_edge_cases_all_seven_fixes() {
     rt.resolve_promises_until(|_| false, 100).await;
 
     let out = rt
-        .evaluate(
+        .evaluate_privileged(
             r#"JSON.stringify((() => { try {
                 const f1 = window.__f1;
                 const f2 = window.__f2;

@@ -406,6 +406,13 @@ pub enum SessionCommand {
         timeout_ms: Option<u64>,
         reply: oneshot::Sender<Result<Value, SessionError>>,
     },
+    /// Host-privileged variant of [`Self::Eval`] for trusted internal CDP/MCP
+    /// scripts only (never untrusted user/page expressions).
+    EvalPrivileged {
+        script: String,
+        timeout_ms: Option<u64>,
+        reply: oneshot::Sender<Result<Value, SessionError>>,
+    },
     /// Replace the session's document-start preload group (empty = clear).
     /// Sources run before each new document's own scripts — including inline
     /// `<script>` tags — which is the only hook that beats pages whose
@@ -638,12 +645,27 @@ pub enum SessionCommand {
         /// asked for a load.
         reply: RemoteReply,
     },
+    /// Host-privileged variant of [`Self::EvalRemote`] for trusted internal
+    /// CDP bridge scripts (`DOM.*`, `CSS.*`, `Runtime.addBinding`, etc.).
+    EvalRemotePrivileged {
+        script: String,
+        await_promise: bool,
+        return_by_value: bool,
+        timeout_ms: Option<u64>,
+        reply: RemoteReply,
+    },
     /// `Runtime.callFunctionOn` as an IR command: the declaration, the
     /// receiver and arguments as the wire spelled them (the engine's own
     /// handle keys — the face canonicalizes nothing), plus each id's
     /// [`HandleParts`] so the session thread can run Chrome's dead-handle
     /// order without seeing a wire spelling.
     CallOn {
+        args: CallOnRequest,
+        reply: RemoteReply,
+    },
+    /// Host-privileged variant of [`Self::CallOn`] for trusted internal CDP
+    /// bridge scripts only.
+    CallOnPrivileged {
         args: CallOnRequest,
         reply: RemoteReply,
     },

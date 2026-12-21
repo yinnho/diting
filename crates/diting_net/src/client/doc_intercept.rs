@@ -223,6 +223,7 @@ impl HttpClient {
             }
 
             let mut auth_header: Option<String> = None;
+            let mut proxy_auth_header: Option<String> = None;
             let mut initial_wire_headers: Option<HashMap<String, String>> = None;
             let mut auth_rounds = 0u8;
             let (
@@ -263,6 +264,11 @@ impl HttpClient {
                 if let Some(auth) = auth_header.as_deref() {
                     if let Ok(val) = diting_wire::header::HeaderValue::from_str(auth) {
                         headers.insert(diting_wire::header::AUTHORIZATION, val);
+                    }
+                }
+                if let Some(pauth) = proxy_auth_header.as_deref() {
+                    if let Ok(val) = diting_wire::header::HeaderValue::from_str(pauth) {
+                        headers.insert(diting_wire::header::PROXY_AUTHORIZATION, val);
                     }
                 }
 
@@ -324,7 +330,8 @@ impl HttpClient {
                     .map_err(|err| map_body_read_error(err, &current_url, status, &resp_headers))?
                 };
 
-                if status.as_u16() == 401 && auth_rounds < 5 {
+                if matches!(status.as_u16(), 401 | 407) && auth_rounds < 5 {
+                    let challenge_status = status.as_u16();
                     auth_rounds += 1;
                     let (dummy_tx, _) = tokio::sync::oneshot::channel();
                     match send_pause(
@@ -338,7 +345,7 @@ impl HttpClient {
                             request_id: doc_intercept_id.to_string(),
                             initial_url: Some(url.to_string()),
                             redirect_hops: redirect_hops.clone(),
-                            response_status: Some(401),
+                            response_status: Some(challenge_status),
                             response_headers: Some(resp_headers.clone()),
                             response_body: None,
                             resolver: dummy_tx,
@@ -354,7 +361,11 @@ impl HttpClient {
                             let cred = format!("{u}:{}", password.unwrap_or_default());
                             let encoded =
                                 base64::engine::general_purpose::STANDARD.encode(cred.as_bytes());
-                            auth_header = Some(format!("Basic {encoded}"));
+                            if challenge_status == 407 {
+                                proxy_auth_header = Some(format!("Basic {encoded}"));
+                            } else {
+                                auth_header = Some(format!("Basic {encoded}"));
+                            }
                             continue;
                         }
                         Some(InterceptResolution::Fail { reason }) => {

@@ -561,12 +561,22 @@ async fn round58_cdp_target_nav_input_trace_webmcp_autofill_hardening() {
     assert!(msg_err.contains("maximum size"), "got {msg_err}");
 
     // 2. Target.createBrowserContext rejects malformed proxyServer and enforces 64 cap.
-    for bad in [
-        "http://127.0.0.1:8080\r\nX-Evil: 1",
-        "ftp://127.0.0.1:8080",
-        "127.0.0.1:8080/smuggled?a=1",
-        &format!("http://{}.example:8080", "a".repeat(1024)),
-    ] {
+    // (Private-IP SSRF checks are also unit-tested deterministically in `cdp::params`
+    // without racing process-wide `allow_local_tests()`.)
+    let mut bad_proxies: Vec<String> = vec![
+        "http://127.0.0.1:8080\r\nX-Evil: 1".to_string(),
+        "ftp://127.0.0.1:8080".to_string(),
+        "127.0.0.1:8080/smuggled?a=1".to_string(),
+        format!("http://{}.example:8080", "a".repeat(1024)),
+    ];
+    if !diting::diting_net::env_allows_private_network() {
+        bad_proxies.extend([
+            "http://127.0.0.1:8080".to_string(),
+            "http://169.254.169.254:80".to_string(),
+            "http://[::1]:8080".to_string(),
+        ]);
+    }
+    for bad in &bad_proxies {
         let err = client
             .invalid(
                 "Target.createBrowserContext",
@@ -581,7 +591,7 @@ async fn round58_cdp_target_nav_input_trace_webmcp_autofill_hardening() {
         let id = client
             .run(
                 "Target.createBrowserContext",
-                json!({ "proxyServer": "http://127.0.0.1:8080" }),
+                json!({ "proxyServer": "http://proxy.example.com:8080" }),
                 None,
             )
             .await["browserContextId"]
@@ -841,32 +851,29 @@ async fn cdp_dom_and_ax_helpers_cache_non_enumerably_and_observer_survives_conso
         .await;
     assert!(ax["nodes"].as_array().is_some_and(|a| !a.is_empty()));
 
-    // Accessibility now runs natively inside Rust V8 (`diting_js::runtime::a11y`, Wave L2),
-    // leaving zero JS helper surface (`axInit === undefined`). The DOM initializer still lives
-    // inside frozen, write-once `__diting_cdp` (NOT on writable `globalThis`) and resists tampering.
+    // M8: Unprivileged `Runtime.evaluate` must see `__diting_cdp === undefined`,
+    // `__diting_webmcp === undefined`, and `__diting_objects === undefined`, and
+    // neither `__diting_cdp_dom_init` nor `__diting_cdp_ax_init` nor `__diting_cdp_dom`
+    // may live on writable `globalThis`.
     let probe = client
         .run(
             "Runtime.evaluate",
             json!({
-                "expression": "(() => { \
-                    const origDom = globalThis.__diting_cdp && globalThis.__diting_cdp.domInit; \
-                    try { globalThis.__diting_cdp.domInit = () => null; } catch (_) {} \
-                    return { \
-                        domFn: typeof origDom === 'function', \
-                        axNative: typeof (globalThis.__diting_cdp && globalThis.__diting_cdp.axInit) === 'undefined', \
-                        domImmutable: globalThis.__diting_cdp.domInit === origDom, \
-                        notOnGlobal: !('__diting_cdp_dom_init' in globalThis) && !('__diting_cdp_ax_init' in globalThis) \
-                    }; \
-                })()",
+                "expression": "(() => ({ \
+                    cdpUndef: typeof globalThis.__diting_cdp === 'undefined', \
+                    webmcpUndef: typeof globalThis.__diting_webmcp === 'undefined', \
+                    objectsUndef: typeof globalThis.__diting_objects === 'undefined', \
+                    notOnGlobal: !('__diting_cdp_dom_init' in globalThis) && !('__diting_cdp_ax_init' in globalThis) && !('__diting_cdp_dom' in globalThis) && !('__diting_objects' in globalThis) \
+                }))()",
                 "returnByValue": true
             }),
             on,
         )
         .await;
     let pv = &probe["result"]["value"];
-    assert_eq!(pv["domFn"], json!(true), "pv={pv}");
-    assert_eq!(pv["axNative"], json!(true), "pv={pv}");
-    assert_eq!(pv["domImmutable"], json!(true), "pv={pv}");
+    assert_eq!(pv["cdpUndef"], json!(true), "pv={pv}");
+    assert_eq!(pv["webmcpUndef"], json!(true), "pv={pv}");
+    assert_eq!(pv["objectsUndef"], json!(true), "pv={pv}");
     assert_eq!(pv["notOnGlobal"], json!(true), "pv={pv}");
 
     // Mutate attribute while console.debug is clobbered; DOM.attributeModified must still arrive.

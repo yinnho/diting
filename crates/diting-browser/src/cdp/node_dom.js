@@ -1,5 +1,6 @@
 (function(fresh) {
-    var dom = globalThis.__diting_cdp_dom;
+    var __cdp = globalThis.__diting_cdp;
+    var dom = __cdp ? __cdp.dom : null;
     if (dom && dom.reg.doc === document) {
         if (fresh && fresh > dom.reg.backendNext) dom.reg.backendNext = fresh;
         return dom;
@@ -34,7 +35,7 @@
         sessNodes: Object.create(null),
         sessExpanded: Object.create(null),
     };
-    dom = globalThis.__diting_cdp_dom = {
+    dom = {
         reg: reg,
         nextSynthId: function() {
             var id = reg.synthNext;
@@ -751,5 +752,6 @@
             };
         },
     };
+    if (__cdp) __cdp.dom = dom;
     return dom;
 })

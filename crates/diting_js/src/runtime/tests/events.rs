@@ -674,7 +674,7 @@ fn test_hover_pseudo_styles_react_to_hover_state() {
              </body></html>",
     );
     let result = rt
-        .evaluate(
+        .evaluate_privileged(
             r#"
             const a = document.getElementById("a");
             const menu = document.querySelector(".menu");
@@ -826,7 +826,7 @@ fn test_active_pseudo_styles_react_to_press_state() {
              </style></head><body><div id=\"a\">x</div></body></html>",
     );
     let result = rt
-        .evaluate(
+        .evaluate_privileged(
             r#"
             const a = document.getElementById("a");
             const before = getComputedStyle(a).color;
@@ -1011,7 +1011,7 @@ async fn test_close_event_interface() {
 fn pointer_touch_family_capture_and_hidden_registry() {
     let mut rt = setup_runtime("<html><body><div id='h'></div></body></html>");
     let out = rt
-        .evaluate(
+        .evaluate_privileged(
             r#"
         (function () {
             var h = document.getElementById('h');

@@ -645,9 +645,22 @@ fn fast_el_set_attr_slow(
     val: Local<v8::Value>,
     opts: &v8::fast_api::FastApiCallbackOptions,
 ) {
+    // Copy `bytes` off the V8 GC heap BEFORE creating a V8 string: `bytes`
+    // comes from `FastApiOneByteString` (a raw pointer into a V8 SeqOneByteString)
+    // and `v8::String::new_from_one_byte` may trigger a moving GC before copying.
+    let mut stack_buf = [0u8; 256];
+    let heap_buf: Vec<u8>;
+    let stable_bytes: &[u8] = if bytes.len() <= stack_buf.len() {
+        stack_buf[..bytes.len()].copy_from_slice(bytes);
+        &stack_buf[..bytes.len()]
+    } else {
+        heap_buf = bytes.to_vec();
+        &heap_buf
+    };
     // SAFETY: `opts` originates from an active V8 Fast API callback on this thread.
     v8::callback_scope!(unsafe scope, opts);
-    let Some(name_s) = v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Normal)
+    let Some(name_s) =
+        v8::String::new_from_one_byte(scope, stable_bytes, v8::NewStringType::Normal)
     else {
         return;
     };

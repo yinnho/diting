@@ -607,7 +607,7 @@ const PACK_REMOTE_HELPER: &str = "function __pack(v, oid) {\
         return { type: 'number', value: v, description: String(v) };\
     }\
     if (t === 'bigint') return { type: 'bigint', unserializableValue: v.toString() + 'n', description: v.toString() + 'n' };\
-    var store = globalThis.__diting_objects || (globalThis.__diting_objects = Object.create(null));\
+    var store = (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.objectsTable === 'function') ? globalThis.__diting_cdp.objectsTable() : Object.create(null);\
     var keys = Object.keys(store);\
     if (keys.length >= 4096) { delete store[keys[0]]; }\
     store[oid] = v;\
@@ -641,7 +641,8 @@ pub(crate) fn try_handle_paused(session_id: &str, cmd: SessionCommand) -> Option
         return Some(cmd);
     };
     match cmd {
-        SessionCommand::Eval { script, reply, .. } => {
+        SessionCommand::Eval { script, reply, .. }
+        | SessionCommand::EvalPrivileged { script, reply, .. } => {
             let Some(_permit) = PausedEvalPermit::try_acquire() else {
                 let _ = reply.send(Err(SessionError::Eval(
                     "too many concurrent paused evaluations".to_string(),
@@ -686,6 +687,13 @@ pub(crate) fn try_handle_paused(session_id: &str, cmd: SessionCommand) -> Option
             return_by_value: true,
             reply,
             ..
+        }
+        | SessionCommand::EvalRemotePrivileged {
+            script,
+            await_promise: false,
+            return_by_value: true,
+            reply,
+            ..
         } => {
             let Some(_permit) = PausedEvalPermit::try_acquire() else {
                 let _ = reply.send(Err("too many concurrent paused evaluations".to_string()));
@@ -701,6 +709,13 @@ pub(crate) fn try_handle_paused(session_id: &str, cmd: SessionCommand) -> Option
             None
         }
         SessionCommand::EvalRemote {
+            script,
+            await_promise: false,
+            return_by_value: false,
+            reply,
+            ..
+        }
+        | SessionCommand::EvalRemotePrivileged {
             script,
             await_promise: false,
             return_by_value: false,
@@ -741,7 +756,10 @@ pub(crate) fn try_handle_paused(session_id: &str, cmd: SessionCommand) -> Option
             });
             None
         }
-        SessionCommand::CallOn { args, reply } if !args.await_promise => {
+        SessionCommand::CallOn { args, reply }
+        | SessionCommand::CallOnPrivileged { args, reply }
+            if !args.await_promise =>
+        {
             if args.arguments.len() > 1024 {
                 let _ = reply.send(Err(
                     "too many arguments in paused callFunctionOn".to_string()
@@ -794,7 +812,7 @@ pub(crate) fn try_handle_paused(session_id: &str, cmd: SessionCommand) -> Option
             let script = format!(
                 "(function(){{\
                     {PACK_REMOTE_HELPER}\
-                    var __store = globalThis.__diting_objects || {{}};\
+                    var __store = (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.objectsTable === 'function') ? globalThis.__diting_cdp.objectsTable() : {{}};\
                     {receiver_setup}\
                     var __args = [];\
                     {arg_setup}\

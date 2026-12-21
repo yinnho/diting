@@ -20,6 +20,7 @@ impl SessionActor {
         &mut self,
         script: String,
         timeout_ms: Option<u64>,
+        privileged: bool,
         reply: oneshot::Sender<Result<Value, SessionError>>,
     ) {
         // Wait for any already-queued JS/form navigation (e.g. an async
@@ -52,6 +53,9 @@ impl SessionActor {
                         .map(|nav| format!(" ({})", nav))
                         .unwrap_or_default()
                 ))
+            } else if privileged {
+                page.evaluate_async_checked_privileged(&script, timeout_ms)
+                    .await
             } else {
                 page.evaluate_async_checked(&script, timeout_ms).await
             };

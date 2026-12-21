@@ -112,6 +112,27 @@ impl Page {
         self.preload_scripts = scripts;
     }
 
+    /// Register an internal host/CDP preload hook that runs with
+    /// `CDP_BRIDGE_PRIVILEGED` before user init scripts and page scripts.
+    pub fn add_privileged_preload_script(&mut self, script: String) {
+        self.privileged_preload_scripts.push(script);
+    }
+
+    /// Drop the newest host-privileged preload registration matching `script`.
+    pub fn remove_privileged_preload_script(&mut self, script: &str) -> bool {
+        match self
+            .privileged_preload_scripts
+            .iter()
+            .rposition(|s| s == script)
+        {
+            Some(i) => {
+                self.privileged_preload_scripts.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Register one more document-start script (CDP
     /// `Page.addScriptToEvaluateOnNewDocument`). Both groups move: the
     /// registered group is what the session recomputes the running group
@@ -814,19 +835,26 @@ impl Page {
             js.call_global_void("__prepareInitialStylesheets");
         }
 
-        // CDP `Page.addScriptToEvaluateOnNewDocument` contract: preload
-        // sources must run BEFORE any of the page's own scripts.
+        // Host-internal CDP preload hooks run with bridge privilege BEFORE
+        // unprivileged user `Page.addScriptToEvaluateOnNewDocument` scripts
+        // and page scripts.
+        let priv_preload_sources = self.privileged_preload_scripts.clone();
         let preload_sources = self.preload_scripts.clone();
         static ENV_INIT_SCRIPT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
         let env_init = ENV_INIT_SCRIPT.get_or_init(env_init_script_source);
         if let Some(js) = &mut self.js {
-            for source in &preload_sources {
+            for source in &priv_preload_sources {
                 if let Err(e) = js.execute_privileged_script_guarded("<preload>", source.as_str()) {
+                    tracing::debug!("Privileged preload script error: {}", e);
+                }
+            }
+            for source in &preload_sources {
+                if let Err(e) = js.execute_script_guarded("<preload>", source.as_str()) {
                     tracing::debug!("Preload script error: {}", e);
                 }
             }
             if let Some(source) = env_init.as_deref() {
-                if let Err(e) = js.execute_privileged_script_guarded("<init-script>", source) {
+                if let Err(e) = js.execute_script_guarded("<init-script>", source) {
                     tracing::debug!("Init script error: {}", e);
                 }
             }

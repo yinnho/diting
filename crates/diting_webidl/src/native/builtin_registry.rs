@@ -500,7 +500,9 @@ const IFACES: &[IfaceDesc] = &[
             arity: 0,
             slots: DOM_EXCEPTION_SLOTS,
         },
-        internal_fields: 1 + DOM_EXCEPTION_SLOTS.len() as u8,
+        // Must stay != `DOM_PACKED_FIELD_COUNT` (3), which is exclusively
+        // reserved for 48-bit aligned-pointer DOM node wrappers (`dom_wrapper.rs`).
+        internal_fields: 4,
         flags: IfaceFlags::WINDOW_EXPOSED.union(IfaceFlags::ERROR_LIKE),
         proto_members: (26, 28),
         static_members: (54, 25),
@@ -528,3 +530,24 @@ pub(crate) static REGISTRY: WebIdlRegistry = WebIdlRegistry {
     members: MEMBERS,
     window_order: &[],
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_non_dom_interface_collides_with_dom_packed_field_count() {
+        for iface in IFACES
+            .iter()
+            .chain(crate::webapi::tables_gen::REGISTRY.ifaces.iter())
+        {
+            assert_ne!(
+                usize::from(iface.internal_fields.max(1)),
+                crate::dom_wrapper::DOM_PACKED_FIELD_COUNT,
+                "interface '{}' must not use DOM_PACKED_FIELD_COUNT ({})",
+                iface.name,
+                crate::dom_wrapper::DOM_PACKED_FIELD_COUNT
+            );
+        }
+    }
+}

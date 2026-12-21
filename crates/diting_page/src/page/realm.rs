@@ -395,10 +395,16 @@ impl Page {
             return;
         }
         self.init_js();
+        let priv_preload_sources = self.privileged_preload_scripts.clone();
         let preload_sources = self.preload_scripts.clone();
         if let Some(js) = &mut self.js {
-            for source in &preload_sources {
+            for source in &priv_preload_sources {
                 if let Err(e) = js.execute_privileged_script_guarded("<preload>", source.as_str()) {
+                    tracing::debug!("Privileged preload script error on about:blank: {}", e);
+                }
+            }
+            for source in &preload_sources {
+                if let Err(e) = js.execute_script_guarded("<preload>", source.as_str()) {
                     tracing::debug!("Preload script error on about:blank: {}", e);
                 }
             }

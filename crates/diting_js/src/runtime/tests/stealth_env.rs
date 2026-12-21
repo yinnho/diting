@@ -1362,8 +1362,7 @@ fn snapshot_bakes_static_diting_init_before_runtime_init() {
             r#"JSON.stringify({
                 noDeno: typeof globalThis.Deno === 'undefined',
                 noBootstrap: typeof globalThis.__bootstrap === 'undefined',
-                objNullProto: Object.getPrototypeOf(globalThis.__diting_objects) === null,
-                objEmpty: Object.keys(globalThis.__diting_objects).length === 0,
+                noObjectsGlobal: typeof globalThis.__diting_objects === 'undefined' && !('__diting_objects' in globalThis),
                 noOidGlobal: typeof globalThis.__diting_oid === 'undefined',
                 noGopnGlobal: typeof globalThis.__diting_gopn_patched === 'undefined',
                 timingInstance: performance.timing instanceof PerformanceTiming,
@@ -1400,11 +1399,30 @@ fn snapshot_bakes_static_diting_init_before_runtime_init() {
         pv["noBootstrap"], true,
         "snapshot must pre-delete __bootstrap"
     );
+    let (obj_null_proto, obj_empty) = vm1.with_scope(|scope| {
+        let g = scope.get_current_context().global(scope);
+        let obj = diting_webidl::global_priv_get(scope, g, b"diting#g:objects")
+            .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok());
+        match obj {
+            Some(o) => {
+                let is_null_proto = o.get_prototype(scope).is_some_and(|p| p.is_null());
+                let is_empty = o
+                    .get_own_property_names(scope, Default::default())
+                    .is_some_and(|a| a.length() == 0);
+                (is_null_proto, is_empty)
+            }
+            None => (false, false),
+        }
+    });
     assert_eq!(
-        pv["objNullProto"], true,
-        "snapshot must pre-create null-proto __diting_objects"
+        pv["noObjectsGlobal"], true,
+        "__diting_objects must not live on globalThis"
     );
-    assert_eq!(pv["objEmpty"], true, "__diting_objects starts empty");
+    assert!(
+        obj_null_proto,
+        "snapshot must pre-create null-proto private objects table"
+    );
+    assert!(obj_empty, "private objects table starts empty");
     assert_eq!(pv["noOidGlobal"], true, "dead __diting_oid removed");
     assert_eq!(
         pv["timingInstance"], true,
@@ -1433,11 +1451,15 @@ fn snapshot_bakes_static_diting_init_before_runtime_init() {
         "V8 InstallConditionalFeatures populates all 6 conditional builtins live"
     );
 
-    // Mutate vm1's __diting_objects and run slim init on vm1 (Window mode: freeze = true).
-    vm1.eval_string("globalThis.__diting_objects['only_in_vm1'] = 1;")
-        .unwrap();
+    // Mutate vm1's private objects table and run slim init on vm1 (Window mode: freeze = true).
     vm1.with_scope(|scope| {
         let g = scope.get_current_context().global(scope);
+        let tbl = diting_webidl::global_priv_get(scope, g, b"diting#g:objects")
+            .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+            .expect("private objects table");
+        let k = v8::String::new(scope, "only_in_vm1").unwrap();
+        let v = v8::Integer::new(scope, 1);
+        let _ = tbl.set(scope, k.into(), v.into());
         diting_webidl::webidl::run_diting_init(scope, g, true);
     });
 
@@ -1474,15 +1496,22 @@ fn snapshot_bakes_static_diting_init_before_runtime_init() {
         let g = scope.get_current_context().global(scope);
         diting_webidl::webidl::run_diting_init(scope, g, false);
     });
+    let sib_isolated = vm2.with_scope(|scope| {
+        let g = scope.get_current_context().global(scope);
+        let tbl = diting_webidl::global_priv_get(scope, g, b"diting#g:objects")
+            .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+            .expect("sibling private objects table");
+        let k = v8::String::new(scope, "only_in_vm1").unwrap();
+        tbl.has(scope, k.into()) == Some(false)
+    });
     let sib = vm2
         .eval_string(
             r#"JSON.stringify({
-                isolated: !('only_in_vm1' in globalThis.__diting_objects),
                 winStillConfigurable: Object.getOwnPropertyDescriptor(window, 'window').configurable === true,
             })"#,
         )
         .unwrap();
     let sv: serde_json::Value = serde_json::from_str(&sib).unwrap();
-    assert_eq!(sv["isolated"], true);
+    assert!(sib_isolated);
     assert_eq!(sv["winStillConfigurable"], true);
 }

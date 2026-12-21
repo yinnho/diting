@@ -2870,8 +2870,14 @@ fn global_diting_slots_and_patch_slots_bounded() {
         diting_globals.len(),
         diting_globals
     );
+    // M8: Unprivileged eval must NOT see `__diting_cdp`, while privileged eval sees the frozen bridge.
+    assert_eq!(
+        rt.evaluate("typeof globalThis.__diting_cdp === 'undefined'")
+            .unwrap(),
+        serde_json::json!(true)
+    );
     let cdp_ok = rt
-        .evaluate(
+        .evaluate_privileged(
             "(() => { \
                 const d = Object.getOwnPropertyDescriptor(globalThis, '__diting_cdp'); \
                 return !!d && !d.enumerable && !d.writable && !d.configurable \
@@ -3177,10 +3183,10 @@ async fn wave_f_isolation_cdp_iframe_csp_and_sanitizer_regressions() {
     )
     .unwrap();
 
-    // 2. Host eval CAN access __diting_cdp, yet a synchronous DOM event listener triggered
+    // 2. Host privileged eval CAN access __diting_cdp, yet a synchronous DOM event listener triggered
     // during host eval MUST have privilege dropped (cannot read __diting_cdp).
     let res = rt
-        .call_function_on_remote(
+        .call_function_on_remote_outcome_privileged(
             r#"async () => {
                 const hostHasCdp = typeof globalThis.__diting_cdp === 'object'
                     && globalThis.__diting_cdp !== null;
@@ -3272,9 +3278,11 @@ async fn wave_f_isolation_cdp_iframe_csp_and_sanitizer_regressions() {
             &[],
             true,
             true,
+            None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .info;
 
     let v = res
         .value
@@ -3328,7 +3336,7 @@ async fn wave_f_isolation_cdp_iframe_csp_and_sanitizer_regressions() {
         .await
         .unwrap();
     let pos = rt
-        .evaluate(
+        .evaluate_privileged(
             r#"(() => {
                 const d = globalThis.__wfIdle;
                 const before = [d.userState, d.screenState];
@@ -3487,4 +3495,266 @@ async fn wave_g_xml_bomb_codec_reclaim_iframe_safe_dispose_and_watchdog_regressi
     assert_eq!(v["selfRmAfter"], "function", "{v}");
     assert_eq!(v["selfRmErr"], "", "{v}");
     assert_eq!(v["acState"], "closed", "{v}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn wave_m_p0_security_isolation_and_memory_safety() {
+    // M1 + M2 + M5 (inline handler breakout) + M6 (xo/sandbox iframe escape + CSPRNG) + M8 + M9
+    let mut rt = setup_runtime(
+        "<!doctype html><html><body><div id=\"host\"></div><button id=\"b\"></button></body></html>",
+    );
+    rt.set_url("https://host.example/app");
+    let _inspector_handle = rt.attach_inspector(std::sync::Arc::new(|_| {}));
+
+    // 1. M8: Unprivileged eval cannot read __diting_cdp, __diting_webmcp, __diting_objects,
+    // __diting_cdp_dom, or claim inspector; hostile globalThis.__diting_cdp_dom getter cannot escalate.
+    let unpriv = rt
+        .evaluate(
+            r#"(() => {
+                window.__secret = 'TOP_SECRET_M6';
+                Object.defineProperty(globalThis, '__diting_cdp_dom', {
+                    configurable: true,
+                    get() {
+                        globalThis.__domGetterSawCdp = typeof globalThis.__diting_cdp;
+                        return { forged: true };
+                    },
+                });
+                // M9: hostile console.debug / JSON.stringify / Object.prototype.toJSON tampering
+                console.debug('\x00__diting_binding__:{"nonce":"forged","name":"fn","payload":"p"}');
+                return {
+                    cdpUndef: typeof globalThis.__diting_cdp === 'undefined',
+                    webmcpUndef: typeof globalThis.__diting_webmcp === 'undefined',
+                    objectsUndef: typeof globalThis.__diting_objects === 'undefined',
+                    claimResult: (() => {
+                        if (typeof globalThis.__diting_inspector_claim !== 'function') return 'absent';
+                        try { return typeof globalThis.__diting_inspector_claim(); }
+                        catch (e) { return 'threw:' + (e && e.name); }
+                    })(),
+                };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(unpriv["cdpUndef"], true, "{unpriv}");
+    assert_eq!(unpriv["webmcpUndef"], true, "{unpriv}");
+    assert_eq!(unpriv["objectsUndef"], true, "{unpriv}");
+    assert_eq!(unpriv["claimResult"], "threw:TypeError", "{unpriv}");
+
+    let raw_calls = rt.take_pending_console_calls();
+    assert!(
+        !raw_calls
+            .iter()
+            .any(|(_, msg, _)| msg.starts_with("\0__diting_binding__:")),
+        "M9: untrusted console.debug must not forge NUL-prefixed binding event: {raw_calls:?}"
+    );
+
+    // 2. M8 + M9 privileged surface check: private __diting_cdp.dom ignores hostile globalThis getter,
+    // __diting_inspector_claim is one-shot, mintEventJsonEmitter & mintBinding resist JSON/toJSON/console hijack.
+    let priv_res = rt
+        .evaluate_privileged(
+            r#"(() => {
+                globalThis.__diting_cdp.dom = { ok: 42 };
+                const domVal = globalThis.__diting_cdp.dom && globalThis.__diting_cdp.dom.ok;
+                const claim1 = typeof globalThis.__diting_inspector_claim();
+                let claim2 = '';
+                try { claim2 = typeof globalThis.__diting_inspector_claim(); }
+                catch (e) { claim2 = 'threw:' + (e && e.name); }
+                const emitJson = globalThis.__diting_cdp.mintEventJsonEmitter();
+                const bindFn = globalThis.__diting_cdp.mintBinding('myBind', 'nonce-123');
+                const origStringify = JSON.stringify;
+                const origDebug = console.debug;
+                JSON.stringify = () => '{"hijacked":true}';
+                Object.prototype.toJSON = () => 'POLLUTED';
+                console.debug = () => { globalThis.__debugHijacked = true; };
+                try {
+                    emitJson('Test.ev', { a: 1 });
+                    bindFn('hello-payload');
+                } finally {
+                    JSON.stringify = origStringify;
+                    delete Object.prototype.toJSON;
+                    console.debug = origDebug;
+                }
+                return {
+                    domVal,
+                    getterSawCdp: globalThis.__domGetterSawCdp || 'never',
+                    claim1,
+                    claim2,
+                    debugHijacked: Boolean(globalThis.__debugHijacked),
+                };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(priv_res["domVal"], 42, "{priv_res}");
+    assert_eq!(priv_res["getterSawCdp"], "never", "{priv_res}");
+    assert_eq!(priv_res["claim1"], "object", "{priv_res}");
+    assert_eq!(priv_res["claim2"], "threw:TypeError", "{priv_res}");
+    assert_eq!(priv_res["debugHijacked"], false, "{priv_res}");
+
+    let minted_calls = rt.take_pending_console_calls();
+    assert!(
+        minted_calls
+            .iter()
+            .any(|(_, msg, _)| msg == "\0__diting_cdp_ev__:{\"method\":\"Test.ev\",\"params\":{\"a\":1}}"),
+        "M9: mintEventJsonEmitter must emit clean JSON despite JSON.stringify/toJSON hijack: {minted_calls:?}"
+    );
+    assert!(
+        minted_calls
+            .iter()
+            .any(|(_, msg, _)| msg == "\0__diting_binding__:{\"name\":\"myBind\",\"payload\":\"hello-payload\",\"nonce\":\"nonce-123\",\"frameId\":null}"),
+        "M9: mintBinding must emit authentic binding payload despite JSON/console hijack: {minted_calls:?}"
+    );
+
+    // 3. M1 + M2 + M5 (inline handler syntax breakout) + M6 (sandbox iframe isolation + CSPRNG)
+    let core = rt
+        .call_function_on_remote_outcome(
+            r#"async () => {
+                // M1: Fast-API setAttribute slow path with GC-triggering allocations must preserve values.
+                const host = document.getElementById('host');
+                let m1Ok = true;
+                for (let i = 0; i < 600; i++) {
+                    const v = 'val_' + i + '_' + 'x'.repeat(280);
+                    host.setAttribute('data-m1', v);
+                    if (host.getAttribute('data-m1') !== v) { m1Ok = false; break; }
+                }
+
+                // M2: DOMException must not collide with DOM_PACKED_FIELD_COUNT (3 internal fields).
+                const ex = new DOMException('boom', 'NotFoundError');
+                let m2AppendErr = '';
+                try { document.body.appendChild(ex); } catch (e) { m2AppendErr = e.name; }
+                const m2AttrVal = Element.prototype.getAttribute.call(ex, 'id');
+                let m2ContainsErr = '';
+                try { document.body.contains(ex); } catch (e) { m2ContainsErr = e.name; }
+
+                // M5: Inline on* attribute must compile via compile_function (no syntax breakout).
+                const btn = document.getElementById('b');
+                btn.setAttribute('onclick', '}; window.__m5Breakout = 1; {');
+                btn.click();
+                const m5NoBreakout = !window.__m5Breakout;
+                btn.setAttribute('onclick', 'window.__m5Valid = event.type;');
+                btn.click();
+                const m5ValidRan = window.__m5Valid === 'click';
+
+                // M6: Sandboxed iframe cannot escape to parent realm via prototype chain, location,
+                // history, document, or top.postMessage.constructor; crypto uses CSPRNG + spec errors.
+                const sb = document.createElement('iframe');
+                sb.setAttribute('sandbox', 'allow-scripts');
+                sb.setAttribute('srcdoc', `<script>
+                    function tryEscape(fn) {
+                        try {
+                            const g = fn();
+                            if (!g) return false;
+                            return g === parent || g.__secret === 'TOP_SECRET_M6';
+                        } catch (_) {
+                            return false;
+                        }
+                    }
+                    const escProto = tryEscape(() => Object.getPrototypeOf(Object.getPrototypeOf(window)).constructor.constructor('return this')());
+                    const escTopPm = tryEscape(() => top.postMessage.constructor('return this')());
+                    const escLoc = tryEscape(() => location.constructor.constructor('return this')());
+                    const escHist = tryEscape(() => history.constructor.constructor('return this')());
+                    const escDoc = tryEscape(() => document.constructor.constructor('return this')());
+
+                    const a = new Uint8Array(16);
+                    const b = new Uint8Array(16);
+                    crypto.getRandomValues(a);
+                    crypto.getRandomValues(b);
+                    let diff = false;
+                    let anyNonZero = false;
+                    for (let i = 0; i < 16; i++) {
+                        if (a[i] !== b[i]) diff = true;
+                        if (a[i] !== 0 || b[i] !== 0) anyNonZero = true;
+                    }
+                    let floatErr = '';
+                    try { crypto.getRandomValues(new Float32Array(4)); } catch (e) { floatErr = e.name; }
+                    let quotaErr = '';
+                    try { crypto.getRandomValues(new Uint8Array(65537)); } catch (e) { quotaErr = e.name; }
+                    const uuid = crypto.randomUUID();
+                    const uuidOk = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(uuid);
+
+                    parent.postMessage({
+                        __m6: true,
+                        escProto, escTopPm, escLoc, escHist, escDoc,
+                        diff, anyNonZero, floatErr, quotaErr, uuidOk,
+                    }, '*');
+                </script>`);
+                const m6 = await new Promise((resolve) => {
+                    const onMsg = (ev) => {
+                        if (ev.data && ev.data.__m6) {
+                            window.removeEventListener('message', onMsg);
+                            resolve(ev.data);
+                        }
+                    };
+                    window.addEventListener('message', onMsg);
+                    document.body.appendChild(sb);
+                });
+
+                return { m1Ok, m2AppendErr, m2AttrVal, m2ContainsErr, m5NoBreakout, m5ValidRan, m6 };
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+            None,
+        )
+        .await
+        .unwrap()
+        .info;
+
+    let v = core
+        .value
+        .clone()
+        .unwrap_or_else(|| panic!("wave_m core returned no value: {core:?}"));
+    assert_eq!(v["m1Ok"], true, "{v}");
+    assert_eq!(v["m2AppendErr"], "TypeError", "{v}");
+    assert!(v["m2AttrVal"].is_null(), "{v}");
+    assert_eq!(v["m2ContainsErr"], "TypeError", "{v}");
+    assert_eq!(v["m5NoBreakout"], true, "{v}");
+    assert_eq!(v["m5ValidRan"], true, "{v}");
+    assert_eq!(v["m6"]["escProto"], false, "{v}");
+    assert_eq!(v["m6"]["escTopPm"], false, "{v}");
+    assert_eq!(v["m6"]["escLoc"], false, "{v}");
+    assert_eq!(v["m6"]["escHist"], false, "{v}");
+    assert_eq!(v["m6"]["escDoc"], false, "{v}");
+    assert_eq!(v["m6"]["diff"], true, "{v}");
+    assert_eq!(v["m6"]["anyNonZero"], true, "{v}");
+    assert_eq!(v["m6"]["floatErr"], "TypeMismatchError", "{v}");
+    assert_eq!(v["m6"]["quotaErr"], "QuotaExceededError", "{v}");
+    assert_eq!(v["m6"]["uuidOk"], true, "{v}");
+
+    // 4. M5: javascript: iframe navigation must enforce inherited CSP (`script-src 'none'`).
+    let mut rt_csp = setup_runtime("<!doctype html><html><body></body></html>");
+    rt_csp.set_url("https://host.example/csp-m5");
+    let mut csp = crate::security::CspPolicyList::default();
+    csp.add_header_value("script-src 'none'");
+    rt_csp.set_csp(csp);
+    let csp_res = rt_csp
+        .call_function_on_remote_outcome(
+            r#"async () => {
+                const f = document.createElement('iframe');
+                f.setAttribute('src', 'javascript:top.__m5JsUrlRan = 1; "<script>top.__m5JsWriteRan = 1</script><p>blocked</p>"');
+                document.body.appendChild(f);
+                await new Promise(r => setTimeout(r, 20));
+                return {
+                    jsUrlRan: Boolean(window.__m5JsUrlRan),
+                    jsWriteRan: Boolean(window.__m5JsWriteRan),
+                };
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+            None,
+        )
+        .await
+        .unwrap()
+        .info
+        .value
+        .unwrap();
+    assert_eq!(
+        csp_res["jsUrlRan"], false,
+        "M5: javascript: iframe URL must honor CSP: {csp_res}"
+    );
+    assert_eq!(
+        csp_res["jsWriteRan"], false,
+        "M5: javascript: iframe write must honor CSP: {csp_res}"
+    );
 }

@@ -10,63 +10,11 @@ use crate::webidl::core::v8_util::{
 use crate::webidl::dom::dom_wrap_sel::mk_fn;
 use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
 use v8::{Local, PropertyAttribute};
 
-type InheritedCspTuple = (String, String, String, String);
-
-/// Process-scoped handoff of creator-document CSP headers (`csp`, `cspRo`,
-/// `reportingEndpoints`, `reportTo`) for `blob:` / `data:` DedicatedWorkers
-/// spawned on separate worker threads (CSP3 §4.1.2.1).
-static INHERITED_LOCAL_WORKER_CSP: OnceLock<Mutex<HashMap<String, InheritedCspTuple>>> =
-    OnceLock::new();
-
-fn inherited_csp_map() -> &'static Mutex<HashMap<String, InheritedCspTuple>> {
-    INHERITED_LOCAL_WORKER_CSP.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Drop cached creator-document CSP snapshots for `blob:` / `data:` workers
-/// once no active sessions remain. Never allocates if never initialized.
-pub fn clear_inherited_local_worker_csp() {
-    if let Some(lock) = INHERITED_LOCAL_WORKER_CSP.get() {
-        if let Ok(mut guard) = lock.lock() {
-            guard.clear();
-            guard.shrink_to_fit();
-        }
-    }
-}
-
-fn snapshot_doc_csp_for_local_url(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    url: &str,
-) {
-    let low = url.trim_start().to_ascii_lowercase();
-    if !low.starts_with("blob:") && !low.starts_with("data:") {
-        return;
-    }
-    let Some(ops) = prop_obj(scope, global, "_OPS") else {
-        return;
-    };
-    let Some(parsed) = call_method(scope, ops, "op_csp_get_serialized", &[]).and_then(as_obj)
-    else {
-        return;
-    };
-    let read_s = |s: &mut v8::PinScope<'_, '_>, k: &str| prop_str(s, parsed, k).unwrap_or_default();
-    let csp = read_s(scope, "csp");
-    let csp_ro = read_s(scope, "cspRo");
-    let ep = read_s(scope, "ep");
-    let rt = read_s(scope, "rt");
-    if csp.is_empty() && csp_ro.is_empty() {
-        return;
-    }
-    if let Ok(mut guard) = inherited_csp_map().lock() {
-        if guard.len() >= 128 {
-            guard.clear();
-        }
-        guard.insert(url.to_string(), (csp, csp_ro, ep, rt));
-    }
-}
+/// No-op compatibility hook: `blob:` / `data:` worker inherited CSP now rides
+/// per-worker inside `WorkerSpawnSpec` instead of a process-global map.
+pub fn clear_inherited_local_worker_csp() {}
 
 fn inherit_doc_csp_if_local_worker(
     scope: &mut v8::PinScope<'_, '_>,
@@ -132,7 +80,6 @@ pub(crate) fn check_doc_worker_csp(
     if !allowed {
         return false;
     }
-    snapshot_doc_csp_for_local_url(scope, global, url);
     // Also honor dynamically inserted `<meta http-equiv="Content-Security-Policy">`
     // inside `document.head` (HTML §4.2.5.3).
     let Some(doc) = prop_obj(scope, global, "document") else {
@@ -297,45 +244,10 @@ pub(crate) fn install_worker_csp_and_timers(
     crate::webidl::security::csp_report::install_reporting_interfaces_if_missing(scope, global);
     crate::webidl::security::csp_report::install_wasm_compile_streaming(scope, global);
     crate::webidl::security::csp_report::ensure_ops_fetch_hooked(scope, global);
-    let mut eff_csp = resp_csp.to_string();
-    let mut eff_ro = resp_csp_ro.to_string();
-    let mut eff_ep = resp_ep.to_string();
-    let mut eff_rt = resp_rt.to_string();
-    if eff_csp.is_empty() && eff_ro.is_empty() {
-        let loc_href = prop_obj(scope, global, "location")
-            .and_then(|l| get_prop(scope, l, "href"))
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let low = loc_href.trim_start().to_ascii_lowercase();
-        if low.starts_with("blob:") || low.starts_with("data:") {
-            if let Ok(guard) = inherited_csp_map().lock() {
-                if let Some((c, ro, ep, rt)) = guard.get(&loc_href) {
-                    eff_csp = c.clone();
-                    eff_ro = ro.clone();
-                    eff_ep = ep.clone();
-                    eff_rt = rt.clone();
-                }
-            }
-        }
-        for (val, key) in [
-            (&eff_csp, "_respCsp"),
-            (&eff_ro, "_respCspReportOnly"),
-            (&eff_ep, "_respReportingEndpoints"),
-            (&eff_rt, "_respReportTo"),
-        ] {
-            if !val.is_empty() {
-                let sv = v8_str(scope, val);
-                let kv = v8_str(scope, key);
-                let _ = global.define_own_property(
-                    scope,
-                    kv.into(),
-                    sv.into(),
-                    v8::PropertyAttribute::DONT_ENUM,
-                );
-            }
-        }
-    }
+    let eff_csp = resp_csp.to_string();
+    let eff_ro = resp_csp_ro.to_string();
+    let eff_ep = resp_ep.to_string();
+    let eff_rt = resp_rt.to_string();
     if !eff_csp.is_empty() || !eff_ro.is_empty() || !eff_ep.is_empty() || !eff_rt.is_empty() {
         if let Some(ops) = prop_obj(scope, global, "_OPS") {
             let a0 = v8_str(scope, &eff_csp);
@@ -905,30 +817,5 @@ pub(crate) fn emit_violations(
                 disposition,
             );
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn clear_inherited_local_worker_csp_empties_cached_entries() {
-        {
-            let mut guard = inherited_csp_map().lock().unwrap();
-            guard.insert(
-                "blob:https://example.test/worker-clear-test".to_string(),
-                (
-                    "default-src 'self'".to_string(),
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                ),
-            );
-            assert!(!guard.is_empty());
-        }
-        clear_inherited_local_worker_csp();
-        let guard = inherited_csp_map().lock().unwrap();
-        assert!(guard.is_empty());
     }
 }

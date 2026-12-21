@@ -1007,34 +1007,7 @@ fn run_dedicated_worker_thread(
             });
 
             if !spec.parent_is_secure_context {
-                vm.with_scope(|scope| {
-                    let g = scope.get_current_context().global(scope);
-                    let del =
-                        |s: &mut v8::PinScope<'_, '_>, obj: v8::Local<v8::Object>, name: &str| {
-                            if let Some(k) = v8::String::new(s, name) {
-                                let _ = obj.delete(s, k.into());
-                            }
-                        };
-                    del(scope, g, "SubtleCrypto");
-                    del(scope, g, "CryptoKey");
-                    if let Some(crypto) = v8::String::new(scope, "crypto")
-                        .and_then(|k| g.get(scope, k.into()))
-                        .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
-                    {
-                        del(scope, crypto, "subtle");
-                    }
-                    if let Some(proto) = v8::String::new(scope, "Crypto")
-                        .and_then(|k| g.get(scope, k.into()))
-                        .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
-                        .and_then(|c| {
-                            v8::String::new(scope, "prototype")
-                                .and_then(|k| c.get(scope, k.into()))
-                                .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
-                        })
-                    {
-                        del(scope, proto, "subtle");
-                    }
-                });
+                crate::worker_telemetry::strip_insecure_worker_crypto_surface(&mut vm);
             }
             if env.navigator_lang.is_some() || env.timezone.is_some() || env.locale.is_some() {
                 apply_env_overrides(
@@ -1083,6 +1056,15 @@ fn run_dedicated_worker_thread(
             );
 
             let effective_url = top_script.effective_url.clone();
+            let (resp_csp, resp_csp_ro, resp_ep, resp_rt) =
+                crate::worker_telemetry::resolve_effective_worker_csp(
+                    &effective_url,
+                    &top_script.resp_csp,
+                    &top_script.resp_csp_report_only,
+                    &top_script.resp_reporting_endpoints,
+                    &top_script.resp_report_to,
+                    &spec,
+                );
             runtime.with_scope(|scope| {
                 dress_dedicated_worker_global_scope(
                     scope,
@@ -1096,10 +1078,10 @@ fn run_dedicated_worker_thread(
                         parent_time_origin: spec.parent_time_origin,
                         parent_is_secure_context: spec.parent_is_secure_context,
                         navigator: spec.navigator.clone(),
-                        resp_csp: top_script.resp_csp.clone(),
-                        resp_csp_report_only: top_script.resp_csp_report_only.clone(),
-                        resp_reporting_endpoints: top_script.resp_reporting_endpoints.clone(),
-                        resp_report_to: top_script.resp_report_to.clone(),
+                        resp_csp,
+                        resp_csp_report_only: resp_csp_ro,
+                        resp_reporting_endpoints: resp_ep,
+                        resp_report_to: resp_rt,
                         resp_referrer_policy: top_script.resp_referrer_policy.clone(),
                         nesting_depth: spec.nesting_depth,
                         closing: ctrl.closing.clone(),

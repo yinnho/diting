@@ -26,6 +26,8 @@ try { delete globalThis.__ariaQuerySelector; delete globalThis.__ariaQuerySelect
 var _emit = (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.mintEventEmitter === 'function')
   ? globalThis.__diting_cdp.mintEventEmitter()
   : function() {};
+var _stringify = JSON.stringify;
+var _parse = JSON.parse;
 if (typeof console === 'object' && console && !globalThis.__diting_console_wrapped) {
   globalThis.__diting_console_wrapped = true;
   var _cMethods = ['log', 'info', 'warn', 'error', 'debug'];
@@ -57,8 +59,8 @@ if (typeof console === 'object' && console && !globalThis.__diting_console_wrapp
       };
       if (isArr) out.subtype = 'array';
       try {
-        var jsonText = JSON.stringify(a);
-        if (jsonText !== undefined) out.value = JSON.parse(jsonText);
+        var jsonText = _stringify(a);
+        if (jsonText !== undefined) out.value = _parse(jsonText);
       } catch (e) {}
       return out;
     }
@@ -74,7 +76,7 @@ if (typeof console === 'object' && console && !globalThis.__diting_console_wrapp
           var arr = [];
           for (var j = 0; j < arguments.length; j++) arr.push(_toRemoteArg(arguments[j]));
           try {
-            _emit('\x00__diting_cargs__:' + JSON.stringify(arr));
+            _emit('\x00__diting_cargs__:' + _stringify(arr));
           } catch (e) {}
           var prev = globalThis.__diting_cdp_cargs;
           globalThis.__diting_cdp_cargs = false;

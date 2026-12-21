@@ -741,36 +741,7 @@ async fn apply_detach_emulation_cleanups(cleanups: Vec<hub::DetachCleanup>) {
     hub::apply_detach_cleanups(cleanups).await;
 }
 
-/// Invalidate cached frontend/backend DOM node tables after `document.open()`
-/// replaces the document in-place while keeping counters monotonic.
-pub(super) async fn reset_dom_registry_on_write_nav(engine: &str) {
-    let script = "(function(){\
-        var d = globalThis.__diting_cdp_dom;\
-        if (d && d.reg) {\
-            globalThis.__diting_cdp_front_next = Math.max(globalThis.__diting_cdp_front_next || 1, d.reg.frontNext || 1);\
-            var nextB = Math.max(globalThis.__diting_cdp_backend_next || 1, d.reg.backendNext || 1);\
-            globalThis.__diting_cdp_backend_next = nextB;\
-            d.reg.docBase = nextB;\
-            d.reg.backendNext = nextB;\
-            d.reg.synthNext = nextB + 1;\
-            d.reg.synthIds = new WeakMap();\
-            d.reg.synthNodes = Object.create(null);\
-            d.reg.frontIds = new WeakMap();\
-            d.reg.frontNodes = Object.create(null);\
-            d.reg.sessNodes = Object.create(null);\
-            d.reg.sessExpanded = Object.create(null);\
-        }\
-    })()"
-        .to_string();
-    let _ = send_command(engine, |reply| SessionCommand::EvalRemote {
-        script,
-        await_promise: false,
-        return_by_value: true,
-        timeout_ms: None,
-        reply,
-    })
-    .await;
-}
+use dom::reset_dom_registry_on_write_nav;
 
 fn ack(id: &Value, session: &str) -> Out {
     Out::from_frames(vec![ok(id, Some(session), json!({}))])
@@ -965,16 +936,30 @@ async fn forward(
             }
             (None, None) => args.script,
         };
-        let (outcome, pre_info, calls, write_nav) =
-            send_command(&engine, |reply| SessionCommand::EvalRemote {
-                script,
-                await_promise: args.await_promise,
-                return_by_value: args.return_by_value,
-                timeout_ms: None,
-                reply,
-            })
-            .await
-            .map_err(|err| runtime::engine_failure(session_msg(err)))?;
+        let needs_frame_bridge = child_frame.is_some() || isolated_world.is_some();
+        let (outcome, pre_info, calls, write_nav) = send_command(&engine, |reply| {
+            if needs_frame_bridge {
+                // `evalInFrame` / `evalIsolatedWorld` drop privilege via
+                // `without_cdp_bridge_privileged` before running user JS.
+                SessionCommand::EvalRemotePrivileged {
+                    script,
+                    await_promise: args.await_promise,
+                    return_by_value: args.return_by_value,
+                    timeout_ms: None,
+                    reply,
+                }
+            } else {
+                SessionCommand::EvalRemote {
+                    script,
+                    await_promise: args.await_promise,
+                    return_by_value: args.return_by_value,
+                    timeout_ms: None,
+                    reply,
+                }
+            }
+        })
+        .await
+        .map_err(|err| runtime::engine_failure(session_msg(err)))?;
         let value = runtime::eval_result(outcome, pre_info)?;
         let console: Vec<Value> = calls
             .into_iter()
@@ -1041,23 +1026,27 @@ async fn forward(
             }
             (None, None) => args.declaration,
         };
-        let (outcome, pre_info, calls, write_nav) =
-            send_command(&engine, |reply| SessionCommand::CallOn {
-                args: CallOnRequest {
-                    declaration,
-                    object_id: args.object_id,
-                    arguments: args.arguments,
-                    by_value: false,
-                    await_promise: args.await_promise,
-                    return_by_value: args.return_by_value,
-                    timeout_ms: None,
-                    receiver: args.receiver,
-                    arg_ids: args.arg_ids,
-                },
-                reply,
-            })
-            .await
-            .map_err(|err| runtime::engine_failure(session_msg(err)))?;
+        let needs_frame_bridge = child_frame.is_some() || isolated_world.is_some();
+        let (outcome, pre_info, calls, write_nav) = send_command(&engine, |reply| {
+            let req = CallOnRequest {
+                declaration,
+                object_id: args.object_id,
+                arguments: args.arguments,
+                by_value: false,
+                await_promise: args.await_promise,
+                return_by_value: args.return_by_value,
+                timeout_ms: None,
+                receiver: args.receiver,
+                arg_ids: args.arg_ids,
+            };
+            if needs_frame_bridge {
+                SessionCommand::CallOnPrivileged { args: req, reply }
+            } else {
+                SessionCommand::CallOn { args: req, reply }
+            }
+        })
+        .await
+        .map_err(|err| runtime::engine_failure(session_msg(err)))?;
         let value = runtime::eval_result(outcome, pre_info)?;
         let console: Vec<Value> = calls
             .into_iter()

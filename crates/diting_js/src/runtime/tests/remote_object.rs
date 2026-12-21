@@ -788,7 +788,7 @@ async fn a_script_is_taken_as_a_script_and_the_forgiving_text_as_text() {
 async fn a_result_without_a_handle_leaves_no_slot() {
     let mut rt = setup_runtime("<html><body></body></html>");
     let slots = |rt: &mut JsRuntime| {
-        rt.evaluate("Object.keys(globalThis.__diting_objects).length")
+        rt.evaluate_privileged("Object.keys(globalThis.__diting_cdp.objectsTable()).length")
             .unwrap()
             .as_f64()
             .unwrap() as u64
@@ -1017,9 +1017,9 @@ async fn a_declaration_that_is_no_function_is_not_called() {
     let mut rt = setup_runtime("<html><body></body></html>");
     // Nothing of the calls below is left in the page: no flag, and no slot.
     let left = |rt: &mut JsRuntime| {
-        rt.evaluate(
+        rt.evaluate_privileged(
             "Object.keys(globalThis).filter(function(k){ return /^__diting_not_function/.test(k) })\
-             .concat(Object.keys(globalThis.__diting_objects || {})).length",
+             .concat(Object.keys((globalThis.__diting_cdp && globalThis.__diting_cdp.objectsTable()) || {})).length",
         )
         .unwrap()
     };
@@ -1139,15 +1139,22 @@ async fn string_of_argument(
 async fn round57_remote_object_null_proto_dag_depth_and_unserializable_guards() {
     let mut rt = setup_runtime("<html><body></body></html>");
 
-    // 1. __diting_objects uses a null prototype so Object.prototype keys never
-    //    spoof held handle checks.
+    // 1. Held objects table lives in hidden `v8::Private` (not on writable `globalThis`)
+    //    and uses a null prototype so Object.prototype keys never spoof held handles.
     assert_eq!(
-        rt.evaluate("Object.getPrototypeOf(globalThis.__diting_objects) === null")
+        rt.evaluate("typeof globalThis.__diting_objects === 'undefined' && !('__diting_objects' in globalThis)")
             .unwrap(),
         serde_json::json!(true)
     );
     assert_eq!(
-        rt.evaluate("'toString' in globalThis.__diting_objects")
+        rt.evaluate_privileged(
+            "Object.getPrototypeOf(globalThis.__diting_cdp.objectsTable()) === null"
+        )
+        .unwrap(),
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        rt.evaluate_privileged("'toString' in globalThis.__diting_cdp.objectsTable()")
             .unwrap(),
         serde_json::json!(false)
     );

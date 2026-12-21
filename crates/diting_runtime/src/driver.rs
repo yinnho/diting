@@ -253,7 +253,7 @@ impl OpDriver {
             if slot.generation != gen {
                 continue;
             }
-            slot.wake_state.queued.store(false, Ordering::Release);
+            slot.wake_state.queued.swap(false, Ordering::AcqRel);
             let mut cx = Context::from_waker(&slot.waker);
             if let Poll::Ready(triplet) = slot.future.as_mut().poll(&mut cx) {
                 queue.push(triplet);

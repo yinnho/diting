@@ -28,8 +28,8 @@ pub(super) async fn flush_dom_mutations(
     params: &Value,
     out: &mut Out,
 ) {
-    let Ok((_, _, calls, write_nav)) = send_command(engine, |reply| SessionCommand::EvalRemote {
-        script: "(function(){ var d = globalThis.__diting_cdp_dom; if (d && d.reg && typeof d.reg.flushObs === 'function') d.reg.flushObs(); })()".to_string(),
+    let Ok((_, _, calls, write_nav)) = send_command(engine, |reply| SessionCommand::EvalRemotePrivileged {
+        script: "(function(){ var d = globalThis.__diting_cdp && globalThis.__diting_cdp.dom; if (d && d.reg && typeof d.reg.flushObs === 'function') d.reg.flushObs(); })()".to_string(),
         await_promise: false,
         return_by_value: true,
         timeout_ms: Some(1500),

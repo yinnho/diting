@@ -117,9 +117,12 @@ pub(crate) async fn run_session_actor_task(
                         )
                     }
                     None => (
-                        if cookie_jar.is_some() || http_cache.is_some() {
+                        if proxy_url.is_some() || cookie_jar.is_some() || http_cache.is_some() {
                             crate::server::build_browser_for_context(
-                                use_proxy, cookie_jar, http_cache,
+                                use_proxy,
+                                proxy_url.as_deref(),
+                                cookie_jar,
+                                http_cache,
                             )
                             .expect("failed to build session browser")
                         } else {
@@ -658,9 +661,12 @@ pub(crate) async fn run_session_actor_task(
                         SessionCommand::Drag { from_x, from_y, to_x, to_y, steps, delay_ms, humanize, reply } => actor.on_drag(from_x, from_y, to_x, to_y, steps, delay_ms, humanize, reply).await,
                         SessionCommand::Scroll { direction, amount, reply } => actor.on_scroll(direction, amount, reply).await,
                         SessionCommand::Viewport { width, height, mobile, reply } => actor.on_viewport(width, height, mobile, reply).await,
-                        SessionCommand::Eval { script, timeout_ms, reply } => actor.on_eval(script, timeout_ms, reply).await,
-                        SessionCommand::EvalRemote { script, await_promise, return_by_value, timeout_ms, reply } => actor.on_eval_remote(script, await_promise, return_by_value, timeout_ms, reply).await,
-                        SessionCommand::CallOn { args, reply } => actor.on_call_on(args, reply).await,
+                        SessionCommand::Eval { script, timeout_ms, reply } => actor.on_eval(script, timeout_ms, false, reply).await,
+                        SessionCommand::EvalPrivileged { script, timeout_ms, reply } => actor.on_eval(script, timeout_ms, true, reply).await,
+                        SessionCommand::EvalRemote { script, await_promise, return_by_value, timeout_ms, reply } => actor.on_eval_remote(script, await_promise, return_by_value, timeout_ms, false, reply).await,
+                        SessionCommand::EvalRemotePrivileged { script, await_promise, return_by_value, timeout_ms, reply } => actor.on_eval_remote(script, await_promise, return_by_value, timeout_ms, true, reply).await,
+                        SessionCommand::CallOn { args, reply } => actor.on_call_on(args, false, reply).await,
+                        SessionCommand::CallOnPrivileged { args, reply } => actor.on_call_on(args, true, reply).await,
                         SessionCommand::ReleaseObject { object_id, parts, reply } => actor.on_release_object(object_id, parts, reply).await,
                         SessionCommand::Subscribe { sink, reply } => actor.on_subscribe(sink, reply),
                         SessionCommand::ResponseBody { request_id, reply } => actor.on_response_body(request_id, reply),

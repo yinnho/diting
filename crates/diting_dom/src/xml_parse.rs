@@ -640,8 +640,22 @@ impl<'a> XmlParser<'a> {
                 if self.read_quoted().is_none() && self.strict {
                     return;
                 }
-            } else {
+            } else if self.bytes[self.pos] == b'%' {
+                // Parameter entity reference (`%name;`) inside DOCTYPE internal subset.
                 self.pos += 1;
+                let _ = self.read_name();
+                if self.bytes.get(self.pos) == Some(&b';') {
+                    self.pos += 1;
+                } else if self.strict {
+                    self.fail("error on line 1: malformed parameter entity in DOCTYPE");
+                    return;
+                }
+            } else if self.strict {
+                self.fail("error on line 1: unexpected token in DOCTYPE internal subset");
+                return;
+            } else {
+                let step = self.rest().chars().next().map_or(1, char::len_utf8);
+                self.pos += step;
             }
         }
         if self.strict && !self.failed() {
@@ -732,7 +746,8 @@ impl<'a> XmlParser<'a> {
                     self.fail("error on line 1: invalid attribute name");
                     return;
                 }
-                self.pos += 1;
+                let step = self.rest().chars().next().map_or(1, char::len_utf8);
+                self.pos += step;
                 if self.pos - tag_start > 1_000_000 {
                     break;
                 }
@@ -1246,5 +1261,21 @@ mod tests {
                 .as_str(),
             XML_PARSERERROR_NS
         );
+    }
+
+    #[test]
+    fn utf8_doctype_and_lenient_start_tag_do_not_panic() {
+        // M3 regression: multi-byte UTF-8 chars in DOCTYPE internal subset or
+        // lenient start-tag attribute recovery must advance by `char::len_utf8()`,
+        // never slicing mid-codepoint.
+        assert!(parse_xml_strict("<!DOCTYPE r [中]><r/>").is_err());
+        let len_dt = parse_xml("<!DOCTYPE r [中]><r/>");
+        assert!(len_dt.query_selector("r").unwrap().is_some());
+
+        assert!(parse_xml_strict("<a \u{00A0}/>").is_err());
+        let len_attr = parse_xml("<a \u{00A0}/>");
+        assert!(len_attr.query_selector("a").unwrap().is_some());
+
+        assert!(parse_xml_strict("<!DOCTYPE r [%pe;]><r/>").is_ok());
     }
 }

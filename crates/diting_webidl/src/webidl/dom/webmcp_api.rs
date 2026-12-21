@@ -30,7 +30,7 @@ use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_core::{get_proto, obj_helpers};
 use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn, RawCb};
 use crate::webidl::perf::notification_api::call_event_state_trusted;
-use v8::{IntegrityLevel, Local, Name, PropertyAttribute};
+use v8::{Local, Name};
 
 type Scope<'s, 'i> = v8::PinScope<'s, 'i>;
 type Obj<'a> = Local<'a, v8::Object>;
@@ -132,6 +132,7 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_cdp_invoke,
     cb_cdp_cancel,
     cb_cdp_on_unload,
+    cb_webmcp_ns_get,
     core_d2::cb_mc_wait_for_tools_until,
     core_d2::cb_mc_register_tool,
     core_d2::cb_mc_get_tools,
@@ -178,17 +179,6 @@ fn is_branded_document(scope: &mut Scope<'_, '_>, val: Val<'_>) -> bool {
     }
     let global = scope.get_current_context().global(scope);
     get_prop(scope, global, "document").is_some_and(|d| d.strict_equals(val))
-}
-
-fn install_frozen_hidden(scope: &mut Scope<'_, '_>, global: Obj<'_>, name: &str, val: Val<'_>) {
-    if let Some(obj) = as_obj(val) {
-        let _ = obj.set_integrity_level(scope, IntegrityLevel::Frozen);
-    }
-    let k = v8_str(scope, name);
-    let attrs = PropertyAttribute::DONT_ENUM
-        | PropertyAttribute::READ_ONLY
-        | PropertyAttribute::DONT_DELETE;
-    let _ = global.define_own_property(scope, k.into(), val, attrs);
 }
 
 #[inline]
@@ -1146,23 +1136,57 @@ webidl_cb!(fn cb_submit_event_respond_with(scope, global, args) {
     }
 });
 
+const PRIV_WEBMCP_CDP: &[u8] = b"diting#g:webmcp_cdp";
+
+webidl_cb!(fn cb_webmcp_ns_get(scope, global, _args, mut rv) {
+    if !diting_runtime::vm::is_cdp_bridge_privileged() {
+        rv.set_undefined();
+        return;
+    }
+    if let Some(v) = crate::webidl::core::v8_util::priv_get(scope, global, PRIV_WEBMCP_CDP) {
+        rv.set(v);
+    } else {
+        rv.set_undefined();
+    }
+});
+
 webidl_cb!(fn cb_cdp_tools(scope, global, _, mut rv) {
+    if !diting_runtime::vm::is_cdp_bridge_privileged() {
+        crate::webidl::core::convert::throw_type_error(scope, "Illegal invocation");
+        return;
+    }
     rv.set(core_d2::cdp_tools(scope, global, false).into());
 });
 
 webidl_cb!(fn cb_cdp_flush_unannounced(scope, global, _, mut rv) {
+    if !diting_runtime::vm::is_cdp_bridge_privileged() {
+        crate::webidl::core::convert::throw_type_error(scope, "Illegal invocation");
+        return;
+    }
     rv.set(core_d2::cdp_tools(scope, global, true).into());
 });
 
 webidl_cb!(fn cb_cdp_invoke(scope, global, args, mut rv) {
+    if !diting_runtime::vm::is_cdp_bridge_privileged() {
+        crate::webidl::core::convert::throw_type_error(scope, "Illegal invocation");
+        return;
+    }
     rv_opt(&mut rv, core_d2::cdp_invoke(scope, global, args.get(0), args.get(1), args.get(2)));
 });
 
 webidl_cb!(fn cb_cdp_cancel(scope, global, args, mut rv) {
+    if !diting_runtime::vm::is_cdp_bridge_privileged() {
+        crate::webidl::core::convert::throw_type_error(scope, "Illegal invocation");
+        return;
+    }
     rv.set_bool(core_d2::cdp_cancel(scope, global, args.get(0)));
 });
 
 webidl_cb!(fn cb_cdp_on_unload(scope, global, args) {
+    if !diting_runtime::vm::is_cdp_bridge_privileged() {
+        crate::webidl::core::convert::throw_type_error(scope, "Illegal invocation");
+        return;
+    }
     if let Some(doc) = as_obj(args.get(0)) {
         let is_detach = args.get(1).boolean_value(scope);
         core_d2::on_unload_doc(scope, global, doc, is_detach);
@@ -1267,7 +1291,8 @@ pub fn install_webmcp(scope: &mut Scope<'_, '_>, global: Obj<'_>) {
     let ctors = v8::Array::new_with_elements(scope, &ctors_elems);
     set_priv_val(scope, global, PRIV_CTORS, ctors.into());
 
-    let cdp = v8::Object::new(scope);
+    let nl: Val = v8::null(scope).into();
+    let cdp = v8::Object::with_prototype_and_properties(scope, nl, &[], &[]);
     for (name, len, cb) in [
         ("tools", 0, cb_cdp_tools as RawCb),
         ("flushUnannounced", 0, cb_cdp_flush_unannounced),
@@ -1277,7 +1302,19 @@ pub fn install_webmcp(scope: &mut Scope<'_, '_>, global: Obj<'_>) {
     ] {
         define_method_on(scope, cdp, name, len, cb, None);
     }
-    install_frozen_hidden(scope, global, "__diting_webmcp", cdp.into());
+    let _ = cdp.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+    crate::webidl::core::v8_util::priv_set(scope, global, PRIV_WEBMCP_CDP, cdp.into());
+    if let (Some(k), Some(gf)) = (
+        v8::String::new(scope, "__diting_webmcp"),
+        make_native_fn(scope, cb_webmcp_ns_get, "get __diting_webmcp", 0, None),
+    ) {
+        let mut desc =
+            v8::PropertyDescriptor::new_from_get_set(gf.into(), v8::undefined(scope).into());
+        desc.set_enumerable(false);
+        desc.set_configurable(false);
+        let _ = global.define_property(scope, k.into(), &desc);
+    }
+    crate::webidl::core::value_families::push_hide_list(scope, global, "__diting_webmcp");
 
     if let Some((_, doc_proto)) = get_proto(scope, global, "Document") {
         let gf = make_native_fn(scope, cb_doc_mc_get, "get modelContext", 0, None);

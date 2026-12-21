@@ -13,7 +13,6 @@ use serde_json::{json, Value};
 use url::Url;
 
 use super::objects;
-use super::page_side::BINDING_PREFIX;
 use super::params::{
     invalid_params, kinds, object, optional_boolean, optional_integer, optional_number,
     optional_string, string, texts, Kind,
@@ -201,20 +200,14 @@ pub(super) async fn browser_storage_cookies(
     Ok(Out::from_frames(vec![ok(id, session, result)]))
 }
 
-fn binding_install_js(name_lit: &str, nonce_lit: &str) -> String {
-    let prefix_lit = serde_json::to_string(BINDING_PREFIX).unwrap_or_else(|_| "\"\"".into());
+pub(super) fn binding_install_js(name_lit: &str, nonce_lit: &str) -> String {
     format!(
         "(function(){{\
-            var _emit = console.debug.bind(console);\
-            var _pfx = {prefix_lit};\
-            var _nonce = {nonce_lit};\
             var name = {name_lit};\
-            var fn = function(payload) {{\
-                if (arguments.length !== 1 || typeof payload !== 'string') {{\
-                    throw new TypeError('Invalid arguments');\
-                }}\
-                _emit(_pfx + JSON.stringify({{ name: name, payload: payload, nonce: _nonce, frameId: globalThis.__diting_frame_id || null }}));\
-            }};\
+            var fn = (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.mintBinding === 'function')\
+                ? globalThis.__diting_cdp.mintBinding(name, {nonce_lit})\
+                : null;\
+            if (typeof fn !== 'function') return;\
             globalThis[name] = fn;\
             (globalThis.__diting_bindings || (globalThis.__diting_bindings = Object.create(null)))[name] = true;\
             (globalThis.__diting_live_bindings || (globalThis.__diting_live_bindings = Object.create(null)))[name] = fn;\
@@ -561,8 +554,6 @@ pub(super) async fn handle(
                 (source, nonce_lit, iso_target)
             };
             if let Some((wid, frame_id_opt)) = iso_target {
-                let prefix_lit =
-                    serde_json::to_string(BINDING_PREFIX).unwrap_or_else(|_| "\"\"".into());
                 let host_js = if let Some(ref fid) = frame_id_opt {
                     let fid_lit = serde_json::to_string(fid).unwrap_or_else(|_| "\"\"".into());
                     format!(
@@ -575,20 +566,15 @@ pub(super) async fn handle(
                     "(function(){{\
                         {helper}\
                         var __iso = __getIsoProto({wid}, {host_js});\
-                        var _emit = console.debug.bind(console);\
-                        var _pfx = {prefix_lit};\
-                        var _nonce = {nonce_lit};\
                         var name = {name_lit};\
-                        __iso[name] = function(payload) {{\
-                            if (arguments.length !== 1 || typeof payload !== 'string') {{\
-                                throw new TypeError('Invalid arguments');\
-                            }}\
-                            _emit(_pfx + JSON.stringify({{ name: name, payload: payload, nonce: _nonce, frameId: null }}));\
-                        }};\
+                        var fn = (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.mintBinding === 'function')\
+                            ? globalThis.__diting_cdp.mintBinding(name, {nonce_lit})\
+                            : null;\
+                        if (typeof fn === 'function') __iso[name] = fn;\
                     }})()",
                     helper = super::frames::ISOLATED_WORLD_HELPER,
                 );
-                let _ = send_command(&engine, |reply| SessionCommand::EvalRemote {
+                let _ = send_command(&engine, |reply| SessionCommand::EvalRemotePrivileged {
                     script: iso_js,
                     await_promise: false,
                     return_by_value: true,
@@ -768,12 +754,12 @@ pub(super) async fn handle(
                     "(function(){{\
                         globalThis.__diting_in_parser_mutation = true;\
                         try {{\
-                            var __curDom = globalThis.__diting_cdp_dom;\
+                            var __curDom = globalThis.__diting_cdp && globalThis.__diting_cdp.dom;\
                             if (__curDom && __curDom.reg) {{\
                                 globalThis.__diting_cdp_front_next = Math.max(globalThis.__diting_cdp_front_next || 1, __curDom.reg.frontNext || 1);\
                                 globalThis.__diting_cdp_backend_next = Math.max(globalThis.__diting_cdp_backend_next || 1, __curDom.reg.backendNext || 1);\
                             }}\
-                            globalThis.__diting_cdp_dom = null;\
+                            if (globalThis.__diting_cdp) globalThis.__diting_cdp.dom = null;\
                             var __old = document.documentElement;\
                             Document.prototype.open.call(document);\
                             Document.prototype.write.call(document, {html_lit});\
@@ -818,7 +804,7 @@ pub(super) async fn handle(
                 )
             };
             let (outcome, _pre, calls, _write_nav) =
-                send_command(&engine, |reply| SessionCommand::EvalRemote {
+                send_command(&engine, |reply| SessionCommand::EvalRemotePrivileged {
                     script,
                     await_promise: false,
                     return_by_value: true,

@@ -1026,7 +1026,7 @@ async fn round22_web_storage_iframe_partitioning_security_quota_and_session_even
         .await
         .unwrap();
     let out = rt
-        .call_function_on_remote(
+        .call_function_on_remote_outcome_privileged(
             r#"async () => {
               const sameEl = document.getElementById('same');
               const xoEl = document.getElementById('xo');
@@ -1103,9 +1103,11 @@ async fn round22_web_storage_iframe_partitioning_security_quota_and_session_even
             &[],
             true,
             true,
+            None,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .info;
     let v: serde_json::Value = serde_json::from_str(out.value.unwrap().as_str().unwrap()).unwrap();
     assert_eq!(v["distinctLocalObj"], true, "{v}");
     assert_eq!(v["distinctSessObj"], true, "{v}");

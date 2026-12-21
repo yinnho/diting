@@ -268,7 +268,7 @@ pub(super) async fn follow(
 /// Frontend DOM nodes the parser tail brought in, told as the mutation
 /// observer would have told them had the tail been parsed into the document.
 const PARSER_TAIL_PUBLISH_JS: &str = "(function(){\
-    var dom = globalThis.__diting_cdp_dom;\
+    var dom = globalThis.__diting_cdp && globalThis.__diting_cdp.dom;\
     if (!dom || !dom.reg || !dom.reg.processRecords || !dom.reg.frontIds) return 0;\
     var n = 0;\
     var parents = [document.documentElement, document.head];\
@@ -316,7 +316,7 @@ async fn parser_tail_settled(
     // an unbudgeted eval behind busy page timers stalls `DOMContentLoaded`
     // indefinitely for clients waiting only on `Page` lifecycle events.
     let calls = if any_dom_on {
-        let calls = match send_command(&engine, |reply| SessionCommand::EvalRemote {
+        let calls = match send_command(&engine, |reply| SessionCommand::EvalRemotePrivileged {
             script: PARSER_TAIL_PUBLISH_JS.to_string(),
             await_promise: false,
             return_by_value: true,

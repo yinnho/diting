@@ -3,8 +3,8 @@
 //! `eval`/`Function`/`WebAssembly` codegen callbacks.
 
 use crate::webidl::core::v8_util::{
-    as_obj, as_str, idx_obj, priv_get_bool, priv_get_fn, priv_get_map, prop_bool, prop_fn,
-    prop_obj, prop_str, prop_u32,
+    as_obj, as_str, idx_obj, priv_get_fn, priv_get_map, prop_bool, prop_fn, prop_obj, prop_str,
+    prop_u32,
 };
 use std::cell::Cell;
 
@@ -1159,9 +1159,6 @@ pub(crate) fn evaluate_codegen_from_strings<'s>(
         let top_global =
             crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, cur_global)
                 .unwrap_or(cur_global);
-        if priv_get_bool(scope, top_global, b"diting#g:inJsUrlEval") {
-            return allow_as_is();
-        }
         if let Some(iframe_csp) = prop_obj(scope, child_win, "__diting_iframeCsp") {
             let doc = prop_obj(scope, child_win, "document").unwrap_or(child_win);
             return evaluate_iframe_codegen(
@@ -1176,6 +1173,11 @@ pub(crate) fn evaluate_codegen_from_strings<'s>(
         }
         top_global
     } else {
+        if crate::realm_state::is_in_xo_child(scope) {
+            // Cross-origin / opaque-sandboxed child iframe reached a parent-realm
+            // `Function`/`eval` constructor: deny codegen inside the parent realm.
+            return deny();
+        }
         if let Some(sw_meta) = find_active_shared_worker_meta(scope, cur_global) {
             return evaluate_shared_worker_codegen(scope, sw_meta, source, is_code_like);
         }
@@ -1299,6 +1301,8 @@ pub(crate) fn evaluate_wasm_codegen(
             }
             return true;
         }
+    } else if crate::realm_state::is_in_xo_child(scope) {
+        return false;
     }
     if let Some(sw_meta) = find_active_shared_worker_meta(scope, global) {
         let sample = source.to_rust_string_lossy(scope);

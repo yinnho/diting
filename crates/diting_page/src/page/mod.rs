@@ -401,6 +401,11 @@ pub struct Page {
     // the recipes. The session actor used to keep this second list itself.
     user_preload_scripts: Vec<String>,
     preload_scripts: Vec<String>,
+    /// Host-internal CDP preload hooks (`POPUP_HOOK_JS`, `WORKER_TARGET_HOOK_JS`,
+    /// `dom_debugger_hook.js`, `Runtime.addBinding` shims) that require
+    /// `CDP_BRIDGE_PRIVILEGED` during startup — strictly segregated from
+    /// user-supplied `Page.addScriptToEvaluateOnNewDocument` scripts.
+    privileged_preload_scripts: Vec<String>,
     /// The live document is about:blank and its JS realm was never built.
     /// A blank page has no scripts of its own, so the realm is pure cost
     /// until something actually touches JS — the classic shape is
@@ -576,6 +581,7 @@ impl Page {
             storage_partition: None,
             user_preload_scripts: Vec::new(),
             preload_scripts: Vec::new(),
+            privileged_preload_scripts: Vec::new(),
             deferred_blank_realm: false,
             navigation_timeout_ms: None,
             storm_backoff_ms: 0,

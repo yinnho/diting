@@ -25,11 +25,102 @@ use crate::webidl::svg::svg_values::svg_throw_type;
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_scrollbar_hit, cb_iframe_host_geom, cb_is_scroll_container, cb_emit_cdp_event,
-    cb_emit_cdp_event_cap, cb_mint_cdp_emitter,
+    cb_emit_cdp_event_cap, cb_mint_cdp_emitter, cb_emit_cdp_json_cap, cb_mint_cdp_json_emitter,
+    cb_cdp_binding_call, cb_mint_cdp_binding,
     cb_fn_to_string, cb_mark_native, cb_mark_native_proto, cb_def_fn, cb_hide_own_fn, cb_acc_fn,
     cb_acc_get, cb_acc_set, cb_acc_ro_fn, cb_acc_ro_get, cb_dom_deferred_fn,
     cb_window_has_instance, cb_report_error_or_reorder,
 );
+
+fn json_escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Build a null-prototype shallow/recursive plain clone of `val` (up to depth 6)
+/// so `v8::json::stringify` cannot be hijacked by `Object.prototype.toJSON` or
+/// `globalThis.JSON.stringify` overrides.
+fn clone_json_safe<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    val: Local<'s, v8::Value>,
+    depth: u8,
+) -> Local<'s, v8::Value> {
+    if depth == 0
+        || val.is_null_or_undefined()
+        || val.is_boolean()
+        || val.is_number()
+        || val.is_string()
+    {
+        return val;
+    }
+    if let Ok(arr) = Local::<v8::Array>::try_from(val) {
+        let len = arr.length().min(256);
+        let out = v8::Array::new(scope, len as i32);
+        for i in 0..len {
+            if let Some(el) = arr.get_index(scope, i) {
+                let clean = clone_json_safe(scope, el, depth - 1);
+                let _ = out.set_index(scope, i, clean);
+            }
+        }
+        return out.into();
+    }
+    if let Ok(obj) = Local::<v8::Object>::try_from(val) {
+        let nl: Local<v8::Value> = v8::null(scope).into();
+        let clean = v8::Object::with_prototype_and_properties(scope, nl, &[], &[]);
+        let args = GetPropertyNamesArgs {
+            mode: KeyCollectionMode::OwnOnly,
+            property_filter: PropertyFilter::ONLY_ENUMERABLE | PropertyFilter::SKIP_SYMBOLS,
+            index_filter: IndexFilter::IncludeIndices,
+            ..Default::default()
+        };
+        if let Some(keys) = obj.get_own_property_names(scope, args) {
+            let n = keys.length().min(64);
+            for i in 0..n {
+                let Some(k) = keys.get_index(scope, i) else {
+                    continue;
+                };
+                if let Some(v) = obj.get(scope, k) {
+                    if v.is_undefined() || v.is_function() || v.is_symbol() {
+                        continue;
+                    }
+                    let cv = clone_json_safe(scope, v, depth - 1);
+                    let _ = clean.set(scope, k, cv);
+                }
+            }
+        }
+        return clean.into();
+    }
+    v8::null(scope).into()
+}
+
+fn emit_cdp_raw_str(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>, s: &str) {
+    if !s.starts_with('\0') {
+        return;
+    }
+    let Some(ops) = crate::webidl::core::v8_util::ops_obj(scope, global) else {
+        return;
+    };
+    let lv = v8_str(scope, "debug");
+    let mv = v8_str(scope, s);
+    let _ = call_method(scope, ops, "op_console_msg", &[lv.into(), mv.into()]);
+}
 
 fn emit_cdp_event_inner(
     scope: &mut v8::PinScope<'_, '_>,
@@ -54,6 +145,10 @@ fn emit_cdp_event_inner(
 // internal NUL-prefixed CDP protocol/console-arg strings to `op_console_msg('debug', ...)`
 // so CDP DOM observers survive `console.debug` clobbering without exposing `_OPS`.
 webidl_cb!(fn cb_emit_cdp_event(scope, global, args) {
+    if !diting_runtime::vm::is_cdp_bridge_privileged() {
+        svg_throw_type(scope, "Illegal invocation");
+        return;
+    }
     emit_cdp_event_inner(scope, global, args.get(0));
 });
 
@@ -65,7 +160,110 @@ webidl_cb!(fn cb_emit_cdp_event_cap(scope, global, args) {
 });
 
 webidl_cb!(fn cb_mint_cdp_emitter(scope, mut rv) {
+    if !diting_runtime::vm::is_cdp_bridge_privileged() {
+        svg_throw_type(scope, "Illegal invocation");
+        return;
+    }
     if let Some(f) = make_native_fn(scope, cb_emit_cdp_event_cap, "", 1, None) {
+        rv.set(f.into());
+    } else {
+        rv.set_undefined();
+    }
+});
+
+// Unexported native JSON CDP event emitter returned by `__diting_cdp.mintEventJsonEmitter()`:
+// serializes `{ method, params }` in Rust without touching mutable `JSON.stringify`
+// or `Object.prototype.toJSON`, preventing zero-interaction NUL frame spoofing.
+webidl_cb!(fn cb_emit_cdp_json_cap(scope, global, args) {
+    let method_v = args.get(0);
+    if !method_v.is_string() {
+        return;
+    }
+    let method = method_v.to_rust_string_lossy(scope);
+    if method.is_empty() || method.len() > 256 || method.bytes().any(|b| b < 0x20) {
+        return;
+    }
+    let params_json = {
+        v8::tc_scope!(let tc, scope);
+        let clean = clone_json_safe(tc, args.get(1), 6);
+        let s = v8::json::stringify(tc, clean).map(|v| v.to_rust_string_lossy(tc));
+        if tc.has_caught() {
+            tc.reset();
+            "{}".to_string()
+        } else {
+            s.unwrap_or_else(|| "{}".to_string())
+        }
+    };
+    let frame = format!(
+        "\0__diting_cdp_ev__:{{\"method\":{},\"params\":{}}}",
+        json_escape_str(&method),
+        params_json
+    );
+    emit_cdp_raw_str(scope, global, &frame);
+});
+
+webidl_cb!(fn cb_mint_cdp_json_emitter(scope, mut rv) {
+    if !diting_runtime::vm::is_cdp_bridge_privileged() {
+        svg_throw_type(scope, "Illegal invocation");
+        return;
+    }
+    if let Some(f) = make_native_fn(scope, cb_emit_cdp_json_cap, "", 2, None) {
+        rv.set(f.into());
+    } else {
+        rv.set_undefined();
+    }
+});
+
+// Native `Runtime.addBinding` function minted via `__diting_cdp.mintBinding(name, nonce)`:
+// keeps `nonce` in C++ callback data (inaccessible to JS & `fn.toString()`), validates
+// `(payload: string)`, and emits directly to `_OPS.op_console_msg` without using
+// `JSON.stringify` or `console.debug`.
+webidl_cb!(fn cb_cdp_binding_call(scope, global, args) {
+    if args.length() != 1 || !args.get(0).is_string() {
+        svg_throw_type(scope, "Invalid arguments");
+        return;
+    }
+    let Some(meta) = read_patch_slot(scope, args.data()).and_then(|v| Local::<v8::Array>::try_from(v).ok()) else {
+        return;
+    };
+    let Some(name) = meta.get_index(scope, 0).filter(|v| v.is_string()).map(|v| v.to_rust_string_lossy(scope)) else {
+        return;
+    };
+    let Some(nonce) = meta.get_index(scope, 1).filter(|v| v.is_string()).map(|v| v.to_rust_string_lossy(scope)) else {
+        return;
+    };
+    let payload = args.get(0).to_rust_string_lossy(scope);
+    let frame_id_json = get_prop(scope, global, "__diting_frame_id")
+        .filter(|v| v.is_string())
+        .map(|v| json_escape_str(&v.to_rust_string_lossy(scope)))
+        .unwrap_or_else(|| "null".to_string());
+    let frame = format!(
+        "\0__diting_binding__:{{\"name\":{},\"payload\":{},\"nonce\":{},\"frameId\":{}}}",
+        json_escape_str(&name),
+        json_escape_str(&payload),
+        json_escape_str(&nonce),
+        frame_id_json
+    );
+    emit_cdp_raw_str(scope, global, &frame);
+});
+
+webidl_cb!(fn cb_mint_cdp_binding(scope, global, args, mut rv) {
+    if !diting_runtime::vm::is_cdp_bridge_privileged() {
+        svg_throw_type(scope, "Illegal invocation");
+        return;
+    }
+    let name_v = args.get(0);
+    let nonce_v = args.get(1);
+    if !name_v.is_string() || !nonce_v.is_string() {
+        rv.set_undefined();
+        return;
+    }
+    let meta = v8::Array::new(scope, 2);
+    meta.set_index(scope, 0, name_v);
+    meta.set_index(scope, 1, nonce_v);
+    let slot = alloc_patch_slot(scope, global, meta.into());
+    let name_s = name_v.to_rust_string_lossy(scope);
+    if let Some(f) = make_native_fn(scope, cb_cdp_binding_call, &name_s, 1, Some(slot)) {
         rv.set(f.into());
     } else {
         rv.set_undefined();
@@ -721,6 +919,18 @@ pub fn install_bootstrap(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
     }
     if let Some(me) = make_native_fn(scope, cb_mint_cdp_emitter, "mintEventEmitter", 0, None) {
         cdp_ns_set(scope, global, "mintEventEmitter", me.into());
+    }
+    if let Some(mj) = make_native_fn(
+        scope,
+        cb_mint_cdp_json_emitter,
+        "mintEventJsonEmitter",
+        0,
+        None,
+    ) {
+        cdp_ns_set(scope, global, "mintEventJsonEmitter", mj.into());
+    }
+    if let Some(mb) = make_native_fn(scope, cb_mint_cdp_binding, "mintBinding", 2, None) {
+        cdp_ns_set(scope, global, "mintBinding", mb.into());
     }
 
     // __def, __hideOwn, __accPrivs, __acc, __accRo, _domDeferred, __ditingReorderProto

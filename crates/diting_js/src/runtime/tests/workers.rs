@@ -679,7 +679,7 @@ async fn test_post_message_target_origin_gates_delivery() {
     // mismatched targetOrigin drops silently, matching origin delivers with
     // sender origin + WindowProxy source, and '*' wildcard delivers.
     let result = rt
-        .evaluate_remote(
+        .evaluate_remote_outcome_privileged(
             "(async function(){ \
                 window.__parentLeak = []; \
                 window.addEventListener('message', function(e){ window.__parentLeak.push(e.data) }); \
@@ -705,9 +705,13 @@ async fn test_post_message_target_origin_gates_delivery() {
             })()",
             true,
             true,
+            2_000,
+            None,
+            crate::runtime::EvalInput::Forgiving,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .info;
     assert_eq!(
         result.value.unwrap(),
         serde_json::json!([

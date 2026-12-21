@@ -49,7 +49,7 @@ async fn eval(hub: &SharedHub, session: &str, script: String) -> Result<Value, F
         let guard = hub.lock().await;
         page_of(&guard, session)?.engine_session.clone()
     };
-    send_command(&engine, |reply| SessionCommand::Eval {
+    send_command(&engine, |reply| SessionCommand::EvalPrivileged {
         script,
         timeout_ms: Some(5000),
         reply,
@@ -174,7 +174,7 @@ pub(super) async fn sync_after_navigation(
     out: &mut Out,
 ) {
     let script = format!("(function(){{var h={HANDLE};return h?h.flushUnannounced():[];}})()");
-    let Ok(Value::Array(tools)) = send_command(engine, |reply| SessionCommand::Eval {
+    let Ok(Value::Array(tools)) = send_command(engine, |reply| SessionCommand::EvalPrivileged {
         script,
         timeout_ms: Some(2000),
         reply,

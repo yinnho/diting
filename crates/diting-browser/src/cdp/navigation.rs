@@ -119,6 +119,47 @@ async fn load(
         })
         .await;
     }
+    // M9: Rotate per-page `binding_nonce` before navigating to a new document
+    // and refresh registered `__binding:*` init scripts so any nonce bound to
+    // the previous document is invalidated immediately on navigation.
+    let rotated_bindings: Vec<(String, String)> = {
+        let mut guard = hub.lock().await;
+        if let Some(page) = guard.pages.get_mut(&pre_target_id) {
+            page.binding_nonce = uuid::Uuid::new_v4().simple().to_string();
+            let nonce_lit =
+                serde_json::to_string(&page.binding_nonce).unwrap_or_else(|_| "\"\"".into());
+            let mut updates = Vec::new();
+            for (_, _, eng_id, src) in &mut page.init_scripts {
+                if let Some(bname) = eng_id.strip_prefix("__binding:") {
+                    let name_lit = serde_json::to_string(bname).unwrap_or_else(|_| "\"\"".into());
+                    let next_src = super::extras::binding_install_js(&name_lit, &nonce_lit);
+                    *src = next_src.clone();
+                    updates.push((eng_id.clone(), next_src));
+                }
+            }
+            updates
+        } else {
+            Vec::new()
+        }
+    };
+    for (ident, source) in rotated_bindings {
+        let _ = send_command(&engine, |reply| SessionCommand::Page {
+            op: crate::session::PageOp::RemoveInitScript {
+                identifier: ident.clone(),
+            },
+            reply,
+        })
+        .await;
+        let _ = send_command(&engine, |reply| SessionCommand::Page {
+            op: crate::session::PageOp::AddInitScript {
+                identifier: ident,
+                source,
+                run_immediately: false,
+            },
+            reply,
+        })
+        .await;
+    }
     let (nav, rows, failure, calls) =
         match send_command(&engine, |reply| SessionCommand::NavigateCdp {
             url: url.to_string(),

@@ -128,10 +128,11 @@ pub fn build_browser_for_account(
     Ok(builder.build()?)
 }
 
-/// Build a browser bound to a CDP browser context's optional shared cookie jar
-/// and context-level HTTP cache.
+/// Build a browser bound to a CDP browser context's optional proxy override,
+/// shared cookie jar, and context-level HTTP cache.
 pub fn build_browser_for_context(
     use_proxy: bool,
+    proxy_override: Option<&str>,
     jar: Option<std::sync::Arc<CookieJar>>,
     http_cache: Option<std::sync::Arc<diting::diting_net::HttpCache>>,
 ) -> Result<Browser> {
@@ -143,7 +144,9 @@ pub fn build_browser_for_context(
     if let Some(cache) = http_cache {
         builder = builder.shared_http_cache(cache);
     }
-    if use_proxy {
+    if let Some(proxy) = proxy_override.filter(|s| !s.trim().is_empty()) {
+        builder = builder.proxy(proxy);
+    } else if use_proxy {
         if let Some(proxy) = crate::config::proxy_from_env() {
             builder = builder.proxy(&proxy);
         }

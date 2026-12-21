@@ -130,7 +130,7 @@ pub(super) async fn sync_engine(
             "(function(){{ if (globalThis.__diting_dom_dbg) globalThis.__diting_dom_dbg.applyConfig({cfg_lit}); }})()"
         )
     };
-    let _ = send_command(engine, |reply| SessionCommand::Eval {
+    let _ = send_command(engine, |reply| SessionCommand::EvalPrivileged {
         script: apply_js,
         timeout_ms: Some(2000),
         reply,
@@ -312,20 +312,33 @@ pub(super) async fn handle_page(
   }};
 }}"#
             );
-            let call_params = json!({
-                "objectId": object_id,
-                "functionDeclaration": fn_decl,
-                "returnByValue": true,
-            });
             let mut out = Out::default();
-            let mut value = super::forward(
-                hub.clone(),
-                session,
-                "Runtime.callFunctionOn",
-                &call_params,
-                &mut out,
-            )
-            .await?;
+            let run_priv = |decl: &str| {
+                let eng = engine.clone();
+                let oid = object_id.clone();
+                let d = decl.to_string();
+                async move {
+                    let (outcome, pre_info, _, _) =
+                        send_command(&eng, |reply| SessionCommand::CallOnPrivileged {
+                            args: crate::session::CallOnRequest {
+                                declaration: d,
+                                object_id: Some(oid.clone()),
+                                arguments: Vec::new(),
+                                by_value: false,
+                                await_promise: false,
+                                return_by_value: true,
+                                timeout_ms: None,
+                                receiver: Some(super::objects::handle_parts(&oid)),
+                                arg_ids: Vec::new(),
+                            },
+                            reply,
+                        })
+                        .await
+                        .map_err(|err| engine_failure(session_msg(err)))?;
+                    super::runtime::eval_result(outcome, pre_info)
+                }
+            };
+            let mut value = run_priv(&fn_decl).await?;
             let mut payload = value
                 .get("result")
                 .and_then(|r| r.get("value"))
@@ -333,14 +346,7 @@ pub(super) async fn handle_page(
                 .unwrap_or_else(|| json!({}));
             if payload.get(VERDICT).and_then(Value::as_str) == Some(DOM_HELPER_SENTINEL) {
                 install_dom_helper(&engine).await.map_err(engine_failure)?;
-                value = super::forward(
-                    hub.clone(),
-                    session,
-                    "Runtime.callFunctionOn",
-                    &call_params,
-                    &mut out,
-                )
-                .await?;
+                value = run_priv(&fn_decl).await?;
                 payload = value
                     .get("result")
                     .and_then(|r| r.get("value"))
@@ -442,9 +448,9 @@ pub(super) async fn handle_page(
             let sid_lit = serde_json::to_string(&format!("{session}:{dom_gen}"))
                 .unwrap_or_else(|_| "\"\"".to_string());
             let check_js = format!(
-                "Boolean(globalThis.__diting_cdp_dom && globalThis.__diting_cdp_dom.byFrontId({node_id}, {sid_lit}))"
+                "Boolean(globalThis.__diting_cdp && globalThis.__diting_cdp.dom && globalThis.__diting_cdp.dom.byFrontId({node_id}, {sid_lit}))"
             );
-            let exists = send_command(&engine, |reply| SessionCommand::Eval {
+            let exists = send_command(&engine, |reply| SessionCommand::EvalPrivileged {
                 script: check_js,
                 timeout_ms: Some(2000),
                 reply,

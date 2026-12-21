@@ -119,14 +119,12 @@ fn console_emit(
                 joined
             }
         };
-        let safe_str = if final_str.starts_with('\0')
-            && !final_str.starts_with("\0__diting_binding__:")
-            && !diting_runtime::vm::is_cdp_bridge_privileged()
-        {
-            format!("\\0{}", &final_str[1..])
-        } else {
-            final_str
-        };
+        let safe_str =
+            if final_str.starts_with('\0') && !diting_runtime::vm::is_cdp_bridge_privileged() {
+                format!("\\0{}", &final_str[1..])
+            } else {
+                final_str
+            };
         if let Some(ops_v) = get_prop(tc, global, "_OPS") {
             if let Some(ops) = as_obj(ops_v) {
                 let lv = v8_str(tc, level);

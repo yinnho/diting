@@ -48,13 +48,30 @@ impl SessionActor {
                 {
                     Err("Maximum init scripts reached".to_string())
                 } else {
-                    self.page.inner.add_preload_script(source.clone());
-                    self.cdp_init_scripts.push((identifier, source.clone()));
-                    if run_immediately {
+                    let is_internal_hook =
+                        identifier.starts_with("__diting_") || identifier.starts_with("__binding:");
+                    if is_internal_hook {
                         self.page
                             .inner
-                            .evaluate_remote_outcome(&source, false, true, 30_000, None)
-                            .await;
+                            .add_privileged_preload_script(source.clone());
+                    } else {
+                        self.page.inner.add_preload_script(source.clone());
+                    }
+                    self.cdp_init_scripts.push((identifier, source.clone()));
+                    if run_immediately {
+                        if is_internal_hook {
+                            self.page
+                                .inner
+                                .evaluate_remote_outcome_privileged(
+                                    &source, false, true, 30_000, None,
+                                )
+                                .await;
+                        } else {
+                            self.page
+                                .inner
+                                .evaluate_remote_outcome(&source, false, true, 30_000, None)
+                                .await;
+                        }
                     }
                     Ok(())
                 }
@@ -67,6 +84,7 @@ impl SessionActor {
                 {
                     Some(at) => {
                         let (_, source) = self.cdp_init_scripts.remove(at);
+                        let _ = self.page.inner.remove_privileged_preload_script(&source);
                         self.page.inner.remove_preload_script(&source);
                         Ok(())
                     }

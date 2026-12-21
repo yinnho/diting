@@ -20,6 +20,7 @@ v8 = { version = "=152.2.0", default-features = false, features = ["simdutf"] }
 url = "2"
 regex = "1"
 base64 = "0.23"
+getrandom = "0.4"
 
 # Mirror `diting_runtime`'s V8 pointer-compression target cfg so the workspace
 # compiles a single unified `librusty_v8` archive.

@@ -579,7 +579,9 @@ fn ensure_cdp_dom<'s>(
     dom_next: i64,
     require_cdp_dom: bool,
 ) -> Result<Option<Local<'s, v8::Object>>, String> {
-    if let Some(existing) = get_obj(scope, global, "__diting_cdp_dom") {
+    if let Some(existing) = diting_webidl::global_priv_get(scope, global, b"diting#g:cdpDom")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
         let same_doc = get_obj(scope, existing, "reg")
             .and_then(|reg| get_obj(scope, reg, "doc"))
             .is_some_and(|d| d.same_value(doc.into()));

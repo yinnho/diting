@@ -135,3 +135,73 @@ impl WorkerTelemetryInner {
         }
     }
 }
+
+/// Resolve the effective CSP / Reporting headers for a spawned DedicatedWorker:
+/// per CSP3 §4.1.2.1, `blob:` and `data:` workers inherit their creator
+/// document's CSP when the worker script response carries no CSP of its own.
+pub(crate) fn resolve_effective_worker_csp(
+    effective_url: &str,
+    resp_csp: &Option<String>,
+    resp_csp_ro: &Option<String>,
+    resp_ep: &Option<String>,
+    resp_rt: &Option<String>,
+    spec: &diting_webidl::worker_bridge::WorkerSpawnSpec,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    let eff_low = effective_url.trim_start().to_ascii_lowercase();
+    let is_local_scheme = eff_low.starts_with("blob:") || eff_low.starts_with("data:");
+    let has_resp_csp = resp_csp.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || resp_csp_ro.as_deref().is_some_and(|s| !s.trim().is_empty());
+    if is_local_scheme && !has_resp_csp {
+        let non_empty = |s: &str| (!s.trim().is_empty()).then(|| s.to_string());
+        (
+            non_empty(&spec.creator_csp),
+            non_empty(&spec.creator_csp_ro),
+            non_empty(&spec.creator_reporting_endpoints),
+            non_empty(&spec.creator_report_to),
+        )
+    } else {
+        (
+            resp_csp.clone(),
+            resp_csp_ro.clone(),
+            resp_ep.clone(),
+            resp_rt.clone(),
+        )
+    }
+}
+
+/// Remove `SubtleCrypto` / `CryptoKey` / `crypto.subtle` from a worker isolate
+/// spawned from a non-secure context (Web Crypto API §11 SecureContext).
+pub(crate) fn strip_insecure_worker_crypto_surface(vm: &mut diting_runtime::Vm) {
+    vm.with_scope(|scope| {
+        let g = scope.get_current_context().global(scope);
+        let del = |s: &mut v8::PinScope<'_, '_>, obj: v8::Local<v8::Object>, name: &str| {
+            if let Some(k) = v8::String::new(s, name) {
+                let _ = obj.delete(s, k.into());
+            }
+        };
+        del(scope, g, "SubtleCrypto");
+        del(scope, g, "CryptoKey");
+        if let Some(crypto) = v8::String::new(scope, "crypto")
+            .and_then(|k| g.get(scope, k.into()))
+            .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+        {
+            del(scope, crypto, "subtle");
+        }
+        if let Some(proto) = v8::String::new(scope, "Crypto")
+            .and_then(|k| g.get(scope, k.into()))
+            .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+            .and_then(|c| {
+                v8::String::new(scope, "prototype")
+                    .and_then(|k| c.get(scope, k.into()))
+                    .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+            })
+        {
+            del(scope, proto, "subtle");
+        }
+    });
+}

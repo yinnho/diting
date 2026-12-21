@@ -137,13 +137,39 @@ impl Page {
         expression: &str,
         timeout_ms: Option<u64>,
     ) -> Result<Value, String> {
+        self.evaluate_async_checked_inner(expression, timeout_ms, false)
+            .await
+    }
+
+    /// Host-privileged variant of [`Self::evaluate_async_checked`] for trusted
+    /// internal CDP/MCP bridge scripts only (never user-supplied expressions).
+    pub async fn evaluate_async_checked_privileged(
+        &mut self,
+        expression: &str,
+        timeout_ms: Option<u64>,
+    ) -> Result<Value, String> {
+        self.evaluate_async_checked_inner(expression, timeout_ms, true)
+            .await
+    }
+
+    async fn evaluate_async_checked_inner(
+        &mut self,
+        expression: &str,
+        timeout_ms: Option<u64>,
+        privileged: bool,
+    ) -> Result<Value, String> {
         let budget = timeout_ms
             .unwrap_or(diting::diting_js::runtime::DEFAULT_AWAIT_BUDGET_MS)
             .clamp(100, 120_000);
-        let outcome = self
-            .inner
-            .evaluate_remote_outcome(expression, true, true, budget, None)
-            .await;
+        let outcome = if privileged {
+            self.inner
+                .evaluate_remote_outcome_privileged(expression, true, true, budget, None)
+                .await
+        } else {
+            self.inner
+                .evaluate_remote_outcome(expression, true, true, budget, None)
+                .await
+        };
         if let Some(exc) = outcome.exception {
             let mut msg = exc.description.clone();
             if let Some(frame) = exc.own_frame() {

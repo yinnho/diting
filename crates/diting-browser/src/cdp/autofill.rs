@@ -29,7 +29,7 @@ pub(super) async fn trigger(hub: &SharedHub, session: &str, params: &Value) -> R
     };
     let script = format!(
         r#"(function(){{
-  var dom = globalThis.__diting_cdp_dom;
+  var dom = globalThis.__diting_cdp && globalThis.__diting_cdp.dom;
   var anchor = dom && dom.byId ? dom.byId({field_id}) : null;
   var card = {card_json};
   if (!anchor || anchor.nodeType !== 1 || anchor.tagName !== 'INPUT') return;
@@ -126,7 +126,7 @@ pub(super) async fn trigger(hub: &SharedHub, session: &str, params: &Value) -> R
   }}
 }})();"#
     );
-    let _ = send_command(&engine, |reply| SessionCommand::Eval {
+    let _ = send_command(&engine, |reply| SessionCommand::EvalPrivileged {
         script,
         timeout_ms: None,
         reply,

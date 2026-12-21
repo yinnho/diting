@@ -10,11 +10,9 @@ use crate::session::{send_command, SessionCommand};
 /// DedicatedWorker & SharedWorker CDP target lifecycle bridge injected into
 /// CDP-owned pages (WebIDL-preserving).
 pub(super) const WORKER_TARGET_HOOK_JS: &str = r#"(function(){
-var _emit = (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.mintEventEmitter === 'function')
-  ? globalThis.__diting_cdp.mintEventEmitter()
+var _send = (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.mintEventJsonEmitter === 'function')
+  ? globalThis.__diting_cdp.mintEventJsonEmitter()
   : function() {};
-var _pfx = "\u0000__diting_cdp_ev__:";
-var _send = function(m, p) { _emit(_pfx + JSON.stringify({ method: m, params: p })); };
 if (typeof Worker === 'function' && !globalThis.__diting_worker_hooked) {
   globalThis.__diting_worker_hooked = true;
   var _workerSeq = 0;
@@ -338,6 +336,22 @@ pub(super) fn attach_worker_to_session(
 }
 
 /// Handle `__diting_worker_created` from `media_hook.js`.
+fn worker_url_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let u = url::Url::parse(trimmed).ok()?;
+    if u.scheme() == "blob" {
+        let inner = url::Url::parse(u.path()).ok()?;
+        if matches!(inner.scheme(), "http" | "https") {
+            return Some(inner.origin().ascii_serialization());
+        }
+        return None;
+    }
+    if matches!(u.scheme(), "http" | "https") {
+        return Some(u.origin().ascii_serialization());
+    }
+    None
+}
+
 pub(super) fn on_worker_created(hub: &mut Hub, parent_target: &str, params: &Value) {
     let wid = params
         .get("wid")
@@ -361,7 +375,11 @@ pub(super) fn on_worker_created(hub: &mut Hub, parent_target: &str, params: &Val
     if wid.is_empty() || url.is_empty() {
         return;
     }
-    let Some(context) = hub.pages.get(parent_target).map(|p| p.context.clone()) else {
+    let Some((context, parent_url)) = hub
+        .pages
+        .get(parent_target)
+        .map(|p| (p.context.clone(), p.url.clone()))
+    else {
         return;
     };
     const MAX_WORKERS_PER_PAGE: usize = 64;
@@ -375,16 +393,28 @@ pub(super) fn on_worker_created(hub: &mut Hub, parent_target: &str, params: &Val
         return;
     }
     if is_shared {
-        // Deduplicate SharedWorker targets per (context, url, name) so a second
-        // connecting page retains the existing target and its active sessions.
-        if let Some(existing) = hub
-            .workers
-            .values_mut()
-            .find(|w| w.is_shared && w.context == context && w.url == url && w.name == name)
-        {
-            existing.clients.insert(parent_target.to_string());
-            existing.client_wids.insert(parent_target.to_string(), wid);
-            return;
+        // Deduplicate SharedWorker targets per (context, origin, url, name) so
+        // only same-origin pages can attach to an existing SharedWorker target
+        // (opaque/cross-origin pages never join another origin's SharedWorker).
+        let worker_origin = worker_url_origin(&url);
+        let parent_origin = worker_url_origin(&parent_url);
+        let same_origin_ok = worker_origin.is_some() && worker_origin == parent_origin;
+        if same_origin_ok {
+            let pages = &hub.pages;
+            if let Some(existing) = hub.workers.values_mut().find(|w| {
+                w.is_shared
+                    && w.context == context
+                    && w.url == url
+                    && w.name == name
+                    && pages
+                        .get(&w.parent_target)
+                        .and_then(|ep| worker_url_origin(&ep.url))
+                        == worker_origin
+            }) {
+                existing.clients.insert(parent_target.to_string());
+                existing.client_wids.insert(parent_target.to_string(), wid);
+                return;
+            }
         }
     }
     let worker_tid = new_id().to_uppercase();
@@ -1124,5 +1154,35 @@ fn js_val_to_remote_object(v: &Value) -> Value {
             "type": "object",
             "value": v,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_worker_origin_rejects_cross_origin_and_opaque_urls() {
+        assert_eq!(
+            worker_url_origin("https://a.example:443/w.js"),
+            Some("https://a.example".to_string())
+        );
+        assert_eq!(
+            worker_url_origin("https://a.example/other.js"),
+            Some("https://a.example".to_string())
+        );
+        assert_ne!(
+            worker_url_origin("https://a.example/w.js"),
+            worker_url_origin("https://b.example/w.js")
+        );
+        assert_eq!(worker_url_origin("data:text/javascript,1"), None);
+        assert_eq!(
+            worker_url_origin("blob:https://a.example/uuid"),
+            Some("https://a.example".to_string())
+        );
+        assert_ne!(
+            worker_url_origin("blob:https://a.example/uuid"),
+            worker_url_origin("blob:https://b.example/uuid")
+        );
     }
 }

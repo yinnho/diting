@@ -534,13 +534,41 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
                 if let Some(t) = cur_win {
                     if is_ascii_digits(ps) || is_xo_allowed(ps) {
                         if let Some(v) = t.get(scope, prop) {
-                            if let Some(f) = as_obj(v) {
-                                if v.is_function() {
-                                    if let Some(bound) = call_method(scope, f, "bind", &[t.into()])
-                                    {
-                                        rv.set(bound);
-                                        return None;
-                                    }
+                            if v.is_function() {
+                                // Wrap cross-origin allowed methods (`postMessage`, `close`,
+                                // `focus`, `blur`) in a caller-realm native forwarder instead
+                                // of parent `f.bind(t)` so `top.postMessage.constructor(...)`
+                                // stays inside the caller's realm and cannot reach parent `Function`.
+                                let pair = v8::Array::new(scope, 2);
+                                pair.set_index(scope, 0, v);
+                                pair.set_index(scope, 1, t.into());
+                                let fwd_cb = |sc: &mut v8::PinScope<'_, '_>,
+                                              args: v8::FunctionCallbackArguments<'_>,
+                                              rv: v8::ReturnValue<'_, v8::Value>| {
+                                    diting_runtime::op_reg::guard_v8_fn(sc, args, rv, |s, args, mut rv| {
+                                        let Some(p) = as_arr(args.data()) else {
+                                            return;
+                                        };
+                                        let Some(orig) = p.get_index(s, 0).and_then(crate::webidl::core::v8_util::as_fn) else {
+                                            return;
+                                        };
+                                        let Some(recv) = p.get_index(s, 1) else {
+                                            return;
+                                        };
+                                        let argc = args.length().max(0) as usize;
+                                        let mut fwd = Vec::with_capacity(argc);
+                                        for i in 0..argc {
+                                            fwd.push(args.get(i as i32));
+                                        }
+                                        rv_opt(&mut rv, orig.call(s, recv, &fwd));
+                                    });
+                                };
+                                if let Some(bound) = v8::Function::builder(fwd_cb)
+                                    .data(pair.into())
+                                    .build(scope)
+                                {
+                                    rv.set(bound.into());
+                                    return None;
                                 }
                             }
                             rv.set(v);

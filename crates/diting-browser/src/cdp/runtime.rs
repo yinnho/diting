@@ -636,7 +636,7 @@ pub(super) fn dom_preamble(fresh_expr: &str) -> String {
 /// `globalThis`, survives `document.open()`, invisible to `Object.keys`).
 pub(super) async fn install_dom_helper(engine: &str) -> Result<(), String> {
     let script = format!("globalThis.__diting_cdp.domInit = ({NODE_JS}); true");
-    let (outcome, _, _, _) = send_command(engine, |reply| SessionCommand::EvalRemote {
+    let (outcome, _, _, _) = send_command(engine, |reply| SessionCommand::EvalRemotePrivileged {
         script,
         await_promise: false,
         return_by_value: true,
@@ -663,7 +663,7 @@ pub(super) async fn eval_dom_with_helper(
 ) -> Result<(EvalOutcome, Vec<(String, String, String)>, bool), String> {
     let first_script = script.clone();
     let (outcome, _pre, calls, write_nav) =
-        send_command(engine, |reply| SessionCommand::EvalRemote {
+        send_command(engine, |reply| SessionCommand::EvalRemotePrivileged {
             script: first_script,
             await_promise: false,
             return_by_value: true,
@@ -685,7 +685,7 @@ pub(super) async fn eval_dom_with_helper(
     }
     install_dom_helper(engine).await?;
     let (outcome, _pre, mut calls2, write_nav2) =
-        send_command(engine, |reply| SessionCommand::EvalRemote {
+        send_command(engine, |reply| SessionCommand::EvalRemotePrivileged {
             script,
             await_promise: false,
             return_by_value: true,
@@ -854,7 +854,7 @@ pub(super) async fn dom_call(
     let first_decl = declaration.clone();
     let first_args = arguments.clone();
     let (mut outcome, _pre, mut calls, mut write_nav) =
-        send_command(engine, |reply| SessionCommand::CallOn {
+        send_command(engine, |reply| SessionCommand::CallOnPrivileged {
             args: CallOnRequest {
                 declaration: first_decl,
                 object_id: handle.clone(),
@@ -885,7 +885,7 @@ pub(super) async fn dom_call(
     if missing_helper {
         install_dom_helper(engine).await.map_err(Refusal::Fault)?;
         let (retry_outcome, _pre, mut retry_calls, retry_write_nav) =
-            send_command(engine, |reply| SessionCommand::CallOn {
+            send_command(engine, |reply| SessionCommand::CallOnPrivileged {
                 args: CallOnRequest {
                     declaration,
                     object_id: handle.clone(),

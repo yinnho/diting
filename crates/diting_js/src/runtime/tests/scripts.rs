@@ -1205,8 +1205,14 @@ fn round65_webmcp_brand_check_frozen_bridge_and_caps() {
     let mut rt = setup_runtime("<html><body><form id='f'></form></body></html>");
     rt.expose_ops_for_test();
     rt.set_url("https://app.example/page");
+    // M8: unprivileged eval must see `globalThis.__diting_webmcp === undefined`.
+    assert_eq!(
+        rt.evaluate("typeof globalThis.__diting_webmcp === 'undefined'")
+            .unwrap(),
+        serde_json::json!(true)
+    );
     let v = rt
-        .evaluate(
+        .evaluate_privileged(
             r#"(function() {
                 const getter = Object.getOwnPropertyDescriptor(Document.prototype, 'modelContext').get;
                 let plainSpoofThrew = false;
@@ -1225,7 +1231,7 @@ fn round65_webmcp_brand_check_frozen_bridge_and_caps() {
                 const realMc = document.modelContext;
                 const desc = Object.getOwnPropertyDescriptor(globalThis, '__diting_webmcp');
                 const bridgeFrozen = Object.isFrozen(globalThis.__diting_webmcp);
-                const bridgeLocked = !!desc && desc.writable === false && desc.configurable === false;
+                const bridgeLocked = !!desc && typeof desc.get === 'function' && desc.set === undefined && desc.configurable === false;
                 // Non-existent NodeId rejected by op_set_tool_active without panicking.
                 _OPS.op_set_tool_active(-1, false, true);
                 _OPS.op_set_tool_active(9999999, false, true);

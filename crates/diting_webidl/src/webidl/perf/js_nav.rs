@@ -7,8 +7,8 @@
 
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_obj, idx_i32, idx_obj, idx_str_lossy, idx_u32, priv_get, priv_get_fn,
-    priv_set, priv_set_bool, prop_bool, prop_fn, prop_obj, prop_str, prop_u32, webidl_cb,
+    as_arr, as_fn, as_obj, idx_i32, idx_obj, idx_str_lossy, idx_u32, priv_get_fn, priv_set,
+    prop_bool, prop_fn, prop_obj, prop_str, prop_u32, webidl_cb,
 };
 use v8::{Local, PropertyAttribute};
 
@@ -208,21 +208,20 @@ fn eval_in_iframe(
     }
     let cwin = prop_obj(scope, iframe_el, "_iframeWin")
         .or_else(|| prop_obj(scope, iframe_el, "contentWindow"));
+    // Stamp inherited CSP onto the iframe window & document BEFORE executing
+    // `javascript:` code or writing its return HTML so nested `eval`/`Function`,
+    // WebAssembly, Trusted Types, and injected `<script>`s are all enforced.
+    if let Some(cdoc) = prop_obj(scope, iframe_el, "contentDocument") {
+        stamp_inherited_csp(scope, global, cdoc);
+    }
+    if let Some(cw) = cwin {
+        stamp_inherited_csp(scope, global, cw);
+    }
     let str_res = if let Some(cw) = cwin {
         v8::tc_scope!(let tc, scope);
-        let src_s = v8_str(tc, code);
-        let prev_js_eval = priv_get(tc, global, b"diting#g:inJsUrlEval")
-            .unwrap_or_else(|| v8::Boolean::new(tc, false).into());
-        priv_set_bool(tc, global, b"diting#g:inJsUrlEval", true);
-        let res = diting_runtime::vm::with_internal_codegen_allowed(tc, |s| {
-            crate::webidl::iframe::iframe_proxy::eval_code_in_iframe_window(
-                s,
-                global,
-                cw,
-                src_s.into(),
-            )
-        });
-        priv_set(tc, global, b"diting#g:inJsUrlEval", prev_js_eval);
+        let res = crate::webidl::iframe::iframe_proxy::exec_script_in_iframe_window(
+            tc, global, cw, code, None,
+        );
         if tc.has_caught() {
             tc.reset();
             None
@@ -235,6 +234,7 @@ fn eval_in_iframe(
     };
     if let Some(html) = str_res {
         if let Some(cdoc) = prop_obj(scope, iframe_el, "contentDocument") {
+            stamp_inherited_csp(scope, global, cdoc);
             v8::tc_scope!(let tc, scope);
             crate::webidl::security::trusted_types::with_skip_attr_tt_check(|| {
                 let _ = call_method(tc, cdoc, "open", &[]);

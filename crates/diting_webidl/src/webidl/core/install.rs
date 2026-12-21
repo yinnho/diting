@@ -256,8 +256,20 @@ pub fn install_segment(
                 t.inherit(pt);
             }
         }
+        let field_count = usize::from(it.internal_fields.max(1));
+        debug_assert_ne!(
+            field_count,
+            crate::dom_wrapper::DOM_PACKED_FIELD_COUNT,
+            "non-DOM WebIDL interface '{}' must not collide with DOM_PACKED_FIELD_COUNT (3)",
+            it.name
+        );
+        let safe_field_count = if field_count == crate::dom_wrapper::DOM_PACKED_FIELD_COUNT {
+            field_count + 1
+        } else {
+            field_count
+        };
         t.instance_template(scope)
-            .set_internal_field_count(usize::from(it.internal_fields.max(1)));
+            .set_internal_field_count(safe_field_count);
         t.read_only_prototype();
 
         let proto = t.prototype_template(scope);

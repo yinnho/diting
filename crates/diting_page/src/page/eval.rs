@@ -329,10 +329,51 @@ impl Page {
         await_budget_ms: u64,
         frame_nid: Option<u32>,
     ) -> diting_js::runtime::EvalOutcome {
+        self.evaluate_remote_outcome_with_priv(
+            expression,
+            return_by_value,
+            await_promise,
+            await_budget_ms,
+            frame_nid,
+            false,
+        )
+        .await
+    }
+
+    /// Host-privileged variant of [`Self::evaluate_remote_outcome`] for trusted
+    /// internal CDP/MCP bridge scripts only.
+    pub async fn evaluate_remote_outcome_privileged(
+        &mut self,
+        expression: &str,
+        return_by_value: bool,
+        await_promise: bool,
+        await_budget_ms: u64,
+        frame_nid: Option<u32>,
+    ) -> diting_js::runtime::EvalOutcome {
+        self.evaluate_remote_outcome_with_priv(
+            expression,
+            return_by_value,
+            await_promise,
+            await_budget_ms,
+            frame_nid,
+            true,
+        )
+        .await
+    }
+
+    async fn evaluate_remote_outcome_with_priv(
+        &mut self,
+        expression: &str,
+        return_by_value: bool,
+        await_promise: bool,
+        await_budget_ms: u64,
+        frame_nid: Option<u32>,
+        privileged: bool,
+    ) -> diting_js::runtime::EvalOutcome {
         self.materialize_deferred_realm();
         if let Some(js) = &mut self.js {
-            match js
-                .evaluate_remote_outcome(
+            let res = if privileged {
+                js.evaluate_remote_outcome_privileged(
                     expression,
                     return_by_value,
                     await_promise,
@@ -341,7 +382,18 @@ impl Page {
                     EvalInput::Forgiving,
                 )
                 .await
-            {
+            } else {
+                js.evaluate_remote_outcome(
+                    expression,
+                    return_by_value,
+                    await_promise,
+                    await_budget_ms,
+                    frame_nid,
+                    EvalInput::Forgiving,
+                )
+                .await
+            };
+            match res {
                 Ok(outcome) => outcome,
                 Err(e) => {
                     let preview: String = expression.chars().take(120).collect();

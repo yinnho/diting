@@ -11,7 +11,7 @@ use crate::runtime::JsRuntime;
 fn eval_json(rt: &mut JsRuntime, body: &str) -> serde_json::Value {
     let wrapped =
         format!("(() => {{ const out = {{}};\n{body}\nreturn JSON.stringify(out);\n}})()");
-    let v = rt.evaluate(&wrapped).expect("eval_json failed");
+    let v = rt.evaluate_privileged(&wrapped).expect("eval_json failed");
     let s = v
         .as_str()
         .unwrap_or_else(|| panic!("eval_json expected string, got {v:?}"));

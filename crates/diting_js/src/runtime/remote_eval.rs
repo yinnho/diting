@@ -156,14 +156,14 @@ pub(super) fn get_or_create_objects_table<'s>(
     scope: &mut v8::PinScope<'s, '_>,
 ) -> Option<Local<'s, v8::Object>> {
     let global = scope.get_current_context().global(scope);
-    if let Some(obj) = get_obj_prop(scope, global, "__diting_objects")
+    if let Some(obj) = diting_webidl::global_priv_get(scope, global, b"diting#g:objects")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
         return Some(obj);
     }
     let null_v: Local<v8::Value> = v8::null(scope).into();
     let table = v8::Object::with_prototype_and_properties(scope, null_v, &[], &[]);
-    set_obj_prop(scope, global, "__diting_objects", table.into());
+    diting_webidl::global_priv_set(scope, global, b"diting#g:objects", table.into());
     Some(table)
 }
 
@@ -221,11 +221,14 @@ impl JsRuntime {
             await_budget_ms,
             frame_nid,
             input,
+            false,
         )
         .await
     }
 
-    async fn evaluate_remote_outcome_inner(
+    /// Host-privileged variant of [`evaluate_remote_outcome`] for trusted
+    /// internal CDP/MCP bridge scripts only (never user-supplied expressions).
+    pub async fn evaluate_remote_outcome_privileged(
         &mut self,
         expression: &str,
         return_by_value: bool,
@@ -234,6 +237,29 @@ impl JsRuntime {
         frame_nid: Option<u32>,
         input: EvalInput,
     ) -> Result<EvalOutcome, String> {
+        self.evaluate_remote_outcome_inner(
+            expression,
+            return_by_value,
+            await_promise,
+            await_budget_ms,
+            frame_nid,
+            input,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn evaluate_remote_outcome_inner(
+        &mut self,
+        expression: &str,
+        return_by_value: bool,
+        await_promise: bool,
+        await_budget_ms: u64,
+        frame_nid: Option<u32>,
+        input: EvalInput,
+        privileged: bool,
+    ) -> Result<EvalOutcome, String> {
         self.object_counter += 1;
         let oid = self.make_oid(self.object_counter);
 
@@ -241,7 +267,7 @@ impl JsRuntime {
         let eval_wd = self.arm_watchdog(Self::eval_watchdog_duration(await_budget_ms));
         let exec_res: Result<NativeExecOutcome, String> =
             self.runtime.with_active_scope(|scope| {
-                diting_runtime::vm::with_cdp_bridge_privileged(|| match frame_nid {
+                let run = || match frame_nid {
                     None => Ok(eval_script_native(scope, expression, input)),
                     Some(nid) => {
                         let Some(nid_i) = i32::try_from(nid).ok() else {
@@ -258,7 +284,12 @@ impl JsRuntime {
                             )
                         })
                     }
-                })
+                };
+                if privileged {
+                    diting_runtime::vm::with_cdp_bridge_privileged(run)
+                } else {
+                    diting_runtime::vm::without_cdp_bridge_privileged(run)
+                }
             });
         let eval_fired = self.disarm_watchdog(eval_wd);
         let exec = exec_res?;
@@ -515,10 +546,35 @@ impl JsRuntime {
             return_by_value,
             await_promise,
             frame_nid,
+            false,
         )
         .await
     }
 
+    /// Host-privileged variant of [`call_function_on_remote_outcome`] for
+    /// trusted internal CDP bridge scripts only (never user-supplied functions).
+    pub async fn call_function_on_remote_outcome_privileged(
+        &mut self,
+        function_declaration: &str,
+        object_id: Option<&str>,
+        arguments: &[serde_json::Value],
+        return_by_value: bool,
+        await_promise: bool,
+        frame_nid: Option<u32>,
+    ) -> Result<EvalOutcome, String> {
+        self.call_function_on_remote_outcome_inner(
+            function_declaration,
+            object_id,
+            arguments,
+            return_by_value,
+            await_promise,
+            frame_nid,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn call_function_on_remote_outcome_inner(
         &mut self,
         function_declaration: &str,
@@ -527,6 +583,7 @@ impl JsRuntime {
         return_by_value: bool,
         await_promise: bool,
         frame_nid: Option<u32>,
+        privileged: bool,
     ) -> Result<EvalOutcome, String> {
         let resolved_this = self.resolve_this(object_id);
         let arg_globals = self.build_args_native(arguments)?;
@@ -560,7 +617,7 @@ impl JsRuntime {
                     }
                     ResolvedThis::Global => None,
                 };
-                diting_runtime::vm::with_cdp_bridge_privileged(|| match frame_nid {
+                let run = || match frame_nid {
                     None => {
                         let this_val = explicit_this.unwrap_or_else(|| global.into());
                         let local_args: Vec<Local<v8::Value>> =
@@ -598,7 +655,12 @@ impl JsRuntime {
                             )
                         })
                     }
-                })
+                };
+                if privileged {
+                    diting_runtime::vm::with_cdp_bridge_privileged(run)
+                } else {
+                    diting_runtime::vm::without_cdp_bridge_privileged(run)
+                }
             });
         let call_fired = self.disarm_watchdog(call_wd);
         let exec = exec_res?;

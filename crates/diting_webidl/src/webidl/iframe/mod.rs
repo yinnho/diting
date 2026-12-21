@@ -11,3 +11,4 @@ pub(crate) mod iframe_runner;
 pub(crate) mod iframe_scripts;
 pub(crate) mod iframe_win;
 pub(crate) mod iframe_win_native;
+pub(crate) mod iframe_xo_isolation;

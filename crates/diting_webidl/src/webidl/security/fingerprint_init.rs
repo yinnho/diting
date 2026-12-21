@@ -907,13 +907,9 @@ fn ensure_hidden_runtime_obj_store(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) {
-    let null_obj: Local<v8::Value> = prop_obj(scope, global, "Object")
-        .and_then(|oc| {
-            let nv: Local<v8::Value> = v8::null(scope).into();
-            call_method(scope, oc, "create", &[nv])
-        })
-        .unwrap_or_else(|| v8::Object::new(scope).into());
-    set_or_install_hidden(scope, global, "__diting_objects", null_obj);
+    let nv: Local<v8::Value> = v8::null(scope).into();
+    let null_obj = v8::Object::with_prototype_and_properties(scope, nv, &[], &[]);
+    crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:objects", null_obj.into());
     let null_v: Local<v8::Value> = v8::null(scope).into();
     set_or_install_hidden(scope, global, "__virtualUrl", null_v);
 }

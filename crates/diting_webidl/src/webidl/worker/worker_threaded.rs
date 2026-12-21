@@ -354,13 +354,15 @@ pub(crate) fn try_construct_threaded_worker(
         0
     };
 
+    let low_url = resolved_url.trim_start().to_ascii_lowercase();
+    let is_local_scheme = low_url.starts_with("blob:") || low_url.starts_with("data:");
     let (
         creator_csp,
         creator_csp_ro,
         creator_reporting_endpoints,
         creator_report_to,
         creator_referrer,
-    ) = if worker_type == "module" {
+    ) = if worker_type == "module" || is_local_scheme {
         snapshot_creator_csp_for_module_worker(scope, global)
     } else {
         (

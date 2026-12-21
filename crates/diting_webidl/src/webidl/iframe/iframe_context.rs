@@ -34,6 +34,17 @@ use crate::webidl::fetch::blob_form::v8_str;
 const PRIV_IFRAME_CTX_ID: &[u8] = b"diting#iframeCtxId";
 const PRIV_IFRAME_CHILD_WIN: &[u8] = b"diting#iframeChildWin";
 const PRIV_IFRAME_CHILD_TOP_GLOBAL: &[u8] = b"diting#iframeChildTopGlobal";
+const PRIV_IFRAME_IS_XO_OR_SB: &[u8] = b"diting#iframeIsXoOrSb";
+
+/// True when `_IframeWindow` `win` belongs to a cross-origin or opaque-sandboxed
+/// iframe that must remain isolated from the parent realm.
+pub(crate) fn is_win_xo_or_sb(
+    scope: &mut v8::PinScope<'_, '_>,
+    win: Local<'_, v8::Object>,
+) -> bool {
+    let win = unwrap_iframe_win(scope, Local::new(scope, win));
+    priv_get(scope, win, PRIV_IFRAME_IS_XO_OR_SB).is_some_and(|v| v.boolean_value(scope))
+}
 
 /// Window and EventTarget methods installed as thin child-context-bound
 /// forwarders on `child_proto` (between `inner_global` and `win`) so bare
@@ -271,11 +282,57 @@ pub(crate) fn ensure_child_context_for_win<'s>(
             false,
         );
 
-        // Build `child_proto` between `inner_global` and `win` so bare global
-        // calls to Window / EventTarget methods inherit `child_ctx` as their
-        // creation context and coerce `this = undefined` to `child_proxy`.
+        let is_xo_or_sb = super::iframe_nav::frame_el_of_win(cscope, win)
+            .is_some_and(|fe| !super::iframe_nav::is_same_origin_with_host(cscope, top_global, fe));
+        let xo_flag = v8::Boolean::new(cscope, is_xo_or_sb);
+        priv_set(cscope, win, PRIV_IFRAME_IS_XO_OR_SB, xo_flag.into());
+        priv_set(cscope, child_proxy, PRIV_IFRAME_IS_XO_OR_SB, xo_flag.into());
+
+        // Build `child_proto` between `inner_global` and the backing window so
+        // bare global calls to Window / EventTarget methods inherit `child_ctx`
+        // as their creation context and coerce `this = undefined` to `child_proxy`.
+        //
+        // For cross-origin or opaque-sandboxed iframes (`is_xo_or_sb`), NEVER
+        // attach parent-realm `win` directly onto `child_proto`'s prototype
+        // chain (which would let `Object.getPrototypeOf(Object.getPrototypeOf(window))`
+        // reach `_IframeWindow.prototype -> Window.prototype -> EventTarget.prototype
+        // -> parent Object.prototype` and escape to parent `Function`). Instead,
+        // terminate the prototype chain in a child-realm proxy bridge backed by
+        // child `Object.prototype`.
         let child_proto = v8::Object::new(cscope);
-        let _ = child_proto.set_prototype(cscope, win.into());
+        let child_et_proto = if is_xo_or_sb {
+            let et = v8::Object::new(cscope);
+            for &mname in &[
+                "addEventListener",
+                "removeEventListener",
+                "dispatchEvent",
+                "when",
+            ] {
+                if let Some(orig_fn) = prop_fn(cscope, win, mname) {
+                    let len = prop_i32(cscope, orig_fn.into(), "length").unwrap_or(0);
+                    let name_v = v8_str(cscope, mname);
+                    let tmpl = v8::FunctionTemplate::builder_raw(cb_child_method_forward)
+                        .data(orig_fn.into())
+                        .length(len)
+                        .constructor_behavior(v8::ConstructorBehavior::Throw)
+                        .build(cscope);
+                    tmpl.remove_prototype();
+                    if let Some(f) = tmpl.get_function(cscope) {
+                        f.set_name(name_v);
+                        let _ = et.define_own_property(
+                            cscope,
+                            name_v.into(),
+                            f.into(),
+                            PropertyAttribute::NONE,
+                        );
+                    }
+                }
+            }
+            Some(et)
+        } else {
+            let _ = child_proto.set_prototype(cscope, win.into());
+            None
+        };
         for &mname in CHILD_BOUND_METHODS {
             let Some(orig_fn) = prop_fn(cscope, win, mname) else {
                 continue;
@@ -298,13 +355,28 @@ pub(crate) fn ensure_child_context_for_win<'s>(
                 );
             }
         }
+        if let Some(et_proto) = child_et_proto {
+            let tag_sym = v8::Symbol::get_to_string_tag(cscope);
+            let win_tag = v8_str(cscope, "Window");
+            let _ = child_proto.define_own_property(
+                cscope,
+                tag_sym.into(),
+                win_tag.into(),
+                PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
+            );
+            if let Some(bridge) =
+                super::iframe_xo_isolation::build_xo_child_proto_bridge(cscope, win, et_proto)
+            {
+                let _ = child_proto.set_prototype(cscope, bridge.into());
+            } else {
+                let _ = child_proto.set_prototype(cscope, et_proto.into());
+            }
+        }
 
         // Link the child context's global object prototype directly to
-        // `child_proto -> win` so all DOM/WebIDL properties on `win` and
-        // `_IframeWindow.prototype -> Window.prototype -> EventTarget.prototype`
-        // are inherited seamlessly while fresh V8 intrinsics (`Object`,
-        // `Array`, `Function`, `Promise`, `Error`, `eval`, ...) and author
-        // globals remain own properties of the child context.
+        // `child_proto` so fresh V8 intrinsics (`Object`, `Array`, `Function`,
+        // `Promise`, `Error`, `eval`, ...) and author globals remain own
+        // properties of the child context.
         let _ = child_proxy.set_prototype(cscope, child_proto.into());
         priv_set(cscope, child_proxy, PRIV_IFRAME_CHILD_WIN, win.into());
         priv_set(
@@ -342,13 +414,16 @@ pub(crate) fn ensure_child_context_for_win<'s>(
         super::iframe_win::install_window_location_accessor(cscope, top_global, child_proxy, win);
 
         // For cross-origin or opaque-sandboxed iframes, install fresh child-realm
-        // `navigator`, `screen`, `console`, `crypto`, and `performance` objects
-        // directly on `child_proxy` so `navigator.constructor.constructor(...)`
+        // `navigator`, `screen`, `console`, `crypto`, `performance`, `location`,
+        // and `history` wrappers directly on `child_proxy` so `*.constructor.constructor`
         // stays strictly inside `child_ctx` and cannot reach parent `Function`.
-        let is_xo_or_sb = super::iframe_nav::frame_el_of_win(cscope, win)
-            .is_some_and(|fe| !super::iframe_nav::is_same_origin_with_host(cscope, top_global, fe));
         if is_xo_or_sb {
-            install_isolated_child_globals(cscope, top_global, child_proxy);
+            super::iframe_xo_isolation::install_isolated_child_globals(
+                cscope,
+                top_global,
+                child_proxy,
+                win,
+            );
         }
     }
 
@@ -359,166 +434,6 @@ pub(crate) fn ensure_child_context_for_win<'s>(
     let id_v: Local<v8::Value> = v8::Integer::new_from_unsigned(scope, ctx_id).into();
     priv_set(scope, win, PRIV_IFRAME_CTX_ID, id_v);
     existing_child_context_for_win(scope, win)
-}
-
-/// Install fresh child-realm `navigator`, `screen`, `console`, `crypto`, and
-/// `performance` objects on a cross-origin/sandboxed iframe's `child_proxy`.
-/// Every object and function created here belongs to `cscope`, severing any
-/// `*.constructor.constructor` prototype-chain path back to the parent realm.
-fn install_isolated_child_globals(
-    cscope: &mut v8::PinScope<'_, '_>,
-    top_global: Local<'_, v8::Object>,
-    child_proxy: Local<'_, v8::Object>,
-) {
-    let copy_prim = |sc: &mut v8::PinScope<'_, '_>,
-                     src: Local<'_, v8::Object>,
-                     dst: Local<'_, v8::Object>,
-                     key: &str| {
-        if let Some(v) = crate::webidl::fetch::blob_form::get_prop(sc, src, key) {
-            if v.is_string() || v.is_number() || v.is_boolean() || v.is_null() {
-                let k = v8_str(sc, key);
-                let _ = dst.set(sc, k.into(), v);
-            }
-        }
-    };
-
-    // Child-realm `navigator`
-    let nav = v8::Object::new(cscope);
-    if let Some(top_nav) = prop_obj(cscope, top_global, "navigator") {
-        for k in [
-            "userAgent",
-            "appName",
-            "appVersion",
-            "appCodeName",
-            "platform",
-            "vendor",
-            "product",
-            "language",
-            "cookieEnabled",
-            "onLine",
-            "hardwareConcurrency",
-            "maxTouchPoints",
-            "webdriver",
-        ] {
-            copy_prim(cscope, top_nav, nav, k);
-        }
-        let langs = v8::Array::new(cscope, 0);
-        if let Some(src_langs) = prop_obj(cscope, top_nav, "languages") {
-            let n = prop_u32(cscope, src_langs, "length").unwrap_or(0).min(16);
-            for i in 0..n {
-                if let Some(v) = src_langs.get_index(cscope, i).filter(|v| v.is_string()) {
-                    let _ = langs.set_index(cscope, i, v);
-                }
-            }
-        }
-        let lk = v8_str(cscope, "languages");
-        let _ = nav.set(cscope, lk.into(), langs.into());
-    }
-    let nk = v8_str(cscope, "navigator");
-    let _ = child_proxy.define_own_property(cscope, nk.into(), nav.into(), PropertyAttribute::NONE);
-
-    // Child-realm `screen`
-    let scr = v8::Object::new(cscope);
-    if let Some(top_scr) = prop_obj(cscope, top_global, "screen") {
-        for k in [
-            "width",
-            "height",
-            "availWidth",
-            "availHeight",
-            "availLeft",
-            "availTop",
-            "colorDepth",
-            "pixelDepth",
-        ] {
-            copy_prim(cscope, top_scr, scr, k);
-        }
-    }
-    let sk = v8_str(cscope, "screen");
-    let _ = child_proxy.define_own_property(cscope, sk.into(), scr.into(), PropertyAttribute::NONE);
-
-    // Child-realm `console`
-    let con = v8::Object::new(cscope);
-    let noop_cb = |scope: &mut v8::PinScope<'_, '_>,
-                   args: v8::FunctionCallbackArguments<'_>,
-                   rv: v8::ReturnValue<'_, v8::Value>| {
-        diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |_, _, mut rv| {
-            rv.set_undefined();
-        });
-    };
-    for m in [
-        "log", "warn", "error", "debug", "info", "trace", "dir", "clear",
-    ] {
-        if let Some(f) = v8::Function::new(cscope, noop_cb) {
-            let mk = v8_str(cscope, m);
-            let _ = con.set(cscope, mk.into(), f.into());
-        }
-    }
-    let ck = v8_str(cscope, "console");
-    let _ = child_proxy.define_own_property(cscope, ck.into(), con.into(), PropertyAttribute::NONE);
-
-    // Child-realm `performance`
-    let perf = v8::Object::new(cscope);
-    let now_cb = |scope: &mut v8::PinScope<'_, '_>,
-                  args: v8::FunctionCallbackArguments<'_>,
-                  rv: v8::ReturnValue<'_, v8::Value>| {
-        diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |sc, _, mut rv| {
-            let ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs_f64() * 1000.0)
-                .unwrap_or(0.0);
-            rv.set(v8::Number::new(sc, ms % 1_000_000.0).into());
-        });
-    };
-    if let Some(f) = v8::Function::new(cscope, now_cb) {
-        let k = v8_str(cscope, "now");
-        let _ = perf.set(cscope, k.into(), f.into());
-    }
-    let pk = v8_str(cscope, "performance");
-    let _ =
-        child_proxy.define_own_property(cscope, pk.into(), perf.into(), PropertyAttribute::NONE);
-
-    // Child-realm `crypto`
-    let cry = v8::Object::new(cscope);
-    let grv_cb = |scope: &mut v8::PinScope<'_, '_>,
-                  args: v8::FunctionCallbackArguments<'_>,
-                  rv: v8::ReturnValue<'_, v8::Value>| {
-        diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |sc, args, mut rv| {
-            let v = args.get(0);
-            if let Ok(ta) = Local::<v8::ArrayBufferView>::try_from(v) {
-                let len = ta.byte_length().min(65536);
-                let mut buf = vec![0u8; len];
-                let mut seed = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(0x9e37_79b9_7f4a_7c15);
-                for b in &mut buf {
-                    seed ^= seed << 13;
-                    seed ^= seed >> 7;
-                    seed ^= seed << 17;
-                    *b = (seed & 0xff) as u8;
-                }
-                let off = ta.byte_offset();
-                if let Some(ab) = ta.buffer(sc) {
-                    let store = ab.get_backing_store();
-                    for (i, byte) in buf.iter().enumerate() {
-                        if let Some(cell) = store.get(off + i) {
-                            cell.set(*byte);
-                        }
-                    }
-                }
-                rv.set(v);
-            } else {
-                rv.set_undefined();
-            }
-        });
-    };
-    if let Some(f) = v8::Function::new(cscope, grv_cb) {
-        let k = v8_str(cscope, "getRandomValues");
-        let _ = cry.set(cscope, k.into(), f.into());
-    }
-    let crk = v8_str(cscope, "crypto");
-    let _ =
-        child_proxy.define_own_property(cscope, crk.into(), cry.into(), PropertyAttribute::NONE);
 }
 
 /// Get or lazily create the child `v8::Context` global proxy (`JSGlobalProxy`)
@@ -554,29 +469,39 @@ pub(crate) fn exec_script_in_child<'s>(
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or_default();
-    let child_ctx = ensure_child_context_for_win(scope, parent_global, win)?;
-    let cscope = &mut v8::ContextScope::new(scope, child_ctx);
-    let src = v8::String::new(cscope, code_str)?;
-    let script = if !origin_str.is_empty() {
-        let name = v8_str(cscope, &origin_str);
-        let origin = v8::ScriptOrigin::new(
-            cscope,
-            name.into(),
-            0,
-            0,
-            false,
-            -1,
-            None,
-            false,
-            false,
-            false,
-            None,
-        );
-        v8::Script::compile(cscope, src, Some(&origin))?
-    } else {
-        v8::Script::compile(cscope, src, None)?
+    let win = unwrap_iframe_win(scope, Local::new(scope, win));
+    let top_global = top_global_for_child_global(scope, parent_global)
+        .unwrap_or_else(|| Local::new(scope, parent_global));
+    let child_ctx = ensure_child_context_for_win(scope, top_global, win)?;
+    let is_xo = is_win_xo_or_sb(scope, win);
+    let saved_inc = super::iframe_nav::swap_incumbent_window(scope, top_global, win.into());
+    let res = {
+        let _xo_guard = crate::realm_state::enter_xo_child_guard(scope, is_xo);
+        let cscope = &mut v8::ContextScope::new(scope, child_ctx);
+        let src = v8::String::new(cscope, code_str)?;
+        let script = if !origin_str.is_empty() {
+            let name = v8_str(cscope, &origin_str);
+            let origin = v8::ScriptOrigin::new(
+                cscope,
+                name.into(),
+                0,
+                0,
+                false,
+                -1,
+                None,
+                false,
+                false,
+                false,
+                None,
+            );
+            v8::Script::compile(cscope, src, Some(&origin))?
+        } else {
+            v8::Script::compile(cscope, src, None)?
+        };
+        script.run(cscope)
     };
-    script.run(cscope)
+    super::iframe_nav::restore_incumbent_window(scope, top_global, saved_inc);
+    res
 }
 
 /// Evaluate `code` via the iframe child `v8::Context`'s native `eval` (handles
@@ -591,8 +516,10 @@ pub(crate) fn eval_in_child<'s>(
     let top_global = top_global_for_child_global(scope, parent_global)
         .unwrap_or_else(|| Local::new(scope, parent_global));
     let child_ctx = ensure_child_context_for_win(scope, top_global, win)?;
+    let is_xo = is_win_xo_or_sb(scope, win);
     let saved_inc = super::iframe_nav::swap_incumbent_window(scope, top_global, win.into());
     let res = {
+        let _xo_guard = crate::realm_state::enter_xo_child_guard(scope, is_xo);
         let cscope = &mut v8::ContextScope::new(scope, child_ctx);
         let child_proxy = child_ctx.global(cscope);
         prop_fn(cscope, child_proxy, "eval")
@@ -614,8 +541,10 @@ pub(crate) fn construct_function_in_child<'s>(
     let top_global = top_global_for_child_global(scope, parent_global)
         .unwrap_or_else(|| Local::new(scope, parent_global));
     let child_ctx = ensure_child_context_for_win(scope, top_global, win)?;
+    let is_xo = is_win_xo_or_sb(scope, win);
     let saved_inc = super::iframe_nav::swap_incumbent_window(scope, top_global, win.into());
     let res = {
+        let _xo_guard = crate::realm_state::enter_xo_child_guard(scope, is_xo);
         let cscope = &mut v8::ContextScope::new(scope, child_ctx);
         let child_proxy = child_ctx.global(cscope);
         prop_fn(cscope, child_proxy, "Function")
@@ -738,8 +667,10 @@ pub(crate) fn with_iframe_child_context<R>(
         return None;
     }
     let child_ctx = ensure_child_context_for_win(scope, global, win)?;
+    let is_xo = is_win_xo_or_sb(scope, win);
     let saved_inc = super::iframe_nav::swap_incumbent_window(scope, global, win.into());
     let out = {
+        let _xo_guard = crate::realm_state::enter_xo_child_guard(scope, is_xo);
         let cscope = &mut v8::ContextScope::new(scope, child_ctx);
         f(cscope)
     };

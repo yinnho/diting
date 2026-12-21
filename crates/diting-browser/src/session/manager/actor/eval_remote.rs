@@ -278,6 +278,7 @@ impl SessionActor {
         await_promise: bool,
         return_by_value: bool,
         timeout_ms: Option<u64>,
+        privileged: bool,
         reply: RemoteReply,
     ) {
         // A healthy blank page whose realm was deferred materializes on
@@ -301,8 +302,20 @@ impl SessionActor {
                 let _ = reply.send(Err("page has no JS runtime".to_string()));
                 return;
             };
-            js.evaluate_remote_outcome(&script, false, false, timeout, None, EvalInput::Script)
+            if privileged {
+                js.evaluate_remote_outcome_privileged(
+                    &script,
+                    false,
+                    false,
+                    timeout,
+                    None,
+                    EvalInput::Script,
+                )
                 .await
+            } else {
+                js.evaluate_remote_outcome(&script, false, false, timeout, None, EvalInput::Script)
+                    .await
+            }
         };
         let (outcome, reply) = match raw {
             Err(err) => (Err(err), reply),
@@ -380,7 +393,12 @@ impl SessionActor {
     /// each wire id into [`HandleParts`]), the unserializableValue probe,
     /// the call itself, then the same by-value settle `on_eval_remote`
     /// does.
-    pub(super) async fn on_call_on(&mut self, args: CallOnRequest, reply: RemoteReply) {
+    pub(super) async fn on_call_on(
+        &mut self,
+        args: CallOnRequest,
+        privileged: bool,
+        reply: RemoteReply,
+    ) {
         let CallOnRequest {
             declaration,
             object_id,
@@ -431,6 +449,16 @@ impl SessionActor {
                 }
                 if let Some(dead) = dead {
                     Err(dead)
+                } else if privileged {
+                    js.call_function_on_remote_outcome_privileged(
+                        &declaration,
+                        object_id.as_deref(),
+                        &arguments,
+                        by_value,
+                        false,
+                        None,
+                    )
+                    .await
                 } else {
                     js.call_function_on_remote_outcome(
                         &declaration,

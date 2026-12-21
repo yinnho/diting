@@ -398,12 +398,28 @@ webidl_cb!(pub(crate) fn cb_import_scripts_call(scope, args) {
                 continue;
             }
         }
-        if let Some(ev) = prop_fn(scope, global, "eval") {
-            if diting_runtime::vm::with_internal_codegen_allowed(scope, |s| {
-                ev.call(s, global.into(), &[text_v])
-            })
-            .is_none()
-            {
+        if let Some(src) = text_v.to_string(scope) {
+            let compiled = diting_runtime::vm::with_internal_codegen_allowed(scope, |s| {
+                let name = v8_str(s, &final_url);
+                let origin = v8::ScriptOrigin::new(
+                    s,
+                    name.into(),
+                    0,
+                    0,
+                    false,
+                    -1,
+                    None,
+                    false,
+                    false,
+                    false,
+                    None,
+                );
+                v8::Script::compile(s, src, Some(&origin))
+            });
+            let Some(script) = compiled else {
+                return;
+            };
+            if script.run(scope).is_none() {
                 return;
             }
         }

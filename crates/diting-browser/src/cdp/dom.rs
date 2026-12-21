@@ -8,7 +8,6 @@
 
 use serde_json::{json, Value};
 
-use super::page_side::CDP_EVENT_PREFIX;
 use super::params::{integer, number, optional_boolean, optional_integer, optional_string, string};
 use super::runtime::{
     dom_call, dom_preamble, engine_failure, eval_dom_with_helper, side_value, value_of, words,
@@ -71,14 +70,11 @@ pub(super) fn handles(method: &str) -> bool {
 /// or `DOM.getFlattenedDocument` has pushed the frontend tree. Ships `DOM.*`
 /// mutation events through the engine's existing console drain (`CDP_EVENT_PREFIX`).
 fn install_dom_observer_js(frame_lit: &str) -> String {
-    let prefix_lit = serde_json::to_string(CDP_EVENT_PREFIX).unwrap_or_else(|_| "\"\"".into());
     format!(
         "if (!dom.reg.obs && typeof MutationObserver === 'function') {{\
-            var _emit = (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.mintEventEmitter === 'function')\
-                ? globalThis.__diting_cdp.mintEventEmitter()\
+            var _send = (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.mintEventJsonEmitter === 'function')\
+                ? globalThis.__diting_cdp.mintEventJsonEmitter()\
                 : function() {{}};\
-            var _pfx = {prefix_lit};\
-            var _send = function(m, p) {{ _emit(_pfx + JSON.stringify({{ method: m, params: p }})); }};\
             var _markTreePub = function(sid, n) {{\
                 if (!n) return;\
                 dom.markPub(sid, n, !!(n.childNodes && n.childNodes.length));\
@@ -171,15 +167,16 @@ fn install_dom_observer_js(frame_lit: &str) -> String {
             if (!globalThis.__diting_doc_open_hooked && typeof Document !== 'undefined' && typeof Document.prototype.open === 'function') {{\
                 globalThis.__diting_doc_open_hooked = true;\
                 var _origOpen = Document.prototype.open;\
+                var _openDomRef = dom;\
                 Document.prototype.open = function() {{\
                     var r = _origOpen.apply(this, arguments);\
                     if (this === document) {{\
-                        var cur = globalThis.__diting_cdp_dom;\
+                        var cur = _openDomRef;\
                         if (cur && cur.reg) {{\
                             globalThis.__diting_cdp_front_next = Math.max(globalThis.__diting_cdp_front_next || 1, cur.reg.frontNext || 1);\
                             globalThis.__diting_cdp_backend_next = Math.max(globalThis.__diting_cdp_backend_next || 1, cur.reg.backendNext || 1);\
+                            cur.reg.doc = null;\
                         }}\
-                        globalThis.__diting_cdp_dom = null;\
                         _send('DOM.documentUpdated', {{}});\
                     }}\
                     return r;\
@@ -942,4 +939,37 @@ async fn handle_dom_mutation(
         _ => return Err(Failure::NotFound(method.to_string())),
     };
     Ok((result, side))
+}
+
+/// Invalidate cached frontend/backend DOM node tables after `document.open()`
+/// replaces the document in-place while keeping counters monotonic.
+pub(super) async fn reset_dom_registry_on_write_nav(engine: &str) {
+    let script = "(function(){\
+        var d = globalThis.__diting_cdp && globalThis.__diting_cdp.dom;\
+        if (d && d.reg) {\
+            globalThis.__diting_cdp_front_next = Math.max(globalThis.__diting_cdp_front_next || 1, d.reg.frontNext || 1);\
+            var nextB = Math.max(globalThis.__diting_cdp_backend_next || 1, d.reg.backendNext || 1);\
+            globalThis.__diting_cdp_backend_next = nextB;\
+            d.reg.docBase = nextB;\
+            d.reg.backendNext = nextB;\
+            d.reg.synthNext = nextB + 1;\
+            d.reg.synthIds = new WeakMap();\
+            d.reg.synthNodes = Object.create(null);\
+            d.reg.frontIds = new WeakMap();\
+            d.reg.frontNodes = Object.create(null);\
+            d.reg.sessNodes = Object.create(null);\
+            d.reg.sessExpanded = Object.create(null);\
+        }\
+    })()"
+        .to_string();
+    let _ = crate::session::send_command(engine, |reply| {
+        crate::session::SessionCommand::EvalRemotePrivileged {
+            script,
+            await_promise: false,
+            return_by_value: true,
+            timeout_ms: None,
+            reply,
+        }
+    })
+    .await;
 }
