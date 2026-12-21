@@ -69,10 +69,7 @@ impl SessionActor {
                 resp.post_load_same_doc = Some((after, kind));
             }
             resp.has_inflight_iframes = self.page.inner.has_pending_iframe_loads();
-            resp.pending_parser_media = std::mem::take(&mut self.page.inner.pending_parser_media)
-                .into_iter()
-                .map(|(u, rt)| (u, rt.as_str().to_string()))
-                .collect();
+            resp.has_pending_parser_media = self.page.inner.spawn_pending_parser_media();
             resp.parser_parked = self.page.inner.has_parked_navigation();
         }
         let rows = self.page.inner.network_events_since(self.net_seen);
@@ -93,11 +90,7 @@ impl SessionActor {
             return;
         }
         let has_inflight_iframes = self.page.inner.has_pending_iframe_loads();
-        let pending_parser_media: Vec<(String, String)> =
-            std::mem::take(&mut self.page.inner.pending_parser_media)
-                .into_iter()
-                .map(|(u, rt)| (u, rt.as_str().to_string()))
-                .collect();
+        let has_pending_parser_media = self.page.inner.spawn_pending_parser_media();
         let title = self.page.inner.title();
         super::super::super::state::drain_console_publish(
             &mut self.page,
@@ -115,10 +108,32 @@ impl SessionActor {
                 SessionEvent::ParserTailSettled {
                     title: title.clone(),
                     has_inflight_iframes,
-                    pending_parser_media: pending_parser_media.clone(),
+                    has_pending_parser_media,
                 },
             )
         });
+    }
+
+    /// Deferred parser-discovered media/image/track subresources settled:
+    /// record and publish their network rows and, if not stopped/superseded,
+    /// notify CDP subscribers to emit `Page.loadEventFired`.
+    pub(super) async fn finish_parser_media(&mut self) {
+        let fired_load = self.page.inner.finish_deferred_parser_media();
+        super::super::super::state::drain_console_publish(
+            &mut self.page,
+            &mut self.console_ring,
+            &mut self.console_subs,
+        );
+        super::super::super::state::publish_network(
+            &mut self.page,
+            &mut self.net_seen,
+            &mut self.console_subs,
+        );
+        if fired_load {
+            self.console_subs.retain(|sub| {
+                super::super::super::state::try_publish_event(sub, SessionEvent::ParserMediaSettled)
+            });
+        }
     }
 
     /// `SessionCommand::NavigateHistoryCdp`: jump the cursor and navigate,
@@ -135,7 +150,7 @@ impl SessionActor {
                 same_document: jump == diting::diting_browser::page::HistoryJump::SameDocument,
                 post_load_same_doc: None,
                 has_inflight_iframes: false,
-                pending_parser_media: Vec::new(),
+                has_pending_parser_media: false,
                 parser_parked: false,
             }),
             Err(e) => {
@@ -173,17 +188,13 @@ impl SessionActor {
         let _ = reply.send(Ok(self.page.inner.get_response_body(&request_id)));
     }
 
-    pub(super) fn on_store_response_body(
+    pub(super) async fn on_fetch_blocking_stylesheet(
         &mut self,
-        request_id: String,
-        body: Vec<u8>,
-        content_type: Option<String>,
-        reply: oneshot::Sender<Result<(), String>>,
+        url: String,
+        reply: oneshot::Sender<Result<Option<String>, String>>,
     ) {
-        self.page
-            .inner
-            .store_response_body(request_id, &body, content_type.as_deref());
-        let _ = reply.send(Ok(()));
+        let css = self.page.inner.fetch_blocking_stylesheet(&url).await;
+        let _ = reply.send(Ok(css));
     }
 
     pub(super) fn on_request_post_data(

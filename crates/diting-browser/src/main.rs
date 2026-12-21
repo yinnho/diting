@@ -19,6 +19,7 @@ mod browser_import;
 mod captcha;
 mod cdp;
 mod config;
+mod context_registry;
 mod cookie;
 mod curl_import;
 mod webdriver;

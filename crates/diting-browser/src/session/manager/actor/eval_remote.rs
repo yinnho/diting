@@ -11,7 +11,7 @@ use diting::diting_js::runtime::{
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
 
-use super::super::super::commands::{CallOnRequest, HandleParts, RemoteReply};
+use super::super::super::commands::{CallOnRequest, HandleParts, NativeInputReply, RemoteReply};
 use super::super::super::state::drain_console;
 use super::SessionActor;
 
@@ -336,6 +336,43 @@ impl SessionActor {
             self.follow_same_document_move();
         }
         let _ = reply.send(outcome);
+    }
+
+    /// Unified single-stack native V8 input executor (`SessionCommand::DispatchInput`).
+    /// Runs direct V8 input ops with zero JS compilation, then drains console /
+    /// write_nav / network / same-document navigation identical to `on_eval_remote`.
+    pub(super) async fn on_dispatch_input(
+        &mut self,
+        op: diting::diting_js::NativeInputOp,
+        timeout_ms: Option<u64>,
+        reply: NativeInputReply,
+    ) {
+        self.page.inner.materialize_deferred_realm();
+        if !self.page.inner.has_js() {
+            let err = format!(
+                "page has no JS runtime — the last navigation did not complete{}; navigate again",
+                self.last_nav_error
+                    .as_deref()
+                    .map(|nav| format!(" ({nav})"))
+                    .unwrap_or_default()
+            );
+            let _ = reply.send(Err(err));
+            return;
+        }
+        let timeout = Duration::from_millis(timeout_ms.unwrap_or(30_000).clamp(100, 300_000));
+        let raw = self.page.inner.dispatch_native_input(&op, timeout);
+        self.page.pump_event_loop_slice(0).await;
+        let mut calls = drain_console(&mut self.page, &mut self.console_ring);
+        forward_xhr_hints(&mut calls, &mut self.console_subs);
+        let write_nav = self.page.inner.take_pending_write_nav();
+        super::publish_network(&mut self.page, &mut self.net_seen, &mut self.console_subs);
+        if !self.console_subs.is_empty()
+            && !self.page.inner.has_pending_history_jump()
+            && !self.page.inner.has_pending_navigation()
+        {
+            self.follow_same_document_move();
+        }
+        let _ = reply.send(raw.map(|val| (val, calls, write_nav)));
     }
 
     /// `SessionCommand::CallOn`: `Runtime.callFunctionOn` — Chrome's

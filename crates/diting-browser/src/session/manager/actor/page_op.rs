@@ -126,6 +126,10 @@ impl SessionActor {
                 }
                 Ok(())
             }
+            PageOp::StopLoading => {
+                self.page.inner.stop_deferred_parser_media();
+                Ok(())
+            }
             PageOp::ResetNavigationHistory => {
                 let cur = self.page.url();
                 let js_len = self.page.inner.js_history_len();
@@ -148,6 +152,19 @@ impl SessionActor {
             }
         };
         let _ = reply.send(result);
+    }
+
+    /// Native V8 WAI-ARIA accessibility tree extraction (`Accessibility.*`).
+    pub(super) fn on_accessibility(
+        &mut self,
+        req: diting::diting_js::runtime::AxRequest,
+        reply: oneshot::Sender<Result<diting::diting_js::runtime::AxResponse, String>>,
+    ) {
+        let _ = reply.send(
+            self.page
+                .inner
+                .collect_ax_tree(&req, crate::page::INTERACTION_EVAL_TIMEOUT),
+        );
     }
 
     /// `Page.getLayoutMetrics`: the raw numbers the face shapes into

@@ -520,146 +520,29 @@ fn walk_element<'s>(
     walk_children(scope, ctx, el, frame_path, shadow_path, pos);
 }
 
-fn compute_role(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>, tag: &str) -> String {
-    if let Some(explicit) = el_get_attr(scope, el, "role").filter(|s| !s.is_empty()) {
-        return explicit;
-    }
-    match tag {
-        "a" => "link",
-        "button" => "button",
-        "select" => "combobox",
-        "textarea" => "textbox",
-        "input" => {
-            let t = el_get_attr(scope, el, "type")
-                .unwrap_or_else(|| "text".to_string())
-                .to_ascii_lowercase();
-            match t.as_str() {
-                "checkbox" => "checkbox",
-                "radio" => "radio",
-                "submit" | "button" | "reset" | "image" | "file" => "button",
-                "range" => "slider",
-                "number" => "spinbutton",
-                _ => "textbox",
-            }
-        }
-        _ => "generic",
-    }
-    .to_string()
-}
-
-fn label_text_for(
+fn snapshot_name(
     scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
     doc: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
-) -> String {
-    v8::tc_scope!(let tc, scope);
-    let root = call_method(tc, el, "getRootNode", &[])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .or_else(|| get_obj(tc, el, "ownerDocument"))
-        .unwrap_or_else(|| Local::new(tc, doc));
-    if let Some(lb) = el_get_attr(tc, el, "aria-labelledby").filter(|s| !s.trim().is_empty()) {
-        let mut acc = Vec::new();
-        for part in lb.split_whitespace() {
-            let pv = s_val(tc, part);
-            if let Some(target) = call_method(tc, root, "getElementById", &[pv.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let t = get_str_opt(tc, target, "innerText")
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| get_str_opt(tc, target, "textContent"))
-                    .unwrap_or_default();
-                let trimmed = t.trim();
-                if !trimmed.is_empty() {
-                    acc.push(trimmed.to_string());
-                }
-            }
-        }
-        if !acc.is_empty() {
-            return acc.join(" ");
-        }
-    }
-    if let Some(id) = get_str_opt(tc, el, "id").filter(|s| !s.is_empty()) {
-        let esc = id.replace('\\', "\\\\").replace('"', "\\\"");
-        let qv = s_val(tc, &format!("label[for=\"{esc}\"]"));
-        if let Some(lbl) = call_method(tc, root, "querySelector", &[qv.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            let lt = get_str_opt(tc, lbl, "innerText")
-                .filter(|s| !s.is_empty())
-                .or_else(|| get_str_opt(tc, lbl, "textContent"))
-                .unwrap_or_default();
-            let trimmed = lt.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-    }
-    let lv = s_val(tc, "label");
-    if let Some(wrap) = call_method(tc, el, "closest", &[lv.into()])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        let wt = get_str_opt(tc, wrap, "innerText")
-            .filter(|s| !s.is_empty())
-            .or_else(|| get_str_opt(tc, wrap, "textContent"))
-            .unwrap_or_default();
-        let trimmed = wt.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    if tc.has_caught() {
-        tc.reset();
-    }
-    String::new()
-}
-
-fn compute_name(
-    scope: &mut v8::PinScope<'_, '_>,
-    doc: Local<'_, v8::Object>,
-    el: Local<'_, v8::Object>,
+    role: &str,
     tag: &str,
     text: &str,
 ) -> String {
     let take100 = |s: &str| -> String { s.trim().chars().take(100).collect() };
-    if let Some(al) = el_get_attr(scope, el, "aria-label").filter(|s| !s.is_empty()) {
-        return take100(&al);
+    let (acc_name, _) = super::a11y::compute_accessible_name(scope, global, doc, el, role, false);
+    if !acc_name.is_empty() {
+        return take100(&acc_name);
     }
-    let lbl = label_text_for(scope, doc, el);
-    if !lbl.is_empty() {
-        return lbl.chars().take(100).collect();
-    }
-    let ph = el_get_attr(scope, el, "placeholder").unwrap_or_default();
-    let title = el_get_attr(scope, el, "title").unwrap_or_default();
-    let alt = el_get_attr(scope, el, "alt").unwrap_or_default();
     if tag == "input" {
-        let t = el_get_attr(scope, el, "type")
-            .unwrap_or_else(|| "text".to_string())
-            .to_ascii_lowercase();
-        if matches!(t.as_str(), "submit" | "button" | "reset") {
-            let val = el_get_attr(scope, el, "value").unwrap_or_default();
-            return take100(if !val.is_empty() { &val } else { text });
+        if let Some(nm) = el_get_attr(scope, el, "name").filter(|s| !s.is_empty()) {
+            return take100(&nm);
         }
-        let nm = el_get_attr(scope, el, "name").unwrap_or_default();
-        let pick = if !ph.is_empty() {
-            ph.as_str()
-        } else if !title.is_empty() {
-            title.as_str()
-        } else {
-            nm.as_str()
-        };
-        return take100(pick);
     }
-    if tag == "img" {
-        return take100(if !alt.is_empty() { &alt } else { &title });
+    if !text.is_empty() {
+        return take100(text);
     }
-    let pick = if !text.is_empty() {
-        text
-    } else if !ph.is_empty() {
-        ph.as_str()
-    } else {
-        title.as_str()
-    };
-    take100(pick)
+    String::new()
 }
 
 impl JsRuntime {
@@ -764,8 +647,8 @@ impl JsRuntime {
                     String::new()
                 };
                 let is_password = tag_low == "input" && el_type == "password";
-                let role = compute_role(tc, el, &tag_low);
-                let name = compute_name(tc, doc, el, &tag_low, &text);
+                let role = super::a11y::compute_role(tc, el);
+                let name = snapshot_name(tc, global, doc, el, &role, &tag_low, &text);
 
                 let mut attrs = Map::new();
                 for an in [

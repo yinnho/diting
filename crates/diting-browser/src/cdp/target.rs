@@ -153,8 +153,7 @@ pub(super) async fn browser_method(
             }) {
                 return Err(Failure::Refused("Not allowed".to_string()));
             }
-            let mut ids: Vec<&String> = hub.contexts.keys().collect();
-            ids.sort();
+            let ids = hub.contexts.non_default_ids();
             Ok(Out::from_frames(vec![ok(
                 id,
                 session,
@@ -250,22 +249,20 @@ pub(super) async fn browser_method(
                 }
             }
             let mut hub = hub.lock().await;
-            if hub.contexts.len() >= MAX_BROWSER_CONTEXTS {
+            if hub.contexts.non_default_len() >= MAX_BROWSER_CONTEXTS {
                 return Err(Failure::from("Browser context limit reached"));
             }
             let context = new_id().to_uppercase();
-            hub.contexts.insert(context.clone(), client);
-            hub.context_jars.insert(
+            hub.contexts.create(
                 context.clone(),
-                std::sync::Arc::new(diting::diting_net::CookieJar::new()),
+                Some(client),
+                proxy_server,
+                format!("cdp:ctx:{context}"),
+                vec![
+                    format!("cdp:ctx:{context}::"),
+                    format!("cdp:{client}:{context}::"),
+                ],
             );
-            hub.context_caches.insert(
-                context.clone(),
-                std::sync::Arc::new(diting::diting_net::HttpCache::new()),
-            );
-            if let Some(proxy) = proxy_server {
-                hub.context_proxies.insert(context.clone(), proxy);
-            }
             Ok(Out::from_frames(vec![ok(
                 id,
                 session,
@@ -275,18 +272,15 @@ pub(super) async fn browser_method(
         "Target.disposeBrowserContext" => {
             let context = string(params, "browserContextId")?;
             let mut out = Out::default();
-            let engine = {
+            let (engine, disposed_ctx) = {
                 let mut hub = hub.lock().await;
-                if hub.contexts.remove(context).is_none() {
+                let Some(disposed) = hub.contexts.remove_non_default(context) else {
                     // Chrome 158 (`bctx-probe.cjs`): the wording differs from
                     // createTarget's — no "browser" in it.
                     return Err(Failure::from(format!(
                         "Failed to find context with id {context}"
                     )));
-                }
-                hub.context_jars.remove(context);
-                hub.context_caches.remove(context);
-                hub.context_proxies.remove(context);
+                };
                 hub.context_blobs.remove(context);
                 hub.windows.dispose_context(context);
                 // The context's pages go with it, each announced as closed.
@@ -296,10 +290,10 @@ pub(super) async fn browser_method(
                     .filter(|page| page.context == context)
                     .map(|page| page.target_id.clone())
                     .collect();
-                hub.close_pages(&doomed, client, &mut out)
+                (hub.close_pages(&doomed, client, &mut out), disposed)
             };
             close_engine(hub.clone(), engine).await;
-            diting::diting_js::ops::clear_storage_partition(&format!("cdp:ctx:{context}::"));
+            disposed_ctx.clear_storage();
             diting::diting_js::ops::clear_storage_partition(&format!("cdp:{client}:{context}::"));
             out.frames.push(ok(id, session, json!({})));
             Ok(out)
@@ -670,29 +664,17 @@ async fn create_target(
         let Some(slot_guard) = hub.reserve_page_slot(MAX_CDP_PAGES) else {
             return Err(Failure::from("Maximum number of targets reached"));
         };
-        if context != CONTEXT_ID && !hub.contexts.contains_key(context) {
+        if context != CONTEXT_ID && !hub.contexts.contains_non_default(context) {
             // Chrome 158 (`bctx2-probe.cjs`): the refusal is a plain
             // protocol error, spelt exactly so.
             return Err(Failure::from(format!(
                 "Failed to find browser context with id {context}"
             )));
         }
-        let jar = hub
-            .context_jars
-            .entry(context.to_string())
-            .or_insert_with(|| std::sync::Arc::new(diting::diting_net::CookieJar::new()))
-            .clone();
-        let cache = hub
-            .context_caches
-            .entry(context.to_string())
-            .or_insert_with(|| std::sync::Arc::new(diting::diting_net::HttpCache::new()))
-            .clone();
-        (
-            slot_guard,
-            Some(jar),
-            cache,
-            hub.context_proxies.get(context).cloned(),
-        )
+        let (jar, cache, proxy) = hub
+            .contexts
+            .ensure_resources(context, context == CONTEXT_ID);
+        (slot_guard, Some(jar), cache, proxy)
     };
     let requested_url = if url.is_empty() { "about:blank" } else { url };
     let storage_partition = if context == CONTEXT_ID {
@@ -755,7 +737,7 @@ async fn create_target(
     let mut out = Out::default();
     let hub_shared = hub.clone();
     let mut hub = hub.lock().await;
-    if context != CONTEXT_ID && !hub.contexts.contains_key(context) {
+    if context != CONTEXT_ID && !hub.contexts.contains_non_default(context) {
         let dead_engine = page.engine_session.clone();
         drop(hub);
         close_session_and_wait(&dead_engine).await;
@@ -1402,26 +1384,18 @@ fn browser_info(target: &str) -> Value {
     })
 }
 
-/// Install the default CDP preload hooks (`TEXT_INPUT_NATIVES_JS` and
-/// `popup::hook_js`) on a newly created target or popup engine session.
+/// Install the default CDP preload hook (`popup::hook_js`) on a newly created
+/// target or popup engine session.
 pub(super) async fn install_default_init_scripts(engine: &str, run_immediately: bool) {
-    for (identifier, source) in [
-        (
-            "__diting_ti_natives",
-            super::text_input::TEXT_INPUT_NATIVES_JS.to_string(),
-        ),
-        ("__diting_popup_hook", super::popup::hook_js()),
-    ] {
-        let _ = send_command(engine, |reply| SessionCommand::Page {
-            op: crate::session::PageOp::AddInitScript {
-                identifier: identifier.to_string(),
-                source,
-                run_immediately,
-            },
-            reply,
-        })
-        .await;
-    }
+    let _ = send_command(engine, |reply| SessionCommand::Page {
+        op: crate::session::PageOp::AddInitScript {
+            identifier: "__diting_popup_hook".to_string(),
+            source: super::popup::hook_js(),
+            run_immediately,
+        },
+        reply,
+    })
+    .await;
 }
 
 /// The session was there when the command arrived and is gone now: its
@@ -1496,7 +1470,7 @@ mod tests {
         );
 
         let hooks_ready = send_command(&engine, |reply| SessionCommand::Eval {
-            script: "typeof globalThis.__diting_ti_cap === 'function' && globalThis.__diting_popup_hooked === true".to_string(),
+            script: "globalThis.__diting_popup_hooked === true".to_string(),
             timeout_ms: Some(5000),
             reply,
         })

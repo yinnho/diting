@@ -16,8 +16,14 @@
     );
     var reg = {
         doc: doc,
-        ids: new WeakMap(),
-        nodes: Object.create(null),
+        // Real DomTree nodes are addressed directly as `docBase + nid * 2`
+        // (even offsets) via `_nodeId`/`_wrap` with zero JS strong-ref mirror.
+        // Only synthetic UA shadow / pseudo / cross-realm nodes occupy
+        // `synthIds` / `synthNodes` at odd offsets (`docBase + 1, +3, ...`).
+        docBase: prevBackend,
+        synthNext: prevBackend + 1,
+        synthIds: new WeakMap(),
+        synthNodes: Object.create(null),
         backendNext: prevBackend,
         frontIds: new WeakMap(),
         frontNodes: Object.create(null),
@@ -30,7 +36,22 @@
     };
     dom = globalThis.__diting_cdp_dom = {
         reg: reg,
-        byId: function(id) { return reg.nodes[id] || null; },
+        nextSynthId: function() {
+            var id = reg.synthNext;
+            reg.synthNext += 2;
+            if (id + 1 > reg.backendNext) reg.backendNext = id + 1;
+            return id;
+        },
+        byId: function(id) {
+            if (typeof id !== 'number' || id < reg.docBase) return null;
+            if (reg.synthNodes[id]) return reg.synthNodes[id];
+            var off = id - reg.docBase;
+            var wrap = globalThis.__diting_cdp && globalThis.__diting_cdp.wrapNodeById;
+            if (off >= 0 && (off % 2) === 0 && typeof wrap === 'function') {
+                return wrap(off / 2) || null;
+            }
+            return null;
+        },
         isPub: function(sid, node) {
             if (!node) return false;
             if (!sid) return !!reg.frontIds.get(node);
@@ -113,7 +134,7 @@
         // form controls: no node of the page's own stands behind them.
         markSynth: function(out) {
             Object.defineProperty(out, '__ditingSynth', { value: true });
-            reg.nodes[out.backendNodeId] = out;
+            reg.synthNodes[out.backendNodeId] = out;
             return out;
         },
         synth: function(name, attrs, kids) {
@@ -122,7 +143,7 @@
             var children = kids || [];
             var out = {
                 nodeId: 0,
-                backendNodeId: reg.backendNext++,
+                backendNodeId: dom.nextSynthId(),
                 nodeType: 1,
                 nodeName: name.toUpperCase(),
                 localName: name,
@@ -140,7 +161,7 @@
         },
         synthText: function(text) {
             return dom.markSynth({
-                nodeId: 0, backendNodeId: reg.backendNext++, nodeType: 3, nodeName: '#text',
+                nodeId: 0, backendNodeId: dom.nextSynthId(), nodeType: 3, nodeName: '#text',
                 localName: '', nodeValue: String(text), childNodeCount: 0,
             });
         },
@@ -192,7 +213,7 @@
         },
         markerPseudo: function(assignFront, sid) {
             var out = dom.markSynth({
-                nodeId: 0, backendNodeId: reg.backendNext++, nodeType: 1, nodeName: '::marker',
+                nodeId: 0, backendNodeId: dom.nextSynthId(), nodeType: 1, nodeName: '::marker',
                 localName: '::marker', nodeValue: '', childNodeCount: 0, pseudoType: 'marker',
             });
             if (assignFront) {
@@ -367,7 +388,7 @@
             }
             if (!root) return null;
             var sr = dom.markSynth({
-                nodeId: 0, backendNodeId: reg.backendNext++, nodeType: 11, nodeName: '#document-fragment',
+                nodeId: 0, backendNodeId: dom.nextSynthId(), nodeType: 11, nodeName: '#document-fragment',
                 localName: '', nodeValue: '', childNodeCount: root.length, children: root,
                 shadowRootType: 'user-agent',
             });
@@ -680,13 +701,21 @@
             walk(node, depth);
             return events;
         },
-        id: function(node, fresh) {
-            var id = reg.ids.get(node);
+        id: function(node) {
+            var wrap = globalThis.__diting_cdp && globalThis.__diting_cdp.wrapNodeById;
+            if (node && !node.__ditingSynth && typeof globalThis._nodeId === 'function' && typeof wrap === 'function') {
+                var nid = globalThis._nodeId(node);
+                if (typeof nid === 'number' && nid >= 0 && wrap(nid) === node) {
+                    var direct = reg.docBase + nid * 2;
+                    if (direct + 2 > reg.backendNext) reg.backendNext = direct + 2;
+                    return direct;
+                }
+            }
+            var id = reg.synthIds.get(node);
             if (!id) {
-                id = (fresh && fresh > 0 && !reg.nodes[fresh]) ? fresh : reg.backendNext++;
-                if (id >= reg.backendNext) reg.backendNext = id + 1;
-                reg.ids.set(node, id);
-                reg.nodes[id] = node;
+                id = dom.nextSynthId();
+                reg.synthIds.set(node, id);
+                reg.synthNodes[id] = node;
             }
             return id;
         },

@@ -316,7 +316,7 @@ webidl_cb!(fn cb_media_rate_set(scope, args) -> Option<()> {
 
 const MAX_MEDIA_PROBE_BYTES: usize = 128 * 1024 * 1024;
 
-fn find_media_source_child_src(
+pub(crate) fn find_media_source_child_src(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
 ) -> Option<String> {
@@ -590,7 +590,7 @@ webidl_cb!(fn cb_media_pause(scope, args) {
 });
 
 webidl_cb!(fn cb_media_load(scope, global, args) {
-    media_meta_load_for_el(scope, global, args.this(), None);
+    crate::webidl::media::media_load::start_media_load(scope, global, args.this(), true);
 });
 
 // ---------- Top-level `install_htmlelem` ------------------------------------

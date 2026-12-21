@@ -419,6 +419,7 @@ pub(crate) async fn run_session_actor_task(
                         };
                         let slice_start = std::time::Instant::now();
                         let parser_gate = actor.page.inner.parser_gate();
+                        let parser_media_gate = actor.page.inner.parser_media_gate();
                         let cmd = tokio::select! {
                         biased;
                         cmd = cmd_rx.recv() => match cmd {
@@ -434,6 +435,16 @@ pub(crate) async fn run_session_actor_task(
                             // The blocking head script of a parser-parked
                             // navigation arrived.
                             actor.resume_parked_navigation().await;
+                            drain_budget = drain_budget.max(200);
+                            continue;
+                        },
+                        _ = async {
+                            match parser_media_gate {
+                                Some(gate) => gate.ready().await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {
+                            actor.finish_parser_media().await;
                             drain_budget = drain_budget.max(200);
                             continue;
                         },
@@ -653,7 +664,7 @@ pub(crate) async fn run_session_actor_task(
                         SessionCommand::ReleaseObject { object_id, parts, reply } => actor.on_release_object(object_id, parts, reply).await,
                         SessionCommand::Subscribe { sink, reply } => actor.on_subscribe(sink, reply),
                         SessionCommand::ResponseBody { request_id, reply } => actor.on_response_body(request_id, reply),
-                        SessionCommand::StoreResponseBody { request_id, body, content_type, reply } => actor.on_store_response_body(request_id, body, content_type, reply),
+                        SessionCommand::FetchBlockingStylesheet { url, reply } => actor.on_fetch_blocking_stylesheet(url, reply).await,
                         SessionCommand::RequestPostData { request_id, reply } => actor.on_request_post_data(request_id, reply),
                         SessionCommand::LoadNetworkResource { url, reply } => actor.on_load_network_resource(url, reply).await,
                         SessionCommand::LoadAppManifest { url, reply } => actor.on_load_app_manifest(url, reply).await,
@@ -677,6 +688,8 @@ pub(crate) async fn run_session_actor_task(
                         }
                         SessionCommand::Emulate { op, reply } => actor.on_emulate(op, reply).await,
                         SessionCommand::Page { op, reply } => actor.on_page_op(op, reply).await,
+                        SessionCommand::Accessibility { req, reply } => actor.on_accessibility(*req, reply),
+                        SessionCommand::DispatchInput { op, timeout_ms, reply } => actor.on_dispatch_input(*op, timeout_ms, reply).await,
                         SessionCommand::PageMetrics { reply } => actor.on_page_metrics(reply).await,
                         SessionCommand::CdpCookies { op, reply } => actor.on_cdp_cookies(op, reply),
                         #[cfg(feature = "screenshot")]
@@ -905,7 +918,7 @@ impl SessionActor {
             same_document: false,
             post_load_same_doc: None,
             has_inflight_iframes: false,
-            pending_parser_media: Vec::new(),
+            has_pending_parser_media: false,
             parser_parked: false,
         }));
     }
@@ -1055,7 +1068,7 @@ impl SessionActor {
                             same_document: false,
                             post_load_same_doc: None,
                             has_inflight_iframes: false,
-                            pending_parser_media: Vec::new(),
+                            has_pending_parser_media: false,
                             parser_parked: false,
                         })
                     }

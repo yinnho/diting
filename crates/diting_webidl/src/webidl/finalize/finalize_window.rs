@@ -10,8 +10,8 @@ use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::core::v8_helpers::{priv_set_fn, rv_opt};
 use crate::webidl::core::v8_util::{
     as_arr, as_fn, as_obj, as_str, cb_cdp_iframe_handles, cb_cdp_ns_get, cb_cdp_priv_gate,
-    cb_cdp_priv_get, cb_cdp_priv_set, cb_cdp_priv_set_once, finalize_cdp_ns, idx_bool, istr,
-    priv_get, priv_get_fn, priv_get_obj, priv_set, webidl_cb,
+    cb_cdp_priv_get, cb_cdp_priv_set, cb_cdp_priv_set_once, cb_cdp_wrap_node_by_id,
+    finalize_cdp_ns, idx_bool, istr, priv_get, priv_get_fn, priv_get_obj, priv_set, webidl_cb,
 };
 use v8::{FunctionCallbackInfo, Local, Name, PropertyAttribute};
 
@@ -31,6 +31,7 @@ pub(crate) fn window_external_refs() -> Vec<RawCb> {
         cb_cdp_ns_get,
         cb_cdp_priv_gate,
         cb_cdp_iframe_handles,
+        cb_cdp_wrap_node_by_id,
         cb_cdp_priv_get,
         cb_cdp_priv_set,
         cb_cdp_priv_set_once,

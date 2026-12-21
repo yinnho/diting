@@ -153,6 +153,7 @@ webidl_cb!(fn cb_el_focus(scope, args) {
     let prev_state: (i32, bool, bool) =
         crate::dom_direct::with_dom_tree_ref(scope, |d| d.focus_state()).unwrap_or((-1, false, true));
 
+    crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:tiFocused", this.into());
     if crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:focused").is_some_and(|v| v.strict_equals(this.into())) {
         if let (Some(fv), Some(nid)) = (explicit_fv, crate::dom_wrapper::dom_node_nid(scope, this)) {
             let wk = if !fv { -2 } else { -1 };
@@ -237,6 +238,12 @@ webidl_cb!(fn cb_el_focus(scope, args) {
 webidl_cb!(fn cb_el_blur(scope, args) {
     let this = args.this();
     let global = scope.get_current_context().global(scope);
+    if crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:tiFocused")
+        .is_some_and(|v| v.strict_equals(this.into()))
+    {
+        let nv = v8::null(scope).into();
+        crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:tiFocused", nv);
+    }
     if crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:focused").is_some_and(|v| v.strict_equals(this.into())) {
         let _ = call_global(scope, global, "_fireBlurFamily", &[this.into()]);
     }

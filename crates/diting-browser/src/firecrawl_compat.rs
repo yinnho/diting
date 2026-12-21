@@ -581,16 +581,15 @@ async fn scrape_with_session(
                 }
                 match action {
                     ScrapeAction::Click { selector } => {
-                        // Click the element first so SPA click/hashchange listeners
-                        // fire (a #fragment anchor's routing is driven by the click
-                        // event, not by navigating to the href). Then, for http(s)
-                        // anchors, also goto the href so the chain continues on the
-                        // target when the site relies on native navigation. JS
-                        // navigations the click handler starts are drained next.
-                        let nav = page.evaluate_with_timeout(&format!(
-                            "(() => {{ const el = document.querySelector({sel}); if (!el) return ''; el.click(); if (el.tagName === 'A' && el.href) {{ const attr = el.getAttribute('href') || ''; if (el.href.startsWith('javascript:') || attr.startsWith('#')) return ''; return el.href; }} return ''; }})()",
-                            sel = js_str(selector),
-                        ), eval_budget(deadline));
+                        let nav = page
+                            .inner
+                            .dispatch_native_input(
+                                &diting::diting_js::NativeInputOp::ClickSelectorNav {
+                                    selector: selector.clone(),
+                                },
+                                eval_budget(deadline),
+                            )
+                            .unwrap_or(serde_json::Value::Null);
                         let mut navigated = false;
                         if let Some(url) = nav.as_str().filter(|s| is_http_or_https(s)) {
                             if crate::rate::check_domain(url).is_ok()
@@ -640,32 +639,29 @@ async fn scrape_with_session(
                     }
                     ScrapeAction::WriteText { text, selector } => {
                         if let Some(sel) = selector {
-                            page.evaluate_with_timeout(&format!(
-                                "(() => {{ const el = document.querySelector({sel}); if (!el) return false; el.focus(); const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value')?.set || Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype,'value')?.set; if (setter) setter.call(el, {text}); else el.value = {text}; el.dispatchEvent(new Event('input',{{bubbles:true}})); el.dispatchEvent(new Event('change',{{bubbles:true}})); return true; }})()",
-                                sel = js_str(sel),
-                                text = js_str(text),
-                            ), eval_budget(deadline));
+                            let _ = page.inner.dispatch_native_input(
+                                &diting::diting_js::NativeInputOp::WriteTextSelector {
+                                    selector: sel.clone(),
+                                    text: text.clone(),
+                                },
+                                eval_budget(deadline),
+                            );
                         }
                     }
                     ScrapeAction::PressKey { key } => {
                         let (code, key_code) = key_code_for(key);
-                        // Synthetic KeyboardEvents don't trigger native form
-                        // implicit submission, and JS-initiated navigation inside
-                        // evaluate is unreliable. So: dispatch the key events,
-                        // and when Enter lands in a GET form, have the script
-                        // RETURN the form's action URL (controls serialized) and
-                        // navigate with page.goto() — the browser's real nav path.
-                        // Serialization matches real form submission: skip disabled
-                        // controls, checkbox/radio only when checked, <select
-                        // multiple> appends every selected option's value.
-                        let submit = if key.eq_ignore_ascii_case("enter") { "true" } else { "false" };
-                        let nav = page.evaluate_with_timeout(&format!(
-                            "(() => {{ const el = document.activeElement; if (!el) return ''; const opts = {{ key: {key}, code: {code}, keyCode: {key_code}, which: {key_code}, bubbles: true }}; el.dispatchEvent(new KeyboardEvent('keydown', opts)); el.dispatchEvent(new KeyboardEvent('keypress', opts)); el.dispatchEvent(new KeyboardEvent('keyup', opts)); if ({submit}) {{ const form = el.form; if (form && !(form.method && form.method.toLowerCase() === 'post')) {{ try {{ const u = new URL(form.action || window.location.href, window.location.href); for (const c of form.elements) {{ if (!c.name || c.disabled) continue; const t = c.type; if (t === 'submit' || t === 'button' || t === 'image' || t === 'file' || t === 'reset') continue; if (t === 'checkbox' || t === 'radio') {{ if (c.checked) u.searchParams.append(c.name, c.value || 'on'); continue; }} if (t === 'select-multiple') {{ for (const o of c.selectedOptions) u.searchParams.append(c.name, o.value); continue; }} u.searchParams.append(c.name, c.value !== undefined ? c.value : ''); }} return u.toString(); }} catch (e) {{ return ''; }} }} }} return ''; }})()",
-                            key = js_str(key),
-                            code = js_str(&code),
-                            key_code = key_code,
-                            submit = submit,
-                        ), eval_budget(deadline));
+                        let nav = page
+                            .inner
+                            .dispatch_native_input(
+                                &diting::diting_js::NativeInputOp::PressKeyNav {
+                                    key: key.clone(),
+                                    code,
+                                    key_code,
+                                    submit_get_form: key.eq_ignore_ascii_case("enter"),
+                                },
+                                eval_budget(deadline),
+                            )
+                            .unwrap_or(serde_json::Value::Null);
                         let mut navigated = false;
                         if let Some(url) = nav.as_str().filter(|s| is_http_or_https(s)) {
                             if crate::rate::check_domain(url).is_ok()

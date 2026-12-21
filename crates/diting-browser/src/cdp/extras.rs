@@ -139,7 +139,7 @@ pub(super) async fn browser_storage_cookies(
             .filter(|p| p.context == ctx)
             .map(|p| p.engine_session.clone())
             .collect();
-        let jar = guard.context_jars.get(ctx).cloned();
+        let jar = guard.contexts.jar(ctx);
         (engines, jar)
     };
     let result = match method {
@@ -242,7 +242,7 @@ pub(super) async fn handle(
             let page = page_of(&guard, session)?;
             (
                 page.engine_session.clone(),
-                guard.context_caches.get(&page.context).cloned(),
+                guard.contexts.cache(&page.context),
             )
         };
         if let Some(cache) = ctx_cache {
@@ -748,7 +748,7 @@ pub(super) async fn handle(
                     .unwrap_or_default()
             };
             let paused_sheet = if is_main {
-                super::media_load::split_blocking_body_stylesheet(html, &base_url)
+                diting::diting_browser::split_blocking_body_stylesheet(html, &base_url)
             } else {
                 None
             };
@@ -942,7 +942,7 @@ pub(super) async fn handle(
                 super::dom_debugger::sync_target(&hub, &target_id).await;
             }
             if let Some((_, sheet_url, tail_html)) = paused_sheet {
-                super::media_load::spawn_body_stylesheet_resume(
+                spawn_body_stylesheet_resume(
                     hub.clone(),
                     target_id.clone(),
                     engine.clone(),
@@ -1113,4 +1113,99 @@ pub(super) async fn handle(
     }
     out.frames.push(ok(id, Some(session), result));
     Ok(out)
+}
+
+fn spawn_body_stylesheet_resume(
+    hub: SharedHub,
+    target_id: String,
+    engine: String,
+    fid: String,
+    loader: String,
+    stylesheet_url: String,
+    tail_html: String,
+) {
+    tokio::spawn(async move {
+        let css_text = send_command(&engine, |reply| SessionCommand::FetchBlockingStylesheet {
+            url: stylesheet_url,
+            reply,
+        })
+        .await
+        .ok()
+        .flatten();
+        let cleaned_tail = tail_html
+            .replace("</body>", "")
+            .replace("</BODY>", "")
+            .replace("</html>", "")
+            .replace("</HTML>", "");
+        let css_lit = serde_json::to_string(&css_text.unwrap_or_default())
+            .unwrap_or_else(|_| "\"\"".to_string());
+        let tail_lit = serde_json::to_string(&cleaned_tail).unwrap_or_else(|_| "\"\"".to_string());
+        let script = format!(
+            "(function(){{\
+                var css = {css_lit};\
+                if (css) {{\
+                    var st = document.createElement('style');\
+                    st.textContent = css;\
+                    (document.head || document.documentElement).appendChild(st);\
+                }}\
+                var tail = {tail_lit};\
+                if (tail && document.body) {{\
+                    var tmp = document.createElement('div');\
+                    tmp.innerHTML = tail;\
+                    while (tmp.firstChild) document.body.appendChild(tmp.firstChild);\
+                }}\
+                try {{ delete document.readyState; }} catch (e) {{}}\
+            }})()"
+        );
+        let _ = send_command(&engine, |reply| SessionCommand::Eval {
+            script,
+            timeout_ms: Some(2_000),
+            reply,
+        })
+        .await;
+
+        let ts = now_secs();
+        let guard = hub.lock().await;
+        if !guard.pages.contains_key(&target_id) {
+            return;
+        }
+        let mut out = Out::default();
+        to_sessions(
+            &guard,
+            &mut out,
+            0,
+            &target_id,
+            |slot| slot.page_on,
+            "Page.domContentEventFired",
+            || json!({ "timestamp": ts }),
+        );
+        to_sessions(
+            &guard,
+            &mut out,
+            0,
+            &target_id,
+            |slot| slot.page_on && slot.lifecycle_on,
+            "Page.lifecycleEvent",
+            || lifecycle(&fid, &loader, "DOMContentLoaded", ts),
+        );
+        to_sessions(
+            &guard,
+            &mut out,
+            0,
+            &target_id,
+            |slot| slot.page_on,
+            "Page.loadEventFired",
+            || json!({ "timestamp": ts }),
+        );
+        to_sessions(
+            &guard,
+            &mut out,
+            0,
+            &target_id,
+            |slot| slot.page_on && slot.lifecycle_on,
+            "Page.lifecycleEvent",
+            || lifecycle(&fid, &loader, "load", ts),
+        );
+        super::hub::drain_spill(out.spill);
+    });
 }

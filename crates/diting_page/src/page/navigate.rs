@@ -480,6 +480,7 @@ impl Page {
 
     pub fn navigate_blank(&mut self) {
         self.pending_parser_media.clear();
+        self.deferred_parser_media = None;
         self.snapshot_session_storage();
         if let Some(js) = self.js.as_mut() {
             let calls = js.take_pending_console_calls();

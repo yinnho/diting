@@ -190,7 +190,7 @@ pub(super) fn browser_visible_request_headers(
 }
 
 pub(super) fn associated_cookies_json(hub: &Hub, page: &PageSlot, hop_url: &str) -> Value {
-    let Some(jar) = hub.context_jars.get(&page.context) else {
+    let Some(jar) = hub.contexts.jar(&page.context) else {
         return Value::Array(Vec::new());
     };
     let Ok(parsed) = url::Url::parse(hop_url) else {

@@ -467,7 +467,7 @@ pub(super) async fn resolve(
     let (pending, intercept_responses, patterns_arc, context_jar) = {
         let hub = hub.lock().await;
         let page = page_of(&hub, session)?;
-        let jar = hub.context_jars.get(&page.context).cloned();
+        let jar = hub.contexts.jar(&page.context);
         let (pending, intercept_responses, patterns_arc) = page
             .fetch
             .as_ref()

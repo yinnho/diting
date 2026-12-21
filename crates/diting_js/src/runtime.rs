@@ -110,15 +110,25 @@ mod persona;
 // ES module fetch and evaluation. The raw script entry stays in this file.
 mod module_eval;
 // Native V8 parser subresource boot, CSS bg/font demand loader, rendered text,
-// media probes, and session interaction executors.
+// media probes, WAI-ARIA accessibility tree, and session interaction executors.
+mod a11y;
 mod css_bg_load;
 mod interactive_state;
 mod media_probe;
+mod native_drag;
+mod native_input_ops;
 mod native_interact;
+mod native_keyboard;
 mod native_mouse;
+mod native_touch_wheel;
 mod rendered_text;
 mod subresource_boot;
+pub use a11y::{AxRequest, AxResponse, AxTarget, AX_NO_DOM_HELPER};
+pub use native_drag::NativeDragKind;
+pub use native_input_ops::NativeInputOp;
+pub use native_keyboard::{NativeKeyEvent, NativeKeyKind};
 pub use native_mouse::{NativeMouseEvent, NativeMouseKind};
+pub use native_touch_wheel::{NativeTouchKind, NativeTouchPoint};
 
 mod snapshot_blob {
     include!(concat!(env!("OUT_DIR"), "/snapshot_blob.rs"));

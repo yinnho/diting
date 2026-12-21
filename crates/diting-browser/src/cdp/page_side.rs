@@ -19,6 +19,74 @@ pub(super) const CDP_EVENT_PREFIX: &str = "\u{0}__diting_cdp_ev__:";
 /// following multi-arg `console.*` call.
 const CONSOLE_ARGS_PREFIX: &str = "\u{0}__diting_cargs__:";
 
+/// Console typed argument bridge so object/array `console.*` arguments
+/// round-trip through CDP `Runtime.consoleAPICalled` / `jsonValue()`.
+pub(super) const CONSOLE_ARGS_HOOK_JS: &str = r#"(function(){
+try { delete globalThis.__ariaQuerySelector; delete globalThis.__ariaQuerySelectorAll; } catch (e) {}
+var _emit = (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.mintEventEmitter === 'function')
+  ? globalThis.__diting_cdp.mintEventEmitter()
+  : function() {};
+if (typeof console === 'object' && console && !globalThis.__diting_console_wrapped) {
+  globalThis.__diting_console_wrapped = true;
+  var _cMethods = ['log', 'info', 'warn', 'error', 'debug'];
+  var _toRemoteArg = function(a) {
+    if (a === undefined) return { type: 'undefined' };
+    if (a === null) return { type: 'object', subtype: 'null', value: null };
+    var t = typeof a;
+    if (t === 'string' || t === 'boolean') return { type: t, value: a };
+    if (t === 'number') {
+      if (!isFinite(a) || Object.is(a, -0)) {
+        var us = Object.is(a, -0) ? '-0' : String(a);
+        return { type: 'number', unserializableValue: us, description: us };
+      }
+      return { type: 'number', value: a, description: String(a) };
+    }
+    if (t === 'object') {
+      if (typeof a.nodeType === 'number') {
+        return {
+          type: 'object',
+          subtype: 'node',
+          description: a.tagName ? a.tagName.toLowerCase() : (a.nodeName || 'Node')
+        };
+      }
+      var isArr = Array.isArray(a);
+      var out = {
+        type: 'object',
+        className: isArr ? 'Array' : 'Object',
+        description: isArr ? ('Array(' + a.length + ')') : 'Object'
+      };
+      if (isArr) out.subtype = 'array';
+      try {
+        var jsonText = JSON.stringify(a);
+        if (jsonText !== undefined) out.value = JSON.parse(jsonText);
+      } catch (e) {}
+      return out;
+    }
+    return { type: t, description: String(a) };
+  };
+  for (var _ci = 0; _ci < _cMethods.length; _ci++) {
+    (function(m) {
+      var orig = console[m];
+      if (typeof orig !== 'function') return;
+      console[m] = function() {
+        var isInternal = arguments.length === 1 && typeof arguments[0] === 'string' && arguments[0].charCodeAt(0) === 0;
+        if (!isInternal && arguments.length > 0 && globalThis.__diting_cdp_cargs) {
+          var arr = [];
+          for (var j = 0; j < arguments.length; j++) arr.push(_toRemoteArg(arguments[j]));
+          try {
+            _emit('\x00__diting_cargs__:' + JSON.stringify(arr));
+          } catch (e) {}
+          var prev = globalThis.__diting_cdp_cargs;
+          globalThis.__diting_cdp_cargs = false;
+          try { return orig.apply(this, arguments); } finally { globalThis.__diting_cdp_cargs = prev; }
+        }
+        return orig.apply(this, arguments);
+      };
+    })(_cMethods[_ci]);
+  }
+}
+})();"#;
+
 fn emit_internal_console(
     hub: &mut Hub,
     local: u64,

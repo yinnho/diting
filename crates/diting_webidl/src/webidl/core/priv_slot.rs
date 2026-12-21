@@ -385,6 +385,29 @@ super::webidl_cb!(pub(crate) fn cb_cdp_priv_gate(scope, args, mut rv) {
     }
 });
 
+super::webidl_cb!(pub(crate) fn cb_cdp_wrap_node_by_id(scope, args, mut rv) {
+    if !diting_runtime::vm::is_cdp_bridge_privileged() {
+        if let Some(msg) = v8::String::new(scope, "Illegal invocation") {
+            let err = v8::Exception::type_error(scope, msg);
+            scope.throw_exception(err);
+        }
+        return;
+    }
+    let Some(nid) = args.get(0).int32_value(scope).filter(|&n| n >= 0) else {
+        rv.set_null();
+        return;
+    };
+    let exists = crate::dom_direct::with_dom_tree_ref(scope, |h| h.wrap_meta(nid).node_type != 0)
+        .unwrap_or(false);
+    if !exists {
+        rv.set_null();
+        return;
+    }
+    let global = scope.get_current_context().global(scope);
+    let val = crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(scope, global, nid);
+    rv.set(val);
+});
+
 super::webidl_cb!(pub(crate) fn cb_cdp_iframe_handles(scope, args, mut rv) {
     if !diting_runtime::vm::is_cdp_bridge_privileged() {
         if let Some(msg) = v8::String::new(scope, "Illegal invocation") {
@@ -621,6 +644,7 @@ pub(crate) fn finalize_cdp_ns(scope: &mut v8::PinScope<'_, '_>, global: Local<'_
             crate::webidl::iframe::iframe_context::cb_cdp_call_isolated_world,
         ),
         ("iframeHandles", 1, cb_cdp_iframe_handles),
+        ("wrapNodeById", 1, cb_cdp_wrap_node_by_id),
     ] {
         if let Some(f) = make_native_fn(scope, cb, name, len, None) {
             cdp_ns_set(scope, global, name, f.into());
@@ -640,4 +664,82 @@ pub(crate) fn finalize_cdp_ns(scope: &mut v8::PinScope<'_, '_>, global: Local<'_
         let _ = global.define_property(scope, k.into(), &desc);
     }
     crate::webidl::core::value_families::push_hide_list(scope, global, "__diting_cdp");
+    snapshot_input_natives(scope, global);
+}
+
+/// Snapshot pristine event constructors, `EventTarget.prototype.dispatchEvent`,
+/// and native `<input>`/`<textarea>` `value` setters into a hidden `v8::Private`
+/// table before any author script runs so native input synthesis is immune to
+/// author constructor poisoning (Wave L3, replaces `TEXT_INPUT_NATIVES_JS`).
+fn snapshot_input_natives(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+    v8::tc_scope!(let tc, scope);
+    let nat = v8::Object::new(tc);
+    for name in [
+        "UIEvent",
+        "InputEvent",
+        "KeyboardEvent",
+        "Event",
+        "PointerEvent",
+        "MouseEvent",
+        "WheelEvent",
+        "FocusEvent",
+        "Touch",
+        "TouchEvent",
+        "DragEvent",
+        "DataTransfer",
+        "File",
+    ] {
+        if let Some(v) = super::get_prop(tc, global, name) {
+            if !v.is_undefined() {
+                super::set_prop(tc, nat, name, v);
+            }
+        }
+    }
+    let te_proto = super::prop_obj(tc, global, "TextEvent")
+        .and_then(|c| super::get_prop(tc, c, "prototype"))
+        .filter(|v| v.is_object())
+        .or_else(|| {
+            let doc = super::prop_obj(tc, global, "document")?;
+            let arg = super::v8_str(tc, "TextEvent");
+            let ev = super::call_method(tc, doc, "createEvent", &[arg.into()]).and_then(as_obj)?;
+            ev.get_prototype(tc).filter(|v| v.is_object())
+        });
+    if let Some(p) = te_proto {
+        super::set_prop(tc, nat, "TextEventProto", p);
+    }
+    if let Some(de) = super::prop_obj(tc, global, "EventTarget")
+        .and_then(|c| super::prop_obj(tc, c, "prototype"))
+        .and_then(|p| super::get_prop(tc, p, "dispatchEvent"))
+        .filter(|v| v.is_function())
+    {
+        super::set_prop(tc, nat, "dispatchEvent", de);
+    }
+    if let Some(obj_ctor) = super::prop_obj(tc, global, "Object") {
+        let vk = super::v8_str(tc, "value");
+        for (iface, slot) in [
+            ("HTMLInputElement", "inputValSet"),
+            ("HTMLTextAreaElement", "textareaValSet"),
+        ] {
+            if let Some(proto) =
+                super::prop_obj(tc, global, iface).and_then(|c| super::prop_obj(tc, c, "prototype"))
+            {
+                if let Some(setter) = super::call_method(
+                    tc,
+                    obj_ctor,
+                    "getOwnPropertyDescriptor",
+                    &[proto.into(), vk.into()],
+                )
+                .and_then(as_obj)
+                .and_then(|d| super::get_prop(tc, d, "set"))
+                .filter(|v| v.is_function())
+                {
+                    super::set_prop(tc, nat, slot, setter);
+                }
+            }
+        }
+    }
+    if tc.has_caught() {
+        tc.reset();
+    }
+    priv_set(tc, global, b"diting#g:inputNatives", nat.into());
 }

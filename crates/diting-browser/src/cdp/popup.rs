@@ -424,7 +424,11 @@ if (typeof document !== 'undefined' && document && typeof document.addEventListe
 })();"#;
 
 pub(super) fn hook_js() -> String {
-    format!("{POPUP_HOOK_JS}\n{}", include_str!("media_hook.js"))
+    format!(
+        "{POPUP_HOOK_JS}\n{}\n{}",
+        super::workers::WORKER_TARGET_HOOK_JS,
+        super::page_side::CONSOLE_ARGS_HOOK_JS
+    )
 }
 
 /// Maximum number of live CDP page targets one client owner may spawn via
@@ -463,10 +467,6 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
     };
     let tid = target_id.to_string();
     match method {
-        "__diting_media_load" => {
-            super::media_load::spawn_media_load(shared, tid, params.clone());
-            true
-        }
         "__diting_worker_created" => {
             super::workers::on_worker_created(hub, target_id, params);
             true
@@ -738,17 +738,9 @@ async fn open_popup_target(
                 let slot_guard = guard.reserve_page_slot(super::target::MAX_CDP_PAGES)?;
                 let b = guard.next_page_ctx_base + 1;
                 guard.next_page_ctx_base += 1000;
-                let jar = guard
-                    .context_jars
-                    .entry(ctx.clone())
-                    .or_insert_with(|| std::sync::Arc::new(diting::diting_net::CookieJar::new()))
-                    .clone();
-                let cache = guard
-                    .context_caches
-                    .entry(ctx.clone())
-                    .or_insert_with(|| std::sync::Arc::new(diting::diting_net::HttpCache::new()))
-                    .clone();
-                let proxy = guard.context_proxies.get(&ctx).cloned();
+                let (jar, cache, proxy) = guard
+                    .contexts
+                    .ensure_resources(&ctx, ctx == super::CONTEXT_ID);
                 Some((slot_guard, owner, ctx, b, Some(jar), cache, proxy))
             })
         })
@@ -835,7 +827,8 @@ async fn open_popup_target(
     let win_sync: Option<(i64, i64)>;
     {
         let mut guard = hub.lock().await;
-        if (page.context != super::CONTEXT_ID && !guard.contexts.contains_key(&page.context))
+        if (page.context != super::CONTEXT_ID
+            && !guard.contexts.contains_non_default(&page.context))
             || !guard.pages.contains_key(&opener_target_id)
         {
             drop(guard);

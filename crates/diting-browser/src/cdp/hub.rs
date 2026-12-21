@@ -379,18 +379,10 @@ pub(super) struct Hub {
     pub(super) next_page_ctx_base: i64,
     pub(super) clients: HashMap<u64, ClientSlot>,
     pub(super) pages: HashMap<String, PageSlot>,
-    /// Browser contexts made with `Target.createBrowserContext` (`context_id -> owner_client`).
-    /// The default context is [`CONTEXT_ID`] and never listed, as in Chrome.
-    pub(super) contexts: HashMap<String, u64>,
-    /// Per-browserContext cookie jars so pages in separate
-    /// `Target.createBrowserContext` contexts never share cookies.
-    pub(super) context_jars: HashMap<String, std::sync::Arc<diting::diting_net::CookieJar>>,
-    /// Per-browserContext HTTP caches shared across sibling targets in the
-    /// same BrowserContext (while each target keeps its own memory cache and
-    /// `Network.setCacheDisabled` switch).
-    pub(super) context_caches: HashMap<String, std::sync::Arc<diting::diting_net::HttpCache>>,
-    /// Per-browserContext proxy URL set by `Target.createBrowserContext({ proxyServer })`.
-    pub(super) context_proxies: HashMap<String, String>,
+    /// Isolated browser contexts made with `Target.createBrowserContext` plus
+    /// the lazy default `CONTEXT_ID` slot (shared `BrowserContextRegistry`,
+    /// Wave L4 — single source of truth for jars, caches, proxies, and cleanup).
+    pub(super) contexts: crate::context_registry::BrowserContextRegistry,
     /// CDP session id → session. Ids are minted here and mean nothing on
     /// another socket.
     pub(super) sessions: HashMap<String, SessionSlot>,
@@ -821,7 +813,12 @@ impl Hub {
     pub(super) fn close_client(
         &mut self,
         client: u64,
-    ) -> (Vec<String>, Vec<DetachCleanup>, Spill, Vec<String>) {
+    ) -> (
+        Vec<String>,
+        Vec<DetachCleanup>,
+        Spill,
+        Vec<crate::context_registry::IsolatedContext>,
+    ) {
         self.clients.remove(&client);
         if self
             .recording

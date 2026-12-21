@@ -53,14 +53,14 @@ pub(super) async fn follow(
                 SessionEvent::ParserTailSettled {
                     title,
                     has_inflight_iframes,
-                    pending_parser_media,
+                    has_pending_parser_media,
                 } => {
                     parser_tail_settled(
                         &hub,
                         &target,
                         title,
                         has_inflight_iframes,
-                        pending_parser_media,
+                        has_pending_parser_media,
                     )
                     .await;
                     continue;
@@ -244,6 +244,9 @@ pub(super) async fn follow(
                         );
                     }
                     SessionEvent::ParserTailSettled { .. } => {}
+                    SessionEvent::ParserMediaSettled => {
+                        super::navigation::emit_deferred_load(&mut hub_guard, &target, 0, &mut out);
+                    }
                     SessionEvent::Barrier(slot) => {
                         if let Ok(mut g) = slot.lock() {
                             if let Some(tx) = g.take() {
@@ -293,7 +296,7 @@ async fn parser_tail_settled(
     target: &str,
     title: String,
     has_inflight_iframes: bool,
-    pending_parser_media: Vec<(String, String)>,
+    has_pending_parser_media: bool,
 ) {
     let (engine, any_dom_on) = {
         let guard = hub.lock().await;
@@ -331,7 +334,7 @@ async fn parser_tail_settled(
         Vec::new()
     };
     let mut out = Out::default();
-    let (loader, load_now) = {
+    {
         let mut guard = hub.lock().await;
         let Some(page) = guard.pages.get_mut(target) else {
             return;
@@ -341,8 +344,7 @@ async fn parser_tail_settled(
         }
         page.parser_tail_loader = None;
         page.title = title;
-        let loader = page.loader;
-        let load_now = !has_inflight_iframes && pending_parser_media.is_empty();
+        let load_now = !has_inflight_iframes && !has_pending_parser_media;
         if let Some(side) = runtime::side_value(calls, false, &json!({})) {
             page_side::page_side_frames(&mut guard, 0, target, &side, &mut out);
         }
@@ -368,14 +370,6 @@ async fn parser_tail_settled(
         if load_now {
             super::navigation::emit_deferred_load(&mut guard, target, 0, &mut out);
         }
-        (loader, load_now)
-    };
-    let _ = load_now;
+    }
     super::hub::drain_spill(out.spill);
-    super::media_load::spawn_parser_media_loads(
-        hub.clone(),
-        target.to_string(),
-        loader,
-        pending_parser_media,
-    );
 }

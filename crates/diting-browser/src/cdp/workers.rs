@@ -7,6 +7,138 @@ use super::params::{invalid, optional_boolean, optional_string, string};
 use super::{ack, deliver, new_id, ok, Attached, Failure, Hub, Out, SessionSlot, SharedHub};
 use crate::session::{send_command, SessionCommand};
 
+/// DedicatedWorker & SharedWorker CDP target lifecycle bridge injected into
+/// CDP-owned pages (WebIDL-preserving).
+pub(super) const WORKER_TARGET_HOOK_JS: &str = r#"(function(){
+var _emit = (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.mintEventEmitter === 'function')
+  ? globalThis.__diting_cdp.mintEventEmitter()
+  : function() {};
+var _pfx = "\u0000__diting_cdp_ev__:";
+var _send = function(m, p) { _emit(_pfx + JSON.stringify({ method: m, params: p })); };
+if (typeof Worker === 'function' && !globalThis.__diting_worker_hooked) {
+  globalThis.__diting_worker_hooked = true;
+  var _workerSeq = 0;
+  var _workers = Object.create(null);
+  function _wrapWorkerCtor(ctorName, idPrefix, shared) {
+    var Orig = globalThis[ctorName];
+    if (typeof Orig !== 'function') return null;
+    var desc = Object.getOwnPropertyDescriptor(globalThis, ctorName);
+    var Wrapped = ({ [ctorName]: function(scriptURL) {
+      if (!new.target) return Orig.apply(this, arguments);
+      var w = Reflect.construct(Orig, arguments, new.target);
+      var wid = (w && w.__diting_wid) ? String(w.__diting_wid) : (idPrefix + (++_workerSeq));
+      var resolved = (w && typeof w._url === 'string' && w._url) ? w._url : '';
+      var wname = (w && typeof w._name === 'string') ? w._name : '';
+      _workers[wid] = w;
+      if (w && !w.__diting_wid) {
+        try {
+          Object.defineProperty(w, '__diting_wid', {
+            value: wid, writable: false, enumerable: false, configurable: true
+          });
+        } catch (e) {}
+      }
+      _send('__diting_worker_created', { wid: wid, url: resolved, name: wname, shared: shared });
+      return w;
+    } })[ctorName];
+    Object.defineProperty(Wrapped, 'prototype', {
+      value: Orig.prototype, writable: false, enumerable: false, configurable: false
+    });
+    try { Object.setPrototypeOf(Wrapped, Object.getPrototypeOf(Orig)); } catch (e) {}
+    try {
+      Object.defineProperty(Orig.prototype, 'constructor', {
+        value: Wrapped, writable: true, enumerable: false, configurable: true
+      });
+    } catch (e) {}
+    Object.defineProperty(globalThis, ctorName, {
+      value: Wrapped,
+      writable: desc ? !!desc.writable : true,
+      enumerable: desc ? !!desc.enumerable : false,
+      configurable: desc ? !!desc.configurable : true
+    });
+    return Orig;
+  }
+  var _OrigWorker = _wrapWorkerCtor('Worker', 'w_', false);
+  var _origTerminate = _OrigWorker && _OrigWorker.prototype && _OrigWorker.prototype.terminate;
+  if (typeof _origTerminate === 'function') {
+    var _wrappedTerminate = ({
+      terminate: function() {
+        var wid = this && this.__diting_wid;
+        var ret = _origTerminate.apply(this, arguments);
+        if (wid && _workers[wid]) {
+          delete _workers[wid];
+          _send('__diting_worker_destroyed', { wid: wid });
+        }
+        return ret;
+      }
+    }).terminate;
+    Object.defineProperty(_OrigWorker.prototype, 'terminate', {
+      value: _wrappedTerminate,
+      writable: true,
+      enumerable: true,
+      configurable: true
+    });
+  }
+  if (!globalThis.__diting_shared_worker_hooked) {
+    globalThis.__diting_shared_worker_hooked = true;
+    _wrapWorkerCtor('SharedWorker', 'sw_', true);
+  }
+
+  globalThis.__diting_worker_eval = function(wid, expr, isCall, args, awaitPromise) {
+    var w = _workers[wid];
+    if (!w) return { ok: false, error: 'Worker terminated', logs: [] };
+    var ws = w._workerSelf || (w._inst && w._inst.scope);
+    if (!ws) {
+      var u;
+      try { u = new URL(w._url || '', location.href); } catch (e) { u = location; }
+      ws = {
+        name: w._name || '',
+        location: {
+          href: u.href,
+          origin: u.origin,
+          protocol: u.protocol,
+          host: u.host,
+          hostname: u.hostname,
+          port: u.port,
+          pathname: u.pathname,
+          search: u.search,
+          hash: u.hash
+        }
+      };
+      ws.self = ws;
+      ws.globalThis = ws;
+      w._workerSelf = ws;
+    }
+    var logs = [];
+    var wConsole = {
+      log: function() { logs.push({ type: 'log', args: Array.prototype.slice.call(arguments) }); },
+      info: function() { logs.push({ type: 'info', args: Array.prototype.slice.call(arguments) }); },
+      warn: function() { logs.push({ type: 'warning', args: Array.prototype.slice.call(arguments) }); },
+      error: function() { logs.push({ type: 'error', args: Array.prototype.slice.call(arguments) }); },
+      debug: function() { logs.push({ type: 'debug', args: Array.prototype.slice.call(arguments) }); }
+    };
+    var pack = function(val) {
+      if (val === undefined) return { ok: true, isUndefined: true, logs: logs };
+      return { ok: true, isUndefined: false, value: val, logs: logs };
+    };
+    try {
+      var body = isCall
+        ? 'with (self) { return (function(console, document, window, self, globalThis) { return (' + expr + ').apply(self, __args); })(__wConsole, undefined, undefined, self, self); }'
+        : 'with (self) { return (function(console, document, window, self, globalThis) { return (' + expr + '); })(__wConsole, undefined, undefined, self, self); }';
+      var runner = new Function('self', '__wConsole', 'name', 'location', '__args', body);
+      var res = runner(ws, wConsole, ws.name !== undefined ? ws.name : (w._name || ''), ws.location, args || []);
+      if (awaitPromise && res && typeof res.then === 'function') {
+        return res.then(pack, function(err) {
+          return { ok: false, error: err && err.message ? String(err.message) : String(err), logs: logs };
+        });
+      }
+      return pack(res);
+    } catch (err) {
+      return { ok: false, error: err && err.message ? String(err.message) : String(err), logs: logs };
+    }
+  };
+}
+})();"#;
+
 #[derive(Clone)]
 pub(super) struct WorkerSlot {
     pub(super) target_id: String,

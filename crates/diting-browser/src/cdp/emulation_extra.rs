@@ -267,20 +267,15 @@ pub(super) async fn handle_page(
             };
             if !ignore {
                 // In CDP synthesizeScrollGesture, negative yDistance scrolls down (positive scrollY).
-                let scroll_x = -dx;
-                let scroll_y = -dy;
-                let js = format!(
-                    r#"(function(){{
-  if (typeof window.scrollBy === 'function') {{
-    window.scrollBy({scroll_x}, {scroll_y});
-  }} else {{
-    window.scrollX = Math.max(0, (window.scrollX || 0) + {scroll_x});
-    window.scrollY = Math.max(0, (window.scrollY || 0) + {scroll_y});
-  }}
-  window.dispatchEvent(new Event('scroll'));
-}})();"#
-                );
-                let _ = eval_silent(&engine, &js).await;
+                let _ = send_command(&engine, |reply| SessionCommand::DispatchInput {
+                    op: Box::new(diting::diting_js::NativeInputOp::SynthesizeScrollGesture {
+                        scroll_x: -dx,
+                        scroll_y: -dy,
+                    }),
+                    timeout_ms: None,
+                    reply,
+                })
+                .await;
             }
             Ok(ack(id, session))
         }
@@ -302,15 +297,12 @@ pub(super) async fn handle_page(
                 (page.engine_session.clone(), page.ignore_input_events)
             };
             if !ignore {
-                let js = format!(
-                    r#"(function(){{
-  var el = (document.elementFromPoint && document.elementFromPoint({x}, {y})) || document.body || document.documentElement;
-  if (el) {{
-    el.dispatchEvent(new MouseEvent('click', {{ bubbles: true, cancelable: true, clientX: {x}, clientY: {y} }}));
-  }}
-}})();"#
-                );
-                let _ = eval_silent(&engine, &js).await;
+                let _ = send_command(&engine, |reply| SessionCommand::DispatchInput {
+                    op: Box::new(diting::diting_js::NativeInputOp::SynthesizeTapGesture { x, y }),
+                    timeout_ms: None,
+                    reply,
+                })
+                .await;
             }
             Ok(ack(id, session))
         }
@@ -355,13 +347,16 @@ pub(super) async fn handle_page(
                     paused,
                 )
             };
+            if had_deferred_load && !is_paused {
+                let _ = send_command(&engine, |reply| SessionCommand::Page {
+                    op: crate::session::PageOp::StopLoading,
+                    reply,
+                })
+                .await;
+            }
             super::fetch::abort_all_pending_requests(&hub, &target_id).await;
             let mut out = Out::default();
             if had_deferred_load {
-                if !is_paused {
-                    let _ = eval_silent(&engine, "globalThis.__documentReadyState__ = 'complete';")
-                        .await;
-                }
                 let guard = hub.lock().await;
                 let local = guard.sessions.get(session).map(|s| s.client).unwrap_or(0);
                 to_sessions(

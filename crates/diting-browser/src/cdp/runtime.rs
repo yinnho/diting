@@ -76,10 +76,12 @@
 //!   nothing and `keyUp` is an empty ok — except Ctrl/Meta+A, which
 //!   selects the field.
 use diting::diting_js::runtime::{EvalOutcome, ExceptionInfo, RemoteObjectInfo};
+use diting::diting_js::{
+    NativeInputOp, NativeKeyEvent, NativeKeyKind, NativeMouseEvent, NativeMouseKind,
+};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::input_extra::helpers::{mouse_down_js, mouse_move_js, mouse_up_js, INPUT_HELPERS};
 use super::objects;
 use super::session_msg;
 use super::Failure;
@@ -430,7 +432,20 @@ pub(super) fn release_params(params: &Value) -> Result<(String, HandleParts), Fa
 /// does not read either).
 const MOUSE_UNREAD: &[(&str, Kind)] = &[("timestamp", Kind::Number), ("pointerType", Kind::Text)];
 
-fn mouse_event_script(params: &Value) -> Result<Option<String>, Failure> {
+const KEY_UNREAD: &[(&str, Kind)] = &[
+    ("timestamp", Kind::Number),
+    ("unmodifiedText", Kind::Text),
+    ("keyIdentifier", Kind::Text),
+    ("code", Kind::Text),
+    ("nativeVirtualKeyCode", Kind::Integer),
+    ("autoRepeat", Kind::Bool),
+    ("isKeypad", Kind::Bool),
+    ("isSystemKey", Kind::Bool),
+    ("location", Kind::Integer),
+    ("commands", Kind::Texts),
+];
+
+fn mouse_event_op(params: &Value) -> Result<Option<NativeInputOp>, Failure> {
     let kind = string(params, "type")?;
     let x = number(params, "x")?;
     let y = number(params, "y")?;
@@ -510,13 +525,83 @@ fn mouse_event_script(params: &Value) -> Result<Option<String>, Failure> {
     );
     let click_count = click_count.map_or(1, |count| count.clamp(0, 100) as u64);
     let modifiers = modifiers.unwrap_or(0).clamp(0, 0xFF) as u64;
-    let script = match kind {
-        "mousePressed" => mouse_down_js(x, y, code, buttons, click_count, modifiers),
-        "mouseReleased" => mouse_up_js(x, y, code, click_count, modifiers),
-        "mouseMoved" => mouse_move_js(x, y, buttons, modifiers),
-        _ => super::input_extra::cdp_wheel_script(x, y, dx, dy),
+    let op = match kind {
+        "mousePressed" => NativeInputOp::Mouse(NativeMouseEvent {
+            kind: NativeMouseKind::Down,
+            x,
+            y,
+            button_code: code,
+            buttons,
+            click_count,
+            modifiers,
+        }),
+        "mouseReleased" => NativeInputOp::Mouse(NativeMouseEvent {
+            kind: NativeMouseKind::Up,
+            x,
+            y,
+            button_code: code,
+            buttons: 0,
+            click_count,
+            modifiers,
+        }),
+        "mouseMoved" => NativeInputOp::Mouse(NativeMouseEvent {
+            kind: NativeMouseKind::Move,
+            x,
+            y,
+            button_code: 0,
+            buttons,
+            click_count: 0,
+            modifiers,
+        }),
+        _ => NativeInputOp::Wheel { x, y, dx, dy },
     };
-    Ok(Some(script))
+    Ok(Some(op))
+}
+
+fn insert_text_op(params: &Value) -> Result<Option<NativeInputOp>, Failure> {
+    let text = string(params, "text")?;
+    if text.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(NativeInputOp::InsertText {
+        text: text.to_string(),
+    }))
+}
+
+fn key_event_op(params: &Value) -> Result<Option<NativeInputOp>, Failure> {
+    let kind_str = string(params, "type")?;
+    let key = optional_string(params, "key")?.unwrap_or("").to_string();
+    let code = optional_string(params, "code")?.unwrap_or("").to_string();
+    let text = optional_string(params, "text")?.unwrap_or("").to_string();
+    let modifiers = optional_integer(params, "modifiers")?.unwrap_or(0);
+    let vk = optional_integer(params, "windowsVirtualKeyCode")?.unwrap_or(0);
+    kinds(params, KEY_UNREAD)?;
+    let kind = match kind_str {
+        "keyDown" => NativeKeyKind::KeyDown,
+        "rawKeyDown" => NativeKeyKind::RawKeyDown,
+        "keyUp" => NativeKeyKind::KeyUp,
+        "char" => NativeKeyKind::Char,
+        _ => return Err(invalid(&format!("Unexpected event type '{kind_str}'"))),
+    };
+    let commands: Vec<String> = params
+        .get("commands")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(Some(NativeInputOp::Key(NativeKeyEvent {
+        kind,
+        key,
+        code,
+        text,
+        modifiers,
+        vk,
+        commands,
+    })))
 }
 
 /// The registry and the readers the `DOM.*` commands share, on the page —
@@ -915,15 +1000,14 @@ pub(super) async fn dom_run(
                 true,
                 false,
                 &format!(
-                    "return dom.describe(node, {frame}, __fresh, {depth}, {pierce}, {include_ws}, __sid);"
+                    "return {{ node: dom.describe(node, {frame}, __fresh, {depth}, {pierce}, {include_ws}, __sid), __next: dom.reg.backendNext }};"
                 ),
                 EITHER,
             )
             .await
             .map_err(words)?;
             let outcome = take(out);
-            let node = value_of(&outcome).map_err(words)?;
-            json!({ "node": node })
+            value_of(&outcome).map_err(words)?
         }
         "DOM.resolveNode" => {
             kinds(
@@ -1067,26 +1151,20 @@ pub(super) async fn dom_run(
     Ok((result, side))
 }
 
-/// An `Input.*` script on the IR: `INPUT_HELPERS` and the event script
-/// as one `EvalRemote` — the helpers are a const prefix, so one Script
-/// eval is the same two evaluations `dispatch_input` made. The reply's
-/// outcome is not read (input answers `{}`); the side drain still goes
-/// out, as `dispatch`'s `page_side` did for these commands.
+/// Execute one parsed `Input.*` operation natively on the session thread via
+/// `SessionCommand::DispatchInput` (Wave L3 — zero JS compilation), returning
+/// `{}` plus any drained console / `document.write` navigation side effects.
 pub(super) async fn input_run(
     engine: &str,
-    script: &str,
+    op: NativeInputOp,
 ) -> Result<(Value, Option<Value>), Failure> {
-    let cdp_helpers = super::input_extra::CDP_INPUT_HELPERS;
-    let (_outcome, _pre, calls, write_nav) =
-        send_command(engine, |reply| SessionCommand::EvalRemote {
-            script: format!("{INPUT_HELPERS}\n{cdp_helpers}\n{script}"),
-            await_promise: false,
-            return_by_value: false,
-            timeout_ms: None,
-            reply,
-        })
-        .await
-        .map_err(|err| engine_failure(session_msg(err)))?;
+    let (_val, calls, write_nav) = send_command(engine, |reply| SessionCommand::DispatchInput {
+        op: Box::new(op),
+        timeout_ms: None,
+        reply,
+    })
+    .await
+    .map_err(|err| engine_failure(session_msg(err)))?;
     let console: Vec<Value> = calls
         .into_iter()
         .filter_map(|(level, text, url)| {
@@ -1102,13 +1180,13 @@ pub(super) async fn input_run(
     Ok((json!({}), side))
 }
 
-/// The `Input.*` params as the script they run — `None` when the command
-/// is a no-op in Chrome's shape (keyUp, a key with no text).
-pub(super) fn input_script(method: &str, params: &Value) -> Result<Option<String>, Failure> {
+/// Validate and parse `Input.*` params into a native [`NativeInputOp`] —
+/// `None` when the command is a valid no-op (e.g. empty `Input.insertText`).
+pub(super) fn input_op(method: &str, params: &Value) -> Result<Option<NativeInputOp>, Failure> {
     match method {
-        "Input.dispatchMouseEvent" => mouse_event_script(params),
-        "Input.insertText" => super::text_input::insert_text_script(params),
-        "Input.dispatchKeyEvent" => super::text_input::key_event_script(params),
+        "Input.dispatchMouseEvent" => mouse_event_op(params),
+        "Input.insertText" => insert_text_op(params),
+        "Input.dispatchKeyEvent" => key_event_op(params),
         _ => Err(Failure::from("not an input command")),
     }
 }

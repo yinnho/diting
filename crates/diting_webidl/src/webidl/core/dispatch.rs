@@ -58,7 +58,7 @@ pub fn external_refs() -> Vec<v8::ExternalReference> {
         window::tail_media_css, window::tail_transports, window::tail_chrome157, window::tail_xr_events, window::tail_xslt_pseudo,
         dom::dom_shims_core, core::webapi_shims, dom::dom_shims_events, window::window_shims, core::async_shims,
         cssom::css_dom, perf::dom_ua, fetch::blob_form, html::transfer_usp, html::datatransfer_fs,
-        window::window_console, fetch::abort_sse, cssom::css_rects, media::elem_media, perf::url_doc,
+        window::window_console, fetch::abort_sse, cssom::css_rects, media::elem_media, media::media_load, perf::url_doc,
         dom::dom_tokens_life, dom::events_handlers, window::console_img, dom::dom_wrap_sel,
         cssom::css_decl, cssom::cssom_sheets, perf::plugins, perf::screen_cdp, worker::clone_worker,
         security::sanitizer, window::extras_api, html::forms_act, perf::history_mo, dom::inner_text,

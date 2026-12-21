@@ -98,7 +98,10 @@ pub(crate) fn handle_sw_record_op(
     let rt = headers
         .header_ci("__diting_resource_type")
         .unwrap_or("Fetch");
-    let dest = resource_type_sec_fetch_dest(rt);
+    let explicit_dest = headers.header_ci("sec-fetch-dest").map(str::to_string);
+    let dest = explicit_dest
+        .as_deref()
+        .or_else(|| resource_type_sec_fetch_dest(rt));
     let started = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())

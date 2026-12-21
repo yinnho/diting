@@ -596,6 +596,7 @@ webidl_cb!(fn cb_media_src_set(scope, global, args) {
     if let Some(orig_set) = read_patch_slot(scope, global, orig_slot).and_then(as_fn) {
         let _ = orig_set.call(scope, this.into(), &[v]);
     }
+    super::media_load::start_media_load(scope, global, this, false);
 });
 
 webidl_cb!(fn cb_media_loading_get(scope, args, mut rv) {
@@ -768,4 +769,5 @@ pub fn install_media_late(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
             }
         }
     }
+    super::media_load::install_media_load(scope, global);
 }

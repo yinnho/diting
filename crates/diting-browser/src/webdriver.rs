@@ -36,28 +36,38 @@ struct WdSession {
     order: Vec<String>,
     active: String,
     timeouts: (u64, u64, u64),
-    cookie_jar: Arc<diting::diting_net::CookieJar>,
-    http_cache: Arc<diting::diting_net::HttpCache>,
-    last_active: Instant,
 }
 
-type WdHub = Arc<Mutex<HashMap<String, WdSession>>>;
+#[derive(Default)]
+struct WdHubState {
+    contexts: crate::context_registry::BrowserContextRegistry,
+    sessions: HashMap<String, WdSession>,
+}
 
-fn total_wd_windows(hub: &HashMap<String, WdSession>) -> usize {
-    hub.values().map(|s| s.windows.len()).sum()
+type WdHub = Arc<Mutex<WdHubState>>;
+
+fn total_wd_windows(hub: &WdHubState) -> usize {
+    hub.sessions.values().map(|s| s.windows.len()).sum()
 }
 
 /// Reap abandoned (idle > `WD_SESSION_IDLE_TTL`) or dead (backing engine tab
 /// evicted from `SESSIONS`) WebDriver sessions and close any orphan tabs.
 async fn reap_stale_wd_sessions(hub: &WdHub) {
-    let (stale_engines, reaped_sids): (Vec<String>, Vec<String>) = {
+    let (stale_engines, disposed_ctxs): (
+        Vec<String>,
+        Vec<crate::context_registry::IsolatedContext>,
+    ) = {
         let mgr = SESSIONS.lock().await;
         let mut guard = hub.lock().await;
         let now = Instant::now();
         let mut to_close = Vec::new();
         let mut dead_sids = Vec::new();
-        for (sid, sess) in guard.iter_mut() {
-            if now.duration_since(sess.last_active) > WD_SESSION_IDLE_TTL {
+        let WdHubState { contexts, sessions } = &mut *guard;
+        for (sid, sess) in sessions.iter_mut() {
+            let idle_expired = contexts
+                .get(sid)
+                .is_none_or(|c| now.duration_since(c.last_active) > WD_SESSION_IDLE_TTL);
+            if idle_expired {
                 dead_sids.push(sid.clone());
                 continue;
             }
@@ -77,20 +87,22 @@ async fn reap_stale_wd_sessions(hub: &WdHub) {
                 sess.active = sess.order.first().cloned().unwrap_or_default();
             }
         }
-        let mut removed_sids = Vec::new();
+        let mut removed_ctxs = Vec::new();
         for sid in dead_sids {
-            if let Some(sess) = guard.remove(&sid) {
+            if let Some(sess) = guard.sessions.remove(&sid) {
                 to_close.extend(sess.windows.into_values());
-                removed_sids.push(sid);
+            }
+            if let Some(ctx) = guard.contexts.remove_non_default(&sid) {
+                removed_ctxs.push(ctx);
             }
         }
-        (to_close, removed_sids)
+        (to_close, removed_ctxs)
     };
     for eng in stale_engines {
         close_session_and_wait(&eng).await;
     }
-    for sid in reaped_sids {
-        diting::diting_js::ops::clear_storage_partition(&format!("wd:{sid}::"));
+    for ctx in disposed_ctxs {
+        ctx.clear_storage();
     }
 }
 
@@ -99,7 +111,7 @@ fn wd_nav_url_allowed(raw: &str) -> bool {
 }
 
 pub(crate) fn routes() -> Router {
-    let hub: WdHub = Arc::new(Mutex::new(HashMap::new()));
+    let hub: WdHub = Arc::new(Mutex::new(WdHubState::default()));
     Router::new()
         .route("/session", post(new_session))
         .route("/session/:sid", delete(delete_session))
@@ -214,14 +226,14 @@ async fn create_engine_tab(
 #[allow(clippy::result_large_err)] // axum::Response returned directly on handler error paths
 async fn active_engine(hub: &WdHub, sid: &str) -> Result<String, Response> {
     let mut guard = hub.lock().await;
-    let sess = guard.get_mut(sid).ok_or_else(|| {
+    guard.contexts.touch(sid);
+    let sess = guard.sessions.get(sid).ok_or_else(|| {
         wd_err(
             StatusCode::NOT_FOUND,
             "invalid session id",
             "session not found",
         )
     })?;
-    sess.last_active = Instant::now();
     sess.windows.get(&sess.active).cloned().ok_or_else(|| {
         wd_err(
             StatusCode::NOT_FOUND,
@@ -237,14 +249,14 @@ async fn active_engine_and_script_timeout(
     sid: &str,
 ) -> Result<(String, u64), Response> {
     let mut guard = hub.lock().await;
-    let sess = guard.get_mut(sid).ok_or_else(|| {
+    guard.contexts.touch(sid);
+    let sess = guard.sessions.get(sid).ok_or_else(|| {
         wd_err(
             StatusCode::NOT_FOUND,
             "invalid session id",
             "session not found",
         )
     })?;
-    sess.last_active = Instant::now();
     let engine = sess.windows.get(&sess.active).cloned().ok_or_else(|| {
         wd_err(
             StatusCode::NOT_FOUND,
@@ -293,57 +305,71 @@ async fn eval_val(engine: &str, script: String) -> Result<Value, Response> {
 
 async fn new_session(State(hub): State<WdHub>, Json(_body): Json<Value>) -> Response {
     reap_stale_wd_sessions(&hub).await;
-    {
-        let guard = hub.lock().await;
-        if guard.len() >= MAX_WD_SESSIONS || total_wd_windows(&guard) >= MAX_WD_TOTAL_WINDOWS {
+    let sid = uuid::Uuid::new_v4().simple().to_string();
+    let (cookie_jar, http_cache, storage_partition) = {
+        let mut guard = hub.lock().await;
+        if guard.sessions.len() >= MAX_WD_SESSIONS
+            || total_wd_windows(&guard) >= MAX_WD_TOTAL_WINDOWS
+        {
             return wd_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "session not created",
                 "maximum WebDriver sessions reached",
             );
         }
-    }
-    let sid = uuid::Uuid::new_v4().simple().to_string();
-    let storage_partition = format!("wd:{sid}");
-    let cookie_jar = Arc::new(diting::diting_net::CookieJar::new());
-    let http_cache = Arc::new(diting::diting_net::HttpCache::new());
-    let engine =
-        match create_engine_tab(cookie_jar.clone(), http_cache.clone(), storage_partition).await {
-            Ok(e) => e,
-            Err(msg) => {
-                diting::diting_js::ops::clear_storage_partition(&format!("wd:{sid}::"));
-                return wd_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "session not created",
-                    &msg,
-                );
+        let ctx = guard.contexts.create(
+            sid.clone(),
+            None,
+            None,
+            format!("wd:{sid}"),
+            vec![format!("wd:{sid}::")],
+        );
+        (
+            ctx.cookie_jar.clone(),
+            ctx.http_cache.clone(),
+            ctx.storage_partition.clone(),
+        )
+    };
+    let engine = match create_engine_tab(cookie_jar, http_cache, storage_partition).await {
+        Ok(e) => e,
+        Err(msg) => {
+            if let Some(ctx) = hub.lock().await.contexts.remove_non_default(&sid) {
+                ctx.clear_storage();
             }
-        };
+            return wd_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "session not created",
+                &msg,
+            );
+        }
+    };
     let handle = uuid::Uuid::new_v4().simple().to_string();
     let mut windows = HashMap::new();
     windows.insert(handle.clone(), engine.clone());
     {
         let mut guard = hub.lock().await;
-        if guard.len() >= MAX_WD_SESSIONS || total_wd_windows(&guard) >= MAX_WD_TOTAL_WINDOWS {
+        if guard.sessions.len() >= MAX_WD_SESSIONS
+            || total_wd_windows(&guard) >= MAX_WD_TOTAL_WINDOWS
+        {
+            let ctx = guard.contexts.remove_non_default(&sid);
             drop(guard);
             close_session_and_wait(&engine).await;
-            diting::diting_js::ops::clear_storage_partition(&format!("wd:{sid}::"));
+            if let Some(c) = ctx {
+                c.clear_storage();
+            }
             return wd_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "session not created",
                 "maximum WebDriver sessions reached",
             );
         }
-        guard.insert(
+        guard.sessions.insert(
             sid.clone(),
             WdSession {
                 windows,
                 order: vec![handle.clone()],
                 active: handle,
                 timeouts: (30_000, 300_000, 0),
-                cookie_jar,
-                http_cache,
-                last_active: Instant::now(),
             },
         );
     }
@@ -370,19 +396,27 @@ async fn new_session(State(hub): State<WdHub>, Json(_body): Json<Value>) -> Resp
 }
 
 async fn delete_session(State(hub): State<WdHub>, Path(sid): Path<String>) -> Response {
-    let removed = hub.lock().await.remove(&sid);
+    let (removed, disposed_ctx) = {
+        let mut guard = hub.lock().await;
+        (
+            guard.sessions.remove(&sid),
+            guard.contexts.remove_non_default(&sid),
+        )
+    };
     if let Some(sess) = removed {
         for (_, engine) in sess.windows {
             close_session_and_wait(&engine).await;
         }
-        diting::diting_js::ops::clear_storage_partition(&format!("wd:{sid}::"));
+    }
+    if let Some(ctx) = disposed_ctx {
+        ctx.clear_storage();
     }
     wd_ok(Value::Null)
 }
 
 async fn get_timeouts(State(hub): State<WdHub>, Path(sid): Path<String>) -> Response {
     let guard = hub.lock().await;
-    let Some(s) = guard.get(&sid) else {
+    let Some(s) = guard.sessions.get(&sid) else {
         return wd_err(
             StatusCode::NOT_FOUND,
             "invalid session id",
@@ -398,7 +432,7 @@ async fn set_timeouts(
     Json(body): Json<Value>,
 ) -> Response {
     let mut guard = hub.lock().await;
-    let Some(s) = guard.get_mut(&sid) else {
+    let Some(s) = guard.sessions.get_mut(&sid) else {
         return wd_err(
             StatusCode::NOT_FOUND,
             "invalid session id",
@@ -560,7 +594,7 @@ async fn go_forward(State(hub): State<WdHub>, Path(sid): Path<String>) -> Respon
 
 async fn get_window(State(hub): State<WdHub>, Path(sid): Path<String>) -> Response {
     let guard = hub.lock().await;
-    let Some(s) = guard.get(&sid) else {
+    let Some(s) = guard.sessions.get(&sid) else {
         return wd_err(
             StatusCode::NOT_FOUND,
             "invalid session id",
@@ -572,7 +606,7 @@ async fn get_window(State(hub): State<WdHub>, Path(sid): Path<String>) -> Respon
 
 async fn get_window_handles(State(hub): State<WdHub>, Path(sid): Path<String>) -> Response {
     let guard = hub.lock().await;
-    let Some(s) = guard.get(&sid) else {
+    let Some(s) = guard.sessions.get(&sid) else {
         return wd_err(
             StatusCode::NOT_FOUND,
             "invalid session id",
@@ -595,7 +629,7 @@ async fn switch_window(
         );
     };
     let mut guard = hub.lock().await;
-    let Some(s) = guard.get_mut(&sid) else {
+    let Some(s) = guard.sessions.get_mut(&sid) else {
         return wd_err(
             StatusCode::NOT_FOUND,
             "invalid session id",
@@ -616,9 +650,9 @@ async fn new_window(
 ) -> Response {
     reap_stale_wd_sessions(&hub).await;
     let kind = body.get("type").and_then(Value::as_str).unwrap_or("tab");
-    let (cookie_jar, http_cache) = {
+    let (cookie_jar, http_cache, storage_partition) = {
         let guard = hub.lock().await;
-        let Some(s) = guard.get(&sid) else {
+        let Some(s) = guard.sessions.get(&sid) else {
             return wd_err(
                 StatusCode::NOT_FOUND,
                 "invalid session id",
@@ -632,16 +666,27 @@ async fn new_window(
                 "maximum WebDriver windows reached",
             );
         }
-        (s.cookie_jar.clone(), s.http_cache.clone())
+        let Some(ctx) = guard.contexts.get(&sid) else {
+            return wd_err(
+                StatusCode::NOT_FOUND,
+                "invalid session id",
+                "session not found",
+            );
+        };
+        (
+            ctx.cookie_jar.clone(),
+            ctx.http_cache.clone(),
+            ctx.storage_partition.clone(),
+        )
     };
-    let engine = match create_engine_tab(cookie_jar, http_cache, format!("wd:{sid}")).await {
+    let engine = match create_engine_tab(cookie_jar, http_cache, storage_partition).await {
         Ok(e) => e,
         Err(msg) => return wd_err(StatusCode::INTERNAL_SERVER_ERROR, "unknown error", &msg),
     };
     let handle = uuid::Uuid::new_v4().simple().to_string();
     let mut guard = hub.lock().await;
     let global_full = total_wd_windows(&guard) >= MAX_WD_TOTAL_WINDOWS;
-    let Some(s) = guard.get_mut(&sid) else {
+    let Some(s) = guard.sessions.get_mut(&sid) else {
         drop(guard);
         close_session_and_wait(&engine).await;
         return wd_err(
@@ -659,16 +704,16 @@ async fn new_window(
             "maximum WebDriver windows reached",
         );
     }
-    s.last_active = Instant::now();
     s.windows.insert(handle.clone(), engine);
     s.order.push(handle.clone());
+    guard.contexts.touch(&sid);
     wd_ok(json!({ "handle": handle, "type": kind }))
 }
 
 async fn close_window(State(hub): State<WdHub>, Path(sid): Path<String>) -> Response {
-    let (engine, remaining) = {
+    let (engine, remaining, disposed_ctx) = {
         let mut guard = hub.lock().await;
-        let Some(s) = guard.get_mut(&sid) else {
+        let Some(s) = guard.sessions.get_mut(&sid) else {
             return wd_err(
                 StatusCode::NOT_FOUND,
                 "invalid session id",
@@ -686,16 +731,19 @@ async fn close_window(State(hub): State<WdHub>, Path(sid): Path<String>) -> Resp
         let remaining = s.order.clone();
         // Per W3C WebDriver §11.3, closing the last top-level browsing context
         // terminates the session instead of leaving a dead entry in the hub.
-        if remaining.is_empty() {
-            guard.remove(&sid);
-        }
-        (engine, remaining)
+        let disposed_ctx = if remaining.is_empty() {
+            guard.sessions.remove(&sid);
+            guard.contexts.remove_non_default(&sid)
+        } else {
+            None
+        };
+        (engine, remaining, disposed_ctx)
     };
     if let Some(e) = engine {
         close_session_and_wait(&e).await;
     }
-    if remaining.is_empty() {
-        diting::diting_js::ops::clear_storage_partition(&format!("wd:{sid}::"));
+    if let Some(ctx) = disposed_ctx {
+        ctx.clear_storage();
     }
     wd_ok(json!(remaining))
 }
@@ -990,28 +1038,48 @@ async fn eval_on_el(hub: &WdHub, sid: &str, eid: &str, body_js: &str) -> Respons
     }
 }
 
+async fn dispatch_wd_input(
+    hub: &WdHub,
+    sid: &str,
+    op: diting::diting_js::NativeInputOp,
+) -> Response {
+    let engine = match active_engine(hub, sid).await {
+        Ok(e) => e,
+        Err(r) => return r,
+    };
+    match send_command(&engine, |reply| SessionCommand::DispatchInput {
+        op: Box::new(op),
+        timeout_ms: Some(WD_INTERACTION_TIMEOUT_MS),
+        reply,
+    })
+    .await
+    {
+        Ok((v, _, _)) => {
+            if v.get("__wd_stale").and_then(Value::as_bool) == Some(true) {
+                return wd_err(
+                    StatusCode::NOT_FOUND,
+                    "stale element reference",
+                    "stale element",
+                );
+            }
+            wd_ok(v)
+        }
+        Err(e) => wd_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "javascript error",
+            &format!("{e:?}"),
+        ),
+    }
+}
+
 async fn element_click(
     State(hub): State<WdHub>,
     Path((sid, eid)): Path<(String, String)>,
 ) -> Response {
-    eval_on_el(
+    dispatch_wd_input(
         &hub,
         &sid,
-        &eid,
-        "if (el.tagName === 'OPTION') {\
-            var sel = el.parentElement;\
-            while (sel && sel.tagName !== 'SELECT') sel = sel.parentElement;\
-            if (sel) {\
-                el.selected = true;\
-                sel.value = el.value;\
-                sel.dispatchEvent(new Event('input', { bubbles: true }));\
-                sel.dispatchEvent(new Event('change', { bubbles: true }));\
-            }\
-        } else {\
-            if (typeof el.focus === 'function') el.focus();\
-            if (typeof el.click === 'function') el.click();\
-        }\
-        return null;",
+        diting::diting_js::NativeInputOp::WdClick { eid },
     )
     .await
 }
@@ -1020,17 +1088,10 @@ async fn element_clear(
     State(hub): State<WdHub>,
     Path((sid, eid)): Path<(String, String)>,
 ) -> Response {
-    eval_on_el(
+    dispatch_wd_input(
         &hub,
         &sid,
-        &eid,
-        "if (typeof el.focus === 'function') el.focus();\
-        if ('value' in el) {\
-            el.value = '';\
-            el.dispatchEvent(new Event('input', { bubbles: true }));\
-            el.dispatchEvent(new Event('change', { bubbles: true }));\
-        }\
-        return null;",
+        diting::diting_js::NativeInputOp::WdClear { eid },
     )
     .await
 }
@@ -1057,50 +1118,12 @@ async fn element_value(
             "sendKeys payload exceeds maximum allowed length",
         );
     }
-    let text_lit = serde_json::to_string(&text).unwrap_or_else(|_| "\"\"".into());
-    let script = format!(
-        "if (typeof el.focus === 'function') el.focus();\
-        var __s = Array.from({text_lit});\
-        for (var i = 0; i < __s.length; i++) {{\
-            var ch = __s[i];\
-            var code = ch.codePointAt(0);\
-            if (code === 0xE007 || code === 0xE006) {{\
-                var ev = new KeyboardEvent('keydown', {{ key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }});\
-                el.dispatchEvent(ev);\
-                el.dispatchEvent(new KeyboardEvent('keypress', {{ key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }}));\
-                el.dispatchEvent(new KeyboardEvent('keyup', {{ key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }}));\
-                if (!ev.defaultPrevented && el.form && el.tagName === 'INPUT') {{\
-                    var sub = new Event('submit', {{ bubbles: true, cancelable: true }});\
-                    if (el.form.dispatchEvent(sub) && typeof el.form.submit === 'function') el.form.submit();\
-                }}\
-            }} else if (code === 0xE004) {{\
-                el.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Tab', code: 'Tab', keyCode: 9, which: 9, bubbles: true, cancelable: true }}));\
-                el.dispatchEvent(new KeyboardEvent('keyup', {{ key: 'Tab', code: 'Tab', keyCode: 9, which: 9, bubbles: true }}));\
-            }} else if (code === 0xE00C) {{\
-                el.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true }}));\
-                el.dispatchEvent(new KeyboardEvent('keyup', {{ key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true }}));\
-            }} else if (code === 0xE003) {{\
-                el.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Backspace', code: 'Backspace', keyCode: 8, which: 8, bubbles: true, cancelable: true }}));\
-                if ('value' in el && el.value.length > 0) {{\
-                    var __v = el.value, __n = __v.length;\
-                    var __cut = (__n >= 2 && __v.charCodeAt(__n - 1) >= 0xDC00 && __v.charCodeAt(__n - 1) <= 0xDFFF && __v.charCodeAt(__n - 2) >= 0xD800 && __v.charCodeAt(__n - 2) <= 0xDBFF) ? 2 : 1;\
-                    el.value = __v.slice(0, __n - __cut);\
-                    el.dispatchEvent(new Event('input', {{ bubbles: true }}));\
-                }}\
-                el.dispatchEvent(new KeyboardEvent('keyup', {{ key: 'Backspace', code: 'Backspace', keyCode: 8, which: 8, bubbles: true }}));\
-            }} else {{\
-                el.dispatchEvent(new KeyboardEvent('keydown', {{ key: ch, keyCode: code, which: code, bubbles: true }}));\
-                if ('value' in el) {{\
-                    el.value = (el.value || '') + ch;\
-                    el.dispatchEvent(new Event('input', {{ bubbles: true }}));\
-                }}\
-                el.dispatchEvent(new KeyboardEvent('keyup', {{ key: ch, keyCode: code, which: code, bubbles: true }}));\
-            }}\
-        }}\
-        if ('value' in el) el.dispatchEvent(new Event('change', {{ bubbles: true }}));\
-        return null;"
-    );
-    eval_on_el(&hub, &sid, &eid, &script).await
+    dispatch_wd_input(
+        &hub,
+        &sid,
+        diting::diting_js::NativeInputOp::WdSendKeys { eid, text },
+    )
+    .await
 }
 
 async fn element_text(

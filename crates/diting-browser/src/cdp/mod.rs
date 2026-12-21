@@ -55,7 +55,6 @@ mod input_extra;
 mod inspector_extra;
 mod inspector_v8;
 mod manifest;
-mod media_load;
 mod navigation;
 mod network_events;
 mod objects;
@@ -70,7 +69,6 @@ mod screencast;
 #[cfg(feature = "screenshot")]
 mod screenshot;
 mod target;
-mod text_input;
 mod trace;
 mod webmcp;
 mod window;
@@ -358,7 +356,7 @@ async fn run_socket(
     target::close_engine(hub.clone(), engine).await;
     diting::diting_js::ops::clear_storage_partition(&format!("cdp:{client}:"));
     for ctx in disposed_contexts {
-        diting::diting_js::ops::clear_storage_partition(&format!("cdp:ctx:{ctx}::"));
+        ctx.clear_storage();
     }
 }
 
@@ -750,9 +748,13 @@ pub(super) async fn reset_dom_registry_on_write_nav(engine: &str) {
         var d = globalThis.__diting_cdp_dom;\
         if (d && d.reg) {\
             globalThis.__diting_cdp_front_next = Math.max(globalThis.__diting_cdp_front_next || 1, d.reg.frontNext || 1);\
-            globalThis.__diting_cdp_backend_next = Math.max(globalThis.__diting_cdp_backend_next || 1, d.reg.backendNext || 1);\
-            d.reg.ids = new WeakMap();\
-            d.reg.nodes = Object.create(null);\
+            var nextB = Math.max(globalThis.__diting_cdp_backend_next || 1, d.reg.backendNext || 1);\
+            globalThis.__diting_cdp_backend_next = nextB;\
+            d.reg.docBase = nextB;\
+            d.reg.backendNext = nextB;\
+            d.reg.synthNext = nextB + 1;\
+            d.reg.synthIds = new WeakMap();\
+            d.reg.synthNodes = Object.create(null);\
             d.reg.frontIds = new WeakMap();\
             d.reg.frontNodes = Object.create(null);\
             d.reg.sessNodes = Object.create(null);\
@@ -867,15 +869,15 @@ async fn forward(
         // A node named by handle takes its number from the hub, which goes
         // on counting where the last document stopped. A number sent with
         // the handle is what names the node, and no number is asked for.
-        let number = (method == "DOM.describeNode"
-            && params.get("objectId").is_some()
-            && params.get("backendNodeId").is_none()
-            && params.get("nodeId").is_none())
-        .then(|| {
-            let number = page.dom_next;
-            page.dom_next += 1;
-            number
-        });
+        let is_dom_node_cmd = matches!(
+            method,
+            "DOM.describeNode"
+                | "DOM.resolveNode"
+                | "DOM.getBoxModel"
+                | "DOM.getContentQuads"
+                | "DOM.scrollIntoViewIfNeeded"
+        );
+        let number = is_dom_node_cmd.then_some(page.dom_next);
         let contexts = page.worlds.iter().map(|world| world.id).collect::<Vec<_>>();
         let child_frame = frames::world_frame_id(page, params).or_else(|| {
             (method == "Runtime.callFunctionOn")
@@ -931,15 +933,15 @@ async fn forward(
                 "__ditingSessionId".into(),
                 json!(format!("{session}:{dom_gen}")),
             );
+            if let Some(number) = number {
+                fields.insert("__ditingNodeId".into(), json!(number));
+            }
         }
         if method == "DOM.describeNode" {
             // The frame a document element belongs to, and the number the
             // node takes if it has none. The session thread has no hub to ask.
             fields.insert("__ditingFrameId".into(), json!(frame_id));
             fields.insert("__ditingIncludeWs".into(), json!(include_ws));
-            if let Some(number) = number {
-                fields.insert("__ditingNodeId".into(), json!(number));
-            }
         }
         if matches!(
             method,
@@ -1136,7 +1138,8 @@ async fn forward(
             | "DOM.getContentQuads"
             | "DOM.scrollIntoViewIfNeeded"
     ) {
-        let (value, side) = runtime::dom_run(&engine, method, &params).await?;
+        let (mut value, side) = runtime::dom_run(&engine, method, &params).await?;
+        dom::bump_dom_next(&hub, session, &mut value).await;
         if let Some(side) = side {
             let mut hub = hub.lock().await;
             side_frames(&mut hub, local, session, &side, out);
@@ -1145,10 +1148,10 @@ async fn forward(
         inspector_extra::emit_csp_audit_if_needed(&hub, session, out).await;
         return Ok(value);
     }
-    // The three `Input.*` commands — params become a script here, the
-    // script runs as an `EvalRemote` on the session thread.
+    // The three `Input.*` commands — params become a native `NativeInputOp`
+    // and execute natively on the session thread via `SessionCommand::DispatchInput`.
     if method.starts_with("Input.") {
-        let script = runtime::input_script(method, &params)?;
+        let op = runtime::input_op(method, &params)?;
         let ignored = {
             let guard = hub.lock().await;
             page_of(&guard, session)
@@ -1158,8 +1161,8 @@ async fn forward(
         if ignored && method != "Input.insertText" {
             return Ok(json!({}));
         }
-        if let Some(script) = script {
-            let (value, side) = runtime::input_run(&engine, &script).await?;
+        if let Some(op) = op {
+            let (value, side) = runtime::input_run(&engine, op).await?;
             if let Some(side) = side {
                 let mut hub = hub.lock().await;
                 side_frames(&mut hub, local, session, &side, out);

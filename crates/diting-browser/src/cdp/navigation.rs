@@ -226,7 +226,7 @@ async fn load(
                     *pk = None;
                 }
                 page.resumed_notify.notify_waiters();
-                if resp.has_inflight_iframes || !resp.pending_parser_media.is_empty() {
+                if resp.has_inflight_iframes || resp.has_pending_parser_media {
                     page.deferred_load_loader = Some(page.loader);
                 }
                 if resp.parser_parked {
@@ -259,7 +259,6 @@ async fn load(
         }
     }
     let target_id = page_of(&hub, session)?.target_id.clone();
-    let nav_loader = page_of(&hub, session)?.loader;
     let loader_id = loader_of(page_of(&hub, session)?);
     let page_url = page_of(&hub, session)?.url.clone();
     let any_audits = hub
@@ -324,13 +323,6 @@ async fn load(
             })
         }
     };
-    let parser_media = if !is_download {
-        nav.as_ref()
-            .map(|resp| resp.pending_parser_media.clone())
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
     drop(hub);
     if committed_new_doc {
         super::inspector_v8::restore_after_navigation(&hub_shared, &target_id).await;
@@ -338,14 +330,6 @@ async fn load(
     }
     if nav.is_ok() && !is_download {
         super::trace::maybe_start_page_profiler(&hub_shared, &target_id).await;
-        if !parser_media.is_empty() {
-            super::media_load::spawn_parser_media_loads(
-                hub_shared.clone(),
-                target_id.clone(),
-                nav_loader,
-                parser_media,
-            );
-        }
     }
     if nav.is_ok() && !is_download && any_webmcp {
         super::webmcp::sync_after_navigation(&hub_shared, &engine, local, &target_id, &mut out)

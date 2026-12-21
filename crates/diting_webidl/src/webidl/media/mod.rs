@@ -6,6 +6,7 @@ pub(crate) mod audio_nodes;
 pub(crate) mod audio_speech;
 pub(crate) mod elem_media;
 pub(crate) mod htmlmedia_api;
+pub(crate) mod media_load;
 pub(crate) mod media_rtc_values;
 pub(crate) mod media_source;
 pub(crate) mod mp4_scan;

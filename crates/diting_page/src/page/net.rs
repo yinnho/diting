@@ -662,18 +662,6 @@ impl Page {
         request_id
     }
 
-    /// Keep `body` under an externally minted request id (CDP-side media/track
-    /// loads whose `Network.*` events carry their own wire id).
-    pub fn store_response_body(
-        &mut self,
-        request_id: String,
-        body: &[u8],
-        content_type: Option<&str>,
-    ) {
-        let limits = ResponseBodyLimits::for_page(self.fetch_parser_media, false);
-        self.store_response_body_with_limits(request_id, body, content_type, limits);
-    }
-
     fn store_response_body_with_limits(
         &mut self,
         request_id: String,
@@ -1328,7 +1316,7 @@ impl Page {
                 }
                 Ok((Err(err), minted)) => {
                     let msg = err.to_string();
-                    let failure = classify_css_image_error(&msg);
+                    let failure = classify_subresource_error(&msg);
                     let rid = self.record_failed_network_event(&u, "GET", "Image", msg, failure);
                     if let Some(pre) = minted {
                         self.rekey_network_row(&rid, &pre);
@@ -1363,8 +1351,7 @@ fn escape_html_text(input: &str) -> String {
     out
 }
 
-#[cfg(feature = "screenshot")]
-fn classify_css_image_error(msg: &str) -> diting_net::NetFailure {
+pub(super) fn classify_subresource_error(msg: &str) -> diting_net::NetFailure {
     let low = msg.to_ascii_lowercase();
     if low.contains("blockedbyclient") {
         diting_net::NetFailure::BlockedByClient

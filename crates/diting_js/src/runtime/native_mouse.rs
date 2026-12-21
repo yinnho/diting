@@ -42,7 +42,210 @@ fn parse_js_px(s: &str) -> f64 {
     trimmed[..end].parse::<f64>().unwrap_or(0.0)
 }
 
-fn hit_target<'s>(
+pub(super) fn get_input_natives<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    diting_webidl::global_priv_get(scope, global, b"diting#g:inputNatives")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+}
+
+pub(super) fn get_native_ctor<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    name: &str,
+) -> Option<Local<'s, v8::Function>> {
+    get_input_natives(scope, global)
+        .and_then(|nat| get_fn(scope, nat, name))
+        .or_else(|| get_fn(scope, global, name))
+}
+
+pub(super) fn map_into_iframe(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    ifr: Local<'_, v8::Object>,
+    parent_doc: Local<'_, v8::Object>,
+    vx: f64,
+    vy: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    if let Some(ihg) = diting_webidl::global_priv_get(scope, global, b"diting#g:iframeHostGeom")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        let mut parent_arg = String::new();
+        let (sx, sy) = if diting_webidl::get_iframe_el(scope, parent_doc).is_some() {
+            if let Some(ivp_fn) = get_fn(scope, global, "_ditingIframeViewport") {
+                v8::tc_scope!(let tc, scope);
+                if let Some(ivp) = ivp_fn
+                    .call(tc, global.into(), &[ifr.into()])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    if let Some(a) = get_str_opt(tc, ivp, "arg") {
+                        parent_arg = a;
+                    }
+                }
+                if tc.has_caught() {
+                    tc.reset();
+                }
+            }
+            if let Some(de) = get_obj(scope, parent_doc, "documentElement") {
+                (
+                    get_prop(scope, de, "scrollLeft")
+                        .and_then(|v| v.number_value(scope))
+                        .unwrap_or(0.0),
+                    get_prop(scope, de, "scrollTop")
+                        .and_then(|v| v.number_value(scope))
+                        .unwrap_or(0.0),
+                )
+            } else {
+                (0.0, 0.0)
+            }
+        } else {
+            (
+                get_prop(scope, global, "scrollX")
+                    .and_then(|v| v.number_value(scope))
+                    .unwrap_or(0.0),
+                get_prop(scope, global, "scrollY")
+                    .and_then(|v| v.number_value(scope))
+                    .unwrap_or(0.0),
+            )
+        };
+        v8::tc_scope!(let tc, scope);
+        let arg_v = s_val(tc, &parent_arg);
+        let g = ihg
+            .call(tc, global.into(), &[ifr.into(), arg_v.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        if tc.has_caught() {
+            tc.reset();
+        } else if let Some(g) = g {
+            let len = get_prop(tc, g, "length")
+                .and_then(|v| v.uint32_value(tc))
+                .unwrap_or(0);
+            if len >= 15 {
+                let gn = |tc: &mut v8::PinScope<'_, '_>, idx: u32| -> f64 {
+                    g.get_index(tc, idx)
+                        .and_then(|v| v.number_value(tc))
+                        .unwrap_or(0.0)
+                };
+                let (bx, by, cw, ch) = (gn(tc, 0), gn(tc, 1), gn(tc, 2), gn(tc, 3));
+                let (a, b, c, d, ex, ey) = (
+                    gn(tc, 4),
+                    gn(tc, 5),
+                    gn(tc, 6),
+                    gn(tc, 7),
+                    gn(tc, 8),
+                    gn(tc, 9),
+                );
+                let (shx, shy, blpl, btpt, fixed) = (
+                    gn(tc, 10),
+                    gn(tc, 11),
+                    gn(tc, 12),
+                    gn(tc, 13),
+                    gn(tc, 14) != 0.0,
+                );
+                let px = vx + if fixed { 0.0 } else { sx } - shx;
+                let py = vy + if fixed { 0.0 } else { sy } - shy;
+                let det = a * d - b * c;
+                if det.abs() > 1e-9 {
+                    let lx = (d * (px - ex) - c * (py - ey)) / det;
+                    let ly = (a * (py - ey) - b * (px - ex)) / det;
+                    let mut cx = lx - bx - blpl;
+                    let mut cy = ly - by - btpt;
+                    if (cx - cx.round()).abs() < 1e-3 {
+                        cx = cx.round();
+                    }
+                    if (cy - cy.round()).abs() < 1e-3 {
+                        cy = cy.round();
+                    }
+                    return Some((cx, cy, cw, ch));
+                }
+            }
+        }
+    }
+    v8::tc_scope!(let tc, scope);
+    let r = call_method(tc, ifr, "getBoundingClientRect", &[])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    if tc.has_caught() {
+        tc.reset();
+        return None;
+    }
+    let r = r?;
+    let left = get_prop(tc, r, "left")
+        .and_then(|v| v.number_value(tc))
+        .unwrap_or(0.0);
+    let top = get_prop(tc, r, "top")
+        .and_then(|v| v.number_value(tc))
+        .unwrap_or(0.0);
+    let w = get_prop(tc, r, "width")
+        .and_then(|v| v.number_value(tc))
+        .unwrap_or(0.0);
+    let h = get_prop(tc, r, "height")
+        .and_then(|v| v.number_value(tc))
+        .unwrap_or(0.0);
+    Some((vx - left, vy - top, w, h))
+}
+
+pub(super) fn ancestor_iframes<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    el: Local<'_, v8::Object>,
+) -> Vec<Local<'s, v8::Object>> {
+    let mut frames = Vec::new();
+    let mut cur = Some(Local::new(scope, el));
+    for _ in 0..128 {
+        let Some(c) = cur else {
+            break;
+        };
+        if get_bool(scope, c, "_isIframeDocRoot") {
+            let Some(ifr) =
+                get_obj(scope, c, "_ownerDoc").and_then(|d| diting_webidl::get_iframe_el(scope, d))
+            else {
+                break;
+            };
+            frames.push(ifr);
+            cur = Some(ifr);
+            continue;
+        }
+        let parent = get_obj(scope, c, "parentNode");
+        if parent.is_none() {
+            if let Some(ifr) = get_obj(scope, c, "ownerDocument")
+                .and_then(|d| diting_webidl::get_iframe_el(scope, d))
+            {
+                frames.push(ifr);
+                cur = Some(ifr);
+                continue;
+            }
+        }
+        cur = parent;
+    }
+    frames.reverse();
+    frames
+}
+
+pub(super) fn map_to_el_frame(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    rx: f64,
+    ry: f64,
+) -> (f64, f64) {
+    let frames = ancestor_iframes(scope, el);
+    let Some(mut doc) = get_obj(scope, global, "document") else {
+        return (rx, ry);
+    };
+    let (mut cx, mut cy) = (rx, ry);
+    for ifr in frames {
+        let Some((nx, ny, _, _)) = map_into_iframe(scope, global, ifr, doc, cx, cy) else {
+            break;
+        };
+        cx = nx;
+        cy = ny;
+        if let Some(idoc) = diting_webidl::get_iframe_doc(scope, ifr) {
+            doc = idoc;
+        }
+    }
+    (cx, cy)
+}
+
+pub(super) fn hit_target<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     x: f64,
@@ -52,16 +255,14 @@ fn hit_target<'s>(
         return None;
     }
     let mut doc = get_obj(scope, global, "document")?;
-    let mut ox = 0.0;
-    let mut oy = 0.0;
+    let mut cx = x;
+    let mut cy = y;
     let mut el: Option<Local<'s, v8::Object>> = None;
     let hit_cands_fn = get_fn(scope, global, "__ditingHitCandidates");
 
     for _ in 0..8 {
-        let lx = x - ox;
-        let ly = y - oy;
-        let lxv = v8::Number::new(scope, lx);
-        let lyv = v8::Number::new(scope, ly);
+        let lxv = v8::Number::new(scope, cx);
+        let lyv = v8::Number::new(scope, cy);
         let cand_first = hit_cands_fn.and_then(|f| {
             v8::tc_scope!(let tc, scope);
             let res = f
@@ -108,19 +309,125 @@ fn hit_target<'s>(
         if get_fn(scope, idoc, "elementFromPoint").is_none() {
             break;
         }
-        if let Some(r) = call_method(scope, hit_el, "getBoundingClientRect", &[])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            ox += get_prop(scope, r, "left")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
-            oy += get_prop(scope, r, "top")
-                .and_then(|v| v.number_value(scope))
-                .unwrap_or(0.0);
+        let Some((mx, my, cw, ch)) = map_into_iframe(scope, global, hit_el, doc, cx, cy) else {
+            break;
+        };
+        if mx < 0.0 || my < 0.0 || mx >= cw || my >= ch {
+            break;
         }
+        cx = mx;
+        cy = my;
         doc = idoc;
     }
-    el.map(|e| (e, x - ox, y - oy))
+    el.map(|e| (e, cx, cy))
+}
+
+fn is_focusable_el(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
+    let nt = get_prop(scope, el, "nodeType")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    if nt != 1 || get_bool(scope, el, "disabled") {
+        return false;
+    }
+    let ln = get_str_opt(scope, el, "localName").unwrap_or_default();
+    if matches!(
+        ln.as_str(),
+        "button" | "input" | "textarea" | "select" | "a" | "area"
+    ) {
+        return true;
+    }
+    let tk = s_val(scope, "tabindex");
+    if call_method(scope, el, "hasAttribute", &[tk.into()]).is_some_and(|v| v.boolean_value(scope))
+    {
+        return true;
+    }
+    get_bool(scope, el, "isContentEditable")
+}
+
+fn focus_text_entry_or_iframe(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    target: Local<'_, v8::Object>,
+) {
+    let frames = ancestor_iframes(scope, target);
+    if frames.is_empty() {
+        focus_text_entry(scope, target);
+        return;
+    }
+    let mut f_el = Some(Local::new(scope, target));
+    while let Some(cur) = f_el {
+        if get_bool(scope, cur, "_isIframeDocRoot") {
+            f_el = None;
+            break;
+        }
+        if is_focusable_el(scope, cur) {
+            break;
+        }
+        f_el = get_obj(scope, cur, "parentNode");
+    }
+    diting_webidl::global_priv_set(scope, global, b"diting#g:focused", frames[0].into());
+    if let Some(fe) = f_el {
+        diting_webidl::global_priv_set(scope, global, b"diting#g:tiFocused", fe.into());
+    }
+    for (i, ifr) in frames.iter().enumerate() {
+        if let Some(doc) = diting_webidl::get_iframe_doc(scope, *ifr) {
+            let next: Local<v8::Value> = if i + 1 < frames.len() {
+                frames[i + 1].into()
+            } else {
+                f_el.map(|e| e.into())
+                    .unwrap_or_else(|| v8::null(scope).into())
+            };
+            set_prop(scope, doc, "_activeEl", next);
+        }
+    }
+    if let Some(fe) = f_el {
+        let fsc = frame_scope_of(scope, global, fe);
+        in_frame_scope(scope, global, fsc, |s, win| {
+            for (kind, bubbles) in [("focus", false), ("focusin", true)] {
+                v8::tc_scope!(let tc, s);
+                let ev = get_native_ctor(tc, global, "FocusEvent")
+                    .and_then(|ctor| {
+                        let kv = s_val(tc, kind);
+                        let init = v8::Object::new(tc);
+                        let bv = v8::Boolean::new(tc, bubbles);
+                        set_prop(tc, init, "bubbles", bv.into());
+                        set_prop(tc, init, "view", win.into());
+                        ctor.new_instance(tc, &[kv.into(), init.into()])
+                    })
+                    .or_else(|| {
+                        if tc.has_caught() {
+                            tc.reset();
+                        }
+                        let ctor = get_native_ctor(tc, global, "Event")?;
+                        let kv = s_val(tc, kind);
+                        let init = v8::Object::new(tc);
+                        let bv = v8::Boolean::new(tc, bubbles);
+                        set_prop(tc, init, "bubbles", bv.into());
+                        ctor.new_instance(tc, &[kv.into(), init.into()])
+                    });
+                if let Some(ev) = ev {
+                    let ev = mark_trusted(tc, global, ev);
+                    let _ = call_method(tc, fe, "dispatchEvent", &[ev.into()]);
+                }
+                if tc.has_caught() {
+                    tc.reset();
+                }
+            }
+        });
+        let ln = get_str_opt(scope, fe, "localName").unwrap_or_default();
+        if ln == "input" || ln == "textarea" {
+            v8::tc_scope!(let tc, scope);
+            if let Some(v) = get_prop(tc, fe, "value") {
+                if let Ok(vs) = Local::<v8::String>::try_from(v) {
+                    let len = v8::Integer::new(tc, vs.length() as i32);
+                    let _ = call_method(tc, fe, "setSelectionRange", &[len.into(), len.into()]);
+                }
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+        }
+    }
 }
 
 fn scrollbar_mouse_down(
@@ -314,37 +621,6 @@ fn ht_chain<'s>(
     chain
 }
 
-fn ht_local_xy(
-    scope: &mut v8::PinScope<'_, '_>,
-    el: Local<'_, v8::Object>,
-    x: f64,
-    y: f64,
-) -> (f64, f64) {
-    let mut ox = 0.0;
-    let mut oy = 0.0;
-    let mut cur = Some(Local::new(scope, el));
-    while let Some(n) = cur {
-        if get_bool(scope, n, "_isIframeDocRoot") {
-            if let Some(ifr) =
-                get_obj(scope, n, "_ownerDoc").and_then(|d| diting_webidl::get_iframe_el(scope, d))
-            {
-                if let Some(r) = call_method(scope, ifr, "getBoundingClientRect", &[])
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    ox += get_prop(scope, r, "left")
-                        .and_then(|v| v.number_value(scope))
-                        .unwrap_or(0.0);
-                    oy += get_prop(scope, r, "top")
-                        .and_then(|v| v.number_value(scope))
-                        .unwrap_or(0.0);
-                }
-            }
-        }
-        cur = get_obj(scope, n, "parentNode");
-    }
-    (x - ox, y - oy)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn build_pointer_or_mouse_ev<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -363,7 +639,7 @@ fn build_pointer_or_mouse_ev<'s>(
     modifiers: u64,
     related: Option<Local<'_, v8::Object>>,
 ) -> Option<Local<'s, v8::Object>> {
-    let ctor = get_fn(
+    let ctor = get_native_ctor(
         scope,
         global,
         if is_pointer {
@@ -476,10 +752,10 @@ fn hover_move(
     let rt_leave = if same_doc { next_el } else { None };
     let rt_enter = if same_doc { fireable } else { None };
     let ac = fireable
-        .map(|p| ht_local_xy(scope, p, x, y))
+        .map(|p| map_to_el_frame(scope, global, p, x, y))
         .unwrap_or((x, y));
     let bc = next_el
-        .map(|n| ht_local_xy(scope, n, x, y))
+        .map(|n| map_to_el_frame(scope, global, n, x, y))
         .unwrap_or((x, y));
 
     for fam in 0..2 {
@@ -602,7 +878,7 @@ fn range_mouse_down(
     let old = get_str_opt(tc, t, "value").unwrap_or_default();
     let v_str = s_val(tc, &v.to_string());
     set_field_value(tc, global, t, "value", v_str.into());
-    if let Some(ev_ctor) = get_fn(tc, global, "Event") {
+    if let Some(ev_ctor) = get_native_ctor(tc, global, "Event") {
         let kv = s_val(tc, "input");
         let init = v8::Object::new(tc);
         let tv = v8::Boolean::new(tc, true);
@@ -662,7 +938,7 @@ impl JsRuntime {
                         return;
                     };
                     let (ex, ey) = hit.map(|(_, hx, hy)| (hx, hy)).unwrap_or((ev.x, ev.y));
-                    hover_move(tc, global, hit.map(|(e, _, _)| e), ex, ey);
+                    hover_move(tc, global, hit.map(|(e, _, _)| e), ev.x, ev.y);
                     press_active(tc, global, Some(target));
                     diting_webidl::global_priv_set(
                         tc,
@@ -724,7 +1000,7 @@ impl JsRuntime {
                                     .is_some_and(|v| v.boolean_value(s))
                             });
                             if md_ok {
-                                focus_text_entry(s, target);
+                                focus_text_entry_or_iframe(s, global, target);
                                 if ev.button_code == 0 {
                                     range_mouse_down(s, global, target, ex);
                                 }
@@ -752,7 +1028,7 @@ impl JsRuntime {
                         return;
                     };
                     let (ex, ey) = hit.map(|(_, hx, hy)| (hx, hy)).unwrap_or((ev.x, ev.y));
-                    hover_move(tc, global, hit.map(|(e, _, _)| e), ex, ey);
+                    hover_move(tc, global, hit.map(|(e, _, _)| e), ev.x, ev.y);
                     let fsc = frame_scope_of(tc, global, target);
                     in_frame_scope(tc, global, fsc, |s, win| {
                         if let Some(pm) = build_pointer_or_mouse_ev(
@@ -826,7 +1102,7 @@ impl JsRuntime {
                     if down.is_some_and(|d| get_bool(tc, d, "scrollbar")) {
                         return;
                     }
-                    hover_move(tc, global, hit.map(|(e, _, _)| e), ex, ey);
+                    hover_move(tc, global, hit.map(|(e, _, _)| e), ev.x, ev.y);
                     press_active(tc, global, None);
                     let fsc = frame_scope_of(tc, global, target);
                     in_frame_scope(tc, global, fsc, |s, win| {
@@ -876,7 +1152,7 @@ impl JsRuntime {
                                 let old = get_str_opt(s, rd, "old").unwrap_or_default();
                                 let cur = get_str_opt(s, rel, "value").unwrap_or_default();
                                 if cur != old {
-                                    if let Some(ev_ctor) = get_fn(s, global, "Event") {
+                                    if let Some(ev_ctor) = get_native_ctor(s, global, "Event") {
                                         let kv = s_val(s, "change");
                                         let init = v8::Object::new(s);
                                         let tv = v8::Boolean::new(s, true);

@@ -108,8 +108,11 @@ pub enum SessionEvent {
     ParserTailSettled {
         title: String,
         has_inflight_iframes: bool,
-        pending_parser_media: Vec<(String, String)>,
+        has_pending_parser_media: bool,
     },
+    /// Deferred parser-discovered media/image/track subresources finished
+    /// loading on the page's `HttpClient` and fired `window` `load`.
+    ParserMediaSettled,
     /// A navigation response captured as a file download (`Content-Disposition:
     /// attachment` or `<a download>`).
     Download(Box<diting::diting_browser::page::PageDownload>),
@@ -206,6 +209,9 @@ pub enum PageOp {
     BypassCsp {
         enabled: bool,
     },
+    /// `Page.stopLoading`: cancel deferred parser-media `load` dispatch and
+    /// transition `document.readyState` to `"complete"` without firing `load`.
+    StopLoading,
     ResetNavigationHistory,
     CommitErrorDocument {
         unreachable_url: String,
@@ -286,6 +292,10 @@ pub struct CallOnRequest {
     pub receiver: Option<HandleParts>,
     pub arg_ids: Vec<Option<HandleParts>>,
 }
+
+/// Result of a native input dispatch: `(result_value, console_calls, write_nav)`.
+pub type NativeInputReply =
+    oneshot::Sender<Result<(Value, Vec<(String, String, String)>, bool), String>>;
 
 /// `(status, headers, body)` returned by `Network.loadNetworkResource`.
 pub type LoadedNetworkResource = (u16, std::collections::HashMap<String, String>, Vec<u8>);
@@ -659,13 +669,12 @@ pub enum SessionCommand {
             Result<Option<diting::diting_browser::page::StoredResponseBody>, String>,
         >,
     },
-    /// Keep a response body under a CDP-minted wire request id so
-    /// `Network.getResponseBody` can serve CDP-side media/track loads.
-    StoreResponseBody {
-        request_id: String,
-        body: Vec<u8>,
-        content_type: Option<String>,
-        reply: oneshot::Sender<Result<(), String>>,
+    /// Fetch a parser-blocking body `<link rel="stylesheet">` via the page's
+    /// real `HttpClient` (stealth TLS, cookies, proxy, extra headers) for
+    /// `Page.setDocumentContent`.
+    FetchBlockingStylesheet {
+        url: String,
+        reply: oneshot::Sender<Result<Option<String>, String>>,
     },
     /// Request body (POST/PUT/PATCH) kept for `Network.getRequestPostData`.
     RequestPostData {
@@ -704,6 +713,18 @@ pub enum SessionCommand {
     Page {
         op: PageOp,
         reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// Build or query the native WAI-ARIA accessibility tree in V8 (Wave L2).
+    Accessibility {
+        req: Box<diting::diting_js::runtime::AxRequest>,
+        reply: oneshot::Sender<Result<diting::diting_js::runtime::AxResponse, String>>,
+    },
+    /// Unified single-stack native V8 input executor (Wave L3: CDP `Input.*`,
+    /// WebDriver `click`/`clear`/`sendKeys`, Firecrawl actions).
+    DispatchInput {
+        op: Box<diting::diting_js::NativeInputOp>,
+        timeout_ms: Option<u64>,
+        reply: NativeInputReply,
     },
     /// `Page.getLayoutMetrics`: the raw metric numbers off the page;
     /// shaping them into Chrome's layout/visual/content triplet is the
@@ -945,11 +966,11 @@ pub struct SessionNavResponse {
     /// until the subframe completes.
     #[serde(skip)]
     pub has_inflight_iframes: bool,
-    /// Parser-discovered media/image/track subresources `(url, resource_type)`
-    /// deferred to CDP's background loader so `DOMContentLoaded` returns
+    /// True when parser-discovered media/image/track subresources were
+    /// spawned on the page's background loader so `DOMContentLoaded` returns
     /// immediately and `Page.stopLoading` can cancel them cleanly.
     #[serde(skip)]
-    pub pending_parser_media: Vec<(String, String)>,
+    pub has_pending_parser_media: bool,
     /// The navigation committed at a parser-blocking head script that is
     /// still downloading: the answer goes out now, the rest of the load
     /// follows as [`SessionEvent::ParserTailSettled`].

@@ -40,6 +40,19 @@ impl Page {
         self.dom.as_ref().map(f)
     }
 
+    /// Build or query the native WAI-ARIA accessibility tree directly in V8.
+    pub fn collect_ax_tree(
+        &mut self,
+        req: &diting_js::runtime::AxRequest,
+        timeout: std::time::Duration,
+    ) -> Result<diting_js::runtime::AxResponse, String> {
+        self.materialize_deferred_realm();
+        let Some(js) = &mut self.js else {
+            return Err("No JS runtime available".to_string());
+        };
+        js.collect_ax_tree(req, timeout)
+    }
+
     /// Resolve `document.querySelector(selector)` natively and return the
     /// element's DOM node ID (zero JS eval / zero `._nid` property lookup).
     pub fn query_selector_nid(&mut self, selector: &str) -> Option<u32> {
@@ -216,6 +229,20 @@ impl Page {
         match &mut self.js {
             Some(js) => js.dispatch_mouse_event_native(ev, timeout),
             None => Ok(()),
+        }
+    }
+
+    /// Unified single-stack native V8 input executor (mouse, wheel, touch, key,
+    /// insertText, drag, gestures, WebDriver, and Firecrawl actions).
+    pub fn dispatch_native_input(
+        &mut self,
+        op: &diting_js::NativeInputOp,
+        timeout: std::time::Duration,
+    ) -> Result<serde_json::Value, String> {
+        self.materialize_deferred_realm();
+        match &mut self.js {
+            Some(js) => js.dispatch_native_input(op, timeout),
+            None => Err("page has no JS runtime".to_string()),
         }
     }
 

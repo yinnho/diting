@@ -12,16 +12,12 @@ use v8::Local;
 crate::webidl::core::v8_util::ext_refs!(pub(crate) EXTERNAL_REFS => cb_hr_get, cb_hr_set, cb_hr_call);
 
 use crate::webidl::core::v8_util::{
-    as_fn, as_map, as_obj, get_proto, idx_obj, istr, prop_bool, prop_fn, prop_obj, set_prop_bool,
-    webidl_cb,
+    as_fn, as_map, as_obj, idx_obj, istr, prop_bool, prop_fn, prop_obj, set_prop_bool, webidl_cb,
 };
-
-use crate::webidl::core::v8_util::object_create;
 
 pub(crate) const PRIV_HR_TOK: &[u8] = b"diting:hr_tok";
 const PRIV_HR_REF: &[u8] = b"diting:hr_ref";
 const PRIV_HR_OUT: &[u8] = b"diting:hr_out";
-const PRIV_HR_TRK: &[u8] = b"diting:hr_trk";
 pub(crate) const PRIV_HR_TC_GET: &[u8] = b"diting:hr_tc_get";
 pub(crate) const PRIV_HR_TC_SET: &[u8] = b"diting:hr_tc_set";
 
@@ -770,23 +766,18 @@ match tag {
             let global = scope.get_current_context().global(scope);
             rv_opt(&mut rv, priv_call(scope, global, b"diting#g:mkCollection", &[out.into()]));
         }
-        29 => rv.set_int32(0),
+        29 => {
+            let rs = get_prop(scope, el, "_trackReadyState")
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(0);
+            rv.set_int32(rs);
+        }
         30 => {
-            let el_raw = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, el).unwrap_or(el);
-            let pk = hr_priv(scope, PRIV_HR_TRK);
-            if let Some(t) = el_raw.get_private(scope, pk) {
-                if !t.is_undefined() {
-                    rv.set(t);
-                    return None;
-                }
-            }
             let global = scope.get_current_context().global(scope);
-            if let Some(tp) = get_proto(scope, global, "TextTrack") {
-                if let Some(t) = object_create(scope, tp) {
-                    let _ = el_raw.set_private(scope, pk, t.into());
-                    rv.set(t.into());
-                }
-            }
+            rv_opt(
+                &mut rv,
+                crate::webidl::media::media_load::ensure_track_element_track(scope, global, el),
+            );
         }
         _ => {}
     }

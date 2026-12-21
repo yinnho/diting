@@ -24,6 +24,7 @@ mod markdown;
 mod markdown_disclosures;
 mod markdown_live_dom;
 mod markdown_visibility;
+mod media;
 mod navigate;
 mod navigate_commit;
 mod net;
@@ -37,6 +38,7 @@ mod settle;
 pub use export::ExportedDom;
 pub use history::HistoryJump;
 pub use markdown::RenderedMarkdownOptions;
+pub use media::{split_blocking_body_stylesheet, ParserMediaGate};
 pub use net::{NavigationRecord, NetworkEvent, StoredResponseBody};
 pub use parser_park::ParserGate;
 pub use readiness::collapse_rendered_whitespace;
@@ -377,6 +379,7 @@ pub struct Page {
     /// background loader so `DOMContentLoaded` is not blocked by paused or
     /// slow subresources.
     pub pending_parser_media: Vec<(String, diting_net::ResourceType)>,
+    deferred_parser_media: Option<media::DeferredParserMedia>,
     pub proxy_url: Option<String>,
     pub bypass_service_worker: bool,
     pub sw_registrations: Vec<diting_js::ops::StoredSwRegistration>,
@@ -564,6 +567,7 @@ impl Page {
             parser_commit: false,
             parked_nav: None,
             pending_parser_media: Vec::new(),
+            deferred_parser_media: None,
             proxy_url: None,
             bypass_service_worker: false,
             sw_registrations: Vec::new(),

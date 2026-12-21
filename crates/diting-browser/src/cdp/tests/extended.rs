@@ -841,22 +841,20 @@ async fn cdp_dom_and_ax_helpers_cache_non_enumerably_and_observer_survives_conso
         .await;
     assert!(ax["nodes"].as_array().is_some_and(|a| !a.is_empty()));
 
-    // Both cached initializers must live inside frozen, write-once `__diting_cdp`
-    // (NOT on writable `globalThis`) and resist tampering by page scripts.
+    // Accessibility now runs natively inside Rust V8 (`diting_js::runtime::a11y`, Wave L2),
+    // leaving zero JS helper surface (`axInit === undefined`). The DOM initializer still lives
+    // inside frozen, write-once `__diting_cdp` (NOT on writable `globalThis`) and resists tampering.
     let probe = client
         .run(
             "Runtime.evaluate",
             json!({
                 "expression": "(() => { \
                     const origDom = globalThis.__diting_cdp && globalThis.__diting_cdp.domInit; \
-                    const origAx = globalThis.__diting_cdp && globalThis.__diting_cdp.axInit; \
                     try { globalThis.__diting_cdp.domInit = () => null; } catch (_) {} \
-                    try { globalThis.__diting_cdp.axInit = () => null; } catch (_) {} \
                     return { \
                         domFn: typeof origDom === 'function', \
-                        axFn: typeof origAx === 'function', \
+                        axNative: typeof (globalThis.__diting_cdp && globalThis.__diting_cdp.axInit) === 'undefined', \
                         domImmutable: globalThis.__diting_cdp.domInit === origDom, \
-                        axImmutable: globalThis.__diting_cdp.axInit === origAx, \
                         notOnGlobal: !('__diting_cdp_dom_init' in globalThis) && !('__diting_cdp_ax_init' in globalThis) \
                     }; \
                 })()",
@@ -867,9 +865,8 @@ async fn cdp_dom_and_ax_helpers_cache_non_enumerably_and_observer_survives_conso
         .await;
     let pv = &probe["result"]["value"];
     assert_eq!(pv["domFn"], json!(true), "pv={pv}");
-    assert_eq!(pv["axFn"], json!(true), "pv={pv}");
+    assert_eq!(pv["axNative"], json!(true), "pv={pv}");
     assert_eq!(pv["domImmutable"], json!(true), "pv={pv}");
-    assert_eq!(pv["axImmutable"], json!(true), "pv={pv}");
     assert_eq!(pv["notOnGlobal"], json!(true), "pv={pv}");
 
     // Mutate attribute while console.debug is clobbered; DOM.attributeModified must still arrive.

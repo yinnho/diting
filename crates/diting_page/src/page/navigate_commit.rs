@@ -718,6 +718,7 @@ impl Page {
         self.navigation_epoch += 1;
         self.lifecycle = LifecycleState::Loading;
         self.pending_parser_media.clear();
+        self.deferred_parser_media = None;
         self.parked_nav = None;
 
         if url.scheme() == "about" {

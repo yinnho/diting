@@ -126,7 +126,7 @@ impl ExceptionInfo {
     }
 }
 
-fn get_obj_prop<'s>(
+pub(super) fn get_obj_prop<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: Local<'_, v8::Object>,
     name: &str,
@@ -152,7 +152,7 @@ fn del_obj_prop(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>, na
     }
 }
 
-fn get_or_create_objects_table<'s>(
+pub(super) fn get_or_create_objects_table<'s>(
     scope: &mut v8::PinScope<'s, '_>,
 ) -> Option<Local<'s, v8::Object>> {
     let global = scope.get_current_context().global(scope);
@@ -672,7 +672,7 @@ impl JsRuntime {
 
     /// An id as the engine spells it. Chrome's number reader steps over the
     /// blanks before an id and stops at the first one after it.
-    fn id_key(object_id: &str) -> &str {
+    pub(super) fn id_key(object_id: &str) -> &str {
         object_id.trim_start()
     }
 

@@ -262,7 +262,7 @@ pub(super) async fn set_download_behavior(
     let ctx = optional_string(params, "browserContextId")?;
     let mut hub = hub.lock().await;
     if let Some(context) = ctx {
-        if context != CONTEXT_ID && !hub.contexts.contains_key(context) {
+        if context != CONTEXT_ID && !hub.contexts.contains_non_default(context) {
             return Err(invalid(&format!(
                 "Failed to find browser context for id {context}"
             )));
