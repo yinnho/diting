@@ -615,17 +615,17 @@ pub fn default_plugins_dir() -> PathBuf {
             return PathBuf::from(dir);
         }
     }
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".diting").join("plugins")
+    crate::config::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".diting")
+        .join("plugins")
 }
 
 pub fn default_plugin_data_root() -> PathBuf {
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".diting").join("plugin-data")
+    crate::config::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".diting")
+        .join("plugin-data")
 }
 
 pub fn discover_plugins(

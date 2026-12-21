@@ -13,6 +13,7 @@ publish = false
 [dependencies]
 diting_dom = { path = "../diting_dom" }
 diting_css = { path = "../diting_css" }
+diting_imgcodec = { path = "../diting_imgcodec" }
 # --- layout core (#42 ① / #46: taffy main 802e497 vendored as diting_taffy;
 # that rev carried the #300 float tail-segment fix that 0.15.1 lacks) ---
 # taffy_tree is additionally listed because the unified graph already enables
@@ -42,7 +43,6 @@ diting_swash = { path = "../diting_swash", default-features = false, features = 
     "render",
 ] }
 url = "2"
-base64 = "0.23"
 brotli-decompressor = "6"
 # Memory-mapped system fonts (the 183 MB color-emoji face stays on disk until
 # glyphs are touched).
@@ -61,6 +61,7 @@ image-webp = "0.2"
 gif = "0.14"
 
 [dev-dependencies]
+base64 = "0.23"
 diting_html5ever = { path = "../diting_html5ever" }
 tempfile = "3"
 

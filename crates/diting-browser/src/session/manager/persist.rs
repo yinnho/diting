@@ -605,48 +605,12 @@ impl SessionManager {
     }
 }
 
-/// How serve-start [`SessionManager::restore_all`] behaves.
-///
-/// Parsed from `DITING_RESTORE_SESSIONS` (case-insensitive, trimmed):
-/// - unset / `1` / `true` / `on` / `all` → [`EagerRestoreMode::All`] (#88 default)
-/// - `0` / `false` / `off` / `no` → [`EagerRestoreMode::Off`]
-/// - `skip-keepalive` / `non-keepalive` / `no-keepalive` → [`EagerRestoreMode::SkipKeepalive`]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EagerRestoreMode {
-    All,
-    Off,
-    SkipKeepalive,
-}
+pub(crate) use crate::config::{eager_restore_mode, EagerRestoreMode};
 
 /// Test lock — parallel tests that flip `DITING_RESTORE_SESSIONS`
 /// hold this so they do not observe each other's env writes.
 #[cfg(test)]
 pub(crate) static RESTORE_SESSIONS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-pub(crate) fn eager_restore_mode() -> EagerRestoreMode {
-    match std::env::var("DITING_RESTORE_SESSIONS")
-        .ok()
-        .as_deref()
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        None | Some("") | Some("1") | Some("true") | Some("yes") | Some("on") | Some("all") => {
-            EagerRestoreMode::All
-        }
-        Some("0") | Some("false") | Some("no") | Some("off") => EagerRestoreMode::Off,
-        Some("skip-keepalive") | Some("non-keepalive") | Some("no-keepalive") => {
-            EagerRestoreMode::SkipKeepalive
-        }
-        Some(other) => {
-            tracing::warn!(
-                value = other,
-                "unknown DITING_RESTORE_SESSIONS — treating as all                  (want 0|off|skip-keepalive|all)"
-            );
-            EagerRestoreMode::All
-        }
-    }
-}
 
 struct CloneMeta {
     use_proxy: bool,

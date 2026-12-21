@@ -145,8 +145,8 @@ pub(crate) fn parse_proxy_endpoint(
     let port = parsed.port().unwrap_or(default_port);
     let auth = if !parsed.username().is_empty() || parsed.password().is_some() {
         Some((
-            diting_env::percent_decode_utf8(parsed.username()),
-            diting_env::percent_decode_utf8(parsed.password().unwrap_or("")),
+            diting_dom::data_url::percent_decode_utf8(parsed.username()),
+            diting_dom::data_url::percent_decode_utf8(parsed.password().unwrap_or("")),
         ))
     } else {
         None
@@ -275,8 +275,8 @@ pub(crate) fn ws_basic_auth_header(parsed: &url::Url) -> Option<String> {
     if parsed.username().is_empty() && parsed.password().is_none() {
         return None;
     }
-    let user = diting_env::percent_decode_utf8(parsed.username());
-    let pass = diting_env::percent_decode_utf8(parsed.password().unwrap_or(""));
+    let user = diting_dom::data_url::percent_decode_utf8(parsed.username());
+    let pass = diting_dom::data_url::percent_decode_utf8(parsed.password().unwrap_or(""));
     let creds = b64_encode(format!("{user}:{pass}").as_bytes());
     Some(format!("Basic {creds}"))
 }

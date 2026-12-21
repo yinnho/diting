@@ -87,10 +87,7 @@ fn workflow_check() -> Check {
 /// that turns it on should show up in doctor so a misconfigured instance
 /// explains itself.
 fn robots_check() -> Check {
-    if std::env::var("DITING_HONOR_ROBOTS")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-    {
+    if crate::config::honor_robots() {
         check(Status::Ok, "robots", "HONOR_ROBOTS set — /fetch, /screenshot and /download check robots.txt (operator opt-in)")
     } else {
         check(
@@ -279,21 +276,15 @@ fn env_checks() -> Vec<Check> {
     out.push(check(
         Status::Info,
         "session restore",
-        match std::env::var("DITING_RESTORE_SESSIONS")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-        {
-            Some("0") | Some("false") | Some("no") | Some("off") => {
-                "off at boot (lazy revive on touch)"
+        match crate::config::eager_restore_mode() {
+            crate::config::EagerRestoreMode::Off => "off at boot (lazy revive on touch)",
+            crate::config::EagerRestoreMode::SkipKeepalive => "at boot, keepalive sessions skipped",
+            crate::config::EagerRestoreMode::All => {
+                "all snapshots at boot (DITING_RESTORE_SESSIONS)"
             }
-            Some("skip-keepalive") | Some("non-keepalive") | Some("no-keepalive") => {
-                "at boot, keepalive sessions skipped"
-            }
-            _ => "all snapshots at boot (DITING_RESTORE_SESSIONS)",
         },
     ));
-    if std::env::var_os("DITING_ALLOW_PRIVATE_NETWORK").is_some() {
+    if diting::diting_net::client::env_allows_private_network() {
         out.push(check(
             Status::Warn,
             "ssrf",

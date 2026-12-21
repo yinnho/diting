@@ -179,52 +179,44 @@ impl From<io::Error> for JpegEncodeError {
     }
 }
 
-/// Encode an interleaved RGB8 buffer as baseline JPEG into `out`, with
-/// `quality` in 1-100 (libjpeg's scaling algorithm; 75 matches the authoring
-/// export's historical default). The result has no subsampling and a plain
-/// 1:1 JFIF header — byte-compatible with what `image` 0.25.10's
-/// `JpegEncoder` produced for the same input at intake.
-pub fn encode_jpeg_rgb(
-    out: &mut Vec<u8>,
-    rgb: &[u8],
-    width: u32,
-    height: u32,
-    quality: u8,
-) -> Result<(), JpegEncodeError> {
-    // Size gate first: the buffer-length arithmetic below is only safe once
-    // width/height are known to fit u16 (JPEG's own dimension limit).
-    let (width, height) = match (u16::try_from(width), u16::try_from(height)) {
-        (Ok(w @ 1..), Ok(h @ 1..)) => (w, h),
-        _ => return Err(JpegEncodeError::InvalidSize(width, height)),
-    };
-    let expected = width as usize * height as usize * 3;
-    if rgb.len() != expected {
-        return Err(JpegEncodeError::BadBufferLen {
-            expected,
-            got: rgb.len(),
-        });
-    }
+#[derive(Clone, Copy)]
+enum Subsampling {
+    Yuv444,
+    Yuv420,
+}
 
-    // Derive our quantization table scaling value using the libjpeg algorithm
+fn scaled_quant_tables(quality: u8) -> [[u8; 64]; 2] {
     let scale = u32::from(clamp(quality, 1, 100));
     let scale = if scale < 50 {
         5000 / scale
     } else {
         200 - scale * 2
     };
-
     let mut tables = [STD_LUMA_QTABLE, STD_CHROMA_QTABLE];
     for t in tables.iter_mut() {
         for v in t.iter_mut() {
             *v = clamp((u32::from(*v) * scale + 50) / 100, 1, u32::from(u8::MAX)) as u8;
         }
     }
+    tables
+}
 
+fn write_baseline_headers(
+    writer: &mut BitWriter<'_>,
+    width: u16,
+    height: u16,
+    tables: &[[u8; 64]; 2],
+    subsampling: Subsampling,
+) -> io::Result<()> {
+    let (yh, yv) = match subsampling {
+        Subsampling::Yuv444 => (1, 1),
+        Subsampling::Yuv420 => (2, 2),
+    };
     let components = [
         Component {
             id: LUMAID,
-            h: 1,
-            v: 1,
+            h: yh,
+            v: yv,
             tq: LUMADESTINATION,
             dc_table: LUMADESTINATION,
             ac_table: LUMADESTINATION,
@@ -246,8 +238,6 @@ pub fn encode_jpeg_rgb(
             ac_table: CHROMADESTINATION,
         },
     ];
-
-    let mut writer = BitWriter::new(out);
 
     writer.write_marker(SOI)?;
 
@@ -302,12 +292,77 @@ pub fn encode_jpeg_rgb(
 
     build_scan_header(&mut buf, &components);
     writer.write_segment(SOS, &buf)?;
+    Ok(())
+}
 
+/// Encode an interleaved RGB8 buffer as baseline JPEG (4:4:4) into `out`, with
+/// `quality` in 1-100 (libjpeg's scaling algorithm; 75 matches the authoring
+/// export's historical default). Byte-compatible with `image` 0.25.10's
+/// `JpegEncoder`.
+pub fn encode_jpeg_rgb(
+    out: &mut Vec<u8>,
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    quality: u8,
+) -> Result<(), JpegEncodeError> {
+    let (width, height) = match (u16::try_from(width), u16::try_from(height)) {
+        (Ok(w @ 1..), Ok(h @ 1..)) => (w, h),
+        _ => return Err(JpegEncodeError::InvalidSize(width, height)),
+    };
+    let expected = width as usize * height as usize * 3;
+    if rgb.len() != expected {
+        return Err(JpegEncodeError::BadBufferLen {
+            expected,
+            got: rgb.len(),
+        });
+    }
+
+    let tables = scaled_quant_tables(quality);
+    let mut writer = BitWriter::new(out);
+    write_baseline_headers(&mut writer, width, height, &tables, Subsampling::Yuv444)?;
     encode_rgb_blocks(&mut writer, rgb, width, height, &tables)?;
-
     writer.pad_byte()?;
     writer.write_marker(EOI)?;
     Ok(())
+}
+
+/// Encode a straight-alpha RGBA8 buffer as baseline 4:2:0 JPEG (compositing
+/// transparent pixels over black, matching Chrome's `<canvas>` JPEG export).
+pub fn encode_jpeg_rgba_420(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    quality: u8,
+) -> Result<Vec<u8>, JpegEncodeError> {
+    let (width_u16, height_u16) = match (u16::try_from(width), u16::try_from(height)) {
+        (Ok(w @ 1..), Ok(h @ 1..)) => (w, h),
+        _ => return Err(JpegEncodeError::InvalidSize(width, height)),
+    };
+    let expected = width_u16 as usize * height_u16 as usize * 4;
+    if rgba.len() != expected {
+        return Err(JpegEncodeError::BadBufferLen {
+            expected,
+            got: rgba.len(),
+        });
+    }
+
+    let tables = scaled_quant_tables(quality);
+    let mut out = Vec::with_capacity((width_u16 as usize * height_u16 as usize / 2).max(1024));
+    {
+        let mut writer = BitWriter::new(&mut out);
+        write_baseline_headers(
+            &mut writer,
+            width_u16,
+            height_u16,
+            &tables,
+            Subsampling::Yuv420,
+        )?;
+        encode_rgba_blocks_420(&mut writer, rgba, width_u16, height_u16, &tables)?;
+        writer.pad_byte()?;
+        writer.write_marker(EOI)?;
+    }
+    Ok(out)
 }
 
 #[inline]
@@ -470,19 +525,20 @@ impl BitWriter<'_> {
         dctable: &[(u8, u16); 256],
         actable: &[(u8, u16); 256],
     ) -> io::Result<i32> {
-        // Differential DC encoding
+        // Differential DC encoding (baseline 8-bit DC category 0..=11 -> -2047..=2047).
         let dcval = block[0];
-        let diff = dcval - prevdc;
+        let diff = (dcval - prevdc).clamp(-2047, 2047);
         let (size, value) = encode_coefficient(diff);
 
         self.huffman_encode(size, dctable)?;
         self.write_bits(value, size)?;
 
-        // Figure F.2
+        // Figure F.2 (baseline 8-bit AC category 1..=10 -> -1023..=1023).
         let mut zero_run = 0;
 
         for &k in &UNZIGZAG[1..] {
-            if block[k as usize] == 0 {
+            let coeff = block[k as usize].clamp(-1023, 1023);
+            if coeff == 0 {
                 zero_run += 1;
             } else {
                 while zero_run > 15 {
@@ -490,7 +546,7 @@ impl BitWriter<'_> {
                     zero_run -= 16;
                 }
 
-                let (size, value) = encode_coefficient(block[k as usize]);
+                let (size, value) = encode_coefficient(coeff);
                 let symbol = (zero_run << 4) | size;
 
                 self.huffman_encode(symbol, actable)?;
@@ -500,7 +556,7 @@ impl BitWriter<'_> {
             }
         }
 
-        if block[UNZIGZAG[63] as usize] == 0 {
+        if block[UNZIGZAG[63] as usize].clamp(-1023, 1023) == 0 {
             self.huffman_encode(0x00, actable)?;
         }
 
@@ -647,6 +703,103 @@ fn rgb_to_ycbcr(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
     let cr = (C_VR * r - C_VG * g - C_VB * b + UV_BIAS_ROUNDING) >> 16;
 
     (y as u8, cb as u8, cr as u8)
+}
+
+#[inline]
+fn rgba_over_black(rgba: &[u8], width: usize, height: usize, x: usize, y: usize) -> (u8, u8, u8) {
+    let px = x.min(width - 1);
+    let py = y.min(height - 1);
+    let i = (py * width + px) * 4;
+    let a = u32::from(rgba[i + 3]);
+    let r = ((u32::from(rgba[i]) * a + 127) / 255) as u8;
+    let g = ((u32::from(rgba[i + 1]) * a + 127) / 255) as u8;
+    let b = ((u32::from(rgba[i + 2]) * a + 127) / 255) as u8;
+    (r, g, b)
+}
+
+fn encode_rgba_blocks_420(
+    writer: &mut BitWriter<'_>,
+    rgba: &[u8],
+    width: u16,
+    height: u16,
+    tables: &[[u8; 64]; 2],
+) -> io::Result<()> {
+    let (w, h) = (usize::from(width), usize::from(height));
+    let mut y_dcprev = 0;
+    let mut cb_dcprev = 0;
+    let mut cr_dcprev = 0;
+
+    let mut yblock = [0u8; 64];
+    let mut cb_block = [0u8; 64];
+    let mut cr_block = [0u8; 64];
+    let mut dct_block = [0i32; 64];
+
+    for my in (0..h).step_by(16) {
+        for mx in (0..w).step_by(16) {
+            for (by, bx) in [(0usize, 0usize), (0, 8), (8, 0), (8, 8)] {
+                for dy in 0..8 {
+                    for dx in 0..8 {
+                        let (r, g, b) = rgba_over_black(rgba, w, h, mx + bx + dx, my + by + dy);
+                        yblock[dy * 8 + dx] = rgb_to_ycbcr(r, g, b).0;
+                    }
+                }
+                fdct(&yblock, &mut dct_block);
+                for i in 0..64 {
+                    dct_block[i] =
+                        ((dct_block[i] / 8) as f32 / f32::from(tables[0][i])).round() as i32;
+                }
+                y_dcprev = writer.write_block(
+                    &dct_block,
+                    y_dcprev,
+                    &STD_LUMA_DC_HUFF_LUT,
+                    &STD_LUMA_AC_HUFF_LUT,
+                )?;
+            }
+
+            for cy in 0..8 {
+                for cx in 0..8 {
+                    let (mut rs, mut gs, mut bs) = (0u32, 0u32, 0u32);
+                    for (dx, dy) in [(0usize, 0usize), (1, 0), (0, 1), (1, 1)] {
+                        let (r, g, b) =
+                            rgba_over_black(rgba, w, h, mx + cx * 2 + dx, my + cy * 2 + dy);
+                        rs += u32::from(r);
+                        gs += u32::from(g);
+                        bs += u32::from(b);
+                    }
+                    let (_, cb, cr) = rgb_to_ycbcr(
+                        ((rs + 2) / 4) as u8,
+                        ((gs + 2) / 4) as u8,
+                        ((bs + 2) / 4) as u8,
+                    );
+                    cb_block[cy * 8 + cx] = cb;
+                    cr_block[cy * 8 + cx] = cr;
+                }
+            }
+
+            fdct(&cb_block, &mut dct_block);
+            for i in 0..64 {
+                dct_block[i] = ((dct_block[i] / 8) as f32 / f32::from(tables[1][i])).round() as i32;
+            }
+            cb_dcprev = writer.write_block(
+                &dct_block,
+                cb_dcprev,
+                &STD_CHROMA_DC_HUFF_LUT,
+                &STD_CHROMA_AC_HUFF_LUT,
+            )?;
+
+            fdct(&cr_block, &mut dct_block);
+            for i in 0..64 {
+                dct_block[i] = ((dct_block[i] / 8) as f32 / f32::from(tables[1][i])).round() as i32;
+            }
+            cr_dcprev = writer.write_block(
+                &dct_block,
+                cr_dcprev,
+                &STD_CHROMA_DC_HUFF_LUT,
+                &STD_CHROMA_AC_HUFF_LUT,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)] // upstream shape (image 0.25.10)

@@ -25,44 +25,14 @@ pub const ALLOW_ANY_HOST_ENV: &str = "DITING_ALLOW_ANY_HOST";
 
 /// True when the operator opted out of the guard.
 pub fn disabled_by_env() -> bool {
-    std::env::var(ALLOW_ANY_HOST_ENV).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    crate::config::allow_any_host()
 }
 
 /// Host part of an authority (`host[:port]`, `[v6]:port`, bare v6), lowercased.
 /// Returns `None` for malformed authorities containing whitespace, control
-/// bytes, userinfo (`@`), path separators, or a non-numeric port.
+/// bytes, userinfo (`@`), path separators, or an invalid port.
 pub(crate) fn parse_host_part(authority: &str) -> Option<String> {
-    let a = authority.trim();
-    if a.is_empty()
-        || a.bytes().any(|b| {
-            b.is_ascii_control()
-                || b.is_ascii_whitespace()
-                || matches!(b, b'@' | b'/' | b'\\' | b'?' | b'#')
-        })
-    {
-        return None;
-    }
-    let host = if let Some(rest) = a.strip_prefix('[') {
-        let end = rest.find(']')?;
-        let after = &rest[end + 1..];
-        if !after.is_empty() {
-            let port = after.strip_prefix(':')?;
-            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-        }
-        &a[..end + 2]
-    } else if a.matches(':').count() == 1 {
-        let (h, port) = a.split_once(':')?;
-        if h.is_empty() || port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        h
-    } else {
-        a
-    };
-    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
-    (!normalized.is_empty()).then_some(normalized)
+    parse_host_and_port(authority).map(|(host, _)| host)
 }
 
 #[cfg(test)]
@@ -78,21 +48,7 @@ pub fn is_loopback_host(host: &str) -> bool {
 /// Host part of an `Origin` header value; `None` for `null`, non-HTTP(S)
 /// schemes, userinfo/path tricks, or unparsable values.
 fn origin_host(origin: &str) -> Option<String> {
-    let o = origin.trim();
-    let (scheme, rest) = o.split_once("://")?;
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return None;
-    }
-    // RFC 6454 serialized origins carry only `scheme "://" host [ ":" port ]`
-    // — reject any path/query/fragment/userinfo/whitespace tricks.
-    if rest.is_empty()
-        || rest
-            .bytes()
-            .any(|b| matches!(b, b'/' | b'\\' | b'?' | b'#' | b'@'))
-    {
-        return None;
-    }
-    parse_host_part(rest)
+    origin_host_and_port(origin).map(|(host, _)| host)
 }
 
 /// Host and optional explicit port of an authority, lowercased.

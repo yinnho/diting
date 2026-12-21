@@ -29,36 +29,8 @@ crate::webidl::core::v8_util::ext_refs!(=>
 // =========================================================================
 
 pub(crate) use crate::webidl::core::b64::{
-    decode_forgiving as forgiving_base64_decode, decode_lossy as decode_base64_clean,
-    encode_std as encode_base64,
+    decode_lossy as decode_base64_clean, encode_std as encode_base64,
 };
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-pub(crate) fn percent_decode_to_bytes(s: &str) -> Vec<u8> {
-    let raw = s.as_bytes();
-    let mut out = Vec::with_capacity(raw.len());
-    let mut i = 0usize;
-    while i < raw.len() {
-        if raw[i] == b'%' && i + 2 < raw.len() {
-            if let (Some(hi), Some(lo)) = (hex_nibble(raw[i + 1]), hex_nibble(raw[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(raw[i]);
-        i += 1;
-    }
-    out
-}
 
 pub(crate) fn vec_to_u8_array<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -276,152 +248,28 @@ webidl_cb!(fn cb_install_wasm_streaming(scope, args) {
     do_install_wasm_streaming_fallback(scope, global, slot);
 });
 
-fn parse_data_url_mime(raw_meta: &str) -> (String, bool) {
-    let mut trimmed = raw_meta.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
-    let mut is_b64 = false;
-    if let Some(semi) = trimmed.rfind(';') {
-        let tail = trimmed[semi + 1..].trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
-        if tail.eq_ignore_ascii_case("base64") {
-            is_b64 = true;
-            trimmed = &trimmed[..semi];
-        }
-    }
-    let normalized = if trimmed.starts_with(';') {
-        format!("text/plain{trimmed}")
-    } else {
-        trimmed.to_string()
-    };
-    if normalized.is_empty() {
-        return ("text/plain;charset=US-ASCII".to_string(), is_b64);
-    }
-    let mut parts = normalized.split(';');
-    let essence = parts.next().unwrap_or("").trim_matches([' ', '\t']);
-    let valid_essence = essence.split_once('/').is_some_and(|(ty, sub)| {
-        !ty.is_empty()
-            && !sub.is_empty()
-            && super::headers_api::is_http_token(ty)
-            && super::headers_api::is_http_token(sub)
-    });
-    if !valid_essence {
-        return ("text/plain;charset=US-ASCII".to_string(), is_b64);
-    }
-    let mut out = essence.to_ascii_lowercase();
-    let mut seen_params: Vec<String> = Vec::new();
-    for raw_param in parts {
-        let p = raw_param.trim_matches([' ', '\t']);
-        let Some((k, v)) = p.split_once('=') else {
-            continue;
-        };
-        let k_lc = k.to_ascii_lowercase();
-        if k_lc.is_empty() || !super::headers_api::is_http_token(&k_lc) {
-            continue;
-        }
-        let v_trimmed = v.trim_end_matches([' ', '\t']);
-        if v_trimmed.is_empty() || seen_params.iter().any(|s| s == &k_lc) {
-            continue;
-        }
-        seen_params.push(k_lc.clone());
-        let val_out = if let Some(rest) = v_trimmed.strip_prefix('"') {
-            let mut unquoted = String::new();
-            let mut chars = rest.chars();
-            let mut esc = false;
-            for ch in chars.by_ref() {
-                if esc {
-                    unquoted.push(ch);
-                    esc = false;
-                } else if ch == '\\' {
-                    esc = true;
-                } else if ch == '"' {
-                    break;
-                } else {
-                    unquoted.push(ch);
-                }
-            }
-            if esc {
-                unquoted.push('\\');
-            }
-            if !unquoted.is_empty() && super::headers_api::is_http_token(&unquoted) {
-                unquoted
-            } else {
-                let mut q = String::with_capacity(unquoted.len() + 2);
-                q.push('"');
-                for ch in unquoted.chars() {
-                    if ch == '"' || ch == '\\' {
-                        q.push('\\');
-                    }
-                    q.push(ch);
-                }
-                q.push('"');
-                q
-            }
-        } else if super::headers_api::is_http_token(v_trimmed) {
-            v_trimmed.to_string()
-        } else {
-            let mut q = String::with_capacity(v_trimmed.len() + 2);
-            q.push('"');
-            for ch in v_trimmed.chars() {
-                if ch == '"' || ch == '\\' {
-                    q.push('\\');
-                }
-                q.push(ch);
-            }
-            q.push('"');
-            q
-        };
-        out.push(';');
-        out.push_str(&k_lc);
-        out.push('=');
-        out.push_str(&val_out);
-    }
-    (out, is_b64)
-}
-
 /// Decode a WHATWG `data:` URL into `(mime, bytes)`, returning `None` on
 /// malformed syntax or an invalid base64 payload.
 pub(crate) fn decode_data_url(url: &str) -> Option<(String, Vec<u8>)> {
-    let no_frag = url.split('#').next().unwrap_or(url);
-    if !no_frag
-        .get(..5)
-        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
-    {
-        return None;
-    }
-    let comma = no_frag.find(',')?;
-    let raw_meta = no_frag.get(5..comma).unwrap_or("");
-    let (mime, is_b64) = parse_data_url_mime(raw_meta);
-    let payload = &no_frag[comma + 1..];
-    let decoded_payload = percent_decode_to_bytes(payload);
-    let bytes = if is_b64 {
-        forgiving_base64_decode(&decoded_payload)?
-    } else {
-        decoded_payload
-    };
-    Some((mime, bytes))
+    diting_dom::data_url::decode_data_url(url)
 }
 
 webidl_cb!(fn cb_data_url_bytes(scope, args, mut rv) {
     let url = args.get(0).to_rust_string_lossy(scope);
-    let no_frag = url.split('#').next().unwrap_or(&url);
-    let Some(comma) = no_frag.find(',') else {
-        throw_type_error(scope, "Invalid data: URL");
-        return;
-    };
-    let raw_meta = no_frag.get(5..comma).unwrap_or("");
-    let (mime, is_b64) = parse_data_url_mime(raw_meta);
-    let payload = &no_frag[comma + 1..];
-    let decoded_payload = percent_decode_to_bytes(payload);
-    let bytes = if is_b64 {
-        let Some(b) = forgiving_base64_decode(&decoded_payload) else {
+    let decoded = match diting_dom::data_url::decode_data_url_bounded(&url, None) {
+        Ok(d) => d,
+        Err(diting_dom::data_url::DataUrlError::InvalidBase64) => {
             throw_type_error(scope, "Invalid data: URL base64 payload");
             return;
-        };
-        b
-    } else {
-        decoded_payload
+        }
+        Err(_) => {
+            throw_type_error(scope, "Invalid data: URL");
+            return;
+        }
     };
     let out = v8::Object::new(scope);
-    let b_arr = vec_to_u8_array(scope, &bytes);
-    let mv = v8_str(scope, &mime);
+    let b_arr = vec_to_u8_array(scope, &decoded.bytes);
+    let mv = v8_str(scope, &decoded.meta.mime);
     set_prop(scope, out, "bytes", b_arr.into());
     set_prop(scope, out, "mime", mv.into());
     rv.set(out.into());

@@ -47,7 +47,6 @@ pub(crate) mod fetch_types;
 mod fetch_walk;
 mod fetch_walk_finalize;
 mod fonts;
-pub(crate) mod http_cache;
 mod props;
 mod security_types;
 mod text_geom;
@@ -94,10 +93,8 @@ mod crypto_secret;
 mod referrer;
 pub use referrer::{fetch_referer, last_valid_referrer_token, resolve_referrer_policy_from};
 mod fetch_client;
+pub(crate) use fetch_client::select_vetted_fallback_client;
 pub use fetch_client::{cached_request_client, cached_request_client_with_private};
-pub(crate) use fetch_client::{
-    clear_fetch_client_cache, clear_runtime_fetch_client_cache, select_vetted_fallback_client,
-};
 mod cssom_used;
 mod cssom_value;
 mod image_info;

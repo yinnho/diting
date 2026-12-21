@@ -17,9 +17,9 @@ pub mod wreq_client;
 /// (diting_js's fetch/XHR walk and module loader).
 pub use diting_wire as wire;
 
-pub use client::cache_policy;
 pub use client::{
-    env_allows_private_network, CallbackRegistry, HttpCache, HttpClient, InFlightScripted,
+    cache_fetch, cache_policy, env_allows_private_network, CallbackRegistry, FetchCacheEntry,
+    FetchCacheLookup, FetchCacheStore, HttpCache, HttpClient, InFlightScripted,
     InterceptResolution, InterceptedRequest, NetError, RedirectHop, RequestCallback, RequestInfo,
     ResourceType, Response, ResponseCallback, INTERCEPT_RESOLUTION_TIMEOUT_MS,
 };
@@ -79,27 +79,24 @@ pub use wreq_client::{
 };
 pub use wreq_client::{CLAIMED_CHROME_MAJOR, DEFAULT_TLS_FINGERPRINT};
 
-/// Drop all idle pooled HTTP/TLS clients (`STEALTH_POOLS` and
-/// `client::shared_pool::POOLS`) and SSRF DNS verdict caches so idle daemons
-/// release BoringSSL `SSL_CTX`s, TLS session caches, HTTP/2 connection pools,
-/// and cached hostname verdicts. Subsequent requests transparently rebuild
-/// pooled clients and re-vet hostnames on demand.
+/// Drop all idle pooled HTTP/TLS clients (`client::pool`) and SSRF DNS verdict
+/// caches so idle daemons release BoringSSL `SSL_CTX`s, TLS session caches,
+/// HTTP/2 connection pools, and cached hostname verdicts. Subsequent requests
+/// transparently rebuild pooled clients and re-vet hostnames on demand.
 pub fn flush_idle_pools() {
-    wreq_client::flush_idle_pools();
-    client::HttpClient::flush_shared_pools();
+    client::pool::flush_idle_pools();
     client::ssrf::clear_caches();
 }
 
 /// Re-exported Tokio runtime identifier for per-runtime pool teardown (`diting` facade).
 pub use tokio::runtime::Id as RuntimeId;
 
-/// Drop pooled HTTP/TLS clients (`STEALTH_POOLS` and `shared_pool::POOLS`)
-/// owned by `runtime_id`. Call before shutting down a `current_thread` worker
-/// or stateless `v8-page` runtime so its Hyper H2 drivers and BoringSSL
-/// contexts are released immediately without disturbing sibling runtimes.
+/// Drop pooled HTTP/TLS clients (`client::pool`) owned by `runtime_id`. Call
+/// before shutting down a `current_thread` worker or stateless `v8-page`
+/// runtime so its Hyper H2 drivers and BoringSSL contexts are released
+/// immediately without disturbing sibling runtimes.
 pub fn flush_runtime_pools(runtime_id: RuntimeId) {
-    wreq_client::flush_runtime_pools(runtime_id);
-    client::HttpClient::flush_runtime_shared_pools(runtime_id);
+    client::pool::flush_runtime_pools(runtime_id);
 }
 
 /// Per-response wire metadata captured directly from `diting_wire::Response`

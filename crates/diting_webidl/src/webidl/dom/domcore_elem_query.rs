@@ -122,8 +122,7 @@ fn iframe_doc_fragment_id(
     if frag.is_empty() {
         return None;
     }
-    let decoded = crate::webidl::fetch::fetch_helpers::percent_decode_to_bytes(frag);
-    let s = String::from_utf8_lossy(&decoded).into_owned();
+    let s = diting_dom::data_url::percent_decode_utf8(frag);
     (!s.is_empty()).then_some(s)
 }
 

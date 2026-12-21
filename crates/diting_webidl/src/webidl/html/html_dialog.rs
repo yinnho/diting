@@ -198,8 +198,7 @@ pub(crate) fn expand_details_for_fragment(
     if raw_id.is_empty() {
         return;
     }
-    let decoded = crate::webidl::fetch::fetch_helpers::percent_decode_to_bytes(raw_id);
-    let id_str = String::from_utf8_lossy(&decoded).into_owned();
+    let id_str = diting_dom::data_url::percent_decode_utf8(raw_id);
     let Some(doc) = prop_obj(scope, global, "document") else {
         return;
     };

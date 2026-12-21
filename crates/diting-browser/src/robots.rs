@@ -245,9 +245,7 @@ pub async fn assert_allowed(url: &str) -> Result<(), String> {
 /// The operator-level opt-in. Deliberately not a per-request field: the
 /// robots stance belongs to whoever runs the instance, not to each caller.
 fn honor_env() -> bool {
-    std::env::var("DITING_HONOR_ROBOTS")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
+    crate::config::honor_robots()
 }
 
 /// Fetch and classify the host's robots.txt. Uses the honest product UA and
@@ -579,22 +577,7 @@ fn rule_matches(pattern: &str, target: &str) -> bool {
 /// delegate to the engine's deny-set, so embedded-IPv6 wrappers around a
 /// private v4 (::ffff:127.0.0.1, 6to4, NAT64…) are caught too.
 pub(crate) fn is_private_host(host: &str) -> bool {
-    let h = host.trim_end_matches('.').to_ascii_lowercase();
-    if h == "localhost"
-        || h.ends_with(".localhost")
-        || h.ends_with(".local")
-        || h.ends_with(".internal")
-    {
-        return true;
-    }
-    let literal = h
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(&h);
-    match literal.parse::<std::net::IpAddr>() {
-        Ok(ip) => diting::diting_net::client::is_forbidden_base(ip),
-        Err(_) => false,
-    }
+    diting::diting_net::client::is_private_host_str(host)
 }
 
 #[cfg(test)]

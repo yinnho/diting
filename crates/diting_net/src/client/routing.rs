@@ -7,7 +7,11 @@ use diting_wire::header::{HeaderMap, HeaderValue};
 use diting_wire::{Client, Method};
 use url::Url;
 
-use super::{shared_pool, tuned_builder, HttpClient, SsrfGuardResolver};
+use super::pool::{
+    get_or_build_with_fallback, shared_plain_pool_enabled, ClientPoolRoute, ClientPoolSpec,
+    ClientTlsProfile,
+};
+use super::{tuned_builder, HttpClient, SsrfGuardResolver};
 
 /// Parse and validate a proxy URL before handing it to `diting_wire::Proxy`.
 /// Rejects unsupported schemes (`socks://`, `ftp://`, etc.) and empty hosts
@@ -68,13 +72,21 @@ impl HttpClient {
         &**self
             .client
             .get_or_init(|| async {
-                if !self.fresh_pool {
-                    if let Some(shared) = shared_pool::shared_client(
-                        shared_pool::Flavor::Proxied(self.proxy_url.clone().unwrap_or_default()),
-                        self.emulate_chrome,
-                    ) {
-                        return shared;
-                    }
+                if !self.fresh_pool && shared_plain_pool_enabled() {
+                    let tls = if self.emulate_chrome {
+                        ClientTlsProfile::ChromeDefault
+                    } else {
+                        ClientTlsProfile::Plain
+                    };
+                    let route = match self.proxy_url.as_deref() {
+                        Some(p) => ClientPoolRoute::Proxied(p.to_string()),
+                        None => ClientPoolRoute::Direct {
+                            allow_private_network: self.allow_private_network,
+                        },
+                    };
+                    return get_or_build_with_fallback(ClientPoolSpec::stream(
+                        route, tls, 10, 30_000,
+                    ));
                 }
                 // No manual Accept-Encoding header: with the gzip/brotli/
                 // deflate/zstd features the client advertises and decodes on
@@ -94,15 +106,20 @@ impl HttpClient {
         &**self
             .direct_client
             .get_or_init(|| async {
-                if !self.fresh_pool {
-                    if let Some(shared) = shared_pool::shared_client(
-                        shared_pool::Flavor::Direct {
-                            ssrf_private: self.allow_private_network,
+                if !self.fresh_pool && shared_plain_pool_enabled() {
+                    let tls = if self.emulate_chrome {
+                        ClientTlsProfile::ChromeDefault
+                    } else {
+                        ClientTlsProfile::Plain
+                    };
+                    return get_or_build_with_fallback(ClientPoolSpec::stream(
+                        ClientPoolRoute::Direct {
+                            allow_private_network: self.allow_private_network,
                         },
-                        self.emulate_chrome,
-                    ) {
-                        return shared;
-                    }
+                        tls,
+                        10,
+                        30_000,
+                    ));
                 }
                 Arc::new(
                     attach_proxy_or_ssrf_guard(
@@ -173,13 +190,18 @@ impl HttpClient {
         let proxy = diting_env::env_knobs::proxy_from_env()?;
         self.auto_proxy_client
             .get_or_init(|| async move {
-                if !self.fresh_pool {
-                    if let Some(shared) = shared_pool::shared_client(
-                        shared_pool::Flavor::Proxied(proxy.clone()),
-                        self.emulate_chrome,
-                    ) {
-                        return Some(shared);
-                    }
+                if !self.fresh_pool && shared_plain_pool_enabled() {
+                    let tls = if self.emulate_chrome {
+                        ClientTlsProfile::ChromeDefault
+                    } else {
+                        ClientTlsProfile::Plain
+                    };
+                    return Some(get_or_build_with_fallback(ClientPoolSpec::stream(
+                        ClientPoolRoute::Proxied(proxy.clone()),
+                        tls,
+                        10,
+                        30_000,
+                    )));
                 }
                 let Ok(p) = validated_proxy(&proxy) else {
                     tracing::warn!(

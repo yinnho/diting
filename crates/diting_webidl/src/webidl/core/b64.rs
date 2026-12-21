@@ -28,26 +28,9 @@ pub(crate) fn encode_url_nopad(bytes: &[u8]) -> String {
 }
 
 /// WHATWG Infra forgiving-base64 decode (used by `atob` and `data:` URLs).
+#[inline]
 pub(crate) fn decode_forgiving(bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut clean: Vec<u8> = Vec::with_capacity(bytes.len());
-    for &b in bytes {
-        if matches!(b, b'\t' | b'\n' | 0x0C | b'\r' | b' ') {
-            continue;
-        }
-        clean.push(b);
-    }
-    if clean.len().is_multiple_of(4) {
-        if clean.ends_with(b"=") {
-            clean.pop();
-        }
-        if clean.ends_with(b"=") {
-            clean.pop();
-        }
-    }
-    if clean.len() % 4 == 1 || clean.contains(&b'=') {
-        return None;
-    }
-    STD_FORGIVING.decode(&clean).ok()
+    diting_dom::data_url::forgiving_base64_decode(bytes)
 }
 
 /// Standard Base64 decode allowing omitted trailing `=` padding (WebCrypto PEM/SPKI/PKCS8).

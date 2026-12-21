@@ -223,27 +223,6 @@ globalThis.__diting_rangeMouseDown = globalThis.__diting_rangeMouseDown || funct
     globalThis.__diting_range_down = { el: t, old: old };
   } catch (_e) {}
 };
-// Chrome's Enter default action on a non-textarea control (#194): an
-// activation-behavior element (button/link/checkbox…) gets its click — a
-// focused type=button must not submit; any other input inside a form runs
-// the form's implicit submission, requestSubmit first (validation + the
-// cancelable submit event a page listener can veto) with submit() as the
-// fallback. Callers gate on the keydown/keypress pair not being
-// preventDefault'ed, like Chrome — a chat input that swallows Enter to
-// send via XHR stays unsubmitted. The CDP Input.dispatchKeyEvent path
-// (cdp/domains/input.rs) carries an inline twin of this logic.
-globalThis.__diting_enterDefault = globalThis.__diting_enterDefault || function(t) {
-  try {
-    if (!t || !t.localName || t.localName === 'textarea') return;
-    var ln = t.localName;
-    var ty = (ln === 'input') ? String(t.type || 'text').toLowerCase() : '';
-    var activatable = ln === 'button' || ln === 'a' || ln === 'area'
-      || (ln === 'input' && ['button','submit','reset','image','checkbox','radio','file'].indexOf(ty) >= 0);
-    if (activatable) { t.click(); return; }
-    var form = t.form || (t.closest && t.closest('form'));
-    if (form) { if (typeof form.requestSubmit === 'function') { form.requestSubmit(); } else { form.submit(); } }
-  } catch (_e) {}
-};
 // Real input hit-testing descends into child frames; elementFromPoint stops
 // at the iframe element (its spec contract). Returns {el, x, y} with the
 // coordinates translated into the deepest frame's own viewport (iframe-doc
@@ -530,72 +509,6 @@ globalThis.__diting_scrollbarMouseDown = globalThis.__diting_scrollbarMouseDown 
     }
   } catch (_e) {}
   return false;
-};
-globalThis.__diting_touchDispatch = globalThis.__diting_touchDispatch || function(kind, pts) {
-  if (!pts || !pts.length) return;
-  var S = globalThis.__diting_touch || (globalThis.__diting_touch = {active:{}, multi:false});
-  var ids = function() { return Object.keys(S.active).map(Number).sort(function(a,b){return a-b;}); };
-  // Merge the listed points first — touchEnd lists carry final coordinates.
-  for (var i = 0; i < pts.length; i++) {
-    var p = pts[i];
-    var st = S.active[p.id] || (S.active[p.id] = {sx:p.x, sy:p.y});
-    st.x = p.x; st.y = p.y; st.p = p;
-  }
-  var preIds = ids();
-  if (preIds.length > 1) S.multi = true;
-  var primaryId = preIds.length ? preIds[0] : null;
-  var listed = {};
-  for (var j = 0; j < pts.length; j++) listed[pts[j].id] = true;
-  var remaining = [], changed = [];
-  for (var k = 0; k < preIds.length; k++) {
-    (listed[preIds[k]] ? changed : remaining).push(S.active[preIds[k]]);
-  }
-  var isEnd = kind === 'touchEnd' || kind === 'touchCancel';
-  var tapEligible = false;
-  if (isEnd) {
-    tapEligible = remaining.length === 0 && changed.length === 1 && !S.multi;
-    for (var m = 0; m < changed.length; m++) delete S.active[changed[m].p.id];
-    if (!ids().length) S.multi = false;
-  }
-  var p0 = changed.length ? changed[0] : pts[0];
-  var hit = (globalThis.__diting_cdp && globalThis.__diting_cdp.hitTarget) ? globalThis.__diting_cdp.hitTarget(p0.x, p0.y) : null;
-  var target = (hit && hit.el) || document.body;
-  if (!target) return;
-  var ptrName = kind === 'touchStart' ? 'pointerdown' : kind === 'touchMove' ? 'pointermove' : kind === 'touchEnd' ? 'pointerup' : 'pointercancel';
-  var tName = kind === 'touchStart' ? 'touchstart' : kind === 'touchMove' ? 'touchmove' : kind === 'touchEnd' ? 'touchend' : 'touchcancel';
-  if (kind === 'touchStart' && globalThis.__diting_pressActive) globalThis.__diting_pressActive(target);
-  globalThis.__diting_inFrameScope(globalThis.__diting_frameScopeOf(target), function(win) {
-    var mk = function(st) {
-      var p = st.p;
-      return new Touch({identifier: p.id, target: target, clientX: st.x, clientY: st.y,
-        radiusX: p.rx || 1, radiusY: p.ry || 1, rotationAngle: p.rot || 0, force: p.f || 0});
-    };
-    var all = isEnd ? remaining : remaining.concat(changed);
-    // Pointer family first — Chrome fires pointerdown before touchstart.
-    for (var n = 0; n < changed.length; n++) {
-      var st = changed[n];
-      target.dispatchEvent(globalThis.__diting_cdp.markTrusted(new PointerEvent(ptrName, {bubbles:true, cancelable:true, composed:true, view:win,
-        clientX:st.x, clientY:st.y, button:0, buttons:isEnd?0:1,
-        pointerId:st.p.id, pointerType:'touch', isPrimary:st.p.id === primaryId,
-        pressure:isEnd?0:(st.p.f || 0.5), width:(st.p.rx || 1)*2, height:(st.p.ry || 1)*2})));
-    }
-    target.dispatchEvent(globalThis.__diting_cdp.markTrusted(new TouchEvent(tName, {bubbles:true, cancelable:true, composed:true, view:win,
-      touches: all.map(mk), targetTouches: all.map(mk), changedTouches: changed.map(mk)})));
-    if (isEnd && globalThis.__diting_pressActive) globalThis.__diting_pressActive(null);
-    // Tap: one finger, never left the slop radius (kTouchSlop = 8), none
-    // remaining — Chrome's compat mouse events + click.
-    if (kind === 'touchEnd' && tapEligible) {
-      var g = changed[0];
-      var dx = g.x - g.sx, dy = g.y - g.sy;
-      if (dx*dx + dy*dy <= 64) {
-        globalThis.__diting_focusTextEntry(target);
-        target.dispatchEvent(globalThis.__diting_cdp.markTrusted(new MouseEvent('mousedown', {bubbles:true, cancelable:true, view:win, clientX:g.x, clientY:g.y, button:0, buttons:1, detail:1})));
-        target.dispatchEvent(globalThis.__diting_cdp.markTrusted(new MouseEvent('mouseup', {bubbles:true, cancelable:true, view:win, clientX:g.x, clientY:g.y, button:0, buttons:0, detail:1})));
-        var click = globalThis.__diting_cdp.markTrusted(new MouseEvent('click', {bubbles:true, cancelable:true, view:win, clientX:g.x, clientY:g.y, button:0, buttons:0, detail:1}));
-        globalThis.__diting_cdp.dispatchTrustedClick(target, click, false);
-      }
-    }
-  });
 };
 })();
 "#;

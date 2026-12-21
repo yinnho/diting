@@ -255,20 +255,7 @@ pub fn note_proxy_pending_outcome(
 // ---------------------------------------------------------------------------
 
 fn table_path() -> Option<PathBuf> {
-    if crate::env_knobs::ephemeral() {
-        return None;
-    }
-    if let Some(dir) = crate::env_knobs::data_dir_override() {
-        return Some(dir.join("route-table.json"));
-    }
-    #[cfg(test)]
-    {
-        None
-    }
-    #[cfg(not(test))]
-    {
-        crate::env_knobs::app_data_dir().map(|d| d.join("route-table.json"))
-    }
+    crate::atomic_fs::StorageRoot::resolve().route_table_path()
 }
 
 fn load_table() -> HashMap<String, DirectFailState> {
@@ -281,75 +268,44 @@ fn load_table() -> HashMap<String, DirectFailState> {
     map
 }
 
-fn write_persisted_to_path(path: &PathBuf, body: &str) {
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
-    if std::fs::write(&tmp, body.as_bytes()).is_err() {
-        return;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-            return;
-        }
-    }
-    if std::fs::rename(&tmp, path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+fn write_persisted_to_path(path: &std::path::Path, body: &str) {
+    let _ = crate::atomic_fs::write_atomic_private(path, body.as_bytes());
 }
 
-/// Pending debounced `route-table.json` payload drained by a dedicated
-/// background thread so direct/proxy flips never perform synchronous disk I/O
-/// on V8 or network worker threads.
-type RouteFlushSlot = (Mutex<Option<(PathBuf, String)>>, std::sync::Condvar);
-
-static ROUTE_FLUSH_PENDING: OnceLock<RouteFlushSlot> = OnceLock::new();
+/// Pending debounced `route-table.json` payload drained by the shared
+/// `diting_env::atomic_fs` background flusher thread so direct/proxy flips
+/// never perform synchronous disk I/O on V8 or network worker threads.
+static ROUTE_FLUSH_PENDING: OnceLock<Mutex<Option<(PathBuf, String)>>> = OnceLock::new();
 static ROUTE_FLUSH_IO: Mutex<()> = Mutex::new(());
 const ROUTE_FLUSH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(250);
 
-fn route_flush_slot() -> &'static RouteFlushSlot {
-    ROUTE_FLUSH_PENDING.get_or_init(|| (Mutex::new(None), std::sync::Condvar::new()))
+fn route_flush_slot() -> &'static Mutex<Option<(PathBuf, String)>> {
+    ROUTE_FLUSH_PENDING.get_or_init(|| Mutex::new(None))
 }
 
-fn ensure_route_flusher() {
-    static FLUSHER: std::sync::Once = std::sync::Once::new();
-    FLUSHER.call_once(|| {
-        let _ = std::thread::Builder::new()
-            .name("route-table-flush".to_string())
-            .spawn(|| loop {
-                let (lock, cv) = route_flush_slot();
-                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                let guard = cv
-                    .wait_while(guard, |slot| slot.is_none())
-                    .unwrap_or_else(|e| e.into_inner());
-                drop(guard);
-                std::thread::sleep(ROUTE_FLUSH_DEBOUNCE);
-                flush_persisted_now();
-            });
-    });
+fn flush_route_table_cb() -> bool {
+    flush_persisted_now();
+    false
 }
 
 fn schedule_persist(path: PathBuf, body: String) {
-    ensure_route_flusher();
-    let (lock, cv) = route_flush_slot();
-    *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some((path, body));
-    cv.notify_one();
+    *route_flush_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some((path, body));
+    crate::atomic_fs::schedule_debounced_flush(
+        "route-table",
+        ROUTE_FLUSH_DEBOUNCE,
+        ROUTE_FLUSH_DEBOUNCE,
+        flush_route_table_cb,
+    );
 }
 
 /// Synchronously flush any pending debounced `route-table.json` update to disk
 /// (called by the background flusher, shutdown hooks, and tests).
 pub fn flush_persisted_now() {
     let _io = ROUTE_FLUSH_IO.lock().unwrap_or_else(|e| e.into_inner());
-    let pending = {
-        let (lock, _) = route_flush_slot();
-        lock.lock().unwrap_or_else(|e| e.into_inner()).take()
-    };
+    let pending = route_flush_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
     if let Some((path, body)) = pending {
         write_persisted_to_path(&path, &body);
     }

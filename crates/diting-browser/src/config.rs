@@ -16,6 +16,79 @@ pub use diting::env_knobs::{
 #[cfg(test)]
 pub use diting::env_knobs::EPHEMERAL_ENV_LOCK;
 
+/// Whether the instance consults `robots.txt` (`DITING_HONOR_ROBOTS=1|true|yes|on`).
+pub fn honor_robots() -> bool {
+    diting::env_knobs::parse_env_bool(std::env::var("DITING_HONOR_ROBOTS").ok().as_deref(), false)
+}
+
+/// Whether the operator opted out of the DNS-rebinding / cross-site host guard
+/// (`DITING_ALLOW_ANY_HOST=1|true|yes|on`).
+pub fn allow_any_host() -> bool {
+    diting::env_knobs::parse_env_bool(
+        std::env::var("DITING_ALLOW_ANY_HOST").ok().as_deref(),
+        false,
+    )
+}
+
+/// Whether the local SQLite store is enabled (`DITING_STORE`, default `true`).
+pub fn store_enabled() -> bool {
+    diting::env_knobs::parse_env_bool(std::env::var("DITING_STORE").ok().as_deref(), true)
+}
+
+/// Explicit SQLite DB path override (`DITING_STORE_PATH`), if set and non-empty.
+pub fn store_path_override() -> Option<PathBuf> {
+    std::env::var("DITING_STORE_PATH")
+        .ok()
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Current user's home directory (`HOME`, falling back to `USERPROFILE`).
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
+/// How serve-start session restore behaves (`DITING_RESTORE_SESSIONS`,
+/// case-insensitive, trimmed):
+/// - unset / `1` / `true` / `yes` / `on` / `all` → [`EagerRestoreMode::All`]
+/// - `0` / `false` / `no` / `off` → [`EagerRestoreMode::Off`]
+/// - `skip-keepalive` / `non-keepalive` / `no-keepalive` → [`EagerRestoreMode::SkipKeepalive`]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EagerRestoreMode {
+    All,
+    Off,
+    SkipKeepalive,
+}
+
+pub(crate) fn eager_restore_mode() -> EagerRestoreMode {
+    match std::env::var("DITING_RESTORE_SESSIONS")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None | Some("") | Some("1") | Some("true") | Some("yes") | Some("on") | Some("all") => {
+            EagerRestoreMode::All
+        }
+        Some("0") | Some("false") | Some("no") | Some("off") => EagerRestoreMode::Off,
+        Some("skip-keepalive") | Some("non-keepalive") | Some("no-keepalive") => {
+            EagerRestoreMode::SkipKeepalive
+        }
+        Some(other) => {
+            tracing::warn!(
+                value = other,
+                "unknown DITING_RESTORE_SESSIONS — treating as all (want 0|off|skip-keepalive|all)"
+            );
+            EagerRestoreMode::All
+        }
+    }
+}
+
 /// Configuration for launching a Browser instance.
 #[derive(Default)]
 pub struct BrowserConfig {

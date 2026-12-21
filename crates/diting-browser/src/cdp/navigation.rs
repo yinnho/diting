@@ -36,7 +36,7 @@ pub(super) async fn navigate(
             return Err(invalid("Invalid referrer"));
         }
     }
-    if url::Url::parse(url.trim()).is_err() {
+    if crate::server::validate_url_framing(url).is_err() || url::Url::parse(url.trim()).is_err() {
         return Err(Failure::from("Cannot navigate to invalid URL"));
     }
     let (mut out, reply) = load(hub, session, url, referrer.as_deref(), None).await?;

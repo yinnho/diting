@@ -26,41 +26,17 @@
 //! (colorspace selection, first-frame GIF composition, RGB→RGBA
 //! promotion), so decoded pixels are unchanged from the intake baseline.
 
-mod headers;
-mod jpeg_encode;
-
-pub use headers::{decode_data_url_dimensions, decode_image_dimensions};
-pub use jpeg_encode::encode_jpeg_rgb;
-
-/// Encode an 8-bit RGBA frame as PNG — the one encoder the full-page
-/// screenshot, the page pump and the session frame path share.
-pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
-    let cap = (width as usize)
-        .checked_mul(height as usize)
-        .unwrap_or(0)
-        .min(16 * 1024 * 1024);
-    let mut out = Vec::with_capacity(cap);
-    {
-        let mut encoder = diting_png::Encoder::new(std::io::Cursor::new(&mut out), width, height);
-        encoder.set_color(diting_png::ColorType::Rgba);
-        encoder.set_depth(diting_png::BitDepth::Eight);
-        let mut writer = encoder
-            .write_header()
-            .map_err(|e| format!("png encode header: {e}"))?;
-        writer
-            .write_image_data(rgba)
-            .map_err(|e| format!("png encode data: {e}"))?;
-        writer
-            .finish()
-            .map_err(|e| format!("png encode finish: {e}"))?;
-    }
-    Ok(out)
-}
+pub use diting_imgcodec::{
+    decode_data_url_dimensions, decode_image_dimensions, encode_jpeg_rgb, encode_png_rgba,
+    MAX_DECODED_PIXELS,
+};
+use diting_imgcodec::{dims_within_budget, MAX_JPEG_SIDE};
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock, Weak};
 
+#[cfg(test)]
 use base64::Engine as _;
 
 /// One decoded raster image: RGBA8, row-major, `width × height`.
@@ -596,17 +572,11 @@ fn decode_src_uncached(
 /// Returns `None` for anything else (other media types, plain data URLs,
 /// malformed base64/PNG) — callers fall back to the placeholder path.
 pub fn decode_data_url_png(src: &str) -> Option<DecodedImage> {
-    let rest = src.strip_prefix("data:")?;
-    let comma = rest.find(',')?;
-    let meta = &rest[..comma];
-    let payload = &rest[comma + 1..];
-    if !meta.starts_with("image/png") || !meta.contains(";base64") {
+    let decoded = diting_dom::data_url::decode_data_url_bounded(src, None).ok()?;
+    if !decoded.meta.is_base64 || !decoded.meta.mime.starts_with("image/png") {
         return None;
     }
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(payload)
-        .ok()?;
-    decode_png(&bytes)
+    decode_png(&decoded.bytes)
 }
 
 /// Decode fetched image bytes by magic-number sniffing (batch 6d) —
@@ -626,19 +596,6 @@ pub fn decode_bytes(bytes: &[u8]) -> Option<DecodedImage> {
     } else {
         None
     }
-}
-
-/// Largest decoded image accepted, in pixels (64 MP ⇒ 256 MiB of RGBA8).
-/// Headers declaring more are rejected before any buffer is allocated, so a
-/// tiny file claiming 65535×65535 cannot force a multi-GiB allocation.
-pub const MAX_DECODED_PIXELS: u64 = 64 * 1024 * 1024;
-
-/// Per-side cap handed to zune-jpeg (its own header check).
-const MAX_JPEG_SIDE: usize = 16384;
-
-/// `true` when a `w × h` image fits the decode budget (and has non-zero extent).
-fn dims_within_budget(w: u64, h: u64) -> bool {
-    w > 0 && h > 0 && w.checked_mul(h).is_some_and(|px| px <= MAX_DECODED_PIXELS)
 }
 
 /// Decode JPEG bytes to RGBA8 through zune-jpeg, mirroring image 0.25.10's

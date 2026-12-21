@@ -111,36 +111,9 @@ pub(super) fn subresource_allowed(page_url: Option<&Url>, resource: &str) -> boo
 const MAX_DATA_URI_BYTES: usize = 32 * 1024 * 1024;
 
 pub(super) fn decode_data_uri(uri: &str) -> Option<Vec<u8>> {
-    if !uri
-        .as_bytes()
-        .get(..5)
-        .is_some_and(|p| p.eq_ignore_ascii_case(b"data:"))
-    {
-        return None;
-    }
-    let rest = &uri[5..];
-    let comma = rest.find(',')?;
-    let meta = &rest[..comma];
-    let payload = &rest[comma + 1..];
-    if meta.split(';').any(|t| t.eq_ignore_ascii_case("base64")) {
-        // Base64 expands 3 raw bytes to 4 chars; cap raw payload length before
-        // filtering/allocating so huge data URIs cannot OOM the process.
-        if payload.len() > MAX_DATA_URI_BYTES.saturating_mul(2) {
-            return None;
-        }
-        let cleaned: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
-        if cleaned.len() / 4 * 3 > MAX_DATA_URI_BYTES {
-            return None;
-        }
-        let decoded = BASE64.decode(cleaned).ok()?;
-        (decoded.len() <= MAX_DATA_URI_BYTES).then_some(decoded)
-    } else {
-        if payload.len() > MAX_DATA_URI_BYTES.saturating_mul(3) {
-            return None;
-        }
-        let decoded = diting_env::percent_decode_bytes(payload);
-        (decoded.len() <= MAX_DATA_URI_BYTES).then_some(decoded)
-    }
+    diting_dom::data_url::decode_data_url_with_options(uri, Some(MAX_DATA_URI_BYTES), false)
+        .ok()
+        .map(|d| d.bytes)
 }
 
 /// WHATWG HTML §4.2.4.1 stylesheet response gate:

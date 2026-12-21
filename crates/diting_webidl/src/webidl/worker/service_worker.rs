@@ -138,10 +138,7 @@ fn url_origin(
     _global: Local<'_, v8::Object>,
     href: &str,
 ) -> String {
-    url::Url::parse(href)
-        .ok()
-        .map(|u| u.origin().ascii_serialization())
-        .unwrap_or_default()
+    diting_runtime::whatwg_url_origin_str(href).unwrap_or_default()
 }
 
 fn proto_or_et<'s>(

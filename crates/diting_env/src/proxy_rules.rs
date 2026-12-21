@@ -164,16 +164,7 @@ pub fn wildcard_match(text: &str, pattern: &str) -> bool {
 }
 
 fn rules_path() -> Option<PathBuf> {
-    if let Ok(val) = std::env::var("DITING_PROXY_RULES") {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() && !trimmed.starts_with('[') {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    if crate::env_knobs::ephemeral() {
-        return None;
-    }
-    crate::env_knobs::app_data_dir().map(|d| d.join("proxy-rules.json"))
+    crate::atomic_fs::StorageRoot::resolve().proxy_rules_path()
 }
 
 fn load_rules() -> RuleSet {

@@ -1,0 +1,15 @@
+[package]
+name = "diting_imgcodec"
+version.workspace = true
+edition = "2021"
+description = "Pure-Rust zero-UI image codecs (PNG/JPEG encoders) and header-only image dimension sniffer shared by diting_layout and diting_js."
+license = "Apache-2.0"
+repository = "https://github.com/yinnho/diting"
+publish = false
+
+[dependencies]
+diting_dom = { path = "../diting_dom" }
+diting_png = { path = "../diting_png" }
+
+[lints]
+workspace = true

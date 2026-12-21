@@ -67,11 +67,12 @@ pub mod vm;
 
 pub use driver::{AfterTicks, OpDriver};
 pub use hooks::{
-    is_known_public_suffix, register_public_suffix_checker, register_runtime_hooks, RuntimeHooks,
+    is_known_public_suffix, register_public_suffix_checker, register_registrable_domain_resolver,
+    register_runtime_hooks, registrable_domain, RuntimeHooks,
 };
 pub use modules::{
-    ModuleEvalError, ModuleId, ModuleLoadResponse, ModuleLoader, ModuleLoaderError, ModuleSource,
-    RequestedModuleType,
+    whatwg_url_origin, whatwg_url_origin_str, ModuleEvalError, ModuleId, ModuleLoadResponse,
+    ModuleLoader, ModuleLoaderError, ModuleSource, RequestedModuleType,
 };
 pub use settle::{SettleQueue, Stats};
 pub use snapshot::{SnapshotError, SIDECAR_VERSION};

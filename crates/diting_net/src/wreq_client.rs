@@ -1,11 +1,14 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use tokio::sync::RwLock;
 use url::Url;
 
+use crate::client::pool::{
+    build_unpooled_with_ssrf_flag, get_or_build_with_fallback, ClientPoolRoute, ClientPoolSpec,
+    ClientTlsProfile,
+};
 use crate::client::{NetError, ResourceType, Response};
 use crate::cookies::CookieJar;
 use crate::WireResponseMeta;
@@ -20,107 +23,6 @@ pub use wreq_client_profile::{
     warn_on_ua_tls_mismatch, CLAIMED_CHROME_MAJOR, DEFAULT_TLS_FINGERPRINT, STEALTH_USER_AGENT,
 };
 use wreq_client_profile::{merge_orig_header_order, send_get_with_connection_reset_retry};
-
-/// Route dimension of [`StealthPoolKey`]: explicit/auto-proxied clients vs
-/// direct clients (split on `allow_private_network` so SSRF-guarded and
-/// private-allowing contexts never share a DNS resolver).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum StealthPoolRoute {
-    Proxied(String),
-    Direct { allow_private_network: bool },
-}
-
-/// Identity key for process-global [`STEALTH_POOLS`]: includes every
-/// client-level option baked into `diting_wire::Client` PLUS the owning Tokio
-/// runtime's [`tokio::runtime::Id`].
-///
-/// Keying by `runtime_id` is load-bearing: `diting_wire::Client` spawns Hyper
-/// HTTP/2 background connection drivers onto the caller's current Tokio
-/// runtime (`TokioExecutor`). Isolate worker threads (`diting-iso-wN`) and
-/// stateless `v8-page` threads each own a separate `current_thread` runtime —
-/// sharing one pooled `Client` across runtimes pins Worker B's HTTPS/H2
-/// requests onto Worker A's reactor (stalling whenever Worker A runs V8 JS and
-/// poisoning the pool permanently if Worker A or a `v8-page` thread exits).
-/// Sibling sessions on the SAME worker share one `runtime_id` and keep reusing
-/// a single BoringSSL `SslConnector` + H2 pool.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct StealthPoolKey {
-    route: StealthPoolRoute,
-    os: diting_profiles::Platform,
-    emulation: diting_profiles::Profile,
-    ssl_cert_file: Option<std::ffi::OsString>,
-    ssl_cert_dir: Option<std::ffi::OsString>,
-    runtime_id: Option<tokio::runtime::Id>,
-}
-
-struct StealthPoolCache {
-    entries: HashMap<StealthPoolKey, (diting_wire::Client, u64)>,
-    clock: u64,
-}
-
-impl StealthPoolCache {
-    fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
-            clock: 0,
-        }
-    }
-
-    fn next_tick(&mut self) -> u64 {
-        self.clock = self.clock.wrapping_add(1);
-        self.clock
-    }
-
-    fn get_touch(&mut self, key: &StealthPoolKey) -> Option<diting_wire::Client> {
-        let tick = self.next_tick();
-        if let Some((client, last_used)) = self.entries.get_mut(key) {
-            *last_used = tick;
-            return Some(client.clone());
-        }
-        None
-    }
-
-    fn insert_lru(&mut self, key: StealthPoolKey, client: diting_wire::Client, max: usize) {
-        let tick = self.next_tick();
-        if self.entries.len() >= max && !self.entries.contains_key(&key) {
-            if let Some(evict) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, ts))| *ts)
-                .map(|(k, _)| k.clone())
-            {
-                self.entries.remove(&evict);
-            }
-        }
-        self.entries.insert(key, (client, tick));
-    }
-}
-
-static STEALTH_POOLS: std::sync::LazyLock<Mutex<StealthPoolCache>> =
-    std::sync::LazyLock::new(|| Mutex::new(StealthPoolCache::new()));
-
-/// Drop all cached stealth `diting_wire::Client` entries from [`STEALTH_POOLS`],
-/// releasing idle BoringSSL `SSL_CTX`s, TLS session caches, and H2 connection
-/// pools. Subsequent requests transparently rebuild pooled clients on demand.
-pub(crate) fn flush_idle_pools() {
-    let mut pools = STEALTH_POOLS.lock().unwrap_or_else(|p| p.into_inner());
-    pools.entries.clear();
-    pools.entries.shrink_to_fit();
-}
-
-/// Drop cached stealth `diting_wire::Client` entries owned by `runtime_id`.
-/// Called before a `current_thread` worker or stateless `v8-page` runtime shuts
-/// down so its BoringSSL contexts and Hyper H2 pools release immediately
-/// without disturbing live sibling runtimes.
-pub(crate) fn flush_runtime_pools(runtime_id: tokio::runtime::Id) {
-    let mut pools = STEALTH_POOLS.lock().unwrap_or_else(|p| p.into_inner());
-    pools
-        .entries
-        .retain(|k, _| k.runtime_id != Some(runtime_id));
-    if pools.entries.is_empty() {
-        pools.entries.shrink_to_fit();
-    }
-}
 
 pub struct StealthHttpClient {
     /// Private proxy-configured client (populated only for `_fresh` instances;
@@ -220,102 +122,45 @@ impl StealthHttpClient {
         ssrf_flag: Option<Arc<AtomicBool>>,
     ) -> diting_wire::Client {
         let os = Self::resolve_os(os_override);
-
-        let emulation_opts = diting_profiles::Emulation::builder()
-            .profile(emulation)
-            .platform(os)
-            .build();
-
-        let mut builder = crate::client::client_builder_no_env_proxy()
-            .emulation(emulation_opts)
-            // read_timeout (per-chunk stall, #49), not a total-duration cap:
-            // `.timeout()` kills a large-but-live body (32MB wasm over a slow
-            // CDN) mid-stream at 30s while browsers stream it to completion.
-            // connect_timeout (#310): the read window only starts after the
-            // handshake — without this, an unreachable host parks in SYN_SENT
-            // until the OS gives up on TCP retries (~75s on macOS) with the
-            // in_flight count pinned the whole time. 5s is ample for TCP+TLS
-            // handshake while failing fast on dead hosts or hanging proxies.
-            .connect_timeout(Duration::from_secs(5))
-            .read_timeout(Duration::from_secs(30))
-            .pool_idle_timeout(Duration::from_secs(20))
-            .pool_max_idle_per_host(6)
-            .tcp_keepalive(Duration::from_secs(30))
-            .redirect(diting_wire::redirect::Policy::none());
-
-        let mut has_proxy = false;
-        if let Some(proxy) = proxy_url {
-            match crate::client::routing::validated_proxy(proxy) {
-                Ok(p) => {
-                    builder = builder.proxy(p);
-                    has_proxy = true;
-                }
-                Err(e) => tracing::warn!(
-                    "stealth proxy '{}' ignored ({}); falling back to SSRF-guarded direct client",
-                    crate::pipeline::redact_proxy_url(proxy),
-                    e
-                ),
-            }
-        }
-        // #247: attach the post-DNS SSRF gate whenever the client connects
-        // directly (including fallback from an invalid proxy URL).
-        if !has_proxy {
-            let flag = ssrf_flag.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-            builder = builder.dns_resolver(Arc::new(crate::client::SsrfGuardResolver::new(flag)));
-        }
-
-        builder
-            .build()
-            .expect("failed to build wreq stealth client")
+        let route = match proxy_url {
+            Some(proxy) => ClientPoolRoute::Proxied(proxy.to_string()),
+            None => ClientPoolRoute::Direct {
+                allow_private_network: ssrf_flag
+                    .as_ref()
+                    .is_some_and(|f| f.load(Ordering::Relaxed)),
+            },
+        };
+        build_unpooled_with_ssrf_flag(
+            ClientPoolSpec::stream(
+                route,
+                ClientTlsProfile::Emulated {
+                    profile: emulation,
+                    platform: os,
+                },
+                5,
+                30_000,
+            ),
+            ssrf_flag,
+        )
     }
 
-    /// Process-global shared pool for both proxied and direct stealth
-    /// `diting_wire::Client`s. Reuses BoringSSL TLS contexts and HTTP/2
-    /// connection pools across sessions with matching `(route, os, profile,
-    /// custom_ca_paths)`, keeping `allow_private_network=false` and `=true`
-    /// strictly separated so SSRF postures never bleed across contexts.
+    /// Acquire a pooled stealth wire client from the unified `client::pool`
+    /// registry (`(route, os, profile, CA paths, runtime_id)`).
     fn shared_stealth_client(
-        route: StealthPoolRoute,
+        route: ClientPoolRoute,
         os: diting_profiles::Platform,
         emulation: diting_profiles::Profile,
     ) -> diting_wire::Client {
-        const MAX_POOLS: usize = 128;
-        let runtime_id = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
-        let key = StealthPoolKey {
-            route: route.clone(),
-            os,
-            emulation,
-            ssl_cert_file: std::env::var_os("SSL_CERT_FILE").filter(|s| !s.is_empty()),
-            ssl_cert_dir: std::env::var_os("SSL_CERT_DIR").filter(|s| !s.is_empty()),
-            runtime_id,
-        };
-        {
-            let mut pools = STEALTH_POOLS.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(existing) = pools.get_touch(&key) {
-                return existing;
-            }
-        }
-        // Build outside the global mutex so BoringSSL context construction
-        // never blocks concurrent lookups on other routes/profiles.
-        let built = match &route {
-            StealthPoolRoute::Proxied(proxy_url) => {
-                Self::build_stealth_client_with_os(Some(proxy_url), Some(os), emulation, None)
-            }
-            StealthPoolRoute::Direct {
-                allow_private_network,
-            } => Self::build_stealth_client_with_os(
-                None,
-                Some(os),
-                emulation,
-                Some(Arc::new(AtomicBool::new(*allow_private_network))),
-            ),
-        };
-        let mut pools = STEALTH_POOLS.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(existing) = pools.get_touch(&key) {
-            return existing;
-        }
-        pools.insert_lru(key, built.clone(), MAX_POOLS);
-        built
+        let client = get_or_build_with_fallback(ClientPoolSpec::stream(
+            route,
+            ClientTlsProfile::Emulated {
+                profile: emulation,
+                platform: os,
+            },
+            5,
+            30_000,
+        ));
+        (*client).clone()
     }
 
     pub fn with_proxy(cookie_jar: Arc<CookieJar>, proxy_url: Option<&str>) -> Self {
@@ -432,7 +277,7 @@ impl StealthHttpClient {
         }
         let allow_private = self.allow_private_network.load(Ordering::Relaxed);
         Self::shared_stealth_client(
-            StealthPoolRoute::Direct {
+            ClientPoolRoute::Direct {
                 allow_private_network: allow_private,
             },
             self.pool_os,
@@ -449,7 +294,7 @@ impl StealthHttpClient {
             return c.clone();
         }
         Self::shared_stealth_client(
-            StealthPoolRoute::Proxied(proxy_url.to_string()),
+            ClientPoolRoute::Proxied(proxy_url.to_string()),
             self.pool_os,
             self.pool_emulation,
         )
@@ -1493,16 +1338,18 @@ mod pool_tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     fn pool_count_for(
-        route: &StealthPoolRoute,
+        route: &ClientPoolRoute,
         os: diting_profiles::Platform,
         emulation: diting_profiles::Profile,
     ) -> usize {
-        let pools = STEALTH_POOLS.lock().unwrap_or_else(|p| p.into_inner());
-        pools
-            .entries
-            .keys()
-            .filter(|k| &k.route == route && k.os == os && k.emulation == emulation)
-            .count()
+        crate::client::pool::count_matching(|k| {
+            &k.spec.route == route
+                && k.spec.tls
+                    == ClientTlsProfile::Emulated {
+                        profile: emulation,
+                        platform: os,
+                    }
+        })
     }
 
     #[test]
@@ -1512,10 +1359,10 @@ mod pool_tests {
             .unwrap_or_else(|e| e.into_inner());
         let os = diting_profiles::Platform::IOS;
         let emu = diting_profiles::Profile::Firefox133;
-        let route_strict = StealthPoolRoute::Direct {
+        let route_strict = ClientPoolRoute::Direct {
             allow_private_network: false,
         };
-        let route_priv = StealthPoolRoute::Direct {
+        let route_priv = ClientPoolRoute::Direct {
             allow_private_network: true,
         };
 
@@ -1592,7 +1439,7 @@ mod pool_tests {
 
         let os = diting_profiles::Platform::IOS;
         let emu = diting_profiles::Profile::Safari18;
-        let route_priv = StealthPoolRoute::Direct {
+        let route_priv = ClientPoolRoute::Direct {
             allow_private_network: true,
         };
         let url = Url::parse(&format!("http://127.0.0.1:{port}/ping")).unwrap();
@@ -1645,7 +1492,7 @@ mod pool_tests {
             .unwrap_or_else(|e| e.into_inner());
         let os = diting_profiles::Platform::MacOS;
         let emu = diting_profiles::Profile::Chrome136;
-        let route = StealthPoolRoute::Direct {
+        let route = ClientPoolRoute::Direct {
             allow_private_network: true,
         };
         crate::flush_idle_pools();

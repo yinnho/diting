@@ -6,9 +6,7 @@
 use super::FetchCredentials;
 
 pub(crate) fn request_origin(request_url: &str) -> Option<String> {
-    url::Url::parse(request_url)
-        .ok()
-        .map(|url| url.origin().ascii_serialization())
+    diting_runtime::whatwg_url_origin_str(request_url)
 }
 
 /// Combine all occurrences of a response header field with `", "` per Fetch

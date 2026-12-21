@@ -37,7 +37,8 @@ mod geom;
 mod measure;
 mod raster;
 
-pub(crate) use geom::{parse_svg_attr_len, SvgAttrLen};
+pub use diting_imgcodec::parse_view_box;
+pub(crate) use diting_imgcodec::{parse_svg_attr_len, SvgAttrLen};
 pub use measure::{build_path_measure, PathMeasure};
 use raster::{fill_even_odd, polyline_length, stroke_polyline};
 
@@ -209,19 +210,6 @@ pub fn compile_svg_with_fonts(
         0,
     );
     out
-}
-
-/// viewBox attr parser, shared with the replaced-leaf sizing arm.
-pub fn parse_view_box(v: &str) -> Option<(f32, f32, f32, f32)> {
-    let nums: Vec<f32> = v
-        .split(|c: char| c == ',' || c.is_whitespace())
-        .filter(|t| !t.is_empty())
-        .filter_map(|t| t.parse::<f32>().ok().filter(|n| n.is_finite()))
-        .collect();
-    match nums.as_slice() {
-        [x, y, w, h] if *w > 0.0 && *h > 0.0 => Some((*x, *y, *w, *h)),
-        _ => None,
-    }
 }
 
 /// Inherited-and-transform context for the compile walk.

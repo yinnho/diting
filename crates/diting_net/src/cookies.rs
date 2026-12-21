@@ -1248,9 +1248,8 @@ impl CookieJar {
     }
 
     /// Serialize all non-expired cookies to a JSON file.
-    /// Writes atomically via tempfile then rename.
+    /// Writes atomically via `diting_env::atomic_fs::write_atomic_private`.
     pub fn save_to_file(&self, path: &std::path::Path) -> Result<(), std::io::Error> {
-        use std::io::Write;
         static FILE_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _save_guard = FILE_SAVE_LOCK
             .lock()
@@ -1291,26 +1290,11 @@ impl CookieJar {
         let json = serde_json::to_string_pretty(&all)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-            // Session tokens live here; the store must not inherit the
-            // process umask. Tighten explicitly instead of relying on
-            // tempfile's incidental 0600 (obscura#855's perms half).
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
-            }
+            // Session tokens live here; the store directory must not inherit the
+            // process umask (obscura#855's perms half).
+            diting_env::atomic_fs::ensure_dir_private(parent, true)?;
         }
-        let mut tmp =
-            tempfile::NamedTempFile::new_in(path.parent().unwrap_or(std::path::Path::new(".")))?;
-        tmp.write_all(json.as_bytes())?;
-        tmp.persist(path).map_err(|e| e.error)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        }
-        Ok(())
+        diting_env::atomic_fs::write_atomic_private(path, json.as_bytes())
     }
 
     /// Load cookies from a JSON file into the jar.

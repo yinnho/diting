@@ -1,64 +1,9 @@
 //! SVG geometry, length/unit parsing, and element bounding-box helpers.
 
 use super::TextAnchor;
+#[cfg(test)]
+use super::{parse_svg_attr_len, SvgAttrLen};
 use crate::FontBook;
-
-/// SVG `<svg width/height>` attribute length classification for intrinsic sizing.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum SvgAttrLen {
-    Missing,
-    Negative,
-    Valid(f32),
-}
-
-/// Parse an SVG presentation length attribute (`width`/`height` on `<svg>`).
-/// Negative percentages are invalid (`Missing`); negative absolute/relative
-/// lengths classify as `Negative` (clamped to 0 when no viewBox ratio fills
-/// the axis); non-negative lengths (including `-0`) resolve to `Valid(px)`.
-pub(crate) fn parse_svg_attr_len(raw: &str, font_size: f32) -> SvgAttrLen {
-    let s = raw.trim();
-    if s.is_empty() {
-        return SvgAttrLen::Missing;
-    }
-    let low = s.to_ascii_lowercase();
-    if low.ends_with('%') {
-        return SvgAttrLen::Missing;
-    }
-    let (num_str, mult) = if let Some(n) = low.strip_suffix("px") {
-        (n.trim(), 1.0f32)
-    } else if let Some(n) = low.strip_suffix("rem") {
-        (n.trim(), 16.0f32)
-    } else if let Some(n) = low.strip_suffix("em") {
-        (n.trim(), font_size)
-    } else if let Some(n) = low.strip_suffix("pt") {
-        (n.trim(), 96.0 / 72.0)
-    } else if let Some(n) = low.strip_suffix("pc") {
-        (n.trim(), 16.0)
-    } else if let Some(n) = low.strip_suffix("in") {
-        (n.trim(), 96.0)
-    } else if let Some(n) = low.strip_suffix("cm") {
-        (n.trim(), 96.0 / 2.54)
-    } else if let Some(n) = low.strip_suffix("mm") {
-        (n.trim(), 96.0 / 25.4)
-    } else {
-        (low.as_str(), 1.0f32)
-    };
-    let Ok(v) = num_str.parse::<f32>() else {
-        return SvgAttrLen::Missing;
-    };
-    if !v.is_finite() {
-        return SvgAttrLen::Missing;
-    }
-    let px = v * mult;
-    if !px.is_finite() {
-        return SvgAttrLen::Missing;
-    }
-    if px < 0.0 {
-        SvgAttrLen::Negative
-    } else {
-        SvgAttrLen::Valid(if px == 0.0 { 0.0 } else { px })
-    }
-}
 
 /// Strip at most one trailing ASCII-case-insensitive `"px"` suffix.
 pub(super) fn strip_single_px_suffix(s: &str) -> &str {

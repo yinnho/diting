@@ -22,7 +22,6 @@ serde_json = "1"
 thiserror = "2"
 tracing = "0.1"
 encoding_rs = "0.8"
-tempfile = "3"
 url = "2"
 # --- http stack (plain and emulating clients) ---
 # The browser-fidelity HTTP stack lives in this repository (vendored from the wreq
@@ -37,6 +36,9 @@ diting_wire = { path = "../diting_wire", features = ["prefix-symbols", "socks", 
 
 [target.'cfg(not(any(target_os = "linux", target_os = "android")))'.dependencies]
 diting_wire = { path = "../diting_wire", features = ["socks", "gzip", "brotli", "deflate", "zstd"] }
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints]
 workspace = true

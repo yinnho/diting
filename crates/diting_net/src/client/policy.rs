@@ -300,19 +300,7 @@ pub(crate) async fn fetch_file_url(url: &Url) -> Result<super::Response, NetErro
 
     let mut headers = std::collections::HashMap::new();
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        let ct = match ext.to_lowercase().as_str() {
-            "html" | "htm" => "text/html",
-            "css" => "text/css",
-            "js" | "mjs" => "application/javascript",
-            "json" => "application/json",
-            "png" => "image/png",
-            "jpg" | "jpeg" => "image/jpeg",
-            "gif" => "image/gif",
-            "svg" => "image/svg+xml",
-            "webp" => "image/webp",
-            "ico" => "image/x-icon",
-            _ => "application/octet-stream",
-        };
+        let ct = diting_env::mime::from_extension(ext);
         headers.insert("content-type".to_string(), ct.to_string());
     }
 

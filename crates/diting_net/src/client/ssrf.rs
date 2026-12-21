@@ -156,6 +156,29 @@ pub fn is_forbidden_base(ip: IpAddr) -> bool {
     }
 }
 
+/// True when a hostname string denotes operator-local / private turf:
+/// `localhost`, `*.localhost`, `*.local`, `*.internal`, or any IP literal
+/// (including bracketed IPv6 and embedded-IPv4 wrappers) inside
+/// [`is_forbidden_base`].
+pub fn is_private_host_str(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    if h == "localhost"
+        || h.ends_with(".localhost")
+        || h.ends_with(".local")
+        || h.ends_with(".internal")
+    {
+        return true;
+    }
+    let literal = h
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&h);
+    match literal.parse::<IpAddr>() {
+        Ok(ip) => is_forbidden_base(ip),
+        Err(_) => false,
+    }
+}
+
 /// Extract the IPv4 address carried inside an IPv6 address, for the
 /// single-embedded-address formats: IPv4-mapped (::ffff:a.b.c.d),
 /// IPv4-compatible (::a.b.c.d), 6to4 (2002:a.b.c.d::, the public v4 sits in

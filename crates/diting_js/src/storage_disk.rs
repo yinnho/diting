@@ -5,7 +5,6 @@
 //! files retain the stable on-disk JSON key-value format.
 
 use std::collections::HashMap;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -148,53 +147,16 @@ pub(crate) fn prune_storage_subdir(dir: &Path, max_files: usize, max_bytes: u64)
 }
 
 fn write_storage_file(path: &Path, payload: &str) -> bool {
-    if let Some(parent) = path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
+    match diting_env::atomic_fs::write_atomic_private(path, payload.as_bytes()) {
+        Ok(()) => true,
+        Err(e) => {
             tracing::warn!(
-                "localStorage persist: create_dir_all({}) failed: {}",
-                parent.display(),
-                e
-            );
-            return false;
-        }
-    }
-    // tmp + rename so a mid-write kill never leaves a truncated store;
-    // 0600 to match the cookie store — this file carries login tokens too.
-    let tmp = path.with_extension("tmp");
-    #[cfg(unix)]
-    let write_ok = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .and_then(|mut f| f.write_all(payload.as_bytes()))
-            .is_ok()
-    };
-    #[cfg(not(unix))]
-    let write_ok = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&tmp)
-        .and_then(|mut f| f.write_all(payload.as_bytes()))
-        .is_ok();
-    if write_ok {
-        if let Err(e) = std::fs::rename(&tmp, path) {
-            tracing::warn!(
-                "localStorage persist: rename to {} failed: {}",
+                "localStorage persist: atomic write to {} failed: {}",
                 path.display(),
                 e
             );
             false
-        } else {
-            true
         }
-    } else {
-        tracing::warn!("localStorage persist: write to {} failed", tmp.display());
-        false
     }
 }
 

@@ -16,15 +16,16 @@ use super::fetch_intercept::{
     prune_redirect_headers, RedirectInterceptState,
 };
 use super::fetch_ops::fetch_ops_preload::{
-    attach_hop_headers_to_req, check_manual_redirect_gate, lookup_shared_http_cache,
-    populate_browser_hop_headers, tao_hop_allows, InFlightEntryGuard,
+    attach_hop_headers_to_req, check_manual_redirect_gate, populate_browser_hop_headers,
+    tao_hop_allows, InFlightEntryGuard,
 };
 use super::fetch_walk_finalize::{finalize_fetch_walk_response, TerminalWalkState};
-use super::http_cache::{
-    apply_request_cache_headers, effective_cache_mode, CacheLookup, HttpCacheEntry,
-};
 use super::referrer::last_valid_referrer_token;
 use super::FETCH_REDIRECT_LIMIT;
+use diting_net::cache_fetch::{
+    apply_request_cache_headers, effective_cache_mode, FetchCacheEntry, FetchCacheLookup,
+    FetchCacheStore,
+};
 use url::Url;
 
 /// op_fetch_url's terminal response. The manual redirect walk yields a live
@@ -34,7 +35,7 @@ use url::Url;
 pub(super) enum OpFetchOutcome {
     Live(diting_net::wire::Response),
     Buffered(diting_net::Response, diting_net::WireResponseMeta, bool),
-    Cached(HttpCacheEntry),
+    Cached(FetchCacheEntry),
 }
 
 pub(crate) use super::fetch_ops::fetch_ops_preload::{
@@ -247,7 +248,7 @@ pub(crate) async fn fetch_url_walk(
     }
 
     let eff_cache_mode = effective_cache_mode(&deps.cache_mode, &custom_headers).to_string();
-    let mut revalidate_entry: Option<HttpCacheEntry>;
+    let mut revalidate_entry: Option<FetchCacheEntry>;
 
     let mut final_cookie_fp: Option<u64>;
     let response = loop {
@@ -287,36 +288,29 @@ pub(crate) async fn fetch_url_walk(
         let hop_cookie_fp = diting_net::cache_policy::cookie_fingerprint_str(
             hop_cookie_header
                 .as_deref()
-                .or_else(|| super::http_cache::find_header_ci(&hop_headers, "cookie")),
+                .or_else(|| diting_net::cache_policy::get_header_ci(&hop_headers, "cookie")),
         );
         final_cookie_fp = hop_cookie_fp;
         let cache_lookup = if deps.intercept_tx.is_none() {
-            deps.http_cache
-                .lock()
-                .map(|c| {
-                    c.lookup(
-                        &page_origin,
-                        &current_url,
-                        hop_cookie_fp,
-                        current_method.as_str(),
-                        &eff_cache_mode,
-                        &hop_headers,
-                        deps.cache_disabled,
-                    )
-                })
-                .unwrap_or(CacheLookup::Miss {
-                    add_no_cache_headers: false,
-                })
+            deps.http_cache.lookup_fetch(
+                &page_origin,
+                &current_url,
+                hop_cookie_fp,
+                current_method.as_str(),
+                &eff_cache_mode,
+                &hop_headers,
+                deps.cache_disabled,
+            )
         } else {
-            CacheLookup::Miss {
+            FetchCacheLookup::Miss {
                 add_no_cache_headers: false,
             }
         };
         revalidate_entry = match &cache_lookup {
-            CacheLookup::Revalidate { entry, .. } => Some(entry.clone()),
+            FetchCacheLookup::Revalidate { entry, .. } => Some(entry.clone()),
             _ => None,
         };
-        if matches!(cache_lookup, CacheLookup::OnlyIfCachedMiss) {
+        if matches!(cache_lookup, FetchCacheLookup::OnlyIfCachedMiss) {
             let error = format!("only-if-cached miss for '{}'", current_url);
             return Ok(deps.blocked_outcome(
                 current_method.as_str(),
@@ -330,29 +324,9 @@ pub(crate) async fn fetch_url_walk(
             ));
         }
 
-        let shared_cached = if matches!(cache_lookup, CacheLookup::Miss { .. })
-            && deps.intercept_tx.is_none()
-            && eff_cache_mode == "default"
-            && !deps.cache_disabled
-            && current_method == diting_net::wire::Method::GET
-        {
-            if let Some(ref ck) = hop_cookie_header {
-                let mut shared_hdrs = hop_headers.clone();
-                shared_hdrs.insert("cookie".to_string(), ck.clone());
-                lookup_shared_http_cache(http_client.as_deref(), &current_url, &shared_hdrs)
-            } else {
-                lookup_shared_http_cache(http_client.as_deref(), &current_url, &hop_headers)
-            }
-        } else {
-            None
-        };
-
-        let hop_outcome = if let CacheLookup::Hit(entry) = cache_lookup {
+        let hop_outcome = if let FetchCacheLookup::Hit(entry) = cache_lookup {
             final_hop_headers = hop_headers;
             OpFetchOutcome::Cached(entry)
-        } else if let Some((cached, meta)) = shared_cached {
-            final_hop_headers = hop_headers;
-            OpFetchOutcome::Buffered(cached, meta, true)
         } else {
             // Pick and SSRF-vet the client per hop so redirect hops cannot
             // reuse an unguarded auto-proxy client or bypass `pre_vet_auto_proxy_host`.
@@ -721,25 +695,26 @@ pub(crate) async fn fetch_url_walk(
                         .unwrap_or_default(),
                 ),
             };
-        if !matches!(hop_outcome, OpFetchOutcome::Cached(_)) && deps.intercept_tx.is_none() {
-            if let Ok(mut cache) = deps.http_cache.lock() {
-                cache.store(
-                    &page_origin,
-                    &current_url,
-                    hop_cookie_fp,
-                    current_method.as_str(),
-                    &eff_cache_mode,
-                    status_code,
-                    "",
-                    &hop_resp_headers,
-                    &custom_headers,
-                    &[],
-                    0,
-                    "",
-                    tao_passed,
-                    "http/1.1",
-                );
-            }
+        if !deps.cache_disabled
+            && !matches!(hop_outcome, OpFetchOutcome::Cached(_))
+            && deps.intercept_tx.is_none()
+        {
+            deps.http_cache.store_fetch(FetchCacheStore {
+                origin: &page_origin,
+                url: &current_url,
+                cookie_fp: hop_cookie_fp,
+                method: current_method.as_str(),
+                effective_mode: &eff_cache_mode,
+                status: status_code,
+                status_text: "",
+                resp_headers: &hop_resp_headers,
+                req_headers: &custom_headers,
+                body: &[],
+                encoded_body_size: 0,
+                content_encoding: "",
+                tao_passed,
+                next_hop_protocol: "http/1.1",
+            });
         }
 
         if !saw_redirect {
@@ -970,7 +945,6 @@ pub(crate) async fn fetch_url_walk(
             redirect_end_ms,
             walk_start,
             initial_post_data,
-            http_client,
             callbacks,
         },
     )

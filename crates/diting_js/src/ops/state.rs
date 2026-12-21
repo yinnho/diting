@@ -140,7 +140,6 @@ pub(crate) struct StreamCacheMeta {
     pub(crate) content_encoding: String,
     pub(crate) tao_passed: bool,
     pub(crate) next_hop_protocol: String,
-    pub(crate) http_client: Option<std::sync::Arc<diting_net::HttpClient>>,
 }
 
 pub(crate) struct StreamChannelState {
@@ -168,7 +167,7 @@ pub(crate) struct LiveFetchStream {
     pub(crate) post_data: Option<String>,
     pub(crate) intercept_row_id: Option<String>,
     pub(crate) worker_wid: Option<String>,
-    pub(crate) http_cache: Option<std::sync::Arc<std::sync::Mutex<super::http_cache::HttpCache>>>,
+    pub(crate) http_cache: Option<std::sync::Arc<diting_net::HttpCache>>,
     pub(crate) cache_meta: Option<StreamCacheMeta>,
 }
 
@@ -439,7 +438,7 @@ pub struct JsState {
     pub(crate) text_decoders:
         std::cell::RefCell<std::collections::HashMap<u32, diting_net::StreamTextDecoder>>,
     pub(crate) preflight_cache: std::sync::Arc<std::sync::Mutex<super::cors::CorsPreflightCache>>,
-    pub(crate) http_cache: std::sync::Arc<std::sync::Mutex<super::http_cache::HttpCache>>,
+    pub(crate) http_cache: std::sync::Arc<diting_net::HttpCache>,
     /// Viewport the layout pipeline should anchor the initial containing
     /// block to, published by the JS persona (`__diting_setPersona`) so
     /// getBoundingClientRect agrees with window.innerWidth/innerHeight.
@@ -1055,9 +1054,7 @@ impl JsState {
             preflight_cache: std::sync::Arc::new(std::sync::Mutex::new(
                 super::cors::CorsPreflightCache::default(),
             )),
-            http_cache: std::sync::Arc::new(std::sync::Mutex::new(
-                super::http_cache::HttpCache::for_session(),
-            )),
+            http_cache: std::sync::Arc::new(diting_net::HttpCache::for_session()),
         }
     }
 

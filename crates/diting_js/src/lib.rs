@@ -15,7 +15,7 @@ pub mod xpath_eval;
 pub use diting_css::{media_query_applies_with, CssMediaType, MediaOverrides};
 pub use diting_runtime::inspector::{InspectorCommand, NotificationSink};
 pub use diting_runtime::vm::LifecycleTarget;
-pub use diting_runtime::ModuleId;
+pub use diting_runtime::{whatwg_url_origin, whatwg_url_origin_str, ModuleId};
 pub use diting_webidl::{Document, NavActivation};
 pub use import_map::ImportMap;
 pub use layout_policy::LayoutPolicy;
@@ -81,15 +81,9 @@ pub(crate) fn cleanup_worker_thread_exit() {
 pub fn flush_idle_global_caches() {
     font_tables::clear_decoded_cache();
     font_metrics_cache::clear_metrics_cache();
-    ops::clear_fetch_client_cache();
     ops::flush_and_evict_idle_storage();
     diting_webidl::webidl::clear_inherited_local_worker_csp();
     diting_runtime::clear_code_cache();
-}
-
-/// Drop pooled JS fetch clients bound to `runtime_id` before that runtime exits.
-pub fn flush_runtime_caches(runtime_id: tokio::runtime::Id) {
-    ops::clear_runtime_fetch_client_cache(runtime_id);
 }
 
 /// Serializes this crate's tests that read or mutate

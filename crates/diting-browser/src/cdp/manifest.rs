@@ -3,8 +3,6 @@
 //! `manifestId` validation, and document-level caching invalidated by
 //! `<link rel~=manifest>` `href`/`rel` mutations.
 
-use base64::engine::general_purpose::STANDARD as BASE64;
-use base64::Engine as _;
 use serde_json::{json, Map, Value};
 
 use super::params::optional_string;
@@ -593,28 +591,9 @@ fn format_rgba(r: u8, g: u8, b: u8, a: u8) -> String {
 const MAX_MANIFEST_DATA_URL_BYTES: usize = 4 * 1024 * 1024;
 
 fn decode_data_url(raw: &str) -> Option<Vec<u8>> {
-    let rest = raw.get(5..)?;
-    let (meta, payload) = rest.split_once(',')?;
-    if meta
-        .split(';')
-        .any(|part| part.trim().eq_ignore_ascii_case("base64"))
-    {
-        if payload.len() > MAX_MANIFEST_DATA_URL_BYTES.saturating_mul(2) {
-            return None;
-        }
-        let cleaned: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
-        if cleaned.len() / 4 * 3 > MAX_MANIFEST_DATA_URL_BYTES {
-            return None;
-        }
-        let decoded = BASE64.decode(cleaned.as_bytes()).ok()?;
-        (decoded.len() <= MAX_MANIFEST_DATA_URL_BYTES).then_some(decoded)
-    } else {
-        if payload.len() > MAX_MANIFEST_DATA_URL_BYTES.saturating_mul(3) {
-            return None;
-        }
-        let decoded = diting::percent_decode_bytes(payload);
-        (decoded.len() <= MAX_MANIFEST_DATA_URL_BYTES).then_some(decoded)
-    }
+    diting::diting_dom::data_url::decode_data_url_bounded(raw, Some(MAX_MANIFEST_DATA_URL_BYTES))
+        .ok()
+        .map(|d| d.bytes)
 }
 
 #[cfg(test)]

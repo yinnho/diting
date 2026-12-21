@@ -197,6 +197,26 @@ pub fn is_valid_json_mime(raw: &str) -> bool {
     (sub_lo == "json" && (ty_lo == "application" || ty_lo == "text")) || sub_lo.ends_with("+json")
 }
 
+/// WHATWG URL §6 origin serialization: `blob:` only inherits its inner URL's
+/// origin when the inner scheme is `http` or `https` (otherwise `"null"`).
+pub fn whatwg_url_origin(u: &url::Url) -> String {
+    if u.scheme() == "blob" {
+        if let Ok(inner) = url::Url::parse(u.path()) {
+            if matches!(inner.scheme(), "http" | "https") {
+                return inner.origin().ascii_serialization();
+            }
+        }
+        return "null".to_string();
+    }
+    u.origin().ascii_serialization()
+}
+
+/// Parse `raw` as a WHATWG URL and serialize its origin per [`whatwg_url_origin`],
+/// returning `None` when `raw` is not a valid URL.
+pub fn whatwg_url_origin_str(raw: &str) -> Option<String> {
+    url::Url::parse(raw).ok().map(|u| whatwg_url_origin(&u))
+}
+
 /// Canonical WHATWG MIME Sniffing §4.2 JavaScript MIME essence check (all 16
 /// essences), shared across `diting_webidl` (ServiceWorker/script MIME gates),
 /// `diting_js` (`module_loader`, `worker_fetch`), and `diting_page`.

@@ -60,18 +60,15 @@ decode with `Transformations::EXPAND` + gray/RGB→RGBA promotion (`diting_layou
 diting's dev-dependencies is the SAME vendored crate — an oracle that shipped its own
 copy would prove nothing about what we ship.
 
-**JPEG encoder** (partial, `crates/diting_layout/src/image/jpeg_encode.rs`, from
-`image` 0.25.10 `codecs/jpeg/{encoder,entropy,transform}.rs`, MIT OR Apache-2.0). Only
-the baseline RGB8 face came over — the one `authoring/pages.rs`' PDF embedding used —
-as `encode_jpeg_rgb(out, rgb, w, h, quality)`: tables K.1–K.6, the bit writer,
-fixed-point RGB→YCbCr, and fdct (an IJG libjpeg 9a translation whose license block is
-kept verbatim in the file header; the IJG acknowledgment lives in `NOTICE`). Pruned:
-the generic `GenericImageView` machinery, gray path, ICC/EXIF/pixel-density surface,
-`image`'s error plumbing. Output is byte-identical to what `image` 0.25.10's
-`JpegEncoder` produced (fixed 1:1 JFIF, 4:4:4, libjpeg quality scaling). This is the
-SECOND house JPEG encoder on purpose: `diting_js/ops/canvas.rs` has its own 4:2:0
-encoder (canvas `toDataURL`, quality 0.0–1.0, spec-default 0.92) pinned against Chrome
-— different subsampling, different quality semantics, different master.
+**JPEG encoder** (partial, `crates/diting_imgcodec/src/jpeg_encode.rs`, from
+`image` 0.25.10 `codecs/jpeg/{encoder,entropy,transform}.rs`, MIT OR Apache-2.0). Single
+shared baseline encoder serving both `diting_authoring`/`diting_layout` (`encode_jpeg_rgb`,
+4:4:4, byte-identical to `image` 0.25.10) and `diting_js` `<canvas>.toDataURL('image/jpeg')`
+(`encode_jpeg_rgba_420`, 4:2:0, alpha-over-black, Chrome spec quality 0.92 default): tables
+K.1–K.6, the bit writer, fixed-point RGB→YCbCr, and fdct (an IJG libjpeg 9a translation
+whose license block is kept verbatim in the file header; the IJG acknowledgment lives in
+`NOTICE`). Pruned: the generic `GenericImageView` machinery, gray path, ICC/EXIF/pixel-density
+surface, `image`'s error plumbing.
 
 **Decode legs now driven direct** (`diting_layout::image`): zune-jpeg (the decoder
 `image` 0.25.10 wrapped; colorspace selection and non-strict mode mirrored exactly),

@@ -34,11 +34,7 @@ fn sse_doc_origin(doc_url: &str) -> Option<String> {
     if doc_url.is_empty() {
         return None;
     }
-    Some(
-        url::Url::parse(doc_url)
-            .map(|u| u.origin().ascii_serialization())
-            .unwrap_or_else(|_| "null".to_string()),
-    )
+    Some(diting_runtime::whatwg_url_origin_str(doc_url).unwrap_or_else(|| "null".to_string()))
 }
 
 fn sse_site_url(doc_url: &str) -> Option<url::Url> {

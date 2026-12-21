@@ -13,77 +13,40 @@ use super::{
 const STORAGE_FLUSH_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 const MAX_RETRY_PENDING_EVICTED: usize = 64;
 
-pub(super) fn ensure_storage_flusher() {
-    static FLUSHER: std::sync::Once = std::sync::Once::new();
-    FLUSHER.call_once(|| {
-        let spawned = std::thread::Builder::new()
-            .name("localstorage-flush".to_string())
-            .spawn(|| {
-                let mut backoff = STORAGE_FLUSH_DEBOUNCE;
-                loop {
-                    let (lock, cvar) = &*STORAGE_DIRTY;
-                    let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    let guard = cvar
-                        .wait_while(guard, |dirty| {
-                            dirty.is_empty()
-                                && IDB_DIRTY
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
-                                    .is_empty()
-                                && PENDING_EVICTED_LOCAL
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
-                                    .is_empty()
-                                && PENDING_EVICTED_IDB
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
-                                    .is_empty()
-                        })
-                        .unwrap_or_else(PoisonError::into_inner);
-                    drop(guard);
-                    std::thread::sleep(backoff);
-                    let had_failures = flush_local_storage_now_checked();
-                    backoff = if had_failures {
-                        (backoff * 2).min(STORAGE_FLUSH_RETRY_MAX)
-                    } else {
-                        STORAGE_FLUSH_DEBOUNCE
-                    };
-                }
-            });
-        if let Err(e) = spawned {
-            tracing::warn!("localStorage persist: flusher thread spawn failed: {}", e);
-        }
-    });
+pub(super) fn schedule_storage_flush() {
+    diting_env::atomic_fs::schedule_debounced_flush(
+        "web-storage",
+        STORAGE_FLUSH_DEBOUNCE,
+        STORAGE_FLUSH_RETRY_MAX,
+        flush_local_storage_now_checked,
+    );
 }
 
 pub(super) fn mark_storage_dirty(origin: &str, path: std::path::PathBuf) {
-    ensure_storage_flusher();
-    let (lock, cvar) = &*STORAGE_DIRTY;
-    lock.lock()
+    STORAGE_DIRTY
+        .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(origin.to_string(), path);
-    cvar.notify_one();
+    schedule_storage_flush();
 }
 
 pub(super) fn mark_idb_dirty(origin: &str, path: std::path::PathBuf) {
-    ensure_storage_flusher();
-    let (lock, cvar) = &*STORAGE_DIRTY;
-    let _wake_guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
     IDB_DIRTY
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(origin.to_string(), path);
-    cvar.notify_one();
+    schedule_storage_flush();
 }
 
 /// Synchronously write every dirty localStorage and IndexedDB origin to disk.
-/// The background flusher calls this after its debounce; shutdown paths (and
-/// tests that read the file right after a setItem) call it directly.
-/// Failed writes automatically re-mark their origin dirty for retry instead of
-/// silently dropping data.
+/// The shared `diting-disk-flush` background thread calls this after its
+/// debounce; shutdown paths (and tests that read the file right after a
+/// setItem) call it directly. Failed writes automatically re-mark their origin
+/// dirty for retry instead of silently dropping data.
 pub fn flush_local_storage_now() {
     if flush_local_storage_now_checked() {
         tracing::warn!("storage persist: one or more origins failed synchronous flush and remain dirty for retry");
+        schedule_storage_flush();
     }
 }
 
@@ -108,12 +71,7 @@ fn flush_local_storage_with_io_lock(
             .lock()
             .unwrap_or_else(PoisonError::into_inner),
     );
-    let dirty = std::mem::take(
-        &mut *STORAGE_DIRTY
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner),
-    );
+    let dirty = std::mem::take(&mut *STORAGE_DIRTY.lock().unwrap_or_else(PoisonError::into_inner));
     let idb_dirty = std::mem::take(&mut *IDB_DIRTY.lock().unwrap_or_else(PoisonError::into_inner));
     let dirty_local_paths: HashSet<&std::path::Path> =
         dirty.values().map(|p| p.as_path()).collect();
@@ -205,10 +163,7 @@ fn flush_local_storage_with_io_lock(
             "localStorage persist: {} origin(s) failed to flush; keeping dirty for retry",
             retry_local.len()
         );
-        let mut d = STORAGE_DIRTY
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut d = STORAGE_DIRTY.lock().unwrap_or_else(PoisonError::into_inner);
         for (origin, path) in retry_local {
             d.entry(origin).or_insert(path);
         }
@@ -223,10 +178,10 @@ fn flush_local_storage_with_io_lock(
             d.entry(origin).or_insert(path);
         }
     }
-    if any_wrote && !diting_env::env_knobs::ephemeral() {
-        let root = diting_env::env_knobs::storage_data_dir()
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
-        maybe_prune_storage_dirs(&root);
+    if any_wrote {
+        if let Some(root) = diting_env::atomic_fs::StorageRoot::resolve().root_dir() {
+            maybe_prune_storage_dirs(root);
+        }
     }
     (failed_local, failed_idb)
 }
@@ -280,10 +235,7 @@ pub(crate) fn flush_and_evict_idle_storage() {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let mut map = LOCAL_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
-        let dirty = STORAGE_DIRTY
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let dirty = STORAGE_DIRTY.lock().unwrap_or_else(PoisonError::into_inner);
         map.retain_keys(|k| k.contains("::") || dirty.contains_key(k) || failed_local.contains(k));
         map.compact_repack();
         loaded.retain(|k| dirty.contains_key(k) || failed_local.contains(k));

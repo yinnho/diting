@@ -584,11 +584,7 @@ static PENDING_EVICTED_IDB: std::sync::LazyLock<
 const LEGACY_IDB_PREFIX: &str = "__diting_idb__";
 
 fn origin_bucket_file(subdir: &str, origin: &str) -> Option<std::path::PathBuf> {
-    if diting_env::env_knobs::ephemeral() {
-        return None;
-    }
-    let dir =
-        diting_env::env_knobs::storage_data_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+    let subdir_path = diting_env::atomic_fs::StorageRoot::resolve().origin_storage_dir(subdir)?;
     const MAX_PREFIX_LEN: usize = 120;
     let mut sanitized = String::with_capacity(origin.len().min(MAX_PREFIX_LEN));
     for c in origin.chars() {
@@ -607,10 +603,7 @@ fn origin_bucket_file(subdir: &str, origin: &str) -> Option<std::path::PathBuf> 
         hash ^= u64::from(*b);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    Some(
-        dir.join(subdir)
-            .join(format!("{sanitized}-{:016x}.json", hash)),
-    )
+    Some(subdir_path.join(format!("{sanitized}-{:016x}.json", hash)))
 }
 
 pub(super) fn storage_file(origin: &str) -> Option<std::path::PathBuf> {
@@ -705,10 +698,7 @@ fn finalize_evicted_local(evicted: Vec<(String, HashMap<String, String>)>, drop_
     }
     let mut to_queue = Vec::new();
     {
-        let mut dirty = STORAGE_DIRTY
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut dirty = STORAGE_DIRTY.lock().unwrap_or_else(PoisonError::into_inner);
         for (k, entries) in evicted {
             if let Some(path) = dirty.remove(&k) {
                 to_queue.push((path, entries));
@@ -716,7 +706,6 @@ fn finalize_evicted_local(evicted: Vec<(String, HashMap<String, String>)>, drop_
         }
     }
     if !to_queue.is_empty() {
-        ensure_storage_flusher();
         {
             let mut pending = PENDING_EVICTED_LOCAL
                 .lock()
@@ -725,7 +714,7 @@ fn finalize_evicted_local(evicted: Vec<(String, HashMap<String, String>)>, drop_
                 pending.insert(path, entries);
             }
         }
-        STORAGE_DIRTY.1.notify_one();
+        schedule_storage_flush();
     }
 }
 
@@ -751,7 +740,6 @@ fn finalize_evicted_idb(evicted: Vec<(String, HashMap<String, String>)>, drop_fr
         }
     }
     if !to_queue.is_empty() {
-        ensure_storage_flusher();
         {
             let mut pending = PENDING_EVICTED_IDB
                 .lock()
@@ -760,7 +748,7 @@ fn finalize_evicted_idb(evicted: Vec<(String, HashMap<String, String>)>, drop_fr
                 pending.insert(path, entries);
             }
         }
-        STORAGE_DIRTY.1.notify_one();
+        schedule_storage_flush();
     }
 }
 
@@ -1196,15 +1184,8 @@ pub(super) fn op_idb_write(
 
 /// Origins whose in-memory map is ahead of disk → the file to write.
 /// The path is captured at mutation time (the storage dir is env-derived).
-static STORAGE_DIRTY: std::sync::LazyLock<(
-    std::sync::Mutex<HashMap<String, std::path::PathBuf>>,
-    std::sync::Condvar,
-)> = std::sync::LazyLock::new(|| {
-    (
-        std::sync::Mutex::new(HashMap::new()),
-        std::sync::Condvar::new(),
-    )
-});
+static STORAGE_DIRTY: std::sync::LazyLock<std::sync::Mutex<HashMap<String, std::path::PathBuf>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 /// Serializes whole flush passes (the background thread vs
 /// [`flush_local_storage_now`]). Taking the dirty set and serializing both
 /// happen inside it, so a later pass always writes a newer-or-equal payload
@@ -1222,7 +1203,7 @@ mod persist;
 
 pub(crate) use persist::flush_and_evict_idle_storage;
 pub use persist::flush_local_storage_now;
-use persist::{ensure_storage_flusher, mark_idb_dirty, mark_storage_dirty};
+use persist::{mark_idb_dirty, mark_storage_dirty, schedule_storage_flush};
 
 /// Drop every in-memory localStorage entry whose key begins with `prefix`
 /// (called when a CDP BrowserContext is disposed or a CDP socket closes).
@@ -1249,7 +1230,6 @@ pub(crate) fn reset_local_storage_for_tests() {
         .unwrap_or_else(PoisonError::into_inner)
         .clear();
     STORAGE_DIRTY
-        .0
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clear();

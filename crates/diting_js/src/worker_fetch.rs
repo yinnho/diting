@@ -30,7 +30,6 @@ impl Drop for SyncImportThreadGuard {
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use diting_net::ResourceType;
-use diting_webidl::webidl::decode_data_text_url_rust;
 use diting_webidl::webidl::worker_runtime::SyncImportFetcher;
 use diting_webidl::worker_bridge::WorkerSpawnSpec;
 
@@ -586,34 +585,29 @@ pub(crate) async fn resolve_top_level_worker_script(
         });
     }
     if lower.starts_with("data:") {
-        let comma = spec
-            .script_url
-            .find(',')
-            .ok_or_else(|| "Invalid data: worker URL".to_string())?;
-        let meta = &spec.script_url[5..comma];
-        let raw_mime = meta.split(';').next().unwrap_or("").trim();
-        if spec.is_module && (raw_mime.is_empty() || !is_javascript_mime_essence(raw_mime)) {
-            return Err(format!("Invalid data: module worker MIME: {raw_mime}"));
-        }
         let limit = fetch_body_byte_limit();
-        let is_b64 = meta
-            .split(';')
-            .skip(1)
-            .any(|p| p.trim().eq_ignore_ascii_case("base64"));
-        let raw_payload_len = spec.script_url.len().saturating_sub(comma + 1);
-        let max_raw = if is_b64 {
-            limit.saturating_mul(2).saturating_add(1024)
-        } else {
-            limit.saturating_mul(3).saturating_add(1024)
-        };
-        if raw_payload_len > max_raw {
-            return Err("Worker data: script exceeded fetch body limit".to_string());
+        let decoded = diting_dom::data_url::decode_data_url_bounded(&spec.script_url, Some(limit))
+            .map_err(|e| match e {
+                diting_dom::data_url::DataUrlError::InvalidSyntax => {
+                    "Invalid data: worker URL".to_string()
+                }
+                diting_dom::data_url::DataUrlError::InvalidBase64 => {
+                    "Invalid data: worker payload: invalid base64".to_string()
+                }
+                diting_dom::data_url::DataUrlError::TooLarge => {
+                    "Worker data: script exceeded fetch body limit".to_string()
+                }
+            })?;
+        if spec.is_module
+            && (decoded.meta.raw_essence.is_empty()
+                || !is_javascript_mime_essence(&decoded.meta.raw_essence))
+        {
+            return Err(format!(
+                "Invalid data: module worker MIME: {}",
+                decoded.meta.raw_essence
+            ));
         }
-        let code = decode_data_text_url_rust(&spec.script_url)
-            .map_err(|e| format!("Invalid data: worker payload: {e}"))?;
-        if code.len() > limit {
-            return Err("Worker data: script exceeded fetch body limit".to_string());
-        }
+        let code = String::from_utf8_lossy(&decoded.bytes).into_owned();
         return Ok(ResolvedTopScript {
             code,
             effective_url: spec.script_url.clone(),
@@ -696,7 +690,6 @@ pub(crate) fn build_sync_import_fetcher(
                                 _ = cancel_rx => Err("importScripts cancelled".to_string()),
                             }
                         });
-                        crate::flush_runtime_caches(rt_id);
                         diting_net::flush_runtime_pools(rt_id);
                         rt.shutdown_background();
                         out

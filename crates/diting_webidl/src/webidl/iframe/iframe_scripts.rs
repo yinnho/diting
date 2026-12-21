@@ -249,10 +249,9 @@ pub(crate) fn classify_iframe_script(
         register_iframe_import_map(scope, doc, base, &tc);
         return None;
     }
-    if !matches!(
-        ty.as_str(),
-        "text/javascript" | "module" | "application/javascript" | "application/ecmascript"
-    ) {
+    if ty != "module"
+        && (ty.contains(';') || !diting_runtime::modules::is_javascript_mime_essence(&ty))
+    {
         return None;
     }
     if ty != "module"
@@ -869,61 +868,13 @@ pub(crate) fn run_iframe_close_scripts(
 }
 
 pub fn decode_data_url_bytes_rust(url: &str) -> Result<(String, Vec<u8>), &'static str> {
-    let Some(comma) = url.find(',') else {
-        return Err("Invalid dynamic script data URL");
-    };
-    let has_data_prefix = url
-        .as_bytes()
-        .get(..5)
-        .is_some_and(|p| p.eq_ignore_ascii_case(b"data:"));
-    if !has_data_prefix || comma < 5 {
-        return Err("Invalid dynamic script data URL");
+    match diting_dom::data_url::decode_data_url_bounded(url, None) {
+        Ok(d) => Ok((d.meta.mime, d.bytes)),
+        Err(diting_dom::data_url::DataUrlError::InvalidBase64) => {
+            Err("Invalid dynamic script data URL base64")
+        }
+        Err(_) => Err("Invalid dynamic script data URL"),
     }
-    let meta = &url[5..comma];
-    let after = &url[comma + 1..];
-    let payload = match after.find('#') {
-        Some(f) => &after[..f],
-        None => after,
-    };
-    if meta.split(';').any(|p| p.eq_ignore_ascii_case("base64")) {
-        let mut encoded: String = payload
-            .chars()
-            .filter(|&c| !matches!(c, '\r' | '\n' | '\t' | '\x0C' | ' '))
-            .collect();
-        let rem = encoded.len() % 4;
-        if rem == 1 {
-            return Err("Invalid dynamic script data URL base64");
-        }
-        let valid_chars = encoded
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=');
-        let pad_count = encoded.bytes().rev().take_while(|&b| b == b'=').count();
-        let prefix = &encoded[..encoded.len().saturating_sub(pad_count)];
-        if !valid_chars || pad_count > 2 || prefix.contains('=') {
-            return Err("Invalid dynamic script data URL base64");
-        }
-        if rem > 0 {
-            for _ in 0..(4 - rem) {
-                encoded.push('=');
-            }
-        }
-        let bytes_enc = encoded.as_bytes();
-        if !bytes_enc.len().is_multiple_of(4) {
-            return Err("Invalid dynamic script data URL base64");
-        }
-        let eq_pos = bytes_enc.iter().position(|&b| b == b'=');
-        if let Some(pos) = eq_pos {
-            let tail = &bytes_enc[pos..];
-            if !(tail == b"=" || tail == b"==") || pos + tail.len() != bytes_enc.len() {
-                return Err("Invalid dynamic script data URL base64");
-            }
-        }
-        let decoded = crate::webidl::fetch::fetch_helpers::decode_base64_clean(&encoded);
-        return Ok((meta.to_string(), decoded));
-    }
-
-    let decoded = crate::webidl::fetch::fetch_helpers::percent_decode_to_bytes(payload);
-    Ok((meta.to_string(), decoded))
 }
 
 pub fn decode_data_text_url_rust(url: &str) -> Result<String, &'static str> {

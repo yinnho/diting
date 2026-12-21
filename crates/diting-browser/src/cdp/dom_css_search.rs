@@ -71,10 +71,12 @@ pub(super) async fn handle_file_input(
                 .unwrap_or("file")
                 .to_string();
             let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            let mime = diting::mime::from_path_opt(path).unwrap_or("");
             specs.push(json!({
                 "name": name,
                 "content_base64": b64,
                 "last_modified": last_modified,
+                "mime": mime,
             }));
         }
         Ok(specs)
@@ -88,14 +90,6 @@ pub(super) async fn handle_file_input(
             return {{ __err: 'Node is not a file input element' }};\
         }}\
         var specs = {specs_lit};\
-        var extMime = {{\
-            jpg:'image/jpeg', jpeg:'image/jpeg', png:'image/png', gif:'image/gif',\
-            webp:'image/webp', bmp:'image/bmp', svg:'image/svg+xml', ico:'image/x-icon', avif:'image/avif',\
-            pdf:'application/pdf', json:'application/json', txt:'text/plain', md:'text/markdown',\
-            csv:'text/csv', html:'text/html', xml:'application/xml', zip:'application/zip',\
-            js:'text/javascript', css:'text/css', wasm:'application/wasm',\
-            mp4:'video/mp4', webm:'video/webm', mp3:'audio/mpeg', wav:'audio/wav'\
-        }};\
         var out = [];\
         for (var i = 0; i < specs.length; i++) {{\
             var s = specs[i];\
@@ -103,9 +97,7 @@ pub(super) async fn handle_file_input(
             var bytes = new Uint8Array(bin.length);\
             for (var j = 0; j < bin.length; j++) bytes[j] = bin.charCodeAt(j);\
             var name = String(s.name || 'file');\
-            var dot = name.lastIndexOf('.');\
-            var ext = dot >= 0 ? name.slice(dot + 1).toLowerCase() : '';\
-            var opts = {{ type: extMime[ext] || '' }};\
+            var opts = {{ type: String(s.mime || '') }};\
             if (s.last_modified != null) opts.lastModified = Number(s.last_modified);\
             out.push(new File([bytes], name, opts));\
         }}\

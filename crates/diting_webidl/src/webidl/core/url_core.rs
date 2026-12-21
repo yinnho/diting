@@ -25,20 +25,6 @@ pub(crate) struct UrlComponents {
     pub(crate) origin: String,
 }
 
-/// WHATWG URL §6 origin serialization: `blob:` only inherits its inner URL's
-/// origin when the inner scheme is `http` or `https` (otherwise `"null"`).
-fn whatwg_url_origin(u: &url::Url) -> String {
-    if u.scheme() == "blob" {
-        if let Ok(inner) = url::Url::parse(u.path()) {
-            if matches!(inner.scheme(), "http" | "https") {
-                return inner.origin().ascii_serialization();
-            }
-        }
-        return "null".to_string();
-    }
-    u.origin().ascii_serialization()
-}
-
 fn url_components(u: &url::Url) -> UrlComponents {
     let port = u.port().map(|p| p.to_string()).unwrap_or_default();
     let hostname = u.host_str().unwrap_or("").to_string();
@@ -69,7 +55,7 @@ fn url_components(u: &url::Url) -> UrlComponents {
         pathname: u.path().to_string(),
         search,
         hash,
-        origin: whatwg_url_origin(u),
+        origin: diting_runtime::whatwg_url_origin(u),
     }
 }
 

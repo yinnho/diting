@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
 
-use base64::Engine as _;
 use diting_css::{ComputedStyle, FontStyle};
 use diting_dom::tree::{DomTree, NodeId};
 use diting_swash::shape::ShapeContext;
@@ -169,41 +168,8 @@ fn validate_woff2(bytes: &[u8]) -> bool {
 
 /// Decode a `data:` URL containing a font payload.
 pub fn decode_data_url_font(url: &str) -> Option<DecodedFont> {
-    let rest = url.trim().strip_prefix("data:")?;
-    let (meta, payload) = rest.split_once(',')?;
-    let is_base64 = meta
-        .split(';')
-        .any(|part| part.trim().eq_ignore_ascii_case("base64"));
-    let raw = if is_base64 {
-        let cleaned: String = payload
-            .chars()
-            .filter(|c| !c.is_ascii_whitespace())
-            .collect();
-        base64::engine::general_purpose::STANDARD
-            .decode(cleaned.as_bytes())
-            .ok()?
-    } else {
-        percent_decode(payload)?
-    };
+    let (_, raw) = diting_dom::data_url::decode_data_url(url.trim())?;
     decode_font_bytes(&raw)
-}
-
-fn percent_decode(s: &str) -> Option<Vec<u8>> {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            let hi = (b[i + 1] as char).to_digit(16)?;
-            let lo = (b[i + 2] as char).to_digit(16)?;
-            out.push(((hi << 4) | lo) as u8);
-            i += 3;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    Some(out)
 }
 
 /// Look up a locally installed system font by family name.

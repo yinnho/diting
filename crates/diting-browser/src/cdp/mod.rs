@@ -189,9 +189,7 @@ fn host_of(headers: &HeaderMap) -> String {
 
 /// Parse a URL's serialized security origin (returning `None` for unparseable URLs).
 pub(super) fn url_origin(url: &str) -> Option<String> {
-    url::Url::parse(url)
-        .ok()
-        .map(|u| u.origin().ascii_serialization())
+    diting::whatwg_url_origin_str(url)
 }
 
 async fn version(headers: HeaderMap) -> Json<Value> {
@@ -1449,7 +1447,7 @@ fn frame_of(page: &PageSlot) -> Value {
 fn security_origin(url: &str) -> String {
     match url::Url::parse(url) {
         Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => {
-            parsed.origin().ascii_serialization()
+            diting::whatwg_url_origin(&parsed)
         }
         _ => "://".to_string(),
     }

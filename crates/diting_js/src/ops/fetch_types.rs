@@ -549,7 +549,7 @@ pub(crate) struct FetchWalkDeps {
     pub(crate) hop_headers_replaced: bool,
     pub(crate) cache_disabled: bool,
     pub(crate) preflight_cache: std::sync::Arc<std::sync::Mutex<super::cors::CorsPreflightCache>>,
-    pub(crate) http_cache: std::sync::Arc<std::sync::Mutex<super::http_cache::HttpCache>>,
+    pub(crate) http_cache: std::sync::Arc<diting_net::HttpCache>,
     pub(crate) force_preflight: bool,
     pub(crate) is_stream_upload: bool,
     pub(crate) require_b64: bool,

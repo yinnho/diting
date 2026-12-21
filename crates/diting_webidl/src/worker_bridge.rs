@@ -252,17 +252,14 @@ fn strip_blob_fragment(url: &str) -> &str {
 }
 
 pub fn extract_blob_url_origin(blob_url: &str) -> String {
-    let rest = blob_url
-        .strip_prefix("blob:")
-        .or_else(|| blob_url.strip_prefix("BLOB:"))
-        .unwrap_or("");
-    if rest.starts_with("null/") || rest == "null" {
+    if !blob_url
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"blob:"))
+    {
         return "null".to_string();
     }
-    url::Url::parse(rest)
-        .ok()
-        .map(|u| u.origin().ascii_serialization())
-        .unwrap_or_else(|| "null".to_string())
+    diting_runtime::whatwg_url_origin_str(blob_url).unwrap_or_else(|| "null".to_string())
 }
 
 // ============================================================================

@@ -300,7 +300,7 @@ pub(crate) fn spawn_live_fetch_stream(
     started: f64,
     post_data: Option<String>,
     intercept_row_id: Option<String>,
-    http_cache: Option<Arc<std::sync::Mutex<super::http_cache::HttpCache>>>,
+    http_cache: Option<Arc<diting_net::HttpCache>>,
     cache_meta: Option<StreamCacheMeta>,
 ) -> LiveFetchStream {
     let (aborted, mut abort_rx) = tokio::sync::watch::channel(false);
@@ -597,25 +597,22 @@ async fn finalize_completed_stream(
     let total_len = stream.received_bytes.load(Ordering::Acquire);
     if let (Some(cache_arc), Some(meta)) = (&stream.http_cache, &stream.cache_meta) {
         if bytes.len() == total_len {
-            super::fetch_ops::fetch_ops_preload::store_terminal_fetch_caches(
-                cache_arc,
-                meta.http_client.as_deref(),
-                &meta.origin,
-                &meta.url,
-                meta.cookie_fp,
-                &stream.method,
-                &meta.effective_mode,
-                stream.status,
-                &meta.status_text,
-                &stream.response_headers,
-                &meta.req_headers,
-                &stream.request_headers,
-                &bytes,
-                total_len,
-                &meta.content_encoding,
-                meta.tao_passed,
-                &meta.next_hop_protocol,
-            );
+            cache_arc.store_fetch(diting_net::FetchCacheStore {
+                origin: &meta.origin,
+                url: &meta.url,
+                cookie_fp: meta.cookie_fp,
+                method: &stream.method,
+                effective_mode: &meta.effective_mode,
+                status: stream.status,
+                status_text: &meta.status_text,
+                resp_headers: &stream.response_headers,
+                req_headers: &meta.req_headers,
+                body: &bytes,
+                encoded_body_size: total_len,
+                content_encoding: &meta.content_encoding,
+                tao_passed: meta.tao_passed,
+                next_hop_protocol: &meta.next_hop_protocol,
+            });
         }
     }
     if !stream.recorded.swap(true, Ordering::AcqRel) {

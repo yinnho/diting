@@ -3,8 +3,6 @@ use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
 use std::rc::Rc;
 
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-
 use diting_runtime::modules::resolve_import;
 use diting_runtime::modules::ModuleLoadResponse;
 use diting_runtime::modules::ModuleLoader;
@@ -575,89 +573,35 @@ fn validate_and_synthesize_module_source(
     }
 }
 
-/// Decode a data: URL payload flagged `;base64`. Matches the Chromium shape
-/// the classic-script decoder already implements: ASCII whitespace stripped,
-/// stray `=` before the tail rejected, missing padding tolerated, and a
-/// length ≡ 1 (mod 4) is a hard error rather than garbage execution.
-fn decode_base64_payload(payload: &str) -> Result<Vec<u8>, ModuleLoaderError> {
-    let encoded: String = payload
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect();
-    let stripped = encoded.trim_end_matches('=');
-    if encoded.len() - stripped.len() > 2
-        || stripped.len() % 4 == 1
-        || !stripped
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
-    {
-        return Err(io_err(
-            "Invalid base64 payload in module data: URL".to_string(),
-        ));
-    }
-    let mut padded = stripped.to_string();
-    while !padded.len().is_multiple_of(4) {
-        padded.push('=');
-    }
-    BASE64
-        .decode(padded.as_bytes())
-        .map_err(|e| io_err(format!("Invalid base64 payload in module data: URL: {}", e)))
-}
-
-/// Build a module source from a `data:` URL. Mirrors the JS-side
-/// fetch()/classic-script decoders (b12405d, f841205) with the one module-
-/// specific addition: the MIME essence must be a JavaScript type.
+/// Build a module source from a `data:` URL using the shared WHATWG Fetch §6
+/// decoder (`diting_dom::data_url`), enforcing the module MIME essence gate and
+/// byte limit before allocation.
 fn data_module_source(
     _module_specifier: &ModuleSpecifier,
     url: &str,
     module_type: RequestedModuleType,
 ) -> Result<ModuleSource, ModuleLoaderError> {
-    let comma = url
-        .find(',')
-        .ok_or_else(|| io_err(format!("Invalid data: module URL (no comma): {}", url)))?;
-    // The scheme is `data:`, so index 5 is the first meta byte.
-    let meta = &url[5..comma];
-    let after = &url[comma + 1..];
-    // A fragment is URL syntax, not payload: strip it before any decoding
-    // (a %23 escape inside the payload decodes to a literal '#').
-    let payload = match after.find('#') {
-        Some(frag) => &after[..frag],
-        None => after,
-    };
-    let mime = meta.split(';').next().unwrap_or("");
-    let base64 = meta.split(';').any(|p| p.eq_ignore_ascii_case("base64"));
-    // Reject obviously oversized data: payloads before decoding to prevent
-    // transient multi-hundred-MB spikes before the post-decode check.
     let limit = crate::ops::fetch_body_byte_limit();
-    let max_raw = if base64 {
-        limit.saturating_mul(2)
-    } else {
-        limit.saturating_mul(3)
-    };
-    if payload.len() > max_raw {
-        return Err(io_err(format!(
-            "Module {} body exceeds limit of {} bytes",
-            url, limit
-        )));
-    }
-    let bytes = if base64 {
-        decode_base64_payload(payload)?
-    } else {
-        diting_env::percent_decode_bytes(payload)
-    };
-    if bytes.len() > limit {
-        return Err(io_err(format!(
-            "Module {} body exceeds limit of {} bytes",
-            url, limit
-        )));
-    }
-    let code = diting_runtime::modules::decode_utf8_bom_only(&bytes);
+    let decoded =
+        diting_dom::data_url::decode_data_url_bounded(url, Some(limit)).map_err(|e| match e {
+            diting_dom::data_url::DataUrlError::InvalidSyntax => {
+                io_err(format!("Invalid data: module URL (no comma): {}", url))
+            }
+            diting_dom::data_url::DataUrlError::InvalidBase64 => {
+                io_err("Invalid base64 payload in module data: URL".to_string())
+            }
+            diting_dom::data_url::DataUrlError::TooLarge => io_err(format!(
+                "Module {} body exceeds limit of {} bytes",
+                url, limit
+            )),
+        })?;
+    let code = diting_runtime::modules::decode_utf8_bom_only(&decoded.bytes);
     validate_and_synthesize_module_source(
         url,
         CachedModuleEntry {
             code,
             final_url: url.to_string(),
-            content_type: mime.to_string(),
+            content_type: decoded.meta.raw_essence,
         },
         module_type,
     )

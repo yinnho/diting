@@ -4,10 +4,76 @@
 //! Supports PNG, JPEG, GIF, WebP (`VP8 `, `VP8L`, `VP8X`), BMP, and SVG
 //! (`width`/`height`/`viewBox` on the opening `<svg>` tag).
 
-use base64::Engine as _;
+use crate::{dims_within_budget, MAX_JPEG_SIDE};
 
-use super::{dims_within_budget, MAX_JPEG_SIDE};
-use crate::svg::{parse_svg_attr_len, parse_view_box, SvgAttrLen};
+/// SVG `<svg width/height>` attribute length classification for intrinsic sizing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SvgAttrLen {
+    Missing,
+    Negative,
+    Valid(f32),
+}
+
+/// Parse an SVG presentation length attribute (`width`/`height` on `<svg>`).
+/// Negative percentages are invalid (`Missing`); negative absolute/relative
+/// lengths classify as `Negative`; non-negative lengths resolve to `Valid(px)`.
+pub fn parse_svg_attr_len(raw: &str, font_size: f32) -> SvgAttrLen {
+    let s = raw.trim();
+    if s.is_empty() {
+        return SvgAttrLen::Missing;
+    }
+    let low = s.to_ascii_lowercase();
+    if low.ends_with('%') {
+        return SvgAttrLen::Missing;
+    }
+    let (num_str, mult) = if let Some(n) = low.strip_suffix("px") {
+        (n.trim(), 1.0f32)
+    } else if let Some(n) = low.strip_suffix("rem") {
+        (n.trim(), 16.0f32)
+    } else if let Some(n) = low.strip_suffix("em") {
+        (n.trim(), font_size)
+    } else if let Some(n) = low.strip_suffix("pt") {
+        (n.trim(), 96.0 / 72.0)
+    } else if let Some(n) = low.strip_suffix("pc") {
+        (n.trim(), 16.0)
+    } else if let Some(n) = low.strip_suffix("in") {
+        (n.trim(), 96.0)
+    } else if let Some(n) = low.strip_suffix("cm") {
+        (n.trim(), 96.0 / 2.54)
+    } else if let Some(n) = low.strip_suffix("mm") {
+        (n.trim(), 96.0 / 25.4)
+    } else {
+        (low.as_str(), 1.0f32)
+    };
+    let Ok(v) = num_str.parse::<f32>() else {
+        return SvgAttrLen::Missing;
+    };
+    if !v.is_finite() {
+        return SvgAttrLen::Missing;
+    }
+    let px = v * mult;
+    if !px.is_finite() {
+        return SvgAttrLen::Missing;
+    }
+    if px < 0.0 {
+        SvgAttrLen::Negative
+    } else {
+        SvgAttrLen::Valid(if px == 0.0 { 0.0 } else { px })
+    }
+}
+
+/// Parse an SVG `viewBox` attribute (`min-x min-y width height`).
+pub fn parse_view_box(v: &str) -> Option<(f32, f32, f32, f32)> {
+    let nums: Vec<f32> = v
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|t| !t.is_empty())
+        .filter_map(|t| t.parse::<f32>().ok().filter(|n| n.is_finite()))
+        .collect();
+    match nums.as_slice() {
+        [x, y, w, h] if *w > 0.0 && *h > 0.0 => Some((*x, *y, *w, *h)),
+        _ => None,
+    }
+}
 
 /// Read `(width, height)` from image header bytes without decoding pixel data.
 ///
@@ -34,38 +100,12 @@ pub fn decode_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 
 /// Fast header-only dimension read for `data:image/png;base64,…` URLs.
 ///
-/// Decodes only the first 32 non-whitespace base64 characters (= 24 bytes:
-/// PNG signature + IHDR chunk) instead of base64-decoding the full image body.
+/// Decodes only the first 24 bytes (PNG signature + IHDR chunk) via
+/// `diting_dom::data_url::decode_data_url_prefix` instead of decoding the full
+/// image body.
 pub fn decode_data_url_dimensions(src: &str) -> Option<(u32, u32)> {
-    let rest = src.strip_prefix("data:")?;
-    let comma = rest.find(',')?;
-    let meta = &rest[..comma];
-    let payload = &rest[comma + 1..];
-    if meta.starts_with("image/png") && meta.contains(";base64") {
-        // 32 base64 chars decode to exactly 24 bytes (8-byte PNG sig + 16-byte
-        // IHDR prefix containing width/height).
-        let mut prefix = [0u8; 32];
-        let mut n = 0usize;
-        for &b in payload.as_bytes() {
-            if b.is_ascii_whitespace() {
-                continue;
-            }
-            prefix[n] = b;
-            n += 1;
-            if n == prefix.len() {
-                break;
-            }
-        }
-        if n < 32 {
-            // Tiny PNG (rare): fall back to full base64 decode.
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(payload)
-                .ok()?;
-            return decode_png_dimensions(&bytes);
-        }
-        let header = base64::engine::general_purpose::STANDARD
-            .decode(prefix)
-            .ok()?;
+    let (meta, header) = diting_dom::data_url::decode_data_url_prefix(src, 24)?;
+    if meta.is_base64 && meta.mime.starts_with("image/png") {
         return decode_png_dimensions(&header);
     }
     None

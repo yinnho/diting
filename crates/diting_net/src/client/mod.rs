@@ -11,18 +11,23 @@ use url::Url;
 use crate::cookies::CookieJar;
 
 mod cache;
+pub mod cache_fetch;
 pub mod cache_policy;
 mod doc_intercept;
 pub(crate) mod metadata;
 mod observer;
 pub mod policy;
+pub mod pool;
 pub(crate) mod routing;
 mod scripted_meta;
-mod shared_pool;
 pub mod ssrf;
 mod stealth;
 
 pub use cache::HttpCache;
+pub use cache_fetch::{
+    apply_request_cache_headers, effective_cache_mode, FetchCacheEntry, FetchCacheLookup,
+    FetchCacheStore, FetchResponseMeta, IDLE_FETCH_CACHE_ENTRY_BYTES, IDLE_FETCH_CACHE_TOTAL_BYTES,
+};
 pub use doc_intercept::map_intercept_fail;
 pub use metadata::ResourceType;
 pub use observer::{
@@ -40,8 +45,8 @@ pub use policy::{
 
 pub use crate::chrome_headers::derive_client_hints;
 pub use ssrf::{
-    forbidden_after_dns, is_forbidden_base, is_forbidden_ip, is_ssrf_error, SsrfBlockedError,
-    SsrfGuardResolver,
+    forbidden_after_dns, is_forbidden_base, is_forbidden_ip, is_private_host_str, is_ssrf_error,
+    SsrfBlockedError, SsrfGuardResolver,
 };
 
 /// The international Accept-Language a leg advertises when the route or the

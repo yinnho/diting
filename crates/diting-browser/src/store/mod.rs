@@ -68,10 +68,7 @@ struct Store {
 // ---------------------------------------------------------------------------
 
 fn enabled() -> bool {
-    match std::env::var("DITING_STORE") {
-        Ok(v) => !matches!(v.trim(), "0" | "false" | "off"),
-        Err(_) => true,
-    }
+    crate::config::store_enabled()
 }
 
 /// #65: whether `DITING_STORE` leaves the local store on — for the startup
@@ -86,42 +83,27 @@ pub(crate) fn location() -> String {
 }
 
 fn db_path() -> PathBuf {
-    // Ephemeral is the no-disk-state contract — it outranks every path
-    // knob. :memory: works because with_store holds one connection for the
-    // process lifetime.
-    if crate::config::ephemeral() {
-        return PathBuf::from(":memory:");
+    let root = diting::atomic_fs::StorageRoot::resolve();
+    let path = root.sqlite_db_path(crate::config::store_path_override());
+    if root.is_ephemeral()
+        || crate::config::store_path_override().is_some()
+        || diting::env_knobs::data_dir_override().is_some()
+    {
+        return path;
     }
-    if let Ok(p) = std::env::var("DITING_STORE_PATH") {
-        if !p.is_empty() {
-            return PathBuf::from(p);
-        }
-    }
-    // An isolated instance (STORAGE_DIR / COOKIE_STORE_DIR pinned by e.g.
-    // the "isolated private database" repro in #203) must not reach into
-    // the shared store: session snapshots live here, and restore_all()
-    // would otherwise revive foreign sessions — stale localStorage ghosts
-    // included — straight into the "fresh" instance.
-    if let Some(dir) = diting::env_knobs::data_dir_override() {
-        return dir.join("cache.db");
-    }
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_default();
-    if home.is_empty() {
-        return PathBuf::from("cache.db");
-    }
+    let Some(home) = crate::config::home_dir() else {
+        return path;
+    };
     // One data dir per machine (2026-11-22): the store lives in app_data_dir
     // beside cookie-store.json and localStorage/. Carry the pre-move default
     // (~/.diting/cache.db) over once — rename, so WAL/SHM stay coherent with
     // the main file. A live process holding the old path keeps its handle;
     // its next start picks up the new one.
     let Some(dir) = crate::config::app_data_dir() else {
-        return PathBuf::from(home).join(".diting").join("cache.db");
+        return home.join(".diting").join("cache.db");
     };
-    let new = dir.join("cache.db");
-    let legacy = PathBuf::from(home).join(".diting");
-    if !new.exists() && legacy.join("cache.db").exists() {
+    let legacy = home.join(".diting");
+    if !path.exists() && legacy.join("cache.db").exists() {
         for f in ["cache.db", "cache.db-wal", "cache.db-shm"] {
             let from = legacy.join(f);
             if from.exists() {
@@ -129,7 +111,7 @@ fn db_path() -> PathBuf {
             }
         }
     }
-    new
+    path
 }
 
 fn scope_global() -> bool {
@@ -245,48 +227,16 @@ impl Store {
         } else {
             if let Some(dir) = path.parent() {
                 if !dir.as_os_str().is_empty() {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::DirBuilderExt as _;
-                        if !dir.exists() {
-                            std::fs::DirBuilder::new()
-                                .recursive(true)
-                                .mode(0o700)
-                                .create(dir)
-                                .map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-                        }
-                    }
-                    #[cfg(not(unix))]
-                    std::fs::create_dir_all(dir)
+                    diting::atomic_fs::ensure_dir_private(dir, false)
                         .map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
                 }
             }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt as _;
-                let check_or_precreate = |p: &std::path::Path| -> Result<(), String> {
-                    if let Ok(meta) = std::fs::symlink_metadata(p) {
-                        if meta.file_type().is_symlink() {
-                            return Err(format!("refusing symlink store path: {}", p.display()));
-                        }
-                    } else {
-                        // Pre-create with 0600 + O_NOFOLLOW so plaintext session cookies/tokens
-                        // in the main DB or WAL/SHM sidecars are never created world-readable.
-                        let _ = std::fs::OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .mode(0o600)
-                            .custom_flags(libc::O_NOFOLLOW)
-                            .open(p);
-                    }
-                    Ok(())
-                };
-                check_or_precreate(path)?;
-                for suffix in ["-wal", "-shm"] {
-                    let mut p = path.as_os_str().to_os_string();
-                    p.push(suffix);
-                    check_or_precreate(&std::path::PathBuf::from(p))?;
-                }
+            diting::atomic_fs::ensure_private_file_no_symlink(path).map_err(|e| e.to_string())?;
+            for suffix in ["-wal", "-shm"] {
+                let mut p = path.as_os_str().to_os_string();
+                p.push(suffix);
+                diting::atomic_fs::ensure_private_file_no_symlink(&std::path::PathBuf::from(p))
+                    .map_err(|e| e.to_string())?;
             }
             let conn = Connection::open(path).map_err(|e| e.to_string())?;
             let _ = conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;");

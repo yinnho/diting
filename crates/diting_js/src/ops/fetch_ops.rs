@@ -85,7 +85,7 @@ pub(super) struct FetchRequestInit {
     pub(super) intercept_tx: Option<tokio::sync::mpsc::Sender<InterceptedRequest>>,
     pub(super) cache_disabled: bool,
     pub(super) preflight_cache: std::sync::Arc<std::sync::Mutex<super::cors::CorsPreflightCache>>,
-    pub(super) http_cache: std::sync::Arc<std::sync::Mutex<super::http_cache::HttpCache>>,
+    pub(super) http_cache: std::sync::Arc<diting_net::HttpCache>,
 }
 
 /// Shared front half of op_fetch_url and op_fetch_url_sync: the SSRF gate,

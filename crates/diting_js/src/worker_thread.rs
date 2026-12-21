@@ -778,7 +778,6 @@ fn run_dedicated_worker_thread(
     struct WorkerRuntimePoolGuard(tokio::runtime::Id);
     impl Drop for WorkerRuntimePoolGuard {
         fn drop(&mut self) {
-            crate::flush_runtime_caches(self.0);
             diting_net::flush_runtime_pools(self.0);
         }
     }

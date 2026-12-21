@@ -438,35 +438,6 @@ fn set_input_value_with_tracker(
     }
 }
 
-fn ext_mime_type(name: &str) -> &'static str {
-    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    match ext.as_str() {
-        "jpg" | "jpeg" => "image/jpeg",
-        "png" => "image/png",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "bmp" => "image/bmp",
-        "svg" => "image/svg+xml",
-        "ico" => "image/x-icon",
-        "avif" => "image/avif",
-        "heic" => "image/heic",
-        "pdf" => "application/pdf",
-        "json" => "application/json",
-        "txt" => "text/plain",
-        "csv" => "text/csv",
-        "html" => "text/html",
-        "xml" => "application/xml",
-        "zip" => "application/zip",
-        "mp4" => "video/mp4",
-        "webm" => "video/webm",
-        "mov" => "video/quicktime",
-        "mp3" => "audio/mpeg",
-        "wav" => "audio/wav",
-        "m4a" => "audio/mp4",
-        _ => "application/octet-stream",
-    }
-}
-
 impl JsRuntime {
     /// Direct scroll-into-view + `el.click()` on a DOM element by nid natively
     /// via V8 APIs (replaces `Page::click_element`'s `globalThis._wrap` evals).
@@ -935,7 +906,7 @@ impl JsRuntime {
                     .get("mime_type")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| ext_mime_type(name));
+                    .unwrap_or_else(|| diting_env::mime::from_filename(name));
                 let len = bytes.len();
                 let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
                 let ab = v8::ArrayBuffer::with_backing_store(tc, &store);

@@ -1,4 +1,5 @@
 pub use diting_html5ever;
+pub mod data_url;
 pub mod export;
 pub mod selector;
 mod selector_lang;

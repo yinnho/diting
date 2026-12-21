@@ -280,14 +280,10 @@ pub fn load(owner: &str, name: &str) -> Option<(String, i64)> {
 /// the live page's origin against the blob's captured origin through this.
 pub(crate) fn url_origin(url: &str) -> Option<String> {
     let u = url::Url::parse(url).ok()?;
-    if u.scheme() != "http" && u.scheme() != "https" {
+    if !matches!(u.scheme(), "http" | "https") {
         return None;
     }
-    let host = u.host_str()?;
-    Some(match u.port() {
-        Some(p) => format!("{}://{host}:{p}", u.scheme()),
-        None => format!("{}://{host}", u.scheme()),
-    })
+    Some(diting::whatwg_url_origin(&u))
 }
 
 /// The record's captured web storage as a session-create seed blob:

@@ -377,13 +377,13 @@ impl JsRuntime {
             }
         }
         {
-            let cache = self.state.borrow().http_cache.clone();
-            if let Ok(mut guard) = cache.lock() {
-                guard.trim_idle(
-                    crate::ops::http_cache::IDLE_JS_CACHE_TOTAL_BYTES,
-                    crate::ops::http_cache::IDLE_JS_CACHE_ENTRY_BYTES,
+            let st = self.state.borrow();
+            if st.http_client.is_none() {
+                st.http_cache.trim_idle(
+                    diting_net::cache_fetch::IDLE_FETCH_CACHE_TOTAL_BYTES,
+                    diting_net::cache_fetch::IDLE_FETCH_CACHE_ENTRY_BYTES,
                 );
-            };
+            }
         }
         {
             let mut state = self.state.borrow_mut();
@@ -526,6 +526,7 @@ impl JsRuntime {
         }
 
         diting_runtime::register_public_suffix_checker(diting_net::site::is_known_public_suffix);
+        diting_runtime::register_registrable_domain_resolver(diting_net::site::registrable_domain);
         let t_ops = std::time::Instant::now();
         let op_state = runtime.install_ops_private(our_decls());
         {

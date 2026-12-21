@@ -32,7 +32,9 @@ impl JsRuntime {
         self.worker_supervisor
             .update_env(|e| e.http_client = Some(client.clone()));
         self.module_loader.set_http_client(client.clone());
-        self.state.borrow_mut().http_client = Some(client);
+        let mut st = self.state.borrow_mut();
+        st.http_cache = client.http_cache();
+        st.http_client = Some(client);
     }
 
     pub fn seed_module_cache_entry(
@@ -465,10 +467,7 @@ impl JsRuntime {
     }
 
     pub fn clear_http_cache(&self) {
-        let cache = self.state.borrow().http_cache.clone();
-        if let Ok(mut guard) = cache.lock() {
-            guard.clear();
-        };
+        self.state.borrow().http_cache.clear();
     }
 
     pub fn take_js_network_events(&self) -> Vec<crate::ops::JsNetworkEvent> {

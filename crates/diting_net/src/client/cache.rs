@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use super::cache_fetch::FetchResponseMeta;
 use super::cache_policy::{
     self, compute_expires_at as compute_policy_expires_at, extract_validators, get_header_ci,
     merge_not_modified_headers, request_forbids_cache_lookup, request_forbids_cache_storage,
@@ -10,8 +11,8 @@ use super::cache_policy::{
 };
 use super::{HttpClient, ResourceType, Response};
 
-const MAX_ENTRIES: usize = 256;
-const MAX_VARIANTS_PER_URL: usize = 4;
+pub(super) const MAX_ENTRIES: usize = 256;
+pub(super) const MAX_VARIANTS_PER_URL: usize = 4;
 const MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
 /// Tighter live limits for standalone single-tab `HttpClient` instances (where
@@ -28,17 +29,22 @@ const IDLE_MAX_ENTRY_BYTES: usize = 128 * 1024;
 const MAX_TTL_SECS: u64 = 86_400;
 const MAX_VARY_HEADERS: usize = 16;
 
-struct CachedEntry {
-    response: Response,
-    expires_at: Option<Instant>,
-    entry_bytes: usize,
+pub(super) struct CachedEntry {
+    pub(super) response: Response,
+    pub(super) expires_at: Option<Instant>,
+    pub(super) entry_bytes: usize,
     /// Normalized lowercase `Vary` header names paired with the outbound request's
     /// header value (if present) that produced this representation.
-    vary_snapshot: Vec<(String, Option<String>)>,
+    pub(super) vary_snapshot: Vec<(String, Option<String>)>,
+    /// True when a Fetch private entry carried `Vary: *` (never matches fresh
+    /// hits, kept only for explicit conditional revalidation).
+    pub(super) vary_star: bool,
     /// 64-bit fingerprint of the outbound `Cookie` header (`None` when absent),
     /// isolating credentialed vs uncredentialed/rotated-cookie variants even
     /// when servers omit `Vary: Cookie`.
-    cookie_fingerprint: Option<u64>,
+    pub(super) cookie_fingerprint: Option<u64>,
+    pub(super) stored_at: Instant,
+    pub(super) fetch_meta: Option<FetchResponseMeta>,
 }
 
 impl CachedEntry {
@@ -48,6 +54,7 @@ impl CachedEntry {
         req_headers: Option<&HashMap<String, String>>,
     ) -> bool {
         self.cookie_fingerprint == req_cookie_fp
+            && !self.vary_star
             && vary_matches(&self.vary_snapshot, req_headers, false)
             && cors_origin_compatible(&self.response, req_headers)
     }
@@ -60,7 +67,11 @@ impl CachedEntry {
 
 use super::cache_policy::cookie_fingerprint;
 
-fn compute_entry_bytes(url: &str, resp: &Response, vary: &[(String, Option<String>)]) -> usize {
+pub(super) fn compute_entry_bytes(
+    url: &str,
+    resp: &Response,
+    vary: &[(String, Option<String>)],
+) -> usize {
     let hdr_bytes: usize = resp
         .headers
         .iter()
@@ -91,9 +102,11 @@ pub(crate) enum CacheLookup {
 /// `Vary` header matching (`Vary: *` rejection), and `ETag`/`Last-Modified`
 /// conditional `304 Not Modified` revalidation.
 pub struct HttpCache {
-    total_bytes: AtomicUsize,
-    entry_count: AtomicUsize,
-    entries: Mutex<HashMap<String, Vec<CachedEntry>>>,
+    pub(super) total_bytes: AtomicUsize,
+    pub(super) entry_count: AtomicUsize,
+    pub(super) entries: Mutex<HashMap<String, Vec<CachedEntry>>>,
+    pub(super) max_total_bytes: usize,
+    pub(super) max_entry_bytes: usize,
 }
 
 impl Default for HttpCache {
@@ -104,11 +117,25 @@ impl Default for HttpCache {
 
 impl HttpCache {
     pub fn new() -> Self {
+        Self::with_limits(MAX_TOTAL_BYTES, MAX_ENTRY_BYTES)
+    }
+
+    pub fn with_limits(max_total_bytes: usize, max_entry_bytes: usize) -> Self {
         Self {
             total_bytes: AtomicUsize::new(0),
             entry_count: AtomicUsize::new(0),
             entries: Mutex::new(HashMap::new()),
+            max_total_bytes,
+            max_entry_bytes,
         }
+    }
+
+    /// Standalone per-realm cache budget when no shared `HttpClient` is attached.
+    pub fn for_session() -> Self {
+        Self::with_limits(
+            super::cache_fetch::SESSION_FETCH_CACHE_TOTAL_BYTES,
+            super::cache_fetch::SESSION_FETCH_CACHE_ENTRY_BYTES,
+        )
     }
 
     pub fn clear(&self) {
@@ -431,7 +458,10 @@ impl HttpCache {
             expires_at,
             entry_bytes,
             vary_snapshot,
+            vary_star: false,
             cookie_fingerprint: req_cookie_fp,
+            stored_at: Instant::now(),
+            fetch_meta: None,
         });
         self.total_bytes.fetch_add(entry_bytes, Ordering::Relaxed);
         self.entry_count.fetch_add(1, Ordering::Relaxed);
@@ -639,28 +669,10 @@ impl HttpClient {
             .or_else(|| self.http_cache.get(url))
     }
 
-    /// Context-shared HTTP cache lookup for scripted `fetch()` / XHR (honors
-    /// per-target `cache_disabled` and promotes shared hits into `memory_cache`).
-    pub fn fetch_cache_lookup(
-        &self,
-        url: &str,
-        req_headers: Option<&HashMap<String, String>>,
-    ) -> Option<Response> {
-        match self.cache_lookup(url, req_headers, ResourceType::Fetch) {
-            CacheLookup::Fresh(resp) => Some(resp),
-            _ => None,
-        }
-    }
-
-    /// Store a scripted `fetch()` GET response in both the shared context HTTP
-    /// cache and this client's target-local `memory_cache`.
-    pub fn fetch_cache_store(
-        &self,
-        url: &str,
-        req_headers: Option<&HashMap<String, String>>,
-        response: &Response,
-    ) {
-        self.cache_store(url, req_headers, response, ResourceType::Fetch);
+    /// Share this client's underlying [`HttpCache`] handle with the JS runtime
+    /// so `fetch()` / XHR and subresource loads share one cache with zero dual-write.
+    pub fn http_cache(&self) -> Arc<HttpCache> {
+        Arc::clone(&self.http_cache)
     }
 }
 
@@ -685,7 +697,7 @@ fn should_evict_after_not_modified(
 
 /// Prevent cross-origin CORS and same-origin/`no-cors` representations from
 /// poisoning each other even when the origin server omitted `Vary: Origin`.
-fn cors_origin_compatible(
+pub(super) fn cors_origin_compatible(
     cached: &Response,
     req_headers: Option<&HashMap<String, String>>,
 ) -> bool {

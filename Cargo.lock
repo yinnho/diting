@@ -814,6 +814,7 @@ name = "diting_env"
 version = "0.17.1"
 dependencies = [
  "diting_profiles",
+ "libc",
  "serde",
  "serde_json",
  "url",
@@ -837,6 +838,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "diting_imgcodec"
+version = "0.17.1"
+dependencies = [
+ "diting_dom",
+ "diting_png",
+]
+
+[[package]]
 name = "diting_js"
 version = "0.17.1"
 dependencies = [
@@ -853,6 +862,7 @@ dependencies = [
  "diting_dom",
  "diting_env",
  "diting_html5ever",
+ "diting_imgcodec",
  "diting_layout",
  "diting_net",
  "diting_ops",
@@ -900,6 +910,7 @@ dependencies = [
  "diting_css",
  "diting_dom",
  "diting_html5ever",
+ "diting_imgcodec",
  "diting_png",
  "diting_swash",
  "diting_taffy",

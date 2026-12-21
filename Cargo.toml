@@ -14,7 +14,8 @@ version = "0.17.1"
 members = ["crates/diting-browser", "crates/diting", "crates/diting_authoring",
            "crates/diting_html2md",
            # 引擎本体（#58 拆包）：门面 crates/diting 只 re-export
-           "crates/diting_env", "crates/diting_dom", "crates/diting_css", "crates/diting_layout",
+           "crates/diting_env", "crates/diting_dom", "crates/diting_css", "crates/diting_imgcodec",
+           "crates/diting_layout",
            "crates/diting_net", "crates/diting_js", "crates/diting_page",
            "crates/diting_ops",
            "crates/diting_runtime", "crates/diting_webidl", "crates/diting_wire", "crates/diting_wire_proto",

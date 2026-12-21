@@ -93,6 +93,209 @@ pub fn band_frame_cut_with_text(
 }
 
 #[cfg(feature = "screenshot")]
+#[allow(clippy::too_many_arguments)]
+fn compute_scrollable_extent(
+    dom: &diting_dom::DomTree,
+    rects: &std::collections::HashMap<diting_dom::NodeId, [f32; 4]>,
+    styles: &std::collections::HashMap<diting_dom::NodeId, diting_css::ComputedStyle>,
+    items: &[diting_layout::PaintItem],
+    root: Option<diting_dom::NodeId>,
+    viewport: (f32, f32),
+    apply_overflow_collapse: bool,
+) -> (f32, f32) {
+    let (vw, vh) = viewport;
+    let mut content_w = vw;
+    let mut content_h = vh;
+    if let Some(root) = root.filter(|r| rects.contains_key(r)) {
+        if let Some(&[ox, oy, ow, oh]) = rects.get(&root) {
+            content_w = content_w.max(ow);
+            content_h = content_h.max(oh);
+            let mut stack = dom.children(root);
+            while let Some(cur) = stack.pop() {
+                if is_viewport_fixed(dom, styles, cur, root) {
+                    continue;
+                }
+                stack.extend(dom.children(cur));
+                if let Some(&[x, y, w, h]) = rects.get(&cur) {
+                    content_w = content_w.max((x + w - ox).max(0.0));
+                    content_h = content_h.max((y + h - oy).max(0.0));
+                }
+            }
+        }
+    }
+    let (ink_w, ink_h) = diting_layout::paint::text_ink_extent(items);
+    content_w = content_w.max(ink_w);
+    content_h = content_h.max(ink_h);
+    if apply_overflow_collapse {
+        if let Some(root) = root.filter(|r| rects.contains_key(r)) {
+            let eff = diting_layout::effective_viewport_overflow(dom, styles, root, |id| {
+                rects.contains_key(&id)
+            });
+            if matches!(
+                eff,
+                diting_css::Overflow::Hidden | diting_css::Overflow::Clip
+            ) {
+                content_w = vw;
+                content_h = vh;
+            }
+        }
+    }
+    (content_w, content_h)
+}
+
+#[cfg(feature = "screenshot")]
+fn clamp_scroll_offset(
+    styles: &std::collections::HashMap<diting_dom::NodeId, diting_css::ComputedStyle>,
+    root: Option<diting_dom::NodeId>,
+    viewport: (f32, f32),
+    content_size: (f32, f32),
+    scroll: (f32, f32),
+    include_bars: bool,
+) -> (f32, f32) {
+    let (bar_v, bar_h) = if include_bars {
+        root.and_then(|r| styles.get(&r))
+            .and_then(|st| st.used_scrollbar)
+            .map_or((0.0, 0.0), |u| (u.left + u.right, u.top + u.bottom))
+    } else {
+        (0.0, 0.0)
+    };
+    let dx = (if scroll.0.is_finite() {
+        scroll.0.max(0.0)
+    } else {
+        0.0
+    })
+    .min((content_size.0 - (viewport.0 - bar_v)).max(0.0));
+    let dy = (if scroll.1.is_finite() {
+        scroll.1.max(0.0)
+    } else {
+        0.0
+    })
+    .min((content_size.1 - (viewport.1 - bar_h)).max(0.0));
+    (dx, dy)
+}
+
+#[cfg(feature = "screenshot")]
+struct BandPaintPlan<'a> {
+    dom: &'a diting_dom::DomTree,
+    rects: &'a std::collections::HashMap<diting_dom::NodeId, [f32; 4]>,
+    styles: &'a std::collections::HashMap<diting_dom::NodeId, diting_css::ComputedStyle>,
+    items: &'a Vec<diting_layout::PaintItem>,
+    sticky_spans: &'a Vec<diting_layout::StickySpan>,
+    scroller_spans: &'a Vec<diting_layout::StickySpan>,
+    sticky_map: &'a std::collections::HashMap<diting_dom::NodeId, [f32; 2]>,
+    root: Option<diting_dom::NodeId>,
+    viewport: (f32, f32),
+    content_size: (f32, f32),
+    offset: (f32, f32),
+    canvas_dims: (usize, usize),
+    canvas_bg: [u8; 4],
+    scale: f32,
+    splice_scrollbars: bool,
+    collect_text: bool,
+}
+
+/// Shared tail for both main-document and iframe-subdocument viewport painting:
+/// splices classic scrollbars, applies live sticky/scroller translations, and
+/// rasterizes (plus optional PDF text-op extraction) into a [`BandFrame`].
+#[cfg(feature = "screenshot")]
+fn paint_band_frame(plan: BandPaintPlan<'_>) -> BandFrame {
+    let (dx, dy) = plan.offset;
+    let (_, vh) = plan.viewport;
+    let spliced = if plan.splice_scrollbars {
+        super::scrollbar_items::splice(
+            plan.dom,
+            plan.rects,
+            plan.styles,
+            plan.items,
+            plan.sticky_spans,
+            plan.scroller_spans,
+            plan.root.filter(|r| plan.rects.contains_key(r)),
+            plan.viewport,
+            plan.content_size,
+            plan.offset,
+        )
+    } else {
+        None
+    };
+    let (items, sticky_spans, scroller_spans): (
+        &Vec<diting_layout::PaintItem>,
+        &Vec<diting_layout::StickySpan>,
+        &Vec<diting_layout::StickySpan>,
+    ) = match &spliced {
+        Some(s) => (&s.items, &s.sticky, &s.scrollers),
+        None => (plan.items, plan.sticky_spans, plan.scroller_spans),
+    };
+    let mut live: Vec<(usize, usize, [f32; 2])> = sticky_spans
+        .iter()
+        .filter_map(|&(n, s, e)| plan.sticky_map.get(&n).map(|&v| (s, e, v)))
+        .collect();
+    live.extend(scroller_spans.iter().map(|&(n, s, e)| {
+        let [ox, oy] = plan.dom.node_scroll(n);
+        let base = plan.sticky_map.get(&n).copied().unwrap_or([0.0, 0.0]);
+        (s, e, [base[0] - ox, base[1] - oy])
+    }));
+    if let Some((s, e)) = spliced.as_ref().and_then(|sp| sp.viewport) {
+        live.push((s, e, [dx, dy]));
+    }
+    let shifted_items: Option<Vec<diting_layout::PaintItem>> = if live.is_empty() {
+        None
+    } else {
+        Some(diting_layout::apply_sticky_to_items(items, &live))
+    };
+    let items: &[diting_layout::PaintItem] = shifted_items.as_deref().unwrap_or(items.as_slice());
+
+    let mut canvas = diting_layout::paint::Canvas::new_filled(
+        plan.canvas_dims.0,
+        plan.canvas_dims.1,
+        plan.canvas_bg,
+    );
+    let fonts = diting_layout::diting_fonts::font_book();
+    let mut text_ops: Vec<diting_layout::paint::PdfOp> = Vec::new();
+    if plan.collect_text {
+        let (ops, vectorized) = diting_layout::paint::pdf_text_ops(items, &fonts);
+        let background: Vec<diting_layout::PaintItem> = items
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !vectorized.contains(i))
+            .map(|(_, it)| it.clone())
+            .collect();
+        diting_layout::paint::execute_band(&background, &fonts, &mut canvas, dx, dy);
+        let mut ops = ops;
+        let band_top = dy;
+        let band_bottom = dy + vh;
+        ops.retain(|op| match op {
+            diting_layout::paint::PdfOp::Line(l) => l
+                .glyphs
+                .iter()
+                .any(|g| g.y > band_top - l.font_size * 1.5 && g.y < band_bottom + l.font_size),
+            _ => true,
+        });
+        diting_layout::paint::pdf_ops_translate(&mut ops, dx, dy);
+        text_ops = ops;
+    } else if (plan.scale - 1.0).abs() > f32::EPSILON {
+        let scaled = diting_layout::paint::scale_items(items, plan.scale);
+        diting_layout::paint::execute_band(
+            &scaled,
+            &fonts,
+            &mut canvas,
+            dx * plan.scale,
+            dy * plan.scale,
+        );
+    } else {
+        diting_layout::paint::execute_band(items, &fonts, &mut canvas, dx, dy);
+    }
+    BandFrame {
+        width: canvas.width as u32,
+        height: canvas.height as u32,
+        rgba: canvas.data,
+        dx,
+        dy,
+        content_size: plan.content_size,
+        text_ops,
+    }
+}
+
+#[cfg(feature = "screenshot")]
 fn band_frame_inner(
     gs: &JsState,
     scroll_x: f32,
@@ -104,8 +307,6 @@ fn band_frame_inner(
 ) -> Option<(BandFrame, Vec<String>)> {
     gs.band_paints.set(gs.band_paints.get() + 1);
     let dom = gs.dom.as_ref()?;
-    // Same page-height cap the full-page render uses — a malicious client
-    // requesting a 1e9-viewport must not allocate for it.
     const MAX_BAND: f32 = 16000.0;
     let vw = if viewport.0.is_finite() {
         viewport.0.max(1.0)
@@ -126,10 +327,6 @@ fn band_frame_inner(
     let (_, (rects, _, styles, items, _, sticky_spans, scroller_spans)) =
         guard.as_ref().filter(|(e, _)| *e == epoch)?;
 
-    // Scrollable content extent: the root scroller's box unioned with every
-    // laid-out descendant, clamped up to the viewport — the same union the
-    // `scroll_extent` op serves the JS side, so the pump's clamp and
-    // window.scrollY agree on the range.
     let root = dom
         .query_selector_all("html")
         .ok()
@@ -139,146 +336,17 @@ fn band_frame_inner(
                 .ok()
                 .and_then(|v| v.into_iter().next())
         });
-    let mut content_w = vw;
-    let mut content_h = vh;
-    if let Some(root) = root.filter(|r| rects.contains_key(r)) {
-        if let Some(&[ox, oy, ow, oh]) = rects.get(&root) {
-            content_w = content_w.max(ow);
-            content_h = content_h.max(oh);
-            let mut stack = dom.children(root);
-            while let Some(cur) = stack.pop() {
-                // Same viewport-fixed skip as the scroll_extent op (blitz#841)
-                // — the two walks must agree or JS scrollHeight and the
-                // pump's clamp disagree on the scroll range.
-                if is_viewport_fixed(dom, styles, cur, root) {
-                    continue;
-                }
-                stack.extend(dom.children(cur));
-                if let Some(&[x, y, w, h]) = rects.get(&cur) {
-                    content_w = content_w.max((x + w - ox).max(0.0));
-                    content_h = content_h.max((y + h - oy).max(0.0));
-                }
-            }
-        }
-    }
-    // The rect union is element-only and the html/body boxes stretch to the
-    // viewport, so a bare-text body (no element children) reports no extent
-    // past the viewport — its ink lives only in the Text paint items. Folding
-    // their wrap-model extent in fixes both readers of content_h: the scroll
-    // clamp (blitz#444 fixed overflowing elements but text-only bodies still
-    // couldn't scroll past the first screenful) and the print pump's page
-    // count (which saw viewport-clamped scrollHeight and cut blank tail
-    // pages).
-    let (ink_w, ink_h) = diting_layout::paint::text_ink_extent(items);
-    content_w = content_w.max(ink_w);
-    content_h = content_h.max(ink_h);
-    // Viewport overflow propagation (blitz#880, css-overflow-3 §3.3):
-    // hidden/clip carried by the root element — its own or handed up by the
-    // first body child — makes the viewport itself unscrollable, so the
-    // scrolling area collapses to exactly the viewport, overriding the
-    // unions above. Same clamp the `scroll_extent` op serves the JS side:
-    // the two walks must agree or window.scrollY and the pump's clamp
-    // disagree on the scroll range. Page cuts (`cut`, #60) skip this: their
-    // origin is not a scroll position, and slide decks carry
-    // `html { overflow: hidden }` as a matter of course.
-    if !cut {
-        if let Some(root) = root.filter(|r| rects.contains_key(r)) {
-            let eff = diting_layout::effective_viewport_overflow(dom, styles, root, |id| {
-                rects.contains_key(&id)
-            });
-            if matches!(
-                eff,
-                diting_css::Overflow::Hidden | diting_css::Overflow::Clip
-            ) {
-                content_w = vw;
-                content_h = vh;
-            }
-        }
-    }
-    // Classic viewport bars take client room: the scroll range ends at
-    // `content - (viewport - bars)`, not `content - viewport`.
-    let (bar_v, bar_h) = if cut {
-        (0.0, 0.0)
-    } else {
-        root.and_then(|r| styles.get(&r))
-            .and_then(|st| st.used_scrollbar)
-            .map_or((0.0, 0.0), |u| (u.left + u.right, u.top + u.bottom))
-    };
-    let dx = (if scroll_x.is_finite() {
-        scroll_x.max(0.0)
-    } else {
-        0.0
-    })
-    .min((content_w - (vw - bar_v)).max(0.0));
-    let dy = (if scroll_y.is_finite() {
-        scroll_y.max(0.0)
-    } else {
-        0.0
-    })
-    .min((content_h - (vh - bar_h)).max(0.0));
-
-    // Sticky v2 paint half: resolve each layout-recorded span to the
-    // total its items must carry — sticky spans take the node's read
-    // total (box and all), scroller spans subtract the scroller's own
-    // offset (its box and clip stay fixed while its content translates).
-    // Sticky spans first so a both-node's sticky span precedes its
-    // scroller span in the nesting order. Nothing shifted on the page →
-    // paint the cached run untouched, zero copy. Per-frame translate, not
-    // memoized: paint-only writes re-collect items without bumping the
-    // tree epoch, so a cached shifted copy could go stale mid-animation.
+    let content_size = compute_scrollable_extent(dom, rects, styles, items, root, (vw, vh), !cut);
+    let offset = clamp_scroll_offset(
+        styles,
+        root,
+        (vw, vh),
+        content_size,
+        (scroll_x, scroll_y),
+        !cut,
+    );
     let sticky_map = sticky_shifts(gs, dom);
-    // Classic scrollbars follow live scroll offsets, so they are spliced in
-    // per paint (never into the cached run). Page cuts (print/PDF) show none.
-    let spliced = if cut || collect_text {
-        None
-    } else {
-        super::scrollbar_items::splice(
-            dom,
-            rects,
-            styles,
-            items,
-            sticky_spans,
-            scroller_spans,
-            root.filter(|r| rects.contains_key(r)),
-            (vw, vh),
-            (content_w, content_h),
-            (dx, dy),
-        )
-    };
-    let (items, sticky_spans, scroller_spans): (
-        &Vec<diting_layout::PaintItem>,
-        &Vec<diting_layout::StickySpan>,
-        &Vec<diting_layout::StickySpan>,
-    ) = match &spliced {
-        Some(s) => (&s.items, &s.sticky, &s.scrollers),
-        None => (items, sticky_spans, scroller_spans),
-    };
-    let mut live: Vec<(usize, usize, [f32; 2])> = sticky_spans
-        .iter()
-        .filter_map(|&(n, s, e)| sticky_map.get(&n).map(|&v| (s, e, v)))
-        .collect();
-    live.extend(scroller_spans.iter().map(|&(n, s, e)| {
-        let [ox, oy] = dom.node_scroll(n);
-        let base = sticky_map.get(&n).copied().unwrap_or([0.0, 0.0]);
-        (s, e, [base[0] - ox, base[1] - oy])
-    }));
-    if let Some((s, e)) = spliced.as_ref().and_then(|sp| sp.viewport) {
-        live.push((s, e, [dx, dy]));
-    }
-    // No zero-VALUE filter here: liveness is per-delta inside
-    // apply_sticky_to_items (a pinned sticky inside a scroller has total
-    // zero yet a nonzero delta over the scroller's base).
-    let shifted_items: Option<Vec<diting_layout::PaintItem>> = if live.is_empty() {
-        None
-    } else {
-        Some(diting_layout::apply_sticky_to_items(items, &live))
-    };
-    let items: &[diting_layout::PaintItem] = shifted_items.as_deref().unwrap_or(items.as_slice());
 
-    // Images the page references but the byte table lacks. Sources come
-    // back absolutized against the document URL (resolve_img_source's base
-    // join), so the missing entries are directly fetchable and match the
-    // table's absolute keys on the re-blit.
     const MAX_BAND_MISSING_IMAGES: usize = 32;
     let mut missing: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -299,17 +367,11 @@ fn band_frame_inner(
         }
     }
 
-    // DPR (#185): the vector-text/PDF branch always stays at 1× — its glyph
-    // ops are page-space vectors the PDF layer redraws, where device pixels
-    // are meaningless. Guard garbage scales the same defensive way.
     let scale = if collect_text || !scale.is_finite() || scale <= 0.0 {
         1.0
     } else {
         scale.clamp(1.0, 3.0)
     };
-    // CSS Backgrounds 3 §2.11.2: propagate the root element's (html) background
-    // color to the viewport canvas; if html has transparent background and no
-    // background-image, fall back to body's background color.
     let canvas_bg = {
         let blend_over_white = |c: diting_css::Color| -> [u8; 4] {
             if c.3 == 255 {
@@ -339,60 +401,26 @@ fn band_frame_inner(
                 .unwrap_or([255, 255, 255, 255])
         }
     };
-    let mut canvas = diting_layout::paint::Canvas::new_filled(
-        (vw * scale) as usize,
-        (vh * scale) as usize,
+    let frame = paint_band_frame(BandPaintPlan {
+        dom,
+        rects,
+        styles,
+        items,
+        sticky_spans,
+        scroller_spans,
+        sticky_map: &sticky_map,
+        root,
+        viewport: (vw, vh),
+        content_size,
+        offset,
+        canvas_dims: ((vw * scale) as usize, (vh * scale) as usize),
         canvas_bg,
-    );
-    let fonts = diting_layout::diting_fonts::font_book();
-    // Vector-text collect: the items the PDF layer will redraw as glyphs drop
-    // out of the raster pass (painting both would double the antialiasing).
-    // Their ops come back band-local — the writer needs no per-band offset.
-    let mut text_ops: Vec<diting_layout::paint::PdfOp> = Vec::new();
-    if collect_text {
-        let (ops, vectorized) = diting_layout::paint::pdf_text_ops(items, &fonts);
-        let background: Vec<diting_layout::PaintItem> = items
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !vectorized.contains(i))
-            .map(|(_, it)| it.clone())
-            .collect();
-        diting_layout::paint::execute_band(&background, &fonts, &mut canvas, dx, dy);
-        let mut ops = ops;
-        // Band-window filter: ops are still document-space here (translate
-        // below). Drop glyph lines whose baselines fall outside the band
-        // (with a font-size margin) so each PDF page carries only its own
-        // text instead of the whole document shifted off-page.
-        let band_top = dy;
-        let band_bottom = dy + vh;
-        ops.retain(|op| match op {
-            diting_layout::paint::PdfOp::Line(l) => l
-                .glyphs
-                .iter()
-                .any(|g| g.y > band_top - l.font_size * 1.5 && g.y < band_bottom + l.font_size),
-            _ => true,
-        });
-        diting_layout::paint::pdf_ops_translate(&mut ops, dx, dy);
-        text_ops = ops;
-    } else if (scale - 1.0).abs() > f32::EPSILON {
-        let scaled = diting_layout::paint::scale_items(items, scale);
-        diting_layout::paint::execute_band(&scaled, &fonts, &mut canvas, dx * scale, dy * scale);
-    } else {
-        diting_layout::paint::execute_band(items, &fonts, &mut canvas, dx, dy);
-    }
+        scale,
+        splice_scrollbars: !cut && !collect_text,
+        collect_text,
+    });
     drop(guard);
-    Some((
-        BandFrame {
-            width: canvas.width as u32,
-            height: canvas.height as u32,
-            rgba: canvas.data,
-            dx,
-            dy,
-            content_size: (content_w, content_h),
-            text_ops,
-        },
-        missing,
-    ))
+    Some((frame, missing))
 }
 
 /// Paint the live viewport band of an `<iframe>` orphan subdocument rooted at
@@ -430,80 +458,15 @@ pub fn band_frame_subdoc(
             .find(|c| rects.contains_key(c))
     };
     let [scroll_x, scroll_y] = html.map_or([0.0, 0.0], |h| dom.node_scroll(h));
-    let (mut content_w, mut content_h) = (vw, vh);
-    if let Some(h_id) = html {
-        if let Some(&[ox, oy, ow, oh]) = rects.get(&h_id) {
-            content_w = content_w.max(ow);
-            content_h = content_h.max(oh);
-            let mut stack = dom.children(h_id);
-            while let Some(cur) = stack.pop() {
-                if super::layout_run::is_viewport_fixed(dom, styles, cur, h_id) {
-                    continue;
-                }
-                stack.extend(dom.children(cur));
-                if let Some(&[x, y, w, h]) = rects.get(&cur) {
-                    content_w = content_w.max((x + w - ox).max(0.0));
-                    content_h = content_h.max((y + h - oy).max(0.0));
-                }
-            }
-        }
-        let (ink_w, ink_h) = diting_layout::paint::text_ink_extent(items);
-        content_w = content_w.max(ink_w);
-        content_h = content_h.max(ink_h);
-        let eff = diting_layout::effective_viewport_overflow(dom, styles, h_id, |id| {
-            rects.contains_key(&id)
-        });
-        if matches!(
-            eff,
-            diting_css::Overflow::Hidden | diting_css::Overflow::Clip
-        ) {
-            content_w = vw;
-            content_h = vh;
-        }
-    }
-    let (bar_v, bar_h) = html
-        .and_then(|h| styles.get(&h))
-        .and_then(|st| st.used_scrollbar)
-        .map_or((0.0, 0.0), |u| (u.left + u.right, u.top + u.bottom));
-    let dx = scroll_x.max(0.0).min((content_w - (vw - bar_v)).max(0.0));
-    let dy = scroll_y.max(0.0).min((content_h - (vh - bar_h)).max(0.0));
-
-    let spliced = super::scrollbar_items::splice(
-        dom,
-        rects,
+    let content_size = compute_scrollable_extent(dom, rects, styles, items, html, (vw, vh), true);
+    let offset = clamp_scroll_offset(
         styles,
-        items,
-        sticky_spans,
-        scroller_spans,
         html,
         (vw, vh),
-        (content_w, content_h),
-        (dx, dy),
+        content_size,
+        (scroll_x, scroll_y),
+        true,
     );
-    let (items, scroller_spans): (
-        &Vec<diting_layout::PaintItem>,
-        &Vec<diting_layout::StickySpan>,
-    ) = match &spliced {
-        Some(s) => (&s.items, &s.scrollers),
-        None => (items, scroller_spans),
-    };
-    let mut live: Vec<(usize, usize, [f32; 2])> = scroller_spans
-        .iter()
-        .map(|&(n, s, e)| {
-            let [ox, oy] = dom.node_scroll(n);
-            (s, e, [-ox, -oy])
-        })
-        .collect();
-    if let Some((s, e)) = spliced.as_ref().and_then(|sp| sp.viewport) {
-        live.push((s, e, [dx, dy]));
-    }
-    let shifted_items = if live.is_empty() {
-        None
-    } else {
-        Some(diting_layout::apply_sticky_to_items(items, &live))
-    };
-    let items: &[diting_layout::PaintItem] = shifted_items.as_deref().unwrap_or(items.as_slice());
-
     let scale = if scale.is_finite() && scale > 0.0 {
         scale.clamp(0.1, 4.0)
     } else {
@@ -529,25 +492,26 @@ pub fn band_frame_subdoc(
         .filter(|c| c.3 > 0)
         .or(body_bg)
         .map_or([0, 0, 0, 0], |c| [c.0, c.1, c.2, c.3]);
-    let mut canvas = diting_layout::paint::Canvas::new_filled(
-        (vw * scale).round().max(1.0) as usize,
-        (vh * scale).round().max(1.0) as usize,
+    let empty_sticky = std::collections::HashMap::new();
+    Some(paint_band_frame(BandPaintPlan {
+        dom,
+        rects,
+        styles,
+        items,
+        sticky_spans,
+        scroller_spans,
+        sticky_map: &empty_sticky,
+        root: html,
+        viewport: (vw, vh),
+        content_size,
+        offset,
+        canvas_dims: (
+            (vw * scale).round().max(1.0) as usize,
+            (vh * scale).round().max(1.0) as usize,
+        ),
         canvas_bg,
-    );
-    let fonts = diting_layout::diting_fonts::font_book();
-    if (scale - 1.0).abs() > f32::EPSILON {
-        let scaled = diting_layout::paint::scale_items(items, scale);
-        diting_layout::paint::execute_band(&scaled, &fonts, &mut canvas, dx * scale, dy * scale);
-    } else {
-        diting_layout::paint::execute_band(items, &fonts, &mut canvas, dx, dy);
-    }
-    Some(BandFrame {
-        width: canvas.width as u32,
-        height: canvas.height as u32,
-        rgba: canvas.data,
-        dx,
-        dy,
-        content_size: (content_w, content_h),
-        text_ops: Vec::new(),
-    })
+        scale,
+        splice_scrollbars: true,
+        collect_text: false,
+    }))
 }

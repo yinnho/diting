@@ -990,16 +990,10 @@ webidl_cb!(fn cb_win_post_message_fire(scope, global, args) {
 });
 
 fn origin_of(url_str: &str) -> String {
-    match url::Url::parse(url_str) {
-        Ok(u) => {
-            let o = u.origin().ascii_serialization();
-            if o.is_empty() {
-                "null".to_string()
-            } else {
-                o
-            }
-        }
-        Err(_) => String::new(),
+    match diting_runtime::whatwg_url_origin_str(url_str) {
+        Some(o) if !o.is_empty() => o,
+        Some(_) => "null".to_string(),
+        None => String::new(),
     }
 }
 

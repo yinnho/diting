@@ -25,10 +25,11 @@ fn image_header_dimensions_all_formats() {
     png.extend_from_slice(&33u32.to_be_bytes());
     assert_eq!(image_header_dimensions(&png), Some((62, 33)));
 
-    // GIF89a: logical screen 100×7 (LE u16s at 6/8).
+    // GIF89a: 13-byte logical screen descriptor (100×7 LE u16s at 6/8) + trailer.
     let mut gif = b"GIF89a".to_vec();
     gif.extend_from_slice(&100u16.to_le_bytes());
     gif.extend_from_slice(&7u16.to_le_bytes());
+    gif.extend_from_slice(&[0, 0, 0, 0x3B]);
     assert_eq!(image_header_dimensions(&gif), Some((100, 7)));
 
     // JPEG: SOI, a 16-byte EXIF APP1 segment ahead of SOF0 carrying

@@ -1137,9 +1137,7 @@ async fn doctor_handler(Query(params): Query<DoctorParams>) -> impl IntoResponse
         // where every recording dies with EPIPE). Null = not probed.
         "ffmpeg": doctor_cli::ffmpeg_probe_json(),
         // The product stance, visible where agents and operators look first.
-        "robots_honored": std::env::var("DITING_HONOR_ROBOTS")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false),
+        "robots_honored": config::honor_robots(),
     });
 
     // Live engine health, not a static list: an agent deciding between

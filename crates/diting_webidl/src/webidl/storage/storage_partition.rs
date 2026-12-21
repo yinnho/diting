@@ -42,9 +42,7 @@ pub(crate) fn win_raw_url(scope: &mut v8::PinScope<'_, '_>, win: Local<'_, v8::O
         .unwrap_or_default()
 }
 
-fn url_inherits_parent_origin(u: &str) -> bool {
-    u.is_empty() || u.eq_ignore_ascii_case("about:blank") || u.eq_ignore_ascii_case("about:srcdoc")
-}
+use crate::webidl::iframe::iframe_nav::url_inherits_parent_origin;
 
 fn is_data_url(u: &str) -> bool {
     u.len() >= 5 && u.as_bytes()[..5].eq_ignore_ascii_case(b"data:")
@@ -137,20 +135,11 @@ pub(crate) fn schemeful_site_for_origin(origin: &str) -> String {
     {
         return format!("{scheme}://{host_lc}");
     }
-    let labels: Vec<&str> = host_lc.split('.').collect();
-    #[rustfmt::skip]
-    const TWO_LABEL_PSL: &[&str] = &[
-        "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.jp", "ne.jp",
-        "or.jp", "com.cn", "net.cn", "org.cn", "com.br", "com.hk", "com.tw", "co.kr", "co.in",
-        "co.nz", "github.io",
-    ];
-    let n = labels.len();
-    let tail2 = format!("{}.{}", labels[n - 2], labels[n - 1]);
-    let reg = if n >= 3 && TWO_LABEL_PSL.contains(&tail2.as_str()) {
-        format!("{}.{}.{}", labels[n - 3], labels[n - 2], labels[n - 1])
-    } else {
-        tail2
-    };
+    let reg = diting_runtime::registrable_domain(&host_lc).unwrap_or_else(|| {
+        let labels: Vec<&str> = host_lc.split('.').collect();
+        let n = labels.len();
+        format!("{}.{}", labels[n - 2], labels[n - 1])
+    });
     format!("{scheme}://{reg}")
 }
 
@@ -162,8 +151,7 @@ pub(crate) fn resolve_win_origin(
     for _ in 0..16 {
         let u = win_raw_url(scope, cur);
         if !url_inherits_parent_origin(&u) {
-            if let Ok(parsed) = url::Url::parse(&u) {
-                let o = parsed.origin().ascii_serialization();
+            if let Some(o) = diting_runtime::whatwg_url_origin_str(&u) {
                 if !o.is_empty() && o != "null" {
                     return Some(o);
                 }

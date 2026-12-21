@@ -447,7 +447,9 @@ async fn p0_3_cache_disabled_aggregates_per_target_without_crossing_targets() {
     assert_eq!(v5, json!("hit-3"));
     assert_eq!(hits.load(Ordering::SeqCst), 3);
 
-    // 5. Re-enable on s2: target A now hits cache again -> no new server hit.
+    // 5. Re-enable on s2: target A now hits the shared context cache again -> no new server hit.
+    // While cacheDisabled was true, target A neither read nor overwrote the shared context cache
+    // (Chromium LOAD_DISABLE_CACHE), so the original cached `hit-1` entry is still served.
     client
         .run(
             "Network.setCacheDisabled",
@@ -467,7 +469,7 @@ async fn p0_3_cache_disabled_aggregates_per_target_without_crossing_targets() {
         )
         .await["result"]["value"]
         .clone();
-    assert_eq!(v6, json!("hit-3"));
+    assert_eq!(v6, json!("hit-1"));
     assert_eq!(hits.load(Ordering::SeqCst), 3);
 }
 

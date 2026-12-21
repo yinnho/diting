@@ -13,13 +13,13 @@ use super::fetch_body_byte_limit;
 use super::fetch_intercept::apply_sw_initial_hop;
 use super::fetch_ops::fetch_ops_preload::{
     build_stream_walk_resp, build_terminal_walk_resp, decode_and_encode_walk_body,
-    decode_buffered_wire_body, has_non_identity_encoding, read_live_response_body,
-    store_terminal_fetch_caches, tao_hop_allows, FetchNetworkEvent, FetchWalkOutcome,
+    decode_buffered_wire_body, has_non_identity_encoding, read_live_response_body, tao_hop_allows,
+    FetchNetworkEvent, FetchWalkOutcome,
 };
 use super::fetch_types::{FetchOpResponse, FetchWalkDeps};
 use super::fetch_walk::OpFetchOutcome;
-use super::http_cache::HttpCacheEntry;
 use super::FetchCredentials;
+use diting_net::{FetchCacheEntry, FetchCacheStore};
 
 pub(super) struct TerminalWalkState {
     pub(super) response: OpFetchOutcome,
@@ -34,7 +34,7 @@ pub(super) struct TerminalWalkState {
     pub(super) custom_headers: HashMap<String, String>,
     pub(super) final_hop_headers: HashMap<String, String>,
     pub(super) final_cookie_fp: Option<u64>,
-    pub(super) revalidate_entry: Option<HttpCacheEntry>,
+    pub(super) revalidate_entry: Option<FetchCacheEntry>,
     pub(super) cors_tainted: bool,
     pub(super) tainted_origin: bool,
     pub(super) manual_redirect_hit: bool,
@@ -46,7 +46,6 @@ pub(super) struct TerminalWalkState {
     pub(super) redirect_end_ms: f64,
     pub(super) walk_start: std::time::Instant,
     pub(super) initial_post_data: Option<String>,
-    pub(super) http_client: Option<Arc<diting_net::HttpClient>>,
     pub(super) callbacks: Option<Arc<diting_net::CallbackRegistry>>,
 }
 
@@ -79,7 +78,6 @@ pub(super) async fn finalize_fetch_walk_response(
         redirect_end_ms,
         walk_start,
         initial_post_data,
-        http_client,
         callbacks,
     } = st;
 
@@ -136,22 +134,16 @@ pub(super) async fn finalize_fetch_walk_response(
     };
     if status == 304 {
         if let Some(base) = revalidate_entry.take() {
-            let merged = deps
-                .http_cache
-                .lock()
-                .map(|mut c| {
-                    c.merge_304(
-                        &page_origin,
-                        &current_url,
-                        final_cookie_fp,
-                        &base,
-                        &resp_headers,
-                        &custom_headers,
-                        tao_passed,
-                        &wire_meta.next_hop_protocol,
-                    )
-                })
-                .unwrap_or(base);
+            let merged = deps.http_cache.merge_304_fetch(
+                &page_origin,
+                &current_url,
+                final_cookie_fp,
+                &base,
+                &resp_headers,
+                &custom_headers,
+                tao_passed,
+                &wire_meta.next_hop_protocol,
+            );
             status = merged.status;
             resp_headers = merged.headers;
             wire_meta.status_text = Some(merged.status_text);
@@ -321,10 +313,8 @@ pub(super) async fn finalize_fetch_walk_response(
                 .filter(|m| !m.is_empty())
                 .cloned()
                 .unwrap_or_else(|| final_hop_headers.clone());
-            let cache_meta = deps
-                .intercept_tx
-                .is_none()
-                .then(|| super::state::StreamCacheMeta {
+            let cache_meta = (!deps.cache_disabled && deps.intercept_tx.is_none()).then(|| {
+                super::state::StreamCacheMeta {
                     origin: page_origin.clone(),
                     url: current_url.clone(),
                     cookie_fp: final_cookie_fp,
@@ -334,8 +324,8 @@ pub(super) async fn finalize_fetch_walk_response(
                     content_encoding: content_encoding.clone(),
                     tao_passed,
                     next_hop_protocol: wire_meta.next_hop_protocol.clone(),
-                    http_client: http_client.clone(),
-                });
+                }
+            });
             deps.live_stream = Some(super::fetch_stream::spawn_live_fetch_stream(
                 live,
                 body_limit,
@@ -450,30 +440,28 @@ pub(super) async fn finalize_fetch_walk_response(
             return Err(deno_error::JsErrorBox::generic(reason));
         }
     };
-    if !from_cache && !revalidated_304 && !manual_redirect_hit && deps.intercept_tx.is_none() {
-        let req_hdrs = wire_request_headers
-            .as_ref()
-            .filter(|m| !m.is_empty())
-            .unwrap_or(&final_hop_headers);
-        store_terminal_fetch_caches(
-            &deps.http_cache,
-            http_client.as_deref(),
-            &page_origin,
-            &current_url,
-            final_cookie_fp,
-            current_method.as_str(),
-            &eff_cache_mode,
+    if !deps.cache_disabled
+        && !from_cache
+        && !revalidated_304
+        && !manual_redirect_hit
+        && deps.intercept_tx.is_none()
+    {
+        deps.http_cache.store_fetch(FetchCacheStore {
+            origin: &page_origin,
+            url: &current_url,
+            cookie_fp: final_cookie_fp,
+            method: current_method.as_str(),
+            effective_mode: &eff_cache_mode,
             status,
-            wire_meta.status_text.as_deref().unwrap_or(""),
-            &resp_headers,
-            &custom_headers,
-            req_hdrs,
-            &resp_bytes,
+            status_text: wire_meta.status_text.as_deref().unwrap_or(""),
+            resp_headers: &resp_headers,
+            req_headers: &custom_headers,
+            body: &resp_bytes,
             encoded_body_size,
-            &content_encoding,
+            content_encoding: &content_encoding,
             tao_passed,
-            &wire_meta.next_hop_protocol,
-        );
+            next_hop_protocol: &wire_meta.next_hop_protocol,
+        });
     }
     let (stored_text, resp_body_base64, omit_b64) = decode_and_encode_walk_body(
         deps.require_b64,

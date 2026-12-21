@@ -1238,10 +1238,7 @@ fn origin_of(document_url: &str) -> String {
     if document_url.is_empty() {
         return String::new();
     }
-    match url::Url::parse(document_url) {
-        Ok(u) => u.origin().ascii_serialization(),
-        Err(_) => "null".to_string(),
-    }
+    diting_runtime::whatwg_url_origin_str(document_url).unwrap_or_else(|| "null".to_string())
 }
 
 fn http_host(u: &url::Url) -> String {

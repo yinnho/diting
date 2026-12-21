@@ -1010,51 +1010,25 @@ pub(crate) fn strip_tags(s: &str) -> String {
     out.trim().to_string()
 }
 
-/// Process-cached Chrome-emulating search client (no auto-redirect, bounded
-/// at 32 `(timeout_secs, proxy)` entries) so `/search` reuses TLS contexts and
-/// HTTP/2 pools instead of rebuilding BoringSSL roots on every engine query.
+/// Process-cached Chrome-emulating search client backed by the unified
+/// `diting_net::client::pool` (runtime-scoped, `validated_proxy` socks5h
+/// normalization, automatically reclaimed by `flush_idle_pools` /
+/// `flush_runtime_pools`).
 fn cached_search_client(
     timeout_secs: u64,
     proxy_url: Option<&str>,
 ) -> diting::diting_net::wire::Client {
-    const MAX_CLIENTS: usize = 32;
-    type Pool = std::sync::Mutex<HashMap<(u64, String), diting::diting_net::wire::Client>>;
-    static POOL: std::sync::LazyLock<Pool> =
-        std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
-    let key = (timeout_secs, proxy_url.unwrap_or("").to_string());
-    {
-        let guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = guard.get(&key) {
-            return existing.clone();
-        }
-    }
-    let mut builder = diting::diting_net::chrome_client_builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .redirect(diting::diting_net::wire::redirect::Policy::none());
-    if let Some(proxy_str) = proxy_url {
-        match diting::diting_net::wire::Proxy::all(proxy_str) {
-            Ok(p) => builder = builder.proxy(p),
-            Err(e) => tracing::warn!("search: proxy scheme rejected: {}", e),
-        }
-    } else {
-        builder = builder.dns_resolver(std::sync::Arc::new(
-            diting::diting_net::client::SsrfGuardResolver::new(std::sync::Arc::new(
-                std::sync::atomic::AtomicBool::new(false),
-            )),
-        ));
-    }
-    let built = builder.build().expect("failed to build search client");
-    let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(existing) = guard.get(&key) {
-        return existing.clone();
-    }
-    if guard.len() >= MAX_CLIENTS {
-        if let Some(evict) = guard.keys().next().cloned() {
-            guard.remove(&evict);
-        }
-    }
-    guard.insert(key, built.clone());
-    built
+    use diting::diting_net::client::pool::{
+        get_or_build_with_fallback, ClientPoolRoute, ClientPoolSpec, ClientTlsProfile,
+    };
+    let route = match proxy_url {
+        Some(proxy) => ClientPoolRoute::Proxied(proxy.to_string()),
+        None => ClientPoolRoute::Direct {
+            allow_private_network: false,
+        },
+    };
+    let spec = ClientPoolSpec::total(route, ClientTlsProfile::ChromeDefault, timeout_secs);
+    (*get_or_build_with_fallback(spec)).clone()
 }
 
 /// One-shot search client: Chrome-emulating, no auto-redirect, total

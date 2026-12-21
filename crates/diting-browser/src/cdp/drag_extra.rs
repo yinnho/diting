@@ -476,26 +476,6 @@ const CDP_DRAG_HELPERS: &str = r#"
 })();
 "#;
 
-fn infer_mime_type(path: &Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("txt") => "text/plain",
-        Some("html" | "htm") => "text/html",
-        Some("json") => "application/json",
-        Some("js" | "mjs") => "text/javascript",
-        Some("css") => "text/css",
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("svg") => "image/svg+xml",
-        Some("pdf") => "application/pdf",
-        _ => "application/octet-stream",
-    }
-}
-
 const MAX_DRAG_FS_DEPTH: usize = 32;
 const MAX_DRAG_FS_FILES: usize = 1_024;
 const MAX_DRAG_FS_BYTES: usize = 32 * 1024 * 1024;
@@ -659,7 +639,7 @@ fn read_fs_entry_rec(path: &Path, depth: usize, budget: &mut DragFsBudget) -> Op
         let mut obj = json!({
             "isDirectory": false,
             "name": name,
-            "mimeType": infer_mime_type(&canon_entry),
+            "mimeType": diting::mime::from_path(&canon_entry),
             "b64": base64::engine::general_purpose::STANDARD.encode(&bytes),
         });
         if let Some(lm) = last_modified {
