@@ -9,7 +9,8 @@ use std::time::Duration;
 use v8::Local;
 
 use super::native_interact::{
-    focus_text_entry, frame_scope_of, in_frame_scope, mark_trusted, set_field_value,
+    dispatch_native_event, focus_text_entry, frame_scope_of, in_frame_scope, mark_trusted,
+    set_field_value,
 };
 use super::subresource_boot::{
     call_method, el_get_attr, get_bool, get_fn, get_obj, get_prop, get_str_opt, s_val, set_prop,
@@ -351,6 +352,8 @@ fn focus_text_entry_or_iframe(
 ) {
     let frames = ancestor_iframes(scope, target);
     if frames.is_empty() {
+        let nul: Local<v8::Value> = v8::null(scope).into();
+        diting_webidl::global_priv_set(scope, global, b"diting#g:tiFocused", nul);
         focus_text_entry(scope, target);
         return;
     }
@@ -368,6 +371,9 @@ fn focus_text_entry_or_iframe(
     diting_webidl::global_priv_set(scope, global, b"diting#g:focused", frames[0].into());
     if let Some(fe) = f_el {
         diting_webidl::global_priv_set(scope, global, b"diting#g:tiFocused", fe.into());
+    } else {
+        let nul: Local<v8::Value> = v8::null(scope).into();
+        diting_webidl::global_priv_set(scope, global, b"diting#g:tiFocused", nul);
     }
     for (i, ifr) in frames.iter().enumerate() {
         if let Some(doc) = diting_webidl::get_iframe_doc(scope, *ifr) {
@@ -407,7 +413,7 @@ fn focus_text_entry_or_iframe(
                     });
                 if let Some(ev) = ev {
                     let ev = mark_trusted(tc, global, ev);
-                    let _ = call_method(tc, fe, "dispatchEvent", &[ev.into()]);
+                    let _ = dispatch_native_event(tc, global, fe, ev);
                 }
                 if tc.has_caught() {
                     tc.reset();
@@ -772,7 +778,7 @@ fn hover_move(
                     s, global, is_ptr, out_k, true, true, true, win, ac.0, ac.1, 0, 0, 0, 0,
                     rt_leave,
                 ) {
-                    let _ = call_method(s, p, "dispatchEvent", &[ev.into()]);
+                    let _ = dispatch_native_event(s, global, p, ev);
                 }
             });
             for &el in leave {
@@ -782,7 +788,7 @@ fn hover_move(
                         s, global, is_ptr, leave_k, false, false, true, win, ac.0, ac.1, 0, 0, 0,
                         0, rt_leave,
                     ) {
-                        let _ = call_method(s, el, "dispatchEvent", &[ev.into()]);
+                        let _ = dispatch_native_event(s, global, el, ev);
                     }
                 });
             }
@@ -794,7 +800,7 @@ fn hover_move(
                     s, global, is_ptr, over_k, true, true, true, win, bc.0, bc.1, 0, 0, 0, 0,
                     rt_enter,
                 ) {
-                    let _ = call_method(s, n, "dispatchEvent", &[ev.into()]);
+                    let _ = dispatch_native_event(s, global, n, ev);
                 }
             });
             for &el in enter.iter().rev() {
@@ -804,7 +810,7 @@ fn hover_move(
                         s, global, is_ptr, enter_k, false, false, true, win, bc.0, bc.1, 0, 0, 0,
                         0, rt_enter,
                     ) {
-                        let _ = call_method(s, el, "dispatchEvent", &[ev.into()]);
+                        let _ = dispatch_native_event(s, global, el, ev);
                     }
                 });
             }
@@ -885,7 +891,7 @@ fn range_mouse_down(
         set_prop(tc, init, "bubbles", tv.into());
         if let Some(ev) = ev_ctor.new_instance(tc, &[kv.into(), init.into()]) {
             let ev = mark_trusted(tc, global, ev);
-            let _ = call_method(tc, t, "dispatchEvent", &[ev.into()]);
+            let _ = dispatch_native_event(tc, global, t, ev);
         }
     }
     let rd = v8::Object::new(tc);
@@ -973,10 +979,7 @@ impl JsRuntime {
                             ev.modifiers,
                             None,
                         )
-                        .is_some_and(|pd| {
-                            call_method(s, target, "dispatchEvent", &[pd.into()])
-                                .is_some_and(|v| v.boolean_value(s))
-                        });
+                        .is_some_and(|pd| dispatch_native_event(s, global, target, pd));
                         if pd_ok {
                             let md_ok = build_pointer_or_mouse_ev(
                                 s,
@@ -995,10 +998,7 @@ impl JsRuntime {
                                 ev.modifiers,
                                 None,
                             )
-                            .is_some_and(|m| {
-                                call_method(s, target, "dispatchEvent", &[m.into()])
-                                    .is_some_and(|v| v.boolean_value(s))
-                            });
+                            .is_some_and(|m| dispatch_native_event(s, global, target, m));
                             if md_ok {
                                 focus_text_entry_or_iframe(s, global, target);
                                 if ev.button_code == 0 {
@@ -1048,7 +1048,7 @@ impl JsRuntime {
                             ev.modifiers,
                             None,
                         ) {
-                            let _ = call_method(s, target, "dispatchEvent", &[pm.into()]);
+                            let _ = dispatch_native_event(s, global, target, pm);
                         }
                         if let Some(mm) = build_pointer_or_mouse_ev(
                             s,
@@ -1067,7 +1067,7 @@ impl JsRuntime {
                             ev.modifiers,
                             None,
                         ) {
-                            let _ = call_method(s, target, "dispatchEvent", &[mm.into()]);
+                            let _ = dispatch_native_event(s, global, target, mm);
                         }
                     });
                 }
@@ -1123,7 +1123,7 @@ impl JsRuntime {
                             ev.modifiers,
                             None,
                         ) {
-                            let _ = call_method(s, target, "dispatchEvent", &[pu.into()]);
+                            let _ = dispatch_native_event(s, global, target, pu);
                         }
                         if let Some(mu) = build_pointer_or_mouse_ev(
                             s,
@@ -1142,7 +1142,7 @@ impl JsRuntime {
                             ev.modifiers,
                             None,
                         ) {
-                            let _ = call_method(s, target, "dispatchEvent", &[mu.into()]);
+                            let _ = dispatch_native_event(s, global, target, mu);
                         }
                         let rd = get_obj(s, global, "__diting_range_down");
                         let nv = v8::null(s);
@@ -1160,8 +1160,8 @@ impl JsRuntime {
                                         if let Some(cev) =
                                             ev_ctor.new_instance(s, &[kv.into(), init.into()])
                                         {
-                                            let _ =
-                                                call_method(s, rel, "dispatchEvent", &[cev.into()]);
+                                            let cev = mark_trusted(s, global, cev);
+                                            let _ = dispatch_native_event(s, global, rel, cev);
                                         }
                                     }
                                 }
@@ -1207,8 +1207,7 @@ impl JsRuntime {
                                 ev.modifiers,
                                 None,
                             ) {
-                                let _ =
-                                    call_method(s, click_target, "dispatchEvent", &[aux.into()]);
+                                let _ = dispatch_native_event(s, global, click_target, aux);
                             }
                             return;
                         }
@@ -1243,8 +1242,7 @@ impl JsRuntime {
                                     &[click_target.into(), click.into(), multi.into()],
                                 );
                             } else {
-                                let _ =
-                                    call_method(s, click_target, "dispatchEvent", &[click.into()]);
+                                let _ = dispatch_native_event(s, global, click_target, click);
                             }
                         }
                         if ev.click_count == 2 {
@@ -1265,8 +1263,7 @@ impl JsRuntime {
                                 ev.modifiers,
                                 None,
                             ) {
-                                let _ =
-                                    call_method(s, click_target, "dispatchEvent", &[dbl.into()]);
+                                let _ = dispatch_native_event(s, global, click_target, dbl);
                             }
                         }
                     });

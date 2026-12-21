@@ -26,49 +26,7 @@ pub enum FontFaceSource {
     Local(String),
 }
 
-fn strip_css_comments(css: &str) -> String {
-    let mut out = String::with_capacity(css.len());
-    let bytes = css.as_bytes();
-    let mut i = 0;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                out.push('\\');
-                let next_ch = css[i + 1..].chars().next().unwrap();
-                out.push(next_ch);
-                i += 1 + next_ch.len_utf8();
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            let ch = css[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
-            quote = Some(b);
-            out.push(b as char);
-            i += 1;
-            continue;
-        }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            continue;
-        }
-        let ch = css[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
+use crate::vars::strip_css_comments;
 
 fn unquote(s: &str) -> String {
     let t = s.trim();

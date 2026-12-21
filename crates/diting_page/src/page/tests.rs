@@ -2199,6 +2199,17 @@ async fn session_storage_cleared_on_cross_origin_navigation() {
         p.evaluate("sessionStorage.getItem('k')"),
         serde_json::Value::Null
     );
+    // Cross-origin SSO roundtrip: navigating back to origin A in the same tab
+    // MUST restore origin A's sessionStorage while origin B stays isolated.
+    p.evaluate("sessionStorage.setItem('kb', 'vb')");
+    p.navigate(&format!("http://127.0.0.1:{port_a}/a"))
+        .await
+        .unwrap();
+    assert_eq!(p.evaluate("sessionStorage.getItem('k')"), "v1");
+    assert_eq!(
+        p.evaluate("sessionStorage.getItem('kb')"),
+        serde_json::Value::Null
+    );
 }
 
 // ---- batch 1: fork_virtual_url + preload push + nav timeout -----------

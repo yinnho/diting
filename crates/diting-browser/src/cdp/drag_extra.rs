@@ -9,8 +9,7 @@ use diting::diting_js::{NativeDragKind, NativeInputOp};
 use serde_json::{json, Value};
 
 use super::params::{number, string};
-use super::{ack, page_of_mut, Failure, Out, SharedHub};
-use crate::session::{send_command, SessionCommand};
+use super::{page_of_mut, Failure, Out, SharedHub};
 
 const MAX_DRAG_FS_DEPTH: usize = 32;
 const MAX_DRAG_FS_FILES: usize = 1_024;
@@ -301,25 +300,29 @@ pub(super) async fn handle_drag(
         let page = page_of_mut(&mut guard, session)?;
         (page.engine_session.clone(), page.ignore_input_events)
     };
+    let mut out = Out::default();
     if !ignore {
         let data_owned = data.clone();
         let payload = tokio::task::spawn_blocking(move || build_payload_json(&data_owned))
             .await
             .map_err(|e| Failure::from(format!("drag payload worker failed: {e}")))?;
-        let _ = send_command(&engine, |reply| SessionCommand::DispatchInput {
-            op: Box::new(NativeInputOp::Drag {
+        super::runtime::dispatch_input_and_flush(
+            &hub,
+            session,
+            &engine,
+            NativeInputOp::Drag {
                 kind: drag_kind,
                 x,
                 y,
                 modifiers,
                 payload,
-            }),
-            timeout_ms: None,
-            reply,
-        })
-        .await;
+            },
+            &mut out,
+        )
+        .await?;
     }
-    Ok(ack(id, session))
+    out.frames.push(super::ok(id, Some(session), json!({})));
+    Ok(out)
 }
 
 #[cfg(all(test, unix))]

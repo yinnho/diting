@@ -323,8 +323,8 @@ impl HttpCache {
             req_headers,
             response,
             None,
-            MAX_TOTAL_BYTES,
-            MAX_ENTRY_BYTES,
+            self.max_total_bytes,
+            self.max_entry_bytes,
         );
     }
 
@@ -1206,5 +1206,32 @@ mod tests {
         assert!(client
             .cache_get("https://cdn.example.com/small.json")
             .is_some());
+    }
+
+    #[test]
+    fn wave_n_custom_cache_limits_and_non_ascii_cookie_fingerprint() {
+        let cache = HttpCache::with_limits(1024, 512);
+        let u_big = "https://cdn.example.com/big.bin";
+        let u_ok = "https://cdn.example.com/ok.bin";
+        cache.maybe_store_with_req(
+            u_big,
+            None,
+            &make_resp(u_big, &[("cache-control", "max-age=600")], &[b'x'; 600]),
+        );
+        assert!(matches!(cache.lookup(u_big, None), CacheLookup::Miss));
+        cache.maybe_store_with_req(
+            u_ok,
+            None,
+            &make_resp(u_ok, &[("cache-control", "max-age=600")], &[b'y'; 400]),
+        );
+        assert!(matches!(cache.lookup(u_ok, None), CacheLookup::Fresh(_)));
+
+        let fp_zh1 =
+            crate::cache_policy::cookie_fingerprint_bytes(Some("nick=小明; sid=1".as_bytes()));
+        let fp_zh2 =
+            crate::cache_policy::cookie_fingerprint_bytes(Some("nick=小红; sid=1".as_bytes()));
+        assert!(fp_zh1.is_some());
+        assert!(fp_zh2.is_some());
+        assert_ne!(fp_zh1, fp_zh2);
     }
 }

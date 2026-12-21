@@ -557,7 +557,9 @@ fn drain_body_inner<'s>(
     let mut tc = tc.init();
     let reader_v = call_method(&mut tc, stream, "getReader", &[]);
     if tc.has_caught() {
-        if let Some(exc) = tc.exception() {
+        let exc = tc.exception();
+        tc.reset();
+        if let Some(exc) = exc {
             resolver.reject(&tc, exc);
         }
         return Some(promise);
@@ -598,16 +600,54 @@ fn drain_body_inner<'s>(
     state.set_index(&tc, 5, rej_fn.into());
 
     if let Some(r) = rs_r {
-        if let Some(read_p) =
-            crate::webidl::streams::streams_reader::rs_read_internal_null_proto(&mut tc, global, r)
-        {
-            let _ = read_p.then2(&tc, step_fn, rej_fn);
+        let read_p =
+            crate::webidl::streams::streams_reader::rs_read_internal_null_proto(&mut tc, global, r);
+        if tc.has_caught() {
+            let exc = tc.exception();
+            tc.reset();
+            if let Some(exc) = exc {
+                resolver.reject(&tc, exc);
+            }
+            return Some(promise);
         }
-    } else if let Some(read_p) = call_method(&mut tc, reader, "read", &[]) {
-        if let Ok(pr) = Local::<v8::Promise>::try_from(read_p) {
-            let _ = pr.then2(&tc, step_fn, rej_fn);
-        } else if let Some(po) = as_obj(read_p) {
-            call_method(&mut tc, po, "then", &[step_fn.into(), rej_fn.into()]);
+        if let Some(read_p) = read_p {
+            let _ = read_p.then2(&tc, step_fn, rej_fn);
+        } else {
+            let empty = u8_from_slice(&mut tc, &[]);
+            let packed = pack_drain_bytes(&mut tc, empty.into(), wrap_null_proto);
+            resolver.resolve(&tc, packed);
+        }
+    } else {
+        let read_p = call_method(&mut tc, reader, "read", &[]);
+        if tc.has_caught() {
+            let exc = tc.exception();
+            tc.reset();
+            if let Some(exc) = exc {
+                resolver.reject(&tc, exc);
+            }
+            return Some(promise);
+        }
+        if let Some(read_p) = read_p {
+            if let Ok(pr) = Local::<v8::Promise>::try_from(read_p) {
+                let _ = pr.then2(&tc, step_fn, rej_fn);
+            } else if let Some(po) = as_obj(read_p) {
+                let _ = call_method(&mut tc, po, "then", &[step_fn.into(), rej_fn.into()]);
+                if tc.has_caught() {
+                    let exc = tc.exception();
+                    tc.reset();
+                    if let Some(exc) = exc {
+                        resolver.reject(&tc, exc);
+                    }
+                }
+            } else {
+                let empty = u8_from_slice(&mut tc, &[]);
+                let packed = pack_drain_bytes(&mut tc, empty.into(), wrap_null_proto);
+                resolver.resolve(&tc, packed);
+            }
+        } else {
+            let empty = u8_from_slice(&mut tc, &[]);
+            let packed = pack_drain_bytes(&mut tc, empty.into(), wrap_null_proto);
+            resolver.resolve(&tc, packed);
         }
     }
     Some(promise)

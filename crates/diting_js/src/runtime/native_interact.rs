@@ -40,6 +40,46 @@ pub(super) fn mark_trusted<'s>(
     ev
 }
 
+/// Dispatch `ev` on `target` via the pristine `EventTarget.prototype.dispatchEvent`
+/// captured at realm bootstrap in `diting#g:inputNatives` (checking the target's
+/// owning iframe window first, then `global`), preventing author poisoning of
+/// `el.dispatchEvent` or `EventTarget.prototype.dispatchEvent`.
+pub(super) fn dispatch_native_event(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    target: Local<'_, v8::Object>,
+    ev: Local<'_, v8::Object>,
+) -> bool {
+    let owner_win =
+        get_obj(scope, target, "ownerDocument").and_then(|d| get_obj(scope, d, "defaultView"));
+    let disp_fn = owner_win
+        .and_then(|w| diting_webidl::global_priv_get(scope, w, b"diting#g:inputNatives"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|nat| get_fn(scope, nat, "dispatchEvent"))
+        .or_else(|| {
+            diting_webidl::global_priv_get(scope, global, b"diting#g:inputNatives")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .and_then(|nat| get_fn(scope, nat, "dispatchEvent"))
+        })
+        .or_else(|| {
+            get_obj(scope, global, "EventTarget")
+                .and_then(|et| get_obj(scope, et, "prototype"))
+                .and_then(|p| get_fn(scope, p, "dispatchEvent"))
+        });
+    v8::tc_scope!(let tc, scope);
+    let res = if let Some(df) = disp_fn {
+        df.call(tc, target.into(), &[ev.into()])
+            .is_none_or(|v| v.boolean_value(tc))
+    } else {
+        call_method(tc, target, "dispatchEvent", &[ev.into()]).is_none_or(|v| v.boolean_value(tc))
+    };
+    if tc.has_caught() {
+        tc.reset();
+        return true;
+    }
+    res
+}
+
 pub(super) fn frame_scope_of<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -242,7 +282,7 @@ fn dispatch_bubbles_event(
         let tv = v8::Boolean::new(tc, true);
         set_prop(tc, init, "bubbles", tv.into());
         if let Some(ev) = ev_ctor.new_instance(tc, &[kv.into(), init.into()]) {
-            let _ = call_method(tc, el, "dispatchEvent", &[ev.into()]);
+            let _ = dispatch_native_event(tc, global, el, ev);
         }
     }
     if tc.has_caught() {
@@ -790,8 +830,7 @@ impl JsRuntime {
                             set_prop(tc, init, "bubbles", tv.into());
                             set_prop(tc, init, "cancelable", tv.into());
                             if let Some(ev) = ctor.new_instance(tc, &[kv.into(), init.into()]) {
-                                call_method(tc, el, "dispatchEvent", &[ev.into()])
-                                    .is_none_or(|v| v.boolean_value(tc))
+                                dispatch_native_event(tc, global, el, ev)
                             } else {
                                 true
                             }

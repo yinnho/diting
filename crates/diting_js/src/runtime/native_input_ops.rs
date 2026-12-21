@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use v8::Local;
 
 use super::native_drag::NativeDragKind;
-use super::native_interact::{mark_trusted, set_field_value};
+use super::native_interact::{dispatch_native_event, mark_trusted, set_field_value};
 use super::native_keyboard::{set_control_val_native, NativeKeyEvent};
 use super::native_mouse::{get_native_ctor, NativeMouseEvent};
 use super::native_touch_wheel::{NativeTouchKind, NativeTouchPoint};
@@ -115,7 +115,7 @@ fn dispatch_trusted_simple(
         return true;
     };
     let ev = mark_trusted(scope, global, ev);
-    call_method(scope, target, "dispatchEvent", &[ev.into()]).is_none_or(|v| v.boolean_value(scope))
+    dispatch_native_event(scope, global, target, ev)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -151,7 +151,7 @@ fn dispatch_trusted_key(
         return true;
     };
     let ev = mark_trusted(scope, global, ev);
-    call_method(scope, target, "dispatchEvent", &[ev.into()]).is_none_or(|v| v.boolean_value(scope))
+    dispatch_native_event(scope, global, target, ev)
 }
 
 fn serialize_get_form_url(

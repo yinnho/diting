@@ -570,6 +570,9 @@ fn set_element_attr_impl(
                 let is_media_el = is_video_or_audio
                     || tag.eq_ignore_ascii_case("SOURCE")
                     || tag.eq_ignore_ascii_case("TRACK");
+                if is_video_or_audio {
+                    let _ = crate::webidl::media::media_load::next_media_gen(scope, this);
+                }
                 if is_media_el && !val_s.to_rust_string_lossy(scope).trim().is_empty() {
                     crate::webidl::perf::js_nav::schedule_media_src_csp(scope, global, this);
                     if is_video_or_audio {

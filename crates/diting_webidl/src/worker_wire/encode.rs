@@ -1360,9 +1360,15 @@ pub(super) fn clone_in_realm_impl<'s>(
             WireNode::OffscreenCanvas { width, height },
         )?;
     }
+    // Reserve opaque placeholder slots for ReadableStreams BEFORE `encode_val`,
+    // deferring actual stream lock/transfer until serialization AND detached
+    // ArrayBuffer checks succeed so a `DataCloneError` never locks transferred streams.
+    let mut rs_slots: Vec<(usize, Local<'s, v8::Object>)> =
+        Vec::with_capacity(tx.readable_streams.len());
     for rs in &tx.readable_streams {
-        let new_rs = transfer_readable_stream(scope, global, *rs)?;
-        enc.push_opaque(scope, seen, (*rs).into(), new_rs.into())?;
+        let slot_idx = enc.opaque.len();
+        enc.push_opaque(scope, seen, (*rs).into(), (*rs).into())?;
+        rs_slots.push((slot_idx, *rs));
     }
 
     let root = enc.encode_val(scope, global, value, seen, 0)?;
@@ -1376,6 +1382,11 @@ pub(super) fn clone_in_realm_impl<'s>(
             );
             return None;
         }
+    }
+
+    for (slot_idx, rs) in rs_slots {
+        let new_rs = transfer_readable_stream(scope, global, rs)?;
+        enc.opaque[slot_idx] = new_rs.into();
     }
 
     let payload = WirePayload {

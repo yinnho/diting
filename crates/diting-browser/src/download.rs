@@ -112,7 +112,7 @@ pub async fn do_download(req: DownloadRequest) -> Result<DownloadResponse> {
     // we learn final response headers (including Content-Disposition) before
     // touching disk.
     let stream = client
-        .fetch_stream_with_redirects(&start_url, None, MAX_REDIRECTS, true)
+        .fetch_stream_with_redirects(&start_url, None, MAX_REDIRECTS, true, true)
         .await?;
     let current = stream.url;
     let robots_hops: Vec<String> = stream.redirected_from.iter().map(Url::to_string).collect();
@@ -178,13 +178,25 @@ pub async fn do_download(req: DownloadRequest) -> Result<DownloadResponse> {
                 None => root,
             };
             let final_path = dir.join(&fname_for_fs);
-            let part_path = dir.join(format!("{}.part", fname_for_fs));
+            let part_path = if req.resume {
+                dir.join(format!("{}.part", fname_for_fs))
+            } else {
+                dir.join(format!(
+                    "{}.{}.part",
+                    fname_for_fs,
+                    uuid::Uuid::new_v4().simple()
+                ))
+            };
             reject_symlink_path(&part_path)?;
             reject_symlink_path(&final_path)?;
-            let existing_len = std::fs::symlink_metadata(&part_path)
-                .ok()
-                .filter(|m| m.is_file() && m.len() > 0 && m.len() < MAX_FILE_BYTES)
-                .map(|m| m.len());
+            let existing_len = if req.resume {
+                std::fs::symlink_metadata(&part_path)
+                    .ok()
+                    .filter(|m| m.is_file() && m.len() > 0 && m.len() < MAX_FILE_BYTES)
+                    .map(|m| m.len())
+            } else {
+                None
+            };
             Ok((final_path, part_path, existing_len))
         })
         .await
@@ -194,7 +206,7 @@ pub async fn do_download(req: DownloadRequest) -> Result<DownloadResponse> {
             let mut range_headers = std::collections::HashMap::new();
             range_headers.insert("Range".to_string(), format!("bytes={}-", len));
             let rr = client
-                .fetch_stream_with_redirects(&current, Some(&range_headers), 0, true)
+                .fetch_stream_with_redirects(&current, Some(&range_headers), 0, true, true)
                 .await?
                 .response;
             let rs = rr.status();
@@ -318,16 +330,14 @@ async fn stream_to_file(
         }
     }
 
-    struct AbortOnDrop(Option<JoinHandle<Result<u64>>>);
+    struct AbortOnDrop(tokio::task::AbortHandle);
     impl Drop for AbortOnDrop {
         fn drop(&mut self) {
-            if let Some(h) = self.0.take() {
-                h.abort();
-            }
+            self.0.abort();
         }
     }
 
-    let mut writer_guard = AbortOnDrop(Some({
+    let writer_handle: JoinHandle<Result<u64>> = {
         let hasher = hasher.clone();
         tokio::spawn(async move {
             let mut total: u64 = 0;
@@ -363,25 +373,24 @@ async fn stream_to_file(
                 .map_err(|e| anyhow!("flush failed: {e}"))?;
             Ok(total)
         })
-    }));
+    };
+    // Keep AbortOnDrop alive across `.await` so client disconnect immediately
+    // aborts the spawned streaming task instead of leaking it in the background.
+    let _writer_guard = AbortOnDrop(writer_handle.abort_handle());
 
-    let written = writer_guard
-        .0
-        .take()
-        .expect("writer task present")
+    let written = writer_handle
         .await
         .map_err(|e| anyhow!("writer crashed: {e}"))??;
 
-    // Never silently overwrite an existing destination file.
-    let final_path_owned = unique_dest_path(final_path);
+    // Atomically commit `part_path` to a unique non-existing destination without
+    // TOCTOU overwrite or symlink following (`hard_link` returns EEXIST on any
+    // existing regular file or symlink).
+    let final_path_owned = finalize_part_atomically(part_path, final_path).await?;
     let final_filename = final_path_owned
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(filename)
         .to_string();
-    tokio::fs::rename(part_path, &final_path_owned)
-        .await
-        .with_context(|| format!("finalize {}", final_path_owned.display()))?;
 
     let digest = hasher
         .lock()
@@ -487,27 +496,63 @@ fn resolve_download_subdir(sub: &str) -> Result<PathBuf> {
     Ok(cleaned)
 }
 
-fn unique_dest_path(path: &Path) -> PathBuf {
-    if !path.exists() {
-        return path.to_path_buf();
-    }
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let stem = path
+async fn finalize_part_atomically(part_path: &Path, desired: &Path) -> Result<PathBuf> {
+    let parent = desired.parent().unwrap_or_else(|| Path::new("."));
+    let stem = desired
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("download");
-    let ext = path.extension().and_then(|s| s.to_str());
-    for n in 1u32..=10_000 {
-        let candidate_name = match ext {
-            Some(e) => format!("{stem} ({n}).{e}"),
-            None => format!("{stem} ({n})"),
+    let ext = desired.extension().and_then(|s| s.to_str());
+    for n in 0u32..=10_000 {
+        let candidate = if n == 0 {
+            desired.to_path_buf()
+        } else {
+            let candidate_name = match ext {
+                Some(e) => format!("{stem} ({n}).{e}"),
+                None => format!("{stem} ({n})"),
+            };
+            parent.join(candidate_name)
         };
-        let candidate = parent.join(candidate_name);
-        if !candidate.exists() {
-            return candidate;
+        match tokio::fs::hard_link(part_path, &candidate).await {
+            Ok(()) => {
+                let _ = tokio::fs::remove_file(part_path).await;
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                // Fallback for filesystems without hard links: atomic O_CREAT|O_EXCL|O_NOFOLLOW.
+                let mut opts = tokio::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                opts.custom_flags(libc::O_NOFOLLOW);
+                match opts.open(&candidate).await {
+                    Ok(mut dst) => {
+                        let mut src_opts = tokio::fs::OpenOptions::new();
+                        src_opts.read(true);
+                        #[cfg(unix)]
+                        src_opts.custom_flags(libc::O_NOFOLLOW);
+                        let mut src = src_opts.open(part_path).await.with_context(|| {
+                            format!("open part {} for fallback copy", part_path.display())
+                        })?;
+                        tokio::io::copy(&mut src, &mut dst)
+                            .await
+                            .with_context(|| format!("finalize {}", candidate.display()))?;
+                        dst.flush().await?;
+                        let _ = tokio::fs::remove_file(part_path).await;
+                        return Ok(candidate);
+                    }
+                    Err(e2) if e2.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e2) => {
+                        return Err(anyhow!("finalize {}: {e2}", candidate.display()));
+                    }
+                }
+            }
         }
     }
-    path.to_path_buf()
+    Err(anyhow!(
+        "could not allocate unique download filename for {}",
+        desired.display()
+    ))
 }
 
 /// Final path component of the URL (query/fragment stripped by Url), decoded.

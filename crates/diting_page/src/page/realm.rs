@@ -272,35 +272,48 @@ impl Page {
         }
     }
 
-    /// Capture the live realm's `sessionStorage` into `self.session_storage`
-    /// before the realm is dropped (navigation teardown or target switch).
-    /// Runs natively without compiling JS; fast-paths when empty.
+    /// Capture the live realm's `sessionStorage` into the origin-partitioned
+    /// `self.session_storage` map before the realm is dropped (navigation
+    /// teardown or target switch). Runs natively without compiling JS.
     pub(super) fn snapshot_session_storage(&mut self) {
+        const MAX_SESSION_STORAGE_ORIGINS: usize = 64;
         let Some(js) = self.js.as_mut() else {
             return;
         };
         if let Some((origin, store)) = js.snapshot_session_storage() {
-            if !store.is_empty() {
-                self.session_storage = Some((origin, store));
+            if store.is_empty() {
+                self.session_storage.remove(&origin);
+            } else {
+                if !self.session_storage.contains_key(&origin)
+                    && self.session_storage.len() >= MAX_SESSION_STORAGE_ORIGINS
+                {
+                    if let Some(evict) = self.session_storage.keys().next().cloned() {
+                        self.session_storage.remove(&evict);
+                    }
+                }
+                self.session_storage.insert(origin, store);
             }
         }
     }
 
-    /// Re-seed `sessionStorage` into the freshly rebuilt realm if its origin
-    /// matches the snapshot's origin (same-origin navigation, or resume after
-    /// a target switch). A cross-origin navigation leaves the snapshot behind
-    /// and gets a fresh empty store, matching the per-tab-per-origin spec.
+    /// Re-seed `sessionStorage` into the freshly rebuilt realm from the
+    /// matching origin partition without discarding other origins' entries
+    /// (preserving cross-origin SSO roundtrip state in the same tab).
     fn restore_session_storage(&mut self) {
-        let Some((origin, entries)) = self.session_storage.take() else {
-            return;
-        };
-        if entries.is_empty() {
+        if self.session_storage.is_empty() {
             return;
         }
         let Some(js) = self.js.as_mut() else {
             return;
         };
-        js.restore_session_storage(&origin, &entries);
+        let Some(cur_origin) = js.location_origin() else {
+            return;
+        };
+        if let Some(entries) = self.session_storage.get(&cur_origin) {
+            if !entries.is_empty() {
+                js.restore_session_storage(&cur_origin, entries);
+            }
+        }
     }
 
     /// Stage initial Web Storage (`localStorage` + `sessionStorage`) to be

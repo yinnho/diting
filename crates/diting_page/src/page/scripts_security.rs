@@ -1015,6 +1015,7 @@ impl Page {
                                     Some(&extra),
                                     MAX_SRI_REDIRECTS,
                                     true,
+                                    false,
                                 ),
                             )
                             .await

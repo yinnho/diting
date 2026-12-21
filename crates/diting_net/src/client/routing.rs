@@ -79,7 +79,7 @@ impl HttpClient {
                     let route = match self.proxy_url.as_deref() {
                         Some(p) => ClientPoolRoute::Proxied(p.to_string()),
                         None => ClientPoolRoute::Direct {
-                            allow_private_network: self.allow_private_network,
+                            allow_private_network: self.effective_allow_private_network(),
                         },
                     };
                     return get_or_build_with_fallback(ClientPoolSpec::stream(
@@ -92,7 +92,7 @@ impl HttpClient {
                 let builder = attach_proxy_or_ssrf_guard(
                     tuned_builder(self.base_builder()),
                     self.proxy_url.as_deref(),
-                    self.allow_private_network,
+                    self.effective_allow_private_network(),
                 );
                 Arc::new(builder.build().expect("failed to build HTTP client"))
             })
@@ -112,7 +112,7 @@ impl HttpClient {
                     };
                     return get_or_build_with_fallback(ClientPoolSpec::stream(
                         ClientPoolRoute::Direct {
-                            allow_private_network: self.allow_private_network,
+                            allow_private_network: self.effective_allow_private_network(),
                         },
                         tls,
                         10,
@@ -123,7 +123,7 @@ impl HttpClient {
                     attach_proxy_or_ssrf_guard(
                         tuned_builder(self.base_builder()),
                         None,
-                        self.allow_private_network,
+                        self.effective_allow_private_network(),
                     )
                     .build()
                     .expect("failed to build direct HTTP client"),
@@ -188,7 +188,7 @@ impl HttpClient {
         if !diting_env::env_knobs::should_auto_proxy(url.as_str()) {
             return None;
         }
-        if !self.allow_private_network && !crate::env_allows_private_network() {
+        if !self.effective_allow_private_network() && !crate::env_allows_private_network() {
             match crate::client::ssrf::pre_vet_auto_proxy_host(url, false).await {
                 crate::client::ssrf::AutoProxyVet::Allowed => {}
                 crate::client::ssrf::AutoProxyVet::Blocked(_) => return None,

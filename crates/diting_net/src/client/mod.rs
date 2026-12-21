@@ -22,6 +22,7 @@ pub(crate) mod routing;
 mod scripted_meta;
 pub mod ssrf;
 mod stealth;
+mod stream;
 pub mod transport;
 
 pub use cache::HttpCache;
@@ -312,6 +313,10 @@ pub struct HttpClient {
     ignore_cert_errors: std::sync::atomic::AtomicBool,
     offline: std::sync::atomic::AtomicBool,
     insecure_client: tokio::sync::OnceCell<Arc<Client>>,
+    /// When true (set by CDP `setDownloadBehavior(behavior: "deny")`), document
+    /// responses carrying `Content-Disposition: attachment` drop the wire stream
+    /// at header stage instead of buffering the body in RAM.
+    pub(crate) deny_attachment_body: Arc<std::sync::atomic::AtomicBool>,
     /// When true (set by `clone_fresh_pool`), bypass process-global shared
     /// connection pools so a request running on an auxiliary `current_thread`
     /// Tokio runtime (sync XHR / `importScripts`) never shares an HTTP/2
@@ -374,6 +379,7 @@ impl HttpClient {
             ignore_cert_errors: std::sync::atomic::AtomicBool::new(false),
             offline: std::sync::atomic::AtomicBool::new(false),
             insecure_client: tokio::sync::OnceCell::new(),
+            deny_attachment_body: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fresh_pool: false,
         }
     }
@@ -475,8 +481,14 @@ impl HttpClient {
                 self.offline.load(std::sync::atomic::Ordering::Relaxed),
             ),
             insecure_client: tokio::sync::OnceCell::new(),
+            deny_attachment_body: self.deny_attachment_body.clone(),
             fresh_pool: true,
         }
+    }
+
+    pub fn set_deny_attachment_body(&self, deny: bool) {
+        self.deny_attachment_body
+            .store(deny, std::sync::atomic::Ordering::Release);
     }
 
     pub fn set_ignore_cert_errors(&self, ignore: bool) {
@@ -557,9 +569,10 @@ impl HttpClient {
         let Ok(u) = url::Url::parse(url) else {
             return Ok(self.get_direct_client().await.clone());
         };
+        let allow_priv = self.effective_allow_private_network();
         if self.proxy_url.is_some() {
             if let ssrf::AutoProxyVet::Blocked(msg) =
-                ssrf::pre_vet_auto_proxy_host(&u, self.allow_private_network).await
+                ssrf::pre_vet_auto_proxy_host(&u, allow_priv).await
             {
                 return Err(NetError::Network(msg));
             }
@@ -569,7 +582,7 @@ impl HttpClient {
         if !via_proxy {
             return Ok(client.clone());
         }
-        match ssrf::pre_vet_auto_proxy_host(&u, self.allow_private_network).await {
+        match ssrf::pre_vet_auto_proxy_host(&u, allow_priv).await {
             ssrf::AutoProxyVet::Allowed => Ok(client.clone()),
             ssrf::AutoProxyVet::Blocked(msg) => Err(NetError::Network(msg)),
             ssrf::AutoProxyVet::DeferredDns => Ok(self.get_direct_client().await.clone()),

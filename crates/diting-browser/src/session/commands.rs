@@ -209,6 +209,11 @@ pub enum PageOp {
     BypassCsp {
         enabled: bool,
     },
+    /// `Browser.setDownloadBehavior` / `Page.setDownloadBehavior`: toggle
+    /// header-stage attachment/download body discard when policy is `"deny"`.
+    DownloadDenied {
+        denied: bool,
+    },
     /// `Page.stopLoading`: cancel deferred parser-media `load` dispatch and
     /// transition `document.readyState` to `"complete"` without firing `load`.
     StopLoading,

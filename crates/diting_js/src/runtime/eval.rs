@@ -539,6 +539,14 @@ impl super::JsRuntime {
         })
     }
 
+    /// Read `location.origin` natively without compiling JS.
+    pub fn location_origin(&mut self) -> Option<String> {
+        self.runtime.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            read_location_origin(scope, g)
+        })
+    }
+
     /// Snapshot `location.origin` and all `sessionStorage` entries natively without
     /// compiling JS. Fast-paths to an empty map when `sessionStorage.length == 0`.
     pub fn snapshot_session_storage(

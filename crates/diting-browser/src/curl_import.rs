@@ -346,7 +346,11 @@ fn widen_cookie_scope(cookies: Vec<String>, url: &str) -> Vec<String> {
             let name = c.split('=').next().unwrap_or("").trim();
             // RFC 6265bis forbids Domain on `__Host-` cookies; RFC 6265 §5.3
             // forbids Domain on IP literals.
-            if is_ip_or_local || name.starts_with("__Host-") {
+            if is_ip_or_local
+                || name
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("__Host-"))
+            {
                 format!("{c}; Path=/")
             } else {
                 format!("{c}; Domain={domain}; Path=/")

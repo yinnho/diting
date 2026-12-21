@@ -374,6 +374,12 @@ pub(crate) struct DomTreeInner {
     /// would hand a new node a dead offset. Slot freeing drops the entry —
     /// the offset dies with its node, exactly like a real scroll container.
     scroll_offsets: HashMap<NodeId, [f32; 2]>,
+    /// Dense monotonic per-document CDP `backendNodeId` bidirectional table.
+    /// Decoupled from generational `NodeId` slot recycling so `backendNodeId`
+    /// grows +1 per inspected node and never overflows `i32` or holds V8 refs.
+    pub(crate) backend_next: i32,
+    pub(crate) node_to_backend: HashMap<NodeId, i32>,
+    pub(crate) backend_to_node: HashMap<i32, NodeId>,
     /// Bumped on every `set_node_scroll` write. Scroll must NOT invalidate
     /// the layout caches (it is read-time paint state, like the root
     /// offset), so consumers fingerprint their caches with this instead of
@@ -497,6 +503,9 @@ impl DomTree {
                 form_associated_elements: HashSet::new(),
                 custom_invalid_elements: HashSet::new(),
                 scroll_offsets: HashMap::new(),
+                backend_next: 1,
+                node_to_backend: HashMap::new(),
+                backend_to_node: HashMap::new(),
                 scroll_gen: 0,
                 epoch_gen: 0,
                 layout_epoch_gen: 0,
@@ -558,6 +567,63 @@ impl DomTree {
     /// Process-unique identifier of this `DomTree` instance.
     pub fn tree_id(&self) -> u64 {
         self.inner.borrow().tree_id
+    }
+
+    /// Assign or return a dense monotonic `i32` CDP `backendNodeId` for `id`,
+    /// advancing the counter to at least `min_next.max(1)`. Returns `None` if
+    /// `id` is dead/unknown.
+    pub fn ensure_backend_id(&self, id: NodeId, min_next: i32) -> Option<i32> {
+        let mut inner = self.inner.borrow_mut();
+        if inner.generations.get(id.index()).copied() != Some(id.generation())
+            || inner
+                .nodes
+                .get(id.index())
+                .and_then(Option::as_ref)
+                .is_none()
+        {
+            return None;
+        }
+        if min_next > inner.backend_next {
+            inner.backend_next = min_next;
+        }
+        if let Some(&bid) = inner.node_to_backend.get(&id) {
+            return Some(bid);
+        }
+        let bid = inner.backend_next.max(1);
+        inner.backend_next = bid.saturating_add(1);
+        inner.node_to_backend.insert(id, bid);
+        inner.backend_to_node.insert(bid, id);
+        Some(bid)
+    }
+
+    /// Look up the live `NodeId` associated with CDP `backendNodeId`.
+    pub fn node_by_backend_id(&self, backend_id: i32) -> Option<NodeId> {
+        if backend_id <= 0 {
+            return None;
+        }
+        let inner = self.inner.borrow();
+        let &id = inner.backend_to_node.get(&backend_id)?;
+        if inner.generations.get(id.index()).copied() != Some(id.generation())
+            || inner
+                .nodes
+                .get(id.index())
+                .and_then(Option::as_ref)
+                .is_none()
+        {
+            return None;
+        }
+        Some(id)
+    }
+
+    /// Clear backend ID mappings (e.g. after `document.open()` replaces the
+    /// document in-place) while keeping `backend_next` monotonically advancing.
+    pub fn reset_backend_ids(&self, min_next: i32) {
+        let mut inner = self.inner.borrow_mut();
+        inner.node_to_backend.clear();
+        inner.backend_to_node.clear();
+        if min_next > inner.backend_next {
+            inner.backend_next = min_next;
+        }
     }
 
     /// Connected-document stylesheet epoch: bumps whenever a `<style>` or
@@ -1004,5 +1070,30 @@ mod tests {
         let after = tree.rule_match_sets_incremental(&["div.card", "span"], 1);
         assert_eq!(before.hits, after.hits);
         assert!(tree.inner.borrow().match_cache.is_some());
+    }
+
+    #[test]
+    fn backend_node_ids_stay_dense_across_hundreds_of_slot_recycles() {
+        let tree = crate::parse_html("<html><body></body></html>");
+        let body = tree.query_selector("body").unwrap().unwrap();
+        let mut last_bid = 0i32;
+        for _ in 0..200 {
+            let n = tree.new_node(crate::NodeData::Comment {
+                contents: "div".into(),
+            });
+            tree.append_child(body, n);
+            let bid = tree.ensure_backend_id(n, 1).unwrap();
+            assert!(bid > last_bid);
+            assert_eq!(tree.node_by_backend_id(bid), Some(n));
+            last_bid = bid;
+            tree.remove(n);
+            assert_eq!(tree.node_by_backend_id(bid), None);
+        }
+        assert_eq!(last_bid, 200);
+        tree.reset_backend_ids(last_bid + 1);
+        let fresh = tree.new_node(crate::NodeData::Comment {
+            contents: "span".into(),
+        });
+        assert_eq!(tree.ensure_backend_id(fresh, 1), Some(201));
     }
 }

@@ -56,17 +56,38 @@ pub fn get_header_ci<'a>(headers: &'a HashMap<String, String>, target: &str) -> 
         .map(|(_, v)| v.as_str())
 }
 
-/// Deterministic 64-bit FNV-1a fingerprint of a raw `Cookie` header value
+/// Deterministic 64-bit FNV-1a fingerprint of a raw `Cookie` header byte slice
 /// (`None` when absent/blank), isolating credentialed vs uncredentialed and
-/// rotated-cookie cache entries without retaining plaintext credentials.
-pub fn cookie_fingerprint_str(raw: Option<&str>) -> Option<u64> {
-    let raw = raw.map(str::trim).filter(|s| !s.is_empty())?;
+/// rotated-cookie cache entries — including non-ASCII UTF-8 cookie values —
+/// without retaining plaintext credentials.
+pub fn cookie_fingerprint_bytes(raw: Option<&[u8]>) -> Option<u64> {
+    let raw = raw?;
+    let start = raw
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(raw.len());
+    let end = raw
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map(|i| i + 1)
+        .unwrap_or(start);
+    let trimmed = &raw[start..end];
+    if trimmed.is_empty() {
+        return None;
+    }
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in raw.as_bytes() {
+    for b in trimmed {
         hash ^= u64::from(*b);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     Some(hash)
+}
+
+/// Deterministic 64-bit FNV-1a fingerprint of a raw `Cookie` header value
+/// (`None` when absent/blank), isolating credentialed vs uncredentialed and
+/// rotated-cookie cache entries without retaining plaintext credentials.
+pub fn cookie_fingerprint_str(raw: Option<&str>) -> Option<u64> {
+    cookie_fingerprint_bytes(raw.map(str::as_bytes))
 }
 
 /// 64-bit fingerprint of the outbound `Cookie` header in `req_headers`.

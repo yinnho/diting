@@ -132,7 +132,25 @@ webidl_cb!(fn cb_media_error_msg_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_media_err_prop_get(scope, args, mut rv) {
-    if let Some(v) = get_prop(scope, args.this(), "_mediaError") {
+    let this = args.this();
+    let is_media = crate::dom_wrapper::dom_node_nid(scope, this)
+        .and_then(|nid| {
+            crate::dom_direct::with_dom_tree_ref(scope, |h| {
+                h.0.with_node(diting_dom::NodeId::new(nid as u32), |n| {
+                    n.as_element().is_some_and(|q| {
+                        str::eq_ignore_ascii_case(&q.local, "audio")
+                            || str::eq_ignore_ascii_case(&q.local, "video")
+                    })
+                })
+                .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false);
+    if !is_media {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    }
+    if let Some(v) = get_prop(scope, this, "_mediaError") {
         if !v.is_undefined() {
             rv.set(v);
             return;
@@ -174,7 +192,7 @@ fn parse_vtt_cues<'s>(scope: &mut v8::PinScope<'s, '_>, text: &str) -> Local<'s,
     arr
 }
 
-fn next_media_gen(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> f64 {
+pub(crate) fn next_media_gen(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> f64 {
     let gen = get_num(scope, el, "_mediaMetaToken").unwrap_or(0.0) + 1.0;
     let gv = v8::Number::new(scope, gen);
     def_own_hidden(scope, el, "_mediaMetaToken", gv.into());
@@ -214,7 +232,10 @@ fn finish_media_load(
             let cues = parse_vtt_cues(scope, vtt);
             let el_raw =
                 crate::webidl::core::dispatch::unwrap_platform_proxy(scope, el).unwrap_or(el);
-            if let Some(tt_obj) = get_prop(scope, el_raw, "_trackObj").and_then(as_obj) {
+            let tt_obj = get_prop(scope, el_raw, "_trackObj")
+                .and_then(as_obj)
+                .or_else(|| ensure_track_element_track(scope, global, el).and_then(as_obj));
+            if let Some(tt_obj) = tt_obj {
                 if let Some(st) = priv_get(scope, tt_obj, PRIV_TEXT_TRACK).and_then(as_arr) {
                     st.set_index(scope, 2, cues.into());
                 }
@@ -659,6 +680,7 @@ pub(crate) fn start_media_load(
         })
         .unwrap_or_default();
     if raw.is_empty() {
+        let _ = next_media_gen(scope, el);
         let z0 = v8::Integer::new(scope, 0);
         let nul: Local<v8::Value> = v8::null(scope).into();
         def_own_hidden(scope, el, "_mediaNetworkState", z0.into());
@@ -668,6 +690,7 @@ pub(crate) fn start_media_load(
     }
     if is_local_media_scheme(&raw) {
         if run_local_probe {
+            let _ = next_media_gen(scope, el);
             media_meta_load_for_el(scope, global, el, None);
         }
         return;
@@ -779,53 +802,60 @@ pub(crate) fn ensure_track_element_track<'s>(
 }
 
 webidl_cb!(fn cb_track_mode_get(scope, args, mut rv) {
-    if let Some(st) = priv_get(scope, args.this(), PRIV_TEXT_TRACK).and_then(as_arr) {
-        let m = idx_str_lossy(scope, st, 1).unwrap_or_else(|| "disabled".to_string());
-        rv.set(v8_str(scope, &m).into());
+    let Some(st) = priv_get(scope, args.this(), PRIV_TEXT_TRACK).and_then(as_arr) else {
+        throw_type_error(scope, "Illegal invocation");
         return;
-    }
-    rv.set(v8_str(scope, "disabled").into());
+    };
+    let m = idx_str_lossy(scope, st, 1).unwrap_or_else(|| "disabled".to_string());
+    rv.set(v8_str(scope, &m).into());
 });
 
 webidl_cb!(fn cb_track_mode_set(scope, global, args) {
+    let Some(st) = priv_get(scope, args.this(), PRIV_TEXT_TRACK).and_then(as_arr) else {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    };
     let new_mode = args
         .get(0)
         .to_string(scope)
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    if let Some(st) = priv_get(scope, args.this(), PRIV_TEXT_TRACK).and_then(as_arr) {
-        let mode_v = v8_str(scope, &new_mode);
-        st.set_index(scope, 1, mode_v.into());
-        if new_mode == "hidden" || new_mode == "showing" {
-            if let Some(el) = idx_obj(scope, st, 0) {
-                maybe_start_track_load(scope, global, el);
-            }
+    if !matches!(new_mode.as_str(), "disabled" | "hidden" | "showing") {
+        return;
+    }
+    let mode_v = v8_str(scope, &new_mode);
+    st.set_index(scope, 1, mode_v.into());
+    if new_mode == "hidden" || new_mode == "showing" {
+        if let Some(el) = idx_obj(scope, st, 0) {
+            maybe_start_track_load(scope, global, el);
         }
     }
 });
 
 webidl_cb!(fn cb_track_cues_get(scope, args, mut rv) {
-    if let Some(st) = priv_get(scope, args.this(), PRIV_TEXT_TRACK).and_then(as_arr) {
-        let mode = idx_str_lossy(scope, st, 1).unwrap_or_else(|| "disabled".to_string());
-        if mode == "disabled" {
-            rv.set_null();
-            return;
-        }
-        rv_opt(&mut rv, st.get_index(scope, 2));
+    let Some(st) = priv_get(scope, args.this(), PRIV_TEXT_TRACK).and_then(as_arr) else {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    };
+    let mode = idx_str_lossy(scope, st, 1).unwrap_or_else(|| "disabled".to_string());
+    if mode == "disabled" {
+        rv.set_null();
         return;
     }
-    rv.set_null();
+    rv_opt(&mut rv, st.get_index(scope, 2));
 });
 
 webidl_cb!(fn cb_track_kind_get(scope, args, mut rv) {
-    if let Some(st) = priv_get(scope, args.this(), PRIV_TEXT_TRACK).and_then(as_arr) {
-        if let Some(el) = idx_obj(scope, st, 0) {
-            let kind = el_get_attr(scope, el, "kind")
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "subtitles".to_string());
-            rv.set(v8_str(scope, &kind).into());
-            return;
-        }
+    let Some(st) = priv_get(scope, args.this(), PRIV_TEXT_TRACK).and_then(as_arr) else {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    };
+    if let Some(el) = idx_obj(scope, st, 0) {
+        let kind = el_get_attr(scope, el, "kind")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "subtitles".to_string());
+        rv.set(v8_str(scope, &kind).into());
+        return;
     }
     rv.set(v8_str(scope, "subtitles").into());
 });

@@ -1084,8 +1084,8 @@ pub(crate) async fn op_ws_open_body(
         builder = builder.header("Accept-Language", accept_language);
     }
     if let Some(cookie_val) = diting_net::cookies::cookie_header_value(&cookie_header) {
-        if let Ok(s) = cookie_val.to_str() {
-            builder = builder.header("Cookie", s);
+        if let Ok(hv) = http::HeaderValue::from_bytes(cookie_val.as_bytes()) {
+            builder = builder.header("Cookie", hv);
         }
     }
     if !protocols.is_empty() {

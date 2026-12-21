@@ -17,12 +17,11 @@
     );
     var reg = {
         doc: doc,
-        // Real DomTree nodes are addressed directly as `docBase + nid * 2`
-        // (even offsets) via `_nodeId`/`_wrap` with zero JS strong-ref mirror.
-        // Only synthetic UA shadow / pseudo / cross-realm nodes occupy
-        // `synthIds` / `synthNodes` at odd offsets (`docBase + 1, +3, ...`).
-        docBase: prevBackend,
-        synthNext: prevBackend + 1,
+        // Real DomTree nodes receive dense monotonic i32 backend IDs directly
+        // from Rust `DomTree::ensure_backend_id` (zero JS strong-ref mirror and
+        // decoupled from generational NodeId slot recycling). Only synthetic UA
+        // shadow / pseudo / cross-realm nodes live in `synthIds` / `synthNodes`,
+        // allocating from the same monotonic `backendNext` counter (+1 each).
         synthIds: new WeakMap(),
         synthNodes: Object.create(null),
         backendNext: prevBackend,
@@ -38,18 +37,14 @@
     dom = {
         reg: reg,
         nextSynthId: function() {
-            var id = reg.synthNext;
-            reg.synthNext += 2;
-            if (id + 1 > reg.backendNext) reg.backendNext = id + 1;
-            return id;
+            return reg.backendNext++;
         },
         byId: function(id) {
-            if (typeof id !== 'number' || id < reg.docBase) return null;
+            if (typeof id !== 'number' || id <= 0) return null;
             if (reg.synthNodes[id]) return reg.synthNodes[id];
-            var off = id - reg.docBase;
-            var wrap = globalThis.__diting_cdp && globalThis.__diting_cdp.wrapNodeById;
-            if (off >= 0 && (off % 2) === 0 && typeof wrap === 'function') {
-                return wrap(off / 2) || null;
+            var wrapByBid = globalThis.__diting_cdp && globalThis.__diting_cdp.wrapNodeByBackendId;
+            if (typeof wrapByBid === 'function') {
+                return wrapByBid(id) || null;
             }
             return null;
         },
@@ -703,13 +698,14 @@
             return events;
         },
         id: function(node) {
-            var wrap = globalThis.__diting_cdp && globalThis.__diting_cdp.wrapNodeById;
-            if (node && !node.__ditingSynth && typeof globalThis._nodeId === 'function' && typeof wrap === 'function') {
-                var nid = globalThis._nodeId(node);
-                if (typeof nid === 'number' && nid >= 0 && wrap(nid) === node) {
-                    var direct = reg.docBase + nid * 2;
-                    if (direct + 2 > reg.backendNext) reg.backendNext = direct + 2;
-                    return direct;
+            var cdp = globalThis.__diting_cdp;
+            var bidFn = cdp && cdp.backendIdForNode;
+            var wrapByBid = cdp && cdp.wrapNodeByBackendId;
+            if (node && !node.__ditingSynth && typeof bidFn === 'function' && typeof wrapByBid === 'function') {
+                var bid = bidFn(node, reg.backendNext);
+                if (typeof bid === 'number' && bid > 0 && wrapByBid(bid) === node) {
+                    if (bid + 1 > reg.backendNext) reg.backendNext = bid + 1;
+                    return bid;
                 }
             }
             var id = reg.synthIds.get(node);

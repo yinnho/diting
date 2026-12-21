@@ -592,6 +592,7 @@ webidl_cb!(fn cb_doc_exit_pip(scope, mut rv) {
 webidl_cb!(fn cb_media_src_set(scope, global, args) {
     let this = args.this();
     let v = args.get(0);
+    let _ = super::media_load::next_media_gen(scope, this);
     let orig_slot = args.data().int32_value(scope).unwrap_or(-1);
     if let Some(orig_set) = read_patch_slot(scope, global, orig_slot).and_then(as_fn) {
         let _ = orig_set.call(scope, this.into(), &[v]);

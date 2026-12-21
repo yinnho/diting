@@ -662,7 +662,11 @@ impl JsRuntime {
                             &[fid_v.into()],
                         )
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        .and_then(|ifr| diting_webidl::get_iframe_doc(tc, ifr));
+                        .and_then(|ifr| {
+                            diting_webidl::get_iframe_doc(tc, ifr)
+                                .or_else(|| get_obj(tc, ifr, "contentDocument"))
+                                .or_else(|| diting_webidl::get_iframe_doc(tc, ifr))
+                        });
                         if tc.has_caught() {
                             tc.reset();
                             return Err("Frame with the given id was not found.".to_string());
@@ -716,7 +720,26 @@ impl JsRuntime {
                             else {
                                 return Err("Object id doesn't reference a Node".to_string());
                             };
-                            if node_type(tc, obj) == 0 {
+                            let is_node_instance =
+                                diting_webidl::dom_wrapper::dom_node_nid(tc, obj).is_some()
+                                    || get_obj(tc, global, "Node")
+                                        .and_then(|c| get_obj(tc, c, "prototype"))
+                                        .is_some_and(|np| {
+                                            let mut cur = obj.get_prototype(tc);
+                                            for _ in 0..32 {
+                                                let Some(p) = cur else {
+                                                    break;
+                                                };
+                                                if p.strict_equals(np.into()) {
+                                                    return true;
+                                                }
+                                                cur = Local::<v8::Object>::try_from(p)
+                                                    .ok()
+                                                    .and_then(|o| o.get_prototype(tc));
+                                            }
+                                            false
+                                        });
+                            if !is_node_instance || node_type(tc, obj) == 0 {
                                 return Err("Object id doesn't reference a Node".to_string());
                             }
                             obj
@@ -742,10 +765,15 @@ impl JsRuntime {
                 } else {
                     req.depth
                 };
+                let target_doc = if node_type(tc, root_node) == 9 {
+                    root_node
+                } else {
+                    get_obj(tc, root_node, "ownerDocument").unwrap_or(doc)
+                };
                 let seen = v8::Set::new(tc);
                 let mut builder = AxBuilder {
                     global,
-                    doc,
+                    doc: target_doc,
                     cdp_dom,
                     next_fallback_id: req.dom_next.max(1),
                     frame_id: req.frame_id.clone(),

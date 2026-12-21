@@ -141,36 +141,79 @@ fn sanitize_cdp_filename(raw: &str) -> String {
     }
 }
 
-/// Write download bytes to `path` without following a pre-existing symlink.
-fn write_download_nofollow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Write download bytes atomically (`O_CREAT | O_EXCL | O_NOFOLLOW`) without
+/// following symlinks, re-verifying the canonicalized parent directory after
+/// `create_dir_all` against symlink-swap TOCTOU. When `dedup` is true, appends
+/// ` (1)`, ` (2)`, ... on `AlreadyExists`.
+fn write_download_nofollow_unique(
+    path: &Path,
+    bytes: &[u8],
+    dedup: bool,
+) -> std::io::Result<PathBuf> {
     use std::io::Write as _;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "refusing symlink or non-regular download target",
-            ));
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "download path has no parent directory",
+        )
+    })?;
+    std::fs::create_dir_all(parent)?;
+    // Re-canonicalize AFTER `create_dir_all` to close symlink-swap TOCTOU.
+    let canon_parent = std::fs::canonicalize(parent)?;
+    validate_download_dir(&canon_parent.to_string_lossy())
+        .map_err(|msg| std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg))?;
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("download");
+    let stem = Path::new(fname)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("download");
+    let ext = Path::new(fname).extension().and_then(|s| s.to_str());
+    let max_tries: u32 = if dedup { 1_000 } else { 0 };
+    for n in 0..=max_tries {
+        let candidate = if n == 0 {
+            canon_parent.join(fname)
+        } else {
+            let next_name = match ext {
+                Some(e) => format!("{stem} ({n}).{e}"),
+                None => format!("{stem} ({n})"),
+            };
+            canon_parent.join(next_name)
+        };
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        match opts.open(&candidate) {
+            Ok(mut file) => {
+                if !file.metadata()?.is_file() {
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "refusing non-regular download target",
+                    ));
+                }
+                file.write_all(bytes)?;
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dedup => continue,
+            Err(e) => return Err(e),
         }
     }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = opts.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "refusing non-regular download target",
-        ));
-    }
-    file.write_all(bytes)?;
-    Ok(())
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "download target already exists",
+    ))
+}
+
+#[cfg(test)]
+fn write_download_nofollow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_download_nofollow_unique(path, bytes, false).map(|_| ())
 }
 
 /// Validate that `downloadPath` is inside `std::env::temp_dir()` (or optional
@@ -271,18 +314,27 @@ pub(super) async fn set_download_behavior(
     if matches!(behavior, "allow" | "allowAndName") && validated_path.is_none() {
         return Err(invalid("downloadPath not provided"));
     }
-    if let Some(slot) = hub.clients.get_mut(&client) {
-        let key = ctx.map(str::to_string);
-        slot.downloads.insert(
-            key,
-            DownloadConfig {
-                behavior: behavior.to_string(),
-                download_path: validated_path.map(|p| p.to_string_lossy().into_owned()),
-                events_enabled,
-                session_id: session.map(str::to_string),
-            },
-        );
-    }
+    let engines: Vec<String> = {
+        if let Some(slot) = hub.clients.get_mut(&client) {
+            let key = ctx.map(str::to_string);
+            slot.downloads.insert(
+                key,
+                DownloadConfig {
+                    behavior: behavior.to_string(),
+                    download_path: validated_path.map(|p| p.to_string_lossy().into_owned()),
+                    events_enabled,
+                    session_id: session.map(str::to_string),
+                },
+            );
+        }
+        hub.pages
+            .values()
+            .filter(|p| p.owner == client && ctx.is_none_or(|c| p.context == c))
+            .map(|p| p.engine_session.clone())
+            .collect()
+    };
+    drop(hub);
+    sync_download_denied(engines, behavior == "deny").await;
     Ok(Out::from_frames(vec![ok(id, session, json!({}))]))
 }
 
@@ -322,20 +374,74 @@ pub(super) async fn set_page_download_behavior(
         .map(|s| s.client)
         .ok_or(Failure::UnknownSession)?;
     let page_ctx = super::page_of(&guard, session)?.context.clone();
-    if let Some(slot) = guard.clients.get_mut(&client) {
-        let key = Some(page_ctx.clone());
-        let prev = slot.downloads.get(&key).cloned();
-        slot.downloads.insert(
-            key,
-            DownloadConfig {
-                behavior: behavior.to_string(),
-                download_path: validated_path.map(|p| p.to_string_lossy().into_owned()),
-                events_enabled: prev.as_ref().is_some_and(|p| p.events_enabled),
-                session_id: prev.and_then(|p| p.session_id),
-            },
-        );
-    }
+    let engines: Vec<String> = {
+        if let Some(slot) = guard.clients.get_mut(&client) {
+            let key = Some(page_ctx.clone());
+            let prev = slot.downloads.get(&key).cloned();
+            slot.downloads.insert(
+                key,
+                DownloadConfig {
+                    behavior: behavior.to_string(),
+                    download_path: validated_path.map(|p| p.to_string_lossy().into_owned()),
+                    events_enabled: prev.as_ref().is_some_and(|p| p.events_enabled),
+                    session_id: prev.and_then(|p| p.session_id),
+                },
+            );
+        }
+        guard
+            .pages
+            .values()
+            .filter(|p| {
+                p.context == page_ctx
+                    && (p.owner == client
+                        || guard
+                            .sessions
+                            .get(session)
+                            .is_some_and(|s| s.on(&p.target_id)))
+            })
+            .map(|p| p.engine_session.clone())
+            .collect()
+    };
+    drop(guard);
+    sync_download_denied(engines, behavior == "deny").await;
     Ok(Out::from_frames(vec![ok(id, Some(session), json!({}))]))
+}
+
+async fn sync_download_denied(engines: Vec<String>, denied: bool) {
+    for engine in engines {
+        let _ =
+            crate::session::send_command(&engine, |reply| crate::session::SessionCommand::Page {
+                op: crate::session::PageOp::DownloadDenied { denied },
+                reply,
+            })
+            .await;
+    }
+}
+
+/// Sync initial header-stage download deny flag onto a newly created target
+/// when its owner/context already configured `behavior == "deny"` or active
+/// download quota is full.
+pub(super) async fn maybe_sync_page_download_policy(hub: &SharedHub, target_id: &str) {
+    let target = {
+        let guard = hub.lock().await;
+        let Some(page) = guard.pages.get(target_id) else {
+            return;
+        };
+        let denied = guard
+            .clients
+            .get(&page.owner)
+            .and_then(|c| {
+                c.downloads
+                    .get(&Some(page.context.clone()))
+                    .or_else(|| c.downloads.get(&None))
+            })
+            .is_some_and(|cfg| cfg.behavior == "deny")
+            || guard.active_downloads.len() >= MAX_ACTIVE_DOWNLOADS;
+        denied.then(|| page.engine_session.clone())
+    };
+    if let Some(engine) = target {
+        sync_download_denied(vec![engine], true).await;
+    }
 }
 
 /// Handle a [`PageDownload`] captured by the session actor: announce
@@ -387,6 +493,7 @@ pub(super) fn on_download(
 
     let denied = cfg.as_ref().is_some_and(|c| c.behavior == "deny")
         || hub.active_downloads.len() >= MAX_ACTIVE_DOWNLOADS;
+    let dedup_filename = cfg.as_ref().is_some_and(|c| c.behavior == "allow");
     let dest_path = cfg.as_ref().and_then(|c| {
         if !matches!(c.behavior.as_str(), "allow" | "allowAndName") {
             return None;
@@ -506,20 +613,21 @@ pub(super) fn on_download(
             if canceled {
                 return;
             }
-            let write_ok = match &dest_path {
+            let (write_ok, final_written_path) = match &dest_path {
                 Some(path) => {
                     let path_c = path.clone();
-                    let ok = tokio::task::spawn_blocking(move || {
-                        write_download_nofollow(&path_c, &bytes).is_ok()
+                    let written = tokio::task::spawn_blocking(move || {
+                        write_download_nofollow_unique(&path_c, &bytes, dedup_filename).ok()
                     })
                     .await
-                    .unwrap_or(false);
-                    if ok {
+                    .ok()
+                    .flatten();
+                    if written.is_some() {
                         file_created.store(true, std::sync::atomic::Ordering::Release);
                     }
-                    ok
+                    (written.is_some(), written)
                 }
-                None => true,
+                None => (true, None),
             };
             let state = if write_ok { "completed" } else { "canceled" };
             let mut progress_params = json!({
@@ -529,7 +637,7 @@ pub(super) fn on_download(
                 "state": state,
             });
             if state == "completed" {
-                if let Some(path) = &dest_path {
+                if let Some(path) = final_written_path.as_ref().or(dest_path.as_ref()) {
                     progress_params["filePath"] = json!(path.to_string_lossy());
                 }
             }
@@ -564,7 +672,7 @@ pub(super) fn on_download(
             if canceled_late {
                 // Canceled concurrently right as the timer elapsed — remove
                 // outside `hub` lock on a blocking thread.
-                if let Some(path) = dest_path {
+                if let Some(path) = final_written_path.or(dest_path) {
                     let _ = tokio::task::spawn_blocking(move || {
                         let _ = std::fs::remove_file(path);
                     })

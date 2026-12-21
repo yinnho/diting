@@ -170,12 +170,20 @@ pub(crate) fn validate_cookie_fields(
             "SameSite=None cookies require Secure",
         ));
     }
-    if name.starts_with("__Secure-") && !secure {
+    if name
+        .get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case("__Secure-"))
+        && !secure
+    {
         return Err(CookieValidationError::InvalidArgument(
             "__Secure- cookies require Secure",
         ));
     }
-    if name.starts_with("__Host-") && (!secure || !host_only || path != "/") {
+    if name
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("__Host-"))
+        && (!secure || !host_only || path != "/")
+    {
         return Err(CookieValidationError::InvalidArgument(
             "__Host- cookies require Secure, Path=/, and no Domain attribute",
         ));
@@ -273,6 +281,32 @@ mod tests {
                 "example.com",
                 "/sub",
                 true,
+                true,
+                "",
+                None,
+            ),
+            Err(CookieValidationError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            validate_cookie_fields(
+                "__host-id",
+                "1",
+                "example.com",
+                "/sub",
+                true,
+                true,
+                "",
+                None,
+            ),
+            Err(CookieValidationError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            validate_cookie_fields(
+                "__SECURE-id",
+                "1",
+                "example.com",
+                "/",
+                false,
                 true,
                 "",
                 None,

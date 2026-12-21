@@ -729,11 +729,11 @@ async fn open_popup_target(
                 .get(&opener_target_id)
                 .map(|p| (p.owner, p.context.clone()));
             info.and_then(|(owner, ctx)| {
-                let live_for_owner = guard.pages.values().filter(|p| p.owner == owner).count();
-                if live_for_owner >= MAX_PAGES_PER_OWNER {
-                    return None;
-                }
-                let slot_guard = guard.reserve_page_slot(super::target::MAX_CDP_PAGES)?;
+                let slot_guard = guard.reserve_owner_page_slot(
+                    owner,
+                    MAX_PAGES_PER_OWNER,
+                    super::target::MAX_CDP_PAGES,
+                )?;
                 let b = guard.next_page_ctx_base + 1;
                 guard.next_page_ctx_base += 1000;
                 let (jar, cache, proxy) = guard
@@ -762,6 +762,7 @@ async fn open_popup_target(
             context_proxy,
         )
     };
+    let mut engine_guard = super::hub::EngineSessionDropGuard::new(engine.clone());
     if send_command(&engine, |reply| SessionCommand::InitialNavigation { reply })
         .await
         .is_err()
@@ -825,14 +826,18 @@ async fn open_popup_target(
     let win_sync: Option<(i64, i64)>;
     {
         let mut guard = hub.lock().await;
-        if (page.context != super::CONTEXT_ID
-            && !guard.contexts.contains_non_default(&page.context))
+        if (owner != 0 && !guard.clients.contains_key(&owner))
+            || (page.context != super::CONTEXT_ID
+                && !guard.contexts.contains_non_default(&page.context))
             || !guard.pages.contains_key(&opener_target_id)
         {
             drop(guard);
-            crate::session::close_session_and_wait(&engine).await;
+            if let Some(dead) = engine_guard.disarm() {
+                crate::session::close_session_and_wait(&dead).await;
+            }
             return;
         }
+        let _ = engine_guard.disarm();
         let auto_clients: Vec<(u64, bool, bool)> = guard
             .clients
             .iter()

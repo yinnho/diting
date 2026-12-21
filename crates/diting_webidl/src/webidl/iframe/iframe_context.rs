@@ -425,6 +425,15 @@ pub(crate) fn ensure_child_context_for_win<'s>(
                 win,
             );
         }
+        // Snapshot pristine event constructors + `dispatchEvent` + value setters
+        // for the child iframe realm so native keyboard/mouse/input synthesis
+        // constructs events in the iframe's own realm and ignores author poisoning.
+        crate::webidl::core::v8_util::snapshot_input_natives(cscope, child_proxy);
+        if let Some(nat) =
+            crate::webidl::core::v8_util::priv_get(cscope, child_proxy, b"diting#g:inputNatives")
+        {
+            crate::webidl::core::v8_util::priv_set(cscope, win, b"diting#g:inputNatives", nat);
+        }
     }
 
     {

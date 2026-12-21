@@ -1180,6 +1180,29 @@ pub(super) async fn input_run(
     Ok((json!({}), side))
 }
 
+/// Dispatch a [`NativeInputOp`] and flush every side effect (console, `DOM.*`,
+/// popup/worker events, `document.write` DOM registry reset, file chooser).
+/// Shared across `Input.dispatch*` and `Input.synthesize*` handlers.
+pub(super) async fn dispatch_input_and_flush(
+    hub: &super::SharedHub,
+    session: &str,
+    engine: &str,
+    op: NativeInputOp,
+    out: &mut super::Out,
+) -> Result<(), Failure> {
+    let (_value, side) = input_run(engine, op).await?;
+    if let Some(side) = side {
+        if side.get("writeNav").and_then(Value::as_bool) == Some(true) {
+            super::dom::reset_dom_registry_on_write_nav(engine).await;
+        }
+        let mut guard = hub.lock().await;
+        let local = super::local_of(&guard, session);
+        super::side_frames(&mut guard, local, session, &side, out);
+    }
+    super::emulation_extra::drain_file_chooser_events(hub, session, out).await;
+    Ok(())
+}
+
 /// Validate and parse `Input.*` params into a native [`NativeInputOp`] —
 /// `None` when the command is a valid no-op (e.g. empty `Input.insertText`).
 pub(super) fn input_op(method: &str, params: &Value) -> Result<Option<NativeInputOp>, Failure> {

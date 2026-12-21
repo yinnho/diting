@@ -51,6 +51,7 @@ mod fetch;
 mod frames;
 mod history_meta;
 mod hub;
+mod hub_cleanup;
 mod input_extra;
 mod inspector_extra;
 mod inspector_v8;
@@ -1151,13 +1152,8 @@ async fn forward(
             return Ok(json!({}));
         }
         if let Some(op) = op {
-            let (value, side) = runtime::input_run(&engine, op).await?;
-            if let Some(side) = side {
-                let mut hub = hub.lock().await;
-                side_frames(&mut hub, local, session, &side, out);
-            }
-            emulation_extra::drain_file_chooser_events(&hub, session, out).await;
-            return Ok(value);
+            runtime::dispatch_input_and_flush(&hub, session, &engine, op, out).await?;
+            return Ok(json!({}));
         }
         return Ok(json!({}));
     }

@@ -462,6 +462,7 @@ pub(crate) fn session_err(e: session::SessionError) -> AppError {
         if msg.starts_with("rate limit:") {
             return AppError::TooManyRequests(msg.clone());
         }
+        return AppError::from(anyhow::anyhow!("{msg}"));
     }
     match e {
         session::SessionError::NotFound(msg) | session::SessionError::Expired(msg) => {

@@ -385,6 +385,70 @@ super::webidl_cb!(pub(crate) fn cb_cdp_priv_gate(scope, args, mut rv) {
     }
 });
 
+super::webidl_cb!(pub(crate) fn cb_cdp_backend_id_for_node(scope, args, mut rv) {
+    if !diting_runtime::vm::is_cdp_bridge_privileged() {
+        if let Some(msg) = v8::String::new(scope, "Illegal invocation") {
+            let err = v8::Exception::type_error(scope, msg);
+            scope.throw_exception(err);
+        }
+        return;
+    }
+    let Some(obj) = as_obj(args.get(0)) else {
+        rv.set_int32(0);
+        return;
+    };
+    let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, obj).filter(|&n| n >= 0) else {
+        rv.set_int32(0);
+        return;
+    };
+    let min_next = args.get(1).int32_value(scope).unwrap_or(1).max(1);
+    let bid = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+        h.0.ensure_backend_id(diting_dom::NodeId::new(nid as u32), min_next)
+    })
+    .flatten()
+    .unwrap_or(0);
+    rv.set_int32(bid);
+});
+
+super::webidl_cb!(pub(crate) fn cb_cdp_wrap_node_by_backend_id(scope, args, mut rv) {
+    if !diting_runtime::vm::is_cdp_bridge_privileged() {
+        if let Some(msg) = v8::String::new(scope, "Illegal invocation") {
+            let err = v8::Exception::type_error(scope, msg);
+            scope.throw_exception(err);
+        }
+        return;
+    }
+    let Some(bid) = args.get(0).int32_value(scope).filter(|&n| n > 0) else {
+        rv.set_null();
+        return;
+    };
+    let Some(nid) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+        h.0.node_by_backend_id(bid).map(|id| id.raw() as i32)
+    })
+    .flatten() else {
+        rv.set_null();
+        return;
+    };
+    let global = scope.get_current_context().global(scope);
+    let val = crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(scope, global, nid);
+    rv.set(val);
+});
+
+super::webidl_cb!(pub(crate) fn cb_cdp_reset_backend_ids(scope, args, mut rv) {
+    if !diting_runtime::vm::is_cdp_bridge_privileged() {
+        if let Some(msg) = v8::String::new(scope, "Illegal invocation") {
+            let err = v8::Exception::type_error(scope, msg);
+            scope.throw_exception(err);
+        }
+        return;
+    }
+    let min_next = args.get(0).int32_value(scope).unwrap_or(1).max(1);
+    let _ = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+        h.0.reset_backend_ids(min_next);
+    });
+    rv.set_undefined();
+});
+
 super::webidl_cb!(pub(crate) fn cb_cdp_wrap_node_by_id(scope, args, mut rv) {
     if !diting_runtime::vm::is_cdp_bridge_privileged() {
         if let Some(msg) = v8::String::new(scope, "Illegal invocation") {
@@ -661,6 +725,9 @@ pub(crate) fn finalize_cdp_ns(scope: &mut v8::PinScope<'_, '_>, global: Local<'_
         ),
         ("iframeHandles", 1, cb_cdp_iframe_handles),
         ("wrapNodeById", 1, cb_cdp_wrap_node_by_id),
+        ("backendIdForNode", 2, cb_cdp_backend_id_for_node),
+        ("wrapNodeByBackendId", 1, cb_cdp_wrap_node_by_backend_id),
+        ("resetBackendIds", 1, cb_cdp_reset_backend_ids),
         ("objectsTable", 0, cb_cdp_objects_table),
     ] {
         if let Some(f) = make_native_fn(scope, cb, name, len, None) {
@@ -688,7 +755,10 @@ pub(crate) fn finalize_cdp_ns(scope: &mut v8::PinScope<'_, '_>, global: Local<'_
 /// and native `<input>`/`<textarea>` `value` setters into a hidden `v8::Private`
 /// table before any author script runs so native input synthesis is immune to
 /// author constructor poisoning (Wave L3, replaces `TEXT_INPUT_NATIVES_JS`).
-fn snapshot_input_natives(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+pub(crate) fn snapshot_input_natives(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) {
     v8::tc_scope!(let tc, scope);
     let nat = v8::Object::new(tc);
     for name in [

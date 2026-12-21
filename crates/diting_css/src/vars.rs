@@ -16,7 +16,8 @@ const MAX_SUBSTITUTED_LEN: usize = 64 * 1024;
 const MAX_CUSTOM_CHAIN_DEPTH: usize = 128;
 const MAX_CUSTOM_RESOLVE_STEPS: usize = 65_536;
 
-/// Strip CSS `/* ... */` comments outside quoted strings and escapes.
+/// Strip CSS `/* ... */` comments outside quoted strings and escapes,
+/// preserving all UTF-8 byte sequences verbatim (both inside and outside quotes).
 pub(crate) fn strip_css_comments(s: &str) -> Cow<'_, str> {
     if !s.contains("/*") {
         return Cow::Borrowed(s);
@@ -24,27 +25,34 @@ pub(crate) fn strip_css_comments(s: &str) -> Cow<'_, str> {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut i = 0usize;
+    let mut chunk_start = 0usize;
     let mut quote: Option<u8> = None;
     while i < bytes.len() {
         let b = bytes[i];
         if let Some(q) = quote {
-            out.push(b as char);
             if b == b'\\' && i + 1 < bytes.len() {
+                // Skip the backslash plus the entire next UTF-8 scalar value.
                 i += 1;
-                out.push(bytes[i] as char);
-            } else if b == q {
-                quote = None;
+                i += s[i..].chars().next().map_or(1, char::len_utf8);
+            } else {
+                if b == q {
+                    quote = None;
+                }
+                i += if b < 0x80 {
+                    1
+                } else {
+                    s[i..].chars().next().map_or(1, char::len_utf8)
+                };
             }
-            i += 1;
             continue;
         }
         if b == b'"' || b == b'\'' {
             quote = Some(b);
-            out.push(b as char);
             i += 1;
             continue;
         }
         if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            out.push_str(&s[chunk_start..i]);
             i += 2;
             while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
                 i += 1;
@@ -54,18 +62,16 @@ pub(crate) fn strip_css_comments(s: &str) -> Cow<'_, str> {
             } else {
                 i = bytes.len();
             }
+            chunk_start = i;
             continue;
         }
-        // Preserve multi-byte UTF-8 safely by advancing by char when non-ASCII.
-        if b < 0x80 {
-            out.push(b as char);
-            i += 1;
+        i += if b < 0x80 {
+            1
         } else {
-            let ch = s[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
+            s[i..].chars().next().map_or(1, char::len_utf8)
+        };
     }
+    out.push_str(&s[chunk_start..]);
     Cow::Owned(out)
 }
 
@@ -1183,5 +1189,17 @@ mod tests {
             Some("from-parent")
         );
         assert_eq!(child.custom.get("--r"), None);
+    }
+
+    #[test]
+    fn strip_css_comments_preserves_utf8_inside_quotes_and_escapes() {
+        assert_eq!(
+            super::strip_css_comments(r#""中文/*保留*/" /*删掉*/ '日本語\字' /*再删*/ 汉字"#),
+            r#""中文/*保留*/"  '日本語\字'  汉字"#
+        );
+        assert_eq!(
+            super::strip_css_comments(r#"content: "🎉🚀" /* c */"#),
+            r#"content: "🎉🚀" "#
+        );
     }
 }

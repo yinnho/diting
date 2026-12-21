@@ -265,19 +265,23 @@ pub(super) async fn handle_page(
                 let page = page_of(&guard, session)?;
                 (page.engine_session.clone(), page.ignore_input_events)
             };
+            let mut out = Out::default();
             if !ignore {
                 // In CDP synthesizeScrollGesture, negative yDistance scrolls down (positive scrollY).
-                let _ = send_command(&engine, |reply| SessionCommand::DispatchInput {
-                    op: Box::new(diting::diting_js::NativeInputOp::SynthesizeScrollGesture {
+                super::runtime::dispatch_input_and_flush(
+                    &hub,
+                    session,
+                    &engine,
+                    diting::diting_js::NativeInputOp::SynthesizeScrollGesture {
                         scroll_x: -dx,
                         scroll_y: -dy,
-                    }),
-                    timeout_ms: None,
-                    reply,
-                })
-                .await;
+                    },
+                    &mut out,
+                )
+                .await?;
             }
-            Ok(ack(id, session))
+            out.frames.push(ok(id, on, json!({})));
+            Ok(out)
         }
         "Page.resetNavigationHistory" => {
             super::history_meta::reset_navigation_history(hub, session).await?;
@@ -296,15 +300,19 @@ pub(super) async fn handle_page(
                 let page = page_of(&guard, session)?;
                 (page.engine_session.clone(), page.ignore_input_events)
             };
+            let mut out = Out::default();
             if !ignore {
-                let _ = send_command(&engine, |reply| SessionCommand::DispatchInput {
-                    op: Box::new(diting::diting_js::NativeInputOp::SynthesizeTapGesture { x, y }),
-                    timeout_ms: None,
-                    reply,
-                })
-                .await;
+                super::runtime::dispatch_input_and_flush(
+                    &hub,
+                    session,
+                    &engine,
+                    diting::diting_js::NativeInputOp::SynthesizeTapGesture { x, y },
+                    &mut out,
+                )
+                .await?;
             }
-            Ok(ack(id, session))
+            out.frames.push(ok(id, on, json!({})));
+            Ok(out)
         }
         "Page.captureSnapshot" => {
             let fmt = optional_string(params, "format")?.unwrap_or("mhtml");

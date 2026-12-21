@@ -252,11 +252,31 @@ pub(crate) async fn read_hedged_direct_body<F, Fut>(
     has_auto_proxy: bool,
     resp: diting_wire::Response,
     make_backup_body: Option<F>,
-) -> Result<(Vec<u8>, Option<(StatusCode, HashMap<String, String>)>), BodyReadError>
+) -> Result<
+    (
+        Vec<u8>,
+        Option<(
+            StatusCode,
+            diting_wire::header::HeaderMap,
+            crate::WireResponseMeta,
+        )>,
+    ),
+    BodyReadError,
+>
 where
     F: FnOnce() -> Fut,
-    Fut:
-        Future<Output = Result<(StatusCode, HashMap<String, String>, Vec<u8>, u32), BodyReadError>>,
+    Fut: Future<
+        Output = Result<
+            (
+                StatusCode,
+                diting_wire::header::HeaderMap,
+                crate::WireResponseMeta,
+                Vec<u8>,
+                u32,
+            ),
+            BodyReadError,
+        >,
+    >,
 {
     let primary_status = resp.status();
     let expected_len = resp
@@ -317,13 +337,13 @@ where
                     diting_env::route_table::note_direct(h, false);
                 }
                 match make_backup().await {
-                    Ok((bs, bh, bb, b_ms))
+                    Ok((bs, bh, b_meta, bb, b_ms))
                         if backup_body_acceptable(primary_status, expected_len, bs, bb.len()) =>
                     {
                         if let Some(h) = url.host_str() {
                             diting_env::route_table::note_route_win(h, true, b_ms);
                         }
-                        Ok((bb, Some((bs, bh))))
+                        Ok((bb, Some((bs, bh, b_meta))))
                     }
                     _ => Err(e1),
                 }
@@ -348,20 +368,20 @@ where
                     diting_env::route_table::note_direct(h, false);
                 }
                 match backup_fut.await {
-                    Ok((bs, bh, bb, b_ms))
+                    Ok((bs, bh, b_meta, bb, b_ms))
                         if backup_body_acceptable(primary_status, expected_len, bs, bb.len()) =>
                     {
                         if let Some(h) = url.host_str() {
                             diting_env::route_table::note_route_win(h, true, b_ms);
                         }
-                        Ok((bb, Some((bs, bh))))
+                        Ok((bb, Some((bs, bh, b_meta))))
                     }
                     _ => Err(e1),
                 }
             }
         },
         res = &mut backup_fut => match res {
-            Ok((bs, bh, bb, b_ms))
+            Ok((bs, bh, b_meta, bb, b_ms))
                 if backup_body_acceptable(primary_status, expected_len, bs, bb.len()) =>
             {
                 tracing::info!(
@@ -373,7 +393,7 @@ where
                 if let Some(h) = url.host_str() {
                     diting_env::route_table::note_route_win(h, true, b_ms);
                 }
-                Ok((bb, Some((bs, bh))))
+                Ok((bb, Some((bs, bh, b_meta))))
             }
             _ => match primary_fut.await {
                 Ok(v) => {

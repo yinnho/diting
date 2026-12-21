@@ -84,6 +84,7 @@ FACE_PATHS = (
     PRODUCT / "doctor_cli.rs",
     PRODUCT / "cdp",
     PRODUCT / "webdriver.rs",
+    PRODUCT / "webdriver",
     PRODUCT / "mcp.rs",
     PRODUCT / "main.rs",
 )

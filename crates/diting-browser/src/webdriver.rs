@@ -4,6 +4,7 @@
 //! drive Diting directly without an external ChromeDriver binary.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,44 @@ struct WdSession {
 struct WdHubState {
     contexts: crate::context_registry::BrowserContextRegistry,
     sessions: HashMap<String, WdSession>,
+    in_flight_sessions: Arc<AtomicUsize>,
+    in_flight_windows: Arc<AtomicUsize>,
+}
+
+/// RAII quota reservation for concurrent WebDriver session / window creations.
+struct WdQuotaGuard {
+    sessions: Option<Arc<AtomicUsize>>,
+    windows: Arc<AtomicUsize>,
+}
+
+impl Drop for WdQuotaGuard {
+    fn drop(&mut self) {
+        if let Some(ref s) = self.sessions {
+            s.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.windows.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Cancellation-safe engine-session guard: if the HTTP handler future is
+/// dropped (client disconnect) before the engine tab is committed into
+/// `WdHubState`, spawn cleanup so no V8 thread leaks.
+struct WdEngineCancelGuard(Option<String>);
+
+impl WdEngineCancelGuard {
+    fn disarm(&mut self) -> Option<String> {
+        self.0.take()
+    }
+}
+
+impl Drop for WdEngineCancelGuard {
+    fn drop(&mut self) {
+        if let Some(eng) = self.0.take() {
+            tokio::spawn(async move {
+                close_session_and_wait(&eng).await;
+            });
+        }
+    }
 }
 
 type WdHub = Arc<Mutex<WdHubState>>;
@@ -62,7 +101,9 @@ async fn reap_stale_wd_sessions(hub: &WdHub) {
         let now = Instant::now();
         let mut to_close = Vec::new();
         let mut dead_sids = Vec::new();
-        let WdHubState { contexts, sessions } = &mut *guard;
+        let WdHubState {
+            contexts, sessions, ..
+        } = &mut *guard;
         for (sid, sess) in sessions.iter_mut() {
             let idle_expired = contexts
                 .get(sid)
@@ -244,10 +285,10 @@ async fn active_engine(hub: &WdHub, sid: &str) -> Result<String, Response> {
 }
 
 #[allow(clippy::result_large_err)] // axum::Response returned directly on handler error paths
-async fn active_engine_and_script_timeout(
+async fn active_engine_and_timeouts(
     hub: &WdHub,
     sid: &str,
-) -> Result<(String, u64), Response> {
+) -> Result<(String, (u64, u64, u64)), Response> {
     let mut guard = hub.lock().await;
     guard.contexts.touch(sid);
     let sess = guard.sessions.get(sid).ok_or_else(|| {
@@ -264,7 +305,16 @@ async fn active_engine_and_script_timeout(
             "active window closed",
         )
     })?;
-    Ok((engine, sess.timeouts.0.clamp(1, 300_000)))
+    Ok((engine, sess.timeouts))
+}
+
+#[allow(clippy::result_large_err)] // axum::Response returned directly on handler error paths
+async fn active_engine_and_script_timeout(
+    hub: &WdHub,
+    sid: &str,
+) -> Result<(String, u64), Response> {
+    let (engine, timeouts) = active_engine_and_timeouts(hub, sid).await?;
+    Ok((engine, timeouts.0.clamp(1, 300_000)))
 }
 
 #[allow(clippy::result_large_err)] // axum::Response returned directly on handler error paths
@@ -306,36 +356,48 @@ async fn eval_val(engine: &str, script: String) -> Result<Value, Response> {
 async fn new_session(State(hub): State<WdHub>, Json(_body): Json<Value>) -> Response {
     reap_stale_wd_sessions(&hub).await;
     let sid = uuid::Uuid::new_v4().simple().to_string();
-    let (cookie_jar, http_cache, storage_partition) = {
-        let mut guard = hub.lock().await;
-        if guard.sessions.len() >= MAX_WD_SESSIONS
-            || total_wd_windows(&guard) >= MAX_WD_TOTAL_WINDOWS
-        {
+    let _quota_guard = {
+        let guard = hub.lock().await;
+        let cur_sessions = guard
+            .sessions
+            .len()
+            .saturating_add(guard.in_flight_sessions.load(Ordering::Acquire));
+        let cur_windows = total_wd_windows(&guard)
+            .saturating_add(guard.in_flight_windows.load(Ordering::Acquire));
+        if cur_sessions >= MAX_WD_SESSIONS || cur_windows >= MAX_WD_TOTAL_WINDOWS {
             return wd_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "session not created",
                 "maximum WebDriver sessions reached",
             );
         }
-        let ctx = guard.contexts.create(
-            sid.clone(),
-            None,
-            None,
-            format!("wd:{sid}"),
-            vec![format!("wd:{sid}::")],
-        );
-        (
-            ctx.cookie_jar.clone(),
-            ctx.http_cache.clone(),
-            ctx.storage_partition.clone(),
-        )
+        guard.in_flight_sessions.fetch_add(1, Ordering::AcqRel);
+        guard.in_flight_windows.fetch_add(1, Ordering::AcqRel);
+        WdQuotaGuard {
+            sessions: Some(Arc::clone(&guard.in_flight_sessions)),
+            windows: Arc::clone(&guard.in_flight_windows),
+        }
     };
-    let engine = match create_engine_tab(cookie_jar, http_cache, storage_partition).await {
+    // Build the isolated context locally without registering it yet so an
+    // HTTP client disconnect during `create_engine_tab` leaves zero orphaned
+    // entry in `hub.contexts`.
+    let pending_ctx = crate::context_registry::BrowserContextRegistry::new_isolated(
+        sid.clone(),
+        None,
+        None,
+        format!("wd:{sid}"),
+        vec![format!("wd:{sid}::")],
+    );
+    let engine = match create_engine_tab(
+        pending_ctx.cookie_jar.clone(),
+        pending_ctx.http_cache.clone(),
+        pending_ctx.storage_partition.clone(),
+    )
+    .await
+    {
         Ok(e) => e,
         Err(msg) => {
-            if let Some(ctx) = hub.lock().await.contexts.remove_non_default(&sid) {
-                ctx.clear_storage();
-            }
+            pending_ctx.clear_storage();
             return wd_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "session not created",
@@ -343,26 +405,28 @@ async fn new_session(State(hub): State<WdHub>, Json(_body): Json<Value>) -> Resp
             );
         }
     };
+    let mut engine_guard = WdEngineCancelGuard(Some(engine));
     let handle = uuid::Uuid::new_v4().simple().to_string();
-    let mut windows = HashMap::new();
-    windows.insert(handle.clone(), engine.clone());
     {
         let mut guard = hub.lock().await;
         if guard.sessions.len() >= MAX_WD_SESSIONS
             || total_wd_windows(&guard) >= MAX_WD_TOTAL_WINDOWS
         {
-            let ctx = guard.contexts.remove_non_default(&sid);
             drop(guard);
-            close_session_and_wait(&engine).await;
-            if let Some(c) = ctx {
-                c.clear_storage();
+            if let Some(eng) = engine_guard.disarm() {
+                close_session_and_wait(&eng).await;
             }
+            pending_ctx.clear_storage();
             return wd_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "session not created",
                 "maximum WebDriver sessions reached",
             );
         }
+        let committed_engine = engine_guard.disarm().expect("engine present");
+        let mut windows = HashMap::new();
+        windows.insert(handle.clone(), committed_engine);
+        guard.contexts.insert(pending_ctx);
         guard.sessions.insert(
             sid.clone(),
             WdSession {
@@ -467,8 +531,8 @@ async fn set_url(
     Path(sid): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let engine = match active_engine(&hub, &sid).await {
-        Ok(e) => e,
+    let (engine, timeouts) = match active_engine_and_timeouts(&hub, &sid).await {
+        Ok(v) => v,
         Err(r) => return r,
     };
     let Some(url) = body.get("url").and_then(Value::as_str) else {
@@ -481,18 +545,23 @@ async fn set_url(
             "unsupported URL scheme for WebDriver navigation",
         );
     }
-    let res = send_command(&engine, |reply| SessionCommand::Navigate {
+    let page_load_ms = timeouts.1.clamp(1, 600_000);
+    let nav_fut = send_command(&engine, |reply| SessionCommand::Navigate {
         url: url.to_string(),
         wait_until: None,
         reply,
-    })
-    .await;
-    match res {
-        Ok(_) => wd_ok(Value::Null),
-        Err(e) => wd_err(
+    });
+    match tokio::time::timeout(Duration::from_millis(page_load_ms), nav_fut).await {
+        Ok(Ok(_)) => wd_ok(Value::Null),
+        Ok(Err(e)) => wd_err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "unknown error",
             &format!("{e:?}"),
+        ),
+        Err(_) => wd_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "timeout",
+            &format!("pageLoad timeout after {page_load_ms}ms"),
         ),
     }
 }
@@ -650,7 +719,7 @@ async fn new_window(
 ) -> Response {
     reap_stale_wd_sessions(&hub).await;
     let kind = body.get("type").and_then(Value::as_str).unwrap_or("tab");
-    let (cookie_jar, http_cache, storage_partition) = {
+    let (_quota_guard, cookie_jar, http_cache, storage_partition) = {
         let guard = hub.lock().await;
         let Some(s) = guard.sessions.get(&sid) else {
             return wd_err(
@@ -659,7 +728,9 @@ async fn new_window(
                 "session not found",
             );
         };
-        if s.windows.len() >= MAX_WD_WINDOWS || total_wd_windows(&guard) >= MAX_WD_TOTAL_WINDOWS {
+        let cur_windows = total_wd_windows(&guard)
+            .saturating_add(guard.in_flight_windows.load(Ordering::Acquire));
+        if s.windows.len() >= MAX_WD_WINDOWS || cur_windows >= MAX_WD_TOTAL_WINDOWS {
             return wd_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "unknown error",
@@ -673,7 +744,13 @@ async fn new_window(
                 "session not found",
             );
         };
+        guard.in_flight_windows.fetch_add(1, Ordering::AcqRel);
+        let qg = WdQuotaGuard {
+            sessions: None,
+            windows: Arc::clone(&guard.in_flight_windows),
+        };
         (
+            qg,
             ctx.cookie_jar.clone(),
             ctx.http_cache.clone(),
             ctx.storage_partition.clone(),
@@ -683,12 +760,15 @@ async fn new_window(
         Ok(e) => e,
         Err(msg) => return wd_err(StatusCode::INTERNAL_SERVER_ERROR, "unknown error", &msg),
     };
+    let mut engine_guard = WdEngineCancelGuard(Some(engine));
     let handle = uuid::Uuid::new_v4().simple().to_string();
     let mut guard = hub.lock().await;
     let global_full = total_wd_windows(&guard) >= MAX_WD_TOTAL_WINDOWS;
     let Some(s) = guard.sessions.get_mut(&sid) else {
         drop(guard);
-        close_session_and_wait(&engine).await;
+        if let Some(eng) = engine_guard.disarm() {
+            close_session_and_wait(&eng).await;
+        }
         return wd_err(
             StatusCode::NOT_FOUND,
             "invalid session id",
@@ -697,14 +777,17 @@ async fn new_window(
     };
     if s.windows.len() >= MAX_WD_WINDOWS || global_full {
         drop(guard);
-        close_session_and_wait(&engine).await;
+        if let Some(eng) = engine_guard.disarm() {
+            close_session_and_wait(&eng).await;
+        }
         return wd_err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "unknown error",
             "maximum WebDriver windows reached",
         );
     }
-    s.windows.insert(handle.clone(), engine);
+    let committed_engine = engine_guard.disarm().expect("engine present");
+    s.windows.insert(handle.clone(), committed_engine);
     s.order.push(handle.clone());
     guard.contexts.touch(&sid);
     wd_ok(json!({ "handle": handle, "type": kind }))
@@ -898,10 +981,11 @@ async fn find_impl(
     body: &Value,
     all: bool,
 ) -> Response {
-    let engine = match active_engine(hub, sid).await {
-        Ok(e) => e,
+    let (engine, timeouts) = match active_engine_and_timeouts(hub, sid).await {
+        Ok(v) => v,
         Err(r) => return r,
     };
+    let implicit_ms = timeouts.2.min(60_000);
     let using = body
         .get("using")
         .and_then(Value::as_str)
@@ -960,25 +1044,39 @@ async fn find_impl(
         }})()",
         all = if all { "true" } else { "false" }
     );
-    match eval_val_with_timeout(&engine, js, Some(WD_INTERACTION_TIMEOUT_MS)).await {
-        Ok(v) => {
-            if let Some(err) = v.get("__err").and_then(Value::as_str) {
-                return match err {
-                    "stale" => wd_err(
-                        StatusCode::NOT_FOUND,
-                        "stale element reference",
-                        "stale element",
-                    ),
-                    _ => wd_err(
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(implicit_ms);
+    loop {
+        match eval_val_with_timeout(&engine, js.clone(), Some(WD_INTERACTION_TIMEOUT_MS)).await {
+            Ok(v) => {
+                if let Some(err) = v.get("__err").and_then(Value::as_str) {
+                    if err == "stale" {
+                        return wd_err(
+                            StatusCode::NOT_FOUND,
+                            "stale element reference",
+                            "stale element",
+                        );
+                    }
+                    if tokio::time::Instant::now() < deadline {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                    return wd_err(
                         StatusCode::NOT_FOUND,
                         "no such element",
                         &format!("no element matches {value}"),
-                    ),
-                };
+                    );
+                }
+                if all
+                    && v.as_array().is_some_and(Vec::is_empty)
+                    && tokio::time::Instant::now() < deadline
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                return wd_ok(v);
             }
-            wd_ok(v)
+            Err(r) => return r,
         }
-        Err(r) => r,
     }
 }
 
@@ -1165,7 +1263,7 @@ async fn element_property(
     Path((sid, eid, name)): Path<(String, String, String)>,
 ) -> Response {
     let name_lit = serde_json::to_string(&name).unwrap_or_else(|_| "\"\"".into());
-    let script = format!("var v = el[{name_lit}]; return v === undefined ? null : v;");
+    let script = format!("return __wdWrap(el[{name_lit}]);");
     eval_on_el(&hub, &sid, &eid, &script).await
 }
 
@@ -1219,200 +1317,8 @@ async fn element_rect(
     .await
 }
 
-async fn get_cookies(State(hub): State<WdHub>, Path(sid): Path<String>) -> Response {
-    let engine = match active_engine(&hub, &sid).await {
-        Ok(e) => e,
-        Err(r) => return r,
-    };
-    let cur_href = eval_val(&engine, "location.href".into())
-        .await
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_string))
-        .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
-    let op = match cur_href {
-        Some(u) => crate::session::CdpCookieOp::Get {
-            urls: Some(vec![u]),
-            all: false,
-        },
-        None => crate::session::CdpCookieOp::Get {
-            urls: None,
-            all: true,
-        },
-    };
-    let res = send_command(&engine, |reply| SessionCommand::CdpCookies { op, reply }).await;
-    match res {
-        Ok(v) => wd_ok(v.get("cookies").cloned().unwrap_or_else(|| json!([]))),
-        Err(e) => wd_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "unknown error",
-            &format!("{e:?}"),
-        ),
-    }
-}
-
-async fn add_cookie(
-    State(hub): State<WdHub>,
-    Path(sid): Path<String>,
-    Json(body): Json<Value>,
-) -> Response {
-    let engine = match active_engine(&hub, &sid).await {
-        Ok(e) => e,
-        Err(r) => return r,
-    };
-    let Some(c) = body.get("cookie") else {
-        return wd_err(
-            StatusCode::BAD_REQUEST,
-            "invalid argument",
-            "missing cookie",
-        );
-    };
-    let Some(name) = c
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    else {
-        return wd_err(
-            StatusCode::BAD_REQUEST,
-            "invalid argument",
-            "cookie name must be a non-empty string",
-        );
-    };
-    let value = c.get("value").and_then(Value::as_str).unwrap_or("");
-    let path = c.get("path").and_then(Value::as_str).unwrap_or("/");
-    let cur_href = eval_val(&engine, "location.href".into())
-        .await
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_default();
-    let cur_http_url = url::Url::parse(&cur_href)
-        .ok()
-        .filter(|u| matches!(u.scheme(), "http" | "https"));
-    let explicit_domain = c
-        .get("domain")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let raw_domain = explicit_domain
-        .map(str::to_string)
-        .or_else(|| {
-            cur_http_url
-                .as_ref()
-                .and_then(|u| u.host_str().map(str::to_string))
-        })
-        .unwrap_or_default();
-    let secure = c.get("secure").and_then(Value::as_bool).unwrap_or(false);
-    let same_site = c
-        .get("sameSite")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let host_only = explicit_domain.is_none();
-    let active_host = cur_http_url.as_ref().and_then(|u| u.host_str());
-    let domain = match crate::server::validate_cookie_fields(
-        name,
-        value,
-        &raw_domain,
-        path,
-        secure,
-        host_only,
-        &same_site,
-        active_host,
-    ) {
-        Ok(d) => d,
-        Err(crate::server::CookieValidationError::InvalidArgument(msg)) => {
-            return wd_err(StatusCode::BAD_REQUEST, "invalid argument", msg);
-        }
-        Err(crate::server::CookieValidationError::InvalidDomain(msg)) => {
-            return wd_err(StatusCode::BAD_REQUEST, "invalid cookie domain", msg);
-        }
-    };
-    let expires = c.get("expiry").and_then(Value::as_i64);
-    let info = diting::diting_net::cookies::CookieInfo {
-        name: name.to_string(),
-        value: value.to_string(),
-        domain,
-        path: path.to_string(),
-        secure,
-        http_only: c.get("httpOnly").and_then(Value::as_bool).unwrap_or(false),
-        same_site,
-        expires,
-        expires_f64: expires.map(|e| e as f64),
-        host_only: Some(host_only),
-    };
-    let res = send_command(&engine, |reply| SessionCommand::CdpCookies {
-        op: crate::session::CdpCookieOp::SetOne(info),
-        reply,
-    })
-    .await;
-    match res {
-        Ok(_) => wd_ok(Value::Null),
-        Err(e) => wd_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "unable to set cookie",
-            &format!("{e:?}"),
-        ),
-    }
-}
-
-async fn delete_cookie(
-    State(hub): State<WdHub>,
-    Path((sid, name)): Path<(String, String)>,
-) -> Response {
-    let engine = match active_engine(&hub, &sid).await {
-        Ok(e) => e,
-        Err(r) => return r,
-    };
-    let cur_href = eval_val(&engine, "location.href".into())
-        .await
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_string))
-        .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
-    let Some(cur_href) = cur_href else {
-        return wd_err(
-            StatusCode::BAD_REQUEST,
-            "invalid cookie domain",
-            "cannot delete named cookie without an active HTTP(S) document",
-        );
-    };
-    let res = send_command(&engine, |reply| SessionCommand::CdpCookies {
-        op: crate::session::CdpCookieOp::Delete {
-            name,
-            url: Some(cur_href),
-            domain: None,
-            path: None,
-        },
-        reply,
-    })
-    .await;
-    match res {
-        Ok(_) => wd_ok(Value::Null),
-        Err(e) => wd_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "unknown error",
-            &format!("{e:?}"),
-        ),
-    }
-}
-
-async fn delete_all_cookies(State(hub): State<WdHub>, Path(sid): Path<String>) -> Response {
-    let engine = match active_engine(&hub, &sid).await {
-        Ok(e) => e,
-        Err(r) => return r,
-    };
-    let res = send_command(&engine, |reply| SessionCommand::CdpCookies {
-        op: crate::session::CdpCookieOp::Clear,
-        reply,
-    })
-    .await;
-    match res {
-        Ok(_) => wd_ok(Value::Null),
-        Err(e) => wd_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "unknown error",
-            &format!("{e:?}"),
-        ),
-    }
-}
+mod cookies;
+use cookies::{add_cookie, delete_all_cookies, delete_cookie, get_cookies};
 
 #[cfg(test)]
 mod tests {

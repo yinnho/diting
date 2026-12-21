@@ -420,11 +420,22 @@ pub fn band_frame_subdoc(
         (scroll_x, scroll_y),
         true,
     );
-    let scale = if scale.is_finite() && scale > 0.0 {
+    let mut scale = if scale.is_finite() && scale > 0.0 {
         scale.clamp(0.1, 4.0)
     } else {
         1.0
     };
+    // Cap total rasterized pixels per subdocument to prevent 16384x16384 (1 GiB)
+    // allocations per iframe (N7 OOM guard).
+    const MAX_SUBDOC_CAPTURE_PIXELS: u64 = 16_777_216;
+    let raw_w = (vw * scale).round().max(1.0) as u64;
+    let raw_h = (vh * scale).round().max(1.0) as u64;
+    if raw_w.saturating_mul(raw_h) > MAX_SUBDOC_CAPTURE_PIXELS {
+        let factor = (MAX_SUBDOC_CAPTURE_PIXELS as f64 / (raw_w as f64 * raw_h as f64)).sqrt();
+        scale = (scale as f64 * factor).max(0.1) as f32;
+    }
+    let cw_px = ((vw * scale).round().max(1.0) as usize).min(4096);
+    let ch_px = ((vh * scale).round().max(1.0) as usize).min(4096);
     let root_st = html.and_then(|h| styles.get(&h));
     let body_bg = html.and_then(|h| {
         dom.children(h)
@@ -458,10 +469,7 @@ pub fn band_frame_subdoc(
         viewport: (vw, vh),
         content_size,
         offset,
-        canvas_dims: (
-            (vw * scale).round().max(1.0) as usize,
-            (vh * scale).round().max(1.0) as usize,
-        ),
+        canvas_dims: (cw_px, ch_px),
         canvas_bg,
         scale,
         splice_scrollbars: true,

@@ -361,6 +361,7 @@ pub async fn map_compat_handler(
     crate::robots::assert_allowed(seed.as_str())
         .await
         .map_err(AppError::Forbidden)?;
+    crate::rate::check_domain(seed.as_str()).map_err(AppError::TooManyRequests)?;
 
     let limit = req.limit.clamp(1, MAX_MAP_LIMIT);
     let budget_ms = req
@@ -391,6 +392,12 @@ pub async fn map_compat_handler(
             if !visited_sitemaps.insert(sm_url.clone()) {
                 continue;
             }
+            if !url_in_scope(&sm_url, &seed_host, req.include_subdomains)
+                || crate::robots::assert_allowed(&sm_url).await.is_err()
+                || crate::rate::check_domain(&sm_url).is_err()
+            {
+                continue;
+            }
             if let Some(xml) = fetch_small_text(&sm_url, deadline).await {
                 let (locs, children) = parse_sitemap_locs(&xml);
                 for loc in locs {
@@ -414,6 +421,12 @@ pub async fn map_compat_handler(
                 break;
             }
             if !visited_sitemaps.insert(child_sm.clone()) {
+                continue;
+            }
+            if !url_in_scope(&child_sm, &seed_host, req.include_subdomains)
+                || crate::robots::assert_allowed(&child_sm).await.is_err()
+                || crate::rate::check_domain(&child_sm).is_err()
+            {
                 continue;
             }
             if let Some(xml) = fetch_small_text(&child_sm, deadline).await {
@@ -533,6 +546,18 @@ fn host_matches(host: &str, seed_host: &str, include_subdomains: bool) -> bool {
         .is_some_and(|prefix| prefix.ends_with('.'))
 }
 
+fn url_in_scope(raw: &str, seed_host: &str, include_subdomains: bool) -> bool {
+    let Ok(u) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(u.scheme(), "http" | "https") {
+        return false;
+    }
+    u.host_str()
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|h| host_matches(&h, seed_host, include_subdomains))
+}
+
 async fn discover_sitemaps_from_robots(seed: &Url, deadline: tokio::time::Instant) -> Vec<String> {
     let Ok(robots_url) = seed.join("/robots.txt") else {
         return Vec::new();
@@ -564,14 +589,38 @@ async fn fetch_small_text(url: &str, deadline: tokio::time::Instant) -> Option<S
     let timeout = rem.min(std::time::Duration::from_secs(4));
     let parsed = Url::parse(url).ok()?;
     let client = diting::diting_net::HttpClient::new();
-    let resp = tokio::time::timeout(timeout, client.fetch(&parsed))
+    let mut stream = tokio::time::timeout(
+        timeout,
+        client.fetch_stream_with_redirects(&parsed, None, 5, true, false),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if stream.response.status().as_u16() >= 400 {
+        return None;
+    }
+    let mut body = Vec::new();
+    loop {
+        let rem_chunk = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem_chunk.is_zero() {
+            return None;
+        }
+        let chunk_opt = tokio::time::timeout(
+            rem_chunk.min(std::time::Duration::from_secs(4)),
+            stream.response.chunk(),
+        )
         .await
         .ok()?
         .ok()?;
-    if resp.status >= 400 || resp.body.len() > MAX_SITEMAP_BYTES {
-        return None;
+        let Some(chunk) = chunk_opt else {
+            break;
+        };
+        if body.len().saturating_add(chunk.len()) > MAX_SITEMAP_BYTES {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
     }
-    Some(String::from_utf8_lossy(&resp.body).into_owned())
+    Some(String::from_utf8_lossy(&body).into_owned())
 }
 
 /// Parse `<loc>...</loc>` entries from a standard XML sitemap or sitemap index.

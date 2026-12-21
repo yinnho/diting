@@ -55,6 +55,14 @@ fn parse_node_target(params: &Value, session_id: Option<String>) -> Result<AxTar
     let node_id = optional_integer(params, "nodeId")?;
     let backend_node_id = optional_integer(params, "backendNodeId")?;
     let object_id = optional_string(params, "objectId")?.map(str::to_string);
+    let specified = usize::from(node_id.is_some())
+        + usize::from(backend_node_id.is_some())
+        + usize::from(object_id.is_some());
+    if specified > 1 {
+        return Err(Failure::Invalid(
+            "Only one of nodeId, backendNodeId, or objectId may be specified".to_string(),
+        ));
+    }
     if let Some(nid) = node_id {
         if nid <= 0 {
             return Err(Failure::from("Could not find node with given id"));

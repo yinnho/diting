@@ -40,6 +40,34 @@ pub(crate) struct BrowserContextRegistry {
 }
 
 impl BrowserContextRegistry {
+    /// Construct an unregistered isolated context (for callers that must defer
+    /// registration until async engine creation commits, avoiding leaked
+    /// registry entries on HTTP disconnect).
+    pub(crate) fn new_isolated(
+        id: String,
+        owner: Option<u64>,
+        proxy: Option<String>,
+        storage_partition: String,
+        clear_prefixes: Vec<String>,
+    ) -> IsolatedContext {
+        IsolatedContext {
+            id,
+            is_default: false,
+            owner,
+            cookie_jar: Arc::new(CookieJar::new()),
+            http_cache: Arc::new(HttpCache::new()),
+            proxy,
+            storage_partition,
+            clear_prefixes,
+            last_active: Instant::now(),
+        }
+    }
+
+    /// Insert a previously constructed [`IsolatedContext`].
+    pub(crate) fn insert(&mut self, ctx: IsolatedContext) {
+        self.entries.insert(ctx.id.clone(), ctx);
+    }
+
     /// Register a new isolated (non-default) browser context with fresh cookie
     /// jar and HTTP cache.
     pub(crate) fn create(
@@ -50,17 +78,7 @@ impl BrowserContextRegistry {
         storage_partition: String,
         clear_prefixes: Vec<String>,
     ) -> &IsolatedContext {
-        let ctx = IsolatedContext {
-            id: id.clone(),
-            is_default: false,
-            owner,
-            cookie_jar: Arc::new(CookieJar::new()),
-            http_cache: Arc::new(HttpCache::new()),
-            proxy,
-            storage_partition,
-            clear_prefixes,
-            last_active: Instant::now(),
-        };
+        let ctx = Self::new_isolated(id.clone(), owner, proxy, storage_partition, clear_prefixes);
         self.entries.insert(id.clone(), ctx);
         self.entries.get(&id).expect("just inserted")
     }

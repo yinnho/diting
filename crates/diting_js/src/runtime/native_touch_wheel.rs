@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use v8::Local;
 
-use super::native_interact::{frame_scope_of, in_frame_scope, mark_trusted};
+use super::native_interact::{dispatch_native_event, frame_scope_of, in_frame_scope, mark_trusted};
 use super::native_mouse::{get_native_ctor, hit_target, map_to_el_frame};
 use super::subresource_boot::{
     call_method, get_bool, get_fn, get_obj, get_prop, get_str_opt, s_val, set_prop,
@@ -317,9 +317,7 @@ impl JsRuntime {
                     set_prop(s, init, "deltaY", dy_v.into());
                     if let Some(ev) = ctor.new_instance(s, &[kv.into(), init.into()]) {
                         let ev = mark_trusted(s, global, ev);
-                        if !call_method(s, target, "dispatchEvent", &[ev.into()])
-                            .is_none_or(|v| v.boolean_value(s))
-                        {
+                        if !dispatch_native_event(s, global, target, ev) {
                             prevented = true;
                         }
                     }
@@ -638,7 +636,7 @@ impl JsRuntime {
                         set_prop(itc, init, "height", h_v.into());
                         if let Some(ev) = pe_ctor.new_instance(itc, &[kv.into(), init.into()]) {
                             let ev = mark_trusted(itc, global, ev);
-                            let _ = call_method(itc, target, "dispatchEvent", &[ev.into()]);
+                            let _ = dispatch_native_event(itc, global, target, ev);
                         }
                         if itc.has_caught() {
                             itc.reset();
@@ -694,7 +692,7 @@ impl JsRuntime {
                 };
                 if let Some(ev) = ev {
                     let ev = mark_trusted(s, global, ev);
-                    let _ = call_method(s, target, "dispatchEvent", &[ev.into()]);
+                    let _ = dispatch_native_event(s, global, target, ev);
                 }
             });
             if tc.has_caught() {
@@ -735,7 +733,7 @@ impl JsRuntime {
                 let kv = s_val(tc, "scroll");
                 if let Some(ev) = ctor.new_instance(tc, &[kv.into()]) {
                     let ev = mark_trusted(tc, global, ev);
-                    let _ = call_method(tc, global, "dispatchEvent", &[ev.into()]);
+                    let _ = dispatch_native_event(tc, global, global, ev);
                 }
             }
             if tc.has_caught() {
@@ -775,7 +773,7 @@ impl JsRuntime {
                 set_prop(tc, init, "clientY", yv.into());
                 if let Some(ev) = ctor.new_instance(tc, &[kv.into(), init.into()]) {
                     let ev = mark_trusted(tc, global, ev);
-                    let _ = call_method(tc, target, "dispatchEvent", &[ev.into()]);
+                    let _ = dispatch_native_event(tc, global, target, ev);
                 }
             }
             if tc.has_caught() {

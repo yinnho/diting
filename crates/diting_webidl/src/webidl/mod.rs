@@ -48,6 +48,7 @@ pub use core::install::{install_all, install_segment, patch_missing_segment};
 pub use core::registry::{register_segment, SEG_BUILTIN, SEG_EMBEDDER};
 pub use cssom::computed_style::cs_cache_has_elem_nid;
 pub use cssom::css_rules_parse::split_css_decls;
+pub use cssom::cssom_sheets::clear_cascade_cache;
 pub use dom::inner_text::{
     collapse_html_spaces, collapse_inline_spaces_only, is_block_tag, is_pre_tag, is_skip_tag,
     it_apply_transform, it_normalize_newlines,

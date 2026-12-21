@@ -3,11 +3,10 @@
 //! `diting_js::runtime::native_{touch_wheel,drag}` (Wave L3 — zero JS injection).
 
 use diting::diting_js::{NativeInputOp, NativeTouchKind, NativeTouchPoint};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::params::string;
-use super::{ack, page_of_mut, Failure, Out, SharedHub};
-use crate::session::{send_command, SessionCommand};
+use super::{page_of_mut, Failure, Out, SharedHub};
 
 pub(super) fn is_handled(method: &str) -> bool {
     matches!(
@@ -77,6 +76,7 @@ async fn handle_touch(
         }
         (page.engine_session.clone(), page.ignore_input_events)
     };
+    let mut out = Out::default();
     if !ignore {
         let native_pts: Vec<NativeTouchPoint> = points
             .iter()
@@ -94,15 +94,18 @@ async fn handle_touch(
                 force: p.get("force").and_then(Value::as_f64).unwrap_or(0.0),
             })
             .collect();
-        let _ = send_command(&engine, |reply| SessionCommand::DispatchInput {
-            op: Box::new(NativeInputOp::Touch {
+        super::runtime::dispatch_input_and_flush(
+            &hub,
+            session,
+            &engine,
+            NativeInputOp::Touch {
                 kind,
                 points: native_pts,
-            }),
-            timeout_ms: None,
-            reply,
-        })
-        .await;
+            },
+            &mut out,
+        )
+        .await?;
     }
-    Ok(ack(id, session))
+    out.frames.push(super::ok(id, Some(session), json!({})));
+    Ok(out)
 }

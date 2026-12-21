@@ -1163,10 +1163,44 @@ pub(crate) fn install_css_and_state_hooks(
 }
 
 const PRIV_CASCADE_ID: &str = "diting:sheet_cascade_id";
+const MAX_CASCADE_CACHE_ENTRIES: usize = 512;
+const MAX_CASCADE_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CASCADE_SHEET_BYTES: usize = 2 * 1024 * 1024;
+
+struct CascadeCacheState {
+    next_id: u64,
+    total_bytes: usize,
+    entries: std::collections::HashMap<u64, String>,
+}
+
+impl CascadeCacheState {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    fn remove(&mut self, id: u64) {
+        if let Some(old) = self.entries.remove(&id) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.len());
+        }
+    }
+}
 
 std::thread_local! {
-    static CASCADE_CACHE: std::cell::RefCell<(u64, std::collections::HashMap<u64, String>)> =
-        std::cell::RefCell::new((1, std::collections::HashMap::new()));
+    static CASCADE_CACHE: std::cell::RefCell<CascadeCacheState> =
+        std::cell::RefCell::new(CascadeCacheState {
+            next_id: 1,
+            total_bytes: 0,
+            entries: std::collections::HashMap::new(),
+        });
+}
+
+/// Clear the thread-local CSSOM sheet cascade cache on realm teardown / navigation
+/// so large stylesheets do not linger across navigations on long-lived worker threads.
+pub fn clear_cascade_cache() {
+    CASCADE_CACHE.with(|c| {
+        c.borrow_mut().clear();
+    });
 }
 
 pub(crate) fn sheet_priv<'s>(
@@ -1193,7 +1227,7 @@ pub(crate) fn cache_invalidate_sheet(
 ) {
     if let Some(id) = sheet_cascade_id(scope, sheet) {
         CASCADE_CACHE.with(|c| {
-            c.borrow_mut().1.remove(&id);
+            c.borrow_mut().remove(id);
         });
     }
 }
@@ -1204,17 +1238,29 @@ pub(crate) fn cache_store_sheet(
     payload: String,
 ) {
     let existing = sheet_cascade_id(scope, sheet);
+    if payload.len() > MAX_CASCADE_SHEET_BYTES {
+        if let Some(id) = existing {
+            CASCADE_CACHE.with(|c| c.borrow_mut().remove(id));
+        }
+        return;
+    }
     let id = CASCADE_CACHE.with(|c| {
         let mut guard = c.borrow_mut();
-        if guard.1.len() >= 512 {
-            guard.1.clear();
+        if let Some(eid) = existing {
+            guard.remove(eid);
+        }
+        if guard.entries.len() >= MAX_CASCADE_CACHE_ENTRIES
+            || guard.total_bytes.saturating_add(payload.len()) > MAX_CASCADE_CACHE_BYTES
+        {
+            guard.clear();
         }
         let id = existing.unwrap_or_else(|| {
-            let n = guard.0;
-            guard.0 = n.wrapping_add(1).max(1);
+            let n = guard.next_id;
+            guard.next_id = n.wrapping_add(1).max(1);
             n
         });
-        guard.1.insert(id, payload);
+        guard.total_bytes = guard.total_bytes.saturating_add(payload.len());
+        guard.entries.insert(id, payload);
         id
     });
     if existing.is_none() {
@@ -1232,12 +1278,24 @@ pub(crate) fn cache_append_sheet_rule(
     let id = sheet_cascade_id(scope, sheet)?;
     CASCADE_CACHE.with(|c| {
         let mut guard = c.borrow_mut();
-        let buf = guard.1.get_mut(&id)?;
+        let add_len = rule_css.len().saturating_add(1);
+        let current_len = guard.entries.get(&id)?.len();
+        if current_len.saturating_add(add_len) > MAX_CASCADE_SHEET_BYTES
+            || guard.total_bytes.saturating_add(add_len) > MAX_CASCADE_CACHE_BYTES
+        {
+            guard.remove(id);
+            return None;
+        }
+        let buf = guard.entries.get_mut(&id)?;
+        let before = buf.len();
         if buf.len() > 1 {
             buf.push('\n');
         }
         buf.push_str(rule_css);
-        Some(buf.clone())
+        let delta = buf.len().saturating_sub(before);
+        let out = buf.clone();
+        guard.total_bytes = guard.total_bytes.saturating_add(delta);
+        Some(out)
     })
 }
 

@@ -27,6 +27,7 @@ impl HttpClient {
         content_type: Option<&str>,
         request_headers: Option<&HashMap<String, String>>,
         include_cookies: bool,
+        force_cross_site: bool,
     ) -> Option<Result<(Response, WireResponseMeta, bool), NetError>> {
         if !self.rides_stealth || validate_url(url, self.effective_allow_private_network()).is_err()
         {
@@ -40,6 +41,7 @@ impl HttpClient {
         spec.include_cookies = include_cookies;
         spec.follow_redirects = false;
         spec.auto_decompress = false;
+        spec.force_cross_site = force_cross_site;
         Some(self.execute_fetch_pipeline(spec).await)
     }
 

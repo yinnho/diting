@@ -144,6 +144,10 @@ impl SessionActor {
                 }
                 Ok(())
             }
+            PageOp::DownloadDenied { denied } => {
+                self.page.inner.set_download_denied(denied);
+                Ok(())
+            }
             PageOp::StopLoading => {
                 self.page.inner.stop_deferred_parser_media();
                 Ok(())

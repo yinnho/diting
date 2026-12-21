@@ -405,6 +405,8 @@ pub(crate) async fn fetch_worker_http_script(
     } else {
         let mut cur_url = target_url;
         let mut hop_idx = 0usize;
+        let mut ever_crossed_site = false;
+        let parsed_ref = url::Url::parse(referrer).ok();
         loop {
             let client =
                 crate::ops::select_vetted_fallback_client(&cur_url, env.proxy_url.as_deref())
@@ -412,13 +414,16 @@ pub(crate) async fn fetch_worker_http_script(
             let mut req_builder = client
                 .get(cur_url.as_str())
                 .header("Accept", "application/javascript, text/javascript, */*");
+            let hop_cross_site = parsed_ref
+                .as_ref()
+                .map(|init| !diting_net::site::is_same_site(init, &cur_url))
+                .unwrap_or(true);
+            if hop_cross_site {
+                ever_crossed_site = true;
+            }
             if send_cookies {
                 if let Some(ref jar) = env.cookie_jar {
-                    let cross_site = url::Url::parse(referrer)
-                        .ok()
-                        .map(|init| !diting_net::site::is_same_site(&init, &cur_url))
-                        .unwrap_or(true);
-                    let send_ctx = diting_net::cookies::SendContext::subresource(cross_site);
+                    let send_ctx = diting_net::cookies::SendContext::subresource(ever_crossed_site);
                     let cookie_hdr = jar.get_cookie_header_for(&cur_url, &send_ctx);
                     if let Some(cookie_val) = diting_net::cookies::cookie_header_value(&cookie_hdr)
                     {

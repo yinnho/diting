@@ -446,6 +446,25 @@ pub(super) async fn finalize_fetch_walk_response(
         && !manual_redirect_hit
         && deps.intercept_tx.is_none()
     {
+        let mut store_req_headers = custom_headers.clone();
+        let eff_origin = if tainted_origin {
+            "null"
+        } else {
+            page_origin.as_str()
+        };
+        let is_xo = cors_tainted
+            || url::Url::parse(&current_url)
+                .ok()
+                .is_some_and(|u| u.origin().ascii_serialization() != page_origin);
+        if !mode.eq_ignore_ascii_case("no-cors")
+            && is_xo
+            && !eff_origin.is_empty()
+            && !store_req_headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("origin"))
+        {
+            store_req_headers.insert("Origin".to_string(), eff_origin.to_string());
+        }
         deps.http_cache.store_fetch(FetchCacheStore {
             origin: &page_origin,
             url: &current_url,
@@ -455,7 +474,7 @@ pub(super) async fn finalize_fetch_walk_response(
             status,
             status_text: wire_meta.status_text.as_deref().unwrap_or(""),
             resp_headers: &resp_headers,
-            req_headers: &custom_headers,
+            req_headers: &store_req_headers,
             body: &resp_bytes,
             encoded_body_size,
             content_encoding: &content_encoding,

@@ -248,6 +248,7 @@ pub struct JsRuntime {
 /// `SerializedDropRuntime` drops.
 impl Drop for JsRuntime {
     fn drop(&mut self) {
+        diting_webidl::webidl::clear_cascade_cache();
         self.worker_supervisor
             .shutdown_all_bounded(std::time::Duration::from_millis(150));
         if self

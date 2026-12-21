@@ -487,6 +487,9 @@ impl DomTree {
                 // Slot recycle safety: the freed NodeId can come back as a
                 // different node — its scroll offset must not follow it.
                 inner.scroll_offsets.remove(&id);
+                if let Some(bid) = inner.node_to_backend.remove(&id) {
+                    inner.backend_to_node.remove(&bid);
+                }
                 inner.open_popovers.remove(&id);
                 inner.cdata_nodes.remove(&id);
                 inner.tool_forms.remove(&id);

@@ -188,22 +188,22 @@ pub(crate) fn eval_script_in_worker_context<'s>(
         if tc.has_caught() || compiled.is_none() {
             let ex = tc.exception();
             let msg = tc.message();
+            tc.reset();
             if let Some(e) = ex {
                 stamp_err_loc(tc, e, msg, script_url);
             }
             let out = ex.map(|e| v8::Global::new(tc, e));
-            tc.reset();
             Outcome::Parse(out)
         } else {
             let _ = compiled.and_then(|sc| sc.run(tc));
             if tc.has_caught() {
                 let ex = tc.exception();
                 let msg = tc.message();
+                tc.reset();
                 if let Some(e) = ex {
                     stamp_err_loc(tc, e, msg, script_url);
                 }
                 let out = ex.map(|e| v8::Global::new(tc, e));
-                tc.reset();
                 Outcome::Runtime(out)
             } else {
                 Outcome::Ok

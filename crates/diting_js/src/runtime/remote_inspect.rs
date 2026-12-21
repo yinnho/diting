@@ -140,6 +140,7 @@ pub(super) fn eval_script_native(
                     return NativeExecOutcome::Terminated;
                 }
                 let exc = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
+                tc.reset();
                 if input != EvalInput::Forgiving || !is_syntax_error(tc, exc) {
                     return NativeExecOutcome::Thrown(v8::Global::new(tc, exc));
                 }
@@ -160,6 +161,7 @@ pub(super) fn eval_script_native(
             return NativeExecOutcome::Terminated;
         }
         let err2 = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
+        tc.reset();
         let err1_local = Local::new(tc, &first_err);
         let err1_msg = try_get_prop_str(tc, err1_local, "message").unwrap_or_default();
         if is_syntax_error(tc, err2) && !err1_msg.contains("Illegal return statement") {

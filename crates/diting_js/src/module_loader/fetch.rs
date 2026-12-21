@@ -406,6 +406,7 @@ pub(super) async fn fetch_worker_module_code(
     let mut cors_tainted = effective_origin == "null"
         || (!effective_origin.is_empty()
             && current_url.origin().ascii_serialization() != effective_origin);
+    let mut ever_crossed_site = false;
 
     for _hop in 0..=crate::ops::FETCH_REDIRECT_LIMIT {
         if !matches!(current_url.scheme(), "http" | "https") {
@@ -461,13 +462,16 @@ pub(super) async fn fetch_worker_module_code(
                 effective_origin != "null" && cur_origin == effective_origin
             }
         };
+        let hop_cross_site = match doc_url.as_ref() {
+            Some(du) => !diting_net::site::is_same_site(du, &current_url),
+            None => effective_origin == "null" || cur_origin != effective_origin,
+        };
+        if hop_cross_site {
+            ever_crossed_site = true;
+        }
         if send_creds {
             if let Some(ref jar) = params.cookie_jar {
-                let is_cross_site = match doc_url.as_ref() {
-                    Some(du) => !diting_net::site::is_same_site(du, &current_url),
-                    None => effective_origin == "null" || cur_origin != effective_origin,
-                };
-                let send_ctx = diting_net::cookies::SendContext::subresource(is_cross_site);
+                let send_ctx = diting_net::cookies::SendContext::subresource(ever_crossed_site);
                 let cookie_hdr = jar.get_cookie_header_for(&current_url, &send_ctx);
                 if let Some(cv) = diting_net::cookies::cookie_header_value(&cookie_hdr) {
                     req = req.header("Cookie", cv);

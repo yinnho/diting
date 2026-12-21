@@ -550,6 +550,8 @@ pub(crate) async fn fetch_handler(
     if let Some(js) = req.js_extract.as_mut() {
         js.timeout_ms = js.timeout_ms.min(60_000);
     }
+    crate::server::validate_nav_url(&req.url, false)
+        .map_err(|msg| AppError::BadRequest(msg.to_string()))?;
     // robots.txt gate before the cache — a policy flip applies to cached
     // content too, and the robots policy itself is host-cached so this is
     // cheap on the hot path.
@@ -589,7 +591,7 @@ pub(crate) async fn fetch_handler(
 fn fetch_cache_key(req: &FetchRequest) -> String {
     use sha2::{Digest as _, Sha256};
     let raw = format!(
-        "{}|{:?}|{:?}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{}|{}|{:?}|{:?}|{:?}|{}|{:?}|{}|{:?}|{}",
+        "{}|{:?}|{:?}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{}|{}|{:?}|{:?}|{:?}|{}|{:?}|{}|{:?}|{}|{}",
         req.url,
         req.format,
         req.selector,
@@ -612,6 +614,7 @@ fn fetch_cache_key(req: &FetchRequest) -> String {
         req.chunks,
         req.chunk_max_chars,
         req.tables,
+        req.full_document,
     );
     let digest = Sha256::digest(raw.as_bytes());
     let mut hex = String::with_capacity(64);

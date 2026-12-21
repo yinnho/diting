@@ -271,7 +271,7 @@ pub(crate) async fn fetch_url_walk(
         let mut hop_headers =
             filter_hop_custom_headers(&custom_headers, strip_credentials, strip_body_headers);
         let credentials_allowed = credentials.allows(&page_origin, &current_url);
-        let mut hop_cookie_header: Option<String> = None;
+        let mut hop_cookie_header: Option<diting_net::wire::header::HeaderValue> = None;
         if credentials_allowed {
             if let Some(ref jar) = cookie_jar {
                 if let Ok(parsed_url) = url::Url::parse(&current_url) {
@@ -280,17 +280,34 @@ pub(crate) async fn fetch_url_walk(
                     if let Some(cookie_val) =
                         diting_net::cookies::cookie_header_value(&cookie_header)
                     {
-                        hop_cookie_header = cookie_val.to_str().ok().map(str::to_string);
+                        hop_cookie_header = Some(cookie_val);
                     }
                 }
             }
         }
-        let hop_cookie_fp = diting_net::cache_policy::cookie_fingerprint_str(
+        let hop_cookie_fp = diting_net::cache_policy::cookie_fingerprint_bytes(
             hop_cookie_header
-                .as_deref()
-                .or_else(|| diting_net::cache_policy::get_header_ci(&hop_headers, "cookie")),
+                .as_ref()
+                .map(|v| v.as_bytes())
+                .or_else(|| {
+                    diting_net::cache_policy::get_header_ci(&hop_headers, "cookie")
+                        .map(str::as_bytes)
+                }),
         );
         final_cookie_fp = hop_cookie_fp;
+        let mut cache_lookup_headers = hop_headers.clone();
+        let hop_is_cross_origin = url::Url::parse(&current_url)
+            .ok()
+            .is_some_and(|u| u.origin().ascii_serialization() != page_origin);
+        if !mode.eq_ignore_ascii_case("no-cors")
+            && (hop_is_cross_origin || tainted_origin)
+            && !effective_origin.is_empty()
+            && !cache_lookup_headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("origin"))
+        {
+            cache_lookup_headers.insert("Origin".to_string(), effective_origin.to_string());
+        }
         let cache_lookup = if deps.intercept_tx.is_none() {
             deps.http_cache.lookup_fetch(
                 &page_origin,
@@ -298,7 +315,7 @@ pub(crate) async fn fetch_url_walk(
                 hop_cookie_fp,
                 current_method.as_str(),
                 &eff_cache_mode,
-                &hop_headers,
+                &cache_lookup_headers,
                 deps.cache_disabled,
             )
         } else {
@@ -351,9 +368,7 @@ pub(crate) async fn fetch_url_walk(
                 .zstd(false);
 
             if let Some(ref ck) = hop_cookie_header {
-                if let Ok(cookie_val) = diting_net::wire::header::HeaderValue::from_str(ck) {
-                    req = req.header("Cookie", cookie_val);
-                }
+                req = req.header("Cookie", ck.clone());
             }
 
             apply_page_hop_defaults(
@@ -399,7 +414,10 @@ pub(crate) async fn fetch_url_walk(
                 .map(|(_, v)| v.clone());
             final_hop_headers = hop_headers.clone();
             if let Some(ck) = &hop_cookie_header {
-                final_hop_headers.insert("Cookie".to_string(), ck.clone());
+                final_hop_headers.insert(
+                    "Cookie".to_string(),
+                    String::from_utf8_lossy(ck.as_bytes()).into_owned(),
+                );
             }
 
             if !current_body.is_empty() {
@@ -447,6 +465,7 @@ pub(crate) async fn fetch_url_walk(
                                 hop_ctype.as_deref(),
                                 Some(&hop_headers),
                                 credentials_allowed,
+                                ever_crossed_site,
                             )
                             .await
                         }
@@ -708,7 +727,7 @@ pub(crate) async fn fetch_url_walk(
                 status: status_code,
                 status_text: "",
                 resp_headers: &hop_resp_headers,
-                req_headers: &custom_headers,
+                req_headers: &cache_lookup_headers,
                 body: &[],
                 encoded_body_size: 0,
                 content_encoding: "",

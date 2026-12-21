@@ -459,8 +459,9 @@ webidl_cb!(fn cb_notif_ctor(scope, args, mut rv) {
             match f.call(tc, global.into(), &[data_raw]) {
                 Some(v) => Ok(v),
                 None => {
-                    let msg = tc
-                        .exception()
+                    let exc = tc.exception();
+                    tc.reset();
+                    let msg = exc
                         .and_then(as_obj)
                         .and_then(|eo| {
                             let mk = istr(tc, b"message");

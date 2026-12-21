@@ -6,10 +6,11 @@
 //! `SubresourceTransport` (stealth TLS, cookies, proxy, extra headers,
 //! `Fetch.enable` interception, and `Network.*` recording).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use diting_net::{NetError, ResourceType, Response};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use url::Url;
 
 use super::net::classify_subresource_error;
@@ -25,7 +26,15 @@ struct DeferredMediaOutcome {
 pub(super) struct DeferredParserMedia {
     epoch: u64,
     gate: watch::Receiver<Option<Vec<DeferredMediaOutcome>>>,
+    cancel_tx: watch::Sender<bool>,
+    abort: tokio::task::AbortHandle,
     stopped: bool,
+}
+
+impl Drop for DeferredParserMedia {
+    fn drop(&mut self) {
+        self.abort.abort();
+    }
 }
 
 /// Resolves once all deferred parser-discovered media/image/track fetches for
@@ -134,20 +143,32 @@ impl Page {
         } else {
             Duration::from_secs(5)
         };
+        const MAX_CONCURRENT_PARSER_MEDIA: usize = 6;
         let (tx, rx) = watch::channel(None);
-        self.deferred_parser_media = Some(DeferredParserMedia {
-            epoch,
-            gate: rx,
-            stopped: false,
-        });
-        tokio::spawn(async move {
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PARSER_MEDIA));
+        let handle = tokio::spawn(async move {
             // Brief yield so the navigation reply and DOMContentLoaded reach
             // attached clients before deferred subresource Fetch pauses/events.
             tokio::time::sleep(Duration::from_millis(5)).await;
             let futs = items.into_iter().map(|(url, rt)| {
                 let transport = transport.clone();
                 let doc_url = doc_url.clone();
+                let sem = Arc::clone(&sem);
+                let mut cancel_rx = cancel_rx.clone();
                 async move {
+                    if *cancel_rx.borrow() {
+                        return DeferredMediaOutcome {
+                            url,
+                            rt,
+                            minted: None,
+                            result: Ok(Err(NetError::Transport {
+                                kind: diting_net::NetFailure::Aborted,
+                                message: "net::ERR_ABORTED".to_string(),
+                            })),
+                        };
+                    }
+                    let _permit = sem.acquire_owned().await.ok();
                     let parsed = match Url::parse(&url) {
                         Ok(u) if matches!(u.scheme(), "http" | "https") => u,
                         _ => {
@@ -161,29 +182,54 @@ impl Page {
                     };
                     let referrer = (!doc_url.is_empty() && doc_url.starts_with("http"))
                         .then_some(doc_url.as_str());
-                    match tokio::time::timeout(
+                    let fetch_fut = tokio::time::timeout(
                         per_request_timeout,
                         transport.fetch_script_with_intercept(&parsed, rt, referrer),
-                    )
-                    .await
-                    {
-                        Ok((res, minted)) => DeferredMediaOutcome {
-                            url,
-                            rt,
-                            minted,
-                            result: Ok(res),
+                    );
+                    let cancel_wait = async move {
+                        let _ = cancel_rx.wait_for(|&c| c).await;
+                        if has_intercept {
+                            // Give CDP `Page.stopLoading` a brief window to abort paused
+                            // Fetch requests so their minted requestIds settle cleanly.
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
+                    };
+                    tokio::select! {
+                        res = fetch_fut => match res {
+                            Ok((res, minted)) => DeferredMediaOutcome {
+                                url,
+                                rt,
+                                minted,
+                                result: Ok(res),
+                            },
+                            Err(_) => DeferredMediaOutcome {
+                                url,
+                                rt,
+                                minted: None,
+                                result: Err(()),
+                            },
                         },
-                        Err(_) => DeferredMediaOutcome {
+                        _ = cancel_wait => DeferredMediaOutcome {
                             url,
                             rt,
                             minted: None,
-                            result: Err(()),
+                            result: Ok(Err(NetError::Transport {
+                                kind: diting_net::NetFailure::Aborted,
+                                message: "net::ERR_ABORTED".to_string(),
+                            })),
                         },
                     }
                 }
             });
             let outcomes = futures::future::join_all(futs).await;
             let _ = tx.send(Some(outcomes));
+        });
+        self.deferred_parser_media = Some(DeferredParserMedia {
+            epoch,
+            gate: rx,
+            cancel_tx,
+            abort: handle.abort_handle(),
+            stopped: false,
         });
         true
     }
@@ -201,6 +247,7 @@ impl Page {
     pub fn stop_deferred_parser_media(&mut self) {
         if let Some(deferred) = self.deferred_parser_media.as_mut() {
             deferred.stopped = true;
+            let _ = deferred.cancel_tx.send(true);
         }
         if let Some(js) = self.js.as_mut() {
             js.set_ready_state("complete");
@@ -282,9 +329,21 @@ impl Page {
         if stopped {
             return false;
         }
+        if self.has_pending_iframe_loads() {
+            // Iframe subdocuments are still loading; let the iframe-settle path
+            // finalize `readyState = "complete"`, `readystatechange`, and `load`
+            // once all child iframes complete.
+            return false;
+        }
         if let Some(js) = self.js.as_mut() {
             let load_wd = js.arm_watchdog(Duration::from_secs(5));
             js.set_ready_state("complete");
+            js.dispatch_lifecycle_event(
+                diting_js::LifecycleTarget::Document,
+                "readystatechange",
+                false,
+                false,
+            );
             js.dispatch_lifecycle_event(diting_js::LifecycleTarget::Window, "load", false, false);
             js.disarm_watchdog(load_wd);
         }

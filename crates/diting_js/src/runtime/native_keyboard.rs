@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use v8::Local;
 
-use super::native_interact::mark_trusted;
+use super::native_interact::{dispatch_native_event, mark_trusted};
 use super::native_mouse::{get_input_natives, get_native_ctor};
 use super::subresource_boot::{
     call_method, el_get_attr, get_bool, get_fn, get_obj, get_prop, get_str_opt, s_val, set_prop,
@@ -189,6 +189,20 @@ fn resolve_active<'s>(
     })
 }
 
+fn get_ctor_in_realm<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    win: Local<'_, v8::Object>,
+    global: Local<'_, v8::Object>,
+    name: &str,
+) -> Option<Local<'s, v8::Function>> {
+    if !win.same_value(global.into()) {
+        if let Some(c) = get_native_ctor(scope, win, name) {
+            return Some(c);
+        }
+    }
+    get_native_ctor(scope, global, name)
+}
+
 fn dispatch_native(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -204,25 +218,7 @@ fn dispatch_native(
             let _ = mark_trusted(scope, w, ev);
         }
     }
-    let disp_fn = get_input_natives(scope, global)
-        .and_then(|nat| get_fn(scope, nat, "dispatchEvent"))
-        .or_else(|| {
-            get_obj(scope, global, "EventTarget")
-                .and_then(|et| get_obj(scope, et, "prototype"))
-                .and_then(|p| get_fn(scope, p, "dispatchEvent"))
-        });
-    v8::tc_scope!(let tc, scope);
-    let res = if let Some(df) = disp_fn {
-        df.call(tc, target.into(), &[ev.into()])
-            .is_none_or(|v| v.boolean_value(tc))
-    } else {
-        call_method(tc, target, "dispatchEvent", &[ev.into()]).is_none_or(|v| v.boolean_value(tc))
-    };
-    if tc.has_caught() {
-        tc.reset();
-        return true;
-    }
-    res
+    dispatch_native_event(scope, global, target, ev)
 }
 
 fn make_text_event<'s>(
@@ -231,7 +227,7 @@ fn make_text_event<'s>(
     win: Local<'_, v8::Object>,
     data: &str,
 ) -> Option<Local<'s, v8::Object>> {
-    let uie_ctor = get_native_ctor(scope, global, "UIEvent")?;
+    let uie_ctor = get_ctor_in_realm(scope, win, global, "UIEvent")?;
     let kv = s_val(scope, "textInput");
     let init = v8::Object::new(scope);
     let tv = v8::Boolean::new(scope, true);
@@ -243,11 +239,21 @@ fn make_text_event<'s>(
     set_prop(scope, init, "detail", zv.into());
     let ev = uie_ctor.new_instance(scope, &[kv.into(), init.into()])?;
 
-    if let Some(te_proto) = get_input_natives(scope, global)
+    if let Some(te_proto) = get_input_natives(scope, win)
         .and_then(|nat| get_prop(scope, nat, "TextEventProto"))
         .filter(|v| v.is_object())
         .or_else(|| {
-            get_obj(scope, global, "TextEvent").and_then(|c| get_prop(scope, c, "prototype"))
+            get_input_natives(scope, global)
+                .and_then(|nat| get_prop(scope, nat, "TextEventProto"))
+                .filter(|v| v.is_object())
+        })
+        .or_else(|| {
+            get_obj(scope, win, "TextEvent")
+                .and_then(|c| get_prop(scope, c, "prototype"))
+                .or_else(|| {
+                    get_obj(scope, global, "TextEvent")
+                        .and_then(|c| get_prop(scope, c, "prototype"))
+                })
         })
     {
         v8::tc_scope!(let tc, scope);
@@ -276,6 +282,7 @@ fn make_text_event<'s>(
 
 fn make_input_event<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    win: Local<'_, v8::Object>,
     global: Local<'_, v8::Object>,
     ev_type: &str,
     input_type: &str,
@@ -283,7 +290,7 @@ fn make_input_event<'s>(
     cancelable: bool,
 ) -> Option<Local<'s, v8::Object>> {
     v8::tc_scope!(let tc, scope);
-    let built = get_native_ctor(tc, global, "InputEvent").and_then(|ctor| {
+    let built = get_ctor_in_realm(tc, win, global, "InputEvent").and_then(|ctor| {
         let kv = s_val(tc, ev_type);
         let init = v8::Object::new(tc);
         let tv = v8::Boolean::new(tc, true);
@@ -306,7 +313,7 @@ fn make_input_event<'s>(
     if let Some(ev) = built {
         return Some(Local::new(tc, ev));
     }
-    let ctor = get_native_ctor(tc, global, "Event")?;
+    let ctor = get_ctor_in_realm(tc, win, global, "Event")?;
     let kv = s_val(tc, ev_type);
     let init = v8::Object::new(tc);
     let tv = v8::Boolean::new(tc, true);
@@ -404,8 +411,13 @@ pub(super) fn set_control_val_native(
         "inputValSet"
     };
     let val_v = s_val(scope, next);
-    if let Some(setter) = get_input_natives(scope, global).and_then(|nat| get_fn(scope, nat, slot))
-    {
+    let owner_win =
+        get_obj(scope, el, "ownerDocument").and_then(|d| get_obj(scope, d, "defaultView"));
+    let setter = owner_win
+        .and_then(|w| get_input_natives(scope, w))
+        .and_then(|nat| get_fn(scope, nat, slot))
+        .or_else(|| get_input_natives(scope, global).and_then(|nat| get_fn(scope, nat, slot)));
+    if let Some(setter) = setter {
         v8::tc_scope!(let tc, scope);
         let _ = setter.call(tc, el.into(), &[val_v.into()]);
         if !tc.has_caught() {
@@ -514,7 +526,15 @@ fn run_text_insert(
         } else {
             "insertParagraph"
         };
-        if let Some(bi) = make_input_event(scope, global, "beforeinput", enter_type, None, true) {
+        if let Some(bi) = make_input_event(
+            scope,
+            ctx.win,
+            global,
+            "beforeinput",
+            enter_type,
+            None,
+            true,
+        ) {
             if !dispatch_native(scope, global, el, bi) {
                 return;
             }
@@ -559,7 +579,9 @@ fn run_text_insert(
                 set_prop(tc, el, "textContent", v.into());
             }
         }
-        if let Some(in_ev) = make_input_event(scope, global, "input", enter_type, None, false) {
+        if let Some(in_ev) =
+            make_input_event(scope, ctx.win, global, "input", enter_type, None, false)
+        {
             dispatch_native(scope, global, el, in_ev);
         }
         return;
@@ -593,6 +615,7 @@ fn run_text_insert(
     let mut was_readonly = is_ctrl && get_bool(scope, el, "readOnly");
     if let Some(bi) = make_input_event(
         scope,
+        ctx.win,
         global,
         "beforeinput",
         "insertText",
@@ -710,9 +733,15 @@ fn run_text_insert(
                 tc.reset();
             }
         }
-        if let Some(in_ev) =
-            make_input_event(scope, global, "input", "insertText", Some(&ins_str), false)
-        {
+        if let Some(in_ev) = make_input_event(
+            scope,
+            edit_win,
+            global,
+            "input",
+            "insertText",
+            Some(&ins_str),
+            false,
+        ) {
             dispatch_native(scope, global, edit_el, in_ev);
         }
     } else if get_bool(scope, edit_el, "isContentEditable") {
@@ -761,9 +790,15 @@ fn run_text_insert(
             let v = s_val(scope, &tc_str);
             set_prop(scope, edit_el, "textContent", v.into());
         }
-        if let Some(in_ce) =
-            make_input_event(scope, global, "input", "insertText", Some(&text), false)
-        {
+        if let Some(in_ce) = make_input_event(
+            scope,
+            edit_win,
+            global,
+            "input",
+            "insertText",
+            Some(&text),
+            false,
+        ) {
             dispatch_native(scope, global, edit_el, in_ce);
         }
     }
@@ -791,7 +826,7 @@ fn dispatch_key_ev(
     let Some(target) = target else {
         return true;
     };
-    let Some(ctor) = get_native_ctor(scope, global, "KeyboardEvent") else {
+    let Some(ctor) = get_ctor_in_realm(scope, ctx.win, global, "KeyboardEvent") else {
         return true;
     };
     let kv = s_val(scope, ev_type);
@@ -892,7 +927,15 @@ fn do_delete(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>, fo
     } else {
         "deleteContentBackward"
     };
-    if let Some(bi) = make_input_event(scope, global, "beforeinput", input_type, None, true) {
+    if let Some(bi) = make_input_event(
+        scope,
+        ctx.win,
+        global,
+        "beforeinput",
+        input_type,
+        None,
+        true,
+    ) {
         if !dispatch_native(scope, global, el, bi) {
             return;
         }
@@ -901,7 +944,8 @@ fn do_delete(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>, fo
     set_control_val_native(scope, global, el, &next);
     mark_user_edit(scope, global, el, &next);
     set_sel_caret(scope, el, s);
-    if let Some(in_ev) = make_input_event(scope, global, "input", input_type, None, false) {
+    if let Some(in_ev) = make_input_event(scope, ctx.win, global, "input", input_type, None, false)
+    {
         dispatch_native(scope, global, el, in_ev);
     }
 }

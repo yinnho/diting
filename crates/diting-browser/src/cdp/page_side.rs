@@ -184,6 +184,17 @@ fn emit_internal_console(
                 payload.get("method").and_then(Value::as_str),
                 payload.get("params").cloned(),
             ) {
+                if let Some(next_id) = params
+                    .as_object_mut()
+                    .and_then(|o| o.remove("__next"))
+                    .and_then(|v| v.as_i64())
+                {
+                    if let Some(page) = hub.pages.get_mut(target) {
+                        if next_id > page.dom_next {
+                            page.dom_next = next_id;
+                        }
+                    }
+                }
                 if method == "__diting_dom_storage" {
                     super::dom_storage::handle_storage_mutation(hub, local, target, &params, out);
                     return true;

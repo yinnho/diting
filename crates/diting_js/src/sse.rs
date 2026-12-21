@@ -457,6 +457,7 @@ pub(crate) async fn op_sse_open_body(
     tokio::spawn(async move {
         let mut cur_url = parsed;
         let mut tainted_origin = false;
+        let mut ever_crossed_site = false;
         let resp = 'hop: {
             for hop in 0..=SSE_MAX_REDIRECTS {
                 // Pre-vet auto-proxy host against SSRF before routing through
@@ -550,7 +551,10 @@ pub(crate) async fn op_sse_open_body(
                     Some(d) => !diting_net::site::is_same_site(d, &cur_url),
                     None => doc_origin.is_some(),
                 };
-                let send_ctx = diting_net::cookies::SendContext::subresource(cross_site);
+                if cross_site {
+                    ever_crossed_site = true;
+                }
+                let send_ctx = diting_net::cookies::SendContext::subresource(ever_crossed_site);
                 let cookie_header = if with_credentials || same_origin {
                     cookie_jar
                         .as_ref()

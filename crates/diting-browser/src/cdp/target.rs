@@ -693,11 +693,14 @@ async fn create_target(
             context_proxy,
         )
     };
+    let mut engine_guard = super::hub::EngineSessionDropGuard::new(engine.clone());
     let nav = send_command(&engine, |reply| SessionCommand::InitialNavigation { reply }).await;
     let (mut url, title) = match nav {
         Ok(resp) => (resp.url, resp.title.unwrap_or_default()),
         Err(err) => {
-            close_session_and_wait(&engine).await;
+            if let Some(dead) = engine_guard.disarm() {
+                close_session_and_wait(&dead).await;
+            }
             return Err(session_msg(err).into());
         }
     };
@@ -737,14 +740,19 @@ async fn create_target(
     let mut out = Out::default();
     let hub_shared = hub.clone();
     let mut hub = hub.lock().await;
-    if context != CONTEXT_ID && !hub.contexts.contains_non_default(context) {
-        let dead_engine = page.engine_session.clone();
+    let client_gone = client != 0 && !hub.clients.contains_key(&client);
+    if client_gone || (context != CONTEXT_ID && !hub.contexts.contains_non_default(context)) {
         drop(hub);
-        close_session_and_wait(&dead_engine).await;
-        return Err(Failure::from(format!(
-            "Failed to find browser context with id {context}"
-        )));
+        if let Some(dead) = engine_guard.disarm() {
+            close_session_and_wait(&dead).await;
+        }
+        return Err(Failure::from(if client_gone {
+            "Client disconnected before target creation completed".to_string()
+        } else {
+            format!("Failed to find browser context with id {context}")
+        }));
     }
+    let _ = engine_guard.disarm();
     let committed_real_url = !page.url.is_empty() && page.url != "about:blank";
     let info = info_of(&hub, &page);
     for to in hub.discover_targets() {
@@ -832,6 +840,7 @@ async fn create_target(
         set_page_visibility(&prev_eng, false).await;
     }
     super::trace::maybe_start_page_profiler(&hub_shared, &target_id).await;
+    super::download::maybe_sync_page_download_policy(&hub_shared, &target_id).await;
     let wire_target_id = if for_tab {
         format!("tab-{target_id}")
     } else {

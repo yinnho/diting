@@ -51,7 +51,7 @@ async fn open_output_page(
         use_proxy,
         &target,
         tls_fingerprint,
-        html_mode || cookies.is_empty(),
+        !html_mode && cookies.is_empty(),
     )?;
     if !html_mode {
         inject_cookies(&browser, cookies, url);

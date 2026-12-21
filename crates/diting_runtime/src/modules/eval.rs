@@ -327,7 +327,9 @@ impl ModuleMap {
             } else {
                 // Synchronous failure outside the TLA promise (linking
                 // machinery). Surface the pending exception's message.
-                let msg = match tc.exception() {
+                let exc = tc.exception();
+                tc.reset();
+                let msg = match exc {
                     Some(e) => {
                         report_module_uncaught_error(tc, e, &url);
                         value_to_message(tc, e)

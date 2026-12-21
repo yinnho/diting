@@ -116,7 +116,7 @@ fn install_dom_observer_js(frame_lit: &str) -> String {
                         var pvId = pv ? (dom.reg.frontIds.get(pv) || 0) : 0;\
                         var desc = (wasWs !== isWs) ? dom.describeTree(t, {frame_lit}, 0, false, true, undefined, true) : null;\
                         if (wasWs && !isWs) {{ for (var si = 0; si < parSids.length; si++) dom.markPub(parSids[si], t, false); }}\
-                        _send('__diting_ws_cdata', {{ nodeId: tid, parentNodeId: parId, previousNodeId: pvId, characterData: newVal, wasWs: wasWs, isWs: isWs, node: desc, __sids: sids, __parSids: parSids }});\
+                        _send('__diting_ws_cdata', {{ nodeId: tid, parentNodeId: parId, previousNodeId: pvId, characterData: newVal, wasWs: wasWs, isWs: isWs, node: desc, __next: dom.reg.backendNext, __sids: sids, __parSids: parSids }});\
                     }} else if (rec.type === 'childList') {{\
                         if (!sids.length) continue;\
                         var expSids = [], unexpSids = [];\
@@ -148,7 +148,7 @@ fn install_dom_observer_js(frame_lit: &str) -> String {
                                 var prevId = prev ? (dom.reg.frontIds.get(prev) || 0) : 0;\
                                 var desc = dom.describeTree(added, {frame_lit}, -1, false, true);\
                                 for (var ei = 0; ei < expSids.length; ei++) _markTreePub(expSids[ei], added);\
-                                _send('DOM.childNodeInserted', {{ parentNodeId: tid, previousNodeId: prevId, node: desc, __sids: expSids }});\
+                                _send('DOM.childNodeInserted', {{ parentNodeId: tid, previousNodeId: prevId, node: desc, __next: dom.reg.backendNext, __sids: expSids }});\
                             }}\
                         }}\
                     }}\
@@ -174,7 +174,9 @@ fn install_dom_observer_js(frame_lit: &str) -> String {
                         var cur = _openDomRef;\
                         if (cur && cur.reg) {{\
                             globalThis.__diting_cdp_front_next = Math.max(globalThis.__diting_cdp_front_next || 1, cur.reg.frontNext || 1);\
-                            globalThis.__diting_cdp_backend_next = Math.max(globalThis.__diting_cdp_backend_next || 1, cur.reg.backendNext || 1);\
+                            var __nextB = Math.max(globalThis.__diting_cdp_backend_next || 1, cur.reg.backendNext || 1);\
+                            globalThis.__diting_cdp_backend_next = __nextB;\
+                            if (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.resetBackendIds === 'function') globalThis.__diting_cdp.resetBackendIds(__nextB);\
                             cur.reg.doc = null;\
                         }}\
                         _send('DOM.documentUpdated', {{}});\
@@ -950,9 +952,8 @@ pub(super) async fn reset_dom_registry_on_write_nav(engine: &str) {
             globalThis.__diting_cdp_front_next = Math.max(globalThis.__diting_cdp_front_next || 1, d.reg.frontNext || 1);\
             var nextB = Math.max(globalThis.__diting_cdp_backend_next || 1, d.reg.backendNext || 1);\
             globalThis.__diting_cdp_backend_next = nextB;\
-            d.reg.docBase = nextB;\
+            if (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.resetBackendIds === 'function') globalThis.__diting_cdp.resetBackendIds(nextB);\
             d.reg.backendNext = nextB;\
-            d.reg.synthNext = nextB + 1;\
             d.reg.synthIds = new WeakMap();\
             d.reg.synthNodes = Object.create(null);\
             d.reg.frontIds = new WeakMap();\

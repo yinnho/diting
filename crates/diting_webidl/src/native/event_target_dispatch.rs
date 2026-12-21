@@ -319,12 +319,13 @@ fn invoke<'a>(
                         }
                     }
                     if tc.has_caught() && !tc.has_terminated() {
-                        if let Some(exc) = tc.exception() {
-                            let msg = tc.message();
+                        let exc = tc.exception();
+                        let msg = tc.message();
+                        tc.reset();
+                        if let Some(exc) = exc {
                             stamp_caught_err_loc(tc, exc, msg);
                             report(tc, h, exc);
                         }
-                        tc.reset();
                     }
                 }
                 if let Some((prev_prop, prev_cont)) = prev_inc {
@@ -439,12 +440,13 @@ fn invoke<'a>(
                 }
             }
             if tc.has_caught() && !tc.has_terminated() {
-                if let Some(exc) = tc.exception() {
-                    let msg = tc.message();
+                let exc = tc.exception();
+                let msg = tc.message();
+                tc.reset();
+                if let Some(exc) = exc {
                     stamp_caught_err_loc(tc, exc, msg);
                     report(tc, h, exc);
                 }
-                tc.reset();
             }
         }
         if let Some((prev_prop, prev_cont)) = prev_inc {

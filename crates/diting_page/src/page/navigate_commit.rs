@@ -729,6 +729,34 @@ impl Page {
             return Ok(());
         }
 
+        // Pre-fetch deny short-circuit for forced `<a download>` clicks: when
+        // CDP download policy is `"deny"`, avoid transferring or buffering the
+        // body at all while still emitting a zero-byte `PageDownload` so CDP
+        // announces `downloadWillBegin` + `downloadProgress(state: "canceled")`.
+        if self.download_denied {
+            if let Some(forced_download) = method.strip_prefix("DOWNLOAD:") {
+                let suggested_filename = (!forced_download.is_empty())
+                    .then(|| forced_download.to_string())
+                    .or_else(|| {
+                        url.path_segments()
+                            .and_then(|mut segs| segs.next_back())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| "download".to_string());
+                self.pending_downloads.push(super::PageDownload {
+                    url: url.to_string(),
+                    suggested_filename,
+                    bytes: Vec::new(),
+                });
+                if let Some(js) = self.js.as_mut() {
+                    js.set_global_null("__virtualUrl");
+                }
+                self.lifecycle = LifecycleState::Loaded;
+                return Ok(());
+            }
+        }
+
         let t_fetch = std::time::Instant::now();
         let response = self
             .fetch_navigation_response(&url, url_str, method, body)
@@ -812,7 +840,11 @@ impl Page {
             let dl = super::PageDownload {
                 url: response.url.to_string(),
                 suggested_filename,
-                bytes: response.body,
+                bytes: if self.download_denied {
+                    Vec::new()
+                } else {
+                    response.body
+                },
             };
             while self.pending_downloads.len() >= MAX_PENDING_DOWNLOADS {
                 self.pending_downloads.remove(0);

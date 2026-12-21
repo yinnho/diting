@@ -655,6 +655,7 @@ pub async fn verify(
                 .into(),
         );
     };
+    crate::server::validate_nav_url(&vurl, false)?;
     // Teach-first: a caller-supplied spec wins even when the eval below
     // fails, so a broken predicate can be corrected on the next call.
     // Field-scoped atomic write — the scratch session's own per-command

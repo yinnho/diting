@@ -471,102 +471,8 @@ async fn collect_visible_iframes(
 /// Cap composited iframes per screenshot capture so an iframe-flood page
 /// cannot trigger unbounded subdocument raster allocations.
 const MAX_COMPOSITED_IFRAMES: usize = 32;
-
-struct PreparedIframeComposite {
-    dst_x0: i64,
-    dst_y0: i64,
-    width: u32,
-    height: u32,
-    rgba: Vec<u8>,
-}
-
-async fn prepare_iframe_composites(
-    engine_session: &str,
-    bw: usize,
-    bh: usize,
-    iframes: &[IframeComposite],
-    scale: f64,
-) -> Vec<PreparedIframeComposite> {
-    if !scale.is_finite() || scale <= 0.0 {
-        return Vec::new();
-    }
-    let mut prepared = Vec::new();
-    for ifr in iframes.iter().take(MAX_COMPOSITED_IFRAMES) {
-        if !ifr.x.is_finite()
-            || !ifr.y.is_finite()
-            || !ifr.cw.is_finite()
-            || !ifr.ch.is_finite()
-            || !ifr.scale_x.is_finite()
-            || ifr.cw <= 0.0
-            || ifr.ch <= 0.0
-        {
-            continue;
-        }
-        let cw = (ifr.cw as f32).clamp(1.0, 4096.0);
-        let ch = (ifr.ch as f32).clamp(1.0, 4096.0);
-        let eff_scale = ((scale * ifr.scale_x) as f32).clamp(0.1, 4.0);
-        let dst_x0 = (ifr.x * scale).round();
-        let dst_y0 = (ifr.y * scale).round();
-        let approx_w = (cw * eff_scale).ceil() as f64;
-        let approx_h = (ch * eff_scale).ceil() as f64;
-        if dst_x0 >= bw as f64
-            || dst_y0 >= bh as f64
-            || dst_x0 + approx_w <= 0.0
-            || dst_y0 + approx_h <= 0.0
-        {
-            continue;
-        }
-        if let Some((width, height, rgba)) =
-            send_command(engine_session, |reply| SessionCommand::SubdocRaster {
-                root_nid: ifr.root_nid,
-                width: cw,
-                height: ch,
-                scale: eff_scale,
-                reply,
-            })
-            .await
-            .ok()
-            .flatten()
-        {
-            prepared.push(PreparedIframeComposite {
-                dst_x0: dst_x0 as i64,
-                dst_y0: dst_y0 as i64,
-                width,
-                height,
-                rgba,
-            });
-        }
-    }
-    prepared
-}
-
-fn blit_iframes_sync(base: &mut DecodedImage, prepared: Vec<PreparedIframeComposite>) {
-    if prepared.is_empty() {
-        return;
-    }
-    let bw = base.width as usize;
-    let bh = base.height as usize;
-    let Some(base_bytes) = bw.checked_mul(bh).and_then(|n| n.checked_mul(4)) else {
-        return;
-    };
-    if base.rgba.len() < base_bytes {
-        return;
-    }
-    let mut rgba = base.rgba.as_ref().clone();
-    for item in prepared {
-        blit_rgba_clipped(
-            &mut rgba,
-            bw,
-            bh,
-            &item.rgba,
-            item.width as usize,
-            item.height as usize,
-            item.dst_x0,
-            item.dst_y0,
-        );
-    }
-    *base = DecodedImage::new(base.width, base.height, rgba);
-}
+/// Hard per-iframe pixel cap (16M pixels = 64 MiB RGBA) matching band_frame_subdoc.
+const MAX_IFRAME_COMPOSITE_PIXELS: u64 = 16_777_216;
 
 #[allow(clippy::too_many_arguments)]
 fn blit_rgba_clipped(
@@ -628,28 +534,89 @@ async fn composite_iframes_rgba(
     whole_document: bool,
     scale: f64,
 ) -> Result<(), String> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return Ok(());
+    }
     let iframes = collect_visible_iframes(engine_session, whole_document).await;
     if iframes.is_empty() {
         return Ok(());
     }
-    let prepared = prepare_iframe_composites(
-        engine_session,
-        image.width as usize,
-        image.height as usize,
-        &iframes,
-        scale,
-    )
-    .await;
-    if prepared.is_empty() {
+    let bw = image.width as usize;
+    let bh = image.height as usize;
+    let Some(base_bytes) = bw.checked_mul(bh).and_then(|n| n.checked_mul(4)) else {
+        return Ok(());
+    };
+    if image.rgba.len() < base_bytes {
         return Ok(());
     }
-    let mut owned = std::mem::replace(image, DecodedImage::new(0, 0, Vec::new()));
-    *image = tokio::task::spawn_blocking(move || {
-        blit_iframes_sync(&mut owned, prepared);
-        owned
-    })
-    .await
-    .map_err(|err| format!("{METHOD}: composite task failed: {err}"))?;
+    let mut dst_rgba: Option<Vec<u8>> = None;
+    for ifr in iframes.iter().take(MAX_COMPOSITED_IFRAMES) {
+        if !ifr.x.is_finite()
+            || !ifr.y.is_finite()
+            || !ifr.cw.is_finite()
+            || !ifr.ch.is_finite()
+            || !ifr.scale_x.is_finite()
+            || ifr.cw <= 0.0
+            || ifr.ch <= 0.0
+        {
+            continue;
+        }
+        let mut eff_scale = ((scale * ifr.scale_x) as f32).clamp(0.1, 4.0);
+        let dst_x0 = (ifr.x * scale).round();
+        let dst_y0 = (ifr.y * scale).round();
+        // Clip the requested iframe CSS extent to what can actually land inside
+        // the target image `(bw, bh)`, avoiding multi-gigabyte off-screen rasters.
+        let max_vis_w_px = ((bw as f64) - dst_x0).max(0.0);
+        let max_vis_h_px = ((bh as f64) - dst_y0).max(0.0);
+        let max_vis_cw = (max_vis_w_px / eff_scale as f64).ceil().max(1.0) as f32;
+        let max_vis_ch = (max_vis_h_px / eff_scale as f64).ceil().max(1.0) as f32;
+        let cw = (ifr.cw as f32).min(max_vis_cw).clamp(1.0, 4096.0);
+        let ch = (ifr.ch as f32).min(max_vis_ch).clamp(1.0, 4096.0);
+        let est_px =
+            ((cw * eff_scale).ceil() as u64).saturating_mul((ch * eff_scale).ceil() as u64);
+        if est_px > MAX_IFRAME_COMPOSITE_PIXELS {
+            let factor = (MAX_IFRAME_COMPOSITE_PIXELS as f64 / est_px as f64).sqrt();
+            eff_scale = (eff_scale as f64 * factor).max(0.1) as f32;
+        }
+        let approx_w = (cw * eff_scale).ceil() as f64;
+        let approx_h = (ch * eff_scale).ceil() as f64;
+        if dst_x0 >= bw as f64
+            || dst_y0 >= bh as f64
+            || dst_x0 + approx_w <= 0.0
+            || dst_y0 + approx_h <= 0.0
+        {
+            continue;
+        }
+        // Rasterize ONE iframe at a time and blit immediately into the target
+        // canvas so at most one iframe RGBA buffer lives in memory at once.
+        if let Some((width, height, src_rgba)) =
+            send_command(engine_session, |reply| SessionCommand::SubdocRaster {
+                root_nid: ifr.root_nid,
+                width: cw,
+                height: ch,
+                scale: eff_scale,
+                reply,
+            })
+            .await
+            .ok()
+            .flatten()
+        {
+            let rgba = dst_rgba.get_or_insert_with(|| image.rgba.as_ref().clone());
+            blit_rgba_clipped(
+                rgba,
+                bw,
+                bh,
+                &src_rgba,
+                width as usize,
+                height as usize,
+                dst_x0 as i64,
+                dst_y0 as i64,
+            );
+        }
+    }
+    if let Some(rgba) = dst_rgba {
+        *image = DecodedImage::new(image.width, image.height, rgba);
+    }
     Ok(())
 }
 

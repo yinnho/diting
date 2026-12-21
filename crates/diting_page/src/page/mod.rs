@@ -204,14 +204,11 @@ pub struct Page {
     pub url: Option<Url>,
     pub dom: Option<DomTree>,
     pub js: Option<JsRuntime>,
-    /// sessionStorage snapshot for the CURRENT document, as `(origin, entries)`.
-    /// sessionStorage is per-tab-per-origin: it survives a same-origin
-    /// navigation (like a reload) but a cross-origin one discards it. The realm
-    /// is rebuilt on every navigation (`init_js`) and parked on target switch
-    /// (`suspend_js`/`resume_js`), so we snapshot before teardown and re-seed
-    /// after rebuild — otherwise a same-origin navigation or a second target's
-    /// evaluate wipes the store (upstream #678).
-    session_storage: Option<(String, std::collections::HashMap<String, String>)>,
+    /// Per-tab, origin-partitioned `sessionStorage` snapshots keyed by origin.
+    /// Per HTML §11.2.1, `sessionStorage` survives same-origin reloads AND
+    /// cross-origin roundtrips (e.g. A -> SSO IdP B -> A) within the same tab
+    /// while remaining isolated across distinct origins.
+    session_storage: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
     /// Pre-navigation Web Storage seed (`localStorage` + `sessionStorage`)
     /// applied inside [`Page::init_js`] BEFORE the committed document's scripts
     /// run so SPA boot auth guards see restored tokens instead of bouncing to
@@ -317,6 +314,10 @@ pub struct Page {
     pub history_reset_js_len: Option<usize>,
     /// Downloads captured from `Content-Disposition: attachment` or `<a download>`.
     pub(crate) pending_downloads: Vec<PageDownload>,
+    /// When true (set by CDP `setDownloadBehavior(behavior: "deny")`), forced
+    /// `<a download>` navigations and `Content-Disposition: attachment`
+    /// responses drop their bodies before buffering.
+    pub(crate) download_denied: bool,
     pub(crate) network_events: Vec<NetworkEvent>,
     /// Generic session-scoped network watcher (`POST /session/:id/net-watch`).
     pub net_watch: net_watch::NetWatch,
@@ -535,6 +536,7 @@ impl Page {
             pending_nav_activation: None,
             history_reset_js_len: None,
             pending_downloads: Vec::new(),
+            download_denied: false,
             network_events: Vec::new(),
             net_watch: net_watch::NetWatch::default(),
             carried_network_events: Vec::new(),
@@ -544,7 +546,7 @@ impl Page {
             realm_epoch: 0,
             network_event_counter: 0,
             network_seq: 0,
-            session_storage: None,
+            session_storage: std::collections::HashMap::new(),
             pending_initial_storage: None,
             suspended_console: Vec::new(),
             viewport_override: None,
@@ -677,6 +679,11 @@ impl Page {
         if let Some(js) = &self.js {
             js.set_layout_policy(policy);
         }
+    }
+
+    pub fn set_download_denied(&mut self, denied: bool) {
+        self.download_denied = denied;
+        self.http_client.set_deny_attachment_body(denied);
     }
 
     pub fn set_pump_task_watchdog_ms(&mut self, ms: Option<u64>) {

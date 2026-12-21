@@ -42,7 +42,9 @@ mod timing;
 use condition::{eval_condition, js_truthy, CONDITION_OPS};
 use timing::{with_timing, StepStarts};
 mod transcript;
+mod validate;
 use transcript::{exec_transcript_audio_step, exec_transcript_frames_step};
+use validate::{validate_create_inputs, validate_nav_guards};
 
 // ---------------------------------------------------------------------------
 // Recording → flow.json
@@ -290,6 +292,7 @@ async fn exec_step(
     match op {
         "navigate" => {
             let url = str_arg(a, "url", op)?;
+            validate_nav_guards(&url, "step 'navigate'").await?;
             let wait_until = match a.get("wait_until") {
                 Some(v) if !v.is_null() => Some(
                     serde_json::from_value::<crate::server::FetchWaitUntil>(v.clone())
@@ -1108,15 +1111,10 @@ async fn run_flow_inner(
                     })
                 }
             };
-            let cookies = c
-                .get("cookies")
-                .and_then(|v| v.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let (cookies, storage) = match validate_create_inputs(&c).await {
+                Ok(v) => v,
+                Err(failure) => return failure,
+            };
             let pin = match (opt_u32(&c, "width"), opt_u32(&c, "height")) {
                 (Some(w), Some(h)) => Some((
                     Some(w),
@@ -1172,7 +1170,7 @@ async fn run_flow_inner(
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
                 cookies,
-                c.get("storage").filter(|v| v.is_object()).cloned(),
+                storage,
                 None,
                 pin,
                 false,

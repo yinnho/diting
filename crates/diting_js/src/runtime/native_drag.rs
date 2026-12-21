@@ -12,7 +12,7 @@ use base64::Engine as _;
 use serde_json::Value;
 use v8::Local;
 
-use super::native_interact::mark_trusted;
+use super::native_interact::{dispatch_native_event, mark_trusted};
 use super::native_mouse::{get_native_ctor, hit_target};
 use super::subresource_boot::{
     call_method, el_get_attr, el_has_attr, get_bool, get_obj, get_prop, get_str_opt, s_val,
@@ -529,9 +529,7 @@ fn run_content_editable_drop(
 ) {
     let has_html = !html_text.is_empty();
     if let Some(bi) = make_drop_input_ev(scope, global, "beforeinput", plain_text, has_html, true) {
-        if !call_method(scope, host, "dispatchEvent", &[bi.into()])
-            .is_none_or(|v| v.boolean_value(scope))
-        {
+        if !dispatch_native_event(scope, global, host, bi) {
             return;
         }
     }
@@ -693,7 +691,7 @@ fn run_content_editable_drop(
     }
 
     if let Some(inp) = make_drop_input_ev(scope, global, "input", plain_text, has_html, false) {
-        let _ = call_method(scope, host, "dispatchEvent", &[inp.into()]);
+        let _ = dispatch_native_event(scope, global, host, inp);
     }
 }
 
@@ -733,7 +731,7 @@ impl JsRuntime {
                             if let Some(ev) =
                                 make_drag_event(tc, global, "dragleave", x, y, modifiers, dt, false)
                             {
-                                let _ = call_method(tc, leave_t, "dispatchEvent", &[ev.into()]);
+                                let _ = dispatch_native_event(tc, global, leave_t, ev);
                             }
                         }
                     }
@@ -769,7 +767,7 @@ impl JsRuntime {
                         if let Some(ev) =
                             make_drag_event(tc, global, "dragenter", ex, ey, modifiers, dt, true)
                         {
-                            let _ = call_method(tc, target, "dispatchEvent", &[ev.into()]);
+                            let _ = dispatch_native_event(tc, global, target, ev);
                         }
                     }
                 }
@@ -785,7 +783,7 @@ impl JsRuntime {
                         if let Some(ev) =
                             make_drag_event(tc, global, "dragover", ex, ey, modifiers, dt, true)
                         {
-                            let _ = call_method(tc, target, "dispatchEvent", &[ev.into()]);
+                            let _ = dispatch_native_event(tc, global, target, ev);
                         }
                     }
                 }
@@ -807,7 +805,7 @@ impl JsRuntime {
                         disable_drag_session(tc, sess);
                         return;
                     };
-                    let _ = call_method(tc, target, "dispatchEvent", &[neg_ev.into()]);
+                    let _ = dispatch_native_event(tc, global, target, neg_ev);
 
                     let mut accepted = false;
                     let mut final_de = "none".to_string();
@@ -851,7 +849,7 @@ impl JsRuntime {
                         if let Some(drop_ev) =
                             make_drag_event(tc, global, "drop", ex, ey, modifiers, drop_dt, true)
                         {
-                            let _ = call_method(tc, target, "dispatchEvent", &[drop_ev.into()]);
+                            let _ = dispatch_native_event(tc, global, target, drop_ev);
                             if !get_bool(tc, drop_ev, "defaultPrevented") {
                                 if is_file_input(tc, target) {
                                     if let Some(dropped_files) = get_obj(tc, drop_dt, "files") {
@@ -878,11 +876,8 @@ impl JsRuntime {
                                                         .new_instance(tc, &[kv.into(), init.into()])
                                                     {
                                                         let e = mark_trusted(tc, global, e);
-                                                        let _ = call_method(
-                                                            tc,
-                                                            target,
-                                                            "dispatchEvent",
-                                                            &[e.into()],
+                                                        let _ = dispatch_native_event(
+                                                            tc, global, target, e,
                                                         );
                                                     }
                                                 }
@@ -934,12 +929,7 @@ impl JsRuntime {
                                             ev_ctor.new_instance(tc, &[kv.into(), init.into()])
                                         {
                                             let ie = mark_trusted(tc, global, ie);
-                                            let _ = call_method(
-                                                tc,
-                                                target,
-                                                "dispatchEvent",
-                                                &[ie.into()],
-                                            );
+                                            let _ = dispatch_native_event(tc, global, target, ie);
                                         }
                                     }
                                 } else if let Some(ce_host) = get_content_editable_host(tc, target)
