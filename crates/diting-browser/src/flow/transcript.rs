@@ -197,26 +197,38 @@ fn validate_local_media_input(input: &str, op: &str) -> Result<(), String> {
 }
 
 /// Canonicalize `input`, verify it is an existing regular file (never a FIFO,
-/// device like `/dev/zero`, or directory), and enforce optional `DITING_MEDIA_DIR`
-/// root confinement.
+/// device like `/dev/zero`, or directory), and enforce either explicit
+/// `DITING_MEDIA_DIR` root confinement or `DITING_ALLOW_FILE_ACCESS=1`.
 fn resolve_local_media_file(input: &str, op: &str) -> Result<PathBuf, String> {
+    let media_dir = std::env::var("DITING_MEDIA_DIR")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let allow_all = diting::diting_net::client::allow_file_access();
+    if media_dir.is_none() && !allow_all {
+        return Err(format!(
+            "{op}: local media file access requires DITING_MEDIA_DIR or DITING_ALLOW_FILE_ACCESS=1"
+        ));
+    }
+    let root_canon = match media_dir {
+        Some(ref root) => Some(
+            std::fs::canonicalize(root)
+                .map_err(|e| format!("{op}: invalid DITING_MEDIA_DIR {root:?}: {e}"))?,
+        ),
+        None => None,
+    };
     let canonical = std::fs::canonicalize(Path::new(input))
         .map_err(|e| format!("{op}: cannot resolve local media file {input:?}: {e}"))?;
+    if let Some(ref root) = root_canon {
+        if !canonical.starts_with(root) {
+            return Err(format!(
+                "{op}: input path escapes DITING_MEDIA_DIR confinement"
+            ));
+        }
+    }
     let meta = std::fs::symlink_metadata(&canonical)
         .map_err(|e| format!("{op}: cannot stat local media file {input:?}: {e}"))?;
     if !meta.is_file() {
         return Err(format!("{op}: input must be a regular file"));
-    }
-    if let Ok(root) = std::env::var("DITING_MEDIA_DIR") {
-        if !root.is_empty() {
-            let root_canon = std::fs::canonicalize(&root)
-                .map_err(|e| format!("{op}: invalid DITING_MEDIA_DIR {root:?}: {e}"))?;
-            if !canonical.starts_with(&root_canon) {
-                return Err(format!(
-                    "{op}: input path escapes DITING_MEDIA_DIR confinement"
-                ));
-            }
-        }
     }
     Ok(canonical)
 }

@@ -10,27 +10,41 @@
     boundSeqNodes: new Map()
   };
 
+  var _markNativeFn = (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.markNative === 'function')
+    ? globalThis.__diting_cdp.markNative
+    : null;
   function markNative(fn) {
-    if (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.markNative === 'function') {
-      try { globalThis.__diting_cdp.markNative(fn); } catch (_) {}
+    if (typeof _markNativeFn === 'function') {
+      try { _markNativeFn(fn); } catch (_) {}
     }
     return fn;
   }
 
+  var _insp = null;
+  function claimInspector() {
+    if (!_insp && typeof globalThis.__diting_inspector_claim === 'function') {
+      try { _insp = globalThis.__diting_inspector_claim(); } catch (_) {}
+    }
+    return _insp;
+  }
+  claimInspector();
+
   function pauseSession(sid, reason, dataObj) {
-    var sched = globalThis.__diting_inspector_schedule_pause;
+    var insp = claimInspector();
+    var sched = insp && insp.schedulePause;
     if (typeof sched !== 'function') return;
     if (!sched(sid, reason, JSON.stringify(dataObj))) return;
     try {
       (function __diting_dom_debugger_pause__() { return 0; })();
     } finally {
-      var cancel = globalThis.__diting_inspector_cancel_pause;
+      var cancel = insp && insp.cancelPause;
       if (typeof cancel === 'function') cancel(sid);
     }
   }
 
   function emitToSession(sid, method, params) {
-    var emit = globalThis.__diting_inspector_emit;
+    var insp = claimInspector();
+    var emit = insp && insp.emit;
     if (typeof emit === 'function') {
       emit(sid, JSON.stringify({ method: method, params: params }));
     }
@@ -582,6 +596,7 @@
 
   var api = {
     applyConfig: function(cfg) {
+      claimInspector();
       state.cfg = cfg || { frameId: '', eventSessions: [], xhrSessions: [], domSessions: [] };
       if (state.cfg.eventSessions && state.cfg.eventSessions.length > 0) {
         Object.defineProperty(globalThis, '__diting_before_event_listener', {

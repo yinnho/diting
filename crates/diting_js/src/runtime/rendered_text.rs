@@ -189,7 +189,7 @@ fn add_frames_text(
     for frame in frames.into_iter().take(16) {
         let child = {
             v8::tc_scope!(let tc, scope);
-            let c = get_obj(tc, frame, "_iframeDoc");
+            let c = diting_webidl::get_iframe_doc(tc, frame);
             if tc.has_caught() {
                 tc.reset();
                 None

@@ -442,16 +442,22 @@ pub(crate) fn strip_domain_attr_for_host_prefix(entry: &str) -> String {
         return entry.to_string();
     };
     let name = first.split_once('=').map(|(n, _)| n.trim()).unwrap_or("");
-    if name.len() < 7 || !name.as_bytes()[..7].eq_ignore_ascii_case(b"__host-") {
+    let rest: Vec<&str> = parts.collect();
+    let is_host_prefix = name.len() >= 7 && name.as_bytes()[..7].eq_ignore_ascii_case(b"__host-");
+    let has_host_only_marker = rest
+        .iter()
+        .any(|a| a.trim().eq_ignore_ascii_case("hostonly"));
+    if !is_host_prefix && !has_host_only_marker {
         return entry.to_string();
     }
     let mut out = first.to_string();
-    for attr in parts {
+    for attr in rest {
         let trimmed = attr.trim();
         let is_domain = trimmed
             .split_once('=')
             .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("domain"));
-        if !is_domain {
+        let is_host_only = trimmed.eq_ignore_ascii_case("hostonly");
+        if !is_domain && !is_host_only {
             out.push(';');
             out.push_str(attr);
         }

@@ -126,6 +126,30 @@ fn collect_external_references() -> Vec<v8::ExternalReference> {
     v
 }
 
+/// Read the hidden `v8::Private` `_iframeDoc` handle on an `HTMLIFrameElement`.
+pub fn get_iframe_doc<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    iframe_el: v8::Local<'_, v8::Object>,
+) -> Option<v8::Local<'s, v8::Object>> {
+    webidl::core::v8_util::priv_get_obj(scope, iframe_el, b"diting#iframeDoc")
+}
+
+/// Read the hidden `v8::Private` `_iframeWin` handle on an `HTMLIFrameElement`.
+pub fn get_iframe_win<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    iframe_el: v8::Local<'_, v8::Object>,
+) -> Option<v8::Local<'s, v8::Object>> {
+    webidl::core::v8_util::priv_get_obj(scope, iframe_el, b"diting#iframeWin")
+}
+
+/// Read the hidden `v8::Private` `_iframeEl` owner element on an `_IframeDocument`.
+pub fn get_iframe_el<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    iframe_doc: v8::Local<'_, v8::Object>,
+) -> Option<v8::Local<'s, v8::Object>> {
+    webidl::core::v8_util::priv_get_obj(scope, iframe_doc, b"diting#iframeEl")
+}
+
 /// Register `diting_webidl`'s snapshot external references and runtime hooks
 /// (native Segment-0 faces, Trusted Types / CSP codegen gates, worker module
 /// interceptors) into `diting_runtime`.

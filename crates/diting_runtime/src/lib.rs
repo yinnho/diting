@@ -66,7 +66,9 @@ pub use v8;
 pub mod vm;
 
 pub use driver::{AfterTicks, OpDriver};
-pub use hooks::{register_runtime_hooks, RuntimeHooks};
+pub use hooks::{
+    is_known_public_suffix, register_public_suffix_checker, register_runtime_hooks, RuntimeHooks,
+};
 pub use modules::{
     ModuleEvalError, ModuleId, ModuleLoadResponse, ModuleLoader, ModuleLoaderError, ModuleSource,
     RequestedModuleType,

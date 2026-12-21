@@ -1086,7 +1086,13 @@ fn ensure_lazy_iframe_pair(
         "about:blank".to_string()
     } else {
         prop_to_str(scope, this, "src")
-            .filter(|s| s.contains("://"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| {
+                s.contains("://")
+                    || s.get(..5).is_some_and(|p| {
+                        p.eq_ignore_ascii_case("data:") || p.eq_ignore_ascii_case("blob:")
+                    })
+            })
             .unwrap_or_else(|| "about:blank".to_string())
     };
     build_iframe_doc_win(
@@ -1123,32 +1129,7 @@ webidl_cb!(pub(crate) fn cb_iframe_content_doc_get(scope, global, args, mut rv) 
         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
         .and_then(as_obj)
     {
-        let page_origin = page_origin_str(scope, global);
-        let doc_url = get_prop(scope, idoc, "_url")
-            .filter(|v| v.boolean_value(scope))
-            .or_else(|| get_prop(scope, this, "src").filter(|v| v.boolean_value(scope)))
-            .and_then(|v| v.to_string(scope))
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        let iframe_origin = {
-            v8::tc_scope!(let tc, scope);
-            prop_fn(tc, global, "URL")
-                .and_then(|uc| {
-                    let uv = v8_str(tc, &doc_url);
-                    uc.new_instance(tc, &[uv.into()])
-                })
-                .and_then(|uo| get_prop(tc, uo, "origin"))
-                .and_then(|v| v.to_string(tc))
-                .map(|s| s.to_rust_string_lossy(tc))
-                .unwrap_or_default()
-        };
-        if el_has_attr(scope, this, "srcdoc")
-            || page_origin == iframe_origin
-            || doc_url.is_empty()
-            || doc_url == "about:blank"
-            || doc_url == "about:srcdoc"
-            || !doc_url.contains("://")
-        {
+        if crate::webidl::iframe::iframe_nav::is_same_origin_frame(scope, global, this) {
             rv.set(idoc.into());
         } else {
             rv.set_null();
@@ -1156,6 +1137,10 @@ webidl_cb!(pub(crate) fn cb_iframe_content_doc_get(scope, global, args, mut rv) 
         return None;
     }
     ensure_lazy_iframe_pair(scope, global, this);
+    if !crate::webidl::iframe::iframe_nav::is_same_origin_frame(scope, global, this) {
+        rv.set_null();
+        return None;
+    }
     if let Some(idoc) = get_prop(scope, this, "_iframeDoc") {
         rv.set(idoc);
     } else {

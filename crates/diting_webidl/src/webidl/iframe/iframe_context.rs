@@ -318,6 +318,16 @@ pub(crate) fn ensure_child_context_for_win<'s>(
         // and `location = url` triggers navigation instead of shadowing.
         super::iframe_win::install_window_name_accessor(cscope, top_global, child_proxy, win);
         super::iframe_win::install_window_location_accessor(cscope, top_global, child_proxy, win);
+
+        // For cross-origin or opaque-sandboxed iframes, install fresh child-realm
+        // `navigator`, `screen`, `console`, `crypto`, and `performance` objects
+        // directly on `child_proxy` so `navigator.constructor.constructor(...)`
+        // stays strictly inside `child_ctx` and cannot reach parent `Function`.
+        let is_xo_or_sb = super::iframe_nav::frame_el_of_win(cscope, win)
+            .is_some_and(|fe| !super::iframe_nav::is_same_origin_with_host(cscope, top_global, fe));
+        if is_xo_or_sb {
+            install_isolated_child_globals(cscope, top_global, child_proxy);
+        }
     }
 
     {
@@ -327,6 +337,166 @@ pub(crate) fn ensure_child_context_for_win<'s>(
     let id_v: Local<v8::Value> = v8::Integer::new_from_unsigned(scope, ctx_id).into();
     priv_set(scope, win, PRIV_IFRAME_CTX_ID, id_v);
     existing_child_context_for_win(scope, win)
+}
+
+/// Install fresh child-realm `navigator`, `screen`, `console`, `crypto`, and
+/// `performance` objects on a cross-origin/sandboxed iframe's `child_proxy`.
+/// Every object and function created here belongs to `cscope`, severing any
+/// `*.constructor.constructor` prototype-chain path back to the parent realm.
+fn install_isolated_child_globals(
+    cscope: &mut v8::PinScope<'_, '_>,
+    top_global: Local<'_, v8::Object>,
+    child_proxy: Local<'_, v8::Object>,
+) {
+    let copy_prim = |sc: &mut v8::PinScope<'_, '_>,
+                     src: Local<'_, v8::Object>,
+                     dst: Local<'_, v8::Object>,
+                     key: &str| {
+        if let Some(v) = crate::webidl::fetch::blob_form::get_prop(sc, src, key) {
+            if v.is_string() || v.is_number() || v.is_boolean() || v.is_null() {
+                let k = v8_str(sc, key);
+                let _ = dst.set(sc, k.into(), v);
+            }
+        }
+    };
+
+    // Child-realm `navigator`
+    let nav = v8::Object::new(cscope);
+    if let Some(top_nav) = prop_obj(cscope, top_global, "navigator") {
+        for k in [
+            "userAgent",
+            "appName",
+            "appVersion",
+            "appCodeName",
+            "platform",
+            "vendor",
+            "product",
+            "language",
+            "cookieEnabled",
+            "onLine",
+            "hardwareConcurrency",
+            "maxTouchPoints",
+            "webdriver",
+        ] {
+            copy_prim(cscope, top_nav, nav, k);
+        }
+        let langs = v8::Array::new(cscope, 0);
+        if let Some(src_langs) = prop_obj(cscope, top_nav, "languages") {
+            let n = prop_u32(cscope, src_langs, "length").unwrap_or(0).min(16);
+            for i in 0..n {
+                if let Some(v) = src_langs.get_index(cscope, i).filter(|v| v.is_string()) {
+                    let _ = langs.set_index(cscope, i, v);
+                }
+            }
+        }
+        let lk = v8_str(cscope, "languages");
+        let _ = nav.set(cscope, lk.into(), langs.into());
+    }
+    let nk = v8_str(cscope, "navigator");
+    let _ = child_proxy.define_own_property(cscope, nk.into(), nav.into(), PropertyAttribute::NONE);
+
+    // Child-realm `screen`
+    let scr = v8::Object::new(cscope);
+    if let Some(top_scr) = prop_obj(cscope, top_global, "screen") {
+        for k in [
+            "width",
+            "height",
+            "availWidth",
+            "availHeight",
+            "availLeft",
+            "availTop",
+            "colorDepth",
+            "pixelDepth",
+        ] {
+            copy_prim(cscope, top_scr, scr, k);
+        }
+    }
+    let sk = v8_str(cscope, "screen");
+    let _ = child_proxy.define_own_property(cscope, sk.into(), scr.into(), PropertyAttribute::NONE);
+
+    // Child-realm `console`
+    let con = v8::Object::new(cscope);
+    let noop_cb = |scope: &mut v8::PinScope<'_, '_>,
+                   args: v8::FunctionCallbackArguments<'_>,
+                   rv: v8::ReturnValue<'_, v8::Value>| {
+        diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |_, _, mut rv| {
+            rv.set_undefined();
+        });
+    };
+    for m in [
+        "log", "warn", "error", "debug", "info", "trace", "dir", "clear",
+    ] {
+        if let Some(f) = v8::Function::new(cscope, noop_cb) {
+            let mk = v8_str(cscope, m);
+            let _ = con.set(cscope, mk.into(), f.into());
+        }
+    }
+    let ck = v8_str(cscope, "console");
+    let _ = child_proxy.define_own_property(cscope, ck.into(), con.into(), PropertyAttribute::NONE);
+
+    // Child-realm `performance`
+    let perf = v8::Object::new(cscope);
+    let now_cb = |scope: &mut v8::PinScope<'_, '_>,
+                  args: v8::FunctionCallbackArguments<'_>,
+                  rv: v8::ReturnValue<'_, v8::Value>| {
+        diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |sc, _, mut rv| {
+            let ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64() * 1000.0)
+                .unwrap_or(0.0);
+            rv.set(v8::Number::new(sc, ms % 1_000_000.0).into());
+        });
+    };
+    if let Some(f) = v8::Function::new(cscope, now_cb) {
+        let k = v8_str(cscope, "now");
+        let _ = perf.set(cscope, k.into(), f.into());
+    }
+    let pk = v8_str(cscope, "performance");
+    let _ =
+        child_proxy.define_own_property(cscope, pk.into(), perf.into(), PropertyAttribute::NONE);
+
+    // Child-realm `crypto`
+    let cry = v8::Object::new(cscope);
+    let grv_cb = |scope: &mut v8::PinScope<'_, '_>,
+                  args: v8::FunctionCallbackArguments<'_>,
+                  rv: v8::ReturnValue<'_, v8::Value>| {
+        diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |sc, args, mut rv| {
+            let v = args.get(0);
+            if let Ok(ta) = Local::<v8::ArrayBufferView>::try_from(v) {
+                let len = ta.byte_length().min(65536);
+                let mut buf = vec![0u8; len];
+                let mut seed = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0x9e37_79b9_7f4a_7c15);
+                for b in &mut buf {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    *b = (seed & 0xff) as u8;
+                }
+                let off = ta.byte_offset();
+                if let Some(ab) = ta.buffer(sc) {
+                    let store = ab.get_backing_store();
+                    for (i, byte) in buf.iter().enumerate() {
+                        if let Some(cell) = store.get(off + i) {
+                            cell.set(*byte);
+                        }
+                    }
+                }
+                rv.set(v);
+            } else {
+                rv.set_undefined();
+            }
+        });
+    };
+    if let Some(f) = v8::Function::new(cscope, grv_cb) {
+        let k = v8_str(cscope, "getRandomValues");
+        let _ = cry.set(cscope, k.into(), f.into());
+    }
+    let crk = v8_str(cscope, "crypto");
+    let _ =
+        child_proxy.define_own_property(cscope, crk.into(), cry.into(), PropertyAttribute::NONE);
 }
 
 /// Get or lazily create the child `v8::Context` global proxy (`JSGlobalProxy`)
@@ -634,9 +804,13 @@ fn ensure_isolated_world_context<'s>(
     host_doc: Option<Local<'_, v8::Value>>,
     proto_proxy: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Context>> {
+    const MAX_ISO_CONTEXTS: usize = 512;
     let reg = ensure_iframe_ctx_reg(scope);
     if let Some(existing) = reg.borrow().iso_contexts.get(&world_id).cloned() {
         return Some(Local::new(scope, &existing));
+    }
+    if reg.borrow().iso_contexts.len() >= MAX_ISO_CONTEXTS {
+        return None;
     }
     let main_ctx = scope.get_current_context();
     let iso_ctx = crate::webidl::core::v8_util::new_bare_child_context(scope, main_ctx);
@@ -678,30 +852,31 @@ fn run_script_in_target_context<'s>(
     target_ctx: Local<'_, v8::Context>,
     code: &str,
 ) -> Result<Option<Local<'s, v8::Value>>, Local<'s, v8::Value>> {
-    let outcome: Result<Option<v8::Global<v8::Value>>, v8::Global<v8::Value>> = {
-        v8::scope!(let hs, scope);
-        let cscope = &mut v8::ContextScope::new(hs, target_ctx);
-        let undef: Local<v8::Value> = v8::undefined(cscope).into();
-        v8::tc_scope!(let tc, cscope);
-        let src_s = v8_str(tc, code);
-        let compiled = v8::Script::compile(tc, src_s, None);
-        if tc.has_caught() {
-            let ex = tc.exception().unwrap_or(undef);
-            tc.reset();
-            Err(v8::Global::new(tc, ex))
-        } else if let Some(script) = compiled {
-            let res = script.run(tc);
+    let outcome: Result<Option<v8::Global<v8::Value>>, v8::Global<v8::Value>> =
+        diting_runtime::vm::without_cdp_bridge_privileged(|| {
+            v8::scope!(let hs, scope);
+            let cscope = &mut v8::ContextScope::new(hs, target_ctx);
+            let undef: Local<v8::Value> = v8::undefined(cscope).into();
+            v8::tc_scope!(let tc, cscope);
+            let src_s = v8_str(tc, code);
+            let compiled = v8::Script::compile(tc, src_s, None);
             if tc.has_caught() {
                 let ex = tc.exception().unwrap_or(undef);
                 tc.reset();
                 Err(v8::Global::new(tc, ex))
+            } else if let Some(script) = compiled {
+                let res = script.run(tc);
+                if tc.has_caught() {
+                    let ex = tc.exception().unwrap_or(undef);
+                    tc.reset();
+                    Err(v8::Global::new(tc, ex))
+                } else {
+                    Ok(res.map(|v| v8::Global::new(tc, v)))
+                }
             } else {
-                Ok(res.map(|v| v8::Global::new(tc, v)))
+                Err(v8::Global::new(tc, undef))
             }
-        } else {
-            Err(v8::Global::new(tc, undef))
-        }
-    };
+        });
     match outcome {
         Ok(opt_g) => Ok(opt_g.map(|g| Local::new(scope, g))),
         Err(ex_g) => Err(Local::new(scope, ex_g)),
@@ -731,48 +906,49 @@ fn call_decl_in_target_context<'s>(
         this_arg.is_null_or_undefined() || this_arg.strict_equals(main_global.into());
     let this_g = (!use_ctx_global).then(|| v8::Global::new(scope, this_arg));
 
-    let outcome: Result<Option<v8::Global<v8::Value>>, v8::Global<v8::Value>> = {
-        v8::scope!(let hs, scope);
-        let cscope = &mut v8::ContextScope::new(hs, target_ctx);
-        let undef: Local<v8::Value> = v8::undefined(cscope).into();
-        let wrapped = format!("({decl}\n)");
-        v8::tc_scope!(let tc, cscope);
-        let src_s = v8_str(tc, &wrapped);
-        let compiled = v8::Script::compile(tc, src_s, None);
-        if tc.has_caught() {
-            let ex = tc.exception().unwrap_or(undef);
-            tc.reset();
-            Err(v8::Global::new(tc, ex))
-        } else if let Some(script) = compiled {
-            let fn_val = script.run(tc);
+    let outcome: Result<Option<v8::Global<v8::Value>>, v8::Global<v8::Value>> =
+        diting_runtime::vm::without_cdp_bridge_privileged(|| {
+            v8::scope!(let hs, scope);
+            let cscope = &mut v8::ContextScope::new(hs, target_ctx);
+            let undef: Local<v8::Value> = v8::undefined(cscope).into();
+            let wrapped = format!("({decl}\n)");
+            v8::tc_scope!(let tc, cscope);
+            let src_s = v8_str(tc, &wrapped);
+            let compiled = v8::Script::compile(tc, src_s, None);
             if tc.has_caught() {
                 let ex = tc.exception().unwrap_or(undef);
                 tc.reset();
                 Err(v8::Global::new(tc, ex))
-            } else if let Some(func) = fn_val.and_then(as_fn) {
-                let recv: Local<v8::Value> = match this_g.as_ref() {
-                    Some(g) => Local::new(tc, g),
-                    None => target_ctx.global(tc).into(),
-                };
-                let call_args: Vec<Local<v8::Value>> =
-                    fwd_globals.iter().map(|g| Local::new(tc, g)).collect();
-                let res = func.call(tc, recv, &call_args);
+            } else if let Some(script) = compiled {
+                let fn_val = script.run(tc);
                 if tc.has_caught() {
                     let ex = tc.exception().unwrap_or(undef);
                     tc.reset();
                     Err(v8::Global::new(tc, ex))
+                } else if let Some(func) = fn_val.and_then(as_fn) {
+                    let recv: Local<v8::Value> = match this_g.as_ref() {
+                        Some(g) => Local::new(tc, g),
+                        None => target_ctx.global(tc).into(),
+                    };
+                    let call_args: Vec<Local<v8::Value>> =
+                        fwd_globals.iter().map(|g| Local::new(tc, g)).collect();
+                    let res = func.call(tc, recv, &call_args);
+                    if tc.has_caught() {
+                        let ex = tc.exception().unwrap_or(undef);
+                        tc.reset();
+                        Err(v8::Global::new(tc, ex))
+                    } else {
+                        Ok(res.map(|v| v8::Global::new(tc, v)))
+                    }
                 } else {
-                    Ok(res.map(|v| v8::Global::new(tc, v)))
+                    let msg = v8_str(tc, "Given expression does not evaluate to a function");
+                    let err = v8::Exception::type_error(tc, msg);
+                    Err(v8::Global::new(tc, err))
                 }
             } else {
-                let msg = v8_str(tc, "Given expression does not evaluate to a function");
-                let err = v8::Exception::type_error(tc, msg);
-                Err(v8::Global::new(tc, err))
+                Err(v8::Global::new(tc, undef))
             }
-        } else {
-            Err(v8::Global::new(tc, undef))
-        }
-    };
+        });
     match outcome {
         Ok(opt_g) => Ok(opt_g.map(|g| Local::new(scope, g))),
         Err(ex_g) => Err(Local::new(scope, ex_g)),

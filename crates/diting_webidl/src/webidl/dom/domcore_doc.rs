@@ -122,11 +122,7 @@ fn doc_content_type_str(
     {
         return ct.to_rust_string_lossy(scope);
     }
-    let k_if = istr(scope, b"_iframeEl");
-    if this
-        .get(scope, k_if.into())
-        .is_some_and(|v| !v.is_undefined())
-    {
+    if crate::webidl::core::v8_util::priv_has(scope, this, b"diting#iframeEl") {
         if let Some(ct) = get_prop(scope, this, "contentType")
             .filter(|v| v.is_string() && v.boolean_value(scope))
             .and_then(|v| v.to_string(scope))
@@ -772,13 +768,27 @@ webidl_cb!(pub(crate) fn cb_doc_set(scope, args) -> Option<()> {
         }
         2 => {
             let vs_js = val.to_string(scope)?;
-            let vs = vs_js.to_rust_string_lossy(scope);
+            let vs = vs_js.to_rust_string_lossy(scope).trim().to_ascii_lowercase();
             let cur = get_prop(scope, this, "domain")
                 .and_then(|v| v.to_string(scope))
-                .map(|s| s.to_rust_string_lossy(scope))
+                .map(|s| s.to_rust_string_lossy(scope).trim().to_ascii_lowercase())
                 .unwrap_or_default();
-            if vs == cur || (!vs.is_empty() && cur.ends_with(&format!(".{vs}"))) {
-                def_own_hidden(scope, this, "_domainOverride", vs_js.into());
+            fn unbracket(h: &str) -> &str {
+                h.strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(h)
+            }
+            let is_ip = unbracket(&vs).parse::<std::net::IpAddr>().is_ok()
+                || unbracket(&cur).parse::<std::net::IpAddr>().is_ok();
+            let is_same = !vs.is_empty() && vs == cur;
+            let is_valid_suffix = !vs.is_empty()
+                && !is_ip
+                && cur.ends_with(&format!(".{vs}"))
+                && !diting_runtime::is_known_public_suffix(&vs)
+                && vs.contains('.');
+            if is_same || is_valid_suffix {
+                let norm_v = v8_str(scope, &vs);
+                def_own_hidden(scope, this, "_domainOverride", norm_v.into());
             } else {
                 svg_throw_dom(
                     scope,

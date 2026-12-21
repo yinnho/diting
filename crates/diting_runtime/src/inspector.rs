@@ -582,6 +582,47 @@ impl V8InspectorClientImpl for BridgeClient {
     }
 }
 
+fn cb_inspector_claim(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: FunctionCallbackArguments<'_>,
+    rv: ReturnValue<'_, v8::Value>,
+) {
+    crate::op_reg::guard_v8_fn(scope, args, rv, |scope, _args, mut rv| {
+        if !crate::vm::is_cdp_bridge_privileged() {
+            if let Some(msg) = v8::String::new(scope, "Illegal invocation") {
+                let err = v8::Exception::type_error(scope, msg);
+                scope.throw_exception(err);
+            }
+            return;
+        }
+        let nl = v8::null(scope);
+        let bag = v8::Object::with_prototype_and_properties(scope, nl.into(), &[], &[]);
+        let entries: [(&str, Option<Local<v8::Function>>); 3] = [
+            (
+                "schedulePause",
+                v8::Function::new(scope, cb_inspector_schedule_pause),
+            ),
+            (
+                "cancelPause",
+                v8::Function::new(scope, cb_inspector_cancel_pause),
+            ),
+            ("emit", v8::Function::new(scope, cb_inspector_emit)),
+        ];
+        for (name, func) in entries {
+            if let (Some(k), Some(f)) = (v8::String::new(scope, name), func) {
+                let _ = bag.define_own_property(
+                    scope,
+                    k.into(),
+                    f.into(),
+                    PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_DELETE,
+                );
+            }
+        }
+        let _ = bag.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+        rv.set(bag.into());
+    });
+}
+
 fn cb_inspector_schedule_pause(
     scope: &mut v8::PinScope<'_, '_>,
     args: FunctionCallbackArguments<'_>,
@@ -735,29 +776,18 @@ impl InspectorBridge {
         }
 
         let global = local_ctx.global(scope);
-        let fns: [(&str, Option<Local<v8::Function>>); 3] = [
-            (
-                "__diting_inspector_schedule_pause",
-                v8::Function::new(scope, cb_inspector_schedule_pause),
-            ),
-            (
-                "__diting_inspector_cancel_pause",
-                v8::Function::new(scope, cb_inspector_cancel_pause),
-            ),
-            (
-                "__diting_inspector_emit",
-                v8::Function::new(scope, cb_inspector_emit),
-            ),
-        ];
-        for (fn_name, func) in fns {
-            if let (Some(k), Some(f)) = (v8::String::new(scope, fn_name), func) {
-                let _ = global.define_own_property(
-                    scope,
-                    k.into(),
-                    f.into(),
-                    PropertyAttribute::DONT_ENUM,
-                );
-            }
+        if let (Some(k), Some(f)) = (
+            v8::String::new(scope, "__diting_inspector_claim"),
+            v8::Function::new(scope, cb_inspector_claim),
+        ) {
+            let _ = global.define_own_property(
+                scope,
+                k.into(),
+                f.into(),
+                PropertyAttribute::DONT_ENUM
+                    | PropertyAttribute::READ_ONLY
+                    | PropertyAttribute::DONT_DELETE,
+            );
         }
     }
 

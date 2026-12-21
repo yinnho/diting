@@ -520,7 +520,8 @@
                 if (cur && cur.nodeType === 1) {
                     if (cur.tagName === 'IFRAME' || cur.tagName === 'FRAME') {
                         try {
-                            if (cur.contentDocument === targetDoc || cur._iframeDoc === targetDoc) return cur;
+                            var __h = globalThis.__diting_cdp && globalThis.__diting_cdp.iframeHandles ? globalThis.__diting_cdp.iframeHandles(cur) : null;
+                            if (cur.contentDocument === targetDoc || (__h && __h.doc === targetDoc)) return cur;
                         } catch (e) {}
                     }
                     var sr = cur.shadowRoot || cur._shadowRoot;

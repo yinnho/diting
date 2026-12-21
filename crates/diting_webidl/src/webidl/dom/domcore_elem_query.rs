@@ -1004,8 +1004,28 @@ webidl_cb!(pub(crate) fn cb_resolve_inline_handler(scope, args, mut rv) {
         return;
     };
     let global = scope.get_current_context().global(scope);
-    if let Some(csp_fn) = crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:checkElementCsp")
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    let owner_doc = crate::webidl::core::v8_util::owner_doc_get(scope, el.into())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .or_else(|| {
+            get_prop(scope, el, "ownerDocument").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        });
+    if let Some(od) = owner_doc.filter(|d| {
+        crate::webidl::core::v8_util::priv_has(scope, *d, b"diting#iframeEl")
+    }) {
+        let code_s = src_v.to_rust_string_lossy(scope);
+        if !crate::webidl::security::csp_report::check_iframe_script_attr_csp(
+            scope,
+            global,
+            od,
+            Some(el),
+            &code_s,
+        ) {
+            rv.set_null();
+            return;
+        }
+    } else if let Some(csp_fn) =
+        crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:checkElementCsp")
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {
         let kind_v = v8_str(scope, "script-attr");
         let emp_v = v8_str(scope, "");

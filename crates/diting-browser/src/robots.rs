@@ -258,43 +258,35 @@ fn honor_env() -> bool {
 /// token.
 async fn fetch_policy(origin: &str) -> Policy {
     const MAX_ROBOTS_REDIRECTS: usize = 5;
-    let mut builder = diting::diting_net::chrome_client_builder()
+    let ua = format!(
+        "{PRODUCT_TOKEN}/{} (+https://browser.aginx.net)",
+        env!("CARGO_PKG_VERSION")
+    );
+    let direct_client = match diting::diting_net::chrome_client_builder()
         .redirect(diting::diting_net::wire::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
-        .user_agent(format!(
-            "{PRODUCT_TOKEN}/{} (+https://browser.aginx.net)",
-            env!("CARGO_PKG_VERSION")
-        ));
-    let mut used_proxy = false;
-    if let Some(proxy) = crate::config::proxy_from_env() {
-        // Follow the same proxy decision the page fetch makes for this
-        // origin. Unconditional proxying broke China-hosted sites on
-        // foreign-exit deployments: robots.txt timed out through the proxy,
-        // DenyAll got cached, and /fetch 403'd a page the engine fetches
-        // direct just fine (gongkaoleida class). Should the caller force
-        // use_proxy for this origin, the page fetch rides the proxy while
-        // robots is judged from our direct IP — fine, robots content is
-        // path-based, not client-IP-based.
-        if crate::config::should_auto_proxy(origin) {
-            if let Ok(p) = diting::diting_net::wire::Proxy::all(&proxy) {
-                builder = builder.proxy(p);
-                used_proxy = true;
-            }
-        }
-    }
-    if !used_proxy {
-        // Guard direct robots.txt fetches against DNS-rebinding SSRF into
-        // loopback/private/metadata IPs, matching the page & download clients.
-        builder = builder.dns_resolver(std::sync::Arc::new(
+        .user_agent(ua.clone())
+        .dns_resolver(std::sync::Arc::new(
             diting::diting_net::client::SsrfGuardResolver::new(std::sync::Arc::new(
                 std::sync::atomic::AtomicBool::new(false),
             )),
-        ));
-    }
-    let client = match builder.build() {
+        ))
+        .build()
+    {
         Ok(c) => c,
         Err(e) => return Policy::DenyAll(format!("client build: {e}")),
     };
+    let proxy_client = crate::config::proxy_from_env()
+        .and_then(|proxy| diting::diting_net::wire::Proxy::all(&proxy).ok())
+        .and_then(|p| {
+            diting::diting_net::chrome_client_builder()
+                .redirect(diting::diting_net::wire::redirect::Policy::none())
+                .timeout(Duration::from_secs(5))
+                .user_agent(ua)
+                .proxy(p)
+                .build()
+                .ok()
+        });
 
     let Ok(mut current) = Url::parse(&format!("{origin}/robots.txt")) else {
         return Policy::DenyAll("invalid robots.txt origin".to_string());
@@ -309,6 +301,23 @@ async fn fetch_policy(origin: &str) -> Policy {
     // including when proxied — clears scheme + SSRF validation before dispatch.
     let mut resp = None;
     for hop in 0..=MAX_ROBOTS_REDIRECTS {
+        let client = if let Some(ref pc) = proxy_client {
+            if crate::config::should_auto_proxy(current.as_str()) {
+                match diting::diting_net::client::ssrf::pre_vet_auto_proxy_host(&current, false)
+                    .await
+                {
+                    diting::diting_net::client::ssrf::AutoProxyVet::Allowed => pc,
+                    diting::diting_net::client::ssrf::AutoProxyVet::Blocked(msg) => {
+                        return Policy::DenyAll(format!("ssrf: {msg}"));
+                    }
+                    diting::diting_net::client::ssrf::AutoProxyVet::DeferredDns => &direct_client,
+                }
+            } else {
+                &direct_client
+            }
+        } else {
+            &direct_client
+        };
         // One inline retry on network-level failure on the initial hop: a single
         // 5s-timeout blip must not block a host for the whole negative TTL —
         // HTTP statuses (403/5xx) are not retried.

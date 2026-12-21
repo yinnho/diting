@@ -178,7 +178,7 @@ pub const MAX_CONTENT_ENCODING_LAYERS: usize = 4;
 
 /// Count non-identity `Content-Encoding` tokens across all response headers and
 /// reject chains exceeding [`MAX_CONTENT_ENCODING_LAYERS`].
-pub(crate) fn validate_content_encoding_layers(headers: &HeaderMap) -> Result<usize, usize> {
+pub fn validate_content_encoding_layers(headers: &HeaderMap) -> Result<usize, usize> {
     let mut layers = 0usize;
     for val in headers.get_all(diting_wire::header::CONTENT_ENCODING) {
         let Ok(s) = val.to_str() else {

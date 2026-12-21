@@ -52,8 +52,8 @@ pub(super) fn frame_scope_of<'s>(
         };
         if get_bool(scope, n, "_isIframeDocRoot") {
             let doc = get_obj(scope, n, "_ownerDoc")?;
-            let ifr = get_obj(scope, doc, "_iframeEl")?;
-            let win = get_obj(scope, ifr, "_iframeWin")
+            let ifr = diting_webidl::get_iframe_el(scope, doc)?;
+            let win = diting_webidl::get_iframe_win(scope, ifr)
                 .or_else(|| get_obj(scope, ifr, "contentWindow"))?;
             return Some((doc, win));
         }
@@ -63,10 +63,11 @@ pub(super) fn frame_scope_of<'s>(
     if let Some(od) = get_obj(scope, el, "ownerDocument") {
         let is_main = main_doc.is_some_and(|md| od.same_value(md.into()));
         if !is_main {
-            let ifr = get_obj(scope, od, "_iframeEl");
+            let ifr = diting_webidl::get_iframe_el(scope, od);
             let win = get_obj(scope, od, "defaultView").or_else(|| {
                 ifr.and_then(|f| {
-                    get_obj(scope, f, "_iframeWin").or_else(|| get_obj(scope, f, "contentWindow"))
+                    diting_webidl::get_iframe_win(scope, f)
+                        .or_else(|| get_obj(scope, f, "contentWindow"))
                 })
             });
             if let Some(w) = win {
@@ -343,10 +344,10 @@ fn composed_disabled_or_inert(
         {
             if let Some(host) = get_obj(scope, rn, "host") {
                 cur = Some(host);
-            } else if let Some(ifr) = get_obj(scope, rn, "_iframeEl") {
+            } else if let Some(ifr) = diting_webidl::get_iframe_el(scope, rn) {
                 cur = Some(ifr);
-            } else if let Some(ifr) =
-                get_obj(scope, c, "_ownerDoc").and_then(|od| get_obj(scope, od, "_iframeEl"))
+            } else if let Some(ifr) = get_obj(scope, c, "_ownerDoc")
+                .and_then(|od| diting_webidl::get_iframe_el(scope, od))
             {
                 cur = Some(ifr);
             } else {

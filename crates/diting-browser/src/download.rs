@@ -117,12 +117,14 @@ pub async fn do_download(req: DownloadRequest) -> Result<DownloadResponse> {
     // Intermediate hop URLs, for the robots re-check below (#175) — same
     // semantics as the engine Response.redirected_from the /fetch walk reads.
     let mut robots_hops: Vec<String> = Vec::new();
+    let mut cross_site = false;
     let mut resp = None;
     for _ in 0..=MAX_REDIRECTS {
-        let rc = client.request_client(current.as_str()).await;
+        let rc = client.request_client_vetted(current.as_str()).await?;
         let mut builder = rc.get(current.as_str());
         builder = builder.header(USER_AGENT, &ua).header(ACCEPT, "*/*");
-        let cookie_header = jar.get_cookie_header(&current);
+        let send_ctx = diting::diting_net::cookies::SendContext::navigation(cross_site, true);
+        let cookie_header = jar.get_cookie_header_for(&current, &send_ctx);
         if !cookie_header.is_empty() {
             builder = builder.header(COOKIE, cookie_header);
         }
@@ -130,7 +132,7 @@ pub async fn do_download(req: DownloadRequest) -> Result<DownloadResponse> {
         let status = r.status();
         for sc in r.headers().get_all("set-cookie") {
             if let Ok(s) = sc.to_str() {
-                jar.set_cookie(s, &current);
+                jar.set_cookie_in_context(s, &current, &send_ctx, "download");
             }
         }
         if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
@@ -138,6 +140,9 @@ pub async fn do_download(req: DownloadRequest) -> Result<DownloadResponse> {
                 let next = current.join(loc)?;
                 ensure_http_scheme(&next)?;
                 validate_url(&next, false)?;
+                if !diting::diting_net::site::is_same_site(&current, &next) {
+                    cross_site = true;
+                }
                 robots_hops.push(current.to_string());
                 current = next;
                 continue;
@@ -225,13 +230,14 @@ pub async fn do_download(req: DownloadRequest) -> Result<DownloadResponse> {
         .map_err(|e| anyhow!("download dir preparation task failed: {e}"))??;
     if req.resume {
         if let Some(len) = existing_len {
-            let rc = client.request_client(current.as_str()).await;
+            let rc = client.request_client_vetted(current.as_str()).await?;
             let mut builder = rc.get(current.as_str());
             builder = builder
                 .header(USER_AGENT, &ua)
                 .header(ACCEPT, "*/*")
                 .header(RANGE, format!("bytes={}-", len));
-            let cookie_header = jar.get_cookie_header(&current);
+            let send_ctx = diting::diting_net::cookies::SendContext::navigation(cross_site, true);
+            let cookie_header = jar.get_cookie_header_for(&current, &send_ctx);
             if !cookie_header.is_empty() {
                 builder = builder.header(COOKIE, cookie_header);
             }

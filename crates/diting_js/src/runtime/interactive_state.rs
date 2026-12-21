@@ -388,7 +388,8 @@ fn walk_element<'s>(
     if tag == "iframe" || tag == "frame" {
         let idoc = {
             v8::tc_scope!(let tc, scope);
-            let d = get_obj(tc, el, "contentDocument").or_else(|| get_obj(tc, el, "_iframeDoc"));
+            let d = get_obj(tc, el, "contentDocument")
+                .or_else(|| diting_webidl::get_iframe_doc(tc, el));
             if tc.has_caught() {
                 tc.reset();
                 None

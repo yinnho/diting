@@ -689,6 +689,11 @@ impl HttpClient {
             return Ok(self.get_direct_client().await.clone());
         };
         if self.proxy_url.is_some() {
+            if let ssrf::AutoProxyVet::Blocked(msg) =
+                ssrf::pre_vet_auto_proxy_host(&u, self.allow_private_network).await
+            {
+                return Err(NetError::Network(msg));
+            }
             return Ok(self.get_client_for(&u).await.0.clone());
         }
         let (client, via_proxy) = self.get_client_for(&u).await;
@@ -1039,10 +1044,16 @@ impl HttpClient {
                     is_idempotent,
                 )
                 .await;
-            // Pre-vet auto-proxy targets (never explicit operator proxies) so
-            // redirect/subresource proxy coherence and the hedge timer cannot
-            // bypass `SsrfGuardResolver` for hosts resolving to internal IPs.
-            if self.proxy_url.is_none() && (via_proxy || backup_client.is_some()) {
+            // Pre-vet ALL proxied hops (both auto-proxy and explicit `use_proxy`)
+            // unless `allow_private_network` is set so DNS-rebinding hosts resolving
+            // to internal/metadata IPs cannot bypass `SsrfGuardResolver` via a proxy.
+            if self.proxy_url.is_some() {
+                if let ssrf::AutoProxyVet::Blocked(msg) =
+                    ssrf::pre_vet_auto_proxy_host(&current_url, self.allow_private_network).await
+                {
+                    return Err(NetError::Network(msg));
+                }
+            } else if via_proxy || backup_client.is_some() {
                 let vet =
                     ssrf::pre_vet_auto_proxy_host(&current_url, self.allow_private_network).await;
                 hop_plan = ssrf::apply_auto_proxy_vet_to_plan(hop_plan, vet)?;

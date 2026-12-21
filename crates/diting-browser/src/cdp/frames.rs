@@ -631,9 +631,9 @@ pub(super) fn wrap_eval_for_frame(
         "(function(){{\
             var __c = globalThis.__diting_cdp; var __f = __c && __c.findIframeById && __c.findIframeById({fid_lit});\
             if (!__f) throw new Error('Execution context was destroyed');\
-            if (!__f._iframeDoc || !__f._iframeWin) {{ try {{ void __f.contentDocument; }} catch (__e) {{}} try {{ void __f.contentWindow; }} catch (__e) {{}} }}\
-            var __d = __f._iframeDoc || __f.contentDocument;\
-            var __w = __f._iframeWin || __f.contentWindow;\
+            var __h = __c && __c.iframeHandles ? __c.iframeHandles(__f, true) : null;\
+            var __d = (__h && __h.doc) || __f.contentDocument;\
+            var __w = (__h && __h.win) || __f.contentWindow;\
             if (!__w || !__d) throw new Error('Execution context was destroyed');\
             __w.__diting_frame_id = {fid_lit};\
             {prelude}\
@@ -662,9 +662,9 @@ pub(super) fn wrap_call_on_for_frame(
         "function(){{\
             var __c = globalThis.__diting_cdp; var __f = __c && __c.findIframeById && __c.findIframeById({fid_lit});\
             if (!__f) throw new Error('Execution context was destroyed');\
-            if (!__f._iframeDoc || !__f._iframeWin) {{ try {{ void __f.contentDocument; }} catch (__e) {{}} try {{ void __f.contentWindow; }} catch (__e) {{}} }}\
-            var __d = __f._iframeDoc || __f.contentDocument;\
-            var __w = __f._iframeWin || __f.contentWindow;\
+            var __h = __c && __c.iframeHandles ? __c.iframeHandles(__f, true) : null;\
+            var __d = (__h && __h.doc) || __f.contentDocument;\
+            var __w = (__h && __h.win) || __f.contentWindow;\
             if (!__w || !__d) throw new Error('Execution context was destroyed');\
             __w.__diting_frame_id = {fid_lit};\
             {prelude}\
@@ -766,9 +766,9 @@ pub(super) fn wrap_eval_for_isolated_world(
             "(function(){{\
                 var __c = globalThis.__diting_cdp; var __f = __c && __c.findIframeById && __c.findIframeById({fid_lit});\
                 if (!__f) throw new Error('Execution context was destroyed');\
-                if (!__f._iframeDoc || !__f._iframeWin) {{ try {{ void __f.contentDocument; }} catch (__e) {{}} try {{ void __f.contentWindow; }} catch (__e) {{}} }}\
-                var __d = __f._iframeDoc || __f.contentDocument;\
-                var __w = __f._iframeWin || __f.contentWindow;\
+                var __h = __c && __c.iframeHandles ? __c.iframeHandles(__f, true) : null;\
+                var __d = (__h && __h.doc) || __f.contentDocument;\
+                var __w = (__h && __h.win) || __f.contentWindow;\
                 if (!__w || !__d) throw new Error('Execution context was destroyed');\
                 {ISOLATED_WORLD_HELPER}\
                 var __isoProto = __getIsoProto({world_id}, __w);\
@@ -822,9 +822,9 @@ pub(super) fn wrap_call_on_for_isolated_world(
             "function(){{\
                 var __c = globalThis.__diting_cdp; var __f = __c && __c.findIframeById && __c.findIframeById({fid_lit});\
                 if (!__f) throw new Error('Execution context was destroyed');\
-                if (!__f._iframeDoc || !__f._iframeWin) {{ try {{ void __f.contentDocument; }} catch (__e) {{}} try {{ void __f.contentWindow; }} catch (__e) {{}} }}\
-                var __d = __f._iframeDoc || __f.contentDocument;\
-                var __w = __f._iframeWin || __f.contentWindow;\
+                var __h = __c && __c.iframeHandles ? __c.iframeHandles(__f, true) : null;\
+                var __d = (__h && __h.doc) || __f.contentDocument;\
+                var __w = (__h && __h.win) || __f.contentWindow;\
                 if (!__w || !__d) throw new Error('Execution context was destroyed');\
                 {ISOLATED_WORLD_HELPER}\
                 var __isoProto = __getIsoProto({world_id}, __w);\

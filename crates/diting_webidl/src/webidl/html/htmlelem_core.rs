@@ -53,6 +53,10 @@ pub(crate) fn def_own_hidden(
     key: &str,
     val: Local<'_, v8::Value>,
 ) {
+    if let Some(pk) = crate::webidl::core::v8_util::internal_priv_key(key) {
+        crate::webidl::core::v8_util::priv_set(scope, obj, pk, val);
+        return;
+    }
     let mut d = PropertyDescriptor::new_from_value_writable(val, true);
     d.set_enumerable(false);
     d.set_configurable(true);

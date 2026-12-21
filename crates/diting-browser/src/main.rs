@@ -570,10 +570,20 @@ async fn main() -> anyhow::Result<()> {
                 auth::gate_with_plugins(t.clone(), Some(pm.clone()), req, next)
             }))
         }
-        // No token: a web page in the user's browser must not be able to
-        // drive the open face via CSRF or DNS rebinding (Host/Origin guard).
+        // No token: refuse unauthenticated non-loopback binds unless the
+        // operator explicitly opted in via `DITING_ALLOW_ANY_HOST=1`; on
+        // loopback binds enforce the Host/Origin/WS guard against CSRF and
+        // DNS rebinding.
         None if !host_guard::disabled_by_env() => {
-            let loopback_bind = listener.local_addr()?.ip().is_loopback();
+            let local_addr = listener.local_addr()?;
+            let loopback_bind = local_addr.ip().is_loopback();
+            if !loopback_bind {
+                anyhow::bail!(
+                    "refusing to bind non-loopback address {local_addr} without DITING_TOKEN; \
+                     set DITING_TOKEN (or {}=1 to explicitly allow unauthenticated LAN binding)",
+                    host_guard::ALLOW_ANY_HOST_ENV
+                );
+            }
             app.layer(axum::middleware::from_fn(move |req, next| {
                 host_guard::guard(loopback_bind, req, next)
             }))

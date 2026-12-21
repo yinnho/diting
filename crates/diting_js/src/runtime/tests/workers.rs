@@ -685,11 +685,12 @@ async fn test_post_message_target_origin_gates_delivery() {
                 window.addEventListener('message', function(e){ window.__parentLeak.push(e.data) }); \
                 const ifr = document.querySelector('iframe'); \
                 const w = ifr.contentWindow; \
-                ifr._iframeWin.addEventListener('message', function(e){ \
+                const ifrWin = globalThis.__diting_cdp.iframeHandles(ifr, true).win; \
+                ifrWin.addEventListener('message', function(e){ \
                     window.__leak = window.__leak || []; \
                     let blocked = false; \
                     try { void e.source.document; } catch (err) { blocked = err && err.name === 'SecurityError'; } \
-                    window.__leak.push(e.data + '@' + e.origin + ':' + (e.source === ifr._iframeWin.parent && blocked)); \
+                    window.__leak.push(e.data + '@' + e.origin + ':' + (e.source === ifrWin.parent && blocked)); \
                 }); \
                 window.__leak = []; \
                 w.postMessage('secret', 'https://trusted.example'); \

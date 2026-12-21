@@ -289,13 +289,13 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
     if let Some(dobj) = as_obj(doc) {
         set_prop(scope, dobj, "_win", this.into());
     }
-    set_prop(scope, this, "_url", url);
     crate::webidl::core::v8_util::priv_set(
         scope,
         this,
         super::iframe_nav::PRIV_FRAME_EL,
         owner_el,
     );
+    set_prop(scope, this, "_url", url);
     set_prop(scope, this, "self", this.into());
     let raw_parent_win: Local<v8::Object> = as_obj(owner_el)
         .and_then(|o| get_prop(scope, o, "_parentWin"))
@@ -309,12 +309,8 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
         .as_bytes()
         .get(..5)
         .is_some_and(|b| b.eq_ignore_ascii_case(b"data:"));
-    let inherits_origin = !is_sb_opaque
-        && !is_data_url
-        && (url_s.is_empty()
-            || url_s == "about:blank"
-            || url_s == "about:srcdoc"
-            || !url_s.contains("://"));
+    let inherits_origin =
+        !is_sb_opaque && !is_data_url && super::iframe_nav::url_inherits_parent_origin(&url_s);
     let parent_is_top = raw_parent_win.strict_equals(global.into());
     let parent_same_with_top = if parent_is_top {
         true
@@ -380,23 +376,34 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
     install_window_name_accessor(scope, global, this, this);
     set_prop_bool(scope, this, "closed", false);
 
-    for k in [
-        "navigator",
-        "screen",
-        "devicePixelRatio",
-        "crypto",
-        "console",
-        "chrome",
-    ] {
-        if let Some(v) = get_prop(scope, global, k) {
-            set_prop(scope, this, k, v);
+    // Only copy live main-realm objects onto same-origin iframes. Cross-origin
+    // and sandboxed iframes receive isolated child-realm `navigator`, `screen`,
+    // `console`, `crypto`, and `performance` in `ensure_child_context_for_win`
+    // so `navigator.constructor.constructor("return this")()` cannot escape to
+    // the parent realm.
+    if same_origin_with_top {
+        for k in [
+            "navigator",
+            "screen",
+            "devicePixelRatio",
+            "crypto",
+            "console",
+            "chrome",
+        ] {
+            if let Some(v) = get_prop(scope, global, k) {
+                set_prop(scope, this, k, v);
+            }
         }
-    }
-    if let Some(perf) = crate::webidl::perf::perf_api::create_iframe_performance(scope, global)
-        .map(Into::into)
-        .or_else(|| get_prop(scope, global, "performance"))
+        if let Some(perf) = crate::webidl::perf::perf_api::create_iframe_performance(scope, global)
+            .map(Into::into)
+            .or_else(|| get_prop(scope, global, "performance"))
+        {
+            set_prop(scope, this, "performance", perf);
+        }
+    } else if let Some(dpr) = get_prop(scope, global, "devicePixelRatio")
+        .filter(|v| v.is_number())
     {
-        set_prop(scope, this, "performance", perf);
+        set_prop(scope, this, "devicePixelRatio", dpr);
     }
 
     let obj_ctor = prop_obj(scope, global, "Object");
@@ -901,11 +908,19 @@ webidl_cb!(fn cb_iframe_win_method(scope, global, args, mut rv) {
             let target_origin = super::iframe_nav::window_origin(scope, global, Some(this), "");
             if t_str != "*" {
                 if t_str == "/" {
-                    if target_origin.is_empty() || target_origin != sender_origin {
+                    if target_origin.is_empty()
+                        || target_origin == "null"
+                        || sender_origin == "null"
+                        || target_origin != sender_origin
+                    {
                         return;
                     }
                 } else if let Some(req_origin) = req_origin_opt {
-                    if req_origin.is_empty() || req_origin != target_origin {
+                    if req_origin.is_empty()
+                        || req_origin == "null"
+                        || target_origin == "null"
+                        || req_origin != target_origin
+                    {
                         return;
                     }
                 }

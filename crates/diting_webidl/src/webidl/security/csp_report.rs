@@ -22,6 +22,7 @@ use crate::webidl::finalize::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
 };
 use crate::webidl::worker::worker_core::call_method;
+pub(crate) use extra::check_iframe_script_attr_csp;
 use v8::{Local, Name, PropertyAttribute};
 
 const PRIV_CSP_BODY: &str = "diting:csp_report_body";

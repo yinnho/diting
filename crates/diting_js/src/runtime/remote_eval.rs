@@ -240,23 +240,25 @@ impl JsRuntime {
         self.heal_before_entry();
         let eval_wd = self.arm_watchdog(Self::eval_watchdog_duration(await_budget_ms));
         let exec_res: Result<NativeExecOutcome, String> =
-            self.runtime.with_active_scope(|scope| match frame_nid {
-                None => Ok(eval_script_native(scope, expression, input)),
-                Some(nid) => {
-                    let Some(nid_i) = i32::try_from(nid).ok() else {
-                        return Err(format!(
-                            "frame eval: iframe nid={nid} content not ready (detached or cross-origin)"
-                        ));
-                    };
-                    diting_webidl::with_iframe_child_context(scope, nid_i, |cscope| {
-                        eval_script_native(cscope, expression, input)
-                    })
-                    .ok_or_else(|| {
-                        format!(
-                            "frame eval: iframe nid={nid} content not ready (detached or cross-origin)"
-                        )
-                    })
-                }
+            self.runtime.with_active_scope(|scope| {
+                diting_runtime::vm::with_cdp_bridge_privileged(|| match frame_nid {
+                    None => Ok(eval_script_native(scope, expression, input)),
+                    Some(nid) => {
+                        let Some(nid_i) = i32::try_from(nid).ok() else {
+                            return Err(format!(
+                                "frame eval: iframe nid={nid} content not ready (detached or cross-origin)"
+                            ));
+                        };
+                        diting_webidl::with_iframe_child_context(scope, nid_i, |cscope| {
+                            eval_script_native(cscope, expression, input)
+                        })
+                        .ok_or_else(|| {
+                            format!(
+                                "frame eval: iframe nid={nid} content not ready (detached or cross-origin)"
+                            )
+                        })
+                    }
+                })
             });
         let eval_fired = self.disarm_watchdog(eval_wd);
         let exec = exec_res?;
@@ -558,7 +560,7 @@ impl JsRuntime {
                     }
                     ResolvedThis::Global => None,
                 };
-                match frame_nid {
+                diting_runtime::vm::with_cdp_bridge_privileged(|| match frame_nid {
                     None => {
                         let this_val = explicit_this.unwrap_or_else(|| global.into());
                         let local_args: Vec<Local<v8::Value>> =
@@ -596,7 +598,7 @@ impl JsRuntime {
                             )
                         })
                     }
-                }
+                })
             });
         let call_fired = self.disarm_watchdog(call_wd);
         let exec = exec_res?;

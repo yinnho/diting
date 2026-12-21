@@ -1288,6 +1288,18 @@ impl super::JsRuntime {
         )
     }
 
+    /// Execute a host-registered preload / init script with CDP bridge
+    /// privilege granted for its synchronous startup turn so internal CDP
+    /// hooks (`POPUP_HOOK_JS`, `media_hook.js`, `dom_debugger_hook.js`) can
+    /// claim private emitters and inspector handles before page scripts run.
+    pub fn execute_privileged_script_guarded(
+        &mut self,
+        name: &str,
+        source: &str,
+    ) -> Result<(), String> {
+        diting_runtime::vm::with_cdp_bridge_privileged(|| self.execute_script_guarded(name, source))
+    }
+
     pub fn execute_script_with_timeout(
         &mut self,
         source: &str,

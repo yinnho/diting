@@ -961,7 +961,10 @@ fn deliver_frame_ancestors_reports(
                 return;
             }
             let client = match &hc {
-                Some(c) => c.request_client(&ep_url).await,
+                Some(c) => match c.request_client_vetted(&ep_url).await {
+                    Ok(cl) => cl,
+                    Err(_) => return,
+                },
                 None => match select_request_client(&ep_url, proxy.as_deref()).await {
                     Ok(c) => c,
                     Err(_) => return,
@@ -1173,7 +1176,10 @@ async fn op_csp_fetch_url_body(
             return fail_reply(false, 0, "Request URL blocked", current_url.as_str());
         }
         let client = match &http_client {
-            Some(hc) => hc.request_client(current_url.as_str()).await,
+            Some(hc) => match hc.request_client_vetted(current_url.as_str()).await {
+                Ok(c) => c,
+                Err(e) => return fail_reply(false, 0, &e.to_string(), current_url.as_str()),
+            },
             None => match select_request_client(current_url.as_str(), proxy_url.as_deref()).await {
                 Ok(c) => c,
                 Err(e) => return fail_reply(false, 0, &e, current_url.as_str()),
@@ -1207,14 +1213,19 @@ async fn op_csp_fetch_url_body(
         };
         if send_creds {
             if let Some(jar) = cookie_jar.as_ref() {
-                let cookie_hdr = jar.get_cookie_header(&current_url);
+                let is_cross_site = match doc_url.as_ref() {
+                    Some(du) => !diting_net::site::is_same_site(du, &current_url),
+                    None => effective_origin == "null" || cur_origin != effective_origin,
+                };
+                let send_ctx = diting_net::cookies::SendContext::subresource(is_cross_site);
+                let cookie_hdr = jar.get_cookie_header_for(&current_url, &send_ctx);
                 if !cookie_hdr.is_empty() {
                     req = req.header("Cookie", cookie_hdr);
                 }
             }
         }
 
-        let resp = match req.send().await {
+        let mut resp = match req.send().await {
             Ok(r) => r,
             Err(e) => {
                 return fail_reply(
@@ -1285,21 +1296,44 @@ async fn op_csp_fetch_url_body(
         if cors_tainted && !cors_response_allows(creds, &effective_origin, &acao, &acac) {
             return fail_reply(false, 0, "CORS error", current_url.as_str());
         }
+        if let Err(layers) = diting_net::validate_content_encoding_layers(resp.headers()) {
+            return fail_reply(
+                false,
+                status,
+                &format!("Too many Content-Encoding layers ({layers})"),
+                current_url.as_str(),
+            );
+        }
         let ct = resp_headers
             .get("content-type")
             .cloned()
             .unwrap_or_default();
-        let bytes = match resp.bytes().await {
-            Ok(b) => b.to_vec(),
-            Err(e) => {
-                return fail_reply(
-                    false,
-                    status,
-                    &format!("Body read error: {e}"),
-                    current_url.as_str(),
-                )
+        let body_limit = crate::ops::fetch_body_byte_limit();
+        let mut bytes: Vec<u8> = Vec::new();
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if bytes.len().saturating_add(chunk.len()) > body_limit {
+                        return fail_reply(
+                            false,
+                            status,
+                            &format!("Response body exceeded {body_limit} byte cap"),
+                            current_url.as_str(),
+                        );
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    return fail_reply(
+                        false,
+                        status,
+                        &format!("Body read error: {e}"),
+                        current_url.as_str(),
+                    )
+                }
             }
-        };
+        }
         return Ok(CspFetchReply {
             ok: (200..=299).contains(&status),
             csp_blocked: false,

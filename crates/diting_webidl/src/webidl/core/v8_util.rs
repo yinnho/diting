@@ -1161,7 +1161,7 @@ pub(crate) fn owner_doc_set(
             let is_sr =
                 crate::webidl::dom::domcore_node::is_native_shadow_root(scope, global, node);
             let level = if !is_sr
-                && (has_own(scope, b"_iframeEl")
+                && (priv_has(scope, doc_obj, b"diting#iframeEl")
                     || has_own(scope, b"_isInertTemplateDoc")
                     || (has_own(scope, b"_root") && !has_own(scope, b"_detachedDoc")))
             {

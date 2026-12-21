@@ -1382,6 +1382,9 @@ impl CookieInfo {
         if !self.same_site.is_empty() {
             s.push_str(&format!("; SameSite={}", self.same_site));
         }
+        if self.host_only == Some(true) {
+            s.push_str("; HostOnly");
+        }
         s
     }
 }

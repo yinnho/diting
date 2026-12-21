@@ -335,12 +335,7 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
                 }
             }
             1 => {
-                let set_target = if prop_str.as_deref() == Some("_url") {
-                    cur_win
-                } else {
-                    t
-                };
-                let ok = set_target.set(scope, prop, args.get(2)).unwrap_or(false);
+                let ok = t.set(scope, prop, args.get(2)).unwrap_or(false);
                 rv.set_bool(ok);
             }
             2 => {
@@ -489,8 +484,8 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
                     }
                     if let Some(t) = cur_win {
                         if let Some(v) = t.get(scope, prop) {
+                            let inc = super::iframe_nav::active_incumbent_window(scope, global);
                             if v.strict_equals(global.into()) {
-                                let inc = super::iframe_nav::active_incumbent_window(scope, global);
                                 let caller_same_with_top = inc.is_none_or(|iw| {
                                     super::iframe_nav::frame_el_of_win(scope, iw).is_some_and(|fe| {
                                         super::iframe_nav::is_same_origin_with_host(
@@ -501,6 +496,32 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
                                 if !caller_same_with_top {
                                     if let Some(tp) = top_xo_window_proxy(scope, global) {
                                         rv.set(tp);
+                                        return None;
+                                    }
+                                }
+                            } else if let Some(vo) = as_obj(v).filter(|o| !o.is_proxy()) {
+                                let target_el = super::iframe_nav::frame_el_of_win(scope, vo);
+                                let same = if let Some(fe) = target_el {
+                                    super::iframe_nav::is_same_origin_frame(scope, global, fe)
+                                } else {
+                                    let caller_o = super::iframe_nav::window_origin(
+                                        scope, global, inc, "",
+                                    );
+                                    let target_o = super::iframe_nav::window_origin(
+                                        scope,
+                                        global,
+                                        Some(vo),
+                                        "",
+                                    );
+                                    !caller_o.is_empty()
+                                        && caller_o != "null"
+                                        && caller_o == target_o
+                                };
+                                if !same {
+                                    if let Some(xp) =
+                                        ensure_xo_window_proxy(scope, global, target_el, vo)
+                                    {
+                                        rv.set(xp);
                                         return None;
                                     }
                                 }

@@ -1057,6 +1057,10 @@ webidl_cb!(fn cb_ready_state_set(scope, global, args) {
 });
 
 webidl_cb!(fn cb_popups_get(scope, global, _, mut rv) {
+    if !diting_runtime::vm::is_cdp_bridge_privileged() {
+        rv.set_undefined();
+        return;
+    }
     let sym = priv_sym(scope, "diting#popups_val");
     if let Some(v) = global.get_private(scope, sym) {
         rv.set(v);
@@ -1066,6 +1070,9 @@ webidl_cb!(fn cb_popups_get(scope, global, _, mut rv) {
 });
 
 webidl_cb!(fn cb_popups_set(scope, global, args) {
+    if !diting_runtime::vm::is_cdp_bridge_privileged() {
+        return;
+    }
     let val = args.get(0);
     let sym = priv_sym(scope, "diting#popups_val");
     let _ = global.set_private(scope, sym, val);

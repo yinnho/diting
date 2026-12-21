@@ -371,7 +371,10 @@ pub async fn pre_vet_auto_proxy_host(url: &url::Url, allow_private_network: bool
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     if let Ok(map) = cache.lock() {
         if let Some((at, verdict)) = map.get(&key) {
-            if at.elapsed() < Duration::from_secs(10) {
+            // Only reuse cached `Blocked` verdicts; never cache `Allowed` across
+            // requests so a DNS rebinding attacker cannot ride a 10s positive window.
+            if matches!(verdict, AutoProxyVet::Blocked(_)) && at.elapsed() < Duration::from_secs(10)
+            {
                 return verdict.clone();
             }
         }
@@ -397,22 +400,25 @@ pub async fn pre_vet_auto_proxy_host(url: &url::Url, allow_private_network: bool
         }
         Err(_) => AutoProxyVet::DeferredDns,
     };
-    if let Ok(mut map) = cache.lock() {
-        if map.len() >= 256 {
-            map.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(10));
+    if matches!(verdict, AutoProxyVet::Blocked(_)) {
+        if let Ok(mut map) = cache.lock() {
             if map.len() >= 256 {
-                map.clear();
+                map.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(10));
+                if map.len() >= 256 {
+                    map.clear();
+                }
             }
+            map.insert(key, (std::time::Instant::now(), verdict.clone()));
         }
-        map.insert(key, (std::time::Instant::now(), verdict.clone()));
     }
     verdict
 }
 
 /// Downgrade unvetted auto-proxy plans when local DNS has not yet cleared the
 /// target host so a slow-DNS or proxy-only-DNS attacker cannot bypass
-/// `SsrfGuardResolver` via the auto-proxy leg. Explicit `ProxyMode::All` keeps
-/// `Single { via_proxy: true }` as requested by the operator.
+/// `SsrfGuardResolver` via the auto-proxy leg (including failover after a local
+/// NXDOMAIN/timeout). Explicit `ProxyMode::All` keeps `Single { via_proxy: true }`
+/// as requested by the operator.
 pub fn apply_auto_proxy_vet_to_plan(
     plan: crate::hedge::HopPlan,
     vet: AutoProxyVet,
@@ -420,12 +426,9 @@ pub fn apply_auto_proxy_vet_to_plan(
     match vet {
         AutoProxyVet::Blocked(msg) => Err(crate::NetError::Network(msg)),
         AutoProxyVet::DeferredDns => Ok(match plan {
-            crate::hedge::HopPlan::Hedge { .. }
-            | crate::hedge::HopPlan::FailoverOnly {
-                primary_via_proxy: true,
-            } => crate::hedge::HopPlan::FailoverOnly {
-                primary_via_proxy: false,
-            },
+            crate::hedge::HopPlan::Hedge { .. } | crate::hedge::HopPlan::FailoverOnly { .. } => {
+                crate::hedge::HopPlan::Single { via_proxy: false }
+            }
             crate::hedge::HopPlan::Single { via_proxy: true }
                 if diting_env::routing::proxy_mode() != diting_env::routing::ProxyMode::All =>
             {
@@ -562,8 +565,9 @@ mod fake_ip_tests {
         )
         .is_err());
 
-        // DeferredDns must downgrade Hedge(direct-primary) -> FailoverOnly so a
-        // slow-DNS attacker cannot race the hedge timer against SsrfGuardResolver.
+        // DeferredDns must downgrade Hedge(direct-primary) -> Single(direct) so
+        // neither the hedge timer nor direct NXDOMAIN failover can escape into
+        // an unguarded auto-proxy.
         let hedge = crate::hedge::HopPlan::Hedge {
             primary_via_proxy: false,
             hedge_delay: Duration::from_millis(1200),
@@ -571,9 +575,7 @@ mod fake_ip_tests {
         let downgraded = apply_auto_proxy_vet_to_plan(hedge, AutoProxyVet::DeferredDns).unwrap();
         assert_eq!(
             downgraded,
-            crate::hedge::HopPlan::FailoverOnly {
-                primary_via_proxy: false
-            }
+            crate::hedge::HopPlan::Single { via_proxy: false }
         );
 
         // When allow_private_network=true, pre-vetting passes cleanly.
@@ -603,9 +605,7 @@ mod fake_ip_tests {
                 AutoProxyVet::DeferredDns,
             )
             .unwrap(),
-            crate::hedge::HopPlan::FailoverOnly {
-                primary_via_proxy: false
-            }
+            crate::hedge::HopPlan::Single { via_proxy: false }
         );
         assert_eq!(
             apply_auto_proxy_vet_to_plan(
@@ -616,9 +616,7 @@ mod fake_ip_tests {
                 AutoProxyVet::DeferredDns,
             )
             .unwrap(),
-            crate::hedge::HopPlan::FailoverOnly {
-                primary_via_proxy: false
-            }
+            crate::hedge::HopPlan::Single { via_proxy: false }
         );
         assert_eq!(
             apply_auto_proxy_vet_to_plan(

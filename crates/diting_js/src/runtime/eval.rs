@@ -245,22 +245,26 @@ impl super::JsRuntime {
     pub fn evaluate(&mut self, expression: &str) -> Result<serde_json::Value, String> {
         self.recover_heap_limit();
         let exec = self.runtime.with_active_scope(|scope| {
-            super::remote_inspect::eval_script_native(
-                scope,
-                expression,
-                super::EvalInput::Forgiving,
-            )
+            diting_runtime::vm::with_cdp_bridge_privileged(|| {
+                super::remote_inspect::eval_script_native(
+                    scope,
+                    expression,
+                    super::EvalInput::Forgiving,
+                )
+            })
         });
         let exec = match exec {
             super::remote_inspect::NativeExecOutcome::Terminated => {
                 tracing::warn!("cleared stray V8 termination flag before <eval>");
                 self.runtime.revive();
                 self.runtime.with_active_scope(|scope| {
-                    super::remote_inspect::eval_script_native(
-                        scope,
-                        expression,
-                        super::EvalInput::Forgiving,
-                    )
+                    diting_runtime::vm::with_cdp_bridge_privileged(|| {
+                        super::remote_inspect::eval_script_native(
+                            scope,
+                            expression,
+                            super::EvalInput::Forgiving,
+                        )
+                    })
                 })
             }
             other => other,
@@ -286,11 +290,13 @@ impl super::JsRuntime {
         self.heal_before_entry();
         let token = self.arm_watchdog(timeout);
         let exec = self.runtime.with_active_scope(|scope| {
-            super::remote_inspect::eval_script_native(
-                scope,
-                expression,
-                super::EvalInput::Forgiving,
-            )
+            diting_runtime::vm::with_cdp_bridge_privileged(|| {
+                super::remote_inspect::eval_script_native(
+                    scope,
+                    expression,
+                    super::EvalInput::Forgiving,
+                )
+            })
         });
         let fired = self.disarm_watchdog(token);
         if fired || matches!(exec, super::remote_inspect::NativeExecOutcome::Terminated) {
@@ -1201,9 +1207,10 @@ impl super::JsRuntime {
                     let Some(fnid) = positive_nid(scope, f) else {
                         continue;
                     };
-                    let Some(cd_g) = get_obj_prop(scope, f, "_iframeDoc") else {
+                    let Some(cd_l) = diting_webidl::get_iframe_doc(scope, f) else {
                         continue;
                     };
+                    let cd_g = v8::Global::new(scope, cd_l);
                     let cd = v8::Local::new(scope, &cd_g);
                     if seen.has(scope, cd.into()).unwrap_or(false) {
                         continue;

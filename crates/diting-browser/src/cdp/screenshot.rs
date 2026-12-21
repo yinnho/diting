@@ -424,7 +424,8 @@ async fn collect_visible_iframes(
     if (cw <= 0 || ch <= 0) continue;
     var html = doc.documentElement.outerHTML || '';
     if (!html) continue;
-    var idoc = f._iframeDoc || doc;
+    var __fh = (globalThis.__diting_cdp && globalThis.__diting_cdp.iframeHandles) ? globalThis.__diting_cdp.iframeHandles(f) : null;
+    var idoc = (__fh && __fh.doc) || doc;
     var rEl = (idoc && idoc._root) || doc.documentElement;
     var rNidRaw = (rEl && globalThis._nodeId) ? globalThis._nodeId(rEl) : undefined;
     var rnid = (rNidRaw !== undefined && rNidRaw !== null) ? rNidRaw : null;

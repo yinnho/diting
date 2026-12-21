@@ -20,12 +20,18 @@ pub(super) const CDP_INPUT_HELPERS: &str = r#"(function() {
 if (globalThis.__diting_cdpInputV2) return;
 globalThis.__diting_cdpInputV2 = true;
 
+function __ifrHandles(obj) {
+  return (obj && globalThis.__diting_cdp && typeof globalThis.__diting_cdp.iframeHandles === 'function')
+    ? globalThis.__diting_cdp.iframeHandles(obj)
+    : null;
+}
 function __mapIntoIframe(ifr, parentDoc, vx, vy) {
   var __ihg = globalThis.__diting_cdp && globalThis.__diting_cdp.iframeHostGeom;
   if (ifr && typeof __ihg === 'function') {
     var parentArg = '';
     var sx = 0, sy = 0;
-    if (parentDoc && parentDoc._iframeEl && typeof _ditingIframeViewport === 'function') {
+    var __ph = __ifrHandles(parentDoc);
+    if (parentDoc && (__ph && __ph.el) && typeof _ditingIframeViewport === 'function') {
       var ivp = _ditingIframeViewport(ifr);
       if (ivp && ivp.arg) parentArg = ivp.arg;
       var de = parentDoc.documentElement;
@@ -66,14 +72,16 @@ function __ancestorIframes(el) {
   for (var guard = 0; cur && guard < 128; guard++) {
     if (cur._isIframeDocRoot) {
       var doc = cur._ownerDoc || null;
-      var ifr = doc && doc._iframeEl;
+      var __dh = __ifrHandles(doc);
+      var ifr = __dh && __dh.el;
       if (!ifr) break;
       frames.push(ifr);
       cur = ifr;
       continue;
     }
-    if (!cur.parentNode && cur.ownerDocument && cur.ownerDocument._iframeEl) {
-      var ifr2 = cur.ownerDocument._iframeEl;
+    var __oh = !cur.parentNode ? __ifrHandles(cur.ownerDocument) : null;
+    if (!cur.parentNode && __oh && __oh.el) {
+      var ifr2 = __oh.el;
       frames.push(ifr2);
       cur = ifr2;
       continue;
@@ -92,7 +100,8 @@ function __mapToElFrame(el, rx, ry) {
     if (!m) break;
     cx = m.x;
     cy = m.y;
-    doc = frames[i]._iframeDoc || doc;
+    var __fh = __ifrHandles(frames[i]);
+    doc = (__fh && __fh.doc) || doc;
   }
   return [cx, cy];
 }
@@ -110,7 +119,8 @@ if (globalThis.__diting_cdp) globalThis.__diting_cdp.hitTarget = function(x, y) 
       ? cands[0]
       : ((doc && doc.elementFromPoint) ? doc.elementFromPoint(cx, cy) : null);
     if (!el || el.localName !== 'iframe') break;
-    var idoc = el._iframeDoc || null;
+    var __eh = __ifrHandles(el);
+    var idoc = (__eh && __eh.doc) || null;
     if (!idoc || typeof idoc.elementFromPoint !== 'function') break;
     var mapped = __mapIntoIframe(el, doc, cx, cy);
     if (!mapped) break;
@@ -149,7 +159,8 @@ globalThis.__diting_focusTextEntry = function(target) {
   if (!fEl || fEl._isIframeDocRoot) fEl = null;
   if (globalThis.__diting_cdp) globalThis.__diting_cdp.focused = frames[0];
   for (var i = 0; i < frames.length; i++) {
-    var doc = frames[i]._iframeDoc;
+    var __fh2 = __ifrHandles(frames[i]);
+    var doc = __fh2 && __fh2.doc;
     if (doc) {
       var next = (i + 1 < frames.length) ? frames[i + 1] : fEl;
       doc._activeEl = next;

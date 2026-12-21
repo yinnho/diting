@@ -59,8 +59,11 @@ fn iframe_url_and_name(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
 ) -> (String, String) {
-    let doc_url = prop_obj(scope, el, "_iframeDoc")
-        .and_then(|d| get_prop(scope, d, "_url"))
+    let doc_url = crate::webidl::core::v8_util::priv_get_obj(scope, el, b"diting#iframeDoc")
+        .or_else(|| prop_obj(scope, el, "_iframeDoc"))
+        .and_then(|d| {
+            priv_get(scope, d, b"diting#iframeUrl").or_else(|| get_prop(scope, d, "_url"))
+        })
         .filter(|v| v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope));
     let url = doc_url
@@ -112,10 +115,11 @@ fn emit_frame_event_impl(
     set_prop(scope, payload, "name", nv.into());
     v8::tc_scope!(let tc, scope);
     if let Some(json) = v8::json::stringify(tc, payload.into()) {
-        if let Some(cons) = prop_obj(tc, global, "console") {
+        if let Some(ops) = crate::webidl::core::v8_util::ops_obj(tc, global) {
+            let dl = v8_str(tc, "debug");
             let msg = format!("\x00__diting_frame__:{}", json.to_rust_string_lossy(tc));
             let mv = v8_str(tc, &msg);
-            let _ = call_method(tc, cons, "debug", &[mv.into()]);
+            let _ = call_method(tc, ops, "op_console_msg", &[dl.into(), mv.into()]);
         }
     }
 }

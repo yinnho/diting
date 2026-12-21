@@ -500,7 +500,19 @@ pub(crate) async fn op_sse_open_body(
                 // auto-proxy rules when no HttpClient is attached).
                 let client = match &http_client {
                     Some(hc) if force_direct => hc.direct_request_client().await,
-                    Some(hc) => hc.request_client(cur_url.as_str()).await,
+                    Some(hc) => match hc.request_client_vetted(cur_url.as_str()).await {
+                        Ok(c) => c,
+                        Err(_) => {
+                            let _ = send_inbound(
+                                &in_tx,
+                                &inbound_bytes_task,
+                                &mut abort_rx,
+                                SseInbound::Error { fatal: true },
+                            )
+                            .await;
+                            return;
+                        }
+                    },
                     None => {
                         let auto_proxy = if force_direct {
                             None
@@ -538,12 +550,12 @@ pub(crate) async fn op_sse_open_body(
                     doc_origin.as_deref().unwrap_or("")
                 };
                 let needs_cors = !same_origin && doc_origin.is_some();
+                let cross_site = match doc_site_url.as_ref() {
+                    Some(d) => !diting_net::site::is_same_site(d, &cur_url),
+                    None => doc_origin.is_some(),
+                };
+                let send_ctx = diting_net::cookies::SendContext::subresource(cross_site);
                 let cookie_header = if with_credentials || same_origin {
-                    let cross_site = match doc_site_url.as_ref() {
-                        Some(d) => !diting_net::site::is_same_site(d, &cur_url),
-                        None => doc_origin.is_some(),
-                    };
-                    let send_ctx = diting_net::cookies::SendContext::subresource(cross_site);
                     cookie_jar
                         .as_ref()
                         .map(|j| j.get_cookie_header_for(&cur_url, &send_ctx))
@@ -601,7 +613,7 @@ pub(crate) async fn op_sse_open_body(
                         if let Some(jar) = cookie_jar.as_ref() {
                             for val in r.headers().get_all(diting_net::wire::header::SET_COOKIE) {
                                 if let Ok(s) = std::str::from_utf8(val.as_bytes()) {
-                                    jar.set_cookie(s, &cur_url);
+                                    jar.set_cookie_in_context(s, &cur_url, &send_ctx, "sse");
                                 }
                             }
                         }
@@ -676,7 +688,7 @@ pub(crate) async fn op_sse_open_body(
                     if let Some(jar) = cookie_jar.as_ref() {
                         for val in r.headers().get_all(diting_net::wire::header::SET_COOKIE) {
                             if let Ok(s) = std::str::from_utf8(val.as_bytes()) {
-                                jar.set_cookie(s, &cur_url);
+                                jar.set_cookie_in_context(s, &cur_url, &send_ctx, "sse");
                             }
                         }
                     }

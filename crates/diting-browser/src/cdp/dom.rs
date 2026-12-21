@@ -74,9 +74,9 @@ fn install_dom_observer_js(frame_lit: &str) -> String {
     let prefix_lit = serde_json::to_string(CDP_EVENT_PREFIX).unwrap_or_else(|_| "\"\"".into());
     format!(
         "if (!dom.reg.obs && typeof MutationObserver === 'function') {{\
-            var _emit = (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.emitCdpEvent === 'function')\
-                ? function(s) {{ globalThis.__diting_cdp.emitCdpEvent(s); }}\
-                : console.debug.bind(console);\
+            var _emit = (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.mintEventEmitter === 'function')\
+                ? globalThis.__diting_cdp.mintEventEmitter()\
+                : function() {{}};\
             var _pfx = {prefix_lit};\
             var _send = function(m, p) {{ _emit(_pfx + JSON.stringify({{ method: m, params: p }})); }};\
             var _markTreePub = function(sid, n) {{\

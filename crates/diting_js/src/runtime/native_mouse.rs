@@ -102,7 +102,7 @@ fn hit_target<'s>(
         if get_str_opt(scope, hit_el, "localName").as_deref() != Some("iframe") {
             break;
         }
-        let Some(idoc) = get_obj(scope, hit_el, "_iframeDoc") else {
+        let Some(idoc) = diting_webidl::get_iframe_doc(scope, hit_el) else {
             break;
         };
         if get_fn(scope, idoc, "elementFromPoint").is_none() {
@@ -242,7 +242,7 @@ fn scrollbar_mouse_down(
         if get_str_opt(scope, hit_el, "localName").as_deref() != Some("iframe") {
             break;
         }
-        let Some(idoc) = get_obj(scope, hit_el, "_iframeDoc") else {
+        let Some(idoc) = diting_webidl::get_iframe_doc(scope, hit_el) else {
             break;
         };
         let Some(ide) = get_obj(scope, idoc, "documentElement") else {
@@ -281,7 +281,7 @@ fn scrollbar_mouse_down(
             .and_then(|o| get_str_opt(scope, o, "arg"))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("{}x{}", rw.round() as i64, rh.round() as i64));
-        win_ref = get_obj(scope, hit_el, "_iframeWin");
+        win_ref = diting_webidl::get_iframe_win(scope, hit_el);
         doc = idoc;
     }
     false
@@ -326,7 +326,7 @@ fn ht_local_xy(
     while let Some(n) = cur {
         if get_bool(scope, n, "_isIframeDocRoot") {
             if let Some(ifr) =
-                get_obj(scope, n, "_ownerDoc").and_then(|d| get_obj(scope, d, "_iframeEl"))
+                get_obj(scope, n, "_ownerDoc").and_then(|d| diting_webidl::get_iframe_el(scope, d))
             {
                 if let Some(r) = call_method(scope, ifr, "getBoundingClientRect", &[])
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())

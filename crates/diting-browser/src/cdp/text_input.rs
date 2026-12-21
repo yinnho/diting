@@ -101,6 +101,11 @@ function __tiNatives(w) {
     textareaValSet: w.HTMLTextAreaElement ? Object.getOwnPropertyDescriptor(w.HTMLTextAreaElement.prototype, 'value')?.set : null,
   };
 }
+function __tiIframeH(el) {
+  return (el && globalThis.__diting_cdp && typeof globalThis.__diting_cdp.iframeHandles === 'function')
+    ? globalThis.__diting_cdp.iframeHandles(el)
+    : null;
+}
 function __tiResolveActive() {
   var doc = document;
   var frame = null;
@@ -109,9 +114,12 @@ function __tiResolveActive() {
   while (el && ++guard < 64) {
     if (el.shadowRoot && el.shadowRoot.activeElement) {
       el = el.shadowRoot.activeElement;
-    } else if (el.tagName === 'IFRAME' && (el.contentDocument || el._iframeDoc)) {
+    } else if (el.tagName === 'IFRAME') {
+      var __h = __tiIframeH(el);
+      var __id = el.contentDocument || (__h && __h.doc);
+      if (!__id) break;
       frame = el;
-      doc = el.contentDocument || el._iframeDoc;
+      doc = __id;
       el = doc.activeElement;
     } else {
       break;
@@ -121,9 +129,10 @@ function __tiResolveActive() {
   if (tracked && tracked.isConnected && tracked.ownerDocument && tracked.ownerDocument !== document) {
     var iframes = document.querySelectorAll('iframe');
     for (var j = 0; j < iframes.length; j++) {
-      var idoc = iframes[j].contentDocument || iframes[j]._iframeDoc;
+      var __hj = __tiIframeH(iframes[j]);
+      var idoc = iframes[j].contentDocument || (__hj && __hj.doc);
       if (idoc === tracked.ownerDocument) {
-        var iwin = idoc.defaultView || iframes[j].contentWindow || iframes[j]._iframeWin || window;
+        var iwin = idoc.defaultView || iframes[j].contentWindow || (__hj && __hj.win) || window;
         return { el: tracked, doc: idoc, win: iwin, frame: iframes[j] };
       }
     }
@@ -132,7 +141,8 @@ function __tiResolveActive() {
     var iframes2 = document.querySelectorAll('iframe');
     for (var i = 0; i < iframes2.length; i++) {
       try {
-        var idoc2 = iframes2[i].contentDocument || iframes2[i]._iframeDoc;
+        var __hi = __tiIframeH(iframes2[i]);
+        var idoc2 = iframes2[i].contentDocument || (__hi && __hi.doc);
         if (idoc2 && idoc2.activeElement && idoc2.activeElement !== idoc2.body && idoc2.activeElement !== idoc2.documentElement) {
           frame = iframes2[i];
           doc = idoc2;
@@ -144,7 +154,8 @@ function __tiResolveActive() {
       } catch (e) {}
     }
   }
-  var win = (doc && doc.defaultView) || (frame && (frame.contentWindow || frame._iframeWin)) || window;
+  var __hf = __tiIframeH(frame);
+  var win = (doc && doc.defaultView) || (frame && (frame.contentWindow || (__hf && __hf.win))) || window;
   return { el: el, doc: doc, win: win, frame: frame };
 }
 function __tiDispatch(target, ev, nat) {

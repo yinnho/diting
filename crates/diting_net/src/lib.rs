@@ -30,7 +30,7 @@ pub use encoding::{
     url_encode_query, StreamTextDecoder,
 };
 pub use failure::{classify_transport, NetFailure};
-pub use pipeline::response_body_byte_limit;
+pub use pipeline::{response_body_byte_limit, validate_content_encoding_layers};
 pub use site::{
     is_known_public_suffix, is_same_site, registrable_domain, sec_fetch_site,
     sec_fetch_site_for_chain, sec_fetch_site_with_chain_flags,

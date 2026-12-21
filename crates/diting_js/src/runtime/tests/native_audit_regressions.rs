@@ -3154,3 +3154,243 @@ async fn wave_e_fast_api_deopt_oom_and_speech_regressions() {
     assert_eq!(v["qsaSurvived"], true, "{v}");
     assert_eq!(v["sibId"], "b", "{v}");
 }
+
+#[tokio::test]
+async fn wave_f_isolation_cdp_iframe_csp_and_sanitizer_regressions() {
+    let mut rt =
+        setup_runtime("<!doctype html><html><body><button id='btn'></button></body></html>");
+    rt.set_url("https://host.example/app");
+
+    // 1. Untrusted page script (execute_script) MUST see `globalThis.__diting_cdp === undefined`
+    // and cannot tamper with domInit/axInit/hitTarget/evalIsolatedWorld or spoof NUL console events.
+    rt.execute_script(
+        "<page-script>",
+        r#"
+        window.__pageCdpSeen = typeof globalThis.__diting_cdp;
+        const d = Object.getOwnPropertyDescriptor(globalThis, '__diting_cdp');
+        window.__pageCdpGetterResult = typeof (d && d.get ? d.get() : undefined);
+        console.debug('\x00__diting_cdp_ev__:{"method":"Page.windowOpen","params":{"url":"https://evil.example/"}}');
+        document.getElementById('btn').addEventListener('click', () => {
+            window.__listenerCdpSeen = typeof globalThis.__diting_cdp;
+        });
+        "#,
+    )
+    .unwrap();
+
+    // 2. Host eval CAN access __diting_cdp, yet a synchronous DOM event listener triggered
+    // during host eval MUST have privilege dropped (cannot read __diting_cdp).
+    let res = rt
+        .call_function_on_remote(
+            r#"async () => {
+                const hostHasCdp = typeof globalThis.__diting_cdp === 'object'
+                    && globalThis.__diting_cdp !== null;
+                document.getElementById('btn').dispatchEvent(
+                    globalThis.__diting_cdp.markTrusted(new MouseEvent('click', { bubbles: true }))
+                );
+
+                // F2: <iframe sandbox=""> without allow-scripts MUST NOT execute inline scripts or body onload.
+                const sbNoScripts = document.createElement('iframe');
+                sbNoScripts.setAttribute('sandbox', '');
+                sbNoScripts.setAttribute('srcdoc', '<body onload="top.__sbOnload = 1"><script>window.__ran = 1; top.__sbScript = 1;</script></body>');
+                document.body.appendChild(sbNoScripts);
+
+                // F2: Private handles (_iframeDoc, _iframeWin, _iframeEl) must be hidden from JS.
+                const same = document.createElement('iframe');
+                same.setAttribute('srcdoc', '<p>ok</p>');
+                document.body.appendChild(same);
+
+                // F2: data: iframe must be treated as opaque cross-origin (contentDocument === null).
+                const dataIfr = document.createElement('iframe');
+                dataIfr.setAttribute('src', 'data:text/html,<p>opaque</p>');
+                document.body.appendChild(dataIfr);
+
+                // F2: Sandboxed iframe WITH allow-scripts cannot escape via navigator.constructor.constructor
+                // or document._iframeEl or document._url cookie theft.
+                const sbScripts = document.createElement('iframe');
+                sbScripts.setAttribute('sandbox', 'allow-scripts');
+                sbScripts.setAttribute('srcdoc', `<script>
+                    let navEscape = false;
+                    try {
+                        const g = navigator.constructor.constructor('return this')();
+                        navEscape = (g === parent || typeof g.__pageCdpSeen !== 'undefined');
+                    } catch (_) {}
+                    let cookieErr = '';
+                    try {
+                        document._url = 'about:blank';
+                        void document.cookie;
+                    } catch (e) {
+                        cookieErr = e && e.name || 'err';
+                    }
+                    parent.postMessage({
+                        __wf: true,
+                        hasIframeEl: document._iframeEl !== undefined,
+                        navEscape,
+                        cookieErr,
+                        cdpUndef: typeof globalThis.__diting_cdp === 'undefined',
+                    }, '*');
+                </script>`);
+                const sbMsg = await new Promise((resolve) => {
+                    const onMsg = (ev) => {
+                        if (ev.data && ev.data.__wf) {
+                            window.removeEventListener('message', onMsg);
+                            resolve(ev.data);
+                        }
+                    };
+                    window.addEventListener('message', onMsg);
+                    document.body.appendChild(sbScripts);
+                });
+
+                // F2: document.domain rejects IP literals and public suffixes.
+                let domainComErr = '';
+                try { document.domain = 'com'; } catch (e) { domainComErr = e.name; }
+                let domainIpErr = '';
+                try { document.domain = '127.0.0.1'; } catch (e) { domainIpErr = e.name; }
+
+                // F3: Sanitizer is_js_url must strip ASCII tab/LF/CR & C0 controls.
+                const holder = document.createElement('div');
+                holder.setHTML('<a href="java\tscript:alert(1)">x</a><a href="\x01javascript:alert(2)">y</a>');
+                const links = holder.querySelectorAll('a');
+                const a1Href = links[0] ? links[0].getAttribute('href') : 'missing';
+                const a2Href = links[1] ? links[1].getAttribute('href') : 'missing';
+
+                return {
+                    pageCdpSeen: window.__pageCdpSeen,
+                    pageCdpGetterResult: window.__pageCdpGetterResult,
+                    listenerCdpSeen: window.__listenerCdpSeen,
+                    hostHasCdp,
+                    sbNoScriptsRan: Boolean(window.__sbOnload || window.__sbScript),
+                    iframeHandlesHidden: same._iframeDoc === undefined && same._iframeWin === undefined && same.contentDocument._iframeEl === undefined,
+                    dataIfrDocNull: dataIfr.contentDocument === null,
+                    sbMsg,
+                    domainComErr,
+                    domainIpErr,
+                    a1Href,
+                    a2Href,
+                };
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+
+    let v = res
+        .value
+        .clone()
+        .unwrap_or_else(|| panic!("wave_f test returned no value: res={res:?}"));
+    assert_eq!(v["pageCdpSeen"], "undefined", "{v}");
+    assert_eq!(v["pageCdpGetterResult"], "undefined", "{v}");
+    assert_eq!(v["listenerCdpSeen"], "undefined", "{v}");
+    assert_eq!(v["hostHasCdp"], true, "{v}");
+    assert_eq!(v["sbNoScriptsRan"], false, "{v}");
+    assert_eq!(v["iframeHandlesHidden"], true, "{v}");
+    assert_eq!(v["dataIfrDocNull"], true, "{v}");
+    assert_eq!(v["sbMsg"]["hasIframeEl"], false, "{v}");
+    assert_eq!(v["sbMsg"]["navEscape"], false, "{v}");
+    assert_eq!(v["sbMsg"]["cookieErr"], "SecurityError", "{v}");
+    assert_eq!(v["sbMsg"]["cdpUndef"], true, "{v}");
+    assert_eq!(v["domainComErr"], "SecurityError", "{v}");
+    assert_eq!(v["domainIpErr"], "SecurityError", "{v}");
+    assert!(
+        v["a1Href"].is_null(),
+        "tab-obfuscated javascript: must be stripped: {v}"
+    );
+    assert!(
+        v["a2Href"].is_null(),
+        "C0-prefixed javascript: must be stripped: {v}"
+    );
+
+    // F1: Untrusted console.debug("\0__diting_cdp_ev__:...") must have been neutralized.
+    let console_calls = rt.take_pending_console_calls();
+    assert!(
+        !console_calls
+            .iter()
+            .any(|(_, msg, _)| msg.starts_with("\0__diting_cdp_ev__:")),
+        "page JS must not forge raw NUL-prefixed CDP events: {console_calls:?}"
+    );
+
+    // F1 positive check: privileged setIdleOverride + minted event emitter work.
+    let _ = rt
+        .call_function_on_remote(
+            r#"async () => {
+                const d = new IdleDetector();
+                await d.start();
+                globalThis.__wfIdle = d;
+                return [d.userState, d.screenState];
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let pos = rt
+        .evaluate(
+            r#"(() => {
+                const d = globalThis.__wfIdle;
+                const before = [d.userState, d.screenState];
+                globalThis.__diting_cdp.setIdleOverride(false, false);
+                const after = [d.userState, d.screenState];
+                const em = globalThis.__diting_cdp.mintEventEmitter();
+                em('\x00__diting_cdp_ev__:{"method":"__probe","params":{}}');
+                return { before, after, emType: typeof em };
+            })()"#,
+        )
+        .unwrap();
+    let pos_calls = rt.take_pending_console_calls();
+    assert_eq!(pos["before"], serde_json::json!(["active", "unlocked"]));
+    assert_eq!(pos["after"], serde_json::json!(["idle", "locked"]));
+    assert_eq!(pos["emType"], serde_json::json!("function"));
+    assert!(
+        pos_calls
+            .iter()
+            .any(|(_, msg, _)| msg == "\0__diting_cdp_ev__:{\"method\":\"__probe\",\"params\":{}}"),
+        "minted CDP emitter must deliver internal event: {pos_calls:?}"
+    );
+
+    // F3: Under strict `script-src 'none'`, `<iframe srcdoc="<body onload='...'>">` and
+    // `<body onstorage="...">` MUST both be blocked by CSP.
+    let mut rt_csp = setup_runtime("<!doctype html><html><body></body></html>");
+    rt_csp.set_url("https://host.example/csp");
+    let mut csp = crate::security::CspPolicyList::default();
+    csp.add_header_value("script-src 'none'");
+    rt_csp.set_csp(csp);
+    let csp_res = rt_csp
+        .call_function_on_remote(
+            r#"async () => {
+                const f = document.createElement('iframe');
+                f.setAttribute('srcdoc', '<body onload="top.__cspOnload = 1" onstorage="top.__cspOnstorage = 1"></body>');
+                document.body.appendChild(f);
+                await new Promise(r => setTimeout(r, 30));
+                localStorage.setItem('wf_k', 'wf_v');
+                await new Promise(r => setTimeout(r, 30));
+                return {
+                    onloadRan: Boolean(window.__cspOnload),
+                    onstorageRan: Boolean(window.__cspOnstorage),
+                    cspHidden: f.contentDocument.__diting_iframeCsp === undefined,
+                };
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let cv = csp_res.value.unwrap();
+    assert_eq!(
+        cv["onloadRan"], false,
+        "srcdoc body onload must respect CSP: {cv}"
+    );
+    assert_eq!(
+        cv["onstorageRan"], false,
+        "iframe body onstorage must respect CSP: {cv}"
+    );
+    assert_eq!(
+        cv["cspHidden"], true,
+        "__diting_iframeCsp must live in v8::Private: {cv}"
+    );
+}

@@ -288,7 +288,8 @@ if (globalThis.__diting_cdp && !globalThis.__diting_cdp.hitTarget) globalThis.__
       ? cands[0]
       : ((doc && doc.elementFromPoint) ? doc.elementFromPoint(lx, ly) : null);
     if (!el || el.localName !== "iframe") break;
-    var idoc = el._iframeDoc || null;
+    var __ih0 = (globalThis.__diting_cdp && globalThis.__diting_cdp.iframeHandles) ? globalThis.__diting_cdp.iframeHandles(el) : null;
+    var idoc = (__ih0 && __ih0.doc) || null;
     if (!idoc || typeof idoc.elementFromPoint !== "function") break;
     var r = el.getBoundingClientRect();
     ox += r.left; oy += r.top;
@@ -303,18 +304,21 @@ if (globalThis.__diting_cdp && !globalThis.__diting_cdp.hitTarget) globalThis.__
 // `window.__clicked = true` writes the FRAME's window, which is exactly
 // what a frame-scoped Runtime.evaluate reads back (webtop/cua-bench gym).
 globalThis.__diting_frameScopeOf = globalThis.__diting_frameScopeOf || function(el) {
+  var __ih = function(o) { return (o && globalThis.__diting_cdp && globalThis.__diting_cdp.iframeHandles) ? globalThis.__diting_cdp.iframeHandles(o) : null; };
   for (var n = el; n; n = n.parentNode) {
     if (n._isIframeDocRoot) {
       var doc = n._ownerDoc || null;
-      var ifr = doc && doc._iframeEl;
-      var win = ifr && (ifr._iframeWin || ifr.contentWindow);
+      var dh = __ih(doc);
+      var ifr = dh && dh.el;
+      var win = (dh && dh.win) || (ifr && ifr.contentWindow);
       return (doc && win) ? [doc, win] : null;
     }
   }
   var od = el && el.ownerDocument;
   if (od && od !== document) {
-    var ifr2 = od._iframeEl;
-    var w = od.defaultView || (ifr2 && (ifr2._iframeWin || ifr2.contentWindow));
+    var oh = __ih(od);
+    var ifr2 = oh && oh.el;
+    var w = od.defaultView || (oh && oh.win) || (ifr2 && ifr2.contentWindow);
     if (w) return [od, w];
   }
   return null;
@@ -399,7 +403,8 @@ function __htLocalXY(el, x, y) {
   while (n) {
     if (n._isIframeDocRoot) {
       var doc = n._ownerDoc || null;
-      var ifr = doc && doc._iframeEl;
+      var __dh = (doc && globalThis.__diting_cdp && globalThis.__diting_cdp.iframeHandles) ? globalThis.__diting_cdp.iframeHandles(doc) : null;
+      var ifr = __dh && __dh.el;
       if (ifr && ifr.getBoundingClientRect) {
         var r = ifr.getBoundingClientRect();
         ox += r.left; oy += r.top;
@@ -533,7 +538,8 @@ globalThis.__diting_scrollbarMouseDown = globalThis.__diting_scrollbarMouseDown 
         if (applyHit(cur, false, win, r1)) return true;
       }
       if (!el || el.localName !== "iframe") break;
-      var idoc = el._iframeDoc || null;
+      var __eh = (globalThis.__diting_cdp && globalThis.__diting_cdp.iframeHandles) ? globalThis.__diting_cdp.iframeHandles(el) : null;
+      var idoc = (__eh && __eh.doc) || null;
       if (!idoc || !idoc.documentElement) break;
       var ivp = (typeof _ditingIframeViewport === "function") ? _ditingIframeViewport(idoc.documentElement) : null;
       var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
@@ -546,7 +552,7 @@ globalThis.__diting_scrollbarMouseDown = globalThis.__diting_scrollbarMouseDown 
       lx -= rect.left + bl + pl;
       ly -= rect.top + bt + pt;
       ivpArg = (ivp && ivp.arg) ? String(ivp.arg) : (Math.round(rect.width) + "x" + Math.round(rect.height));
-      win = el._iframeWin || null;
+      win = (__eh && __eh.win) || null;
       doc = idoc;
     }
   } catch (_e) {}

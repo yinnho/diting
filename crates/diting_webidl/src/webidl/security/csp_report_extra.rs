@@ -12,8 +12,8 @@ mod fetch_hook;
 mod iframe_csp;
 
 pub(crate) use fetch_hook::{
-    ensure_ops_fetch_hooked, record_inserted_subresource_meta, record_pending_iframe_csp,
-    record_pending_img_meta,
+    check_iframe_script_attr_csp, ensure_ops_fetch_hooked, record_inserted_subresource_meta,
+    record_pending_iframe_csp, record_pending_img_meta,
 };
 
 use super::{

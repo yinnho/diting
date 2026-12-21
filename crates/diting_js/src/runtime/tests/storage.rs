@@ -1005,32 +1005,41 @@ async fn round22_web_storage_iframe_partitioning_security_quota_and_session_even
     let mut rt = setup_runtime(
         r#"<html><body>
             <iframe id="same" src="about:blank"></iframe>
-            <iframe id="xo" src="about:blank"></iframe>
+            <iframe id="xo" src="https://third-party.example/widget"></iframe>
             <iframe id="sb" sandbox="allow-scripts" src="about:blank"></iframe>
             <iframe id="sb_ok" sandbox="allow-scripts allow-same-origin" src="about:blank"></iframe>
-            <iframe id="dt" src="about:blank"></iframe>
+            <iframe id="dt" src="data:text/html,<h1>opaque</h1>"></iframe>
         </body></html>"#,
     );
-    let out = rt
+    let _ = rt
         .call_function_on_remote(
             r#"async () => {
               localStorage.clear();
               sessionStorage.clear();
               await new Promise(r => setTimeout(r, 0));
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let out = rt
+        .call_function_on_remote(
+            r#"async () => {
               const sameEl = document.getElementById('same');
               const xoEl = document.getElementById('xo');
               const sbEl = document.getElementById('sb');
               const sbOkEl = document.getElementById('sb_ok');
               const dtEl = document.getElementById('dt');
 
-              // Touch contentWindow to initialize _iframeWin on each frame.
+              // Touch contentWindow / privileged CDP handle synchronously in host turn.
               const sameWin = sameEl.contentWindow;
-              const xoRealWin = xoEl._iframeWin || xoEl.contentWindow;
-              xoRealWin._url = 'https://third-party.example/widget';
-              const sbWin = sbEl._iframeWin || sbEl.contentWindow;
+              const xoRealWin = globalThis.__diting_cdp.iframeHandles(xoEl, true).win;
+              const sbWin = globalThis.__diting_cdp.iframeHandles(sbEl, true).win;
               const sbOkWin = sbOkEl.contentWindow;
-              const dtWin = dtEl._iframeWin || dtEl.contentWindow;
-              dtWin._url = 'data:text/html,<h1>opaque</h1>';
+              const dtWin = globalThis.__diting_cdp.iframeHandles(dtEl, true).win;
 
               const topEvents = [];
               const sameEvents = [];

@@ -1036,6 +1036,12 @@ fn cached_search_client(
             Ok(p) => builder = builder.proxy(p),
             Err(e) => tracing::warn!("search: proxy scheme rejected: {}", e),
         }
+    } else {
+        builder = builder.dns_resolver(std::sync::Arc::new(
+            diting::diting_net::client::SsrfGuardResolver::new(std::sync::Arc::new(
+                std::sync::atomic::AtomicBool::new(false),
+            )),
+        ));
     }
     let built = builder.build().expect("failed to build search client");
     let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());

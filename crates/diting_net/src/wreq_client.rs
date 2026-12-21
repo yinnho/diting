@@ -860,9 +860,14 @@ impl StealthHttpClient {
                     self.auto_proxy_url.is_some(),
                 )
             };
-            if self.proxy_url.is_none()
-                && !matches!(hop_plan, crate::hedge::HopPlan::Single { via_proxy: false })
-            {
+            if self.proxy_url.is_some() {
+                let allow_priv = self.allow_private_network.load(Ordering::Relaxed);
+                if let crate::client::ssrf::AutoProxyVet::Blocked(msg) =
+                    crate::client::ssrf::pre_vet_auto_proxy_host(&current_url, allow_priv).await
+                {
+                    return Err(NetError::Network(msg));
+                }
+            } else if !matches!(hop_plan, crate::hedge::HopPlan::Single { via_proxy: false }) {
                 let allow_priv = self.allow_private_network.load(Ordering::Relaxed);
                 let vet =
                     crate::client::ssrf::pre_vet_auto_proxy_host(&current_url, allow_priv).await;

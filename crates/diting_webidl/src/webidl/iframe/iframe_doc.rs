@@ -304,6 +304,10 @@ pub(crate) fn def_own_val(
     name: &str,
     val: Local<'_, v8::Value>,
 ) {
+    if let Some(pk) = crate::webidl::core::v8_util::internal_priv_key(name) {
+        crate::webidl::core::v8_util::priv_set(scope, obj, pk, val);
+        return;
+    }
     let k = v8_str(scope, name);
     let _ = call_global(scope, global, "__def", &[obj.into(), k.into(), val]);
 }
@@ -503,8 +507,8 @@ webidl_cb!(fn cb_iframe_doc_ctor(scope, global, args, mut rv) {
         "text/html".to_string()
     };
 
-    set_prop(scope, this, "_url", url);
     set_prop(scope, this, "_iframeEl", iframe_el);
+    set_prop(scope, this, "_url", url);
 
     let v9 = v8::Integer::new(scope, 9);
     let doc_name = v8_str(scope, "#document");
@@ -646,20 +650,93 @@ webidl_cb!(fn cb_iframe_doc_acc(scope, global, args, mut rv) {
             rv.set(cm);
         }
         13 => {
+            if let Some(fe) = prop_obj(scope, this, "_iframeEl") {
+                if super::iframe_nav::is_sandboxed_opaque(scope, fe) {
+                    crate::webidl::core::convert::throw_dom_exception(
+                        scope,
+                        "Failed to read the 'cookie' property from 'Document': The document is sandboxed and lacks the 'allow-same-origin' flag.",
+                        "SecurityError",
+                    );
+                    return;
+                }
+            }
+            let raw_url = get_prop(scope, this, "_url")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let effective_url = if super::iframe_nav::url_inherits_parent_origin(&raw_url) {
+                let top_u = super::iframe_nav::page_origin(scope, global, "null");
+                if top_u == "null" {
+                    crate::webidl::core::convert::throw_dom_exception(
+                        scope,
+                        "Failed to read the 'cookie' property from 'Document': Access is denied for this document.",
+                        "SecurityError",
+                    );
+                    return;
+                }
+                call_global(scope, global, "_docBase", &[])
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or(raw_url)
+            } else if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+                raw_url
+            } else {
+                crate::webidl::core::convert::throw_dom_exception(
+                    scope,
+                    "Failed to read the 'cookie' property from 'Document': Access is denied for this document.",
+                    "SecurityError",
+                );
+                return;
+            };
             let fl = v8::Boolean::new(scope, false);
             if call_global(scope, global, "__cookieGate", &[fl.into()]).is_none() {
                 return;
             }
             if let Some(ops) = prop_obj(scope, global, "_OPS") {
-                let doc_url = get_prop(scope, this, "_url")
-                    .filter(|v| v.is_string())
-                    .unwrap_or_else(|| v8_str(scope, "").into());
-                let res = call_method(scope, ops, "op_get_cookies_for", &[doc_url])
-                    .or_else(|| call_method(scope, ops, "op_get_cookies", &[]));
+                let doc_url = v8_str(scope, &effective_url);
+                let res = call_method(scope, ops, "op_get_cookies_for", &[doc_url.into()]);
                 rv_opt(&mut rv, res);
             }
         }
         14 => {
+            if let Some(fe) = prop_obj(scope, this, "_iframeEl") {
+                if super::iframe_nav::is_sandboxed_opaque(scope, fe) {
+                    crate::webidl::core::convert::throw_dom_exception(
+                        scope,
+                        "Failed to set the 'cookie' property on 'Document': The document is sandboxed and lacks the 'allow-same-origin' flag.",
+                        "SecurityError",
+                    );
+                    return;
+                }
+            }
+            let raw_url = get_prop(scope, this, "_url")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let effective_url = if super::iframe_nav::url_inherits_parent_origin(&raw_url) {
+                let top_u = super::iframe_nav::page_origin(scope, global, "null");
+                if top_u == "null" {
+                    crate::webidl::core::convert::throw_dom_exception(
+                        scope,
+                        "Failed to set the 'cookie' property on 'Document': Access is denied for this document.",
+                        "SecurityError",
+                    );
+                    return;
+                }
+                call_global(scope, global, "_docBase", &[])
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or(raw_url)
+            } else if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+                raw_url
+            } else {
+                crate::webidl::core::convert::throw_dom_exception(
+                    scope,
+                    "Failed to set the 'cookie' property on 'Document': Access is denied for this document.",
+                    "SecurityError",
+                );
+                return;
+            };
             let tr = v8::Boolean::new(scope, true);
             if call_global(scope, global, "__cookieGate", &[tr.into()]).is_none() {
                 return;
@@ -669,12 +746,8 @@ webidl_cb!(fn cb_iframe_doc_acc(scope, global, args, mut rv) {
                 return;
             }
             if let Some(ops) = prop_obj(scope, global, "_OPS") {
-                let doc_url = get_prop(scope, this, "_url")
-                    .filter(|v| v.is_string())
-                    .unwrap_or_else(|| v8_str(scope, "").into());
-                if call_method(scope, ops, "op_set_cookie_for", &[doc_url, v]).is_none() {
-                    let _ = call_method(scope, ops, "op_set_cookie", &[v]);
-                }
+                let doc_url = v8_str(scope, &effective_url);
+                let _ = call_method(scope, ops, "op_set_cookie_for", &[doc_url.into(), v]);
             }
         }
         15 => {

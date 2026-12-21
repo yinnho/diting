@@ -949,7 +949,7 @@ pub(super) async fn handle(
             let eff_frame_lit = serde_json::to_string(eff_frame).unwrap_or_else(|_| "\"\"".into());
             let is_child = req_frame.is_some_and(|f| f != frame_id);
             let root_expr = if is_child {
-                format!("(function(){{ var __c = globalThis.__diting_cdp; var f = __c && __c.findIframeById && __c.findIframeById({eff_frame_lit}); return (f && f._iframeDoc) || null; }})()")
+                format!("(function(){{ var __c = globalThis.__diting_cdp; var f = __c && __c.findIframeById && __c.findIframeById({eff_frame_lit}); var h = f && __c.iframeHandles ? __c.iframeHandles(f, true) : null; return (h && h.doc) || null; }})()")
             } else {
                 "document".to_string()
             };

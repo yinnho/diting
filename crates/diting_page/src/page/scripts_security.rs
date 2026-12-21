@@ -1002,34 +1002,76 @@ impl Page {
                 {
                     if let Ok(parsed_url) = Url::parse(&url) {
                         let asig = accept_sig.clone();
-                        let refetched = std::thread::spawn(move || {
-                            let rt = tokio::runtime::Builder::new_current_thread()
-                                .enable_all()
-                                .build()
-                                .ok()?;
-                            rt.block_on(async move {
-                                let client = diting_net::wire::Client::builder()
-                                    .no_proxy()
-                                    .tls_cert_verification(false)
-                                    .build()
+                        let transport_client = self.subresource_transport().client;
+                        let allow_priv = transport_client.allow_private_network
+                            || diting_net::env_allows_private_network();
+                        let refetch_fut = async move {
+                            const MAX_SRI_REDIRECTS: usize = 5;
+                            const MAX_SRI_BODY_BYTES: usize = 32 * 1024 * 1024;
+                            let mut cur = parsed_url;
+                            for _ in 0..=MAX_SRI_REDIRECTS {
+                                if !matches!(cur.scheme(), "http" | "https")
+                                    || diting_net::client::validate_url(&cur, allow_priv).is_err()
+                                {
+                                    return None;
+                                }
+                                let client = transport_client
+                                    .request_client_vetted(cur.as_str())
+                                    .await
                                     .ok()?;
-                                let r = client
-                                    .get(parsed_url.as_str())
+                                let mut r = client
+                                    .get(cur.as_str())
+                                    .timeout(std::time::Duration::from_secs(15))
                                     .header("Accept-Signature", asig.as_str())
                                     .send()
                                     .await
                                     .ok()?;
                                 let status = r.status().as_u16();
-                                let final_url =
-                                    Url::parse(&r.uri().to_string()).unwrap_or(parsed_url);
+                                if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                                    let loc = r
+                                        .headers()
+                                        .get("location")
+                                        .and_then(|v| v.to_str().ok())?;
+                                    cur = cur.join(loc.trim()).ok()?;
+                                    continue;
+                                }
+                                if diting_net::validate_content_encoding_layers(r.headers())
+                                    .is_err()
+                                {
+                                    return None;
+                                }
                                 let headers = diting_net::collect_response_headers(r.headers());
-                                let body: Vec<u8> = r.bytes().await.ok()?.to_vec();
-                                Some((status, final_url, headers, body))
+                                let mut body = Vec::new();
+                                while let Some(chunk) = r.chunk().await.ok()? {
+                                    if body.len().saturating_add(chunk.len()) > MAX_SRI_BODY_BYTES {
+                                        return None;
+                                    }
+                                    body.extend_from_slice(&chunk);
+                                }
+                                return Some((status, cur, headers, body));
+                            }
+                            None
+                        };
+                        let refetched = match tokio::runtime::Handle::try_current() {
+                            Ok(handle)
+                                if matches!(
+                                    handle.runtime_flavor(),
+                                    tokio::runtime::RuntimeFlavor::MultiThread
+                                ) =>
+                            {
+                                tokio::task::block_in_place(|| handle.block_on(refetch_fut))
+                            }
+                            _ => std::thread::spawn(move || {
+                                let rt = tokio::runtime::Builder::new_current_thread()
+                                    .enable_all()
+                                    .build()
+                                    .ok()?;
+                                rt.block_on(refetch_fut)
                             })
-                        })
-                        .join()
-                        .ok()
-                        .flatten();
+                            .join()
+                            .ok()
+                            .flatten(),
+                        };
                         if let Some((status, final_url, headers, body)) = refetched {
                             code = diting_net::decode_non_html(
                                 &body,

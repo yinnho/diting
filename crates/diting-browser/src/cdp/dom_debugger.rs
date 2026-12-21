@@ -288,7 +288,8 @@ pub(super) async fn handle_page(
       if (sr) walk(sr, nextRem);
       if (cur.tagName === 'IFRAME' || cur.tagName === 'FRAME') {{
         try {{
-          var fd = cur.contentDocument || cur._iframeDoc;
+          var __h = globalThis.__diting_cdp && globalThis.__diting_cdp.iframeHandles ? globalThis.__diting_cdp.iframeHandles(cur) : null;
+          var fd = cur.contentDocument || (__h && __h.doc);
           if (fd) walk(fd, nextRem);
         }} catch (_) {{}}
       }}

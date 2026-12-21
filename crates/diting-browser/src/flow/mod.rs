@@ -621,10 +621,17 @@ async fn exec_http_step(a: &Value, vars: &Map<String, Value>) -> Result<Value, S
         None
     };
     if !allow_private && (proxy.is_some() || crate::config::should_auto_proxy(url.as_str())) {
-        if let diting_net::client::ssrf::AutoProxyVet::Blocked(reason) =
-            diting_net::client::ssrf::pre_vet_auto_proxy_host(&url, false).await
-        {
-            return Err(format!("http: {reason}"));
+        match diting_net::client::ssrf::pre_vet_auto_proxy_host(&url, false).await {
+            diting_net::client::ssrf::AutoProxyVet::Blocked(reason) => {
+                return Err(format!("http: {reason}"));
+            }
+            diting_net::client::ssrf::AutoProxyVet::DeferredDns if proxy.is_some() => {
+                return Err(
+                    "http: SSRF blocked before proxy: local DNS could not verify target host (set DITING_ALLOW_PRIVATE_NETWORK=1 to override)"
+                        .to_string(),
+                );
+            }
+            _ => {}
         }
     }
     let mut client = HttpClient::with_full_options(
@@ -633,7 +640,10 @@ async fn exec_http_step(a: &Value, vars: &Map<String, Value>) -> Result<Value, S
         false,
     );
     client.emulate_chrome = true;
-    let rc = client.request_client(&url_str).await;
+    let rc = client
+        .request_client_vetted(&url_str)
+        .await
+        .map_err(|e| format!("http: {e}"))?;
     let mut req = rc.request(method, url);
     let step_timeout = std::time::Duration::from_millis(
         text.get("timeout_ms")

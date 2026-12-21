@@ -5,7 +5,9 @@
 use v8::{self, Local};
 
 use super::{as_arr, as_fn, as_map, as_obj, as_set, istr};
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{
+    alloc_patch_slot, make_native_fn, read_patch_slot, RawCb,
+};
 
 /// Internalized `v8::Private` key for hidden per-object slots (invisible to JS,
 /// zero ephemeron WeakMap overhead, zero `alloc_patch_slot`).
@@ -315,13 +317,140 @@ pub(crate) fn priv_has_val(
         .is_some_and(|obj| priv_has(scope, obj, name))
 }
 
+/// Internal engine property names that must live exclusively in non-scriptable
+/// `v8::Private` slots rather than ordinary JS properties (prevents untrusted
+/// page scripts from reading cross-origin iframe handles or tampering with
+/// per-element / per-iframe CSP markers).
+#[inline]
+pub(crate) fn internal_priv_key(name: &str) -> Option<&'static [u8]> {
+    match name {
+        "_iframeDoc" => Some(b"diting#iframeDoc"),
+        "_iframeWin" => Some(b"diting#iframeWin"),
+        "_iframeEl" => Some(b"diting#iframeEl"),
+        "_iframeWinProxy" => Some(b"diting#iframeWinProxy"),
+        "__diting_iframeCsp" => Some(b"diting#iframeCsp"),
+        "__diting_activeRequiredCsp" => Some(b"diting#activeRequiredCsp"),
+        "__diting_iframeDoc" => Some(b"diting#ctorIframeDoc"),
+        "__diting_iframeWin" => Some(b"diting#ctorIframeWin"),
+        "_ditingCspBlockedStyle" => Some(b"diting#cspBlockedStyle"),
+        "_ditingNonParserScript" => Some(b"diting#nonParserScript"),
+        "_ditingStyleAttrChecked" => Some(b"diting#styleAttrChecked"),
+        "_ditingObjCspChecked" => Some(b"diting#objCspChecked"),
+        "_ditingRtBooted" => Some(b"diting#rtBooted"),
+        "_ditingClonedCssom" => Some(b"diting#clonedCssom"),
+        "_ditingStyleCspChecked" => Some(b"diting#styleCspChecked"),
+        "_ditingMarkupHandlerChecked" => Some(b"diting#markupHandlerChecked"),
+        "_ditingLinkCspChecked" => Some(b"diting#linkCspChecked"),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Unified frozen hidden CDP bridge namespace (`globalThis.__diting_cdp`)
 // ---------------------------------------------------------------------------
 
 const PRIV_CDP_NS: &[u8] = b"diting#g:cdpNs";
 
+super::webidl_cb!(pub(crate) fn cb_cdp_ns_get(scope, global, _, mut rv) {
+    if !diting_runtime::vm::is_cdp_bridge_privileged() {
+        rv.set_undefined();
+        return;
+    }
+    if let Some(ns) = priv_get(scope, global, PRIV_CDP_NS) {
+        rv.set(ns);
+    } else {
+        rv.set_undefined();
+    }
+});
+
+super::webidl_cb!(pub(crate) fn cb_cdp_priv_gate(scope, args, mut rv) {
+    if !diting_runtime::vm::is_cdp_bridge_privileged() {
+        if let Some(msg) = v8::String::new(scope, "Illegal invocation") {
+            let err = v8::Exception::type_error(scope, msg);
+            scope.throw_exception(err);
+        }
+        return;
+    }
+    let Some(inner) = read_patch_slot(scope, args.data()).and_then(as_fn) else {
+        rv.set_undefined();
+        return;
+    };
+    let n = args.length().min(16);
+    let mut fwd: Vec<Local<v8::Value>> = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        fwd.push(args.get(i));
+    }
+    if let Some(res) = inner.call(scope, args.this().into(), &fwd) {
+        rv.set(res);
+    }
+});
+
+super::webidl_cb!(pub(crate) fn cb_cdp_iframe_handles(scope, args, mut rv) {
+    if !diting_runtime::vm::is_cdp_bridge_privileged() {
+        if let Some(msg) = v8::String::new(scope, "Illegal invocation") {
+            let err = v8::Exception::type_error(scope, msg);
+            scope.throw_exception(err);
+        }
+        return;
+    }
+    let Some(obj) = as_obj(args.get(0)) else {
+        rv.set_null();
+        return;
+    };
+    let nl: Local<v8::Value> = v8::null(scope).into();
+    let out = v8::Object::new(scope);
+    if let Some(owner_el) = priv_get_obj(scope, obj, b"diting#iframeEl") {
+        let win = priv_get(scope, owner_el, b"diting#iframeWin")
+            .filter(|v| !v.is_null_or_undefined());
+        if let Some(dk) = v8::String::new(scope, "doc") {
+            let _ = out.set(scope, dk.into(), obj.into());
+        }
+        if let Some(wk) = v8::String::new(scope, "win") {
+            let _ = out.set(scope, wk.into(), win.unwrap_or(nl));
+        }
+        if let Some(ek) = v8::String::new(scope, "el") {
+            let _ = out.set(scope, ek.into(), owner_el.into());
+        }
+        rv.set(out.into());
+        return;
+    }
+    let mut doc = priv_get(scope, obj, b"diting#iframeDoc").filter(|v| !v.is_null_or_undefined());
+    let mut win = priv_get(scope, obj, b"diting#iframeWin").filter(|v| !v.is_null_or_undefined());
+    let lazy = args.get(1).boolean_value(scope);
+    if lazy && (doc.is_none() || win.is_none()) {
+        v8::tc_scope!(let tc, scope);
+        if let Some(k) = v8::String::new(tc, "contentDocument") {
+            let _ = obj.get(tc, k.into());
+        }
+        if tc.has_caught() && !tc.has_terminated() {
+            tc.reset();
+        }
+        if let Some(k) = v8::String::new(tc, "contentWindow") {
+            let _ = obj.get(tc, k.into());
+        }
+        if tc.has_caught() && !tc.has_terminated() {
+            tc.reset();
+        }
+        doc = priv_get(tc, obj, b"diting#iframeDoc").filter(|v| !v.is_null_or_undefined());
+        win = priv_get(tc, obj, b"diting#iframeWin").filter(|v| !v.is_null_or_undefined());
+    }
+    if let Some(dk) = v8::String::new(scope, "doc") {
+        let _ = out.set(scope, dk.into(), doc.unwrap_or(nl));
+    }
+    if let Some(wk) = v8::String::new(scope, "win") {
+        let _ = out.set(scope, wk.into(), win.unwrap_or(nl));
+    }
+    if let Some(ek) = v8::String::new(scope, "el") {
+        let _ = out.set(scope, ek.into(), nl);
+    }
+    rv.set(out.into());
+});
+
 super::webidl_cb!(pub(crate) fn cb_cdp_priv_get(scope, global, args, mut rv) {
+    if !diting_runtime::vm::is_cdp_bridge_privileged() {
+        rv.set_undefined();
+        return;
+    }
     let key = args.data().to_rust_string_lossy(scope);
     if let Some(v) = priv_get(scope, global, key.as_bytes()) {
         rv.set(v);
@@ -331,11 +460,17 @@ super::webidl_cb!(pub(crate) fn cb_cdp_priv_get(scope, global, args, mut rv) {
 });
 
 super::webidl_cb!(pub(crate) fn cb_cdp_priv_set(scope, global, args) {
+    if !diting_runtime::vm::is_cdp_bridge_privileged() {
+        return;
+    }
     let key = args.data().to_rust_string_lossy(scope);
     priv_set(scope, global, key.as_bytes(), args.get(0));
 });
 
 super::webidl_cb!(pub(crate) fn cb_cdp_priv_set_once(scope, global, args) {
+    if !diting_runtime::vm::is_cdp_bridge_privileged() {
+        return;
+    }
     let val = args.get(0);
     if !val.is_function() {
         return;
@@ -364,7 +499,9 @@ pub(crate) fn ensure_cdp_ns<'s>(
 }
 
 /// Register a data property (typically a native helper function) on the
-/// unified `globalThis.__diting_cdp` bridge namespace.
+/// unified `globalThis.__diting_cdp` bridge namespace. Function values are
+/// wrapped behind `cb_cdp_priv_gate` so untrusted page JS cannot invoke them
+/// even if a reference leaks across turns.
 pub(crate) fn cdp_ns_set(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -372,8 +509,24 @@ pub(crate) fn cdp_ns_set(
     val: Local<'_, v8::Value>,
 ) {
     let ns = ensure_cdp_ns(scope, global);
+    let stored: Local<v8::Value> = if let Some(inner_fn) = as_fn(val) {
+        let len = v8::String::new(scope, "length")
+            .and_then(|lk| inner_fn.get(scope, lk.into()))
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0);
+        let val_l = Local::new(scope, val);
+        // Store the wrapped JS function in this realm's per-context patch
+        // slot array (passing only its Smi index as `data`) so multi-context
+        // V8 snapshots never pin `inner_fn` to default snapshot Context 0.
+        let slot = alloc_patch_slot(scope, global, val_l);
+        make_native_fn(scope, cb_cdp_priv_gate, prop, len, Some(slot))
+            .map(Into::into)
+            .unwrap_or(val_l)
+    } else {
+        val
+    };
     if let Some(k) = v8::String::new(scope, prop) {
-        let _ = ns.define_own_property(scope, k.into(), val, v8::PropertyAttribute::NONE);
+        let _ = ns.define_own_property(scope, k.into(), stored, v8::PropertyAttribute::NONE);
     }
 }
 
@@ -467,6 +620,7 @@ pub(crate) fn finalize_cdp_ns(scope: &mut v8::PinScope<'_, '_>, global: Local<'_
             6,
             crate::webidl::iframe::iframe_context::cb_cdp_call_isolated_world,
         ),
+        ("iframeHandles", 1, cb_cdp_iframe_handles),
     ] {
         if let Some(f) = make_native_fn(scope, cb, name, len, None) {
             cdp_ns_set(scope, global, name, f.into());
@@ -475,11 +629,15 @@ pub(crate) fn finalize_cdp_ns(scope: &mut v8::PinScope<'_, '_>, global: Local<'_
 
     let ns = ensure_cdp_ns(scope, global);
     let _ = ns.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
-    if let Some(k) = v8::String::new(scope, "__diting_cdp") {
-        let attrs = v8::PropertyAttribute::DONT_ENUM
-            | v8::PropertyAttribute::READ_ONLY
-            | v8::PropertyAttribute::DONT_DELETE;
-        let _ = global.define_own_property(scope, k.into(), ns.into(), attrs);
+    if let (Some(k), Some(gf)) = (
+        v8::String::new(scope, "__diting_cdp"),
+        make_native_fn(scope, cb_cdp_ns_get, "get __diting_cdp", 0, None),
+    ) {
+        let mut desc =
+            v8::PropertyDescriptor::new_from_get_set(gf.into(), v8::undefined(scope).into());
+        desc.set_enumerable(false);
+        desc.set_configurable(false);
+        let _ = global.define_property(scope, k.into(), &desc);
     }
     crate::webidl::core::value_families::push_hide_list(scope, global, "__diting_cdp");
 }

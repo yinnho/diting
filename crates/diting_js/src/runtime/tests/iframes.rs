@@ -120,7 +120,7 @@ async fn wave_b1_iframe_edge_cases_all_seven_fixes() {
                 const shf = sr.querySelector('#shf');
                 const shReady = shf && shf.contentWindow && shf.contentWindow.eval('x') === 1;
                 sr.innerHTML = '';
-                const shPruned = shf._iframeWin === null;
+                const shPruned = globalThis.__diting_cdp.iframeHandles(shf).win === null;
 
                 // 5. WindowProxy defineProperty / deleteProperty / cross-origin Symbol + xo_loc traps
                 const defineDefaultOk = (() => {

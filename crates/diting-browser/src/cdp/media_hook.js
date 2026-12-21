@@ -2,7 +2,9 @@
 if (globalThis.__diting_media_hooked) return;
 globalThis.__diting_media_hooked = true;
 try { delete globalThis.__ariaQuerySelector; delete globalThis.__ariaQuerySelectorAll; } catch (e) {}
-var _emit = console.debug.bind(console);
+var _emit = (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.mintEventEmitter === 'function')
+  ? globalThis.__diting_cdp.mintEventEmitter()
+  : function() {};
 var _pfx = "\u0000__diting_cdp_ev__:";
 var _send = function(m, p) { _emit(_pfx + JSON.stringify({ method: m, params: p })); };
 
@@ -441,11 +443,7 @@ if (typeof console === 'object' && console && !globalThis.__diting_console_wrapp
           var arr = [];
           for (var j = 0; j < arguments.length; j++) arr.push(_toRemoteArg(arguments[j]));
           try {
-            if (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.emitCdpEvent === 'function') {
-              globalThis.__diting_cdp.emitCdpEvent('\x00__diting_cargs__:' + JSON.stringify(arr));
-            } else if (_origDebug) {
-              _origDebug.call(console, '\x00__diting_cargs__:' + JSON.stringify(arr));
-            }
+            _emit('\x00__diting_cargs__:' + JSON.stringify(arr));
           } catch (e) {}
           var prev = globalThis.__diting_cdp_cargs;
           globalThis.__diting_cdp_cargs = false;

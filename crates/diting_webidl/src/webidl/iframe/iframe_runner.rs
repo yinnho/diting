@@ -121,16 +121,27 @@ fn finish_srcdoc(
         if is_seq_live(scope, el, seq) {
             set_prop_str(scope, doc, "_readyState", "complete");
             dispatch_frame_event(scope, ev_ctor, doc, "readystatechange", false);
-            if get_prop(scope, win, "onload").is_none_or(|v| v.is_null_or_undefined()) {
+            if get_prop(scope, win, "onload").is_none_or(|v| v.is_null_or_undefined())
+                && !super::iframe_nav::is_sandboxed_no_scripts(scope, el)
+            {
                 let onload_k = v8_str(scope, "onload");
-                if let Some(code) = prop_obj(scope, doc, "body")
-                    .and_then(|b| call_method(scope, b, "getAttribute", &[onload_k.into()]))
-                    .filter(|v| v.is_string())
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .filter(|s| !s.trim().is_empty())
-                {
-                    let nl = v8::null(scope);
-                    eval_in_frame(scope, global, el, doc, win, seq, nl.into(), &code, None);
+                if let Some(body) = prop_obj(scope, doc, "body") {
+                    if let Some(code) = call_method(scope, body, "getAttribute", &[onload_k.into()])
+                        .filter(|v| v.is_string())
+                        .map(|v| v.to_rust_string_lossy(scope))
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        if crate::webidl::security::csp_report::check_iframe_script_attr_csp(
+                            scope,
+                            global,
+                            doc,
+                            Some(body),
+                            &code,
+                        ) {
+                            let nl = v8::null(scope);
+                            eval_in_frame(scope, global, el, doc, win, seq, nl.into(), &code, None);
+                        }
+                    }
                 }
             }
             if is_seq_live(scope, el, seq) {
@@ -188,7 +199,7 @@ pub(crate) fn eval_module_in_frame<'s>(
     cache_key: Option<&str>,
     cred_inc: bool,
 ) -> Option<Local<'s, v8::Value>> {
-    if !is_seq_live(scope, el, seq) {
+    if !is_seq_live(scope, el, seq) || super::iframe_nav::is_sandboxed_no_scripts(scope, el) {
         return None;
     }
     let mod_cache = match prop_map(scope, win, "_iframeModCache") {
@@ -255,7 +266,7 @@ pub(crate) fn eval_module_in_frame<'s>(
     let saved_inc = super::iframe_nav::swap_incumbent_window(scope, global, win.into());
     let nl: Local<v8::Value> = v8::null(scope).into();
     set_prop(scope, doc, "_currentScript", nl);
-    if !super::iframe_nav::is_sandboxed_opaque(scope, el) {
+    if super::iframe_nav::is_same_origin_with_host(scope, global, el) {
         set_prop(scope, win, "frameElement", el.into());
     }
     let run_promise = match super::iframe_context::compile_and_call_module_in_child(
@@ -325,7 +336,7 @@ pub(crate) fn eval_in_frame(
     code: &str,
     script_url: Option<&str>,
 ) {
-    if !is_seq_live(scope, el, seq) {
+    if !is_seq_live(scope, el, seq) || super::iframe_nav::is_sandboxed_no_scripts(scope, el) {
         return;
     }
     let prev_cs = get_prop(scope, doc, "_currentScript").unwrap_or_else(|| v8::null(scope).into());
@@ -333,7 +344,7 @@ pub(crate) fn eval_in_frame(
     let saved_inc = super::iframe_nav::swap_incumbent_window(scope, global, win.into());
     set_prop(scope, doc, "_currentScript", current_script);
     set_prop(scope, doc, "_writeAnchor", current_script);
-    if !super::iframe_nav::is_sandboxed_opaque(scope, el) {
+    if super::iframe_nav::is_same_origin_with_host(scope, global, el) {
         set_prop(scope, win, "frameElement", el.into());
     }
     let caught = {
@@ -373,6 +384,11 @@ fn run_srcdoc_step(
         return;
     };
     if !is_seq_live(scope, el, seq) {
+        end_srcdoc_inflight(scope, global, guard);
+        return;
+    }
+    if super::iframe_nav::is_sandboxed_no_scripts(scope, el) {
+        finish_srcdoc(scope, global, el, seq);
         end_srcdoc_inflight(scope, global, guard);
         return;
     }

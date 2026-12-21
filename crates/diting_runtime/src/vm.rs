@@ -43,9 +43,10 @@ use callbacks::{
     InternalCodegenBypassSlot, TrustedFunctionArgsSlot, WsIframeCspVerifiedSlot,
 };
 pub use callbacks::{
-    is_in_function_ctor, is_trusted_function_args, is_ws_iframe_csp_verified,
-    perform_current_microtask_checkpoint, with_in_function_ctor, with_internal_codegen_allowed,
-    with_next_codegen_allowed_once, with_trusted_function_args, with_ws_iframe_csp_verified,
+    is_cdp_bridge_privileged, is_in_function_ctor, is_trusted_function_args,
+    is_ws_iframe_csp_verified, perform_current_microtask_checkpoint, with_cdp_bridge_privileged,
+    with_in_function_ctor, with_internal_codegen_allowed, with_next_codegen_allowed_once,
+    with_trusted_function_args, with_ws_iframe_csp_verified, without_cdp_bridge_privileged,
 };
 pub(crate) use callbacks::{promise_reject_callback, spawn_callback};
 pub use code_cache::{clear as clear_code_cache, stats as code_cache_stats, CodeCacheStats};

@@ -89,6 +89,10 @@ pub(super) fn def_hidden_rw(
     name: &str,
     val: Local<'_, v8::Value>,
 ) {
+    if let Some(pk) = crate::webidl::core::v8_util::internal_priv_key(name) {
+        crate::webidl::core::v8_util::priv_set(scope, obj, pk, val);
+        return;
+    }
     let k = v8_str(scope, name);
     let _ = obj.define_own_property(scope, k.into(), val, PropertyAttribute::DONT_ENUM);
 }
@@ -601,17 +605,8 @@ webidl_cb!(fn cb_op_fetch_url_wrap(scope, global, args, mut rv) {
         }
     }
 
-    // Decode local `data:` and `blob:` subresource URLs.
-    if mode_str != "navigate" && (url_str.starts_with("data:") || url_str.starts_with("blob:")) {
-        if let Some(p) = decode_local_data_or_blob_json(scope, global, &url_str)
-            .and_then(|j| promise_resolve(scope, global, j))
-        {
-            rv.set(p);
-            return;
-        }
-    }
-
-    // W3C Integrity-Policy pre-fetch enforcement & reporting for <script> and <link rel="stylesheet">.
+    // W3C Integrity-Policy pre-fetch enforcement & reporting for <script> and <link rel="stylesheet">
+    // (must run BEFORE `data:`/`blob:` local decode so Integrity-Policy cannot be bypassed via inline data/blob URLs).
     if let Some(em) = elem_meta.filter(|_| is_script_or_style) {
         let (mut ip_enf, mut ip_ro, mut ep_hdr) = (String::new(), String::new(), String::new());
         let o_doc_url = truthy_str(scope, em, "ownerDocUrl");
@@ -695,6 +690,16 @@ webidl_cb!(fn cb_op_fetch_url_wrap(scope, global, args, mut rv) {
                     return;
                 }
             }
+        }
+    }
+
+    // Decode local `data:` and `blob:` subresource URLs.
+    if mode_str != "navigate" && (url_str.starts_with("data:") || url_str.starts_with("blob:")) {
+        if let Some(p) = decode_local_data_or_blob_json(scope, global, &url_str)
+            .and_then(|j| promise_resolve(scope, global, j))
+        {
+            rv.set(p);
+            return;
         }
     }
 
@@ -812,6 +817,79 @@ pub(super) struct IframeCspActionRes<'s> {
     pub(super) tt_enforced: bool,
     pub(super) tt_report_only: bool,
     pub(super) violations: Local<'s, v8::Array>,
+}
+
+/// Check `script-src-attr` CSP (and `sandbox` lacking `allow-scripts`) for an
+/// inline event handler (`on*`) on `target_el` inside `doc` (either an iframe
+/// document or the top-level document). Returns `true` if allowed, `false` if blocked.
+pub(crate) fn check_iframe_script_attr_csp(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+    target_el: Option<Local<'_, v8::Object>>,
+    code: &str,
+) -> bool {
+    if let Some(fe) = prop_obj(scope, doc, "_iframeEl") {
+        if crate::webidl::iframe::iframe_nav::is_sandboxed_no_scripts(scope, fe) {
+            return false;
+        }
+        let win = prop_obj(scope, fe, "_iframeWin");
+        let ic = prop_obj(scope, doc, "__diting_iframeCsp")
+            .or_else(|| win.and_then(|w| prop_obj(scope, w, "__diting_iframeCsp")));
+        if let Some(ic_obj) = ic {
+            if let Some(ops) = crate::webidl::core::v8_util::ops_obj(scope, global) {
+                let payload = v8::Object::new(scope);
+                set_prop_str(scope, payload, "kind", "script-attr");
+                set_prop_bool(scope, payload, "isInline", true);
+                set_prop_str(scope, payload, "inlineCode", code);
+                let chk = eval_iframe_csp_action(
+                    scope,
+                    global,
+                    ops,
+                    Some(ic_obj),
+                    Some(doc),
+                    payload.into(),
+                );
+                let nl: Local<v8::Value> = v8::null(scope).into();
+                let win_v = win.map(Into::into).unwrap_or(nl);
+                let tgt_v = target_el.map(Into::into).unwrap_or_else(|| doc.into());
+                super::iframe_csp::queue_iframe_spvs(
+                    scope,
+                    global,
+                    doc.into(),
+                    win_v,
+                    tgt_v,
+                    chk.violations,
+                );
+                return !chk.blocked;
+            }
+            return true;
+        }
+        // Local `srcdoc` / `about:blank` iframe without its own `__diting_iframeCsp`
+        // inherits the top-level document's CSP.
+        let doc_url = truthy_str(scope, doc, "_url");
+        if !crate::webidl::iframe::iframe_nav::url_inherits_parent_origin(&doc_url) {
+            return true;
+        }
+    }
+    if let Some(csp_fn) =
+        crate::webidl::core::v8_util::priv_get_fn(scope, global, b"diting#g:checkElementCsp")
+    {
+        let kind_v = v8_str(scope, "script-attr");
+        let emp_v = v8_str(scope, "");
+        let code_v = v8_str(scope, code);
+        if csp_fn
+            .call(
+                scope,
+                global.into(),
+                &[kind_v.into(), emp_v.into(), code_v.into()],
+            )
+            .is_some_and(|v| !v.boolean_value(scope))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 pub(super) fn eval_iframe_csp_action<'s>(

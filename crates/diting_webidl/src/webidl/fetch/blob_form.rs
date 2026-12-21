@@ -115,6 +115,13 @@ pub(crate) fn v8_str<'s>(scope: &mut v8::PinScope<'s, '_>, s: &str) -> Local<'s,
 }
 
 #[inline]
+fn is_iframe_url_host(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) -> bool {
+    crate::webidl::core::v8_util::priv_has(scope, obj, b"diting#iframeUrl")
+        || crate::webidl::core::v8_util::priv_has(scope, obj, b"diting#iframeEl")
+        || crate::webidl::core::v8_util::priv_has(scope, obj, b"diting#iframeFrameEl")
+}
+
+#[inline]
 pub(crate) fn get_prop<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: Local<'_, v8::Object>,
@@ -122,6 +129,12 @@ pub(crate) fn get_prop<'s>(
 ) -> Option<Local<'s, v8::Value>> {
     if name == "_OPS" {
         return crate::webidl::core::v8_util::ops_obj(scope, obj).map(Into::into);
+    }
+    if let Some(pk) = crate::webidl::core::v8_util::internal_priv_key(name) {
+        return crate::webidl::core::v8_util::priv_get(scope, obj, pk);
+    }
+    if name == "_url" && is_iframe_url_host(scope, obj) {
+        return crate::webidl::core::v8_util::priv_get(scope, obj, b"diting#iframeUrl");
     }
     let k = v8_str(scope, name);
     obj.get(scope, k.into())
@@ -134,6 +147,14 @@ pub(crate) fn set_prop(
     name: &str,
     val: Local<'_, v8::Value>,
 ) {
+    if let Some(pk) = crate::webidl::core::v8_util::internal_priv_key(name) {
+        crate::webidl::core::v8_util::priv_set(scope, obj, pk, val);
+        return;
+    }
+    if name == "_url" && is_iframe_url_host(scope, obj) {
+        crate::webidl::core::v8_util::priv_set(scope, obj, b"diting#iframeUrl", val);
+        return;
+    }
     let k = v8_str(scope, name);
     let _ = obj.set(scope, k.into(), val);
 }

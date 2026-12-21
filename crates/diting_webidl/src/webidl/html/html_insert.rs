@@ -173,9 +173,23 @@ fn is_js_url(name: &str, value: &str) -> bool {
     if !URL_ATTRS.contains(&name) {
         return false;
     }
-    let t = value.trim_start();
-    t.get(..11)
-        .is_some_and(|p| p.eq_ignore_ascii_case("javascript:"))
+    // WHATWG URL parser strips leading/trailing ASCII C0 controls + space
+    // (`<= 0x20`) and removes ASCII tab/LF/CR (`\t`, `\n`, `\r`) anywhere in
+    // the input before matching the `javascript:` scheme.
+    let trimmed = value.trim_matches(|c: char| (c as u32) <= 0x20);
+    let mut prefix = [0u8; 11];
+    let mut n = 0usize;
+    for b in trimmed.bytes() {
+        if matches!(b, b'\t' | b'\n' | b'\r') {
+            continue;
+        }
+        prefix[n] = b;
+        n += 1;
+        if n == 11 {
+            break;
+        }
+    }
+    n == 11 && prefix.eq_ignore_ascii_case(b"javascript:")
 }
 
 fn attr_ok(

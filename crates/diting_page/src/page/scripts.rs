@@ -821,12 +821,12 @@ impl Page {
         let env_init = ENV_INIT_SCRIPT.get_or_init(env_init_script_source);
         if let Some(js) = &mut self.js {
             for source in &preload_sources {
-                if let Err(e) = js.execute_script_guarded("<preload>", source.as_str()) {
+                if let Err(e) = js.execute_privileged_script_guarded("<preload>", source.as_str()) {
                     tracing::debug!("Preload script error: {}", e);
                 }
             }
             if let Some(source) = env_init.as_deref() {
-                if let Err(e) = js.execute_script_guarded("<init-script>", source) {
+                if let Err(e) = js.execute_privileged_script_guarded("<init-script>", source) {
                     tracing::debug!("Init script error: {}", e);
                 }
             }

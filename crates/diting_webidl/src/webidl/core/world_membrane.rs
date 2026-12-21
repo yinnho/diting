@@ -1244,6 +1244,10 @@ webidl_cb!(fn cb_wm_entry_get_state(scope, global, args, mut rv) {
 });
 
 webidl_cb!(fn cb_iso_worlds_get(scope, global, _, mut rv) {
+    if !diting_runtime::vm::is_cdp_bridge_privileged() {
+        rv.set_undefined();
+        return;
+    }
     let sym = priv_sym(scope, "diting#iso_worlds_proxy");
     if let Some(existing) = global.get_private(scope, sym) {
         if !existing.is_undefined() {
@@ -1265,6 +1269,9 @@ webidl_cb!(fn cb_iso_worlds_get(scope, global, _, mut rv) {
 });
 
 webidl_cb!(fn cb_iso_worlds_set(scope, global, args) {
+    if !diting_runtime::vm::is_cdp_bridge_privileged() {
+        return;
+    }
     let sym = priv_sym(scope, "diting#iso_worlds_proxy");
     let _ = global.set_private(scope, sym, args.get(0));
 });

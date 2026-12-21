@@ -528,26 +528,61 @@ pub(super) fn check_host_file_read_allowed(
     if raw_s.contains('\0') {
         return Err("path contains NUL byte".to_string());
     }
-    let meta = std::fs::metadata(path).map_err(|e| format!("Failed to stat {raw_s}: {e}"))?;
-    if !meta.is_file() && !(allow_dir && meta.is_dir()) {
-        return Err(format!("Path is not a regular file: {raw_s}"));
-    }
-    let canon =
-        std::fs::canonicalize(path).map_err(|e| format!("Failed to resolve {raw_s}: {e}"))?;
-    if !diting::diting_net::client::allow_file_access() {
-        let in_temp = std::fs::canonicalize(std::env::temp_dir())
-            .ok()
-            .is_some_and(|tmp| canon.starts_with(&tmp));
-        let in_upload_dir = std::env::var("DITING_UPLOAD_DIR")
-            .ok()
-            .filter(|d| !d.is_empty())
-            .and_then(|d| std::fs::canonicalize(d).ok())
-            .is_some_and(|dir| canon.starts_with(&dir));
-        if !in_temp && !in_upload_dir {
+    let allow_all = diting::diting_net::client::allow_file_access();
+    let allowed_roots: Vec<std::path::PathBuf> = if allow_all {
+        Vec::new()
+    } else {
+        let mut roots = Vec::new();
+        let raw_tmp = std::env::temp_dir();
+        if let Ok(c) = std::fs::canonicalize(&raw_tmp) {
+            roots.push(c);
+        }
+        roots.push(raw_tmp);
+        if let Ok(dir) = std::env::var("DITING_UPLOAD_DIR") {
+            if !dir.is_empty() {
+                let p = std::path::PathBuf::from(&dir);
+                if let Ok(c) = std::fs::canonicalize(&p) {
+                    roots.push(c);
+                }
+                roots.push(p);
+            }
+        }
+        roots
+    };
+    if !allow_all {
+        // Lexically pre-check confinement BEFORE touching `std::fs::metadata`
+        // so callers cannot probe arbitrary host path existence outside allowed
+        // roots via differing error messages.
+        let mut norm = std::path::PathBuf::new();
+        for comp in path.components() {
+            match comp {
+                std::path::Component::ParentDir => {
+                    norm.pop();
+                }
+                std::path::Component::CurDir => {}
+                other => norm.push(other.as_os_str()),
+            }
+        }
+        let lex_ok = allowed_roots.iter().any(|r| norm.starts_with(r));
+        if !lex_ok {
             return Err(format!(
                 "Refusing host file outside temp dir (set DITING_ALLOW_FILE_ACCESS=1 or DITING_UPLOAD_DIR): {raw_s}"
             ));
         }
+    }
+    let canon =
+        std::fs::canonicalize(path).map_err(|e| format!("Failed to resolve {raw_s}: {e}"))?;
+    if !allow_all {
+        let canon_ok = allowed_roots.iter().any(|r| canon.starts_with(r));
+        if !canon_ok {
+            return Err(format!(
+                "Refusing host file outside temp dir (set DITING_ALLOW_FILE_ACCESS=1 or DITING_UPLOAD_DIR): {raw_s}"
+            ));
+        }
+    }
+    let meta = std::fs::metadata(&canon).map_err(|e| format!("Failed to stat {raw_s}: {e}"))?;
+    if !meta.is_file() && !(allow_dir && meta.is_dir()) {
+        return Err(format!("Path is not a regular file: {raw_s}"));
     }
     Ok(canon)
 }

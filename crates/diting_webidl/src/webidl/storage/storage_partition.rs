@@ -5,7 +5,9 @@
 //! Split out of `storage_api.rs` and shared with `BroadcastChannel` partitioning.
 
 use super::storage_api::storage_origin;
-use crate::webidl::core::v8_util::{as_arr, as_fn, as_obj, idx_obj, istr, priv_get_arr};
+use crate::webidl::core::v8_util::{
+    as_arr, as_fn, as_obj, idx_obj, istr, priv_get, priv_get_arr, prop_obj,
+};
 use crate::webidl::core::value_families::call_method;
 use v8::Local;
 
@@ -15,6 +17,11 @@ pub(crate) enum StorageAccessErr {
 }
 
 pub(crate) fn win_raw_url(scope: &mut v8::PinScope<'_, '_>, win: Local<'_, v8::Object>) -> String {
+    if let Some(u) = priv_get(scope, win, b"diting#iframeUrl")
+        .filter(|v| v.is_string() && v.boolean_value(scope))
+    {
+        return u.to_rust_string_lossy(scope);
+    }
     let uk = istr(scope, b"_url");
     if let Some(u) = win
         .has_own_property(scope, uk.into())
@@ -254,13 +261,11 @@ fn collect_tab_windows<'s>(
         .get(scope, lk.into())
         .and_then(|v| v.uint32_value(scope))
         .unwrap_or(0);
-    let iwk = istr(scope, b"_iframeWin");
     let cwk = istr(scope, b"contentWindow");
     for i in 0..len {
         if let Some(fr) = idx_obj(scope, frames, i) {
-            let child = fr
-                .get(scope, iwk.into())
-                .filter(|v| v.is_object() && !v.is_null())
+            let child = prop_obj(scope, fr, "_iframeWin")
+                .map(Into::into)
                 .or_else(|| fr.get(scope, cwk.into()))
                 .and_then(as_obj);
             if let Some(cw) = child {
@@ -401,80 +406,80 @@ pub(crate) fn storage_notify(
                         };
                         let global = scope.get_current_context().global(scope);
                         let _ = call_method(scope, et, "dispatchEvent", &[ev]);
-                        // Reflect iframe `<body onstorage="...">` onto iframe window if no JS `window.onstorage` ran.
+                        // Reflect iframe `<body onstorage="...">` onto iframe window if no JS `window.onstorage` ran,
+                        // enforcing iframe sandbox `allow-scripts` + CSP `script-src-attr` inside the real child context.
                         if !win.strict_equals(global.into()) {
-                            v8::tc_scope!(let btc, scope);
-                            let ok = istr(btc, b"onstorage");
-                            let has_fn = win
-                                .get(btc, ok.into())
-                                .is_some_and(|v| v.is_function());
-                            if !has_fn {
-                                let dk = istr(btc, b"document");
-                                let bk = istr(btc, b"body");
-                                if let Some(body) = win
-                                    .get(btc, dk.into())
-                                    .and_then(as_obj)
-                                    .and_then(|d| d.get(btc, bk.into()))
-                                    .and_then(as_obj)
-                                {
-                                    let ak = istr(btc, b"onstorage");
-                                    if let Some(code) = call_method(btc, body, "getAttribute", &[ak.into()])
-                                        .filter(|v| v.is_string())
-                                        .map(|v| v.to_rust_string_lossy(btc))
-                                        .filter(|s| !s.is_empty())
-                                    {
-                                        let fk = istr(btc, b"Function");
-                                        if let Some(fctor) = global
-                                            .get(btc, fk.into())
-                                            .and_then(as_fn)
+                            let pending_code: Option<String> = {
+                                v8::tc_scope!(let btc, scope);
+                                let ok = istr(btc, b"onstorage");
+                                let has_fn = win
+                                    .get(btc, ok.into())
+                                    .is_some_and(|v| v.is_function());
+                                let mut out_code = None;
+                                if !has_fn {
+                                    let dk = istr(btc, b"document");
+                                    let bk = istr(btc, b"body");
+                                    if let Some(doc_obj) = win.get(btc, dk.into()).and_then(as_obj) {
+                                        if let Some(body) = doc_obj.get(btc, bk.into()).and_then(as_obj)
                                         {
-                                            let pk = istr(btc, b"parent");
-                                            let par = win
-                                                .get(btc, pk.into())
-                                                .filter(|v| v.boolean_value(btc))
-                                                .unwrap_or_else(|| global.into());
-                                            let doc_v = win
-                                                .get(btc, dk.into())
-                                                .unwrap_or_else(|| v8::undefined(btc).into());
-                                            if let Some(body_src) = v8::String::new(
-                                                btc,
-                                                &format!(
-                                                    "with(__w){{return (function(event){{{code}}}).call(window,__ev);}}"
-                                                ),
-                                            ) {
-                                                let params: [Local<v8::Value>; 8] = [
-                                                    istr(btc, b"window").into(),
-                                                    istr(btc, b"self").into(),
-                                                    istr(btc, b"document").into(),
-                                                    istr(btc, b"parent").into(),
-                                                    istr(btc, b"top").into(),
-                                                    istr(btc, b"__w").into(),
-                                                    istr(btc, b"__ev").into(),
-                                                    body_src.into(),
-                                                ];
-                                                if let Some(fn_v) =
-                                                    diting_runtime::vm::with_internal_codegen_allowed(btc, |s| {
-                                                        fctor.new_instance(s, &params).and_then(as_fn)
-                                                    })
-                                                {
-                                                    let argv: [Local<v8::Value>; 7] = [
-                                                        et.into(),
-                                                        et.into(),
-                                                        doc_v,
-                                                        par,
-                                                        global.into(),
-                                                        win.into(),
-                                                        ev,
-                                                    ];
-                                                    let _ = fn_v.call(btc, et.into(), &argv);
+                                            let ak = istr(btc, b"onstorage");
+                                            if let Some(code) = call_method(btc, body, "getAttribute", &[ak.into()])
+                                                .filter(|v| v.is_string())
+                                                .map(|v| v.to_rust_string_lossy(btc))
+                                                .filter(|s| !s.is_empty())
+                                            {
+                                                let allowed = crate::webidl::security::csp_report::check_iframe_script_attr_csp(
+                                                    btc,
+                                                    global,
+                                                    doc_obj,
+                                                    Some(body),
+                                                    &code,
+                                                );
+                                                if allowed {
+                                                    out_code = Some(code);
                                                 }
                                             }
                                         }
                                     }
                                 }
-                            }
-                            if btc.has_caught() && !btc.has_terminated() {
-                                btc.reset();
+                                if btc.has_caught() && !btc.has_terminated() {
+                                    btc.reset();
+                                }
+                                out_code
+                            };
+                            if let Some(code) = pending_code {
+                                if let Some(child_ctx) =
+                                    crate::webidl::iframe::iframe_context::ensure_child_context_for_win(
+                                        scope, global, win,
+                                    )
+                                {
+                                    let saved_inc = crate::webidl::iframe::iframe_nav::swap_incumbent_window(
+                                        scope,
+                                        global,
+                                        win.into(),
+                                    );
+                                    let ev_g = v8::Global::new(scope, ev);
+                                    {
+                                        let cscope = &mut v8::ContextScope::new(scope, child_ctx);
+                                        v8::tc_scope!(let ctc, cscope);
+                                        let wrapped = format!("(function(event){{\n{code}\n}})");
+                                        if let Some(src_s) = v8::String::new(ctc, &wrapped) {
+                                            if let Some(script) = v8::Script::compile(ctc, src_s, None) {
+                                                if let Some(fn_v) = script.run(ctc).and_then(as_fn) {
+                                                    let recv = child_ctx.global(ctc);
+                                                    let ev_l = Local::new(ctc, &ev_g);
+                                                    let _ = fn_v.call(ctc, recv.into(), &[ev_l]);
+                                                }
+                                            }
+                                        }
+                                        if ctc.has_caught() && !ctc.has_terminated() {
+                                            ctc.reset();
+                                        }
+                                    }
+                                    crate::webidl::iframe::iframe_nav::restore_incumbent_window(
+                                        scope, global, saved_inc,
+                                    );
+                                }
                             }
                         }
                     });

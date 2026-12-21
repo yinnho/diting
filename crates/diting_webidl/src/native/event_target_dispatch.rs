@@ -272,11 +272,13 @@ fn invoke<'a>(
                 {
                     v8::tc_scope!(let tc, scope);
                     maybe_pause_event_listener(tc, target, ty, handler.into());
-                    let ret = if use_5args {
-                        call_on_error_5args(tc, handler, target, ev.obj)
-                    } else {
-                        handler.call(tc, target.into(), &[evv])
-                    };
+                    let ret = diting_runtime::vm::without_cdp_bridge_privileged(|| {
+                        if use_5args {
+                            call_on_error_5args(tc, handler, target, ev.obj)
+                        } else {
+                            handler.call(tc, target.into(), &[evv])
+                        }
+                    });
                     // Legacy event-handler semantics (HTML §8.1.7.2):
                     // - `window.onerror` with ErrorEvent: `return true` cancels.
                     // - `beforeunload`: coerce non-null/undefined return value to
@@ -384,7 +386,8 @@ fn invoke<'a>(
             let evv: Local<v8::Value> = ev.obj.into();
             if let Ok(f) = Local::<v8::Function>::try_from(cb) {
                 maybe_pause_event_listener(tc, target, ty, cb);
-                let ret = f.call(tc, recv, &[evv]);
+                let ret =
+                    diting_runtime::vm::without_cdp_bridge_privileged(|| f.call(tc, recv, &[evv]));
                 if is_on_prop {
                     if let Some(r) = ret {
                         if is_beforeunload {
@@ -422,7 +425,9 @@ fn invoke<'a>(
                 {
                     Some(hf) => {
                         maybe_pause_event_listener(tc, target, ty, cb);
-                        hf.call(tc, o.into(), &[evv]);
+                        diting_runtime::vm::without_cdp_bridge_privileged(|| {
+                            hf.call(tc, o.into(), &[evv]);
+                        });
                     }
                     None => {
                         if !tc.has_caught() {

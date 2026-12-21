@@ -46,10 +46,28 @@ pub struct RuntimeHooks {
 }
 
 static HOOKS: OnceLock<RuntimeHooks> = OnceLock::new();
+static PUBLIC_SUFFIX_CHECKER: OnceLock<fn(&str) -> bool> = OnceLock::new();
 
 /// Register process-wide embedder hooks. Idempotent: the first registration wins.
 pub fn register_runtime_hooks(hooks: RuntimeHooks) {
     let _ = HOOKS.set(hooks);
+}
+
+/// Register the PSL public-suffix predicate (supplied by `diting_js` from
+/// `diting_net::site::is_known_public_suffix`) so lower layers (`diting_webidl`)
+/// can reject public-suffix `document.domain` relaxations without depending on
+/// `diting_net`.
+pub fn register_public_suffix_checker(checker: fn(&str) -> bool) {
+    let _ = PUBLIC_SUFFIX_CHECKER.set(checker);
+}
+
+/// Return whether `host` is a known public suffix according to the registered
+/// PSL checker (falls back to `false` if no checker is registered).
+#[inline]
+pub fn is_known_public_suffix(host: &str) -> bool {
+    PUBLIC_SUFFIX_CHECKER
+        .get()
+        .is_some_and(|checker| checker(host))
 }
 
 #[inline]

@@ -187,7 +187,7 @@ pub(super) async fn handle_search(
                                 var sr = c.shadowRoot || c._shadowRoot;\
                                 if (sr) collectRoots(sr);\
                                 if (c.tagName === 'IFRAME' || c.tagName === 'FRAME') {{\
-                                    try {{ var fd = c.contentDocument || c._iframeDoc; if (fd) collectRoots(fd); }} catch (e) {{}}\
+                                    try {{ var __h = globalThis.__diting_cdp && globalThis.__diting_cdp.iframeHandles ? globalThis.__diting_cdp.iframeHandles(c) : null; var fd = c.contentDocument || (__h && __h.doc); if (fd) collectRoots(fd); }} catch (e) {{}}\
                                 }}\
                             }}\
                             if (c.childNodes) {{ for (var i = c.childNodes.length - 1; i >= 0; i--) st.push(c.childNodes[i]); }}\

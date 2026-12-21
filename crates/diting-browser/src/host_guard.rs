@@ -95,6 +95,74 @@ fn origin_host(origin: &str) -> Option<String> {
     parse_host_part(rest)
 }
 
+/// Host and optional explicit port of an authority, lowercased.
+fn parse_host_and_port(authority: &str) -> Option<(String, Option<u16>)> {
+    let a = authority.trim();
+    if a.is_empty()
+        || a.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'@' | b'/' | b'\\' | b'?' | b'#')
+        })
+    {
+        return None;
+    }
+    let (host, port) = if let Some(rest) = a.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let after = &rest[end + 1..];
+        let port = if !after.is_empty() {
+            let p_str = after.strip_prefix(':')?;
+            if p_str.is_empty() || !p_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some(p_str.parse::<u16>().ok()?)
+        } else {
+            None
+        };
+        (&a[..end + 2], port)
+    } else if a.matches(':').count() == 1 {
+        let (h, p_str) = a.split_once(':')?;
+        if h.is_empty() || p_str.is_empty() || !p_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        (h, Some(p_str.parse::<u16>().ok()?))
+    } else {
+        (a, None)
+    };
+    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    (!normalized.is_empty()).then_some((normalized, port))
+}
+
+fn is_ip_literal_host(host: &str) -> bool {
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    unbracketed.parse::<std::net::IpAddr>().is_ok()
+}
+
+fn origin_host_and_port(origin: &str) -> Option<(String, Option<u16>)> {
+    let o = origin.trim();
+    let (scheme, rest) = o.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    if rest.is_empty()
+        || rest
+            .bytes()
+            .any(|b| matches!(b, b'/' | b'\\' | b'?' | b'#' | b'@'))
+    {
+        return None;
+    }
+    let (h, p) = parse_host_and_port(rest)?;
+    let default_port = if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else {
+        80
+    };
+    Some((h, Some(p.unwrap_or(default_port))))
+}
+
 /// The guard predicate: `Ok(())` lets the request through, `Err` names why not.
 pub fn check(
     loopback_bind: bool,
@@ -119,10 +187,34 @@ pub fn check(
         let Some(oh) = origin_host(o) else {
             return Err("opaque or malformed Origin refused (cross-site request guard)");
         };
-        let same_origin = host.as_deref() == Some(oh.as_str());
+        // On non-loopback binds, only allow `same_origin` for IP-literal or
+        // loopback hosts so an attacker's domain rebound to the LAN IP cannot
+        // match `Origin: http://evil.com` == `Host: evil.com`.
+        let same_origin =
+            host.as_deref() == Some(oh.as_str()) && (loopback_bind || is_ip_literal_host(&oh));
         if !is_loopback_host(&oh) && !same_origin {
             return Err("cross-site Origin refused (cross-site request guard)");
         }
+    }
+    Ok(())
+}
+
+/// WebSocket upgrade `Origin` check: require exact host+port match against
+/// `Host` whenever `Origin` is sent so an unrelated localhost dev server on
+/// another port cannot open a CDP WebSocket to this daemon.
+pub fn check_ws_origin(host: Option<&str>, origin: Option<&str>) -> Result<(), &'static str> {
+    let Some(o) = origin else {
+        return Ok(());
+    };
+    let Some((oh, op)) = origin_host_and_port(o) else {
+        return Err("opaque or malformed WebSocket Origin refused");
+    };
+    let Some((hh, hp)) = host.and_then(parse_host_and_port) else {
+        return Err("WebSocket Origin requires matching Host header");
+    };
+    let eff_hp = hp.or(Some(80));
+    if oh != hh || op != eff_hp {
+        return Err("cross-origin WebSocket Origin refused (host:port mismatch)");
     }
     Ok(())
 }
@@ -228,9 +320,20 @@ pub async fn guard(loopback_bind: bool, req: Request, next: Next) -> Response {
     } else {
         None
     };
+    let is_ws_upgrade = req
+        .headers()
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
     match check(loopback_bind, host.as_deref(), origin.as_deref())
         .and_then(|()| check_sec_fetch_site(loopback_bind, sec_fetch_site.as_deref()))
-    {
+        .and_then(|()| {
+            if is_ws_upgrade {
+                check_ws_origin(host.as_deref(), origin.as_deref())
+            } else {
+                Ok(())
+            }
+        }) {
         Ok(()) => next.run(req).await,
         Err(why) => (
             StatusCode::FORBIDDEN,
@@ -287,10 +390,22 @@ mod tests {
         assert!(check(true, h, Some("https://evil.com")).is_err());
         assert!(check(true, h, Some("null")).is_err());
         assert!(check(true, h, Some("garbage")).is_err());
-        // LAN bind: same-origin page passes, foreign origin does not.
+        // LAN bind: same-origin IP-literal page passes, foreign origin and
+        // DNS-rebound domain names do not.
         let lan = Some("192.168.1.5:8089");
         assert!(check(false, lan, Some("http://192.168.1.5:8089")).is_ok());
         assert!(check(false, lan, Some("http://evil.com")).is_err());
+        assert!(check(
+            false,
+            Some("rebind.evil.com:8089"),
+            Some("http://rebind.evil.com:8089")
+        )
+        .is_err());
+        // WebSocket upgrades must require exact host+port match when Origin is present.
+        assert!(check_ws_origin(Some("127.0.0.1:8089"), None).is_ok());
+        assert!(check_ws_origin(Some("127.0.0.1:8089"), Some("http://127.0.0.1:8089")).is_ok());
+        assert!(check_ws_origin(Some("127.0.0.1:8089"), Some("http://127.0.0.1:9999")).is_err());
+        assert!(check_ws_origin(Some("127.0.0.1:8089"), Some("http://localhost:8089")).is_err());
     }
 
     #[tokio::test]

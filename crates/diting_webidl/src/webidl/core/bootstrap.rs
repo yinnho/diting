@@ -25,26 +25,51 @@ use crate::webidl::svg::svg_values::svg_throw_type;
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_scrollbar_hit, cb_iframe_host_geom, cb_is_scroll_container, cb_emit_cdp_event,
+    cb_emit_cdp_event_cap, cb_mint_cdp_emitter,
     cb_fn_to_string, cb_mark_native, cb_mark_native_proto, cb_def_fn, cb_hide_own_fn, cb_acc_fn,
     cb_acc_get, cb_acc_set, cb_acc_ro_fn, cb_acc_ro_get, cb_dom_deferred_fn,
     cb_window_has_instance, cb_report_error_or_reorder,
 );
 
-// Narrow CDP-only event sink (`__diting_cdp.emitCdpEvent(msg)`): forwards only
-// internal NUL-prefixed CDP protocol/console-arg strings to `op_console_msg('debug', ...)`
-// so CDP DOM observers survive `console.debug` clobbering without exposing `_OPS`.
-webidl_cb!(fn cb_emit_cdp_event(scope, global, args) -> Option<()> {
-    let msg = args.get(0);
+fn emit_cdp_event_inner(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    msg: Local<'_, v8::Value>,
+) {
     if !msg.is_string() {
-        return None;
+        return;
     }
     let s = msg.to_rust_string_lossy(scope);
     if !s.starts_with('\0') {
-        return None;
+        return;
     }
-    let ops = crate::webidl::core::v8_util::ops_obj(scope, global)?;
+    let Some(ops) = crate::webidl::core::v8_util::ops_obj(scope, global) else {
+        return;
+    };
     let lv = v8_str(scope, "debug");
     let _ = call_method(scope, ops, "op_console_msg", &[lv.into(), msg]);
+}
+
+// Narrow CDP-only event sink (`__diting_cdp.emitCdpEvent(msg)`): forwards only
+// internal NUL-prefixed CDP protocol/console-arg strings to `op_console_msg('debug', ...)`
+// so CDP DOM observers survive `console.debug` clobbering without exposing `_OPS`.
+webidl_cb!(fn cb_emit_cdp_event(scope, global, args) {
+    emit_cdp_event_inner(scope, global, args.get(0));
+});
+
+// Unexported capability callback returned exclusively by `__diting_cdp.mintEventEmitter()`
+// so privileged CDP init hooks (MutationObserver, popup/media hooks, console cargs)
+// can keep emitting internal CDP events after privilege drops for page callbacks.
+webidl_cb!(fn cb_emit_cdp_event_cap(scope, global, args) {
+    emit_cdp_event_inner(scope, global, args.get(0));
+});
+
+webidl_cb!(fn cb_mint_cdp_emitter(scope, mut rv) {
+    if let Some(f) = make_native_fn(scope, cb_emit_cdp_event_cap, "", 1, None) {
+        rv.set(f.into());
+    } else {
+        rv.set_undefined();
+    }
 });
 
 // `bs_state` Array layout in `__diting_patch_slots`:
@@ -691,6 +716,9 @@ pub fn install_bootstrap(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
     }
     if let Some(em) = make_native_fn(scope, cb_emit_cdp_event, "emitCdpEvent", 1, None) {
         cdp_ns_set(scope, global, "emitCdpEvent", em.into());
+    }
+    if let Some(me) = make_native_fn(scope, cb_mint_cdp_emitter, "mintEventEmitter", 0, None) {
+        cdp_ns_set(scope, global, "mintEventEmitter", me.into());
     }
 
     // __def, __hideOwn, __accPrivs, __acc, __accRo, _domDeferred, __ditingReorderProto

@@ -398,7 +398,7 @@ impl Page {
         let preload_sources = self.preload_scripts.clone();
         if let Some(js) = &mut self.js {
             for source in &preload_sources {
-                if let Err(e) = js.execute_script_guarded("<preload>", source.as_str()) {
+                if let Err(e) = js.execute_privileged_script_guarded("<preload>", source.as_str()) {
                     tracing::debug!("Preload script error on about:blank: {}", e);
                 }
             }

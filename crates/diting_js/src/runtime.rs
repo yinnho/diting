@@ -525,6 +525,7 @@ impl JsRuntime {
             );
         }
 
+        diting_runtime::register_public_suffix_checker(diting_net::site::is_known_public_suffix);
         let t_ops = std::time::Instant::now();
         let op_state = runtime.install_ops_private(our_decls());
         {

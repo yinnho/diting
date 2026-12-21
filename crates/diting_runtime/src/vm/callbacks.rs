@@ -69,6 +69,40 @@ pub fn perform_current_microtask_checkpoint(scope: &mut v8::PinScope<'_, '_>) {
 
 thread_local! {
     static ALLOW_NEXT_CODEGEN_ONCE: Cell<bool> = const { Cell::new(false) };
+    static CDP_BRIDGE_PRIVILEGED: Cell<bool> = const { Cell::new(false) };
+}
+
+struct CdpBridgePrivGuard(bool);
+
+impl Drop for CdpBridgePrivGuard {
+    fn drop(&mut self) {
+        CDP_BRIDGE_PRIVILEGED.with(|c| c.set(self.0));
+    }
+}
+
+/// Grant host-level CDP bridge privilege (`globalThis.__diting_cdp` and
+/// `globalThis.__diting_inspector_claim`) for the synchronous duration of `f`.
+/// Only trusted host eval / preload entry points may invoke this.
+pub fn with_cdp_bridge_privileged<R>(f: impl FnOnce() -> R) -> R {
+    let prev = CDP_BRIDGE_PRIVILEGED.with(|c| c.replace(true));
+    let _guard = CdpBridgePrivGuard(prev);
+    f()
+}
+
+/// Temporarily drop host-level CDP bridge privilege while synchronously
+/// invoking untrusted page callbacks (e.g. DOM event listeners dispatched by a
+/// CDP input action, or frame/isolated-world script evaluations).
+pub fn without_cdp_bridge_privileged<R>(f: impl FnOnce() -> R) -> R {
+    let prev = CDP_BRIDGE_PRIVILEGED.with(|c| c.replace(false));
+    let _guard = CdpBridgePrivGuard(prev);
+    f()
+}
+
+/// True only while executing synchronously inside a trusted host CDP/eval entry
+/// point (and outside any re-entered untrusted page listener).
+#[inline]
+pub fn is_cdp_bridge_privileged() -> bool {
+    CDP_BRIDGE_PRIVILEGED.with(|c| c.get())
 }
 
 struct NextCodegenOnceGuard;

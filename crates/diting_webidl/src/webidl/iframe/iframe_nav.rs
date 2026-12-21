@@ -43,7 +43,7 @@ fn parse_url_obj<'s>(
     res
 }
 
-fn page_origin(
+pub(crate) fn page_origin(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     fallback: &str,
@@ -140,23 +140,97 @@ pub(crate) fn window_base_url(
         .unwrap_or_else(|| "about:blank".to_string())
 }
 
+/// Read attribute `attr_name` on DOM element `el` directly from the Rust
+/// `DomTree` when available (preventing untrusted page JS from bypassing
+/// `sandbox` / `srcdoc` security checks by overriding `el.getAttribute` /
+/// `el.hasAttribute`), falling back to JS attribute methods only for detached
+/// JS-only iframe objects.
+pub(crate) fn el_attr_native(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    attr_name: &str,
+) -> Option<String> {
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) {
+        if let Some(val) =
+            crate::dom_direct::with_dom_tree_ref(scope, |d| d.get_attribute(nid, attr_name))
+        {
+            return val;
+        }
+    }
+    let ak = v8_str(scope, attr_name);
+    if get_prop(scope, el, "hasAttribute").is_some_and(|v| v.is_function()) {
+        if !call_method(scope, el, "hasAttribute", &[ak.into()])
+            .is_some_and(|v| v.boolean_value(scope))
+        {
+            return None;
+        }
+    } else {
+        return None;
+    }
+    let val = call_method(scope, el, "getAttribute", &[ak.into()])
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    Some(val)
+}
+
+/// True when `u` is a frame URL that inherits its parent browsing context's
+/// origin (`""`, `"about:blank"`, `"about:srcdoc"`, or a schemeless relative
+/// URL). Explicitly returns `false` for `data:`, `blob:`, `javascript:`,
+/// `file:`, `http:`, `https:`, and any other scheme-bearing URL.
+pub(crate) fn url_inherits_parent_origin(u: &str) -> bool {
+    let trimmed = u.trim();
+    let base = trimmed.split(['#', '?']).next().unwrap_or(trimmed);
+    if trimmed.is_empty()
+        || base.eq_ignore_ascii_case("about:blank")
+        || base.eq_ignore_ascii_case("about:srcdoc")
+    {
+        return true;
+    }
+    if let Some(colon) = trimmed.find(':') {
+        let scheme = &trimmed[..colon];
+        if !scheme.is_empty()
+            && scheme.as_bytes()[0].is_ascii_alphabetic()
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return false;
+        }
+    }
+    !trimmed.contains("://")
+}
+
+/// Parse `u` with Rust `url::Url` (immune to `globalThis.URL` tampering) and
+/// return its serialized origin. Returns `None` on parse failure (fail-closed).
+pub(crate) fn parse_origin_rust(u: &str) -> Option<String> {
+    let parsed = url::Url::parse(u.trim()).ok()?;
+    let o = parsed.origin().ascii_serialization();
+    (!o.is_empty()).then_some(o)
+}
+
 pub(crate) fn is_sandboxed_opaque(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
 ) -> bool {
-    let sk = v8_str(scope, "sandbox");
-    let has_sb = get_prop(scope, el, "hasAttribute").is_some_and(|v| v.is_function())
-        && call_method(scope, el, "hasAttribute", &[sk.into()])
-            .is_some_and(|v| v.boolean_value(scope));
-    if !has_sb {
+    let Some(val) = el_attr_native(scope, el, "sandbox") else {
         return false;
-    }
-    let val = call_method(scope, el, "getAttribute", &[sk.into()])
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    };
     !val.split_ascii_whitespace()
         .any(|tok| tok.eq_ignore_ascii_case("allow-same-origin"))
+}
+
+/// True when `<iframe sandbox>` is present and lacks the `allow-scripts` token
+/// (HTML §4.8.5 sandboxed scripts browsing context flag).
+pub(crate) fn is_sandboxed_no_scripts(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> bool {
+    let Some(val) = el_attr_native(scope, el, "sandbox") else {
+        return false;
+    };
+    !val.split_ascii_whitespace()
+        .any(|tok| tok.eq_ignore_ascii_case("allow-scripts"))
 }
 
 pub(crate) const PRIV_FRAME_EL: &[u8] = b"diting#iframeFrameEl";
@@ -211,21 +285,17 @@ pub(crate) fn window_origin(
         {
             return "null".to_string();
         }
-        if u.is_empty() || u == "about:blank" || u == "about:srcdoc" || !u.contains("://") {
+        if url_inherits_parent_origin(&u) {
             return page_origin(scope, global, fallback);
         }
-        if let Ok(parsed) = url::Url::parse(&u) {
-            let o = parsed.origin().ascii_serialization();
-            return if o.is_empty() {
-                fallback.to_string()
-            } else {
-                o
-            };
+        if let Some(o) = parse_origin_rust(&u) {
+            return o;
         }
-        return parse_url_obj(scope, global, &u, None)
-            .and_then(|uo| get_prop(scope, uo, "origin"))
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_else(|| fallback.to_string());
+        return if fallback.is_empty() {
+            "null".to_string()
+        } else {
+            fallback.to_string()
+        };
     }
     page_origin(scope, global, fallback)
 }
@@ -961,17 +1031,8 @@ pub(crate) fn is_same_origin_with_host(
     if is_sandboxed_opaque(scope, el) {
         return false;
     }
-    if get_prop(scope, el, "hasAttribute")
-        .map(|v| v.is_function())
-        .unwrap_or(false)
-    {
-        let sd = v8_str(scope, "srcdoc");
-        if call_method(scope, el, "hasAttribute", &[sd.into()])
-            .map(|v| v.boolean_value(scope))
-            .unwrap_or(false)
-        {
-            return true;
-        }
+    if el_attr_native(scope, el, "srcdoc").is_some() {
+        return true;
     }
     let frame_url = prop_obj(scope, el, "_iframeDoc")
         .and_then(|d| get_prop(scope, d, "_url"))
@@ -979,22 +1040,17 @@ pub(crate) fn is_same_origin_with_host(
         .or_else(|| get_prop(scope, el, "src").filter(|v| v.boolean_value(scope)))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    if frame_url.is_empty()
-        || frame_url == "about:blank"
-        || frame_url == "about:srcdoc"
-        || !frame_url.contains("://")
-    {
+    if url_inherits_parent_origin(&frame_url) {
         return true;
     }
     let host_origin = page_origin(scope, global, "");
-    if host_origin == "null" {
+    if host_origin.is_empty() || host_origin == "null" {
         return false;
     }
-    let Some(fu) = parse_url_obj(scope, global, &frame_url, None) else {
-        return true;
+    let Some(fo) = parse_origin_rust(&frame_url) else {
+        return false;
     };
-    let fo = prop_str_lossy(scope, fu, "origin").unwrap_or_default();
-    host_origin == fo
+    fo != "null" && host_origin == fo
 }
 
 pub(crate) fn is_same_origin_frame(
@@ -1009,31 +1065,14 @@ pub(crate) fn is_same_origin_frame(
     let caller_origin = window_origin(scope, global, inc, "");
     let host_origin = page_origin(scope, global, "");
     let caller_is_host_realm = inc.is_none_or(|w| w.strict_equals(global.into()));
-    let inherits_parent_origin = {
-        let has_srcdoc = get_prop(scope, el, "hasAttribute")
-            .map(|v| v.is_function())
-            .unwrap_or(false)
-            && {
-                let sd = v8_str(scope, "srcdoc");
-                call_method(scope, el, "hasAttribute", &[sd.into()])
-                    .map(|v| v.boolean_value(scope))
-                    .unwrap_or(false)
-            };
-        if has_srcdoc {
-            true
-        } else {
-            let frame_url = prop_obj(scope, el, "_iframeDoc")
-                .and_then(|d| get_prop(scope, d, "_url"))
-                .filter(|v| v.boolean_value(scope))
-                .or_else(|| get_prop(scope, el, "src").filter(|v| v.boolean_value(scope)))
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            frame_url.is_empty()
-                || frame_url == "about:blank"
-                || frame_url == "about:srcdoc"
-                || !frame_url.contains("://")
-        }
-    };
+    let frame_url = prop_obj(scope, el, "_iframeDoc")
+        .and_then(|d| get_prop(scope, d, "_url"))
+        .filter(|v| v.boolean_value(scope))
+        .or_else(|| get_prop(scope, el, "src").filter(|v| v.boolean_value(scope)))
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let inherits_parent_origin =
+        el_attr_native(scope, el, "srcdoc").is_some() || url_inherits_parent_origin(&frame_url);
     if inherits_parent_origin {
         if caller_origin == "null" {
             return host_origin == "null"
@@ -1043,22 +1082,15 @@ pub(crate) fn is_same_origin_frame(
                             .is_some_and(|fe| !is_sandboxed_opaque(scope, fe))
                     }));
         }
-        return caller_origin == host_origin;
+        return !caller_origin.is_empty() && caller_origin == host_origin;
     }
-    if caller_origin == "null" {
+    if caller_origin.is_empty() || caller_origin == "null" {
         return false;
     }
-    let frame_url = prop_obj(scope, el, "_iframeDoc")
-        .and_then(|d| get_prop(scope, d, "_url"))
-        .filter(|v| v.boolean_value(scope))
-        .or_else(|| get_prop(scope, el, "src").filter(|v| v.boolean_value(scope)))
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let Some(fu) = parse_url_obj(scope, global, &frame_url, None) else {
-        return true;
+    let Some(fo) = parse_origin_rust(&frame_url) else {
+        return false;
     };
-    let fo = prop_str_lossy(scope, fu, "origin").unwrap_or_default();
-    caller_origin == fo
+    fo != "null" && caller_origin == fo
 }
 
 pub(crate) fn find_named_child_frame<'s>(

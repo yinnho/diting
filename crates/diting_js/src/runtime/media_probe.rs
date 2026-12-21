@@ -347,7 +347,7 @@ fn scan_media_root(
     for f in qsa(scope, root, "iframe, frame").into_iter().take(32) {
         let idoc = {
             v8::tc_scope!(let tc, scope);
-            let d = get_obj(tc, f, "_iframeDoc");
+            let d = diting_webidl::get_iframe_doc(tc, f);
             if tc.has_caught() {
                 tc.reset();
                 None
