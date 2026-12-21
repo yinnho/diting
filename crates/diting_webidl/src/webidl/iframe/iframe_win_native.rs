@@ -608,35 +608,3 @@ pub(crate) fn make_iframe_doc_ctor_proxy<'s>(
     let _ = pack.set_index(scope, 1, proxy.into());
     Some(proxy.into())
 }
-
-// ---------------------------------------------------------------------------
-// __ariaQuerySelectorAll empty async iterable (snapshot-baked via ext_refs!)
-// ---------------------------------------------------------------------------
-
-webidl_cb!(fn cb_empty_async_next(scope, global, _args, mut rv) {
-    let res = v8::Object::new(scope);
-    let undef: Local<v8::Value> = v8::undefined(scope).into();
-    let tr = v8::Boolean::new(scope, true);
-    set_prop(scope, res, "value", undef);
-    set_prop(scope, res, "done", tr.into());
-    if let Some(prom) = prop_obj(scope, global, "Promise") {
-        rv_opt(&mut rv, call_method(scope, prom, "resolve", &[res.into()]));
-    }
-});
-
-webidl_cb!(fn cb_ret_this(_scope, args, mut rv) {
-    rv.set(args.this().into());
-});
-
-webidl_cb!(pub(crate) fn cb_aria_qsa(scope, _args, mut rv) {
-    let undef: Local<v8::Value> = v8::undefined(scope).into();
-    let iter = v8::Object::new(scope);
-    let next_f = mk_fn(scope, cb_empty_async_next, "next", 0, undef);
-    let ret_f = mk_fn(scope, cb_empty_async_next, "return", 0, undef);
-    let self_f = mk_fn(scope, cb_ret_this, "", 0, undef);
-    set_prop(scope, iter, "next", next_f.into());
-    set_prop(scope, iter, "return", ret_f.into());
-    let sym = v8::Symbol::get_async_iterator(scope);
-    let _ = iter.set(scope, sym.into(), self_f.into());
-    rv.set(iter.into());
-});

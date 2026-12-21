@@ -183,6 +183,7 @@ pub(crate) fn v8_stack_size() -> usize {
 /// cannot be held across `.await` points on Tokio's multi-threaded runtime.
 /// Dispatches directly onto `crate::runtime_pool`, sharing worker OS threads
 /// and `SharedIsolateScope` with interactive sessions.
+#[cfg(test)]
 pub(crate) fn run_on_local_runtime<F, T>(f: F) -> Result<T>
 where
     F: FnOnce(
@@ -226,6 +227,7 @@ static V8_PAGE_SEM: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
         ))
     });
 
+#[cfg(test)]
 fn acquire_page_permit_blocking() -> tokio::sync::OwnedSemaphorePermit {
     let sem = Arc::clone(&*V8_PAGE_SEM);
     if let Ok(p) = Arc::clone(&sem).try_acquire_owned() {

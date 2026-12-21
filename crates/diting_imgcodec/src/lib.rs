@@ -61,3 +61,19 @@ pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, 
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_png_and_jpeg_roundtrip_dimensions() {
+        let rgba = vec![0x80u8; 8 * 6 * 4];
+        let png = encode_png_rgba(8, 6, &rgba).expect("png encode");
+        assert_eq!(decode_image_dimensions(&png), Some((8, 6)));
+
+        let jpg = encode_jpeg_rgba_420(8, 6, &rgba, 85).expect("jpeg encode");
+        assert_eq!(&jpg[..2], &[0xFF, 0xD8]);
+        assert_eq!(decode_image_dimensions(&jpg), Some((8, 6)));
+    }
+}

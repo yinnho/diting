@@ -42,12 +42,12 @@ thread_local! {
     static SKIP_CONNECT_CSP_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
-/// Panic-safe RAII guard for [`SKIP_CONNECT_CSP_DEPTH`] so an unwind can never
-/// leave `connect-src` CSP bypassed on a shared thread.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Panic-safe RAII guard for [`SKIP_CONNECT_CSP_DEPTH`] in unit tests so an
+/// unwind can never leave `connect-src` CSP bypassed on a shared thread.
+#[cfg(test)]
 pub(crate) struct SkipConnectCspGuard;
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 impl SkipConnectCspGuard {
     pub(crate) fn enter() -> Self {
         SKIP_CONNECT_CSP_DEPTH.with(|c| c.set(c.get().saturating_add(1)));
@@ -55,6 +55,7 @@ impl SkipConnectCspGuard {
     }
 }
 
+#[cfg(test)]
 impl Drop for SkipConnectCspGuard {
     fn drop(&mut self) {
         SKIP_CONNECT_CSP_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));

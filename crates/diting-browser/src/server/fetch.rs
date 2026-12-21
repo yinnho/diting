@@ -3,7 +3,9 @@
 //! [`super::fetch_documents`] (PDF/DOCX bytes → text), [`super::fetch_facts`]
 //! (media / layout / resources facts), [`super::route_fallback`] (route seams).
 
-use super::browser::{inject_cookies, run_on_local_runtime, run_on_local_runtime_async};
+#[cfg(test)]
+use super::browser::run_on_local_runtime;
+use super::browser::{inject_cookies, run_on_local_runtime_async};
 use super::challenge::{maybe_bypass_byte_waf, maybe_bypass_challenge, ride_out_challenges};
 use super::fetch_documents::{binary_document_text, embedded_documents_text};
 use super::fetch_facts::{parse_layout_facts, prefetch_resource_facts};
@@ -408,21 +410,21 @@ async fn navigate_with_recovery(
     Ok((page, browser, direct_leg))
 }
 
-/// Fetch a page and return content in the requested format.
-#[allow(dead_code)]
+/// Fetch a page and return content in the requested format (blocking test helper).
+#[cfg(test)]
 pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
     do_fetch_with_prefetch(req, None)
 }
 
-/// Async entry point for [`do_fetch`] running directly on the unified isolate
-/// worker pool without occupying a Tokio blocking thread.
+/// Async entry point running directly on the unified isolate worker pool
+/// without occupying a Tokio blocking thread.
 pub async fn do_fetch_async(req: FetchRequest) -> Result<FetchResponse> {
     do_fetch_with_prefetch_async(req, None).await
 }
 
 /// Fetch a page, optionally consuming a Tier-1 HTTP document `Response` so the
 /// browser tier parses the already-downloaded HTML without a duplicate GET.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn do_fetch_with_prefetch(
     req: FetchRequest,
     prefetched: Option<diting::diting_net::Response>,
@@ -430,7 +432,7 @@ pub fn do_fetch_with_prefetch(
     run_on_local_runtime(move |_rt| Box::pin(do_fetch_with_prefetch_inner(req, prefetched)))
 }
 
-/// Async entry point for [`do_fetch_with_prefetch`].
+/// Async entry point for prefetch-assisted browser fetch.
 pub async fn do_fetch_with_prefetch_async(
     req: FetchRequest,
     prefetched: Option<diting::diting_net::Response>,
@@ -921,13 +923,13 @@ async fn do_fetch_with_prefetch_inner(
     })
 }
 
-/// Click an element by CSS selector using JS `element.click()`.
-#[allow(dead_code)]
+/// Click an element by CSS selector using JS `element.click()` (blocking test helper).
+#[cfg(test)]
 pub fn do_click(req: ClickRequest) -> Result<ClickResponse> {
     run_on_local_runtime(move |_rt| Box::pin(do_click_inner(req)))
 }
 
-/// Async entry point for [`do_click`].
+/// Async entry point for stateless selector click.
 pub async fn do_click_async(req: ClickRequest) -> Result<ClickResponse> {
     run_on_local_runtime_async(move |_rt| Box::pin(do_click_inner(req))).await
 }
@@ -980,13 +982,13 @@ async fn do_click_inner(req: ClickRequest) -> Result<ClickResponse> {
     })
 }
 
-/// Evaluate arbitrary JavaScript on the page.
-#[allow(dead_code)]
+/// Evaluate arbitrary JavaScript on the page (blocking test helper).
+#[cfg(test)]
 pub fn do_eval(req: EvalRequest) -> Result<EvalResponse> {
     run_on_local_runtime(move |_rt| Box::pin(do_eval_inner(req)))
 }
 
-/// Async entry point for [`do_eval`].
+/// Async entry point for stateless page JS evaluation.
 pub async fn do_eval_async(req: EvalRequest) -> Result<EvalResponse> {
     run_on_local_runtime_async(move |_rt| Box::pin(do_eval_inner(req))).await
 }

@@ -103,6 +103,8 @@ The workspace has three ownership classes.
   and assembly facade, not a proof that consumers use only `Page`.
 - `diting_env` — environment constants, Chrome target, route/policy tables.
 - `diting_dom` — live engine DOM and selector integration.
+- `diting_html2md` — iterative, read-only DOM-to-Markdown converter.
+- `diting_imgcodec` — pure-Rust PNG/JPEG encoding and header-only image dimension sniffing.
 - `diting_css` — CSS parsing/cascade/computed style.
 - `diting_layout` — layout, paint, text, fonts, image/paint data.
 - `diting_net` — browser-grade HTTP client surface, policies, cookies,
@@ -135,6 +137,9 @@ The protocol faces are:
 
 - `crates/diting-browser/src/routers/`
 - `crates/diting-browser/src/firecrawl_compat.rs`
+- `crates/diting-browser/src/firecrawl_routes.rs`
+- `crates/diting-browser/src/webdriver.rs` and `crates/diting-browser/src/webdriver/`
+- `crates/diting-browser/src/mcp.rs`
 - `crates/diting-browser/src/doctor_cli.rs`
 - `crates/diting-browser/src/cdp/`
 - thin assembly in `crates/diting-browser/src/main.rs`
@@ -274,7 +279,7 @@ Generated and external-data boundaries:
 - Chrome font truth is external and pinned through the truth repository; the
   main repository carries the compressed runtime artifact and reproducibility
   metadata, not the raw measurement corpus.
-- Checked-in WebIDL Rust truth tables (`crates/diting_js/src/webapi/*_gen.rs`)
+- Checked-in WebIDL Rust truth tables (`crates/diting_webidl/src/webapi/*_gen.rs`)
   are generated from Chrome truth JSONs by `tools/webplatform/gen/gen_webidl_rust.py`
   and verified byte-for-byte by `tools/webplatform/check_fresh.sh`; they are
   exempt from the hand-written 1,500-line cap because their generator and

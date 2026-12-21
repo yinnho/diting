@@ -604,17 +604,6 @@ pub fn v8_set_u32(
 }
 
 #[inline]
-pub fn v8_set_i32(
-    scope: &mut v8::PinScope<'_, '_>,
-    obj: v8::Local<'_, v8::Object>,
-    key: &str,
-    val: i32,
-) {
-    let v = v8::Integer::new(scope, val);
-    v8_set_val(scope, obj, key, v.into());
-}
-
-#[inline]
 pub fn v8_set_f64(
     scope: &mut v8::PinScope<'_, '_>,
     obj: v8::Local<'_, v8::Object>,

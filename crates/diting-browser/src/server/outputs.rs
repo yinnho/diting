@@ -5,7 +5,9 @@
 
 #![cfg(feature = "screenshot")]
 
-use super::browser::{inject_cookies, run_on_local_runtime, run_on_local_runtime_async};
+#[cfg(test)]
+use super::browser::run_on_local_runtime;
+use super::browser::{inject_cookies, run_on_local_runtime_async};
 use crate::{ScreenshotRequest, ScreenshotResponse};
 use anyhow::Result;
 
@@ -73,8 +75,7 @@ async fn open_output_page(
 /// no `outerHTML` re-parse, no Chromium). Preserves live form values, Shadow
 /// DOM, dynamic stylesheets, and canvas bitmaps across viewport, full-page,
 /// and selector modes with a single PNG encode pass.
-#[cfg(feature = "screenshot")]
-#[allow(dead_code)]
+#[cfg(all(test, feature = "screenshot"))]
 pub fn do_screenshot(req: ScreenshotRequest) -> Result<ScreenshotResponse> {
     if let Some(e) = req.engine.as_deref().filter(|e| *e != "diting") {
         anyhow::bail!(
@@ -181,13 +182,10 @@ fn base64_png(bytes: &[u8]) -> String {
 /// /video: render the page's registered timelines (window.__timelines —
 /// GSAP-style objects with `duration()` + `pause(t)`) to an MP4.
 ///
-/// Unlike /screenshot, which extracts outerHTML and renders offline, this
-/// needs the LIVE page: the timelines live in the page's own V8 isolate, so
-/// the seek loop (pause(t) → viewport band paint → ffmpeg stdin) runs while
-/// the browser is still up. Requires ffmpeg on PATH. See src/video.rs for
-/// the protocol.
-#[cfg(all(feature = "screenshot", feature = "authoring"))]
-#[allow(dead_code)]
+/// `/video` needs the live page: the timelines live in the page's own V8
+/// isolate, so the seek loop (`pause(t)` → viewport band paint → ffmpeg stdin)
+/// runs while the browser is up. Requires `ffmpeg` on `PATH`.
+#[cfg(all(test, feature = "screenshot", feature = "authoring"))]
 pub fn do_video(req: crate::VideoRequest) -> Result<crate::VideoResponse> {
     run_on_local_runtime(move |_rt| Box::pin(do_video_inner(req)))
 }
@@ -268,12 +266,6 @@ async fn do_video_inner(req: crate::VideoRequest) -> Result<crate::VideoResponse
 /// /video: the geometry comes from the live tree's layout, so the whole run
 /// happens while the browser is up. See src/pages.rs, src/ooxml.rs, and
 /// src/pptx_native.rs.
-#[cfg(all(feature = "screenshot", feature = "authoring"))]
-#[allow(dead_code)]
-pub fn do_pdf(req: crate::PdfRequest) -> Result<crate::PdfResponse> {
-    run_on_local_runtime(move |rt| Box::pin(do_pdf_inner(req, rt)))
-}
-
 #[cfg(all(feature = "screenshot", feature = "authoring"))]
 pub async fn do_pdf_async(req: crate::PdfRequest) -> Result<crate::PdfResponse> {
     run_on_local_runtime_async(move |rt| Box::pin(do_pdf_inner(req, rt))).await

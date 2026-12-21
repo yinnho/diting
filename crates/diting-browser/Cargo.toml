@@ -33,7 +33,7 @@ stealth = []
 # CSS+layout+paint stack, no Chromium required, no blitz. The engine's
 # render deps live in diting; the product face only needs encode/decode
 # (PNG/JPEG re-encode of the engine's rendered bytes).
-screenshot = ["diting/screenshot", "dep:diting_png", "diting_authoring?/screenshot"]
+screenshot = ["diting/screenshot", "diting_authoring?/screenshot"]
 # Authoring cluster (crates/diting_authoring): /render and /render_markdown,
 # plus /video and /pdf with screenshot. On by default so every existing build
 # command ships it; `--no-default-features` builds the acquisition-only face.
@@ -98,9 +98,6 @@ sha2 = "0.11"
 # (test-only feature no CI job enabled). History: the pin was 916fa89 for #878
 # (metrics-derived line-height normal); the yinnho/blitz fork retired earlier
 # via upstream blitz#636.
-# Vendored png 0.18.1 (#42 ④) — the product face's PNG encode/decode;
-# JPEG re-encode goes through diting_layout::image's house encoder.
-diting_png = { path = "../diting_png", optional = true }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 
 # --- CDP bridge: `Emulation.setLocaleOverride` reads a locale tag with the
@@ -134,6 +131,7 @@ name = "diting"
 path = "src/main.rs"
 
 [dev-dependencies]
+diting_png = { path = "../diting_png" }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio-tungstenite = "0.30"
 

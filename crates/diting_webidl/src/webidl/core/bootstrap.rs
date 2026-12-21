@@ -904,7 +904,6 @@ pub fn install_bootstrap(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
     priv_set(scope, global, b"diting#g:ops", ops);
     if let Some(sh) = make_native_fn(scope, cb_scrollbar_hit, "scrollbarHit", 4, None) {
         priv_set(scope, global, b"diting#g:scrollbarHit", sh.into());
-        cdp_ns_set(scope, global, "scrollbarHit", sh.into());
     }
     if let Some(ig) = make_native_fn(scope, cb_iframe_host_geom, "iframeHostGeom", 2, None) {
         priv_set(scope, global, b"diting#g:iframeHostGeom", ig.into());
@@ -912,7 +911,6 @@ pub fn install_bootstrap(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
     }
     if let Some(sc) = make_native_fn(scope, cb_is_scroll_container, "isScrollContainer", 2, None) {
         priv_set(scope, global, b"diting#g:isScrollContainer", sc.into());
-        cdp_ns_set(scope, global, "isScrollContainer", sc.into());
     }
     if let Some(em) = make_native_fn(scope, cb_emit_cdp_event, "emitCdpEvent", 1, None) {
         cdp_ns_set(scope, global, "emitCdpEvent", em.into());

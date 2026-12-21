@@ -22,7 +22,6 @@ const CONSOLE_ARGS_PREFIX: &str = "\u{0}__diting_cargs__:";
 /// Console typed argument bridge so object/array `console.*` arguments
 /// round-trip through CDP `Runtime.consoleAPICalled` / `jsonValue()`.
 pub(super) const CONSOLE_ARGS_HOOK_JS: &str = r#"(function(){
-try { delete globalThis.__ariaQuerySelector; delete globalThis.__ariaQuerySelectorAll; } catch (e) {}
 var _emit = (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.mintEventEmitter === 'function')
   ? globalThis.__diting_cdp.mintEventEmitter()
   : function() {};

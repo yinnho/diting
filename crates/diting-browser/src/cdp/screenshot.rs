@@ -14,16 +14,15 @@
 //! neither the offset nor the scale, and is answered with the viewport's
 //! top-left corner at the page's own `dpr`.
 //!
-//! The document capture is a re-parse of the serialized page (see
-//! `session::screenshot`): it shows what `outerHTML` shows. Below 1x there
-//! is no raster and above 3x none is allocated; both are refused.
+//! Both viewport and full-document captures render directly from the live DOM
+//! and layout cache (`Page::capture_rgba`, zero `outerHTML` re-parse). Below 1x
+//! there is no raster and above 3x none is allocated; both are refused.
 //!
 //! What lies under no capture is white. The band covers the viewport and the
 //! document capture the document; a rect past the edge of either is filled
 //! out to its own size, and one off the viewport is asked of the document
 //! only when `captureBeyondViewport` says so. A rect on the viewport is
-//! always cut from the band — the live page, where the document capture is
-//! a re-parse — whatever the flag says.
+//! always cut from the viewport band — whatever the flag says.
 //!
 //! The parameters are read as Chrome reads them ([`params`]): five numbers
 //! in a `clip`, none left out, and a clip of no width or of no height is
@@ -35,7 +34,7 @@
 //!   was asked for.
 //! - `fromSurface: false` is a snapshot of the browser window, and there is
 //!   no window.
-//! - jpeg and webp are not encoded.
+//! - png and jpeg are encoded; webp is not encoded.
 //! - Under no page content it paints the page's canvas colour — the root's
 //!   background, else the body's — where the engine paints an element's
 //!   background over that element's box only; white is what it paints below
@@ -727,8 +726,8 @@ mod tests {
     #[test]
     fn a_rect_on_screen_is_cut_from_the_band() {
         let rect = clip(10.5, 450.0, 100.0, 50.0, 1.0);
-        // Against the viewport's corner — with the flag too: the band is
-        // the live page, where the document capture is a re-parse.
+        // Against the viewport's corner — with the flag too: an on-screen
+        // clip always cuts directly from the viewport band.
         let taken = plan(&geometry(), Some(rect), false);
         assert_eq!(taken, Ok((Take::Cut(cut(21, 100, 200, 100), false), 2.0)));
         let taken = plan(&geometry(), Some(rect), true);

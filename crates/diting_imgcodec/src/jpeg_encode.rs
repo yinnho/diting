@@ -869,12 +869,15 @@ const fn derive_codes_and_sizes(bits: &[u8; 16]) -> ([u8; 256], [u16; 256]) {
         if huffsize[k] == size {
             continue;
         }
+        if huffsize[k] == 0 {
+            break;
+        }
 
-        // FIXME there is something wrong with this code
-        let diff = huffsize[k].wrapping_sub(size);
-        code = if diff < 16 { code << diff as usize } else { 0 };
-
-        size = size.wrapping_add(diff);
+        // `huffsize` is monotonically non-decreasing across non-zero entries
+        // (`1..=16`), so `huffsize[k] > size` holds for every transition.
+        let diff = huffsize[k] - size;
+        code <<= diff as usize;
+        size = huffsize[k];
     }
 
     (huffsize, huffcode)

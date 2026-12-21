@@ -1018,6 +1018,5 @@ pub fn install_html_controls(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     }
     if let Some(mf) = make_native_fn(scope, cb_mark_user_edit, "markUserEdit", 2, None) {
         crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:markUserEdit", mf.into());
-        crate::webidl::core::v8_util::cdp_ns_set(scope, global, "markUserEdit", mf.into());
     }
 }

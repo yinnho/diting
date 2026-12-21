@@ -3,8 +3,8 @@
 //! computation, `Vary` snapshot & matching, conditional request detection,
 //! validator extraction, and `304 Not Modified` header merging.
 //!
-//! Shared by both `diting_net::HttpCache` (shared context/subresource cache)
-//! and `diting_js`'s Fetch §4.5 session cache so HTTP caching rules live once.
+//! Shared across `diting_net::HttpCache` (shared context/subresource cache and
+//! Fetch §4.5 session cache) so HTTP caching rules have a single owner.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -17,36 +17,6 @@ pub struct ParsedCachePolicy {
     pub expires_secs: Option<u64>,
     pub date_secs: Option<u64>,
     pub age_secs: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum VaryState {
-    Star,
-    Fields(Vec<(String, Option<String>)>),
-}
-
-impl VaryState {
-    /// Snapshot a response's `Vary` header against the outbound request headers.
-    pub fn from_headers(
-        resp_headers: &HashMap<String, String>,
-        req_headers: Option<&HashMap<String, String>>,
-    ) -> Self {
-        match parse_vary_header_names(resp_headers, None) {
-            None => Self::Star,
-            Some(names) => Self::Fields(snapshot_vary_headers(&names, req_headers)),
-        }
-    }
-
-    pub fn matches(
-        &self,
-        req_headers: Option<&HashMap<String, String>>,
-        empty_matches_missing: bool,
-    ) -> bool {
-        match self {
-            Self::Star => false,
-            Self::Fields(snapshot) => vary_matches(snapshot, req_headers, empty_matches_missing),
-        }
-    }
 }
 
 pub fn get_header_ci<'a>(headers: &'a HashMap<String, String>, target: &str) -> Option<&'a str> {

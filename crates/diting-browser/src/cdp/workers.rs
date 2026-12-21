@@ -1,5 +1,5 @@
-//! CDP DedicatedWorker targets (`type: "worker"`), auto-attached to page
-//! sessions that ran `Target.setAutoAttach`.
+//! CDP DedicatedWorker (`type: "worker"`) and SharedWorker (`type: "shared_worker"`)
+//! targets, auto-attached to page sessions that ran `Target.setAutoAttach`.
 
 use serde_json::{json, Value};
 

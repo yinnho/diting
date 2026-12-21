@@ -8,18 +8,9 @@
 //! failure (a watchdog, an eval budget) is a protocol error, `-32000` or
 //! `-32603`, never a result.
 //!
-//! `DOM.*` names a node by `objectId` or by `backendNodeId`. The engine has
-//! no node inspector, so the bridge keeps its own numbers: a registry on
-//! the page that `DOM.describeNode` numbers nodes from. The registry is
-//! new with every document and the hub holds the counter, so the numbers
-//! go on through a navigation: an old one names nothing in the next
-//! document.
-//! `nodeId` is the frontend's numbering, handed out by `DOM.getDocument`,
-//! which the bridge does not answer — so a `nodeId` is a node not found.
-//! What Chrome answers for a node it cannot find or lay out is answered
-//! here in the same words.
-//! - `DOM.describeNode` answers the node on its own: `depth` and `pierce`
-//!   are taken and not read, so there is no `children` under it.
+//! `DOM.*` names a node by `objectId`, `backendNodeId`, or `nodeId`
+//! backed by the engine's dense `DomTree` backend ID table. Backend IDs advance
+//! across navigations so stale IDs from a prior document resolve to not found.
 //!
 //! The parameters are read the way Chrome reads them (`params`), and a
 //! refusal carries the code Chrome gives it.
@@ -36,9 +27,9 @@
 //!   statements, then an expression — and `{"a": 1}` on its own is a
 //!   `SyntaxError`. (The HTTP and flow faces of an eval take the forgiving
 //!   text an object literal is.)
-//! - The engine runs one realm: a command naming a context the page
-//!   announced runs in the page's world, an isolated world's name
-//!   not withstanding.
+//! - Isolated worlds created via `Page.createIsolatedWorld` run in their own
+//!   V8 contexts (`evalIsolatedWorld`), while same-origin iframes run in child
+//!   `v8::Context` realms (`evalInFrame` / `callInFrame`).
 //! - `Runtime.evaluate` / `Runtime.callFunctionOn` answer objects without a
 //!   preview (`generatePreview` is taken and not used), and a script has
 //!   the bridge's own 30 s (`timeout` is not read). `throwOnSideEffect`

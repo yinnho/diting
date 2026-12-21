@@ -16,21 +16,6 @@ use std::time::Duration;
 #[cfg(feature = "screenshot")]
 pub(crate) type PrefetchedResources = HashMap<String, Arc<Vec<u8>>>;
 
-/// Parse a JSON-array string of URLs into the response's `media` list.
-/// Retained for direct JSON-payload unit testing; live `/fetch` uses native
-/// `Page::probe_media_urls` + `crate::render::finalize_media`.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn media_from_eval(v: serde_json::Value) -> Vec<String> {
-    let raw = match v.as_str() {
-        Some(s) => s,
-        None => return Vec::new(),
-    };
-    match serde_json::from_str::<Vec<String>>(raw) {
-        Ok(urls) => crate::render::finalize_media(urls),
-        Err(_) => Vec::new(),
-    }
-}
-
 /// Parse the `layout:true` geometry probe: the eval returns a JSON string
 /// `{"h":<scrollHeight>,"w":<scrollWidth>}`. Any hiccup (null, non-JSON,
 /// NaN-ish values) is `None` — the knob reports what layout measured, not

@@ -545,13 +545,13 @@ fn test_only() {}
         # Drop: cfg(test) mod block and all(test) fn.
         assert got == 6, f"expected 6 production lines, got {got}"
 
-    shot = ROOT / "src" / "screenshot.rs"
-    if shot.is_file():
-        total = len(shot.read_text().splitlines())
-        prod = count_production_lines(shot)
-        assert prod < GOD_FILE_CAP, (prod, GOD_FILE_CAP)
-        assert prod < total, (prod, total)
-        assert total - prod > 500, "screenshot.rs should still carry a large inline test suite"
+    img = ROOT / "crates" / "diting_layout" / "src" / "image.rs"
+    assert img.is_file(), f"missing self-test fixture: {img}"
+    total = len(img.read_text().splitlines())
+    prod = count_production_lines(img)
+    assert prod < GOD_FILE_CAP, (prod, GOD_FILE_CAP)
+    assert prod < total, (prod, total)
+    assert total - prod > 500, "image.rs should still carry a large inline test suite"
 
 
 if __name__ == "__main__":

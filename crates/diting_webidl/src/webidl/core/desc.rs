@@ -76,8 +76,6 @@ pub mod attr_flags {
     pub const DONT_DELETE: u8 = 1 << 2;
     /// Legacy WebIDL constant: `{ writable: false, enumerable: true, configurable: false }`.
     pub const CONST: u8 = READ_ONLY | DONT_DELETE;
-    /// Standard `@@toStringTag`: `{ writable: false, enumerable: false, configurable: true }`.
-    pub const TO_STRING_TAG: u8 = READ_ONLY | DONT_ENUM;
 }
 
 /// Interface-level boolean flags.
@@ -92,8 +90,6 @@ impl IfaceFlags {
     pub const ERROR_LIKE: Self = Self(1 << 1);
     /// Suppress default `@@toStringTag` installation (e.g. when declared explicitly in `proto_members`).
     pub const NO_DEFAULT_TO_STRING_TAG: Self = Self(1 << 2);
-    /// Global/legacy interface without constructor on `globalThis` (e.g. namespace or mixin target).
-    pub const NAMESPACE_OBJECT: Self = Self(1 << 3);
     /// Transitional Phase B flag: skip constructor creation in `install_segment`,
     /// and instead fill missing prototype/static members onto the already-defined
     /// JS interface via `patch_missing_segment`.

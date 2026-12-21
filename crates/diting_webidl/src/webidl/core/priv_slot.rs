@@ -727,8 +727,6 @@ pub(crate) fn finalize_cdp_ns(scope: &mut v8::PinScope<'_, '_>, global: Local<'_
     if let Some(gl) = priv_get(scope, global, b"diting#g:getEventListeners") {
         cdp_ns_set(scope, global, "getEventListeners", gl);
     }
-    cdp_ns_set_priv_accessor(scope, global, "clickTarget", b"diting#g:clickTarget");
-    cdp_ns_set_priv_accessor(scope, global, "focused", b"diting#g:focused");
     cdp_ns_set_priv_accessor(scope, global, "hitTarget", b"diting#g:hitTarget");
     cdp_ns_set_priv_accessor(scope, global, "dom", b"diting#g:cdpDom");
     cdp_ns_set_priv_accessor(scope, global, "fcIntercept", b"diting#g:fcIntercept");
@@ -767,7 +765,6 @@ pub(crate) fn finalize_cdp_ns(scope: &mut v8::PinScope<'_, '_>, global: Local<'_
     cdp_ns_set_priv_accessor(scope, global, "wdReg", b"diting#g:wdReg");
     cdp_ns_set_priv_accessor(scope, global, "paTable", b"diting#g:paTable");
     cdp_ns_set_write_once_priv_accessor(scope, global, "domInit", b"diting#g:cdpDomInit");
-    cdp_ns_set_write_once_priv_accessor(scope, global, "axInit", b"diting#g:cdpAxInit");
     for (name, len, cb) in [
         (
             "evalInFrame",

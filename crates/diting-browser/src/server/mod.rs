@@ -36,9 +36,6 @@ pub(crate) mod route_fallback;
 mod search;
 pub(crate) mod validation;
 
-// Façade re-exports — names exist for other modules / future callers even when
-// this file itself does not mention them again.
-#[allow(unused_imports)]
 pub use browser::{
     build_browser, build_browser_for_account, build_browser_for_context, build_browser_with_jar,
     persist_shared_cookies,
@@ -53,22 +50,23 @@ pub(crate) use browser::cookie_store_path;
 pub(crate) use browser::{run_on_local_runtime, shared_cookie_jar_for_tests};
 
 pub(crate) use challenge::maybe_bypass_challenge;
-#[allow(unused_imports)]
+#[cfg(test)]
+pub use fetch::{do_click, do_eval, do_fetch};
 pub use fetch::{
-    do_click, do_click_async, do_eval, do_eval_async, do_fetch, do_fetch_async,
-    do_fetch_with_prefetch, do_fetch_with_prefetch_async, FetchWaitUntil,
+    do_click_async, do_eval_async, do_fetch_async, do_fetch_with_prefetch_async, FetchWaitUntil,
 };
 #[cfg(test)]
-pub(crate) use fetch_facts::{media_from_eval, parse_layout_facts};
-#[cfg(feature = "screenshot")]
-#[allow(unused_imports)]
+pub(crate) use fetch_facts::parse_layout_facts;
+#[cfg(all(test, feature = "screenshot"))]
 pub(crate) use fetch_facts::{resource_facts, PrefetchedResources};
+#[cfg(all(test, feature = "screenshot"))]
+pub use outputs::do_screenshot;
+#[cfg(all(test, feature = "screenshot", feature = "authoring"))]
+pub use outputs::do_video;
 #[cfg(all(feature = "screenshot", feature = "authoring"))]
-#[allow(unused_imports)]
-pub use outputs::{do_pdf, do_pdf_async, do_video, do_video_async};
+pub use outputs::{do_pdf_async, do_video_async};
 #[cfg(feature = "screenshot")]
-#[allow(unused_imports)]
-pub use outputs::{do_screenshot, do_screenshot_async, ElementRect};
+pub use outputs::{do_screenshot_async, ElementRect};
 
 pub(crate) use search::search_engine_health;
 pub use search::{do_search, SearchError};

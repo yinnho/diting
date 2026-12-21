@@ -640,7 +640,23 @@ impl SessionSlot {
 
 /// For other sockets, each with the outbox that reaches it.
 pub(super) type Spill = Vec<(mpsc::Sender<String>, String)>;
-pub(super) use super::push::drain_spill;
+
+/// Non-blocking bounded delivery for cross-socket CDP event frames. Drops
+/// frames cleanly with a warning if a slow client's outbox reaches capacity.
+pub(super) fn drain_spill(spill: Spill) {
+    let mut dropped = 0usize;
+    for (outbox, frame) in spill {
+        if let Err(mpsc::error::TrySendError::Full(_)) = outbox.try_send(frame) {
+            dropped += 1;
+        }
+    }
+    if dropped > 0 {
+        tracing::warn!(
+            "cdp outbox full ({} frames); dropped {dropped} event frame(s) for slow client",
+            CDP_OUTBOX_CAPACITY
+        );
+    }
+}
 
 /// What one command leaves behind.
 #[derive(Default)]

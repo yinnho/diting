@@ -285,10 +285,10 @@ impl Page {
         (1280.0, 720.0)
     }
 
-    /// One viewport-band frame from the live realm's cached layout (band
-    /// paint; no outerHTML re-parse). Returns the frame plus the img URLs
-    /// the caller should fetch (async, page client) and store via
-    /// [`Self::store_band_image`] before calling again.
+    /// One viewport-band frame from the live realm's cached layout (live band
+    /// paint). Returns the frame plus any missing img URLs the caller should
+    /// fetch (async, page client) and store via [`Self::store_band_image`]
+    /// before calling again.
     #[cfg(feature = "screenshot")]
     pub fn viewport_band_frame(
         &self,
@@ -298,24 +298,6 @@ impl Page {
     ) -> Option<(diting_js::ops::BandFrame, Vec<String>)> {
         let js = self.js.as_ref()?;
         js.with_state(|st| diting_js::ops::band_frame(st, scroll_x, scroll_y, viewport))
-    }
-
-    /// DPR variant of [`Self::viewport_band_frame`] (#185): the returned
-    /// frame's bitmap is `viewport·scale` device pixels, rasterized at device
-    /// resolution (Retina/HiDPI screenshots). The frame's `dx`/`dy` and
-    /// `content_size` stay CSS px — scroll semantics, not bitmap geometry.
-    #[cfg(feature = "screenshot")]
-    pub fn viewport_band_frame_dpr(
-        &self,
-        scroll_x: f32,
-        scroll_y: f32,
-        viewport: (f32, f32),
-        scale: f32,
-    ) -> Option<(diting_js::ops::BandFrame, Vec<String>)> {
-        let js = self.js.as_ref()?;
-        js.with_state(|st| {
-            diting_js::ops::band_frame_scaled(st, scroll_x, scroll_y, viewport, scale)
-        })
     }
 
     /// Rasterize a live `<iframe>` subdocument rooted at `root_nid` with its

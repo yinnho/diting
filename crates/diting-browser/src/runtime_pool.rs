@@ -483,8 +483,9 @@ where
 
 /// Schedule a stateless oneshot V8 page future directly onto the unified
 /// isolate worker pool and return a synchronous `std::sync::mpsc::Receiver`
-/// for blocking callers (safe even if invoked from a `current_thread` Tokio
-/// test runtime).
+/// for blocking test callers (safe even if invoked from a `current_thread`
+/// Tokio test runtime).
+#[cfg(test)]
 pub(crate) fn spawn_oneshot_sync<F, T>(
     f: F,
 ) -> Result<std::sync::mpsc::Receiver<anyhow::Result<T>>, String>

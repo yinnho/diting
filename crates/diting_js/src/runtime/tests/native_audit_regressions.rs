@@ -3168,7 +3168,7 @@ async fn wave_f_isolation_cdp_iframe_csp_and_sanitizer_regressions() {
     rt.set_url("https://host.example/app");
 
     // 1. Untrusted page script (execute_script) MUST see `globalThis.__diting_cdp === undefined`
-    // and cannot tamper with domInit/axInit/hitTarget/evalIsolatedWorld or spoof NUL console events.
+    // and cannot tamper with domInit/hitTarget/evalIsolatedWorld or spoof NUL console events.
     rt.execute_script(
         "<page-script>",
         r#"

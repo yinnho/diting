@@ -222,12 +222,6 @@ impl ScriptCtxRegistry {
         self.doc_base_override = (!doc_base.is_empty()).then(|| doc_base.to_string());
     }
 
-    pub fn nonce_for_url(&self, url: &str) -> Option<String> {
-        self.by_referrer
-            .get(url)
-            .and_then(|meta| meta.nonce.clone())
-    }
-
     pub fn nonce_for_resolved(&self, resolved: &str) -> Option<String> {
         self.by_referrer
             .get(resolved)

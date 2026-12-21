@@ -4,7 +4,7 @@
 use super::iframe_doc::install_iframe_doc_and_xo;
 use super::iframe_nav::{make_frame_history, make_frame_location};
 use super::iframe_win_native::{
-    cb_aria_qsa, install_iframe_globals_native, make_iframe_doc_ctor_proxy, wrap_iframe_fn_native,
+    install_iframe_globals_native, make_iframe_doc_ctor_proxy, wrap_iframe_fn_native,
 };
 use crate::webidl::core::v8_helpers::{def_hidden_fn, rv_opt};
 use crate::webidl::core::v8_util::{
@@ -26,7 +26,7 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_iframe_win_ctor, cb_iframe_win_vp, cb_iframe_win_eval, cb_iframe_win_function,
     cb_iframe_win_forced_get, cb_iframe_win_on_get, cb_iframe_win_on_set, cb_iframe_win_method,
     cb_iframe_win_name_get, cb_iframe_win_name_set, cb_iframe_win_loc_get, cb_iframe_win_loc_set,
-    cb_post_msg_microtask, cb_iframe_blank_load, cb_iframe_blank_reset, cb_aria_qsa,
+    cb_post_msg_microtask, cb_iframe_blank_load, cb_iframe_blank_reset,
 );
 
 webidl_cb!(fn cb_iframe_win_name_get(scope, args, mut rv) -> Option<()> {
@@ -1161,19 +1161,6 @@ pub fn install_iframe_realm(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
 
         install_hidden_val(scope, global, "_IframeDocument", doc_ctor.into());
         install_hidden_val(scope, global, "_IframeWindow", win_ctor.into());
-    }
-
-    if let Some(aqs) = make_native_fn(
-        scope,
-        crate::webidl::core::v8_util::cb_ret_null,
-        "",
-        2,
-        None,
-    ) {
-        set_prop(scope, global, "__ariaQuerySelector", aqs.into());
-    }
-    if let Some(aqs_all) = make_native_fn(scope, cb_aria_qsa, "", 2, None) {
-        set_prop(scope, global, "__ariaQuerySelectorAll", aqs_all.into());
     }
 
     def_hidden_fn(scope, global, "__iframeBlankLoad", 1, cb_iframe_blank_load);
