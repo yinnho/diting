@@ -68,7 +68,9 @@ Existing "browser automation" was built for humans or one-shot scraping. Agents 
 
 *Set `DITING_CONTEXTS_PER_ISOLATE=1` to force strict 1:1 Isolate-per-session isolation, or `8` for higher multi-tab density; each pooled context retains an isolated `globalThis`, `document`, storage, and explicit `v8::MicrotaskQueue`.*
 
-![Diting vs Headless Chrome: speed and resource use (self-test). Time to agent-usable text p50: 532 ms vs 4,053 ms on a good network (7.6× faster) and 2,192 ms vs 11,854 ms on a slow network (5.4× faster); heavy JS page memory ~150 MB vs ~2 GB per page. Team self-test, not a third-party benchmark.](web/charts/fig3-selftest-efficiency-en.png)
+<p align="center">
+  <img src="web/charts/fig12-agent-browser-scorecard-en.png" width="840" alt="Self-Hosted Agent Browser Scorecard: 6 engines (Diting v0.18, Crawl4AI, Lightpanda, Chrome/Playwright, Firecrawl, Browser Use) across Cold RAM, Multi-Tab Density, Token Savings, Web Compat, Deploy Size, and Built-in Agent Stack. Diting leads 5/6 dimensions (11.8 MB cold RSS, +3.7 MB/tab, -92% tokens, 99.9% Lexbench, 114 MB single binary, 5-in-1 protocols).">
+</p>
 
 An agent's total cost is information-engine efficiency × model efficiency. This is the engine half.
 
@@ -86,7 +88,9 @@ Reproduce locally in under 5 seconds with zero npm dependencies (`node bench/age
 - **10 Online-Mind2Web-style tasks (`bench/agent-e2e/`)**: covers static tier-0 extraction (`1.9 ms`), hydrated SPA extraction, multi-filter catalog pagination, stateful login cookie persistence, multi-control flight booking (`<select>` + text + submit), async XHR `net-watch` ticket capture, nested `<iframe>` extraction, 80-row ledger aggregation, typed WebMCP procurement, and **0-token** `/flow/run` replay (`67.7 ms`). Add `--chrome /path/to/chrome` or `--suite live` to compare against a local Chromium binary or 10 live public sites.
 - **Native WebMCP A/B demo (`examples/webmcp-demo/`)**: completing a two-stage enterprise GPU search + purchase order drops from **14 round-trips / 3 screenshots / 274.3 KB / 3,551 tokens** (`309.4 ms` p50) to **3 round-trips / 0 screenshots / 1.8 KB / 470 tokens** (`208.8 ms` p50, **`-86.8%` tokens**), and includes a zero-dependency standard MCP JSON-RPC 2.0 stdio bridge (`mcp_server.mjs`).
 
-![Diting v0.15.0 AI Agent 4-Metric E2E and Native WebMCP efficiency: -92.0% LLM context tokens (1,517 vs. 18,907) and 1.95x faster p50 (88.9 ms vs. 186.8 ms) across 10 multi-step tasks; native WebMCP cuts tokens by -86.8% (470 vs. 3,551) and round-trips from 14 to 3; 23.38 MB cold RSS, <= 5 ms preemptive multi-Isolate Worker terminate, 65 rounds of engine security hardening, zero Chromium.](web/charts/fig5-v0150-agent-overview-en.png)
+<p align="center">
+  <img src="web/charts/fig10-token-cost-lollipop-en.png" width="760" alt="The same 10 agent tasks cost 1,560 or 18,918 tokens: per-task comparison of Diting native primitives vs. Chrome 159 / Lightpanda CDP screenshot+DOM loops (10/10 pass, 12.1x fewer tokens, 1.23s vs 2.05s, Lightpanda fails nested iframe).">
+</p>
 
 ## Ecosystem compatibility (Lexbench 0.4.2)
 
@@ -100,7 +104,9 @@ Measured on the full 1,928-task [Lexbench-Headless-Browser](https://github.com/l
 | [Lightpanda](https://github.com/lightpanda-io/browser) | 1.0.1 | 1,569 / 1,928 | 81.38% | Lexbench official table, k=3 (October 2026) |
 | [Obscura](https://github.com/h4ckf0r0day/obscura) | 0.2.4 | 1,161 / 1,928 | 60.22% | Lexbench official table, k=3 (October 2026) |
 
-![Lexbench 0.4.2 pass rate over 1,928 tasks: Chrome for Testing 155.0.8059.79 100.00%, Moli 1.1.28 100.00%, Diting 0.12.1 99.90% (self-test, k=1, not on the official table), Lightpanda 1.0.1 81.38%, Obscura 0.2.4 60.22%; the superseded October Moli 1.1.17 figure of 93.10% is shown for history only. Diting is k=1 vs official k=3; not an official ranking.](web/charts/fig1-lexbench-0.4.2-en.png)
+<p align="center">
+  <img src="web/charts/fig11-compat-vs-memory-pareto-en.png" width="840" alt="Web & Driver Compatibility (Lexbench 0.4.2: Chrome 100%, Moli 100%, Diting 99.9% with zero Chromium, Lightpanda 81.4%, Obscura 60.2%) vs. Resident Memory Footprint Pareto Frontier: Diting sits alone in the top-left sweet spot with 70x less cold RAM (11.8 MB vs 823 MB) at 99.9% Chromium parity.">
+</p>
 
 - **17 / 18 subsets at 100.00%**: all 14 external L1 driver/tool suites (`l1.playwright` 142/142, `l1.puppeteer` 143/143, `l1.selenium` 87/87, `l1.agent_browser_tool` 78/78, `l1.chrome_devtools_mcp` 90/90, `l1.chromedp`/`rod`/`chromiumoxide`/`ferrum`/`pydoll`/`cdp_use`/`stagehand`/`chrome_remote_interface` 92/92 each, `l1.agent_browser_scenarios`) plus all 3 L2 web-platform suites `l2.web_platform`, `l2.playwright`, and `l2.puppeteer` (`188 / 188`).
 - **`l1.raw_cdp`: 373 / 375 (99.47%)** with native V8 Inspector (`Debugger.*` 26/26, `Profiler.*` 11/11, `Tracing.*` 3/3) and native Service Worker runtime (`FetchEvent` interception + `Network.setBypassServiceWorker`).

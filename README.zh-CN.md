@@ -73,7 +73,9 @@ diting mcp                         # → 内置 MCP JSON-RPC 2.0 stdio 服务（
 
 *通过 `DITING_CONTEXTS_PER_ISOLATE=1` 可一键切回严格 1:1 Isolate 隔离，设为 `8` 可获更高多标签密度；池内每个 Context 均保持独立 `globalThis`、`document`、存储与显式 `v8::MicrotaskQueue`。*
 
-![Diting 信息引擎 vs Headless Chrome：速度与资源占用（自测）。产出 Agent 可用文本 p50：好网络 532 ms vs 4,053 ms（快 7.6×），弱网络 2,192 ms vs 11,854 ms（快 5.4×）；重度 JS 页面内存 ~150 MB vs 每页 ~2 GB。团队自测，非第三方基准。](web/charts/fig3-selftest-efficiency.png)
+<p align="center">
+  <img src="web/charts/fig12-agent-browser-scorecard-zh.png" width="840" alt="自托管 Agent 浏览器实战总榜：Diting v0.18、Crawl4AI、Lightpanda、Chrome/Playwright、Firecrawl、Browser Use 在冷启动内存、多标签并发密度、Token 省耗、网页兼容、部署体积与内置协议 6 项硬指标横向打分。">
+</p>
 
 Agent 的总成本 = 信息引擎效率 × 模型效率。这里是引擎那一半。
 
@@ -91,7 +93,9 @@ Agent 的总成本 = 信息引擎效率 × 模型效率。这里是引擎那一�
 - **10 项 Online-Mind2Web 形态任务集（`bench/agent-e2e/`）**：覆盖静态 Tier-0 秒回提取（`1.9 ms`）、SPA 水合提取、多条件商品筛选翻页、登录 Cookie 持久会话、多控件机票预订表单（`<select>` + 输入 + 提交）、异步 XHR `net-watch` 工单捕获、嵌套 `<iframe>` 提取、80 行账单聚合、WebMCP 强类型采购以及 **0 Token** `/flow/run` 确定性重放（`67.7 ms`）。支持 `--chrome /path/to/chrome` 同机对比真实 Chromium 或 `--suite live` 实测 10 个公网真实站点。
 - **原生 WebMCP 实战 Demo（`examples/webmcp-demo/`）**：完成同一套「企业 GPU 库存检索 + 采购单提交」双阶段任务，从传统方案的 **14 次往返 / 3 张截图 / 274.3 KB / 3,551 Token**（p50 `309.4 ms`）降至 **3 次往返 / 0 张截图 / 1.8 KB / 470 Token**（p50 `208.8 ms`，**Token 减少 86.8%**），并附带零依赖标准 MCP JSON-RPC 2.0 stdio 桥接器（`mcp_server.mjs`）。
 
-![Diting v0.15.0 AI Agent 四维端到端实测与原生 WebMCP 降本表现：10 项多步任务 Token 减少 92.0%（1,517 vs 18,907）、引擎延迟 p50 快 1.95×（88.9 ms vs 186.8 ms）；原生 WebMCP Token 减少 86.8%（470 vs 3,551）、交互从 14 轮 3 截图降至 3 轮 0 截图；/health 冷启动 RSS 23.38 MB、多 Isolate Worker ≤ 5 ms 抢占终止、65 轮安全加固、0 Chromium。](web/charts/fig5-v0150-agent-overview.png)
+<p align="center">
+  <img src="web/charts/fig10-token-cost-lollipop-zh.png" width="760" alt="同样的 10 个 Agent 任务，消耗 1,560 还是 18,918 Token：Diting 原生信息引擎对比 Chrome 159 / Lightpanda CDP 截图+DOM 循环逐题实测（10/10 全通、Token 精简 12.1 倍、Lightpanda 嵌套 iframe 失败）。">
+</p>
 
 ## 生态兼容性实测（Lexbench 0.4.2）
 
@@ -105,7 +109,9 @@ Agent 的总成本 = 信息引擎效率 × 模型效率。这里是引擎那一�
 | [Lightpanda](https://github.com/lightpanda-io/browser) | 1.0.1 | 1,569 / 1,928 | 81.38% | Lexbench 官方表，k=3（2026 年 10 月） |
 | [Obscura](https://github.com/h4ckf0r0day/obscura) | 0.2.4 | 1,161 / 1,928 | 60.22% | Lexbench 官方表，k=3（2026 年 10 月） |
 
-![Lexbench 0.4.2 在 1,928 项任务上的通过率：Chrome for Testing 155.0.8059.79 100.00%，Moli 1.1.28 100.00%，Diting 0.12.1 99.90%（自测，k=1，未列入官方表），Lightpanda 1.0.1 81.38%，Obscura 0.2.4 60.22%；Moli 1.1.17 在 10 月的 93.10% 为已被取代的旧版数据，仅作历史参考。Diting 为 k=1，官方为 k=3，本图不构成官方排名。](web/charts/fig1-lexbench-0.4.2.png)
+<p align="center">
+  <img src="web/charts/fig11-compat-vs-memory-pareto-zh.png" width="840" alt="网页与自动化生态兼容度（Lexbench 0.4.2）与内存占用帕累托前沿：Diting 独自落在左上黄金象限，零 Chromium 实现 99.9% 对齐，冷启动仅 11.8 MB RSS（较 Chrome 823 MB 省 70 倍）。">
+</p>
 
 - **17 / 18 个子集满分 100.00%**：全部 14 个外部 L1 驱动与工具套件（`l1.playwright` 142/142、`l1.puppeteer` 143/143、`l1.selenium` 87/87、`l1.agent_browser_tool` 78/78、`l1.chrome_devtools_mcp` 90/90、`chromedp`/`rod`/`chromiumoxide`/`ferrum`/`pydoll`/`cdp_use`/`stagehand`/`chrome_remote_interface` 全部 92/92、`l1.agent_browser_scenarios`）及全部 3 个 L2 Web 平台套件 `l2.web_platform`、`l2.playwright`、`l2.puppeteer`（`188 / 188`）。
 - **`l1.raw_cdp`：373 / 375（99.47%）**，接入原生 V8 Inspector（`Debugger.*` 26/26、`Profiler.*` 11/11、`Tracing.*` 3/3）及原生 Service Worker 运行时（`FetchEvent` 拦截与 `Network.setBypassServiceWorker`）。
