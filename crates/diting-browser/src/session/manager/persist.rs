@@ -190,7 +190,12 @@ impl SessionManager {
         if let Some(s) = self.sessions.get_mut(session_id) {
             s.last_snapshot_at = Some(std::time::Instant::now());
         }
-        self.snapshots.save(session_id, &serialized);
+        let snapshots = self.snapshots.clone();
+        let sid = session_id.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            snapshots.save(&sid, &serialized);
+        })
+        .await;
     }
 
     /// Same read, but into the account store — the write-back target for
@@ -249,20 +254,32 @@ impl SessionManager {
     /// Bring a snapshotted session back under the same id: false when there
     /// is no live snapshot (stale ones are dropped on sight).
     pub(super) fn revive_session(&mut self, session_id: &str) -> bool {
-        let Some((text, saved_at)) = self.snapshots.load(session_id) else {
-            return false;
+        let loaded = self.snapshots.load(session_id);
+        let (revived, stale) = self.revive_session_from_loaded(session_id, loaded);
+        if stale {
+            self.snapshots.delete(session_id);
+        }
+        revived
+    }
+
+    /// Parse a pre-loaded snapshot and spawn the revived session without
+    /// performing any synchronous SQLite I/O. Returns `(revived, should_delete_stale)`.
+    pub(super) fn revive_session_from_loaded(
+        &mut self,
+        session_id: &str,
+        loaded: Option<(String, i64)>,
+    ) -> (bool, bool) {
+        let Some((text, saved_at)) = loaded else {
+            return (false, false);
         };
         if text.len() > MAX_SNAPSHOT_BYTES || !snapshot_age_valid(saved_at) {
-            self.snapshots.delete(session_id);
-            return false;
+            return (false, true);
         }
         let Ok(snap) = serde_json::from_str::<Value>(&text) else {
-            self.snapshots.delete(session_id);
-            return false;
+            return (false, true);
         };
         if snap["version"].as_u64() != Some(1) {
-            self.snapshots.delete(session_id);
-            return false;
+            return (false, true);
         }
         let cookies: Vec<String> = snap["cookies"]
             .as_array()
@@ -307,7 +324,7 @@ impl SessionManager {
             .and_then(Value::as_str)
             .map(str::to_string);
 
-        self.spawn_session(
+        if !self.spawn_session(
             session_id,
             snap["url"].as_str(),
             snap["use_proxy"].as_bool().unwrap_or(false),
@@ -328,7 +345,9 @@ impl SessionManager {
             None,
             None,
             None,
-        );
+        ) {
+            return (false, false);
+        }
 
         // Non-default dialog policy rides along (enqueue-ahead, same as the
         // viewport pin inside spawn_session).
@@ -343,7 +362,7 @@ impl SessionManager {
             }
         }
         tracing::info!(session = session_id, "session revived from snapshot");
-        true
+        (true, false)
     }
 
     /// #88, shutdown half: an upgrade must not cost live sessions. Every

@@ -1141,7 +1141,7 @@ impl super::Page {
                         response_body: None,
                         resolver,
                     };
-                    if tx.send(req).is_ok() {
+                    if tx.try_send(req).is_ok() {
                         let timeout_ms = diting_js::ops::INTERCEPT_RESOLUTION_TIMEOUT_MS
                             .load(std::sync::atomic::Ordering::Relaxed);
                         match tokio::time::timeout(

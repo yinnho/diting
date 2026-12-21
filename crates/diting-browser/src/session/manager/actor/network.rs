@@ -110,12 +110,14 @@ impl SessionActor {
             &mut self.console_subs,
         );
         self.console_subs.retain(|sub| {
-            sub.send(SessionEvent::ParserTailSettled {
-                title: title.clone(),
-                has_inflight_iframes,
-                pending_parser_media: pending_parser_media.clone(),
-            })
-            .is_ok()
+            super::super::super::state::try_publish_event(
+                sub,
+                SessionEvent::ParserTailSettled {
+                    title: title.clone(),
+                    has_inflight_iframes,
+                    pending_parser_media: pending_parser_media.clone(),
+                },
+            )
         });
     }
 
@@ -332,10 +334,11 @@ impl SessionActor {
                 rows,
             }));
             self.console_subs
-                .retain(|sub| sub.send(nav_ev.clone()).is_ok());
+                .retain(|sub| super::super::super::state::try_publish_event(sub, nav_ev.clone()));
             for dl in downloads {
                 let ev = SessionEvent::Download(Box::new(dl));
-                self.console_subs.retain(|sub| sub.send(ev.clone()).is_ok());
+                self.console_subs
+                    .retain(|sub| super::super::super::state::try_publish_event(sub, ev.clone()));
             }
             return;
         }
@@ -407,7 +410,7 @@ impl SessionActor {
             rows,
         }));
         self.console_subs
-            .retain(|sub| sub.send(event.clone()).is_ok());
+            .retain(|sub| super::super::super::state::try_publish_event(sub, event.clone()));
     }
 
     /// A move the page made inside its document — `history.pushState`, a
@@ -426,7 +429,7 @@ impl SessionActor {
         };
         let event = SessionEvent::SameDocument { url, kind };
         self.console_subs
-            .retain(|sub| sub.send(event.clone()).is_ok());
+            .retain(|sub| super::super::super::state::try_publish_event(sub, event.clone()));
     }
 
     /// Flush console messages, any page-initiated navigation (form submit,
@@ -448,7 +451,7 @@ impl SessionActor {
     /// Push this session's page events to `sink` from now on.
     pub(super) fn on_subscribe(
         &mut self,
-        sink: mpsc::UnboundedSender<SessionEvent>,
+        sink: mpsc::Sender<SessionEvent>,
         reply: oneshot::Sender<Result<(), String>>,
     ) {
         const MAX_CONSOLE_SUBS: usize = 32;

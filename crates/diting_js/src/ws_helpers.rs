@@ -14,7 +14,7 @@ use futures_util::{Sink, Stream};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 
-use super::{WsInbound, WsOutbound, WS_WRITE_TIMEOUT};
+use super::{WsInbound, WsOutbound, WsOutboundBudget, WS_WRITE_TIMEOUT};
 
 pub(crate) fn b64_encode(data: &[u8]) -> String {
     use base64::Engine as _;
@@ -331,7 +331,7 @@ pub(crate) async fn run_stream_mode_loop<S>(
     inbound_count: Arc<AtomicUsize>,
     inbound_bytes: Arc<AtomicUsize>,
     inbound_notify: Arc<tokio::sync::Notify>,
-    outbound_bytes: Arc<AtomicUsize>,
+    outbound_budget: WsOutboundBudget,
     mut outbound_rx: mpsc::UnboundedReceiver<WsOutbound>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -503,11 +503,7 @@ pub(crate) async fn run_stream_mode_loop<S>(
             if !write_in_flight && pending_msg.is_none() && !write_failed {
                 match outbound_rx.poll_recv(cx) {
                     Poll::Ready(Some(WsOutbound::Text(t))) => {
-                        let n = t.len();
-                        let _ =
-                            outbound_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
-                                Some(c.saturating_sub(n))
-                            });
+                        outbound_budget.release(t.len());
                         if !close_sent {
                             pending_msg = Some(Message::Text(t.into()));
                             write_is_close = false;
@@ -515,11 +511,7 @@ pub(crate) async fn run_stream_mode_loop<S>(
                         }
                     }
                     Poll::Ready(Some(WsOutbound::Binary(b))) => {
-                        let n = b.len();
-                        let _ =
-                            outbound_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
-                                Some(c.saturating_sub(n))
-                            });
+                        outbound_budget.release(b.len());
                         if !close_sent {
                             pending_msg = Some(Message::Binary(b.into()));
                             write_is_close = false;

@@ -47,21 +47,21 @@ pub(super) async fn cancel_download(
 ) -> Result<Out, Failure> {
     let guid = string(params, "guid")?.to_string();
     let mut out = Out::default();
-    let removed = {
+    let remove_path = {
         let mut guard = hub.lock().await;
         let active = guard.active_downloads.remove(&guid);
         if let Some(mut active) = active {
             if let Some(tx) = active.cancel_tx.take() {
                 let _ = tx.send(());
             }
-            if active
+            let path_to_remove = if active
                 .file_created
                 .load(std::sync::atomic::Ordering::Acquire)
             {
-                if let Some(path) = &active.file_path {
-                    let _ = std::fs::remove_file(path);
-                }
-            }
+                active.file_path.clone()
+            } else {
+                None
+            };
             let progress_params = json!({
                 "guid": guid,
                 "totalBytes": active.total_bytes,
@@ -87,12 +87,17 @@ pub(super) async fn cancel_download(
                 "Page.downloadProgress",
                 || progress_params.clone(),
             );
-            true
+            path_to_remove
         } else {
-            false
+            None
         }
     };
-    let _ = removed;
+    if let Some(path) = remove_path {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = std::fs::remove_file(path);
+        })
+        .await;
+    }
     out.frames.push(ok(id, session, json!({})));
     Ok(out)
 }
@@ -241,7 +246,13 @@ pub(super) async fn set_download_behavior(
     }
     let path = optional_string(params, "downloadPath")?;
     let validated_path = match path {
-        Some(p) if !p.trim().is_empty() => Some(validate_download_dir(p).map_err(|e| invalid(&e))?),
+        Some(p) if !p.trim().is_empty() => {
+            let p_owned = p.to_string();
+            let res = tokio::task::spawn_blocking(move || validate_download_dir(&p_owned))
+                .await
+                .map_err(|e| Failure::from(format!("downloadPath validation task failed: {e}")))?;
+            Some(res.map_err(|e| invalid(&e))?)
+        }
         Some(p) if p.contains('\0') => {
             return Err(invalid("downloadPath contains NUL byte"));
         }
@@ -289,7 +300,13 @@ pub(super) async fn set_page_download_behavior(
     }
     let path = optional_string(params, "downloadPath")?;
     let validated_path = match path {
-        Some(p) if !p.trim().is_empty() => Some(validate_download_dir(p).map_err(|e| invalid(&e))?),
+        Some(p) if !p.trim().is_empty() => {
+            let p_owned = p.to_string();
+            let res = tokio::task::spawn_blocking(move || validate_download_dir(&p_owned))
+                .await
+                .map_err(|e| Failure::from(format!("downloadPath validation task failed: {e}")))?;
+            Some(res.map_err(|e| invalid(&e))?)
+        }
         Some(p) if p.contains('\0') => {
             return Err(invalid("downloadPath contains NUL byte"));
         }
@@ -491,7 +508,12 @@ pub(super) fn on_download(
             }
             let write_ok = match &dest_path {
                 Some(path) => {
-                    let ok = write_download_nofollow(path, &bytes).is_ok();
+                    let path_c = path.clone();
+                    let ok = tokio::task::spawn_blocking(move || {
+                        write_download_nofollow(&path_c, &bytes).is_ok()
+                    })
+                    .await
+                    .unwrap_or(false);
                     if ok {
                         file_created.store(true, std::sync::atomic::Ordering::Release);
                     }
@@ -512,34 +534,43 @@ pub(super) fn on_download(
                 }
             }
             let mut finish_out = Out::default();
-            {
+            let canceled_late = {
                 let mut guard = hub_arc.lock().await;
                 if guard.active_downloads.remove(&guid).is_none() {
-                    // Canceled concurrently right as the timer elapsed.
-                    if let Some(path) = &dest_path {
-                        let _ = std::fs::remove_file(path);
+                    true
+                } else {
+                    if events_enabled {
+                        deliver(
+                            &guard,
+                            &mut finish_out,
+                            0,
+                            (cfg_client, cfg_level),
+                            "Browser.downloadProgress",
+                            progress_params.clone(),
+                        );
                     }
-                    return;
-                }
-                if events_enabled {
-                    deliver(
+                    to_sessions(
                         &guard,
                         &mut finish_out,
                         0,
-                        (cfg_client, cfg_level),
-                        "Browser.downloadProgress",
-                        progress_params.clone(),
+                        &target_owned,
+                        |slot| slot.page_on,
+                        "Page.downloadProgress",
+                        || progress_params.clone(),
                     );
+                    false
                 }
-                to_sessions(
-                    &guard,
-                    &mut finish_out,
-                    0,
-                    &target_owned,
-                    |slot| slot.page_on,
-                    "Page.downloadProgress",
-                    || progress_params.clone(),
-                );
+            };
+            if canceled_late {
+                // Canceled concurrently right as the timer elapsed — remove
+                // outside `hub` lock on a blocking thread.
+                if let Some(path) = dest_path {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = std::fs::remove_file(path);
+                    })
+                    .await;
+                }
+                return;
             }
             super::hub::drain_spill(finish_out.spill);
         });

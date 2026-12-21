@@ -82,7 +82,7 @@ pub(super) struct FetchRequestInit {
     pub(super) http_client: Option<Arc<HttpClient>>,
     pub(super) callbacks: Option<std::sync::Arc<diting_net::CallbackRegistry>>,
     pub(super) document_url: String,
-    pub(super) intercept_tx: Option<tokio::sync::mpsc::UnboundedSender<InterceptedRequest>>,
+    pub(super) intercept_tx: Option<tokio::sync::mpsc::Sender<InterceptedRequest>>,
     pub(super) cache_disabled: bool,
     pub(super) preflight_cache: std::sync::Arc<std::sync::Mutex<super::cors::CorsPreflightCache>>,
     pub(super) http_cache: std::sync::Arc<std::sync::Mutex<super::http_cache::HttpCache>>,

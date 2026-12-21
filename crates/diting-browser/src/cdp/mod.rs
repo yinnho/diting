@@ -297,7 +297,7 @@ async fn run_socket(
     home: Option<String>,
     mut inbox: mpsc::Receiver<String>,
 ) {
-    let (results_tx, mut results_rx) = mpsc::unbounded_channel::<Out>();
+    let (results_tx, mut results_rx) = mpsc::channel::<Out>(1024);
     let mut dispatcher = envelope::SocketDispatcher::default();
     'outer: loop {
         tokio::select! {
@@ -1281,6 +1281,7 @@ async fn flush_push_barrier(hub: &SharedHub, session: &str) {
             .send(crate::session::SessionEvent::Barrier(std::sync::Arc::new(
                 std::sync::Mutex::new(Some(done_tx)),
             )))
+            .await
             .is_ok()
         {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), done_rx).await;

@@ -240,7 +240,7 @@ pub(crate) async fn fetch_worker_http_script(
                 response_body: None,
                 resolver: res_tx,
             };
-            if tx.send(ireq).is_ok() {
+            if tx.try_send(ireq).is_ok() {
                 if let Ok(Ok(resolution)) =
                     tokio::time::timeout(Duration::from_millis(timeout_ms), res_rx).await
                 {
@@ -681,6 +681,7 @@ pub(crate) fn build_sync_import_fetcher(
                         });
                         crate::flush_runtime_caches(rt_id);
                         diting_net::flush_runtime_pools(rt_id);
+                        rt.shutdown_background();
                         out
                     });
                 let _ = tx.send(res);

@@ -127,7 +127,7 @@ pub(crate) struct ParentEnvSnapshot {
     pub storage_partition: Option<String>,
     pub cache_disabled: bool,
     pub bypass_service_worker: bool,
-    pub intercept_tx: Option<tokio::sync::mpsc::UnboundedSender<InterceptedRequest>>,
+    pub intercept_tx: Option<tokio::sync::mpsc::Sender<InterceptedRequest>>,
     pub intercept_enabled: bool,
     pub navigator_lang: Option<String>,
     pub timezone: Option<String>,
@@ -1408,6 +1408,8 @@ fn run_dedicated_worker_thread(
             sup.parent_notify.notify_one();
         }),
     );
+    // Avoid blocking the worker thread's exit budget on stray blocking tasks.
+    rt.shutdown_background();
 }
 
 #[cfg(test)]

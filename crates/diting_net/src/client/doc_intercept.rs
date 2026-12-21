@@ -55,7 +55,7 @@ pub fn map_intercept_fail(reason: &str) -> NetError {
 }
 
 async fn send_pause(
-    tx: &tokio::sync::mpsc::UnboundedSender<InterceptedRequest>,
+    tx: &tokio::sync::mpsc::Sender<InterceptedRequest>,
     request: InterceptedRequest,
 ) -> Option<InterceptResolution> {
     let (resolver, rx) = tokio::sync::oneshot::channel();
@@ -63,7 +63,7 @@ async fn send_pause(
         resolver,
         ..request
     };
-    tx.send(req).ok()?;
+    tx.try_send(req).ok()?;
     let timeout_ms = INTERCEPT_RESOLUTION_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed);
     match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), rx).await {
         Ok(Ok(resolution)) => Some(resolution),

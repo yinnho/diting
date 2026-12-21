@@ -134,7 +134,7 @@ fn console_emit(
                 let _ = call_method(tc, ops, "op_console_msg", &[lv.into(), mv.into()]);
             }
         }
-        if tc.has_caught() {
+        if tc.has_caught() && !tc.has_terminated() {
             tc.reset();
         }
     }
@@ -184,7 +184,7 @@ fn console_emit(
         set_prop_str(tc, entry, "msg", &msg_s);
         let idx = errs.length();
         let _ = errs.set_index(tc, idx, entry.into());
-        if tc.has_caught() {
+        if tc.has_caught() && !tc.has_terminated() {
             tc.reset();
         }
     }

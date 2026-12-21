@@ -5142,7 +5142,7 @@ async fn intercept_fulfill_strips_marker_and_records_network_event() {
         .await
         .unwrap();
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     p.set_fetch_intercept(Some(tx));
     let target = format!("http://127.0.0.1:{port}/x");
     let marker_target = target.clone();

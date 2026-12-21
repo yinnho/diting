@@ -199,7 +199,7 @@ pub struct JsState {
     // this document's boundaries) — an absolute entry index into the page's
     // real history, consumed by `Page::process_pending_navigation`.
     pub pending_history_jump: Option<i32>,
-    pub intercept_tx: Option<tokio::sync::mpsc::UnboundedSender<InterceptedRequest>>,
+    pub intercept_tx: Option<tokio::sync::mpsc::Sender<InterceptedRequest>>,
     pub intercept_enabled: bool,
     // Queue of (level, message) console calls made by page JS via the
     // `op_console_msg` op. Drained by the CDP layer after each dispatch and
@@ -231,7 +231,7 @@ pub struct JsState {
     /// with `Page.enable`, `op_dialog` sends a [`DialogPause`] and waits for
     /// `Page.handleJavaScriptDialog` (bounded by a timeout so unhandled dialogs
     /// never deadlock); when `None`, `op_dialog` answers instantly from policy.
-    pub dialog_intercept: Option<tokio::sync::mpsc::UnboundedSender<DialogPause>>,
+    pub dialog_intercept: Option<tokio::sync::mpsc::Sender<DialogPause>>,
     /// Optional localStorage partition prefix (e.g. CDP `(client, browserContextId)`).
     /// When `Some`, localStorage is isolated per partition in memory instead of
     /// sharing the process-global origin map.

@@ -102,6 +102,41 @@ impl WorkletRegistry {
     }
 }
 
+/// Evict and clear `v8::Context` slots for the `AudioWorklet` realm owned by
+/// `audio_ctx` when `AudioContext.prototype.close()` runs.
+pub(crate) fn dispose_audio_worklet_for_ctx(
+    scope: &mut v8::PinScope<'_, '_>,
+    audio_ctx: Local<'_, v8::Object>,
+) {
+    let Some(vbag) = crate::webidl::window::tail_dom_canvas::bag_sub(scope, audio_ctx.into(), "v")
+    else {
+        return;
+    };
+    let Some(aw_obj) = get_prop(scope, vbag, "audioWorklet").and_then(as_obj) else {
+        return;
+    };
+    let pk = priv_key(scope, PRIV_AW_ID);
+    let Some(aw_id) = aw_obj
+        .get_private(scope, pk)
+        .and_then(|v| v.number_value(scope))
+        .map(|n| n as u64)
+        .filter(|&n| n > 0)
+    else {
+        return;
+    };
+    let _ = aw_obj.delete_private(scope, pk);
+    let Some(reg) = worklet_reg(scope) else {
+        return;
+    };
+    let removed = reg.borrow_mut().audio_worklets.remove(&aw_id);
+    if let Some(realm) = removed {
+        let local_ctx = Local::new(scope, &realm.context);
+        if local_ctx != scope.get_current_context() {
+            local_ctx.clear_all_slots();
+        }
+    }
+}
+
 pub(crate) type WorkletSlot = Rc<RefCell<WorkletRegistry>>;
 
 fn ensure_worklet_reg(scope: &mut v8::PinScope<'_, '_>) -> WorkletSlot {

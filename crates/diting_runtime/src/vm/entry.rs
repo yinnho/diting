@@ -358,7 +358,7 @@ pub(super) fn set_ready_state_in(scope: &mut v8::PinScope<'_, '_>, state: &str) 
     ) {
         let _ = global.set(tc, k.into(), v.into());
     }
-    if tc.has_caught() {
+    if tc.has_caught() && !tc.has_terminated() {
         tc.reset();
     }
 }
@@ -394,7 +394,7 @@ pub(super) fn dispatch_lifecycle_event_in(
         let _ = init.set(tc, ck.into(), cv.into());
     }
     let Some(ev) = ev_ctor.new_instance(tc, &[ty_v.into(), init.into()]) else {
-        if tc.has_caught() {
+        if tc.has_caught() && !tc.has_terminated() {
             tc.reset();
         }
         return;
@@ -424,7 +424,7 @@ pub(super) fn dispatch_lifecycle_event_in(
             let _ = df.call(tc, t_obj.into(), &[ev.into()]);
         }
     }
-    if tc.has_caught() {
+    if tc.has_caught() && !tc.has_terminated() {
         tc.reset();
     }
 }
@@ -440,7 +440,7 @@ pub(super) fn call_global_void_in(scope: &mut v8::PinScope<'_, '_>, fn_name: &st
             let _ = f.call(tc, global.into(), &[]);
         }
     }
-    if tc.has_caught() {
+    if tc.has_caught() && !tc.has_terminated() {
         tc.reset();
     }
 }
@@ -452,7 +452,7 @@ pub(super) fn set_global_i32_in(scope: &mut v8::PinScope<'_, '_>, prop: &str, va
         let v = v8::Integer::new(tc, value);
         let _ = global.set(tc, k.into(), v.into());
     }
-    if tc.has_caught() {
+    if tc.has_caught() && !tc.has_terminated() {
         tc.reset();
     }
 }

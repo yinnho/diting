@@ -247,7 +247,7 @@ impl Page {
     /// into each rebuilt realm.
     pub fn set_fetch_intercept(
         &mut self,
-        tx: Option<tokio::sync::mpsc::UnboundedSender<diting_js::ops::InterceptedRequest>>,
+        tx: Option<tokio::sync::mpsc::Sender<diting_js::ops::InterceptedRequest>>,
     ) {
         self.intercept_tx = tx.clone();
         // The same channel arms the transport-level hook: script-loaded
@@ -1102,7 +1102,7 @@ impl Page {
                     response_body: None,
                     resolver,
                 };
-                if tx.send(request).is_ok() {
+                if tx.try_send(request).is_ok() {
                     let timeout_ms = diting_js::ops::INTERCEPT_RESOLUTION_TIMEOUT_MS
                         .load(std::sync::atomic::Ordering::Relaxed);
                     match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), rx)

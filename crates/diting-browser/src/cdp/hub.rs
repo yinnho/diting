@@ -537,7 +537,7 @@ pub(super) struct PageSlot {
     /// Sender side of this page's `push::follow` task, used to flush queued
     /// `SessionEvent`s (`Network.*`, etc.) before a `Runtime.evaluate` /
     /// `Runtime.callFunctionOn` reply reaches the wire.
-    pub(super) push_tx: Option<mpsc::UnboundedSender<crate::session::SessionEvent>>,
+    pub(super) push_tx: Option<mpsc::Sender<crate::session::SessionEvent>>,
     /// Main-frame document MIME type (default `"text/html"`), updated from
     /// the document response `Content-Type` header for `Page.getFrameTree` /
     /// `Page.frameNavigated`.

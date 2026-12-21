@@ -135,6 +135,13 @@ impl<T> NativeArena<T> {
             (i, self.generations[i])
         } else {
             let i = self.slots.len();
+            if i > SLOT_MASK as usize {
+                if let Some(msg) = v8::String::new(scope, "NativeArena capacity exceeded") {
+                    let err = v8::Exception::range_error(scope, msg);
+                    scope.throw_exception(err);
+                }
+                return ArenaHandle(0);
+            }
             self.slots.push(None);
             self.generations.push(1);
             (i, 1)
@@ -165,12 +172,18 @@ impl<T> NativeArena<T> {
 
     #[inline]
     pub(crate) fn get(&self, h: ArenaHandle) -> Option<&T> {
+        if h.0 <= 0 {
+            return None;
+        }
         let entry = self.slots.get(h.slot())?.as_ref()?;
         (entry.gen == h.gen()).then_some(&entry.val)
     }
 
     #[inline]
     pub(crate) fn get_mut(&mut self, h: ArenaHandle) -> Option<&mut T> {
+        if h.0 <= 0 {
+            return None;
+        }
         let entry = self.slots.get_mut(h.slot())?.as_mut()?;
         (entry.gen == h.gen()).then_some(&mut entry.val)
     }
@@ -201,6 +214,9 @@ pub(crate) fn set_arena_handle(
     priv_key: Local<'_, v8::Private>,
     handle: ArenaHandle,
 ) {
+    if handle.raw() <= 0 {
+        return;
+    }
     let smi = v8::Integer::new(scope, handle.raw());
     let _ = obj.set_private(scope, priv_key, smi.into());
 }

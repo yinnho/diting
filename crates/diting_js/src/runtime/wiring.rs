@@ -386,7 +386,7 @@ impl JsRuntime {
 
     pub fn set_dialog_intercept(
         &self,
-        tx: Option<tokio::sync::mpsc::UnboundedSender<crate::ops::DialogPause>>,
+        tx: Option<tokio::sync::mpsc::Sender<crate::ops::DialogPause>>,
     ) {
         self.state.borrow_mut().dialog_intercept = tx;
     }
@@ -413,10 +413,7 @@ impl JsRuntime {
             .eval_in_worker(wid, expr, is_call, args_json, await_promise)
     }
 
-    pub fn set_intercept_tx(
-        &self,
-        tx: tokio::sync::mpsc::UnboundedSender<crate::ops::InterceptedRequest>,
-    ) {
+    pub fn set_intercept_tx(&self, tx: tokio::sync::mpsc::Sender<crate::ops::InterceptedRequest>) {
         self.worker_supervisor
             .update_env(|e| e.intercept_tx = Some(tx.clone()));
         let mut state = self.state.borrow_mut();

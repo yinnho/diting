@@ -499,6 +499,9 @@ webidl_cb!(fn cb_iter_op(scope, args, mut rv) {
                 match val.to_string(tc) {
                     Some(vs) => Ok(vs),
                     None => {
+                        if tc.has_terminated() {
+                            return;
+                        }
                         let ex = tc.exception();
                         tc.reset();
                         Err(ex)

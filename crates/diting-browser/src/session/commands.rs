@@ -173,13 +173,13 @@ pub enum PageOp {
     /// `InterceptedRequest`s the bridge answers per request; `None`
     /// disarms and lets in-flight pauses fall through to the real request.
     FetchIntercept {
-        tx: Option<tokio::sync::mpsc::UnboundedSender<diting::diting_net::InterceptedRequest>>,
+        tx: Option<tokio::sync::mpsc::Sender<diting::diting_net::InterceptedRequest>>,
     },
     /// Interactive CDP dialog interception: `Some` pauses `alert`/`confirm`/
     /// `prompt` and forwards a `DialogPause` to the CDP bridge; `None` restores
     /// instant policy answers.
     DialogIntercept {
-        tx: Option<tokio::sync::mpsc::UnboundedSender<diting::diting_js::ops::DialogPause>>,
+        tx: Option<tokio::sync::mpsc::Sender<diting::diting_js::ops::DialogPause>>,
     },
     /// `Network.setCacheDisabled`: bypass the in-memory HTTP GET cache.
     CacheDisabled {
@@ -675,7 +675,7 @@ pub enum SessionCommand {
     /// not a command is in flight. The subscription ends when the
     /// receiver is dropped.
     Subscribe {
-        sink: mpsc::UnboundedSender<SessionEvent>,
+        sink: mpsc::Sender<SessionEvent>,
         reply: oneshot::Sender<Result<(), String>>,
     },
     /// A `Page.*`/`Network.*` page-level op — see [`PageOp`].

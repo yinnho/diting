@@ -66,7 +66,12 @@ pub struct WebidlRealmState {
     pub(crate) worker_modules: RefCell<Option<Rc<RefCell<WorkerModuleRegistry>>>>,
     pub(crate) worklets: RefCell<Option<Rc<RefCell<WorkletRegistry>>>>,
     pub(crate) iframe_contexts: RefCell<Option<Rc<RefCell<IframeContextRegistry>>>>,
-    pub(crate) sw_contexts: RefCell<Vec<v8::Global<v8::Context>>>,
+    pub(crate) sw_contexts: RefCell<std::collections::HashMap<String, v8::Global<v8::Context>>>,
+    /// Weak handles tracking live `CompressionStream`/`DecompressionStream`
+    /// wrappers so GC'd abandoned streams enqueue their `CodecRegistry` IDs
+    /// into `dead_codec_ids` for reclamation on the next codec allocation.
+    pub(crate) codec_weaks: Rc<RefCell<std::collections::HashMap<i32, v8::Weak<v8::Object>>>>,
+    pub(crate) dead_codec_ids: Rc<RefCell<Vec<i32>>>,
 }
 
 impl Default for WebidlRealmState {
@@ -106,7 +111,9 @@ impl WebidlRealmState {
             worker_modules: RefCell::new(None),
             worklets: RefCell::new(None),
             iframe_contexts: RefCell::new(None),
-            sw_contexts: RefCell::new(Vec::new()),
+            sw_contexts: RefCell::new(std::collections::HashMap::new()),
+            codec_weaks: Rc::new(RefCell::new(std::collections::HashMap::new())),
+            dead_codec_ids: Rc::new(RefCell::new(Vec::new())),
         }
     }
 
@@ -147,6 +154,8 @@ impl WebidlRealmState {
         self.form_data_iters.borrow_mut().clear();
         self.css_decls.borrow_mut().clear();
         self.url_patterns.borrow_mut().clear();
+        self.codec_weaks.borrow_mut().clear();
+        self.dead_codec_ids.borrow_mut().clear();
         self.cs_cache.borrow_mut().clear();
         self.native_mt_pending.set(false);
         self.native_timer_deadline_ms.set(f64::INFINITY);
@@ -223,8 +232,12 @@ impl RealmAttachment for WebidlRealmState {
         if let Some(reg) = self.iframe_contexts.borrow_mut().take() {
             reg.borrow_mut().clear_with_scope(scope);
         }
-        let sw_ctxs: Vec<v8::Global<v8::Context>> =
-            self.sw_contexts.borrow_mut().drain(..).collect();
+        let sw_ctxs: Vec<v8::Global<v8::Context>> = self
+            .sw_contexts
+            .borrow_mut()
+            .drain()
+            .map(|(_, c)| c)
+            .collect();
         for ctx_g in sw_ctxs {
             let local_ctx = v8::Local::new(scope, &ctx_g);
             local_ctx.clear_all_slots();

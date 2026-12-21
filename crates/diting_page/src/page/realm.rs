@@ -448,7 +448,7 @@ impl Page {
     /// Arm or disarm interactive CDP dialog interception; survives navigations.
     pub fn set_dialog_intercept(
         &mut self,
-        tx: Option<tokio::sync::mpsc::UnboundedSender<diting_js::ops::DialogPause>>,
+        tx: Option<tokio::sync::mpsc::Sender<diting_js::ops::DialogPause>>,
     ) {
         self.dialog_tx = tx.clone();
         if let Some(js) = &self.js {

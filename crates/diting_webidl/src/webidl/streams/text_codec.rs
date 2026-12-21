@@ -695,12 +695,70 @@ webidl_cb!(fn cb_tds_ctor(scope, args, mut rv) -> Option<()> {
     rv.set(this.into());
 });
 
+fn drop_tracked_codec(scope: &mut v8::PinScope<'_, '_>, codec_id: i32) {
+    if codec_id <= 0 {
+        return;
+    }
+    if let Some(st) = crate::realm_state::realm_from_scope(scope) {
+        st.codec_weaks.borrow_mut().remove(&codec_id);
+    }
+}
+
+fn drain_dead_codecs(scope: &mut v8::PinScope<'_, '_>, ops: Local<'_, v8::Object>) {
+    let dead: Vec<i32> = crate::realm_state::realm_from_scope(scope)
+        .map(|st| {
+            let ids: Vec<i32> = st.dead_codec_ids.borrow_mut().drain(..).collect();
+            if !ids.is_empty() {
+                let mut weaks = st.codec_weaks.borrow_mut();
+                for &id in &ids {
+                    weaks.remove(&id);
+                }
+            }
+            ids
+        })
+        .unwrap_or_default();
+    for id in dead {
+        let id_v = v8::Integer::new(scope, id);
+        let _ = call_method(scope, ops, "op_codec_drop", &[id_v.into()]);
+    }
+}
+
+fn track_codec_weak(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>, codec_id: i32) {
+    if codec_id <= 0 {
+        return;
+    }
+    let Some(st) = crate::realm_state::ensure_realm_from_scope(scope) else {
+        return;
+    };
+    let dead_queue = std::rc::Rc::clone(&st.dead_codec_ids);
+    let weak = v8::Weak::with_finalizer(
+        scope,
+        obj,
+        Box::new(move |_isolate: &mut v8::Isolate| {
+            diting_runtime::op_reg::guard_v8_boundary((), || {
+                if let Ok(mut q) = dead_queue.try_borrow_mut() {
+                    q.push(codec_id);
+                }
+            });
+        }),
+    );
+    st.codec_weaks.borrow_mut().insert(codec_id, weak);
+}
+
 webidl_cb!(fn cb_ds_transformer(scope, global, args) -> Option<()> {
     let ctx = as_arr(args.data())?;
-    let is_flush = idx_bool(scope, ctx, 0);
+    let mode = idx_u32(scope, ctx, 0);
     let codec_id = ctx.get_index(scope, 1)?;
+    let codec_id_i32 = codec_id.int32_value(scope).unwrap_or(0);
     let is_compress = idx_bool(scope, ctx, 2);
     let ops = prop_obj(scope, global, "_OPS")?;
+
+    if mode == Some(2) {
+        drop_tracked_codec(scope, codec_id_i32);
+        let _ = call_method(scope, ops, "op_codec_drop", &[codec_id]);
+        return Some(());
+    }
+    let is_flush = mode == Some(1);
 
     let (ctrl, b64_in) = if !is_flush {
         let chunk = args.get(0);
@@ -737,6 +795,9 @@ webidl_cb!(fn cb_ds_transformer(scope, global, args) -> Option<()> {
         &[codec_id, b64_in, fin_v.into()],
     )?;
     let res_s = res_v.to_rust_string_lossy(scope);
+    if is_flush || !res_s.starts_with("ok:") {
+        drop_tracked_codec(scope, codec_id_i32);
+    }
     if let Some(payload) = res_s.strip_prefix("ok:") {
         if !payload.is_empty() {
             let pv = v8_str(scope, payload);
@@ -790,6 +851,7 @@ webidl_cb!(fn cb_ds_ctor(scope, args, mut rv) -> Option<()> {
     }
     let global = scope.get_current_context().global(scope);
     let ops = prop_obj(scope, global, "_OPS")?;
+    drain_dead_codecs(scope, ops);
     let is_c_v = v8::Boolean::new(scope, is_compress);
     let codec_id = call_method(
         scope,
@@ -803,29 +865,41 @@ webidl_cb!(fn cb_ds_ctor(scope, args, mut rv) -> Option<()> {
         throw_type_error(scope, "Failed to allocate compression codec.");
         return None;
     }
-    let ts_ctor = prop_fn(scope, global, "TransformStream")?;
     let id_v = v8::Integer::new_from_unsigned(scope, codec_id);
+    let Some(ts_ctor) = prop_fn(scope, global, "TransformStream") else {
+        let _ = call_method(scope, ops, "op_codec_drop", &[id_v.into()]);
+        return None;
+    };
 
     let t_ctx = v8::Array::new(scope, 3);
-    let fv = v8::Boolean::new(scope, false);
-    t_ctx.set_index(scope, 0, fv.into());
+    t_ctx.set_index(scope, 0, v8::Integer::new(scope, 0).into());
     t_ctx.set_index(scope, 1, id_v.into());
     t_ctx.set_index(scope, 2, is_c_v.into());
 
     let f_ctx = v8::Array::new(scope, 3);
-    let tv = v8::Boolean::new(scope, true);
-    f_ctx.set_index(scope, 0, tv.into());
+    f_ctx.set_index(scope, 0, v8::Integer::new(scope, 1).into());
     f_ctx.set_index(scope, 1, id_v.into());
     f_ctx.set_index(scope, 2, is_c_v.into());
+
+    let c_ctx = v8::Array::new(scope, 3);
+    c_ctx.set_index(scope, 0, v8::Integer::new(scope, 2).into());
+    c_ctx.set_index(scope, 1, id_v.into());
+    c_ctx.set_index(scope, 2, is_c_v.into());
 
     let transformer = v8::Object::new(scope);
     let tf = mk_fn(scope, cb_ds_transformer, "transform", 2, t_ctx.into());
     let ff = mk_fn(scope, cb_ds_transformer, "flush", 1, f_ctx.into());
+    let cf = mk_fn(scope, cb_ds_transformer, "cancel", 1, c_ctx.into());
     set_prop(scope, transformer, "transform", tf.into());
     set_prop(scope, transformer, "flush", ff.into());
+    set_prop(scope, transformer, "cancel", cf.into());
 
-    let ts = ts_ctor.new_instance(scope, &[transformer.into()])?;
+    let Some(ts) = ts_ctor.new_instance(scope, &[transformer.into()]) else {
+        let _ = call_method(scope, ops, "op_codec_drop", &[id_v.into()]);
+        return None;
+    };
     let this = args.this();
+    track_codec_weak(scope, this, codec_id as i32);
     if let Some(ds) =
         Some(crate::webidl::core::runtime_shims::ensure_lift_slot(scope, this))
     {

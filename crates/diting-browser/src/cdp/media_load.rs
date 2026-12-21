@@ -223,7 +223,7 @@ async fn fetch_media_resource(
     sw_engine: Option<&str>,
     doc_url: &str,
     loader: &str,
-    fetch_tx: Option<tokio::sync::mpsc::UnboundedSender<InterceptedRequest>>,
+    fetch_tx: Option<tokio::sync::mpsc::Sender<InterceptedRequest>>,
     page_extra_headers: &HashMap<String, String>,
     url: String,
     net_type: &str,
@@ -301,7 +301,7 @@ async fn fetch_media_resource(
             response_body: None,
             resolver: res_tx,
         };
-        if tx.send(req).is_ok() {
+        if tx.try_send(req).is_ok() {
             if let Ok(resolution) = res_rx.await {
                 match resolution {
                     InterceptResolution::Fulfill {
@@ -467,7 +467,7 @@ async fn fetch_media_resource(
             response_body: Some(final_body.clone()),
             resolver: res_tx,
         };
-        if tx.send(req).is_ok() {
+        if tx.try_send(req).is_ok() {
             if let Ok(resolution) = res_rx.await {
                 match resolution {
                     InterceptResolution::Fulfill {
@@ -762,7 +762,7 @@ async fn run_parser_media_item(
     target_id: String,
     doc_url: String,
     loader: String,
-    fetch_tx: Option<tokio::sync::mpsc::UnboundedSender<InterceptedRequest>>,
+    fetch_tx: Option<tokio::sync::mpsc::Sender<InterceptedRequest>>,
     page_extra_headers: HashMap<String, String>,
     url: String,
     net_type: String,

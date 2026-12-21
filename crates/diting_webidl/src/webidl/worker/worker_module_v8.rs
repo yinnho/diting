@@ -92,6 +92,47 @@ impl WorkerModuleRegistry {
     }
 }
 
+/// Evict and release any `WorkerModuleRealm` owned by `owner` (called from
+/// `Worker.prototype.terminate()`, `self.close()`, and `SharedWorker` close).
+pub(crate) fn dispose_for_owner(scope: &mut v8::PinScope<'_, '_>, owner: Local<'_, v8::Object>) {
+    let Some(reg) = registry_from_scope(scope) else {
+        return;
+    };
+    let matching_ids: Vec<u64> = {
+        let borrow = reg.borrow();
+        borrow
+            .realms
+            .iter()
+            .filter_map(|(&id, realm)| {
+                let ro = Local::new(scope, &realm.owner);
+                ro.strict_equals(owner.into()).then_some(id)
+            })
+            .collect()
+    };
+    if matching_ids.is_empty() {
+        return;
+    }
+    let cur_ctx = scope.get_current_context();
+    let mut removed_ctxs = Vec::with_capacity(matching_ids.len());
+    {
+        let mut borrow = reg.borrow_mut();
+        for id in &matching_ids {
+            if let Some(realm) = borrow.realms.remove(id) {
+                removed_ctxs.push(realm.context);
+            }
+        }
+        borrow
+            .by_global
+            .retain(|_, rid| !matching_ids.contains(rid));
+    }
+    for ctx_g in removed_ctxs {
+        let local_ctx = Local::new(scope, &ctx_g);
+        if local_ctx != cur_ctx {
+            local_ctx.clear_all_slots();
+        }
+    }
+}
+
 pub(crate) type WorkerModuleSlot = Rc<RefCell<WorkerModuleRegistry>>;
 
 fn ensure_registry(scope: &mut v8::PinScope<'_, '_>) -> WorkerModuleSlot {

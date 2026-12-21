@@ -516,27 +516,40 @@ fn run_scheduler_loop(sched: &'static WatchdogScheduler) {
             std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let pair_c = pair.clone();
         let wake_c = resurface_wake.clone();
-        match std::thread::Builder::new()
-            .name("diting-wd-fire".to_string())
-            .stack_size(512 * 1024)
-            .spawn(move || run_fired_watchdog(pair_c, wake_c, entry))
-        {
-            Ok(join) => {
+        let spawned =
+            match ThreadBudgetGuard::try_acquire(&ACTIVE_FIRE_THREADS, MAX_ACTIVE_FIRE_THREADS) {
+                Some(budget) => std::thread::Builder::new()
+                    .name("diting-wd-fire".to_string())
+                    .stack_size(512 * 1024)
+                    .spawn(move || run_fired_watchdog(sched, id, budget, pair_c, wake_c, entry))
+                    .ok(),
+                None => {
+                    // Fire budget saturated: issue best-effort immediate termination
+                    // inline without spawning an unbounded number of OS threads.
+                    entry.fired.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = try_terminate_if_owner_active(&entry, true);
+                    None
+                }
+            };
+        match spawned {
+            Some(join) => {
                 let mut state = sched
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.firing.insert(
-                    id,
-                    FiringHandle::Running {
-                        pair,
-                        resurface_wake,
-                        join: Some(join),
-                    },
-                );
+                if matches!(state.firing.get(&id), Some(FiringHandle::Spawning)) {
+                    state.firing.insert(
+                        id,
+                        FiringHandle::Running {
+                            pair,
+                            resurface_wake,
+                            join: Some(join),
+                        },
+                    );
+                }
                 sched.fire_ready.notify_all();
             }
-            Err(_) => {
+            None => {
                 let mut state = sched
                     .state
                     .lock()
@@ -548,11 +561,77 @@ fn run_scheduler_loop(sched: &'static WatchdogScheduler) {
     }
 }
 
+/// Cap on concurrent watchdog fire threads (`diting-wd-fire`) so runaway
+/// timeout storms cannot exhaust OS thread limits.
+const MAX_ACTIVE_FIRE_THREADS: usize = 64;
+/// Cap on concurrent debug stack-dump sampler threads (`DITING_WATCHDOG_STACK_DUMP`).
+const MAX_ACTIVE_SAMPLER_THREADS: usize = 16;
+
+static ACTIVE_FIRE_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ACTIVE_SAMPLER_THREADS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+struct ThreadBudgetGuard(&'static std::sync::atomic::AtomicUsize);
+
+impl ThreadBudgetGuard {
+    fn try_acquire(counter: &'static std::sync::atomic::AtomicUsize, cap: usize) -> Option<Self> {
+        let mut cur = counter.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            if cur >= cap {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                cur,
+                cur + 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(counter)),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for ThreadBudgetGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Ensures every fired watchdog removes its `state.firing` entry upon thread
+/// exit even when `cancel_and_join` timed out or never ran.
+struct FireSlotCleanup {
+    sched: &'static WatchdogScheduler,
+    id: u64,
+    _budget: ThreadBudgetGuard,
+}
+
+impl Drop for FireSlotCleanup {
+    fn drop(&mut self) {
+        let mut state = self
+            .sched
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.firing.remove(&self.id);
+        self.sched.fire_ready.notify_all();
+    }
+}
+
 fn run_fired_watchdog(
+    sched: &'static WatchdogScheduler,
+    id: u64,
+    budget: ThreadBudgetGuard,
     pair: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     resurface_wake: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     entry: ArmedEntry,
 ) {
+    let _cleanup = FireSlotCleanup {
+        sched,
+        id,
+        _budget: budget,
+    };
     let (lock, _cvar) = &*pair;
     let cancelled = lock
         .lock()
@@ -705,21 +784,36 @@ fn spawn_watchdog_with_gate(
     // evidence. A lag >>250ms on every sample means the thread was parked
     // inside a single Rust op — the one fact fire-time dumps can't show.
     let sampler_stop = if std::env::var("DITING_WATCHDOG_STACK_DUMP").is_ok() {
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let sampler_handle = handle.clone();
-        let sampler_stop = stop.clone();
-        std::thread::spawn(move || {
-            while !sampler_stop.load(std::sync::atomic::Ordering::Relaxed) {
-                LAST_STACK_SAMPLE_REQ_MS
-                    .store(stack_dump_now_ms(), std::sync::atomic::Ordering::Relaxed);
-                sampler_handle.request_interrupt(
-                    dump_spin_stack,
-                    std::ptr::without_provenance_mut(STACK_DUMP_SAMPLE_TAG),
-                );
-                std::thread::sleep(std::time::Duration::from_millis(250));
+        if let Some(budget) =
+            ThreadBudgetGuard::try_acquire(&ACTIVE_SAMPLER_THREADS, MAX_ACTIVE_SAMPLER_THREADS)
+        {
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let sampler_handle = handle.clone();
+            let sampler_stop = stop.clone();
+            if std::thread::Builder::new()
+                .name("diting-wd-sample".to_string())
+                .stack_size(256 * 1024)
+                .spawn(move || {
+                    let _budget = budget;
+                    while !sampler_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        LAST_STACK_SAMPLE_REQ_MS
+                            .store(stack_dump_now_ms(), std::sync::atomic::Ordering::Relaxed);
+                        sampler_handle.request_interrupt(
+                            dump_spin_stack,
+                            std::ptr::without_provenance_mut(STACK_DUMP_SAMPLE_TAG),
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    }
+                })
+                .is_ok()
+            {
+                Some(stop)
+            } else {
+                None
             }
-        });
-        Some(stop)
+        } else {
+            None
+        }
     } else {
         None
     };

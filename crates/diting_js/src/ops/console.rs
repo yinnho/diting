@@ -97,7 +97,7 @@ pub(super) fn op_dialog(
         let watchdog_fired = state
             .try_borrow::<crate::runtime::StaleTerminationFlag>()
             .map(|flag| flag.0.clone());
-        let answer = if tx.send(pause).is_ok() {
+        let answer = if tx.try_send(pause).is_ok() {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
                 match res_rx.recv_timeout(std::time::Duration::from_millis(100)) {

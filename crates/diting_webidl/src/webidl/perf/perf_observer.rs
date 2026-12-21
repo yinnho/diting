@@ -153,10 +153,17 @@ webidl_cb!(fn cb_po_kick(scope, global, args) -> Option<()> {
         }
         v8::tc_scope!(let tc, scope);
         let _ = cb.call(tc, obs, &[list_obj.into(), obs, opts_obj.into()]);
-        if let Some(err) = tc.exception() {
-            tc.reset();
-            if let Some(con) = prop_obj(tc, global, "console") {
-                let _ = call_method(tc, con, "error", &[err]);
+        if tc.has_caught() {
+            if tc.has_terminated() {
+                return None;
+            }
+            if let Some(err) = tc.exception() {
+                tc.reset();
+                if let Some(con) = prop_obj(tc, global, "console") {
+                    let _ = call_method(tc, con, "error", &[err]);
+                }
+            } else {
+                tc.reset();
             }
         }
     }

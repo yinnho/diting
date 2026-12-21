@@ -73,6 +73,7 @@ webidl_cb!(fn cb_sw_scope_close(scope, args) -> Option<()> {
         set_prop(scope, shim, "_closed", tr.into());
         super::worker_net::terminate_child_workers(scope, shim);
     }
+    super::worker_module_v8::dispose_for_owner(scope, inst);
     if let (Some(map), Some(key_v)) = (
         prop_map(scope, global, "__sharedWorkerInstances"),
         get_prop(scope, inst, "mapKey"),

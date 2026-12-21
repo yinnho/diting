@@ -82,7 +82,7 @@ pub(super) struct FetchSlot {
     patterns: Arc<RwLock<Vec<FetchPattern>>>,
     handle_auth: Arc<AtomicBool>,
     intercept_responses: Arc<RwLock<std::collections::HashSet<String>>>,
-    pub(super) tx: mpsc::UnboundedSender<InterceptedRequest>,
+    pub(super) tx: mpsc::Sender<InterceptedRequest>,
 }
 
 /// `Fetch.enable`: read the patterns, mark the session, arm the page's
@@ -118,7 +118,7 @@ pub(super) async fn enable(
                 (None, None, None)
             }
             None => {
-                let (tx, rx) = mpsc::unbounded_channel();
+                let (tx, rx) = mpsc::channel(512);
                 let pending = Arc::new(AsyncMutex::new(HashMap::new()));
                 let handle_auth = Arc::new(AtomicBool::new(auth_flag));
                 let intercept_responses = Arc::new(RwLock::new(std::collections::HashSet::new()));
@@ -545,7 +545,7 @@ pub(super) async fn resolve(
 fn drain(
     hub: SharedHub,
     target: String,
-    mut rx: mpsc::UnboundedReceiver<InterceptedRequest>,
+    mut rx: mpsc::Receiver<InterceptedRequest>,
     pending: Arc<AsyncMutex<HashMap<String, InterceptedRequest>>>,
     patterns: Arc<RwLock<Vec<FetchPattern>>>,
     handle_auth: Arc<AtomicBool>,

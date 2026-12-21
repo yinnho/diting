@@ -174,7 +174,7 @@ pub(crate) fn v8_stack_size() -> usize {
     crate::config::js_stack_mb() * 1024 * 1024
 }
 
-type StatelessJob = Box<dyn FnOnce() + Send + 'static>;
+type StatelessJob = Box<dyn FnOnce() -> bool + Send + 'static>;
 
 /// Bounded, self-shrinking pool of 32 MiB-stack OS threads for stateless V8
 /// page executions (`/fetch`, `/click`, `/eval`, `/screenshot`, `/v1/scrape`).
@@ -188,7 +188,8 @@ struct StatelessV8Pool {
 
 struct StatelessPoolState {
     queue: std::collections::VecDeque<StatelessJob>,
-    idle_threads: usize,
+    /// Exact count of workers currently parked inside `cv.wait_timeout_while`.
+    waiting_threads: usize,
     live_threads: usize,
 }
 
@@ -199,7 +200,7 @@ impl StatelessV8Pool {
         Self {
             state: std::sync::Mutex::new(StatelessPoolState {
                 queue: std::collections::VecDeque::new(),
-                idle_threads: 0,
+                waiting_threads: 0,
                 live_threads: 0,
             }),
             cv: std::sync::Condvar::new(),
@@ -213,24 +214,30 @@ impl StatelessV8Pool {
         let (tx, rx) = std::sync::mpsc::sync_channel::<std::thread::Result<R>>(1);
         let task: StatelessJob = Box::new(move || {
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            let panicked = res.is_err();
             let _ = tx.send(res);
+            panicked
         });
-        let need_spawn = {
+        // Hand `task` directly to a newly spawned worker whenever every parked
+        // waiter already has a queued job ahead of it (`waiting_threads <= queue.len()`),
+        // preventing both high-concurrency single-thread collapse and orphan
+        // queued tasks on `spawn` failure.
+        let spawn_job = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.queue.push_back(task);
-            if st.idle_threads > 0 {
+            if st.waiting_threads > st.queue.len() {
+                st.queue.push_back(task);
                 self.cv.notify_one();
-                false
+                None
             } else {
                 st.live_threads += 1;
-                true
+                Some(task)
             }
         };
-        if need_spawn {
+        if let Some(first_job) = spawn_job {
             let spawned = std::thread::Builder::new()
                 .stack_size(v8_stack_size())
                 .name("v8-page-pool".to_string())
-                .spawn(move || self.worker_loop());
+                .spawn(move || self.worker_loop(Some(first_job)));
             if let Err(e) = spawned {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.live_threads = st.live_threads.saturating_sub(1);
@@ -246,20 +253,22 @@ impl StatelessV8Pool {
         }
     }
 
-    fn worker_loop(&self) {
+    fn worker_loop(&self, mut pending: Option<StatelessJob>) {
         IN_V8_PAGE.with(|flag| flag.set(true));
         loop {
-            let job = {
+            let job = if let Some(first) = pending.take() {
+                Some(first)
+            } else {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(j) = st.queue.pop_front() {
                     Some(j)
                 } else {
-                    st.idle_threads += 1;
+                    st.waiting_threads += 1;
                     let (mut st2, timeout) = self
                         .cv
                         .wait_timeout_while(st, Self::IDLE_TTL, |s| s.queue.is_empty())
                         .unwrap_or_else(|e| e.into_inner());
-                    st2.idle_threads = st2.idle_threads.saturating_sub(1);
+                    st2.waiting_threads = st2.waiting_threads.saturating_sub(1);
                     if let Some(j) = st2.queue.pop_front() {
                         Some(j)
                     } else if timeout.timed_out() {
@@ -273,8 +282,16 @@ impl StatelessV8Pool {
             let Some(job) = job else {
                 break;
             };
-            job();
+            let panicked = job();
+            if panicked || diting::diting_js::runtime::is_zombie_thread(std::thread::current().id())
+            {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.live_threads = st.live_threads.saturating_sub(1);
+                break;
+            }
         }
+        diting::clear_thread_caches();
+        crate::release_mem::release_to_os();
         IN_V8_PAGE.with(|flag| flag.set(false));
     }
 }

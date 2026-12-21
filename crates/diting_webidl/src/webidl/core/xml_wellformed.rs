@@ -3,6 +3,11 @@
 
 use std::collections::{HashMap, HashSet};
 
+const MAX_XML_DOCTYPE_ENTITIES: usize = 256;
+const MAX_XML_ENTITY_VALUE_BYTES: usize = 4096;
+const MAX_XML_NESTING_DEPTH: usize = 512;
+const MAX_XML_EXPANDED_BYTES: usize = 4 * 1024 * 1024;
+
 fn is_xml_ncname_start(c: char) -> bool {
     c.is_ascii_alphabetic() || c == '_' || (!c.is_ascii() && c != '\u{FFFD}')
 }
@@ -135,7 +140,15 @@ pub(crate) fn parse_xml_doctype(s: &str, start: usize) -> Option<ParsedXmlDoctyp
                 }
                 if !is_param && !en.is_empty() {
                     if let Some((ev, next)) = parse_xml_quoted(s, j) {
-                        entities.entry(en.to_string()).or_insert(ev);
+                        if ev.len() > MAX_XML_ENTITY_VALUE_BYTES {
+                            return None;
+                        }
+                        if !entities.contains_key(en) {
+                            if entities.len() >= MAX_XML_DOCTYPE_ENTITIES {
+                                return None;
+                            }
+                            entities.insert(en.to_string(), ev);
+                        }
                         j = next;
                     }
                 }
@@ -325,6 +338,9 @@ pub(crate) fn check_xml_well_formed_rust(html: &str) -> Result<(), String> {
                     root_found = true;
                 }
             } else {
+                if stack.len() >= MAX_XML_NESTING_DEPTH {
+                    return Err("error on line 1: maximum XML nesting depth exceeded".to_string());
+                }
                 stack.push(tag_name.to_string());
             }
         }
@@ -335,12 +351,20 @@ pub(crate) fn check_xml_well_formed_rust(html: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn xml_text_entities_well_formed(text: &str, entities: &HashMap<String, String>) -> bool {
+fn xml_text_entities_well_formed(
+    text: &str,
+    entities: &HashMap<String, String>,
+    expanded_bytes: &mut usize,
+) -> bool {
     let b = text.as_bytes();
     let n = b.len();
     let mut i = 0;
     while i < n {
         if b[i] != b'&' {
+            *expanded_bytes = expanded_bytes.saturating_add(1);
+            if *expanded_bytes > MAX_XML_EXPANDED_BYTES {
+                return false;
+            }
             i += 1;
             continue;
         }
@@ -366,12 +390,21 @@ fn xml_text_entities_well_formed(text: &str, entities: &HashMap<String, String>)
             let Some(cp) = cp else {
                 return false;
             };
-            if cp == 0 || char::from_u32(cp).is_none() {
+            let Some(ch) = char::from_u32(cp) else {
+                return false;
+            };
+            if cp == 0 {
                 return false;
             }
-        } else if !matches!(body, "amp" | "lt" | "gt" | "quot" | "apos")
-            && !entities.contains_key(body)
-        {
+            *expanded_bytes = expanded_bytes.saturating_add(ch.len_utf8());
+        } else if matches!(body, "amp" | "lt" | "gt" | "quot" | "apos") {
+            *expanded_bytes = expanded_bytes.saturating_add(1);
+        } else if let Some(val) = entities.get(body) {
+            *expanded_bytes = expanded_bytes.saturating_add(val.len());
+        } else {
+            return false;
+        }
+        if *expanded_bytes > MAX_XML_EXPANDED_BYTES {
             return false;
         }
         i += 1 + rel + 1;
@@ -402,13 +435,14 @@ pub(crate) fn xml_well_formed_rust(s: &str) -> bool {
     let mut stack: Vec<&str> = Vec::new();
     let mut ns_stack: Vec<HashSet<String>> = Vec::new();
     let mut entities: HashMap<String, String> = HashMap::new();
+    let mut expanded_bytes = 0usize;
     let mut roots_closed = 0usize;
     let mut i = 0;
     while i < n {
         let Some(rel) = s[i..].find('<') else {
             let tail = &s[i..];
             if (stack.is_empty() && !tail.trim().is_empty())
-                || !xml_text_entities_well_formed(tail, &entities)
+                || !xml_text_entities_well_formed(tail, &entities, &mut expanded_bytes)
             {
                 return false;
             }
@@ -416,7 +450,7 @@ pub(crate) fn xml_well_formed_rust(s: &str) -> bool {
         };
         let chunk = &s[i..i + rel];
         if (stack.is_empty() && !chunk.trim().is_empty())
-            || !xml_text_entities_well_formed(chunk, &entities)
+            || !xml_text_entities_well_formed(chunk, &entities, &mut expanded_bytes)
         {
             return false;
         }
@@ -569,7 +603,9 @@ pub(crate) fn xml_well_formed_rust(s: &str) -> bool {
             let Some((av, after_q)) = parse_xml_quoted(s, j) else {
                 return false;
             };
-            if av.contains('<') || !xml_text_entities_well_formed(&av, &entities) {
+            if av.contains('<')
+                || !xml_text_entities_well_formed(&av, &entities, &mut expanded_bytes)
+            {
                 return false;
             }
             if an == "xmlns:xmlns"
@@ -603,6 +639,9 @@ pub(crate) fn xml_well_formed_rust(s: &str) -> bool {
                 roots_closed += 1;
             }
         } else {
+            if stack.len() >= MAX_XML_NESTING_DEPTH {
+                return false;
+            }
             stack.push(qname);
             ns_stack.push(cur_ns);
         }
@@ -615,11 +654,14 @@ pub(crate) fn xml_decode_entities(s: &str, entities: &HashMap<String, String>) -
     if !s.contains('&') {
         return s.to_string();
     }
-    let mut out = String::with_capacity(s.len());
+    let mut out = String::with_capacity(s.len().min(MAX_XML_EXPANDED_BYTES));
     let b = s.as_bytes();
     let n = b.len();
     let mut i = 0;
     while i < n {
+        if out.len() >= MAX_XML_EXPANDED_BYTES {
+            break;
+        }
         if b[i] == b'&' {
             if let Some(rel) = s[i + 1..].find(';') {
                 let body = &s[i + 1..i + 1 + rel];
@@ -639,6 +681,9 @@ pub(crate) fn xml_decode_entities(s: &str, entities: &HashMap<String, String>) -
                     };
                     if let Some(res) = parsed {
                         let ch = res.ok().and_then(char::from_u32).unwrap_or('\u{FFFD}');
+                        if out.len().saturating_add(ch.len_utf8()) > MAX_XML_EXPANDED_BYTES {
+                            break;
+                        }
                         out.push(ch);
                         i += rel + 2;
                         continue;
@@ -653,6 +698,9 @@ pub(crate) fn xml_decode_entities(s: &str, entities: &HashMap<String, String>) -
                         _ => entities.get(body).map(String::as_str),
                     };
                     if let Some(r) = rep {
+                        if out.len().saturating_add(r.len()) > MAX_XML_EXPANDED_BYTES {
+                            break;
+                        }
                         out.push_str(r);
                         i += rel + 2;
                         continue;
@@ -661,6 +709,9 @@ pub(crate) fn xml_decode_entities(s: &str, entities: &HashMap<String, String>) -
             }
         }
         let ch = s[i..].chars().next().unwrap();
+        if out.len().saturating_add(ch.len_utf8()) > MAX_XML_EXPANDED_BYTES {
+            break;
+        }
         out.push(ch);
         i += ch.len_utf8();
     }

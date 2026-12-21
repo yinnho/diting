@@ -3394,3 +3394,97 @@ async fn wave_f_isolation_cdp_iframe_csp_and_sanitizer_regressions() {
         "__diting_iframeCsp must live in v8::Private: {cv}"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn wave_g_xml_bomb_codec_reclaim_iframe_safe_dispose_and_watchdog_regressions() {
+    let mut rt = setup_runtime("<!doctype html><html><body></body></html>");
+    rt.set_url("https://host.example/wave-g");
+    let result = rt
+        .call_function_on_remote(
+            r#"async () => {
+                // 1. G3: XML entity expansion bomb & deep nesting must produce <parsererror> cleanly
+                const parser = new DOMParser();
+                const bigEntVal = 'A'.repeat(4000);
+                const refs = '&big;'.repeat(1200); // ~4.8 MiB > 4 MiB cap
+                const bombXml = `<!DOCTYPE r [<!ENTITY big "${bigEntVal}">]><r>${refs}</r>`;
+                const bombDoc = parser.parseFromString(bombXml, 'application/xml');
+                const bombBlocked = Boolean(bombDoc.querySelector('parsererror'));
+
+                const oversizedEntXml = `<!DOCTYPE r [<!ENTITY huge "${'B'.repeat(5000)}">]><r>&huge;</r>`;
+                const oversizedEntBlocked = Boolean(
+                    parser.parseFromString(oversizedEntXml, 'application/xml').querySelector('parsererror')
+                );
+
+                const deepOpen = '<a>'.repeat(600);
+                const deepClose = '</a>'.repeat(600);
+                const deepBlocked = Boolean(
+                    parser.parseFromString(deepOpen + deepClose, 'application/xml').querySelector('parsererror')
+                );
+
+                const okXml = '<!DOCTYPE r [<!ENTITY ok "hello">]><r>&ok;</r>';
+                const okDoc = parser.parseFromString(okXml, 'application/xml');
+                const okText = okDoc.documentElement ? okDoc.documentElement.textContent : '';
+
+                // 2. G3: CompressionStream / DecompressionStream cancel() & abort() must reclaim
+                // CodecRegistry slots past the 256 per-isolate cap.
+                let createdCancelled = 0;
+                for (let i = 0; i < 300; i++) {
+                    const cs = new CompressionStream('gzip');
+                    if (i % 2 === 0) {
+                        await cs.readable.cancel('done');
+                    } else {
+                        await cs.writable.abort('done');
+                    }
+                    createdCancelled++;
+                }
+                // Verify a live round-trip still works after 300 cancels.
+                const cs = new CompressionStream('gzip');
+                const w = cs.writable.getWriter();
+                w.write(new TextEncoder().encode('wave-g-ok'));
+                w.close();
+                const compressed = new Response(cs.readable);
+                const ds = new DecompressionStream('gzip');
+                const decompressed = await new Response(compressed.body.pipeThrough(ds)).text();
+
+                // 3. G1: Self-removing iframe inside its own script (dispose_for_win_safe)
+                // must NOT crash or lose context slots during the same turn.
+                const f = document.createElement('iframe');
+                f.setAttribute('srcdoc', '<script>try { frameElement.remove(); top.__selfRmAfter = typeof Promise; } catch (e) { top.__selfRmErr = String(e); }</script>');
+                document.body.appendChild(f);
+                await new Promise(r => setTimeout(r, 30));
+
+                // 4. G1: AudioContext.close() cleans up without error.
+                const ac = new AudioContext();
+                await ac.close();
+                const acState = ac.state;
+
+                return {
+                    bombBlocked,
+                    oversizedEntBlocked,
+                    deepBlocked,
+                    okText,
+                    createdCancelled,
+                    decompressed,
+                    selfRmAfter: window.__selfRmAfter || '',
+                    selfRmErr: window.__selfRmErr || '',
+                    acState,
+                };
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let v = result.value.unwrap();
+    assert_eq!(v["bombBlocked"], true, "{v}");
+    assert_eq!(v["oversizedEntBlocked"], true, "{v}");
+    assert_eq!(v["deepBlocked"], true, "{v}");
+    assert_eq!(v["okText"], "hello", "{v}");
+    assert_eq!(v["createdCancelled"], 300, "{v}");
+    assert_eq!(v["decompressed"], "wave-g-ok", "{v}");
+    assert_eq!(v["selfRmAfter"], "function", "{v}");
+    assert_eq!(v["selfRmErr"], "", "{v}");
+    assert_eq!(v["acState"], "closed", "{v}");
+}

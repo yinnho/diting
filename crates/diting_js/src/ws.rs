@@ -50,6 +50,10 @@ const WS_INBOUND_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// Prevents a script calling `ws.send(big)` in a tight loop from exhausting
 /// host RAM outside V8's heap limit while the peer is slow or connecting.
 const WS_OUTBOUND_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Outbound frames queued per socket before `op_ws_send` refuses more.
+/// Prevents zero-byte `ws.send("")` floods from growing `outbound_tx` without
+/// bound when `WS_OUTBOUND_MAX_BYTES` stays at 0.
+const WS_OUTBOUND_MAX_FRAMES: usize = 4096;
 const WS_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const WS_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const WS_MAX_CLOSE_REASON_BYTES: usize = 123;
@@ -141,10 +145,38 @@ impl WsInbound {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct WsOutboundBudget {
+    pub(crate) bytes: Arc<AtomicUsize>,
+    pub(crate) frames: Arc<AtomicUsize>,
+}
+
+impl WsOutboundBudget {
+    pub(crate) fn new() -> Self {
+        Self {
+            bytes: Arc::new(AtomicUsize::new(0)),
+            frames: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub(crate) fn release(&self, n: usize) {
+        let _ = self
+            .bytes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(n))
+            });
+        let _ = self
+            .frames
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(1))
+            });
+    }
+}
+
 pub(crate) struct WsSocket {
     pub url: String,
     pub outbound_tx: mpsc::UnboundedSender<WsOutbound>,
-    pub outbound_bytes: Arc<AtomicUsize>,
+    pub outbound_budget: WsOutboundBudget,
     /// The !Send half lives in the registry (op land); the IO task holds the
     /// paired sender. `poll_recv` inside the async op wakes the isolate
     /// through tokio's registered waker — no manual waker bridge.
@@ -618,7 +650,7 @@ impl WsConnectJob {
         inbound_count: Arc<AtomicUsize>,
         inbound_bytes: Arc<AtomicUsize>,
         inbound_notify: Arc<tokio::sync::Notify>,
-        outbound_bytes: Arc<AtomicUsize>,
+        outbound_budget: WsOutboundBudget,
         mut outbound_rx: mpsc::UnboundedReceiver<WsOutbound>,
     ) {
         let connect = async {
@@ -720,7 +752,7 @@ impl WsConnectJob {
                 inbound_count,
                 inbound_bytes,
                 inbound_notify,
-                outbound_bytes,
+                outbound_budget,
                 outbound_rx,
             )
             .await;
@@ -743,13 +775,7 @@ impl WsConnectJob {
                     return;
                 }
                 out = outbound_rx.recv() => {
-                    let release = |n: usize| {
-                        let _ = outbound_bytes.try_update(
-                            Ordering::Relaxed,
-                            Ordering::Relaxed,
-                            |cur| Some(cur.saturating_sub(n)),
-                        );
-                    };
+                    let release = |n: usize| outbound_budget.release(n);
                     let msg = match out {
                         Some(WsOutbound::Text(t)) if close_sent => {
                             release(t.len());
@@ -1127,13 +1153,13 @@ pub(crate) async fn op_ws_open_body(
         let inbound_count = Arc::new(AtomicUsize::new(0));
         let inbound_bytes = Arc::new(AtomicUsize::new(0));
         let inbound_notify = Arc::new(tokio::sync::Notify::new());
-        let outbound_bytes = Arc::new(AtomicUsize::new(0));
+        let outbound_budget = WsOutboundBudget::new();
         gs.ws_registry.sockets.insert(
             id,
             WsSocket {
                 url: url.clone(),
                 outbound_tx: out_tx,
-                outbound_bytes: outbound_bytes.clone(),
+                outbound_budget: outbound_budget.clone(),
                 inbound: Rc::new(RefCell::new(in_rx)),
                 inbound_count: inbound_count.clone(),
                 inbound_bytes: inbound_bytes.clone(),
@@ -1146,7 +1172,7 @@ pub(crate) async fn op_ws_open_body(
             inbound_count,
             inbound_bytes,
             inbound_notify,
-            outbound_bytes,
+            outbound_budget,
             out_rx,
         ));
         id
@@ -1359,7 +1385,10 @@ pub(crate) fn op_ws_send(state: &OpState, id: u32, #[string] kind: &str, #[strin
     let Some(sock) = gs.ws_registry.sockets.get(&id) else {
         return;
     };
-    let cur = sock.outbound_bytes.load(Ordering::Relaxed);
+    if sock.outbound_budget.frames.load(Ordering::Relaxed) >= WS_OUTBOUND_MAX_FRAMES {
+        return;
+    }
+    let cur = sock.outbound_budget.bytes.load(Ordering::Relaxed);
     let est_len = if kind == "binary" {
         (payload.len() / 4).saturating_mul(3)
     } else {
@@ -1385,13 +1414,12 @@ pub(crate) fn op_ws_send(state: &OpState, id: u32, #[string] kind: &str, #[strin
     if cur.saturating_add(byte_len) > WS_OUTBOUND_MAX_BYTES {
         return;
     }
-    sock.outbound_bytes.fetch_add(byte_len, Ordering::Relaxed);
+    sock.outbound_budget.frames.fetch_add(1, Ordering::Relaxed);
+    sock.outbound_budget
+        .bytes
+        .fetch_add(byte_len, Ordering::Relaxed);
     if sock.outbound_tx.send(msg).is_err() {
-        let _ = sock
-            .outbound_bytes
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
-                Some(c.saturating_sub(byte_len))
-            });
+        sock.outbound_budget.release(byte_len);
     }
 }
 

@@ -201,7 +201,7 @@ async fn create_engine_tab(
     }
     // Subscribe so the session actor's idle pump and post-eval hooks adopt
     // same-document pushState entries and drain click-triggered form submits.
-    let (sink, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let (sink, mut events) = tokio::sync::mpsc::channel(2048);
     if send_command(&engine, |reply| SessionCommand::Subscribe { sink, reply })
         .await
         .is_ok()

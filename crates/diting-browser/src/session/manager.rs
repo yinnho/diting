@@ -102,10 +102,19 @@ impl CloseWait {
 /// purging its thread-local caches), if no live sessions remain we also flush
 /// idle process-global engine caches and release freed segments to the OS.
 pub(crate) async fn close_session_and_wait(session_id: &str) -> bool {
-    let wait = {
+    let (wait, delete_snapshot, snapshots) = {
         let mut mgr = SESSIONS.lock().await;
-        mgr.begin_close(session_id)
+        let snapshots = mgr.snapshots.clone();
+        let (wait, delete_snapshot) = mgr.begin_close_inner(session_id, false);
+        (wait, delete_snapshot, snapshots)
     };
+    if delete_snapshot {
+        let sid = session_id.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            snapshots.delete(&sid);
+        })
+        .await;
+    }
     let closed = wait.finish().await;
     if closed {
         let no_active_sessions = {
@@ -319,16 +328,181 @@ fn map_cmd_try_send_err(err: mpsc::error::TrySendError<SessionCommand>) -> Sessi
     }
 }
 
+enum PrepareGlobalStep {
+    Ready(
+        (
+            mpsc::Sender<SessionCommand>,
+            std::thread::ThreadId,
+            std::sync::Arc<NavFrameShared>,
+        ),
+    ),
+    NeedRevive(SnapshotStore),
+    ErrWithDelete(SnapshotStore, SessionError),
+    Err(SessionError),
+}
+
+async fn prepare_send_global(
+    session_id: &str,
+    renew: bool,
+) -> Result<
+    (
+        mpsc::Sender<SessionCommand>,
+        std::thread::ThreadId,
+        std::sync::Arc<NavFrameShared>,
+    ),
+    SessionError,
+> {
+    let step = {
+        let mut mgr = SESSIONS.lock().await;
+        if mgr.evict_if_zombie(session_id) {
+            PrepareGlobalStep::Err(zombie_error(session_id))
+        } else if let Some(d) = mgr.dormant.get(session_id) {
+            if d.is_expired() && !d.persistent {
+                let snapshots = mgr.snapshots.clone();
+                let _ = mgr.close_inner_with_wait_inner(session_id, true, false);
+                PrepareGlobalStep::ErrWithDelete(
+                    snapshots,
+                    SessionError::Expired(format!("session expired: {}", session_id)),
+                )
+            } else if !renew {
+                PrepareGlobalStep::Err(SessionError::Dormant(format!(
+                    "session {} is dormant (registered at boot, page JS not running) — \
+                     a working command (navigate/eval/click/...) revives it",
+                    session_id
+                )))
+            } else {
+                PrepareGlobalStep::NeedRevive(mgr.snapshots.clone())
+            }
+        } else if let Some(session) = mgr.sessions.get_mut(session_id) {
+            if session.cmd_tx.is_closed() {
+                let revive = session.persistent;
+                let snapshots = mgr.snapshots.clone();
+                let _ = mgr.close_inner_with_wait_inner(session_id, !revive, false);
+                if !revive {
+                    PrepareGlobalStep::ErrWithDelete(
+                        snapshots,
+                        SessionError::ThreadDied("session thread died".to_string()),
+                    )
+                } else {
+                    PrepareGlobalStep::NeedRevive(snapshots)
+                }
+            } else if !session.is_expired() {
+                if renew {
+                    session.last_active = Instant::now();
+                }
+                PrepareGlobalStep::Ready((
+                    session.cmd_tx.clone(),
+                    session.thread,
+                    std::sync::Arc::clone(&session.nav_frame),
+                ))
+            } else {
+                let revive = session.persistent;
+                let snapshots = mgr.snapshots.clone();
+                let _ = mgr.close_inner_with_wait_inner(session_id, !revive, false);
+                if !revive {
+                    PrepareGlobalStep::ErrWithDelete(
+                        snapshots,
+                        SessionError::Expired(format!("session expired: {}", session_id)),
+                    )
+                } else {
+                    PrepareGlobalStep::NeedRevive(snapshots)
+                }
+            }
+        } else {
+            PrepareGlobalStep::NeedRevive(mgr.snapshots.clone())
+        }
+    };
+
+    let snapshots = match step {
+        PrepareGlobalStep::Ready(ok) => return Ok(ok),
+        PrepareGlobalStep::Err(e) => return Err(e),
+        PrepareGlobalStep::ErrWithDelete(snapshots, e) => {
+            let sid = session_id.to_string();
+            let _ = tokio::task::spawn_blocking(move || snapshots.delete(&sid)).await;
+            return Err(e);
+        }
+        PrepareGlobalStep::NeedRevive(snapshots) => snapshots,
+    };
+
+    // Load snapshot off the Tokio worker thread and without holding `SESSIONS`.
+    let sid_load = session_id.to_string();
+    let snaps_load = snapshots.clone();
+    let loaded = tokio::task::spawn_blocking(move || snaps_load.load(&sid_load))
+        .await
+        .ok()
+        .flatten();
+
+    let (res, delete_stale) = {
+        let mut mgr = SESSIONS.lock().await;
+        if let Some(session) = mgr.sessions.get_mut(session_id) {
+            if !session.cmd_tx.is_closed() && !session.is_expired() {
+                if renew {
+                    session.last_active = Instant::now();
+                }
+                (
+                    Ok((
+                        session.cmd_tx.clone(),
+                        session.thread,
+                        std::sync::Arc::clone(&session.nav_frame),
+                    )),
+                    false,
+                )
+            } else {
+                (
+                    Err(SessionError::NotFound(format!(
+                        "session not found: {}",
+                        session_id
+                    ))),
+                    false,
+                )
+            }
+        } else {
+            mgr.dormant.remove(session_id);
+            let (revived, stale) = mgr.revive_session_from_loaded(session_id, loaded);
+            if revived {
+                if let Some(session) = mgr.sessions.get(session_id) {
+                    (
+                        Ok((
+                            session.cmd_tx.clone(),
+                            session.thread,
+                            std::sync::Arc::clone(&session.nav_frame),
+                        )),
+                        false,
+                    )
+                } else {
+                    (
+                        Err(SessionError::NotFound(format!(
+                            "session not found: {}",
+                            session_id
+                        ))),
+                        stale,
+                    )
+                }
+            } else {
+                (
+                    Err(SessionError::NotFound(format!(
+                        "session not found: {}",
+                        session_id
+                    ))),
+                    stale,
+                )
+            }
+        }
+    };
+    if delete_stale {
+        let sid_del = session_id.to_string();
+        let _ = tokio::task::spawn_blocking(move || snapshots.delete(&sid_del)).await;
+    }
+    res
+}
+
 pub(crate) async fn send_command<T, E, F>(session_id: &str, make_cmd: F) -> Result<T, SessionError>
 where
     T: Send + 'static,
     E: Into<SessionError> + Send + 'static,
     F: FnOnce(oneshot::Sender<Result<T, E>>) -> SessionCommand,
 {
-    let (cmd_tx, thread, nav_frame) = {
-        let mut mgr = SESSIONS.lock().await;
-        mgr.prepare_send(session_id, true)?
-    };
+    let (cmd_tx, thread, nav_frame) = prepare_send_global(session_id, true).await?;
     let (reply_tx, mut reply_rx) = oneshot::channel();
     let cmd = make_cmd(reply_tx);
     let should_persist = cmd.should_persist_after_success();
@@ -407,10 +581,7 @@ where
     E: Into<SessionError> + Send + 'static,
     F: FnOnce(oneshot::Sender<Result<T, E>>) -> SessionCommand,
 {
-    let (cmd_tx, thread, nav_frame) = {
-        let mut mgr = SESSIONS.lock().await;
-        mgr.prepare_send(session_id, false)?
-    };
+    let (cmd_tx, thread, nav_frame) = prepare_send_global(session_id, false).await?;
     let (reply_tx, mut reply_rx) = oneshot::channel();
     let cmd = make_cmd(reply_tx);
     match pause_eval::try_handle_paused(session_id, cmd) {
@@ -596,7 +767,7 @@ impl SessionManager {
         http_cache: Option<std::sync::Arc<diting::diting_net::HttpCache>>,
         storage_partition: Option<String>,
         proxy_url: Option<String>,
-    ) {
+    ) -> bool {
         // Bound live 32 MB-stack session threads (DITING_MAX_SESSIONS, default
         // 64): reap expired/dead sessions first, then evict the LRU session so
         // unbounded /session/create floods cannot exhaust OS threads/RAM.
@@ -673,7 +844,16 @@ impl SessionManager {
         // Isolate CDP context tabs onto dedicated 1:1 V8 isolates so V8
         // Debugger.pause / breakpoints can never freeze co-located REST tabs.
         let dedicated = cdp_context || pool::is_session_quarantined(session_id);
-        let thread = pool::spawn_session(launch, dedicated);
+        let thread = match pool::spawn_session(launch, dedicated) {
+            Ok(tid) => tid,
+            Err(err) => {
+                tracing::error!(
+                    session = session_id,
+                    "failed to spawn session worker: {err}"
+                );
+                return false;
+            }
+        };
 
         self.sessions.insert(
             session_id.to_string(),
@@ -709,6 +889,7 @@ impl SessionManager {
                 reply: tx,
             });
         }
+        true
     }
 
     /// Seconds left before this session is evicted for idleness; None for
@@ -1119,8 +1300,14 @@ impl SessionManager {
 
     /// The locked half of close-and-wait: remove the session and queue its
     /// Close. The returned wait is deliberately separable so global callers
-    /// can drop the manager lock before awaiting the thread ack.
-    fn begin_close(&mut self, session_id: &str) -> CloseWait {
+    /// can drop the manager lock before awaiting the thread ack and (when
+    /// `delete_snapshot_inline == false`) deleting the SQLite snapshot off the
+    /// Tokio worker thread.
+    fn begin_close_inner(
+        &mut self,
+        session_id: &str,
+        delete_snapshot_inline: bool,
+    ) -> (CloseWait, bool) {
         pause_eval::terminate_execution(session_id);
         pause_eval::clear_pause_handle(session_id);
         pause_eval::clear_isolate_handle(session_id);
@@ -1129,24 +1316,33 @@ impl SessionManager {
         if let Some(session) = self.sessions.remove(session_id) {
             session.close_requested.store(true, Ordering::SeqCst);
             session.drop_snapshot_on_close.store(true, Ordering::SeqCst);
-            self.snapshots.delete(session_id);
+            if delete_snapshot_inline {
+                self.snapshots.delete(session_id);
+            }
             let (tx, rx) = oneshot::channel();
             if session
                 .cmd_tx
                 .try_send(SessionCommand::Close { reply: tx })
                 .is_err()
             {
-                return CloseWait::Done(true); // thread already gone or queue saturated (close_requested set)
+                return (CloseWait::Done(true), !delete_snapshot_inline);
             }
-            CloseWait::Pending(rx)
+            (CloseWait::Pending(rx), !delete_snapshot_inline)
         } else if self.dormant.remove(session_id).is_some() {
             // A shell has no thread to wait on; close means done — the
             // snapshot goes with it, same as a live close.
-            self.snapshots.delete(session_id);
-            CloseWait::Done(true)
+            if delete_snapshot_inline {
+                self.snapshots.delete(session_id);
+            }
+            (CloseWait::Done(true), !delete_snapshot_inline)
         } else {
-            CloseWait::Done(false)
+            (CloseWait::Done(false), false)
         }
+    }
+
+    #[cfg(test)]
+    fn begin_close(&mut self, session_id: &str) -> CloseWait {
+        self.begin_close_inner(session_id, true).0
     }
 
     /// Close and wait (bounded) for the session thread to acknowledge. Returns

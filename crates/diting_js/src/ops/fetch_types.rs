@@ -541,8 +541,7 @@ pub(crate) struct FetchWalkDeps {
     pub(crate) has_explicit_signal: bool,
     pub(crate) cache_mode: String,
     pub(crate) live_stream: Option<super::state::LiveFetchStream>,
-    pub(crate) intercept_tx:
-        Option<tokio::sync::mpsc::UnboundedSender<super::state::InterceptedRequest>>,
+    pub(crate) intercept_tx: Option<tokio::sync::mpsc::Sender<super::state::InterceptedRequest>>,
     pub(crate) intercept_row_id: Option<String>,
     pub(crate) intercept_resource_type: String,
     pub(crate) sw_initial_hop: Option<(String, u16, String, String)>,

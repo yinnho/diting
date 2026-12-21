@@ -189,7 +189,7 @@ fn eval_in_blank_popup(
     if let Some(sc) = v8::Script::compile(tc, src_s, None) {
         let _ = sc.run(tc);
     }
-    if tc.has_caught() {
+    if tc.has_caught() && !tc.has_terminated() {
         tc.reset();
     }
     // Clear `ContextAnnex` slots on the ephemeral popup context before it drops

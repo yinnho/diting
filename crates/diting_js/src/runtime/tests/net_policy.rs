@@ -188,7 +188,7 @@ async fn test_intercept_url_rewrite_is_revalidated_against_ssrf() {
     std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
 
     let mut rt = setup_runtime("<html><body></body></html>");
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     rt.set_intercept_tx(tx);
     rt.set_intercept_enabled(true);
 

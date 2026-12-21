@@ -846,6 +846,7 @@ webidl_cb!(fn cb_worker_method(scope, args) -> Option<()> {
         set_prop(scope, worker, "_closing", t.into());
         terminate_child_workers(scope, worker);
         close_worker_owned_ports(scope, global, worker);
+        super::worker_module_v8::dispose_for_owner(scope, worker);
         return None;
     }
 
@@ -1035,6 +1036,7 @@ webidl_cb!(fn cb_worker_self_fn(scope, args, mut rv) -> Option<()> {
             set_prop_bool(scope, worker, "_closing", true);
             terminate_child_workers(scope, worker);
             close_worker_owned_ports(scope, global, worker);
+            super::worker_module_v8::dispose_for_owner(scope, worker);
         }
         4 => {
             if args.length() < 1 {

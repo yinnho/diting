@@ -443,7 +443,7 @@ impl SessionActor {
 
 fn forward_xhr_hints(
     calls: &mut Vec<(String, String, String)>,
-    subs: &mut Vec<tokio::sync::mpsc::UnboundedSender<super::super::super::commands::SessionEvent>>,
+    subs: &mut Vec<tokio::sync::mpsc::Sender<super::super::super::commands::SessionEvent>>,
 ) {
     if subs.is_empty() {
         return;
@@ -452,12 +452,14 @@ fn forward_xhr_hints(
     for (level, text, url) in std::mem::take(calls) {
         if text.starts_with("\u{0}__diting_cdp_ev__:") && text.contains("\"__diting_xhr_hint\"") {
             subs.retain(|sub| {
-                sub.send(super::super::super::commands::SessionEvent::Console {
-                    level: level.clone(),
-                    text: text.clone(),
-                    url: url.clone(),
-                })
-                .is_ok()
+                super::super::super::state::try_publish_event(
+                    sub,
+                    super::super::super::commands::SessionEvent::Console {
+                        level: level.clone(),
+                        text: text.clone(),
+                        url: url.clone(),
+                    },
+                )
             });
         } else {
             keep.push((level, text, url));

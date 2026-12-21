@@ -180,10 +180,12 @@ pub(super) fn with_active_session<F: Future>(
     }
 }
 
+const WORKER_LAUNCH_CAPACITY: usize = 64;
+
 struct WorkerEntry<T> {
     id: u64,
     thread_id: std::thread::ThreadId,
-    launch_tx: mpsc::UnboundedSender<T>,
+    launch_tx: mpsc::Sender<T>,
     active_sessions: usize,
     closing: bool,
     shutdown_tx: Option<oneshot::Sender<()>>,
@@ -213,15 +215,15 @@ impl<T> IsolateWorkerPool<T> {
         dedicated: bool,
         max_contexts: usize,
         spawn_worker: F,
-    ) -> std::thread::ThreadId
+    ) -> Result<std::thread::ThreadId, String>
     where
         F: FnOnce(
             u64,
             Arc<WorkerShared>,
-            mpsc::UnboundedReceiver<T>,
+            mpsc::Receiver<T>,
             oneshot::Receiver<()>,
             bool,
-        ) -> std::thread::ThreadId,
+        ) -> Result<std::thread::ThreadId, String>,
     {
         let force_dedicated = dedicated || max_contexts <= 1;
         if !force_dedicated {
@@ -242,19 +244,23 @@ impl<T> IsolateWorkerPool<T> {
                 let Some(idx) = candidate else {
                     break;
                 };
-                match inner.workers[idx].launch_tx.send(item) {
+                match inner.workers[idx].launch_tx.try_send(item) {
                     Ok(()) => {
                         let w = &mut inner.workers[idx];
                         w.active_sessions += 1;
                         w.shared
                             .active_atomic
                             .store(w.active_sessions, Ordering::Release);
-                        return w.thread_id;
+                        return Ok(w.thread_id);
                     }
-                    Err(err) => {
+                    Err(mpsc::error::TrySendError::Closed(returned)) => {
                         inner.workers[idx].closing = true;
                         inner.workers.remove(idx);
-                        item = err.0;
+                        item = returned;
+                    }
+                    Err(mpsc::error::TrySendError::Full(returned)) => {
+                        inner.workers[idx].shared.cordon();
+                        item = returned;
                     }
                 }
             }
@@ -266,7 +272,7 @@ impl<T> IsolateWorkerPool<T> {
         let worker_id = NEXT_WORKER_ID.fetch_add(1, Ordering::Relaxed);
         let shared = Arc::new(WorkerShared::new(force_dedicated));
         shared.active_atomic.store(1, Ordering::Release);
-        let (launch_tx, launch_rx) = mpsc::unbounded_channel();
+        let (launch_tx, launch_rx) = mpsc::channel(WORKER_LAUNCH_CAPACITY);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let use_shared_isolate = !force_dedicated;
         let thread_id = spawn_worker(
@@ -275,7 +281,7 @@ impl<T> IsolateWorkerPool<T> {
             launch_rx,
             shutdown_rx,
             use_shared_isolate,
-        );
+        )?;
 
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let entry = WorkerEntry {
@@ -287,12 +293,11 @@ impl<T> IsolateWorkerPool<T> {
             shutdown_tx: Some(shutdown_tx),
             shared,
         };
-        if let Err(err) = entry.launch_tx.send(item) {
-            drop(err);
-            return thread_id;
+        if let Err(err) = entry.launch_tx.try_send(item) {
+            return Err(format!("isolate worker {worker_id} launch failed: {err}"));
         }
         inner.workers.push(entry);
-        thread_id
+        Ok(thread_id)
     }
 
     /// Decrement `worker_id`'s active count under the pool lock. When it hits
@@ -373,7 +378,10 @@ pub(super) fn clear_session_quarantine(session_id: &str) {
 /// When `dedicated` is `true` or `DITING_CONTEXTS_PER_ISOLATE <= 1`, spawns a
 /// cordoned 1:1 worker thread (exact legacy behavior). Otherwise packs up to
 /// `DITING_CONTEXTS_PER_ISOLATE` sessions onto the least-loaded eligible worker.
-pub(super) fn spawn_session(launch: SessionLaunch, dedicated: bool) -> std::thread::ThreadId {
+pub(super) fn spawn_session(
+    launch: SessionLaunch,
+    dedicated: bool,
+) -> Result<std::thread::ThreadId, String> {
     let max_contexts = diting::env_knobs::contexts_per_isolate();
     POOL.checkout_or_spawn(launch, dedicated, max_contexts, spawn_worker_thread)
 }
@@ -381,11 +389,11 @@ pub(super) fn spawn_session(launch: SessionLaunch, dedicated: bool) -> std::thre
 fn spawn_worker_thread(
     worker_id: u64,
     shared: Arc<WorkerShared>,
-    launch_rx: mpsc::UnboundedReceiver<SessionLaunch>,
+    launch_rx: mpsc::Receiver<SessionLaunch>,
     shutdown_rx: oneshot::Receiver<()>,
     use_shared_isolate: bool,
-) -> std::thread::ThreadId {
-    std::thread::Builder::new()
+) -> Result<std::thread::ThreadId, String> {
+    let handle = std::thread::Builder::new()
         .name(format!("diting-iso-w{worker_id}"))
         // Deep stack for the V8 isolate — see server::v8_stack_size.
         // A default 2 MB thread dies on minified SPA recursion
@@ -400,9 +408,8 @@ fn spawn_worker_thread(
                 use_shared_isolate,
             );
         })
-        .expect("failed to spawn isolate worker thread")
-        .thread()
-        .id()
+        .map_err(|e| format!("failed to spawn isolate worker thread {worker_id}: {e}"))?;
+    Ok(handle.thread().id())
 }
 
 /// Panic-safe completion guard for one spawned `SessionActor` task inside
@@ -458,16 +465,32 @@ impl Drop for SessionCompletionGuard {
 fn run_isolate_worker(
     worker_id: u64,
     shared: Arc<WorkerShared>,
-    mut launch_rx: mpsc::UnboundedReceiver<SessionLaunch>,
+    mut launch_rx: mpsc::Receiver<SessionLaunch>,
     mut shutdown_rx: oneshot::Receiver<()>,
     use_shared_isolate: bool,
 ) {
-    let rt = tokio::runtime::Builder::new_current_thread()
+    let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(16)
         .thread_keep_alive(Duration::from_secs(2))
         .build()
-        .expect("failed to build isolate worker runtime");
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            tracing::error!(
+                worker_id,
+                "failed to build isolate worker runtime ({err}); cordoning worker"
+            );
+            shared.cordon();
+            // Drain any queued initial launch so its cmd_rx drops cleanly and
+            // remove this worker from POOL without panicking the server.
+            while launch_rx.try_recv().is_ok() {}
+            if let Some(tx) = POOL.finish_session(worker_id) {
+                let _ = tx.send(());
+            }
+            return;
+        }
+    };
 
     let final_close_reply: Option<oneshot::Sender<()>> = rt.block_on(async {
         let local = tokio::task::LocalSet::new();
@@ -568,7 +591,7 @@ mod tests {
         id: u64,
         thread_id: std::thread::ThreadId,
         shared: Arc<WorkerShared>,
-        launch_rx: mpsc::UnboundedReceiver<String>,
+        launch_rx: mpsc::Receiver<String>,
         shutdown_rx: oneshot::Receiver<()>,
         use_shared_isolate: bool,
     }
@@ -602,9 +625,10 @@ mod tests {
                     shutdown_rx,
                     use_shared_isolate,
                 });
-                thread_id
+                Ok(thread_id)
             },
         )
+        .expect("mock worker spawn must succeed")
     }
 
     #[test]
@@ -830,5 +854,18 @@ mod tests {
 
         clear_session_quarantine(sid);
         assert!(!is_session_quarantined(sid));
+    }
+
+    #[test]
+    fn wave_g_spawn_failure_returns_err_instead_of_panicking() {
+        let pool: IsolateWorkerPool<String> = IsolateWorkerPool::new();
+        let res = pool.checkout_or_spawn(
+            "s_fail".to_string(),
+            true,
+            4,
+            |_id, _shared, _rx, _shutdown, _use_shared| Err("OS thread limit reached".to_string()),
+        );
+        assert!(res.is_err(), "spawn error must propagate cleanly: {res:?}");
+        assert_eq!(pool.worker_count(), 0);
     }
 }

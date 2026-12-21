@@ -73,9 +73,11 @@ async fn ensure_attached_target(
     if let Some((tx, paused)) = existing {
         return Ok((engine, tx, paused));
     }
-    let (notif_tx, mut notif_rx) = mpsc::unbounded_channel::<String>();
+    let (notif_tx, mut notif_rx) = mpsc::channel::<String>(2048);
     let sink: diting::diting_js::NotificationSink = Arc::new(move |msg| {
-        let _ = notif_tx.send(msg);
+        if let Err(mpsc::error::TrySendError::Full(_)) = notif_tx.try_send(msg) {
+            tracing::warn!("v8 inspector notification queue full; dropping notification");
+        }
     });
     let (pause_tx, paused) = send_command(&engine, |reply| SessionCommand::AttachInspector {
         sink,

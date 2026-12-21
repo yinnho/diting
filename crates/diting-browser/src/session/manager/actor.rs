@@ -463,7 +463,12 @@ pub(super) async fn run_session_actor_task(
                             // timer's, a promise's — is owed its events the
                             // same way; nobody's reply will carry them.
                             if !actor.console_subs.is_empty() && actor.page.inner.take_pending_write_nav() {
-                                actor.console_subs.retain(|sub| sub.send(SessionEvent::WriteNav).is_ok());
+                                actor.console_subs.retain(|sub| {
+                                    super::super::state::try_publish_event(
+                                        sub,
+                                        SessionEvent::WriteNav,
+                                    )
+                                });
                             }
                             drain_console_publish(&mut actor.page, &mut actor.console_ring, &mut actor.console_subs);
                             publish_network(&mut actor.page, &mut actor.net_seen, &mut actor.console_subs);
@@ -789,7 +794,7 @@ struct SessionActor {
     /// Recent page console output, fed by drain_console after every command.
     console_ring: std::collections::VecDeque<Value>,
     /// Who is pushed console calls as they are drained (`Subscribe`).
-    console_subs: Vec<tokio::sync::mpsc::UnboundedSender<super::super::commands::SessionEvent>>,
+    console_subs: Vec<tokio::sync::mpsc::Sender<super::super::commands::SessionEvent>>,
     /// The last request row pushed or claimed (`NetworkEvent::seq`).
     net_seen: u64,
     /// Page budget counter (rate.rs): every page this session walks.

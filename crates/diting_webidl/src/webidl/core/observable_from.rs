@@ -248,7 +248,10 @@ pub(crate) fn subscribe_from_sync_iter(
             v8::tc_scope!(let tc, scope);
             let res = next_fn.call(tc, iter_obj.into(), &[]);
             if tc.has_caught() {
-                let ex = tc.exception().unwrap();
+                if tc.has_terminated() {
+                    return;
+                }
+                let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
                 tc.reset();
                 state_box.set_index(tc, 0, tv);
                 subscriber_error(tc, global, sub_st, ex);
@@ -269,7 +272,10 @@ pub(crate) fn subscribe_from_sync_iter(
             v8::tc_scope!(let tc, scope);
             let dv = step_obj.get(tc, dk.into());
             if tc.has_caught() {
-                let ex = tc.exception().unwrap();
+                if tc.has_terminated() {
+                    return;
+                }
+                let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
                 tc.reset();
                 state_box.set_index(tc, 0, tv);
                 subscriber_error(tc, global, sub_st, ex);
@@ -286,7 +292,10 @@ pub(crate) fn subscribe_from_sync_iter(
             v8::tc_scope!(let tc, scope);
             let vv = step_obj.get(tc, vk.into());
             if tc.has_caught() {
-                let ex = tc.exception().unwrap();
+                if tc.has_terminated() {
+                    return;
+                }
+                let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
                 tc.reset();
                 state_box.set_index(tc, 0, tv);
                 subscriber_error(tc, global, sub_st, ex);

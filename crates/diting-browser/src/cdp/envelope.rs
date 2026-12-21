@@ -39,6 +39,7 @@ use tokio::sync::{mpsc, Semaphore};
 use super::{params, Out, SharedHub};
 
 const MAX_IMMEDIATE_DISPATCHES: usize = 64;
+const LANE_QUEUE_CAPACITY: usize = 1024;
 
 /// Per-socket command scheduler: preserves strict FIFO arrival order per
 /// `sessionId` (so pipelined `mouseMoved -> mousePressed -> mouseReleased` and
@@ -47,8 +48,8 @@ const MAX_IMMEDIATE_DISPATCHES: usize = 64;
 /// in-flight `Fetch.requestPaused` or `Page.javascriptDialogOpening` never
 /// deadlocks.
 pub(super) struct SocketDispatcher {
-    lanes: HashMap<Option<String>, mpsc::UnboundedSender<(String, bool)>>,
-    io_lanes: HashMap<Option<String>, mpsc::UnboundedSender<String>>,
+    lanes: HashMap<Option<String>, mpsc::Sender<(String, bool)>>,
+    io_lanes: HashMap<Option<String>, mpsc::Sender<String>>,
     immediate_sem: Arc<Semaphore>,
 }
 
@@ -75,7 +76,7 @@ impl SocketDispatcher {
         hub: SharedHub,
         client: u64,
         home: Option<String>,
-        results_tx: mpsc::UnboundedSender<Out>,
+        results_tx: mpsc::Sender<Out>,
         text: String,
     ) {
         let (lane, kind, spawn_inline, is_nav_supersede) = routing_hint(&text);
@@ -95,7 +96,7 @@ impl SocketDispatcher {
                     Err(_) => return,
                 };
                 let out = super::dispatch(hub, client, home.as_deref(), &text).await;
-                let _ = results_tx.send(out);
+                let _ = results_tx.send(out).await;
             });
             return;
         }
@@ -104,12 +105,13 @@ impl SocketDispatcher {
             const MAX_IO_LANES_PER_SOCKET: usize = 512;
             if !self.io_lanes.contains_key(&lane) && self.io_lanes.len() >= MAX_IO_LANES_PER_SOCKET
             {
-                let _ = results_tx.send(lane_overflow_error(&text));
+                let _ = results_tx.try_send(lane_overflow_error(&text));
                 return;
             }
             let lane_key = lane.clone();
+            let results_tx_lane = results_tx.clone();
             let tx = self.io_lanes.entry(lane).or_insert_with(|| {
-                let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+                let (tx, mut rx) = mpsc::channel::<String>(LANE_QUEUE_CAPACITY);
                 tokio::spawn(async move {
                     loop {
                         let frame = match tokio::time::timeout(
@@ -131,14 +133,16 @@ impl SocketDispatcher {
                         };
                         let out =
                             super::dispatch(hub.clone(), client, home.as_deref(), &frame).await;
-                        if results_tx.send(out).is_err() {
+                        if results_tx_lane.send(out).await.is_err() {
                             break;
                         }
                     }
                 });
                 tx
             });
-            let _ = tx.send(text);
+            if let Err(mpsc::error::TrySendError::Full(dropped)) = tx.try_send(text) {
+                let _ = results_tx.try_send(lane_overflow_error(&dropped));
+            }
             return;
         }
         self.lanes.retain(|_, tx| !tx.is_closed());
@@ -146,12 +150,13 @@ impl SocketDispatcher {
         if !self.lanes.contains_key(&lane) && self.lanes.len() >= MAX_LANES_PER_SOCKET {
             // Reject overflow instead of spawning unbounded per-frame tasks when
             // a hostile client floods distinct sessionIds.
-            let _ = results_tx.send(lane_overflow_error(&text));
+            let _ = results_tx.try_send(lane_overflow_error(&text));
             return;
         }
         let lane_key = lane.clone();
+        let results_tx_lane = results_tx.clone();
         let tx = self.lanes.entry(lane).or_insert_with(|| {
-            let (tx, mut rx) = mpsc::unbounded_channel::<(String, bool)>();
+            let (tx, mut rx) = mpsc::channel::<(String, bool)>(LANE_QUEUE_CAPACITY);
             tokio::spawn(async move {
                 loop {
                     let next =
@@ -173,14 +178,14 @@ impl SocketDispatcher {
                     if inline {
                         let h = hub.clone();
                         let h_home = home.clone();
-                        let rtx = results_tx.clone();
+                        let rtx = results_tx_lane.clone();
                         let (enq_tx, enq_rx) = tokio::sync::oneshot::channel();
                         tokio::spawn(crate::session::pause_eval::ENQUEUED_SIGNAL.scope(
                             std::sync::Mutex::new(Some(enq_tx)),
                             async move {
                                 let out =
                                     super::dispatch(h, client, h_home.as_deref(), &frame).await;
-                                let _ = rtx.send(out);
+                                let _ = rtx.send(out).await;
                             },
                         ));
                         let _ = enq_rx.await;
@@ -205,22 +210,22 @@ impl SocketDispatcher {
                             tokio::select! {
                                 biased;
                                 out = &mut fut => {
-                                    if results_tx.send(out).is_err() {
+                                    if results_tx_lane.send(out).await.is_err() {
                                         break;
                                     }
                                 }
                                 () = &mut paused_sig => {
-                                    let rtx = results_tx.clone();
+                                    let rtx = results_tx_lane.clone();
                                     tokio::spawn(async move {
                                         let out = fut.await;
-                                        let _ = rtx.send(out);
+                                        let _ = rtx.send(out).await;
                                     });
                                 }
                             }
                         } else {
                             let out =
                                 super::dispatch(hub.clone(), client, home.as_deref(), &frame).await;
-                            if results_tx.send(out).is_err() {
+                            if results_tx_lane.send(out).await.is_err() {
                                 break;
                             }
                         }
@@ -229,7 +234,11 @@ impl SocketDispatcher {
             });
             tx
         });
-        let _ = tx.send((text, spawn_inline));
+        if let Err(mpsc::error::TrySendError::Full((dropped, _))) =
+            tx.try_send((text, spawn_inline))
+        {
+            let _ = results_tx.try_send(lane_overflow_error(&dropped));
+        }
     }
 }
 

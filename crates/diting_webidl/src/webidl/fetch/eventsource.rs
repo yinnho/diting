@@ -644,6 +644,9 @@ webidl_cb!(pub(crate) fn cb_eventsource_ctor(scope, args, mut rv) {
                             }
                         }
                         if tc.has_caught() {
+                            if tc.has_terminated() {
+                                return;
+                            }
                             tc.reset();
                         }
                     }

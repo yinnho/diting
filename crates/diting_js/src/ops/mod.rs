@@ -125,6 +125,7 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         props::op_register_property(),
         compression::op_codec_create(),
         compression::op_codec_step(),
+        compression::op_codec_drop(),
         svg::op_svg_path_len(),
         svg::op_svg_path_point(),
         dom_state::op_set_modal_dialog(),

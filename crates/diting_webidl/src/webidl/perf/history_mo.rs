@@ -941,6 +941,9 @@ webidl_cb!(fn cb_mo_flush(scope, global, _) -> Option<()> {
             v8::tc_scope!(let tc, scope);
             let _ = cb.call(tc, obs.into(), &[records.into(), obs.into()]);
             if tc.has_caught() {
+                if tc.has_terminated() {
+                    return None;
+                }
                 let ex = tc.exception();
                 tc.reset();
                 ex

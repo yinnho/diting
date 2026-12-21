@@ -520,6 +520,9 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) -> Option<()> {
                             v8::tc_scope!(let tc, scope);
                             let _ = call_method(tc, el, "connectedCallback", &[]);
                             if tc.has_caught() {
+                                if tc.has_terminated() {
+                                    return None;
+                                }
                                 tc.reset();
                             }
                         }
@@ -571,6 +574,9 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) -> Option<()> {
                                 v8::tc_scope!(let tc, scope);
                                 let _ = call_method(tc, el, "connectedCallback", &[]);
                                 if tc.has_caught() {
+                                    if tc.has_terminated() {
+                                        return None;
+                                    }
                                     tc.reset();
                                 }
                             }
@@ -580,17 +586,28 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) -> Option<()> {
                 }
             }
 
+            const MAX_CE_BFS_NODES: usize = 100_000;
+            let visited = v8::Set::new(scope);
             let mut queue: Vec<Local<v8::Object>> = Vec::new();
             if include_root {
+                let _ = visited.add(scope, root.into());
                 queue.push(root);
             } else {
                 let nt = prop_i32(scope, root, "nodeType").unwrap_or(0);
                 if nt == 1 || nt == 11 {
                     if let Some(kids) = prop_obj(scope, root, "childNodes") {
-                        let len = prop_u32(scope, kids, "length").unwrap_or(0);
+                        let len = prop_u32(scope, kids, "length")
+                            .unwrap_or(0)
+                            .min(MAX_CE_BFS_NODES as u32);
                         for i in 0..len {
+                            if queue.len() >= MAX_CE_BFS_NODES || scope.is_execution_terminating() {
+                                break;
+                            }
                             if let Some(k) = idx_obj(scope, kids, i) {
-                                queue.push(k);
+                                if !visited.has(scope, k.into()).unwrap_or(false) {
+                                    let _ = visited.add(scope, k.into());
+                                    queue.push(k);
+                                }
                             }
                         }
                     }
@@ -598,13 +615,26 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) -> Option<()> {
             }
             let mut idx = 0;
             while idx < queue.len() {
+                if scope.is_execution_terminating() {
+                    return None;
+                }
                 let el = queue[idx];
                 idx += 1;
-                if let Some(kids) = prop_obj(scope, el, "childNodes") {
-                    let len = prop_u32(scope, kids, "length").unwrap_or(0);
-                    for j in 0..len {
-                        if let Some(k) = idx_obj(scope, kids, j) {
-                            queue.push(k);
+                if queue.len() < MAX_CE_BFS_NODES {
+                    if let Some(kids) = prop_obj(scope, el, "childNodes") {
+                        let len = prop_u32(scope, kids, "length")
+                            .unwrap_or(0)
+                            .min(MAX_CE_BFS_NODES as u32);
+                        for j in 0..len {
+                            if queue.len() >= MAX_CE_BFS_NODES || scope.is_execution_terminating() {
+                                break;
+                            }
+                            if let Some(k) = idx_obj(scope, kids, j) {
+                                if !visited.has(scope, k.into()).unwrap_or(false) {
+                                    let _ = visited.add(scope, k.into());
+                                    queue.push(k);
+                                }
+                            }
                         }
                     }
                 }
@@ -636,6 +666,9 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) -> Option<()> {
                         v8::tc_scope!(let tc, scope);
                         let _ = call_method(tc, el, "connectedCallback", &[]);
                         if tc.has_caught() {
+                            if tc.has_terminated() {
+                                return None;
+                            }
                             tc.reset();
                         }
                     }

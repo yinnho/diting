@@ -633,7 +633,12 @@ pub async fn verify(
     predicate: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     validate_name(name)?;
-    let record = match load(owner, name) {
+    let owner_load = owner.to_string();
+    let name_load = name.to_string();
+    let loaded = tokio::task::spawn_blocking(move || load(&owner_load, &name_load))
+        .await
+        .map_err(|e| format!("account load task failed: {e}"))?;
+    let record = match loaded {
         Some((text, _)) => serde_json::from_str::<serde_json::Value>(&text)
             .unwrap_or(serde_json::json!({"version": 1})),
         None => serde_json::json!({"version": 1}),
@@ -891,7 +896,12 @@ pub async fn login(
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err(format!("URL must be http(s): {url}"));
     }
-    let record = match load(owner, name) {
+    let owner_load = owner.to_string();
+    let name_load = name.to_string();
+    let loaded = tokio::task::spawn_blocking(move || load(&owner_load, &name_load))
+        .await
+        .map_err(|e| format!("account load task failed: {e}"))?;
+    let record = match loaded {
         Some((text, _)) => serde_json::from_str::<serde_json::Value>(&text)
             .unwrap_or(serde_json::json!({"version": 1})),
         None => serde_json::json!({"version": 1}),

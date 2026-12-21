@@ -51,7 +51,9 @@ pub(crate) async fn import_curl_handler(
 /// List the caller's accounts: metadata only (name, domains, cookie count,
 /// last verify verdict) — cookie values are credentials and never leave.
 pub(crate) async fn accounts_handler() -> impl IntoResponse {
-    let accounts = account::list(crate::store::REST_OWNER);
+    let accounts = tokio::task::spawn_blocking(|| account::list(crate::store::REST_OWNER))
+        .await
+        .unwrap_or_default();
     axum::Json(serde_json::json!({ "count": accounts.len(), "accounts": accounts }))
 }
 
@@ -61,7 +63,12 @@ pub(crate) async fn accounts_handler() -> impl IntoResponse {
 pub(crate) async fn account_delete_handler(
     axum::extract::Path(name): axum::extract::Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
-    if !account::delete(crate::store::REST_OWNER, &name) {
+    let name_c = name.clone();
+    let deleted =
+        tokio::task::spawn_blocking(move || account::delete(crate::store::REST_OWNER, &name_c))
+            .await
+            .unwrap_or(false);
+    if !deleted {
         return Err(AppError::NotFound(format!("no account named {name:?}")));
     }
     Ok((StatusCode::OK, Json(serde_json::json!({ "deleted": name }))))

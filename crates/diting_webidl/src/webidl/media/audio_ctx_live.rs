@@ -82,6 +82,9 @@ webidl_cb!(pub(crate) fn cb_ac_acc_method(scope, global, args, mut rv) {
                 _ => "suspended",
             };
             ctx_set_state(scope, global, this, st);
+            if op == 4 {
+                crate::webidl::worker::worklet::dispose_audio_worklet_for_ctx(scope, this);
+            }
             if let Some(pc) = prop_obj(scope, global, "Promise") {
                 rv_opt(&mut rv, call_method(scope, pc, "resolve", &[]));
             }

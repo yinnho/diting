@@ -184,10 +184,21 @@ pub(crate) fn drain_console(
 /// its own console calls (the face needs them before its answer), so it
 /// drains quietly; here nothing waits on the entries, they are pushed.
 /// A subscriber whose receiver is gone is dropped.
+/// Try to push one `SessionEvent` to a bounded subscriber channel. Returns
+/// `false` ONLY when the receiver is closed so slow subscribers drop overflow
+/// events rather than being permanently detached.
+pub(crate) fn try_publish_event(sub: &mpsc::Sender<SessionEvent>, ev: SessionEvent) -> bool {
+    match sub.try_send(ev) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => true,
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
 pub(crate) fn drain_console_publish(
     page: &mut Page,
     ring: &mut std::collections::VecDeque<Value>,
-    subs: &mut Vec<mpsc::UnboundedSender<SessionEvent>>,
+    subs: &mut Vec<mpsc::Sender<SessionEvent>>,
 ) {
     let calls = drain_console(page, ring);
     if calls.is_empty() || subs.is_empty() {
@@ -195,12 +206,14 @@ pub(crate) fn drain_console_publish(
     }
     subs.retain(|sub| {
         calls.iter().all(|(level, text, url)| {
-            sub.send(SessionEvent::Console {
-                level: level.clone(),
-                text: text.clone(),
-                url: url.clone(),
-            })
-            .is_ok()
+            try_publish_event(
+                sub,
+                SessionEvent::Console {
+                    level: level.clone(),
+                    text: text.clone(),
+                    url: url.clone(),
+                },
+            )
         })
     });
 }
@@ -212,7 +225,7 @@ pub(crate) fn drain_console_publish(
 pub(crate) fn publish_network(
     page: &mut Page,
     seen: &mut u64,
-    subs: &mut Vec<mpsc::UnboundedSender<SessionEvent>>,
+    subs: &mut Vec<mpsc::Sender<SessionEvent>>,
 ) {
     if subs.is_empty() {
         return;
@@ -242,10 +255,8 @@ pub(crate) fn publish_network(
         }
     }
     subs.retain(|sub| {
-        rows.iter().all(|row| {
-            sub.send(SessionEvent::Network(Box::new(row.clone())))
-                .is_ok()
-        })
+        rows.iter()
+            .all(|row| try_publish_event(sub, SessionEvent::Network(Box::new(row.clone()))))
     });
 }
 

@@ -215,7 +215,7 @@ fn report_module_uncaught_error(
     } else {
         let _ = report_fn.call(tc, global.into(), &[err]);
     }
-    if tc.has_caught() {
+    if tc.has_caught() && !tc.has_terminated() {
         tc.reset();
     }
 }

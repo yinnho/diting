@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::Sender;
 
 use super::cors::request_origin;
 use super::fetch_gate::{gate_failure, validate_fetch_url};
@@ -101,7 +101,7 @@ pub(crate) fn build_paused_headers(
 
 /// Pause a single request hop on `tx` and await the client's `InterceptResolution`.
 pub(crate) async fn pause_request_hop(
-    tx: &UnboundedSender<InterceptedRequest>,
+    tx: &Sender<InterceptedRequest>,
     url: &str,
     method: &str,
     headers: HashMap<String, String>,
@@ -124,7 +124,7 @@ pub(crate) async fn pause_request_hop(
         response_body: None,
         resolver: resolve_tx,
     };
-    if tx.send(intercepted).is_err() {
+    if tx.try_send(intercepted).is_err() {
         return None;
     }
     let timeout_ms = INTERCEPT_RESOLUTION_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed);
@@ -152,7 +152,7 @@ pub(crate) enum RedirectPauseAction {
 /// header/URL/method/body semantics in place.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_redirect_hop_interception(
-    tx: &UnboundedSender<InterceptedRequest>,
+    tx: &Sender<InterceptedRequest>,
     row_id: &str,
     resource_type: &str,
     page_origin: &str,
@@ -340,7 +340,7 @@ pub(crate) enum InitialInterceptOutcome {
 /// forbidden URLs and deferred `UnsafePort` rejections).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn pause_initial_hop(
-    tx: &UnboundedSender<InterceptedRequest>,
+    tx: &Sender<InterceptedRequest>,
     row_id: &str,
     resource_type: &str,
     page_origin: &str,
@@ -747,7 +747,7 @@ pub(crate) fn apply_sw_initial_hop(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_post_walk_intercept(
     state: &std::rc::Rc<std::cell::RefCell<diting_runtime::state::OpState>>,
-    tx: &UnboundedSender<InterceptedRequest>,
+    tx: &Sender<InterceptedRequest>,
     deps: &mut super::fetch_walk::FetchWalkDeps,
     outcome: &mut FetchWalkOutcome,
     fetch_rt: &str,
@@ -779,7 +779,7 @@ pub(crate) async fn run_post_walk_intercept(
             response_body,
             resolver: resolve_tx,
         };
-        tx.send(req).ok().map(|()| resolve_rx)
+        tx.try_send(req).ok().map(|()| resolve_rx)
     };
     // 1. 401 HTTP Basic Auth challenge (`Fetch.authRequired`), up to 5 rounds.
     for _ in 0..5 {

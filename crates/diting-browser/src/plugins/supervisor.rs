@@ -322,52 +322,51 @@ impl PluginManager {
             .port();
         drop(listener);
 
-        let _ = std::fs::create_dir_all(&slot.data_dir);
+        let _ = tokio::fs::create_dir_all(&slot.data_dir).await;
 
         // Re-verify local binary containment (fail-closed) and digest at spawn
         // time on a blocking worker thread to close TOCTOU symlink/binary-swap
         // windows without stalling the Tokio async executor.
         let spawn_cmd = if slot.spec.command_is_local {
-            let Some(canon_cmd) = super::manifest::path_stays_within_dir_strict(
-                &slot.spec.dir,
-                &slot.spec.resolved_command,
-            ) else {
-                let msg = format!(
-                    "plugin '{}': command '{}' missing or escaped plugin directory before spawn",
-                    slot.spec.manifest.id,
-                    slot.spec.resolved_command.display()
-                );
-                *slot.last_error.lock().await = Some(msg.clone());
-                return Err(msg);
-            };
-            if let Some(ref expected_hex) = slot.spec.binary_sha256_full {
-                let hash_path = canon_cmd.clone();
-                let hashed = tokio::task::spawn_blocking(move || {
-                    super::manifest::sha256_regular_hex(&hash_path)
-                })
-                .await
-                .map_err(|e| format!("plugin hash task failed: {e}"))?;
-                match hashed {
-                    Ok(actual) if actual == *expected_hex => {}
-                    Ok(_) => {
-                        let msg = format!(
-                            "plugin '{}': binary digest changed since discovery",
-                            slot.spec.manifest.id
-                        );
-                        *slot.last_error.lock().await = Some(msg.clone());
-                        return Err(msg);
-                    }
-                    Err(e) => {
-                        let msg = format!(
-                            "plugin '{}': failed to verify binary before spawn: {e}",
-                            slot.spec.manifest.id
-                        );
-                        *slot.last_error.lock().await = Some(msg.clone());
-                        return Err(msg);
+            let dir_c = slot.spec.dir.clone();
+            let resolved_c = slot.spec.resolved_command.clone();
+            let expected_hex = slot.spec.binary_sha256_full.clone();
+            let plugin_id = slot.spec.manifest.id.clone();
+            let verify_res = tokio::task::spawn_blocking(move || {
+                let Some(canon_cmd) =
+                    super::manifest::path_stays_within_dir_strict(&dir_c, &resolved_c)
+                else {
+                    return Err(format!(
+                        "plugin '{plugin_id}': command '{}' missing or escaped plugin directory before spawn",
+                        resolved_c.display()
+                    ));
+                };
+                if let Some(expected_hex) = expected_hex {
+                    match super::manifest::sha256_regular_hex(&canon_cmd) {
+                        Ok(actual) if actual == expected_hex => {}
+                        Ok(_) => {
+                            return Err(format!(
+                                "plugin '{plugin_id}': binary digest changed since discovery"
+                            ));
+                        }
+                        Err(e) => {
+                            return Err(format!(
+                                "plugin '{plugin_id}': failed to verify binary before spawn: {e}"
+                            ));
+                        }
                     }
                 }
+                Ok(canon_cmd)
+            })
+            .await
+            .map_err(|e| format!("plugin verify task failed: {e}"))?;
+            match verify_res {
+                Ok(canon_cmd) => canon_cmd,
+                Err(msg) => {
+                    *slot.last_error.lock().await = Some(msg.clone());
+                    return Err(msg);
+                }
             }
-            canon_cmd
         } else {
             slot.spec.resolved_command.clone()
         };

@@ -568,7 +568,7 @@ webidl_cb!(fn cb_prune_removed_frames(scope, args) -> Option<()> {
             }
             if let Some(old_win) = prop_obj(scope, f, "_iframeWin") {
                 crate::webidl::streams::websocket::close_iframe_owned_websockets(scope, old_win);
-                super::iframe_context::dispose_for_win(scope, old_win);
+                super::iframe_context::dispose_for_win_safe(scope, old_win);
             }
             crate::webidl::html::htmlelem_core::def_own_hidden(scope, f, "_iframeLoadUrl", nv.into());
             crate::webidl::html::htmlelem_core::def_own_hidden(scope, f, "_iframeWinProxy", nv.into());

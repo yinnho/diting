@@ -501,6 +501,18 @@ pub(super) fn op_codec_create(state: &OpState, is_compress: bool, #[string] form
     id
 }
 
+/// Release a streaming codec handle early (on `TransformStream` `cancel` /
+/// `abort`, constructor failure, or GC finalization of an abandoned stream).
+#[diting_op]
+pub(super) fn op_codec_drop(state: &OpState, id: i32) {
+    if id <= 0 {
+        return;
+    }
+    let gs_rc = state.borrow::<SharedState>().clone();
+    let gs = gs_rc.borrow();
+    gs.codecs.borrow_mut().handles.remove(&id);
+}
+
 /// Feed a base64 chunk into codec `id` (`finish == false` for `transform()`,
 /// `finish == true` for `flush()`).
 ///

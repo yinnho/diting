@@ -382,8 +382,8 @@ pub struct Page {
     /// CDP bridge receives every script-initiated fetch()/XHR as an
     /// `InterceptedRequest` and answers with a resolution. Cleared by
     /// `set_fetch_intercept(None)`.
-    intercept_tx: Option<tokio::sync::mpsc::UnboundedSender<diting_js::ops::InterceptedRequest>>,
-    dialog_tx: Option<tokio::sync::mpsc::UnboundedSender<diting_js::ops::DialogPause>>,
+    intercept_tx: Option<tokio::sync::mpsc::Sender<diting_js::ops::InterceptedRequest>>,
+    dialog_tx: Option<tokio::sync::mpsc::Sender<diting_js::ops::DialogPause>>,
     storage_partition: Option<String>,
     // Scripts to execute in the page's JS context BEFORE any of the page's
     // own scripts run — the CDP `Page.addScriptToEvaluateOnNewDocument`

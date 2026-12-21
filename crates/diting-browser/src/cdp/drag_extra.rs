@@ -786,7 +786,10 @@ pub(super) async fn handle_drag(
         (page.engine_session.clone(), page.ignore_input_events)
     };
     if !ignore {
-        let payload = build_payload_json(data);
+        let data_owned = data.clone();
+        let payload = tokio::task::spawn_blocking(move || build_payload_json(&data_owned))
+            .await
+            .map_err(|e| Failure::from(format!("drag payload worker failed: {e}")))?;
         let payload_lit = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
         let kind_lit = serde_json::to_string(norm_kind).unwrap_or_else(|_| "\"drop\"".into());
         let script = format!(

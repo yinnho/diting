@@ -36,8 +36,8 @@ pub(super) async fn follow(
     hub: SharedHub,
     target: String,
     engine: &str,
-) -> Option<mpsc::UnboundedSender<SessionEvent>> {
-    let (sink, mut events) = mpsc::unbounded_channel();
+) -> Option<mpsc::Sender<SessionEvent>> {
+    let (sink, mut events) = mpsc::channel(2048);
     if send_command(engine, |reply| SessionCommand::Subscribe {
         sink: sink.clone(),
         reply,
@@ -204,7 +204,7 @@ pub(super) async fn follow(
                                     response_body: None,
                                     resolver: res_tx,
                                 };
-                                if tx.send(req).is_ok() {
+                                if tx.try_send(req).is_ok() {
                                     let _ = tokio::time::timeout(
                                         std::time::Duration::from_secs(5),
                                         res_rx,

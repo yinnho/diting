@@ -496,6 +496,7 @@ webidl_cb!(fn cb_sw_reg_method(scope, global, args, mut rv) -> Option<()> {
             let tv = v8::Boolean::new(scope, true);
             entry.set_index(scope, RE_UNREGISTERED, tv.into());
             let scope_str = idx_str_lossy(scope, entry, RE_SCOPE).unwrap_or_default();
+            dispose_sw_context(scope, &scope_str);
             if let Some(ops) = ops_obj(scope, global) {
                 let sv = v8_str(scope, &scope_str);
                 let _ = call_method(scope, ops, "op_sw_remove_reg", &[sv.into()]);
@@ -892,13 +893,31 @@ fn boot_service_worker<'s>(
     set_prop(scope, wself, "removeEventListener", f_rem.into());
     set_prop(scope, wself, "importScripts", noop_imp.into());
 
+    let scope_str = idx_str_lossy(scope, entry, RE_SCOPE).unwrap_or_default();
     if let Some(realm) = crate::realm_state::ensure_realm_from_scope(scope) {
-        realm.sw_contexts.borrow_mut().push(wctx_g.clone());
+        const MAX_SW_CONTEXTS: usize = 64;
+        let prev = {
+            let mut map = realm.sw_contexts.borrow_mut();
+            let prev = map.remove(&scope_str);
+            if map.len() >= MAX_SW_CONTEXTS {
+                // Evict one inactive context if the realm hit the cap.
+                if let Some(evict_key) = map.keys().next().cloned() {
+                    if let Some(evicted) = map.remove(&evict_key) {
+                        Local::new(scope, &evicted).clear_all_slots();
+                    }
+                }
+            }
+            map.insert(scope_str.clone(), wctx_g.clone());
+            prev
+        };
+        if let Some(old_ctx) = prev {
+            Local::new(scope, &old_ctx).clear_all_slots();
+        }
     }
 
     if !code.trim().is_empty() {
         let script_url_str = idx_str_lossy(scope, entry, RE_SCRIPT_URL).unwrap_or_default();
-        let eval_res: Result<(), v8::Global<v8::Value>> = {
+        let eval_res: Result<(), Option<v8::Global<v8::Value>>> = {
             v8::scope!(let hs, scope);
             let wctx_l = Local::new(hs, &wctx_g);
             let wscope = &mut v8::ContextScope::new(hs, wctx_l);
@@ -926,27 +945,52 @@ fn boot_service_worker<'s>(
                 Some(script) => {
                     let r = script.run(tc);
                     if tc.has_caught() || r.is_none() {
-                        let ex = tc.exception().unwrap_or(undef);
-                        tc.reset();
-                        Err(v8::Global::new(tc, ex))
+                        if tc.has_terminated() {
+                            Err(None)
+                        } else {
+                            let ex = tc.exception().unwrap_or(undef);
+                            tc.reset();
+                            Err(Some(v8::Global::new(tc, ex)))
+                        }
                     } else {
                         Ok(())
                     }
                 }
                 None => {
-                    let ex = tc.exception().unwrap_or(undef);
-                    tc.reset();
-                    Err(v8::Global::new(tc, ex))
+                    if tc.has_terminated() {
+                        Err(None)
+                    } else {
+                        let ex = tc.exception().unwrap_or(undef);
+                        tc.reset();
+                        Err(Some(v8::Global::new(tc, ex)))
+                    }
                 }
             }
         };
-        if let Err(ex_g) = eval_res {
-            return Err(Local::new(scope, ex_g));
+        if let Err(ex_opt) = eval_res {
+            dispose_sw_context(scope, &scope_str);
+            return Err(match ex_opt {
+                Some(ex_g) => Local::new(scope, ex_g),
+                None => v8::undefined(scope).into(),
+            });
         }
     }
 
     entry.set_index(scope, RE_WSELF, wself.into());
     Ok(wself)
+}
+
+fn dispose_sw_context(scope: &mut v8::PinScope<'_, '_>, scope_str: &str) {
+    let Some(realm) = crate::realm_state::realm_from_scope(scope) else {
+        return;
+    };
+    let removed = realm.sw_contexts.borrow_mut().remove(scope_str);
+    if let Some(ctx_g) = removed {
+        let local_ctx = Local::new(scope, &ctx_g);
+        if local_ctx != scope.get_current_context() {
+            local_ctx.clear_all_slots();
+        }
+    }
 }
 
 pub(crate) fn dispatch_wself_event(
@@ -956,10 +1000,31 @@ pub(crate) fn dispatch_wself_event(
     ty: &str,
     ev: Local<'_, v8::Object>,
 ) {
+    let target_ctx = wself.get_creation_context(scope);
+    if let Some(wctx) = target_ctx {
+        v8::scope!(let hs, scope);
+        let cscope = &mut v8::ContextScope::new(hs, wctx);
+        let wself_l = Local::new(cscope, wself);
+        let ev_l = Local::new(cscope, ev);
+        dispatch_wself_event_in_scope(cscope, wself_l, ty, ev_l);
+    } else {
+        dispatch_wself_event_in_scope(scope, wself, ty, ev);
+    }
+}
+
+fn dispatch_wself_event_in_scope(
+    scope: &mut v8::PinScope<'_, '_>,
+    wself: Local<'_, v8::Object>,
+    ty: &str,
+    ev: Local<'_, v8::Object>,
+) {
     v8::tc_scope!(let tc, scope);
     if let Some(on_fn) = prop_fn(tc, wself, &format!("on{ty}")) {
         let _ = on_fn.call(tc, wself.into(), &[ev.into()]);
         if tc.has_caught() {
+            if tc.has_terminated() {
+                return;
+            }
             tc.reset();
         }
     }
@@ -972,7 +1037,7 @@ pub(crate) fn dispatch_wself_event(
         let mut fns = Vec::with_capacity((snap_len as usize).min(64));
         for i in 0..snap_len {
             if tc.is_execution_terminating() {
-                break;
+                return;
             }
             if let Some(f) = idx_fn(tc, list, i) {
                 fns.push(f);
@@ -981,6 +1046,9 @@ pub(crate) fn dispatch_wself_event(
         for f in fns {
             let _ = f.call(tc, wself.into(), &[ev.into()]);
             if tc.has_caught() {
+                if tc.has_terminated() {
+                    return;
+                }
                 tc.reset();
             }
         }

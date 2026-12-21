@@ -104,9 +104,20 @@ pub(super) async fn print_to_pdf(
     let selected = parse_page_ranges(page_ranges, total_pages)?;
     let w_pt = w_in * 72.0;
     let h_pt = h_in * 72.0;
-    let pdf_bytes = build_pdf(w_pt, h_pt, &selected, &body_text);
+    let as_stream = transfer_mode == "ReturnAsStream";
+    let (pdf_bytes, b64_opt) = tokio::task::spawn_blocking(move || {
+        let pdf_bytes = build_pdf(w_pt, h_pt, &selected, &body_text);
+        if as_stream {
+            (pdf_bytes, None)
+        } else {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&pdf_bytes);
+            (Vec::new(), Some(b64))
+        }
+    })
+    .await
+    .map_err(|e| Failure::from(format!("PDF render task failed: {e}")))?;
 
-    if transfer_mode == "ReturnAsStream" {
+    if as_stream {
         let handle = super::fetch::register_io_stream(&streams, pdf_bytes).await;
         Ok(Out::from_frames(vec![ok(
             id,
@@ -114,11 +125,10 @@ pub(super) async fn print_to_pdf(
             json!({ "data": "", "stream": handle }),
         )]))
     } else {
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&pdf_bytes);
         Ok(Out::from_frames(vec![ok(
             id,
             Some(session),
-            json!({ "data": b64 }),
+            json!({ "data": b64_opt.unwrap_or_default() }),
         )]))
     }
 }

@@ -481,6 +481,11 @@ pub struct SharedIsolate {
     pub(crate) fg_entry: Arc<ForegroundEntry>,
     pub(crate) fg_key: usize,
     pub(crate) active_js: Arc<AtomicBool>,
+    /// Live `v8::Weak<v8::Context>` finalizers retaining detached `OpSet`s
+    /// until V8 collects each retired context (self-removed on finalizer run
+    /// and cleared on isolate teardown so `Box<WeakData>` never leaks).
+    retired_op_sets: Rc<RefCell<std::collections::HashMap<u64, v8::Weak<v8::Context>>>>,
+    next_retired_op_id: u64,
     /// `Option` so [`Self::mark_wedged`] can leak the isolate cleanly on drop
     /// (#332 watchdog wedge protection) without `ManuallyDrop` UB.
     isolate: Option<v8::OwnedIsolate>,
@@ -501,6 +506,11 @@ impl Drop for SharedIsolate {
             // holding rusty_v8's isolate handle mutex — disposing would block
             // forever. Leak inspector + isolate; keep fg_key registered so its
             // address cannot collide and `live_isolates()` stays honest.
+            if let Ok(mut retired) = self.retired_op_sets.try_borrow_mut() {
+                for (_, w) in retired.drain() {
+                    leak_wedged(w);
+                }
+            }
             if let Some(insp) = self.inspector.take() {
                 leak_wedged(insp);
             }
@@ -512,12 +522,22 @@ impl Drop for SharedIsolate {
         // Deregister from foreground-task registry BEFORE dropping the isolate
         // so address reuse by a later isolate never routes into a dead queue.
         crate::foreground::deregister(self.fg_key);
-        // Drop inspector BEFORE isolate while the isolate is entered.
-        if let Some(insp) = self.inspector.take() {
-            if let Some(iso) = self.isolate.as_mut() {
-                let _enter = IsolateEnterGuard::new(iso);
+        // Drop remaining weak handles + inspector BEFORE isolate while entered
+        // so V8 cancels weak callbacks cleanly and `live_weak_count` hits 0.
+        let pending_retired: Vec<v8::Weak<v8::Context>> = self
+            .retired_op_sets
+            .try_borrow_mut()
+            .map(|mut m| m.drain().map(|(_, w)| w).collect())
+            .unwrap_or_default();
+        if let Some(iso) = self.isolate.as_mut() {
+            let _enter = IsolateEnterGuard::new(iso);
+            drop(pending_retired);
+            if let Some(insp) = self.inspector.take() {
                 drop(insp);
-            } else {
+            }
+        } else {
+            drop(pending_retired);
+            if let Some(insp) = self.inspector.take() {
                 drop(insp);
             }
         }
@@ -602,6 +622,8 @@ impl SharedIsolate {
             fg_entry,
             fg_key,
             active_js: Arc::new(AtomicBool::new(false)),
+            retired_op_sets: Rc::new(RefCell::new(std::collections::HashMap::new())),
+            next_retired_op_id: 1,
             isolate: Some(isolate),
         })))
     }
@@ -845,6 +867,8 @@ impl SharedIsolate {
             active_realm_gate,
             active_contexts,
             disposed_contexts,
+            retired_op_sets,
+            next_retired_op_id,
             ..
         } = self;
 
@@ -890,16 +914,24 @@ impl SharedIsolate {
                                 st.clear();
                             }
                             op_set.detach_state();
+                            let weak_id = *next_retired_op_id;
+                            *next_retired_op_id = next_retired_op_id.wrapping_add(1).max(1);
+                            let retired_ref = Rc::clone(retired_op_sets);
                             let weak = v8::Weak::with_guaranteed_finalizer(
                                 cs,
                                 local_ctx,
                                 Box::new(move || {
                                     crate::op_reg::guard_v8_boundary((), || {
                                         drop(op_set);
+                                        if let Ok(mut map) = retired_ref.try_borrow_mut() {
+                                            map.remove(&weak_id);
+                                        }
                                     });
                                 }),
                             );
-                            let _pinned = std::mem::ManuallyDrop::new(weak);
+                            if let Ok(mut map) = retired_op_sets.try_borrow_mut() {
+                                map.insert(weak_id, weak);
+                            }
                         }
                     }
                 }
@@ -1562,5 +1594,28 @@ mod tests {
             "sibling vm_b must NOT inherit vm_a's cdp_terminated flag"
         );
         assert_eq!(vm_b.eval_string("1 + 1").unwrap(), "2");
+    }
+
+    #[test]
+    fn wave_g_retired_op_sets_weak_handles_reclaimed_without_leak() {
+        let shared = SharedIsolate::new();
+        let mut keep_alive = Vm::new_in_shared_isolate(shared.clone());
+        keep_alive.eval_string("globalThis.k = 1").unwrap();
+
+        for i in 0..8 {
+            let mut tmp = Vm::new_in_shared_isolate(shared.clone());
+            tmp.eval_string(&format!("globalThis.x = {i}")).unwrap();
+            drop(tmp);
+        }
+        // Trigger GC inside the shared isolate; retired op-set Weak finalizers
+        // must drop their entries from `retired_op_sets` (never ManuallyDrop-leaked).
+        shared.borrow_mut().shrink_heap();
+        let remaining = shared.borrow().retired_op_sets.borrow().len();
+        assert!(
+            remaining < 8,
+            "expected GC to reclaim retired op_set weak handles, still had {remaining}"
+        );
+        drop(keep_alive);
+        drop(shared);
     }
 }

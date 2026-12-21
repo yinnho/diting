@@ -53,6 +53,9 @@ pub(crate) struct IframeContextRegistry {
     next_id: u32,
     contexts: HashMap<u32, v8::Global<v8::Context>>,
     iso_contexts: HashMap<i64, v8::Global<v8::Context>>,
+    /// Maps CDP isolated `world_id` -> owning child iframe `ctx_id` so detaching
+    /// or navigating a child iframe evicts its isolated-world contexts too.
+    iso_owners: HashMap<i64, u32>,
 }
 
 impl IframeContextRegistry {
@@ -64,6 +67,7 @@ impl IframeContextRegistry {
         }
         let iso_drained: Vec<v8::Global<v8::Context>> =
             self.iso_contexts.drain().map(|(_, c)| c).collect();
+        self.iso_owners.clear();
         for ctx_g in iso_drained {
             let local_ctx = Local::new(scope, &ctx_g);
             local_ctx.clear_all_slots();
@@ -73,12 +77,27 @@ impl IframeContextRegistry {
     pub(crate) fn clear(&mut self) {
         self.contexts.clear();
         self.iso_contexts.clear();
+        self.iso_owners.clear();
     }
 
     fn dispose_id(&mut self, scope: &mut v8::PinScope<'_, '_>, id: u32) {
         if let Some(ctx_g) = self.contexts.remove(&id) {
             let local_ctx = Local::new(scope, &ctx_g);
             local_ctx.clear_all_slots();
+        }
+        let dead_worlds: Vec<i64> = self
+            .iso_owners
+            .iter()
+            .filter_map(|(&wid, &owner)| (owner == id).then_some(wid))
+            .collect();
+        for wid in dead_worlds {
+            self.iso_owners.remove(&wid);
+            if let Some(iso_g) = self.iso_contexts.remove(&wid) {
+                let local_ctx = Local::new(scope, &iso_g);
+                if local_ctx != scope.get_current_context() {
+                    local_ctx.clear_all_slots();
+                }
+            }
         }
     }
 }
@@ -637,6 +656,9 @@ pub(crate) fn compile_and_call_module_in_child<'s>(
             async_ctor.new_instance(s, &params)
         });
         if tc.has_caught() {
+            if tc.has_terminated() {
+                return Err(v8::undefined(tc).into());
+            }
             let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
             tc.reset();
             Err(ex)
@@ -654,6 +676,9 @@ pub(crate) fn compile_and_call_module_in_child<'s>(
     v8::tc_scope!(let tc, cscope);
     let res = async_fn.call(tc, undef, &call_args);
     if tc.has_caught() {
+        if tc.has_terminated() {
+            return Err(undef);
+        }
         let ex = tc.exception().unwrap_or(undef);
         tc.reset();
         Err(ex)
@@ -839,7 +864,18 @@ fn ensure_isolated_world_context<'s>(
                 iso_proxy.define_own_property(cscope, dk.into(), doc_v, PropertyAttribute::NONE);
         }
     }
-    reg.borrow_mut().iso_contexts.insert(world_id, iso_ctx_g);
+    let owner_iframe_id = host_doc
+        .and_then(as_obj)
+        .and_then(|d| prop_obj(scope, d, "_iframeEl"))
+        .and_then(|el| prop_obj(scope, el, "_iframeWin"))
+        .and_then(|w| ctx_id_of_win(scope, w));
+    {
+        let mut borrow = reg.borrow_mut();
+        borrow.iso_contexts.insert(world_id, iso_ctx_g);
+        if let Some(oid) = owner_iframe_id {
+            borrow.iso_owners.insert(world_id, oid);
+        }
+    }
     let borrow = reg.borrow();
     borrow
         .iso_contexts
@@ -861,12 +897,18 @@ fn run_script_in_target_context<'s>(
             let src_s = v8_str(tc, code);
             let compiled = v8::Script::compile(tc, src_s, None);
             if tc.has_caught() {
+                if tc.has_terminated() {
+                    return Err(v8::Global::new(tc, undef));
+                }
                 let ex = tc.exception().unwrap_or(undef);
                 tc.reset();
                 Err(v8::Global::new(tc, ex))
             } else if let Some(script) = compiled {
                 let res = script.run(tc);
                 if tc.has_caught() {
+                    if tc.has_terminated() {
+                        return Err(v8::Global::new(tc, undef));
+                    }
                     let ex = tc.exception().unwrap_or(undef);
                     tc.reset();
                     Err(v8::Global::new(tc, ex))
@@ -916,12 +958,18 @@ fn call_decl_in_target_context<'s>(
             let src_s = v8_str(tc, &wrapped);
             let compiled = v8::Script::compile(tc, src_s, None);
             if tc.has_caught() {
+                if tc.has_terminated() {
+                    return Err(v8::Global::new(tc, undef));
+                }
                 let ex = tc.exception().unwrap_or(undef);
                 tc.reset();
                 Err(v8::Global::new(tc, ex))
             } else if let Some(script) = compiled {
                 let fn_val = script.run(tc);
                 if tc.has_caught() {
+                    if tc.has_terminated() {
+                        return Err(v8::Global::new(tc, undef));
+                    }
                     let ex = tc.exception().unwrap_or(undef);
                     tc.reset();
                     Err(v8::Global::new(tc, ex))
@@ -934,6 +982,9 @@ fn call_decl_in_target_context<'s>(
                         fwd_globals.iter().map(|g| Local::new(tc, g)).collect();
                     let res = func.call(tc, recv, &call_args);
                     if tc.has_caught() {
+                        if tc.has_terminated() {
+                            return Err(v8::Global::new(tc, undef));
+                        }
                         let ex = tc.exception().unwrap_or(undef);
                         tc.reset();
                         Err(v8::Global::new(tc, ex))

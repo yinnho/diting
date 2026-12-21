@@ -119,7 +119,7 @@ pub struct CallbackRegistry {
     /// `Page::set_fetch_intercept`. Held under a std mutex: readers take it
     /// once per request hop on the async path, and a std lock's critical
     /// section is a clone — no await can sit inside it.
-    intercept_tx: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<InterceptedRequest>>>,
+    intercept_tx: std::sync::Mutex<Option<tokio::sync::mpsc::Sender<InterceptedRequest>>>,
     /// Mints row ids for pauses raised at subresource call sites, which sit
     /// outside the page's own counter. `isub-{N}` shares no format with the
     /// page rows' `{page}.{counter}` or the JS rows' `fetch-{N}`, so the id
@@ -154,10 +154,7 @@ impl CallbackRegistry {
     /// sees. `Some(tx)` routes matching requests through the channel as
     /// `InterceptedRequest`s; `None` disarms. The send side is the CDP
     /// bridge's drainer.
-    pub fn set_intercept_tx(
-        &self,
-        tx: Option<tokio::sync::mpsc::UnboundedSender<InterceptedRequest>>,
-    ) {
+    pub fn set_intercept_tx(&self, tx: Option<tokio::sync::mpsc::Sender<InterceptedRequest>>) {
         *self
             .intercept_tx
             .lock()
@@ -167,7 +164,7 @@ impl CallbackRegistry {
     /// The armed interception channel, cloned for one pause. `None` when
     /// interception is off — the overwhelmingly common case, so callers
     /// check this before building a pause payload.
-    pub fn intercept_tx(&self) -> Option<tokio::sync::mpsc::UnboundedSender<InterceptedRequest>> {
+    pub fn intercept_tx(&self) -> Option<tokio::sync::mpsc::Sender<InterceptedRequest>> {
         self.intercept_tx
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -265,7 +262,7 @@ impl CallbackRegistry {
             response_body: None,
             resolver,
         };
-        tx.send(request).ok()?;
+        tx.try_send(request).ok()?;
         let timeout_ms = INTERCEPT_RESOLUTION_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed);
         match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), rx).await {
             Ok(Ok(resolution)) => Some(resolution),

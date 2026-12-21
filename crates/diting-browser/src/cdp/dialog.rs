@@ -75,7 +75,7 @@ pub(super) async fn sync_arm(hub: &SharedHub, session: &str) {
             target,
             pending,
         } => {
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (tx, rx) = mpsc::channel(64);
             let _ = send_command(&engine, |reply| SessionCommand::Page {
                 op: PageOp::DialogIntercept { tx: Some(tx) },
                 reply,
@@ -97,7 +97,7 @@ pub(super) async fn sync_arm(hub: &SharedHub, session: &str) {
 fn drain(
     hub: SharedHub,
     target: String,
-    mut rx: mpsc::UnboundedReceiver<DialogPause>,
+    mut rx: mpsc::Receiver<DialogPause>,
     pending: Arc<Mutex<Option<PendingDialog>>>,
 ) {
     tokio::spawn(async move {

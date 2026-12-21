@@ -90,7 +90,7 @@ struct Geometry {
 /// A rect in device pixels, to cut out of a capture: its top-left corner
 /// from the capture's — negative when it starts above or left of it — and
 /// its size.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Cut {
     x: i32,
     y: i32,
@@ -183,7 +183,14 @@ pub(super) async fn capture(
         page_of(&guard, session)?.engine_session.clone()
     };
     let data = match &take {
-        Take::Plain(size) => white_base64(size)?,
+        Take::Plain(size) => {
+            let size = *size;
+            tokio::task::spawn_blocking(move || white_base64(&size))
+                .await
+                .map_err(|err| {
+                    Failure::from(format!("{METHOD}: screenshot task failed: {err}"))
+                })??
+        }
         Take::Viewport => {
             let base = raster(&engine_session, false, scale).await?;
             composite_iframes_base64(&engine_session, &base, false, scale).await?
@@ -195,12 +202,22 @@ pub(super) async fn capture(
         Take::Cut(cut, true) => {
             let base = raster(&engine_session, true, scale).await?;
             let comp = composite_iframes_base64(&engine_session, &base, true, scale).await?;
-            cut_base64(&comp, cut)?
+            let cut = *cut;
+            tokio::task::spawn_blocking(move || cut_base64(&comp, &cut))
+                .await
+                .map_err(|err| {
+                    Failure::from(format!("{METHOD}: screenshot task failed: {err}"))
+                })??
         }
         Take::Cut(cut, false) => {
             let base = raster(&engine_session, false, scale).await?;
             let comp = composite_iframes_base64(&engine_session, &base, false, scale).await?;
-            cut_base64(&comp, cut)?
+            let cut = *cut;
+            tokio::task::spawn_blocking(move || cut_base64(&comp, &cut))
+                .await
+                .map_err(|err| {
+                    Failure::from(format!("{METHOD}: screenshot task failed: {err}"))
+                })??
         }
     };
     out.frames
@@ -466,23 +483,28 @@ async fn collect_visible_iframes(
 /// cannot trigger unbounded HTML/CSS parses and raster allocations.
 const MAX_COMPOSITED_IFRAMES: usize = 32;
 
-async fn render_and_blit_iframes(
+struct PreparedIframeComposite {
+    cw: f32,
+    ch: f32,
+    eff_scale: f32,
+    dst_x0: i64,
+    dst_y0: i64,
+    html: String,
+    live_subdoc: Option<(u32, u32, Vec<u8>)>,
+}
+
+async fn prepare_iframe_composites(
     engine_session: &str,
-    base: &mut DecodedImage,
+    bw: usize,
+    bh: usize,
     iframes: &[IframeComposite],
     whole_document: bool,
     scale: f64,
-) {
-    let fonts = diting::diting_fonts::font_book();
-    let bw = base.width as usize;
-    let bh = base.height as usize;
-    let Some(base_bytes) = bw.checked_mul(bh).and_then(|n| n.checked_mul(4)) else {
-        return;
-    };
-    if base.rgba.len() < base_bytes || !scale.is_finite() || scale <= 0.0 {
-        return;
+) -> Vec<PreparedIframeComposite> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return Vec::new();
     }
-    let mut rgba = base.rgba.as_ref().clone();
+    let mut prepared = Vec::new();
     for ifr in iframes.iter().take(MAX_COMPOSITED_IFRAMES) {
         if !ifr.x.is_finite()
             || !ifr.y.is_finite()
@@ -527,12 +549,44 @@ async fn render_and_blit_iframes(
         } else {
             None
         };
-        let (sub_w, sub_h, sub_data) = if let Some((w, h, data)) = live_subdoc {
+        prepared.push(PreparedIframeComposite {
+            cw,
+            ch,
+            eff_scale,
+            dst_x0: dst_x0 as i64,
+            dst_y0: dst_y0 as i64,
+            html: if live_subdoc.is_some() {
+                String::new()
+            } else {
+                ifr.html.clone()
+            },
+            live_subdoc,
+        });
+    }
+    prepared
+}
+
+fn render_and_blit_iframes_sync(base: &mut DecodedImage, prepared: Vec<PreparedIframeComposite>) {
+    if prepared.is_empty() {
+        return;
+    }
+    let fonts = diting::diting_fonts::font_book();
+    let bw = base.width as usize;
+    let bh = base.height as usize;
+    let Some(base_bytes) = bw.checked_mul(bh).and_then(|n| n.checked_mul(4)) else {
+        return;
+    };
+    if base.rgba.len() < base_bytes {
+        return;
+    }
+    let mut rgba = base.rgba.as_ref().clone();
+    for item in prepared {
+        let (sub_w, sub_h, sub_data) = if let Some((w, h, data)) = item.live_subdoc {
             (w as usize, h as usize, data)
         } else {
-            let dev_w = ((cw * eff_scale).round() as usize).clamp(1, 4096);
-            let dev_h = ((ch * eff_scale).round() as usize).clamp(1, 4096);
-            let tree = diting::diting_dom::tree_sink::parse_html(&ifr.html);
+            let dev_w = ((item.cw * item.eff_scale).round() as usize).clamp(1, 4096);
+            let dev_h = ((item.ch * item.eff_scale).round() as usize).clamp(1, 4096);
+            let tree = diting::diting_dom::tree_sink::parse_html(&item.html);
             let mut css = String::new();
             if let Ok(style_els) = tree.query_selector_all("style") {
                 for el in style_els {
@@ -542,17 +596,19 @@ async fn render_and_blit_iframes(
             }
             let rules = diting::diting_css::parse_stylesheet_for(
                 &css,
-                (cw, ch),
+                (item.cw, item.ch),
                 diting::diting_css::CssMediaType::Screen,
             );
-            let styles = diting::diting_layout::compute_styles(&tree, &rules, (cw, ch));
+            let styles = diting::diting_layout::compute_styles(&tree, &rules, (item.cw, item.ch));
             let (_rects, items) = diting::diting_layout::without_classic_scrollbars(|| {
-                diting::diting_layout::layout_dom_with_paint(&tree, &styles, &fonts, cw, ch)
+                diting::diting_layout::layout_dom_with_paint(
+                    &tree, &styles, &fonts, item.cw, item.ch,
+                )
             });
             let mut canvas =
                 diting::diting_layout::paint::Canvas::new_filled(dev_w, dev_h, [0, 0, 0, 0]);
-            if (eff_scale - 1.0).abs() > f32::EPSILON {
-                let scaled = diting::diting_layout::paint::scale_items(&items, eff_scale);
+            if (item.eff_scale - 1.0).abs() > f32::EPSILON {
+                let scaled = diting::diting_layout::paint::scale_items(&items, item.eff_scale);
                 diting::diting_layout::paint::execute(&scaled, &fonts, &mut canvas);
             } else {
                 diting::diting_layout::paint::execute(&items, &fonts, &mut canvas);
@@ -566,8 +622,8 @@ async fn render_and_blit_iframes(
             &sub_data,
             sub_w,
             sub_h,
-            dst_x0 as i64,
-            dst_y0 as i64,
+            item.dst_x0,
+            item.dst_y0,
         );
     }
     *base = DecodedImage::new(base.width, base.height, rgba);
@@ -637,13 +693,30 @@ async fn composite_iframes_base64(
     if iframes.is_empty() {
         return Ok(base_b64.to_string());
     }
-    let png = STANDARD
-        .decode(base_b64)
-        .map_err(|err| format!("{METHOD}: the capture is not valid base64: {err}"))?;
-    let mut image =
-        decode_png(&png).ok_or_else(|| format!("{METHOD}: the capture is not a png"))?;
-    render_and_blit_iframes(engine_session, &mut image, &iframes, whole_document, scale).await;
-    encoded(image)
+    let base_owned = base_b64.to_string();
+    let mut image = tokio::task::spawn_blocking(move || -> Result<DecodedImage, String> {
+        let png = STANDARD
+            .decode(&base_owned)
+            .map_err(|err| format!("{METHOD}: the capture is not valid base64: {err}"))?;
+        decode_png(&png).ok_or_else(|| format!("{METHOD}: the capture is not a png"))
+    })
+    .await
+    .map_err(|err| format!("{METHOD}: decode task failed: {err}"))??;
+    let prepared = prepare_iframe_composites(
+        engine_session,
+        image.width as usize,
+        image.height as usize,
+        &iframes,
+        whole_document,
+        scale,
+    )
+    .await;
+    tokio::task::spawn_blocking(move || {
+        render_and_blit_iframes_sync(&mut image, prepared);
+        encoded(image)
+    })
+    .await
+    .map_err(|err| format!("{METHOD}: composite task failed: {err}"))?
 }
 
 pub(super) struct ScreencastSnapshot {
@@ -688,14 +761,32 @@ pub(super) async fn capture_viewport_rgba(
         page_of(&guard, session)?.engine_session.clone()
     };
     let base_b64 = raster(&engine_session, false, dpr).await?;
-    let png = STANDARD
-        .decode(&base_b64)
-        .map_err(|err| Failure::from(format!("{METHOD}: invalid base64: {err}")))?;
-    let mut image =
-        decode_png(&png).ok_or_else(|| Failure::from(format!("{METHOD}: invalid png")))?;
+    let mut image = tokio::task::spawn_blocking(move || -> Result<DecodedImage, String> {
+        let png = STANDARD
+            .decode(&base_b64)
+            .map_err(|err| format!("{METHOD}: invalid base64: {err}"))?;
+        decode_png(&png).ok_or_else(|| format!("{METHOD}: invalid png"))
+    })
+    .await
+    .map_err(|err| Failure::from(format!("{METHOD}: decode task failed: {err}")))?
+    .map_err(Failure::from)?;
     let iframes = collect_visible_iframes(&engine_session, false).await;
     if !iframes.is_empty() {
-        render_and_blit_iframes(&engine_session, &mut image, &iframes, false, dpr).await;
+        let prepared = prepare_iframe_composites(
+            &engine_session,
+            image.width as usize,
+            image.height as usize,
+            &iframes,
+            false,
+            dpr,
+        )
+        .await;
+        image = tokio::task::spawn_blocking(move || {
+            render_and_blit_iframes_sync(&mut image, prepared);
+            image
+        })
+        .await
+        .map_err(|err| Failure::from(format!("{METHOD}: composite task failed: {err}")))?;
     }
     Ok(ScreencastSnapshot {
         image,

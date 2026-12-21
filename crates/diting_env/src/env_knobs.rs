@@ -67,6 +67,8 @@ fn is_proxy_disabled_sentinel(raw: &str) -> bool {
 
 /// Cached TCP probe for the local default SOCKS5 socket (30s TTL, 50ms connect
 /// timeout) so high-fanout fetches/searches do not pay a `connect()` per hop.
+/// The mutex is released before the 50ms TCP probe so concurrent callers never
+/// serialize behind a single blocking `connect_timeout`.
 fn local_socks_proxy_up(addr: &str) -> bool {
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
@@ -79,16 +81,19 @@ fn local_socks_proxy_up(addr: &str) -> bool {
 
     static CACHE: OnceLock<Mutex<Option<Cache>>> = OnceLock::new();
     let lock = CACHE.get_or_init(|| Mutex::new(None));
-    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(c) = guard.as_ref() {
-        if c.addr == addr && c.checked_at.elapsed() < Duration::from_secs(30) {
-            return c.up;
+    {
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = guard.as_ref() {
+            if c.addr == addr && c.checked_at.elapsed() < Duration::from_secs(30) {
+                return c.up;
+            }
         }
     }
     let sock_addr = addr
         .parse()
         .unwrap_or_else(|_| std::net::SocketAddr::from(([127, 0, 0, 1], 8800)));
     let up = std::net::TcpStream::connect_timeout(&sock_addr, Duration::from_millis(50)).is_ok();
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     *guard = Some(Cache {
         addr: addr.to_string(),
         up,
