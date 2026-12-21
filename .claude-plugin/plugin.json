@@ -1,6 +1,6 @@
 {
   "name": "diting",
-  "version": "0.17.1",
+  "version": "0.18.0",
   "description": "Apache-2.0 single-binary Rust + V8 web and information engine (zero Chromium, zero Node.js) with a built-in 15-tool MCP stdio server (diting mcp), drop-in Firecrawl v1/v2 API, Playwright CDP, native WebMCP, citation Markdown/RAG chunks, 21-engine meta-search, and persistent sessions.",
   "author": {
     "name": "yinnho",

@@ -23,7 +23,7 @@
 
 ```bash
 brew install yinnho/tap/diting
-# 或四平台通用安装脚本：
+# 或五平台通用安装脚本：
 curl -fsSL https://diting.aginx.net/install.sh -o install.sh && sh install.sh
 DITING_BIND=127.0.0.1:8089 diting  # → HTTP、CDP、Firecrawl v1/v2 与原生 WebMCP 共用 :8089
 diting mcp                         # → 内置 MCP JSON-RPC 2.0 stdio 服务（15 工具，零 Node.js）
@@ -37,6 +37,7 @@ diting mcp                         # → 内置 MCP JSON-RPC 2.0 stdio 服务（
 
 现有的"浏览器自动化"是给人调试或一次性抓取用的。agent 需要的是五件事一体——**看、读、搜、操作、记忆**——而且要便宜：
 
+- **真实每 iframe 独立 `v8::Context`、Waves A–P 单栈安全收敛与真实 SPA 兼容突破（`v0.18.0`）**：淘汰 `with(__scope)` 提升，为每个 iframe 分配独立 `v8::Context` Realm（独立全局/CSP/关闭自动回收）；完成 Waves A–P 十六轮安全、内存与单栈收敛（Fast API/V8 FFI/RefCell 借用门禁、CDP/iframe/Worker/SSRF 边界隔离、V8/ESM/Worker/HTTP/PDF/截图单栈归一、`GOD_FILE_GRANDFATHER` 与 `R1B_EXCEPTIONS` 双清零、Windows `current_rss_bytes`）；实测根治多类生产级 SPA 问题——补齐 `iframe`/`DOMParser` `replaceChild` 与真实 `DocumentType`、清理 345 个 WebIDL 接口 / 1,939 个非构造原型方法的多余 `.prototype`（根治小红书微前端 Proxy 沙箱 `Illegal invocation`）、对齐 WAAPI `getComputedStyle().transform` 的 `matrix(...)` 序列化 / 消除 `currentcolor` 栈溢出递归 / 补齐 `cubic-bezier` 二分求根（X `x-web` `x-client-transaction-id` 100% 字节对齐，发评刷新后稳定落库）、保留无 parser `<script type="module">` 页面的 `<link rel="modulepreload">` 预加载并按规范 UTF-8 解码、以及为交互会话挂载会话隔离的 8 MiB `HttpCache`
 - **三波架构深度加固、HTTP 导航收敛、跨域 iframe SSO 与静态 `x86_64-unknown-linux-musl`（`v0.17.1`）**：彻底封死 Worker 栈/堆保护与 UTF-8 切片崩盘面；拆解 `SharedIsolate` 跨窗连坐（按 `(ThreadId, realm_id)` 归因、独立 `DNS_RUNTIME`、共享同步 XHR 池、账号/WebDriver 分区与匿名 Cookie Jar 隔离）；事件循环/定时器迁入纯 Rust 原生 `BinaryHeap` 内核 + `O(ready)` `OpDriver` + 游离 DOM `Weak` 生命周期；`cache.db` 与 `localStorage/` 自治理上限；CDP 消除 29 处 `node_dom.js`/`AX_JS` 重复编译并改走原生 `_OPS` 通道，导航 CSS `@import` 全流水线化，分离 `structure_epoch` 消除纯绘制伪状态触发布局重算，解除 iframe 128-key 截断至 4,096；修复表单提交跳转窗口期 `/eval` 裸 400 与跨域 iframe SSO 请求头（快手磁力引擎与小红书千帆实测全通），并新增零依赖纯静态 `x86_64-unknown-linux-musl` 五平台发布包（兼容 CentOS 7 / Ubuntu 22.04 / Alpine）
 - **纯原生 V8 内核重构与 7×24 多会话生产级加固（`v0.17.0`）**：理顺引擎依赖分层为纯 V8 `diting_runtime` + 原生 `diting_webidl`，全面切换 InternalField DOM 包装器、`NativeArena<T>` 与 `v8::Private` 槽位（清零业务 WeakMap、`_nid`/`_domRaw` 转发桥与内嵌 JS 胶水）、零 JSON WebIDL op 与收敛至 39 方法的 `LayoutStyleHost`，自研 `unsafe` 从 `260` 压降至 `93`（100% 标注 `SAFETY` 契约）；新增重启单调会话编号水位线、按 Tokio Runtime 隔离 HTTP/2 连接池（根治多会话跨 worker 串扰/卡死）、`__Host-`/`host_only` 无损 Cookie 与 `<script>` 执行前原生 Web Storage 恢复、单次原生 RPC 持久化与并发关机刷盘，并默认放开自托管单会话/单域名限频（`DITING_SESSION_PAGE_LIMIT=0`、`DITING_DOMAIN_RATE_PER_MIN=0`，均可按需开启）
 
