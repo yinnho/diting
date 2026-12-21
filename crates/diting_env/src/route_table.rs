@@ -294,7 +294,10 @@ fn write_persisted_to_path(path: &PathBuf, body: &str) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        if std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
     }
     if std::fs::rename(&tmp, path).is_err() {
         let _ = std::fs::remove_file(&tmp);

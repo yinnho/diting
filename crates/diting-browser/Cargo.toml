@@ -55,7 +55,6 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors", "catch-panic"] }
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
 uuid = { version = "1", features = ["v4"] }
 
 # --- serialization ---
@@ -134,6 +133,7 @@ name = "diting"
 path = "src/main.rs"
 
 [dev-dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio-tungstenite = "0.30"
 
 [lints]

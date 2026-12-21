@@ -137,7 +137,10 @@ pub fn gate_key(url: &url::Url) -> String {
 /// shape as DITING_STEALTH=0 — the 2026-11-28 investigation only converged
 /// because such a door existed for the transport below it).
 pub fn breaker_enabled() -> bool {
-    std::env::var("DITING_HOST_BREAKER").as_deref() != Ok("0")
+    diting_env::env_knobs::parse_env_bool(
+        std::env::var("DITING_HOST_BREAKER").ok().as_deref(),
+        true,
+    )
 }
 
 #[cfg(test)]

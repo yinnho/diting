@@ -208,7 +208,6 @@ pub(super) async fn fetch_module_code(
         });
     }
 
-    let client = crate::ops::cached_request_client(proxy_url)?;
     tracing::debug!(
         "Loading ES module: {} (proxy: {})",
         url,
@@ -219,6 +218,7 @@ pub(super) async fn fetch_module_code(
     let mut effective_origin = initiator_origin;
     let mut hop = 0usize;
     let (mut resp, final_spec) = loop {
+        let client = crate::ops::select_vetted_fallback_client(&cur_url, proxy_url).await?;
         let accept_val = module_accept.unwrap_or("application/javascript, text/javascript, */*");
         let mut req = client.get(cur_url.as_str()).header("Accept", accept_val);
         if !http_referrer.is_empty() {
@@ -293,6 +293,12 @@ pub(super) async fn fetch_module_code(
 
     if !resp.status().is_success() {
         return Err(format!("Module {} returned HTTP {}", url, resp.status()));
+    }
+    if let Err(layers) = diting_net::validate_content_encoding_layers(resp.headers()) {
+        return Err(format!(
+            "Module {} rejected: excessive Content-Encoding layers ({layers})",
+            url
+        ));
     }
 
     let mut hdr_map = HashMap::new();

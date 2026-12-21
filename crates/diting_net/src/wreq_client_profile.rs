@@ -109,10 +109,7 @@ pub fn warn_on_ua_tls_mismatch(ua: &str, tls_fingerprint: Option<&str>) -> bool 
 /// `chrome_target::UA_DEFAULT` (macOS) so standalone clients never send a
 /// mismatched Linux TLS fingerprint alongside the default macOS UA.
 pub fn effective_env_ua() -> String {
-    std::env::var("DITING_UA")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| diting_env::chrome_target::UA_DEFAULT.to_string())
+    diting_env::env_knobs::default_user_agent()
 }
 
 /// Builder for the product tools' one-shot clients.

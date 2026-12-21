@@ -95,7 +95,9 @@ mod referrer;
 pub use referrer::{fetch_referer, last_valid_referrer_token, resolve_referrer_policy_from};
 mod fetch_client;
 pub use fetch_client::{cached_request_client, cached_request_client_with_private};
-pub(crate) use fetch_client::{clear_fetch_client_cache, clear_runtime_fetch_client_cache};
+pub(crate) use fetch_client::{
+    clear_fetch_client_cache, clear_runtime_fetch_client_cache, select_vetted_fallback_client,
+};
 mod cssom_used;
 mod cssom_value;
 mod image_info;

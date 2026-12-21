@@ -461,13 +461,18 @@ pub fn storage_data_dir() -> Option<std::path::PathBuf> {
     data_dir_override().or_else(app_data_dir)
 }
 
+/// Explicit `DITING_UA` override from the environment (trimmed, non-empty).
+pub fn user_agent_override() -> Option<String> {
+    std::env::var("DITING_UA")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 /// Resolved default `User-Agent`: `DITING_UA` when non-empty, otherwise
 /// [`crate::chrome_target::UA_DEFAULT`].
 pub fn default_user_agent() -> String {
-    std::env::var("DITING_UA")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| crate::chrome_target::UA_DEFAULT.to_string())
+    user_agent_override().unwrap_or_else(|| crate::chrome_target::UA_DEFAULT.to_string())
 }
 
 /// True when the operator explicitly pinned `DITING_ACCEPT_LANGUAGE` in the environment.

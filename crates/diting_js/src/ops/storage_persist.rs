@@ -82,7 +82,9 @@ pub(super) fn mark_idb_dirty(origin: &str, path: std::path::PathBuf) {
 /// Failed writes automatically re-mark their origin dirty for retry instead of
 /// silently dropping data.
 pub fn flush_local_storage_now() {
-    let _ = flush_local_storage_now_checked();
+    if flush_local_storage_now_checked() {
+        tracing::warn!("storage persist: one or more origins failed synchronous flush and remain dirty for retry");
+    }
 }
 
 fn flush_local_storage_now_checked() -> bool {

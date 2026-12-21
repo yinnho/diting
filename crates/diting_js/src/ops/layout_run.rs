@@ -171,7 +171,10 @@ pub(super) fn layout_run_all(
 ) -> (LayoutRun, (f32, f32)) {
     let solve = mode != LayoutMode::StyleOnly;
     let collect_paint = mode == LayoutMode::WithPaint;
-    let trace = std::env::var("DITING_LAYOUT_TRACE").is_ok();
+    let trace = diting_env::env_knobs::parse_env_bool(
+        std::env::var("DITING_LAYOUT_TRACE").ok().as_deref(),
+        false,
+    );
     let t0 = std::time::Instant::now();
     let (viewport_width, viewport_height) = gs.viewport;
     let env_sig = sheet_cache::env_signature(gs);

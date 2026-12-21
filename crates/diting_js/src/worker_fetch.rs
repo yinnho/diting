@@ -36,8 +36,8 @@ use diting_webidl::worker_bridge::WorkerSpawnSpec;
 
 use crate::module_loader::is_javascript_mime_essence;
 use crate::ops::{
-    cached_request_client, fetch_body_byte_limit, validate_fetch_url, InterceptResolution,
-    InterceptedRequest, JsNetworkEvent, StoredNetworkResponseBody, INTERCEPT_RESOLUTION_TIMEOUT_MS,
+    fetch_body_byte_limit, validate_fetch_url, InterceptResolution, InterceptedRequest,
+    JsNetworkEvent, StoredNetworkResponseBody, INTERCEPT_RESOLUTION_TIMEOUT_MS,
 };
 use crate::worker_thread::{JsWorkerSupervisor, JsWorkerSupervisorHandle, ParentEnvSnapshot};
 
@@ -400,10 +400,12 @@ pub(crate) async fn fetch_worker_http_script(
         }
         (resp.status, resp.url.to_string(), hmap, resp.body.to_vec())
     } else {
-        let client = cached_request_client(env.proxy_url.as_deref())?;
         let mut cur_url = target_url;
         let mut hop_idx = 0usize;
         loop {
+            let client =
+                crate::ops::select_vetted_fallback_client(&cur_url, env.proxy_url.as_deref())
+                    .await?;
             let mut req_builder = client
                 .get(cur_url.as_str())
                 .header("Accept", "application/javascript, text/javascript, */*");
@@ -455,6 +457,21 @@ pub(crate) async fn fetch_worker_http_script(
                     ensure_same_origin(same_origin_caller, next_u.as_str())?;
                     cur_url = next_u;
                     continue;
+                }
+            }
+            if let Err(layers) = diting_net::validate_content_encoding_layers(resp.headers()) {
+                return Err(format!(
+                    "Worker script response rejected: excessive Content-Encoding layers ({layers})"
+                ));
+            }
+            if let Some(len) = resp
+                .headers()
+                .get(diting_net::wire::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<usize>().ok())
+            {
+                if len > limit {
+                    return Err("Worker script exceeded fetch body limit".to_string());
                 }
             }
             let final_u = cur_url.to_string();

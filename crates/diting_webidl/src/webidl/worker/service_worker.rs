@@ -134,16 +134,13 @@ fn doc_href_and_origin(
 }
 
 fn url_origin(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
+    _scope: &mut v8::PinScope<'_, '_>,
+    _global: Local<'_, v8::Object>,
     href: &str,
 ) -> String {
-    v8::tc_scope!(let tc, scope);
-    let hv = v8_str(tc, href);
-    prop_fn(tc, global, "URL")
-        .and_then(|u| u.new_instance(tc, &[hv.into()]))
-        .and_then(|u| get_prop(tc, u, "origin"))
-        .map(|v| v.to_rust_string_lossy(tc))
+    url::Url::parse(href)
+        .ok()
+        .map(|u| u.origin().ascii_serialization())
         .unwrap_or_default()
 }
 

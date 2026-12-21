@@ -192,10 +192,13 @@ impl SessionManager {
         }
         let snapshots = self.snapshots.clone();
         let sid = session_id.to_string();
-        let _ = tokio::task::spawn_blocking(move || {
+        if let Err(e) = tokio::task::spawn_blocking(move || {
             snapshots.save(&sid, &serialized);
         })
-        .await;
+        .await
+        {
+            tracing::warn!(session = session_id, "snapshot save task failed: {e}");
+        }
     }
 
     /// Same read, but into the account store — the write-back target for
@@ -996,20 +999,29 @@ pub(super) async fn persist_after_success_unlocked(session_id: &str) {
             }
             let sid = session_id.to_string();
             let snapshots_save = snapshots.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            if let Err(e) = tokio::task::spawn_blocking(move || {
                 snapshots_save.save(&sid, &serialized);
             })
-            .await;
+            .await
+            {
+                tracing::warn!(
+                    session = session_id,
+                    "unlocked snapshot save task failed: {e}"
+                );
+            }
             // Only erase if the session was explicitly closed (or evicted
             // non-persistently) while the write was in flight — persistent
             // idle/LRU/zombie evictions leave `drop_snapshot_on_close == false`
             // so the snapshot survives for revival.
             if drop_snapshot_on_close.load(Ordering::Acquire) {
                 let sid = session_id.to_string();
-                let _ = tokio::task::spawn_blocking(move || {
+                if let Err(e) = tokio::task::spawn_blocking(move || {
                     snapshots.delete(&sid);
                 })
-                .await;
+                .await
+                {
+                    tracing::warn!(session = session_id, "snapshot delete task failed: {e}");
+                }
             }
         }
     }

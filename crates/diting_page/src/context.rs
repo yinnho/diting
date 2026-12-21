@@ -207,8 +207,8 @@ impl BrowserContext {
         // UA; pin or rotate via DITING_PROFILE / DITING_ROTATE_PROFILE; see
         // profiles.rs).
         let resolved_ua = user_agent.unwrap_or_else(|| {
-            std::env::var("DITING_UA")
-                .unwrap_or_else(|_| crate::profiles::select_profile().user_agent.to_string())
+            diting_env::env_knobs::user_agent_override()
+                .unwrap_or_else(|| crate::profiles::select_profile().user_agent.to_string())
         });
         // Sync the http client's UA at construction so navigation requests pick it
         // up before any async setup runs. The lock has no other holders here, so

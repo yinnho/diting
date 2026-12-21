@@ -443,7 +443,7 @@ async fn main() -> anyhow::Result<()> {
     // the UA while the stealth transport keeps the chrome-target preset's
     // TLS handshake (chrome157 today); warn when the UA major disagrees
     // with that claim (WAF tell).
-    if let Ok(ua) = std::env::var("DITING_UA") {
+    if let Some(ua) = diting::env_knobs::user_agent_override() {
         diting::diting_net::warn_on_ua_tls_mismatch(&ua, None);
     }
 
@@ -943,7 +943,7 @@ fn health_body() -> serde_json::Value {
     // The UA the browser paths carry: the DITING_UA override, else the
     // pinned persona (see BrowserContext's resolution chain — search-engine
     // transports keep their own defaults).
-    let ua = std::env::var("DITING_UA").unwrap_or_else(|_| {
+    let ua = diting::env_knobs::user_agent_override().unwrap_or_else(|| {
         diting::diting_browser::profiles::select_profile()
             .user_agent
             .to_string()

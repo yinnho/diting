@@ -64,23 +64,39 @@ pub(crate) fn dir_scope(url: &str) -> String {
 }
 
 pub(crate) fn is_js_mime(ct: &str) -> bool {
-    let base = ct
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    matches!(
-        base.as_str(),
-        "application/javascript"
-            | "application/x-javascript"
-            | "application/ecmascript"
-            | "application/x-ecmascript"
-            | "text/javascript"
-            | "text/x-javascript"
-            | "text/ecmascript"
-            | "text/x-ecmascript"
-    )
+    diting_runtime::modules::is_javascript_mime_essence(ct)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_js_mime;
+
+    #[test]
+    fn wave_h_is_js_mime_covers_all_16_whatwg_js_essences() {
+        for mime in [
+            "application/ecmascript",
+            "application/javascript",
+            "application/x-ecmascript",
+            "application/x-javascript",
+            "text/ecmascript",
+            "text/javascript",
+            "text/javascript1.0",
+            "text/javascript1.1",
+            "text/javascript1.2",
+            "text/javascript1.3",
+            "text/javascript1.4",
+            "text/javascript1.5",
+            "text/jscript",
+            "text/livescript",
+            "text/x-ecmascript",
+            "text/x-javascript",
+            "Text/JavaScript1.5; charset=utf-8",
+        ] {
+            assert!(is_js_mime(mime), "must accept WHATWG JS MIME {mime}");
+        }
+        assert!(!is_js_mime("text/plain"));
+        assert!(!is_js_mime("application/json"));
+    }
 }
 
 pub(crate) fn make_sw_registration<'s>(

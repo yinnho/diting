@@ -197,6 +197,37 @@ pub fn is_valid_json_mime(raw: &str) -> bool {
     (sub_lo == "json" && (ty_lo == "application" || ty_lo == "text")) || sub_lo.ends_with("+json")
 }
 
+/// Canonical WHATWG MIME Sniffing §4.2 JavaScript MIME essence check (all 16
+/// essences), shared across `diting_webidl` (ServiceWorker/script MIME gates),
+/// `diting_js` (`module_loader`, `worker_fetch`), and `diting_page`.
+pub fn is_javascript_mime_essence(raw: &str) -> bool {
+    let base = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim_matches(['\t', '\n', '\r', '\x0C', ' '])
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "application/ecmascript"
+            | "application/javascript"
+            | "application/x-ecmascript"
+            | "application/x-javascript"
+            | "text/ecmascript"
+            | "text/javascript"
+            | "text/javascript1.0"
+            | "text/javascript1.1"
+            | "text/javascript1.2"
+            | "text/javascript1.3"
+            | "text/javascript1.4"
+            | "text/javascript1.5"
+            | "text/jscript"
+            | "text/livescript"
+            | "text/x-ecmascript"
+            | "text/x-javascript"
+    )
+}
+
 /// A loaded module's body and optional post-redirect canonical URL.
 #[derive(Debug, Clone)]
 pub struct ModuleSource {

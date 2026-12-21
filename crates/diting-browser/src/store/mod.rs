@@ -377,14 +377,26 @@ impl Store {
         #[cfg(unix)]
         if !is_memory {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+                tracing::warn!(
+                    path = %path.display(),
+                    "store: failed to restrict sqlite permissions to 0o600: {e}"
+                );
+            }
             for suffix in ["-wal", "-shm"] {
                 let mut p = path.as_os_str().to_os_string();
                 p.push(suffix);
-                let _ = std::fs::set_permissions(
-                    std::path::PathBuf::from(p),
-                    std::fs::Permissions::from_mode(0o600),
-                );
+                let sidecar = std::path::PathBuf::from(p);
+                if let Err(e) =
+                    std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o600))
+                {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        tracing::warn!(
+                            path = %sidecar.display(),
+                            "store: failed to restrict sqlite sidecar permissions to 0o600: {e}"
+                        );
+                    }
+                }
             }
         }
         Ok(Store { conn })
@@ -475,16 +487,20 @@ impl Store {
                     .is_ok();
                 if started_tx {
                     if fts_ok {
-                        let _ = self.conn.execute_batch("COMMIT");
-                    } else {
-                        let _ = self.conn.execute_batch("ROLLBACK");
+                        if let Err(e) = self.conn.execute_batch("COMMIT") {
+                            tracing::warn!("store: COMMIT failed on page upsert: {e}");
+                        }
+                    } else if let Err(e) = self.conn.execute_batch("ROLLBACK") {
+                        tracing::warn!("store: ROLLBACK failed after FTS error: {e}");
                     }
                 }
                 (hash, changed)
             }
             Err(e) => {
                 if started_tx {
-                    let _ = self.conn.execute_batch("ROLLBACK");
+                    if let Err(rb_err) = self.conn.execute_batch("ROLLBACK") {
+                        tracing::warn!("store: ROLLBACK failed after page upsert error: {rb_err}");
+                    }
                 }
                 tracing::debug!("store: page upsert failed: {e}");
                 (String::new(), None)
@@ -1067,7 +1083,9 @@ pub fn delete_session_snapshot(id: &str) -> bool {
 }
 
 pub fn purge_session_snapshots(max_age_secs: i64) {
-    let _ = with_store(|st| st.purge_session_snapshots(max_age_secs));
+    if let Err(e) = with_store(|st| st.purge_session_snapshots(max_age_secs)) {
+        tracing::debug!("store: purge_session_snapshots failed: {e}");
+    }
 }
 
 /// Snapshot ids, most recently saved first; empty when the store is
@@ -1084,7 +1102,9 @@ pub fn load_session_counter_watermark() -> u64 {
 /// Monotonically raise the persisted next-session-number watermark so restarts
 /// never recycle or renumber `s_<N>` IDs.
 pub fn bump_session_counter_watermark(next: u64) {
-    let _ = with_store(|st| st.bump_session_counter_watermark(next));
+    if let Err(e) = with_store(|st| st.bump_session_counter_watermark(next)) {
+        tracing::warn!("store: bump_session_counter_watermark({next}) failed: {e}");
+    }
 }
 
 // ---------------------------------------------------------------------------

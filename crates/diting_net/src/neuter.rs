@@ -23,7 +23,10 @@ pub(crate) const GIF_1X1: [u8; 43] = [
 /// env releases: reproducing a failure that only happens when trackers
 /// error out needs the old shape without recompiling.
 pub(crate) fn tracker_neuter_enabled() -> bool {
-    std::env::var("DITING_TRACKER_NEUTER").as_deref() != Ok("0")
+    diting_env::env_knobs::parse_env_bool(
+        std::env::var("DITING_TRACKER_NEUTER").ok().as_deref(),
+        true,
+    )
 }
 
 /// What a blocked tracker request returns when neutering (the default).

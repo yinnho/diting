@@ -155,7 +155,7 @@ fn product() -> String {
 }
 
 fn cdp_user_agent() -> String {
-    std::env::var("DITING_UA").unwrap_or_else(|_| diting::chrome_target::UA_DEFAULT.to_string())
+    diting::env_knobs::default_user_agent()
 }
 
 fn browser_id() -> &'static str {

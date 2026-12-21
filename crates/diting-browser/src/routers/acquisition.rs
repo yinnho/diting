@@ -869,7 +869,9 @@ pub(crate) async fn download_handler(
         .await
         .map_err(AppError::Forbidden)?;
     let resp = download::do_download(req).await?;
-    let _ = tokio::task::spawn_blocking(server::persist_shared_cookies).await;
+    if let Err(e) = tokio::task::spawn_blocking(server::persist_shared_cookies).await {
+        tracing::warn!("download_handler: persist_shared_cookies task failed: {e}");
+    }
     Ok((StatusCode::OK, Json(resp)))
 }
 

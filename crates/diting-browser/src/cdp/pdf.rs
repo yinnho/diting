@@ -2,6 +2,11 @@
 //! `paperWidth`, `paperHeight`, `landscape`, `pageRanges`, `transferMode`),
 //! extracts page dimensions & text, builds a valid PDF 1.4 document, and
 //! returns either `ReturnAsBase64` or an `IO` stream handle (`ReturnAsStream`).
+//!
+//! Scope boundary: kept intentionally self-contained here (rather than calling
+//! `diting_authoring::pdf`) so CDP `Page.printToPDF` remains available in builds
+//! compiled without the optional `authoring` feature while preserving strict
+//! CDP parameter/page-range validation and `IO.read` stream transfer semantics.
 
 use base64::Engine as _;
 use serde_json::{json, Value};

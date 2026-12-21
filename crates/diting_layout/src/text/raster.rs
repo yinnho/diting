@@ -701,7 +701,6 @@ fn glyph_tile_dims(advance: f32, span: f32) -> Option<(usize, usize)> {
 pub struct TextRaster {
     pub width: usize,
     pub height: usize,
-    #[allow(dead_code)]
     pub baseline: f32,
     pub top: f32,
     pub data: Vec<u8>,

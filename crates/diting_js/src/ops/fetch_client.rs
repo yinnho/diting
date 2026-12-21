@@ -153,6 +153,31 @@ pub(crate) async fn select_request_client_with_private(
     cached_request_client_with_private(proxy_url, allow_private_network)
 }
 
+/// Per-hop SSRF-vetted fallback client selector shared by `worker_fetch` and
+/// `module_loader/fetch`: when an upstream proxy URL is active and private
+/// network access is disabled, pre-vets the target host before tunneling over
+/// the proxy (failing closed on `Blocked`, falling back to a direct client
+/// with `SsrfGuardResolver` on `DeferredDns`).
+pub(crate) async fn select_vetted_fallback_client(
+    url: &url::Url,
+    proxy_url: Option<&str>,
+) -> Result<diting_net::wire::Client, String> {
+    let eff_proxy = if let Some(proxy) = proxy_url {
+        if !diting_net::env_allows_private_network() {
+            match diting_net::client::ssrf::pre_vet_auto_proxy_host(url, false).await {
+                diting_net::client::ssrf::AutoProxyVet::Blocked(reason) => return Err(reason),
+                diting_net::client::ssrf::AutoProxyVet::DeferredDns => None,
+                diting_net::client::ssrf::AutoProxyVet::Allowed => Some(proxy),
+            }
+        } else {
+            Some(proxy)
+        }
+    } else {
+        None
+    };
+    cached_request_client(eff_proxy)
+}
+
 pub(super) fn build_request_client(
     proxy_url: Option<&str>,
     allow_private_network: bool,

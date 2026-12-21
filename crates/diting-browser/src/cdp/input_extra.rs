@@ -261,47 +261,6 @@ globalThis.__diting_cdpWheel = function(x, y, dx, dy) {
   }
 };
 
-globalThis.__diting_cdpDrag = function(domType, x, y, items) {
-  var hit = globalThis.__diting_cdp.hitTarget ? globalThis.__diting_cdp.hitTarget(x, y) : null;
-  var target = (hit && hit.el) || document.body || document.documentElement;
-  if (!target) return;
-  var ex = hit ? hit.x : x, ey = hit ? hit.y : y;
-  var map = Object.create(null);
-  var types = [];
-  for (var i = 0; items && i < items.length; i++) {
-    var it = items[i];
-    if (it && it.mimeType) {
-      map[it.mimeType] = String(it.data || '');
-      types.push(it.mimeType);
-    }
-  }
-  var dt = {
-    dropEffect: 'none',
-    effectAllowed: 'all',
-    types: types,
-    files: [],
-    items: items || [],
-    getData: function(t) { return map[t] || ''; },
-    setData: function(t, v) { map[t] = String(v); },
-    clearData: function() {}
-  };
-  var scope = globalThis.__diting_frameScopeOf ? globalThis.__diting_frameScopeOf(target) : null;
-  globalThis.__diting_inFrameScope(scope, function(win) {
-    var ev;
-    try {
-      ev = new DragEvent(domType, { bubbles: true, cancelable: true, view: win, clientX: ex, clientY: ey });
-    } catch (_) {
-      ev = new Event(domType, { bubbles: true, cancelable: true });
-      try {
-        Object.defineProperty(ev, 'clientX', { value: ex });
-        Object.defineProperty(ev, 'clientY', { value: ey });
-      } catch (_e) {}
-    }
-    try { Object.defineProperty(ev, 'dataTransfer', { value: dt, configurable: true }); } catch (_) {}
-    target.dispatchEvent(globalThis.__diting_cdp.markTrusted(ev));
-  });
-};
-
 globalThis.__diting_cdpTouch = function(kind, pts) {
   var S = globalThis.__diting_cdpTouchState || (globalThis.__diting_cdpTouchState = { active: Object.create(null) });
   var activeIds = function() { return Object.keys(S.active).map(Number).sort(function(a, b) { return a - b; }); };

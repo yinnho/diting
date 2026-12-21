@@ -171,33 +171,6 @@ globalThis.__diting_setFieldValue = globalThis.__diting_setFieldValue || functio
   } catch (_e) {}
   el[field] = value;
 };
-// FileList-like object: an array with the DOM's `item(i)` accessor.
-function __diting_makeFileList(files) {
-  const list = files.slice();
-  Object.defineProperty(list, "item", { value: (i) => list[i] || null, enumerable: false });
-  return list;
-}
-// Populate an <input type=file>'s files from the CDP DOM.setFileInputFiles call
-// (Puppeteer uploadFile / Playwright setInputFiles, upstream issue #359).
-// `specs` is an array of { name, type, b64 } where b64 is the base64-encoded
-// file bytes read on the Rust side. Real File objects are created so page code
-// can read them via FileReader or upload them via fetch/FormData; then
-// input+change fire as a genuine selection would.
-globalThis.__diting_setInputFiles = function(el, specs) {
-  const files = (specs || []).map((s) => {
-    let bytes;
-    try {
-      const bin = globalThis.atob(s.b64 || "");
-      bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    } catch (_e) { bytes = new Uint8Array(0); }
-    return new File([bytes], s.name || "", { type: s.type || "" });
-  });
-  el._files = __diting_makeFileList(files);
-  // Native file selection fires trusted input/change (#60).
-  try { el.dispatchEvent(globalThis.__diting_cdp.markTrusted(new Event("input", { bubbles: true }))); } catch (_e) {}
-  try { el.dispatchEvent(globalThis.__diting_cdp.markTrusted(new Event("change", { bubbles: true }))); } catch (_e) {}
-};
 // Chrome's mousedown default action for text-entry controls: focus and
 // place the caret. A real click hit-tests the text and puts the caret at
 // the click point; the engine has no glyph hit-testing, so the caret

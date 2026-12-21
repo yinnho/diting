@@ -463,11 +463,8 @@ pub fn resolve_ua_hint(explicit: Option<&str>) -> Option<String> {
     if let Some(u) = explicit.map(str::trim).filter(|u| !u.is_empty()) {
         return Some(coerce_ua_to_tls(u));
     }
-    if let Ok(u) = std::env::var("DITING_UA") {
-        let u = u.trim().to_string();
-        if !u.is_empty() {
-            return Some(coerce_ua_to_tls(&u));
-        }
+    if let Some(u) = diting::env_knobs::user_agent_override() {
+        return Some(coerce_ua_to_tls(&u));
     }
     if prefer_mac_persona() {
         return Some(default_mac_chrome_ua().to_string());
@@ -672,12 +669,17 @@ pub async fn verify(
         let name_s = name.to_string();
         let vurl_s = vurl.clone();
         let pred_s = pred.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = crate::store::mutate_account(&owner_s, &name_s, |rec| {
+        match tokio::task::spawn_blocking(move || {
+            crate::store::mutate_account(&owner_s, &name_s, |rec| {
                 rec["verify"] = serde_json::json!({ "url": vurl_s, "predicate": pred_s });
-            });
+            })
         })
-        .await;
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!("account verify teach save failed for {name}: {e}"),
+            Err(e) => tracing::warn!("account verify teach save task failed for {name}: {e}"),
+        }
     }
 
     let use_proxy = record["use_proxy"].as_bool().unwrap_or(false);
@@ -711,12 +713,21 @@ pub async fn verify(
             let name_s = name.to_string();
             let vurl_s = vurl.clone();
             let pred_s = pred.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = crate::store::mutate_account(&owner_s, &name_s, |rec| {
+            match tokio::task::spawn_blocking(move || {
+                crate::store::mutate_account(&owner_s, &name_s, |rec| {
                     rec["verify"] = serde_json::json!({ "url": vurl_s, "predicate": pred_s });
-                });
+                })
             })
-            .await;
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::warn!("account verify failure-state save failed for {name}: {e}")
+                }
+                Err(e) => {
+                    tracing::warn!("account verify failure-state task failed for {name}: {e}")
+                }
+            }
             return Err(format!("verify probe failed: {e}"));
         }
     };

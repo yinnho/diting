@@ -543,8 +543,13 @@ impl Drop for SharedIsolate {
         }
         drop(self.isolate.take());
         if std::env::var("DITING_REALM_HEAP_STATS")
-            .map(|v| v != "0" && !v.is_empty())
-            .unwrap_or(false)
+            .ok()
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
         {
             let _ = std::io::Write::write_fmt(
                 &mut std::io::stderr(),

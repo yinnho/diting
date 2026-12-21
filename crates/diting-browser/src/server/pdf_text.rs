@@ -79,7 +79,8 @@ pub fn pdf_to_text(bytes: &[u8]) -> Option<String> {
     let mut fonts: HashMap<u32, FontMap> = HashMap::new();
     let mut cmaps: HashMap<u32, (usize, std::sync::Arc<HashMap<u32, String>>)> = HashMap::new();
     let mut out = String::new();
-    let debug = std::env::var("DITING_PDF_DEBUG").is_ok();
+    let debug =
+        diting::env_knobs::parse_env_bool(std::env::var("DITING_PDF_DEBUG").ok().as_deref(), false);
     if debug {
         let _ = std::io::Write::write_fmt(
             &mut std::io::stderr(),

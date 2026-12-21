@@ -390,27 +390,10 @@ pub fn mime_essence(raw: &str) -> String {
     trim_html_ascii_whitespace(raw.split(';').next().unwrap_or("")).to_ascii_lowercase()
 }
 
-/// All 16 WHATWG MIME Sniffing §4.2 JavaScript MIME essences.
+/// All 16 WHATWG MIME Sniffing §4.2 JavaScript MIME essences (canonical table
+/// in `diting_runtime::modules::is_javascript_mime_essence`).
 pub fn is_javascript_mime_essence(raw: &str) -> bool {
-    matches!(
-        mime_essence(raw).as_str(),
-        "application/ecmascript"
-            | "application/javascript"
-            | "application/x-ecmascript"
-            | "application/x-javascript"
-            | "text/ecmascript"
-            | "text/javascript"
-            | "text/javascript1.0"
-            | "text/javascript1.1"
-            | "text/javascript1.2"
-            | "text/javascript1.3"
-            | "text/javascript1.4"
-            | "text/javascript1.5"
-            | "text/jscript"
-            | "text/livescript"
-            | "text/x-ecmascript"
-            | "text/x-javascript"
-    )
+    diting_runtime::modules::is_javascript_mime_essence(raw)
 }
 
 fn is_exact_javascript_mime_essence(raw: &str) -> bool {
@@ -1033,7 +1016,10 @@ fn format_module_source(
     code: String,
     module_url_found: Option<ModuleSpecifier>,
 ) -> ModuleSource {
-    let code = if std::env::var("DITING_MODULE_TRACE").is_ok() {
+    let code = if diting_env::env_knobs::parse_env_bool(
+        std::env::var("DITING_MODULE_TRACE").ok().as_deref(),
+        false,
+    ) {
         let enter = serde_json::to_string(&format!("MODULE_ENTER:{url}"))
             .unwrap_or_else(|_| "\"MODULE_ENTER\"".to_string());
         let exit = serde_json::to_string(&format!("MODULE_EXIT:{url}"))

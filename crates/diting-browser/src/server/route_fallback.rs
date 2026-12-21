@@ -134,7 +134,7 @@ pub(super) async fn proxy_retry_pair(
         req.wait_until,
         Some(super::FetchWaitUntil::DomContentLoaded)
     );
-    let env_nav = std::env::var("DITING_NAV_TIMEOUT_MS").ok();
+    let env_nav = diting::env_knobs::nav_timeout_ms_override().map(|ms| ms.to_string());
     let nav_ceiling_ms = match remaining_retry_nav_ms(started, req.timeout_ms) {
         Ok(Some(left)) => fetch_nav_ceiling_ms(env_nav.as_deref()).min(left),
         Ok(None) => effective_nav_ceiling_ms(env_nav.as_deref(), req.timeout_ms, dcl_only),

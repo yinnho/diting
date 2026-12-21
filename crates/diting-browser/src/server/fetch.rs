@@ -252,11 +252,8 @@ async fn navigate_with_recovery(
     } else {
         diting::diting_browser::lifecycle::WaitUntil::Load
     };
-    let nav_ceiling_ms = effective_nav_ceiling_ms(
-        std::env::var("DITING_NAV_TIMEOUT_MS").ok().as_deref(),
-        req.timeout_ms,
-        dcl_only,
-    );
+    let env_nav = diting::env_knobs::nav_timeout_ms_override().map(|ms| ms.to_string());
+    let nav_ceiling_ms = effective_nav_ceiling_ms(env_nav.as_deref(), req.timeout_ms, dcl_only);
     page.inner.set_navigation_timeout(Some(nav_ceiling_ms));
     page.inner.set_pump_task_watchdog_ms(Some(8_000));
     page.inner
