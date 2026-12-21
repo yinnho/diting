@@ -99,17 +99,38 @@ fn bezier(x1: f64, y1: f64, x2: f64, y2: f64, x: f64) -> f64 {
     let cy = 3.0 * y1;
     let by = 3.0 * (y2 - y1) - cy;
     let ay = 1.0 - cy - by;
+    let sample_x = |t: f64| ((ax * t + bx) * t + cx) * t;
+    let sample_dx = |t: f64| (3.0 * ax * t + 2.0 * bx) * t + cx;
     let mut t = x;
+    let mut converged = false;
     for _ in 0..8 {
-        let e = ((ax * t + bx) * t + cx) * t - x;
+        let e = sample_x(t) - x;
         if e.abs() < 1e-7 {
+            converged = (0.0..=1.0).contains(&t);
             break;
         }
-        let d = (3.0 * ax * t + 2.0 * bx) * t + cx;
+        let d = sample_dx(t);
         if d.abs() < 1e-6 {
             break;
         }
         t -= e / d;
+    }
+    if !converged {
+        let mut lo = 0.0;
+        let mut hi = 1.0;
+        t = x;
+        for _ in 0..64 {
+            let e = sample_x(t) - x;
+            if e.abs() < 1e-7 || (hi - lo) < 1e-12 {
+                break;
+            }
+            if e < 0.0 {
+                lo = t;
+            } else {
+                hi = t;
+            }
+            t = 0.5 * (lo + hi);
+        }
     }
     ((ay * t + by) * t + cy) * t
 }

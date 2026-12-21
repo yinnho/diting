@@ -15,7 +15,7 @@ use super::anim_state::{
     make_animation, play_state_of, set_null, set_opt_f, set_str, tl_now,
 };
 use super::anim_val::{
-    anim_accumulate_iters, anim_compose, anim_lerp, can_smooth_lerp, format_anim_val,
+    anim_accumulate_iters, anim_compose, anim_lerp, can_smooth_lerp, format_computed_anim_val,
     parse_atom_for_type, parse_color_rgba, parse_for_syntax, parse_length_px, split_num_unit,
     split_top_commas, AnimVal,
 };
@@ -467,7 +467,12 @@ fn sample_waapi_prop(
         if let Some(c) = cur_color_cache {
             return c;
         }
-        let c = if needs_color {
+        // CSS Color 4 §4.4: `currentcolor` on `color` resolves against the
+        // inherited/underlying color, never by re-sampling `el`'s own animated
+        // `color` (which would recurse back into `sample_waapi_prop`).
+        let c = if prop == "color" {
+            parse_color_rgba(underlying, None)
+        } else if needs_color {
             read_el_color(sc, global, el)
         } else {
             None
@@ -563,7 +568,16 @@ fn sample_waapi_prop(
         let eff_comp = get_str_opt(scope, es, "composite").unwrap_or_else(|| "replace".to_string());
         let iter_comp =
             get_str_opt(scope, es, "iterationComposite").unwrap_or_else(|| "replace".to_string());
-        let cc = get_cur_color(scope);
+        let needs_cur_color = needs_color
+            && (cur_str.to_ascii_lowercase().contains("currentcolor")
+                || raw_kfs
+                    .iter()
+                    .any(|(_, v, _, _)| v.to_ascii_lowercase().contains("currentcolor")));
+        let cc = if needs_cur_color {
+            get_cur_color(scope)
+        } else {
+            None
+        };
 
         // Parse keyframes against current registration; drop invalid keyframes for typed custom props.
         let mut parsed_kfs: Vec<(f64, AnimVal, String, String)> = Vec::new();
@@ -647,7 +661,7 @@ fn sample_waapi_prop(
             }
             res
         };
-        cur_str = format_anim_val(&result_val);
+        cur_str = format_computed_anim_val(prop, &result_val);
         touched = true;
     }
 

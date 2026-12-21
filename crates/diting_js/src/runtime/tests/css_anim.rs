@@ -650,3 +650,99 @@ async fn animation_matches_chrome_truth() {
         bad.join("\n")
     );
 }
+
+#[cfg(feature = "screenshot")]
+#[tokio::test(flavor = "current_thread")]
+async fn waapi_transform_computed_style_matrix_and_bezier_parity() {
+    // CSS Transforms 1 §6: WAAPI-animated standard `transform` serializes as
+    // `matrix(a, b, c, d, tx, ty)` (and `"none"` when empty), matching static
+    // CSS and Chrome (load-bearing for sites like X.com that sample paused
+    // Element.animate keyframes via getComputedStyle). Registered custom
+    // properties with `<transform-list>` keep function syntax. Also verifies
+    // cubic-bezier bisection fallback on flat endpoints (x1=0, x2=0) and
+    // non-recursive `color` sampling.
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let script = r#"() => {
+        const el = document.createElement('div');
+        document.body.appendChild(el);
+        const anim = el.animate(
+            {
+                color: ['#6d747b', '#828990'],
+                transform: ['rotate(0deg)', 'rotate(237deg)'],
+                easing: 'cubic-bezier(0.62,-0.29,0.67,0.40)',
+            },
+            4096,
+        );
+        anim.pause();
+        anim.currentTime = 250;
+        const cs = getComputedStyle(el);
+        const color = cs.color;
+        const tf = cs.transform;
+        anim.currentTime = 0;
+        const tfZero = getComputedStyle(el).transform;
+        anim.cancel();
+
+        // Empty transform keyframe (`none`) serializes as "none" at t=0.
+        const animNone = el.animate([{ transform: 'none' }, { transform: 'rotate(90deg)' }], 1000);
+        animNone.pause();
+        animNone.currentTime = 0;
+        const tfNone = getComputedStyle(el).transform;
+        animNone.currentTime = 500;
+        const tfHalf = getComputedStyle(el).transform;
+        animNone.cancel();
+
+        // Flat-slope cubic-bezier (x1=0, x2=0 => x(t)=t^3): at x=0.008, t=0.2 => y(0.2)=3*(0.8)^2*(0.2)*(-0.5)+3*(0.8)*(0.04)*(0.5)+0.008
+        const animSteep = el.animate(
+            { opacity: ['0', '1'], easing: 'cubic-bezier(0,-0.5,0,0.5)' },
+            1000,
+        );
+        animSteep.pause();
+        animSteep.currentTime = 8; // x = 0.008 -> t = 0.2
+        const steepOpacity = Number(getComputedStyle(el).opacity);
+        animSteep.cancel();
+
+        // Registered custom property `<transform-list>` keeps function syntax.
+        CSS.registerProperty({
+            name: '--tf-custom',
+            syntax: '<transform-list>',
+            inherits: false,
+            initialValue: 'rotate(0deg)',
+        });
+        const animCustom = el.animate(
+            [{ '--tf-custom': 'rotate(0deg)' }, { '--tf-custom': 'rotate(90deg)' }],
+            1000,
+        );
+        animCustom.pause();
+        animCustom.currentTime = 500;
+        const customTf = getComputedStyle(el).getPropertyValue('--tf-custom');
+        animCustom.cancel();
+
+        return { color, tf, tfZero, tfNone, tfHalf, steepOpacity, customTf };
+    }"#;
+    let res = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap()
+        .value
+        .unwrap();
+    assert_eq!(res["color"], "rgb(108, 115, 122)");
+    // rotate(-6.1910309deg): cos=0.994168, sin=-0.107844, -sin=0.107844
+    assert_eq!(
+        res["tf"],
+        "matrix(0.994168, -0.107844, 0.107844, 0.994168, 0, 0)"
+    );
+    assert_eq!(res["tfZero"], "matrix(1, 0, 0, 1, 0, 0)");
+    assert_eq!(res["tfNone"], "none");
+    assert_eq!(
+        res["tfHalf"],
+        "matrix(0.707107, 0.707107, -0.707107, 0.707107, 0, 0)"
+    );
+    // Exact y(0.2) for cubic-bezier(0, -0.5, 0, 0.5):
+    // 3*(0.64)*(0.2)*(-0.5) + 3*(0.8)*(0.04)*(0.5) + 0.008 = -0.192 + 0.048 + 0.008 = -0.136
+    let steep = res["steepOpacity"].as_f64().unwrap();
+    assert!(
+        (steep - (-0.136)).abs() < 1e-4,
+        "expected cubic-bezier bisection y=-0.136, got {steep}"
+    );
+    assert_eq!(res["customTf"], "rotate(45deg)");
+}

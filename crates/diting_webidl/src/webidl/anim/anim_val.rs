@@ -922,6 +922,48 @@ pub(crate) fn format_anim_val(v: &AnimVal) -> String {
     }
 }
 
+/// Format an interpolated `AnimVal` for `getComputedStyle(el)`.
+///
+/// CSS Transforms 1 §6: the resolved value of the standard `transform` property
+/// serializes as `"none"` when empty and as `matrix(a, b, c, d, tx, ty)` when
+/// convertible to a 2D affine matrix. Registered custom properties (`--*` with
+/// `<transform-list>` / `<transform-function>`) keep function syntax.
+pub(crate) fn format_computed_anim_val(prop: &str, v: &AnimVal) -> String {
+    if prop == "transform" {
+        match v {
+            AnimVal::TransformList(list) if list.is_empty() => return "none".to_string(),
+            AnimVal::TransformList(list) => {
+                if let Some([a, b, c, d, tx, ty]) = list_to_mat2d(list) {
+                    return format!(
+                        "matrix({}, {}, {}, {}, {}, {})",
+                        fmt_num(a),
+                        fmt_num(b),
+                        fmt_num(c),
+                        fmt_num(d),
+                        fmt_num(tx),
+                        fmt_num(ty),
+                    );
+                }
+            }
+            AnimVal::TransformFn(f) => {
+                if let Some([a, b, c, d, tx, ty]) = tf_fn_to_mat2d(f) {
+                    return format!(
+                        "matrix({}, {}, {}, {}, {}, {})",
+                        fmt_num(a),
+                        fmt_num(b),
+                        fmt_num(c),
+                        fmt_num(d),
+                        fmt_num(tx),
+                        fmt_num(ty),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    format_anim_val(v)
+}
+
 // ============================================================================
 // WAAPI sampling for getComputedStyle
 // ============================================================================
