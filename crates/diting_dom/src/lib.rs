@@ -27,6 +27,33 @@ pub use xml_parse::{
 #[cfg(test)]
 mod tests;
 
+/// RFC 6761 / W3C Secure Contexts loopback host check (`localhost`,
+/// `*.localhost`, IPv4 `127.0.0.0/8`, IPv6 `::1`, and IPv4-mapped
+/// `::ffff:127.0.0.0/8`), accepting optional bracketed IPv6 literals and
+/// trailing DNS root dots.
+pub fn is_loopback_host(host: &str) -> bool {
+    let h = host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host.trim());
+    let h_nodot = h.trim_end_matches('.');
+    if h_nodot.eq_ignore_ascii_case("localhost")
+        || h_nodot.rsplit_once('.').is_some_and(|(left, right)| {
+            !left.is_empty() && right.eq_ignore_ascii_case("localhost")
+        })
+    {
+        return true;
+    }
+    match h.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback() || matches!(v6.to_ipv4_mapped(), Some(v4) if v4.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
 /// Split `value` on top-level commas outside `(...)`, `[...]`, quoted strings
 /// (`"..."` / `'...'`), and `\`-escaped characters, preserving raw untrimmed
 /// slices (including empty segments).

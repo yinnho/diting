@@ -132,10 +132,8 @@ impl Drop for InFlightDecrement {
 /// build) keeps the bundled default roots.
 pub fn client_builder_no_env_proxy() -> diting_wire::ClientBuilder {
     let builder = diting_wire::Client::builder().no_proxy();
-    if !custom_cert_store_requested(
-        std::env::var_os("SSL_CERT_FILE").as_deref(),
-        std::env::var_os("SSL_CERT_DIR").as_deref(),
-    ) {
+    let (cert_file, cert_dir) = diting_env::env_knobs::ssl_cert_overrides();
+    if !custom_cert_store_requested(cert_file.as_deref(), cert_dir.as_deref()) {
         return builder;
     }
     match diting_wire::tls::trust::CertStore::builder()

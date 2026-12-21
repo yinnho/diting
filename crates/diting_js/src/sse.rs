@@ -392,7 +392,16 @@ pub(crate) async fn op_sse_open_body(
         return sse_err_json(&e, true);
     }
     let norm_url = parsed.as_str();
-    let (http_client, cookie_jar, doc_origin, doc_site_url, doc_url_parsed, csp, blocked_urls) = {
+    let (
+        http_client,
+        cookie_jar,
+        intercept_tx,
+        doc_origin,
+        doc_site_url,
+        doc_url_parsed,
+        csp,
+        blocked_urls,
+    ) = {
         let gs = gs_cell.borrow();
         if let Some(pattern) = gs
             .blocked_urls
@@ -420,6 +429,7 @@ pub(crate) async fn op_sse_open_body(
         (
             gs.http_client.clone(),
             gs.cookie_jar.clone(),
+            gs.intercept_tx.clone(),
             sse_doc_origin(&doc_url_str),
             sse_site_url(&doc_url_str),
             doc_url_parsed,
@@ -563,21 +573,182 @@ pub(crate) async fn op_sse_open_body(
                 } else {
                     None
                 };
-                let mut req = client
-                    .get(cur_url.as_str())
-                    .header("Accept", "text/event-stream")
-                    .header("Cache-Control", "no-cache");
+                let mut req_headers = HashMap::new();
+                req_headers.insert("Accept".to_string(), "text/event-stream".to_string());
+                req_headers.insert("Cache-Control".to_string(), "no-cache".to_string());
                 if needs_cors && !eff_origin.is_empty() {
-                    req = req.header("Origin", eff_origin);
+                    req_headers.insert("Origin".to_string(), eff_origin.to_string());
                 }
                 if !last_event_id.is_empty() {
-                    req = req.header("Last-Event-ID", &last_event_id);
+                    req_headers.insert("Last-Event-ID".to_string(), last_event_id.clone());
                 }
-                if let Some(c) = cookie_header
-                    .as_deref()
-                    .and_then(diting_net::cookies::cookie_header_value)
-                {
-                    req = req.header("Cookie", c);
+                let mut intercept_hdr_override: Option<HashMap<String, String>> = None;
+                if let Some(ref itx) = intercept_tx {
+                    let (res_tx, res_rx) = oneshot::channel();
+                    let mut pause_hdrs = req_headers.clone();
+                    if let Some(ref c) = cookie_header {
+                        pause_hdrs.insert("Cookie".to_string(), c.clone());
+                    }
+                    let sent = itx
+                        .send(diting_net::InterceptedRequest {
+                            url: cur_url.to_string(),
+                            method: "GET".to_string(),
+                            headers: pause_hdrs,
+                            post_data: None,
+                            resource_type: "EventSource".to_string(),
+                            request_id: String::new(),
+                            initial_url: None,
+                            redirect_hops: Vec::new(),
+                            response_status: None,
+                            response_headers: None,
+                            response_body: None,
+                            resolver: res_tx,
+                        })
+                        .await;
+                    if sent.is_ok() {
+                        let timeout_ms =
+                            diting_net::INTERCEPT_RESOLUTION_TIMEOUT_MS.load(Ordering::Relaxed);
+                        let resolution = tokio::select! {
+                            _ = &mut abort_rx => return,
+                            r = tokio::time::timeout(
+                                std::time::Duration::from_millis(timeout_ms),
+                                res_rx,
+                            ) => r.ok().and_then(Result::ok),
+                        };
+                        match resolution {
+                            Some(diting_net::InterceptResolution::Fail { .. }) => {
+                                let _ = send_inbound(
+                                    &in_tx,
+                                    &inbound_bytes_task,
+                                    &mut abort_rx,
+                                    SseInbound::Error { fatal: true },
+                                )
+                                .await;
+                                return;
+                            }
+                            Some(diting_net::InterceptResolution::Fulfill {
+                                status,
+                                headers,
+                                body,
+                            }) => {
+                                let ct_ok = headers
+                                    .iter()
+                                    .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                                    .map(|(_, v)| v.as_str())
+                                    .is_some_and(|ct| {
+                                        ct.split(';')
+                                            .next()
+                                            .unwrap_or("")
+                                            .trim()
+                                            .eq_ignore_ascii_case("text/event-stream")
+                                    });
+                                if status != 200 || !ct_ok {
+                                    let _ = send_inbound(
+                                        &in_tx,
+                                        &inbound_bytes_task,
+                                        &mut abort_rx,
+                                        SseInbound::Error { fatal: true },
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                let final_origin = cur_url.origin().ascii_serialization();
+                                if !send_inbound(
+                                    &in_tx,
+                                    &inbound_bytes_task,
+                                    &mut abort_rx,
+                                    SseInbound::Open {
+                                        origin: final_origin,
+                                    },
+                                )
+                                .await
+                                {
+                                    return;
+                                }
+                                let mut parser = SseParser::new(last_event_id);
+                                let mut pending = Vec::new();
+                                if !parser.feed_bytes(&body, &mut pending) {
+                                    let _ = send_inbound(
+                                        &in_tx,
+                                        &inbound_bytes_task,
+                                        &mut abort_rx,
+                                        SseInbound::Error { fatal: true },
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                for ev in pending.drain(..) {
+                                    if !send_inbound(&in_tx, &inbound_bytes_task, &mut abort_rx, ev)
+                                        .await
+                                    {
+                                        return;
+                                    }
+                                }
+                                let _ = send_inbound(
+                                    &in_tx,
+                                    &inbound_bytes_task,
+                                    &mut abort_rx,
+                                    SseInbound::Eof {
+                                        retry_ms: parser.retry_ms,
+                                    },
+                                )
+                                .await;
+                                return;
+                            }
+                            Some(diting_net::InterceptResolution::Continue {
+                                url: new_url,
+                                headers: new_headers,
+                                ..
+                            }) => {
+                                if let Some(u) = new_url {
+                                    if let Ok(parsed_new) = url::Url::parse(&u) {
+                                        if super::ops::validate_fetch_url_with_private(
+                                            &parsed_new,
+                                            allow_priv,
+                                        )
+                                        .is_err()
+                                        {
+                                            let _ = send_inbound(
+                                                &in_tx,
+                                                &inbound_bytes_task,
+                                                &mut abort_rx,
+                                                SseInbound::Error { fatal: true },
+                                            )
+                                            .await;
+                                            return;
+                                        }
+                                        cur_url = parsed_new;
+                                    }
+                                }
+                                if let Some(h) = new_headers {
+                                    intercept_hdr_override = Some(h);
+                                }
+                            }
+                            Some(diting_net::InterceptResolution::Auth { .. }) | None => {}
+                        }
+                    }
+                }
+                let mut req = client.get(cur_url.as_str());
+                if let Some(ov_h) = intercept_hdr_override {
+                    for (k, v) in ov_h {
+                        req = req.header(&k, v);
+                    }
+                } else {
+                    req = req
+                        .header("Accept", "text/event-stream")
+                        .header("Cache-Control", "no-cache");
+                    if needs_cors && !eff_origin.is_empty() {
+                        req = req.header("Origin", eff_origin);
+                    }
+                    if !last_event_id.is_empty() {
+                        req = req.header("Last-Event-ID", &last_event_id);
+                    }
+                    if let Some(c) = cookie_header
+                        .as_deref()
+                        .and_then(diting_net::cookies::cookie_header_value)
+                    {
+                        req = req.header("Cookie", c);
+                    }
                 }
                 let r = tokio::select! {
                     _ = &mut abort_rx => return,

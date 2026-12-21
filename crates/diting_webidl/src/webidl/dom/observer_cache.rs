@@ -246,6 +246,48 @@ pub(crate) fn perf_now_ms(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
         .unwrap_or(0.0)
 }
 
+pub(crate) fn compute_ancestor_clip_box(
+    cb: &ClipBox,
+    cp_bbox: Option<(f64, f64, f64, f64)>,
+    scroll_margin: &str,
+    has_nonzero_sm: bool,
+) -> (f64, f64, f64, f64) {
+    let (mut cx0, mut cy0, mut cx1, mut cy1) = (
+        if cb.ox_clips { cb.x } else { f64::NEG_INFINITY },
+        if cb.oy_clips { cb.y } else { f64::NEG_INFINITY },
+        if cb.ox_clips {
+            cb.x + cb.w
+        } else {
+            f64::INFINITY
+        },
+        if cb.oy_clips {
+            cb.y + cb.h
+        } else {
+            f64::INFINITY
+        },
+    );
+    if let Some((px0, py0, px1, py1)) = cp_bbox {
+        cx0 = cx0.max(px0);
+        cy0 = cy0.max(py0);
+        cx1 = cx1.min(px1);
+        cy1 = cy1.min(py1);
+    }
+    if cb.is_scroll_container && has_nonzero_sm {
+        let (smt, smr, smb, sml) = parse_margin_px(scroll_margin, cb.w, cb.h);
+        if cx0.is_finite() {
+            let (nx0, nx1) = snap_margin_collapse(cx0 - sml, cx1 + smr);
+            cx0 = nx0;
+            cx1 = nx1;
+        }
+        if cy0.is_finite() {
+            let (ny0, ny1) = snap_margin_collapse(cy0 - smt, cy1 + smb);
+            cy0 = ny0;
+            cy1 = ny1;
+        }
+    }
+    (cx0, cy0, cx1, cy1)
+}
+
 // ---------------------------------------------------------------------------
 // 3. Shared IntersectionObserver pass cache
 // ---------------------------------------------------------------------------
@@ -680,40 +722,7 @@ impl IoPassCache {
             );
             let mut stop_fixed = false;
             if let Some(cb) = cb_opt {
-                let (mut cx0, mut cy0, mut cx1, mut cy1) = (
-                    if cb.ox_clips { cb.x } else { f64::NEG_INFINITY },
-                    if cb.oy_clips { cb.y } else { f64::NEG_INFINITY },
-                    if cb.ox_clips {
-                        cb.x + cb.w
-                    } else {
-                        f64::INFINITY
-                    },
-                    if cb.oy_clips {
-                        cb.y + cb.h
-                    } else {
-                        f64::INFINITY
-                    },
-                );
-                if let Some((px0, py0, px1, py1)) = cp_bbox {
-                    cx0 = cx0.max(px0);
-                    cy0 = cy0.max(py0);
-                    cx1 = cx1.min(px1);
-                    cy1 = cy1.min(py1);
-                }
-                if cb.is_scroll_container && has_nonzero_sm {
-                    let (smt, smr, smb, sml) = parse_margin_px(scroll_margin, cb.w, cb.h);
-                    if cx0.is_finite() {
-                        let (nx0, nx1) = snap_margin_collapse(cx0 - sml, cx1 + smr);
-                        cx0 = nx0;
-                        cx1 = nx1;
-                    }
-                    if cy0.is_finite() {
-                        let (ny0, ny1) = snap_margin_collapse(cy0 - smt, cy1 + smb);
-                        cy0 = ny0;
-                        cy1 = ny1;
-                    }
-                }
-                local_box = (cx0, cy0, cx1, cy1);
+                local_box = compute_ancestor_clip_box(&cb, cp_bbox, scroll_margin, has_nonzero_sm);
                 if cb.pos_fixed && root_el.is_none() {
                     stop_fixed = true;
                 }

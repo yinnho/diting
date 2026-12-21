@@ -404,59 +404,6 @@ pub(super) async fn handle_page(
                 })
                 .await;
             }
-            let node_js = super::runtime::NODE_JS;
-            let js = if enabled {
-                format!(
-                    r#"(function(){{
-  window.__diting_fc_intercept = true;
-  window.__diting_fc_queue = window.__diting_fc_queue || [];
-  var _fcDom = (globalThis.__diting_cdp && globalThis.__diting_cdp.dom) || (({node_js})(1));
-  if (!window.__diting_fc_hooked) {{
-    window.__diting_fc_hooked = true;
-    var wrapClick = function(proto) {{
-      if (!proto || typeof proto.click !== 'function') return;
-      var orig = proto.click;
-      if (orig.__diting_fc_wrapped) return;
-      var fn = function() {{
-        if (window.__diting_fc_intercept && this && this.tagName === 'INPUT' && (this.type || '').toLowerCase() === 'file') {{
-          var mode = this.multiple ? 'selectMultiple' : 'selectSingle';
-          var dom = _fcDom;
-          var bid = (dom && dom.id) ? dom.id(this) : 0;
-          if (window.__diting_fc_queue.length < 64) window.__diting_fc_queue.push({{ mode: mode, backendNodeId: bid }});
-          return;
-        }}
-        return orig.apply(this, arguments);
-      }};
-      fn.__diting_fc_wrapped = true;
-      proto.click = fn;
-    }};
-    wrapClick(HTMLElement.prototype);
-    if (typeof HTMLInputElement !== 'undefined') {{
-      if (Object.prototype.hasOwnProperty.call(HTMLInputElement.prototype, 'click')) {{
-        wrapClick(HTMLInputElement.prototype);
-      }}
-      var origShow = HTMLInputElement.prototype.showPicker;
-      if (!origShow || !origShow.__diting_fc_wrapped) {{
-        var showFn = function() {{
-          if (window.__diting_fc_intercept && this && this.tagName === 'INPUT' && (this.type || '').toLowerCase() === 'file') {{
-            var mode = this.multiple ? 'selectMultiple' : 'selectSingle';
-            var dom = _fcDom;
-            var bid = (dom && dom.id) ? dom.id(this) : 0;
-            if (window.__diting_fc_queue.length < 64) window.__diting_fc_queue.push({{ mode: mode, backendNodeId: bid }});
-            return;
-          }}
-          if (origShow) return origShow.apply(this, arguments);
-        }};
-        showFn.__diting_fc_wrapped = true;
-        HTMLInputElement.prototype.showPicker = showFn;
-      }}
-    }}
-  }}
-}})();"#
-                )
-            } else {
-                "window.__diting_fc_intercept = false;".to_string()
-            };
             if enabled {
                 let new_id = format!(
                     "__diting_fc_{}",
@@ -465,8 +412,8 @@ pub(super) async fn handle_page(
                 let _ = send_command(&engine, |reply| SessionCommand::Page {
                     op: PageOp::AddInitScript {
                         identifier: new_id.clone(),
-                        source: js.clone(),
-                        run_immediately: false,
+                        source: "if (globalThis.__diting_cdp) { globalThis.__diting_cdp.fcIntercept = true; }".to_string(),
+                        run_immediately: true,
                     },
                     reply,
                 })
@@ -475,8 +422,14 @@ pub(super) async fn handle_page(
                 if let Ok(page) = page_of_mut(&mut guard, session) {
                     page.file_chooser_script_id = Some(new_id);
                 }
+            } else {
+                let _ = send_command(&engine, |reply| SessionCommand::EvalPrivileged {
+                    script: "if (globalThis.__diting_cdp) { globalThis.__diting_cdp.fcIntercept = false; globalThis.__diting_cdp.fcQueue = []; }".to_string(),
+                    timeout_ms: Some(1500),
+                    reply,
+                })
+                .await;
             }
-            let _ = eval_silent(&engine, &js).await;
             Ok(ack(id, session))
         }
         _ => Err(Failure::NotFound(format!("'{method}' wasn't found"))),
@@ -501,9 +454,9 @@ pub(super) async fn drain_file_chooser_events(hub: &SharedHub, session: &str, ou
     if !enabled {
         return;
     }
-    let drained = send_command(&engine, |reply| SessionCommand::Eval {
-        script: "(function(){ var q = window.__diting_fc_queue || []; window.__diting_fc_queue = []; return JSON.stringify(q); })()".to_string(),
-        timeout_ms: None,
+    let drained = send_command(&engine, |reply| SessionCommand::EvalPrivileged {
+        script: "(function(){ var c = globalThis.__diting_cdp; var q = (c && c.fcQueue) || []; if (c) c.fcQueue = []; return JSON.stringify(q); })()".to_string(),
+        timeout_ms: Some(1500),
         reply,
     })
     .await
@@ -736,8 +689,10 @@ fn format_mhtml_snapshot(page_url: &str, html: &str) -> String {
     )
 }
 
-async fn sync_permissions_to_pages(engines: &[String], map_json: &str) {
-    let js = format!(
+const PERMISSIONS_INIT_ID: &str = "__diting_permissions";
+
+fn permissions_script(map_json: &str) -> String {
+    format!(
         r#"(function(){{
   window.__diting_permissions = Object.assign(Object.create(null), {map_json});
   if (navigator.permissions && !navigator.permissions.__diting_patched) {{
@@ -751,10 +706,50 @@ async fn sync_permissions_to_pages(engines: &[String], map_json: &str) {
     }};
   }}
 }})();"#
-    );
+    )
+}
+
+async fn sync_permissions_to_pages(engines: &[String], map_json: &str) {
+    let js = permissions_script(map_json);
+    let is_empty = map_json.trim() == "{}";
     for engine in engines {
-        let _ = eval_silent(engine, &js).await;
+        let _ = send_command(engine, |reply| SessionCommand::Page {
+            op: PageOp::RemoveInitScript {
+                identifier: PERMISSIONS_INIT_ID.to_string(),
+            },
+            reply,
+        })
+        .await;
+        if is_empty {
+            let _ = eval_silent(engine, &js).await;
+        } else {
+            let _ = send_command(engine, |reply| SessionCommand::Page {
+                op: PageOp::AddInitScript {
+                    identifier: PERMISSIONS_INIT_ID.to_string(),
+                    source: js.clone(),
+                    run_immediately: true,
+                },
+                reply,
+            })
+            .await;
+        }
     }
+}
+
+/// Persist active browser-level permission overrides onto a newly created target.
+pub(super) async fn maybe_sync_page_permissions(hub: &SharedHub, target_id: &str) {
+    let pair = {
+        let guard = hub.lock().await;
+        if guard.permissions.is_empty() {
+            return;
+        }
+        let Some(page) = guard.pages.get(target_id) else {
+            return;
+        };
+        let map_json = serde_json::to_string(&guard.permissions).unwrap_or_else(|_| "{}".into());
+        (page.engine_session.clone(), map_json)
+    };
+    sync_permissions_to_pages(&[pair.0], &pair.1).await;
 }
 
 pub(super) async fn handle_ua_override(

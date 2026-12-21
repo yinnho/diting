@@ -451,27 +451,7 @@ async fn dispatch_tool(app: &Router, name: &str, args: Value) -> ToolOutcome {
                 Ok(s) => s,
                 Err(e) => return e,
             };
-            let script = "(async function(){\
-                var h = globalThis.__diting_webmcp;\
-                if (h && typeof h.tools === 'function') return h.tools();\
-                var mc = document.modelContext;\
-                if (mc && typeof mc.getTools === 'function') {\
-                    var list = await mc.getTools();\
-                    return Array.from(list || []).map(function(t){\
-                        return {name:t.name, description:t.description||'', inputSchema:t.inputSchema||{type:'object'}};\
-                    });\
-                }\
-                return [];\
-            })()";
-            match crate::session::send_command(sid, |reply| {
-                crate::session::SessionCommand::EvalPrivileged {
-                    script: script.to_string(),
-                    timeout_ms: Some(5000),
-                    reply,
-                }
-            })
-            .await
-            {
+            match crate::session::webmcp_bridge::list_tools(sid, true).await {
                 Ok(val) => ToolOutcome::Ok(json!({ "result": val }).to_string()),
                 Err(e) => ToolOutcome::ToolError(e.to_string()),
             }
@@ -502,33 +482,7 @@ async fn dispatch_tool(app: &Router, name: &str, args: Value) -> ToolOutcome {
                 .and_then(Value::as_u64)
                 .unwrap_or(15_000)
                 .clamp(500, 120_000);
-            let tool_lit = serde_json::to_string(tool_name).unwrap_or_else(|_| "\"\"".into());
-            let input_lit = serde_json::to_string(&input).unwrap_or_else(|_| "{}".into());
-            let script = format!(
-                "(async function(){{\
-                    var h = globalThis.__diting_webmcp;\
-                    if (h && typeof h.tools === 'function') h.tools();\
-                    var mc = document.modelContext;\
-                    if (!mc || typeof mc.getTools !== 'function') {{\
-                        throw new Error('WebMCP is not available on this page');\
-                    }}\
-                    var target = {tool_lit};\
-                    var list = await mc.getTools();\
-                    var tool = Array.from(list || []).find(function(t){{ return t && t.name === target; }});\
-                    if (!tool) throw new Error('Unknown WebMCP tool: ' + target);\
-                    var out = await mc.executeTool(tool, {input_lit});\
-                    if (typeof out === 'string') {{ try {{ return JSON.parse(out); }} catch (_) {{}} }}\
-                    return out;\
-                }})()"
-            );
-            match crate::session::send_command(sid, |reply| {
-                crate::session::SessionCommand::EvalPrivileged {
-                    script,
-                    timeout_ms: Some(timeout_ms),
-                    reply,
-                }
-            })
-            .await
+            match crate::session::webmcp_bridge::call_tool(sid, tool_name, &input, timeout_ms).await
             {
                 Ok(val) => ToolOutcome::Ok(json!({ "result": val }).to_string()),
                 Err(e) => ToolOutcome::ToolError(e.to_string()),

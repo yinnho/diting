@@ -8,8 +8,8 @@ use super::domcore_elem_box::install_element_box_and_mutators;
 use super::domcore_elem_query::install_element_aria_and_shadow;
 use super::domcore_node::nid_i32;
 use crate::webidl::core::v8_util::{
-    as_arr, as_map, as_obj, idx_bool, idx_obj, idx_u32, priv_get_val_obj, priv_set, prop_bool,
-    prop_fn, prop_obj, prop_str_lossy, prop_u32, webidl_cb,
+    as_arr, as_map, as_obj, idx_bool, idx_obj, idx_u32, priv_get, priv_get_val_obj, priv_set,
+    prop_bool, prop_fn, prop_obj, prop_str_lossy, prop_u32, webidl_cb,
 };
 use crate::webidl::crypto::crypto_keys::{set_bool, set_str};
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
@@ -30,6 +30,56 @@ crate::webidl::core::v8_util::ext_refs!(=>
 
 // ---------- click / focus / blur --------------------------------------------
 
+/// If CDP `Page.setInterceptFileChooserDialog` is armed on `global` (stored in
+/// private slot `diting#g:fcIntercept`), queue `{ mode, backendNodeId }` into
+/// `diting#g:fcQueue` (capped at 64 entries) using the native `DomTree` dense
+/// backend ID table and return `true` so the caller suppresses default activation.
+pub(crate) fn record_file_chooser_if_intercepted(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> bool {
+    if !priv_get(scope, global, b"diting#g:fcIntercept").is_some_and(|v| v.boolean_value(scope)) {
+        return false;
+    }
+    let mk = v8_str(scope, "multiple");
+    let multiple = call_method(scope, el, "hasAttribute", &[mk.into()])
+        .is_some_and(|v| v.boolean_value(scope));
+    let bid = crate::dom_wrapper::dom_node_nid(scope, el)
+        .and_then(|nid| {
+            crate::dom_direct::with_dom_tree_ref(scope, |h| {
+                h.0.ensure_backend_id(diting_dom::NodeId::new(nid as u32), 1)
+            })
+            .flatten()
+        })
+        .unwrap_or(0);
+    let queue = match priv_get(scope, global, b"diting#g:fcQueue").and_then(as_arr) {
+        Some(a) => a,
+        None => {
+            let a = v8::Array::new(scope, 0);
+            priv_set(scope, global, b"diting#g:fcQueue", a.into());
+            a
+        }
+    };
+    let len = queue.length();
+    if len < 64 {
+        let item = v8::Object::new(scope);
+        let mode_v = v8_str(
+            scope,
+            if multiple {
+                "selectMultiple"
+            } else {
+                "selectSingle"
+            },
+        );
+        let bid_v = v8::Integer::new(scope, bid);
+        set_prop(scope, item, "mode", mode_v.into());
+        set_prop(scope, item, "backendNodeId", bid_v.into());
+        queue.set_index(scope, len, item.into());
+    }
+    true
+}
+
 webidl_cb!(fn cb_el_click(scope, args) {
     let this = args.this();
     let global = scope.get_current_context().global(scope);
@@ -48,6 +98,9 @@ webidl_cb!(fn cb_el_click(scope, args) {
             .and_then(|v| v.to_string(scope))
             .is_some_and(|s| s.to_rust_string_lossy(scope).eq_ignore_ascii_case("file"));
         if is_file {
+            if record_file_chooser_if_intercepted(scope, global, this) {
+                return;
+            }
             let gen = prop_obj(scope, global, "__ditingFileChooser")
                 .and_then(|o| get_prop(scope, o, "gen"))
                 .and_then(|v| v.number_value(scope))

@@ -23,6 +23,7 @@ pub(crate) mod snapshot;
 mod state;
 #[cfg(test)]
 mod tests;
+pub(crate) mod webmcp_bridge;
 
 #[cfg(any(test, not(all(feature = "screenshot", feature = "authoring"))))]
 pub use commands::parse_pdf_page_ranges;

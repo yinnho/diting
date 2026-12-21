@@ -622,6 +622,39 @@ pub fn realm_timing() -> bool {
     parse_env_bool(std::env::var("DITING_REALM_TIMING").ok().as_deref(), false)
 }
 
+/// `DITING_PROXY_RULES`: optional file path or inline JSON array for host proxy rules.
+pub fn proxy_rules_env() -> Option<String> {
+    std::env::var("DITING_PROXY_RULES")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// `DITING_FETCH_BODY_LIMIT`: hard cap in bytes on a single buffered HTTP or
+/// `file://` response body (`0` disables the cap, default 64 MiB). Returns
+/// `(effective_limit, explicitly_set)`.
+pub fn fetch_body_limit_bytes() -> (usize, bool) {
+    match std::env::var("DITING_FETCH_BODY_LIMIT") {
+        Ok(v) => {
+            let limit = v
+                .trim()
+                .parse::<usize>()
+                .map(|n| if n == 0 { usize::MAX } else { n })
+                .unwrap_or(64 * 1024 * 1024);
+            (limit, true)
+        }
+        Err(_) => (64 * 1024 * 1024, false),
+    }
+}
+
+/// `SSL_CERT_FILE` / `SSL_CERT_DIR`: optional custom CA trust overrides.
+pub fn ssl_cert_overrides() -> (Option<std::ffi::OsString>, Option<std::ffi::OsString>) {
+    (
+        std::env::var_os("SSL_CERT_FILE").filter(|s| !s.is_empty()),
+        std::env::var_os("SSL_CERT_DIR").filter(|s| !s.is_empty()),
+    )
+}
+
 /// `DITING_NAV_TIMING`: log one structured line per document navigation
 /// with the per-phase milliseconds (document fetch, parse, stylesheet
 /// collect, realm build, script execution, network-idle wait). Off by

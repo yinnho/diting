@@ -150,15 +150,6 @@ pub(super) async fn enable(
         })
         .await
         .map_err(|err| super::runtime::engine_failure(super::session_msg(err)))?;
-        let _ = send_command(&engine, |reply| crate::session::SessionCommand::Page {
-            op: crate::session::PageOp::AddInitScript {
-                identifier: "__diting_fetch_on".to_string(),
-                source: "globalThis.__diting_fetch_enabled = true;".to_string(),
-                run_immediately: true,
-            },
-            reply,
-        })
-        .await;
         drain(
             hub.clone(),
             target,
@@ -219,19 +210,6 @@ pub(super) async fn disable(
             })
             .await
             .map_err(|err| super::runtime::engine_failure(super::session_msg(err)))?;
-            let _ = send_command(&engine, |reply| crate::session::SessionCommand::Page {
-                op: crate::session::PageOp::RemoveInitScript {
-                    identifier: "__diting_fetch_on".to_string(),
-                },
-                reply,
-            })
-            .await;
-            let _ = send_command(&engine, |reply| crate::session::SessionCommand::Eval {
-                script: "globalThis.__diting_fetch_enabled = false;".to_string(),
-                timeout_ms: Some(1000),
-                reply,
-            })
-            .await;
         }
     }
     Ok(ack(id, session))

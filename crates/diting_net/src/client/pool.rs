@@ -105,10 +105,11 @@ pub struct ClientPoolKey {
 
 impl ClientPoolKey {
     fn from_spec(spec: ClientPoolSpec) -> Self {
+        let (ssl_cert_file, ssl_cert_dir) = diting_env::env_knobs::ssl_cert_overrides();
         Self {
             spec,
-            ssl_cert_file: std::env::var_os("SSL_CERT_FILE").filter(|s| !s.is_empty()),
-            ssl_cert_dir: std::env::var_os("SSL_CERT_DIR").filter(|s| !s.is_empty()),
+            ssl_cert_file,
+            ssl_cert_dir,
             runtime_id: tokio::runtime::Handle::try_current().ok().map(|h| h.id()),
         }
     }

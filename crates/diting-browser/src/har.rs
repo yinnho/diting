@@ -38,18 +38,9 @@ pub fn iso8601(unix_secs: f64) -> String {
     )
 }
 
-/// Days-since-epoch -> (year, month, day). Hinnant 2013.
+/// Days-since-epoch -> (year, month, day) via single-source `diting_env::http_date`.
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if month <= 2 { year + 1 } else { year }, month, day)
+    diting::http_date::civil_from_days(z)
 }
 
 /// `(path suffix, kind)` table, checked against the lowercased URL with any

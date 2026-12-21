@@ -202,91 +202,9 @@ if (typeof XMLHttpRequest === 'function' && XMLHttpRequest.prototype) {
     };
   }
 }
-if (typeof EventSource === 'function') {
-  var _OrigES = EventSource;
-  var _WrappedES = function EventSource(url, init) {
-    if (!new.target) {
-      throw new TypeError("Failed to construct 'EventSource': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
-    }
-    if (!globalThis.__diting_fetch_enabled) {
-      if (arguments.length === 0) return new _OrigES();
-      if (arguments.length === 1) return new _OrigES(url);
-      return new _OrigES(url, init);
-    }
-    var self = Object.create(_OrigES.prototype);
-    var resolved = _resolve(url);
-    var withCreds = Boolean(init && init.withCredentials);
-    var state = 0;
-    var closed = false;
-    var listeners = Object.create(null);
-    var fire = function(ev) {
-      var prop = self['on' + ev.type];
-      if (typeof prop === 'function') { try { prop.call(self, ev); } catch (_) {} }
-      var arr = listeners[ev.type];
-      if (arr) {
-        arr.slice().forEach(function(fn) {
-          try { if (typeof fn === 'function') fn.call(self, ev); else if (fn && typeof fn.handleEvent === 'function') fn.handleEvent(ev); } catch (_) {}
-        });
-      }
-    };
-    Object.defineProperties(self, {
-      url: { get: function() { return resolved; }, enumerable: true },
-      withCredentials: { get: function() { return withCreds; }, enumerable: true },
-      readyState: { get: function() { return state; }, enumerable: true },
-      CONNECTING: { value: 0 }, OPEN: { value: 1 }, CLOSED: { value: 2 }
-    });
-    self.onopen = null; self.onmessage = null; self.onerror = null;
-    self.addEventListener = function(t, fn) { (listeners[t] || (listeners[t] = [])).push(fn); };
-    self.removeEventListener = function(t, fn) { if (listeners[t]) listeners[t] = listeners[t].filter(function(f){ return f !== fn; }); };
-    self.dispatchEvent = function(ev) { fire(ev); return true; };
-    self.close = function() { closed = true; state = 2; };
-    fetch(resolved, { method: 'GET', headers: { 'Accept': 'text/event-stream', 'Cache-Control': 'no-cache' }, credentials: withCreds ? 'include' : 'same-origin' })
-      .then(function(resp) {
-        if (closed) return;
-        var ct = (resp.headers && resp.headers.get('content-type')) || '';
-        if (!resp.ok || ct.toLowerCase().indexOf('text/event-stream') === -1) {
-          state = 2; fire(new Event('error')); return;
-        }
-        state = 1; fire(new Event('open'));
-        return resp.text().then(function(txt) {
-          if (closed) return;
-          var blocks = txt.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n\n');
-          for (var i = 0; i < blocks.length; i++) {
-            if (closed) break;
-            var lines = blocks[i].split('\n');
-            var evType = 'message', dataLines = [], lastId = '';
-            for (var j = 0; j < lines.length; j++) {
-              var ln = lines[j];
-              if (!ln || ln[0] === ':') continue;
-              var col = ln.indexOf(':');
-              var field = col === -1 ? ln : ln.slice(0, col);
-              var val = col === -1 ? '' : ln.slice(col + 1);
-              if (val[0] === ' ') val = val.slice(1);
-              if (field === 'event') evType = val;
-              else if (field === 'data') dataLines.push(val);
-              else if (field === 'id') lastId = val;
-            }
-            if (dataLines.length) {
-              var origin = '';
-              try { origin = new URL(resolved).origin; } catch (_) {}
-              fire(new MessageEvent(evType, { data: dataLines.join('\n'), origin: origin, lastEventId: lastId }));
-            }
-          }
-        });
-      })
-      .catch(function() { if (!closed) { state = 2; fire(new Event('error')); } });
-    return self;
-  };
-  _WrappedES.prototype = _OrigES.prototype;
-  _WrappedES.CONNECTING = 0; _WrappedES.OPEN = 1; _WrappedES.CLOSED = 2;
-  globalThis.EventSource = _WrappedES;
-}
 try {
-  Object.defineProperty(globalThis, '__diting_onStorageMutation', {
-    configurable: true,
-    writable: true,
-    enumerable: false,
-    value: function(origin, isLocal, key, oldVal, newVal) {
+  if (globalThis.__diting_cdp) {
+    globalThis.__diting_cdp.onStorageMutation = function(origin, isLocal, key, oldVal, newVal) {
       _send('__diting_dom_storage', {
         securityOrigin: origin || (location && location.origin) || '',
         isLocalStorage: !!isLocal,
@@ -294,8 +212,8 @@ try {
         oldValue: oldVal === undefined ? null : oldVal,
         newValue: newVal === undefined ? null : newVal
       });
-    }
-  });
+    };
+  }
 } catch (e) {}
 function _applyXmlViewer() {
   try {
@@ -365,17 +283,10 @@ function _applyXmlViewer() {
 _applyXmlViewer();
 try {
   var _bcs = new Set();
-  Object.defineProperty(globalThis, '__diting_onBroadcastOpen', {
-    configurable: true, writable: true, enumerable: false,
-    value: function(ch) { if (ch) _bcs.add(ch); }
-  });
-  Object.defineProperty(globalThis, '__diting_onBroadcastClose', {
-    configurable: true, writable: true, enumerable: false,
-    value: function(ch) { if (ch) _bcs.delete(ch); }
-  });
-  Object.defineProperty(globalThis, '__diting_onBroadcastPost', {
-    configurable: true, writable: true, enumerable: false,
-    value: function(origin, name, data) {
+  if (globalThis.__diting_cdp) {
+    globalThis.__diting_cdp.onBroadcastOpen = function(ch) { if (ch) _bcs.add(ch); };
+    globalThis.__diting_cdp.onBroadcastClose = function(ch) { if (ch) _bcs.delete(ch); };
+    globalThis.__diting_cdp.onBroadcastPost = function(origin, name, data) {
       try {
         _send('__diting_bc_post', {
           origin: String(origin || (location && location.origin) || ''),
@@ -383,8 +294,8 @@ try {
           payload: JSON.stringify(data)
         });
       } catch (_) {}
-    }
-  });
+    };
+  }
   Object.defineProperty(globalThis, '__diting_deliverBroadcast', {
     configurable: true, writable: true, enumerable: false,
     value: function(origin, name, payloadJson) {

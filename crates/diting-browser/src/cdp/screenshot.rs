@@ -474,59 +474,7 @@ const MAX_COMPOSITED_IFRAMES: usize = 32;
 /// Hard per-iframe pixel cap (16M pixels = 64 MiB RGBA) matching band_frame_subdoc.
 const MAX_IFRAME_COMPOSITE_PIXELS: u64 = 16_777_216;
 
-#[allow(clippy::too_many_arguments)]
-fn blit_rgba_clipped(
-    dst: &mut [u8],
-    bw: usize,
-    bh: usize,
-    src: &[u8],
-    sub_w: usize,
-    sub_h: usize,
-    dst_x0: i64,
-    dst_y0: i64,
-) {
-    let Some(src_bytes) = sub_w.checked_mul(sub_h).and_then(|n| n.checked_mul(4)) else {
-        return;
-    };
-    let Some(dst_bytes) = bw.checked_mul(bh).and_then(|n| n.checked_mul(4)) else {
-        return;
-    };
-    if src.len() < src_bytes || dst.len() < dst_bytes || sub_w == 0 || sub_h == 0 {
-        return;
-    }
-    let y_start = dst_y0.saturating_neg().max(0) as u64;
-    let y_end = (bh as i64).saturating_sub(dst_y0).max(0) as u64;
-    let sy_start = y_start.min(sub_h as u64) as usize;
-    let sy_end = y_end.min(sub_h as u64) as usize;
-    let x_start = dst_x0.saturating_neg().max(0) as u64;
-    let x_end = (bw as i64).saturating_sub(dst_x0).max(0) as u64;
-    let sx_start = x_start.min(sub_w as u64) as usize;
-    let sx_end = x_end.min(sub_w as u64) as usize;
-    if sy_start >= sy_end || sx_start >= sx_end {
-        return;
-    }
-    for sy in sy_start..sy_end {
-        let dy = (dst_y0 + sy as i64) as usize;
-        for sx in sx_start..sx_end {
-            let dx = (dst_x0 + sx as i64) as usize;
-            let si = (sy * sub_w + sx) * 4;
-            let sa = src[si + 3] as u16;
-            if sa == 0 {
-                continue;
-            }
-            let di = (dy * bw + dx) * 4;
-            if sa == 255 {
-                dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
-            } else {
-                let inv = 255 - sa;
-                dst[di] = ((src[si] as u16 * sa + dst[di] as u16 * inv) / 255) as u8;
-                dst[di + 1] = ((src[si + 1] as u16 * sa + dst[di + 1] as u16 * inv) / 255) as u8;
-                dst[di + 2] = ((src[si + 2] as u16 * sa + dst[di + 2] as u16 * inv) / 255) as u8;
-                dst[di + 3] = 255;
-            }
-        }
-    }
-}
+use diting::diting_js::ops::blit_rgba_clipped;
 
 async fn composite_iframes_rgba(
     engine_session: &str,

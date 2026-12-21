@@ -3,7 +3,7 @@
 
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_obj, as_str, priv_get_arr, priv_set, prop_bool, prop_fn, prop_obj, prop_u32,
+    as_arr, as_fn, as_obj, as_str, priv_get_arr, priv_set, prop_fn, prop_obj, prop_u32,
     set_prop_bool, set_prop_f64, set_prop_str, webidl_cb,
 };
 use v8::{self, Local};
@@ -53,7 +53,8 @@ fn console_emit(
 ) {
     {
         v8::tc_scope!(let tc, scope);
-        let cdp_cargs = prop_bool(tc, global, "__diting_cdp_cargs");
+        let cdp_cargs = crate::webidl::core::v8_util::priv_get(tc, global, b"diting#g:cdpCargs")
+            .is_some_and(|v| v.boolean_value(tc));
         if cdp_cargs && items.len() > 1 {
             let first_nul = items[0].is_string()
                 && items[0]

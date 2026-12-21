@@ -335,7 +335,18 @@ fn is_rfc8941_tchar(b: u8) -> bool {
         )
 }
 
-pub(super) fn parse_reporting_endpoints(ep_hdr: &str, base_url: &str) -> HashMap<String, String> {
+/// Parse an RFC 8941 `Reporting-Endpoints` header into `(endpoint_name -> resolved_url)`.
+/// Strips any leading `blob:` prefix from `base_url` before resolving relative URLs.
+pub fn parse_reporting_endpoints(ep_hdr: &str, base_url: &str) -> HashMap<String, String> {
+    let eff_base = if base_url
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"blob:"))
+    {
+        &base_url[5..]
+    } else {
+        base_url
+    };
     let mut out = HashMap::new();
     let bytes = ep_hdr.as_bytes();
     let len = bytes.len();
@@ -370,7 +381,7 @@ pub(super) fn parse_reporting_endpoints(ep_hdr: &str, base_url: &str) -> HashMap
                     let resolved = url::Url::parse(raw_u)
                         .ok()
                         .or_else(|| {
-                            url::Url::parse(base_url)
+                            url::Url::parse(eff_base)
                                 .ok()
                                 .and_then(|b| b.join(raw_u).ok())
                         })

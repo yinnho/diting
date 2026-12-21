@@ -6,7 +6,7 @@
 //! - `platform/htmlifaces.impl.js` (20 `HTML*Element` mints + descriptor borrows)
 //! - `platform/cssnames.impl.js` (750 Chrome 157 camelCase CSS property names)
 
-mod nodelevel;
+pub(crate) mod nodelevel;
 
 use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::core::v8_util::{

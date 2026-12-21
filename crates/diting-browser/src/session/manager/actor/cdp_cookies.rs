@@ -11,20 +11,6 @@ use url::Url;
 use super::super::super::commands::CdpCookieOp;
 use super::SessionActor;
 
-fn path_matches(req_path: &str, cookie_path: &str) -> bool {
-    if cookie_path.is_empty() || cookie_path == "/" {
-        return true;
-    }
-    if req_path == cookie_path {
-        return true;
-    }
-    if req_path.starts_with(cookie_path) {
-        return cookie_path.ends_with('/')
-            || req_path.as_bytes().get(cookie_path.len()) == Some(&b'/');
-    }
-    false
-}
-
 fn cookie_matches_url(cookie: &CookieInfo, url: &Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
@@ -40,7 +26,7 @@ fn cookie_matches_url(cookie: &CookieInfo, url: &Url) -> bool {
     if cookie.secure && !diting::diting_net::cookies::is_trustworthy_cookie_url(url) {
         return false;
     }
-    path_matches(url.path(), &cookie.path)
+    diting::diting_net::cookies::path_matches_request(url.path(), &cookie.path)
 }
 
 pub(crate) fn to_cdp_cookie(c: &CookieInfo) -> Value {

@@ -841,6 +841,7 @@ async fn create_target(
     }
     super::trace::maybe_start_page_profiler(&hub_shared, &target_id).await;
     super::download::maybe_sync_page_download_policy(&hub_shared, &target_id).await;
+    super::emulation_extra::maybe_sync_page_permissions(&hub_shared, &target_id).await;
     let wire_target_id = if for_tab {
         format!("tab-{target_id}")
     } else {
@@ -1355,7 +1356,8 @@ pub(super) async fn runtime_enable(
         let _ = send_command(&engine, |reply| SessionCommand::Page {
             op: crate::session::PageOp::AddInitScript {
                 identifier: "__diting_cdp_cargs".to_string(),
-                source: "globalThis.__diting_cdp_cargs = true;".to_string(),
+                source: "if (globalThis.__diting_cdp) globalThis.__diting_cdp.cdpCargs = true;"
+                    .to_string(),
                 run_immediately: true,
             },
             reply,

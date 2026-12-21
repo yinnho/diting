@@ -602,15 +602,12 @@
         state.dom = globalThis.__diting_cdp.dom;
       }
       state.cfg = cfg || { frameId: '', eventSessions: [], xhrSessions: [], domSessions: [] };
-      if (state.cfg.eventSessions && state.cfg.eventSessions.length > 0) {
-        Object.defineProperty(globalThis, '__diting_before_event_listener', {
-          value: beforeEventListener,
-          writable: true,
-          configurable: true,
-          enumerable: false
-        });
-      } else {
-        try { delete globalThis.__diting_before_event_listener; } catch (_) {}
+      if (globalThis.__diting_cdp) {
+        if (state.cfg.eventSessions && state.cfg.eventSessions.length > 0) {
+          globalThis.__diting_cdp.beforeEventListener = beforeEventListener;
+        } else {
+          globalThis.__diting_cdp.beforeEventListener = undefined;
+        }
       }
       if (state.cfg.xhrSessions && state.cfg.xhrSessions.length > 0) {
         ensureXhrHooks();

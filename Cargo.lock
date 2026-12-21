@@ -746,6 +746,7 @@ dependencies = [
  "libc",
  "mimalloc",
  "pbkdf2",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

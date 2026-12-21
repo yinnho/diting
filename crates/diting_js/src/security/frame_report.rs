@@ -22,18 +22,12 @@ pub(crate) fn resolve_report_to_endpoint(
             .or_else(|| base_url.and_then(|b| b.join(raw).ok()))?;
         matches!(u.scheme(), "http" | "https").then(|| u.to_string())
     };
-    for part in reporting_endpoints.split(',') {
-        if let Some((k, rest)) = part.trim().split_once('=') {
-            if k.trim() == ep_name {
-                if let Some(after_q) = rest.trim().strip_prefix('"') {
-                    if let Some(end_q) = after_q.find('"') {
-                        if let Some(u) = resolve(&after_q[..end_q]) {
-                            return Some(u);
-                        }
-                    }
-                }
-            }
-        }
+    let base_str = base_url.map(|u| u.as_str()).unwrap_or("");
+    if let Some(u) = diting_webidl::parse_reporting_endpoints(reporting_endpoints, base_str)
+        .get(ep_name)
+        .and_then(|raw| resolve(raw))
+    {
+        return Some(u);
     }
     if !report_to_hdr.trim().is_empty() {
         let wrapped = format!("[{report_to_hdr}]");

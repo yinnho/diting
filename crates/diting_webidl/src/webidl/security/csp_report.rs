@@ -23,6 +23,7 @@ use crate::webidl::finalize::finalize_window::{
 };
 use crate::webidl::worker::worker_core::call_method;
 pub(crate) use extra::check_iframe_script_attr_csp;
+pub use extra::parse_reporting_endpoints;
 use v8::{Local, Name, PropertyAttribute};
 
 const PRIV_CSP_BODY: &str = "diting:csp_report_body";
@@ -289,39 +290,25 @@ pub(crate) fn push_csp_report_to_observers(
     push_typed_report_to_observers(scope, global, "csp-violation", report);
 }
 
-/// Resolve a `report-to` endpoint from `Reporting-Endpoints` (RFC 8941) or
-/// legacy `Report-To` JSON headers (parsed via V8's built-in JSON parser).
-fn resolve_report_to_endpoint(
+/// Parse both RFC 8941 `Reporting-Endpoints` and legacy `Report-To` JSON headers
+/// into a single `(endpoint_name -> resolved_url)` map (`Reporting-Endpoints` wins on conflicts).
+pub(crate) fn parse_reporting_endpoints_and_report_to(
     scope: &mut v8::PinScope<'_, '_>,
-    ep_name: &str,
     reporting_endpoints: &str,
     report_to_hdr: &str,
     base_url: &str,
-) -> Option<String> {
-    if ep_name.is_empty() {
-        return None;
-    }
-    let resolve = |raw: &str| -> Option<String> {
-        let base_s = base_url.strip_prefix("blob:").unwrap_or(base_url);
-        let u = url::Url::parse(raw)
-            .or_else(|_| url::Url::parse(base_s).and_then(|b| b.join(raw)))
-            .ok()?;
-        matches!(u.scheme(), "http" | "https").then(|| u.to_string())
-    };
-    for part in reporting_endpoints.split(',') {
-        if let Some((k, rest)) = part.trim().split_once('=') {
-            if k.trim() == ep_name {
-                if let Some(after_q) = rest.trim().strip_prefix('"') {
-                    if let Some(end_q) = after_q.find('"') {
-                        if let Some(u) = resolve(&after_q[..end_q]) {
-                            return Some(u);
-                        }
-                    }
-                }
-            }
-        }
-    }
+) -> std::collections::HashMap<String, String> {
+    let mut map = parse_reporting_endpoints(reporting_endpoints, base_url);
     if !report_to_hdr.trim().is_empty() {
+        let base_s = if base_url
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"blob:"))
+        {
+            &base_url[5..]
+        } else {
+            base_url
+        };
         v8::tc_scope!(let tc, scope);
         let wrapped = format!("[{report_to_hdr}]");
         let parsed = v8::String::new(tc, &wrapped)
@@ -332,7 +319,8 @@ fn resolve_report_to_endpoint(
                 let Some(grp) = idx_obj(tc, groups, i) else {
                     continue;
                 };
-                if str_prop(tc, grp, "group") != ep_name {
+                let grp_name = str_prop(tc, grp, "group");
+                if grp_name.is_empty() || map.contains_key(&grp_name) {
                     continue;
                 }
                 if let Some(url_s) = prop_arr(tc, grp, "endpoints")
@@ -341,8 +329,10 @@ fn resolve_report_to_endpoint(
                     .map(|e| str_prop(tc, e, "url"))
                     .filter(|s| !s.is_empty())
                 {
-                    if let Some(u) = resolve(&url_s) {
-                        return Some(u);
+                    if let Ok(u) = url::Url::parse(&url_s)
+                        .or_else(|_| url::Url::parse(base_s).and_then(|b| b.join(&url_s)))
+                    {
+                        map.insert(grp_name, u.to_string());
                     }
                 }
             }
@@ -351,7 +341,33 @@ fn resolve_report_to_endpoint(
             tc.reset();
         }
     }
-    None
+    map
+}
+
+/// Resolve a `report-to` endpoint from `Reporting-Endpoints` (RFC 8941) or
+/// legacy `Report-To` JSON headers (http/https only).
+fn resolve_report_to_endpoint(
+    scope: &mut v8::PinScope<'_, '_>,
+    ep_name: &str,
+    reporting_endpoints: &str,
+    report_to_hdr: &str,
+    base_url: &str,
+) -> Option<String> {
+    if ep_name.is_empty() {
+        return None;
+    }
+    let map = parse_reporting_endpoints_and_report_to(
+        scope,
+        reporting_endpoints,
+        report_to_hdr,
+        base_url,
+    );
+    map.get(ep_name).and_then(|raw| {
+        url::Url::parse(raw)
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .map(|u| u.to_string())
+    })
 }
 
 fn post_csp_report(

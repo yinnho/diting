@@ -15,7 +15,7 @@ pub use diting_css;
 pub use diting_dom;
 pub use diting_dom::data_url::{percent_decode_bytes, percent_decode_utf8};
 pub use diting_env::{
-    atomic_fs, chrome_target, env_knobs, locale, mime, proxy_rules, route_table, routing,
+    atomic_fs, chrome_target, env_knobs, http_date, locale, mime, proxy_rules, route_table, routing,
 };
 pub use diting_js;
 pub use diting_js::{whatwg_url_origin, whatwg_url_origin_str, SharedIsolateScope};

@@ -42,7 +42,7 @@ fn host_part(authority: &str) -> String {
 
 /// Is `host` (already the host part) one of the loopback names we accept?
 pub fn is_loopback_host(host: &str) -> bool {
-    matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1")
+    diting::diting_dom::is_loopback_host(host)
 }
 
 /// Host part of an `Origin` header value; `None` for `null`, non-HTTP(S)

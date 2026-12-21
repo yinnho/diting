@@ -9,7 +9,6 @@ use std::sync::Arc;
 use url::Url;
 
 use super::cors::{cors_response_allows, request_origin};
-use super::fetch_body_byte_limit;
 use super::fetch_intercept::apply_sw_initial_hop;
 use super::fetch_ops::fetch_ops_preload::{
     build_stream_walk_resp, build_terminal_walk_resp, decode_and_encode_walk_body,
@@ -287,7 +286,7 @@ pub(super) async fn finalize_fetch_walk_response(
         .cloned()
         .unwrap_or_default();
 
-    let body_limit = fetch_body_byte_limit();
+    let (body_limit, explicit_limit) = diting_env::env_knobs::fetch_body_limit_bytes();
     let advertised_cl = resp_headers
         .get("content-length")
         .and_then(|v| diting_net::parse_content_length_all_str(v));
@@ -295,8 +294,7 @@ pub(super) async fn finalize_fetch_walk_response(
         .get("transfer-encoding")
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
     let has_small_cl = advertised_cl.is_some_and(|n| n <= 65_536) && !is_chunked;
-    let custom_tight_cap =
-        std::env::var("DITING_FETCH_BODY_LIMIT").is_ok() && body_limit < 1024 * 1024;
+    let custom_tight_cap = explicit_limit && body_limit < 1024 * 1024;
     let allow_over_cl = !custom_tight_cap;
     if deps.allow_stream
         && buffered_body.is_none()

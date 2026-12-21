@@ -21,9 +21,8 @@ pub(super) fn is_handled(method: &str) -> bool {
     )
 }
 
-/// The page-side entry point is a hidden global; a page that predates the
-/// WebMCP install (or has no runtime) simply has no tools.
-const HANDLE: &str = "globalThis.__diting_webmcp";
+/// The page-side entry point is the shared hidden WebMCP handle.
+const HANDLE: &str = crate::session::webmcp_bridge::WEBMCP_HANDLE;
 
 /// The top frame is named by the empty string inside the page; the bridge
 /// names it by the target id.
@@ -81,7 +80,7 @@ pub(super) async fn handle_page(
             };
             let mut out = Out::default();
             if !already {
-                let script = format!("(function(){{var h={HANDLE};return h?h.tools():[];}})()");
+                let script = crate::session::webmcp_bridge::list_tools_script(false);
                 if let Ok(Value::Array(tools)) = eval(&hub, session, script).await {
                     if !tools.is_empty() {
                         let mut added = json!({ "tools": tools });

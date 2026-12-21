@@ -318,17 +318,30 @@ async fn active_engine_and_script_timeout(
 }
 
 #[allow(clippy::result_large_err)] // axum::Response returned directly on handler error paths
-async fn eval_val_with_timeout(
+async fn eval_val_with_timeout_mode(
     engine: &str,
     script: String,
     timeout_ms: Option<u64>,
+    privileged: bool,
 ) -> Result<Value, Response> {
-    let (outcome, _, _, _) = send_command(engine, |reply| SessionCommand::EvalRemote {
-        script,
-        await_promise: false,
-        return_by_value: true,
-        timeout_ms,
-        reply,
+    let (outcome, _, _, _) = send_command(engine, |reply| {
+        if privileged {
+            SessionCommand::EvalRemotePrivileged {
+                script,
+                await_promise: false,
+                return_by_value: true,
+                timeout_ms,
+                reply,
+            }
+        } else {
+            SessionCommand::EvalRemote {
+                script,
+                await_promise: false,
+                return_by_value: true,
+                timeout_ms,
+                reply,
+            }
+        }
     })
     .await
     .map_err(|e| {
@@ -349,8 +362,17 @@ async fn eval_val_with_timeout(
 }
 
 #[allow(clippy::result_large_err)] // axum::Response returned directly on handler error paths
+async fn eval_val_priv_with_timeout(
+    engine: &str,
+    script: String,
+    timeout_ms: Option<u64>,
+) -> Result<Value, Response> {
+    eval_val_with_timeout_mode(engine, script, timeout_ms, true).await
+}
+
+#[allow(clippy::result_large_err)] // axum::Response returned directly on handler error paths
 async fn eval_val(engine: &str, script: String) -> Result<Value, Response> {
-    eval_val_with_timeout(engine, script, None).await
+    eval_val_with_timeout_mode(engine, script, None, false).await
 }
 
 async fn new_session(State(hub): State<WdHub>, Json(_body): Json<Value>) -> Response {
@@ -832,7 +854,8 @@ async fn close_window(State(hub): State<WdHub>, Path(sid): Path<String>) -> Resp
 }
 
 const WD_REGISTRY_JS: &str = "\
-var __wd = globalThis.__ditingWd || (globalThis.__ditingWd = { next: 1, map: Object.create(null), rev: new WeakMap() });\
+var __wdC = globalThis.__diting_cdp;\
+var __wd = (__wdC && __wdC.wdReg) || (__wdC && (__wdC.wdReg = { next: 1, map: Object.create(null), rev: new WeakMap() })) || { next: 1, map: Object.create(null), rev: new WeakMap() };\
 function __wdReg(el) {\
     if (!el || typeof el !== 'object') return null;\
     var id = __wd.rev.get(el);\
@@ -914,54 +937,120 @@ async fn parse_execute_request(
     Ok((engine, script_timeout_ms, src_lit, args_lit))
 }
 
-async fn execute_sync(
-    State(hub): State<WdHub>,
-    Path(sid): Path<String>,
-    Json(body): Json<Value>,
-) -> Response {
-    let (engine, script_timeout_ms, src_lit, args_lit) =
-        match parse_execute_request(&hub, &sid, &body).await {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
-    let js = format!(
-        "(function(){{ {WD_REGISTRY_JS} var __fn = new Function({src_lit}); var __args = __wdUnwrap({args_lit}); return __wdWrap(__fn.apply(null, __args)); }})()"
-    );
-    match eval_val_with_timeout(&engine, js, Some(script_timeout_ms)).await {
-        Ok(v) => wd_ok(v),
-        Err(r) => r,
-    }
-}
-
-async fn execute_async(
-    State(hub): State<WdHub>,
-    Path(sid): Path<String>,
-    Json(body): Json<Value>,
-) -> Response {
-    let (engine, script_timeout_ms, src_lit, args_lit) =
-        match parse_execute_request(&hub, &sid, &body).await {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
-    let js = format!(
-        "(function(){{ {WD_REGISTRY_JS} return new Promise(function(res, rej){{ try {{ var __fn = new Function({src_lit}); var __args = __wdUnwrap({args_lit}); __args.push(function(v){{ res(__wdWrap(v)); }}); __fn.apply(null, __args); }} catch(e){{ rej(e); }} }}); }})()"
-    );
-    let (outcome, _, _, _) = match send_command(&engine, |reply| SessionCommand::EvalRemote {
-        script: js,
-        await_promise: true,
-        return_by_value: true,
-        timeout_ms: Some(script_timeout_ms),
+async fn release_wd_oid(engine: &str, oid: &str) {
+    let mut it = oid.split('.');
+    let realm = it.next().and_then(|s| s.parse::<i64>().ok());
+    let number = it.next().and_then(|s| s.parse::<i64>().ok());
+    let canonical = realm.is_some() && number.is_some() && it.next().is_none();
+    let _ = send_command(engine, |reply| SessionCommand::ReleaseObject {
+        object_id: oid.to_string(),
+        parts: crate::session::HandleParts::Parts {
+            realm,
+            number,
+            canonical,
+        },
         reply,
     })
-    .await
-    {
+    .await;
+}
+
+async fn execute_wd_script(hub: &WdHub, sid: &str, body: &Value, is_async: bool) -> Response {
+    let (engine, script_timeout_ms, src_lit, args_lit) =
+        match parse_execute_request(hub, sid, body).await {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
+    // Step 1 (privileged): unwrap any WebDriver element references from the
+    // engine-private `diting#g:wdReg` slot without exposing privilege to user JS.
+    let args_oid = if args_lit.contains("element-6066-11e4-a52e-4f735466cecf") {
+        let unwrap_js =
+            format!("(function(){{ {WD_REGISTRY_JS} return __wdUnwrap({args_lit}); }})()");
+        match send_command(&engine, |reply| SessionCommand::EvalRemotePrivileged {
+            script: unwrap_js,
+            await_promise: false,
+            return_by_value: false,
+            timeout_ms: Some(WD_INTERACTION_TIMEOUT_MS),
+            reply,
+        })
+        .await
+        {
+            Ok((o, _, _, _)) if o.exception.is_none() => o.info.object_id,
+            Ok((o, _, _, _)) => {
+                return wd_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "javascript error",
+                    o.exception
+                        .as_ref()
+                        .map(|e| e.text())
+                        .unwrap_or("unwrap failed"),
+                );
+            }
+            Err(e) => {
+                return wd_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "unknown error",
+                    &format!("{e:?}"),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
+    // Step 2 (UNPRIVILEGED): execute the caller's script with unwrapped args.
+    let run_res = if let Some(ref aoid) = args_oid {
+        let decl = if is_async {
+            format!(
+                "function(){{ return new Promise((function(res, rej){{ try {{ var __fn = new Function({src_lit}); var __args = Array.prototype.slice.call(this); __args.push(function(v){{ res(v); }}); __fn.apply(null, __args); }} catch(e){{ rej(e); }} }}).bind(this)); }}"
+            )
+        } else {
+            format!("function(){{ var __fn = new Function({src_lit}); return __fn.apply(null, this); }}")
+        };
+        send_command(&engine, |reply| SessionCommand::CallOn {
+            args: crate::session::CallOnRequest {
+                declaration: decl,
+                object_id: Some(aoid.clone()),
+                arguments: Vec::new(),
+                by_value: false,
+                await_promise: is_async,
+                return_by_value: false,
+                timeout_ms: Some(script_timeout_ms),
+                receiver: None,
+                arg_ids: Vec::new(),
+            },
+            reply,
+        })
+        .await
+    } else {
+        let js = if is_async {
+            format!(
+                "(function(){{ return new Promise(function(res, rej){{ try {{ var __fn = new Function({src_lit}); var __args = {args_lit}; __args.push(function(v){{ res(v); }}); __fn.apply(null, __args); }} catch(e){{ rej(e); }} }}); }})()"
+            )
+        } else {
+            format!(
+                "(function(){{ var __fn = new Function({src_lit}); return __fn.apply(null, {args_lit}); }})()"
+            )
+        };
+        send_command(&engine, |reply| SessionCommand::EvalRemote {
+            script: js,
+            await_promise: is_async,
+            return_by_value: false,
+            timeout_ms: Some(script_timeout_ms),
+            reply,
+        })
+        .await
+    };
+    if let Some(ref aoid) = args_oid {
+        release_wd_oid(&engine, aoid).await;
+    }
+    let (outcome, _, _, _) = match run_res {
         Ok(o) => o,
         Err(e) => {
             return wd_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "unknown error",
                 &format!("{e:?}"),
-            )
+            );
         }
     };
     if let Some(ex) = outcome.exception {
@@ -971,7 +1060,61 @@ async fn execute_async(
             ex.text(),
         );
     }
+
+    // Step 3 (privileged): if result is an object/node handle, serialize it
+    // through cycle-safe `__wdWrap` registering any Elements in `diting#g:wdReg`.
+    if let Some(res_oid) = outcome.info.object_id {
+        let wrap_decl = format!("function(){{ {WD_REGISTRY_JS} return __wdWrap(this); }}");
+        let wrapped = send_command(&engine, |reply| SessionCommand::CallOnPrivileged {
+            args: crate::session::CallOnRequest {
+                declaration: wrap_decl,
+                object_id: Some(res_oid.clone()),
+                arguments: Vec::new(),
+                by_value: false,
+                await_promise: false,
+                return_by_value: true,
+                timeout_ms: Some(WD_INTERACTION_TIMEOUT_MS),
+                receiver: None,
+                arg_ids: Vec::new(),
+            },
+            reply,
+        })
+        .await;
+        release_wd_oid(&engine, &res_oid).await;
+        return match wrapped {
+            Ok((o, _, _, _)) if o.exception.is_none() => wd_ok(o.info.value.unwrap_or(Value::Null)),
+            Ok((o, _, _, _)) => wd_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "javascript error",
+                o.exception
+                    .as_ref()
+                    .map(|e| e.text())
+                    .unwrap_or("wrap failed"),
+            ),
+            Err(e) => wd_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "unknown error",
+                &format!("{e:?}"),
+            ),
+        };
+    }
     wd_ok(outcome.info.value.unwrap_or(Value::Null))
+}
+
+async fn execute_sync(
+    State(hub): State<WdHub>,
+    Path(sid): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    execute_wd_script(&hub, &sid, &body, false).await
+}
+
+async fn execute_async(
+    State(hub): State<WdHub>,
+    Path(sid): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    execute_wd_script(&hub, &sid, &body, true).await
 }
 
 async fn find_impl(
@@ -1046,7 +1189,8 @@ async fn find_impl(
     );
     let deadline = tokio::time::Instant::now() + Duration::from_millis(implicit_ms);
     loop {
-        match eval_val_with_timeout(&engine, js.clone(), Some(WD_INTERACTION_TIMEOUT_MS)).await {
+        match eval_val_priv_with_timeout(&engine, js.clone(), Some(WD_INTERACTION_TIMEOUT_MS)).await
+        {
             Ok(v) => {
                 if let Some(err) = v.get("__err").and_then(Value::as_str) {
                     if err == "stale" {
@@ -1121,7 +1265,7 @@ async fn eval_on_el(hub: &WdHub, sid: &str, eid: &str, body_js: &str) -> Respons
     let js = format!(
         "(function(){{ {WD_REGISTRY_JS} var el = __wdGet({eid_lit}); if (!el) return {{ __wd_stale: true }}; {body_js} }})()"
     );
-    match eval_val_with_timeout(&engine, js, Some(WD_INTERACTION_TIMEOUT_MS)).await {
+    match eval_val_priv_with_timeout(&engine, js, Some(WD_INTERACTION_TIMEOUT_MS)).await {
         Ok(v) => {
             if v.get("__wd_stale").and_then(Value::as_bool) == Some(true) {
                 return wd_err(

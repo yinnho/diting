@@ -210,42 +210,31 @@ fn decode_har_body(entry: &Value) -> Option<String> {
     }
 }
 
-async fn search_lines(
-    engine: &str,
+fn search_lines(
     body: &str,
     query: &str,
     case_sensitive: bool,
     is_regex: bool,
 ) -> Result<Vec<Value>, Failure> {
     if is_regex {
-        let body_lit = serde_json::to_string(body).map_err(|e| Failure::from(e.to_string()))?;
-        let q_lit = serde_json::to_string(query).map_err(|e| Failure::from(e.to_string()))?;
-        let script = format!(
-            "(function(){{\
-                var lines = ({body_lit}).split(/\\r?\\n/);\
-                var re = new RegExp({q_lit}, {flags});\
-                var out = [];\
-                for (var i = 0; i < lines.length && out.length < {MAX_SEARCH_MATCHES}; i++) {{\
-                    if (re.test(lines[i])) {{\
-                        var lc = lines[i].length > {MAX_SEARCH_LINE_BYTES} ? lines[i].slice(0, {MAX_SEARCH_LINE_BYTES}) : lines[i];\
-                        out.push({{ lineNumber: i, lineContent: lc }});\
-                    }}\
-                }}\
-                return out;\
-            }})()",
-            flags = if case_sensitive { "\"\"" } else { "\"i\"" },
-        );
-        let (outcome, _, _, _) = send_command(engine, |reply| SessionCommand::EvalRemote {
-            script,
-            await_promise: false,
-            return_by_value: true,
-            timeout_ms: Some(3000),
-            reply,
-        })
-        .await
-        .map_err(|err| engine_failure(session_msg(err)))?;
-        let val = value_of(&outcome).map_err(words)?;
-        return Ok(val.as_array().cloned().unwrap_or_default());
+        let re = regex::RegexBuilder::new(query)
+            .case_insensitive(!case_sensitive)
+            .size_limit(1 << 20)
+            .build()
+            .map_err(|e| Failure::Invalid(format!("Invalid regular expression: {e}")))?;
+        let mut matches = Vec::new();
+        for (idx, line) in body.lines().enumerate() {
+            if matches.len() >= MAX_SEARCH_MATCHES {
+                break;
+            }
+            if re.is_match(line) {
+                matches.push(json!({
+                    "lineNumber": idx,
+                    "lineContent": truncate_search_line(line),
+                }));
+            }
+        }
+        return Ok(matches);
     }
     let needle_lower = if case_sensitive {
         String::new()
@@ -309,7 +298,7 @@ pub(super) async fn search_in_resource(
     });
 
     if let Some(body) = har_body {
-        let result = search_lines(engine, &body, query, case_sensitive, is_regex).await?;
+        let result = search_lines(&body, query, case_sensitive, is_regex)?;
         return Ok((json!({ "result": result }), None));
     }
 
@@ -327,7 +316,7 @@ pub(super) async fn search_in_resource(
             .map_err(|err| engine_failure(session_msg(err)))?;
         let val = value_of(&outcome).map_err(words)?;
         let html = val.as_str().unwrap_or("");
-        let result = search_lines(engine, html, query, case_sensitive, is_regex).await?;
+        let result = search_lines(html, query, case_sensitive, is_regex)?;
         return Ok((
             json!({ "result": result }),
             side_value(calls, write_nav, params),

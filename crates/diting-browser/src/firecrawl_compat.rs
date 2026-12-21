@@ -865,81 +865,33 @@ fn js_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
 }
 
-/// Map a key name to its DOM `code` and numeric `keyCode`.
+/// Map a key name to its DOM `code` and numeric `keyCode` via the engine's
+/// shared keyboard table (`diting_js::dom_key_code`).
 fn key_code_for(key: &str) -> (String, u32) {
-    match key.to_ascii_lowercase().as_str() {
-        "enter" => ("Enter".into(), 13),
-        "escape" | "esc" => ("Escape".into(), 27),
-        "backspace" => ("Backspace".into(), 8),
-        "tab" => ("Tab".into(), 9),
-        "arrowup" => ("ArrowUp".into(), 38),
-        "arrowdown" => ("ArrowDown".into(), 40),
-        "arrowleft" => ("ArrowLeft".into(), 37),
-        "arrowright" => ("ArrowRight".into(), 39),
-        "space" => ("Space".into(), 32),
-        "delete" => ("Delete".into(), 46),
-        other => (other.to_string(), 0),
-    }
+    diting::diting_js::dom_key_code(key)
 }
 
-/// Extract `<meta name="description" content="...">` from raw HTML.
-/// Scopes `content=` strictly to the enclosing `<meta ...>` tag and slices the
-/// original (non-lowered) HTML so casing and multibyte UTF-8 text stay intact.
+/// Extract `<meta name="description" content="...">` using the engine's real
+/// HTML5 parser (`diting_dom::parse_html`) instead of ad-hoc string scanning.
 fn extract_description(html: &str) -> Option<String> {
-    let lower = html.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let mut cursor = 0usize;
-    while cursor < bytes.len() {
-        let Some(rel) = lower[cursor..].find("<meta") else {
-            break;
-        };
-        let tag_start = cursor + rel;
-        let after_name = tag_start + 5;
-        if after_name >= bytes.len() || !bytes[after_name].is_ascii_whitespace() {
-            cursor = after_name;
+    let dom = diting::diting_dom::parse_html(html);
+    let metas = dom.query_selector_all("meta").ok()?;
+    for nid in metas {
+        let Some(node) = dom.get_node(nid) else {
             continue;
-        }
-        // Find closing `>` respecting quoted attribute values.
-        let mut i = after_name;
-        let mut quote: Option<u8> = None;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if let Some(q) = quote {
-                if b == q {
-                    quote = None;
-                }
-            } else if b == b'"' || b == b'\'' {
-                quote = Some(b);
-            } else if b == b'>' {
-                break;
-            }
-            i += 1;
-        }
-        let tag_end = i;
-        cursor = (tag_end + 1).min(bytes.len());
-        let tag_lower = &lower[tag_start..tag_end];
-        let tag_orig = &html[tag_start..tag_end];
-        let is_desc = tag_lower.contains(r#"name="description""#)
-            || tag_lower.contains(r#"name='description'"#);
+        };
+        let is_desc = node
+            .get_attribute("name")
+            .is_some_and(|n| n.trim().eq_ignore_ascii_case("description"));
         if !is_desc {
             continue;
         }
-        // Find `content=` on an attribute boundary (preceded by ASCII whitespace).
-        let mut search_from = 5usize;
-        while let Some(pos) = tag_lower[search_from..].find("content=") {
-            let abs = search_from + pos;
-            if abs > 0 && tag_lower.as_bytes()[abs - 1].is_ascii_whitespace() {
-                let after = &tag_orig[abs + 8..];
-                let desc = match after.chars().next() {
-                    Some(q @ ('"' | '\'')) => after.strip_prefix(q)?.split(q).next()?,
-                    _ => after.split_whitespace().next()?,
-                };
-                let desc = desc.trim();
-                if !desc.is_empty() {
-                    return Some(desc.to_string());
-                }
-            }
-            search_from = abs + 8;
+        if let Some(content) = node
+            .get_attribute("content")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(content.to_string());
         }
     }
     None

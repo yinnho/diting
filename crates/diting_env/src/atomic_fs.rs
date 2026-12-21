@@ -244,9 +244,8 @@ impl StorageRoot {
     /// Persistent path for `proxy-rules.json` (explicit `DITING_PROXY_RULES`
     /// file path takes precedence; otherwise under the active data directory).
     pub fn proxy_rules_path(&self) -> Option<PathBuf> {
-        if let Ok(val) = std::env::var("DITING_PROXY_RULES") {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with('[') {
+        if let Some(trimmed) = crate::env_knobs::proxy_rules_env() {
+            if !trimmed.starts_with('[') {
                 return Some(PathBuf::from(trimmed));
             }
         }

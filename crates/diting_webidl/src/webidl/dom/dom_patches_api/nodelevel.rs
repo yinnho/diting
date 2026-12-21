@@ -36,7 +36,7 @@ const NL_SUBCLASSES: &[&str] = &[
 /// - `v8::Function`: callable override/base JS/native function
 /// - `false`: override descriptor had no callable function for this slot (no-op)
 #[inline(never)]
-fn nl_resolve_entry_slow<'s>(
+pub(crate) fn nl_resolve_entry_slow<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     data: Local<'_, v8::Array>,
     fast_cache: Local<'_, v8::Map>,

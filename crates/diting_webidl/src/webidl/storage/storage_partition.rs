@@ -302,8 +302,7 @@ pub(crate) fn storage_notify(
     let n_val = opt_s(tc, new_val);
     let url_v: Local<v8::Value> = v8::String::new(tc, &url_str).unwrap().into();
 
-    let cb_k = istr(tc, b"__diting_onStorageMutation");
-    if let Some(cb) = global.get(tc, cb_k.into()).and_then(as_fn) {
+    if let Some(cb) = priv_get(tc, global, b"diting#g:onStorageMutation").and_then(as_fn) {
         let origin_s = source_ident
             .as_ref()
             .map(|(orig, _)| orig.as_str())

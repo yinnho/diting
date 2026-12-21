@@ -8,10 +8,8 @@ repository = "https://github.com/yinnho/diting"
 publish = false
 
 [dependencies]
-icu_properties = { version = "2.4", default-features = false, features = ["compiled_data"] }
-
-[dev-dependencies]
 diting_dom = { path = "../diting_dom" }
+icu_properties = { version = "2.4", default-features = false, features = ["compiled_data"] }
 
 [lints]
 workspace = true

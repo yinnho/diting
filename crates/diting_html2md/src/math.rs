@@ -145,29 +145,12 @@ pub(crate) fn image_tex<D: Dom + ?Sized>(dom: &D, node: D::NodeId) -> Option<Str
 }
 
 fn percent_decode(input: &str, plus_as_space: bool) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if let Some(byte) = input
-                .get(i + 1..i + 3)
-                .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
-                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
-            {
-                out.push(byte);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(if plus_as_space && bytes[i] == b'+' {
-            b' '
-        } else {
-            bytes[i]
-        });
-        i += 1;
+    if plus_as_space && input.contains('+') {
+        let normalized = input.replace('+', " ");
+        diting_dom::data_url::percent_decode_utf8(&normalized)
+    } else {
+        diting_dom::data_url::percent_decode_utf8(input)
     }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 const BARE_MATH_ENVS: &[&str] = &[

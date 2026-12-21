@@ -55,7 +55,7 @@ mod webmcp;
 #[cfg(feature = "screenshot")]
 pub use band::{
     band_frame, band_frame_cut, band_frame_cut_with_text, band_frame_scaled, band_frame_subdoc,
-    capture_live_rgba, BandFrame, LiveCaptureFrame, LiveCaptureOptions,
+    blit_rgba_clipped, capture_live_rgba, BandFrame, LiveCaptureFrame, LiveCaptureOptions,
 };
 pub(crate) use canvas::{op_canvas_jpeg, op_canvas_png};
 #[cfg(feature = "screenshot")]

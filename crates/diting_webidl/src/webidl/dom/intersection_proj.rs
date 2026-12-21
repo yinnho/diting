@@ -8,8 +8,7 @@
 use v8::Local;
 
 use super::intersection_geom::{
-    cs_px, cs_str, flat_tree_parent, parse_margin_px, query_local_geom_full, rect_nums,
-    snap_margin_collapse, RootClipContext, TargetGeom,
+    cs_px, cs_str, flat_tree_parent, query_local_geom_full, rect_nums, RootClipContext, TargetGeom,
 };
 use crate::webidl::core::v8_util::{
     as_fn, as_obj, idx_obj, istr, prop_bool, prop_f64, prop_i32, prop_obj, prop_u32,
@@ -684,39 +683,13 @@ fn clip_ancestors_in_doc(
             return None;
         }
         if let Some(cb) = cb_opt {
-            let (mut cx0, mut cy0, mut cx1, mut cy1) = (
-                if cb.ox_clips { cb.x } else { f64::NEG_INFINITY },
-                if cb.oy_clips { cb.y } else { f64::NEG_INFINITY },
-                if cb.ox_clips {
-                    cb.x + cb.w
-                } else {
-                    f64::INFINITY
-                },
-                if cb.oy_clips {
-                    cb.y + cb.h
-                } else {
-                    f64::INFINITY
-                },
-            );
-            if let Some((px0, py0, px1, py1)) = cp_bbox {
-                cx0 = cx0.max(px0);
-                cy0 = cy0.max(py0);
-                cx1 = cx1.min(px1);
-                cy1 = cy1.min(py1);
-            }
-            if cb.is_scroll_container && has_nonzero_sm {
-                let (smt, smr, smb, sml) = parse_margin_px(scroll_margin, cb.w, cb.h);
-                if cx0.is_finite() {
-                    let (nx0, nx1) = snap_margin_collapse(cx0 - sml, cx1 + smr);
-                    cx0 = nx0;
-                    cx1 = nx1;
-                }
-                if cy0.is_finite() {
-                    let (ny0, ny1) = snap_margin_collapse(cy0 - smt, cy1 + smb);
-                    cy0 = ny0;
-                    cy1 = ny1;
-                }
-            }
+            let (cx0, cy0, cx1, cy1) =
+                super::intersection_api::observer_cache::compute_ancestor_clip_box(
+                    &cb,
+                    cp_bbox,
+                    scroll_margin,
+                    has_nonzero_sm,
+                );
             rect.0 = rect.0.max(cx0);
             rect.1 = rect.1.max(cy0);
             rect.2 = rect.2.min(cx1);

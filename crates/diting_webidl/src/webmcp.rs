@@ -42,17 +42,6 @@ pub fn compare_tool_names(a: &str, b: &str) -> Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    let h = host.trim_end_matches('.');
-    h == "localhost"
-        || h.ends_with(".localhost")
-        || h == "127.0.0.1"
-        || h == "[::1]"
-        || h.starts_with("127.")
-            && h.split('.').count() == 4
-            && h.split('.').all(|p| p.parse::<u8>().is_ok())
-}
-
 /// Parse an origin string handed to `exposedTo` / `fromOrigins`.
 ///
 /// Returns the serialized origin when the input is a URL with a tuple origin
@@ -63,7 +52,7 @@ pub fn normalize_secure_origin(input: &str) -> Option<String> {
     let url = url::Url::parse(input).ok()?;
     let secure = match url.scheme() {
         "https" => true,
-        "http" => url.host_str().is_some_and(is_loopback_host),
+        "http" => url.host_str().is_some_and(diting_dom::is_loopback_host),
         _ => false,
     };
     if !secure || url.host_str().is_none() {

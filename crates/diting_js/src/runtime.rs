@@ -126,7 +126,7 @@ mod subresource_boot;
 pub use a11y::{AxRequest, AxResponse, AxTarget, AX_NO_DOM_HELPER};
 pub use native_drag::NativeDragKind;
 pub use native_input_ops::NativeInputOp;
-pub use native_keyboard::{NativeKeyEvent, NativeKeyKind};
+pub use native_keyboard::{dom_key_code, NativeKeyEvent, NativeKeyKind};
 pub use native_mouse::{NativeMouseEvent, NativeMouseKind};
 pub use native_touch_wheel::{NativeTouchKind, NativeTouchPoint};
 

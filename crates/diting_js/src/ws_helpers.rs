@@ -308,14 +308,9 @@ pub(crate) fn handshake_lock_for(host: &str, port: u16) -> Arc<tokio::sync::Mute
         .clone()
 }
 
-/// Returns true if `host` is a loopback host (`localhost`, `*.localhost`,
-/// `127.0.0.1`, `::1`).
+/// Returns true if `host` is a loopback host (delegated to `diting_dom::is_loopback_host`).
 pub(crate) fn is_loopback_ws_host(host: &str) -> bool {
-    let h = host.trim_start_matches('[').trim_end_matches(']');
-    h.eq_ignore_ascii_case("localhost")
-        || h.to_ascii_lowercase().ends_with(".localhost")
-        || h == "127.0.0.1"
-        || h == "::1"
+    diting_dom::is_loopback_host(host)
 }
 
 /// Concurrent read/write WebSocket loop for `WebSocketStream` (`streamMode`):

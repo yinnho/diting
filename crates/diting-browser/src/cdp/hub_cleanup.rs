@@ -52,15 +52,6 @@ pub(super) async fn apply_detach_cleanups(cleanups: Vec<DetachCleanup>) {
                 }
             })
             .await;
-            let _ = crate::session::send_command(&c.engine, |reply| {
-                crate::session::SessionCommand::Page {
-                    op: crate::session::PageOp::RemoveInitScript {
-                        identifier: "__diting_fetch_on".to_string(),
-                    },
-                    reply,
-                }
-            })
-            .await;
         }
         for eng_id in c.remove_init_scripts {
             let _ = crate::session::send_command(&c.engine, |reply| {

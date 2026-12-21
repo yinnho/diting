@@ -164,11 +164,7 @@ fn maybe_demote_throttled_direct(url: &Url, elapsed_ms: u64, byte_len: usize) {
 /// matching `diting_js`'s scripted-fetch body cap so one env knob governs all
 /// buffered network reads (bulk transfers belong on `/download`).
 pub fn response_body_byte_limit() -> usize {
-    std::env::var("DITING_FETCH_BODY_LIMIT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .map(|v| if v == 0 { usize::MAX } else { v })
-        .unwrap_or(64 * 1024 * 1024)
+    diting_env::env_knobs::fetch_body_limit_bytes().0
 }
 
 /// Maximum nested `Content-Encoding` layers accepted on a single HTTP response.

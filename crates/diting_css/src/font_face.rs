@@ -305,6 +305,338 @@ fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
     None
 }
 
+/// Parsed CSS Fonts 4 `font-style` descriptor range on `@font-face` / `FontFace`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FontFaceStyle {
+    Normal,
+    Italic,
+    Oblique(f32, f32),
+}
+
+const NAMED_STRETCH: &[(&str, f32)] = &[
+    ("ultra-condensed", 50.0),
+    ("extra-condensed", 62.5),
+    ("condensed", 75.0),
+    ("semi-condensed", 87.5),
+    ("normal", 100.0),
+    ("semi-expanded", 112.5),
+    ("expanded", 125.0),
+    ("extra-expanded", 150.0),
+    ("ultra-expanded", 200.0),
+];
+
+/// Split a CSS descriptor value into whitespace-separated tokens while keeping
+/// parenthesized functions (like `calc(...)`) and quoted strings intact.
+/// Returns `None` on unbalanced parentheses or unterminated quotes.
+pub fn split_paren_tokens(s: &str) -> Option<Vec<&str>> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut start: Option<usize> = None;
+    for (idx, ch) in s.char_indices() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                if start.is_none() {
+                    start = Some(idx);
+                }
+            }
+            '(' => {
+                depth += 1;
+                if start.is_none() {
+                    start = Some(idx);
+                }
+            }
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+            }
+            c if depth == 0 && c.is_whitespace() => {
+                if let Some(st) = start.take() {
+                    out.push(&s[st..idx]);
+                }
+            }
+            _ => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+            }
+        }
+    }
+    if depth != 0 || quote.is_some() {
+        return None;
+    }
+    if let Some(st) = start {
+        out.push(&s[st..]);
+    }
+    Some(out)
+}
+
+fn parse_calc_atom(tok: &str) -> Option<(f32, &'static str)> {
+    let low = tok.trim().to_ascii_lowercase();
+    if let Some(n) = low.strip_suffix('%') {
+        return n
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| (v, "%"));
+    }
+    if let Some(n) = low.strip_suffix("deg") {
+        return n
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| (v, "deg"));
+    }
+    if let Some(n) = low.strip_suffix("rad") {
+        return n
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| (v * 180.0 / std::f32::consts::PI, "deg"));
+    }
+    if let Some(n) = low.strip_suffix("grad") {
+        return n
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| (v * 0.9, "deg"));
+    }
+    if let Some(n) = low.strip_suffix("turn") {
+        return n
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| (v * 360.0, "deg"));
+    }
+    low.parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .map(|v| (v, ""))
+}
+
+/// Evaluate simple arithmetic inside CSS `calc(...)` (numbers, `%`, or angle units).
+pub fn eval_simple_calc(expr: &str) -> Option<(f32, &'static str)> {
+    let t = expr.trim();
+    if t.len() < 6 || !t.as_bytes()[..5].eq_ignore_ascii_case(b"calc(") {
+        return None;
+    }
+    let body = t[5..].strip_suffix(')')?.trim();
+    let toks = split_paren_tokens(body)?;
+    if toks.is_empty() {
+        return None;
+    }
+    let eval_term = |tok: &str| -> Option<(f32, &'static str)> {
+        let s = tok.trim();
+        if s.starts_with('(') && s.ends_with(')') {
+            eval_simple_calc(&format!("calc{s}"))
+        } else if s.len() >= 5 && s.as_bytes()[..5].eq_ignore_ascii_case(b"calc(") {
+            eval_simple_calc(s)
+        } else {
+            parse_calc_atom(s)
+        }
+    };
+    let (mut acc, mut unit) = eval_term(toks[0])?;
+    let mut i = 1usize;
+    while i + 1 < toks.len() {
+        let op = toks[i];
+        let (rhs, r_unit) = eval_term(toks[i + 1])?;
+        match op {
+            "+" => {
+                if unit != r_unit {
+                    return None;
+                }
+                acc += rhs;
+            }
+            "-" => {
+                if unit != r_unit {
+                    return None;
+                }
+                acc -= rhs;
+            }
+            "*" => {
+                if !unit.is_empty() && !r_unit.is_empty() {
+                    return None;
+                }
+                if unit.is_empty() {
+                    unit = r_unit;
+                }
+                acc *= rhs;
+            }
+            "/" => {
+                if !r_unit.is_empty() || rhs == 0.0 {
+                    return None;
+                }
+                acc /= rhs;
+            }
+            _ => return None,
+        }
+        i += 2;
+    }
+    if i != toks.len() || !acc.is_finite() {
+        return None;
+    }
+    Some((acc, unit))
+}
+
+pub fn parse_weight_atom(tok: &str) -> Option<f32> {
+    let low = tok.trim().to_ascii_lowercase();
+    let v = match low.as_str() {
+        "normal" => 400.0,
+        "bold" => 700.0,
+        _ if low.starts_with("calc(") => {
+            let (n, u) = eval_simple_calc(&low)?;
+            if !u.is_empty() {
+                return None;
+            }
+            n
+        }
+        _ => low.parse::<f32>().ok()?,
+    };
+    (v.is_finite() && (1.0..=1000.0).contains(&v)).then_some(v)
+}
+
+/// Parse a CSS Fonts 4 `font-weight` descriptor (`normal`, `bold`, `1..1000`, or range).
+pub fn parse_weight_range(raw: &str) -> Option<(f32, f32)> {
+    let toks = split_paren_tokens(raw.trim())?;
+    match toks.as_slice() {
+        [one] if one.eq_ignore_ascii_case("auto") => Some((400.0, 400.0)),
+        [one] => parse_weight_atom(one).map(|v| (v, v)),
+        [a, b] => {
+            let wa = parse_weight_atom(a)?;
+            let wb = parse_weight_atom(b)?;
+            Some((wa.min(wb), wa.max(wb)))
+        }
+        _ => None,
+    }
+}
+
+/// Resolve a CSS Fonts 4 named `font-stretch` keyword to its percentage value.
+pub fn named_stretch_pct(s: &str) -> Option<f32> {
+    let low = s.trim().to_ascii_lowercase();
+    NAMED_STRETCH
+        .iter()
+        .find(|&&(k, _)| k == low)
+        .map(|&(_, v)| v)
+}
+
+fn parse_stretch_atom(tok: &str) -> Option<f32> {
+    let low = tok.trim().to_ascii_lowercase();
+    if let Some(v) = named_stretch_pct(&low) {
+        return Some(v);
+    }
+    let v = if low.starts_with("calc(") {
+        let (n, u) = eval_simple_calc(&low)?;
+        if u != "%" {
+            return None;
+        }
+        n
+    } else {
+        low.strip_suffix('%')?.parse::<f32>().ok()?
+    };
+    (v.is_finite() && v >= 0.0).then_some(v)
+}
+
+/// Parse a CSS Fonts 4 `font-stretch` descriptor (keyword, percentage, `calc()`, or range).
+pub fn parse_stretch_range(raw: &str) -> Option<(f32, f32)> {
+    let toks = split_paren_tokens(raw.trim())?;
+    match toks.as_slice() {
+        [one] if one.eq_ignore_ascii_case("auto") => Some((100.0, 100.0)),
+        [one] => parse_stretch_atom(one).map(|v| (v, v)),
+        [a, b] => {
+            let sa = parse_stretch_atom(a)?;
+            let sb = parse_stretch_atom(b)?;
+            Some((sa.min(sb), sa.max(sb)))
+        }
+        _ => None,
+    }
+}
+
+pub fn parse_angle_atom(tok: &str) -> Option<f32> {
+    let low = tok.trim().to_ascii_lowercase();
+    let deg = if low.starts_with("calc(") {
+        let (n, u) = eval_simple_calc(&low)?;
+        if u != "deg" {
+            return None;
+        }
+        n
+    } else {
+        let (n, u) = parse_calc_atom(&low)?;
+        if u != "deg" {
+            return None;
+        }
+        n
+    };
+    (deg.is_finite() && (-90.0..=90.0).contains(&deg)).then_some(deg)
+}
+
+/// Parse a CSS Fonts 4 `font-style` descriptor (`normal`, `italic`, `oblique [angle [angle]]`).
+pub fn parse_style_range(raw: &str) -> Option<FontFaceStyle> {
+    let toks = split_paren_tokens(raw.trim())?;
+    match toks.as_slice() {
+        [one] if one.eq_ignore_ascii_case("normal") || one.eq_ignore_ascii_case("auto") => {
+            Some(FontFaceStyle::Normal)
+        }
+        [one] if one.eq_ignore_ascii_case("italic") => Some(FontFaceStyle::Italic),
+        [one] if one.eq_ignore_ascii_case("oblique") => Some(FontFaceStyle::Oblique(14.0, 14.0)),
+        [k, a] if k.eq_ignore_ascii_case("oblique") => {
+            let da = parse_angle_atom(a)?;
+            Some(FontFaceStyle::Oblique(da, da))
+        }
+        [k, a, b] if k.eq_ignore_ascii_case("oblique") => {
+            let da = parse_angle_atom(a)?;
+            let db = parse_angle_atom(b)?;
+            Some(FontFaceStyle::Oblique(da.min(db), da.max(db)))
+        }
+        _ => None,
+    }
+}
+
+/// Parse a CSS `unicode-range` descriptor into inclusive `(lo, hi)` codepoint ranges.
+pub fn parse_unicode_ranges(raw: &str) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let p = part.trim();
+        let Some(rest) = p.strip_prefix("U+").or_else(|| p.strip_prefix("u+")) else {
+            continue;
+        };
+        if let Some((a, b)) = rest.split_once('-') {
+            if let (Ok(lo), Ok(hi)) = (u32::from_str_radix(a, 16), u32::from_str_radix(b, 16)) {
+                if lo <= hi && hi <= 0x10_FFFF {
+                    out.push((lo, hi));
+                }
+            }
+        } else if rest.contains('?') {
+            let lo_s = rest.replace('?', "0");
+            let hi_s = rest.replace('?', "F");
+            if let (Ok(lo), Ok(hi)) = (
+                u32::from_str_radix(&lo_s, 16),
+                u32::from_str_radix(&hi_s, 16),
+            ) {
+                if lo <= hi && hi <= 0x10_FFFF {
+                    out.push((lo, hi));
+                }
+            }
+        } else if let Ok(cp) = u32::from_str_radix(rest, 16) {
+            if cp <= 0x10_FFFF {
+                out.push((cp, cp));
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push((0, 0x10_FFFF));
+    }
+    out
+}
+
 #[cfg(test)]
 mod round44_tests {
     use super::*;

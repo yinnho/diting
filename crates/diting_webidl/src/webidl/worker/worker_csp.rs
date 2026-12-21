@@ -290,114 +290,15 @@ pub(crate) fn resolve_url_against(raw: &str, base: &str) -> Option<String> {
     url::Url::parse(raw).ok().map(String::from)
 }
 
-fn is_sf_token_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
-}
-
 fn parse_endpoints(
     scope: &mut v8::PinScope<'_, '_>,
     re_hdr: &str,
     rt_hdr: &str,
     base_url: &str,
 ) -> HashMap<String, String> {
-    let eff_base = resolve_base_for_reports(base_url);
-    let mut map = HashMap::new();
-    if !re_hdr.trim().is_empty() {
-        let bytes = re_hdr.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            while i < bytes.len() && !is_sf_token_byte(bytes[i]) {
-                i += 1;
-            }
-            let k_start = i;
-            while i < bytes.len() && is_sf_token_byte(bytes[i]) {
-                i += 1;
-            }
-            if i == k_start {
-                break;
-            }
-            let key = &re_hdr[k_start..i];
-            let mut j = i;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j >= bytes.len() || bytes[j] != b'=' {
-                continue;
-            }
-            j += 1;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j >= bytes.len() || bytes[j] != b'"' {
-                i = j;
-                continue;
-            }
-            j += 1;
-            let v_start = j;
-            while j < bytes.len() && bytes[j] != b'"' {
-                j += 1;
-            }
-            if j >= bytes.len() {
-                break;
-            }
-            let raw_val = &re_hdr[v_start..j];
-            i = j + 1;
-            if let Some(href) = resolve_url_against(raw_val, eff_base) {
-                map.insert(key.to_string(), href);
-            }
-        }
-    }
-    if !rt_hdr.trim().is_empty() {
-        let wrapped = format!("[{rt_hdr}]");
-        let wv = v8_str(scope, &wrapped);
-        v8::tc_scope!(let tc, scope);
-        if let Some(arr) = v8::json::parse(tc, wv).and_then(as_arr) {
-            for idx in 0..arr.length() {
-                let Some(grp) = idx_obj(tc, arr, idx) else {
-                    continue;
-                };
-                let Some(group_name) = prop_str(tc, grp, "group").filter(|s| !s.is_empty()) else {
-                    continue;
-                };
-                if map.contains_key(&group_name) {
-                    continue;
-                }
-                let Some(eps) = get_prop(tc, grp, "endpoints").and_then(as_arr) else {
-                    continue;
-                };
-                let Some(first_ep) = idx_obj(tc, eps, 0) else {
-                    continue;
-                };
-                let Some(ep_url) = prop_str(tc, first_ep, "url").filter(|s| !s.is_empty()) else {
-                    continue;
-                };
-                if let Some(href) = resolve_url_against(&ep_url, eff_base) {
-                    map.insert(group_name, href);
-                }
-            }
-        }
-        if tc.has_caught() {
-            tc.reset();
-        }
-    }
-    map
+    crate::webidl::security::csp_report::parse_reporting_endpoints_and_report_to(
+        scope, re_hdr, rt_hdr, base_url,
+    )
 }
 
 pub(crate) fn str_prop_nonempty(

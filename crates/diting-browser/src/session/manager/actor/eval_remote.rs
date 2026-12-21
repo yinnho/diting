@@ -43,7 +43,9 @@ fn is_valid_unserializable_value(text: &str) -> bool {
 }
 
 const ATTACH_AWAIT_FN: &str = "function(id) {\
-    var m = globalThis.__diting_pa || (globalThis.__diting_pa = Object.create(null));\
+    var c = globalThis.__diting_cdp;\
+    var m = (c && c.paTable) || (c && (c.paTable = Object.create(null)));\
+    if (!m) return false;\
     var s = { d: false, ok: false, v: undefined };\
     m[id] = s;\
     Promise.prototype.then.call(this,\
@@ -106,7 +108,7 @@ impl SessionActor {
             };
             let rid = js.realm_id();
             let hook = js
-                .call_function_on_remote_outcome(
+                .call_function_on_remote_outcome_privileged(
                     ATTACH_AWAIT_FN,
                     Some(&promise_oid),
                     &[json!({ "value": await_id })],
@@ -164,9 +166,9 @@ impl SessionActor {
     ) -> Option<Result<(EvalOutcome, Option<RemoteObjectInfo>), String>> {
         let js = self.page.inner.js.as_mut()?;
         let probe = js
-            .evaluate_remote_outcome(
+            .evaluate_remote_outcome_privileged(
                 &format!(
-                    "(function(){{ var m = globalThis.__diting_pa; var s = m && m[{id}]; return s && s.d ? (s.ok ? 1 : 2) : 0; }})()"
+                    "(function(){{ var c = globalThis.__diting_cdp; var m = c && c.paTable; var s = m && m[{id}]; return s && s.d ? (s.ok ? 1 : 2) : 0; }})()"
                 ),
                 false,
                 false,
@@ -187,15 +189,22 @@ impl SessionActor {
         }
         let read_script = if state == 1 {
             format!(
-                "(function(){{ var s = globalThis.__diting_pa[{id}]; delete globalThis.__diting_pa[{id}]; return s.v; }})()"
+                "(function(){{ var m = globalThis.__diting_cdp.paTable; var s = m[{id}]; delete m[{id}]; return s.v; }})()"
             )
         } else {
             format!(
-                "(function(){{ var s = globalThis.__diting_pa[{id}]; delete globalThis.__diting_pa[{id}]; throw s.v; }})()"
+                "(function(){{ var m = globalThis.__diting_cdp.paTable; var s = m[{id}]; delete m[{id}]; throw s.v; }})()"
             )
         };
         let res = match js
-            .evaluate_remote_outcome(&read_script, false, false, 5_000, None, EvalInput::Script)
+            .evaluate_remote_outcome_privileged(
+                &read_script,
+                false,
+                false,
+                5_000,
+                None,
+                EvalInput::Script,
+            )
             .await
         {
             Err(err) => Err(err),
@@ -247,9 +256,9 @@ impl SessionActor {
             if now >= item.deadline {
                 if let Some(js) = self.page.inner.js.as_mut() {
                     let _ = js
-                        .evaluate_remote_outcome(
+                        .evaluate_remote_outcome_privileged(
                             &format!(
-                                "if (globalThis.__diting_pa) delete globalThis.__diting_pa[{}];",
+                                "if (globalThis.__diting_cdp && globalThis.__diting_cdp.paTable) delete globalThis.__diting_cdp.paTable[{}];",
                                 item.id
                             ),
                             false,

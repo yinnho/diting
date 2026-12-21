@@ -78,7 +78,11 @@ fn wd_resolve_el<'s>(
     global: Local<'_, v8::Object>,
     eid: &str,
 ) -> Option<Local<'s, v8::Object>> {
-    let wd = get_obj(scope, global, "__ditingWd")?;
+    let pk = v8::String::new_from_utf8(scope, b"diting#g:wdReg", v8::NewStringType::Internalized)?;
+    let pkey = v8::Private::for_api(scope, Some(pk));
+    let wd = global
+        .get_private(scope, pkey)
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
     let map = get_obj(scope, wd, "map")?;
     let el = get_obj(scope, map, eid)?;
     if get_prop(scope, el, "isConnected").is_some_and(|v| v.is_false()) {

@@ -168,10 +168,9 @@ fn rules_path() -> Option<PathBuf> {
 }
 
 fn load_rules() -> RuleSet {
-    if let Ok(val) = std::env::var("DITING_PROXY_RULES") {
-        let trimmed = val.trim();
+    if let Some(trimmed) = crate::env_knobs::proxy_rules_env() {
         if trimmed.starts_with('[') {
-            return RuleSet::parse_json(trimmed).unwrap_or_default();
+            return RuleSet::parse_json(&trimmed).unwrap_or_default();
         }
     }
     let Some(path) = rules_path() else {

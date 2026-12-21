@@ -155,11 +155,10 @@ pub(super) fn maybe_pause_event_listener<'a>(
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let hk = s(scope, "__diting_before_event_listener");
-    let Some(hook) = global
-        .get(scope, hk.into())
-        .filter(|v| v.is_function())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    let Some(hook) =
+        crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:beforeEventListener")
+            .filter(|v| v.is_function())
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
     else {
         return;
     };

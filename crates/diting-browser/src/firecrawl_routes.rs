@@ -565,20 +565,12 @@ async fn discover_sitemaps_from_robots(seed: &Url, deadline: tokio::time::Instan
     let Some(body) = fetch_small_text(robots_url.as_str(), deadline).await else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    for line in body.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed
-            .strip_prefix("Sitemap:")
-            .or_else(|| trimmed.strip_prefix("sitemap:"))
-        {
-            let candidate = rest.trim();
-            if is_http_or_https(candidate) && !out.iter().any(|x| x == candidate) {
-                out.push(candidate.to_string());
-            }
-        }
-    }
-    out
+    crate::robots::extract_robots_sitemaps(&body)
+}
+
+fn pooled_map_http_client() -> &'static diting::diting_net::HttpClient {
+    static CLIENT: std::sync::OnceLock<diting::diting_net::HttpClient> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(diting::diting_net::HttpClient::new)
 }
 
 async fn fetch_small_text(url: &str, deadline: tokio::time::Instant) -> Option<String> {
@@ -588,7 +580,7 @@ async fn fetch_small_text(url: &str, deadline: tokio::time::Instant) -> Option<S
     }
     let timeout = rem.min(std::time::Duration::from_secs(4));
     let parsed = Url::parse(url).ok()?;
-    let client = diting::diting_net::HttpClient::new();
+    let client = pooled_map_http_client();
     let mut stream = tokio::time::timeout(
         timeout,
         client.fetch_stream_with_redirects(&parsed, None, 5, true, false),

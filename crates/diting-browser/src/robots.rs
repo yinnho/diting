@@ -517,6 +517,27 @@ fn parse_rules(body: &str) -> Policy {
     }
 }
 
+/// Extract unique HTTP(S) `Sitemap:` URLs from a `robots.txt` body (RFC 9309).
+pub(crate) fn extract_robots_sitemaps(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw_line in body.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("sitemap") {
+            continue;
+        }
+        let candidate = val.trim();
+        if (candidate.starts_with("http://") || candidate.starts_with("https://"))
+            && !out.iter().any(|x| x == candidate)
+        {
+            out.push(candidate.to_string());
+        }
+    }
+    out
+}
+
 /// Longest matching pattern wins; ties go to Allow (RFC 9309 §2.2.2).
 fn best_match<'r>(rules: &'r [Rule], target: &str) -> Option<&'r Rule> {
     rules

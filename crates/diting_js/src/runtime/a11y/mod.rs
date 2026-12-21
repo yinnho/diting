@@ -49,8 +49,9 @@ pub struct AxRequest {
     pub dom_next: i64,
     /// Optional `(accessibleName, role)` filter for `Accessibility.queryAXTree`.
     pub query: Option<(Option<String>, Option<String>)>,
-    /// When true, synchronize `backendDOMNodeId` through `globalThis.__diting_cdp_dom`
-    /// (returning [`AX_NO_DOM_HELPER`] if `domInit` is not yet installed).
+    /// When true, synchronize `backendDOMNodeId` through the engine's private
+    /// `diting#g:cdpDom` registry (returning [`AX_NO_DOM_HELPER`] if `domInit`
+    /// is not yet installed).
     pub require_cdp_dom: bool,
 }
 

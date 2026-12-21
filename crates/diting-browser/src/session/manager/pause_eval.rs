@@ -618,9 +618,16 @@ const PACK_REMOTE_HELPER: &str = "function __pack(v, oid) {\
         if (Array.isArray(v)) { sub = 'array'; cls = 'Array'; desc = 'Array(' + v.length + ')'; }\
         else if (v instanceof Date) { sub = 'date'; cls = 'Date'; desc = String(v); }\
         else if (v instanceof RegExp) { sub = 'regexp'; cls = 'RegExp'; desc = String(v); }\
+        else if (v instanceof Map) { sub = 'map'; cls = 'Map'; desc = 'Map(' + v.size + ')'; }\
+        else if (v instanceof Set) { sub = 'set'; cls = 'Set'; desc = 'Set(' + v.size + ')'; }\
+        else if (typeof WeakMap !== 'undefined' && v instanceof WeakMap) { sub = 'weakmap'; cls = 'WeakMap'; desc = 'WeakMap'; }\
+        else if (typeof WeakSet !== 'undefined' && v instanceof WeakSet) { sub = 'weakset'; cls = 'WeakSet'; desc = 'WeakSet'; }\
+        else if (v instanceof ArrayBuffer) { sub = 'arraybuffer'; cls = 'ArrayBuffer'; desc = 'ArrayBuffer(' + v.byteLength + ')'; }\
+        else if (typeof DataView !== 'undefined' && v instanceof DataView) { sub = 'dataview'; cls = 'DataView'; desc = 'DataView(' + v.byteLength + ')'; }\
+        else if (ArrayBuffer.isView(v)) { sub = 'typedarray'; cls = (v.constructor && v.constructor.name) || 'TypedArray'; desc = cls + '(' + v.length + ')'; }\
         else if (v instanceof Error) { sub = 'error'; cls = v.name || 'Error'; desc = v.stack || String(v); }\
         else if (v instanceof Promise) { sub = 'promise'; cls = 'Promise'; desc = 'Promise'; }\
-        else if (typeof v.nodeType === 'number') { sub = 'node'; cls = (v.constructor && v.constructor.name) || 'Node'; desc = v.nodeName ? String(v.nodeName).toLowerCase() : cls; }\
+        else if (typeof v.nodeType === 'number') { sub = 'node'; cls = (v.constructor && v.constructor.name) || 'Node'; desc = v.nodeType === 9 ? '#document' : (v.nodeName ? String(v.nodeName).toLowerCase() : cls); }\
         else { cls = (v.constructor && v.constructor.name) || 'Object'; desc = cls; }\
     } else if (t === 'function') { cls = 'Function'; }\
     return { type: t, subtype: sub, className: cls, description: desc, objectId: oid };\

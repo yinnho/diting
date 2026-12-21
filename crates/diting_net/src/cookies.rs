@@ -18,6 +18,14 @@ const MAX_COOKIE_HEADER_BYTES: usize = 64 * 1024;
 /// Maximum cookies accepted in a single CDP `Network.setCookies` / `Storage.setCookies` batch.
 pub const MAX_CDP_COOKIE_BATCH: usize = 4096;
 
+/// Public RFC 6265bis helper matching `CookieJar`'s path-match semantics.
+pub fn path_matches_request(request_path: &str, cookie_path: &str) -> bool {
+    if cookie_path.is_empty() || cookie_path == "/" {
+        return true;
+    }
+    path_matches(request_path, cookie_path)
+}
+
 /// Public RFC 6265bis helper for callers (e.g. CDP `Network.getCookies`) that
 /// must enforce identical domain-match & IP-literal semantics as `CookieJar`.
 pub fn domain_matches_host(host: &str, cookie_domain: &str) -> bool {

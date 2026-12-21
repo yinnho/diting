@@ -554,6 +554,38 @@ super::webidl_cb!(pub(crate) fn cb_cdp_priv_set(scope, global, args) {
     priv_set(scope, global, key.as_bytes(), args.get(0));
 });
 
+super::webidl_cb!(pub(crate) fn cb_cdp_cargs_is_on(scope, global, _args, mut rv) {
+    let on = priv_get(scope, global, b"diting#g:cdpCargs")
+        .is_some_and(|v| v.boolean_value(scope));
+    rv.set_bool(on);
+});
+
+super::webidl_cb!(pub(crate) fn cb_cdp_cargs_set(scope, global, args) {
+    let v = v8::Boolean::new(scope, args.get(0).boolean_value(scope));
+    priv_set(scope, global, b"diting#g:cdpCargs", v.into());
+});
+
+super::webidl_cb!(pub(crate) fn cb_cdp_mint_cargs_control(scope, _args, mut rv) {
+    if !diting_runtime::vm::is_cdp_bridge_privileged() {
+        rv.set_undefined();
+        return;
+    }
+    let nl: Local<v8::Value> = v8::null(scope).into();
+    let ctrl = v8::Object::with_prototype_and_properties(scope, nl, &[], &[]);
+    if let (Some(is_on), Some(set_fn)) = (
+        make_native_fn(scope, cb_cdp_cargs_is_on, "isOn", 0, None),
+        make_native_fn(scope, cb_cdp_cargs_set, "set", 1, None),
+    ) {
+        if let Some(k1) = v8::String::new(scope, "isOn") {
+            let _ = ctrl.set(scope, k1.into(), is_on.into());
+        }
+        if let Some(k2) = v8::String::new(scope, "set") {
+            let _ = ctrl.set(scope, k2.into(), set_fn.into());
+        }
+    }
+    rv.set(ctrl.into());
+});
+
 super::webidl_cb!(pub(crate) fn cb_cdp_objects_table(scope, global, _args, mut rv) {
     if !diting_runtime::vm::is_cdp_bridge_privileged() {
         rv.set_undefined();
@@ -699,6 +731,41 @@ pub(crate) fn finalize_cdp_ns(scope: &mut v8::PinScope<'_, '_>, global: Local<'_
     cdp_ns_set_priv_accessor(scope, global, "focused", b"diting#g:focused");
     cdp_ns_set_priv_accessor(scope, global, "hitTarget", b"diting#g:hitTarget");
     cdp_ns_set_priv_accessor(scope, global, "dom", b"diting#g:cdpDom");
+    cdp_ns_set_priv_accessor(scope, global, "fcIntercept", b"diting#g:fcIntercept");
+    cdp_ns_set_priv_accessor(scope, global, "fcQueue", b"diting#g:fcQueue");
+    cdp_ns_set_priv_accessor(
+        scope,
+        global,
+        "onStorageMutation",
+        b"diting#g:onStorageMutation",
+    );
+    cdp_ns_set_priv_accessor(
+        scope,
+        global,
+        "onBroadcastOpen",
+        b"diting#g:onBroadcastOpen",
+    );
+    cdp_ns_set_priv_accessor(
+        scope,
+        global,
+        "onBroadcastPost",
+        b"diting#g:onBroadcastPost",
+    );
+    cdp_ns_set_priv_accessor(
+        scope,
+        global,
+        "onBroadcastClose",
+        b"diting#g:onBroadcastClose",
+    );
+    cdp_ns_set_priv_accessor(
+        scope,
+        global,
+        "beforeEventListener",
+        b"diting#g:beforeEventListener",
+    );
+    cdp_ns_set_priv_accessor(scope, global, "cdpCargs", b"diting#g:cdpCargs");
+    cdp_ns_set_priv_accessor(scope, global, "wdReg", b"diting#g:wdReg");
+    cdp_ns_set_priv_accessor(scope, global, "paTable", b"diting#g:paTable");
     cdp_ns_set_write_once_priv_accessor(scope, global, "domInit", b"diting#g:cdpDomInit");
     cdp_ns_set_write_once_priv_accessor(scope, global, "axInit", b"diting#g:cdpAxInit");
     for (name, len, cb) in [
@@ -729,6 +796,7 @@ pub(crate) fn finalize_cdp_ns(scope: &mut v8::PinScope<'_, '_>, global: Local<'_
         ("wrapNodeByBackendId", 1, cb_cdp_wrap_node_by_backend_id),
         ("resetBackendIds", 1, cb_cdp_reset_backend_ids),
         ("objectsTable", 0, cb_cdp_objects_table),
+        ("mintCargsControl", 0, cb_cdp_mint_cargs_control),
     ] {
         if let Some(f) = make_native_fn(scope, cb, name, len, None) {
             cdp_ns_set(scope, global, name, f.into());

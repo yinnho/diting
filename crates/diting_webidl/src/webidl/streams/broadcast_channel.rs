@@ -748,8 +748,7 @@ webidl_cb!(pub(crate) fn cb_bc_ctor(scope, args) -> Option<()> {
     }
     crate::webidl::worker::worker_port_bc::on_bc_open(scope, &bucket_key);
     call_hide_own(scope, global, this.into());
-    let hook_k = istr(scope, b"__diting_onBroadcastOpen");
-    if let Some(hook) = global.get(scope, hook_k.into()).and_then(as_fn) {
+    if let Some(hook) = priv_get(scope, global, b"diting#g:onBroadcastOpen").and_then(as_fn) {
         v8::tc_scope!(let tc, scope);
         let _ = hook.call(tc, global.into(), &[this.into()]);
         if tc.has_caught() {
@@ -932,8 +931,7 @@ webidl_cb!(pub(crate) fn cb_bc_post_message(scope, args) {
             let _ = run_mt.call(scope, global.into(), &[cb.into()]);
         }
     }
-    let hook_k = istr(scope, b"__diting_onBroadcastPost");
-    if let Some(hook) = global.get(scope, hook_k.into()).and_then(as_fn) {
+    if let Some(hook) = priv_get(scope, global, b"diting#g:onBroadcastPost").and_then(as_fn) {
         let name_v = this
             .get(scope, nk.into())
             .unwrap_or_else(|| v8::String::empty(scope).into());
@@ -979,8 +977,7 @@ webidl_cb!(pub(crate) fn cb_bc_close(scope, args) -> Option<()> {
             let _ = reg.delete(scope, bucket_v);
         }
     }
-    let hook_k = istr(scope, b"__diting_onBroadcastClose");
-    if let Some(hook) = global.get(scope, hook_k.into()).and_then(as_fn) {
+    if let Some(hook) = priv_get(scope, global, b"diting#g:onBroadcastClose").and_then(as_fn) {
         v8::tc_scope!(let tc, scope);
         let _ = hook.call(tc, global.into(), &[this.into()]);
         if tc.has_caught() {

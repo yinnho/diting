@@ -1149,6 +1149,14 @@ fn run_show_picker(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, is_s
             .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
             .unwrap_or_else(|| "text".to_string())
     };
+    if !is_select
+        && itype == "file"
+        && crate::webidl::dom::domcore_elem_ext::record_file_chooser_if_intercepted(
+            scope, global, el,
+        )
+    {
+        return;
+    }
     if !is_select {
         let no_readonly = matches!(
             itype.as_str(),

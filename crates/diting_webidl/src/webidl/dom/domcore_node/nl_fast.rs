@@ -8,65 +8,7 @@ use super::hotpath::{
 };
 use super::RawCb;
 
-#[inline(never)]
-fn nl_resolve_entry_slow<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    data: Local<'_, v8::Array>,
-    fast_cache: Local<'_, v8::Map>,
-    proto: Local<'_, v8::Value>,
-) -> Option<Local<'s, v8::Value>> {
-    use crate::webidl::core::v8_util::{as_map, as_obj};
-    const NL_FAST_CACHE_CAP: usize = 256;
-    let use_overflow = fast_cache.size() >= NL_FAST_CACHE_CAP;
-    if use_overflow {
-        if let (Some(po), Some(ks)) = (
-            as_obj(proto),
-            data.get_index(scope, 4)
-                .and_then(|v| Local::<v8::String>::try_from(v).ok()),
-        ) {
-            let pk = v8::Private::for_api(scope, Some(ks));
-            if let Some(hit) = po.get_private(scope, pk) {
-                if !hit.is_undefined() {
-                    return Some(hit);
-                }
-            }
-        }
-    }
-    let base_entry = data.get_index(scope, 0)?;
-    let table = as_map(data.get_index(scope, 1)?)?;
-    let np = data.get_index(scope, 3)?;
-    let mut found: Option<Local<v8::Value>> = None;
-    let mut cur = Some(proto);
-    while let Some(p) = cur {
-        if p.is_null() || p.strict_equals(np) {
-            break;
-        }
-        if let Some(entry) = table.get(scope, p) {
-            if !entry.is_undefined() {
-                found = Some(entry);
-                break;
-            }
-        }
-        let Some(po) = as_obj(p) else {
-            break;
-        };
-        cur = po.get_prototype(scope);
-    }
-    let resolved = found.unwrap_or(base_entry);
-    if use_overflow {
-        if let (Some(po), Some(ks)) = (
-            as_obj(proto),
-            data.get_index(scope, 4)
-                .and_then(|v| Local::<v8::String>::try_from(v).ok()),
-        ) {
-            let pk = v8::Private::for_api(scope, Some(ks));
-            let _ = po.set_private(scope, pk, resolved);
-        }
-    } else {
-        let _ = fast_cache.set(scope, proto, resolved);
-    }
-    Some(resolved)
-}
+use crate::webidl::dom::dom_patches_api::nodelevel::nl_resolve_entry_slow;
 
 #[inline(never)]
 fn nl_resolve_entry_val<'s>(

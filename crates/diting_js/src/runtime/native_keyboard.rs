@@ -16,6 +16,23 @@ use super::subresource_boot::{
 };
 use super::JsRuntime;
 
+/// Map a canonical or shorthand DOM key name to its `(KeyboardEvent.code, keyCode)` pair.
+pub fn dom_key_code(key: &str) -> (String, u32) {
+    match key.to_ascii_lowercase().as_str() {
+        "enter" => ("Enter".into(), 13),
+        "escape" | "esc" => ("Escape".into(), 27),
+        "backspace" => ("Backspace".into(), 8),
+        "tab" => ("Tab".into(), 9),
+        "arrowup" => ("ArrowUp".into(), 38),
+        "arrowdown" => ("ArrowDown".into(), 40),
+        "arrowleft" => ("ArrowLeft".into(), 37),
+        "arrowright" => ("ArrowRight".into(), 39),
+        "space" => ("Space".into(), 32),
+        "delete" => ("Delete".into(), 46),
+        other => (other.to_string(), 0),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeKeyKind {
     KeyDown,

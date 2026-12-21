@@ -1018,50 +1018,16 @@ fn canonicalize_oklch(raw: &str) -> Option<String> {
     }
 }
 
-/// CSSOM specified-value canonicalization for `<color>` properties.
+/// CSSOM specified-value canonicalization for `<color>` properties,
+/// delegating core color parsing to `diting_css::color::canonicalize_specified_color`.
 pub(crate) fn canonicalize_specified_color(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
     let low = trimmed.to_ascii_lowercase();
-    if matches!(
-        low.as_str(),
-        "inherit"
-            | "initial"
-            | "unset"
-            | "revert"
-            | "revert-layer"
-            | "currentcolor"
-            | "transparent"
-            | "canvas"
-            | "canvastext"
-            | "linktext"
-            | "visitedtext"
-            | "activetext"
-            | "buttonface"
-            | "buttontext"
-            | "buttonborder"
-            | "field"
-            | "fieldtext"
-            | "highlight"
-            | "highlighttext"
-            | "mark"
-            | "marktext"
-            | "graytext"
-            | "accentcolor"
-            | "accentcolortext"
-            | "selecteditem"
-            | "selecteditemtext"
-    ) {
-        return Some(low);
-    }
     if contains_var_ci(trimmed) {
         return is_valid_var_syntax(trimmed).then(|| trimmed.to_string());
-    }
-    // Named CSS colors serialize as lowercase keywords in specified values.
-    if low.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return crate::webidl::cssom::computed_style_norm::css_computed_color(&low).map(|_| low);
     }
     // Reject mixed % and numbers in legacy comma-separated rgb()/rgba().
     if let Some(rest) = low
@@ -1086,11 +1052,12 @@ pub(crate) fn canonicalize_specified_color(raw: &str) -> Option<String> {
             }
         }
     }
-    if let Some(c) = crate::webidl::cssom::computed_style_norm::css_computed_color(trimmed) {
-        return Some(c);
-    }
     if low.starts_with("oklch(") {
-        return canonicalize_oklch(trimmed);
+        return canonicalize_oklch(trimmed)
+            .or_else(|| diting_css::canonicalize_specified_color(trimmed));
+    }
+    if let Some(c) = diting_css::canonicalize_specified_color(trimmed) {
+        return Some(c);
     }
     if low.starts_with("lab(")
         || low.starts_with("oklab(")
