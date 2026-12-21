@@ -13,19 +13,20 @@ use std::rc::Rc;
 use v8::{FunctionCallbackArguments, Local, ReturnValue};
 
 use diting_runtime::modules::{
-    parse_import_attributes, resolve_module_specifier_str, RequestedModuleType,
+    eval_synthetic_default, parse_import_attributes, resolve_module_specifier_str,
+    ChildCompileError, ChildModuleGraph, RequestedModuleType,
 };
 
 use super::worker_classic::{define_readonly_self, extract_data_url_mime, stamp_err_loc};
 use super::worker_core::{
     call_method, log_console_error, mk_step_fn, promise_reject, promise_resolve,
 };
-use super::worker_module::is_worker_js_mime;
 use super::worker_module_eval::{cb_worker_mod_step, fire_bootstrap_fail};
 use crate::webidl::core::v8_util::{as_obj, prop_obj, prop_str, set_prop_str};
 use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::make_native_fn;
 use crate::webidl::html::script_prep::decode_data_text_url_rust;
+use diting_runtime::modules::is_javascript_mime_essence as is_worker_js_mime;
 
 /// JS built-in intrinsics that must come from the worker's own `v8::Context`
 /// rather than being copied from the parent Window context.
@@ -45,13 +46,6 @@ pub(crate) enum WorkerModKind {
     Shared,
 }
 
-pub(crate) struct WorkerModEntry {
-    pub(crate) handle: v8::Global<v8::Module>,
-    pub(crate) url: String,
-    pub(crate) requests: Vec<(String, RequestedModuleType, String)>,
-    pub(crate) json_value: Option<v8::Global<v8::Value>>,
-}
-
 pub(crate) struct WorkerModuleRealm {
     pub(crate) context: v8::Global<v8::Context>,
     pub(crate) main_context: v8::Global<v8::Context>,
@@ -60,9 +54,7 @@ pub(crate) struct WorkerModuleRealm {
     pub(crate) root_url: String,
     pub(crate) credentials: String,
     pub(crate) referrer_policy: String,
-    pub(crate) modules: Vec<WorkerModEntry>,
-    pub(crate) by_key: HashMap<(String, RequestedModuleType), usize>,
-    pub(crate) by_handle: HashMap<v8::Global<v8::Module>, usize>,
+    pub(crate) graph: ChildModuleGraph,
     pub(crate) in_flight: HashMap<(String, RequestedModuleType), v8::Global<v8::Promise>>,
     pub(crate) pending_resolvers: HashMap<u64, v8::Global<v8::PromiseResolver>>,
     pub(crate) next_resolver_id: u64,
@@ -203,19 +195,13 @@ fn worker_json_eval_cb<'s>(
         let mod_g = v8::Global::new(scope, module);
         let json_val_g = {
             let borrow = reg.borrow();
-            let realm = borrow.realms.get(&realm_id)?;
-            let &idx = realm.by_handle.get(&mod_g)?;
-            realm.modules.get(idx)?.json_value.clone()
+            borrow
+                .realms
+                .get(&realm_id)?
+                .graph
+                .synthetic_value_for_handle(&mod_g)
         };
-        let val: Local<v8::Value> = json_val_g
-            .map(|g| Local::new(scope, g))
-            .unwrap_or_else(|| v8::undefined(scope).into());
-        let def_k = v8_str(scope, "default");
-        let _ = module.set_synthetic_module_export(scope, def_k, val);
-        let resolver = v8::PromiseResolver::new(scope)?;
-        let undef = v8::undefined(scope);
-        let _ = resolver.resolve(scope, undef.into());
-        Some(resolver.get_promise(scope).into())
+        eval_synthetic_default(scope, module, json_val_g)
     })
 }
 
@@ -245,20 +231,17 @@ pub(crate) fn worker_module_resolve_callback<'s>(
             scope.throw_exception(v8::Exception::type_error(scope, msg));
             return None;
         };
-        let req_type = parse_import_attributes(scope, import_attributes, true, false)
-            .unwrap_or(RequestedModuleType::JavaScript);
-        let ref_g = v8::Global::new(scope, referrer);
         let target_g = {
             let borrow = reg.borrow();
-            let realm = borrow.realms.get(&realm_id)?;
-            let &ref_idx = realm.by_handle.get(&ref_g)?;
-            let entry = realm.modules.get(ref_idx)?;
-            let (_, _, resolved) = entry
-                .requests
-                .iter()
-                .find(|(s, mt, _)| s == &spec_s && *mt == req_type)?;
-            let &dep_idx = realm.by_key.get(&(resolved.clone(), req_type))?;
-            Some(realm.modules.get(dep_idx)?.handle.clone())
+            borrow.realms.get(&realm_id).and_then(|realm| {
+                realm.graph.resolve_for_instantiate(
+                    scope,
+                    &spec_s,
+                    import_attributes,
+                    referrer,
+                    false,
+                )
+            })
         };
         match target_g {
             Some(h) => Some(Local::new(scope, h)),
@@ -317,13 +300,10 @@ pub(crate) fn try_init_worker_import_meta(
     let mod_g = v8::Global::new(scope, module);
     let url_opt = {
         let borrow = reg.borrow();
-        borrow.realms.get(&realm_id).and_then(|realm| {
-            realm
-                .by_handle
-                .get(&mod_g)
-                .and_then(|&idx| realm.modules.get(idx))
-                .map(|e| e.url.clone())
-        })
+        borrow
+            .realms
+            .get(&realm_id)
+            .and_then(|realm| realm.graph.url_for_handle(&mod_g).map(str::to_string))
     };
     let Some(url) = url_opt else {
         return false;
@@ -401,10 +381,9 @@ pub(crate) fn try_worker_dynamic_import<'s>(
         let borrow = reg.borrow();
         borrow.realms.get(&realm_id).and_then(|realm| {
             realm
-                .by_key
-                .get(&(resolved_url.clone(), mod_type))
-                .and_then(|&idx| realm.modules.get(idx))
-                .map(|e| (resolved_url.clone(), e.handle.clone()))
+                .graph
+                .get_handle(&resolved_url, mod_type)
+                .map(|h| (resolved_url.clone(), h))
         })
     };
 
@@ -532,12 +511,12 @@ pub(crate) fn compile_and_register_module(
             .realms
             .get(&realm_id)
             .ok_or_else(|| (make_global_type_err(scope, "Worker realm closed"), false))?;
-        if let Some(&idx) = realm
-            .by_key
-            .get(&(final_url.to_string(), mod_type))
-            .or_else(|| realm.by_key.get(&(req_url.to_string(), mod_type)))
+        if let Some(idx) = realm
+            .graph
+            .get_index(final_url, mod_type)
+            .or_else(|| realm.graph.get_index(req_url, mod_type))
         {
-            let reqs = realm.modules[idx].requests.clone();
+            let reqs = realm.graph.modules[idx].requests.clone();
             return Ok((idx, reqs));
         }
         realm.context.clone()
@@ -565,106 +544,40 @@ pub(crate) fn compile_and_register_module(
         } else {
             v8_str(wscope, stripped).into()
         };
-        let name_s = v8_str(wscope, final_url);
-        let def_s = v8_str(wscope, "default");
-        let module =
-            v8::Module::create_synthetic_module(wscope, name_s, &[def_s], worker_json_eval_cb);
-        let mod_g = v8::Global::new(wscope, module);
-        let val_g = v8::Global::new(wscope, export_val);
         let mut borrow = reg.borrow_mut();
         let realm = borrow
             .realms
             .get_mut(&realm_id)
             .ok_or_else(|| (make_global_type_err(wscope, "Worker realm closed"), false))?;
-        let idx = realm.modules.len();
-        realm.modules.push(WorkerModEntry {
-            handle: mod_g.clone(),
-            url: final_url.to_string(),
-            requests: Vec::new(),
-            json_value: Some(val_g),
-        });
-        realm.by_key.insert((final_url.to_string(), mod_type), idx);
-        realm.by_key.insert((req_url.to_string(), mod_type), idx);
-        realm.by_handle.insert(mod_g, idx);
+        let idx = realm.graph.register_synthetic_module(
+            wscope,
+            req_url,
+            final_url,
+            mod_type,
+            export_val,
+            worker_json_eval_cb,
+        );
         return Ok((idx, Vec::new()));
     }
-
-    let name_s = v8_str(wscope, final_url);
-    let code_s = v8_str(wscope, code);
-    let origin = v8::ScriptOrigin::new(
-        wscope,
-        name_s.into(),
-        0,
-        0,
-        false,
-        0,
-        None,
-        false,
-        false,
-        true,
-        None,
-    );
-    let (mod_g, requests) = {
-        v8::tc_scope!(let tc, wscope);
-        let mut source = v8::script_compiler::Source::new(code_s, Some(&origin));
-        let maybe_mod = v8::script_compiler::compile_module(tc, &mut source);
-        if tc.has_caught() || maybe_mod.is_none() {
-            let ex = tc.exception().unwrap_or_else(|| {
-                let m = v8_str(tc, "SyntaxError compiling worker module");
-                v8::Exception::syntax_error(tc, m)
-            });
-            let msg = tc.message();
-            stamp_err_loc(tc, ex, msg, Some(final_url));
-            tc.reset();
-            return Err((v8::Global::new(tc, ex), true));
-        }
-        let module = maybe_mod.unwrap();
-        let reqs_fixed = module.get_module_requests();
-        let mut reqs = Vec::with_capacity(reqs_fixed.length());
-        for i in 0..reqs_fixed.length() {
-            let Some(item) = reqs_fixed.get(tc, i) else {
-                continue;
-            };
-            let Ok(mr) = Local::<v8::ModuleRequest>::try_from(item) else {
-                continue;
-            };
-            let spec = mr.get_specifier().to_rust_string_lossy(tc);
-            let resolved = match resolve_module_specifier_str(&spec, final_url) {
-                Ok(u) => u,
-                Err(e) => {
-                    let m = v8_str(tc, &e);
-                    return Err((v8::Global::new(tc, v8::Exception::type_error(tc, m)), false));
-                }
-            };
-            let req_type =
-                match parse_import_attributes(tc, mr.get_import_attributes(), true, false) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        let m = v8_str(tc, e.message());
-                        return Err((v8::Global::new(tc, v8::Exception::type_error(tc, m)), false));
-                    }
-                };
-            reqs.push((spec, req_type, resolved));
-        }
-        (v8::Global::new(tc, module), reqs)
-    };
 
     let mut borrow = reg.borrow_mut();
     let realm = borrow
         .realms
         .get_mut(&realm_id)
         .ok_or_else(|| (make_global_type_err(wscope, "Worker realm closed"), false))?;
-    let idx = realm.modules.len();
-    realm.modules.push(WorkerModEntry {
-        handle: mod_g.clone(),
-        url: final_url.to_string(),
-        requests: requests.clone(),
-        json_value: None,
-    });
-    realm.by_key.insert((final_url.to_string(), mod_type), idx);
-    realm.by_key.insert((req_url.to_string(), mod_type), idx);
-    realm.by_handle.insert(mod_g, idx);
-    Ok((idx, requests))
+    match realm
+        .graph
+        .compile_js_module(wscope, req_url, final_url, code, false, true)
+    {
+        Ok(res) => Ok(res),
+        Err(ChildCompileError::Syntax { exception, message }) => {
+            let ex_l = Local::new(wscope, &exception);
+            let msg_l = message.map(|m| Local::new(wscope, m));
+            stamp_err_loc(wscope, ex_l, msg_l, Some(final_url));
+            Err((exception, true))
+        }
+        Err(ChildCompileError::ResolveOrAttr { exception }) => Err((exception, false)),
+    }
 }
 
 fn make_global_type_err(scope: &mut v8::PinScope<'_, '_>, msg: &str) -> v8::Global<v8::Value> {
@@ -768,7 +681,7 @@ fn ensure_module_graph_opts<'s>(
     let (already_loaded, existing_in_flight, creds, root_url, ref_pol) = {
         let borrow = reg.borrow();
         let realm = borrow.realms.get(&realm_id)?;
-        let loaded = realm.by_key.contains_key(&(req_url.to_string(), mod_type));
+        let loaded = realm.graph.contains_key(req_url, mod_type);
         let inf = realm
             .in_flight
             .get(&(req_url.to_string(), mod_type))
@@ -1044,12 +957,15 @@ pub(crate) fn populate_bare_worker_context(
         crate::webidl::core::v8_util::priv_get(scope, wself_raw, b"diting#wgs_crypto");
     let perf_priv =
         crate::webidl::core::v8_util::priv_get(scope, wself_raw, b"diting#wgs_performance");
+    let csp_chk_priv =
+        crate::webidl::core::v8_util::priv_get(scope, wself_raw, b"diting#g:checkWorkerCsp");
     let keys_args = v8::GetPropertyNamesArgsBuilder::new()
         .mode(v8::KeyCollectionMode::OwnOnly)
         .property_filter(v8::PropertyFilter::ALL_PROPERTIES)
         .build();
     let own_keys = wself_raw.get_own_property_names(scope, keys_args);
     let mut pairs: Vec<(String, Local<v8::Value>)> = Vec::new();
+    let mut on_handlers: Vec<(&'static str, Local<v8::Value>)> = Vec::new();
     if let Some(keys) = own_keys {
         for i in 0..keys.length() {
             let Some(k) = keys.get_index(scope, i) else {
@@ -1069,7 +985,13 @@ pub(crate) fn populate_bare_worker_context(
                 continue;
             }
             if let Some(v) = wself_raw.get(scope, k) {
-                pairs.push((ks, v));
+                match ks.as_str() {
+                    "onconnect" => on_handlers.push(("onconnect", v)),
+                    "onmessage" => on_handlers.push(("onmessage", v)),
+                    "onmessageerror" => on_handlers.push(("onmessageerror", v)),
+                    "onerror" => on_handlers.push(("onerror", v)),
+                    _ => pairs.push((ks, v)),
+                }
             }
         }
     }
@@ -1099,8 +1021,52 @@ pub(crate) fn populate_bare_worker_context(
         if let Some(p) = perf_priv {
             crate::webidl::core::v8_util::priv_set(wscope, wg, b"diting#wgs_performance", p);
         }
+        if let Some(chk) = csp_chk_priv {
+            crate::webidl::core::v8_util::priv_set(wscope, wg, b"diting#g:checkWorkerCsp", chk);
+        }
         for (ks, val) in pairs {
             set_prop(wscope, wg, &ks, val);
+        }
+        for (hname, init_val) in on_handlers {
+            let (get_op, set_op, priv_tag) = match hname {
+                "onconnect" => (44, 45, "diting#wgs_onconnect"),
+                "onmessage" => (46, 47, "diting#wgs_onmessage"),
+                "onmessageerror" => (48, 49, "diting#wgs_onmessageerror"),
+                _ => (50, 51, "diting#wgs_onerror"),
+            };
+            let stored: Local<v8::Value> = if init_val.is_object() {
+                init_val
+            } else {
+                v8::null(wscope).into()
+            };
+            let pk = crate::webidl::core::v8_util::priv_key(wscope, priv_tag);
+            let _ = wg.set_private(wscope, pk, stored);
+            let dg = v8::Integer::new(wscope, get_op);
+            let ds = v8::Integer::new(wscope, set_op);
+            let gname = format!("get {hname}");
+            let sname = format!("set {hname}");
+            if let (Some(gf), Some(sf)) = (
+                make_native_fn(
+                    wscope,
+                    super::worker_classic::cb_worker_proto_get,
+                    &gname,
+                    0,
+                    Some(dg.into()),
+                ),
+                make_native_fn(
+                    wscope,
+                    super::worker_classic::cb_worker_proto_get,
+                    &sname,
+                    1,
+                    Some(ds.into()),
+                ),
+            ) {
+                let mut desc = v8::PropertyDescriptor::new_from_get_set(gf.into(), sf.into());
+                desc.set_enumerable(true);
+                desc.set_configurable(true);
+                let hk = v8_str(wscope, hname);
+                let _ = wg.define_property(wscope, hk.into(), &desc);
+            }
         }
         if install_module_import_scripts {
             // Replace module `importScripts` with a function created inside `wctx` so its
@@ -1164,6 +1130,7 @@ pub(crate) fn start_worker_module<'s>(
     let wglobal = Local::new(scope, &wg_g);
 
     // Point the worker/SharedWorker state at the real isolated `wctx.global`!
+    define_readonly_self(scope, wself_raw, wglobal);
     set_prop(scope, shim, "_workerRaw", wglobal.into());
     set_prop(scope, shim, "_workerSelf", wglobal.into());
     if kind == WorkerModKind::Shared {
@@ -1184,9 +1151,7 @@ pub(crate) fn start_worker_module<'s>(
                 root_url: mod_url.to_string(),
                 credentials: creds,
                 referrer_policy: ref_pol,
-                modules: Vec::new(),
-                by_key: HashMap::new(),
-                by_handle: HashMap::new(),
+                graph: ChildModuleGraph::default(),
                 in_flight: HashMap::new(),
                 pending_resolvers: HashMap::new(),
                 next_resolver_id: 0,
@@ -1233,4 +1198,65 @@ pub(crate) fn start_worker_module<'s>(
     let f_ready = mk_step_fn(scope, cb_worker_mod_step, "", 1, 10, bctx.into());
     let f_fail = mk_step_fn(scope, cb_worker_mod_step, "", 1, 11, bctx.into());
     let _ = call_method(scope, deps_p, "then", &[f_ready.into(), f_fail.into()]);
+}
+
+/// Create and register a real isolated bare child `v8::Context` for a classic
+/// `SharedWorker` (or fallback in-process classic `Worker`).
+pub(crate) fn register_worker_classic_context<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    kind: WorkerModKind,
+    owner: Local<'s, v8::Object>,
+    shim: Local<'s, v8::Object>,
+    wself_raw: Local<'s, v8::Object>,
+    script_url: &str,
+) -> Option<Local<'s, v8::Object>> {
+    let reg = ensure_registry(scope);
+    let main_ctx = scope.get_current_context();
+    let creds = get_prop(scope, owner, "_credentials")
+        .filter(|v| v.is_string())
+        .or_else(|| get_prop(scope, owner, "credentials").filter(|v| v.is_string()))
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| "same-origin".to_string());
+    let ref_pol = prop_str(scope, owner, "_respReferrerPolicy").unwrap_or_default();
+
+    let realm_id = {
+        let mut borrow = reg.borrow_mut();
+        borrow.next_id += 1;
+        borrow.next_id
+    };
+
+    let (wctx_g, wg_g) = populate_bare_worker_context(scope, main_ctx, wself_raw, false)?;
+    let wglobal = Local::new(scope, &wg_g);
+
+    define_readonly_self(scope, wself_raw, wglobal);
+    set_prop(scope, shim, "_workerRaw", wglobal.into());
+    set_prop(scope, shim, "_workerSelf", wglobal.into());
+    if kind == WorkerModKind::Shared {
+        set_prop(scope, owner, "scope", wglobal.into());
+        set_prop(scope, owner, "wself", wglobal.into());
+    }
+
+    {
+        let mut borrow = reg.borrow_mut();
+        borrow.by_global.insert(wg_g, realm_id);
+        borrow.realms.insert(
+            realm_id,
+            WorkerModuleRealm {
+                context: wctx_g,
+                main_context: v8::Global::new(scope, main_ctx),
+                main_global: v8::Global::new(scope, global),
+                owner: v8::Global::new(scope, owner),
+                root_url: script_url.to_string(),
+                credentials: creds,
+                referrer_policy: ref_pol,
+                graph: ChildModuleGraph::default(),
+                in_flight: HashMap::new(),
+                pending_resolvers: HashMap::new(),
+                next_resolver_id: 0,
+            },
+        );
+    }
+
+    Some(wglobal)
 }

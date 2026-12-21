@@ -5,7 +5,7 @@
 
 #![cfg(feature = "screenshot")]
 
-use super::browser::{inject_cookies, run_on_local_runtime};
+use super::browser::{inject_cookies, run_on_local_runtime, run_on_local_runtime_async};
 use crate::{ScreenshotRequest, ScreenshotResponse};
 use anyhow::Result;
 
@@ -74,89 +74,101 @@ async fn open_output_page(
 /// DOM, dynamic stylesheets, and canvas bitmaps across viewport, full-page,
 /// and selector modes with a single PNG encode pass.
 #[cfg(feature = "screenshot")]
+#[allow(dead_code)]
 pub fn do_screenshot(req: ScreenshotRequest) -> Result<ScreenshotResponse> {
     if let Some(e) = req.engine.as_deref().filter(|e| *e != "diting") {
         anyhow::bail!(
             "engine={e:?} is not available (\"blitz\" was retired 2026-11-06; this build renders with diting only)"
         );
     }
-    run_on_local_runtime(move |_rt| {
-        Box::pin(async move {
-            let (browser, mut page) = open_output_page(
-                &req.url,
-                req.html.as_deref(),
-                req.use_proxy,
-                req.tls_fingerprint.as_deref(),
-                &req.cookies,
-                req.width,
-                req.height,
-                false,
-            )
-            .await?;
+    run_on_local_runtime(move |_rt| Box::pin(do_screenshot_inner(req)))
+}
 
-            if let Some(wait) = req.wait_secs {
-                page.settle(super::fetch::user_wait_ms(wait)).await;
-            }
+#[cfg(feature = "screenshot")]
+pub async fn do_screenshot_async(req: ScreenshotRequest) -> Result<ScreenshotResponse> {
+    if let Some(e) = req.engine.as_deref().filter(|e| *e != "diting") {
+        anyhow::bail!(
+            "engine={e:?} is not available (\"blitz\" was retired 2026-11-06; this build renders with diting only)"
+        );
+    }
+    run_on_local_runtime_async(move |_rt| Box::pin(do_screenshot_inner(req))).await
+}
 
-            let final_url = page.url();
-            let title: Option<String> = {
-                let v = page.evaluate("document.title");
-                v.as_str()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            };
+#[cfg(feature = "screenshot")]
+async fn do_screenshot_inner(req: ScreenshotRequest) -> Result<ScreenshotResponse> {
+    let (browser, mut page) = open_output_page(
+        &req.url,
+        req.html.as_deref(),
+        req.use_proxy,
+        req.tls_fingerprint.as_deref(),
+        &req.cookies,
+        req.width,
+        req.height,
+        false,
+    )
+    .await?;
 
-            let frame = page
-                .inner
-                .capture_rgba(diting::diting_browser::CaptureRgbaRequest {
-                    width: Some(req.width),
-                    height: Some(req.height),
-                    full_page: req.full_page,
-                    selector: req.selector.as_deref(),
-                    selector_all: req.selector_all,
-                    scale: req.scale,
-                })
-                .await
-                .map_err(anyhow::Error::msg)?;
-            drop(page);
-            drop(browser);
+    if let Some(wait) = req.wait_secs {
+        page.settle(super::fetch::user_wait_ms(wait)).await;
+    }
 
-            let png = diting::diting_layout::image::encode_png_rgba(
-                frame.width.max(1),
-                frame.height.max(1),
-                &frame.rgba,
-            )
-            .map_err(anyhow::Error::msg)?;
-            let rects: Vec<ElementRect> = frame
-                .rects
-                .into_iter()
-                .map(|[x, y, width, height]| ElementRect {
-                    x,
-                    y,
-                    width,
-                    height,
-                })
-                .collect();
+    let final_url = page.url();
+    let title: Option<String> = {
+        let v = page.evaluate("document.title");
+        v.as_str()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
 
-            Ok(ScreenshotResponse {
-                url: final_url,
-                title,
-                width: frame.width,
-                height: frame.height,
-                image_base64: base64_png(&png),
-                format: "png".to_string(),
-                selector_rects: if req.selector.is_some() {
-                    Some(rects.clone())
-                } else {
-                    None
-                },
-                selector_rects_diting: if req.selector.is_some() && req.diting_rects {
-                    Some(rects)
-                } else {
-                    None
-                },
-            })
+    let frame = page
+        .inner
+        .capture_rgba(diting::diting_browser::CaptureRgbaRequest {
+            width: Some(req.width),
+            height: Some(req.height),
+            full_page: req.full_page,
+            selector: req.selector.as_deref(),
+            selector_all: req.selector_all,
+            scale: req.scale,
         })
+        .await
+        .map_err(anyhow::Error::msg)?;
+    drop(page);
+    drop(browser);
+
+    let png = diting::diting_layout::image::encode_png_rgba(
+        frame.width.max(1),
+        frame.height.max(1),
+        &frame.rgba,
+    )
+    .map_err(anyhow::Error::msg)?;
+    let rects: Vec<ElementRect> = frame
+        .rects
+        .into_iter()
+        .map(|[x, y, width, height]| ElementRect {
+            x,
+            y,
+            width,
+            height,
+        })
+        .collect();
+
+    Ok(ScreenshotResponse {
+        url: final_url,
+        title,
+        width: frame.width,
+        height: frame.height,
+        image_base64: base64_png(&png),
+        format: "png".to_string(),
+        selector_rects: if req.selector.is_some() {
+            Some(rects.clone())
+        } else {
+            None
+        },
+        selector_rects_diting: if req.selector.is_some() && req.diting_rects {
+            Some(rects)
+        } else {
+            None
+        },
     })
 }
 
@@ -175,72 +187,77 @@ fn base64_png(bytes: &[u8]) -> String {
 /// the browser is still up. Requires ffmpeg on PATH. See src/video.rs for
 /// the protocol.
 #[cfg(all(feature = "screenshot", feature = "authoring"))]
+#[allow(dead_code)]
 pub fn do_video(req: crate::VideoRequest) -> Result<crate::VideoResponse> {
-    run_on_local_runtime(move |_rt| {
-        Box::pin(async move {
-            let (_browser, mut page) = open_output_page(
-                &req.url,
-                req.html.as_deref(),
-                req.use_proxy,
-                req.tls_fingerprint.as_deref(),
-                &req.cookies,
-                req.width,
-                req.height,
-                false,
-            )
-            .await?;
+    run_on_local_runtime(move |_rt| Box::pin(do_video_inner(req)))
+}
 
-            let opts = crate::authoring::video::TimelineVideoOptions {
-                fps: req.fps,
-                viewport: (req.width as f32, req.height as f32),
-                hold_tail_secs: req.hold_tail_secs,
-                max_duration_secs: req.max_duration_secs,
-                wait_timelines: std::time::Duration::from_millis(req.wait_timelines_ms),
-                audio: req.audio.map(|a| crate::authoring::video::AudioTrack {
-                    url: a.url,
-                    volume: a.volume,
-                    fade_out_secs: a.fade_out_secs,
-                    loop_audio: a.loop_audio,
-                }),
-                narration: req
-                    .narration
-                    .into_iter()
-                    .map(|c| crate::authoring::video::NarrationClip {
-                        url: c.url,
-                        start_secs: c.start_secs,
-                        volume: c.volume,
-                    })
-                    .collect(),
-                subtitles_srt: req.subtitles_srt,
-                subtitles_language: req.subtitles_language,
-                burn_subtitles: req.burn_subtitles,
-            };
-            let video =
-                crate::authoring::video::render_timeline_video(&mut page.inner, &opts).await?;
-            let final_url = page.url();
-            let title: Option<String> = {
-                let v =
-                    page.evaluate_with_timeout("document.title", std::time::Duration::from_secs(5));
-                v.as_str()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            };
+#[cfg(all(feature = "screenshot", feature = "authoring"))]
+pub async fn do_video_async(req: crate::VideoRequest) -> Result<crate::VideoResponse> {
+    run_on_local_runtime_async(move |_rt| Box::pin(do_video_inner(req))).await
+}
 
-            Ok(crate::VideoResponse {
-                url: final_url,
-                title,
-                frames: video.frames,
-                timeline_secs: video.timeline_secs,
-                duration_secs: video.duration_secs,
-                width: video.width,
-                height: video.height,
-                video_base64: base64_png(&video.mp4),
-                has_audio: video.has_audio,
-                has_subtitles: video.has_subtitles,
-                burned_subtitles: video.burned_subtitles,
-                format: "mp4".to_string(),
+#[cfg(all(feature = "screenshot", feature = "authoring"))]
+async fn do_video_inner(req: crate::VideoRequest) -> Result<crate::VideoResponse> {
+    let (_browser, mut page) = open_output_page(
+        &req.url,
+        req.html.as_deref(),
+        req.use_proxy,
+        req.tls_fingerprint.as_deref(),
+        &req.cookies,
+        req.width,
+        req.height,
+        false,
+    )
+    .await?;
+
+    let opts = crate::authoring::video::TimelineVideoOptions {
+        fps: req.fps,
+        viewport: (req.width as f32, req.height as f32),
+        hold_tail_secs: req.hold_tail_secs,
+        max_duration_secs: req.max_duration_secs,
+        wait_timelines: std::time::Duration::from_millis(req.wait_timelines_ms),
+        audio: req.audio.map(|a| crate::authoring::video::AudioTrack {
+            url: a.url,
+            volume: a.volume,
+            fade_out_secs: a.fade_out_secs,
+            loop_audio: a.loop_audio,
+        }),
+        narration: req
+            .narration
+            .into_iter()
+            .map(|c| crate::authoring::video::NarrationClip {
+                url: c.url,
+                start_secs: c.start_secs,
+                volume: c.volume,
             })
-        })
+            .collect(),
+        subtitles_srt: req.subtitles_srt,
+        subtitles_language: req.subtitles_language,
+        burn_subtitles: req.burn_subtitles,
+    };
+    let video = crate::authoring::video::render_timeline_video(&mut page.inner, &opts).await?;
+    let final_url = page.url();
+    let title: Option<String> = {
+        let v = page.evaluate_with_timeout("document.title", std::time::Duration::from_secs(5));
+        v.as_str()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+
+    Ok(crate::VideoResponse {
+        url: final_url,
+        title,
+        frames: video.frames,
+        timeline_secs: video.timeline_secs,
+        duration_secs: video.duration_secs,
+        width: video.width,
+        height: video.height,
+        video_base64: base64_png(&video.mp4),
+        has_audio: video.has_audio,
+        has_subtitles: video.has_subtitles,
+        burned_subtitles: video.burned_subtitles,
+        format: "mp4".to_string(),
     })
 }
 
@@ -252,230 +269,232 @@ pub fn do_video(req: crate::VideoRequest) -> Result<crate::VideoResponse> {
 /// happens while the browser is up. See src/pages.rs, src/ooxml.rs, and
 /// src/pptx_native.rs.
 #[cfg(all(feature = "screenshot", feature = "authoring"))]
+#[allow(dead_code)]
 pub fn do_pdf(req: crate::PdfRequest) -> Result<crate::PdfResponse> {
-    run_on_local_runtime(move |rt| {
-        Box::pin(async move {
-            let page_px = u64::from(req.width).saturating_mul(u64::from(req.height));
-            if page_px == 0 || page_px > crate::authoring::pages::MAX_PAGE_PIXELS {
-                anyhow::bail!(
-                    "requested page area {}x{} ({} px) exceeds max {} px",
-                    req.width,
-                    req.height,
-                    page_px,
-                    crate::authoring::pages::MAX_PAGE_PIXELS
-                );
-            }
-            let (_browser, mut page) = open_output_page(
-                &req.url,
-                None,
-                req.use_proxy,
-                req.tls_fingerprint.as_deref(),
-                &req.cookies,
-                req.width,
-                req.height,
-                true,
-            )
-            .await?;
+    run_on_local_runtime(move |rt| Box::pin(do_pdf_inner(req, rt)))
+}
 
-            // Native PPTX branches BEFORE the page-set render: its walker
-            // collects element rects itself — painting page bands first
-            // would be wasted work. Slides semantics only (one slide per
-            // selector match), so a missing selector is an explicit error.
-            if req.format.eq_ignore_ascii_case("pptx-native") {
-                let selector = req.selector.clone().ok_or_else(|| {
-                    anyhow::anyhow!("format=pptx-native requires `selector` (one slide per match)")
-                })?;
-                let (bytes, slides) = crate::authoring::pptx_native::pptx_native_deck(
-                    &mut page.inner,
-                    &selector,
-                    req.max_pages,
-                )
-                .await?;
-                return Ok(crate::PdfResponse {
-                    url: page.url(),
-                    title: {
-                        let v = page.evaluate_with_timeout(
-                            "document.title",
-                            std::time::Duration::from_secs(5),
-                        );
-                        v.as_str()
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                    },
-                    pages: slides,
-                    width: req.width,
-                    height: req.height,
-                    pdf_base64: None,
-                    pages_base64: Vec::new(),
-                    pptx_base64: Some(base64_png(&bytes)),
-                    docx_base64: None,
-                    format: "pptx-native".to_string(),
-                });
-            }
+#[cfg(all(feature = "screenshot", feature = "authoring"))]
+pub async fn do_pdf_async(req: crate::PdfRequest) -> Result<crate::PdfResponse> {
+    run_on_local_runtime_async(move |rt| Box::pin(do_pdf_inner(req, rt))).await
+}
 
-            let mode = match req.selector.as_deref() {
-                Some(sel) => crate::authoring::pages::PageMode::Slides(sel.to_string()),
-                None => crate::authoring::pages::PageMode::Print,
-            };
-            // Only the PDF path consumes the vector text layer — collecting
-            // it strips vectorizable text from the band raster, so the
-            // raster-only formats must not turn it on.
-            let format = if req.format.eq_ignore_ascii_case("png") {
-                "png"
-            } else if req.format.eq_ignore_ascii_case("pptx") {
-                "pptx"
-            } else if req.format.eq_ignore_ascii_case("docx") {
-                "docx"
-            } else {
-                "pdf"
-            };
-            let opts = crate::authoring::pages::PagePumpOptions {
-                mode,
-                page_size: (req.width as f32, req.height as f32),
-                max_pages: req.max_pages,
-                collect_text: format == "pdf",
-            };
-            // Pipeline the JPEG branch: each band hands its rgba to a
-            // blocking-pool encoder the moment it paints, while the V8
-            // thread starts the next band — render and encode overlap
-            // instead of running back to back. Handles collect at the end
-            // (join order = page order). PNG keeps the simple post pass.
-            // The hook and the post-join both live in this async block —
-            // a plain Rc<RefCell<Vec>> avoids Send bounds a raw pointer or
-            // Arc<Mutex> would force (spawn_blocking gets only the rgba).
-            type BandJob = tokio::task::JoinHandle<Result<(u32, u32, Vec<u8>), String>>;
-            #[allow(clippy::rc_buffer)]
-            let handles: std::rc::Rc<std::cell::RefCell<Vec<BandJob>>> =
-                std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-            let encode_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
-            let set = if format != "png" {
-                let hh = handles.clone();
-                let quality = req.jpeg_quality;
-                let sem = encode_sem.clone();
-                let rt_handle = rt.handle().clone();
-                let mut on_page = move |img: crate::authoring::pages::PageImage| {
-                    let (w, h, rgba) = (img.width, img.height, img.rgba);
-                    let sem = sem.clone();
-                    let hnd = rt_handle.clone();
-                    hh.borrow_mut().push(rt_handle.spawn(async move {
-                        let _permit = sem.acquire_owned().await.map_err(|e| e.to_string())?;
-                        hnd.spawn_blocking(move || {
-                            crate::authoring::pages::jpeg_of(w, h, &rgba, quality)
-                                .map(|j| (w, h, j))
-                        })
-                        .await
-                        .map_err(|e| format!("encode panicked: {e}"))?
-                    }));
-                };
-                crate::authoring::pages::render_page_set_with(
-                    &mut page.inner,
-                    &opts,
-                    Some(&mut on_page),
-                )
-                .await?
-            } else {
-                crate::authoring::pages::render_page_set(&mut page.inner, &opts).await?
-            };
-            // JoinHandle isn't Clone; take the vec out of the cell instead — the
-            // render finished, nobody else holds a borrow.
-            let encode_handles = handles.borrow_mut().drain(..).collect::<Vec<_>>();
-            tracing::debug!(
-                "page set: {} pages, content {}x{}, break origins {:?}",
-                set.pages.len(),
-                set.content_size.0 as u32,
-                set.content_size.1 as u32,
-                set.pages
-                    .iter()
-                    .map(|p| p.origin_y as u32)
-                    .collect::<Vec<_>>()
-            );
-            let final_url = page.url();
-            let title: Option<String> = {
+#[cfg(all(feature = "screenshot", feature = "authoring"))]
+async fn do_pdf_inner(
+    req: crate::PdfRequest,
+    rt: tokio::runtime::Handle,
+) -> Result<crate::PdfResponse> {
+    let page_px = u64::from(req.width).saturating_mul(u64::from(req.height));
+    if page_px == 0 || page_px > crate::authoring::pages::MAX_PAGE_PIXELS {
+        anyhow::bail!(
+            "requested page area {}x{} ({} px) exceeds max {} px",
+            req.width,
+            req.height,
+            page_px,
+            crate::authoring::pages::MAX_PAGE_PIXELS
+        );
+    }
+    let (_browser, mut page) = open_output_page(
+        &req.url,
+        None,
+        req.use_proxy,
+        req.tls_fingerprint.as_deref(),
+        &req.cookies,
+        req.width,
+        req.height,
+        true,
+    )
+    .await?;
+
+    // Native PPTX branches BEFORE the page-set render: its walker
+    // collects element rects itself — painting page bands first
+    // would be wasted work. Slides semantics only (one slide per
+    // selector match), so a missing selector is an explicit error.
+    if req.format.eq_ignore_ascii_case("pptx-native") {
+        let selector = req.selector.clone().ok_or_else(|| {
+            anyhow::anyhow!("format=pptx-native requires `selector` (one slide per match)")
+        })?;
+        let (bytes, slides) = crate::authoring::pptx_native::pptx_native_deck(
+            &mut page.inner,
+            &selector,
+            req.max_pages,
+        )
+        .await?;
+        return Ok(crate::PdfResponse {
+            url: page.url(),
+            title: {
                 let v =
                     page.evaluate_with_timeout("document.title", std::time::Duration::from_secs(5));
                 v.as_str()
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
-            };
+            },
+            pages: slides,
+            width: req.width,
+            height: req.height,
+            pdf_base64: None,
+            pages_base64: Vec::new(),
+            pptx_base64: Some(base64_png(&bytes)),
+            docx_base64: None,
+            format: "pptx-native".to_string(),
+        });
+    }
 
-            const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
-            let mut pngs: Vec<String> = Vec::new();
-            let mut jpegs: Vec<(u32, u32, Vec<u8>)> = Vec::new();
-            let mut total_encoded_bytes: usize = 0;
-            if format == "png" {
-                for p in &set.pages {
-                    let png = crate::authoring::pages::png_of(p.width, p.height, &p.rgba)
-                        .map_err(anyhow::Error::msg)?;
-                    total_encoded_bytes = total_encoded_bytes.saturating_add(png.len());
-                    if total_encoded_bytes > MAX_OUTPUT_BYTES {
-                        anyhow::bail!("encoded PNG output exceeded {MAX_OUTPUT_BYTES} byte cap");
-                    }
-                    pngs.push(base64_png(&png));
-                }
-            } else {
-                for h in encode_handles {
-                    let encoded = h
-                        .await
-                        .map_err(|e| anyhow::anyhow!("encode panicked: {e}"))?
-                        .map_err(anyhow::Error::msg)?;
-                    total_encoded_bytes = total_encoded_bytes.saturating_add(encoded.2.len());
-                    if total_encoded_bytes > MAX_OUTPUT_BYTES {
-                        anyhow::bail!("encoded page output exceeded {MAX_OUTPUT_BYTES} byte cap");
-                    }
-                    jpegs.push(encoded);
-                }
+    let mode = match req.selector.as_deref() {
+        Some(sel) => crate::authoring::pages::PageMode::Slides(sel.to_string()),
+        None => crate::authoring::pages::PageMode::Print,
+    };
+    // Only the PDF path consumes the vector text layer — collecting
+    // it strips vectorizable text from the band raster, so the
+    // raster-only formats must not turn it on.
+    let format = if req.format.eq_ignore_ascii_case("png") {
+        "png"
+    } else if req.format.eq_ignore_ascii_case("pptx") {
+        "pptx"
+    } else if req.format.eq_ignore_ascii_case("docx") {
+        "docx"
+    } else {
+        "pdf"
+    };
+    let opts = crate::authoring::pages::PagePumpOptions {
+        mode,
+        page_size: (req.width as f32, req.height as f32),
+        max_pages: req.max_pages,
+        collect_text: format == "pdf",
+    };
+    // Pipeline the JPEG branch: each band hands its rgba to a
+    // blocking-pool encoder the moment it paints, while the V8
+    // thread starts the next band — render and encode overlap
+    // instead of running back to back. Handles collect at the end
+    // (join order = page order). PNG keeps the simple post pass.
+    // The hook and the post-join both live in this async block —
+    // a plain Rc<RefCell<Vec>> avoids Send bounds a raw pointer or
+    // Arc<Mutex> would force (spawn_blocking gets only the rgba).
+    type BandJob = tokio::task::JoinHandle<Result<(u32, u32, Vec<u8>), String>>;
+    #[allow(clippy::rc_buffer)]
+    let handles: std::rc::Rc<std::cell::RefCell<Vec<BandJob>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let encode_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+    let set = if format != "png" {
+        let hh = handles.clone();
+        let quality = req.jpeg_quality;
+        let sem = encode_sem.clone();
+        let rt_handle = rt.clone();
+        let mut on_page = move |img: crate::authoring::pages::PageImage| {
+            let (w, h, rgba) = (img.width, img.height, img.rgba);
+            let sem = sem.clone();
+            let hnd = rt_handle.clone();
+            hh.borrow_mut().push(rt_handle.spawn(async move {
+                let _permit = sem.acquire_owned().await.map_err(|e| e.to_string())?;
+                hnd.spawn_blocking(move || {
+                    crate::authoring::pages::jpeg_of(w, h, &rgba, quality).map(|j| (w, h, j))
+                })
+                .await
+                .map_err(|e| format!("encode panicked: {e}"))?
+            }));
+        };
+        crate::authoring::pages::render_page_set_with(&mut page.inner, &opts, Some(&mut on_page))
+            .await?
+    } else {
+        crate::authoring::pages::render_page_set(&mut page.inner, &opts).await?
+    };
+    // JoinHandle isn't Clone; take the vec out of the cell instead — the
+    // render finished, nobody else holds a borrow.
+    let encode_handles = handles.borrow_mut().drain(..).collect::<Vec<_>>();
+    tracing::debug!(
+        "page set: {} pages, content {}x{}, break origins {:?}",
+        set.pages.len(),
+        set.content_size.0 as u32,
+        set.content_size.1 as u32,
+        set.pages
+            .iter()
+            .map(|p| p.origin_y as u32)
+            .collect::<Vec<_>>()
+    );
+    let final_url = page.url();
+    let title: Option<String> = {
+        let v = page.evaluate_with_timeout("document.title", std::time::Duration::from_secs(5));
+        v.as_str()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+
+    const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+    let mut pngs: Vec<String> = Vec::new();
+    let mut jpegs: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+    let mut total_encoded_bytes: usize = 0;
+    if format == "png" {
+        for p in &set.pages {
+            let png = crate::authoring::pages::png_of(p.width, p.height, &p.rgba)
+                .map_err(anyhow::Error::msg)?;
+            total_encoded_bytes = total_encoded_bytes.saturating_add(png.len());
+            if total_encoded_bytes > MAX_OUTPUT_BYTES {
+                anyhow::bail!("encoded PNG output exceeded {MAX_OUTPUT_BYTES} byte cap");
             }
-            let refs: Vec<(u32, u32, &[u8])> = jpegs
-                .iter()
-                .map(|(w, h, j)| (*w, *h, j.as_slice()))
-                .collect();
-            let pdf_refs: Vec<(u32, u32, &[u8], &[diting::diting_layout::paint::PdfOp])> = jpegs
-                .iter()
-                .zip(set.text_ops.iter())
-                .map(|((w, h, j), ops)| (*w, *h, j.as_slice(), ops.as_slice()))
-                .collect();
-            let checked_b64 = |bytes: Vec<u8>| -> Result<String> {
-                if bytes.len() > MAX_OUTPUT_BYTES {
-                    anyhow::bail!(
-                        "packaged output ({} B) exceeded {MAX_OUTPUT_BYTES} B cap",
-                        bytes.len()
-                    );
-                }
-                Ok(base64_png(&bytes))
-            };
-            let (pdf_base64, pptx_base64, docx_base64) = match format {
-                "pptx" => (
-                    None,
-                    Some(checked_b64(crate::authoring::ooxml::pptx_of_pages(&refs))?),
-                    None,
-                ),
-                "docx" => (
-                    None,
-                    None,
-                    Some(checked_b64(crate::authoring::ooxml::docx_of_pages(&refs))?),
-                ),
-                "pdf" => (
-                    Some(checked_b64(crate::authoring::pages::pdf_of_pages(
-                        &pdf_refs,
-                    ))?),
-                    None,
-                    None,
-                ),
-                _ => (None, None, None),
-            };
+            pngs.push(base64_png(&png));
+        }
+    } else {
+        for h in encode_handles {
+            let encoded = h
+                .await
+                .map_err(|e| anyhow::anyhow!("encode panicked: {e}"))?
+                .map_err(anyhow::Error::msg)?;
+            total_encoded_bytes = total_encoded_bytes.saturating_add(encoded.2.len());
+            if total_encoded_bytes > MAX_OUTPUT_BYTES {
+                anyhow::bail!("encoded page output exceeded {MAX_OUTPUT_BYTES} byte cap");
+            }
+            jpegs.push(encoded);
+        }
+    }
+    let refs: Vec<(u32, u32, &[u8])> = jpegs
+        .iter()
+        .map(|(w, h, j)| (*w, *h, j.as_slice()))
+        .collect();
+    let pdf_refs: Vec<(u32, u32, &[u8], &[diting::diting_layout::paint::PdfOp])> = jpegs
+        .iter()
+        .zip(set.text_ops.iter())
+        .map(|((w, h, j), ops)| (*w, *h, j.as_slice(), ops.as_slice()))
+        .collect();
+    let checked_b64 = |bytes: Vec<u8>| -> Result<String> {
+        if bytes.len() > MAX_OUTPUT_BYTES {
+            anyhow::bail!(
+                "packaged output ({} B) exceeded {MAX_OUTPUT_BYTES} B cap",
+                bytes.len()
+            );
+        }
+        Ok(base64_png(&bytes))
+    };
+    let (pdf_base64, pptx_base64, docx_base64) = match format {
+        "pptx" => (
+            None,
+            Some(checked_b64(crate::authoring::ooxml::pptx_of_pages(&refs))?),
+            None,
+        ),
+        "docx" => (
+            None,
+            None,
+            Some(checked_b64(crate::authoring::ooxml::docx_of_pages(&refs))?),
+        ),
+        "pdf" => (
+            Some(checked_b64(crate::authoring::pages::pdf_of_pages(
+                &pdf_refs,
+            ))?),
+            None,
+            None,
+        ),
+        _ => (None, None, None),
+    };
 
-            Ok(crate::PdfResponse {
-                url: final_url,
-                title,
-                pages: set.pages.len(),
-                width: req.width,
-                height: req.height,
-                pdf_base64,
-                pages_base64: pngs,
-                pptx_base64,
-                docx_base64,
-                format: format.to_string(),
-            })
-        })
+    Ok(crate::PdfResponse {
+        url: final_url,
+        title,
+        pages: set.pages.len(),
+        width: req.width,
+        height: req.height,
+        pdf_base64,
+        pages_base64: pngs,
+        pptx_base64,
+        docx_base64,
+        format: format.to_string(),
     })
 }

@@ -26,15 +26,14 @@ use v8::{self, Local, PropertyAttribute};
 
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
-    as_fn, as_obj, priv_get, priv_get_fn, priv_get_obj, priv_set, prop_bool, prop_fn, prop_i32,
-    prop_obj, prop_u32, webidl_cb,
+    as_fn, as_obj, priv_get, priv_get_obj, priv_set, prop_bool, prop_fn, prop_i32, prop_obj,
+    prop_u32, webidl_cb,
 };
 use crate::webidl::fetch::blob_form::v8_str;
 
 const PRIV_IFRAME_CTX_ID: &[u8] = b"diting#iframeCtxId";
 const PRIV_IFRAME_CHILD_WIN: &[u8] = b"diting#iframeChildWin";
 const PRIV_IFRAME_CHILD_TOP_GLOBAL: &[u8] = b"diting#iframeChildTopGlobal";
-const PRIV_CHILD_ASYNC_FN_CTOR: &[u8] = b"diting#childAsyncFnCtor";
 
 /// Window and EventTarget methods installed as thin child-context-bound
 /// forwarders on `child_proto` (between `inner_global` and `win`) so bare
@@ -52,6 +51,7 @@ const CHILD_BOUND_METHODS: &[&str] = &[
 pub(crate) struct IframeContextRegistry {
     next_id: u32,
     contexts: HashMap<u32, v8::Global<v8::Context>>,
+    pub(super) modules: HashMap<u32, super::iframe_module::IframeModuleRealm>,
     iso_contexts: HashMap<i64, v8::Global<v8::Context>>,
     /// Maps CDP isolated `world_id` -> owning child iframe `ctx_id` so detaching
     /// or navigating a child iframe evicts its isolated-world contexts too.
@@ -60,6 +60,7 @@ pub(crate) struct IframeContextRegistry {
 
 impl IframeContextRegistry {
     pub(crate) fn clear_with_scope(&mut self, scope: &mut v8::PinScope<'_, '_, ()>) {
+        self.modules.clear();
         let drained: Vec<v8::Global<v8::Context>> = self.contexts.drain().map(|(_, c)| c).collect();
         for ctx_g in drained {
             let local_ctx = Local::new(scope, &ctx_g);
@@ -75,12 +76,14 @@ impl IframeContextRegistry {
     }
 
     pub(crate) fn clear(&mut self) {
+        self.modules.clear();
         self.contexts.clear();
         self.iso_contexts.clear();
         self.iso_owners.clear();
     }
 
     fn dispose_id(&mut self, scope: &mut v8::PinScope<'_, '_>, id: u32) {
+        self.modules.remove(&id);
         if let Some(ctx_g) = self.contexts.remove(&id) {
             let local_ctx = Local::new(scope, &ctx_g);
             local_ctx.clear_all_slots();
@@ -104,7 +107,7 @@ impl IframeContextRegistry {
 
 pub(crate) type IframeContextSlot = Rc<RefCell<IframeContextRegistry>>;
 
-fn ensure_iframe_ctx_reg(scope: &mut v8::PinScope<'_, '_>) -> IframeContextSlot {
+pub(super) fn ensure_iframe_ctx_reg(scope: &mut v8::PinScope<'_, '_>) -> IframeContextSlot {
     if let Some(realm) = crate::realm_state::ensure_realm_from_scope(scope) {
         let mut slot = realm.iframe_contexts.borrow_mut();
         return slot
@@ -119,11 +122,25 @@ fn ensure_iframe_ctx_reg(scope: &mut v8::PinScope<'_, '_>) -> IframeContextSlot 
     reg
 }
 
-fn iframe_ctx_reg(scope: &v8::PinScope<'_, '_>) -> Option<IframeContextSlot> {
+pub(super) fn iframe_ctx_reg(scope: &v8::PinScope<'_, '_>) -> Option<IframeContextSlot> {
     if let Some(realm) = crate::realm_state::realm_from_scope(scope) {
         return realm.iframe_contexts.borrow().clone();
     }
     scope.get_slot::<IframeContextSlot>().cloned()
+}
+
+pub(super) fn ctx_id_for_context(
+    scope: &mut v8::PinScope<'_, '_>,
+    ctx: Local<'_, v8::Context>,
+) -> Option<u32> {
+    let reg = iframe_ctx_reg(scope)?;
+    let borrow = reg.borrow();
+    for (&id, c_g) in &borrow.contexts {
+        if Local::new(scope, c_g) == ctx {
+            return Some(id);
+        }
+    }
+    None
 }
 
 fn priv_key<'s>(scope: &mut v8::PinScope<'s, '_>, name: &[u8]) -> Local<'s, v8::Private> {
@@ -132,7 +149,10 @@ fn priv_key<'s>(scope: &mut v8::PinScope<'s, '_>, name: &[u8]) -> Local<'s, v8::
     v8::Private::for_api(scope, Some(k))
 }
 
-fn ctx_id_of_win(scope: &mut v8::PinScope<'_, '_>, win: Local<'_, v8::Object>) -> Option<u32> {
+pub(super) fn ctx_id_of_win(
+    scope: &mut v8::PinScope<'_, '_>,
+    win: Local<'_, v8::Object>,
+) -> Option<u32> {
     priv_get(scope, win, PRIV_IFRAME_CTX_ID)
         .and_then(|v| v.uint32_value(scope))
         .filter(|&id| id > 0)
@@ -242,23 +262,6 @@ pub(crate) fn ensure_child_context_for_win<'s>(
         let child_ctx_l = Local::new(hs, &child_ctx_g);
         let cscope = &mut v8::ContextScope::new(hs, child_ctx_l);
         let child_proxy = child_ctx_l.global(cscope);
-
-        // Capture child context's unwrapped native AsyncFunction constructor
-        // before `wrap_function_ctor_family_in_context` wraps Function /
-        // AsyncFunction for Trusted Types & CSP reporting.
-        {
-            v8::tc_scope!(let tc, cscope);
-            let expr = v8_str(tc, "(async function(){}).constructor");
-            if let Some(af) = v8::Script::compile(tc, expr, None)
-                .and_then(|s| s.run(tc))
-                .and_then(as_fn)
-            {
-                priv_set(tc, child_proxy, PRIV_CHILD_ASYNC_FN_CTOR, af.into());
-            }
-            if tc.has_caught() {
-                tc.reset();
-            }
-        }
 
         // Wrap child's Function / AsyncFunction / GeneratorFunction /
         // AsyncGeneratorFunction constructors for Trusted Types & CSP samples.
@@ -621,70 +624,6 @@ pub(crate) fn construct_function_in_child<'s>(
     };
     super::iframe_nav::restore_incumbent_window(scope, top_global, saved_inc);
     res
-}
-
-/// Compile and invoke an ES module async wrapper natively inside the iframe's
-/// child `v8::Context`, with direct access to all iframe globals and intrinsics
-/// (replacing the 4,096-key parameter scraping loop).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn compile_and_call_module_in_child<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    parent_global: Local<'_, v8::Object>,
-    win: Local<'_, v8::Object>,
-    body: &str,
-    import_meta: Local<'_, v8::Value>,
-    iframe_import_fn: Local<'_, v8::Value>,
-    exports_obj: Local<'_, v8::Value>,
-) -> Result<Option<Local<'s, v8::Value>>, Local<'s, v8::Value>> {
-    let Some(child_ctx) = ensure_child_context_for_win(scope, parent_global, win) else {
-        return Ok(None);
-    };
-    let cscope = &mut v8::ContextScope::new(scope, child_ctx);
-    let child_proxy = child_ctx.global(cscope);
-    let Some(async_ctor) = priv_get_fn(cscope, child_proxy, PRIV_CHILD_ASYNC_FN_CTOR) else {
-        return Ok(None);
-    };
-    let params: [Local<v8::Value>; 4] = [
-        v8_str(cscope, "__import_meta").into(),
-        v8_str(cscope, "__worker_import").into(),
-        v8_str(cscope, "__exports").into(),
-        v8_str(cscope, body).into(),
-    ];
-    let compiled = {
-        v8::tc_scope!(let tc, cscope);
-        let fn_obj = diting_runtime::vm::with_internal_codegen_allowed(tc, |s| {
-            async_ctor.new_instance(s, &params)
-        });
-        if tc.has_caught() {
-            if tc.has_terminated() {
-                return Err(v8::undefined(tc).into());
-            }
-            let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
-            tc.reset();
-            Err(ex)
-        } else {
-            Ok(fn_obj.and_then(|o| as_fn(Local::<v8::Value>::from(o))))
-        }
-    };
-    let async_fn = match compiled {
-        Ok(Some(f)) => f,
-        Ok(None) => return Ok(None),
-        Err(ex) => return Err(ex),
-    };
-    let undef: Local<v8::Value> = v8::undefined(cscope).into();
-    let call_args = [import_meta, iframe_import_fn, exports_obj];
-    v8::tc_scope!(let tc, cscope);
-    let res = async_fn.call(tc, undef, &call_args);
-    if tc.has_caught() {
-        if tc.has_terminated() {
-            return Err(undef);
-        }
-        let ex = tc.exception().unwrap_or(undef);
-        tc.reset();
-        Err(ex)
-    } else {
-        Ok(res)
-    }
 }
 
 /// Deterministically clear all V8 slots and dispose the child `v8::Context`

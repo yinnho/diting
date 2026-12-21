@@ -3,26 +3,26 @@
 //!
 //! Covers:
 //! - `_workerSourceFor`, `_preloadWorkerImports`, `_workerSurfaceCommon`,
-//!   `_workerScopeChain`, `_maskMainThreadGlobals`, `_workerImportScripts`
+//!   `_workerImportScripts`
 //! - `globalThis.__ditingWorkerImportUrls`
 //! - `globalThis.Worker` (extends `EventTarget`, `__acc` `onmessage`/`onerror`)
 
 use super::worker_classic::{
     attach_worker_timers, cb_worker_proto_get, cb_worker_timer_bridge, define_readonly_self,
-    eval_classic_worker_script, report_worker_exception, stamp_err_loc, ClassicEvalResult,
+    report_worker_exception, stamp_err_loc, ClassicEvalResult,
 };
 use super::worker_loader::{cb_async_step, cb_worker_helper, worker_source_for};
-use super::worker_module_eval::cb_worker_mod_step;
-use super::worker_module_v8::{start_worker_module, WorkerModKind};
+use super::worker_module_eval::{cb_worker_mod_step, eval_script_in_worker_context};
+use super::worker_module_v8::{
+    register_worker_classic_context, start_worker_module, WorkerModKind,
+};
 use super::worker_net::{
     attach_worker_network_wrappers, close_worker_owned_ports, record_worker_owned_ports,
     terminate_child_workers,
 };
 pub(crate) use super::worker_scope::make_module_reject_import_scripts;
 use super::worker_scope::{
-    build_worker_surface, cb_import_scripts_call, cb_mask_toggle, cb_scope_proxy, cb_surface_fn,
-    make_import_scripts_fn, mask_main_thread_globals, unmask_main_thread_globals,
-    worker_scope_chain, worker_self_proxy,
+    build_worker_surface, cb_import_scripts_call, cb_surface_fn, make_import_scripts_fn,
 };
 pub(crate) use crate::webidl::core::v8_util::{pack_data, unpack_op, unpack_slot};
 use crate::webidl::dom::dom_shims_core::install_hidden_val as def_hidden_prop;
@@ -39,8 +39,8 @@ pub(crate) fn next_worker_wid(prefix: &str) -> String {
     )
 }
 use crate::webidl::core::v8_util::{
-    as_arr, as_obj, idx_i32, idx_obj, prop_arr, prop_bool, prop_fn, prop_obj, prop_str,
-    set_prop_bool, set_prop_str, webidl_cb,
+    as_arr, as_obj, idx_obj, prop_arr, prop_bool, prop_fn, prop_obj, prop_str, set_prop_bool,
+    set_prop_str, webidl_cb,
 };
 use v8::Local;
 
@@ -192,10 +192,6 @@ pub(crate) fn context_partition_key(
     ("null".to_string(), "top-local".to_string())
 }
 
-pub(crate) use crate::webidl::core::v8_util::alloc_slot;
-
-pub(crate) use crate::webidl::core::v8_util::get_slot;
-
 pub(crate) use crate::webidl::core::v8_util::mk_i32_fn as mk_fn;
 
 pub(crate) fn mk_step_fn<'s>(
@@ -223,12 +219,8 @@ pub(crate) fn unpack_step_data<'s>(
     Some((op, payload))
 }
 
-// State array inside slot:
-// 0: _mainMaskSaved.list (Array or null)
-pub(crate) const ST_MASK_SAVED: u32 = 0;
-
 crate::webidl::core::v8_util::ext_refs!(=>
-    cb_worker_ctor, cb_worker_method, cb_worker_helper, cb_scope_proxy, cb_mask_toggle,
+    cb_worker_ctor, cb_worker_method, cb_worker_helper,
     cb_async_step, cb_surface_fn, cb_import_scripts_call, cb_worker_self_fn,
     cb_worker_proto_get, cb_worker_timer_bridge, cb_worker_mod_step,
 );
@@ -449,7 +441,6 @@ pub(crate) fn boot_worker<'s>(
     set_prop(scope, worker, "_workerEt", et_inst.into());
     super::worker_csp::install_worker_csp_checker(scope, global, wself_raw, worker, Some(et_inst));
     set_prop(scope, worker, "_workerRaw", wself_raw.into());
-    let wself = worker_self_proxy(scope, wself_raw);
 
     let ctx = v8::Array::new(scope, 4);
     let sv = v8::Integer::new(scope, slot);
@@ -482,11 +473,9 @@ pub(crate) fn boot_worker<'s>(
     set_prop(scope, wself_raw, "removeEventListener", f_rem.into());
     set_prop(scope, wself_raw, "dispatchEvent", f_dis.into());
     set_prop(scope, wself_raw, "close", f_cls.into());
-    define_readonly_self(scope, wself_raw, wself);
-    set_prop(scope, wself_raw, "globalThis", wself.into());
-    let scope_chain = worker_scope_chain(scope, wself_raw);
-    set_prop(scope, worker, "_workerSelf", wself.into());
-    set_prop(scope, worker, "_workerScopeChain", scope_chain);
+    define_readonly_self(scope, wself_raw, wself_raw);
+    set_prop(scope, wself_raw, "globalThis", wself_raw.into());
+    set_prop(scope, worker, "_workerSelf", wself_raw.into());
     attach_worker_timers(
         scope,
         global,
@@ -515,31 +504,39 @@ pub(crate) fn boot_worker<'s>(
         return true;
     }
 
-    match eval_classic_worker_script(
+    let script_url = wurl_opt.as_deref().unwrap_or("");
+    let Some(wglobal) = register_worker_classic_context(
         scope,
         global,
-        slot,
-        wself,
+        WorkerModKind::Dedicated,
+        worker,
+        worker,
         wself_raw,
-        scope_chain,
-        &code,
-        wurl_opt.as_deref(),
-        false,
-    ) {
-        ClassicEvalResult::Ok => true,
-        ClassicEvalResult::ParseError(ex_opt) => {
+        script_url,
+    ) else {
+        fire_worker_bootstrap_error(scope, global, worker);
+        return false;
+    };
+
+    match eval_script_in_worker_context(scope, global, wglobal, &code, wurl_opt.as_deref(), false) {
+        Some(ClassicEvalResult::Ok) => true,
+        Some(ClassicEvalResult::ParseError(ex_opt)) => {
             if let Some(ex) = ex_opt {
                 log_console_error(scope, global, ex);
             }
             fire_worker_bootstrap_error(scope, global, worker);
             false
         }
-        ClassicEvalResult::RuntimeError(ex_opt) => {
+        Some(ClassicEvalResult::RuntimeError(ex_opt)) => {
             if let Some(ex) = ex_opt {
                 log_console_error(scope, global, ex);
                 fire_worker_error(scope, global, worker, ex);
             }
             true
+        }
+        None => {
+            fire_worker_bootstrap_error(scope, global, worker);
+            false
         }
     }
 }
@@ -660,7 +657,6 @@ pub(crate) fn run_worker_message<'s>(
     ports: Local<'s, v8::Value>,
 ) {
     let me_ctor = prop_fn(scope, global, "MessageEvent");
-    let restore = mask_main_thread_globals(scope, global, slot);
     {
         v8::tc_scope!(let tc, scope);
         let booted = boot_worker(tc, global, slot, worker);
@@ -704,13 +700,10 @@ pub(crate) fn run_worker_message<'s>(
             let wurl = prop_str(tc, worker, "_url");
             stamp_err_loc(tc, exc, msg, wurl.as_deref());
             tc.reset();
-            let _ = restore.call(tc, global.into(), &[]);
             log_console_error(tc, global, exc);
             fire_worker_error(tc, global, worker, exc);
-            return;
         }
     }
-    let _ = restore.call(scope, global.into(), &[]);
 }
 
 webidl_cb!(fn cb_worker_ctor(scope, args, mut rv) -> Option<()> {
@@ -930,7 +923,6 @@ webidl_cb!(fn cb_worker_method(scope, args) -> Option<()> {
 webidl_cb!(fn cb_worker_self_fn(scope, args, mut rv) -> Option<()> {
     let (op, payload) = unpack_step_data(scope, args.data())?;
     let ctx = as_arr(payload)?;
-    let slot = idx_i32(scope, ctx, 0).unwrap_or(0);
     let worker = idx_obj(scope, ctx, 1)?;
     let et_inst = idx_obj(scope, ctx, 3);
     let main_ctx = worker
@@ -949,7 +941,6 @@ webidl_cb!(fn cb_worker_self_fn(scope, args, mut rv) -> Option<()> {
                 );
                 return None;
             }
-            let re_mask = unmask_main_thread_globals(scope, global, slot);
             let prev_self = swap_win_slot_self(scope, global, global.into());
             let tx_opt = (args.length() >= 2).then(|| args.get(1));
             let clone_exc = {
@@ -1013,7 +1004,6 @@ webidl_cb!(fn cb_worker_self_fn(scope, args, mut rv) -> Option<()> {
             if let Some((ws, prev)) = prev_self {
                 set_prop(scope, ws, "self", prev);
             }
-            let _ = re_mask.call(scope, global.into(), &[]);
             if let Err(Some(ex)) = clone_exc {
                 scope.throw_exception(ex);
             }
@@ -1054,10 +1044,7 @@ webidl_cb!(fn cb_worker_self_fn(scope, args, mut rv) -> Option<()> {
 });
 
 pub fn install_worker(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let st = v8::Array::new(scope, 1);
-    let null_v = v8::null(scope);
-    st.set_index(scope, ST_MASK_SAVED, null_v.into());
-    let slot = alloc_slot(scope, global, st.into());
+    let slot = 0;
 
     // 1. Construct globalThis.Worker extending EventTarget
     let slot_v = v8::Integer::new(scope, slot);
@@ -1118,8 +1105,6 @@ pub fn install_worker(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
         ("_workerSourceFor", 1, 0),
         ("_preloadWorkerImports", 2, 1),
         ("_workerSurfaceCommon", 1, 2),
-        ("_workerScopeChain", 1, 3),
-        ("_maskMainThreadGlobals", 0, 4),
         ("_workerImportScripts", 1, 5),
     ];
     for &(name, arity, op) in exports {

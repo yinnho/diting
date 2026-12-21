@@ -25,8 +25,8 @@ use diting_runtime::vm::{LoopError, Vm};
 use diting_webidl::webidl::worker_runtime::{
     close_dedicated_worker_scope_ports_and_children, dispatch_dedicated_worker_inbound_message,
     dress_dedicated_worker_global_scope, eval_dedicated_classic_top_level,
-    poll_realm_worker_bridges, report_dedicated_worker_exception, start_dedicated_worker_cdp_eval,
-    WorkerGlobalInit,
+    flush_worker_csp_violations, poll_realm_worker_bridges, report_dedicated_worker_exception,
+    start_dedicated_worker_cdp_eval, WorkerGlobalInit,
 };
 use diting_webidl::worker_bridge::{
     RealmBridgeState, RealmWaker, SharedOriginContext, ThreadedWorkerControl, WorkerHost,
@@ -34,7 +34,7 @@ use diting_webidl::worker_bridge::{
 };
 use v8::IsolateHandle;
 
-use crate::module_loader::DitingModuleLoader;
+use crate::module_loader::{DitingModuleLoader, WorkerModuleConfig};
 use crate::ops::{
     our_decls, FetchSettlements, InterceptedRequest, JsNetworkEvent, JsState,
     StoredNetworkResponseBody,
@@ -261,6 +261,7 @@ pub(crate) struct JsWorkerSupervisor {
     telemetry_meta: WorkerTelemetrySink,
     telemetry: Mutex<WorkerTelemetryInner>,
     workers: Mutex<HashMap<String, ManagedWorkerEntry>>,
+    creator_csp_violations: Mutex<Vec<crate::security::QueuedCspViolation>>,
     isolate_hook: RwLock<Option<WorkerIsolateHook>>,
     shutting_down: AtomicBool,
 }
@@ -282,6 +283,7 @@ impl JsWorkerSupervisor {
             telemetry_meta: WorkerTelemetrySink::default(),
             telemetry: Mutex::new(WorkerTelemetryInner::default()),
             workers: Mutex::new(HashMap::new()),
+            creator_csp_violations: Mutex::new(Vec::new()),
             isolate_hook: RwLock::new(None),
             shutting_down: AtomicBool::new(false),
         });
@@ -424,7 +426,35 @@ impl JsWorkerSupervisor {
                 }
             }
         }
-        g.values().any(|e| e.ctrl.is_active())
+        let has_csp_vs = self
+            .creator_csp_violations
+            .lock()
+            .is_ok_and(|v| !v.is_empty());
+        has_csp_vs || g.values().any(|e| e.ctrl.is_active())
+    }
+
+    pub(crate) fn push_creator_csp_violations(
+        &self,
+        violations: Vec<crate::security::QueuedCspViolation>,
+    ) {
+        if violations.is_empty() {
+            return;
+        }
+        if let Ok(mut q) = self.creator_csp_violations.lock() {
+            for v in violations {
+                if q.len() < 256 {
+                    q.push(v);
+                }
+            }
+        }
+        self.parent_notify.notify_one();
+    }
+
+    pub fn drain_creator_csp_violations(&self) -> Vec<crate::security::QueuedCspViolation> {
+        self.creator_csp_violations
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default()
     }
 
     pub fn network_activity_epoch(&self) -> u64 {
@@ -904,6 +934,52 @@ fn run_dedicated_worker_thread(
             if let Some(ref hc) = state_rc.borrow().http_client {
                 module_loader.set_http_client(hc.clone());
             }
+            if spec.is_module {
+                let mut creator_csp = crate::security::CspPolicyList::default();
+                if !spec.creator_csp.is_empty() {
+                    creator_csp.add_header_value(&spec.creator_csp);
+                }
+                if !spec.creator_csp_ro.is_empty() {
+                    creator_csp.add_report_only_header_value(&spec.creator_csp_ro);
+                }
+                creator_csp.set_reporting_headers(
+                    spec.creator_reporting_endpoints.clone(),
+                    spec.creator_report_to.clone(),
+                );
+                let sup_for_csp = sup.clone();
+                let direct_waker_for_csp = spec.parent_waker.clone();
+                let report_creator_violations: Arc<
+                    dyn Fn(Vec<crate::security::QueuedCspViolation>) + Send + Sync,
+                > = Arc::new(move |vs| {
+                    sup_for_csp.push_creator_csp_violations(vs);
+                    if let Some(ref w) = direct_waker_for_csp {
+                        w();
+                    }
+                });
+                let creator_origin = url::Url::parse(&spec.parent_href)
+                    .ok()
+                    .filter(|u| matches!(u.scheme(), "http" | "https"))
+                    .map(|u| u.origin().ascii_serialization())
+                    .unwrap_or_else(|| {
+                        if spec.caller_origin.is_empty() {
+                            "null".to_string()
+                        } else {
+                            spec.caller_origin.clone()
+                        }
+                    });
+                module_loader.set_worker_module_config(WorkerModuleConfig {
+                    initial_graph: true,
+                    creator_url: spec.parent_href.clone(),
+                    creator_referrer: spec.creator_referrer.clone(),
+                    creator_origin,
+                    creator_csp,
+                    report_creator_violations,
+                    credentials: spec.credentials.clone(),
+                    referrer_policy: top_script.resp_referrer_policy.clone().unwrap_or_default(),
+                    worker_url: top_script.effective_url.clone(),
+                    cookie_jar: env.cookie_jar.clone(),
+                });
+            }
 
             let op_state = vm.install_ops_private(our_decls());
             {
@@ -923,7 +999,7 @@ fn run_dedicated_worker_thread(
             }
             diting_webidl::set_dom_core(&mut vm, Rc::clone(&state_rc.borrow().dom_core));
             diting_webidl::set_realm_shared(&mut vm, state_rc.borrow().realm_shared_handles());
-            vm.install_modules(module_loader);
+            vm.install_modules(module_loader.clone());
 
             vm.with_scope(|scope| {
                 let g = scope.get_current_context().global(scope);
@@ -1049,6 +1125,7 @@ fn run_dedicated_worker_thread(
                 }
                 match load_res {
                     Ok(mod_id) => {
+                        module_loader.finish_worker_initial_graph();
                         active_js.store(true, Ordering::SeqCst);
                         let mut eval_fut = Box::pin(runtime.mod_evaluate(mod_id));
                         let mut mod_native_timer: crate::runtime::NativeTimerSlot = None;
@@ -1063,6 +1140,9 @@ fn run_dedicated_worker_thread(
                             }
                             let _ = runtime.with_scope(poll_realm_worker_bridges);
                             let _ = runtime.poll_event_loop(cx);
+                            if state_rc.borrow().csp.borrow().has_pending_violations() {
+                                runtime.with_scope(flush_worker_csp_violations);
+                            }
                             match eval_fut.as_mut().poll(cx) {
                                 Poll::Ready(r) => Poll::Ready(r),
                                 Poll::Pending => {
@@ -1309,6 +1389,9 @@ fn run_dedicated_worker_thread(
                 active_js.store(true, Ordering::SeqCst);
                 let bridged = runtime.with_scope(poll_realm_worker_bridges);
                 let poll_res = runtime.poll_event_loop(cx);
+                if state_rc.borrow().csp.borrow().has_pending_violations() {
+                    runtime.with_scope(flush_worker_csp_violations);
+                }
                 active_js.store(false, Ordering::SeqCst);
 
                 if cdp_terminated.swap(false, Ordering::SeqCst) {

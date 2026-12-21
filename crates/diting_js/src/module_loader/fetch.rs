@@ -359,3 +359,243 @@ pub(super) async fn fetch_module_code(
         content_type,
     })
 }
+
+pub(super) struct WorkerFetchParams {
+    pub csp_kind: &'static str,
+    pub doc_url_str: String,
+    pub doc_referrer: String,
+    pub csp: crate::security::CspPolicyList,
+    pub report_violations:
+        std::sync::Arc<dyn Fn(Vec<crate::security::QueuedCspViolation>) + Send + Sync>,
+    pub credentials: crate::ops::FetchCredentials,
+    pub initiator_origin: String,
+    pub referrer_policy: String,
+    pub referrer_init: String,
+    pub cookie_jar: Option<std::sync::Arc<diting_net::CookieJar>>,
+}
+
+/// Dedicated Worker module fetch (both initial static graph and post-boot
+/// dynamic `import()`): enforces CSP before the initial request and before
+/// every redirect hop (forwarding creator-doc or worker violations), honors
+/// `WorkerOptions.credentials`, `Referrer-Policy`, CORS tainting across
+/// cross-origin redirects, CORP, and redirect fragment preservation.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn fetch_worker_module_code(
+    url: &str,
+    proxy_url: Option<&str>,
+    http_client: Option<std::sync::Arc<diting_net::HttpClient>>,
+    module_type: RequestedModuleType,
+    blocked_urls: &[String],
+    mut params: WorkerFetchParams,
+) -> Result<CachedModuleEntry, String> {
+    let mut current_url =
+        ModuleSpecifier::parse(url).map_err(|e| format!("Invalid module URL {url}: {e}"))?;
+    let doc_url = ModuleSpecifier::parse(&params.doc_url_str).ok();
+    let module_accept = match module_type {
+        RequestedModuleType::Json => Some("application/json,*/*;q=0.5"),
+        RequestedModuleType::Text => Some("text/plain,*/*;q=0.5"),
+        RequestedModuleType::Css => {
+            return Err(
+                "Failed to load module script: CSS modules are not supported in workers".into(),
+            )
+        }
+        RequestedModuleType::JavaScript => None,
+    };
+
+    let mut effective_origin = params.initiator_origin.clone();
+    let mut cors_tainted = effective_origin == "null"
+        || (!effective_origin.is_empty()
+            && current_url.origin().ascii_serialization() != effective_origin);
+
+    for _hop in 0..=crate::ops::FETCH_REDIRECT_LIMIT {
+        if !matches!(current_url.scheme(), "http" | "https") {
+            return Err(format!(
+                "Failed to fetch module {current_url}: unsupported scheme"
+            ));
+        }
+        if let Err(reason) = crate::ops::validate_fetch_url(&current_url) {
+            return Err(format!("Failed to fetch module {current_url}: {reason}"));
+        }
+        if is_module_url_blocked(current_url.as_str(), blocked_urls) {
+            return Err(format!(
+                "Failed to fetch module {current_url}: blocked by URL blocklist"
+            ));
+        }
+
+        let client = match &http_client {
+            Some(hc) => hc
+                .request_client_vetted(current_url.as_str())
+                .await
+                .map_err(|e| format!("Failed to fetch module {current_url}: {e}"))?,
+            None => crate::ops::select_vetted_fallback_client(&current_url, proxy_url).await?,
+        };
+        let mut req = client.get(current_url.as_str());
+        if let Some(acc) = module_accept {
+            req = req.header("Accept", acc);
+        }
+        req = req.header("Sec-Fetch-Mode", "cors");
+        let cur_origin = current_url.origin().ascii_serialization();
+        let is_cross = effective_origin == "null"
+            || (!effective_origin.is_empty() && cur_origin != effective_origin);
+        if is_cross {
+            cors_tainted = true;
+        }
+        if !effective_origin.is_empty() {
+            req = req.header("Origin", effective_origin.as_str());
+        }
+        if let Some(du) = doc_url.as_ref() {
+            let r = crate::ops::fetch_referer(
+                &params.referrer_policy,
+                &params.referrer_init,
+                du,
+                &current_url,
+            );
+            if !r.is_empty() {
+                req = req.header("Referer", r);
+            }
+        }
+        let send_creds = match params.credentials {
+            crate::ops::FetchCredentials::Omit => false,
+            crate::ops::FetchCredentials::Include => true,
+            crate::ops::FetchCredentials::SameOrigin => {
+                effective_origin != "null" && cur_origin == effective_origin
+            }
+        };
+        if send_creds {
+            if let Some(ref jar) = params.cookie_jar {
+                let is_cross_site = match doc_url.as_ref() {
+                    Some(du) => !diting_net::site::is_same_site(du, &current_url),
+                    None => effective_origin == "null" || cur_origin != effective_origin,
+                };
+                let send_ctx = diting_net::cookies::SendContext::subresource(is_cross_site);
+                let cookie_hdr = jar.get_cookie_header_for(&current_url, &send_ctx);
+                if let Some(cv) = diting_net::cookies::cookie_header_value(&cookie_hdr) {
+                    req = req.header("Cookie", cv);
+                }
+            }
+        }
+
+        let mut resp = req
+            .send()
+            .await
+            .map_err(|e| format!("Failed to fetch module {current_url}: {e}"))?;
+        let status = resp.status().as_u16();
+        let resp_headers = diting_net::collect_response_headers(resp.headers());
+        let acao =
+            crate::ops::combined_cors_header_value(resp.headers(), "access-control-allow-origin");
+        let acac = crate::ops::combined_cors_header_value(
+            resp.headers(),
+            "access-control-allow-credentials",
+        );
+
+        if diting_net::is_redirect_status(status) {
+            if let Some(loc) = resp_headers.get("location").filter(|s| !s.is_empty()) {
+                if cors_tainted
+                    && !crate::ops::cors_response_allows(
+                        params.credentials,
+                        &effective_origin,
+                        &acao,
+                        &acac,
+                    )
+                {
+                    return Err(format!("CORS error on module redirect {current_url}"));
+                }
+                let next_url = current_url
+                    .join(loc.trim())
+                    .map_err(|e| format!("Invalid module redirect Location: {e}"))?;
+                if !next_url.username().is_empty() || next_url.password().is_some() {
+                    return Err(format!("CORS redirect contains credentials: {next_url}"));
+                }
+                if !params.csp.is_empty() {
+                    let ctx = crate::security::ViolationCtx::simple(
+                        doc_url.as_ref(),
+                        &params.doc_url_str,
+                        &params.doc_referrer,
+                    );
+                    let allowed = params.csp.check_url_and_record(
+                        ctx,
+                        params.csp_kind,
+                        &next_url,
+                        None,
+                        true,
+                    );
+                    let vs = params.csp.take_violations();
+                    if !vs.is_empty() {
+                        (params.report_violations)(vs);
+                    }
+                    if !allowed {
+                        return Err(format!(
+                            "Refused to load module '{next_url}' because it violates Content Security Policy."
+                        ));
+                    }
+                }
+                let next_origin = next_url.origin().ascii_serialization();
+                if next_origin != cur_origin {
+                    if cors_tainted && next_origin != effective_origin {
+                        effective_origin = "null".to_string();
+                    }
+                    cors_tainted = true;
+                }
+                current_url = next_url;
+                continue;
+            }
+        }
+
+        if cors_tainted
+            && !crate::ops::cors_response_allows(
+                params.credentials,
+                &effective_origin,
+                &acao,
+                &acac,
+            )
+        {
+            return Err(format!("Blocked cross-origin module {current_url} by CORS"));
+        }
+        if !resp.status().is_success() {
+            return Err(format!("Module {url} returned HTTP {status}"));
+        }
+        crate::security::check_corp_headers(&resp_headers, &effective_origin, &current_url)?;
+        if let Err(layers) = diting_net::validate_content_encoding_layers(resp.headers()) {
+            return Err(format!(
+                "Module {url} rejected: excessive Content-Encoding layers ({layers})"
+            ));
+        }
+
+        let body_limit = crate::ops::fetch_body_byte_limit();
+        if let Some(len) = resp_headers
+            .get("content-length")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+        {
+            if len > body_limit {
+                return Err(format!(
+                    "Module {url} response body too large: {len} exceeds {body_limit}"
+                ));
+            }
+        }
+        let mut code_bytes: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("Failed to read module body {url}: {e}"))?
+        {
+            code_bytes.extend_from_slice(&chunk);
+            if code_bytes.len() > body_limit {
+                return Err(format!(
+                    "Module {url} response body exceeded limit of {body_limit} bytes"
+                ));
+            }
+        }
+        let content_type = resp_headers
+            .get("content-type")
+            .cloned()
+            .unwrap_or_default();
+        let final_url = diting_runtime::modules::apply_redirect_fragment(url, current_url.as_str());
+        let code = diting_runtime::modules::decode_utf8_bom_only(&code_bytes);
+        return Ok(CachedModuleEntry {
+            code,
+            final_url,
+            content_type,
+        });
+    }
+    Err(format!("Module {url} exceeded redirect limit"))
+}

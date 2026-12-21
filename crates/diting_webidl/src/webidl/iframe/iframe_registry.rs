@@ -7,6 +7,7 @@
 use crate::webidl::core::v8_util::{priv_call, priv_get, priv_set};
 use v8::{self, Local, PropertyAttribute};
 
+use super::iframe_module::cb_iframe_mod_step;
 use super::iframe_runner::cb_run_srcdoc_cb;
 use crate::webidl::dom::dom_shims_core::install_hidden_val;
 use crate::webidl::dom::dom_wrap_sel::mk_fn;
@@ -19,7 +20,7 @@ use crate::webidl::window::tail_dom_canvas::alloc_patch_slot;
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_emit_frame_event, cb_find_iframe_by_id, cb_list_frames, cb_frame_idx_get,
     cb_register_iframe, cb_register_iframes_in, cb_prune_removed_frames, cb_run_srcdoc_cb,
-    cb_iframe_vp_v2, cb_iframe_box_v2, cb_iframe_mql_matches_get,
+    cb_iframe_mod_step, cb_iframe_vp_v2, cb_iframe_box_v2, cb_iframe_mql_matches_get,
 );
 
 // Shared state slot layout (Array len 4):

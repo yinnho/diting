@@ -1309,10 +1309,7 @@ pub async fn smart_fetch(mut req: crate::FetchRequest) -> Result<FetchResponse, 
     let req_backup = www_candidate.as_ref().map(|_| req.clone());
 
     tracing::info!("smart_fetch: Tier 2 (browser) for {}", req.url);
-    let tier2_res = crate::server::spawn_v8_page(move || {
-        crate::server::do_fetch_with_prefetch(req, prefetched_doc)
-    })
-    .await;
+    let tier2_res = crate::server::do_fetch_with_prefetch_async(req, prefetched_doc).await;
 
     match tier2_res {
         // Same redirect-hop re-check as Tier 1 (#175). The browser tier
@@ -1342,10 +1339,7 @@ pub async fn smart_fetch(mut req: crate::FetchRequest) -> Result<FetchResponse, 
                     if let Some(rem) = rem_ms {
                         retry_req.timeout_ms = Some(rem);
                     }
-                    let resp = crate::server::spawn_v8_page(move || {
-                        crate::server::do_fetch_with_prefetch(retry_req, None)
-                    })
-                    .await?;
+                    let resp = crate::server::do_fetch_with_prefetch_async(retry_req, None).await?;
                     crate::robots::assert_allowed_walk(&resp.url, &resp.redirected_from)
                         .await
                         .map_err(anyhow::Error::msg)?;

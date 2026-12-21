@@ -24,6 +24,8 @@ deno_error = "0.7"
 # The module machinery's specifier type — deno_core aliases it the same way
 # (`pub type ModuleSpecifier = Url`); after the retirement url remains ours.
 url = "2"
+# WHATWG HTML import map JSON parser (shared across top-level and iframe module graphs).
+serde_json = "1"
 
 # Enable V8 pointer compression (32-bit tagged pointers in a 4 GiB cage) on the
 # 3 targets where denoland/rusty_v8 v152.2.0 publishes prebuilt `_ptrcomp`
@@ -40,8 +42,6 @@ v8 = { version = "=152.2.0", default-features = false, features = ["simdutf", "v
 # OpCtx decode, error conversion) don't appear in stateless test ops, proving
 # the own-registration path is deno-free.
 diting_ops = { path = "../diting_ops" }
-# Pilot test compares probe JSON against the Chrome truth file.
-serde_json = "1"
 
 [lints]
 workspace = true

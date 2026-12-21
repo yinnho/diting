@@ -543,9 +543,9 @@ async fn scrape_with_session(
     let wait_for_ms = req.wait_for.unwrap_or(0).min(60_000);
     let screenshot_full_page = req.screenshot_full_page;
 
-    // Acquire V8_PAGE_SEM asynchronously before entering Tokio's blocking pool.
-    let outcome = crate::server::spawn_v8_page(move || {
-        crate::server::run_on_local_runtime(move |_rt| {
+    // Acquire V8_PAGE_SEM asynchronously and dispatch directly onto the unified
+    // isolate worker pool without occupying a Tokio blocking thread.
+    let outcome = crate::server::run_on_local_runtime_async(move |_rt| {
             Box::pin(async move {
             // The deadline is enforced INSIDE the local runtime. An outer
             // `timeout` around the blocking task would only abandon it — the
@@ -814,7 +814,6 @@ async fn scrape_with_session(
             .await
             })
         })
-    })
     .await;
 
     match outcome {

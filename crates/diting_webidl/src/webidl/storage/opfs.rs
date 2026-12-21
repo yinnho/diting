@@ -184,15 +184,6 @@ pub(crate) fn read_opfs_handle_meta(
     Some((origin, path, kind))
 }
 
-pub(crate) fn try_clone_opfs_handle<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    obj: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Value>> {
-    let (origin, path, kind) = read_opfs_handle_meta(scope, obj)?;
-    mint_opfs_handle_value(scope, global, &origin, &path, &kind)
-}
-
 fn handle_meta(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<'_, v8::Object>,

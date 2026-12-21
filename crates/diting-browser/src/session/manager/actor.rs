@@ -34,7 +34,7 @@ use super::super::interact::{
 use super::super::record::RecordedAction;
 use super::super::snapshot::extract_snapshot;
 use super::super::state::{drain_console_publish, publish_network, NavFrameShared};
-use super::pool::{with_active_session, SessionLaunch, WorkerTaskContext};
+use crate::runtime_pool::{with_active_session, SessionLaunch, WorkerTaskContext};
 
 use helpers::{parse_storage_seed, trim_recorder, truncate_recorded_html, WorkerActiveSessionReg};
 #[cfg(test)]
@@ -48,7 +48,7 @@ use helpers::{
 #[cfg(feature = "screenshot")]
 const BAND_FRAME_IDLE_EVICT_SECS: u64 = 30;
 
-pub(super) async fn run_session_actor_task(
+pub(crate) async fn run_session_actor_task(
     launch: SessionLaunch,
     worker_ctx: WorkerTaskContext,
 ) -> Option<oneshot::Sender<()>> {
@@ -380,7 +380,7 @@ pub(super) async fn run_session_actor_task(
                             url = %actor.page.url(),
                             "realm dropped: heap guard struck 3 times — isolate cordoned, session quarantined for dedicated worker on revive"
                         );
-                        super::pool::quarantine_session_for_dedicated_worker(&actor.session_id);
+                        crate::runtime_pool::quarantine_session_for_dedicated_worker(&actor.session_id);
                         worker_ctx.cordon();
                         break;
                     }

@@ -886,12 +886,7 @@ webidl_cb!(fn cb_sw_timer_wrapped(scope, global, args, mut rv) -> Option<()> {
         return None;
     }
     let (s, trusted) = sw_tt_compliant(scope, global, ctx, 1, fwd[0], &sink_name)?;
-    let (file, raw_line, col) = crate::webidl::security::trusted_types::capture_js_callsite(scope);
-    let line = if !file.is_empty() && raw_line > 3 {
-        raw_line - 3
-    } else {
-        raw_line
-    };
+    let (file, line, col) = crate::webidl::security::trusted_types::capture_js_callsite(scope);
     let payload = format!("{}\0{s}", if trusted { "1" } else { "0" });
     if !run_special_check_impl(
         scope,

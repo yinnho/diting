@@ -15,7 +15,6 @@ use v8::Local;
 use super::worker_classic::{dispatch_outer_worker_error, extract_data_url_mime};
 use super::worker_core::{call_method, fire_worker_bootstrap_error};
 use super::worker_csp::{check_doc_worker_csp, check_worker_csp_rust};
-use super::worker_module::is_worker_js_mime;
 use super::worker_net::{close_worker_owned_ports, terminate_child_workers};
 use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
 use crate::worker_bridge::{
@@ -23,6 +22,7 @@ use crate::worker_bridge::{
     WorkerInboundCmd, WorkerNavigatorInit, WorkerOutboundEvent, WorkerSpawnSpec,
 };
 use crate::worker_wire::{deserialize_wire_value, serialize_wire_value};
+use diting_runtime::modules::is_javascript_mime_essence as is_worker_js_mime;
 
 pub use super::worker_isolate::{
     close_dedicated_worker_scope_ports_and_children, dispatch_dedicated_worker_inbound_message,
@@ -179,6 +179,63 @@ pub(crate) fn snapshot_local_blob_fallback(
     })
 }
 
+pub(crate) fn snapshot_creator_csp_for_module_worker(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> (String, String, String, String, String) {
+    let mut csp = String::new();
+    let mut csp_ro = String::new();
+    let mut ep = String::new();
+    let mut rt = String::new();
+    if let Some(ops) = prop_obj(scope, global, "_OPS") {
+        if let Some(parsed) = call_method(scope, ops, "op_csp_get_serialized", &[]).and_then(as_obj)
+        {
+            csp = prop_str(scope, parsed, "csp").unwrap_or_default();
+            csp_ro = prop_str(scope, parsed, "cspRo").unwrap_or_default();
+            ep = prop_str(scope, parsed, "ep").unwrap_or_default();
+            rt = prop_str(scope, parsed, "rt").unwrap_or_default();
+        }
+    }
+    let mut referrer = String::new();
+    if let Some(doc) = prop_obj(scope, global, "document") {
+        referrer = prop_str(scope, doc, "referrer").unwrap_or_default();
+        if let Some(head) = prop_obj(scope, doc, "head") {
+            let sel = v8_str(scope, "meta[http-equiv]");
+            if let Some(metas) =
+                call_method(scope, head, "querySelectorAll", &[sel.into()]).and_then(as_obj)
+            {
+                let len = prop_u32(scope, metas, "length").unwrap_or(0);
+                let he_k = v8_str(scope, "http-equiv");
+                let ct_k = v8_str(scope, "content");
+                for i in 0..len {
+                    let Some(m) = idx_obj(scope, metas, i) else {
+                        continue;
+                    };
+                    let he = call_method(scope, m, "getAttribute", &[he_k.into()])
+                        .filter(|v| v.is_string())
+                        .map(|v| v.to_rust_string_lossy(scope))
+                        .unwrap_or_default();
+                    if !he.trim().eq_ignore_ascii_case("content-security-policy") {
+                        continue;
+                    }
+                    let content = call_method(scope, m, "getAttribute", &[ct_k.into()])
+                        .filter(|v| v.is_string())
+                        .map(|v| v.to_rust_string_lossy(scope))
+                        .unwrap_or_default();
+                    let trimmed = content.trim();
+                    if !trimmed.is_empty() {
+                        if !csp.is_empty() {
+                            csp.push_str(", ");
+                        }
+                        csp.push_str(trimmed);
+                    }
+                }
+            }
+        }
+    }
+    (csp, csp_ro, ep, rt, referrer)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_construct_threaded_worker(
     scope: &mut v8::PinScope<'_, '_>,
@@ -190,14 +247,6 @@ pub(crate) fn try_construct_threaded_worker(
     worker_type: &str,
     credentials: &str,
 ) -> bool {
-    // Route ES module DedicatedWorkers through `worker_module_v8_d1m.rs` (real
-    // isolated `v8::Context`) so static imports enforce creator-document CSP
-    // (`worker-src` / `connect-src` for JSON) across redirect hops, dispatch
-    // creator-document `securitypolicyviolation` / `ReportingObserver` reports,
-    // snapshot `blob:` URLs synchronously, and preserve worker-realm `SyntaxError`.
-    if worker_type == "module" {
-        return false;
-    }
     let Some(host) = worker_host_of(scope) else {
         return false;
     };
@@ -305,6 +354,24 @@ pub(crate) fn try_construct_threaded_worker(
         0
     };
 
+    let (
+        creator_csp,
+        creator_csp_ro,
+        creator_reporting_endpoints,
+        creator_report_to,
+        creator_referrer,
+    ) = if worker_type == "module" {
+        snapshot_creator_csp_for_module_worker(scope, global)
+    } else {
+        (
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        )
+    };
+
     let spec = WorkerSpawnSpec {
         wid: wid.to_string(),
         script_url: resolved_url.to_string(),
@@ -317,6 +384,11 @@ pub(crate) fn try_construct_threaded_worker(
         parent_time_origin,
         parent_is_secure_context,
         csp_blocked: false,
+        creator_csp,
+        creator_csp_ro,
+        creator_reporting_endpoints,
+        creator_report_to,
+        creator_referrer,
         navigator: snapshot_navigator_init(scope, global),
         snapshotted_blob,
         nesting_depth: cur_depth + 1,
@@ -455,6 +527,12 @@ webidl_cb!(fn cb_deliver_threaded_worker_event(scope, args) -> Option<()> {
         }
     }
 });
+
+/// Drain queued CSP violations for the current worker realm (`_OPS.op_csp_take_violations`).
+pub fn flush_worker_csp_violations(scope: &mut v8::PinScope<'_, '_>) {
+    let global = scope.get_current_context().global(scope);
+    crate::webidl::security::csp_report::flush_csp_violations(scope, global);
+}
 
 /// Poll cross-thread `MessagePort`s, `BroadcastChannel`s, and outbound child
 /// `Worker` events for the current Isolate's default context.

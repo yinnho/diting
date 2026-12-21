@@ -760,6 +760,17 @@ impl JsRuntime {
             let _ = self.runtime.with_scope(|scope| {
                 diting_webidl::webidl::worker_runtime::poll_realm_worker_bridges(scope)
             });
+            let worker_csp_vs = self.worker_supervisor.drain_creator_csp_violations();
+            if !worker_csp_vs.is_empty() {
+                {
+                    let state = self.state.borrow();
+                    let mut csp = state.csp.borrow_mut();
+                    for v in worker_csp_vs {
+                        csp.push_violation(v);
+                    }
+                }
+                self.flush_csp_violations(None, 0, 0);
+            }
             let poll_result = self.runtime.poll_event_loop(cx);
             self.v8_active_ns
                 .set(self.v8_active_ns.get() + poll_t0.elapsed().as_nanos() as u64);
@@ -800,10 +811,22 @@ impl JsRuntime {
                         return std::task::Poll::Pending;
                     }
                     if activity.idle() {
+                        let late_csp_vs = self.worker_supervisor.drain_creator_csp_violations();
+                        let late_csp_count = late_csp_vs.len();
+                        if late_csp_count > 0 {
+                            {
+                                let state = self.state.borrow();
+                                let mut csp = state.csp.borrow_mut();
+                                for v in late_csp_vs {
+                                    csp.push_violation(v);
+                                }
+                            }
+                            self.flush_csp_violations(None, 0, 0);
+                        }
                         let late_bridged = self.runtime.with_scope(|scope| {
                             diting_webidl::webidl::worker_runtime::poll_realm_worker_bridges(scope)
                         });
-                        if late_bridged > 0 {
+                        if late_bridged > 0 || late_csp_count > 0 {
                             cx.waker().wake_by_ref();
                             std::task::Poll::Pending
                         } else if self.worker_supervisor.has_active_work() {

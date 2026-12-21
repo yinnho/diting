@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::render::smart_fetch;
 use crate::robots;
-use crate::server::{self, do_click, do_eval, do_search, SearchError};
+use crate::server::{self, do_click_async, do_eval_async, do_search, SearchError};
 use crate::store;
 use crate::{cache_ttl_secs, download, AppError};
 
@@ -803,7 +803,7 @@ pub(crate) async fn click_handler(
     robots::assert_allowed(&req.url)
         .await
         .map_err(AppError::Forbidden)?;
-    let resp = server::spawn_v8_page(move || do_click(req)).await?;
+    let resp = do_click_async(req).await?;
     // Redirect hops (#175): the page navigated on its own — the effective
     // URL must clear the same gate. No hops observable here (session
     // navigations), so the final URL is the check.
@@ -832,7 +832,7 @@ pub(crate) async fn eval_handler(
     robots::assert_allowed(&req.url)
         .await
         .map_err(AppError::Forbidden)?;
-    let resp = server::spawn_v8_page(move || do_eval(req)).await?;
+    let resp = do_eval_async(req).await?;
     // Redirect hops (#175), including script-driven navigation: the drained
     // effective URL is where the script ran, so it clears the gate too.
     robots::assert_allowed(&resp.url)

@@ -225,7 +225,8 @@ webidl_cb!(fn cb_worker_raf_fire(scope, global, args) -> Option<()> {
     }
     let nv = v8::Number::new(scope, now);
     let _ = st.set_index(scope, 2, nv.into());
-    let _ = cb.call(scope, surf.into(), &[nv.into()]);
+    let recv = prop_obj(scope, surf, "self").unwrap_or(surf);
+    let _ = cb.call(scope, recv.into(), &[nv.into()]);
 });
 
 webidl_cb!(fn cb_worker_raf(scope, global, args, mut rv) -> Option<()> {
@@ -423,28 +424,6 @@ pub(crate) fn close_worker_owned_ports(
             }
         }
     }
-}
-
-/// Clones a WebIDL `ImageData` per HTML StructuredSerialize.
-pub(crate) fn try_clone_imagedata<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    obj: Local<'s, v8::Object>,
-    value: Local<'s, v8::Value>,
-    seen: Local<'_, v8::Map>,
-) -> Option<Local<'s, v8::Value>> {
-    let id_ctor = super::clone_helpers::sc_intrinsic_fn(scope, global, "ImageData")?;
-    if !value.instance_of(scope, id_ctor.into()).unwrap_or(false) {
-        return None;
-    }
-    let data_v = get_prop(scope, obj, "data")?;
-    let w_v = get_prop(scope, obj, "width")?;
-    let h_v = get_prop(scope, obj, "height")?;
-    let u8c_ctor = super::clone_helpers::sc_intrinsic_fn(scope, global, "Uint8ClampedArray")?;
-    let data_copy = u8c_ctor.new_instance(scope, &[data_v])?;
-    let copy = id_ctor.new_instance(scope, &[data_copy.into(), w_v, h_v])?;
-    let _ = seen.set(scope, value, copy.into());
-    Some(copy.into())
 }
 
 /// Returns true if `obj` is a non-serializable WebIDL platform object

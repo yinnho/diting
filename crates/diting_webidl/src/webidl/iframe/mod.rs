@@ -2,7 +2,7 @@
 
 pub(crate) mod iframe_context;
 pub(crate) mod iframe_doc;
-pub(crate) mod iframe_mod_attrs;
+pub(crate) mod iframe_module;
 pub(crate) mod iframe_nav;
 pub(crate) mod iframe_nav_api;
 pub(crate) mod iframe_proxy;

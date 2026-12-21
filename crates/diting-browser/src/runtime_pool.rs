@@ -1,16 +1,22 @@
-//! Bounded `IsolateWorkerPool` multiplexing up to `K` (`DITING_CONTEXTS_PER_ISOLATE`,
-//! default 4) concurrent `SessionActor` tasks onto each worker OS thread's single
-//! `current_thread` Tokio runtime + `LocalSet` + thread-local `SharedIsolateScope`.
+//! Unified bounded `IsolateWorkerPool` hosting all V8 page executions across
+//! persistent sessions (`SessionActor`) and stateless oneshot handlers
+//! (`/fetch`, `/click`, `/eval`, `/screenshot`, `/video`, `/pdf`, `/v1/scrape`).
 //!
-//! Each session owns an independent `Page` / `JsRuntime` / `v8::Context` on its
+//! Multiplexes up to `K` (`DITING_CONTEXTS_PER_ISOLATE`, default 4) concurrent
+//! V8 tasks onto each worker OS thread's single `current_thread` Tokio runtime,
+//! `LocalSet`, and thread-local `SharedIsolateScope` with a 32 MiB native stack
+//! (`server::v8_stack_size()`).
+//!
+//! Each task owns an independent `Page` / `JsRuntime` / `v8::Context` on its
 //! worker's shared `v8::OwnedIsolate` (or a dedicated 1:1 worker when
 //! `dedicated == true` or `DITING_CONTEXTS_PER_ISOLATE == 1`). When the last
-//! session on a worker closes, the worker removes itself under the pool lock,
+//! task on a worker finishes, the worker removes itself under the pool lock,
 //! drains its `LocalSet`, disposes `SharedIsolateScope` (returning V8 pages to
-//! `0K`), clears thread-local caches, runs `release_to_os()`, and only then
-//! acknowledges the closing session's `oneshot` reply.
+//! `0K`), flushes per-runtime HTTP pools, clears thread-local caches, runs
+//! `release_to_os()`, and only then acknowledges any closing session's `oneshot`
+//! reply.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -22,32 +28,68 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
-use super::super::commands::SessionCommand;
-use super::super::state::NavFrameShared;
-use super::actor;
+use crate::session::{NavFrameShared, SessionCommand};
 
-/// Owned parameters required to start one [`actor::run_session_actor_task`] on
-/// an isolate worker thread.
-pub(super) struct SessionLaunch {
-    pub(super) session_id: String,
-    pub(super) start_url: Option<String>,
-    pub(super) use_proxy: bool,
-    pub(super) cookies: Vec<String>,
-    pub(super) cookies_v2: Vec<diting::diting_net::cookies::CookieInfo>,
-    pub(super) storage: Option<Value>,
-    pub(super) account: Option<(String, String)>,
-    pub(super) cookie_jar: Option<Arc<diting::diting_net::CookieJar>>,
-    pub(super) http_cache: Option<Arc<diting::diting_net::HttpCache>>,
-    pub(super) storage_partition: Option<String>,
-    pub(super) proxy_url: Option<String>,
-    pub(super) nav_shared: Arc<NavFrameShared>,
-    pub(super) close_requested: Arc<AtomicBool>,
-    pub(super) cmd_rx: mpsc::Receiver<SessionCommand>,
+thread_local! {
+    static IN_V8_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Returns `true` when the current OS thread is an isolate worker (or nested
+/// V8 runtime) thread so sync callers can avoid re-entering and deadlocking
+/// the worker pool.
+pub(crate) fn is_on_v8_worker_thread() -> bool {
+    IN_V8_WORKER.with(Cell::get)
+}
+
+pub(crate) struct V8WorkerThreadGuard(bool);
+
+impl V8WorkerThreadGuard {
+    pub(crate) fn enter() -> Self {
+        let prev = IN_V8_WORKER.with(|f| {
+            let old = f.get();
+            f.set(true);
+            old
+        });
+        Self(prev)
+    }
+}
+
+impl Drop for V8WorkerThreadGuard {
+    fn drop(&mut self) {
+        IN_V8_WORKER.with(|f| f.set(self.0));
+    }
+}
+
+/// Owned parameters required to start one [`crate::session::run_session_actor_task`]
+/// on an isolate worker thread.
+pub(crate) struct SessionLaunch {
+    pub(crate) session_id: String,
+    pub(crate) start_url: Option<String>,
+    pub(crate) use_proxy: bool,
+    pub(crate) cookies: Vec<String>,
+    pub(crate) cookies_v2: Vec<diting::diting_net::cookies::CookieInfo>,
+    pub(crate) storage: Option<Value>,
+    pub(crate) account: Option<(String, String)>,
+    pub(crate) cookie_jar: Option<Arc<diting::diting_net::CookieJar>>,
+    pub(crate) http_cache: Option<Arc<diting::diting_net::HttpCache>>,
+    pub(crate) storage_partition: Option<String>,
+    pub(crate) proxy_url: Option<String>,
+    pub(crate) nav_shared: Arc<NavFrameShared>,
+    pub(crate) close_requested: Arc<AtomicBool>,
+    pub(crate) cmd_rx: mpsc::Receiver<SessionCommand>,
+}
+
+type OneshotTask =
+    Box<dyn FnOnce(tokio::runtime::Handle) -> Pin<Box<dyn Future<Output = ()>>> + Send + 'static>;
+
+enum WorkerJob {
+    Session(Box<SessionLaunch>),
+    Oneshot(OneshotTask),
 }
 
 /// Lock-free / shared worker metadata exposed to both the pool registry and
 /// each `SessionActor` task running on that worker's `LocalSet`.
-pub(super) struct WorkerShared {
+pub(crate) struct WorkerShared {
     active_atomic: AtomicUsize,
     cordoned: AtomicBool,
     active_session_id: Arc<Mutex<Option<String>>>,
@@ -64,18 +106,18 @@ impl WorkerShared {
         }
     }
 
-    pub(super) fn is_cordoned(&self) -> bool {
+    pub(crate) fn is_cordoned(&self) -> bool {
         self.cordoned.load(Ordering::Acquire)
     }
 
-    pub(super) fn cordon(&self) {
+    pub(crate) fn cordon(&self) {
         self.cordoned.store(true, Ordering::SeqCst);
     }
 }
 
 /// Per-task handle into the owning isolate worker, passed to
-/// [`actor::run_session_actor_task`].
-pub(super) struct WorkerTaskContext {
+/// [`crate::session::run_session_actor_task`].
+pub(crate) struct WorkerTaskContext {
     shared: Arc<WorkerShared>,
 }
 
@@ -84,27 +126,27 @@ impl WorkerTaskContext {
         Self { shared }
     }
 
-    /// Lock-free snapshot of concurrent sessions hosted on this worker thread.
-    pub(super) fn active_sessions(&self) -> usize {
+    /// Lock-free snapshot of concurrent tasks hosted on this worker thread.
+    pub(crate) fn active_sessions(&self) -> usize {
         self.shared.active_atomic.load(Ordering::Acquire)
     }
 
-    /// Prevent any new sessions from joining this worker (used on inspector
+    /// Prevent any new tasks from joining this worker (used on inspector
     /// attachment, wedged isolate detection, or repeated heap-guard strikes).
-    pub(super) fn cordon(&self) {
+    pub(crate) fn cordon(&self) {
         self.shared.cordon();
     }
 
     /// Shared slot naming whichever session currently holds this worker's
     /// synchronous poll/V8 turn (consumed by `pause_eval::terminate_execution`).
-    pub(super) fn active_session_id(&self) -> &Arc<Mutex<Option<String>>> {
+    pub(crate) fn active_session_id(&self) -> &Arc<Mutex<Option<String>>> {
         &self.shared.active_session_id
     }
 
     /// Claim permission to run an isolate-wide STW GC (`low_memory_notification`)
     /// on a shared worker, throttled to at most once per `min_interval` so
     /// sibling sessions going idle back-to-back do not stall each other.
-    pub(super) fn try_claim_shared_shrink(&self, min_interval: Duration) -> bool {
+    pub(crate) fn try_claim_shared_shrink(&self, min_interval: Duration) -> bool {
         let mut last = self
             .shared
             .last_shared_shrink
@@ -168,7 +210,7 @@ impl<F: Future> Future for WithActiveSession<F> {
 /// Run `fut` while keeping `slot` set to `Some(session_id)` for every
 /// synchronous `Future::poll` turn and automatically clearing it across every
 /// `.await` yield, completion, or panic unwind.
-pub(super) fn with_active_session<F: Future>(
+pub(crate) fn with_active_session<F: Future>(
     slot: Arc<Mutex<Option<String>>>,
     session_id: String,
     fut: F,
@@ -177,6 +219,27 @@ pub(super) fn with_active_session<F: Future>(
         slot,
         session_id: Some(session_id),
         fut: Box::pin(fut),
+    }
+}
+
+struct OneshotPollGuard;
+
+impl Drop for OneshotPollGuard {
+    fn drop(&mut self) {
+        diting::cancel_current_shared_isolate_termination();
+    }
+}
+
+struct WithOneshotCleanup<F: ?Sized> {
+    fut: Pin<Box<F>>,
+}
+
+impl<F: Future + ?Sized> Future for WithOneshotCleanup<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let _guard = OneshotPollGuard;
+        self.get_mut().fut.as_mut().poll(cx)
     }
 }
 
@@ -268,7 +331,7 @@ impl<T> IsolateWorkerPool<T> {
 
         // Spawn the worker OS thread outside `self.inner.lock()`, then insert
         // its slot and send the initial launch while holding the lock so the
-        // worker can never complete its first session before its slot exists.
+        // worker can never complete its first task before its slot exists.
         let worker_id = NEXT_WORKER_ID.fetch_add(1, Ordering::Relaxed);
         let shared = Arc::new(WorkerShared::new(force_dedicated));
         shared.active_atomic.store(1, Ordering::Release);
@@ -302,7 +365,7 @@ impl<T> IsolateWorkerPool<T> {
 
     /// Decrement `worker_id`'s active count under the pool lock. When it hits
     /// `0`, marks the worker `closing`, removes it from the pool so no new
-    /// session can race in, and returns `Some(shutdown_tx)` to stop the worker
+    /// task can race in, and returns `Some(shutdown_tx)` to stop the worker
     /// accept loop.
     fn finish_session(&self, worker_id: u64) -> Option<oneshot::Sender<()>> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -334,7 +397,7 @@ impl<T> IsolateWorkerPool<T> {
 
 static NEXT_WORKER_ID: AtomicU64 = AtomicU64::new(1);
 
-static POOL: LazyLock<IsolateWorkerPool<SessionLaunch>> = LazyLock::new(IsolateWorkerPool::new);
+static POOL: LazyLock<IsolateWorkerPool<WorkerJob>> = LazyLock::new(IsolateWorkerPool::new);
 
 /// Bounded set of session IDs that tripped the 3-strike heap guard while on a
 /// shared isolate worker. If revived, they are quarantined onto a dedicated
@@ -344,7 +407,7 @@ const MAX_QUARANTINED_SESSIONS: usize = 256;
 static QUARANTINED_SESSIONS: LazyLock<Mutex<std::collections::VecDeque<String>>> =
     LazyLock::new(|| Mutex::new(std::collections::VecDeque::new()));
 
-pub(super) fn quarantine_session_for_dedicated_worker(session_id: &str) {
+pub(crate) fn quarantine_session_for_dedicated_worker(session_id: &str) {
     let mut q = QUARANTINED_SESSIONS
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -357,7 +420,7 @@ pub(super) fn quarantine_session_for_dedicated_worker(session_id: &str) {
     q.push_back(session_id.to_string());
 }
 
-pub(super) fn is_session_quarantined(session_id: &str) -> bool {
+pub(crate) fn is_session_quarantined(session_id: &str) -> bool {
     QUARANTINED_SESSIONS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -365,7 +428,7 @@ pub(super) fn is_session_quarantined(session_id: &str) -> bool {
         .any(|s| s == session_id)
 }
 
-pub(super) fn clear_session_quarantine(session_id: &str) {
+pub(crate) fn clear_session_quarantine(session_id: &str) {
     QUARANTINED_SESSIONS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -377,19 +440,81 @@ pub(super) fn clear_session_quarantine(session_id: &str) {
 ///
 /// When `dedicated` is `true` or `DITING_CONTEXTS_PER_ISOLATE <= 1`, spawns a
 /// cordoned 1:1 worker thread (exact legacy behavior). Otherwise packs up to
-/// `DITING_CONTEXTS_PER_ISOLATE` sessions onto the least-loaded eligible worker.
-pub(super) fn spawn_session(
+/// `DITING_CONTEXTS_PER_ISOLATE` tasks onto the least-loaded eligible worker.
+pub(crate) fn spawn_session(
     launch: SessionLaunch,
     dedicated: bool,
 ) -> Result<std::thread::ThreadId, String> {
     let max_contexts = diting::env_knobs::contexts_per_isolate();
-    POOL.checkout_or_spawn(launch, dedicated, max_contexts, spawn_worker_thread)
+    POOL.checkout_or_spawn(
+        WorkerJob::Session(Box::new(launch)),
+        dedicated,
+        max_contexts,
+        spawn_worker_thread,
+    )
+}
+
+/// Schedule a stateless oneshot V8 page future directly onto the unified
+/// isolate worker pool and return an async receiver for its result (zero
+/// Tokio `spawn_blocking` hop).
+pub(crate) fn spawn_oneshot<F, T>(f: F) -> Result<oneshot::Receiver<anyhow::Result<T>>, String>
+where
+    F: FnOnce(tokio::runtime::Handle) -> Pin<Box<dyn Future<Output = anyhow::Result<T>>>>
+        + Send
+        + 'static,
+    T: Send + 'static,
+{
+    let (tx, rx) = oneshot::channel();
+    let task: OneshotTask = Box::new(move |handle| {
+        Box::pin(async move {
+            let res = f(handle).await;
+            let _ = tx.send(res);
+        })
+    });
+    let max_contexts = diting::env_knobs::contexts_per_isolate();
+    POOL.checkout_or_spawn(
+        WorkerJob::Oneshot(task),
+        false,
+        max_contexts,
+        spawn_worker_thread,
+    )?;
+    Ok(rx)
+}
+
+/// Schedule a stateless oneshot V8 page future directly onto the unified
+/// isolate worker pool and return a synchronous `std::sync::mpsc::Receiver`
+/// for blocking callers (safe even if invoked from a `current_thread` Tokio
+/// test runtime).
+pub(crate) fn spawn_oneshot_sync<F, T>(
+    f: F,
+) -> Result<std::sync::mpsc::Receiver<anyhow::Result<T>>, String>
+where
+    F: FnOnce(tokio::runtime::Handle) -> Pin<Box<dyn Future<Output = anyhow::Result<T>>>>
+        + Send
+        + 'static,
+    T: Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let task: OneshotTask = Box::new(move |handle| {
+        Box::pin(async move {
+            let res = f(handle).await;
+            let _ = tx.send(res);
+        })
+    });
+    let max_contexts = diting::env_knobs::contexts_per_isolate();
+    POOL.checkout_or_spawn(
+        WorkerJob::Oneshot(task),
+        false,
+        max_contexts,
+        spawn_worker_thread,
+    )?;
+    Ok(rx)
 }
 
 fn spawn_worker_thread(
     worker_id: u64,
     shared: Arc<WorkerShared>,
-    launch_rx: mpsc::Receiver<SessionLaunch>,
+    launch_rx: mpsc::Receiver<WorkerJob>,
     shutdown_rx: oneshot::Receiver<()>,
     use_shared_isolate: bool,
 ) -> Result<std::thread::ThreadId, String> {
@@ -412,7 +537,7 @@ fn spawn_worker_thread(
     Ok(handle.thread().id())
 }
 
-/// Panic-safe completion guard for one spawned `SessionActor` task inside
+/// Panic-safe completion guard for one spawned task inside
 /// [`run_isolate_worker`]. Guarantees `POOL.finish_session` runs even on task
 /// unwind so a worker slot can never leak.
 struct SessionCompletionGuard {
@@ -444,7 +569,7 @@ impl Drop for SessionCompletionGuard {
             }
             let _ = shutdown_tx.send(());
         } else {
-            // If this session exited abnormally or cordoned the worker (e.g.
+            // If this task exited abnormally or cordoned the worker (e.g.
             // 3-strike heap guard), reclaim its dead heap immediately so
             // surviving sibling contexts on the shared isolate don't trip the
             // heap ceiling on their very next allocation.
@@ -465,10 +590,11 @@ impl Drop for SessionCompletionGuard {
 fn run_isolate_worker(
     worker_id: u64,
     shared: Arc<WorkerShared>,
-    mut launch_rx: mpsc::Receiver<SessionLaunch>,
+    mut launch_rx: mpsc::Receiver<WorkerJob>,
     mut shutdown_rx: oneshot::Receiver<()>,
     use_shared_isolate: bool,
 ) {
+    let _worker_flag = V8WorkerThreadGuard::enter();
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(16)
@@ -492,6 +618,7 @@ fn run_isolate_worker(
         }
     };
 
+    let rt_handle = rt.handle().clone();
     let final_close_reply: Option<oneshot::Sender<()>> = rt.block_on(async {
         let local = tokio::task::LocalSet::new();
         let iso_scope: Rc<RefCell<Option<diting::SharedIsolateScope>>> = if use_shared_isolate {
@@ -516,29 +643,52 @@ fn run_isolate_worker(
                 loop {
                     tokio::select! {
                         biased;
-                        maybe_launch = launch_rx.recv() => {
-                            let Some(launch) = maybe_launch else {
+                        maybe_job = launch_rx.recv() => {
+                            let Some(job) = maybe_job else {
                                 break;
                             };
                             let task_shared = Arc::clone(&shared);
                             let task_iso_scope = Rc::clone(&iso_scope);
                             let task_final_reply = Rc::clone(&final_reply);
-                            tokio::task::spawn_local(async move {
-                                let mut guard = SessionCompletionGuard {
-                                    worker_id,
-                                    shared: Arc::clone(&task_shared),
-                                    iso_scope: task_iso_scope,
-                                    final_reply: task_final_reply,
-                                    close_reply: None,
-                                    normal_exit: false,
-                                };
-                                let worker_ctx = WorkerTaskContext::new(task_shared);
-                                let close_reply =
-                                    actor::run_session_actor_task(launch, worker_ctx).await;
-                                guard.close_reply = close_reply;
-                                guard.normal_exit = true;
-                                drop(guard);
-                            });
+                            match job {
+                                WorkerJob::Session(launch) => {
+                                    tokio::task::spawn_local(async move {
+                                        let mut guard = SessionCompletionGuard {
+                                            worker_id,
+                                            shared: Arc::clone(&task_shared),
+                                            iso_scope: task_iso_scope,
+                                            final_reply: task_final_reply,
+                                            close_reply: None,
+                                            normal_exit: false,
+                                        };
+                                        let worker_ctx = WorkerTaskContext::new(task_shared);
+                                        let close_reply =
+                                            crate::session::run_session_actor_task(*launch, worker_ctx).await;
+                                        guard.close_reply = close_reply;
+                                        guard.normal_exit = true;
+                                        drop(guard);
+                                    });
+                                }
+                                WorkerJob::Oneshot(task) => {
+                                    let handle = rt_handle.clone();
+                                    tokio::task::spawn_local(async move {
+                                        let mut guard = SessionCompletionGuard {
+                                            worker_id,
+                                            shared: Arc::clone(&task_shared),
+                                            iso_scope: task_iso_scope,
+                                            final_reply: task_final_reply,
+                                            close_reply: None,
+                                            normal_exit: false,
+                                        };
+                                        WithOneshotCleanup {
+                                            fut: task(handle),
+                                        }
+                                        .await;
+                                        guard.normal_exit = true;
+                                        drop(guard);
+                                    });
+                                }
+                            }
                         }
                         _ = &mut shutdown_rx => {
                             break;
@@ -560,7 +710,7 @@ fn run_isolate_worker(
 
     // Evict this worker runtime's pooled HTTP/TLS clients before shutting down
     // the runtime so Hyper H2 drivers spawned on this thread are never left
-    // behind in `STEALTH_POOLS` / `FETCH_CLIENT_CACHE`.
+    // behind in `diting_net::client::pool`.
     diting::flush_runtime_pools(rt.handle().id());
     // Wait briefly for short-lived blocking/DNS tasks to finish cleanly
     // instead of keeping blocking pool threads alive for 10s in the background.
@@ -853,7 +1003,11 @@ mod tests {
         }
 
         clear_session_quarantine(sid);
-        assert!(!is_session_quarantined(sid));
+        assert!(!is_session_quarantine_check(sid));
+    }
+
+    fn is_session_quarantine_check(sid: &str) -> bool {
+        is_session_quarantined(sid)
     }
 
     #[test]

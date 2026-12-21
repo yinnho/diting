@@ -156,6 +156,38 @@ pub fn get_iframe_el<'s>(
 ///
 /// Idempotent — must be called once per process before baking or restoring any
 /// WebIDL-enabled V8 snapshot.
+fn try_child_dynamic_import<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    resource_name: v8::Local<'s, v8::Value>,
+    specifier: v8::Local<'s, v8::String>,
+    import_attributes: v8::Local<'s, v8::FixedArray>,
+) -> Option<v8::Local<'s, v8::Promise>> {
+    webidl::worker::worker_module_v8::try_worker_dynamic_import(
+        scope,
+        resource_name,
+        specifier,
+        import_attributes,
+    )
+    .or_else(|| {
+        webidl::iframe::iframe_module::try_iframe_dynamic_import(
+            scope,
+            resource_name,
+            specifier,
+            import_attributes,
+        )
+    })
+}
+
+fn try_init_child_import_meta(
+    scope: &mut v8::PinCallbackScope<'_, '_>,
+    context: v8::Local<'_, v8::Context>,
+    module: v8::Local<'_, v8::Module>,
+    meta: v8::Local<'_, v8::Object>,
+) -> bool {
+    webidl::worker::worker_module_v8::try_init_worker_import_meta(scope, context, module, meta)
+        || webidl::iframe::iframe_module::try_init_iframe_import_meta(scope, context, module, meta)
+}
+
 pub fn init_runtime() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
@@ -166,13 +198,9 @@ pub fn init_runtime() {
                 webidl::security::trusted_types::evaluate_codegen_from_strings,
             ),
             evaluate_wasm_codegen: Some(webidl::security::trusted_types::evaluate_wasm_codegen),
-            try_worker_dynamic_import: Some(
-                webidl::worker::worker_module_v8::try_worker_dynamic_import,
-            ),
+            try_worker_dynamic_import: Some(try_child_dynamic_import),
             check_worker_csp: Some(webidl::worker::worker_csp::check_worker_csp_rust),
-            try_init_worker_import_meta: Some(
-                webidl::worker::worker_module_v8::try_init_worker_import_meta,
-            ),
+            try_init_worker_import_meta: Some(try_init_child_import_meta),
         });
     });
 }

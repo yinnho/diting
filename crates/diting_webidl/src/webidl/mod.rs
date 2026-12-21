@@ -81,7 +81,7 @@ pub mod worker_runtime {
     pub use super::worker::worker_threaded::{
         close_dedicated_worker_scope_ports_and_children, dispatch_dedicated_worker_inbound_message,
         dress_dedicated_worker_global_scope, eval_dedicated_classic_top_level,
-        poll_realm_worker_bridges, report_dedicated_worker_exception,
+        flush_worker_csp_violations, poll_realm_worker_bridges, report_dedicated_worker_exception,
         start_dedicated_worker_cdp_eval, SyncImportFetcher, WorkerGlobalInit,
     };
 }

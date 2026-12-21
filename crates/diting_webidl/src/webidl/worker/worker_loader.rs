@@ -7,16 +7,14 @@ use super::worker_core::{
     fire_worker_error, log_console_error, mk_step_fn, promise_resolve, resolve_import_url,
     run_worker_message, unpack_op, unpack_slot, unpack_step_data,
 };
-pub(crate) use super::worker_module::is_worker_js_mime;
-use super::worker_scope::{
-    build_worker_surface, make_import_scripts_fn, mask_main_thread_globals, worker_scope_chain,
-};
+use super::worker_scope::{build_worker_surface, make_import_scripts_fn};
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, idx_arr, idx_f64, idx_i32, idx_obj, idx_str, prop_arr, prop_bool, prop_fn,
     prop_i32, prop_obj, prop_str, set_prop_bool, set_prop_str, webidl_cb,
 };
 use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
+pub(crate) use diting_runtime::modules::is_javascript_mime_essence as is_worker_js_mime;
 use v8::Local;
 
 /// Pure-Rust scanner extracting only standalone string-literal arguments of
@@ -432,8 +430,6 @@ fn preload_wave<'s>(
 // 0: _workerSourceFor(url)
 // 1: _preloadWorkerImports(worker, code)
 // 2: _workerSurfaceCommon(importScripts)
-// 3: _workerScopeChain(scope)
-// 4: _maskMainThreadGlobals()
 // 5: _workerImportScripts(importShim)
 // 6: __ditingWorkerImportUrls(src)
 webidl_cb!(pub(crate) fn cb_worker_helper(scope, args, mut rv) {
@@ -470,16 +466,6 @@ webidl_cb!(pub(crate) fn cb_worker_helper(scope, args, mut rv) {
                 url_s.as_deref(),
             );
             rv.set(surf.into());
-        }
-        3 => {
-            if let Some(sc) = as_obj(args.get(0)) {
-                let p = worker_scope_chain(scope, sc);
-                rv.set(p);
-            }
-        }
-        4 => {
-            let restore = mask_main_thread_globals(scope, global, slot);
-            rv.set(restore.into());
         }
         5 => {
             let f = make_import_scripts_fn(scope, global, slot, args.get(0));

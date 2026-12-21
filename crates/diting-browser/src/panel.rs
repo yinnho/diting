@@ -421,7 +421,7 @@ mod on {
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
-        rt.block_on(async {
+        let res: Result<(), String> = rt.block_on(async {
             let path = watch_path();
             // 引擎和触摸各建一次，跨让位/回位循环复用：diting 冷启是秒级，
             // 每次回屏重建会把「点卡片 → 出页」拖回秒等。
@@ -572,16 +572,23 @@ mod on {
                 // drm 弃置 = 关 fd = 交还 DRM master（master 按 open 文件
                 // 记账）。term 的回位轮询会重新拿走。
             }
-        })
+        });
+        diting::flush_runtime_pools(rt.handle().id());
+        rt.shutdown_timeout(Duration::from_millis(50));
+        res
     }
 
     pub fn start() {
         std::thread::Builder::new()
             .name("diting-panel".into())
+            .stack_size(crate::server::v8_stack_size())
             .spawn(|| {
+                let _worker_flag = crate::runtime_pool::V8WorkerThreadGuard::enter();
                 if let Err(e) = run() {
                     tracing::error!("panel: {e}");
                 }
+                diting::clear_thread_caches();
+                crate::release_mem::release_to_os();
             })
             .ok();
     }

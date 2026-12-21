@@ -843,14 +843,7 @@ fn sw_check_eval(
     sample: &str,
 ) -> bool {
     v8::tc_scope!(let tc, scope);
-    let (file, raw_line, col) = capture_js_callsite(tc);
-    // `worker_classic_d1m.rs` wraps classic SharedWorker scripts in a 3-line
-    // `new Function(..., "with (__diting_wscope) {\n" + code)` preamble.
-    let line = if !file.is_empty() && raw_line > 3 {
-        raw_line - 3
-    } else {
-        raw_line
-    };
+    let (file, line, col) = capture_js_callsite(tc);
     let wv = v8::Boolean::new(tc, is_wasm);
     let tv = v8::Boolean::new(tc, is_trusted_script);
     let sv = v8_str(tc, sample);

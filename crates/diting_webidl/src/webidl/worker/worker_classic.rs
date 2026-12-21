@@ -1,161 +1,13 @@
-//! Classic Worker & `importScripts` top-level declaration scanner (`var`,
-//! `function`, `let`, `const`, `class`) so classic worker scripts evaluated
-//! under `with (__diting_wscope)` bind top-level declarations onto the
-//! worker's own `WorkerGlobalScope` target instead of leaking onto `Window`.
-
-use super::worker_module::{
-    extract_var_declarator_names, find_stmt_terminator, match_kw, parse_ident,
-    skip_ws_and_comments, JsScanState,
-};
-use crate::webidl::core::v8_helpers::rv_opt;
-use crate::webidl::core::v8_util::priv_get;
-
-#[rustfmt::skip]
-fn is_classic_reserved_or_param(id: &str) -> bool {
-    matches!(
-        id,
-        "__diting_wscope" | "self" | "globalThis" | "window" | "document" | "navigator"
-        | "location" | "importScripts" | "arguments" | "eval" | "this" | "undefined" | "var"
-        | "let" | "const" | "function" | "class" | "return" | "throw" | "if" | "else" | "for"
-        | "while" | "do" | "switch" | "case" | "default" | "break" | "continue" | "try"
-        | "catch" | "finally" | "new" | "delete" | "typeof" | "void" | "in" | "of"
-        | "instanceof" | "with" | "debugger" | "yield" | "await" | "null" | "true" | "false"
-    )
-}
-
-fn push_unique_decl(out: &mut Vec<String>, name: String) {
-    if !name.is_empty() && !is_classic_reserved_or_param(&name) && !out.contains(&name) {
-        out.push(name);
-    }
-}
-
-/// Scans a classic Worker / `importScripts` script for top-level declarations:
-/// returns `(var_names_at_fn_depth_0, top_fn_names, top_lex_names)`.
-pub(crate) fn scan_classic_script_decls(src: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let bytes = src.as_bytes();
-    let mut var_names = Vec::new();
-    let mut fn_names = Vec::new();
-    let mut lex_names = Vec::new();
-    let mut st = JsScanState::new();
-    let mut fn_braces: Vec<i32> = Vec::new();
-    let mut pending_fn_brace: Option<i32> = None;
-
-    while st.i < bytes.len() {
-        if st.step_trivia_or_literal(src, None) {
-            continue;
-        }
-        let b = bytes[st.i];
-        if b == b';' {
-            if pending_fn_brace == Some(st.paren_depth) {
-                pending_fn_brace = None;
-            }
-            st.set_token(st.i + 1, b';', st.at_stmt_start || st.at_top_level());
-            continue;
-        }
-        if st.i + 1 < bytes.len() && b == b'=' && bytes[st.i + 1] == b'>' {
-            let ws = skip_ws_and_comments(bytes, st.i + 2);
-            if ws < bytes.len() && bytes[ws] == b'{' {
-                pending_fn_brace = Some(st.paren_depth);
-            }
-            st.set_token(st.i + 2, b'>', false);
-            continue;
-        }
-        if b == b'{' {
-            if pending_fn_brace == Some(st.paren_depth) {
-                fn_braces.push(st.brace_depth + 1);
-                pending_fn_brace = None;
-            }
-            st.brace_depth += 1;
-            st.set_token(st.i + 1, b'{', true);
-            continue;
-        }
-        if b == b'}' {
-            if fn_braces.last().copied() == Some(st.brace_depth) {
-                fn_braces.pop();
-            }
-            st.step_close_brace(None);
-            continue;
-        }
-
-        if fn_braces.is_empty() {
-            if let Some(after_var) = match_kw(bytes, st.i, b"var") {
-                let stmt_end = find_stmt_terminator(src, after_var);
-                let mut slice = &src[after_var..stmt_end];
-                if st.paren_depth > 0 {
-                    if let Some(rp) = slice.find(')') {
-                        slice = &slice[..rp];
-                    }
-                    for sep in [" in ", " of "] {
-                        if let Some(sp) = slice.find(sep) {
-                            slice = &slice[..sp];
-                        }
-                    }
-                }
-                for nm in extract_var_declarator_names(slice) {
-                    push_unique_decl(&mut var_names, nm);
-                }
-            }
-        }
-
-        if st.at_stmt_start && st.at_top_level() {
-            let mut fn_kw_pos = st.i;
-            if let Some(after_async) = match_kw(bytes, st.i, b"async") {
-                let ws = skip_ws_and_comments(bytes, after_async);
-                if match_kw(bytes, ws, b"function").is_some() {
-                    fn_kw_pos = ws;
-                }
-            }
-            if let Some(after_fn) = match_kw(bytes, fn_kw_pos, b"function") {
-                pending_fn_brace = Some(st.paren_depth);
-                let mut name_pos = skip_ws_and_comments(bytes, after_fn);
-                if name_pos < bytes.len() && bytes[name_pos] == b'*' {
-                    name_pos = skip_ws_and_comments(bytes, name_pos + 1);
-                }
-                if let Some((id, after_id)) = parse_ident(src, name_pos) {
-                    push_unique_decl(&mut fn_names, id.to_string());
-                    st.set_token(after_id, b'a', false);
-                    continue;
-                }
-            }
-            if let Some(after_cls) = match_kw(bytes, st.i, b"class") {
-                let name_pos = skip_ws_and_comments(bytes, after_cls);
-                if let Some((id, after_id)) = parse_ident(src, name_pos) {
-                    push_unique_decl(&mut lex_names, id.to_string());
-                    st.set_token(after_id, b'a', false);
-                    continue;
-                }
-            }
-            for kw in [b"let".as_slice(), b"const".as_slice()] {
-                if let Some(after_kw) = match_kw(bytes, st.i, kw) {
-                    let stmt_end = find_stmt_terminator(src, after_kw);
-                    for nm in extract_var_declarator_names(&src[after_kw..stmt_end]) {
-                        push_unique_decl(&mut lex_names, nm);
-                    }
-                    break;
-                }
-            }
-        }
-
-        if let Some(after_fn) = match_kw(bytes, st.i, b"function") {
-            pending_fn_brace = Some(st.paren_depth);
-            st.set_token(after_fn, b'a', false);
-            st.prev_ident.push_str("function");
-            continue;
-        }
-
-        st.step_ident_or_char(src, None);
-    }
-
-    (var_names, fn_names, lex_names)
-}
-
-// ============================================================================
-// Classic Worker execution, prototype accessors, timers & error reporting
-// ============================================================================
+//! Worker prototype accessors (`WorkerNavigator`, `WorkerLocation`, event
+//! handler attributes), worker timer bridges, and uncaught error reporting.
 
 use super::worker_core::{call_method, mk_step_fn, swap_win_slot_self, unpack_step_data};
-use super::worker_scope::{is_main_only, mask_main_thread_globals};
-use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
+use crate::webidl::core::v8_helpers::rv_opt;
+use crate::webidl::core::v8_util::{
+    as_arr, as_fn, as_obj, idx_obj, priv_get, priv_key, prop_bool, prop_fn, prop_obj, prop_str,
+    webidl_cb,
+};
+use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::make_native_fn;
 use v8::Local;
 
@@ -175,11 +27,6 @@ const WNAV_PROPS: &[&str] = &[
 const WLOC_PROPS: &[&str] = &[
     "href", "origin", "protocol", "host", "hostname", "port", "pathname", "search", "hash",
 ];
-
-use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_obj, idx_i32, idx_obj, priv_key, prop_bool, prop_fn, prop_obj, prop_str,
-    webidl_cb,
-};
 
 pub(crate) fn stamp_worker_priv_state(
     scope: &mut v8::PinScope<'_, '_>,
@@ -355,6 +202,31 @@ webidl_cb!(pub(crate) fn cb_worker_proto_get(scope, args, mut rv) {
         desc.set_enumerable(true);
         desc.set_configurable(true);
         let _ = this.define_property(scope, k.into(), &desc);
+        return;
+    }
+    if (44..=51).contains(&op) {
+        let key_name = match op {
+            44 | 45 => "diting#wgs_onconnect",
+            46 | 47 => "diting#wgs_onmessage",
+            48 | 49 => "diting#wgs_onmessageerror",
+            _ => "diting#wgs_onerror",
+        };
+        let pk = priv_key(scope, key_name);
+        if op % 2 == 0 {
+            let val = this
+                .get_private(scope, pk)
+                .filter(|v| v.is_object() && !v.is_null())
+                .unwrap_or_else(|| v8::null(scope).into());
+            rv.set(val);
+        } else {
+            let raw = args.get(0);
+            let stored: Local<v8::Value> = if raw.is_object() {
+                raw
+            } else {
+                v8::null(scope).into()
+            };
+            let _ = this.set_private(scope, pk, stored);
+        }
     }
 });
 
@@ -405,238 +277,12 @@ pub(crate) fn stamp_err_loc<'s>(
         let _ = err_obj.set_private(scope, fk, uv.into());
     }
     if let Some(m) = msg_opt {
-        let raw_line = m.get_line_number(scope).unwrap_or(0) as i32;
-        // `new Function(p0..p7, "with (__diting_wscope) {\n" + code + "\n}")`
-        // places line 1 of `code` on V8 line 4 (`raw_line - 3`).
-        let adj_line = if raw_line > 3 {
-            raw_line - 3
-        } else {
-            raw_line.max(1)
-        };
+        let line = (m.get_line_number(scope).unwrap_or(0) as i32).max(1);
         let col = (m.get_start_column() as i32 + 1).max(1);
-        let lv = v8::Integer::new(scope, adj_line);
+        let lv = v8::Integer::new(scope, line);
         let cv = v8::Integer::new(scope, col);
         let _ = err_obj.set_private(scope, lk, lv.into());
         let _ = err_obj.set_private(scope, ck, cv.into());
-    }
-}
-
-fn starts_with_use_strict_directive(src: &str) -> bool {
-    let bytes = src.as_bytes();
-    let pos = skip_ws_and_comments(bytes, 0);
-    let rest = &src[pos..];
-    for lit in ["\"use strict\"", "'use strict'"] {
-        if let Some(after) = rest.strip_prefix(lit) {
-            let trimmed = after.trim_start_matches([' ', '\t']);
-            if trimmed.is_empty()
-                || trimmed.starts_with(';')
-                || trimmed.starts_with('\n')
-                || trimmed.starts_with('\r')
-                || trimmed.starts_with("//")
-                || trimmed.starts_with("/*")
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn eval_classic_worker_script<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'s, v8::Object>,
-    slot: i32,
-    wself: Local<'s, v8::Object>,
-    wself_raw: Local<'s, v8::Object>,
-    scope_chain: Local<'s, v8::Value>,
-    code: &str,
-    script_url: Option<&str>,
-    rethrow_on_scope: bool,
-) -> ClassicEvalResult<'s> {
-    let Some(fn_ctor) = prop_fn(scope, global, "Function") else {
-        return ClassicEvalResult::ParseError(None);
-    };
-    let params = [
-        "__diting_wscope",
-        "self",
-        "globalThis",
-        "window",
-        "document",
-        "navigator",
-        "location",
-        "importScripts",
-    ];
-    let strict_mode = starts_with_use_strict_directive(code);
-    let source_url_comment = script_url
-        .filter(|s| !s.is_empty() && !s.contains('\n') && !s.contains('\r'))
-        .map(|u| format!("\n//# sourceURL={u}"))
-        .unwrap_or_default();
-    let raw_body = if strict_mode {
-        format!("with (__diting_wscope) {{ (function() {{\n{code}\n}}).call(self); }}{source_url_comment}")
-    } else {
-        format!("with (__diting_wscope) {{\n{code}\n}}{source_url_comment}")
-    };
-    let mut raw_fn_args: Vec<Local<v8::Value>> =
-        params.iter().map(|p| v8_str(scope, p).into()).collect();
-    raw_fn_args.push(v8_str(scope, &raw_body).into());
-
-    // Compile raw body first so any parse-time SyntaxError is caught before mutating wself_raw.
-    let compiled_res: Result<Local<v8::Function>, Option<Local<v8::Value>>> = {
-        v8::tc_scope!(let tc, scope);
-        let inst = diting_runtime::vm::with_internal_codegen_allowed(tc, |s| {
-            fn_ctor
-                .new_instance(s, &raw_fn_args)
-                .and_then(|o| as_fn(Local::<v8::Value>::from(o)))
-        });
-        if let Some(f) = inst.filter(|_| !tc.has_caught()) {
-            Ok(f)
-        } else {
-            let ex = tc.exception();
-            let msg = tc.message();
-            if let Some(e) = ex {
-                stamp_err_loc(tc, e, msg, script_url);
-            }
-            tc.reset();
-            Err(ex)
-        }
-    };
-    let mut func = match compiled_res {
-        Ok(f) => f,
-        Err(ex) => {
-            if rethrow_on_scope {
-                if let Some(e) = ex {
-                    scope.throw_exception(e);
-                }
-            }
-            return ClassicEvalResult::ParseError(ex);
-        }
-    };
-
-    let (var_names, fn_names, lex_names) = scan_classic_script_decls(code);
-    if !var_names.is_empty() {
-        let obj_ctor = prop_obj(scope, global, "Object");
-        let undef_v: Local<v8::Value> = v8::undefined(scope).into();
-        for v in &var_names {
-            let vk = v8_str(scope, v);
-            if wself_raw
-                .has_own_property(scope, vk.into())
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            let mut init_val = undef_v;
-            if !is_main_only(v) && !v.starts_with("__diting") && !v.starts_with("__MT") {
-                if let Some(oc) = obj_ctor {
-                    if let Some(d_obj) = call_method(
-                        scope,
-                        oc,
-                        "getOwnPropertyDescriptor",
-                        &[global.into(), vk.into()],
-                    )
-                    .and_then(as_obj)
-                    {
-                        let is_enum = prop_bool(scope, d_obj, "enumerable");
-                        if !is_enum {
-                            if let Some(gv) = get_prop(scope, global, v) {
-                                init_val = gv;
-                            }
-                        }
-                    }
-                }
-            }
-            set_prop(scope, wself_raw, v, init_val);
-        }
-    }
-    if !fn_names.is_empty() || !lex_names.is_empty() {
-        // Keep all `self.f = f;` bindings on line 1 of body so line numbers match `raw_body`.
-        let mut inst_body = String::with_capacity(code.len() + 160);
-        if strict_mode {
-            inst_body.push_str("with (__diting_wscope) { (function() { \"use strict\";");
-        } else {
-            inst_body.push_str("with (__diting_wscope) {");
-        }
-        for f in &fn_names {
-            inst_body.push_str(&format!(" self.{f} = {f};"));
-        }
-        inst_body.push('\n');
-        inst_body.push_str(code);
-        inst_body.push('\n');
-        for l in &lex_names {
-            inst_body.push_str(&format!(";try {{ self.{l} = {l}; }} catch (_) {{}}\n"));
-        }
-        if strict_mode {
-            inst_body.push_str("}).call(self); }");
-        } else {
-            inst_body.push('}');
-        }
-        inst_body.push_str(&source_url_comment);
-        let mut inst_args: Vec<Local<v8::Value>> =
-            params.iter().map(|p| v8_str(scope, p).into()).collect();
-        inst_args.push(v8_str(scope, &inst_body).into());
-        v8::tc_scope!(let tc, scope);
-        if let Some(inst_fn) = diting_runtime::vm::with_internal_codegen_allowed(tc, |s| {
-            fn_ctor
-                .new_instance(s, &inst_args)
-                .and_then(|o| as_fn(Local::<v8::Value>::from(o)))
-        }) {
-            if !tc.has_caught() {
-                func = inst_fn;
-            }
-        }
-        if tc.has_caught() {
-            tc.reset();
-        }
-    }
-
-    let restore = if slot >= 0 {
-        Some(mask_main_thread_globals(scope, global, slot))
-    } else {
-        call_global(scope, global, "_maskMainThreadGlobals", &[]).and_then(as_fn)
-    };
-    let prev_self = swap_win_slot_self(scope, global, wself.into());
-    let undef: Local<v8::Value> = v8::undefined(scope).into();
-    let wnav = get_prop(scope, wself_raw, "navigator").unwrap_or(undef);
-    let wloc = get_prop(scope, wself_raw, "location").unwrap_or(undef);
-    let imp_val = get_prop(scope, wself_raw, "importScripts").unwrap_or(undef);
-    let call_args = [
-        scope_chain,
-        wself.into(),
-        wself.into(),
-        undef,
-        undef,
-        wnav,
-        wloc,
-        imp_val,
-    ];
-    let caught: Option<Local<v8::Value>> = {
-        v8::tc_scope!(let tc, scope);
-        let _ = func.call(tc, wself.into(), &call_args);
-        if tc.has_caught() {
-            let ex = tc.exception();
-            let msg = tc.message();
-            if let Some(e) = ex {
-                stamp_err_loc(tc, e, msg, script_url);
-            }
-            tc.reset();
-            ex
-        } else {
-            None
-        }
-    };
-    if let Some((ws, prev)) = prev_self {
-        set_prop(scope, ws, "self", prev);
-    }
-    if let Some(r) = restore {
-        let _ = r.call(scope, global.into(), &[]);
-    }
-    if let Some(ex) = caught {
-        if rethrow_on_scope {
-            scope.throw_exception(ex);
-        }
-        ClassicEvalResult::RuntimeError(Some(ex))
-    } else {
-        ClassicEvalResult::Ok
     }
 }
 
@@ -842,7 +488,6 @@ webidl_cb!(pub(crate) fn cb_worker_timer_bridge(scope, args) -> Option<()> {
     let (_op, payload) = unpack_step_data(scope, args.data())?;
     let ctx = as_arr(payload)?;
     let global = scope.get_current_context().global(scope);
-    let slot = idx_i32(scope, ctx, 0).unwrap_or(-1);
     let (Some(orig_wself_raw), Some(shim), Some(et_inst)) = (
         idx_obj(scope, ctx, 1),
         idx_obj(scope, ctx, 2),
@@ -868,49 +513,26 @@ webidl_cb!(pub(crate) fn cb_worker_timer_bridge(scope, args) -> Option<()> {
     let handler = args.get(0);
     if handler.is_string() {
         let code_s = handler.to_rust_string_lossy(scope);
-        if let Some(mod_res) = super::worker_module_eval::try_eval_string_in_worker_mod_context(
-            scope, wself_raw, &code_s, &wurl,
-        ) {
-            if let Err(ex) = mod_res {
-                report_worker_exception(
-                    scope,
-                    global,
-                    Some(wself_raw),
-                    Some(wself),
-                    Some(et_inst),
-                    outer_worker,
-                    ex,
-                    &wurl,
-                );
-            }
-            return None;
-        }
-        let chain = get_prop(scope, shim, "_workerScopeChain").unwrap_or_else(|| wself_raw.into());
-        match eval_classic_worker_script(
+        if let Some(
+            ClassicEvalResult::ParseError(Some(ex)) | ClassicEvalResult::RuntimeError(Some(ex)),
+        ) = super::worker_module_eval::eval_script_in_worker_context(
             scope,
             global,
-            slot,
-            wself,
             wself_raw,
-            chain,
             &code_s,
             Some(&wurl),
             false,
         ) {
-            ClassicEvalResult::Ok => {}
-            ClassicEvalResult::ParseError(Some(ex)) | ClassicEvalResult::RuntimeError(Some(ex)) => {
-                report_worker_exception(
-                    scope,
-                    global,
-                    Some(wself_raw),
-                    Some(wself),
-                    Some(et_inst),
-                    outer_worker,
-                    ex,
-                    &wurl,
-                );
-            }
-            _ => {}
+            report_worker_exception(
+                scope,
+                global,
+                Some(wself_raw),
+                Some(wself),
+                Some(et_inst),
+                outer_worker,
+                ex,
+                &wurl,
+            );
         }
         return None;
     }
@@ -923,11 +545,6 @@ webidl_cb!(pub(crate) fn cb_worker_timer_bridge(scope, args) -> Option<()> {
             }
         }
     }
-    let restore = if slot >= 0 {
-        Some(mask_main_thread_globals(scope, global, slot))
-    } else {
-        call_global(scope, global, "_maskMainThreadGlobals", &[]).and_then(as_fn)
-    };
     let prev_self = swap_win_slot_self(scope, global, wself.into());
     let caught: Option<Local<v8::Value>> = {
         v8::tc_scope!(let tc, scope);
@@ -946,9 +563,6 @@ webidl_cb!(pub(crate) fn cb_worker_timer_bridge(scope, args) -> Option<()> {
     };
     if let Some((ws, prev)) = prev_self {
         set_prop(scope, ws, "self", prev);
-    }
-    if let Some(r) = restore {
-        let _ = r.call(scope, global.into(), &[]);
     }
     if let Some(ex) = caught {
         report_worker_exception(

@@ -15,15 +15,14 @@ use std::rc::Rc;
 use v8::{Local, PropertyAttribute};
 
 use diting_runtime::modules::{
-    apply_redirect_fragment, decode_utf8_bom_only, is_valid_json_mime, parse_import_attributes,
-    resolve_module_specifier_str, RequestedModuleType,
+    apply_redirect_fragment, decode_utf8_bom_only, eval_synthetic_default, is_valid_json_mime,
+    ChildModuleGraph, RequestedModuleType,
 };
 
 use super::worker_classic::extract_data_url_mime;
 use super::worker_core::{
     call_method, context_partition_key, mk_step_fn, promise_reject, promise_resolve,
 };
-use super::worker_module::is_worker_js_mime;
 use crate::webidl::core::convert::{
     illegal_invocation, new_dom_exception, throw_dom_exception, throw_type_error,
 };
@@ -37,6 +36,7 @@ use crate::webidl::security::csp_report::flush_csp_violations;
 use crate::webidl::security::trusted_types::priv_key;
 use crate::webidl::window::tail_chrome157::make_ctor;
 use crate::webidl::window::tail_dom_canvas::{obj_create_proto, proto_of};
+use diting_runtime::modules::is_javascript_mime_essence as is_worker_js_mime;
 
 const PRIV_AW_ID: &str = "diting:audio_worklet_id";
 const PRIV_AWN_PORT: &str = "diting:awn_port";
@@ -49,34 +49,23 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_audio_worklet_node_get, cb_audio_worklet_node_onerr_set, cb_audio_worklet_proc_or_reg,
 );
 
-struct WorkletModRecord {
-    url: String,
-    code: String,
-    requests: Vec<(String, RequestedModuleType, String)>,
-}
-
 struct WorkletJob {
-    worklet_obj: v8::Global<v8::Object>,
-    is_audio_worklet: bool,
+    aw_id: Option<u64>,
     credentials: String,
     page_origin: String,
     root_url: String,
-    modules: HashMap<(String, RequestedModuleType), WorkletModRecord>,
+    /// Non-AudioWorklet jobs (CSS Paint/Animation/Layout) validate their static
+    /// module graph in a single compilation pass here without storing raw code.
+    scratch_graph: ChildModuleGraph,
     in_flight: HashMap<(String, RequestedModuleType), v8::Global<v8::Promise>>,
     resolver: Option<v8::Global<v8::PromiseResolver>>,
 }
-
-type AwModMeta = (
-    Vec<(String, RequestedModuleType, String)>,
-    Option<v8::Global<v8::Value>>,
-);
 
 struct AudioWorkletRealm {
     context: v8::Global<v8::Context>,
     processors: HashMap<String, v8::Global<v8::Function>>,
     pending_port: Option<v8::Global<v8::Object>>,
-    compiled: HashMap<(String, RequestedModuleType), v8::Global<v8::Module>>,
-    by_handle: HashMap<v8::Global<v8::Module>, AwModMeta>,
+    graph: ChildModuleGraph,
 }
 
 #[derive(Default)]
@@ -207,66 +196,102 @@ fn reject_abort<'s>(
     promise_reject(scope, global, exc)
 }
 
-fn extract_static_imports(
+fn compile_worklet_module_once(
     scope: &mut v8::PinScope<'_, '_>,
-    url: &str,
-    code: &str,
+    reg: &WorkletSlot,
+    job_id: u64,
+    req_url: &str,
+    final_url: &str,
     mod_type: RequestedModuleType,
+    code: &str,
 ) -> Result<Vec<(String, RequestedModuleType, String)>, String> {
-    if mod_type == RequestedModuleType::Json {
-        let stripped = code.strip_prefix('\u{FEFF}').unwrap_or(code);
-        v8::tc_scope!(let tc, scope);
-        let s = v8_str(tc, stripped);
-        if v8::json::parse(tc, s).is_none() || tc.has_caught() {
-            if tc.has_caught() {
-                tc.reset();
+    let target_ctx = {
+        let borrow = reg.borrow();
+        let job = borrow
+            .jobs
+            .get(&job_id)
+            .ok_or_else(|| "Worklet job closed".to_string())?;
+        if let Some(aw_id) = job.aw_id {
+            let realm = borrow
+                .audio_worklets
+                .get(&aw_id)
+                .ok_or_else(|| "AudioWorklet realm closed".to_string())?;
+            if let Some(idx) = realm
+                .graph
+                .get_index(final_url, mod_type)
+                .or_else(|| realm.graph.get_index(req_url, mod_type))
+            {
+                return Ok(realm.graph.modules[idx].requests.clone());
             }
-            return Err("Invalid JSON module".to_string());
+            Some((aw_id, realm.context.clone()))
+        } else {
+            if let Some(idx) = job
+                .scratch_graph
+                .get_index(final_url, mod_type)
+                .or_else(|| job.scratch_graph.get_index(req_url, mod_type))
+            {
+                return Ok(job.scratch_graph.modules[idx].requests.clone());
+            }
+            None
         }
-        return Ok(Vec::new());
-    }
-    if mod_type != RequestedModuleType::JavaScript {
-        return Ok(Vec::new());
-    }
-    v8::tc_scope!(let tc, scope);
-    let name_s = v8_str(tc, url);
-    let code_s = v8_str(tc, code);
-    let origin = v8::ScriptOrigin::new(
-        tc,
-        name_s.into(),
-        0,
-        0,
-        false,
-        0,
-        None,
-        false,
-        false,
-        true,
-        None,
-    );
-    let mut source = v8::script_compiler::Source::new(code_s, Some(&origin));
-    let Some(module) = v8::script_compiler::compile_module(tc, &mut source) else {
-        if tc.has_caught() {
-            tc.reset();
-        }
-        return Err("SyntaxError compiling worklet module".to_string());
     };
-    let reqs_fixed = module.get_module_requests();
-    let mut out = Vec::with_capacity(reqs_fixed.length());
-    for i in 0..reqs_fixed.length() {
-        let Some(item) = reqs_fixed.get(tc, i) else {
-            continue;
-        };
-        let Ok(mr) = Local::<v8::ModuleRequest>::try_from(item) else {
-            continue;
-        };
-        let spec = mr.get_specifier().to_rust_string_lossy(tc);
-        let resolved = resolve_module_specifier_str(&spec, url)?;
-        let req_type = parse_import_attributes(tc, mr.get_import_attributes(), true, false)
-            .map_err(|e| e.message().to_string())?;
-        out.push((spec, req_type, resolved));
+
+    let compile_in_scope = |cscope: &mut v8::PinScope<'_, '_>,
+                            graph: &mut ChildModuleGraph|
+     -> Result<Vec<(String, RequestedModuleType, String)>, String> {
+        if mod_type == RequestedModuleType::Json || mod_type == RequestedModuleType::Text {
+            let stripped = code.strip_prefix('\u{FEFF}').unwrap_or(code);
+            let export_val: Local<v8::Value> = if mod_type == RequestedModuleType::Json {
+                v8::tc_scope!(let tc, cscope);
+                let s = v8_str(tc, stripped);
+                let parsed = v8::json::parse(tc, s);
+                if tc.has_caught() || parsed.is_none() {
+                    if tc.has_caught() {
+                        tc.reset();
+                    }
+                    return Err("Invalid JSON module".to_string());
+                }
+                parsed.unwrap()
+            } else {
+                v8_str(cscope, stripped).into()
+            };
+            graph.register_synthetic_module(
+                cscope,
+                req_url,
+                final_url,
+                mod_type,
+                export_val,
+                aw_json_eval_cb,
+            );
+            return Ok(Vec::new());
+        }
+        if mod_type != RequestedModuleType::JavaScript {
+            return Ok(Vec::new());
+        }
+        graph
+            .compile_js_module(cscope, req_url, final_url, code, false, true)
+            .map(|(_, reqs)| reqs)
+            .map_err(|_| "SyntaxError compiling worklet module".to_string())
+    };
+
+    if let Some((aw_id, wctx_g)) = target_ctx {
+        v8::scope!(let hs, scope);
+        let wctx = Local::new(hs, wctx_g);
+        let wscope = &mut v8::ContextScope::new(hs, wctx);
+        let mut borrow = reg.borrow_mut();
+        let realm = borrow
+            .audio_worklets
+            .get_mut(&aw_id)
+            .ok_or_else(|| "AudioWorklet realm closed".to_string())?;
+        compile_in_scope(wscope, &mut realm.graph)
+    } else {
+        let mut borrow = reg.borrow_mut();
+        let job = borrow
+            .jobs
+            .get_mut(&job_id)
+            .ok_or_else(|| "Worklet job closed".to_string())?;
+        compile_in_scope(scope, &mut job.scratch_graph)
     }
-    Ok(out)
 }
 
 fn check_doc_csp_sync(
@@ -324,8 +349,15 @@ fn ensure_worklet_module<'s>(
         let borrow = reg.borrow();
         let job = borrow.jobs.get(&job_id)?;
         let key = (req_url.to_string(), mod_type);
+        let already = match job.aw_id {
+            Some(aw_id) => borrow
+                .audio_worklets
+                .get(&aw_id)
+                .is_some_and(|r| r.graph.contains_key(req_url, mod_type)),
+            None => job.scratch_graph.contains_key(req_url, mod_type),
+        };
         (
-            job.modules.contains_key(&key),
+            already,
             job.in_flight.get(&key).cloned(),
             job.credentials.clone(),
             job.page_origin.clone(),
@@ -363,23 +395,12 @@ fn ensure_worklet_module<'s>(
         let Ok(code) = decode_data_text_url_rust(req_url) else {
             return reject_abort(scope, global, "Failed to decode worklet data: URL.");
         };
-        let reqs = match extract_static_imports(scope, req_url, &code, mod_type) {
+        let reqs = match compile_worklet_module_once(
+            scope, reg, job_id, req_url, req_url, mod_type, &code,
+        ) {
             Ok(r) => r,
             Err(e) => return reject_abort(scope, global, &e),
         };
-        {
-            let mut borrow = reg.borrow_mut();
-            if let Some(job) = borrow.jobs.get_mut(&job_id) {
-                job.modules.insert(
-                    (req_url.to_string(), mod_type),
-                    WorkletModRecord {
-                        url: req_url.to_string(),
-                        code,
-                        requests: reqs.clone(),
-                    },
-                );
-            }
-        }
         return load_worklet_children(scope, global, reg, job_id, &reqs);
     }
 
@@ -431,23 +452,12 @@ fn ensure_worklet_module<'s>(
         let Some(code) = code_opt else {
             return reject_abort(scope, global, "Failed to fetch worklet blob: URL.");
         };
-        let reqs = match extract_static_imports(scope, req_url, &code, mod_type) {
+        let reqs = match compile_worklet_module_once(
+            scope, reg, job_id, req_url, req_url, mod_type, &code,
+        ) {
             Ok(r) => r,
             Err(e) => return reject_abort(scope, global, &e),
         };
-        {
-            let mut borrow = reg.borrow_mut();
-            if let Some(job) = borrow.jobs.get_mut(&job_id) {
-                job.modules.insert(
-                    (req_url.to_string(), mod_type),
-                    WorkletModRecord {
-                        url: req_url.to_string(),
-                        code,
-                        requests: reqs.clone(),
-                    },
-                );
-            }
-        }
         return load_worklet_children(scope, global, reg, job_id, &reqs);
     }
 
@@ -593,8 +603,7 @@ fn ensure_audio_worklet_realm(
                 context: wctx_g,
                 processors: HashMap::new(),
                 pending_port: None,
-                compiled: HashMap::new(),
-                by_handle: HashMap::new(),
+                graph: ChildModuleGraph::default(),
             },
         );
     }
@@ -615,18 +624,13 @@ fn aw_json_eval_cb<'s>(
         let mod_g = v8::Global::new(scope, module);
         let val_g = {
             let borrow = reg.borrow();
-            let realm = borrow.audio_worklets.get(&aw_id)?;
-            realm.by_handle.get(&mod_g)?.1.clone()
+            borrow
+                .audio_worklets
+                .get(&aw_id)?
+                .graph
+                .synthetic_value_for_handle(&mod_g)
         };
-        let val: Local<v8::Value> = val_g
-            .map(|g| Local::new(scope, g))
-            .unwrap_or_else(|| v8::undefined(scope).into());
-        let def_k = v8_str(scope, "default");
-        let _ = module.set_synthetic_module_export(scope, def_k, val);
-        let resolver = v8::PromiseResolver::new(scope)?;
-        let undef = v8::undefined(scope);
-        let _ = resolver.resolve(scope, undef.into());
-        Some(resolver.get_promise(scope).into())
+        eval_synthetic_default(scope, module, val_g)
     })
 }
 
@@ -642,17 +646,17 @@ fn aw_resolve_cb<'s>(
         let spec_s = specifier.to_rust_string_lossy(scope);
         let aw_id = aw_id_for_context(scope, context)?;
         let reg = worklet_reg(scope)?;
-        let req_type = parse_import_attributes(scope, import_attributes, true, false)
-            .unwrap_or(RequestedModuleType::JavaScript);
-        let ref_g = v8::Global::new(scope, referrer);
         let target_g = {
             let borrow = reg.borrow();
-            let realm = borrow.audio_worklets.get(&aw_id)?;
-            let (reqs, _) = realm.by_handle.get(&ref_g)?;
-            let (_, _, resolved) = reqs
-                .iter()
-                .find(|(s, mt, _)| s == &spec_s && *mt == req_type)?;
-            realm.compiled.get(&(resolved.clone(), req_type)).cloned()
+            borrow.audio_worklets.get(&aw_id).and_then(|realm| {
+                realm.graph.resolve_for_instantiate(
+                    scope,
+                    &spec_s,
+                    import_attributes,
+                    referrer,
+                    false,
+                )
+            })
         };
         target_g.map(|g| Local::new(scope, g))
     })
@@ -660,116 +664,28 @@ fn aw_resolve_cb<'s>(
 
 fn evaluate_audio_worklet_job(
     scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
     reg: &WorkletSlot,
-    job: &WorkletJob,
+    aw_id: u64,
+    root_url: &str,
 ) {
-    let worklet_obj = Local::new(scope, &job.worklet_obj);
-    let Some(aw_id) = ensure_audio_worklet_realm(scope, global, reg, worklet_obj) else {
-        return;
-    };
-    let wctx_g = {
+    let (wctx_g, root_mod_g) = {
         let borrow = reg.borrow();
-        let Some(r) = borrow.audio_worklets.get(&aw_id) else {
+        let Some(realm) = borrow.audio_worklets.get(&aw_id) else {
             return;
         };
-        r.context.clone()
+        let Some(h) = realm
+            .graph
+            .get_handle(root_url, RequestedModuleType::JavaScript)
+        else {
+            return;
+        };
+        (realm.context.clone(), h)
     };
     v8::scope!(let hs, scope);
     let wctx = Local::new(hs, &wctx_g);
     let wscope = &mut v8::ContextScope::new(hs, wctx);
-
-    for ((req_url, mod_type), rec) in &job.modules {
-        let already = reg
-            .borrow()
-            .audio_worklets
-            .get(&aw_id)
-            .is_some_and(|r| r.compiled.contains_key(&(req_url.clone(), *mod_type)));
-        if already {
-            continue;
-        }
-        v8::tc_scope!(let tc, wscope);
-        let (mod_opt, json_val_g) = if *mod_type == RequestedModuleType::Json {
-            let stripped = rec.code.strip_prefix('\u{FEFF}').unwrap_or(&rec.code);
-            let sv = v8_str(tc, stripped);
-            let val = v8::json::parse(tc, sv).unwrap_or_else(|| v8::undefined(tc).into());
-            if tc.has_caught() {
-                tc.reset();
-                continue;
-            }
-            let name_s = v8_str(tc, &rec.url);
-            let def_s = v8_str(tc, "default");
-            let m = v8::Module::create_synthetic_module(tc, name_s, &[def_s], aw_json_eval_cb);
-            (Some(m), Some(v8::Global::new(tc, val)))
-        } else {
-            let name_s = v8_str(tc, &rec.url);
-            let code_s = v8_str(tc, &rec.code);
-            let origin = v8::ScriptOrigin::new(
-                tc,
-                name_s.into(),
-                0,
-                0,
-                false,
-                0,
-                None,
-                false,
-                false,
-                true,
-                None,
-            );
-            let mut src = v8::script_compiler::Source::new(code_s, Some(&origin));
-            let m = v8::script_compiler::compile_module(tc, &mut src);
-            if tc.has_caught() {
-                tc.reset();
-            }
-            (m, None)
-        };
-        let Some(m) = mod_opt else {
-            continue;
-        };
-        let mg = v8::Global::new(tc, m);
-        let mut borrow = reg.borrow_mut();
-        if let Some(realm) = borrow.audio_worklets.get_mut(&aw_id) {
-            realm
-                .compiled
-                .insert((req_url.clone(), *mod_type), mg.clone());
-            realm
-                .compiled
-                .insert((rec.url.clone(), *mod_type), mg.clone());
-            realm
-                .by_handle
-                .insert(mg, (rec.requests.clone(), json_val_g));
-        }
-    }
-
-    let root_mod_g = {
-        let borrow = reg.borrow();
-        borrow
-            .audio_worklets
-            .get(&aw_id)
-            .and_then(|r| {
-                r.compiled
-                    .get(&(job.root_url.clone(), RequestedModuleType::JavaScript))
-            })
-            .cloned()
-    };
-    let Some(root_mod_g) = root_mod_g else {
-        return;
-    };
-    v8::tc_scope!(let tc, wscope);
-    let root_mod = Local::new(tc, root_mod_g);
-    if root_mod.get_status() == v8::ModuleStatus::Uninstantiated
-        && root_mod.instantiate_module(tc, aw_resolve_cb).is_none()
-    {
-        if tc.has_caught() {
-            tc.reset();
-        }
-        return;
-    }
-    let _ = root_mod.evaluate(tc);
-    if tc.has_caught() {
-        tc.reset();
-    }
+    let root_mod = Local::new(wscope, root_mod_g);
+    let _ = ChildModuleGraph::instantiate_and_evaluate(wscope, root_mod, aw_resolve_cb);
 }
 
 webidl_cb!(fn cb_worklet_add_module(scope, global, args, mut rv) {
@@ -878,6 +794,13 @@ webidl_cb!(fn cb_worklet_add_module(scope, global, args, mut rv) {
     let out_prom = resolver.get_promise(scope);
     let is_audio = is_proto_instance(scope, global, this.into(), "AudioWorklet");
     let reg = ensure_worklet_reg(scope);
+    // Ensure the AudioWorklet child `v8::Context` upfront so every module in
+    // the graph is compiled ONCE directly inside its target context.
+    let aw_id = if is_audio {
+        ensure_audio_worklet_realm(scope, global, &reg, this)
+    } else {
+        None
+    };
     let job_id = {
         let mut borrow = reg.borrow_mut();
         borrow.next_job_id += 1;
@@ -885,12 +808,11 @@ webidl_cb!(fn cb_worklet_add_module(scope, global, args, mut rv) {
         borrow.jobs.insert(
             id,
             WorkletJob {
-                worklet_obj: v8::Global::new(scope, this),
-                is_audio_worklet: is_audio,
+                aw_id,
                 credentials,
                 page_origin,
                 root_url: root_url.clone(),
-                modules: HashMap::new(),
+                scratch_graph: ChildModuleGraph::default(),
                 in_flight: HashMap::new(),
                 resolver: Some(v8::Global::new(scope, resolver)),
             },
@@ -978,36 +900,15 @@ webidl_cb!(fn cb_worklet_step(scope, global, args, mut rv) -> Option<()> {
                 return None;
             };
             let code = decode_utf8_bom_only(&bytes);
-            let reqs = match extract_static_imports(scope, &final_url, &code, mod_type) {
+            let reqs = match compile_worklet_module_once(
+                scope, &reg, job_id, &req_url, &final_url, mod_type, &code,
+            ) {
                 Ok(r) => r,
                 Err(e) => {
                     rv_opt(&mut rv, reject_abort(scope, global, &e));
                     return None;
                 }
             };
-            {
-                let mut borrow = reg.borrow_mut();
-                if let Some(job) = borrow.jobs.get_mut(&job_id) {
-                    job.modules.insert(
-                        (req_url.clone(), mod_type),
-                        WorkletModRecord {
-                            url: final_url.clone(),
-                            code: code.clone(),
-                            requests: reqs.clone(),
-                        },
-                    );
-                    if final_url != req_url {
-                        job.modules.insert(
-                            (final_url.clone(), mod_type),
-                            WorkletModRecord {
-                                url: final_url,
-                                code,
-                                requests: reqs.clone(),
-                            },
-                        );
-                    }
-                }
-            }
             rv_opt(&mut rv, load_worklet_children(scope, global, &reg, job_id, &reqs));
         }
         // 2: `op_csp_fetch_url` rejected
@@ -1028,8 +929,8 @@ webidl_cb!(fn cb_worklet_step(scope, global, args, mut rv) -> Option<()> {
         3 => {
             let job_id = ctx.number_value(scope).unwrap_or(0.0) as u64;
             let mut job = reg.borrow_mut().jobs.remove(&job_id)?;
-            if job.is_audio_worklet {
-                evaluate_audio_worklet_job(scope, global, &reg, &job);
+            if let Some(aw_id) = job.aw_id {
+                evaluate_audio_worklet_job(scope, &reg, aw_id, &job.root_url);
             }
             if let Some(rg) = job.resolver.take() {
                 let undef = v8::undefined(scope);

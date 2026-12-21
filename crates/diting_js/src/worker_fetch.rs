@@ -198,6 +198,7 @@ pub(crate) async fn fetch_worker_http_script(
     req_url: &str,
     referrer: &str,
     require_js_mime_strict: bool,
+    credentials: &str,
     same_origin_caller: Option<&str>,
     corp_initiator: Option<&str>,
     worker_seq_base: u64,
@@ -340,7 +341,10 @@ pub(crate) async fn fetch_worker_http_script(
     }
     let limit = fetch_body_byte_limit();
 
-    let (status, raw_final_url, hdr_map, body_bytes) = if let Some(ref hc) = env.http_client {
+    let send_cookies = credentials != "omit";
+    let (status, raw_final_url, hdr_map, body_bytes) = if let Some(hc) =
+        env.http_client.as_ref().filter(|_| send_cookies)
+    {
         let fresh_client = hc.clone_fresh_pool();
         let res_type = if require_js_mime_strict {
             ResourceType::ModuleScript
@@ -408,15 +412,18 @@ pub(crate) async fn fetch_worker_http_script(
             let mut req_builder = client
                 .get(cur_url.as_str())
                 .header("Accept", "application/javascript, text/javascript, */*");
-            if let Some(ref jar) = env.cookie_jar {
-                let cross_site = url::Url::parse(referrer)
-                    .ok()
-                    .map(|init| !diting_net::site::is_same_site(&init, &cur_url))
-                    .unwrap_or(true);
-                let send_ctx = diting_net::cookies::SendContext::subresource(cross_site);
-                let cookie_hdr = jar.get_cookie_header_for(&cur_url, &send_ctx);
-                if let Some(cookie_val) = diting_net::cookies::cookie_header_value(&cookie_hdr) {
-                    req_builder = req_builder.header("Cookie", cookie_val);
+            if send_cookies {
+                if let Some(ref jar) = env.cookie_jar {
+                    let cross_site = url::Url::parse(referrer)
+                        .ok()
+                        .map(|init| !diting_net::site::is_same_site(&init, &cur_url))
+                        .unwrap_or(true);
+                    let send_ctx = diting_net::cookies::SendContext::subresource(cross_site);
+                    let cookie_hdr = jar.get_cookie_header_for(&cur_url, &send_ctx);
+                    if let Some(cookie_val) = diting_net::cookies::cookie_header_value(&cookie_hdr)
+                    {
+                        req_builder = req_builder.header("Cookie", cookie_val);
+                    }
                 }
             }
             let mut resp = req_builder.send().await.map_err(|e| {
@@ -619,6 +626,11 @@ pub(crate) async fn resolve_top_level_worker_script(
         });
     }
     if lower.starts_with("http:") || lower.starts_with("https:") {
+        let eff_creds = if spec.is_module {
+            spec.credentials.as_str()
+        } else {
+            "same-origin"
+        };
         let resolved = fetch_worker_http_script(
             sup,
             env,
@@ -626,6 +638,7 @@ pub(crate) async fn resolve_top_level_worker_script(
             &spec.script_url,
             &spec.parent_href,
             spec.is_module,
+            eff_creds,
             Some(spec.caller_origin.as_str()),
             Some(spec.caller_origin.as_str()),
             worker_seq_base,
@@ -682,6 +695,7 @@ pub(crate) fn build_sync_import_fetcher(
                                     &url_owned,
                                     &origin_owned,
                                     false,
+                                    "same-origin",
                                     None,
                                     (!origin_owned.is_empty()).then_some(origin_owned.as_str()),
                                     worker_seq_base,
@@ -773,6 +787,11 @@ mod tests {
             parent_time_origin: 0.0,
             parent_is_secure_context: true,
             csp_blocked: false,
+            creator_csp: String::new(),
+            creator_csp_ro: String::new(),
+            creator_reporting_endpoints: String::new(),
+            creator_report_to: String::new(),
+            creator_referrer: String::new(),
             navigator: WorkerNavigatorInit::default(),
             snapshotted_blob: Some(big_blob),
             nesting_depth: 0,

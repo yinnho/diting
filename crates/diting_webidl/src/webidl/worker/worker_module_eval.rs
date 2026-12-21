@@ -4,14 +4,15 @@
 use crate::webidl::core::v8_helpers::rv_opt;
 use v8::Local;
 
-use diting_runtime::modules::{apply_redirect_fragment, RequestedModuleType};
+use diting_runtime::modules::{
+    apply_redirect_fragment, ChildEvalOutcome, ChildModuleGraph, RequestedModuleType,
+};
 
-use super::worker_classic::{report_worker_exception, stamp_err_loc};
+use super::worker_classic::{report_worker_exception, stamp_err_loc, ClassicEvalResult};
 use super::worker_core::{
     call_method, drain_worker_pending_messages, fire_worker_bootstrap_error, fire_worker_error,
-    log_console_error, mk_step_fn, unpack_step_data,
+    log_console_error, mk_step_fn, swap_win_slot_self, unpack_step_data,
 };
-use super::worker_module::is_worker_js_mime;
 use super::worker_module_v8::{
     compile_and_register_module, is_json_mime, load_children_promise_opts, realm_id_for_global,
     registry_from_scope, worker_module_resolve_callback, WorkerModKind, WorkerModuleSlot,
@@ -21,8 +22,9 @@ use crate::webidl::core::v8_util::{
     prop_str, prop_str_lossy, set_prop_bool, webidl_cb,
 };
 use crate::webidl::crypto::crypto_keys::b64_decode_std;
-use crate::webidl::fetch::blob_form::{get_prop, v8_str};
+use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
 use crate::webidl::security::csp_report::flush_csp_violations;
+use diting_runtime::modules::is_javascript_mime_essence as is_worker_js_mime;
 
 pub(crate) fn fire_bootstrap_fail(
     scope: &mut v8::PinScope<'_, '_>,
@@ -135,26 +137,37 @@ fn handle_root_eval_error(
     }
 }
 
-/// Evaluates a string `setTimeout`/`setInterval` callback inside a module worker's
-/// isolated `v8::Context`.
-pub(crate) fn try_eval_string_in_worker_mod_context<'s>(
+/// Compiles and executes a classic JS script directly inside a worker's real
+/// isolated child `v8::Context` (looked up via `wself_raw` in
+/// `WorkerModuleRegistry`). Used by classic `SharedWorker`, fallback in-process
+/// classic `Worker`, `importScripts(...)`, and string `setTimeout`/`setInterval`.
+pub(crate) fn eval_script_in_worker_context<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    wself_raw: Local<'_, v8::Object>,
+    global: Local<'s, v8::Object>,
+    wself_raw: Local<'s, v8::Object>,
     code: &str,
-    script_url: &str,
-) -> Option<Result<(), Local<'s, v8::Value>>> {
+    script_url: Option<&str>,
+    rethrow_on_scope: bool,
+) -> Option<ClassicEvalResult<'s>> {
     let realm_id = realm_id_for_global(scope, wself_raw)?;
     let reg = registry_from_scope(scope)?;
     let wctx_g = {
         let borrow = reg.borrow();
         borrow.realms.get(&realm_id)?.context.clone()
     };
-    let exc_g = {
+    let prev_self = swap_win_slot_self(scope, global, wself_raw.into());
+    let url_str = script_url.unwrap_or("");
+    enum Outcome {
+        Ok,
+        Parse(Option<v8::Global<v8::Value>>),
+        Runtime(Option<v8::Global<v8::Value>>),
+    }
+    let outcome = {
         v8::scope!(let hs, scope);
         let wctx = Local::new(hs, wctx_g);
         let wscope = &mut v8::ContextScope::new(hs, wctx);
         let src_s = v8_str(wscope, code);
-        let url_s = v8_str(wscope, script_url);
+        let url_s = v8_str(wscope, url_str);
         let origin = v8::ScriptOrigin::new(
             wscope,
             url_s.into(),
@@ -169,37 +182,59 @@ pub(crate) fn try_eval_string_in_worker_mod_context<'s>(
             None,
         );
         v8::tc_scope!(let tc, wscope);
-        let compiled =
-            diting_runtime::vm::code_cache::compile_classic_cached(tc, code, src_s, Some(&origin));
+        let compiled = diting_runtime::vm::with_internal_codegen_allowed(tc, |s| {
+            diting_runtime::vm::code_cache::compile_classic_cached(s, code, src_s, Some(&origin))
+        });
         if tc.has_caught() || compiled.is_none() {
             let ex = tc.exception();
             let msg = tc.message();
             if let Some(e) = ex {
-                stamp_err_loc(tc, e, msg, Some(script_url));
+                stamp_err_loc(tc, e, msg, script_url);
             }
             let out = ex.map(|e| v8::Global::new(tc, e));
             tc.reset();
-            out
+            Outcome::Parse(out)
         } else {
             let _ = compiled.and_then(|sc| sc.run(tc));
             if tc.has_caught() {
                 let ex = tc.exception();
                 let msg = tc.message();
                 if let Some(e) = ex {
-                    stamp_err_loc(tc, e, msg, Some(script_url));
+                    stamp_err_loc(tc, e, msg, script_url);
                 }
                 let out = ex.map(|e| v8::Global::new(tc, e));
                 tc.reset();
-                out
+                Outcome::Runtime(out)
             } else {
-                None
+                Outcome::Ok
             }
         }
     };
-    match exc_g {
-        Some(eg) => Some(Err(Local::new(scope, eg))),
-        None => Some(Ok(())),
+    if let Some((ws, prev)) = prev_self {
+        set_prop(scope, ws, "self", prev);
     }
+    let res = match outcome {
+        Outcome::Ok => ClassicEvalResult::Ok,
+        Outcome::Parse(eg) => {
+            let ex = eg.map(|g| Local::new(scope, g));
+            if rethrow_on_scope {
+                if let Some(e) = ex {
+                    scope.throw_exception(e);
+                }
+            }
+            ClassicEvalResult::ParseError(ex)
+        }
+        Outcome::Runtime(eg) => {
+            let ex = eg.map(|g| Local::new(scope, g));
+            if rethrow_on_scope {
+                if let Some(e) = ex {
+                    scope.throw_exception(e);
+                }
+            }
+            ClassicEvalResult::RuntimeError(ex)
+        }
+    };
+    Some(res)
 }
 
 webidl_cb!(
@@ -443,14 +478,14 @@ webidl_cb!(
                     let Some(realm) = borrow.realms.get(&realm_id) else {
                         return;
                     };
-                    let Some(&idx) = realm
-                        .by_key
-                        .get(&(mod_url.clone(), RequestedModuleType::JavaScript))
+                    let Some(h) = realm
+                        .graph
+                        .get_handle(&mod_url, RequestedModuleType::JavaScript)
                     else {
                         fire_bootstrap_fail(scope, global, kind, owner);
                         return;
                     };
-                    (realm.context.clone(), realm.modules[idx].handle.clone())
+                    (realm.context.clone(), h)
                 };
 
                 let eval_res = {
@@ -458,37 +493,23 @@ webidl_cb!(
                     let wctx = Local::new(hs, wctx_g);
                     let wscope = &mut v8::ContextScope::new(hs, wctx);
                     let root = Local::new(wscope, root_g);
-                    v8::tc_scope!(let tc, wscope);
-                    if root.get_status() == v8::ModuleStatus::Uninstantiated {
-                        let inst = root.instantiate_module(tc, worker_module_resolve_callback);
-                        if inst.is_none() || tc.has_caught() {
-                            let ex = tc.exception().map(|e| v8::Global::new(tc, e));
-                            tc.reset();
-                            Err((true, ex))
-                        } else {
-                            Ok(())
+                    match ChildModuleGraph::instantiate_and_evaluate(
+                        wscope,
+                        root,
+                        worker_module_resolve_callback,
+                    ) {
+                        ChildEvalOutcome::Evaluated => Ok(None),
+                        ChildEvalOutcome::Pending(po_g) => Ok(Some(po_g)),
+                        ChildEvalOutcome::LinkError(ex_g) => Err((true, ex_g)),
+                        ChildEvalOutcome::EvalError { exception, message } => {
+                            if let Some(ref eg) = exception {
+                                let ex_l = Local::new(wscope, eg);
+                                let msg_l = message.map(|m| Local::new(wscope, m));
+                                stamp_err_loc(wscope, ex_l, msg_l, Some(&mod_url));
+                            }
+                            Err((false, exception))
                         }
-                    } else {
-                        Ok(())
                     }
-                    .and_then(|()| {
-                        let ev = root.evaluate(tc);
-                        if tc.has_caught() || ev.is_none() {
-                            let ex = tc.exception();
-                            let msg = tc.message();
-                            if let Some(e) = ex {
-                                stamp_err_loc(tc, e, msg, Some(&mod_url));
-                            }
-                            let eg = ex.map(|e| v8::Global::new(tc, e));
-                            tc.reset();
-                            Err((false, eg))
-                        } else {
-                            match ev {
-                                Some(v) => Ok(v8::Global::new(tc, v)),
-                                None => Err((false, None)),
-                            }
-                        }
-                    })
                 };
 
                 match eval_res {
@@ -505,15 +526,14 @@ webidl_cb!(
                             .unwrap_or_else(|| v8::undefined(scope).into());
                         handle_root_eval_error(scope, global, kind, owner, &mod_url, ex);
                     }
-                    Ok(ev_g) => {
-                        let ev_val = Local::new(scope, ev_g);
-                        if let Some(po) = as_obj(ev_val) {
-                            let f_ok = mk_step_fn(scope, cb_worker_mod_step, "", 1, 12, bctx.into());
-                            let f_er = mk_step_fn(scope, cb_worker_mod_step, "", 1, 13, bctx.into());
-                            let _ = call_method(scope, po, "then", &[f_ok.into(), f_er.into()]);
-                        } else {
-                            handle_root_eval_ok(scope, global, kind, bctx, owner);
-                        }
+                    Ok(Some(po_g)) => {
+                        let po = Local::new(scope, po_g);
+                        let f_ok = mk_step_fn(scope, cb_worker_mod_step, "", 1, 12, bctx.into());
+                        let f_er = mk_step_fn(scope, cb_worker_mod_step, "", 1, 13, bctx.into());
+                        let _ = call_method(scope, po, "then", &[f_ok.into(), f_er.into()]);
+                    }
+                    Ok(None) => {
+                        handle_root_eval_ok(scope, global, kind, bctx, owner);
                     }
                 }
             }
@@ -572,8 +592,8 @@ webidl_cb!(
                 let entry_opt = {
                     let borrow = reg.borrow();
                     borrow.realms.get(&realm_id).and_then(|r| {
-                        let &idx = r.by_key.get(&(url.clone(), mod_type))?;
-                        Some((r.context.clone(), r.modules[idx].handle.clone()))
+                        let h = r.graph.get_handle(&url, mod_type)?;
+                        Some((r.context.clone(), h))
                     })
                 };
                 let Some((wctx_g, mod_g)) = entry_opt else {
@@ -594,44 +614,28 @@ webidl_cb!(
                     let wctx = Local::new(hs, wctx_g);
                     let wscope = &mut v8::ContextScope::new(hs, wctx);
                     let m = Local::new(wscope, mod_g);
-                    v8::tc_scope!(let tc, wscope);
-                    match m.get_status() {
-                        v8::ModuleStatus::Evaluated => {
-                            DynStep::Done(v8::Global::new(tc, m.get_module_namespace()))
+                    match ChildModuleGraph::instantiate_and_evaluate(
+                        wscope,
+                        m,
+                        worker_module_resolve_callback,
+                    ) {
+                        ChildEvalOutcome::Evaluated => {
+                            DynStep::Done(v8::Global::new(wscope, m.get_module_namespace()))
                         }
-                        v8::ModuleStatus::Errored => {
-                            DynStep::Err(v8::Global::new(tc, m.get_exception()))
+                        ChildEvalOutcome::Pending(po_g) => DynStep::Pending(po_g),
+                        ChildEvalOutcome::LinkError(ex_g) => {
+                            let eg = ex_g.unwrap_or_else(|| {
+                                let ms = v8_str(wscope, "Failed to instantiate module");
+                                v8::Global::new(wscope, v8::Exception::syntax_error(wscope, ms))
+                            });
+                            DynStep::Err(eg)
                         }
-                        _ => {
-                            let inst_ok = if m.get_status() == v8::ModuleStatus::Uninstantiated {
-                                m.instantiate_module(tc, worker_module_resolve_callback)
-                                    .is_some()
-                                    && !tc.has_caught()
-                            } else {
-                                true
-                            };
-                            if !inst_ok {
-                                let ex = tc.exception().unwrap_or_else(|| {
-                                    let ms = v8_str(tc, "Failed to instantiate module");
-                                    v8::Exception::syntax_error(tc, ms)
-                                });
-                                tc.reset();
-                                DynStep::Err(v8::Global::new(tc, ex))
-                            } else {
-                                let ev = m.evaluate(tc);
-                                if tc.has_caught() || ev.is_none() {
-                                    let ex = tc.exception().unwrap_or_else(|| {
-                                        let ms = v8_str(tc, "Module evaluation failed");
-                                        v8::Exception::error(tc, ms)
-                                    });
-                                    tc.reset();
-                                    DynStep::Err(v8::Global::new(tc, ex))
-                                } else if let Some(po) = ev.and_then(as_obj) {
-                                    DynStep::Pending(v8::Global::new(tc, po))
-                                } else {
-                                    DynStep::Done(v8::Global::new(tc, m.get_module_namespace()))
-                                }
-                            }
+                        ChildEvalOutcome::EvalError { exception, .. } => {
+                            let eg = exception.unwrap_or_else(|| {
+                                let ms = v8_str(wscope, "Module evaluation failed");
+                                v8::Global::new(wscope, v8::Exception::error(wscope, ms))
+                            });
+                            DynStep::Err(eg)
                         }
                     }
                 };
@@ -674,8 +678,8 @@ webidl_cb!(
                 let ns_opt = {
                     let borrow = reg.borrow();
                     borrow.realms.get(&realm_id).and_then(|r| {
-                        let &idx = r.by_key.get(&(url, mod_type))?;
-                        Some((r.context.clone(), r.modules[idx].handle.clone()))
+                        let h = r.graph.get_handle(&url, mod_type)?;
+                        Some((r.context.clone(), h))
                     })
                 };
                 if let Some((wctx_g, mod_g)) = ns_opt {

@@ -28,11 +28,12 @@ pub struct SessionManager {
 }
 
 mod actor;
+pub(crate) use actor::run_session_actor_task;
 pub(crate) use actor::to_cdp_cookie;
 pub(crate) mod pause_eval;
 mod persist;
+use crate::runtime_pool as pool;
 pub(crate) use persist::clone_session_unlocked;
-mod pool;
 
 #[cfg(test)]
 pub(crate) use persist::RESTORE_SESSIONS_ENV_LOCK;

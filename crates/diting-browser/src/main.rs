@@ -55,6 +55,7 @@ mod release_mem;
 mod render;
 mod robots;
 mod routers;
+mod runtime_pool;
 mod sanitize;
 mod search;
 mod server;
@@ -105,7 +106,7 @@ use routers::sessions::{
     session_verdict_handler, session_viewport_handler, session_wait_handler, sessions_handler,
 };
 
-use server::do_fetch;
+use server::do_fetch_async;
 
 #[derive(Debug, Serialize)]
 pub struct ErrorResponse {
@@ -1165,11 +1166,10 @@ async fn doctor_handler(Query(params): Query<DoctorParams>) -> impl IntoResponse
             resources: false,
             ..Default::default()
         };
-        // do_fetch drives the real fetch pipeline (build_browser -> goto ->
-        // extract) on a local runtime; spawn_blocking because it is !Send and
-        // cannot run inside the tokio runtime.
+        // do_fetch_async runs directly on the unified isolate worker pool
+        // without occupying a Tokio blocking thread.
         let start = std::time::Instant::now();
-        let result = server::spawn_v8_page(move || do_fetch(req)).await;
+        let result = do_fetch_async(req).await;
         let latency_ms = start.elapsed().as_millis() as u64;
         match result {
             Ok(resp) => serde_json::json!({

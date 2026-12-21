@@ -25,7 +25,7 @@ crate::webidl::core::v8_util::ext_refs!(=>
 
 pub(crate) use super::worker_core::{context_partition_key, parse_worker_options};
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_obj, idx_obj, prop_arr, prop_bool, prop_fn, prop_map, prop_obj, prop_str,
+    as_arr, as_obj, idx_obj, prop_arr, prop_bool, prop_fn, prop_map, prop_obj, prop_str,
     prop_str_lossy, set_prop_bool, webidl_cb,
 };
 
@@ -142,15 +142,11 @@ fn sw_make_scope<'s>(
         }
     }
     set_prop(scope, wscope, "close", f_close.into());
-    let wself = super::worker_scope::worker_self_proxy(scope, wscope);
-    let scope_chain = super::worker_scope::worker_scope_chain(scope, wscope);
-    super::worker_classic::define_readonly_self(scope, wscope, wself);
-    set_prop(scope, wscope, "globalThis", wself.into());
-    set_prop(scope, shim, "_workerSelf", wself.into());
+    super::worker_classic::define_readonly_self(scope, wscope, wscope);
+    set_prop(scope, wscope, "globalThis", wscope.into());
+    set_prop(scope, shim, "_workerSelf", wscope.into());
     set_prop(scope, shim, "_workerRaw", wscope.into());
-    set_prop(scope, shim, "_workerScopeChain", scope_chain);
-    set_prop(scope, inst, "wself", wself.into());
-    set_prop(scope, inst, "scopeChain", scope_chain);
+    set_prop(scope, inst, "wself", wscope.into());
     super::worker_classic::attach_worker_timers(scope, global, wscope, shim, et, None, -1);
     Some(wscope)
 }
@@ -284,7 +280,6 @@ fn sw_connect_port(
         o
     };
 
-    let restore = call_global(scope, global, "_maskMainThreadGlobals", &[]).and_then(as_fn);
     let prev_self = super::worker_core::swap_win_slot_self(scope, global, wself.into());
     let sw_url = prop_obj(scope, inst, "shim")
         .and_then(|s| get_prop(scope, s, "_url"))
@@ -316,9 +311,6 @@ fn sw_connect_port(
     };
     if let Some((ws, prev)) = prev_self {
         set_prop(scope, ws, "self", prev);
-    }
-    if let Some(r) = restore {
-        let _ = r.call(scope, global.into(), &[]);
     }
     if let Some(ex) = caught {
         sw_log_error(scope, global, ex);
@@ -403,37 +395,43 @@ webidl_cb!(fn cb_sw_then_run(scope, global, args) -> Option<()> {
 
     if let Some(shim) = prop_obj(scope, inst, "shim") {
         let sw_url = prop_str(scope, shim, "_url").unwrap_or_default();
-        if let Some(wscope) = sw_make_scope(scope, global, inst, shim) {
-            set_prop(scope, inst, "scope", wscope.into());
-            let wself = prop_obj(scope, inst, "wself").unwrap_or(wscope);
-            let chain = get_prop(scope, inst, "scopeChain").unwrap_or_else(|| wscope.into());
-            let et = prop_obj(scope, inst, "_et");
-            match super::worker_classic::eval_classic_worker_script(
+        if let Some(wscope_tpl) = sw_make_scope(scope, global, inst, shim) {
+            let Some(wglobal) = super::worker_module_v8::register_worker_classic_context(
                 scope,
                 global,
-                -1,
-                wself,
-                wscope,
-                chain,
+                super::worker_module_v8::WorkerModKind::Shared,
+                inst,
+                shim,
+                wscope_tpl,
+                &sw_url,
+            ) else {
+                sw_fire_clients_error(scope, global, inst);
+                return None;
+            };
+            let et = prop_obj(scope, inst, "_et");
+            match super::worker_module_eval::eval_script_in_worker_context(
+                scope,
+                global,
+                wglobal,
                 &code_str,
                 Some(&sw_url),
                 false,
             ) {
-                super::worker_classic::ClassicEvalResult::ParseError(ex_opt) => {
+                Some(super::worker_classic::ClassicEvalResult::ParseError(ex_opt)) => {
                     if let Some(ex) = ex_opt {
                         sw_log_error(scope, global, ex);
                     }
                     sw_fire_clients_error(scope, global, inst);
                     return None;
                 }
-                super::worker_classic::ClassicEvalResult::RuntimeError(Some(ex)) => {
+                Some(super::worker_classic::ClassicEvalResult::RuntimeError(Some(ex))) => {
                     sw_log_error(scope, global, ex);
                     set_prop(scope, inst, "error", ex);
                     super::worker_classic::report_worker_exception(
                         scope,
                         global,
-                        Some(wscope),
-                        Some(wself),
+                        Some(wglobal),
+                        Some(wglobal),
                         et,
                         None,
                         ex,

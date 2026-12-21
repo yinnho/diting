@@ -2,7 +2,7 @@
 //!
 //! Retires 6 top-level JS files:
 //! - `range_lift.js` (`AbstractRange` / `NodeRange` property lift)
-//! - `native_clone.js` (`__diting_clone_hooks` for `DOMRect*`/`DOMPoint*`/`DOMException`)
+//! - `native_clone.js` (cached structured-clone intrinsics; `DOMRect*`/`DOMPoint*`/`DOMException` live in `worker_wire`)
 //! - `videoframe_gaps.js` (`VideoColorSpace`)
 //! - `idb_gaps.js` (`IDBVersionChangeEvent`)
 //! - `interest_for.js` (`interestForElement` on 4 interfaces)
@@ -14,21 +14,18 @@ use super::value_families::{
 };
 use crate::webidl::core::v8_helpers::{rv_opt, set_istr};
 use crate::webidl::finalize::finalize_core::obj_helpers;
-use crate::webidl::finalize::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot,
-};
+use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn};
 use crate::webidl::html::htmlelement_api::{get_own_desc, has_own};
 use v8::{Local, Name, PropertyAttribute};
 
 crate::webidl::core::v8_util::ext_refs!(=>
-    cb_range_lift_get, cb_native_clone_hook, cb_vcs_ctor, cb_vcs_get, cb_vcs_to_json,
+    cb_range_lift_get, cb_vcs_ctor, cb_vcs_get, cb_vcs_to_json,
     cb_idb_ev_ctor, cb_idb_ev_get, cb_interest_get, cb_interest_set, cb_ttc_get, cb_ttc_set,
     cb_ttc_track_get,
 );
 
 use super::v8_util::{
-    as_arr, as_fn, as_map, as_obj, idx_fn, idx_i32, istr, priv_delete, priv_get, priv_get_obj,
-    priv_set, webidl_cb,
+    as_fn, as_obj, istr, priv_delete, priv_get, priv_get_obj, priv_set, webidl_cb,
 };
 
 const PRIV_VCS: &[u8] = b"diting#vcs";
@@ -147,99 +144,12 @@ pub fn install_range_lift(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
 }
 
 // ---------------------------------------------------------------------------
-// 2. native_clone.js
+// 2. native_clone.js (structured-clone intrinsics cache; platform objects
+//    including DOMRect*/DOMPoint*/DOMException are serialized directly in
+//    `crate::worker_wire`)
 // ---------------------------------------------------------------------------
 
-// data: [kind (0=rect, 1=point, 2=domexc), ctor]
-webidl_cb!(fn cb_native_clone_hook(scope, args, mut rv) {
-    let Some(pair) = read_patch_slot(scope, args.data()).and_then(as_arr) else {
-        return;
-    };
-    let kind = idx_i32(scope, pair, 0).unwrap_or(-1);
-    let Some(ctor) = idx_fn(scope, pair, 1) else {
-        return;
-    };
-    let src_v = args.get(0);
-    let seen = as_map(args.get(1));
-    if let Some(m) = seen {
-        if m.has(scope, src_v) == Some(true) {
-            if let Some(v) = m.get(scope, src_v) {
-                rv.set(v);
-                return;
-            }
-        }
-    }
-    let Some(src) = as_obj(src_v) else {
-        return;
-    };
-    fn getp<'s>(
-        sc: &mut v8::PinScope<'s, '_>,
-        src: Local<v8::Object>,
-        k: &str,
-    ) -> Local<'s, v8::Value> {
-        let ks = v8::String::new(sc, k).unwrap();
-        src.get(sc, ks.into())
-            .unwrap_or_else(|| v8::undefined(sc).into())
-    }
-    let copy = match kind {
-        0 => {
-            let x = getp(scope, src, "x");
-            let y = getp(scope, src, "y");
-            let w = getp(scope, src, "width");
-            let h = getp(scope, src, "height");
-            ctor.new_instance(scope, &[x, y, w, h])
-        }
-        1 => {
-            let x = getp(scope, src, "x");
-            let y = getp(scope, src, "y");
-            let z = getp(scope, src, "z");
-            let w = getp(scope, src, "w");
-            ctor.new_instance(scope, &[x, y, z, w])
-        }
-        2 => {
-            let m = getp(scope, src, "message");
-            let n = getp(scope, src, "name");
-            ctor.new_instance(scope, &[m, n])
-        }
-        _ => None,
-    };
-    if let Some(c) = copy {
-        if let Some(m) = seen {
-            let _ = m.set(scope, src_v, c.into());
-        }
-        rv.set(c.into());
-    }
-});
-
 pub fn install_native_clone_hooks(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let hooks = match priv_get_obj(scope, global, b"diting#g:clone_hooks") {
-        Some(o) => o,
-        None => {
-            let o = v8::Object::new(scope);
-            priv_set(scope, global, b"diting#g:clone_hooks", o.into());
-            o
-        }
-    };
-    for (name, kind) in [
-        ("DOMRect", 0),
-        ("DOMRectReadOnly", 0),
-        ("DOMPoint", 1),
-        ("DOMPointReadOnly", 1),
-        ("DOMException", 2),
-    ] {
-        let k = v8::String::new(scope, name).unwrap();
-        let Some(ctor) = global.get(scope, k.into()).and_then(as_fn) else {
-            continue;
-        };
-        let pair = v8::Array::new(scope, 2);
-        let kv: Local<v8::Value> = v8::Integer::new(scope, kind).into();
-        pair.set_index(scope, 0, kv);
-        pair.set_index(scope, 1, ctor.into());
-        let slot = alloc_patch_slot(scope, global, pair.into());
-        if let Some(f) = make_native_fn(scope, cb_native_clone_hook, "", 2, Some(slot)) {
-            hooks.set(scope, k.into(), f.into());
-        }
-    }
     crate::webidl::worker::clone_helpers::cache_sc_intrinsics(scope, global);
 }
 

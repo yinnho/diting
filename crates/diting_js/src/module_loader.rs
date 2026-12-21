@@ -16,7 +16,30 @@ use crate::import_map::ImportMap;
 mod fetch;
 #[cfg(test)]
 use fetch::check_dynamic_module_security;
-use fetch::{fetch_module_code, is_module_url_blocked};
+use fetch::{
+    fetch_module_code, fetch_worker_module_code, is_module_url_blocked, WorkerFetchParams,
+};
+
+/// Dedicated Worker module-loading policy attached by `worker_thread.rs` so
+/// initial static imports check the creator document's CSP (`worker-src` /
+/// `connect-src` for JSON) across redirect hops and report violations back to
+/// the creator document, while post-boot dynamic `import()` checks the
+/// worker's own response CSP (`script-src-elem` / `connect-src`) and enforces
+/// `data:` opaque origin, `WorkerOptions.credentials`, and `Referrer-Policy`.
+#[derive(Clone)]
+pub(crate) struct WorkerModuleConfig {
+    pub initial_graph: bool,
+    pub creator_url: String,
+    pub creator_referrer: String,
+    pub creator_origin: String,
+    pub creator_csp: crate::security::CspPolicyList,
+    pub report_creator_violations:
+        std::sync::Arc<dyn Fn(Vec<crate::security::QueuedCspViolation>) + Send + Sync>,
+    pub credentials: String,
+    pub referrer_policy: String,
+    pub worker_url: String,
+    pub cookie_jar: Option<std::sync::Arc<diting_net::CookieJar>>,
+}
 
 #[derive(Clone, Debug)]
 pub struct CachedModuleEntry {
@@ -166,6 +189,8 @@ pub struct DitingModuleLoader {
     pending_import_nonces: RefCell<HashMap<String, VecDeque<Option<String>>>>,
     /// Per-realm script execution context stack & referrer table shared with `JsState` & `WebidlRealmState`.
     script_ctx: RefCell<Rc<RefCell<diting_webidl::ScriptCtxRegistry>>>,
+    /// Optional Dedicated Worker module policy (`None` on normal Page realms).
+    worker_cfg: RefCell<Option<WorkerModuleConfig>>,
 }
 
 impl DitingModuleLoader {
@@ -203,6 +228,17 @@ impl DitingModuleLoader {
             script_ctx: RefCell::new(Rc::new(RefCell::new(
                 diting_webidl::ScriptCtxRegistry::default(),
             ))),
+            worker_cfg: RefCell::new(None),
+        }
+    }
+
+    pub(crate) fn set_worker_module_config(&self, cfg: WorkerModuleConfig) {
+        *self.worker_cfg.borrow_mut() = Some(cfg);
+    }
+
+    pub(crate) fn finish_worker_initial_graph(&self) {
+        if let Some(cfg) = self.worker_cfg.borrow_mut().as_mut() {
+            cfg.initial_graph = false;
         }
     }
 
@@ -611,6 +647,7 @@ fn data_module_source(
 /// Same MIME gate as data: (Chrome refuses blob modules whose type does not
 /// match the requested module type), and a revoked or unknown URL is a
 /// catchable rejection.
+#[allow(clippy::too_many_arguments)] // matches worker/main blob resolution inputs without extra wrapper struct
 fn blob_module_source(
     _module_specifier: &ModuleSpecifier,
     url: &str,
@@ -619,6 +656,7 @@ fn blob_module_source(
     blob_store: &diting_webidl::worker_bridge::SharedBlobRegistry,
     snapped: Option<Option<diting_webidl::worker_bridge::SharedBlobEntry>>,
     module_type: RequestedModuleType,
+    allow_empty_js_mime: bool,
 ) -> Result<ModuleSource, ModuleLoaderError> {
     let entry_opt = match snapped {
         Some(s) => s,
@@ -646,12 +684,20 @@ fn blob_module_source(
         ))
     })?;
     let code = diting_runtime::modules::decode_utf8_bom_only(&entry.bytes);
+    let content_type = if allow_empty_js_mime
+        && module_type == RequestedModuleType::JavaScript
+        && entry.mime.trim().is_empty()
+    {
+        "application/javascript".to_string()
+    } else {
+        entry.mime
+    };
     validate_and_synthesize_module_source(
         url,
         CachedModuleEntry {
             code,
             final_url: url.to_string(),
-            content_type: entry.mime,
+            content_type,
         },
         module_type,
     )
@@ -751,20 +797,87 @@ impl ModuleLoader for DitingModuleLoader {
         }
         let eff_base = self.effective_base_url();
         let active_nonce = self.take_import_nonce(&url);
-        let csp_snapshot = self.csp.borrow().borrow().clone();
-        if !csp_snapshot.is_empty() {
-            let doc_url = ModuleSpecifier::parse(&eff_base).ok();
-            if !csp_snapshot.allows_dynamic_script(
-                doc_url.as_ref(),
-                module_specifier,
-                active_nonce.as_deref(),
-            ) {
-                return ModuleLoadResponse::Sync(Err(io_err(format!(
-                    "Failed to fetch module {}: violates Content Security Policy",
-                    url
-                ))));
+        let worker_cfg = self.worker_cfg.borrow().clone();
+        if let Some(ref wcfg) = worker_cfg {
+            if module_type == RequestedModuleType::Css {
+                return ModuleLoadResponse::Sync(Err(io_err(
+                    "Failed to load module script: CSS modules are not supported in workers"
+                        .to_string(),
+                )));
+            }
+            if wcfg.initial_graph {
+                let csp_kind = if module_type == RequestedModuleType::Json {
+                    "connect"
+                } else {
+                    "worker"
+                };
+                if !wcfg.creator_csp.is_empty() {
+                    let mut csp_clone = wcfg.creator_csp.clone();
+                    let doc_u = ModuleSpecifier::parse(&wcfg.creator_url).ok();
+                    let ctx = crate::security::ViolationCtx::simple(
+                        doc_u.as_ref(),
+                        &wcfg.creator_url,
+                        &wcfg.creator_referrer,
+                    );
+                    let allowed = csp_clone.check_url_and_record(
+                        ctx,
+                        csp_kind,
+                        module_specifier,
+                        None,
+                        false,
+                    );
+                    let vs = csp_clone.take_violations();
+                    if !vs.is_empty() {
+                        (wcfg.report_creator_violations)(vs);
+                    }
+                    if !allowed {
+                        return ModuleLoadResponse::Sync(Err(io_err(format!(
+                            "Refused to load worker script '{url}' because it violates Content Security Policy."
+                        ))));
+                    }
+                }
+            } else {
+                let csp_kind = if module_type == RequestedModuleType::Json {
+                    "connect"
+                } else {
+                    "script-elem"
+                };
+                let csp_rc = self.csp.borrow().clone();
+                let mut csp_ref = csp_rc.borrow_mut();
+                if !csp_ref.is_empty() {
+                    let doc_u = ModuleSpecifier::parse(&eff_base).ok();
+                    let ctx = crate::security::ViolationCtx::simple(doc_u.as_ref(), &eff_base, "");
+                    let allowed = csp_ref.check_url_and_record(
+                        ctx,
+                        csp_kind,
+                        module_specifier,
+                        active_nonce.as_deref(),
+                        false,
+                    );
+                    if !allowed {
+                        return ModuleLoadResponse::Sync(Err(io_err(format!(
+                            "Failed to fetch dynamically imported module '{url}': Refused to load script because it violates Content Security Policy."
+                        ))));
+                    }
+                }
+            }
+        } else {
+            let csp_snapshot = self.csp.borrow().borrow().clone();
+            if !csp_snapshot.is_empty() {
+                let doc_url = ModuleSpecifier::parse(&eff_base).ok();
+                if !csp_snapshot.allows_dynamic_script(
+                    doc_url.as_ref(),
+                    module_specifier,
+                    active_nonce.as_deref(),
+                ) {
+                    return ModuleLoadResponse::Sync(Err(io_err(format!(
+                        "Failed to fetch module {}: violates Content Security Policy",
+                        url
+                    ))));
+                }
             }
         }
+        let csp_snapshot = self.csp.borrow().borrow().clone();
         match module_specifier.scheme() {
             "data" => {
                 return ModuleLoadResponse::Sync(data_module_source(
@@ -784,6 +897,7 @@ impl ModuleLoader for DitingModuleLoader {
                     &self.blob_store,
                     snapped,
                     module_type,
+                    worker_cfg.is_some(),
                 ));
             }
             _ => {}
@@ -893,6 +1007,7 @@ impl ModuleLoader for DitingModuleLoader {
             .map(str::to_string)
             .unwrap_or_else(|| doc_base.clone());
         let cache_rc = self.cache.clone();
+        let worker_csp_rc = self.csp.borrow().clone();
         let guard = InflightGuard {
             cache: cache_rc.clone(),
             key: cache_key,
@@ -916,18 +1031,151 @@ impl ModuleLoader for DitingModuleLoader {
             let result = match preloaded_ok {
                 Some(entry) => Ok(entry),
                 None => {
-                    fetch_module_code(
-                        &url,
-                        &doc_base,
-                        &http_referrer,
-                        proxy_url.as_deref(),
-                        http_client,
-                        module_type,
-                        &blocked_urls,
-                        &csp_snapshot,
-                        active_nonce.as_deref(),
-                    )
-                    .await
+                    if let Some(wcfg) = worker_cfg {
+                        let creds = match wcfg.credentials.as_str() {
+                            "omit" => crate::ops::FetchCredentials::Omit,
+                            "include" => crate::ops::FetchCredentials::Include,
+                            _ => crate::ops::FetchCredentials::SameOrigin,
+                        };
+                        let (csp_kind, doc_url_str, doc_referrer, csp_list, report_cb, init_origin) =
+                            if wcfg.initial_graph {
+                                let ck = if module_type == RequestedModuleType::Json {
+                                    "connect"
+                                } else {
+                                    "worker"
+                                };
+                                (
+                                    ck,
+                                    wcfg.creator_url.clone(),
+                                    wcfg.creator_referrer.clone(),
+                                    wcfg.creator_csp.clone(),
+                                    wcfg.report_creator_violations.clone(),
+                                    wcfg.creator_origin.clone(),
+                                )
+                            } else {
+                                let ck = if module_type == RequestedModuleType::Json {
+                                    "connect"
+                                } else {
+                                    "script-elem"
+                                };
+                                let worker_orig =
+                                    if wcfg.worker_url.to_ascii_lowercase().starts_with("data:") {
+                                        "null".to_string()
+                                    } else {
+                                        ModuleSpecifier::parse(&wcfg.worker_url)
+                                            .ok()
+                                            .map(|u| u.origin().ascii_serialization())
+                                            .unwrap_or_else(|| "null".to_string())
+                                    };
+                                let pending_dyn_vs =
+                                    std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                                let sink = pending_dyn_vs.clone();
+                                let cb: std::sync::Arc<
+                                    dyn Fn(Vec<crate::security::QueuedCspViolation>) + Send + Sync,
+                                > = std::sync::Arc::new(move |vs| {
+                                    if let Ok(mut g) = sink.lock() {
+                                        g.extend(vs);
+                                    }
+                                });
+                                let res = fetch_worker_module_code(
+                                    &url,
+                                    proxy_url.as_deref(),
+                                    http_client,
+                                    module_type,
+                                    &blocked_urls,
+                                    WorkerFetchParams {
+                                        csp_kind: ck,
+                                        doc_url_str: doc_base.clone(),
+                                        doc_referrer: String::new(),
+                                        csp: csp_snapshot,
+                                        report_violations: cb,
+                                        credentials: creds,
+                                        initiator_origin: worker_orig,
+                                        referrer_policy: wcfg.referrer_policy.clone(),
+                                        referrer_init: if !wcfg.referrer_policy.is_empty() {
+                                            wcfg.worker_url.clone()
+                                        } else {
+                                            "about:client".to_string()
+                                        },
+                                        cookie_jar: wcfg.cookie_jar.clone(),
+                                    },
+                                )
+                                .await;
+                                if let Ok(mut g) = pending_dyn_vs.lock() {
+                                    if !g.is_empty() {
+                                        let mut wcsp = worker_csp_rc.borrow_mut();
+                                        for v in g.drain(..) {
+                                            wcsp.push_violation(v);
+                                        }
+                                    }
+                                }
+                                guard.finish(&res);
+                                return match res {
+                                    Ok(entry) => {
+                                        let validated = validate_and_synthesize_module_source(
+                                            &url,
+                                            entry.clone(),
+                                            module_type,
+                                        );
+                                        if validated.as_ref().is_ok_and(|s| {
+                                            !s.code.starts_with("/* Invalid JSON module:")
+                                        }) {
+                                            let mut cache = cache_rc.borrow_mut();
+                                            let fk = (entry.final_url.clone(), module_type);
+                                            if entry.final_url != url
+                                                && !cache.ready.contains_key(&fk)
+                                            {
+                                                cache.insert_ready(
+                                                    entry.final_url.clone(),
+                                                    module_type,
+                                                    entry.clone(),
+                                                );
+                                            }
+                                            cache.insert_ready(url.clone(), module_type, entry);
+                                        }
+                                        validated
+                                    }
+                                    Err(e) => Err(io_err(e)),
+                                };
+                            };
+                        fetch_worker_module_code(
+                            &url,
+                            proxy_url.as_deref(),
+                            http_client,
+                            module_type,
+                            &blocked_urls,
+                            WorkerFetchParams {
+                                csp_kind,
+                                doc_url_str,
+                                doc_referrer,
+                                csp: csp_list,
+                                report_violations: report_cb,
+                                credentials: creds,
+                                initiator_origin: init_origin,
+                                referrer_policy: wcfg.referrer_policy.clone(),
+                                referrer_init: if !wcfg.referrer_policy.is_empty() {
+                                    wcfg.worker_url.clone()
+                                } else {
+                                    "about:client".to_string()
+                                },
+                                cookie_jar: wcfg.cookie_jar.clone(),
+                            },
+                        )
+                        .await
+                    } else {
+                        fetch_module_code(
+                            &url,
+                            &doc_base,
+                            &http_referrer,
+                            proxy_url.as_deref(),
+                            http_client,
+                            module_type,
+                            &blocked_urls,
+                            &csp_snapshot,
+                            active_nonce.as_deref(),
+                        )
+                        .await
+                    }
                 }
             };
             guard.finish(&result);

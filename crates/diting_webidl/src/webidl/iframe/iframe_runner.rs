@@ -5,8 +5,8 @@
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, idx_arr, idx_bool, idx_i32, idx_obj, idx_str, idx_str_lossy, idx_u32,
-    priv_call, priv_get, priv_set, prop_bool, prop_fn, prop_i32, prop_map, prop_obj, prop_str,
-    prop_u32, set_prop_bool, set_prop_str, webidl_cb,
+    priv_call, priv_get, priv_set, prop_bool, prop_fn, prop_i32, prop_obj, prop_str, prop_u32,
+    set_prop_bool, set_prop_str, webidl_cb,
 };
 use v8::{self, Local};
 
@@ -15,7 +15,7 @@ use super::iframe_scripts as isc;
 use crate::webidl::dom::dom_wrap_sel::mk_fn;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 
-fn is_seq_live(
+pub(crate) fn is_seq_live(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
     seq: Local<'_, v8::Value>,
@@ -179,117 +179,8 @@ pub(crate) fn resolve_iframe_module_url(spec: &str, base_url: &str) -> String {
         .unwrap_or_else(|| spec.to_string())
 }
 
+pub(crate) use super::iframe_module::eval_module_in_frame;
 pub(crate) use crate::webidl::core::v8_util::promise_reject as iframe_promise_reject;
-
-/// Evaluate an ES module (`<script type="module">` inline/external or static/dynamic
-/// `import` inside an iframe) inside the iframe's window/document scope with strict
-/// mode, `this === undefined`, `document.currentScript === null`, `import.meta`,
-/// `export`, and async `import(...)` support (HTML §4.12.1.1).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn eval_module_in_frame<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    slot: i32,
-    el: Local<'_, v8::Object>,
-    doc: Local<'_, v8::Object>,
-    win: Local<'_, v8::Object>,
-    seq: Local<'_, v8::Value>,
-    module_url: &str,
-    code: &str,
-    cache_key: Option<&str>,
-    cred_inc: bool,
-) -> Option<Local<'s, v8::Value>> {
-    if !is_seq_live(scope, el, seq) || super::iframe_nav::is_sandboxed_no_scripts(scope, el) {
-        return None;
-    }
-    let mod_cache = match prop_map(scope, win, "_iframeModCache") {
-        Some(m) => m,
-        None => {
-            let m = v8::Map::new(scope);
-            set_prop(scope, win, "_iframeModCache", m.into());
-            m
-        }
-    };
-    if let Some(ck) = cache_key {
-        let ckv = v8_str(scope, ck);
-        if mod_cache.has(scope, ckv.into()).unwrap_or(false) {
-            return mod_cache.get(scope, ckv.into());
-        }
-    }
-
-    let transformed = super::iframe_mod_attrs::transform_iframe_module_source(code);
-    let body = format!("\"use strict\";\n{transformed}\nreturn __exports;");
-
-    // Build `import.meta = { url, resolve(spec) }`
-    let url_v = v8_str(scope, module_url);
-    let import_meta = v8::Object::new(scope);
-    set_prop(scope, import_meta, "url", url_v.into());
-    let rmeta_ctx = v8::Array::new(scope, 2);
-    let k6 = v8::Integer::new(scope, 6);
-    rmeta_ctx.set_index(scope, 0, k6.into());
-    rmeta_ctx.set_index(scope, 1, url_v.into());
-    let resolve_fn = mk_fn(scope, cb_run_srcdoc_cb, "resolve", 1, rmeta_ctx.into());
-    set_prop(scope, import_meta, "resolve", resolve_fn.into());
-
-    // Build `__worker_import(specifier, opts)` bound to iframe context:
-    // [kind=5, slot, el, seq, doc, win, module_url, cred_inc]
-    let imp_ctx = v8::Array::new(scope, 8);
-    let k5 = v8::Integer::new(scope, 5);
-    let sv = v8::Integer::new(scope, slot);
-    let cv = v8::Boolean::new(scope, cred_inc);
-    imp_ctx.set_index(scope, 0, k5.into());
-    imp_ctx.set_index(scope, 1, sv.into());
-    imp_ctx.set_index(scope, 2, el.into());
-    imp_ctx.set_index(scope, 3, seq);
-    imp_ctx.set_index(scope, 4, doc.into());
-    imp_ctx.set_index(scope, 5, win.into());
-    imp_ctx.set_index(scope, 6, url_v.into());
-    imp_ctx.set_index(scope, 7, cv.into());
-    let iframe_import_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 2, imp_ctx.into());
-
-    // Prototype-less Module namespace object
-    let exports_obj = prop_obj(scope, global, "Object")
-        .and_then(|oc| {
-            let nv: Local<v8::Value> = v8::null(scope).into();
-            call_method(scope, oc, "create", &[nv])
-        })
-        .and_then(as_obj)
-        .unwrap_or_else(|| v8::Object::new(scope));
-    let sym_tag = v8::Symbol::get_to_string_tag(scope);
-    let mod_tag = v8_str(scope, "Module");
-    let mut tag_desc = v8::PropertyDescriptor::new_from_value_writable(mod_tag.into(), false);
-    tag_desc.set_enumerable(false);
-    tag_desc.set_configurable(false);
-    let _ = exports_obj.define_property(scope, sym_tag.into(), &tag_desc);
-
-    let prev_cs = get_prop(scope, doc, "_currentScript").unwrap_or_else(|| v8::null(scope).into());
-    let saved_inc = super::iframe_nav::swap_incumbent_window(scope, global, win.into());
-    let nl: Local<v8::Value> = v8::null(scope).into();
-    set_prop(scope, doc, "_currentScript", nl);
-    if super::iframe_nav::is_same_origin_with_host(scope, global, el) {
-        set_prop(scope, win, "frameElement", el.into());
-    }
-    let run_promise = match super::iframe_context::compile_and_call_module_in_child(
-        scope,
-        global,
-        win,
-        &body,
-        import_meta.into(),
-        iframe_import_fn.into(),
-        exports_obj.into(),
-    ) {
-        Ok(res) => res,
-        Err(ex) => iframe_promise_reject(scope, global, ex),
-    };
-    set_prop(scope, doc, "_currentScript", prev_cs);
-    super::iframe_nav::restore_incumbent_window(scope, global, saved_inc);
-
-    if let (Some(p), Some(ck)) = (run_promise, cache_key) {
-        let ckv = v8_str(scope, ck);
-        let _ = mod_cache.set(scope, ckv.into(), p);
-    }
-    run_promise
-}
 
 pub(crate) fn attach_iframe_module_error_handler<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -412,7 +303,8 @@ fn run_srcdoc_step(
         {
             continue;
         }
-        let Some(is_mod) = super::iframe_scripts::classify_iframe_script(scope, doc, s, &base)
+        let Some(is_mod) =
+            super::iframe_scripts::classify_iframe_script(scope, global, doc, s, &base)
         else {
             continue;
         };
@@ -782,9 +674,8 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
                             let final_u = prop_str(tc, p, "url")
                                 .filter(|u| !u.is_empty())
                                 .unwrap_or_else(|| abs_url.clone());
-                            let ct =
-                                super::iframe_mod_attrs::extract_response_content_type(tc, p);
-                            if is_mod && !super::iframe_mod_attrs::is_iframe_js_mime(&ct) {
+                            let ct = super::iframe_module::extract_response_content_type(tc, p);
+                            if is_mod && !super::iframe_module::is_iframe_js_mime(&ct) {
                                 None
                             } else {
                                 Some((body, final_u))
@@ -853,38 +744,6 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
                     dispatch_script_event(scope, global, s_el, "error");
                 }
             }
-        }
-        // 5: iframe module static/dynamic `__worker_import(specifier, opts)`
-        5 => {
-            super::iframe_mod_attrs::handle_iframe_mod_import(
-                scope,
-                global,
-                ctx,
-                args.get(0),
-                args.get(1),
-                &mut rv,
-            );
-        }
-        // 6: `import.meta.resolve(specifier)` inside iframe module
-        6 => {
-            let base_u = idx_str_lossy(scope, ctx, 1).unwrap_or_default();
-            let raw_spec = args
-                .get(0)
-                .to_string(scope)
-                .map(|s| s.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            let resolved = resolve_iframe_module_url(&raw_spec, &base_u);
-            rv.set(v8_str(scope, &resolved).into());
-        }
-        // 7: fetched dependency module body -> evaluate in iframe module scope
-        7 => {
-            super::iframe_mod_attrs::handle_iframe_mod_dep_fetched(
-                scope,
-                global,
-                ctx,
-                args.get(0),
-                &mut rv,
-            );
         }
         // 8: iframe `<script type="module">` settled successfully -> fire 'load'
         8 => {

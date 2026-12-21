@@ -3,7 +3,7 @@
 //! [`super::fetch_documents`] (PDF/DOCX bytes → text), [`super::fetch_facts`]
 //! (media / layout / resources facts), [`super::route_fallback`] (route seams).
 
-use super::browser::{inject_cookies, run_on_local_runtime};
+use super::browser::{inject_cookies, run_on_local_runtime, run_on_local_runtime_async};
 use super::challenge::{maybe_bypass_byte_waf, maybe_bypass_challenge, ride_out_challenges};
 use super::fetch_documents::{binary_document_text, embedded_documents_text};
 use super::fetch_facts::{parse_layout_facts, prefetch_resource_facts};
@@ -71,15 +71,14 @@ fn geo_block_stub(page: &mut crate::page::Page) -> bool {
 /// Same as fetch_url_text but injects search-session cookies before navigation.
 /// Needed for sogou WeChat /link redirect URLs which require the sogou session
 /// cookie to pass the antispider check.
-pub(crate) fn fetch_url_text_with_cookies(
+pub(crate) async fn fetch_url_text_with_cookies_async(
     url: String,
     use_proxy: bool,
     wait_secs: u64,
     max_chars: usize,
-    cookies: &[String],
+    cookies: Vec<String>,
 ) -> Result<(String, bool, String)> {
-    let cookies = cookies.to_vec(); // Clone so the closure owns the data.
-    run_on_local_runtime(move |_rt| {
+    run_on_local_runtime_async(move |_rt| {
         Box::pin(async move {
             let browser =
                 super::browser::build_browser_with_jar(use_proxy, &url, None, cookies.is_empty())?;
@@ -132,6 +131,7 @@ pub(crate) fn fetch_url_text_with_cookies(
             Ok((content, truncated, final_url))
         })
     })
+    .await
 }
 
 /// Ceiling on any caller-supplied wait / timeout (wait_secs, js_extract
@@ -409,277 +409,298 @@ async fn navigate_with_recovery(
 }
 
 /// Fetch a page and return content in the requested format.
+#[allow(dead_code)]
 pub fn do_fetch(req: FetchRequest) -> Result<FetchResponse> {
     do_fetch_with_prefetch(req, None)
 }
 
+/// Async entry point for [`do_fetch`] running directly on the unified isolate
+/// worker pool without occupying a Tokio blocking thread.
+pub async fn do_fetch_async(req: FetchRequest) -> Result<FetchResponse> {
+    do_fetch_with_prefetch_async(req, None).await
+}
+
 /// Fetch a page, optionally consuming a Tier-1 HTTP document `Response` so the
 /// browser tier parses the already-downloaded HTML without a duplicate GET.
+#[allow(dead_code)]
 pub fn do_fetch_with_prefetch(
     req: FetchRequest,
     prefetched: Option<diting::diting_net::Response>,
 ) -> Result<FetchResponse> {
-    run_on_local_runtime(move |_rt| {
-        Box::pin(async move {
-            let started = std::time::Instant::now();
-            let proxy_configured = crate::config::proxy_from_env().is_some();
-            let (mut page, browser, direct_leg) =
-                navigate_with_recovery(&req, proxy_configured, started, prefetched).await?;
+    run_on_local_runtime(move |_rt| Box::pin(do_fetch_with_prefetch_inner(req, prefetched)))
+}
 
-            // Non-text documents (PDF/DOCX/…) must not reach the renderer:
-            // the HTML parser accepts the binary and every text face then
-            // carries megabytes of soup — downstream markdown consumers
-            // choke on it (the LexBench scorer's HTML tokenizer spins for
-            // CPU-hours on a 2.7MB single-line PDF body). PDF/DOCX asked
-            // back as text go through the salvage extractor below; anything
-            // else is refused — bytes belong to /download. The allow list
-            // mirrors navigate.rs `renders_as_text_document` plus the
-            // html/xhtml family; an unknown (empty) type keeps the old
-            // lenient path.
-            let content_type = page.inner.content_type();
-            if !content_type.is_empty()
-                && !content_type.starts_with("text/")
-                && content_type != "text/html"
-                && content_type != "application/xhtml+xml"
-                && content_type != "application/json"
-                && !content_type.ends_with("+json")
-                && content_type != "application/xml"
-                && !content_type.ends_with("+xml")
-                && content_type != "application/javascript"
-                && content_type != "text/javascript"
+/// Async entry point for [`do_fetch_with_prefetch`].
+pub async fn do_fetch_with_prefetch_async(
+    req: FetchRequest,
+    prefetched: Option<diting::diting_net::Response>,
+) -> Result<FetchResponse> {
+    run_on_local_runtime_async(move |_rt| Box::pin(do_fetch_with_prefetch_inner(req, prefetched)))
+        .await
+}
+
+async fn do_fetch_with_prefetch_inner(
+    req: FetchRequest,
+    prefetched: Option<diting::diting_net::Response>,
+) -> Result<FetchResponse> {
+    let started = std::time::Instant::now();
+    let proxy_configured = crate::config::proxy_from_env().is_some();
+    let (mut page, browser, direct_leg) =
+        navigate_with_recovery(&req, proxy_configured, started, prefetched).await?;
+
+    // Non-text documents (PDF/DOCX/…) must not reach the renderer:
+    // the HTML parser accepts the binary and every text face then
+    // carries megabytes of soup — downstream markdown consumers
+    // choke on it (the LexBench scorer's HTML tokenizer spins for
+    // CPU-hours on a 2.7MB single-line PDF body). PDF/DOCX asked
+    // back as text go through the salvage extractor below; anything
+    // else is refused — bytes belong to /download. The allow list
+    // mirrors navigate.rs `renders_as_text_document` plus the
+    // html/xhtml family; an unknown (empty) type keeps the old
+    // lenient path.
+    let content_type = page.inner.content_type();
+    if !content_type.is_empty()
+        && !content_type.starts_with("text/")
+        && content_type != "text/html"
+        && content_type != "application/xhtml+xml"
+        && content_type != "application/json"
+        && !content_type.ends_with("+json")
+        && content_type != "application/xml"
+        && !content_type.ends_with("+xml")
+        && content_type != "application/javascript"
+        && content_type != "text/javascript"
+    {
+        // One exception: text-back requests for binary documents get
+        // the salvage extractor (pdf_text.rs) on bytes re-fetched
+        // over plain HTTP — same origin, same proxy decision as the
+        // navigation that discovered the type. Routed by content
+        // type AND magic bytes: raw.githubusercontent serves PDFs as
+        // application/octet-stream, so the sniff, not the mime, has
+        // the final word. Anything unextractable stays refused:
+        // bytes belong to /download.
+        if matches!(
+            req.format,
+            OutputFormat::Markdown | OutputFormat::Citations | OutputFormat::Text
+        ) && (content_type.contains("pdf")
+            || content_type.contains("wordprocessingml")
+            || content_type == "application/octet-stream")
+        {
+            let total_budget_ms = req.timeout_ms.unwrap_or(30_000).clamp(1_000, 120_000);
+            let remaining = std::time::Duration::from_millis(
+                total_budget_ms.saturating_sub(started.elapsed().as_millis() as u64),
+            )
+            .max(std::time::Duration::from_millis(500));
+            if let Some(raw_text) =
+                binary_document_text(&req.url, req.use_proxy, remaining, false).await
             {
-                // One exception: text-back requests for binary documents get
-                // the salvage extractor (pdf_text.rs) on bytes re-fetched
-                // over plain HTTP — same origin, same proxy decision as the
-                // navigation that discovered the type. Routed by content
-                // type AND magic bytes: raw.githubusercontent serves PDFs as
-                // application/octet-stream, so the sniff, not the mime, has
-                // the final word. Anything unextractable stays refused:
-                // bytes belong to /download.
-                if matches!(
-                    req.format,
-                    OutputFormat::Markdown | OutputFormat::Citations | OutputFormat::Text
-                ) && (content_type.contains("pdf")
-                    || content_type.contains("wordprocessingml")
-                    || content_type == "application/octet-stream")
-                {
-                    let total_budget_ms = req.timeout_ms.unwrap_or(30_000).clamp(1_000, 120_000);
-                    let remaining = std::time::Duration::from_millis(
-                        total_budget_ms.saturating_sub(started.elapsed().as_millis() as u64),
-                    )
-                    .max(std::time::Duration::from_millis(500));
-                    if let Some(raw_text) =
-                        binary_document_text(&req.url, req.use_proxy, remaining, false).await
-                    {
-                        let (sanitized, sanitize_report) = if req.sanitize {
-                            let (clean, report) = crate::sanitize::sanitize_text(&raw_text, &[]);
-                            let report = if report.is_clean() {
-                                None
-                            } else {
-                                Some(report)
-                            };
-                            (clean, report)
-                        } else {
-                            (raw_text, None)
-                        };
-                        let (text, truncated) =
-                            if req.max_chars > 0 && sanitized.chars().count() > req.max_chars {
-                                (sanitized.chars().take(req.max_chars).collect(), true)
-                            } else {
-                                (sanitized, false)
-                            };
-                        tracing::info!(
-                            url = %req.url,
-                            chars = text.len(),
-                            "fetch: pdf text extracted via salvage parser"
-                        );
-                        return Ok(FetchResponse {
-                            url: page.url(),
-                            title: None,
-                            content: text,
-                            status: page.inner.document_status(),
-                            document_language: None,
-                            truncated,
-                            captcha_event: None,
-                            js_extract_result: None,
-                            tier: Some("browser"),
-                            redirected_from: page.inner.navigation_record().redirect_chain,
-                            content_hash: None,
-                            changed_since_prev: None,
-                            sanitize_report,
-                            xhr: Vec::new(),
-                            media: Vec::new(),
-                            layout: None,
-                            resources: Vec::new(),
-                            references: Vec::new(),
-                            chunks: Vec::new(),
-                            tables: Vec::new(),
-                        });
-                    }
-                }
-                return Err(anyhow::anyhow!(
+                let (sanitized, sanitize_report) = if req.sanitize {
+                    let (clean, report) = crate::sanitize::sanitize_text(&raw_text, &[]);
+                    let report = if report.is_clean() {
+                        None
+                    } else {
+                        Some(report)
+                    };
+                    (clean, report)
+                } else {
+                    (raw_text, None)
+                };
+                let (text, truncated) =
+                    if req.max_chars > 0 && sanitized.chars().count() > req.max_chars {
+                        (sanitized.chars().take(req.max_chars).collect(), true)
+                    } else {
+                        (sanitized, false)
+                    };
+                tracing::info!(
+                    url = %req.url,
+                    chars = text.len(),
+                    "fetch: pdf text extracted via salvage parser"
+                );
+                return Ok(FetchResponse {
+                    url: page.url(),
+                    title: None,
+                    content: text,
+                    status: page.inner.document_status(),
+                    document_language: None,
+                    truncated,
+                    captcha_event: None,
+                    js_extract_result: None,
+                    tier: Some("browser"),
+                    redirected_from: page.inner.navigation_record().redirect_chain,
+                    content_hash: None,
+                    changed_since_prev: None,
+                    sanitize_report,
+                    xhr: Vec::new(),
+                    media: Vec::new(),
+                    layout: None,
+                    resources: Vec::new(),
+                    references: Vec::new(),
+                    chunks: Vec::new(),
+                    tables: Vec::new(),
+                });
+            }
+        }
+        return Err(anyhow::anyhow!(
                     "binary document ({content_type}): {} is not text-extractable; use /download for the bytes",
                     req.url
                 ));
-            }
+    }
 
-            // Auto-bypass interactive / PoW / HTTP 202 WAF challenges within
-            // the caller's remaining timeout budget (never outrunning `timeout_ms`).
-            if req.auto_bypass_challenge {
-                let dcl_only = matches!(req.wait_until, Some(FetchWaitUntil::DomContentLoaded));
-                let challenge_budget = req
-                    .timeout_ms
-                    .map(|t| {
-                        t.saturating_sub(started.elapsed().as_millis() as u64)
-                            .saturating_sub(400)
-                    })
-                    .unwrap_or(22_000);
-                ride_out_challenges(&mut page, challenge_budget, dcl_only).await?;
-            }
+    // Auto-bypass interactive / PoW / HTTP 202 WAF challenges within
+    // the caller's remaining timeout budget (never outrunning `timeout_ms`).
+    if req.auto_bypass_challenge {
+        let dcl_only = matches!(req.wait_until, Some(FetchWaitUntil::DomContentLoaded));
+        let challenge_budget = req
+            .timeout_ms
+            .map(|t| {
+                t.saturating_sub(started.elapsed().as_millis() as u64)
+                    .saturating_sub(400)
+            })
+            .unwrap_or(22_000);
+        ride_out_challenges(&mut page, challenge_budget, dcl_only).await?;
+    }
 
-            // Geo-block stub (netflix class): the direct route landed a
-            // bare phrase-matched shell, the proxy route carries the real
-            // page. The direct browser and its page are dropped FIRST —
-            // V8 isolates must be dropped in reverse creation order, so a
-            // second browser may not be built while the first one's page
-            // is still alive (v8::OwnedIsolate panics otherwise). The
-            // stub is worthless anyway; if the proxy leg fails the error
-            // says what happened.
-            if direct_leg
-                && proxy_configured
-                && geo_block_stub(&mut page)
-                && remaining_retry_nav_ms(started, req.timeout_ms).is_ok()
-            {
-                tracing::info!(
-                    url = %req.url,
-                    "fetch: geo-block stub on the direct route; retrying through the proxy"
-                );
-                let (page2, _browser2) = failover_to_proxy(
-                    page,
-                    browser,
-                    &req,
-                    direct_leg,
-                    false,
-                    "geo-block stub",
-                    started,
-                )
-                .await?;
-                page = page2;
-            }
+    // Geo-block stub (netflix class): the direct route landed a
+    // bare phrase-matched shell, the proxy route carries the real
+    // page. The direct browser and its page are dropped FIRST —
+    // V8 isolates must be dropped in reverse creation order, so a
+    // second browser may not be built while the first one's page
+    // is still alive (v8::OwnedIsolate panics otherwise). The
+    // stub is worthless anyway; if the proxy leg fails the error
+    // says what happened.
+    if direct_leg
+        && proxy_configured
+        && geo_block_stub(&mut page)
+        && remaining_retry_nav_ms(started, req.timeout_ms).is_ok()
+    {
+        tracing::info!(
+            url = %req.url,
+            "fetch: geo-block stub on the direct route; retrying through the proxy"
+        );
+        let (page2, _browser2) = failover_to_proxy(
+            page,
+            browser,
+            &req,
+            direct_leg,
+            false,
+            "geo-block stub",
+            started,
+        )
+        .await?;
+        page = page2;
+    }
 
-            // When `layout: true` is requested, warm geometry BEFORE the
-            // readiness/stability loop so `IntersectionObserver`-gated lazy
-            // demos, tables, and code blocks observe real viewport boxes and
-            // mount inside `wait_dom_stable` rather than after extraction.
-            if req.layout {
-                let _ = page.evaluate(
-                    "void(document.documentElement&&document.documentElement.scrollHeight)",
-                );
-            }
+    // When `layout: true` is requested, warm geometry BEFORE the
+    // readiness/stability loop so `IntersectionObserver`-gated lazy
+    // demos, tables, and code blocks observe real viewport boxes and
+    // mount inside `wait_dom_stable` rather than after extraction.
+    if req.layout {
+        let _ =
+            page.evaluate("void(document.documentElement&&document.documentElement.scrollHeight)");
+    }
 
-            let deadline_ms = req
-                .timeout_ms
-                .map(|t| t.saturating_sub(3_000))
-                .unwrap_or(23_000);
-            let spent = started.elapsed().as_millis() as u64;
-            let tail_budget = deadline_ms.saturating_sub(spent);
-            let wait_until = req
-                .wait_until
-                .unwrap_or(FetchWaitUntil::Done)
-                .into_engine_wait_until();
-            let explicit_wait_ms = req.wait_secs.map(user_wait_ms);
-            page.settle_for_wait_until(wait_until, explicit_wait_ms, tail_budget)
-                .await;
+    let deadline_ms = req
+        .timeout_ms
+        .map(|t| t.saturating_sub(3_000))
+        .unwrap_or(23_000);
+    let spent = started.elapsed().as_millis() as u64;
+    let tail_budget = deadline_ms.saturating_sub(spent);
+    let wait_until = req
+        .wait_until
+        .unwrap_or(FetchWaitUntil::Done)
+        .into_engine_wait_until();
+    let explicit_wait_ms = req.wait_secs.map(user_wait_ms);
+    page.settle_for_wait_until(wait_until, explicit_wait_ms, tail_budget)
+        .await;
 
-            let explicit_stage_settled = matches!(
-                wait_until,
-                diting::diting_browser::lifecycle::WaitUntil::DomContentLoaded
-                    | diting::diting_browser::lifecycle::WaitUntil::Load
-                    | diting::diting_browser::lifecycle::WaitUntil::NetworkIdle0
-                    | diting::diting_browser::lifecycle::WaitUntil::NetworkIdle2
-            );
-            let content_budget = std::time::Duration::from_millis(
-                deadline_ms.saturating_sub(started.elapsed().as_millis() as u64),
-            );
-            let needs_rendered_html = req.tables || req.format == OutputFormat::Html;
-            let rendered_html = if needs_rendered_html {
-                page.export_rendered_dom(&diting::diting_dom::DomExportOptions::html_document())
-                    .html
+    let explicit_stage_settled = matches!(
+        wait_until,
+        diting::diting_browser::lifecycle::WaitUntil::DomContentLoaded
+            | diting::diting_browser::lifecycle::WaitUntil::Load
+            | diting::diting_browser::lifecycle::WaitUntil::NetworkIdle0
+            | diting::diting_browser::lifecycle::WaitUntil::NetworkIdle2
+    );
+    let content_budget = std::time::Duration::from_millis(
+        deadline_ms.saturating_sub(started.elapsed().as_millis() as u64),
+    );
+    let needs_rendered_html = req.tables || req.format == OutputFormat::Html;
+    let rendered_html = if needs_rendered_html {
+        page.export_rendered_dom(&diting::diting_dom::DomExportOptions::html_document())
+            .html
+    } else {
+        String::new()
+    };
+    let rendered = match req.format {
+        OutputFormat::Html => String::new(),
+        OutputFormat::Markdown | OutputFormat::Citations => {
+            let md_opts = diting::diting_browser::RenderedMarkdownOptions {
+                selector: req.selector.as_deref(),
+                only_main_content: !req.full_document,
+                exclude_selectors: &req.exclude_selectors,
+                reference_links: false,
+            };
+            let md = if explicit_stage_settled {
+                page.export_rendered_markdown_with_options(&md_opts)
             } else {
-                String::new()
+                page.wait_for_rendered_markdown_with_options(&md_opts, content_budget)
+                    .await
             };
-            let rendered = match req.format {
-                OutputFormat::Html => String::new(),
-                OutputFormat::Markdown | OutputFormat::Citations => {
-                    let md_opts = diting::diting_browser::RenderedMarkdownOptions {
-                        selector: req.selector.as_deref(),
-                        only_main_content: !req.full_document,
-                        exclude_selectors: &req.exclude_selectors,
-                        reference_links: false,
-                    };
-                    let md = if explicit_stage_settled {
-                        page.export_rendered_markdown_with_options(&md_opts)
-                    } else {
-                        page.wait_for_rendered_markdown_with_options(&md_opts, content_budget)
-                            .await
-                    };
-                    if md.trim().is_empty() {
-                        tracing::warn!(
-                            url = %req.url,
-                            html_bytes = page.content().len(),
-                            "browser tier: page still has no markdown after grace"
-                        );
-                    }
-                    md
-                }
-                OutputFormat::Text => {
-                    let text = if explicit_stage_settled {
-                        page.export_rendered_text(req.selector.as_deref())
-                    } else {
-                        page.wait_for_rendered_text(req.selector.as_deref(), content_budget)
-                            .await
-                    };
-                    if text.trim().is_empty() {
-                        tracing::warn!(
-                            url = %req.url,
-                            html_bytes = page.content().len(),
-                            "browser tier: page still has no text after grace"
-                        );
-                    }
-                    text
-                }
+            if md.trim().is_empty() {
+                tracing::warn!(
+                    url = %req.url,
+                    html_bytes = page.content().len(),
+                    "browser tier: page still has no markdown after grace"
+                );
+            }
+            md
+        }
+        OutputFormat::Text => {
+            let text = if explicit_stage_settled {
+                page.export_rendered_text(req.selector.as_deref())
+            } else {
+                page.wait_for_rendered_text(req.selector.as_deref(), content_budget)
+                    .await
             };
+            if text.trim().is_empty() {
+                tracing::warn!(
+                    url = %req.url,
+                    html_bytes = page.content().len(),
+                    "browser tier: page still has no text after grace"
+                );
+            }
+            text
+        }
+    };
 
-            // Cost knobs (#279) — the explicit opt-in for expensive work,
-            // logged so the bill is observable. Layout first: the forced
-            // pass warms geometry before js_extract runs below, so a probe
-            // reading gBCR doesn't spend its timeout window on first-build.
-            let layout = if req.layout {
-                let t0 = std::time::Instant::now();
-                let facts = parse_layout_facts(&page.evaluate(
+    // Cost knobs (#279) — the explicit opt-in for expensive work,
+    // logged so the bill is observable. Layout first: the forced
+    // pass warms geometry before js_extract runs below, so a probe
+    // reading gBCR doesn't spend its timeout window on first-build.
+    let layout = if req.layout {
+        let t0 = std::time::Instant::now();
+        let facts = parse_layout_facts(&page.evaluate(
                     "JSON.stringify({h:document.documentElement.scrollHeight,w:document.documentElement.scrollWidth})",
                 ));
-                match &facts {
-                    Some(f) => tracing::info!(
-                        "fetch layout forced: {}x{} in {:?}",
-                        f.scroll_width,
-                        f.scroll_height,
-                        t0.elapsed()
-                    ),
-                    None => tracing::warn!(
-                        "fetch layout forced: probe returned no geometry in {:?}",
-                        t0.elapsed()
-                    ),
-                }
-                facts
-            } else {
-                None
-            };
+        match &facts {
+            Some(f) => tracing::info!(
+                "fetch layout forced: {}x{} in {:?}",
+                f.scroll_width,
+                f.scroll_height,
+                t0.elapsed()
+            ),
+            None => tracing::warn!(
+                "fetch layout forced: probe returned no geometry in {:?}",
+                t0.elapsed()
+            ),
+        }
+        facts
+    } else {
+        None
+    };
 
-            // HTML5 §3.1.2: `document.title` is the authoritative document
-            // title; fall back to OpenGraph/Twitter meta or top-level heading
-            // only when `document.title` is empty.
-            let title = page
+    // HTML5 §3.1.2: `document.title` is the authoritative document
+    // title; fall back to OpenGraph/Twitter meta or top-level heading
+    // only when `document.title` is empty.
+    let title = page
                 .evaluate(
                     "(document.title||'').trim()\
                      || ((document.querySelector('meta[property=\"og:title\"],meta[name=\"twitter:title\"]')||{}).content||'').trim()\
@@ -690,306 +711,312 @@ pub fn do_fetch_with_prefetch(
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string());
 
-            // Media manifest (#232): one probe over the rendered DOM —
-            // img currentSrc is the post-lazyload live value, the data-*
-            // attributes cover images that never fired, srcset keeps only
-            // its first candidate, video/audio carry sources + poster.
-            // Research loops get body + asset leads in a single /fetch.
-            let media = crate::render::finalize_media(page.inner.probe_media_urls());
+    // Media manifest (#232): one probe over the rendered DOM —
+    // img currentSrc is the post-lazyload live value, the data-*
+    // attributes cover images that never fired, srcset keeps only
+    // its first candidate, video/audio carry sources + poster.
+    // Research loops get body + asset leads in a single /fetch.
+    let media = crate::render::finalize_media(page.inner.probe_media_urls());
 
-            // The `resources:true` pass (#279): fetch the subresource bodies
-            // through the same bounded machinery the screenshot path uses,
-            // then report size + decoded dimensions per fetched asset. The
-            // bodies themselves stay out of the response — `media` carries
-            // the leads, this says which leads are real and how big.
-            let resources = if req.resources {
-                prefetch_resource_facts(&mut page).await
+    // The `resources:true` pass (#279): fetch the subresource bodies
+    // through the same bounded machinery the screenshot path uses,
+    // then report size + decoded dimensions per fetched asset. The
+    // bodies themselves stay out of the response — `media` carries
+    // the leads, this says which leads are real and how big.
+    let resources = if req.resources {
+        prefetch_resource_facts(&mut page).await
+    } else {
+        Vec::new()
+    };
+
+    // Source the content from the RENDERED DOM, not the initial HTML
+    // snapshot. On heavy SPA pages (WeChat: 6.6MB shell) the article
+    // body is filled in by JS and sits deep in document.documentElement
+    // .outerHTML — converting the whole shell to markdown then
+    // truncating to max_chars would cut the body off entirely.
+    // body.innerText (after settle/wait) is the already-rendered text.
+    // Content extraction, with the injection stripper on the
+    // text/markdown path (raw HTML is never sanitized — the caller
+    // asked for the bytes as they are).
+    let (content, sanitize_report) = match req.format {
+        OutputFormat::Html => (rendered_html.clone(), None),
+        OutputFormat::Text | OutputFormat::Markdown | OutputFormat::Citations => {
+            let raw = rendered;
+            if !req.sanitize {
+                (raw, None)
             } else {
-                Vec::new()
-            };
+                // Probe while the page is still alive: text that a
+                // human can't see (opacity 0 / sub-4px font) but
+                // innerText happily carries.
+                let hidden = crate::sanitize::parse_hidden_spans(
+                    &page.evaluate(crate::sanitize::HIDDEN_SPAN_PROBE),
+                );
+                let (clean, report) = crate::sanitize::sanitize_text(&raw, &hidden);
+                let report = if report.is_clean() {
+                    None
+                } else {
+                    Some(report)
+                };
+                (clean, report)
+            }
+        }
+    };
 
-            // Source the content from the RENDERED DOM, not the initial HTML
-            // snapshot. On heavy SPA pages (WeChat: 6.6MB shell) the article
-            // body is filled in by JS and sits deep in document.documentElement
-            // .outerHTML — converting the whole shell to markdown then
-            // truncating to max_chars would cut the body off entirely.
-            // body.innerText (after settle/wait) is the already-rendered text.
-            // Content extraction, with the injection stripper on the
-            // text/markdown path (raw HTML is never sanitized — the caller
-            // asked for the bytes as they are).
-            let (content, sanitize_report) = match req.format {
-                OutputFormat::Html => (rendered_html.clone(), None),
-                OutputFormat::Text | OutputFormat::Markdown | OutputFormat::Citations => {
-                    let raw = rendered;
-                    if !req.sanitize {
-                        (raw, None)
-                    } else {
-                        // Probe while the page is still alive: text that a
-                        // human can't see (opacity 0 / sub-4px font) but
-                        // innerText happily carries.
-                        let hidden = crate::sanitize::parse_hidden_spans(
-                            &page.evaluate(crate::sanitize::HIDDEN_SPAN_PROBE),
-                        );
-                        let (clean, report) = crate::sanitize::sanitize_text(&raw, &hidden);
-                        let report = if report.is_clean() {
-                            None
-                        } else {
-                            Some(report)
-                        };
-                        (clean, report)
+    // Embedded-document rescue (pdf.js viewers, PDFObject-style
+    // embeds): the PDF bytes never ride the navigation response and
+    // never land in the DOM's text, so both the content-type gate
+    // above and innerText miss them. Probe the live page for
+    // document URLs, byte-fetch them, splice the extracted text in
+    // BEFORE max_chars truncation so the appended body rides the
+    // same knob as the page's own text. Recall-only upside: the
+    // scorer gates on keyword recall, not precision.
+    let (content, sanitize_report) = if matches!(
+        req.format,
+        OutputFormat::Text | OutputFormat::Markdown | OutputFormat::Citations
+    ) {
+        match embedded_documents_text(&req, &mut page, started).await {
+            Some(extra) => {
+                let (extra_clean, extra_report) = if req.sanitize {
+                    let (clean, rep) = crate::sanitize::sanitize_text(&extra, &[]);
+                    (clean, (!rep.is_clean()).then_some(rep))
+                } else {
+                    (extra, None)
+                };
+                let merged_report = match (sanitize_report, extra_report) {
+                    (Some(mut a), Some(b)) => {
+                        a.zero_width_removed += b.zero_width_removed;
+                        a.hidden_spans_removed += b.hidden_spans_removed;
+                        for (k, v) in b.patterns_hit {
+                            *a.patterns_hit.entry(k).or_insert(0) += v;
+                        }
+                        Some(a)
                     }
-                }
-            };
-
-            // Embedded-document rescue (pdf.js viewers, PDFObject-style
-            // embeds): the PDF bytes never ride the navigation response and
-            // never land in the DOM's text, so both the content-type gate
-            // above and innerText miss them. Probe the live page for
-            // document URLs, byte-fetch them, splice the extracted text in
-            // BEFORE max_chars truncation so the appended body rides the
-            // same knob as the page's own text. Recall-only upside: the
-            // scorer gates on keyword recall, not precision.
-            let (content, sanitize_report) = if matches!(
-                req.format,
-                OutputFormat::Text | OutputFormat::Markdown | OutputFormat::Citations
-            ) {
-                match embedded_documents_text(&req, &mut page, started).await {
-                    Some(extra) => {
-                        let (extra_clean, extra_report) = if req.sanitize {
-                            let (clean, rep) = crate::sanitize::sanitize_text(&extra, &[]);
-                            (clean, (!rep.is_clean()).then_some(rep))
-                        } else {
-                            (extra, None)
-                        };
-                        let merged_report = match (sanitize_report, extra_report) {
-                            (Some(mut a), Some(b)) => {
-                                a.zero_width_removed += b.zero_width_removed;
-                                a.hidden_spans_removed += b.hidden_spans_removed;
-                                for (k, v) in b.patterns_hit {
-                                    *a.patterns_hit.entry(k).or_insert(0) += v;
-                                }
-                                Some(a)
-                            }
-                            (a, b) => a.or(b),
-                        };
-                        (format!("{content}\n\n{extra_clean}"), merged_report)
-                    }
-                    None => (content, sanitize_report),
-                }
-            } else {
-                (content, sanitize_report)
-            };
-
-            let (content, references) = if (req.reference_links
-                || req.format == OutputFormat::Citations)
-                && matches!(req.format, OutputFormat::Markdown | OutputFormat::Citations)
-            {
-                let cited = diting_html2md::fold_reference_links(&content);
-                let refs = cited.references.into_iter().map(Into::into).collect();
-                (cited.markdown, refs)
-            } else {
-                (content, Vec::new())
-            };
-
-            let chunks = if req.chunks
-                && matches!(
-                    req.format,
-                    OutputFormat::Markdown | OutputFormat::Citations | OutputFormat::Text
-                ) {
-                diting_html2md::chunk_markdown(&content, req.chunk_max_chars.unwrap_or(0))
-                    .into_iter()
-                    .map(Into::into)
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let tables = if req.tables {
-                crate::html_md::extract_tables_json(&rendered_html)
-            } else {
-                Vec::new()
-            };
-
-            // Truncate to max_chars (0 = unlimited). Keeps huge pages from
-            // blowing up a downstream LLM context window.
-            let (content, truncated) =
-                if req.max_chars > 0 && content.chars().count() > req.max_chars {
-                    let cut: String = content.chars().take(req.max_chars).collect();
-                    (cut, true)
-                } else {
-                    (content, false)
+                    (a, b) => a.or(b),
                 };
+                (format!("{content}\n\n{extra_clean}"), merged_report)
+            }
+            None => (content, sanitize_report),
+        }
+    } else {
+        (content, sanitize_report)
+    };
 
-            // JS extraction: evaluate the user-specified expression after page
-            // has settled and content is extracted.
-            let js_extract_result = match req.js_extract.as_ref() {
-                Some(cfg) => {
-                    Some(extract_js_global(&mut page, &cfg.expression, cfg.timeout_ms).await)
-                }
-                None => None,
-            };
+    let (content, references) = if (req.reference_links || req.format == OutputFormat::Citations)
+        && matches!(req.format, OutputFormat::Markdown | OutputFormat::Citations)
+    {
+        let cited = diting_html2md::fold_reference_links(&content);
+        let refs = cited.references.into_iter().map(Into::into).collect();
+        (cited.markdown, refs)
+    } else {
+        (content, Vec::new())
+    };
 
-            // CAPTCHA detection for structured response reporting.
-            let captcha_event = {
-                let final_url = page.url();
-                // A challenge interstitial is a short document. Serializing
-                // outerHTML of a page that already yielded a long body
-                // (GitHub, an RFC) only to scan for a widget marker holds
-                // the response past the client's read timeout. URL checks
-                // still run against an empty body.
-                let html_snapshot = if content.len() > 8_000 {
-                    String::new()
-                } else {
-                    page.content()
-                };
-                crate::captcha::detect_captcha_event(&final_url, &html_snapshot)
-            };
+    let chunks = if req.chunks
+        && matches!(
+            req.format,
+            OutputFormat::Markdown | OutputFormat::Citations | OutputFormat::Text
+        ) {
+        diting_html2md::chunk_markdown(&content, req.chunk_max_chars.unwrap_or(0))
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let tables = if req.tables {
+        crate::html_md::extract_tables_json(&rendered_html)
+    } else {
+        Vec::new()
+    };
 
-            // Background API capture (capture_xhr): the page's own XHR/fetch
-            // responses — usually the clean structured face, an order of
-            // magnitude cheaper to read than the rendered DOM. Per-body cap
-            // rides `max_chars` (the LLM-context knob), bounded so 20 bodies
-            // can't each claim the full default.
-            let nav_record = page.inner.navigation_record();
-            let doc_status = page.inner.document_status();
-            let document_language = page
-                .inner
-                .with_dom(|dom| {
-                    let html = dom.query_selector("html").ok().flatten()?;
-                    dom.with_node(html, |n| {
-                        n.get_attribute("lang")
-                            .or_else(|| n.get_attribute("xml:lang"))
-                            .unwrap_or("")
-                            .trim()
-                            .to_string()
-                    })
-                })
-                .flatten();
-            let xhr = if let Some(filters) = req.capture_xhr.as_ref() {
-                let body_cap = if req.max_chars == 0 {
-                    8_000
-                } else {
-                    req.max_chars.min(8_000)
-                };
-                // #97: the capture_xhr surface exists to read what the page's
-                // JS put on its API calls — the signed/custom outbound headers
-                // (x-s class) are half of that story, so rows carry them.
-                crate::har::xhr_bodies(&nav_record.events, filters, body_cap, true, &|rid| {
-                    page.inner.get_response_body(rid)
-                })
-            } else {
-                Vec::new()
-            };
+    // Truncate to max_chars (0 = unlimited). Keeps huge pages from
+    // blowing up a downstream LLM context window.
+    let (content, truncated) = if req.max_chars > 0 && content.chars().count() > req.max_chars {
+        let cut: String = content.chars().take(req.max_chars).collect();
+        (cut, true)
+    } else {
+        (content, false)
+    };
 
-            Ok(FetchResponse {
-                url: page.url(),
-                title,
-                content,
-                status: doc_status,
-                document_language,
-                truncated,
-                captcha_event,
-                js_extract_result,
-                tier: Some("browser"),
-                redirected_from: nav_record.redirect_chain,
-                content_hash: None,
-                changed_since_prev: None,
-                sanitize_report,
-                xhr,
-                media,
-                layout,
-                resources,
-                references,
-                chunks,
-                tables,
+    // JS extraction: evaluate the user-specified expression after page
+    // has settled and content is extracted.
+    let js_extract_result = match req.js_extract.as_ref() {
+        Some(cfg) => Some(extract_js_global(&mut page, &cfg.expression, cfg.timeout_ms).await),
+        None => None,
+    };
+
+    // CAPTCHA detection for structured response reporting.
+    let captcha_event = {
+        let final_url = page.url();
+        // A challenge interstitial is a short document. Serializing
+        // outerHTML of a page that already yielded a long body
+        // (GitHub, an RFC) only to scan for a widget marker holds
+        // the response past the client's read timeout. URL checks
+        // still run against an empty body.
+        let html_snapshot = if content.len() > 8_000 {
+            String::new()
+        } else {
+            page.content()
+        };
+        crate::captcha::detect_captcha_event(&final_url, &html_snapshot)
+    };
+
+    // Background API capture (capture_xhr): the page's own XHR/fetch
+    // responses — usually the clean structured face, an order of
+    // magnitude cheaper to read than the rendered DOM. Per-body cap
+    // rides `max_chars` (the LLM-context knob), bounded so 20 bodies
+    // can't each claim the full default.
+    let nav_record = page.inner.navigation_record();
+    let doc_status = page.inner.document_status();
+    let document_language = page
+        .inner
+        .with_dom(|dom| {
+            let html = dom.query_selector("html").ok().flatten()?;
+            dom.with_node(html, |n| {
+                n.get_attribute("lang")
+                    .or_else(|| n.get_attribute("xml:lang"))
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
             })
         })
+        .flatten();
+    let xhr = if let Some(filters) = req.capture_xhr.as_ref() {
+        let body_cap = if req.max_chars == 0 {
+            8_000
+        } else {
+            req.max_chars.min(8_000)
+        };
+        // #97: the capture_xhr surface exists to read what the page's
+        // JS put on its API calls — the signed/custom outbound headers
+        // (x-s class) are half of that story, so rows carry them.
+        crate::har::xhr_bodies(&nav_record.events, filters, body_cap, true, &|rid| {
+            page.inner.get_response_body(rid)
+        })
+    } else {
+        Vec::new()
+    };
+
+    Ok(FetchResponse {
+        url: page.url(),
+        title,
+        content,
+        status: doc_status,
+        document_language,
+        truncated,
+        captcha_event,
+        js_extract_result,
+        tier: Some("browser"),
+        redirected_from: nav_record.redirect_chain,
+        content_hash: None,
+        changed_since_prev: None,
+        sanitize_report,
+        xhr,
+        media,
+        layout,
+        resources,
+        references,
+        chunks,
+        tables,
     })
 }
 
 /// Click an element by CSS selector using JS `element.click()`.
+#[allow(dead_code)]
 pub fn do_click(req: ClickRequest) -> Result<ClickResponse> {
-    run_on_local_runtime(move |_rt| {
-        Box::pin(async move {
-            crate::rate::check_domain(&req.url).map_err(anyhow::Error::msg)?;
-            let browser = super::browser::build_browser_with_jar(
-                req.use_proxy,
-                &req.url,
-                req.tls_fingerprint.as_deref(),
-                req.cookies.is_empty(),
-            )?;
-            inject_cookies(&browser, &req.cookies, &req.url);
-            let mut page = browser.new_page().await?;
-            page.goto(&req.url).await?;
+    run_on_local_runtime(move |_rt| Box::pin(do_click_inner(req)))
+}
 
-            if let Some(wait) = req.wait_secs {
-                page.settle(user_wait_ms(wait)).await;
-            }
+/// Async entry point for [`do_click`].
+pub async fn do_click_async(req: ClickRequest) -> Result<ClickResponse> {
+    run_on_local_runtime_async(move |_rt| Box::pin(do_click_inner(req))).await
+}
 
-            let clicked = if let Some(element) = page.query_selector(&req.selector) {
-                page.click_element(element)
-                    .context("element.click() failed")?;
-                true
-            } else {
-                false
-            };
+async fn do_click_inner(req: ClickRequest) -> Result<ClickResponse> {
+    crate::rate::check_domain(&req.url).map_err(anyhow::Error::msg)?;
+    let browser = super::browser::build_browser_with_jar(
+        req.use_proxy,
+        &req.url,
+        req.tls_fingerprint.as_deref(),
+        req.cookies.is_empty(),
+    )?;
+    inject_cookies(&browser, &req.cookies, &req.url);
+    let mut page = browser.new_page().await?;
+    page.goto(&req.url).await?;
 
-            page.settle(500).await;
-            // A submit click routes through the bootstrap form glue and
-            // lands as a pending JS navigation; draining it fires the POST
-            // and moves the page to the action URL (obscura #618 class —
-            // the CDP layer drains after clicks, this is the stateless
-            // surface's equivalent).
-            if page.process_pending_navigation().await.unwrap_or(false) {
-                // The landed document needs its own event-loop slice before
-                // url/innerText are read.
-                page.settle(800).await;
-            }
-            let text_after = page
-                .evaluate("document.body.innerText")
-                .as_str()
-                .map(|s| s.to_string());
+    if let Some(wait) = req.wait_secs {
+        page.settle(user_wait_ms(wait)).await;
+    }
 
-            Ok(ClickResponse {
-                url: page.url(),
-                selector: req.selector,
-                clicked,
-                text_after,
-            })
-        })
+    let clicked = if let Some(element) = page.query_selector(&req.selector) {
+        page.click_element(element)
+            .context("element.click() failed")?;
+        true
+    } else {
+        false
+    };
+
+    page.settle(500).await;
+    // A submit click routes through the bootstrap form glue and
+    // lands as a pending JS navigation; draining it fires the POST
+    // and moves the page to the action URL (obscura #618 class —
+    // the CDP layer drains after clicks, this is the stateless
+    // surface's equivalent).
+    if page.process_pending_navigation().await.unwrap_or(false) {
+        // The landed document needs its own event-loop slice before
+        // url/innerText are read.
+        page.settle(800).await;
+    }
+    let text_after = page
+        .evaluate("document.body.innerText")
+        .as_str()
+        .map(|s| s.to_string());
+
+    Ok(ClickResponse {
+        url: page.url(),
+        selector: req.selector,
+        clicked,
+        text_after,
     })
 }
 
 /// Evaluate arbitrary JavaScript on the page.
+#[allow(dead_code)]
 pub fn do_eval(req: EvalRequest) -> Result<EvalResponse> {
-    run_on_local_runtime(move |_rt| {
-        Box::pin(async move {
-            crate::rate::check_domain(&req.url).map_err(anyhow::Error::msg)?;
-            let browser = super::browser::build_browser_with_jar(
-                req.use_proxy,
-                &req.url,
-                req.tls_fingerprint.as_deref(),
-                req.cookies.is_empty(),
-            )?;
-            inject_cookies(&browser, &req.cookies, &req.url);
-            let mut page = browser.new_page().await?;
-            page.goto(&req.url).await?;
+    run_on_local_runtime(move |_rt| Box::pin(do_eval_inner(req)))
+}
 
-            if let Some(wait) = req.wait_secs {
-                page.settle(user_wait_ms(wait)).await;
-            }
+/// Async entry point for [`do_eval`].
+pub async fn do_eval_async(req: EvalRequest) -> Result<EvalResponse> {
+    run_on_local_runtime_async(move |_rt| Box::pin(do_eval_inner(req))).await
+}
 
-            let result = page.evaluate_async(&req.script).await;
-            // A location.href-style navigation in the script lands as a
-            // pending JS navigation — drain so the reported url follows it
-            // (mirrors the CDP Runtime.evaluate path, which drains post-eval).
-            if page.process_pending_navigation().await.unwrap_or(false) {
-                page.settle(500).await;
-            }
+async fn do_eval_inner(req: EvalRequest) -> Result<EvalResponse> {
+    crate::rate::check_domain(&req.url).map_err(anyhow::Error::msg)?;
+    let browser = super::browser::build_browser_with_jar(
+        req.use_proxy,
+        &req.url,
+        req.tls_fingerprint.as_deref(),
+        req.cookies.is_empty(),
+    )?;
+    inject_cookies(&browser, &req.cookies, &req.url);
+    let mut page = browser.new_page().await?;
+    page.goto(&req.url).await?;
 
-            Ok(EvalResponse {
-                url: page.url(),
-                result,
-            })
-        })
+    if let Some(wait) = req.wait_secs {
+        page.settle(user_wait_ms(wait)).await;
+    }
+
+    let result = page.evaluate_async(&req.script).await;
+    // A location.href-style navigation in the script lands as a
+    // pending JS navigation — drain so the reported url follows it
+    // (mirrors the CDP Runtime.evaluate path, which drains post-eval).
+    if page.process_pending_navigation().await.unwrap_or(false) {
+        page.settle(500).await;
+    }
+
+    Ok(EvalResponse {
+        url: page.url(),
+        result,
     })
 }

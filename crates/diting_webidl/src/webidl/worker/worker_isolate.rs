@@ -19,7 +19,6 @@ use super::worker_classic::{
 };
 use super::worker_core::{call_method, log_console_error};
 use super::worker_csp::{check_worker_csp_rust, install_worker_csp_checker};
-use super::worker_module::is_worker_js_mime;
 use super::worker_net::{
     attach_worker_extra_surface, attach_worker_network_wrappers, close_worker_owned_ports,
     record_worker_owned_ports, terminate_child_workers,
@@ -34,6 +33,7 @@ use crate::worker_bridge::{
     WorkerNavigatorInit, WorkerOutboundEvent, MAX_CHANNEL_BYTES,
 };
 use crate::worker_wire::{deserialize_wire_value, serialize_wire_value, WirePayload};
+use diting_runtime::modules::is_javascript_mime_essence as is_worker_js_mime;
 
 pub type SyncImportFetcher =
     Arc<dyn Fn(&str, &str) -> Result<(String, String), String> + Send + Sync>;

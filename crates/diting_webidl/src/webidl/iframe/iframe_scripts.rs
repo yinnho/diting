@@ -10,7 +10,7 @@ use super::iframe_runner::{
 };
 use crate::webidl::core::v8_util::{
     as_obj, idx_bool, idx_obj, idx_str, prop_arr, prop_bool, prop_fn, prop_i32, prop_obj, prop_str,
-    prop_str_lossy, prop_u32, set_prop_bool, set_prop_str,
+    prop_str_lossy, prop_u32, set_prop_bool,
 };
 use crate::webidl::dom::dom_wrap_sel::mk_fn;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
@@ -229,6 +229,7 @@ pub(crate) fn report_iframe_uncaught_error(
 
 pub(crate) fn classify_iframe_script(
     scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
     doc: Local<'_, v8::Object>,
     s: Local<'_, v8::Object>,
     base: &str,
@@ -246,7 +247,7 @@ pub(crate) fn classify_iframe_script(
             .filter(|v| v.boolean_value(scope))
             .map(|v| v.to_rust_string_lossy(scope))
             .unwrap_or_default();
-        register_iframe_import_map(scope, doc, base, &tc);
+        super::iframe_module::register_iframe_import_map(scope, global, doc, base, &tc);
         return None;
     }
     if ty != "module"
@@ -264,167 +265,6 @@ pub(crate) fn classify_iframe_script(
 }
 
 use super::iframe_runner::resolve_iframe_module_url as resolve_url_against;
-/// Parse `<script type="importmap">` JSON and merge into `doc._iframeImportMap`.
-pub(crate) fn register_iframe_import_map(
-    scope: &mut v8::PinScope<'_, '_>,
-    doc: Local<'_, v8::Object>,
-    base_url: &str,
-    json_text: &str,
-) {
-    let parsed_obj = {
-        v8::tc_scope!(let tc, scope);
-        let jv = v8_str(tc, json_text);
-        let res = v8::json::parse(tc, jv).and_then(as_obj);
-        if tc.has_caught() {
-            tc.reset();
-            None
-        } else {
-            res
-        }
-    };
-    let Some(obj) = parsed_obj else {
-        return;
-    };
-    let map_obj = match prop_obj(scope, doc, "_iframeImportMap") {
-        Some(m) => m,
-        None => {
-            let m = v8::Object::new(scope);
-            let imp = v8::Object::new(scope);
-            let scp = v8::Object::new(scope);
-            set_prop(scope, m, "imports", imp.into());
-            set_prop(scope, m, "scopes", scp.into());
-            set_prop(scope, doc, "_iframeImportMap", m.into());
-            m
-        }
-    };
-    if let (Some(imports_obj), Some(dest)) = (
-        prop_obj(scope, obj, "imports"),
-        prop_obj(scope, map_obj, "imports"),
-    ) {
-        if let Some(keys) =
-            imports_obj.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
-        {
-            for i in 0..keys.length() {
-                if let Some(kv) = keys.get_index(scope, i) {
-                    let k = kv.to_rust_string_lossy(scope);
-                    if let Some(tv) = get_prop(scope, imports_obj, &k).filter(|v| v.is_string()) {
-                        let target = tv.to_rust_string_lossy(scope);
-                        let resolved = resolve_url_against(&target, base_url);
-                        set_prop_str(scope, dest, &k, &resolved);
-                    }
-                }
-            }
-        }
-    }
-    if let (Some(scopes_obj), Some(dest_scopes)) = (
-        prop_obj(scope, obj, "scopes"),
-        prop_obj(scope, map_obj, "scopes"),
-    ) {
-        if let Some(skeys) =
-            scopes_obj.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
-        {
-            for i in 0..skeys.length() {
-                let Some(skv) = skeys.get_index(scope, i) else {
-                    continue;
-                };
-                let scope_prefix = skv.to_rust_string_lossy(scope);
-                let Some(map_entries) = prop_obj(scope, scopes_obj, &scope_prefix) else {
-                    continue;
-                };
-                let resolved_prefix = resolve_url_against(&scope_prefix, base_url);
-                let bucket = match prop_obj(scope, dest_scopes, &resolved_prefix) {
-                    Some(b) => b,
-                    None => {
-                        let b = v8::Object::new(scope);
-                        set_prop(scope, dest_scopes, &resolved_prefix, b.into());
-                        b
-                    }
-                };
-                if let Some(mkeys) =
-                    map_entries.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
-                {
-                    for j in 0..mkeys.length() {
-                        if let Some(mkv) = mkeys.get_index(scope, j) {
-                            let k = mkv.to_rust_string_lossy(scope);
-                            if let Some(tv) =
-                                get_prop(scope, map_entries, &k).filter(|v| v.is_string())
-                            {
-                                let target = tv.to_rust_string_lossy(scope);
-                                let resolved = resolve_url_against(&target, base_url);
-                                set_prop_str(scope, bucket, &k, &resolved);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn match_specifier_in_map(
-    scope: &mut v8::PinScope<'_, '_>,
-    map_obj: Local<'_, v8::Object>,
-    raw_spec: &str,
-) -> Option<String> {
-    if let Some(exact) = get_prop(scope, map_obj, raw_spec).filter(|v| v.is_string()) {
-        return Some(exact.to_rust_string_lossy(scope));
-    }
-    let keys = map_obj.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())?;
-    let mut best_prefix_len = 0usize;
-    let mut best_resolved: Option<String> = None;
-    for i in 0..keys.length() {
-        let Some(kv) = keys.get_index(scope, i) else {
-            continue;
-        };
-        let key = kv.to_rust_string_lossy(scope);
-        if key.ends_with('/') && raw_spec.starts_with(&key) && key.len() > best_prefix_len {
-            if let Some(target) = get_prop(scope, map_obj, &key).filter(|v| v.is_string()) {
-                let target_s = target.to_rust_string_lossy(scope);
-                if target_s.ends_with('/') {
-                    best_prefix_len = key.len();
-                    best_resolved = Some(format!("{}{}", target_s, &raw_spec[key.len()..]));
-                }
-            }
-        }
-    }
-    best_resolved
-}
-
-/// Resolve a module specifier through `doc._iframeImportMap` (scopes longest
-/// prefix first, then top-level `imports`), returning `None` if unmapped.
-pub(crate) fn resolve_iframe_import_map_spec(
-    scope: &mut v8::PinScope<'_, '_>,
-    doc: Local<'_, v8::Object>,
-    raw_spec: &str,
-    base_url: &str,
-) -> Option<String> {
-    let map_obj = prop_obj(scope, doc, "_iframeImportMap")?;
-    if let Some(scopes) = prop_obj(scope, map_obj, "scopes") {
-        if let Some(skeys) =
-            scopes.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
-        {
-            let mut candidates: Vec<(usize, String)> = Vec::new();
-            for i in 0..skeys.length() {
-                if let Some(sk) = skeys.get_index(scope, i) {
-                    let s = sk.to_rust_string_lossy(scope);
-                    if base_url == s || (s.ends_with('/') && base_url.starts_with(&s)) {
-                        candidates.push((s.len(), s));
-                    }
-                }
-            }
-            candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
-            for (_, prefix) in candidates {
-                if let Some(bucket) = prop_obj(scope, scopes, &prefix) {
-                    if let Some(hit) = match_specifier_in_map(scope, bucket, raw_spec) {
-                        return Some(hit);
-                    }
-                }
-            }
-        }
-    }
-    let imports = prop_obj(scope, map_obj, "imports")?;
-    match_specifier_in_map(scope, imports, raw_spec)
-}
 
 /// Partition parser-discovered `<script>` elements into parser-blocking
 /// immediate scripts (`importmap`, inline classic, non-defer external classic)
@@ -561,7 +401,7 @@ pub(crate) fn prepare_iframe_dynamic_script(
         set_prop_bool(scope, script, "_ditingIframeScriptStarted", true);
         let base = iframe_doc_base_url(scope, global, doc);
         let tc = prop_str(scope, script, "textContent").unwrap_or_default();
-        register_iframe_import_map(scope, doc, &base, &tc);
+        super::iframe_module::register_iframe_import_map(scope, global, doc, &base, &tc);
         return;
     }
     if !matches!(
@@ -730,8 +570,8 @@ pub(crate) fn handle_dyn_iframe_script_fetch(
                 let final_u = prop_str(tc, p, "url")
                     .filter(|u| !u.is_empty())
                     .unwrap_or_else(|| abs_url.clone());
-                let ct = super::iframe_mod_attrs::extract_response_content_type(tc, p);
-                if is_mod && !super::iframe_mod_attrs::is_iframe_js_mime(&ct) {
+                let ct = super::iframe_module::extract_response_content_type(tc, p);
+                if is_mod && !super::iframe_module::is_iframe_js_mime(&ct) {
                     None
                 } else {
                     Some((body, final_u))
@@ -843,7 +683,7 @@ pub(crate) fn run_iframe_close_scripts(
         if prop_bool(scope, s, "_ditingIframeScriptStarted") {
             continue;
         }
-        let Some(is_mod) = classify_iframe_script(scope, doc, s, &base) else {
+        let Some(is_mod) = classify_iframe_script(scope, global, doc, s, &base) else {
             continue;
         };
         let has_src = call_method(scope, s, "hasAttribute", &[k_src.into()])

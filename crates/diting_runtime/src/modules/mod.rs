@@ -362,11 +362,18 @@ pub fn resolve_import(specifier: &str, base: &str) -> Result<ModuleSpecifier, ur
     }
 }
 
+pub mod child_graph;
 pub(crate) mod dynamic;
 pub(crate) mod eval;
+pub mod import_map;
 pub(crate) mod load;
 pub(crate) mod map;
 
+pub use child_graph::{
+    eval_synthetic_default, ChildCompileError, ChildEvalOutcome, ChildModEntry, ChildModuleGraph,
+    ChildModuleRequest,
+};
 pub use dynamic::import_module_dynamically;
 pub use eval::ModuleEvalError;
+pub use import_map::ImportMap;
 pub use map::{parse_import_attributes, ImportAttrError, ModuleMap};

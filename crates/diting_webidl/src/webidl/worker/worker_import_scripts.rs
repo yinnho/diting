@@ -1,15 +1,16 @@
 //! Worker `importScripts()` synchronous loader and runtime split out of
 //! `worker_scope.rs`.
 
-use super::worker_classic::{eval_classic_worker_script, extract_data_url_mime, ClassicEvalResult};
+use super::worker_classic::{extract_data_url_mime, ClassicEvalResult};
 use super::worker_core::call_method;
-use super::worker_module::is_worker_js_mime;
+use super::worker_module_eval::eval_script_in_worker_context;
 use crate::webidl::core::convert::throw_dom_exception;
 use crate::webidl::core::v8_util::{
-    as_arr, as_obj, idx_i32, idx_obj, prop_bool, prop_fn, prop_i32, prop_obj, prop_str, webidl_cb,
+    as_arr, as_obj, idx_obj, prop_bool, prop_fn, prop_i32, prop_obj, prop_str, webidl_cb,
 };
 use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::make_native_fn;
+use diting_runtime::modules::is_javascript_mime_essence as is_worker_js_mime;
 use v8::Local;
 
 pub(crate) fn make_import_scripts_fn<'s>(
@@ -257,7 +258,6 @@ webidl_cb!(pub(crate) fn cb_import_scripts_call(scope, args) {
     let Some(pair) = as_arr(args.data()) else {
         return;
     };
-    let slot = idx_i32(scope, pair, 0).unwrap_or(0);
     let Some(shim) = idx_obj(scope, pair, 1) else {
         return;
     };
@@ -328,9 +328,7 @@ webidl_cb!(pub(crate) fn cb_import_scripts_call(scope, args) {
         resolved_targets.push((raw, u, prepared_blob));
     }
 
-    let wself = prop_obj(scope, shim, "_workerSelf");
     let wself_raw = prop_obj(scope, shim, "_workerRaw");
-    let scope_chain = get_prop(scope, shim, "_workerScopeChain");
     let worker_origin = wself_raw
         .and_then(|ws| get_prop(scope, ws, "origin"))
         .filter(|v| v.is_string())
@@ -376,31 +374,31 @@ webidl_cb!(pub(crate) fn cb_import_scripts_call(scope, args) {
                         .map(|p| p.origin().ascii_serialization())
                         .is_some_and(|fo| fo != worker_origin)));
         let code_s = text_v.to_rust_string_lossy(scope);
-        if let (Some(ws), Some(ws_raw), Some(sc)) = (wself, wself_raw, scope_chain) {
-            let res = eval_classic_worker_script(
+        if let Some(ws_raw) = wself_raw {
+            if let Some(res) = eval_script_in_worker_context(
                 scope,
                 global,
-                slot,
-                ws,
                 ws_raw,
-                sc,
                 &code_s,
                 Some(&final_url),
                 !muted_errors,
-            );
-            if !matches!(res, ClassicEvalResult::Ok) {
-                if muted_errors {
-                    throw_dom_exception(
-                        scope,
-                        &format!(
-                            "Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '{raw}' failed to execute."
-                        ),
-                        "NetworkError",
-                    );
+            ) {
+                if !matches!(res, ClassicEvalResult::Ok) {
+                    if muted_errors {
+                        throw_dom_exception(
+                            scope,
+                            &format!(
+                                "Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '{raw}' failed to execute."
+                            ),
+                            "NetworkError",
+                        );
+                    }
+                    return;
                 }
-                return;
+                continue;
             }
-        } else if let Some(ev) = prop_fn(scope, global, "eval") {
+        }
+        if let Some(ev) = prop_fn(scope, global, "eval") {
             if diting_runtime::vm::with_internal_codegen_allowed(scope, |s| {
                 ev.call(s, global.into(), &[text_v])
             })

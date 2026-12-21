@@ -3,7 +3,7 @@
 //! Engine implementations live in `crate::search`; this module is the HTTP-facing
 //! acquire path that fans out and optionally hydrates result bodies.
 
-use super::fetch::fetch_url_text_with_cookies;
+use super::fetch::fetch_url_text_with_cookies_async;
 use crate::{SearchRequest, SearchResponse};
 
 /// Error type for /search (separate from anyhow so we can map to HTTP status).
@@ -455,10 +455,9 @@ pub(crate) async fn do_search_with_registry_and_plugins(
             let sem_clone = sem.clone();
             handles.push(tokio::spawn(async move {
                 let _permit = sem_clone.acquire_owned().await.ok();
-                let res = crate::server::spawn_v8_page(move || {
-                    fetch_url_text_with_cookies(url, use_proxy, wait, max_chars, &cookies)
-                })
-                .await;
+                let res =
+                    fetch_url_text_with_cookies_async(url, use_proxy, wait, max_chars, cookies)
+                        .await;
                 (i, res)
             }));
         }
