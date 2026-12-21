@@ -747,10 +747,12 @@ webidl_cb!(fn cb_fs_dir_method(scope, args, mut rv) {
                 set_prop(scope, iter, "next", next_fn.into());
             }
             let self_fn = v8::Function::builder(
-                |_: &mut v8::PinScope<'_, '_>,
+                |scope: &mut v8::PinScope<'_, '_>,
                  args: v8::FunctionCallbackArguments<'_>,
-                 mut rv: v8::ReturnValue<'_>| {
-                    rv.set(args.this().into());
+                 rv: v8::ReturnValue<'_>| {
+                    diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |_scope, args, mut rv| {
+                        rv.set(args.this().into());
+                    });
                 },
             )
             .build(scope);

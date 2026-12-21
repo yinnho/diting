@@ -894,67 +894,74 @@ webidl_cb!(fn cb_create_image_bitmap(scope, args, mut rv) {
                     let on_ok = v8::Function::builder(
                         |scope: &mut v8::PinScope<'_, '_>,
                          args: v8::FunctionCallbackArguments<'_>,
-                         mut rv: v8::ReturnValue<'_>| {
-                            let global = scope.get_current_context().global(scope);
-                            let buf_v = args.get(0);
-                            let bytes: Vec<u8> =
-                                crate::webidl::core::v8_util::bytes_from_buffer_source(buf_v).unwrap_or_default();
-                            let b64 = encode_base64(&bytes);
-                            let dims: Option<(f64, f64)> = {
-                                v8::tc_scope!(let tc, scope);
-                                let res = prop_obj(tc, global, "_OPS")
-                                    .and_then(|ops| {
-                                        let bv = v8_str(tc, &b64);
-                                        call_method(tc, ops, "op_image_info", &[bv.into()])
-                                    })
-                                    .and_then(|v| crate::webidl::core::v8_util::as_obj_or_parse_json(tc, v))
-                                    .and_then(|d| {
-                                        let w = get_prop(tc, d, "width")?.number_value(tc)?;
-                                        let h = get_prop(tc, d, "height")?.number_value(tc)?;
-                                        Some((w, h))
-                                    });
-                                if tc.has_caught() {
-                                    tc.reset();
-                                    None
-                                } else {
-                                    res
+                         rv: v8::ReturnValue<'_>| {
+                            diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |scope, args, mut rv| {
+                                let global = scope.get_current_context().global(scope);
+                                let buf_v = args.get(0);
+                                let bytes: Vec<u8> =
+                                    crate::webidl::core::v8_util::bytes_from_buffer_source(buf_v)
+                                        .unwrap_or_default();
+                                let b64 = encode_base64(&bytes);
+                                let dims: Option<(f64, f64)> = {
+                                    v8::tc_scope!(let tc, scope);
+                                    let res = prop_obj(tc, global, "_OPS")
+                                        .and_then(|ops| {
+                                            let bv = v8_str(tc, &b64);
+                                            call_method(tc, ops, "op_image_info", &[bv.into()])
+                                        })
+                                        .and_then(|v| {
+                                            crate::webidl::core::v8_util::as_obj_or_parse_json(tc, v)
+                                        })
+                                        .and_then(|d| {
+                                            let w = get_prop(tc, d, "width")?.number_value(tc)?;
+                                            let h = get_prop(tc, d, "height")?.number_value(tc)?;
+                                            Some((w, h))
+                                        });
+                                    if tc.has_caught() {
+                                        tc.reset();
+                                        None
+                                    } else {
+                                        res
+                                    }
+                                };
+                                if let Some((w, h)) = dims {
+                                    if let Some(bmp) = ib_mint_bitmap(scope, global, w, h) {
+                                        rv.set(bmp.into());
+                                        return;
+                                    }
                                 }
-                            };
-                            if let Some((w, h)) = dims {
-                                if let Some(bmp) = ib_mint_bitmap(scope, global, w, h) {
-                                    rv.set(bmp.into());
-                                    return;
-                                }
-                            }
-                            let exc = new_dom_exception(
-                                scope,
-                                "The source image could not be decoded",
-                                "InvalidStateError",
-                            );
-                            scope.throw_exception(exc);
+                                let exc = new_dom_exception(
+                                    scope,
+                                    "The source image could not be decoded",
+                                    "InvalidStateError",
+                                );
+                                scope.throw_exception(exc);
+                            });
                         },
                     )
-                    .build(scope)
-                    .unwrap();
+                    .build(scope);
                     let on_err = v8::Function::builder(
                         |scope: &mut v8::PinScope<'_, '_>,
-                         _args: v8::FunctionCallbackArguments<'_>,
-                         _rv: v8::ReturnValue<'_>| {
-                            let exc = new_dom_exception(
-                                scope,
-                                "The source image could not be decoded",
-                                "InvalidStateError",
-                            );
-                            scope.throw_exception(exc);
+                         args: v8::FunctionCallbackArguments<'_>,
+                         rv: v8::ReturnValue<'_>| {
+                            diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |scope, _args, _rv| {
+                                let exc = new_dom_exception(
+                                    scope,
+                                    "The source image could not be decoded",
+                                    "InvalidStateError",
+                                );
+                                scope.throw_exception(exc);
+                            });
                         },
                     )
-                    .build(scope)
-                    .unwrap();
-                    if let Some(chained) =
-                        call_method(scope, p_obj, "then", &[on_ok.into(), on_err.into()])
-                    {
-                        rv.set(chained);
-                        return;
+                    .build(scope);
+                    if let (Some(on_ok), Some(on_err)) = (on_ok, on_err) {
+                        if let Some(chained) =
+                            call_method(scope, p_obj, "then", &[on_ok.into(), on_err.into()])
+                        {
+                            rv.set(chained);
+                            return;
+                        }
                     }
                 }
             }

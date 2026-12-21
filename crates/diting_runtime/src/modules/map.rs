@@ -659,52 +659,52 @@ impl ModuleMap {
         import_attributes: v8::Local<'s, v8::FixedArray>,
         referrer: v8::Local<'s, v8::Module>,
     ) -> Option<v8::Local<'s, v8::Module>> {
-        // SAFETY: CallbackScope can be safely constructed from Local<Context>
-        v8::callback_scope!(unsafe scope, context);
-        let module_map = module_map_from_context(context, scope);
+        crate::op_reg::guard_v8_boundary(None, || {
+            // SAFETY: CallbackScope can be safely constructed from Local<Context>
+            v8::callback_scope!(unsafe scope, context);
+            let module_map = module_map_from_context(context, scope);
 
-        let referrer_global = v8::Global::new(scope, referrer);
-        let specifier_str = specifier.to_rust_string_lossy(scope);
-        let req_type = parse_import_attributes(scope, import_attributes, true, true)
-            .unwrap_or(RequestedModuleType::JavaScript);
+            let referrer_global = v8::Global::new(scope, referrer);
+            let specifier_str = specifier.to_rust_string_lossy(scope);
+            let req_type = parse_import_attributes(scope, import_attributes, true, true)
+                .unwrap_or(RequestedModuleType::JavaScript);
 
-        let referrer_name = module_map
-            .as_ref()
-            .and_then(|m| m.get_name_by_module(&referrer_global));
+            let referrer_name = module_map
+                .as_ref()
+                .and_then(|m| m.get_name_by_module(&referrer_global));
 
-        // The pre-resolved table answers directly; the registry lookup rides
-        // the same Option chain. A miss anywhere is a broken graph invariant
-        // (compile pre-resolves every edge the loader accepted).
-        let module = module_map.as_ref().and_then(|module_map| {
-            let data = module_map.data.borrow();
-            let info = data
-                .handles_inverted
-                .get(&referrer_global)
-                .and_then(|id| data.info.get(*id))?;
-            let request = info
-                .requests
-                .iter()
-                .find(|r| r.specifier_key == specifier_str && r.module_type == req_type)?;
-            let id = data
-                .by_name
-                .get(&(request.resolved.to_string(), request.module_type))
-                .copied()?;
-            data.handles.get(id).and_then(Clone::clone)
-        });
+            // The pre-resolved table answers directly; the registry lookup rides
+            // the same Option chain. A miss anywhere is a broken graph invariant
+            // (compile pre-resolves every edge the loader accepted).
+            let module = module_map.as_ref().and_then(|module_map| {
+                let data = module_map.data.borrow();
+                let info = data
+                    .handles_inverted
+                    .get(&referrer_global)
+                    .and_then(|id| data.info.get(*id))?;
+                let request = info
+                    .requests
+                    .iter()
+                    .find(|r| r.specifier_key == specifier_str && r.module_type == req_type)?;
+                let id = data
+                    .by_name
+                    .get(&(request.resolved.to_string(), request.module_type))
+                    .copied()?;
+                data.handles.get(id).and_then(Clone::clone)
+            });
 
-        let Some(module) = module else {
-            let msg = v8::String::new(
-                scope,
-                &format!(
+            let Some(module) = module else {
+                let err_text = format!(
                     r#"Cannot resolve module "{specifier_str}" from "{}""#,
                     referrer_name.as_deref().unwrap_or("<unknown>")
-                ),
-            )
-            .unwrap();
-            scope.throw_exception(v8::Exception::type_error(scope, msg));
-            return None;
-        };
-        Some(v8::Local::new(scope, module))
+                );
+                if let Some(msg) = safe_module_v8_str(scope, &err_text) {
+                    scope.throw_exception(v8::Exception::type_error(scope, msg));
+                }
+                return None;
+            };
+            Some(v8::Local::new(scope, module))
+        })
     }
 
     /// Wake the host loop (module-side completion: TLA handler ran,
@@ -796,34 +796,36 @@ pub(crate) fn safe_module_v8_str<'s>(
 fn import_meta_resolve_callback(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments<'_>,
-    mut rv: v8::ReturnValue,
+    rv: v8::ReturnValue,
 ) {
-    // HTML §8.1.3.8.2: specifier is coerced with ToString(specifier) (0 args -> "undefined").
-    let Some(spec_val) = args.get(0).to_string(scope) else {
-        return;
-    };
-    let specifier = spec_val.to_rust_string_lossy(scope);
-    let referrer = args.data().to_rust_string_lossy(scope);
-    let Some(module_map) = module_map_from_scope(scope) else {
-        if let Some(msg) = safe_module_v8_str(scope, "Module resolution is unavailable") {
-            let exc = v8::Exception::type_error(scope, msg);
-            scope.throw_exception(exc);
-        }
-        return;
-    };
-    match module_map.resolve(&specifier, &referrer) {
-        Ok(url) => {
-            if let Some(s) = v8::String::new(scope, url.as_str()) {
-                rv.set(s.into());
-            }
-        }
-        Err(e) => {
-            if let Some(msg) = safe_module_v8_str(scope, e.message()) {
+    crate::op_reg::guard_v8_fn(scope, args, rv, |scope, args, mut rv| {
+        // HTML §8.1.3.8.2: specifier is coerced with ToString(specifier) (0 args -> "undefined").
+        let Some(spec_val) = args.get(0).to_string(scope) else {
+            return;
+        };
+        let specifier = spec_val.to_rust_string_lossy(scope);
+        let referrer = args.data().to_rust_string_lossy(scope);
+        let Some(module_map) = module_map_from_scope(scope) else {
+            if let Some(msg) = safe_module_v8_str(scope, "Module resolution is unavailable") {
                 let exc = v8::Exception::type_error(scope, msg);
                 scope.throw_exception(exc);
             }
+            return;
+        };
+        match module_map.resolve(&specifier, &referrer) {
+            Ok(url) => {
+                if let Some(s) = v8::String::new(scope, url.as_str()) {
+                    rv.set(s.into());
+                }
+            }
+            Err(e) => {
+                if let Some(msg) = safe_module_v8_str(scope, e.message()) {
+                    let exc = v8::Exception::type_error(scope, msg);
+                    scope.throw_exception(exc);
+                }
+            }
         }
-    }
+    });
 }
 
 /// `import.meta` initialization: `url`, `main`, and `resolve(specifier)` per

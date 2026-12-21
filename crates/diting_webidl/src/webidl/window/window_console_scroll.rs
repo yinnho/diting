@@ -245,45 +245,56 @@ webidl_cb!(pub(crate) fn cb_console_create_task(scope, args, mut rv) {
     };
     let task = v8::Object::new(scope);
     set_prop(scope, task, "name", name_s.into());
-    let run_fn = v8::Function::builder(
+    let Some(run_fn) = v8::Function::builder(
         |scope: &mut v8::PinScope<'_, '_>,
          args: v8::FunctionCallbackArguments<'_>,
-         mut rv: v8::ReturnValue<'_>| {
-            let fn_v = args.get(0);
-            let Some(func) = as_fn(fn_v) else {
-                throw_type_error(
-                    scope,
-                    "Failed to execute 'run' on 'ConsoleTask': parameter 1 is not of type 'Function'.",
-                );
-                return;
-            };
-            let n = args.length();
-            let mut argv = Vec::with_capacity((n - 1).max(0) as usize);
-            for i in 1..n {
-                argv.push(args.get(i));
-            }
-            let global = scope.get_current_context().global(scope);
-            let exc_opt: Option<Local<'_, v8::Value>> = {
-                v8::tc_scope!(let tc, scope);
-                let u = v8::undefined(tc);
-                let res = func.call(tc, u.into(), &argv);
-                if tc.has_caught() {
-                    let e = tc.exception();
-                    tc.reset();
-                    e
-                } else {
-                    rv_opt(&mut rv, res);
-                    None
+         rv: v8::ReturnValue<'_>| {
+            diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |scope, args, mut rv| {
+                let fn_v = args.get(0);
+                let Some(func) = as_fn(fn_v) else {
+                    throw_type_error(
+                        scope,
+                        "Failed to execute 'run' on 'ConsoleTask': parameter 1 is not of type 'Function'.",
+                    );
+                    return;
+                };
+                let n = args.length();
+                let mut argv = Vec::with_capacity((n - 1).max(0) as usize);
+                for i in 1..n {
+                    argv.push(args.get(i));
                 }
-            };
-            if let Some(e) = exc_opt {
-                let _ = crate::webidl::core::v8_util::priv_call(scope, global, b"diting#g:reportUncaughtError", &[e]);
-            }
+                let global = scope.get_current_context().global(scope);
+                let exc_opt: Option<Local<'_, v8::Value>> = {
+                    v8::tc_scope!(let tc, scope);
+                    let u = v8::undefined(tc);
+                    let res = func.call(tc, u.into(), &argv);
+                    if tc.has_caught() {
+                        if tc.has_terminated() {
+                            return;
+                        }
+                        let e = tc.exception();
+                        tc.reset();
+                        e
+                    } else {
+                        rv_opt(&mut rv, res);
+                        None
+                    }
+                };
+                if let Some(e) = exc_opt {
+                    let _ = crate::webidl::core::v8_util::priv_call(
+                        scope,
+                        global,
+                        b"diting#g:reportUncaughtError",
+                        &[e],
+                    );
+                }
+            });
         },
     )
     .length(1)
-    .build(scope)
-    .unwrap();
+    .build(scope) else {
+        return;
+    };
     let run_name = v8_str(scope, "run");
     run_fn.set_name(run_name);
     set_prop(scope, task, "run", run_fn.into());
@@ -548,40 +559,42 @@ pub(crate) fn do_window_scroll_on(
     if let Some(cb) = v8::Function::builder(
         |scope: &mut v8::PinScope<'_, '_>,
          args: v8::FunctionCallbackArguments<'_>,
-         _rv: v8::ReturnValue<'_>| {
-            v8::tc_scope!(let tc, scope);
-            let global = tc.get_current_context().global(tc);
-            let arr = as_arr(args.data());
-            let doc = arr.and_then(|a| a.get_index(tc, 0)).and_then(as_obj);
-            let win_target = arr
-                .and_then(|a| a.get_index(tc, 1))
-                .and_then(as_obj)
-                .unwrap_or(global);
-            let ev_ctor = prop_fn(tc, global, "Event");
-            if let Some(ctor) = ev_ctor {
-                let scroll_s = v8_str(tc, "scroll");
-                let no_bub = v8::Object::new(tc);
-                set_prop_bool(tc, no_bub, "bubbles", false);
-                if let Some(d) = doc {
+         rv: v8::ReturnValue<'_>| {
+            diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |scope, args, _rv| {
+                v8::tc_scope!(let tc, scope);
+                let global = tc.get_current_context().global(tc);
+                let arr = as_arr(args.data());
+                let doc = arr.and_then(|a| a.get_index(tc, 0)).and_then(as_obj);
+                let win_target = arr
+                    .and_then(|a| a.get_index(tc, 1))
+                    .and_then(as_obj)
+                    .unwrap_or(global);
+                let ev_ctor = prop_fn(tc, global, "Event");
+                if let Some(ctor) = ev_ctor {
+                    let scroll_s = v8_str(tc, "scroll");
+                    let no_bub = v8::Object::new(tc);
+                    set_prop_bool(tc, no_bub, "bubbles", false);
+                    if let Some(d) = doc {
+                        if let Some(ev) = ctor.new_instance(tc, &[scroll_s.into(), no_bub.into()]) {
+                            let _ = call_method(tc, d, "dispatchEvent", &[ev.into()]);
+                        }
+                    }
                     if let Some(ev) = ctor.new_instance(tc, &[scroll_s.into(), no_bub.into()]) {
-                        let _ = call_method(tc, d, "dispatchEvent", &[ev.into()]);
+                        let _ = call_method(tc, win_target, "dispatchEvent", &[ev.into()]);
+                    }
+                    if let Some(d) = doc {
+                        let se_s = v8_str(tc, "scrollend");
+                        let bub = v8::Object::new(tc);
+                        set_prop_bool(tc, bub, "bubbles", true);
+                        if let Some(ev) = ctor.new_instance(tc, &[se_s.into(), bub.into()]) {
+                            let _ = call_method(tc, d, "dispatchEvent", &[ev.into()]);
+                        }
                     }
                 }
-                if let Some(ev) = ctor.new_instance(tc, &[scroll_s.into(), no_bub.into()]) {
-                    let _ = call_method(tc, win_target, "dispatchEvent", &[ev.into()]);
+                if tc.has_caught() && !tc.has_terminated() {
+                    tc.reset();
                 }
-                if let Some(d) = doc {
-                    let se_s = v8_str(tc, "scrollend");
-                    let bub = v8::Object::new(tc);
-                    set_prop_bool(tc, bub, "bubbles", true);
-                    if let Some(ev) = ctor.new_instance(tc, &[se_s.into(), bub.into()]) {
-                        let _ = call_method(tc, d, "dispatchEvent", &[ev.into()]);
-                    }
-                }
-            }
-            if tc.has_caught() {
-                tc.reset();
-            }
+            });
         },
     )
     .data(targets.into())

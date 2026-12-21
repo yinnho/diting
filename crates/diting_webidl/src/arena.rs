@@ -147,10 +147,12 @@ impl<T> NativeArena<T> {
             scope,
             obj,
             Box::new(move |_iso: &mut v8::Isolate| {
-                flag.set(true);
-                if let Ok(mut pending) = q.try_borrow_mut() {
-                    pending.push(raw);
-                }
+                diting_runtime::op_reg::guard_v8_boundary((), || {
+                    flag.set(true);
+                    if let Ok(mut pending) = q.try_borrow_mut() {
+                        pending.push(raw);
+                    }
+                });
             }),
         );
         self.slots[idx] = Some(ArenaEntry {

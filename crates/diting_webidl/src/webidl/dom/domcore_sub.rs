@@ -329,41 +329,43 @@ webidl_cb!(fn cb_sr_get(scope, args, mut rv) {
 
 fn flush_slotchange_cb(
     scope: &mut v8::PinScope<'_, '_>,
-    _args: v8::FunctionCallbackArguments<'_>,
-    _rv: v8::ReturnValue<'_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    rv: v8::ReturnValue<'_>,
 ) {
-    let global = scope.get_current_context().global(scope);
-    priv_set_bool(scope, global, b"diting#g:slotChangeArmed", false);
-    let Some(set_obj) = priv_get_set(scope, global, b"diting#g:pendingSlotChange") else {
-        return;
-    };
-    let arr = set_obj.as_array(scope);
-    set_obj.clear();
-    let Some(ev_ctor) =
-        get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
-        return;
-    };
-    let ty = v8_str(scope, "slotchange");
-    for i in 0..arr.length() {
-        let Some(nid_v) = arr.get_index(scope, i) else {
-            continue;
+    diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |scope, _args, _rv| {
+        let global = scope.get_current_context().global(scope);
+        priv_set_bool(scope, global, b"diting#g:slotChangeArmed", false);
+        let Some(set_obj) = priv_get_set(scope, global, b"diting#g:pendingSlotChange") else {
+            return;
         };
-        let Some(slot_obj) = Some::<Local<v8::Value>>(
-            crate::webidl::dom::dom_wrap_sel::wrap_val_fast(scope, global, nid_v),
-        )
-        .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
-            continue;
+        let arr = set_obj.as_array(scope);
+        set_obj.clear();
+        let Some(ev_ctor) =
+            get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        else {
+            return;
         };
-        let init = v8::Object::new(scope);
-        let bt = v8::Boolean::new(scope, true);
-        let bk: Local<Name> = v8_str(scope, "bubbles").into();
-        let _ = init.set(scope, bk.into(), bt.into());
-        if let Some(ev) = ev_ctor.new_instance(scope, &[ty.into(), init.into()]) {
-            let _ = call_method(scope, slot_obj, "dispatchEvent", &[ev.into()]);
+        let ty = v8_str(scope, "slotchange");
+        for i in 0..arr.length() {
+            let Some(nid_v) = arr.get_index(scope, i) else {
+                continue;
+            };
+            let Some(slot_obj) = Some::<Local<v8::Value>>(
+                crate::webidl::dom::dom_wrap_sel::wrap_val_fast(scope, global, nid_v),
+            )
+            .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok()) else {
+                continue;
+            };
+            let init = v8::Object::new(scope);
+            let bt = v8::Boolean::new(scope, true);
+            let bk: Local<Name> = v8_str(scope, "bubbles").into();
+            let _ = init.set(scope, bk.into(), bt.into());
+            if let Some(ev) = ev_ctor.new_instance(scope, &[ty.into(), init.into()]) {
+                let _ = call_method(scope, slot_obj, "dispatchEvent", &[ev.into()]);
+            }
         }
-    }
+    });
 }
 
 pub(crate) fn enqueue_slotchange_i32s(

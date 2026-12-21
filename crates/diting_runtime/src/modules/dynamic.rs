@@ -42,6 +42,24 @@ use super::{ModuleError, ModuleEvalError, ModuleId, ModuleLoaderError};
 /// TypeError, not a crash.
 pub fn import_module_dynamically<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    host_defined_options: v8::Local<'s, v8::Data>,
+    resource_name: v8::Local<'s, v8::Value>,
+    specifier: v8::Local<'s, v8::String>,
+    import_attributes: v8::Local<'s, v8::FixedArray>,
+) -> Option<v8::Local<'s, v8::Promise>> {
+    crate::op_reg::guard_v8_boundary(None, || {
+        import_module_dynamically_inner(
+            scope,
+            host_defined_options,
+            resource_name,
+            specifier,
+            import_attributes,
+        )
+    })
+}
+
+fn import_module_dynamically_inner<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
     _host_defined_options: v8::Local<'s, v8::Data>,
     resource_name: v8::Local<'s, v8::Value>,
     specifier: v8::Local<'s, v8::String>,

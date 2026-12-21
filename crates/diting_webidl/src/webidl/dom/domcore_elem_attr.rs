@@ -662,53 +662,55 @@ unsafe extern "C" fn fast_el_set_attr(
     val: Local<v8::Value>,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
-    // SAFETY: `name` and `options` are non-null and valid for the duration of the call.
-    let (bytes, opts) = unsafe { ((&*name).as_bytes(), &*options) };
-    if let Ok(n_s) = std::str::from_utf8(bytes) {
-        if n_s.is_ascii()
-            && !n_s.bytes().any(|b| b.is_ascii_uppercase())
-            && !is_special_set_attr(n_s)
-        {
-            if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(recv) {
-                if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 && nid >= 0 {
-                    if let Ok(val_s) = Local::<v8::String>::try_from(val) {
-                        // SAFETY: `opts` belongs to the currently entered isolate on this thread.
-                        let isolate = unsafe { opts.isolate_unchecked() };
-                        let mut buf = [0u8; 256];
-                        if let Some(val_str) =
-                            crate::dom_wrapper::v8_str_ascii_fast(isolate, val_s, &mut buf)
-                        {
-                            let addr = diting_runtime::isolate_identity(isolate);
-                            if let Some(w) = crate::dom_core::with_dom_core_tree_host_by_addr(
-                                addr,
-                                |c, dom, h| c.set_attribute(dom, h, nid, n_s, val_str, ""),
-                            ) {
-                                if !w.has_reactions() && !w.sh {
+    diting_runtime::op_reg::guard_v8_boundary((), || {
+        // SAFETY: `name` and `options` are non-null and valid for the duration of the call.
+        let (bytes, opts) = unsafe { ((&*name).as_bytes(), &*options) };
+        if let Ok(n_s) = std::str::from_utf8(bytes) {
+            if n_s.is_ascii()
+                && !n_s.bytes().any(|b| b.is_ascii_uppercase())
+                && !is_special_set_attr(n_s)
+            {
+                if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(recv) {
+                    if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 && nid >= 0 {
+                        if let Ok(val_s) = Local::<v8::String>::try_from(val) {
+                            // SAFETY: `opts` belongs to the currently entered isolate on this thread.
+                            let isolate = unsafe { opts.isolate_unchecked() };
+                            let mut buf = [0u8; 256];
+                            if let Some(val_str) =
+                                crate::dom_wrapper::v8_str_ascii_fast(isolate, val_s, &mut buf)
+                            {
+                                let addr = diting_runtime::isolate_identity(isolate);
+                                if let Some(w) = crate::dom_core::with_dom_core_tree_host_by_addr(
+                                    addr,
+                                    |c, dom, h| c.set_attribute(dom, h, nid, n_s, val_str, ""),
+                                ) {
+                                    if !w.has_reactions() && !w.sh {
+                                        return;
+                                    }
+                                    // SAFETY: `opts` originates from this active Fast API callback.
+                                    v8::callback_scope!(unsafe scope, opts);
+                                    let global = resolve_elem_global_opt(scope, None, recv);
+                                    if w.has_reactions() {
+                                        handle_dom_attr_write(scope, global, recv, &w, true);
+                                    }
+                                    if w.sh {
+                                        let _ = call_global(
+                                            scope,
+                                            global,
+                                            "__prepareInsertedStylesheetLink",
+                                            &[recv.into()],
+                                        );
+                                    }
                                     return;
                                 }
-                                // SAFETY: `opts` originates from this active Fast API callback.
-                                v8::callback_scope!(unsafe scope, opts);
-                                let global = resolve_elem_global_opt(scope, None, recv);
-                                if w.has_reactions() {
-                                    handle_dom_attr_write(scope, global, recv, &w, true);
-                                }
-                                if w.sh {
-                                    let _ = call_global(
-                                        scope,
-                                        global,
-                                        "__prepareInsertedStylesheetLink",
-                                        &[recv.into()],
-                                    );
-                                }
-                                return;
                             }
                         }
                     }
                 }
             }
         }
-    }
-    fast_el_set_attr_slow(recv, bytes, val, opts);
+        fast_el_set_attr_slow(recv, bytes, val, opts);
+    });
 }
 
 static FAST_EL_SET_ATTR_INFO: crate::webidl::finalize::finalize_window::SyncCFunctionInfo =
@@ -1005,86 +1007,9 @@ webidl_cb!(pub(crate) fn cb_el_get_attr_names(scope, args, mut rv) {
     rv.set(out.into());
 });
 
-#[inline(never)]
-fn fast_el_has_attr_slow(
-    recv: Local<v8::Object>,
-    bytes: &[u8],
-    opts: &v8::fast_api::FastApiCallbackOptions,
-) -> bool {
-    // SAFETY: `opts` originates from an active V8 Fast API callback on this thread.
-    v8::callback_scope!(unsafe scope, opts);
-    let Some(n_js) = v8::String::new_from_one_byte(scope, bytes, v8::NewStringType::Normal) else {
-        return false;
-    };
-    let mut n_buf = [MaybeUninit::<u8>::uninit(); 128];
-    let n_rust = n_js.to_rust_cow_lossy(scope, &mut n_buf);
-    if let Some((nid, is_html_brand)) = match dom_node_nid_and_brand(scope, recv) {
-        Some((n, b)) if n >= 0 => Some((n, (b & DOM_BRAND_HTML) != 0)),
-        _ => nid_i32(scope, recv).filter(|&n| n >= 0).map(|n| (n, false)),
-    } {
-        if let Some(has) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
-            if h.has_attribute(nid, &n_rust) {
-                return true;
-            }
-            if n_rust.bytes().any(|b| b.is_ascii_uppercase())
-                && (is_html_brand || h.wrap_meta(nid).is_html_ns)
-            {
-                let lower = n_rust.to_ascii_lowercase();
-                return h.has_attribute(nid, &lower);
-            }
-            false
-        }) {
-            return has;
-        }
-    }
-    call_method(scope, recv, "getAttribute", &[n_js.into()]).is_some_and(|v| !v.is_null())
-}
-
-// SAFETY: V8 TurboFan invokes Fast API callbacks with valid handles, a non-null
-// `FastApiOneByteString` matching `SeqOneByteString`, and a valid `options` ptr.
-unsafe extern "C" fn fast_el_has_attr(
-    recv: Local<v8::Object>,
-    name: *const v8::fast_api::FastApiOneByteString,
-    options: *mut v8::fast_api::FastApiCallbackOptions,
-) -> bool {
-    // SAFETY: `name` and `options` are non-null and valid for the duration of the call.
-    let (bytes, opts) = unsafe { ((&*name).as_bytes(), &*options) };
-    if let Ok(n_s) = std::str::from_utf8(bytes) {
-        if n_s.is_ascii() && !n_s.bytes().any(|b| b.is_ascii_uppercase()) {
-            if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(recv) {
-                if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 && nid >= 0 {
-                    // SAFETY: `opts` belongs to the currently entered isolate on this thread.
-                    let addr =
-                        unsafe { diting_runtime::isolate_identity(opts.isolate_unchecked()) };
-                    if let Some(has) = crate::dom_direct::with_dom_tree_by_addr(addr, |h| {
-                        h.has_attribute(nid, n_s)
-                    }) {
-                        return has;
-                    }
-                }
-            }
-        }
-    }
-    fast_el_has_attr_slow(recv, bytes, opts)
-}
-
-static FAST_EL_HAS_ATTR_INFO: crate::webidl::finalize::finalize_window::SyncCFunctionInfo =
-    crate::webidl::finalize::finalize_window::SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
-        v8::fast_api::Type::Bool.as_info(),
-        &[
-            v8::fast_api::Type::V8Value.as_info(),
-            v8::fast_api::Type::SeqOneByteString.as_info(),
-            v8::fast_api::Type::CallbackOptions.as_info(),
-        ],
-        v8::fast_api::Int64Representation::Number,
-    ));
-
-pub(crate) static FAST_EL_HAS_ATTR: crate::webidl::finalize::finalize_window::SyncCFunction =
-    crate::webidl::finalize::finalize_window::SyncCFunction::new(
-        fast_el_has_attr as *const std::ffi::c_void,
-        &FAST_EL_HAS_ATTR_INFO,
-    );
-
+// Non-void V8 Fast API registration for `hasAttribute` is intentionally omitted:
+// V8 152 aborts (`Builtin::kAbort(kUnsupportedDeopt)`) on lazy deopt after any
+// non-void Fast API call whose slow path invokes user JS (`getAttribute`).
 webidl_cb!(pub(crate) fn cb_el_has_attr(scope, args, mut rv) {
     if !crate::webidl::finalize::finalize_ladders::check_min_args(scope, args.length(), 1, "Element", "hasAttribute")
     {
@@ -1205,7 +1130,7 @@ pub(crate) fn install_element_attrs(scope: &mut v8::PinScope<'_, '_>, ep: Local<
         cb_el_get_attr_names,
         None,
     );
-    def_fast_mth(scope, "hasAttribute", 1, cb_el_has_attr, &FAST_EL_HAS_ATTR);
+    svg_dmth(scope, ep, "hasAttribute", 1, cb_el_has_attr, None);
     svg_dmth(scope, ep, "hasAttributes", 0, cb_el_has_attrs, None);
     svg_dmth(scope, ep, "toggleAttribute", 1, cb_el_toggle_attr, None);
 }

@@ -191,25 +191,27 @@ fn schedule_microtask_event(
 fn cb_dispatch_ev(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments<'_>,
-    _rv: v8::ReturnValue<'_>,
+    rv: v8::ReturnValue<'_>,
 ) {
-    let Ok(data) = Local::<v8::Array>::try_from(args.data()) else {
-        return;
-    };
-    let Some(target) = data
-        .get_index(scope, 0)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return;
-    };
-    let Some(name) = data
-        .get_index(scope, 1)
-        .map(|v| v.to_rust_string_lossy(scope))
-    else {
-        return;
-    };
-    let global = scope.get_current_context().global(scope);
-    dispatch_simple_event(scope, global, target, &name);
+    diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |scope, args, _rv| {
+        let Ok(data) = Local::<v8::Array>::try_from(args.data()) else {
+            return;
+        };
+        let Some(target) = data
+            .get_index(scope, 0)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            return;
+        };
+        let Some(name) = data
+            .get_index(scope, 1)
+            .map(|v| v.to_rust_string_lossy(scope))
+        else {
+            return;
+        };
+        let global = scope.get_current_context().global(scope);
+        dispatch_simple_event(scope, global, target, &name);
+    });
 }
 
 fn check_element_csp(
@@ -343,6 +345,14 @@ struct SubresItem<'s> {
 fn cb_subres_start(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments<'_>,
+    rv: v8::ReturnValue<'_>,
+) {
+    diting_runtime::op_reg::guard_v8_fn(scope, args, rv, cb_subres_start_inner);
+}
+
+fn cb_subres_start_inner(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
     mut rv: v8::ReturnValue<'_>,
 ) {
     let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
@@ -396,6 +406,14 @@ fn cb_subres_start(
 }
 
 fn cb_subres_done(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    rv: v8::ReturnValue<'_>,
+) {
+    diting_runtime::op_reg::guard_v8_fn(scope, args, rv, cb_subres_done_inner);
+}
+
+fn cb_subres_done_inner(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments<'_>,
     _rv: v8::ReturnValue<'_>,
@@ -537,26 +555,28 @@ fn cb_subres_done(
 fn cb_subres_fail(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments<'_>,
-    _rv: v8::ReturnValue<'_>,
+    rv: v8::ReturnValue<'_>,
 ) {
-    let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
-        return;
-    };
-    let flags = ctx
-        .get_index(scope, 11)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
-    if (flags & FLAG_IS_POSTER) != 0 {
-        return;
-    }
-    let Some(err_tgt) = ctx
-        .get_index(scope, 1)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return;
-    };
-    let global = scope.get_current_context().global(scope);
-    dispatch_simple_event(scope, global, err_tgt, "error");
+    diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |scope, args, _rv| {
+        let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
+            return;
+        };
+        let flags = ctx
+            .get_index(scope, 11)
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0);
+        if (flags & FLAG_IS_POSTER) != 0 {
+            return;
+        }
+        let Some(err_tgt) = ctx
+            .get_index(scope, 1)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        else {
+            return;
+        };
+        let global = scope.get_current_context().global(scope);
+        dispatch_simple_event(scope, global, err_tgt, "error");
+    });
 }
 
 impl JsRuntime {

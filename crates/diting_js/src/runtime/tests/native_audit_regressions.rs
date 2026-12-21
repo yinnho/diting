@@ -3090,3 +3090,67 @@ async fn wave_a_p0_crash_ub_realm_iframe_ops_hardening() {
     assert_eq!(v["popupProbe"]["hasTT"], "undefined", "{v}");
     assert_eq!(v["popupProbe"]["hasOps"], "undefined", "{v}");
 }
+
+#[tokio::test]
+async fn wave_e_fast_api_deopt_oom_and_speech_regressions() {
+    let mut rt = setup_runtime(
+        "<!doctype html><html><body><div id='a'></div><div id='b'></div></body></html>",
+    );
+    rt.set_url("https://example.test/");
+    let mut csp = crate::security::CspPolicyList::default();
+    csp.add_header_value("style-src 'self'");
+    rt.set_csp(csp);
+    let res = rt
+        .call_function_on_remote(
+            r#"() => {
+                // E1: TurboFan hot loop on Element.prototype.hasAttribute with
+                // PropertyCell invalidation inside slow-path getAttribute (must
+                // not trigger V8 Builtin::kAbort(kUnsupportedDeopt)).
+                let flag = 1;
+                let trip = false;
+                const fake = {
+                    hasAttribute: Element.prototype.hasAttribute,
+                    getAttribute() {
+                        if (trip) flag = 2;
+                        return '1';
+                    },
+                };
+                function hot(o) {
+                    return o.hasAttribute('x') ? flag : 0;
+                }
+                for (let i = 0; i < 15000; i++) hot(fake);
+                trip = true;
+                const deoptRes = hot(fake);
+
+                // E2: Tampered speechSynthesis._q must not panic.
+                speechSynthesis._q = {};
+                speechSynthesis.speak(new SpeechSynthesisUtterance('ok'));
+                const speechOk = Array.isArray(speechSynthesis._q.list);
+
+                // E2: Sparse / huge length in CSP qsa_objs must not SIGABRT OOM.
+                const d = document.createElement('div');
+                d.querySelectorAll = () => ({ length: 0x3fffffff });
+                document.body.appendChild(d);
+                const qsaSurvived = d.isConnected === true;
+
+                // E4: nextSibling access stays sound.
+                const sibId = document.getElementById('a').nextSibling.id;
+
+                return { deoptRes, speechOk, qsaSurvived, sibId };
+            }"#,
+            None,
+            &[],
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    let v = res
+        .value
+        .clone()
+        .unwrap_or_else(|| panic!("wave_e test returned no value: res={res:?}"));
+    assert_eq!(v["deoptRes"], 2, "{v}");
+    assert_eq!(v["speechOk"], true, "{v}");
+    assert_eq!(v["qsaSurvived"], true, "{v}");
+    assert_eq!(v["sibId"], "b", "{v}");
+}

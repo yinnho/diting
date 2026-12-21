@@ -110,22 +110,24 @@ fn schedule_selectionchange(
     if let Some(cb) = v8::Function::builder(
         |scope: &mut v8::PinScope<'_, '_>,
          args: v8::FunctionCallbackArguments<'_>,
-         _rv: v8::ReturnValue<'_>| {
-            let global = scope.get_current_context().global(scope);
-            let Some(doc) = as_obj(args.data()) else {
-                return;
-            };
-            set_prop_bool(scope, doc, "_selChangePending", false);
-            if let Some(ev_ctor) = prop_fn(scope, global, "Event") {
-                let nm = v8_str(scope, "selectionchange");
-                if let Some(ev) = ev_ctor.new_instance(scope, &[nm.into()]) {
-                    if let Some(st) = crate::native::event::state_of(scope, ev) {
-                        let tr = v8::Boolean::new(scope, true);
-                        let _ = st.set_index(scope, crate::native::event::S_TRUSTED, tr.into());
+         rv: v8::ReturnValue<'_>| {
+            diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |scope, args, _rv| {
+                let global = scope.get_current_context().global(scope);
+                let Some(doc) = as_obj(args.data()) else {
+                    return;
+                };
+                set_prop_bool(scope, doc, "_selChangePending", false);
+                if let Some(ev_ctor) = prop_fn(scope, global, "Event") {
+                    let nm = v8_str(scope, "selectionchange");
+                    if let Some(ev) = ev_ctor.new_instance(scope, &[nm.into()]) {
+                        if let Some(st) = crate::native::event::state_of(scope, ev) {
+                            let tr = v8::Boolean::new(scope, true);
+                            let _ = st.set_index(scope, crate::native::event::S_TRUSTED, tr.into());
+                        }
+                        let _ = call_method(scope, doc, "dispatchEvent", &[ev.into()]);
                     }
-                    let _ = call_method(scope, doc, "dispatchEvent", &[ev.into()]);
                 }
-            }
+            });
         },
     )
     .data(doc.into())

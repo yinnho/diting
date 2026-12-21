@@ -387,97 +387,97 @@ pub(crate) fn storage_notify(
             if let Some(cb) = v8::Function::builder(
                 |scope: &mut v8::PinScope<'_, '_>,
                  args: v8::FunctionCallbackArguments<'_>,
-                 _rv: v8::ReturnValue<'_>| {
-                    let Some(arr) = as_arr(args.data()) else {
-                        return;
-                    };
-                    let (Some(et), Some(ev), Some(win)) = (
-                        idx_obj(scope, arr, 0),
-                        arr.get_index(scope, 1),
-                        idx_obj(scope, arr, 2),
-                    ) else {
-                        return;
-                    };
-                    let global = scope.get_current_context().global(scope);
-                    let _ = call_method(scope, et, "dispatchEvent", &[ev]);
-                    // Reflect iframe `<body onstorage="...">` onto iframe window if no JS `window.onstorage` ran.
-                    if !win.strict_equals(global.into()) {
-                        v8::tc_scope!(let btc, scope);
-                        let ok = istr(btc, b"onstorage");
-                        let has_fn = win
-                            .get(btc, ok.into())
-                            .is_some_and(|v| v.is_function());
-                        if !has_fn {
-                            let dk = istr(btc, b"document");
-                            let bk = istr(btc, b"body");
-                            if let Some(body) = win
-                                .get(btc, dk.into())
-                                .and_then(as_obj)
-                                .and_then(|d| d.get(btc, bk.into()))
-                                .and_then(as_obj)
-                            {
-                                let ak = istr(btc, b"onstorage");
-                                if let Some(code) = call_method(btc, body, "getAttribute", &[ak.into()])
-                                    .filter(|v| v.is_string())
-                                    .map(|v| v.to_rust_string_lossy(btc))
-                                    .filter(|s| !s.is_empty())
+                 rv: v8::ReturnValue<'_>| {
+                    diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |scope, args, _rv| {
+                        let Some(arr) = as_arr(args.data()) else {
+                            return;
+                        };
+                        let (Some(et), Some(ev), Some(win)) = (
+                            idx_obj(scope, arr, 0),
+                            arr.get_index(scope, 1),
+                            idx_obj(scope, arr, 2),
+                        ) else {
+                            return;
+                        };
+                        let global = scope.get_current_context().global(scope);
+                        let _ = call_method(scope, et, "dispatchEvent", &[ev]);
+                        // Reflect iframe `<body onstorage="...">` onto iframe window if no JS `window.onstorage` ran.
+                        if !win.strict_equals(global.into()) {
+                            v8::tc_scope!(let btc, scope);
+                            let ok = istr(btc, b"onstorage");
+                            let has_fn = win
+                                .get(btc, ok.into())
+                                .is_some_and(|v| v.is_function());
+                            if !has_fn {
+                                let dk = istr(btc, b"document");
+                                let bk = istr(btc, b"body");
+                                if let Some(body) = win
+                                    .get(btc, dk.into())
+                                    .and_then(as_obj)
+                                    .and_then(|d| d.get(btc, bk.into()))
+                                    .and_then(as_obj)
                                 {
-                                    let fk = istr(btc, b"Function");
-                                    if let Some(fctor) = global
-                                        .get(btc, fk.into())
-                                        .and_then(as_fn)
+                                    let ak = istr(btc, b"onstorage");
+                                    if let Some(code) = call_method(btc, body, "getAttribute", &[ak.into()])
+                                        .filter(|v| v.is_string())
+                                        .map(|v| v.to_rust_string_lossy(btc))
+                                        .filter(|s| !s.is_empty())
                                     {
-                                        let pk = istr(btc, b"parent");
-                                        let par = win
-                                            .get(btc, pk.into())
-                                            .filter(|v| v.boolean_value(btc))
-                                            .unwrap_or_else(|| global.into());
-                                        let doc_v = win
-                                            .get(btc, dk.into())
-                                            .unwrap_or_else(|| v8::undefined(btc).into());
-                                        let params: [Local<v8::Value>; 8] = [
-                                            istr(btc, b"window").into(),
-                                            istr(btc, b"self").into(),
-                                            istr(btc, b"document").into(),
-                                            istr(btc, b"parent").into(),
-                                            istr(btc, b"top").into(),
-                                            istr(btc, b"__w").into(),
-                                            istr(btc, b"__ev").into(),
-                                            v8::String::new(
+                                        let fk = istr(btc, b"Function");
+                                        if let Some(fctor) = global
+                                            .get(btc, fk.into())
+                                            .and_then(as_fn)
+                                        {
+                                            let pk = istr(btc, b"parent");
+                                            let par = win
+                                                .get(btc, pk.into())
+                                                .filter(|v| v.boolean_value(btc))
+                                                .unwrap_or_else(|| global.into());
+                                            let doc_v = win
+                                                .get(btc, dk.into())
+                                                .unwrap_or_else(|| v8::undefined(btc).into());
+                                            if let Some(body_src) = v8::String::new(
                                                 btc,
                                                 &format!(
                                                     "with(__w){{return (function(event){{{code}}}).call(window,__ev);}}"
                                                 ),
-                                            )
-                                            .unwrap()
-                                            .into(),
-                                        ];
-                                        if let Some(fn_v) =
-                                            diting_runtime::vm::with_internal_codegen_allowed(btc, |s| {
-                                                fctor.new_instance(s, &params).and_then(|v| {
-                                                    as_fn(v)
-                                                })
-                                            })
-                                        {
-                                            let argv: [Local<v8::Value>; 7] = [
-                                                et.into(),
-                                                et.into(),
-                                                doc_v,
-                                                par,
-                                                global.into(),
-                                                win.into(),
-                                                ev,
-                                            ];
-                                            let _ = fn_v.call(btc, et.into(), &argv);
+                                            ) {
+                                                let params: [Local<v8::Value>; 8] = [
+                                                    istr(btc, b"window").into(),
+                                                    istr(btc, b"self").into(),
+                                                    istr(btc, b"document").into(),
+                                                    istr(btc, b"parent").into(),
+                                                    istr(btc, b"top").into(),
+                                                    istr(btc, b"__w").into(),
+                                                    istr(btc, b"__ev").into(),
+                                                    body_src.into(),
+                                                ];
+                                                if let Some(fn_v) =
+                                                    diting_runtime::vm::with_internal_codegen_allowed(btc, |s| {
+                                                        fctor.new_instance(s, &params).and_then(as_fn)
+                                                    })
+                                                {
+                                                    let argv: [Local<v8::Value>; 7] = [
+                                                        et.into(),
+                                                        et.into(),
+                                                        doc_v,
+                                                        par,
+                                                        global.into(),
+                                                        win.into(),
+                                                        ev,
+                                                    ];
+                                                    let _ = fn_v.call(btc, et.into(), &argv);
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
+                            if btc.has_caught() && !btc.has_terminated() {
+                                btc.reset();
+                            }
                         }
-                        if btc.has_caught() {
-                            btc.reset();
-                        }
-                    }
+                    });
                 },
             )
             .data(pack.into())

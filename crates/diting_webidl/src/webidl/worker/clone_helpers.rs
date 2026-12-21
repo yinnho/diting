@@ -647,7 +647,9 @@ fn try_clone_builtin_leaf<'s>(
                 .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
                 .unwrap_or_else(|| {
                     let ab = v8::ArrayBuffer::new(scope, 0);
-                    v8::Uint8Array::new(scope, ab, 0, 0).unwrap().into()
+                    v8::Uint8Array::new(scope, ab, 0, 0)
+                        .map(Into::into)
+                        .unwrap_or_else(|| ab.into())
                 });
             let parts = v8::Array::new(scope, 1);
             parts.set_index(scope, 0, bytes);
@@ -677,7 +679,9 @@ fn try_clone_builtin_leaf<'s>(
                 .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
                 .unwrap_or_else(|| {
                     let ab = v8::ArrayBuffer::new(scope, 0);
-                    v8::Uint8Array::new(scope, ab, 0, 0).unwrap().into()
+                    v8::Uint8Array::new(scope, ab, 0, 0)
+                        .map(Into::into)
+                        .unwrap_or_else(|| ab.into())
                 });
             let parts = v8::Array::new(scope, 1);
             parts.set_index(scope, 0, bytes);

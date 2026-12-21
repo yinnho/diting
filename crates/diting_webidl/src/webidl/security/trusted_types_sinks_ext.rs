@@ -334,34 +334,39 @@ unsafe extern "C" fn fast_tt_node_text_content_set(
     val: Local<v8::Value>,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
-    // SAFETY: `options` is guaranteed non-null and valid for this Fast API call.
-    let opts = unsafe { &*options };
-    if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(recv) {
-        if (brand & DOM_BRAND_ELEMENT) != 0 && nid >= 0 {
-            let tid = dom_brand_tag_id(brand);
-            if tid != 0 && tid != HTML_TAG_SCRIPT && tid != crate::dom_wrapper::HTML_TAG_STYLE {
-                if let Ok(s) = Local::<v8::String>::try_from(val) {
-                    // SAFETY: `opts` belongs to the currently entered isolate on this thread.
-                    let isolate = unsafe { opts.isolate_unchecked() };
-                    let mut buf = [0u8; 256];
-                    if let Some(text_str) =
-                        crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf)
-                    {
-                        let addr = diting_runtime::isolate_identity(isolate);
-                        if crate::dom_core::with_dom_core_tree_host_by_addr(addr, |c, dom, h| {
-                            c.set_element_text_fast_checked(dom, h, nid, text_str, &|cid| {
-                                crate::dom_wrapper::wrapper_is_live_by_addr(addr, cid)
-                            })
-                        }) == Some(true)
+    diting_runtime::op_reg::guard_v8_boundary((), || {
+        // SAFETY: `options` is guaranteed non-null and valid for this Fast API call.
+        let opts = unsafe { &*options };
+        if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(recv) {
+            if (brand & DOM_BRAND_ELEMENT) != 0 && nid >= 0 {
+                let tid = dom_brand_tag_id(brand);
+                if tid != 0 && tid != HTML_TAG_SCRIPT && tid != crate::dom_wrapper::HTML_TAG_STYLE {
+                    if let Ok(s) = Local::<v8::String>::try_from(val) {
+                        // SAFETY: `opts` belongs to the currently entered isolate on this thread.
+                        let isolate = unsafe { opts.isolate_unchecked() };
+                        let mut buf = [0u8; 256];
+                        if let Some(text_str) =
+                            crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf)
                         {
-                            return;
+                            let addr = diting_runtime::isolate_identity(isolate);
+                            if crate::dom_core::with_dom_core_tree_host_by_addr(
+                                addr,
+                                |c, dom, h| {
+                                    c.set_element_text_fast_checked(dom, h, nid, text_str, &|cid| {
+                                        crate::dom_wrapper::wrapper_is_live_by_addr(addr, cid)
+                                    })
+                                },
+                            ) == Some(true)
+                            {
+                                return;
+                            }
                         }
                     }
                 }
             }
         }
-    }
-    fast_tt_node_text_content_set_slow(recv, val, opts);
+        fast_tt_node_text_content_set_slow(recv, val, opts);
+    });
 }
 
 static FAST_TT_NODE_TEXT_CONTENT_SET_INFO: SyncCFunctionInfo =

@@ -64,14 +64,7 @@ pub(crate) fn vec_to_u8_array<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     data: &[u8],
 ) -> Local<'s, v8::Uint8Array> {
-    let ab = v8::ArrayBuffer::new(scope, data.len());
-    if !data.is_empty() {
-        let store = ab.get_backing_store();
-        for (i, &b) in data.iter().enumerate() {
-            store[i].set(b);
-        }
-    }
-    v8::Uint8Array::new(scope, ab, 0, data.len()).unwrap()
+    crate::webidl::core::v8_util::uint8_array_from_slice(scope, data)
 }
 
 pub(crate) fn read_bytes_from_val(

@@ -321,35 +321,39 @@ pub(super) fn attach_thenable_native(
 fn cb_await_ok(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue,
+    rv: v8::ReturnValue,
 ) {
-    if let Ok(arr) = Local::<v8::Array>::try_from(args.data()) {
-        let state = arr
-            .get_index(scope, 0)
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0);
-        if state == 0 {
-            let _ = arr.set_index(scope, 0, v8::Integer::new(scope, 1).into());
-            let _ = arr.set_index(scope, 1, args.get(0));
+    diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |scope, args, _rv| {
+        if let Ok(arr) = Local::<v8::Array>::try_from(args.data()) {
+            let state = arr
+                .get_index(scope, 0)
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(0);
+            if state == 0 {
+                let _ = arr.set_index(scope, 0, v8::Integer::new(scope, 1).into());
+                let _ = arr.set_index(scope, 1, args.get(0));
+            }
         }
-    }
+    });
 }
 
 fn cb_await_err(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue,
+    rv: v8::ReturnValue,
 ) {
-    if let Ok(arr) = Local::<v8::Array>::try_from(args.data()) {
-        let state = arr
-            .get_index(scope, 0)
-            .and_then(|v| v.int32_value(scope))
-            .unwrap_or(0);
-        if state == 0 {
-            let _ = arr.set_index(scope, 0, v8::Integer::new(scope, 2).into());
-            let _ = arr.set_index(scope, 1, args.get(0));
+    diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |scope, args, _rv| {
+        if let Ok(arr) = Local::<v8::Array>::try_from(args.data()) {
+            let state = arr
+                .get_index(scope, 0)
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(0);
+            if state == 0 {
+                let _ = arr.set_index(scope, 0, v8::Integer::new(scope, 2).into());
+                let _ = arr.set_index(scope, 1, args.get(0));
+            }
         }
-    }
+    });
 }
 
 // ============================================================================

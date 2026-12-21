@@ -625,52 +625,57 @@ pub(crate) fn xhr_register_stop_hook(
     if let Some(cb) = v8::Function::builder(
         |sc: &mut v8::PinScope<'_, '_>,
          args: FunctionCallbackArguments<'_>,
-         _rv: ReturnValue<'_>| {
-            let Some(arr) = as_arr(args.data()) else {
-                return;
-            };
-            let (Some(x), Some(b)) = (idx_obj(sc, arr, 0), idx_obj(sc, arr, 1)) else {
-                return;
-            };
-            let exp_seq = idx_i32(sc, arr, 2).unwrap_or(0);
-            let cur_seq = prop_i32(sc, b, "seq").unwrap_or(0);
-            let rs = prop_i32(sc, x, "readyState").unwrap_or(0);
-            if cur_seq != exp_seq || prop_bool(sc, b, "aborted") || rs == 4 {
-                return;
-            }
-            let gl = sc.get_current_context().global(sc);
-            set_prop_bool(sc, b, "stopPending", true);
-            clear_timeout_timer(sc, gl, b);
-            super::xhr_gate::abort_xhr_controller(sc, b);
-            // XHR / HTML stop(): abort the in-flight fetch via a queued task so
-            // readyState remains OPENED synchronously and a subsequent open() cancels it.
-            if let Some(task) = v8::Function::builder(
-                |sc2: &mut v8::PinScope<'_, '_>,
-                 a2: FunctionCallbackArguments<'_>,
-                 _rv2: ReturnValue<'_>| {
-                    let Some(arr2) = as_arr(a2.data()) else {
-                        return;
-                    };
-                    let (Some(x2), Some(b2)) = (idx_obj(sc2, arr2, 0), idx_obj(sc2, arr2, 1))
-                    else {
-                        return;
-                    };
-                    let es = idx_i32(sc2, arr2, 2).unwrap_or(0);
-                    let cs = prop_i32(sc2, b2, "seq").unwrap_or(0);
-                    let rs2 = prop_i32(sc2, x2, "readyState").unwrap_or(0);
-                    if cs != es || prop_bool(sc2, b2, "aborted") || rs2 == 4 {
-                        return;
-                    }
-                    let gl2 = sc2.get_current_context().global(sc2);
-                    xhr_abort_impl(sc2, gl2, x2, b2);
-                },
-            )
-            .data(arr.into())
-            .build(sc)
-            {
-                let z = v8::Integer::new(sc, 0);
-                let _ = call_global(sc, gl, "setTimeout", &[task.into(), z.into()]);
-            }
+         rv: ReturnValue<'_>| {
+            diting_runtime::op_reg::guard_v8_fn(sc, args, rv, |sc, args, _rv| {
+                let Some(arr) = as_arr(args.data()) else {
+                    return;
+                };
+                let (Some(x), Some(b)) = (idx_obj(sc, arr, 0), idx_obj(sc, arr, 1)) else {
+                    return;
+                };
+                let exp_seq = idx_i32(sc, arr, 2).unwrap_or(0);
+                let cur_seq = prop_i32(sc, b, "seq").unwrap_or(0);
+                let rs = prop_i32(sc, x, "readyState").unwrap_or(0);
+                if cur_seq != exp_seq || prop_bool(sc, b, "aborted") || rs == 4 {
+                    return;
+                }
+                let gl = sc.get_current_context().global(sc);
+                set_prop_bool(sc, b, "stopPending", true);
+                clear_timeout_timer(sc, gl, b);
+                super::xhr_gate::abort_xhr_controller(sc, b);
+                // XHR / HTML stop(): abort the in-flight fetch via a queued task so
+                // readyState remains OPENED synchronously and a subsequent open() cancels it.
+                if let Some(task) = v8::Function::builder(
+                    |sc2: &mut v8::PinScope<'_, '_>,
+                     a2: FunctionCallbackArguments<'_>,
+                     rv2: ReturnValue<'_>| {
+                        diting_runtime::op_reg::guard_v8_fn(sc2, a2, rv2, |sc2, a2, _rv2| {
+                            let Some(arr2) = as_arr(a2.data()) else {
+                                return;
+                            };
+                            let (Some(x2), Some(b2)) =
+                                (idx_obj(sc2, arr2, 0), idx_obj(sc2, arr2, 1))
+                            else {
+                                return;
+                            };
+                            let es = idx_i32(sc2, arr2, 2).unwrap_or(0);
+                            let cs = prop_i32(sc2, b2, "seq").unwrap_or(0);
+                            let rs2 = prop_i32(sc2, x2, "readyState").unwrap_or(0);
+                            if cs != es || prop_bool(sc2, b2, "aborted") || rs2 == 4 {
+                                return;
+                            }
+                            let gl2 = sc2.get_current_context().global(sc2);
+                            xhr_abort_impl(sc2, gl2, x2, b2);
+                        });
+                    },
+                )
+                .data(arr.into())
+                .build(sc)
+                {
+                    let z = v8::Integer::new(sc, 0);
+                    let _ = call_global(sc, gl, "setTimeout", &[task.into(), z.into()]);
+                }
+            });
         },
     )
     .data(data.into())

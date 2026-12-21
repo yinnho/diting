@@ -154,26 +154,28 @@ fn worker_json_eval_cb<'s>(
     context: Local<'s, v8::Context>,
     module: Local<'s, v8::Module>,
 ) -> Option<Local<'s, v8::Value>> {
-    // SAFETY: V8 invokes synthetic-module evaluation callbacks with an active `context`.
-    v8::callback_scope!(unsafe scope, context);
-    let realm_id = realm_id_for_context(scope, context)?;
-    let reg = registry_from_scope(scope)?;
-    let mod_g = v8::Global::new(scope, module);
-    let json_val_g = {
-        let borrow = reg.borrow();
-        let realm = borrow.realms.get(&realm_id)?;
-        let &idx = realm.by_handle.get(&mod_g)?;
-        realm.modules.get(idx)?.json_value.clone()
-    };
-    let val: Local<v8::Value> = json_val_g
-        .map(|g| Local::new(scope, g))
-        .unwrap_or_else(|| v8::undefined(scope).into());
-    let def_k = v8_str(scope, "default");
-    let _ = module.set_synthetic_module_export(scope, def_k, val);
-    let resolver = v8::PromiseResolver::new(scope)?;
-    let undef = v8::undefined(scope);
-    let _ = resolver.resolve(scope, undef.into());
-    Some(resolver.get_promise(scope).into())
+    diting_runtime::op_reg::guard_v8_boundary(None, || {
+        // SAFETY: V8 invokes synthetic-module evaluation callbacks with an active `context`.
+        v8::callback_scope!(unsafe scope, context);
+        let realm_id = realm_id_for_context(scope, context)?;
+        let reg = registry_from_scope(scope)?;
+        let mod_g = v8::Global::new(scope, module);
+        let json_val_g = {
+            let borrow = reg.borrow();
+            let realm = borrow.realms.get(&realm_id)?;
+            let &idx = realm.by_handle.get(&mod_g)?;
+            realm.modules.get(idx)?.json_value.clone()
+        };
+        let val: Local<v8::Value> = json_val_g
+            .map(|g| Local::new(scope, g))
+            .unwrap_or_else(|| v8::undefined(scope).into());
+        let def_k = v8_str(scope, "default");
+        let _ = module.set_synthetic_module_export(scope, def_k, val);
+        let resolver = v8::PromiseResolver::new(scope)?;
+        let undef = v8::undefined(scope);
+        let _ = resolver.resolve(scope, undef.into());
+        Some(resolver.get_promise(scope).into())
+    })
 }
 
 pub(crate) fn worker_module_resolve_callback<'s>(
@@ -182,75 +184,79 @@ pub(crate) fn worker_module_resolve_callback<'s>(
     import_attributes: Local<'s, v8::FixedArray>,
     referrer: Local<'s, v8::Module>,
 ) -> Option<Local<'s, v8::Module>> {
-    // SAFETY: V8 invokes module-resolve callbacks on the isolate thread with an active `context`.
-    v8::callback_scope!(unsafe scope, context);
-    let spec_s = specifier.to_rust_string_lossy(scope);
-    let Some(realm_id) = realm_id_for_context(scope, context) else {
-        let msg = v8_str(
-            scope,
-            &format!("Cannot resolve module \"{spec_s}\": unknown worker realm"),
-        );
-        scope.throw_exception(v8::Exception::type_error(scope, msg));
-        return None;
-    };
-    let Some(reg) = registry_from_scope(scope) else {
-        let msg = v8_str(
-            scope,
-            &format!("Cannot resolve module \"{spec_s}\": missing worker module registry"),
-        );
-        scope.throw_exception(v8::Exception::type_error(scope, msg));
-        return None;
-    };
-    let req_type = parse_import_attributes(scope, import_attributes, true, false)
-        .unwrap_or(RequestedModuleType::JavaScript);
-    let ref_g = v8::Global::new(scope, referrer);
-    let target_g = {
-        let borrow = reg.borrow();
-        let realm = borrow.realms.get(&realm_id)?;
-        let &ref_idx = realm.by_handle.get(&ref_g)?;
-        let entry = realm.modules.get(ref_idx)?;
-        let (_, _, resolved) = entry
-            .requests
-            .iter()
-            .find(|(s, mt, _)| s == &spec_s && *mt == req_type)?;
-        let &dep_idx = realm.by_key.get(&(resolved.clone(), req_type))?;
-        Some(realm.modules.get(dep_idx)?.handle.clone())
-    };
-    match target_g {
-        Some(h) => Some(Local::new(scope, h)),
-        None => {
-            let msg = v8_str(scope, &format!("Cannot resolve module \"{spec_s}\""));
+    diting_runtime::op_reg::guard_v8_boundary(None, || {
+        // SAFETY: V8 invokes module-resolve callbacks on the isolate thread with an active `context`.
+        v8::callback_scope!(unsafe scope, context);
+        let spec_s = specifier.to_rust_string_lossy(scope);
+        let Some(realm_id) = realm_id_for_context(scope, context) else {
+            let msg = v8_str(
+                scope,
+                &format!("Cannot resolve module \"{spec_s}\": unknown worker realm"),
+            );
             scope.throw_exception(v8::Exception::type_error(scope, msg));
-            None
+            return None;
+        };
+        let Some(reg) = registry_from_scope(scope) else {
+            let msg = v8_str(
+                scope,
+                &format!("Cannot resolve module \"{spec_s}\": missing worker module registry"),
+            );
+            scope.throw_exception(v8::Exception::type_error(scope, msg));
+            return None;
+        };
+        let req_type = parse_import_attributes(scope, import_attributes, true, false)
+            .unwrap_or(RequestedModuleType::JavaScript);
+        let ref_g = v8::Global::new(scope, referrer);
+        let target_g = {
+            let borrow = reg.borrow();
+            let realm = borrow.realms.get(&realm_id)?;
+            let &ref_idx = realm.by_handle.get(&ref_g)?;
+            let entry = realm.modules.get(ref_idx)?;
+            let (_, _, resolved) = entry
+                .requests
+                .iter()
+                .find(|(s, mt, _)| s == &spec_s && *mt == req_type)?;
+            let &dep_idx = realm.by_key.get(&(resolved.clone(), req_type))?;
+            Some(realm.modules.get(dep_idx)?.handle.clone())
+        };
+        match target_g {
+            Some(h) => Some(Local::new(scope, h)),
+            None => {
+                let msg = v8_str(scope, &format!("Cannot resolve module \"{spec_s}\""));
+                scope.throw_exception(v8::Exception::type_error(scope, msg));
+                None
+            }
         }
-    }
+    })
 }
 
 fn worker_import_meta_resolve_cb(
     scope: &mut v8::PinScope<'_, '_>,
     args: FunctionCallbackArguments<'_>,
-    mut rv: ReturnValue,
+    rv: ReturnValue,
 ) {
-    if args.length() < 1 {
-        let msg = v8_str(
-            scope,
-            "Failed to execute 'resolve' on 'ImportMeta': 1 argument required, but only 0 present.",
-        );
-        scope.throw_exception(v8::Exception::type_error(scope, msg));
-        return;
-    }
-    let Some(spec_js) = args.get(0).to_string(scope) else {
-        return;
-    };
-    let spec = spec_js.to_rust_string_lossy(scope);
-    let base = args.data().to_rust_string_lossy(scope);
-    match resolve_module_specifier_str(&spec, &base) {
-        Ok(u) => rv.set(v8_str(scope, &u).into()),
-        Err(e) => {
-            let msg = v8_str(scope, &e);
+    diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |scope, args, mut rv| {
+        if args.length() < 1 {
+            let msg = v8_str(
+                scope,
+                "Failed to execute 'resolve' on 'ImportMeta': 1 argument required, but only 0 present.",
+            );
             scope.throw_exception(v8::Exception::type_error(scope, msg));
+            return;
         }
-    }
+        let Some(spec_js) = args.get(0).to_string(scope) else {
+            return;
+        };
+        let spec = spec_js.to_rust_string_lossy(scope);
+        let base = args.data().to_rust_string_lossy(scope);
+        match resolve_module_specifier_str(&spec, &base) {
+            Ok(u) => rv.set(v8_str(scope, &u).into()),
+            Err(e) => {
+                let msg = v8_str(scope, &e);
+                scope.throw_exception(v8::Exception::type_error(scope, msg));
+            }
+        }
+    });
 }
 
 /// Hook called from `modules::map::initialize_import_meta_object_callback`.

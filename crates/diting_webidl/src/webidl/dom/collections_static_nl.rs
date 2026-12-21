@@ -10,9 +10,7 @@ use crate::webidl::core::value_families::{
     call_method, define_method_on, push_hide_list, require_args,
 };
 use crate::webidl::finalize::finalize_core::obj_helpers;
-use crate::webidl::finalize::finalize_window::{
-    define_accessor, make_native_fn, make_native_fn_fast, SyncCFunction, SyncCFunctionInfo,
-};
+use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn};
 use v8::{Local, Name, PropertyAttribute};
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -53,12 +51,17 @@ webidl_cb!(fn cb_static_nl_make(scope, global, args, mut rv) -> Option<()> {
         len = els
             .get(scope, lk.into())
             .and_then(|v| v.uint32_value(scope))
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .min(1_000_000);
         for i in 0..len {
+            if scope.is_execution_terminating() {
+                break;
+            }
             if let Some(v) = els.get_index(scope, i) {
                 items_copy.set_index(scope, i, v);
-                let ik: Local<Name> = v8::String::new(scope, &i.to_string()).unwrap().into();
-                let _ = nl.define_own_property(scope, ik, v, PropertyAttribute::READ_ONLY);
+                if let Some(ik) = v8::String::new(scope, &i.to_string()) {
+                    let _ = nl.define_own_property(scope, ik.into(), v, PropertyAttribute::READ_ONLY);
+                }
             }
         }
     }
@@ -88,64 +91,10 @@ fn radio_list_arr<'s>(
     }
 }
 
-#[inline(never)]
-fn fast_nl_len_get_slow(
-    recv: Local<v8::Object>,
-    opts: &v8::fast_api::FastApiCallbackOptions,
-) -> u32 {
-    // SAFETY: `opts` originates from an active V8 Fast API callback on this thread.
-    v8::callback_scope!(unsafe scope, opts);
-    if let Some(len) = super::live_collections::live_nodelist_len(scope, recv) {
-        return len;
-    }
-    let len_pk = static_nl_len_key(scope);
-    if let Some(v) = recv.get_private(scope, len_pk) {
-        if let Some(len) = v.uint32_value(scope) {
-            return len;
-        }
-    }
-    if let Some(arr) = radio_list_arr(scope, opts.data, recv) {
-        return arr.length();
-    }
-    illegal_invocation(scope);
-    0
-}
-
-// SAFETY: V8 TurboFan invokes Fast API callbacks with valid handles and a
-// non-null `FastApiCallbackOptions` pointer for the duration of the call.
-unsafe extern "C" fn fast_nl_len_get(
-    recv: Local<v8::Object>,
-    options: *mut v8::fast_api::FastApiCallbackOptions,
-) -> u32 {
-    // SAFETY: `options` is guaranteed non-null and valid for this Fast API call.
-    let opts = unsafe { &*options };
-    if let Some(owner_nid) = super::live_collections::native_child_nodes_owner_nid_fast(recv) {
-        // SAFETY: `opts` belongs to the currently entered isolate on this thread.
-        let addr = unsafe { diting_runtime::isolate_identity(opts.isolate_unchecked()) };
-        if let Some(cnt) =
-            crate::dom_direct::with_dom_tree_by_addr(addr, |h| h.child_count(owner_nid))
-        {
-            return cnt.max(0) as u32;
-        }
-    }
-    fast_nl_len_get_slow(recv, opts)
-}
-
-static FAST_NL_LEN_GET_INFO: SyncCFunctionInfo =
-    SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
-        v8::fast_api::Type::Uint32.as_info(),
-        &[
-            v8::fast_api::Type::V8Value.as_info(),
-            v8::fast_api::Type::CallbackOptions.as_info(),
-        ],
-        v8::fast_api::Int64Representation::Number,
-    ));
-
-pub(crate) static FAST_NL_LEN_GET: SyncCFunction = SyncCFunction::new(
-    fast_nl_len_get as *const std::ffi::c_void,
-    &FAST_NL_LEN_GET_INFO,
-);
-
+// Non-void V8 Fast API registration for `NodeList.prototype.length` is
+// intentionally omitted: V8 152 aborts (`Builtin::kAbort(kUnsupportedDeopt)`)
+// on lazy deopt after any non-void Fast API call whose slow path invokes JS
+// (`live_nl_items -> getAttribute`).
 webidl_cb!(fn cb_static_nl_len(scope, args, mut rv) {
     let this = args.this();
     if let Some(len) = super::live_collections::live_nodelist_len(scope, this) {
@@ -222,14 +171,7 @@ pub(crate) fn install_static_nodelist_hardening<'s>(
         .and_then(|c| c.get(scope, pk.into()))
         .and_then(as_obj)
     {
-        if let Some(gf) = make_native_fn_fast(
-            scope,
-            cb_static_nl_len,
-            FAST_NL_LEN_GET.as_slice(),
-            "get length",
-            0,
-            None,
-        ) {
+        if let Some(gf) = make_native_fn(scope, cb_static_nl_len, "get length", 0, None) {
             let lk: Local<Name> = istr(scope, b"length").into();
             define_accessor(scope, &h, nlp, lk, Some(gf), None, true, true);
         }

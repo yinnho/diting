@@ -295,3 +295,54 @@ pub fn guard_op_ffi(info: *const v8::FunctionCallbackInfo, name: &str, slow_fn: 
         handle_ffi_panic(info, name, payload);
     }
 }
+
+/// Guard any non-`FunctionCallbackInfo` V8 callback (Fast API, module resolve,
+/// property interceptor, inspector virtual, GC finalizer) against unwinding
+/// across `extern "C"`.
+#[inline]
+pub fn guard_v8_boundary<R>(default: R, f: impl FnOnce() -> R) -> R {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => v,
+        Err(payload) => {
+            handle_ffi_panic(std::ptr::null(), "", payload);
+            default
+        }
+    }
+}
+
+/// Guard a `v8::Function::new` / `v8::Function::builder` callback against
+/// unwinding across `extern "C"`, surfacing any panic as a JS `Error`.
+#[inline]
+pub fn guard_v8_fn<F>(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    rv: v8::ReturnValue<'_, v8::Value>,
+    f: F,
+) where
+    F: FnOnce(
+        &mut v8::PinScope<'_, '_>,
+        v8::FunctionCallbackArguments<'_>,
+        v8::ReturnValue<'_, v8::Value>,
+    ),
+{
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        f(scope, args, rv);
+    })) {
+        let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = payload.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "unknown panic payload".to_string()
+        };
+        eprintln!("[diting-ffi-panic] V8 callback panicked: {msg}");
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if !scope.is_execution_terminating() {
+                if let Some(s) = v8::String::new(scope, &format!("Internal engine error: {msg}")) {
+                    let err = v8::Exception::error(scope, s);
+                    scope.throw_exception(err);
+                }
+            }
+        }));
+    }
+}

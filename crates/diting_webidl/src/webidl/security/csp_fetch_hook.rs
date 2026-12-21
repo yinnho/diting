@@ -166,9 +166,15 @@ pub(super) fn qsa_objs<'s>(
     else {
         return Vec::new();
     };
-    let len = prop_u32(scope, nl, "length").unwrap_or(0);
-    let mut out = Vec::with_capacity(len as usize);
+    const MAX_QSA_NODES: u32 = 100_000;
+    let len = prop_u32(scope, nl, "length")
+        .unwrap_or(0)
+        .min(MAX_QSA_NODES);
+    let mut out = Vec::with_capacity((len as usize).min(1024));
     for i in 0..len {
+        if scope.is_execution_terminating() {
+            break;
+        }
         if let Some(el) = nl.get_index(scope, i).and_then(as_obj) {
             out.push(el);
         }

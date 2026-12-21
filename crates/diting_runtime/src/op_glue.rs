@@ -497,12 +497,16 @@ pub fn v8_val_to_string_vec(
     scope: &mut v8::PinScope<'_, '_>,
     val: v8::Local<'_, v8::Value>,
 ) -> Vec<String> {
+    const MAX_LEN: u32 = 1_000_000;
     let Ok(arr) = v8::Local::<v8::Array>::try_from(val) else {
         return Vec::new();
     };
-    let len = arr.length();
-    let mut out = Vec::with_capacity(len as usize);
+    let len = arr.length().min(MAX_LEN);
+    let mut out = Vec::with_capacity((len as usize).min(1024));
     for i in 0..len {
+        if scope.is_execution_terminating() {
+            break;
+        }
         if let Some(v) = arr.get_index(scope, i) {
             out.push(to_string(scope, &v));
         }

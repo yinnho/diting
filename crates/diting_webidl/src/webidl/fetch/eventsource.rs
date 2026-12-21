@@ -266,273 +266,288 @@ webidl_cb!(pub(crate) fn cb_eventsource_ctor(scope, args, mut rv) {
     call_def(scope, global, this, "_sseActive", f_v.into());
 
     // Runtime pump: connects via op_sse_open and drains op_sse_next chunks.
-    let pump_fn = v8::Function::builder(
+    let Some(pump_fn) = v8::Function::builder(
         |scope: &mut v8::PinScope<'_, '_>,
          args: v8::FunctionCallbackArguments<'_>,
-         _rv: v8::ReturnValue<'_>| {
-            let Some(ctx) = as_obj(args.data()) else {
-                return;
-            };
-            let Some(es) = prop_obj(scope, ctx, "es") else {
-                return;
-            };
-            if prop_i32(scope, es, "readyState") == Some(2) {
-                return;
-            }
-            let cid = prop_i32(scope, ctx, "connId").unwrap_or(0);
-            if cid <= 0 {
-                return;
-            }
-            let global = scope.get_current_context().global(scope);
-            let Some(ops) = prop_obj(scope, global, "_OPS") else {
-                return;
-            };
-            let id_v = v8::Number::new(scope, cid as f64);
-            let Some(p_v) = call_method(scope, ops, "op_sse_next", &[id_v.into()]) else {
-                return;
-            };
-            let Ok(p) = Local::<v8::Promise>::try_from(p_v) else {
-                return;
-            };
-            if let Some(on_msg) = prop_fn(scope, ctx, "onMsg") {
-                let _ = p.then(scope, on_msg);
-            }
+         rv: v8::ReturnValue<'_>| {
+            diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |scope, args, _rv| {
+                let Some(ctx) = as_obj(args.data()) else {
+                    return;
+                };
+                let Some(es) = prop_obj(scope, ctx, "es") else {
+                    return;
+                };
+                if prop_i32(scope, es, "readyState") == Some(2) {
+                    return;
+                }
+                let cid = prop_i32(scope, ctx, "connId").unwrap_or(0);
+                if cid <= 0 {
+                    return;
+                }
+                let global = scope.get_current_context().global(scope);
+                let Some(ops) = prop_obj(scope, global, "_OPS") else {
+                    return;
+                };
+                let id_v = v8::Number::new(scope, cid as f64);
+                let Some(p_v) = call_method(scope, ops, "op_sse_next", &[id_v.into()]) else {
+                    return;
+                };
+                let Ok(p) = Local::<v8::Promise>::try_from(p_v) else {
+                    return;
+                };
+                if let Some(on_msg) = prop_fn(scope, ctx, "onMsg") {
+                    let _ = p.then(scope, on_msg);
+                }
+            });
         },
     )
     .data(ctx.into())
-    .build(scope)
-    .unwrap();
+    .build(scope) else {
+        return;
+    };
     set_prop(scope, ctx, "pump", pump_fn.into());
 
-    let connect_fn = v8::Function::builder(
+    let Some(connect_fn) = v8::Function::builder(
         |scope: &mut v8::PinScope<'_, '_>,
          args: v8::FunctionCallbackArguments<'_>,
-         _rv: v8::ReturnValue<'_>| {
-            let Some(ctx) = as_obj(args.data()) else {
-                return;
-            };
-            let Some(es) = prop_obj(scope, ctx, "es") else {
-                return;
-            };
-            if prop_i32(scope, es, "readyState") == Some(2) {
-                return;
-            }
-            let global = scope.get_current_context().global(scope);
-            let z = v8::Integer::new(scope, 0);
-            call_def(scope, global, es, "_sseTimer", z.into());
-            let Some(ops) = prop_obj(scope, global, "_OPS") else {
-                return;
-            };
-            let url_v = get_prop(scope, ctx, "url").unwrap_or_else(|| v8_str(scope, "").into());
-            {
-                let kv = v8_str(scope, "connect");
-                let ev = v8_str(scope, "");
-                let allowed = call_method(
-                    scope,
-                    ops,
-                    "op_csp_allows_url",
-                    &[kv.into(), url_v, ev.into()],
-                )
-                .is_none_or(|v| v.boolean_value(scope));
-                crate::webidl::security::csp_report::flush_csp_violations(scope, global);
-                if !allowed {
-                    let two = v8::Integer::new(scope, 2);
-                    call_def(scope, global, es, "_readyState", two.into());
-                    let f_v = v8::Boolean::new(scope, false);
-                    call_def(scope, global, es, "_sseActive", f_v.into());
-                    if let Some(ev_ctor) = prop_fn(scope, global, "Event") {
-                        let et = v8_str(scope, "error");
-                        if let Some(eobj) = ev_ctor.new_instance(scope, &[et.into()]) {
-                            let _ = call_method(scope, es, "dispatchEvent", &[eobj.into()]);
+         rv: v8::ReturnValue<'_>| {
+            diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |scope, args, _rv| {
+                let Some(ctx) = as_obj(args.data()) else {
+                    return;
+                };
+                let Some(es) = prop_obj(scope, ctx, "es") else {
+                    return;
+                };
+                if prop_i32(scope, es, "readyState") == Some(2) {
+                    return;
+                }
+                let global = scope.get_current_context().global(scope);
+                let z = v8::Integer::new(scope, 0);
+                call_def(scope, global, es, "_sseTimer", z.into());
+                let Some(ops) = prop_obj(scope, global, "_OPS") else {
+                    return;
+                };
+                let url_v =
+                    get_prop(scope, ctx, "url").unwrap_or_else(|| v8_str(scope, "").into());
+                {
+                    let kv = v8_str(scope, "connect");
+                    let ev = v8_str(scope, "");
+                    let allowed = call_method(
+                        scope,
+                        ops,
+                        "op_csp_allows_url",
+                        &[kv.into(), url_v, ev.into()],
+                    )
+                    .is_none_or(|v| v.boolean_value(scope));
+                    crate::webidl::security::csp_report::flush_csp_violations(scope, global);
+                    if !allowed {
+                        let two = v8::Integer::new(scope, 2);
+                        call_def(scope, global, es, "_readyState", two.into());
+                        let f_v = v8::Boolean::new(scope, false);
+                        call_def(scope, global, es, "_sseActive", f_v.into());
+                        if let Some(ev_ctor) = prop_fn(scope, global, "Event") {
+                            let et = v8_str(scope, "error");
+                            if let Some(eobj) = ev_ctor.new_instance(scope, &[et.into()]) {
+                                let _ = call_method(scope, es, "dispatchEvent", &[eobj.into()]);
+                            }
+                        }
+                        return;
+                    }
+                }
+                let lid_v = get_prop(scope, ctx, "lastEventId")
+                    .unwrap_or_else(|| v8_str(scope, "").into());
+                let wc = prop_bool(scope, es, "_withCredentials");
+                let wc_v = v8::Boolean::new(scope, wc);
+                let attempt = prop_i32(scope, ctx, "attempt").unwrap_or(0) + 1;
+                set_prop_i32(scope, ctx, "attempt", attempt);
+                let base_req =
+                    prop_str_lossy(scope, ctx, "baseReqId").unwrap_or_else(|| "sse".to_string());
+                let req_id = format!("{base_req}-{attempt}");
+                let ri_v = v8_str(scope, &req_id);
+                set_prop(scope, ctx, "reqId", ri_v.into());
+                call_def(scope, global, es, "_sseReqId", ri_v.into());
+                let t_v = v8::Boolean::new(scope, true);
+                call_def(scope, global, es, "_sseActive", t_v.into());
+                // Emit CDP Network.requestWillBeSent for this EventSource attempt.
+                {
+                    let ts = sse_cdp_ts(scope, global);
+                    let req_obj = v8::Object::new(scope);
+                    let m_v = v8_str(scope, "GET");
+                    let hdrs = v8::Object::new(scope);
+                    set_prop(scope, req_obj, "url", url_v);
+                    set_prop(scope, req_obj, "method", m_v.into());
+                    set_prop(scope, req_obj, "headers", hdrs.into());
+                    let params = v8::Object::new(scope);
+                    let ts_v = v8::Number::new(scope, ts);
+                    let ty_v = v8_str(scope, "EventSource");
+                    set_prop(scope, params, "requestId", ri_v.into());
+                    set_prop(scope, params, "request", req_obj.into());
+                    set_prop(scope, params, "timestamp", ts_v.into());
+                    set_prop(scope, params, "wallTime", ts_v.into());
+                    set_prop(scope, params, "type", ty_v.into());
+                    sse_emit_cdp(scope, global, "Network.requestWillBeSent", params);
+                }
+                let Some(p_v) =
+                    call_method(scope, ops, "op_sse_open", &[url_v, lid_v, wc_v.into()])
+                else {
+                    return;
+                };
+                let Ok(p) = Local::<v8::Promise>::try_from(p_v) else {
+                    return;
+                };
+                if let Some(on_open) = prop_fn(scope, ctx, "onOpen") {
+                    let _ = p.then(scope, on_open);
+                }
+            });
+        },
+    )
+    .data(ctx.into())
+    .build(scope) else {
+        return;
+    };
+    set_prop(scope, ctx, "connect", connect_fn.into());
+
+    let Some(schedule_reconnect_fn) = v8::Function::builder(
+        |scope: &mut v8::PinScope<'_, '_>,
+         args: v8::FunctionCallbackArguments<'_>,
+         rv: v8::ReturnValue<'_>| {
+            diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |scope, args, _rv| {
+                let Some(ctx) = as_obj(args.data()) else {
+                    return;
+                };
+                let Some(es) = prop_obj(scope, ctx, "es") else {
+                    return;
+                };
+                if prop_i32(scope, es, "readyState") == Some(2) {
+                    return;
+                }
+                let global = scope.get_current_context().global(scope);
+                let zero = v8::Integer::new(scope, 0);
+                call_def(scope, global, es, "_readyState", zero.into());
+                dispatch_simple_event(scope, global, es, "error");
+                if prop_i32(scope, es, "readyState") == Some(2) {
+                    return;
+                }
+                let retry_ms = prop_i32(scope, ctx, "retryMs").unwrap_or(100);
+                if let (Some(st), Some(cfn)) = (
+                    prop_fn(scope, global, "setTimeout"),
+                    get_prop(scope, ctx, "connect"),
+                ) {
+                    let dv = v8::Integer::new(scope, retry_ms);
+                    if let Some(tid) = st.call(scope, global.into(), &[cfn, dv.into()]) {
+                        call_def(scope, global, es, "_sseTimer", tid);
+                    }
+                }
+            });
+        },
+    )
+    .data(ctx.into())
+    .build(scope) else {
+        return;
+    };
+    set_prop(scope, ctx, "reconnect", schedule_reconnect_fn.into());
+
+    let Some(on_open_fn) = v8::Function::builder(
+        |scope: &mut v8::PinScope<'_, '_>,
+         args: v8::FunctionCallbackArguments<'_>,
+         rv: v8::ReturnValue<'_>| {
+            diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |scope, args, _rv| {
+                let Some(ctx) = as_obj(args.data()) else {
+                    return;
+                };
+                let Some(es) = prop_obj(scope, ctx, "es") else {
+                    return;
+                };
+                let global = scope.get_current_context().global(scope);
+                let parsed_obj: Option<Local<'_, v8::Object>> = {
+                    v8::tc_scope!(let tc, scope);
+                    let p = args
+                        .get(0)
+                        .to_string(tc)
+                        .and_then(|rs| v8::json::parse(tc, rs))
+                        .and_then(as_obj);
+                    if tc.has_caught() {
+                        tc.reset();
+                        None
+                    } else {
+                        p
+                    }
+                };
+                let cid = parsed_obj
+                    .and_then(|o| get_prop(scope, o, "id"))
+                    .and_then(|v| v.int32_value(scope))
+                    .unwrap_or(0);
+                if prop_i32(scope, es, "readyState") == Some(2) {
+                    if cid > 0 {
+                        if let Some(ops) = prop_obj(scope, global, "_OPS") {
+                            let iv = v8::Integer::new(scope, cid);
+                            let _ = call_method(scope, ops, "op_sse_close", &[iv.into()]);
                         }
                     }
                     return;
                 }
-            }
-            let lid_v =
-                get_prop(scope, ctx, "lastEventId").unwrap_or_else(|| v8_str(scope, "").into());
-            let wc = prop_bool(scope, es, "_withCredentials");
-            let wc_v = v8::Boolean::new(scope, wc);
-            let attempt = prop_i32(scope, ctx, "attempt").unwrap_or(0) + 1;
-            set_prop_i32(scope, ctx, "attempt", attempt);
-            let base_req =
-                prop_str_lossy(scope, ctx, "baseReqId").unwrap_or_else(|| "sse".to_string());
-            let req_id = format!("{base_req}-{attempt}");
-            let ri_v = v8_str(scope, &req_id);
-            set_prop(scope, ctx, "reqId", ri_v.into());
-            call_def(scope, global, es, "_sseReqId", ri_v.into());
-            let t_v = v8::Boolean::new(scope, true);
-            call_def(scope, global, es, "_sseActive", t_v.into());
-            // Emit CDP Network.requestWillBeSent for this EventSource attempt.
-            {
-                let ts = sse_cdp_ts(scope, global);
-                let req_obj = v8::Object::new(scope);
-                let m_v = v8_str(scope, "GET");
-                let hdrs = v8::Object::new(scope);
-                set_prop(scope, req_obj, "url", url_v);
-                set_prop(scope, req_obj, "method", m_v.into());
-                set_prop(scope, req_obj, "headers", hdrs.into());
-                let params = v8::Object::new(scope);
-                let ts_v = v8::Number::new(scope, ts);
-                let ty_v = v8_str(scope, "EventSource");
-                set_prop(scope, params, "requestId", ri_v.into());
-                set_prop(scope, params, "request", req_obj.into());
-                set_prop(scope, params, "timestamp", ts_v.into());
-                set_prop(scope, params, "wallTime", ts_v.into());
-                set_prop(scope, params, "type", ty_v.into());
-                sse_emit_cdp(scope, global, "Network.requestWillBeSent", params);
-            }
-            let Some(p_v) = call_method(scope, ops, "op_sse_open", &[url_v, lid_v, wc_v.into()])
-            else {
-                return;
-            };
-            let Ok(p) = Local::<v8::Promise>::try_from(p_v) else {
-                return;
-            };
-            if let Some(on_open) = prop_fn(scope, ctx, "onOpen") {
-                let _ = p.then(scope, on_open);
-            }
-        },
-    )
-    .data(ctx.into())
-    .build(scope)
-    .unwrap();
-    set_prop(scope, ctx, "connect", connect_fn.into());
-
-    let schedule_reconnect_fn = v8::Function::builder(
-        |scope: &mut v8::PinScope<'_, '_>,
-         args: v8::FunctionCallbackArguments<'_>,
-         _rv: v8::ReturnValue<'_>| {
-            let Some(ctx) = as_obj(args.data()) else {
-                return;
-            };
-            let Some(es) = prop_obj(scope, ctx, "es") else {
-                return;
-            };
-            if prop_i32(scope, es, "readyState") == Some(2) {
-                return;
-            }
-            let global = scope.get_current_context().global(scope);
-            let zero = v8::Integer::new(scope, 0);
-            call_def(scope, global, es, "_readyState", zero.into());
-            dispatch_simple_event(scope, global, es, "error");
-            if prop_i32(scope, es, "readyState") == Some(2) {
-                return;
-            }
-            let retry_ms = prop_i32(scope, ctx, "retryMs").unwrap_or(100);
-            if let (Some(st), Some(cfn)) = (
-                prop_fn(scope, global, "setTimeout"),
-                get_prop(scope, ctx, "connect"),
-            ) {
-                let dv = v8::Integer::new(scope, retry_ms);
-                if let Some(tid) = st.call(scope, global.into(), &[cfn, dv.into()]) {
-                    call_def(scope, global, es, "_sseTimer", tid);
-                }
-            }
-        },
-    )
-    .data(ctx.into())
-    .build(scope)
-    .unwrap();
-    set_prop(scope, ctx, "reconnect", schedule_reconnect_fn.into());
-
-    let on_open_fn = v8::Function::builder(
-        |scope: &mut v8::PinScope<'_, '_>,
-         args: v8::FunctionCallbackArguments<'_>,
-         _rv: v8::ReturnValue<'_>| {
-            let Some(ctx) = as_obj(args.data()) else {
-                return;
-            };
-            let Some(es) = prop_obj(scope, ctx, "es") else {
-                return;
-            };
-            let global = scope.get_current_context().global(scope);
-            let parsed_obj: Option<Local<'_, v8::Object>> = {
-                v8::tc_scope!(let tc, scope);
-                let p = args
-                    .get(0)
-                    .to_string(tc)
-                    .and_then(|rs| v8::json::parse(tc, rs))
-                    .and_then(as_obj);
-                if tc.has_caught() {
-                    tc.reset();
-                    None
-                } else {
-                    p
-                }
-            };
-            let cid = parsed_obj
-                .and_then(|o| get_prop(scope, o, "id"))
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(0);
-            if prop_i32(scope, es, "readyState") == Some(2) {
-                if cid > 0 {
-                    if let Some(ops) = prop_obj(scope, global, "_OPS") {
-                        let iv = v8::Integer::new(scope, cid);
-                        let _ = call_method(scope, ops, "op_sse_close", &[iv.into()]);
+                if cid <= 0 {
+                    let f_v = v8::Boolean::new(scope, false);
+                    call_def(scope, global, es, "_sseActive", f_v.into());
+                    let req_id = prop_str_lossy(scope, ctx, "reqId").unwrap_or_default();
+                    sse_emit_loading_failed(scope, global, &req_id, false, "net::ERR_FAILED");
+                    let fatal = parsed_obj
+                        .and_then(|o| get_prop(scope, o, "fatal"))
+                        .is_some_and(|v| v.boolean_value(scope));
+                    if fatal {
+                        let two = v8::Integer::new(scope, 2);
+                        call_def(scope, global, es, "_readyState", two.into());
+                        sse_track_live(scope, global, es, false);
+                        dispatch_simple_event(scope, global, es, "error");
+                    } else if let Some(rc) = prop_fn(scope, ctx, "reconnect") {
+                        let u = v8::undefined(scope);
+                        let _ = rc.call(scope, u.into(), &[]);
                     }
+                    return;
                 }
-                return;
-            }
-            if cid <= 0 {
-                let f_v = v8::Boolean::new(scope, false);
-                call_def(scope, global, es, "_sseActive", f_v.into());
-                let req_id = prop_str_lossy(scope, ctx, "reqId").unwrap_or_default();
-                sse_emit_loading_failed(scope, global, &req_id, false, "net::ERR_FAILED");
-                let fatal = parsed_obj
-                    .and_then(|o| get_prop(scope, o, "fatal"))
-                    .is_some_and(|v| v.boolean_value(scope));
-                if fatal {
-                    let two = v8::Integer::new(scope, 2);
-                    call_def(scope, global, es, "_readyState", two.into());
-                    sse_track_live(scope, global, es, false);
-                    dispatch_simple_event(scope, global, es, "error");
-                } else if let Some(rc) = prop_fn(scope, ctx, "reconnect") {
+                let iv = v8::Integer::new(scope, cid);
+                set_prop(scope, ctx, "connId", iv.into());
+                call_def(scope, global, es, "_sseId", iv.into());
+                if let Some(pf) = prop_fn(scope, ctx, "pump") {
                     let u = v8::undefined(scope);
-                    let _ = rc.call(scope, u.into(), &[]);
+                    let _ = pf.call(scope, u.into(), &[]);
                 }
-                return;
-            }
-            let iv = v8::Integer::new(scope, cid);
-            set_prop(scope, ctx, "connId", iv.into());
-            call_def(scope, global, es, "_sseId", iv.into());
-            if let Some(pf) = prop_fn(scope, ctx, "pump") {
-                let u = v8::undefined(scope);
-                let _ = pf.call(scope, u.into(), &[]);
-            }
+            });
         },
     )
     .data(ctx.into())
-    .build(scope)
-    .unwrap();
+    .build(scope) else {
+        return;
+    };
     set_prop(scope, ctx, "onOpen", on_open_fn.into());
 
-    let on_msg_fn = v8::Function::builder(
+    let Some(on_msg_fn) = v8::Function::builder(
         |scope: &mut v8::PinScope<'_, '_>,
          args: v8::FunctionCallbackArguments<'_>,
-         _rv: v8::ReturnValue<'_>| {
-            let Some(ctx) = as_obj(args.data()) else {
-                return;
-            };
-            let Some(es) = prop_obj(scope, ctx, "es") else {
-                return;
-            };
-            if prop_i32(scope, es, "readyState") == Some(2) {
-                return;
-            }
-            let global = scope.get_current_context().global(scope);
-            let parsed_obj: Option<Local<'_, v8::Object>> = {
-                v8::tc_scope!(let tc, scope);
-                let p = args
-                    .get(0)
-                    .to_string(tc)
-                    .and_then(|rs| v8::json::parse(tc, rs))
-                    .and_then(as_obj);
-                if tc.has_caught() {
-                    tc.reset();
-                    None
-                } else {
-                    p
+         rv: v8::ReturnValue<'_>| {
+            diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |scope, args, _rv| {
+                let Some(ctx) = as_obj(args.data()) else {
+                    return;
+                };
+                let Some(es) = prop_obj(scope, ctx, "es") else {
+                    return;
+                };
+                if prop_i32(scope, es, "readyState") == Some(2) {
+                    return;
+                }
+                let global = scope.get_current_context().global(scope);
+                let parsed_obj: Option<Local<'_, v8::Object>> = {
+                    v8::tc_scope!(let tc, scope);
+                    let p = args
+                        .get(0)
+                        .to_string(tc)
+                        .and_then(|rs| v8::json::parse(tc, rs))
+                        .and_then(as_obj);
+                    if tc.has_caught() {
+                        tc.reset();
+                        None
+                    } else {
+                        p
                 }
             };
             let Some(obj) = parsed_obj else {
@@ -700,11 +715,13 @@ webidl_cb!(pub(crate) fn cb_eventsource_ctor(scope, args, mut rv) {
                     }
                 }
             }
+            });
         },
     )
     .data(ctx.into())
-    .build(scope)
-    .unwrap();
+    .build(scope) else {
+        return;
+    };
     set_prop(scope, ctx, "onMsg", on_msg_fn.into());
 
     sse_track_live(scope, global, this, true);

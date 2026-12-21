@@ -288,28 +288,30 @@ webidl_cb!(fn cb_as_static_timeout(scope, global, args, mut rv) {
     if let Some(cb) = v8::Function::builder(
         |scope: &mut v8::PinScope<'_, '_>,
          args: v8::FunctionCallbackArguments<'_>,
-         _rv: v8::ReturnValue<'_>| {
-            let global = scope.get_current_context().global(scope);
-            if let Some(arr) = as_arr(args.data()) {
-                let rw = idx_obj(scope, arr, 1);
-                if let Some(w) = rw {
-                    if !w.strict_equals(global.into())
-                        && !crate::webidl::iframe::iframe_proxy::is_iframe_win_live(scope, w)
-                    {
-                        return;
+         rv: v8::ReturnValue<'_>| {
+            diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |scope, args, _rv| {
+                let global = scope.get_current_context().global(scope);
+                if let Some(arr) = as_arr(args.data()) {
+                    let rw = idx_obj(scope, arr, 1);
+                    if let Some(w) = rw {
+                        if !w.strict_equals(global.into())
+                            && !crate::webidl::iframe::iframe_proxy::is_iframe_win_live(scope, w)
+                        {
+                            return;
+                        }
+                    }
+                    if let Some(ac) = idx_obj(scope, arr, 0) {
+                        let err = new_realm_dom_exception(
+                            scope,
+                            global,
+                            rw,
+                            "signal timed out",
+                            "TimeoutError",
+                        );
+                        let _ = call_method(scope, ac, "abort", &[err]);
                     }
                 }
-                if let Some(ac) = idx_obj(scope, arr, 0) {
-                    let err = new_realm_dom_exception(
-                        scope,
-                        global,
-                        rw,
-                        "signal timed out",
-                        "TimeoutError",
-                    );
-                    let _ = call_method(scope, ac, "abort", &[err]);
-                }
-            }
+            });
         },
     )
     .data(payload.into())

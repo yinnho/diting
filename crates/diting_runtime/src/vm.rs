@@ -160,15 +160,15 @@ pub const PRIV_OPS_KEY: &str = "diting#g:ops";
 /// Panic-unwind-safe RAII guard around `v8::Isolate::enter()` / `exit()`.
 /// Guarantees TLS isolate entry stays balanced even if a callback or closure
 /// panics, preventing `Disposing the isolate that is entered by a thread`.
-pub(super) struct IsolateEnterGuard(*mut v8::Isolate);
+pub(super) struct IsolateEnterGuard(v8::UnsafeRawIsolatePtr);
 
 impl IsolateEnterGuard {
     #[inline]
     pub(super) fn new(isolate: &mut v8::OwnedIsolate) -> Self {
-        let ptr: *mut v8::Isolate = &mut **isolate;
         // SAFETY: `isolate` outlives this stack guard; `Drop` calls `exit()`.
-        unsafe { (*ptr).enter() };
-        Self(ptr)
+        let raw = unsafe { isolate.as_raw_isolate_ptr() };
+        unsafe { isolate.enter() };
+        Self(raw)
     }
 }
 
@@ -176,7 +176,8 @@ impl Drop for IsolateEnterGuard {
     #[inline]
     fn drop(&mut self) {
         // SAFETY: paired 1:1 with `IsolateEnterGuard::new`.
-        unsafe { (*self.0).exit() };
+        let iso = unsafe { v8::Isolate::from_raw_isolate_ptr(self.0) };
+        unsafe { iso.exit() };
     }
 }
 
@@ -309,9 +310,8 @@ impl Vm {
             let (context, settle_fn, microtask_queue) = {
                 let iso = guard.isolate_mut();
                 let _enter = IsolateEnterGuard::new(iso);
-                let iso_ptr = &mut **iso as *mut v8::Isolate;
                 let _realm = ActiveRealmGuard::enter(
-                    iso_ptr,
+                    iso,
                     &active_realm_slot,
                     &active_realm_gate,
                     &realm_slots,

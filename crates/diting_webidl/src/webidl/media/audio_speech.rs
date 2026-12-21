@@ -506,7 +506,14 @@ webidl_cb!(fn cb_speech_method(scope, global, args, mut rv) -> Option<()> {
                     o
                 }
             };
-            let list = prop_arr(scope, q, "list").unwrap();
+            let list = match prop_arr(scope, q, "list") {
+                Some(a) => a,
+                None => {
+                    let a = v8::Array::new(scope, 0);
+                    set_prop(scope, q, "list", a.into());
+                    a
+                }
+            };
             let idx = list.length();
             list.set_index(scope, idx, u);
             let cur_truthy = prop_bool(scope, q, "cur");

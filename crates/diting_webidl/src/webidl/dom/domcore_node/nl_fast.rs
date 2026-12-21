@@ -4,10 +4,9 @@
 use v8::{Local, ReturnValue};
 
 use super::hotpath::{
-    exec_node_getter_fast, foreign_doc_state, node_parent_node_get_elem_fast,
-    node_rel_get_impl_nid, v8_text_str, FOREIGN_DOC_NONE,
+    exec_node_getter_fast, node_parent_node_get_elem_fast, node_rel_get_impl_nid, v8_text_str,
 };
-use super::{is_foreign_doc_connected_v2, nid_i32, nid_val, RawCb};
+use super::RawCb;
 
 #[inline(never)]
 fn nl_resolve_entry_slow<'s>(
@@ -131,173 +130,11 @@ fn nl_resolve_and_call_getter(
     }
 }
 
-use crate::webidl::finalize::finalize_window::{SyncCFunction, SyncCFunctionInfo};
-
-pub(crate) fn nodelevel_fast_cfuncs() -> [&'static SyncCFunction; 2] {
-    [&FAST_NL_NODE_TYPE_GET, &FAST_NL_IS_CONNECTED_GET]
-}
-
-#[inline(never)]
-fn fast_nl_node_type_get_slow(
-    recv: Local<v8::Object>,
-    opts: &v8::fast_api::FastApiCallbackOptions,
-) -> i32 {
-    // SAFETY: `opts` originates from an active V8 Fast API callback on this thread.
-    v8::callback_scope!(unsafe scope, opts);
-    let Some(entry) = nl_resolve_entry_val(scope, recv, opts.data) else {
-        return 0;
-    };
-    if entry.is_int32() {
-        if let Some(brand) = crate::dom_wrapper::dom_node_brand(scope, recv) {
-            let nt = crate::dom_wrapper::dom_brand_to_node_type(brand);
-            if nt != 0 {
-                return nt;
-            }
-        }
-        return nid_i32(scope, recv)
-            .and_then(|nid_i| crate::dom_direct::with_dom_tree_ref(scope, |h| h.node_type(nid_i)))
-            .unwrap_or(0);
-    }
-    if let Some(gf) = crate::webidl::core::v8_util::as_fn(entry) {
-        if let Some(res) = gf.call(scope, recv.into(), &[]) {
-            return res.int32_value(scope).unwrap_or(0);
-        }
-    }
-    0
-}
-
-// SAFETY: V8 TurboFan invokes Fast API callbacks with valid handles and a
-// non-null `FastApiCallbackOptions` pointer for the duration of the call.
-unsafe extern "C" fn fast_nl_node_type_get(
-    recv: Local<v8::Object>,
-    options: *mut v8::fast_api::FastApiCallbackOptions,
-) -> i32 {
-    if let Some(b) = crate::dom_wrapper::dom_node_brand_fast(recv) {
-        if (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
-            return 1;
-        }
-    }
-    // SAFETY: `options` is guaranteed non-null and valid for this Fast API call.
-    let opts = unsafe { &*options };
-    fast_nl_node_type_get_slow(recv, opts)
-}
-
-static FAST_NL_NODE_TYPE_GET_INFO: SyncCFunctionInfo =
-    SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
-        v8::fast_api::Type::Int32.as_info(),
-        &[
-            v8::fast_api::Type::V8Value.as_info(),
-            v8::fast_api::Type::CallbackOptions.as_info(),
-        ],
-        v8::fast_api::Int64Representation::Number,
-    ));
-
-pub(crate) static FAST_NL_NODE_TYPE_GET: SyncCFunction = SyncCFunction::new(
-    fast_nl_node_type_get as *const std::ffi::c_void,
-    &FAST_NL_NODE_TYPE_GET_INFO,
-);
-
-#[inline(never)]
-fn fast_nl_is_connected_get_slow(
-    recv: Local<v8::Object>,
-    opts: &v8::fast_api::FastApiCallbackOptions,
-) -> bool {
-    // SAFETY: `opts` originates from an active V8 Fast API callback on this thread.
-    v8::callback_scope!(unsafe scope, opts);
-    let Some(entry) = nl_resolve_entry_val(scope, recv, opts.data) else {
-        return false;
-    };
-    if entry.is_int32() {
-        let global = scope.get_current_context().global(scope);
-        let nid = nid_val(scope, recv);
-        if !nid.is_number() {
-            return false;
-        }
-        if let Some(nid_i) = nid.int32_value(scope) {
-            if let Some((connected, top_is_frag)) =
-                crate::dom_direct::with_dom_tree_ref(scope, |h| {
-                    if h.is_connected(nid_i) {
-                        return (true, false);
-                    }
-                    let mut cur = nid_i;
-                    let mut top_type = h.node_type(cur);
-                    for _ in 0..256 {
-                        if top_type == 9 {
-                            return (true, false);
-                        }
-                        let next = h.parent_node(cur);
-                        if next < 0 {
-                            break;
-                        }
-                        cur = next;
-                        top_type = h.node_type(cur);
-                    }
-                    (false, top_type == 11)
-                })
-            {
-                return connected
-                    || ((top_is_frag
-                        || foreign_doc_state(scope, global) != Some(FOREIGN_DOC_NONE))
-                        && is_foreign_doc_connected_v2(scope, global, recv));
-            }
-        }
-        return foreign_doc_state(scope, global) != Some(FOREIGN_DOC_NONE)
-            && is_foreign_doc_connected_v2(scope, global, recv);
-    }
-    if let Some(gf) = crate::webidl::core::v8_util::as_fn(entry) {
-        if let Some(res) = gf.call(scope, recv.into(), &[]) {
-            return res.boolean_value(scope);
-        }
-    }
-    false
-}
-
-// SAFETY: V8 TurboFan invokes Fast API callbacks with valid handles and a
-// non-null `FastApiCallbackOptions` pointer for the duration of the call.
-unsafe extern "C" fn fast_nl_is_connected_get(
-    recv: Local<v8::Object>,
-    options: *mut v8::fast_api::FastApiCallbackOptions,
-) -> bool {
-    // SAFETY: `options` is guaranteed non-null and valid for this Fast API call.
-    let opts = unsafe { &*options };
-    if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(recv) {
-        if (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
-            // SAFETY: `opts` belongs to the currently entered isolate on this thread.
-            let addr = unsafe { diting_runtime::isolate_identity(opts.isolate_unchecked()) };
-            if crate::dom_wrapper::foreign_doc_state_by_addr(addr) == Some(0) {
-                if let Some(res) = crate::dom_direct::with_dom_tree_by_addr(addr, |h| {
-                    if h.is_connected(nid) {
-                        Some(true)
-                    } else if h.parent_node(nid) < 0 {
-                        Some(false)
-                    } else {
-                        None
-                    }
-                })
-                .flatten()
-                {
-                    return res;
-                }
-            }
-        }
-    }
-    fast_nl_is_connected_get_slow(recv, opts)
-}
-
-static FAST_NL_IS_CONNECTED_GET_INFO: SyncCFunctionInfo =
-    SyncCFunctionInfo(v8::fast_api::CFunctionInfo::new(
-        v8::fast_api::Type::Bool.as_info(),
-        &[
-            v8::fast_api::Type::V8Value.as_info(),
-            v8::fast_api::Type::CallbackOptions.as_info(),
-        ],
-        v8::fast_api::Int64Representation::Number,
-    ));
-
-pub(crate) static FAST_NL_IS_CONNECTED_GET: SyncCFunction = SyncCFunction::new(
-    fast_nl_is_connected_get as *const std::ffi::c_void,
-    &FAST_NL_IS_CONNECTED_GET_INFO,
-);
+// Non-void V8 Fast API registrations for `nodeType` and `isConnected` are
+// intentionally omitted: V8 152 aborts (`Builtin::kAbort(kUnsupportedDeopt)`)
+// on lazy deopt after any non-void Fast API call whose slow path invokes JS
+// getters. `cb_nl_node_type_get` and `cb_nl_is_connected_get` keep the fast
+// Rust DOM lookup inside regular lazy-deopt-safe V8 FunctionCallbacks.
 
 pub(crate) fn nodelevel_fast_external_refs() -> [RawCb; 9] {
     [

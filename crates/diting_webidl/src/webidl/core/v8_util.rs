@@ -1102,13 +1102,17 @@ pub(crate) fn uint8_array_from_slice<'s>(
     data: &[u8],
 ) -> Local<'s, v8::Uint8Array> {
     let ab = v8::ArrayBuffer::new(scope, data.len());
-    if !data.is_empty() {
+    let copy_len = ab.byte_length().min(data.len());
+    if copy_len > 0 {
         let bs = ab.get_backing_store();
-        for (slot, &b) in bs.iter().zip(data.iter()) {
+        for (slot, &b) in bs.iter().zip(data[..copy_len].iter()) {
             slot.set(b);
         }
     }
-    v8::Uint8Array::new(scope, ab, 0, data.len()).unwrap()
+    v8::Uint8Array::new(scope, ab, 0, copy_len).unwrap_or_else(|| {
+        let empty = v8::ArrayBuffer::new(scope, 0);
+        v8::Uint8Array::new(scope, empty, 0, 0).expect("empty Uint8Array allocation")
+    })
 }
 
 pub(crate) const PRIV_FETCH_SKIP_DOC_CSP: &str = "diting:fetch_skip_doc_csp";

@@ -771,9 +771,9 @@ webidl_cb!(fn cb_fr_read_tick(scope, args) -> Option<()> {
                     let bf = as_fn(global.get(tc, btoa_k.into())?)?;
                     bf.call(tc, global.into(), &[bv])
                 });
-                b64.map(|s| {
+                b64.and_then(|s| {
                     let url = format!("data:{btype};base64,{}", s.to_rust_string_lossy(tc));
-                    v8::String::new(tc, &url).unwrap().into()
+                    v8::String::new(tc, &url).map(Into::into)
                 })
             }
             _ => {

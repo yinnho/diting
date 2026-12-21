@@ -579,39 +579,46 @@ pub(crate) fn load_iframe_request_impl(
         if let Some(cb) = v8::Function::builder(
             |sc: &mut v8::PinScope<'_, '_>,
              args: FunctionCallbackArguments<'_>,
-             _rv: ReturnValue<'_>| {
-                let global = sc.get_current_context().global(sc);
-                let inflight = priv_get(sc, global, b"diting#g:inflightIframes")
-                    .and_then(|v| v.number_value(sc))
-                    .filter(|n| n.is_finite() && *n > 0.0)
-                    .unwrap_or(0.0);
-                let nv: Local<v8::Value> = v8::Number::new(sc, (inflight - 1.0).max(0.0)).into();
-                priv_set(sc, global, b"diting#g:inflightIframes", nv);
-                let Some(arr) = as_arr(args.data()) else {
-                    return;
-                };
-                let Some(el) = idx_obj(sc, arr, 0) else {
-                    return;
-                };
-                let seq = idx_f64(sc, arr, 1).unwrap_or(-1.0);
-                let cur_seq = prop_f64(sc, el, "_iframeLoadSeq").unwrap_or(-2.0);
-                if cur_seq != seq {
-                    return;
-                }
-                let fin_url = idx_str_lossy(sc, arr, 2).unwrap_or_default();
-                let html_v = arr.get_index(sc, 3);
-                if let Some(hv) = html_v.filter(|v| v.is_string()) {
-                    let html = hv.to_rust_string_lossy(sc);
-                    build_iframe_doc_win(sc, global, el, &html, &fin_url, false);
-                    let pwin =
-                        get_prop(sc, el, "_parentWin").unwrap_or_else(|| v8::undefined(sc).into());
-                    let _ = call_global(sc, global, "_registerIframe", &[el.into(), pwin]);
-                    let seq_v = v8::Number::new(sc, seq);
-                    let _ =
-                        call_global(sc, global, "_runSrcdocScripts", &[el.into(), seq_v.into()]);
-                } else {
-                    finish_empty_iframe_load(sc, global, el, &fin_url);
-                }
+             rv: ReturnValue<'_>| {
+                diting_runtime::op_reg::guard_v8_fn(sc, args, rv, |sc, args, _rv| {
+                    let global = sc.get_current_context().global(sc);
+                    let inflight = priv_get(sc, global, b"diting#g:inflightIframes")
+                        .and_then(|v| v.number_value(sc))
+                        .filter(|n| n.is_finite() && *n > 0.0)
+                        .unwrap_or(0.0);
+                    let nv: Local<v8::Value> =
+                        v8::Number::new(sc, (inflight - 1.0).max(0.0)).into();
+                    priv_set(sc, global, b"diting#g:inflightIframes", nv);
+                    let Some(arr) = as_arr(args.data()) else {
+                        return;
+                    };
+                    let Some(el) = idx_obj(sc, arr, 0) else {
+                        return;
+                    };
+                    let seq = idx_f64(sc, arr, 1).unwrap_or(-1.0);
+                    let cur_seq = prop_f64(sc, el, "_iframeLoadSeq").unwrap_or(-2.0);
+                    if cur_seq != seq {
+                        return;
+                    }
+                    let fin_url = idx_str_lossy(sc, arr, 2).unwrap_or_default();
+                    let html_v = arr.get_index(sc, 3);
+                    if let Some(hv) = html_v.filter(|v| v.is_string()) {
+                        let html = hv.to_rust_string_lossy(sc);
+                        build_iframe_doc_win(sc, global, el, &html, &fin_url, false);
+                        let pwin = get_prop(sc, el, "_parentWin")
+                            .unwrap_or_else(|| v8::undefined(sc).into());
+                        let _ = call_global(sc, global, "_registerIframe", &[el.into(), pwin]);
+                        let seq_v = v8::Number::new(sc, seq);
+                        let _ = call_global(
+                            sc,
+                            global,
+                            "_runSrcdocScripts",
+                            &[el.into(), seq_v.into()],
+                        );
+                    } else {
+                        finish_empty_iframe_load(sc, global, el, &fin_url);
+                    }
+                });
             },
         )
         .data(pack.into())

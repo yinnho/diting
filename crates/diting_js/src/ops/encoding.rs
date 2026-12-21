@@ -49,9 +49,13 @@ fn decode_pairs_arr(
     scope: &mut v8::PinScope<'_, '_>,
     arr: v8::Local<'_, v8::Array>,
 ) -> Vec<(String, String)> {
-    let len = arr.length();
-    let mut out = Vec::with_capacity(len as usize);
+    const MAX_PAIRS: u32 = 1_000_000;
+    let len = arr.length().min(MAX_PAIRS);
+    let mut out = Vec::with_capacity((len as usize).min(1024));
     for i in 0..len {
+        if scope.is_execution_terminating() {
+            break;
+        }
         let Some(item) = arr.get_index(scope, i) else {
             continue;
         };

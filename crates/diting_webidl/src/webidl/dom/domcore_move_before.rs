@@ -615,19 +615,21 @@ fn queue_slotchange_if_fallback_slot(
     let Some(cb) = v8::Function::builder(
         |sc: &mut v8::PinScope<'_, '_>,
          args: FunctionCallbackArguments<'_>,
-         _rv: ReturnValue<'_>| {
-            let g = sc.get_current_context().global(sc);
-            let Some(sl) = as_obj(args.data()) else {
-                return;
-            };
-            if let Some(ev_ctor) = prop_fn(sc, g, "Event") {
-                let nm = v8_str(sc, "slotchange");
-                let init = v8::Object::new(sc);
-                set_prop_bool(sc, init, "bubbles", true);
-                if let Some(ev) = ev_ctor.new_instance(sc, &[nm.into(), init.into()]) {
-                    let _ = call_method(sc, sl, "dispatchEvent", &[ev.into()]);
+         rv: ReturnValue<'_>| {
+            diting_runtime::op_reg::guard_v8_fn(sc, args, rv, |sc, args, _rv| {
+                let g = sc.get_current_context().global(sc);
+                let Some(sl) = as_obj(args.data()) else {
+                    return;
+                };
+                if let Some(ev_ctor) = prop_fn(sc, g, "Event") {
+                    let nm = v8_str(sc, "slotchange");
+                    let init = v8::Object::new(sc);
+                    set_prop_bool(sc, init, "bubbles", true);
+                    if let Some(ev) = ev_ctor.new_instance(sc, &[nm.into(), init.into()]) {
+                        let _ = call_method(sc, sl, "dispatchEvent", &[ev.into()]);
+                    }
                 }
-            }
+            });
         },
     )
     .data(slot_el.into())
@@ -645,57 +647,59 @@ fn schedule_move_before_focus_fixup(
     let Some(cb) = v8::Function::builder(
         |sc: &mut v8::PinScope<'_, '_>,
          args: FunctionCallbackArguments<'_>,
-         _rv: ReturnValue<'_>| {
-            let g = sc.get_current_context().global(sc);
-            let Some(f_el) = as_obj(args.data()) else {
-                return;
-            };
-            if !crate::webidl::core::v8_util::priv_get(sc, g, b"diting#g:focused")
-                .is_some_and(|v| v.strict_equals(f_el.into()))
-            {
-                return;
-            }
-            let mut unfocusable = !prop_bool(sc, f_el, "isConnected");
-            if !unfocusable {
-                let inert_k = v8_str(sc, "inert");
-                let hidden_k = v8_str(sc, "hidden");
-                let mut cur: Option<Local<v8::Object>> = Some(f_el);
-                for _ in 0..256 {
-                    let Some(c) = cur else {
-                        break;
-                    };
-                    if prop_i32(sc, c, "nodeType") == Some(1) {
-                        let has_inert = call_method(sc, c, "hasAttribute", &[inert_k.into()])
-                            .is_some_and(|v| v.boolean_value(sc));
-                        let has_hidden = call_method(sc, c, "hasAttribute", &[hidden_k.into()])
-                            .is_some_and(|v| v.boolean_value(sc));
-                        if has_inert || has_hidden {
-                            unfocusable = true;
+         rv: ReturnValue<'_>| {
+            diting_runtime::op_reg::guard_v8_fn(sc, args, rv, |sc, args, _rv| {
+                let g = sc.get_current_context().global(sc);
+                let Some(f_el) = as_obj(args.data()) else {
+                    return;
+                };
+                if !crate::webidl::core::v8_util::priv_get(sc, g, b"diting#g:focused")
+                    .is_some_and(|v| v.strict_equals(f_el.into()))
+                {
+                    return;
+                }
+                let mut unfocusable = !prop_bool(sc, f_el, "isConnected");
+                if !unfocusable {
+                    let inert_k = v8_str(sc, "inert");
+                    let hidden_k = v8_str(sc, "hidden");
+                    let mut cur: Option<Local<v8::Object>> = Some(f_el);
+                    for _ in 0..256 {
+                        let Some(c) = cur else {
                             break;
-                        }
-                        if let Some(cs) =
-                            call_global(sc, g, "getComputedStyle", &[c.into()]).and_then(as_obj)
-                        {
-                            let disp = prop_str_lossy(sc, cs, "display").unwrap_or_default();
-                            let vis = prop_str_lossy(sc, cs, "visibility").unwrap_or_default();
-                            if disp == "none" || vis == "hidden" {
+                        };
+                        if prop_i32(sc, c, "nodeType") == Some(1) {
+                            let has_inert = call_method(sc, c, "hasAttribute", &[inert_k.into()])
+                                .is_some_and(|v| v.boolean_value(sc));
+                            let has_hidden = call_method(sc, c, "hasAttribute", &[hidden_k.into()])
+                                .is_some_and(|v| v.boolean_value(sc));
+                            if has_inert || has_hidden {
                                 unfocusable = true;
                                 break;
                             }
+                            if let Some(cs) =
+                                call_global(sc, g, "getComputedStyle", &[c.into()]).and_then(as_obj)
+                            {
+                                let disp = prop_str_lossy(sc, cs, "display").unwrap_or_default();
+                                let vis = prop_str_lossy(sc, cs, "visibility").unwrap_or_default();
+                                if disp == "none" || vis == "hidden" {
+                                    unfocusable = true;
+                                    break;
+                                }
+                            }
                         }
+                        let next = get_prop(sc, c, "parentNode")
+                            .filter(|v| v.is_object() && !v.is_null())
+                            .or_else(|| {
+                                get_prop(sc, c, "host").filter(|v| v.is_object() && !v.is_null())
+                            })
+                            .and_then(as_obj);
+                        cur = next;
                     }
-                    let next = get_prop(sc, c, "parentNode")
-                        .filter(|v| v.is_object() && !v.is_null())
-                        .or_else(|| {
-                            get_prop(sc, c, "host").filter(|v| v.is_object() && !v.is_null())
-                        })
-                        .and_then(as_obj);
-                    cur = next;
                 }
-            }
-            if unfocusable {
-                let _ = call_global(sc, g, "_fireBlurFamily", &[f_el.into()]);
-            }
+                if unfocusable {
+                    let _ = call_global(sc, g, "_fireBlurFamily", &[f_el.into()]);
+                }
+            });
         },
     )
     .data(focused.into())

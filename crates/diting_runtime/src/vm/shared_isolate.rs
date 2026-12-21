@@ -309,7 +309,7 @@ pub(crate) struct ActiveRealmGuard {
     prev: Option<Rc<RealmSlots>>,
     active_realm_gate: Arc<Mutex<u64>>,
     prev_realm_id: u64,
-    isolate_mut: *mut v8::Isolate,
+    raw_isolate: v8::UnsafeRawIsolatePtr,
     cancel_termination_on_exit: bool,
     prev_op_state: Option<(usize, Rc<RefCell<OpState>>)>,
     prev_attachment: Option<(usize, Rc<dyn RealmAttachment>)>,
@@ -318,7 +318,7 @@ pub(crate) struct ActiveRealmGuard {
 impl ActiveRealmGuard {
     #[inline]
     pub(crate) fn enter(
-        isolate: *mut v8::Isolate,
+        isolate: &v8::OwnedIsolate,
         slot: &Rc<RefCell<Option<Rc<RealmSlots>>>>,
         active_realm_gate: &Arc<Mutex<u64>>,
         realm: &Rc<RealmSlots>,
@@ -331,8 +331,9 @@ impl ActiveRealmGuard {
             std::mem::replace(&mut *g, realm.realm_id)
         };
         let prev = slot.borrow_mut().replace(realm.clone());
-        // SAFETY: `isolate` is a valid entered `v8::Isolate` pointer for this guard.
-        let iso_id = isolate_identity(unsafe { &*isolate });
+        let iso_id = isolate_identity(isolate);
+        // SAFETY: `isolate` is alive and entered for the entire lifetime of this guard.
+        let raw_isolate = unsafe { isolate.as_raw_isolate_ptr() };
         let next_op_state = realm
             .op_state
             .borrow()
@@ -360,7 +361,7 @@ impl ActiveRealmGuard {
             prev,
             active_realm_gate: Arc::clone(active_realm_gate),
             prev_realm_id,
-            isolate_mut: isolate,
+            raw_isolate,
             cancel_termination_on_exit,
             prev_op_state,
             prev_attachment,
@@ -390,9 +391,10 @@ impl Drop for ActiveRealmGuard {
         // `IsolateEnterGuard` while the isolate is entered and no inner borrow
         // of `isolate` remains live.
         if self.prev_realm_id == 0 && self.cancel_termination_on_exit {
-            unsafe {
-                (*self.isolate_mut).cancel_terminate_execution();
-            }
+            // SAFETY: `raw_isolate` is the currently entered isolate on this thread
+            // and no inner `&mut v8::Isolate` borrow remains live after `f` returns.
+            let iso = unsafe { v8::Isolate::from_raw_isolate_ptr(self.raw_isolate) };
+            iso.cancel_terminate_execution();
         }
         *self.slot.borrow_mut() = self.prev.take();
         let prev_op_state = self.prev_op_state.take();
@@ -417,7 +419,7 @@ impl Drop for ActiveRealmGuard {
 /// `undefined` when the outermost turn on a context finishes or unwinds, so a
 /// terminated turn in Context A can never pin or leak `window` into Context B.
 pub(crate) struct TurnExitCpedGuard {
-    isolate: *mut v8::Isolate,
+    raw_isolate: v8::UnsafeRawIsolatePtr,
     context: *const v8::Global<v8::Context>,
     reset_on_drop: bool,
 }
@@ -425,12 +427,13 @@ pub(crate) struct TurnExitCpedGuard {
 impl TurnExitCpedGuard {
     #[inline]
     pub(crate) fn new(
-        isolate: &mut v8::OwnedIsolate,
+        isolate: &v8::OwnedIsolate,
         context: &v8::Global<v8::Context>,
         reset_on_drop: bool,
     ) -> Self {
         Self {
-            isolate: &mut **isolate as *mut v8::Isolate,
+            // SAFETY: `isolate` outlives this stack guard on the isolate thread.
+            raw_isolate: unsafe { isolate.as_raw_isolate_ptr() },
             context: context as *const v8::Global<v8::Context>,
             reset_on_drop,
         }
@@ -443,12 +446,11 @@ impl Drop for TurnExitCpedGuard {
         if self.reset_on_drop {
             // SAFETY: Constructed inside `SharedIsolate::enter_realm` /
             // `inspector_dispatch_for_context` AFTER `IsolateEnterGuard` and
-            // dropped BEFORE `IsolateEnterGuard` and BEFORE the caller's
-            // `&mut v8::OwnedIsolate` borrow ends, after the inner closure has
+            // dropped BEFORE `IsolateEnterGuard` after the inner closure has
             // returned or unwound. `context` remains alive for the full guard.
-            let isolate = unsafe { &mut *self.isolate };
+            let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(self.raw_isolate) };
             let context = unsafe { &*self.context };
-            v8::scope_with_context!(cs, isolate, context);
+            v8::scope_with_context!(cs, &mut isolate, context);
             let undef: v8::Local<v8::Value> = v8::undefined(cs).into();
             cs.set_continuation_preserved_embedder_data(undef);
         }
@@ -667,9 +669,8 @@ impl SharedIsolate {
         } = self;
         let iso = isolate.as_mut().expect("SharedIsolate has been disposed");
         let _enter = IsolateEnterGuard::new(iso);
-        let iso_ptr = &mut **iso as *mut v8::Isolate;
         let _realm = ActiveRealmGuard::enter(
-            iso_ptr,
+            iso,
             active_realm,
             active_realm_gate,
             realm_slots,
@@ -735,9 +736,8 @@ impl SharedIsolate {
         } = self;
         let iso = isolate.as_mut().expect("SharedIsolate has been disposed");
         let _enter = IsolateEnterGuard::new(iso);
-        let iso_ptr = &mut **iso as *mut v8::Isolate;
         let _realm = ActiveRealmGuard::enter(
-            iso_ptr,
+            iso,
             active_realm,
             active_realm_gate,
             realm_slots,
@@ -789,9 +789,8 @@ impl SharedIsolate {
         } = self;
         let iso = isolate.as_mut().expect("SharedIsolate has been disposed");
         let _enter = IsolateEnterGuard::new(iso);
-        let iso_ptr = &mut **iso as *mut v8::Isolate;
         let _realm = ActiveRealmGuard::enter(
-            iso_ptr,
+            iso,
             active_realm,
             active_realm_gate,
             realm_slots,
@@ -852,9 +851,8 @@ impl SharedIsolate {
         if let Some(iso) = isolate.as_mut() {
             let _enter = IsolateEnterGuard::new(iso);
             {
-                let iso_ptr = &mut **iso as *mut v8::Isolate;
                 let _realm = ActiveRealmGuard::enter(
-                    iso_ptr,
+                    iso,
                     active_realm,
                     active_realm_gate,
                     realm_slots,
@@ -896,7 +894,9 @@ impl SharedIsolate {
                                 cs,
                                 local_ctx,
                                 Box::new(move || {
-                                    drop(op_set);
+                                    crate::op_reg::guard_v8_boundary((), || {
+                                        drop(op_set);
+                                    });
                                 }),
                             );
                             let _pinned = std::mem::ManuallyDrop::new(weak);

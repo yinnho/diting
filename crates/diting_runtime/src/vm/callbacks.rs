@@ -155,31 +155,40 @@ pub(super) fn modify_code_generation_callback<'s>(
     source: v8::Local<'s, v8::Value>,
     is_code_like: bool,
 ) -> v8::ModifyCodeGenerationFromStringsResult<'s> {
-    if is_internal_codegen_bypass(scope) {
-        return v8::ModifyCodeGenerationFromStringsResult {
-            codegen_allowed: true,
+    crate::op_reg::guard_v8_boundary(
+        v8::ModifyCodeGenerationFromStringsResult {
+            codegen_allowed: false,
             modified_source: None,
-        };
-    }
-    if ALLOW_NEXT_CODEGEN_ONCE.with(|c| c.get()) && source.is_string() {
-        let no_js_caller =
-            v8::StackTrace::current_stack_trace(scope, 1).is_none_or(|t| t.get_frame_count() == 0);
-        if no_js_caller {
-            ALLOW_NEXT_CODEGEN_ONCE.with(|c| c.set(false));
-            return v8::ModifyCodeGenerationFromStringsResult {
+        },
+        || {
+            if is_internal_codegen_bypass(scope) {
+                return v8::ModifyCodeGenerationFromStringsResult {
+                    codegen_allowed: true,
+                    modified_source: None,
+                };
+            }
+            if ALLOW_NEXT_CODEGEN_ONCE.with(|c| c.get()) && source.is_string() {
+                let no_js_caller = v8::StackTrace::current_stack_trace(scope, 1)
+                    .is_none_or(|t| t.get_frame_count() == 0);
+                if no_js_caller {
+                    ALLOW_NEXT_CODEGEN_ONCE.with(|c| c.set(false));
+                    return v8::ModifyCodeGenerationFromStringsResult {
+                        codegen_allowed: true,
+                        modified_source: None,
+                    };
+                }
+            }
+            if let Some(hook) =
+                crate::hooks::runtime_hooks().and_then(|h| h.evaluate_codegen_from_strings)
+            {
+                return hook(scope, source, is_code_like);
+            }
+            v8::ModifyCodeGenerationFromStringsResult {
                 codegen_allowed: true,
                 modified_source: None,
-            };
-        }
-    }
-    if let Some(hook) = crate::hooks::runtime_hooks().and_then(|h| h.evaluate_codegen_from_strings)
-    {
-        return hook(scope, source, is_code_like);
-    }
-    v8::ModifyCodeGenerationFromStringsResult {
-        codegen_allowed: true,
-        modified_source: None,
-    }
+            }
+        },
+    )
 }
 
 // SAFETY: V8 invokes `allow_wasm_code_generation_callback` on the isolate's

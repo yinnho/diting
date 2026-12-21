@@ -171,34 +171,38 @@ unsafe extern "C" fn fast_el_class_name_set(
     val: Local<v8::Value>,
     options: *mut v8::fast_api::FastApiCallbackOptions,
 ) {
-    // SAFETY: `options` is guaranteed non-null and valid for this Fast API call.
-    let opts = unsafe { &*options };
-    if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(recv) {
-        if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 && nid >= 0 {
-            if let Ok(s) = Local::<v8::String>::try_from(val) {
-                // SAFETY: `opts` belongs to the currently entered isolate on this thread.
-                let isolate = unsafe { opts.isolate_unchecked() };
-                let mut buf = [0u8; 256];
-                if let Some(val_str) = crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf) {
-                    let addr = diting_runtime::isolate_identity(isolate);
-                    if let Some(w) =
-                        crate::dom_core::with_dom_core_tree_host_by_addr(addr, |c, dom, h| {
-                            c.set_attribute(dom, h, nid, "class", val_str, "")
-                        })
+    diting_runtime::op_reg::guard_v8_boundary((), || {
+        // SAFETY: `options` is guaranteed non-null and valid for this Fast API call.
+        let opts = unsafe { &*options };
+        if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(recv) {
+            if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 && nid >= 0 {
+                if let Ok(s) = Local::<v8::String>::try_from(val) {
+                    // SAFETY: `opts` belongs to the currently entered isolate on this thread.
+                    let isolate = unsafe { opts.isolate_unchecked() };
+                    let mut buf = [0u8; 256];
+                    if let Some(val_str) =
+                        crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf)
                     {
-                        if !w.has_reactions() && !w.conn && !w.sh {
+                        let addr = diting_runtime::isolate_identity(isolate);
+                        if let Some(w) =
+                            crate::dom_core::with_dom_core_tree_host_by_addr(addr, |c, dom, h| {
+                                c.set_attribute(dom, h, nid, "class", val_str, "")
+                            })
+                        {
+                            if !w.has_reactions() && !w.conn && !w.sh {
+                                return;
+                            }
+                            // SAFETY: `opts` originates from this active Fast API callback.
+                            v8::callback_scope!(unsafe scope, opts);
+                            super::domcore_elem_attr::finish_class_name_write(scope, recv, &w);
                             return;
                         }
-                        // SAFETY: `opts` originates from this active Fast API callback.
-                        v8::callback_scope!(unsafe scope, opts);
-                        super::domcore_elem_attr::finish_class_name_write(scope, recv, &w);
-                        return;
                     }
                 }
             }
         }
-    }
-    fast_el_class_name_set_slow(recv, val, opts);
+        fast_el_class_name_set_slow(recv, val, opts);
+    });
 }
 
 static FAST_EL_CLASS_NAME_SET_INFO: SyncCFunctionInfo =

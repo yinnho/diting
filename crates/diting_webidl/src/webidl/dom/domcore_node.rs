@@ -23,8 +23,7 @@ use hotpath::{
 pub(crate) use nl_fast::{
     cb_nl_child_nodes_get, cb_nl_first_child_get, cb_nl_is_connected_get, cb_nl_last_child_get,
     cb_nl_next_sibling_get, cb_nl_node_type_get, cb_nl_parent_node_get, cb_nl_prev_sibling_get,
-    cb_nl_text_content_get, nodelevel_fast_cfuncs, nodelevel_fast_external_refs,
-    FAST_NL_IS_CONNECTED_GET, FAST_NL_NODE_TYPE_GET,
+    cb_nl_text_content_get, nodelevel_fast_external_refs,
 };
 
 use std::mem::MaybeUninit;

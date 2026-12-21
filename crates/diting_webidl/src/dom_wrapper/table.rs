@@ -103,10 +103,12 @@ impl DomWrapperTable {
             scope,
             obj,
             Box::new(move || {
-                if let Ok(mut pending) = q.try_borrow_mut() {
-                    pending.push(nid);
-                    flag.set(true);
-                }
+                diting_runtime::op_reg::guard_v8_boundary((), || {
+                    if let Ok(mut pending) = q.try_borrow_mut() {
+                        pending.push(nid);
+                        flag.set(true);
+                    }
+                });
             }),
         );
         WrapperSlot::Weak(weak)
@@ -474,7 +476,8 @@ pub(crate) fn wrapper_get_fast_by_addr<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     if let Some(hit) = crate::realm_state::with_active_realm_addr(addr, |st| {
         let tbl = &st.dom_wrappers;
-        match tbl.borrow().get_ref(scope, nid) {
+        let fast = tbl.borrow().get_ref(scope, nid);
+        match fast {
             Ok(v) => v,
             Err(()) => tbl.borrow_mut().get(scope, nid),
         }
@@ -516,13 +519,6 @@ pub(crate) fn wrapper_is_live(scope: &v8::PinScope<'_, '_>, nid: i32) -> bool {
 pub(crate) fn wrapper_is_live_by_addr(addr: usize, nid: i32) -> bool {
     crate::realm_state::with_active_realm_addr(addr, |st| st.dom_wrappers.borrow().is_live_ref(nid))
         .unwrap_or(false)
-}
-
-#[inline]
-pub(crate) fn foreign_doc_state_by_addr(addr: usize) -> Option<i8> {
-    crate::realm_state::with_active_realm_addr(addr, |st| {
-        st.dom_wrappers.borrow().foreign_doc_state
-    })
 }
 
 /// Merged single-TLS-hop check for detached `appendChild`: returns

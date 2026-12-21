@@ -450,19 +450,21 @@ fn nl_idx_getter(
     args: v8::PropertyCallbackArguments<'_>,
     mut rv: v8::ReturnValue<v8::Value>,
 ) -> v8::Intercepted {
-    let holder = args.holder();
-    let Some((owner, kind)) = native_nl_parts(scope, holder) else {
-        return v8::Intercepted::kNo;
-    };
-    let global = scope.get_current_context().global(scope);
-    let arr = native_nl_array(scope, global, holder, owner, kind);
-    if index < arr.length() {
-        if let Some(v) = arr.get_index(scope, index) {
-            rv.set(v);
-            return v8::Intercepted::kYes;
+    diting_runtime::op_reg::guard_v8_boundary(v8::Intercepted::kNo, || {
+        let holder = args.holder();
+        let Some((owner, kind)) = native_nl_parts(scope, holder) else {
+            return v8::Intercepted::kNo;
+        };
+        let global = scope.get_current_context().global(scope);
+        let arr = native_nl_array(scope, global, holder, owner, kind);
+        if index < arr.length() {
+            if let Some(v) = arr.get_index(scope, index) {
+                rv.set(v);
+                return v8::Intercepted::kYes;
+            }
         }
-    }
-    v8::Intercepted::kNo
+        v8::Intercepted::kNo
+    })
 }
 
 #[inline]
@@ -487,16 +489,18 @@ fn nl_idx_query(
     args: v8::PropertyCallbackArguments<'_>,
     mut rv: v8::ReturnValue<v8::Integer>,
 ) -> v8::Intercepted {
-    let holder = args.holder();
-    let Some((owner, kind)) = native_nl_parts(scope, holder) else {
-        return v8::Intercepted::kNo;
-    };
-    if index < native_nl_len(scope, holder, owner, kind) {
-        // PropertyAttribute::READ_ONLY (1): writable=false, enumerable=true, configurable=true.
-        rv.set_int32(1);
-        return v8::Intercepted::kYes;
-    }
-    v8::Intercepted::kNo
+    diting_runtime::op_reg::guard_v8_boundary(v8::Intercepted::kNo, || {
+        let holder = args.holder();
+        let Some((owner, kind)) = native_nl_parts(scope, holder) else {
+            return v8::Intercepted::kNo;
+        };
+        if index < native_nl_len(scope, holder, owner, kind) {
+            // PropertyAttribute::READ_ONLY (1): writable=false, enumerable=true, configurable=true.
+            rv.set_int32(1);
+            return v8::Intercepted::kYes;
+        }
+        v8::Intercepted::kNo
+    })
 }
 
 fn nl_idx_descriptor(
@@ -505,19 +509,21 @@ fn nl_idx_descriptor(
     args: v8::PropertyCallbackArguments<'_>,
     mut rv: v8::ReturnValue<v8::Value>,
 ) -> v8::Intercepted {
-    let holder = args.holder();
-    let Some((owner, kind)) = native_nl_parts(scope, holder) else {
-        return v8::Intercepted::kNo;
-    };
-    let global = scope.get_current_context().global(scope);
-    let arr = native_nl_array(scope, global, holder, owner, kind);
-    if index < arr.length() {
-        if let Some(val) = arr.get_index(scope, index) {
-            rv.set(make_readonly_prop_desc(scope, val).into());
-            return v8::Intercepted::kYes;
+    diting_runtime::op_reg::guard_v8_boundary(v8::Intercepted::kNo, || {
+        let holder = args.holder();
+        let Some((owner, kind)) = native_nl_parts(scope, holder) else {
+            return v8::Intercepted::kNo;
+        };
+        let global = scope.get_current_context().global(scope);
+        let arr = native_nl_array(scope, global, holder, owner, kind);
+        if index < arr.length() {
+            if let Some(val) = arr.get_index(scope, index) {
+                rv.set(make_readonly_prop_desc(scope, val).into());
+                return v8::Intercepted::kYes;
+            }
         }
-    }
-    v8::Intercepted::kNo
+        v8::Intercepted::kNo
+    })
 }
 
 fn nl_idx_enumerator(
@@ -525,17 +531,19 @@ fn nl_idx_enumerator(
     args: v8::PropertyCallbackArguments<'_>,
     mut rv: v8::ReturnValue<v8::Array>,
 ) {
-    let holder = args.holder();
-    let Some((owner, kind)) = native_nl_parts(scope, holder) else {
-        return;
-    };
-    let len = native_nl_len(scope, holder, owner, kind);
-    let out = v8::Array::new(scope, len as i32);
-    for i in 0..len {
-        let idx_v = v8::Integer::new_from_unsigned(scope, i);
-        out.set_index(scope, i, idx_v.into());
-    }
-    rv.set(out);
+    diting_runtime::op_reg::guard_v8_boundary((), || {
+        let holder = args.holder();
+        let Some((owner, kind)) = native_nl_parts(scope, holder) else {
+            return;
+        };
+        let len = native_nl_len(scope, holder, owner, kind);
+        let out = v8::Array::new(scope, len as i32);
+        for i in 0..len {
+            let idx_v = v8::Integer::new_from_unsigned(scope, i);
+            out.set_index(scope, i, idx_v.into());
+        }
+        rv.set(out);
+    });
 }
 
 #[inline]
@@ -560,12 +568,14 @@ fn nl_idx_setter(
     args: v8::PropertyCallbackArguments<'_>,
     mut rv: v8::ReturnValue<v8::Boolean>,
 ) -> v8::Intercepted {
-    nl_idx_reject(
-        scope,
-        &args,
-        &mut rv,
-        "Failed to set an indexed property on 'NodeList': Indexed property setter is not supported.",
-    )
+    diting_runtime::op_reg::guard_v8_boundary(v8::Intercepted::kNo, || {
+        nl_idx_reject(
+            scope,
+            &args,
+            &mut rv,
+            "Failed to set an indexed property on 'NodeList': Indexed property setter is not supported.",
+        )
+    })
 }
 
 fn nl_idx_definer(
@@ -575,12 +585,14 @@ fn nl_idx_definer(
     args: v8::PropertyCallbackArguments<'_>,
     mut rv: v8::ReturnValue<v8::Boolean>,
 ) -> v8::Intercepted {
-    nl_idx_reject(
-        scope,
-        &args,
-        &mut rv,
-        "Failed to define an indexed property on 'NodeList': Indexed property setter is not supported.",
-    )
+    diting_runtime::op_reg::guard_v8_boundary(v8::Intercepted::kNo, || {
+        nl_idx_reject(
+            scope,
+            &args,
+            &mut rv,
+            "Failed to define an indexed property on 'NodeList': Indexed property setter is not supported.",
+        )
+    })
 }
 
 fn nl_idx_deleter(
@@ -589,12 +601,14 @@ fn nl_idx_deleter(
     args: v8::PropertyCallbackArguments<'_>,
     mut rv: v8::ReturnValue<v8::Boolean>,
 ) -> v8::Intercepted {
-    nl_idx_reject(
-        scope,
-        &args,
-        &mut rv,
-        "Failed to delete an indexed property on 'NodeList': Indexed property deleter is not supported.",
-    )
+    diting_runtime::op_reg::guard_v8_boundary(v8::Intercepted::kNo, || {
+        nl_idx_reject(
+            scope,
+            &args,
+            &mut rv,
+            "Failed to delete an indexed property on 'NodeList': Indexed property deleter is not supported.",
+        )
+    })
 }
 
 /// Lazily build and cache the native 4-internal-field `NodeList` allocator

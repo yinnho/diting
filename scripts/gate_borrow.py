@@ -218,7 +218,11 @@ def receiver_of(m: re.Match, s: str) -> str:
                 break
             depth -= 1
         elif depth == 0:
-            if c in ";{},!" or (c == "=" and s[i - 1:i] not in "><!="):
+            if (
+                c in ";{},!"
+                or (c == ">" and i > 0 and s[i - 1] == "=")
+                or (c == "=" and s[i - 1:i] not in "><!=")
+            ):
                 break
             word = next((w for w in STOP_WORDS if s.startswith(w, i)), None)
             if word:

@@ -41,13 +41,6 @@ pub(crate) fn window_external_refs() -> Vec<RawCb> {
         crate::webidl::security::trusted_types_sinks::ext::cb_tt_node_append_child,
     ];
     refs.extend(crate::webidl::dom::domcore_node::nodelevel_fast_external_refs());
-    for cf in crate::webidl::dom::domcore_node::nodelevel_fast_cfuncs() {
-        push_fast_cfunc_refs(&mut refs, cf);
-    }
-    push_fast_cfunc_refs(
-        &mut refs,
-        &crate::webidl::dom::collections_static_nl::FAST_NL_LEN_GET,
-    );
     push_fast_cfunc_refs(
         &mut refs,
         &crate::webidl::dom::domcore_elem::FAST_EL_CLASS_NAME_SET,
@@ -55,10 +48,6 @@ pub(crate) fn window_external_refs() -> Vec<RawCb> {
     push_fast_cfunc_refs(
         &mut refs,
         &crate::webidl::dom::domcore_elem_attr::FAST_EL_SET_ATTR,
-    );
-    push_fast_cfunc_refs(
-        &mut refs,
-        &crate::webidl::dom::domcore_elem_attr::FAST_EL_HAS_ATTR,
     );
     push_fast_cfunc_refs(
         &mut refs,

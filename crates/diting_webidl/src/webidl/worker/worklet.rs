@@ -572,25 +572,27 @@ fn aw_json_eval_cb<'s>(
     context: Local<'s, v8::Context>,
     module: Local<'s, v8::Module>,
 ) -> Option<Local<'s, v8::Value>> {
-    // SAFETY: V8 invokes synthetic-module evaluation callbacks with an active `context`.
-    v8::callback_scope!(unsafe scope, context);
-    let aw_id = aw_id_for_context(scope, context)?;
-    let reg = worklet_reg(scope)?;
-    let mod_g = v8::Global::new(scope, module);
-    let val_g = {
-        let borrow = reg.borrow();
-        let realm = borrow.audio_worklets.get(&aw_id)?;
-        realm.by_handle.get(&mod_g)?.1.clone()
-    };
-    let val: Local<v8::Value> = val_g
-        .map(|g| Local::new(scope, g))
-        .unwrap_or_else(|| v8::undefined(scope).into());
-    let def_k = v8_str(scope, "default");
-    let _ = module.set_synthetic_module_export(scope, def_k, val);
-    let resolver = v8::PromiseResolver::new(scope)?;
-    let undef = v8::undefined(scope);
-    let _ = resolver.resolve(scope, undef.into());
-    Some(resolver.get_promise(scope).into())
+    diting_runtime::op_reg::guard_v8_boundary(None, || {
+        // SAFETY: V8 invokes synthetic-module evaluation callbacks with an active `context`.
+        v8::callback_scope!(unsafe scope, context);
+        let aw_id = aw_id_for_context(scope, context)?;
+        let reg = worklet_reg(scope)?;
+        let mod_g = v8::Global::new(scope, module);
+        let val_g = {
+            let borrow = reg.borrow();
+            let realm = borrow.audio_worklets.get(&aw_id)?;
+            realm.by_handle.get(&mod_g)?.1.clone()
+        };
+        let val: Local<v8::Value> = val_g
+            .map(|g| Local::new(scope, g))
+            .unwrap_or_else(|| v8::undefined(scope).into());
+        let def_k = v8_str(scope, "default");
+        let _ = module.set_synthetic_module_export(scope, def_k, val);
+        let resolver = v8::PromiseResolver::new(scope)?;
+        let undef = v8::undefined(scope);
+        let _ = resolver.resolve(scope, undef.into());
+        Some(resolver.get_promise(scope).into())
+    })
 }
 
 fn aw_resolve_cb<'s>(
@@ -599,24 +601,26 @@ fn aw_resolve_cb<'s>(
     import_attributes: Local<'s, v8::FixedArray>,
     referrer: Local<'s, v8::Module>,
 ) -> Option<Local<'s, v8::Module>> {
-    // SAFETY: V8 invokes module-resolve callbacks on the isolate thread with an active `context`.
-    v8::callback_scope!(unsafe scope, context);
-    let spec_s = specifier.to_rust_string_lossy(scope);
-    let aw_id = aw_id_for_context(scope, context)?;
-    let reg = worklet_reg(scope)?;
-    let req_type = parse_import_attributes(scope, import_attributes, true, false)
-        .unwrap_or(RequestedModuleType::JavaScript);
-    let ref_g = v8::Global::new(scope, referrer);
-    let target_g = {
-        let borrow = reg.borrow();
-        let realm = borrow.audio_worklets.get(&aw_id)?;
-        let (reqs, _) = realm.by_handle.get(&ref_g)?;
-        let (_, _, resolved) = reqs
-            .iter()
-            .find(|(s, mt, _)| s == &spec_s && *mt == req_type)?;
-        realm.compiled.get(&(resolved.clone(), req_type)).cloned()
-    };
-    target_g.map(|g| Local::new(scope, g))
+    diting_runtime::op_reg::guard_v8_boundary(None, || {
+        // SAFETY: V8 invokes module-resolve callbacks on the isolate thread with an active `context`.
+        v8::callback_scope!(unsafe scope, context);
+        let spec_s = specifier.to_rust_string_lossy(scope);
+        let aw_id = aw_id_for_context(scope, context)?;
+        let reg = worklet_reg(scope)?;
+        let req_type = parse_import_attributes(scope, import_attributes, true, false)
+            .unwrap_or(RequestedModuleType::JavaScript);
+        let ref_g = v8::Global::new(scope, referrer);
+        let target_g = {
+            let borrow = reg.borrow();
+            let realm = borrow.audio_worklets.get(&aw_id)?;
+            let (reqs, _) = realm.by_handle.get(&ref_g)?;
+            let (_, _, resolved) = reqs
+                .iter()
+                .find(|(s, mt, _)| s == &spec_s && *mt == req_type)?;
+            realm.compiled.get(&(resolved.clone(), req_type)).cloned()
+        };
+        target_g.map(|g| Local::new(scope, g))
+    })
 }
 
 fn evaluate_audio_worklet_job(

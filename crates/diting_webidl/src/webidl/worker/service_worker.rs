@@ -967,9 +967,13 @@ pub(crate) fn dispatch_wself_event(
         .and_then(|t| get_prop(tc, t, ty))
         .and_then(as_arr)
     {
-        let snap_len = list.length();
-        let mut fns = Vec::with_capacity(snap_len as usize);
+        const MAX_SW_LISTENERS: u32 = 4096;
+        let snap_len = list.length().min(MAX_SW_LISTENERS);
+        let mut fns = Vec::with_capacity((snap_len as usize).min(64));
         for i in 0..snap_len {
+            if tc.is_execution_terminating() {
+                break;
+            }
             if let Some(f) = idx_fn(tc, list, i) {
                 fns.push(f);
             }

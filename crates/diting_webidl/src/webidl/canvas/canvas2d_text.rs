@@ -502,7 +502,9 @@ fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArgum
                 bs[2].set(b);
                 bs[3].set(a);
             }
-            let rgba_u8 = v8::Uint8Array::new(scope, rgba_ab, 0, 4).unwrap();
+            let Some(rgba_u8) = v8::Uint8Array::new(scope, rgba_ab, 0, 4) else {
+                return;
+            };
             let fs_v = v8::Integer::new(scope, font_size);
             let bd_v = v8::Boolean::new(scope, is_bold);
             let mn_v = v8::Boolean::new(scope, is_mono);

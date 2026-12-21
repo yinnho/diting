@@ -106,14 +106,16 @@ fn push_loaded_bg(
 fn cb_bg_hdr_each(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments<'_>,
-    _rv: v8::ReturnValue<'_>,
+    rv: v8::ReturnValue<'_>,
 ) {
-    let Ok(hdrs) = Local::<v8::Object>::try_from(args.data()) else {
-        return;
-    };
-    let val = args.get(0);
-    let key = args.get(1);
-    let _ = hdrs.set(scope, key, val);
+    diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |scope, args, _rv| {
+        let Ok(hdrs) = Local::<v8::Object>::try_from(args.data()) else {
+            return;
+        };
+        let val = args.get(0);
+        let key = args.get(1);
+        let _ = hdrs.set(scope, key, val);
+    });
 }
 
 fn start_bg_direct_fetch<'s>(
@@ -170,6 +172,14 @@ fn cb_bg_noop(
 fn cb_bg_direct_done(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments<'_>,
+    rv: v8::ReturnValue<'_>,
+) {
+    diting_runtime::op_reg::guard_v8_fn(scope, args, rv, cb_bg_direct_done_inner);
+}
+
+fn cb_bg_direct_done_inner(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
     _rv: v8::ReturnValue<'_>,
 ) {
     let Ok(data) = Local::<v8::Array>::try_from(args.data()) else {
@@ -205,6 +215,14 @@ fn cb_bg_direct_done(
 
 // data = [abs, origin, loaded, swResp]
 fn cb_bg_sw_ab_done(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    rv: v8::ReturnValue<'_>,
+) {
+    diting_runtime::op_reg::guard_v8_fn(scope, args, rv, cb_bg_sw_ab_done_inner);
+}
+
+fn cb_bg_sw_ab_done_inner(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments<'_>,
     mut rv: v8::ReturnValue<'_>,
@@ -314,6 +332,14 @@ fn cb_bg_sw_ab_done(
 fn cb_bg_sw_ok(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments<'_>,
+    rv: v8::ReturnValue<'_>,
+) {
+    diting_runtime::op_reg::guard_v8_fn(scope, args, rv, cb_bg_sw_ok_inner);
+}
+
+fn cb_bg_sw_ok_inner(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
     mut rv: v8::ReturnValue<'_>,
 ) {
     let Ok(data) = Local::<v8::Array>::try_from(args.data()) else {
@@ -366,6 +392,14 @@ fn cb_bg_sw_ok(
 }
 
 fn cb_bg_sw_fail(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    rv: v8::ReturnValue<'_>,
+) {
+    diting_runtime::op_reg::guard_v8_fn(scope, args, rv, cb_bg_sw_fail_inner);
+}
+
+fn cb_bg_sw_fail_inner(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments<'_>,
     mut rv: v8::ReturnValue<'_>,

@@ -985,9 +985,14 @@ fn coerce_bool(s: &mut Scope<'_, '_>, g: Obj<'_>, v: Val<'_>, what: &str) -> Opt
 }
 
 fn coerce_list(s: &mut Scope<'_, '_>, g: Obj<'_>, v: Val<'_>, what: &str) -> Option<Vec<String>> {
+    const MAX_LIST_ITEMS: u32 = 10_000;
     if let Some(arr) = as_arr(v) {
-        let mut out = Vec::with_capacity(arr.length() as usize);
-        for i in 0..arr.length() {
+        let len = arr.length().min(MAX_LIST_ITEMS);
+        let mut out = Vec::with_capacity((len as usize).min(256));
+        for i in 0..len {
+            if s.is_execution_terminating() {
+                return None;
+            }
             let item = arr
                 .get_index(s, i)
                 .unwrap_or_else(|| v8::undefined(s).into());

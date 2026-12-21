@@ -6,7 +6,7 @@ use crate::webidl::core::v8_util::{as_arr, as_fn, as_map, as_obj, istr as dp_ist
 use crate::webidl::core::value_families::define_method_on;
 use crate::webidl::finalize::finalize_core::{get_own_desc, get_proto, ObjHelpers};
 use crate::webidl::finalize::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, make_native_fn_fast, read_patch_slot, RawCb,
+    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
 };
 use v8::{Local, Name};
 
@@ -400,31 +400,12 @@ pub(super) fn install_owner_docs_hook_and_nodelevel(
             }
             _ => None,
         };
-        let fast_get_cfunc: Option<
-            &'static crate::webidl::finalize::finalize_window::SyncCFunction,
-        > = match (name, base_tag) {
-            ("nodeType", Some(1)) => Some(&crate::webidl::dom::domcore_node::FAST_NL_NODE_TYPE_GET),
-            ("isConnected", Some(4)) => {
-                Some(&crate::webidl::dom::domcore_node::FAST_NL_IS_CONNECTED_GET)
-            }
-            _ => None,
-        };
         let get_cb = specialized_get.unwrap_or(cb_nodelevel_get);
         match kind {
             0 => {
-                let gf = if let Some(cf) = fast_get_cfunc {
-                    make_native_fn_fast(
-                        scope,
-                        get_cb,
-                        cf.as_slice(),
-                        &format!("get {name}"),
-                        0,
-                        Some(slot),
-                    )
-                } else {
+                if let Some(gf) =
                     make_native_fn(scope, get_cb, &format!("get {name}"), 0, Some(slot))
-                };
-                if let Some(gf) = gf {
+                {
                     define_accessor(scope, h, np, k, Some(gf), None, true, true);
                 }
             }

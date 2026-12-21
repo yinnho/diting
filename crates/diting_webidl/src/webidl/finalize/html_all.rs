@@ -310,24 +310,26 @@ fn eval_all_item<'s>(
 fn all_call_cb(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments<'_>,
-    mut rv: v8::ReturnValue<v8::Value>,
+    rv: v8::ReturnValue<v8::Value>,
 ) {
-    if args.length() < 1 || args.get(0).is_undefined() {
-        rv.set_null();
-        return;
-    }
-    let global = scope.get_current_context().global(scope);
-    let doc = as_obj(args.data()).or_else(|| {
-        let dk = istr(scope, b"document");
-        global.get(scope, dk.into()).and_then(as_obj)
-    });
-    if let Some(doc) = doc {
-        if let Some(hit) = eval_all_item(scope, global, doc, args.get(0)) {
-            rv.set(hit);
+    diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |scope, args, mut rv| {
+        if args.length() < 1 || args.get(0).is_undefined() {
+            rv.set_null();
             return;
         }
-    }
-    rv.set_null();
+        let global = scope.get_current_context().global(scope);
+        let doc = as_obj(args.data()).or_else(|| {
+            let dk = istr(scope, b"document");
+            global.get(scope, dk.into()).and_then(as_obj)
+        });
+        if let Some(doc) = doc {
+            if let Some(hit) = eval_all_item(scope, global, doc, args.get(0)) {
+                rv.set(hit);
+                return;
+            }
+        }
+        rv.set_null();
+    });
 }
 
 fn all_idx_getter(
@@ -336,15 +338,17 @@ fn all_idx_getter(
     args: v8::PropertyCallbackArguments<'_>,
     mut rv: v8::ReturnValue<v8::Value>,
 ) -> v8::Intercepted {
-    let global = scope.get_current_context().global(scope);
-    let Some(doc) = all_doc_of(scope, global, args.holder().into()) else {
-        return v8::Intercepted::kNo;
-    };
-    if let Some(hit) = doc_all_at(scope, global, doc, index) {
-        rv.set(hit);
-        return v8::Intercepted::kYes;
-    }
-    v8::Intercepted::kNo
+    diting_runtime::op_reg::guard_v8_boundary(v8::Intercepted::kNo, || {
+        let global = scope.get_current_context().global(scope);
+        let Some(doc) = all_doc_of(scope, global, args.holder().into()) else {
+            return v8::Intercepted::kNo;
+        };
+        if let Some(hit) = doc_all_at(scope, global, doc, index) {
+            rv.set(hit);
+            return v8::Intercepted::kYes;
+        }
+        v8::Intercepted::kNo
+    })
 }
 
 fn all_idx_query(
@@ -353,16 +357,18 @@ fn all_idx_query(
     args: v8::PropertyCallbackArguments<'_>,
     mut rv: v8::ReturnValue<v8::Integer>,
 ) -> v8::Intercepted {
-    let global = scope.get_current_context().global(scope);
-    let Some(doc) = all_doc_of(scope, global, args.holder().into()) else {
-        return v8::Intercepted::kNo;
-    };
-    if index < doc_all_count(scope, global, doc) {
-        // PropertyAttribute::READ_ONLY (writable=false, enumerable=true, configurable=true).
-        rv.set_int32(1);
-        return v8::Intercepted::kYes;
-    }
-    v8::Intercepted::kNo
+    diting_runtime::op_reg::guard_v8_boundary(v8::Intercepted::kNo, || {
+        let global = scope.get_current_context().global(scope);
+        let Some(doc) = all_doc_of(scope, global, args.holder().into()) else {
+            return v8::Intercepted::kNo;
+        };
+        if index < doc_all_count(scope, global, doc) {
+            // PropertyAttribute::READ_ONLY (writable=false, enumerable=true, configurable=true).
+            rv.set_int32(1);
+            return v8::Intercepted::kYes;
+        }
+        v8::Intercepted::kNo
+    })
 }
 
 fn all_idx_enumerator(
@@ -370,17 +376,19 @@ fn all_idx_enumerator(
     args: v8::PropertyCallbackArguments<'_>,
     mut rv: v8::ReturnValue<v8::Array>,
 ) {
-    let global = scope.get_current_context().global(scope);
-    let Some(doc) = all_doc_of(scope, global, args.holder().into()) else {
-        return;
-    };
-    let len = doc_all_count(scope, global, doc);
-    let out = v8::Array::new(scope, len as i32);
-    for i in 0..len {
-        let iv = v8::Integer::new_from_unsigned(scope, i);
-        out.set_index(scope, i, iv.into());
-    }
-    rv.set(out);
+    diting_runtime::op_reg::guard_v8_boundary((), || {
+        let global = scope.get_current_context().global(scope);
+        let Some(doc) = all_doc_of(scope, global, args.holder().into()) else {
+            return;
+        };
+        let len = doc_all_count(scope, global, doc);
+        let out = v8::Array::new(scope, len as i32);
+        for i in 0..len {
+            let iv = v8::Integer::new_from_unsigned(scope, i);
+            out.set_index(scope, i, iv.into());
+        }
+        rv.set(out);
+    });
 }
 
 fn all_named_getter(
@@ -389,19 +397,21 @@ fn all_named_getter(
     args: v8::PropertyCallbackArguments<'_>,
     mut rv: v8::ReturnValue<v8::Value>,
 ) -> v8::Intercepted {
-    let s = key.to_rust_string_lossy(scope);
-    if s.is_empty() {
-        return v8::Intercepted::kNo;
-    }
-    let global = scope.get_current_context().global(scope);
-    let Some(doc) = all_doc_of(scope, global, args.holder().into()) else {
-        return v8::Intercepted::kNo;
-    };
-    if let Some(hit) = doc_all_named(scope, global, doc, &s) {
-        rv.set(hit);
-        return v8::Intercepted::kYes;
-    }
-    v8::Intercepted::kNo
+    diting_runtime::op_reg::guard_v8_boundary(v8::Intercepted::kNo, || {
+        let s = key.to_rust_string_lossy(scope);
+        if s.is_empty() {
+            return v8::Intercepted::kNo;
+        }
+        let global = scope.get_current_context().global(scope);
+        let Some(doc) = all_doc_of(scope, global, args.holder().into()) else {
+            return v8::Intercepted::kNo;
+        };
+        if let Some(hit) = doc_all_named(scope, global, doc, &s) {
+            rv.set(hit);
+            return v8::Intercepted::kYes;
+        }
+        v8::Intercepted::kNo
+    })
 }
 
 fn all_named_query(
@@ -410,26 +420,29 @@ fn all_named_query(
     args: v8::PropertyCallbackArguments<'_>,
     mut rv: v8::ReturnValue<v8::Integer>,
 ) -> v8::Intercepted {
-    let s = key.to_rust_string_lossy(scope);
-    if s.is_empty() {
-        return v8::Intercepted::kNo;
-    }
-    let global = scope.get_current_context().global(scope);
-    let Some(doc) = all_doc_of(scope, global, args.holder().into()) else {
-        return v8::Intercepted::kNo;
-    };
-    let exists = if let Some(root_nid) = direct_doc_nid(scope, doc) {
-        let raw = with_dom_tree_ref(scope, |d| d.all_named_nids(root_nid, &s)).unwrap_or_default();
-        !filter_nids_by_parser_ceiling(scope, global, raw).is_empty()
-    } else {
-        doc_all_named(scope, global, doc, &s).is_some()
-    };
-    if exists {
-        // LegacyUnenumerableNamedProperties: READ_ONLY (1) | DONT_ENUM (2) = 3.
-        rv.set_int32(3);
-        return v8::Intercepted::kYes;
-    }
-    v8::Intercepted::kNo
+    diting_runtime::op_reg::guard_v8_boundary(v8::Intercepted::kNo, || {
+        let s = key.to_rust_string_lossy(scope);
+        if s.is_empty() {
+            return v8::Intercepted::kNo;
+        }
+        let global = scope.get_current_context().global(scope);
+        let Some(doc) = all_doc_of(scope, global, args.holder().into()) else {
+            return v8::Intercepted::kNo;
+        };
+        let exists = if let Some(root_nid) = direct_doc_nid(scope, doc) {
+            let raw =
+                with_dom_tree_ref(scope, |d| d.all_named_nids(root_nid, &s)).unwrap_or_default();
+            !filter_nids_by_parser_ceiling(scope, global, raw).is_empty()
+        } else {
+            doc_all_named(scope, global, doc, &s).is_some()
+        };
+        if exists {
+            // LegacyUnenumerableNamedProperties: READ_ONLY (1) | DONT_ENUM (2) = 3.
+            rv.set_int32(3);
+            return v8::Intercepted::kYes;
+        }
+        v8::Intercepted::kNo
+    })
 }
 
 fn all_named_enumerator(
@@ -437,18 +450,20 @@ fn all_named_enumerator(
     args: v8::PropertyCallbackArguments<'_>,
     mut rv: v8::ReturnValue<v8::Array>,
 ) {
-    let global = scope.get_current_context().global(scope);
-    let Some(doc) = all_doc_of(scope, global, args.holder().into()) else {
-        return;
-    };
-    let names = doc_all_supported_names(scope, global, doc);
-    let out = v8::Array::new(scope, names.len() as i32);
-    for (i, n) in names.into_iter().enumerate() {
-        if let Some(ns) = v8::String::new(scope, &n) {
-            out.set_index(scope, i as u32, ns.into());
+    diting_runtime::op_reg::guard_v8_boundary((), || {
+        let global = scope.get_current_context().global(scope);
+        let Some(doc) = all_doc_of(scope, global, args.holder().into()) else {
+            return;
+        };
+        let names = doc_all_supported_names(scope, global, doc);
+        let out = v8::Array::new(scope, names.len() as i32);
+        for (i, n) in names.into_iter().enumerate() {
+            if let Some(ns) = v8::String::new(scope, &n) {
+                out.set_index(scope, i as u32, ns.into());
+            }
         }
-    }
-    rv.set(out);
+        rv.set(out);
+    });
 }
 
 pub(crate) fn html_all_external_refs() -> Vec<v8::ExternalReference> {
