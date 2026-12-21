@@ -750,11 +750,10 @@ async fn scrape_with_session(
                 None => full_html.clone(),
             };
 
-            // Free the V8 page/browser before the CPU-bound Blitz layout/paint
-            // (do_screenshot drops them first for the same reason) so peak memory
-            // stays bounded on large pages. full_page: an explicit Screenshot
-            // action's fullPage wins; otherwise the request-level screenshot_full_page
-            // (default true, matches Firecrawl) applies for formats-only requests.
+            // Capture directly from the live page via `Page::capture_rgba`
+            // before dropping the V8 page/browser. `full_page`: an explicit
+            // Screenshot action's fullPage wins; otherwise the request-level
+            // screenshot_full_page (default true, matches Firecrawl) applies.
             #[cfg(feature = "screenshot")]
             let full_page = actions
                 .iter()
@@ -765,37 +764,31 @@ async fn scrape_with_session(
                 .unwrap_or(screenshot_full_page);
             #[cfg(not(feature = "screenshot"))]
             let _ = screenshot_full_page;
-            // Pre-fetch images/stylesheets while the page's cookie'd HTTP
-            // client is still alive (dropped right below, before paint).
-            #[cfg(feature = "screenshot")]
-            let resources = crate::screenshot::prefetch_render_resources(&page, &final_url, &full_html, 1280.0).await;
-            drop(page);
-            drop(browser);
 
             #[cfg(feature = "screenshot")]
             let screenshot_png = if wants_screenshot {
                 if deadline_expired(deadline) {
                     return Err(ScrapeTimeout(deadline.map(|(_, ms)| ms).unwrap_or(0)).into());
                 }
-                // A render failure must not abort the scrape — the markdown/html
-                // are already extracted; just omit the screenshot (like the old
-                // capture_screenshot, which warned and returned None).
-                // Renderer is diting — the product default everywhere; the
-                // firecrawl surface has no engine knob and shouldn't smuggle
-                // the reference pipeline into production renders.
-                match crate::screenshot::render_html_to_png_diting(
-                    &full_html,
-                    &final_url,
-                    1280,
-                    800,
-                    1.0,
-                    full_page,
-                    None,
-                    false,
-                    &[],
-                    Some(&resources),
-                ) {
-                    Ok(rendered) => Some(rendered.png),
+                match page
+                    .inner
+                    .capture_rgba(diting::diting_browser::CaptureRgbaRequest {
+                        width: Some(1280),
+                        height: Some(800),
+                        full_page,
+                        selector: None,
+                        selector_all: false,
+                        scale: 1.0,
+                    })
+                    .await
+                    .and_then(|frame| {
+                        diting::diting_layout::image::encode_png_rgba(
+                            frame.width.max(1),
+                            frame.height.max(1),
+                            &frame.rgba,
+                        )
+                    }) {
+                    Ok(png) => Some(png),
                     Err(e) => {
                         tracing::warn!("firecrawl screenshot render failed: {}", e);
                         None
@@ -804,6 +797,8 @@ async fn scrape_with_session(
             } else {
                 None
             };
+            drop(page);
+            drop(browser);
             #[cfg(not(feature = "screenshot"))]
             let screenshot_png: Option<Vec<u8>> = None;
             #[cfg(not(feature = "screenshot"))]

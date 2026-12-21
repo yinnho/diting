@@ -592,7 +592,7 @@ pub(crate) async fn op_sse_open_body(
                     }
                 };
                 let status = r.status().as_u16();
-                if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if diting_net::is_redirect_status(status) {
                     if needs_cors
                         && !sse_cors_allows_response(r.headers(), eff_origin, with_credentials)
                     {

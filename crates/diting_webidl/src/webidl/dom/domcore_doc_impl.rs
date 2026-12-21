@@ -49,7 +49,8 @@ webidl_cb!(pub(crate) fn cb_doc_create_leaf(scope, args, mut rv) -> Option<()> {
         0 => {
             let ts = args.get(0).to_string(scope)?;
             let s = ts.to_rust_string_lossy(scope);
-            if let Some(nid_i) = crate::dom_direct::with_dom_tree(scope, |h| h.create_text_node(&s)) {
+            if let Some(nid_i) = crate::dom_direct::with_dom_tree(scope, |h| h.create_text_node(&s))
+            {
                 if let Some(inst) = super::dom_wrap_sel::mint_text(scope, global, nid_i) {
                     crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, inst);
                     set_owner(scope, inst.into());
@@ -94,7 +95,9 @@ webidl_cb!(pub(crate) fn cb_doc_create_leaf(scope, args, mut rv) -> Option<()> {
                 );
                 return None;
             }
-            if let Some(nid_i) = crate::dom_direct::with_dom_tree(scope, |h| h.create_text_node(&s)) {
+            if let Some(nid_i) =
+                crate::dom_direct::with_dom_tree(scope, |h| h.create_cdata_section(&s))
+            {
                 if let Some(inst) = super::dom_wrap_sel::mint_cdata(scope, global, nid_i) {
                     crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, inst);
                     let cset = priv_get(scope, global, b"diting#g:cdataNids")

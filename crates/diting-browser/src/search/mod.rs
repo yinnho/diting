@@ -1056,21 +1056,16 @@ pub(crate) fn proxied_plain_client_timeout(
         .map(|proxy_str| cached_search_client(timeout_secs, Some(&proxy_str)))
 }
 
-/// Build a stealth wreq client, with DITING_PROXY when it is set and
-/// `use_proxy` is true.
-pub fn build_stealth_client(
-    use_proxy: bool,
-) -> Arc<diting::diting_net::wreq_client::StealthHttpClient> {
+/// Build a stealth `HttpClient` (`WireProfile::Emulated`), with `DITING_PROXY`
+/// when it is set and `use_proxy` is true.
+pub fn build_stealth_client(use_proxy: bool) -> Arc<diting::diting_net::HttpClient> {
     let proxy_url = if use_proxy {
         crate::config::proxy_from_env()
     } else {
         None
     };
     let cookie_jar = Arc::new(diting::diting_net::cookies::CookieJar::new());
-    let client = diting::diting_net::wreq_client::StealthHttpClient::with_proxy(
-        cookie_jar,
-        proxy_url.as_deref(),
-    );
+    let client = diting::diting_net::HttpClient::new_stealth(cookie_jar, proxy_url.as_deref());
     Arc::new(client)
 }
 
@@ -1078,10 +1073,10 @@ fn is_captcha_redirect_target(url: &str) -> bool {
     crate::render::is_antispider_url(url)
 }
 
-/// Fetch a URL via the stealth client, returning the decoded text and the
+/// Fetch a URL via the stealth `HttpClient`, returning the decoded text and the
 /// final URL. Handles CAPTCHA detection via 302 redirects.
 pub async fn stealth_fetch(
-    client: &diting::diting_net::wreq_client::StealthHttpClient,
+    client: &diting::diting_net::HttpClient,
     url: &str,
 ) -> Result<(String, String), SearchEngineError> {
     let parsed =
@@ -1216,8 +1211,8 @@ pub async fn plain_fetch(
             .await
             .map_err(|e| SearchEngineError::Transient(format!("fetch error: {e}")))?;
 
-        // CAPTCHA detection: check for 302 to known anti-spider locations.
-        if resp.status().is_redirection() {
+        // CAPTCHA detection: check for 3xx redirects to known anti-spider locations.
+        if diting::diting_net::is_redirect_status(resp.status().as_u16()) {
             if let Some(location) = resp.headers().get("location") {
                 let loc = location.to_str().unwrap_or("");
                 if is_captcha_redirect_target(loc) {
@@ -1226,19 +1221,13 @@ pub async fn plain_fetch(
                         captcha_type: crate::captcha::detect_captcha_type(loc, None),
                     });
                 }
-                // Normal redirect — resolve and SSRF-validate before following.
+                // Normal redirect — resolve and SSRF-validate through unified helper.
                 let base = url::Url::parse(&current_url)
                     .map_err(|e| SearchEngineError::Transient(format!("bad url: {e}")))?;
-                let next = base
-                    .join(loc.trim())
-                    .map_err(|e| SearchEngineError::Transient(format!("bad redirect url: {e}")))?;
-                if !matches!(next.scheme(), "http" | "https")
-                    || diting::diting_net::client::validate_url(&next, false).is_err()
-                {
-                    return Err(SearchEngineError::Transient(format!(
-                        "blocked redirect target: {next}"
-                    )));
-                }
+                let next = diting::diting_net::resolve_redirect_url(&base, loc, false, true)
+                    .map_err(|e| {
+                        SearchEngineError::Transient(format!("blocked redirect target: {e}"))
+                    })?;
                 current_url = next.to_string();
                 continue;
             }

@@ -436,7 +436,7 @@ pub(crate) async fn fetch_worker_http_script(
                 msg
             })?;
             let status = resp.status().as_u16();
-            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if diting_net::is_redirect_status(status) {
                 if let Some(loc_str) = resp
                     .headers()
                     .get(diting_net::wire::header::LOCATION)

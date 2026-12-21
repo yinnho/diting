@@ -312,6 +312,181 @@ impl SessionActor {
         }
     }
 
+    #[cfg(feature = "screenshot")]
+    pub(super) async fn on_capture_rgba(
+        &mut self,
+        full_page: bool,
+        scale: f32,
+        reply: super::super::super::commands::CaptureRgbaReply,
+    ) {
+        self.drain_pending_navigation().await;
+        let out = self
+            .page
+            .inner
+            .capture_rgba(diting::diting_browser::CaptureRgbaRequest {
+                width: None,
+                height: None,
+                full_page,
+                selector: None,
+                selector_all: false,
+                scale,
+            })
+            .await
+            .map(|frame| (frame.width, frame.height, frame.rgba));
+        let _ = reply.send(out);
+    }
+
+    #[cfg(all(feature = "screenshot", feature = "authoring"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn on_print_to_pdf(
+        &mut self,
+        paper_w_in: f64,
+        paper_h_in: f64,
+        margin_top: f64,
+        margin_bottom: f64,
+        margin_left: f64,
+        margin_right: f64,
+        scale: f64,
+        page_ranges: String,
+        reply: oneshot::Sender<
+            Result<Result<Vec<u8>, super::super::super::commands::PrintToPdfError>, String>,
+        >,
+    ) {
+        use super::super::super::commands::PrintToPdfError;
+        use crate::authoring::pages::{
+            jpeg_of, pdf_of_pages_with_layout, render_page_set_with, PageError, PageImage,
+            PageMode, PagePumpOptions, PdfPageLayout, MAX_PAGE_PIXELS,
+        };
+
+        self.drain_pending_navigation().await;
+        let printable_w = (((paper_w_in - margin_left - margin_right).max(0.5)) * 96.0 / scale)
+            .clamp(1.0, 8192.0) as f32;
+        let printable_h = (((paper_h_in - margin_top - margin_bottom).max(0.5)) * 96.0 / scale)
+            .clamp(1.0, 8192.0) as f32;
+        let page_px = (printable_w.ceil() as u64).saturating_mul(printable_h.ceil() as u64);
+        if page_px == 0 || page_px > MAX_PAGE_PIXELS {
+            let _ = reply.send(Ok(Err(PrintToPdfError::Refused(format!(
+                "page dimensions {}x{} exceed the {MAX_PAGE_PIXELS}-pixel limit",
+                printable_w.ceil() as u32,
+                printable_h.ceil() as u32
+            )))));
+            return;
+        }
+
+        // Snapshot session emulation so print layout & `@media print` never leak
+        // back onto the live interactive tab.
+        let prev_vp = self.page.inner.viewport_override();
+        let prev_dpr = self.page.inner.dpr_override();
+        let prev_screen = self.page.inner.screen_override();
+        let prev_media = self.page.inner.emulated_media();
+
+        self.page
+            .inner
+            .set_viewport_override(printable_w, printable_h, false, Some(1.0));
+        self.page
+            .inner
+            .set_emulated_media(None, Some(Some("print".to_string())));
+        let _ = self.page.inner.load_demanded_css_background_images().await;
+        self.page.inner.load_demanded_css_resources().await;
+        self.page.inner.sync_canvas_bitmaps();
+
+        let opts = PagePumpOptions {
+            mode: PageMode::Print,
+            page_size: (printable_w, printable_h),
+            max_pages: 500,
+            collect_text: true,
+        };
+        let rendered = render_page_set_with(&mut self.page.inner, &opts, None).await;
+
+        self.page
+            .inner
+            .restore_viewport_state(prev_vp, prev_dpr, prev_screen);
+        self.page.inner.restore_emulated_media(prev_media);
+        self.page.band_frame_cache = None;
+
+        let (pages, text_ops) = match rendered {
+            Ok(set) if !set.pages.is_empty() => (set.pages, set.text_ops),
+            Ok(_) | Err(PageError::EmptyDocument) => {
+                // Chrome prints an empty / `about:blank` document as one blank page.
+                let w = printable_w.round().clamp(1.0, 8192.0) as u32;
+                let h = printable_h.round().clamp(1.0, 8192.0) as u32;
+                let rgba = vec![255u8; (w as usize) * (h as usize) * 4];
+                (
+                    vec![PageImage {
+                        rgba,
+                        width: w,
+                        height: h,
+                        origin_y: 0.0,
+                    }],
+                    vec![Vec::new()],
+                )
+            }
+            Err(e) => {
+                let _ = reply.send(Ok(Err(PrintToPdfError::Failed(e.to_string()))));
+                return;
+            }
+        };
+
+        let selected =
+            match super::super::super::commands::parse_pdf_page_ranges(&page_ranges, pages.len()) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = reply.send(Ok(Err(e)));
+                    return;
+                }
+            };
+
+        const MAX_PDF_BYTES: usize = 64 * 1024 * 1024;
+        let mut jpegs: Vec<(u32, u32, Vec<u8>, usize)> = Vec::with_capacity(selected.len());
+        let mut total_encoded = 0usize;
+        for page_num in selected {
+            let idx = page_num - 1;
+            let p = &pages[idx];
+            match jpeg_of(p.width, p.height, &p.rgba, 90) {
+                Ok(j) => {
+                    total_encoded = total_encoded.saturating_add(j.len());
+                    if total_encoded > MAX_PDF_BYTES {
+                        let _ = reply.send(Ok(Err(PrintToPdfError::Failed(format!(
+                            "encoded PDF output exceeded {MAX_PDF_BYTES} byte cap"
+                        )))));
+                        return;
+                    }
+                    jpegs.push((p.width, p.height, j, idx));
+                }
+                Err(e) => {
+                    let _ = reply.send(Ok(Err(PrintToPdfError::Failed(e))));
+                    return;
+                }
+            }
+        }
+        let empty_ops: [diting::diting_layout::paint::PdfOp; 0] = [];
+        let pdf_refs: Vec<(u32, u32, &[u8], &[diting::diting_layout::paint::PdfOp])> = jpegs
+            .iter()
+            .map(|(w, h, j, idx)| {
+                let ops = text_ops.get(*idx).map(Vec::as_slice).unwrap_or(&empty_ops);
+                (*w, *h, j.as_slice(), ops)
+            })
+            .collect();
+        let pdf_bytes = pdf_of_pages_with_layout(
+            &pdf_refs,
+            Some(PdfPageLayout {
+                paper_width_pt: paper_w_in * 72.0,
+                paper_height_pt: paper_h_in * 72.0,
+                margin_left_pt: margin_left * 72.0,
+                margin_top_pt: margin_top * 72.0,
+                scale,
+            }),
+        );
+        if pdf_bytes.len() > MAX_PDF_BYTES {
+            let _ = reply.send(Ok(Err(PrintToPdfError::Failed(format!(
+                "PDF output ({} B) exceeded {MAX_PDF_BYTES} B cap",
+                pdf_bytes.len()
+            )))));
+            return;
+        }
+        let _ = reply.send(Ok(Ok(pdf_bytes)));
+    }
+
     pub(super) async fn on_wait(
         &mut self,
         selector: Option<String>,

@@ -244,7 +244,7 @@ impl FetchOpResponse {
         redirect_mode: &str,
     ) -> Self {
         let url_s = url.into();
-        if redirect_mode == "manual" && matches!(status, 301 | 302 | 303 | 307 | 308) {
+        if redirect_mode == "manual" && diting_net::is_redirect_status(status) {
             return Self {
                 status: 0,
                 body: Some(String::new()),

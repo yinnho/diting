@@ -7,9 +7,7 @@
 //! and a chunk-level stall timeout so a dead connection cannot hang forever.
 
 use anyhow::{anyhow, Context, Result};
-use diting::diting_net::wire::header::{
-    ACCEPT, CONTENT_DISPOSITION, COOKIE, LOCATION, RANGE, USER_AGENT,
-};
+use diting::diting_net::wire::header::CONTENT_DISPOSITION;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -108,54 +106,17 @@ pub async fn do_download(req: DownloadRequest) -> Result<DownloadResponse> {
     }
     let mut client = HttpClient::with_full_options(jar.clone(), proxy.as_deref(), false);
     client.emulate_chrome = true;
-    let ua = client.user_agent.read().await.clone();
 
-    // Follow redirects manually so every hop passes the SSRF guard, and learn
-    // the final response headers (including Content-Disposition) before
-    // touching disk. The first body is a plain un-ranged GET.
-    let mut current = start_url.clone();
-    // Intermediate hop URLs, for the robots re-check below (#175) — same
-    // semantics as the engine Response.redirected_from the /fetch walk reads.
-    let mut robots_hops: Vec<String> = Vec::new();
-    let mut cross_site = false;
-    let mut resp = None;
-    for _ in 0..=MAX_REDIRECTS {
-        let rc = client.request_client_vetted(current.as_str()).await?;
-        let mut builder = rc.get(current.as_str());
-        builder = builder.header(USER_AGENT, &ua).header(ACCEPT, "*/*");
-        let send_ctx = diting::diting_net::cookies::SendContext::navigation(cross_site, true);
-        let cookie_header = jar.get_cookie_header_for(&current, &send_ctx);
-        if !cookie_header.is_empty() {
-            builder = builder.header(COOKIE, cookie_header);
-        }
-        let r = builder.send().await?;
-        let status = r.status();
-        for sc in r.headers().get_all("set-cookie") {
-            if let Ok(s) = sc.to_str() {
-                jar.set_cookie_in_context(s, &current, &send_ctx, "download");
-            }
-        }
-        if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
-            if let Some(loc) = r.headers().get(LOCATION).and_then(|v| v.to_str().ok()) {
-                let next = current.join(loc)?;
-                ensure_http_scheme(&next)?;
-                validate_url(&next, false)?;
-                if !diting::diting_net::site::is_same_site(&current, &next) {
-                    cross_site = true;
-                }
-                robots_hops.push(current.to_string());
-                current = next;
-                continue;
-            }
-            return Err(anyhow!(
-                "redirect {} without Location header",
-                status.as_u16()
-            ));
-        }
-        resp = Some(r);
-        break;
-    }
-    let resp = resp.ok_or_else(|| anyhow!("too many redirects (> {})", MAX_REDIRECTS))?;
+    // Follow redirects through the unified `HttpClient` streaming transport so
+    // every hop passes the same SSRF guard, cookie jar, and proxy router, and
+    // we learn final response headers (including Content-Disposition) before
+    // touching disk.
+    let stream = client
+        .fetch_stream_with_redirects(&start_url, None, MAX_REDIRECTS, true)
+        .await?;
+    let current = stream.url;
+    let robots_hops: Vec<String> = stream.redirected_from.iter().map(Url::to_string).collect();
+    let resp = stream.response;
     // Robots is decided per fetched URL (#175) — a redirect from an allowed
     // host onto a disallowed one must not land bytes on disk. Runs before
     // the body streams; no-op unless the operator opted in.
@@ -230,18 +191,12 @@ pub async fn do_download(req: DownloadRequest) -> Result<DownloadResponse> {
         .map_err(|e| anyhow!("download dir preparation task failed: {e}"))??;
     if req.resume {
         if let Some(len) = existing_len {
-            let rc = client.request_client_vetted(current.as_str()).await?;
-            let mut builder = rc.get(current.as_str());
-            builder = builder
-                .header(USER_AGENT, &ua)
-                .header(ACCEPT, "*/*")
-                .header(RANGE, format!("bytes={}-", len));
-            let send_ctx = diting::diting_net::cookies::SendContext::navigation(cross_site, true);
-            let cookie_header = jar.get_cookie_header_for(&current, &send_ctx);
-            if !cookie_header.is_empty() {
-                builder = builder.header(COOKIE, cookie_header);
-            }
-            let rr = builder.send().await?;
+            let mut range_headers = std::collections::HashMap::new();
+            range_headers.insert("Range".to_string(), format!("bytes={}-", len));
+            let rr = client
+                .fetch_stream_with_redirects(&current, Some(&range_headers), 0, true)
+                .await?
+                .response;
             let rs = rr.status();
             if rs == diting::diting_net::wire::StatusCode::PARTIAL_CONTENT {
                 drop(resp);

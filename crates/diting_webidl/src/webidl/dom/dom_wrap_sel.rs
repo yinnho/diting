@@ -630,10 +630,12 @@ fn wrap_impl<'s>(
     let node_obj: Option<Local<'s, v8::Object>> = match meta.node_type {
         1 => wrap_elem_from_meta(scope, global, state, nid_i32, &meta),
         3 => {
-            let is_cdata = priv_get(scope, global, b"diting#g:cdataNids")
-                .and_then(|v| Local::<v8::Set>::try_from(v).ok())
-                .and_then(|s| s.has(scope, nid))
-                .unwrap_or(false);
+            let is_cdata = crate::dom_direct::with_dom_tree_ref(scope, |h| h.is_cdata(nid_i32))
+                .unwrap_or(false)
+                || priv_get(scope, global, b"diting#g:cdataNids")
+                    .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+                    .and_then(|s| s.has(scope, nid))
+                    .unwrap_or(false);
             if is_cdata {
                 mint_cdata(scope, global, nid_i32)
             } else {

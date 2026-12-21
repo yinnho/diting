@@ -47,12 +47,12 @@
 //! cannot make.
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use diting::diting_layout::image::{decode_png, encode_png_rgba, DecodedImage};
+use diting::diting_layout::image::{encode_png_rgba, DecodedImage};
 use serde_json::{json, Value};
 
 use super::params::{invalid, kinds, number, object, optional_boolean, optional_string, Kind};
 use super::{forward, ok, page_of, session_msg, Failure, Out, SharedHub};
-use crate::session::{send_command, send_screenshot, SessionCommand};
+use crate::session::{send_command, SessionCommand};
 
 const METHOD: &str = "Page.captureScreenshot";
 /// The largest raster the session allocates for (`resolve_dpr` clamps at it).
@@ -192,28 +192,28 @@ pub(super) async fn capture(
                 })??
         }
         Take::Viewport => {
-            let base = raster(&engine_session, false, scale).await?;
-            composite_iframes_base64(&engine_session, &base, false, scale).await?
-        }
-        Take::Document => {
-            let base = raster(&engine_session, true, scale).await?;
-            composite_iframes_base64(&engine_session, &base, true, scale).await?
-        }
-        Take::Cut(cut, true) => {
-            let base = raster(&engine_session, true, scale).await?;
-            let comp = composite_iframes_base64(&engine_session, &base, true, scale).await?;
-            let cut = *cut;
-            tokio::task::spawn_blocking(move || cut_base64(&comp, &cut))
+            let mut image = raster_rgba(&engine_session, false, scale).await?;
+            composite_iframes_rgba(&engine_session, &mut image, false, scale).await?;
+            tokio::task::spawn_blocking(move || encoded(image))
                 .await
                 .map_err(|err| {
                     Failure::from(format!("{METHOD}: screenshot task failed: {err}"))
                 })??
         }
-        Take::Cut(cut, false) => {
-            let base = raster(&engine_session, false, scale).await?;
-            let comp = composite_iframes_base64(&engine_session, &base, false, scale).await?;
+        Take::Document => {
+            let mut image = raster_rgba(&engine_session, true, scale).await?;
+            composite_iframes_rgba(&engine_session, &mut image, true, scale).await?;
+            tokio::task::spawn_blocking(move || encoded(image))
+                .await
+                .map_err(|err| {
+                    Failure::from(format!("{METHOD}: screenshot task failed: {err}"))
+                })??
+        }
+        Take::Cut(cut, whole_doc) => {
+            let mut image = raster_rgba(&engine_session, *whole_doc, scale).await?;
+            composite_iframes_rgba(&engine_session, &mut image, *whole_doc, scale).await?;
             let cut = *cut;
-            tokio::task::spawn_blocking(move || cut_base64(&comp, &cut))
+            tokio::task::spawn_blocking(move || encoded(cut_out(&image, &cut)))
                 .await
                 .map_err(|err| {
                     Failure::from(format!("{METHOD}: screenshot task failed: {err}"))
@@ -365,25 +365,21 @@ fn cut(x: f64, y: f64, width: f64, height: f64, scale: f64) -> Cut {
     }
 }
 
-/// The session's own capture: the viewport band, or the whole document,
-/// rasterized at `scale` — as the engine encoded it.
-async fn raster(engine_session: &str, whole_document: bool, scale: f64) -> Result<String, String> {
-    let shot = send_screenshot(
-        engine_session,
-        None,
-        None,
-        whole_document,
-        None,
-        false,
-        Some(scale as f32),
-    )
+/// The session's own live RGBA capture: viewport band or whole document at
+/// `scale`, without intermediate PNG or base64 encoding.
+async fn raster_rgba(
+    engine_session: &str,
+    whole_document: bool,
+    scale: f64,
+) -> Result<DecodedImage, String> {
+    let (w, h, rgba) = send_command(engine_session, |reply| SessionCommand::CaptureRgba {
+        full_page: whole_document,
+        scale: scale as f32,
+        reply,
+    })
     .await
     .map_err(session_msg)?;
-    let shot: Value = serde_json::from_str(&shot).map_err(|err| err.to_string())?;
-    shot["image_base64"]
-        .as_str()
-        .map(str::to_string)
-        .ok_or_else(|| format!("{METHOD}: the capture came back without an image"))
+    Ok(DecodedImage::new(w, h, rgba))
 }
 
 struct IframeComposite {
@@ -392,8 +388,7 @@ struct IframeComposite {
     cw: f64,
     ch: f64,
     scale_x: f64,
-    html: String,
-    root_nid: Option<u32>,
+    root_nid: u32,
 }
 
 async fn collect_visible_iframes(
@@ -439,14 +434,12 @@ async fn collect_visible_iframes(
       scx = 1;
     }}
     if (cw <= 0 || ch <= 0) continue;
-    var html = doc.documentElement.outerHTML || '';
-    if (!html) continue;
     var __fh = (globalThis.__diting_cdp && globalThis.__diting_cdp.iframeHandles) ? globalThis.__diting_cdp.iframeHandles(f) : null;
     var idoc = (__fh && __fh.doc) || doc;
     var rEl = (idoc && idoc._root) || doc.documentElement;
     var rNidRaw = (rEl && globalThis._nodeId) ? globalThis._nodeId(rEl) : undefined;
-    var rnid = (rNidRaw !== undefined && rNidRaw !== null) ? rNidRaw : null;
-    out.push({{ x: x, y: y, cw: cw, ch: ch, scx: scx, html: html, rootNid: rnid }});
+    if (rNidRaw === undefined || rNidRaw === null) continue;
+    out.push({{ x: x, y: y, cw: cw, ch: ch, scx: scx, rootNid: rNidRaw }});
   }}
   return out;
 }})()"#
@@ -469,28 +462,22 @@ async fn collect_visible_iframes(
                 cw: item.get("cw")?.as_f64()?,
                 ch: item.get("ch")?.as_f64()?,
                 scale_x: item.get("scx").and_then(Value::as_f64).unwrap_or(1.0),
-                html: item.get("html")?.as_str()?.to_string(),
-                root_nid: item
-                    .get("rootNid")
-                    .and_then(Value::as_u64)
-                    .map(|n| n as u32),
+                root_nid: item.get("rootNid")?.as_u64()? as u32,
             })
         })
         .collect()
 }
 
 /// Cap composited iframes per screenshot capture so an iframe-flood page
-/// cannot trigger unbounded HTML/CSS parses and raster allocations.
+/// cannot trigger unbounded subdocument raster allocations.
 const MAX_COMPOSITED_IFRAMES: usize = 32;
 
 struct PreparedIframeComposite {
-    cw: f32,
-    ch: f32,
-    eff_scale: f32,
     dst_x0: i64,
     dst_y0: i64,
-    html: String,
-    live_subdoc: Option<(u32, u32, Vec<u8>)>,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
 }
 
 async fn prepare_iframe_composites(
@@ -498,7 +485,6 @@ async fn prepare_iframe_composites(
     bw: usize,
     bh: usize,
     iframes: &[IframeComposite],
-    whole_document: bool,
     scale: f64,
 ) -> Vec<PreparedIframeComposite> {
     if !scale.is_finite() || scale <= 0.0 {
@@ -523,7 +509,6 @@ async fn prepare_iframe_composites(
         let dst_y0 = (ifr.y * scale).round();
         let approx_w = (cw * eff_scale).ceil() as f64;
         let approx_h = (ch * eff_scale).ceil() as f64;
-        // Skip completely off-canvas iframes before invoking SubdocRaster or parsing HTML.
         if dst_x0 >= bw as f64
             || dst_y0 >= bh as f64
             || dst_x0 + approx_w <= 0.0
@@ -531,46 +516,34 @@ async fn prepare_iframe_composites(
         {
             continue;
         }
-        let live_subdoc = if !whole_document {
-            if let Some(root_nid) = ifr.root_nid {
-                send_command(engine_session, |reply| SessionCommand::SubdocRaster {
-                    root_nid,
-                    width: cw,
-                    height: ch,
-                    scale: eff_scale,
-                    reply,
-                })
-                .await
-                .ok()
-                .flatten()
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        prepared.push(PreparedIframeComposite {
-            cw,
-            ch,
-            eff_scale,
-            dst_x0: dst_x0 as i64,
-            dst_y0: dst_y0 as i64,
-            html: if live_subdoc.is_some() {
-                String::new()
-            } else {
-                ifr.html.clone()
-            },
-            live_subdoc,
-        });
+        if let Some((width, height, rgba)) =
+            send_command(engine_session, |reply| SessionCommand::SubdocRaster {
+                root_nid: ifr.root_nid,
+                width: cw,
+                height: ch,
+                scale: eff_scale,
+                reply,
+            })
+            .await
+            .ok()
+            .flatten()
+        {
+            prepared.push(PreparedIframeComposite {
+                dst_x0: dst_x0 as i64,
+                dst_y0: dst_y0 as i64,
+                width,
+                height,
+                rgba,
+            });
+        }
     }
     prepared
 }
 
-fn render_and_blit_iframes_sync(base: &mut DecodedImage, prepared: Vec<PreparedIframeComposite>) {
+fn blit_iframes_sync(base: &mut DecodedImage, prepared: Vec<PreparedIframeComposite>) {
     if prepared.is_empty() {
         return;
     }
-    let fonts = diting::diting_fonts::font_book();
     let bw = base.width as usize;
     let bh = base.height as usize;
     let Some(base_bytes) = bw.checked_mul(bh).and_then(|n| n.checked_mul(4)) else {
@@ -581,47 +554,13 @@ fn render_and_blit_iframes_sync(base: &mut DecodedImage, prepared: Vec<PreparedI
     }
     let mut rgba = base.rgba.as_ref().clone();
     for item in prepared {
-        let (sub_w, sub_h, sub_data) = if let Some((w, h, data)) = item.live_subdoc {
-            (w as usize, h as usize, data)
-        } else {
-            let dev_w = ((item.cw * item.eff_scale).round() as usize).clamp(1, 4096);
-            let dev_h = ((item.ch * item.eff_scale).round() as usize).clamp(1, 4096);
-            let tree = diting::diting_dom::tree_sink::parse_html(&item.html);
-            let mut css = String::new();
-            if let Ok(style_els) = tree.query_selector_all("style") {
-                for el in style_els {
-                    css.push_str(&tree.text_content(el));
-                    css.push('\n');
-                }
-            }
-            let rules = diting::diting_css::parse_stylesheet_for(
-                &css,
-                (item.cw, item.ch),
-                diting::diting_css::CssMediaType::Screen,
-            );
-            let styles = diting::diting_layout::compute_styles(&tree, &rules, (item.cw, item.ch));
-            let (_rects, items) = diting::diting_layout::without_classic_scrollbars(|| {
-                diting::diting_layout::layout_dom_with_paint(
-                    &tree, &styles, &fonts, item.cw, item.ch,
-                )
-            });
-            let mut canvas =
-                diting::diting_layout::paint::Canvas::new_filled(dev_w, dev_h, [0, 0, 0, 0]);
-            if (item.eff_scale - 1.0).abs() > f32::EPSILON {
-                let scaled = diting::diting_layout::paint::scale_items(&items, item.eff_scale);
-                diting::diting_layout::paint::execute(&scaled, &fonts, &mut canvas);
-            } else {
-                diting::diting_layout::paint::execute(&items, &fonts, &mut canvas);
-            }
-            (canvas.width, canvas.height, canvas.data)
-        };
         blit_rgba_clipped(
             &mut rgba,
             bw,
             bh,
-            &sub_data,
-            sub_w,
-            sub_h,
+            &item.rgba,
+            item.width as usize,
+            item.height as usize,
             item.dst_x0,
             item.dst_y0,
         );
@@ -683,40 +622,35 @@ fn blit_rgba_clipped(
     }
 }
 
-async fn composite_iframes_base64(
+async fn composite_iframes_rgba(
     engine_session: &str,
-    base_b64: &str,
+    image: &mut DecodedImage,
     whole_document: bool,
     scale: f64,
-) -> Result<String, String> {
+) -> Result<(), String> {
     let iframes = collect_visible_iframes(engine_session, whole_document).await;
     if iframes.is_empty() {
-        return Ok(base_b64.to_string());
+        return Ok(());
     }
-    let base_owned = base_b64.to_string();
-    let mut image = tokio::task::spawn_blocking(move || -> Result<DecodedImage, String> {
-        let png = STANDARD
-            .decode(&base_owned)
-            .map_err(|err| format!("{METHOD}: the capture is not valid base64: {err}"))?;
-        decode_png(&png).ok_or_else(|| format!("{METHOD}: the capture is not a png"))
-    })
-    .await
-    .map_err(|err| format!("{METHOD}: decode task failed: {err}"))??;
     let prepared = prepare_iframe_composites(
         engine_session,
         image.width as usize,
         image.height as usize,
         &iframes,
-        whole_document,
         scale,
     )
     .await;
-    tokio::task::spawn_blocking(move || {
-        render_and_blit_iframes_sync(&mut image, prepared);
-        encoded(image)
+    if prepared.is_empty() {
+        return Ok(());
+    }
+    let mut owned = std::mem::replace(image, DecodedImage::new(0, 0, Vec::new()));
+    *image = tokio::task::spawn_blocking(move || {
+        blit_iframes_sync(&mut owned, prepared);
+        owned
     })
     .await
-    .map_err(|err| format!("{METHOD}: composite task failed: {err}"))?
+    .map_err(|err| format!("{METHOD}: composite task failed: {err}"))?;
+    Ok(())
 }
 
 pub(super) struct ScreencastSnapshot {
@@ -727,8 +661,8 @@ pub(super) struct ScreencastSnapshot {
     pub scroll_y: f64,
 }
 
-/// Capture the live viewport (with visible iframes composited) as RGBA for
-/// `Page.startScreencast`.
+/// Capture the live viewport (with visible iframes composited) as raw RGBA for
+/// `Page.startScreencast` — zero intermediate PNG or base64 encoding.
 pub(super) async fn capture_viewport_rgba(
     hub: SharedHub,
     session: &str,
@@ -760,34 +694,8 @@ pub(super) async fn capture_viewport_rgba(
         let guard = hub.lock().await;
         page_of(&guard, session)?.engine_session.clone()
     };
-    let base_b64 = raster(&engine_session, false, dpr).await?;
-    let mut image = tokio::task::spawn_blocking(move || -> Result<DecodedImage, String> {
-        let png = STANDARD
-            .decode(&base_b64)
-            .map_err(|err| format!("{METHOD}: invalid base64: {err}"))?;
-        decode_png(&png).ok_or_else(|| format!("{METHOD}: invalid png"))
-    })
-    .await
-    .map_err(|err| Failure::from(format!("{METHOD}: decode task failed: {err}")))?
-    .map_err(Failure::from)?;
-    let iframes = collect_visible_iframes(&engine_session, false).await;
-    if !iframes.is_empty() {
-        let prepared = prepare_iframe_composites(
-            &engine_session,
-            image.width as usize,
-            image.height as usize,
-            &iframes,
-            false,
-            dpr,
-        )
-        .await;
-        image = tokio::task::spawn_blocking(move || {
-            render_and_blit_iframes_sync(&mut image, prepared);
-            image
-        })
-        .await
-        .map_err(|err| Failure::from(format!("{METHOD}: composite task failed: {err}")))?;
-    }
+    let mut image = raster_rgba(&engine_session, false, dpr).await?;
+    composite_iframes_rgba(&engine_session, &mut image, false, dpr).await?;
     Ok(ScreencastSnapshot {
         image,
         device_width: geom.view_width,
@@ -812,15 +720,6 @@ fn white_base64(cut: &Cut) -> Result<String, String> {
         .ok_or_else(|| "Unable to capture screenshot".to_string())?;
     let rgba = vec![255; byte_len];
     encoded(DecodedImage::new(cut.width, cut.height, rgba))
-}
-
-/// A capture with `cut` taken out of it, re-encoded.
-fn cut_base64(data: &str, cut: &Cut) -> Result<String, String> {
-    let png = STANDARD
-        .decode(data)
-        .map_err(|err| format!("{METHOD}: the capture is not valid base64: {err}"))?;
-    let image = decode_png(&png).ok_or_else(|| format!("{METHOD}: the capture is not a png"))?;
-    encoded(cut_out(&image, cut))
 }
 
 /// The part of `image` under `cut`, on a white field of `cut`'s size. What

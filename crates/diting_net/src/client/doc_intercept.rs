@@ -94,7 +94,7 @@ impl HttpClient {
         doc_intercept_id: &str,
     ) -> Result<Response, NetError> {
         self.check_offline(url)?;
-        validate_url(url, self.allow_private_network)?;
+        validate_url(url, self.effective_allow_private_network())?;
         let Some(tx) = callbacks.intercept_tx() else {
             return self
                 .fetch_document_with_overrides(
@@ -125,23 +125,28 @@ impl HttpClient {
             let redirect_crossed_site = redirects
                 .iter()
                 .any(|u| !crate::site::is_same_site(u, &current_url));
+            let ua = self.user_agent.read().await.clone();
+            let wire_profile = self.resolve_wire_profile(&ua);
             let (_, pre_via_proxy) = self.get_client_for(&current_url).await;
-            let (pre_hdr_map, _, _) = self
-                .build_hop_headers(
+            let (pre_hdr_map, _, _, _) = self
+                .build_pipeline_hop_headers(
                     &current_url,
                     &method,
-                    body.is_some(),
+                    body.as_ref().map(Vec::len),
                     content_type.as_deref(),
                     ResourceType::Document,
                     initiator.as_ref(),
                     referrer,
+                    &redirects,
                     pre_via_proxy,
                     None,
-                    None,
+                    true,
                     redirect_crossed_origin,
                     redirect_crossed_site,
                     false,
                     false,
+                    wire_profile,
+                    &ua,
                 )
                 .await;
             let pause_headers = crate::pipeline::snapshot_wire_headers(&pre_hdr_map);
@@ -194,7 +199,8 @@ impl HttpClient {
                         body: new_body,
                     } => {
                         if let Some(u) = new_url {
-                            current_url = parse_intercept_url(&u, self.allow_private_network)?;
+                            current_url =
+                                parse_intercept_url(&u, self.effective_allow_private_network())?;
                         }
                         if let Some(m) = new_method {
                             if let Ok(parsed) = m.parse() {
@@ -227,25 +233,38 @@ impl HttpClient {
                 raw_headers_for_redir,
                 hop_via_proxy,
             ) = loop {
-                let (client, via_proxy) = self.get_client_for(&current_url).await;
-                let (headers, cookie_ctx, _) = self
-                    .build_hop_headers(
+                let ua = self.user_agent.read().await.clone();
+                let wire_profile = self.resolve_wire_profile(&ua);
+                let is_idempotent = matches!(method, Method::GET | Method::HEAD);
+                let (_, client, _, via_proxy, _) = self
+                    .select_pipeline_clients(&current_url, None, false, is_idempotent, wire_profile)
+                    .await?;
+                let (mut headers, cookie_ctx, _, orig_order) = self
+                    .build_pipeline_hop_headers(
                         &current_url,
                         &method,
-                        body.is_some(),
+                        body.as_ref().map(Vec::len),
                         content_type.as_deref(),
                         ResourceType::Document,
                         initiator.as_ref(),
                         referrer,
+                        &redirects,
                         via_proxy,
                         override_headers.as_ref(),
-                        auth_header.as_deref(),
+                        true,
                         redirect_crossed_origin,
                         redirect_crossed_site,
                         false,
                         false,
+                        wire_profile,
+                        &ua,
                     )
                     .await;
+                if let Some(auth) = auth_header.as_deref() {
+                    if let Ok(val) = diting_wire::header::HeaderValue::from_str(auth) {
+                        headers.insert(diting_wire::header::AUTHORIZATION, val);
+                    }
+                }
 
                 let wire_headers = crate::pipeline::snapshot_wire_headers(&headers);
                 if initial_wire_headers.is_none() {
@@ -254,6 +273,9 @@ impl HttpClient {
                 let mut req_builder = client
                     .request(method.clone(), current_url.as_str())
                     .headers(headers);
+                if let Some(orig) = orig_order {
+                    req_builder = req_builder.orig_headers(orig);
+                }
                 if let Some(ref b) = body {
                     req_builder = req_builder.body(b.clone());
                 }
@@ -291,7 +313,7 @@ impl HttpClient {
                 );
                 let raw_hdrs = resp.headers().clone();
                 let resp_headers = crate::collect_response_headers(&raw_hdrs);
-                let resp_bytes = if status.is_redirection() {
+                let resp_bytes = if crate::pipeline::is_redirect_status(status.as_u16()) {
                     Vec::new()
                 } else {
                     crate::pipeline::read_response_body_capped(
@@ -382,7 +404,7 @@ impl HttpClient {
                 status,
                 &raw_headers_for_redir,
                 &current_url,
-                self.allow_private_network,
+                self.effective_allow_private_network(),
                 &mut redirects,
                 &mut redirect_hops,
             )? {

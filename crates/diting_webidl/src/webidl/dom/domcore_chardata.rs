@@ -550,7 +550,7 @@ webidl_cb!(fn cb_leaf_clone_node(scope, args, mut rv) {
         2 => {
             let data_s = data_v.to_rust_string_lossy(scope);
             if let Some(nid_i) =
-                crate::dom_direct::with_dom_tree(scope, |h| h.create_text_node(&data_s))
+                crate::dom_direct::with_dom_tree(scope, |h| h.create_cdata_section(&data_s))
             {
                 if let Some(inst) = super::dom_wrap_sel::mint_cdata(scope, global, nid_i) {
                     crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, inst);
@@ -560,10 +560,11 @@ webidl_cb!(fn cb_leaf_clone_node(scope, args, mut rv) {
         }
         _ => {
             let tgt = get_prop(scope, this, "_target").unwrap_or_else(|| v8_str(scope, "").into());
+            let tgt_s = tgt.to_rust_string_lossy(scope);
             let data_s = data_v.to_rust_string_lossy(scope);
-            if let Some(nid_i) =
-                crate::dom_direct::with_dom_tree(scope, |h| h.create_text_node(&data_s))
-            {
+            if let Some(nid_i) = crate::dom_direct::with_dom_tree(scope, |h| {
+                h.create_processing_instruction(&tgt_s, &data_s)
+            }) {
                 if let Some(inst) = super::dom_wrap_sel::mint_pi(scope, global, nid_i, tgt) {
                     crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, inst);
                     rv.set(inst.into());

@@ -1,10 +1,8 @@
-//! Per-request dual-pool routing, wire client construction, and hedged racing
-//! for plain [`HttpClient`] hops.
+//! Per-request wire client construction and proxy/SSRF guard helpers.
 
 use std::sync::Arc;
 
-use diting_wire::header::{HeaderMap, HeaderValue};
-use diting_wire::{Client, Method};
+use diting_wire::Client;
 use url::Url;
 
 use super::pool::{
@@ -134,6 +132,24 @@ impl HttpClient {
             .await
     }
 
+    pub(super) async fn get_insecure_client_arc(&self) -> Arc<Client> {
+        self.insecure_client
+            .get_or_init(|| async {
+                let builder = attach_proxy_or_ssrf_guard(
+                    tuned_builder(self.base_builder()).tls_cert_verification(false),
+                    self.proxy_url.as_deref(),
+                    self.effective_allow_private_network(),
+                );
+                Arc::new(
+                    builder
+                        .build()
+                        .expect("failed to build insecure HTTP client"),
+                )
+            })
+            .await
+            .clone()
+    }
+
     pub(super) async fn get_insecure_client(&self) -> &Client {
         &**self
             .insecure_client
@@ -141,7 +157,7 @@ impl HttpClient {
                 let builder = attach_proxy_or_ssrf_guard(
                     tuned_builder(self.base_builder()).tls_cert_verification(false),
                     self.proxy_url.as_deref(),
-                    self.allow_private_network,
+                    self.effective_allow_private_network(),
                 );
                 Arc::new(
                     builder
@@ -220,142 +236,5 @@ impl HttpClient {
             .await
             .as_ref()
             .map(|a| &**a)
-    }
-
-    pub(super) async fn plan_and_clients_for(
-        &self,
-        url: &Url,
-        initiator_url: Option<&str>,
-        redirect_pinned_proxy: bool,
-        is_idempotent: bool,
-    ) -> (crate::hedge::HopPlan, &Client, Option<&Client>, bool) {
-        if self
-            .ignore_cert_errors
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            let via_proxy = self.proxy_url.is_some();
-            return (
-                crate::hedge::HopPlan::Single { via_proxy },
-                self.get_insecure_client().await,
-                None,
-                via_proxy,
-            );
-        }
-        if self.proxy_url.is_some() {
-            return (
-                crate::hedge::HopPlan::Single { via_proxy: true },
-                self.get_client().await,
-                None,
-                true,
-            );
-        }
-        let auto_proxy = self.get_auto_proxy_client_raw().await;
-        let base_plan = crate::hedge::plan_auto_hop_with_initiator(
-            url.as_str(),
-            initiator_url,
-            is_idempotent,
-            auto_proxy.is_some(),
-        );
-        let plan = crate::hedge::enforce_redirect_proxy_coherence(
-            url.as_str(),
-            base_plan,
-            redirect_pinned_proxy,
-            is_idempotent,
-            auto_proxy.is_some(),
-        );
-        match plan {
-            crate::hedge::HopPlan::Single { via_proxy: true } => match auto_proxy {
-                Some(p) => (plan, p, None, true),
-                None => (
-                    crate::hedge::HopPlan::Single { via_proxy: false },
-                    self.get_direct_client().await,
-                    None,
-                    false,
-                ),
-            },
-            crate::hedge::HopPlan::Single { via_proxy: false } => {
-                (plan, self.get_direct_client().await, None, false)
-            }
-            crate::hedge::HopPlan::FailoverOnly { primary_via_proxy }
-            | crate::hedge::HopPlan::Hedge {
-                primary_via_proxy, ..
-            } => {
-                let direct = self.get_direct_client().await;
-                match auto_proxy {
-                    Some(p) if primary_via_proxy => (plan, p, Some(direct), true),
-                    Some(p) => (plan, direct, Some(p), false),
-                    None => (
-                        crate::hedge::HopPlan::Single { via_proxy: false },
-                        direct,
-                        None,
-                        false,
-                    ),
-                }
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn send_hedged_plain(
-        &self,
-        hop_plan: crate::hedge::HopPlan,
-        via_proxy: bool,
-        req_builder: diting_wire::RequestBuilder,
-        backup_client: Option<&Client>,
-        backup_headers: Option<HeaderMap>,
-        method: &Method,
-        current_url: &Url,
-    ) -> Result<(diting_wire::Response, bool), diting_wire::Error> {
-        // Never hedge or fail over non-idempotent methods (e.g. if CDP
-        // Fetch.continueRequest rewrote a GET to a POST with a body).
-        if !matches!(*method, Method::GET | Method::HEAD) {
-            return req_builder.send().await.map(|r| (r, via_proxy));
-        }
-        let (Some(backup_client), Some(mut b_headers)) = (backup_client, backup_headers) else {
-            return req_builder.send().await.map(|r| (r, via_proxy));
-        };
-        // Route-following language for the backup leg — but only when the
-        // primary's value is the auto-computed one. A caller/CDP-set
-        // Accept-Language (extra_headers, intercept Continue) must survive a
-        // backup-leg win untouched.
-        let primary_auto_lang = crate::pipeline::effective_accept_language(
-            current_url.as_str(),
-            via_proxy,
-            &self.lang_pinned,
-            &self.accept_language,
-        )
-        .await;
-        let primary_is_auto = b_headers
-            .get(diting_wire::header::ACCEPT_LANGUAGE)
-            .and_then(|v| v.to_str().ok())
-            .is_none_or(|v| v == primary_auto_lang);
-        let backup_lang = crate::pipeline::effective_accept_language(
-            current_url.as_str(),
-            !via_proxy,
-            &self.lang_pinned,
-            &self.accept_language,
-        )
-        .await;
-        if primary_is_auto {
-            if let Ok(v) = HeaderValue::from_str(&backup_lang) {
-                b_headers.insert(diting_wire::header::ACCEPT_LANGUAGE, v);
-            }
-        }
-        let b_method = method.clone();
-        let b_url = current_url.clone();
-        let make_backup = || {
-            backup_client
-                .request(b_method, b_url.as_str())
-                .headers(b_headers)
-                .send()
-        };
-        crate::pipeline::run_hedged_hop(
-            current_url,
-            hop_plan,
-            via_proxy,
-            req_builder.send(),
-            make_backup,
-        )
-        .await
     }
 }

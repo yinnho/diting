@@ -216,3 +216,92 @@ async fn a_clip_is_cut_out_of_the_capture_and_padded_white() {
             .contains(reason));
     }
 }
+
+#[cfg(all(feature = "screenshot", feature = "authoring"))]
+#[tokio::test]
+async fn print_to_pdf_uses_authoring_pipeline_for_multipage_cjk_and_restores_viewport() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let (mut client, _) = connect(axum::Router::new()).await;
+    let (_, session) = open_owned_page(&mut client, 1).await;
+    let on = Some(session.as_str());
+
+    let before = client.eval("[innerWidth, innerHeight]", &session).await;
+    let html = "data:text/html,<meta charset=utf-8><body style=\"margin:0\">\
+        <div style=\"height:900px;background:#eef;padding:24px;font-size:28px\">第一页中文标题</div>\
+        <div style=\"height:900px;background:#efe;padding:24px;font-size:28px\">第二页中文正文</div>\
+        </body>";
+    client
+        .run("Page.navigate", json!({ "url": html }), on)
+        .await;
+
+    let reply = client
+        .run(
+            "Page.printToPDF",
+            json!({ "paperWidth": 8.5, "paperHeight": 11.0 }),
+            on,
+        )
+        .await;
+    let pdf = STANDARD
+        .decode(reply["data"].as_str().expect("base64 pdf"))
+        .expect("valid base64");
+    assert!(pdf.starts_with(b"%PDF-1.4\n"), "valid PDF header");
+    let pdf_ascii = String::from_utf8_lossy(&pdf);
+    assert!(
+        pdf_ascii.contains("/Subtype /CIDFontType2") && pdf_ascii.contains("/ToUnicode"),
+        "must emit real embedded Type0/CIDFontType2 CJK vector text layer, not ASCII stub"
+    );
+    assert!(
+        !pdf_ascii.contains("/BaseFont /Helvetica"),
+        "legacy ASCII Helvetica stub must be gone"
+    );
+    assert!(
+        pdf_ascii.contains("/Count 2"),
+        "multi-page layout must produce 2 pages"
+    );
+    assert!(
+        pdf_ascii.contains("/MediaBox [0 0 612.00 792.00]"),
+        "Letter MediaBox must match requested paper dimensions"
+    );
+
+    // pageRanges subset + ReturnAsStream transfer mode.
+    let stream_reply = client
+        .run(
+            "Page.printToPDF",
+            json!({ "pageRanges": "2", "transferMode": "ReturnAsStream" }),
+            on,
+        )
+        .await;
+    let handle = stream_reply["stream"].as_str().expect("IO stream handle");
+    let mut streamed = Vec::new();
+    loop {
+        let chunk = client.run("IO.read", json!({ "handle": handle }), on).await;
+        let data = chunk["data"].as_str().unwrap_or("");
+        if chunk["base64Encoded"].as_bool() == Some(true) {
+            streamed.extend_from_slice(&STANDARD.decode(data).expect("chunk b64"));
+        } else {
+            streamed.extend_from_slice(data.as_bytes());
+        }
+        if chunk["eof"].as_bool() == Some(true) {
+            break;
+        }
+    }
+    assert!(streamed.starts_with(b"%PDF-1.4\n"));
+    let streamed_ascii = String::from_utf8_lossy(&streamed);
+    assert!(
+        streamed_ascii.contains("/Count 1"),
+        "pageRanges='2' must emit 1 selected page"
+    );
+
+    // Out-of-range pageRanges refused.
+    assert!(client
+        .refusal("Page.printToPDF", json!({ "pageRanges": "99" }), on)
+        .await
+        .contains("Page range exceeds page count"));
+
+    // Scoped print viewport must be restored on the live session.
+    let after = client.eval("[innerWidth, innerHeight]", &session).await;
+    assert_eq!(
+        after, before,
+        "live viewport must be restored after printToPDF"
+    );
+}

@@ -552,6 +552,40 @@ pub(crate) struct RedirectDecision {
     pub downgrade_to_get: bool,
 }
 
+/// True for HTTP redirect status codes that carry a `Location` hop target.
+pub fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// Resolve and SSRF-validate a redirect `Location` header against `current_url`.
+/// Always forbids redirects into `file://`; when `http_only` is true, also
+/// rejects any non-`http(s)` target scheme.
+pub fn resolve_redirect_url(
+    current_url: &Url,
+    location: &str,
+    allow_private_network: bool,
+    http_only: bool,
+) -> Result<Url, NetError> {
+    let next_url = current_url
+        .join(location)
+        .map_err(|e| NetError::Network(format!("Invalid redirect URL: {}", e)))?;
+    if http_only && !matches!(next_url.scheme(), "http" | "https") {
+        return Err(NetError::Network(format!(
+            "redirect to unsupported scheme {}",
+            next_url.scheme()
+        )));
+    }
+    validate_url(&next_url, allow_private_network)?;
+    // Never allow a remote HTTP(S) redirect to cross into `file://` (local
+    // file disclosure when --allow-file-access is enabled).
+    if next_url.scheme() == "file" {
+        return Err(NetError::Network(
+            "redirect to file:// scheme is forbidden".into(),
+        ));
+    }
+    Ok(next_url)
+}
+
 /// Validate and record a 3xx redirect hop (SSRF check, `file://` scheme block,
 /// and 301/302/303 method downgrade). Returns `Ok(None)` when `status` is not a
 /// redirect or has no `Location` header.
@@ -563,14 +597,7 @@ pub(crate) fn resolve_redirect(
     redirects: &mut Vec<Url>,
     redirect_hops: &mut Vec<RedirectHop>,
 ) -> Result<Option<RedirectDecision>, NetError> {
-    if !matches!(
-        status,
-        StatusCode::MOVED_PERMANENTLY
-            | StatusCode::FOUND
-            | StatusCode::SEE_OTHER
-            | StatusCode::TEMPORARY_REDIRECT
-            | StatusCode::PERMANENT_REDIRECT
-    ) {
+    if !is_redirect_status(status.as_u16()) {
         return Ok(None);
     }
     let Some(location) = headers.get(diting_wire::header::LOCATION) else {
@@ -579,17 +606,7 @@ pub(crate) fn resolve_redirect(
     let location_str = location
         .to_str()
         .map_err(|_| NetError::Network("Invalid redirect Location header".into()))?;
-    let next_url = current_url
-        .join(location_str)
-        .map_err(|e| NetError::Network(format!("Invalid redirect URL: {}", e)))?;
-    validate_url(&next_url, allow_private_network)?;
-    // Never allow a remote HTTP(S) redirect to cross into `file://` (local
-    // file disclosure when --allow-file-access is enabled).
-    if next_url.scheme() == "file" {
-        return Err(NetError::Network(
-            "redirect to file:// scheme is forbidden".into(),
-        ));
-    }
+    let next_url = resolve_redirect_url(current_url, location_str, allow_private_network, false)?;
     redirects.push(current_url.clone());
     redirect_hops.push(RedirectHop {
         url: next_url.to_string(),

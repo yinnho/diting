@@ -26,9 +26,15 @@ pub(crate) fn populate_iframe_doc_xml(
     xml: &str,
     ct: &str,
 ) -> bool {
-    let xv = v8_str(scope, xml);
-    let Some(root) = call_global(scope, global, "_xmlBuildTree", &[xv.into()]).and_then(as_obj)
+    let Some(Ok(res)) =
+        crate::dom_core::with_dom_core_and_tree(scope, |c, dom| c.parse_detached_xml(dom, xml))
     else {
+        return false;
+    };
+    let root_nid_v: Local<v8::Value> = v8::Integer::new(scope, res.root_id).into();
+    let Some(root) = as_obj(crate::webidl::dom::domcore_node::wrap_elem(
+        scope, global, root_nid_v,
+    )) else {
         return false;
     };
     if let Some(old_root) = prop_obj(scope, this, "_root") {

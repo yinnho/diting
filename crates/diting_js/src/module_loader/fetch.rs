@@ -235,7 +235,7 @@ pub(super) async fn fetch_module_code(
             .await
             .map_err(|e| format!("Failed to fetch module {}: {}", cur_url, e))?;
         let st = r.status().as_u16();
-        if matches!(st, 301 | 302 | 303 | 307 | 308) {
+        if diting_net::is_redirect_status(st) {
             if let Some(loc) = r
                 .headers()
                 .get(diting_net::wire::header::LOCATION)

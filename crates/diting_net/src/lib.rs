@@ -21,7 +21,8 @@ pub use client::{
     cache_fetch, cache_policy, env_allows_private_network, CallbackRegistry, FetchCacheEntry,
     FetchCacheLookup, FetchCacheStore, HttpCache, HttpClient, InFlightScripted,
     InterceptResolution, InterceptedRequest, NetError, RedirectHop, RequestCallback, RequestInfo,
-    ResourceType, Response, ResponseCallback, INTERCEPT_RESOLUTION_TIMEOUT_MS,
+    ResourceType, Response, ResponseCallback, StreamFetchResponse, WireProfile,
+    INTERCEPT_RESOLUTION_TIMEOUT_MS,
 };
 pub use cookies::CookieJar;
 pub use encoding::{
@@ -30,7 +31,10 @@ pub use encoding::{
     url_encode_query, StreamTextDecoder,
 };
 pub use failure::{classify_transport, NetFailure};
-pub use pipeline::{response_body_byte_limit, validate_content_encoding_layers};
+pub use pipeline::{
+    is_redirect_status, resolve_redirect_url, response_body_byte_limit,
+    validate_content_encoding_layers,
+};
 pub use site::{
     is_known_public_suffix, is_same_site, registrable_domain, sec_fetch_site,
     sec_fetch_site_for_chain, sec_fetch_site_with_chain_flags,

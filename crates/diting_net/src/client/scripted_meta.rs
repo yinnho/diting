@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use diting_wire::Method;
 use url::Url;
 
+use super::metadata::ResourceType;
+use super::transport::FetchPipelineSpec;
 use super::{validate_url, HttpClient, Response};
 use crate::WireResponseMeta;
 
@@ -26,68 +28,19 @@ impl HttpClient {
         request_headers: Option<&HashMap<String, String>>,
         include_cookies: bool,
     ) -> Option<Result<(Response, WireResponseMeta, bool), NetError>> {
-        if !self.rides_stealth || validate_url(url, self.allow_private_network).is_err() {
+        if !self.rides_stealth || validate_url(url, self.effective_allow_private_network()).is_err()
+        {
             return None;
         }
-        let (is_cacheable_get, conditional_headers, revalidate_cached) = match self
-            .prepare_scripted_stealth_cache(
-                method,
-                url,
-                initiator_url,
-                body,
-                request_headers,
-                include_cookies,
-            )
-            .await
-        {
-            super::stealth::ScriptedCachePrep::Fresh(cached) => {
-                let meta = WireResponseMeta {
-                    status_text: None,
-                    next_hop_protocol: String::new(),
-                    content_encoding: cached
-                        .header("content-encoding")
-                        .unwrap_or("")
-                        .trim()
-                        .to_ascii_lowercase(),
-                    encoded_body_size: Some(cached.body.len()),
-                };
-                return Some(Ok((*cached, meta, true)));
-            }
-            super::stealth::ScriptedCachePrep::Fetch {
-                is_cacheable_get,
-                conditional_headers,
-                revalidate_cached,
-            } => (is_cacheable_get, conditional_headers, revalidate_cached),
-        };
-        let eff_req_headers = conditional_headers.as_ref().or(request_headers);
-        let stealth = self.synced_stealth_transport().await;
-        let res = stealth
-            .fetch_single_hop_with_meta(
-                url,
-                None,
-                initiator_url,
-                method.as_str(),
-                body,
-                content_type,
-                eff_req_headers,
-                include_cookies,
-            )
-            .await;
-        match res {
-            Ok((mut resp, meta)) => {
-                let allow_store = !matches!(resp.status, 301 | 302 | 303 | 307 | 308)
-                    && meta.content_encoding.is_empty();
-                let from_304 = self.finish_scripted_stealth_cache(
-                    url,
-                    is_cacheable_get,
-                    allow_store,
-                    revalidate_cached,
-                    &mut resp,
-                );
-                Some(Ok((resp, meta, from_304)))
-            }
-            Err(e) => Some(Err(e)),
-        }
+        let mut spec = FetchPipelineSpec::standard(method.clone(), url, ResourceType::Fetch);
+        spec.body = body;
+        spec.content_type = content_type;
+        spec.initiator_override = initiator_url;
+        spec.request_headers = request_headers;
+        spec.include_cookies = include_cookies;
+        spec.follow_redirects = false;
+        spec.auto_decompress = false;
+        Some(self.execute_fetch_pipeline(spec).await)
     }
 
     pub async fn set_user_agent(&self, ua: &str) {

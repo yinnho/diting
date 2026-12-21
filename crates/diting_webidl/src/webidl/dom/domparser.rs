@@ -5,7 +5,7 @@
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, idx_bool, idx_i32, idx_obj, priv_call, priv_get_bool, priv_get_set, priv_set,
-    prop_bool, prop_fn, prop_i32, prop_obj, prop_str_lossy, prop_u32, set_prop_str, webidl_cb,
+    prop_fn, prop_i32, prop_obj, prop_str_lossy, prop_u32, set_prop_str, webidl_cb,
 };
 use v8::{self, Local};
 
@@ -643,7 +643,7 @@ webidl_cb!(fn cb_dp_doc_method(scope, global, args, mut rv) -> Option<()> {
                 return None;
             }
             if let Some(nid_i) =
-                crate::dom_direct::with_dom_tree_ref(scope, |h| h.create_text_node(&s))
+                crate::dom_direct::with_dom_tree_ref(scope, |h| h.create_cdata_section(&s))
             {
                 if let Some(cd) = super::dom_wrap_sel::mint_cdata(scope, global, nid_i) {
                     let cset = priv_get_set(scope, global, b"diting#g:cdataNids").unwrap_or_else(|| {
@@ -911,79 +911,73 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
     let is_xml = mime_s != "text/html";
     let mime_str = Some(mime_s);
 
-    let html_v = v8_str(scope, &html);
-    let xml_err = if is_xml {
-        call_global(scope, global, "_checkXmlWellFormed", &[html_v.into()]).and_then(as_obj)
-    } else {
-        None
-    };
-    let xml_err_bad = xml_err.is_some_and(|e| !prop_bool(scope, e, "wellFormed"));
-    let strict_bad = is_xml
-        && !call_global(scope, global, "_xmlWellFormed", &[html_v.into()])
-            .is_some_and(|v| v.boolean_value(scope));
-
-    let Some(root_nid_i) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
-        h.create_element("html", "http://www.w3.org/1999/xhtml")
-    }) else {
-        return;
-    };
-    let root_nid_v: Local<v8::Value> = v8::Integer::new(scope, root_nid_i).into();
-    let Some(mut root) = as_obj(super::domcore_node::wrap_elem(scope, global, root_nid_v))
-    else {
-        return;
-    };
-    let built = if is_xml && !xml_err_bad && !strict_bad {
-        call_global(scope, global, "_xmlBuildTree", &[html_v.into()]).and_then(as_obj)
-    } else {
-        None
-    };
-
     let mut parsed_dt: Option<Local<v8::Value>> = None;
     let mut is_quirks = false;
     let is_pe = false;
-    if let Some(b) = built {
-        root = b;
-        if let Some((dn, dp, ds)) = super::serializer::extract_xml_doctype(&html) {
-            if let Some(impl_obj) = prop_obj(scope, global, "document")
-                .and_then(|d| get_prop(scope, d, "implementation"))
-                .and_then(as_obj)
-            {
-                let n0 = v8_str(scope, &dn);
-                let n1 = v8_str(scope, &dp);
-                let n2 = v8_str(scope, &ds);
-                parsed_dt = call_method(
-                    scope,
-                    impl_obj,
-                    "createDocumentType",
-                    &[n0.into(), n1.into(), n2.into()],
-                );
-            }
-        }
-    } else if xml_err_bad || is_xml {
-        let pe_ns_str = "http://www.mozilla.org/newlayout/xml/parsererror.xml";
-        let pe_ns = v8_str(scope, pe_ns_str);
-        let pe_tag = v8_str(scope, "parsererror");
-        let err_txt = xml_err
-            .and_then(|e| get_prop(scope, e, "error"))
-            .filter(|v| !v.is_null_or_undefined())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "error while parsing XML".to_string());
-        if let Some(pe_nid_i) = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
-            let id = crate::dom_direct::DirectDom(dom).create_element("parsererror", pe_ns_str);
-            let _ = c.set_attribute(dom, h, id, "xmlns", pe_ns_str, "");
-            let _ = c.set_text_content(dom, h, id, &err_txt);
-            id
+    let root: Local<v8::Object> = if is_xml {
+        match crate::dom_core::with_dom_core_and_tree(scope, |c, dom| {
+            c.parse_detached_xml(dom, &html)
         }) {
-            let pe_nid_v: Local<v8::Value> = v8::Integer::new(scope, pe_nid_i).into();
-            if let Some(pe_el) = as_obj(super::domcore_node::wrap_elem(scope, global, pe_nid_v))
-            {
+            Some(Ok(res)) => {
+                let root_nid_v: Local<v8::Value> = v8::Integer::new(scope, res.root_id).into();
+                let Some(wrapped) =
+                    as_obj(super::domcore_node::wrap_elem(scope, global, root_nid_v))
+                else {
+                    return;
+                };
+                if let Some([dn, dp, ds]) = res.dt {
+                    if let Some(impl_obj) = prop_obj(scope, global, "document")
+                        .and_then(|d| get_prop(scope, d, "implementation"))
+                        .and_then(as_obj)
+                    {
+                        let n0 = v8_str(scope, &dn);
+                        let n1 = v8_str(scope, &dp);
+                        let n2 = v8_str(scope, &ds);
+                        parsed_dt = call_method(
+                            scope,
+                            impl_obj,
+                            "createDocumentType",
+                            &[n0.into(), n1.into(), n2.into()],
+                        );
+                    }
+                }
+                wrapped
+            }
+            Some(Err(err_txt)) => {
+                let pe_ns_str = diting_dom::XML_PARSERERROR_NS;
+                let pe_ns = v8_str(scope, pe_ns_str);
+                let pe_tag = v8_str(scope, "parsererror");
+                let Some(pe_nid_i) = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+                    let id =
+                        crate::dom_direct::DirectDom(dom).create_element("parsererror", pe_ns_str);
+                    let _ = c.set_attribute(dom, h, id, "xmlns", pe_ns_str, "");
+                    let _ = c.set_text_content(dom, h, id, &err_txt);
+                    id
+                }) else {
+                    return;
+                };
+                let pe_nid_v: Local<v8::Value> = v8::Integer::new(scope, pe_nid_i).into();
+                let Some(pe_el) = as_obj(super::domcore_node::wrap_elem(scope, global, pe_nid_v))
+                else {
+                    return;
+                };
                 set_prop(scope, pe_el, "_ns", pe_ns.into());
                 set_prop(scope, pe_el, "_lname", pe_tag.into());
-                root = pe_el;
+                pe_el
             }
+            None => return,
         }
     } else {
+        let Some(root_nid_i) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+            h.create_element("html", "http://www.w3.org/1999/xhtml")
+        }) else {
+            return;
+        };
+        let root_nid_v: Local<v8::Value> = v8::Integer::new(scope, root_nid_i).into();
+        let Some(html_root) = as_obj(super::domcore_node::wrap_elem(scope, global, root_nid_v))
+        else {
+            return;
+        };
         let allow_dsd = priv_get_bool(scope, global, b"diting#g:parseHtmlUnsafe");
         if let Some(meta) = crate::dom_core::with_dom_core_and_tree(scope, |c, dom| {
             c.parse_detached_html(dom, root_nid_i, &html, allow_dsd)
@@ -1003,7 +997,8 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
                 }
             }
         }
-    }
+        html_root
+    };
 
     let doc_nid = crate::dom_direct::with_dom_tree_ref(scope, |h| h.create_document())
         .filter(|&id| id >= 0)

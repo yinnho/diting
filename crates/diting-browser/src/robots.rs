@@ -255,36 +255,28 @@ fn honor_env() -> bool {
 /// name: the User-Agent `User-agent:` groups match on stays the product
 /// token.
 async fn fetch_policy(origin: &str) -> Policy {
+    use diting::diting_net::client::pool::{
+        get_or_build_with_fallback, ClientPoolRoute, ClientPoolSpec, ClientTlsProfile,
+    };
     const MAX_ROBOTS_REDIRECTS: usize = 5;
     let ua = format!(
         "{PRODUCT_TOKEN}/{} (+https://browser.aginx.net)",
         env!("CARGO_PKG_VERSION")
     );
-    let direct_client = match diting::diting_net::chrome_client_builder()
-        .redirect(diting::diting_net::wire::redirect::Policy::none())
-        .timeout(Duration::from_secs(5))
-        .user_agent(ua.clone())
-        .dns_resolver(std::sync::Arc::new(
-            diting::diting_net::client::SsrfGuardResolver::new(std::sync::Arc::new(
-                std::sync::atomic::AtomicBool::new(false),
-            )),
+    let direct_client = get_or_build_with_fallback(ClientPoolSpec::total(
+        ClientPoolRoute::Direct {
+            allow_private_network: false,
+        },
+        ClientTlsProfile::ChromeDefault,
+        5,
+    ));
+    let proxy_client = crate::config::proxy_from_env().map(|proxy| {
+        get_or_build_with_fallback(ClientPoolSpec::total(
+            ClientPoolRoute::Proxied(proxy),
+            ClientTlsProfile::ChromeDefault,
+            5,
         ))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => return Policy::DenyAll(format!("client build: {e}")),
-    };
-    let proxy_client = crate::config::proxy_from_env()
-        .and_then(|proxy| diting::diting_net::wire::Proxy::all(&proxy).ok())
-        .and_then(|p| {
-            diting::diting_net::chrome_client_builder()
-                .redirect(diting::diting_net::wire::redirect::Policy::none())
-                .timeout(Duration::from_secs(5))
-                .user_agent(ua)
-                .proxy(p)
-                .build()
-                .ok()
-        });
+    });
 
     let Ok(mut current) = Url::parse(&format!("{origin}/robots.txt")) else {
         return Policy::DenyAll("invalid robots.txt origin".to_string());
@@ -295,8 +287,8 @@ async fn fetch_policy(origin: &str) -> Policy {
         }
     }
 
-    // Follow at most 5 redirects manually (RFC 9309 §2.3.1.2) so every hop —
-    // including when proxied — clears scheme + SSRF validation before dispatch.
+    // Follow at most 5 redirects manually (RFC 9309 §2.3.1.2) using the unified
+    // redirect status/resolver helpers so every hop clears scheme + SSRF checks.
     let mut resp = None;
     for hop in 0..=MAX_ROBOTS_REDIRECTS {
         let client = if let Some(ref pc) = proxy_client {
@@ -319,11 +311,21 @@ async fn fetch_policy(origin: &str) -> Policy {
         // One inline retry on network-level failure on the initial hop: a single
         // 5s-timeout blip must not block a host for the whole negative TTL —
         // HTTP statuses (403/5xx) are not retried.
-        let r = match client.get(current.as_str()).send().await {
+        let r = match client
+            .get(current.as_str())
+            .header(diting::diting_net::wire::header::USER_AGENT, &ua)
+            .send()
+            .await
+        {
             Ok(r) => r,
             Err(first) if hop == 0 => {
                 tokio::time::sleep(Duration::from_millis(750)).await;
-                match client.get(current.as_str()).send().await {
+                match client
+                    .get(current.as_str())
+                    .header(diting::diting_net::wire::header::USER_AGENT, &ua)
+                    .send()
+                    .await
+                {
                     Ok(r) => r,
                     Err(second) => {
                         return Policy::DenyAll(format!("network: {first}; retry: {second}"))
@@ -333,7 +335,7 @@ async fn fetch_policy(origin: &str) -> Policy {
             Err(e) => return Policy::DenyAll(format!("network: {e}")),
         };
         let code = r.status().as_u16();
-        if matches!(code, 301 | 302 | 303 | 307 | 308) {
+        if diting::diting_net::is_redirect_status(code) {
             if hop == MAX_ROBOTS_REDIRECTS {
                 return Policy::DenyAll("too many robots.txt redirects".to_string());
             }
@@ -344,23 +346,15 @@ async fn fetch_policy(origin: &str) -> Policy {
             else {
                 return Policy::AllowAll;
             };
-            let Ok(next) = current.join(loc) else {
-                return Policy::DenyAll("invalid robots.txt redirect target".to_string());
+            let next = match diting::diting_net::resolve_redirect_url(&current, loc, false, true) {
+                Ok(u) => u,
+                Err(e) => return Policy::DenyAll(format!("robots.txt redirect ssrf: {e}")),
             };
-            if !matches!(next.scheme(), "http" | "https") {
-                return Policy::DenyAll(format!(
-                    "robots.txt redirect to unsupported scheme {}",
-                    next.scheme()
-                ));
-            }
             if is_private_host(next.host_str().unwrap_or_default()) {
                 return Policy::DenyAll(format!(
                     "robots.txt redirect ssrf: private/metadata host {}",
                     next.host_str().unwrap_or_default()
                 ));
-            }
-            if let Err(e) = diting::diting_net::client::validate_url(&next, false) {
-                return Policy::DenyAll(format!("robots.txt redirect ssrf: {e}"));
             }
             current = next;
             continue;

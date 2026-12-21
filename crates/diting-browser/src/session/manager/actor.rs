@@ -699,6 +699,38 @@ pub(super) async fn run_session_actor_task(
                         SessionCommand::Network { media_only, include_bodies, include_headers, url_contains, body_max_chars, reply } => actor.on_network(media_only, include_bodies, include_headers, url_contains, body_max_chars, reply).await,
                         SessionCommand::Har { reply } => actor.on_har(reply).await,
                         SessionCommand::Screenshot { width, height, full_page, selector, selector_all, dpr, reply } => actor.on_screenshot(width, height, full_page, selector, selector_all, dpr, reply).await,
+                        #[cfg(feature = "screenshot")]
+                        SessionCommand::CaptureRgba {
+                            full_page,
+                            scale,
+                            reply,
+                        } => actor.on_capture_rgba(full_page, scale, reply).await,
+                        #[cfg(all(feature = "screenshot", feature = "authoring"))]
+                        SessionCommand::PrintToPdf {
+                            paper_w_in,
+                            paper_h_in,
+                            margin_top,
+                            margin_bottom,
+                            margin_left,
+                            margin_right,
+                            scale,
+                            page_ranges,
+                            reply,
+                        } => {
+                            actor
+                                .on_print_to_pdf(
+                                    paper_w_in,
+                                    paper_h_in,
+                                    margin_top,
+                                    margin_bottom,
+                                    margin_left,
+                                    margin_right,
+                                    scale,
+                                    page_ranges,
+                                    reply,
+                                )
+                                .await
+                        }
                         SessionCommand::Wait { selector, predicate, timeout_ms, reply } => actor.on_wait(selector, predicate, timeout_ms, reply).await,
                         SessionCommand::Challenges { reply } => actor.on_challenges(reply).await,
                         SessionCommand::Verdict { reply } => actor.on_verdict(reply).await,

@@ -52,6 +52,8 @@ pub struct PageDownload {
 mod scripts;
 mod scripts_security;
 mod viewport;
+#[cfg(feature = "screenshot")]
+pub use viewport::CaptureRgbaRequest;
 
 #[cfg(test)]
 mod tests;

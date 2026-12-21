@@ -5,7 +5,7 @@ use super::{ImageResult, RawSearchResult, SearchEngine, SearchEngineError, Searc
 /// Baidu Image search. Uses Baidu's `acjson` JSON image-search endpoint and
 /// returns binary direct image links (curl -o downloadable), not page URLs.
 pub struct BaiduImagesEngine {
-    stealth: std::sync::Arc<diting::diting_net::wreq_client::StealthHttpClient>,
+    stealth: std::sync::Arc<diting::diting_net::HttpClient>,
     /// One-time warmup: hit the image.baidu.com homepage so its cookies
     /// (BAIDUID et al.) land in the client's jar before the first acjson
     /// call. From a cold jar Baidu answers acjson with antiFlag=1 (empty

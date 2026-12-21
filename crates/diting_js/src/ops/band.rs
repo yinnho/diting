@@ -347,60 +347,13 @@ fn band_frame_inner(
     );
     let sticky_map = sticky_shifts(gs, dom);
 
-    const MAX_BAND_MISSING_IMAGES: usize = 32;
-    let mut missing: Vec<String> = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    if let Ok(imgs) = dom.query_selector_all("img") {
-        let doc_url = gs.document.url();
-        let table = gs.image_bytes.borrow();
-        for nid in imgs {
-            if missing.len() >= MAX_BAND_MISSING_IMAGES {
-                break;
-            }
-            if let Some(src) =
-                diting_layout::resolve_img_source(dom, nid, vw, Some(doc_url.as_str()))
-            {
-                if !table.contains_key(&src) && seen.insert(src.clone()) {
-                    missing.push(src);
-                }
-            }
-        }
-    }
-
+    let missing = collect_missing_band_images(gs, dom, vw);
     let scale = if collect_text || !scale.is_finite() || scale <= 0.0 {
         1.0
     } else {
         scale.clamp(1.0, 3.0)
     };
-    let canvas_bg = {
-        let blend_over_white = |c: diting_css::Color| -> [u8; 4] {
-            if c.3 == 255 {
-                [c.0, c.1, c.2, 255]
-            } else {
-                let a = c.3 as f32 / 255.0;
-                let ch =
-                    |v: u8| ((v as f32 * a + 255.0 * (1.0 - a)).round().clamp(0.0, 255.0)) as u8;
-                [ch(c.0), ch(c.1), ch(c.2), 255]
-            }
-        };
-        let root_st = root.and_then(|r| styles.get(&r));
-        if let Some(c) = root_st.and_then(|s| s.background_color).filter(|c| c.3 > 0) {
-            blend_over_white(c)
-        } else if root_st.is_some_and(|s| s.background_image.is_some()) {
-            [255, 255, 255, 255]
-        } else {
-            let body_bg = dom
-                .query_selector_all("body")
-                .ok()
-                .and_then(|v| v.into_iter().next())
-                .and_then(|b| styles.get(&b))
-                .and_then(|s| s.background_color)
-                .filter(|c| c.3 > 0);
-            body_bg
-                .map(blend_over_white)
-                .unwrap_or([255, 255, 255, 255])
-        }
-    };
+    let canvas_bg = compute_canvas_bg(dom, root, styles);
     let frame = paint_band_frame(BandPaintPlan {
         dom,
         rects,
@@ -514,4 +467,372 @@ pub fn band_frame_subdoc(
         splice_scrollbars: true,
         collect_text: false,
     }))
+}
+
+#[cfg(feature = "screenshot")]
+fn collect_missing_band_images(gs: &JsState, dom: &diting_dom::DomTree, vw: f32) -> Vec<String> {
+    const MAX_BAND_MISSING_IMAGES: usize = 32;
+    let mut missing: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Ok(imgs) = dom.query_selector_all("img") {
+        let doc_url = gs.document.url();
+        let table = gs.image_bytes.borrow();
+        for nid in imgs {
+            if missing.len() >= MAX_BAND_MISSING_IMAGES {
+                break;
+            }
+            if let Some(src) =
+                diting_layout::resolve_img_source(dom, nid, vw, Some(doc_url.as_str()))
+            {
+                if !table.contains_key(&src) && seen.insert(src.clone()) {
+                    missing.push(src);
+                }
+            }
+        }
+    }
+    missing
+}
+
+#[cfg(feature = "screenshot")]
+fn compute_canvas_bg(
+    dom: &diting_dom::DomTree,
+    root: Option<diting_dom::NodeId>,
+    styles: &std::collections::HashMap<diting_dom::NodeId, diting_css::ComputedStyle>,
+) -> [u8; 4] {
+    let blend_over_white = |c: diting_css::Color| -> [u8; 4] {
+        if c.3 == 255 {
+            [c.0, c.1, c.2, 255]
+        } else {
+            let a = c.3 as f32 / 255.0;
+            let ch = |v: u8| ((v as f32 * a + 255.0 * (1.0 - a)).round().clamp(0.0, 255.0)) as u8;
+            [ch(c.0), ch(c.1), ch(c.2), 255]
+        }
+    };
+    let root_st = root.and_then(|r| styles.get(&r));
+    if let Some(c) = root_st.and_then(|s| s.background_color).filter(|c| c.3 > 0) {
+        blend_over_white(c)
+    } else if root_st.is_some_and(|s| s.background_image.is_some()) {
+        [255, 255, 255, 255]
+    } else {
+        let body_bg = dom
+            .query_selector_all("body")
+            .ok()
+            .and_then(|v| v.into_iter().next())
+            .and_then(|b| styles.get(&b))
+            .and_then(|s| s.background_color)
+            .filter(|c| c.3 > 0);
+        body_bg
+            .map(blend_over_white)
+            .unwrap_or([255, 255, 255, 255])
+    }
+}
+
+/// Hard cap on device pixels allocated for one live RGBA capture (64M px = 256 MiB RGBA8).
+#[cfg(feature = "screenshot")]
+pub const MAX_CAPTURE_PIXELS: u64 = 64 * 1024 * 1024;
+
+/// Parameters for [`capture_live_rgba`], the single-source live screenshot
+/// rasterizer serving viewport, full-page, selector crop, and CDP captures.
+#[cfg(feature = "screenshot")]
+pub struct LiveCaptureOptions<'a> {
+    pub viewport: (f32, f32),
+    pub scroll: (f32, f32),
+    pub scale: f32,
+    pub full_page: bool,
+    pub selector: Option<&'a str>,
+    pub selector_all: bool,
+    pub splice_scrollbars: bool,
+    pub root_bg_url: Option<&'a str>,
+}
+
+/// Output of [`capture_live_rgba`]: raw RGBA8 pixels plus matched CSS-px
+/// element rects (`[x, y, width, height]`) when a selector was requested.
+#[cfg(feature = "screenshot")]
+pub struct LiveCaptureFrame {
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub dx: f32,
+    pub dy: f32,
+    pub content_size: (f32, f32),
+    pub rects: Vec<[f64; 4]>,
+}
+
+/// Resolve an element's CSS-px bounding box from the live layout rects map,
+/// falling back to the union of descendant boxes for inline elements.
+#[cfg(feature = "screenshot")]
+fn resolve_live_element_rect(
+    dom: &diting_dom::DomTree,
+    rects: &std::collections::HashMap<diting_dom::NodeId, [f32; 4]>,
+    id: diting_dom::NodeId,
+) -> Option<[f64; 4]> {
+    if let Some(&[x, y, w, h]) = rects.get(&id) {
+        return Some([x as f64, y as f64, w as f64, h as f64]);
+    }
+    let mut acc: Option<[f64; 4]> = None;
+    let mut stack = vec![id];
+    while let Some(cur) = stack.pop() {
+        if let Some(&[x, y, w, h]) = rects.get(&cur) {
+            let b = [x as f64, y as f64, w as f64, h as f64];
+            acc = Some(match acc.take() {
+                None => b,
+                Some(a) => {
+                    let min_x = a[0].min(b[0]);
+                    let min_y = a[1].min(b[1]);
+                    let max_x = (a[0] + a[2]).max(b[0] + b[2]);
+                    let max_y = (a[1] + a[3]).max(b[1] + b[3]);
+                    [min_x, min_y, max_x - min_x, max_y - min_y]
+                }
+            });
+        }
+        stack.extend(dom.children(cur));
+    }
+    acc
+}
+
+/// Single-source live RGBA capture over the memoized live DOM/CSS/layout run.
+/// Preserves live form values, Shadow DOM, dynamic CSSStyleSheets, and canvas
+/// bitmaps across viewport, full-page, selector crop, and `selector_all` modes.
+#[cfg(feature = "screenshot")]
+pub fn capture_live_rgba(
+    gs: &JsState,
+    opts: &LiveCaptureOptions<'_>,
+) -> Result<(LiveCaptureFrame, Vec<String>), String> {
+    gs.band_paints.set(gs.band_paints.get() + 1);
+    let dom = gs
+        .dom
+        .as_ref()
+        .ok_or_else(|| "no live document available for capture".to_string())?;
+
+    const MAX_DIM: f32 = 16_000.0;
+    let vw = if opts.viewport.0.is_finite() {
+        opts.viewport.0.max(1.0)
+    } else {
+        1.0
+    }
+    .min(MAX_DIM);
+    let vh = if opts.viewport.1.is_finite() {
+        opts.viewport.1.max(1.0)
+    } else {
+        1.0
+    }
+    .min(MAX_DIM);
+
+    let epoch = dom.layout_epoch();
+    ensure_paint_layout_run(gs, dom, epoch);
+    let guard = gs.layout_cache.borrow();
+    let (_, (rects, _, styles, items, _, sticky_spans, scroller_spans)) = guard
+        .as_ref()
+        .filter(|(e, _)| *e == epoch)
+        .ok_or_else(|| "live layout cache unavailable for capture".to_string())?;
+
+    let root = dom
+        .query_selector_all("html")
+        .ok()
+        .and_then(|v| v.into_iter().next())
+        .or_else(|| {
+            dom.query_selector_all("body")
+                .ok()
+                .and_then(|v| v.into_iter().next())
+        });
+
+    let apply_overflow_collapse = !opts.full_page && opts.selector.is_none();
+    let content_size = compute_scrollable_extent(
+        dom,
+        rects,
+        styles,
+        items,
+        root,
+        (vw, vh),
+        apply_overflow_collapse,
+    );
+
+    let mut out_rects: Vec<[f64; 4]> = Vec::new();
+    let mut crop: Option<(f32, f32, f32, f32)> = None;
+    if let Some(sel) = opts.selector {
+        let matched = dom
+            .query_selector_all(sel)
+            .map_err(|e| format!("invalid selector {sel:?}: {e}"))?;
+        if opts.selector_all {
+            out_rects = matched
+                .iter()
+                .filter_map(|&id| resolve_live_element_rect(dom, rects, id))
+                .collect();
+        } else {
+            let id = matched
+                .first()
+                .copied()
+                .ok_or_else(|| format!("selector {sel:?} matched no element"))?;
+            let r = resolve_live_element_rect(dom, rects, id)
+                .ok_or_else(|| format!("selector {sel:?} matched an element with no layout box"))?;
+            if r[2] < 0.5 || r[3] < 0.5 {
+                return Err(format!(
+                    "selector {sel:?} matched an element with no layout box ({}x{}). \
+                     Inline elements (bare <a>/<span> with text) carry no box - \
+                     target a block ancestor instead",
+                    r[2], r[3]
+                ));
+            }
+            let cw = (r[2] as f32).min(MAX_DIM);
+            let ch = (r[3] as f32).min(MAX_DIM);
+            crop = Some((r[0].max(0.0) as f32, r[1].max(0.0) as f32, cw, ch));
+            out_rects.push(r);
+        }
+    }
+
+    let missing = collect_missing_band_images(gs, dom, vw);
+
+    let scale = if !opts.scale.is_finite() || opts.scale <= 0.0 {
+        1.0
+    } else {
+        opts.scale.clamp(1.0, 3.0)
+    };
+
+    let (offset, paint_vp, canvas_w, canvas_h, splice_scrollbars, use_sticky) =
+        if let Some((cx, cy, cw, ch)) = crop {
+            (
+                (cx, cy),
+                (cw, ch),
+                (cw * scale).round().max(1.0) as usize,
+                (ch * scale).round().max(1.0) as usize,
+                false,
+                false,
+            )
+        } else if opts.full_page {
+            let page_h = content_size.1.max(vh).min(MAX_DIM);
+            (
+                (0.0, 0.0),
+                (vw, page_h),
+                (vw * scale).round().max(1.0) as usize,
+                (page_h * scale).round().max(1.0) as usize,
+                false,
+                false,
+            )
+        } else {
+            let off = clamp_scroll_offset(
+                styles,
+                root,
+                (vw, vh),
+                content_size,
+                opts.scroll,
+                opts.splice_scrollbars,
+            );
+            (
+                off,
+                (vw, vh),
+                (vw * scale) as usize,
+                (vh * scale) as usize,
+                opts.splice_scrollbars,
+                true,
+            )
+        };
+
+    if canvas_w == 0
+        || canvas_h == 0
+        || (canvas_w as u64)
+            .checked_mul(canvas_h as u64)
+            .is_none_or(|px| px > MAX_CAPTURE_PIXELS)
+    {
+        return Err(format!(
+            "Unable to capture screenshot: {canvas_w}x{canvas_h} device px exceeds cap"
+        ));
+    }
+
+    let canvas_bg = compute_canvas_bg(dom, root, styles);
+
+    let sticky_map = if use_sticky {
+        sticky_shifts(gs, dom)
+    } else {
+        std::rc::Rc::new(std::collections::HashMap::new())
+    };
+
+    let mut frame = paint_band_frame(BandPaintPlan {
+        dom,
+        rects,
+        styles,
+        items,
+        sticky_spans,
+        scroller_spans,
+        sticky_map: &sticky_map,
+        root,
+        viewport: paint_vp,
+        content_size,
+        offset,
+        canvas_dims: (canvas_w, canvas_h),
+        canvas_bg,
+        scale,
+        splice_scrollbars,
+        collect_text: false,
+    });
+    drop(guard);
+    if !opts.full_page && opts.selector.is_none() {
+        if let Some(bg_url) = opts.root_bg_url {
+            let bytes = gs.image_bytes.borrow().get(bg_url).cloned();
+            if let Some(bytes) = bytes {
+                if let Some(decoded) = diting_layout::image::decode_bytes(&bytes) {
+                    composite_root_bg_rgba(
+                        &decoded,
+                        frame.width as usize,
+                        frame.height as usize,
+                        &mut frame.rgba,
+                    );
+                }
+            }
+        }
+    }
+    Ok((
+        LiveCaptureFrame {
+            rgba: frame.rgba,
+            width: frame.width,
+            height: frame.height,
+            dx: frame.dx,
+            dy: frame.dy,
+            content_size: frame.content_size,
+            rects: out_rects,
+        },
+        missing,
+    ))
+}
+
+#[cfg(feature = "screenshot")]
+fn composite_root_bg_rgba(
+    decoded: &diting_layout::DecodedImage,
+    w: usize,
+    h: usize,
+    rgba: &mut [u8],
+) {
+    let (iw, ih) = (decoded.width as usize, decoded.height as usize);
+    if iw == 0 || ih == 0 || decoded.rgba.len() < iw * ih * 4 {
+        return;
+    }
+    for y in 0..h {
+        let sy = y % ih;
+        for x in 0..w {
+            let dst_idx = (y * w + x) * 4;
+            if dst_idx + 3 >= rgba.len() {
+                continue;
+            }
+            if rgba[dst_idx] == 255
+                && rgba[dst_idx + 1] == 255
+                && rgba[dst_idx + 2] == 255
+                && rgba[dst_idx + 3] == 255
+            {
+                let sx = x % iw;
+                let src_idx = (sy * iw + sx) * 4;
+                let sa = decoded.rgba[src_idx + 3] as f32 / 255.0;
+                if sa >= 1.0 {
+                    rgba[dst_idx] = decoded.rgba[src_idx];
+                    rgba[dst_idx + 1] = decoded.rgba[src_idx + 1];
+                    rgba[dst_idx + 2] = decoded.rgba[src_idx + 2];
+                    rgba[dst_idx + 3] = 255;
+                } else if sa > 0.0 {
+                    for c in 0..3 {
+                        let v = decoded.rgba[src_idx + c] as f32 * sa + 255.0 * (1.0 - sa);
+                        rgba[dst_idx + c] = v.round().clamp(0.0, 255.0) as u8;
+                    }
+                    rgba[dst_idx + 3] = 255;
+                }
+            }
+        }
+    }
 }

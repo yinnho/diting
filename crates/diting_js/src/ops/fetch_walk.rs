@@ -518,7 +518,7 @@ pub(crate) async fn fetch_url_walk(
             OpFetchOutcome::Buffered(buffered, _, _) => buffered.status,
             OpFetchOutcome::Cached(entry) => entry.status,
         };
-        let is_fetch_redirect_status = matches!(status_code, 301 | 302 | 303 | 307 | 308);
+        let is_fetch_redirect_status = diting_net::is_redirect_status(status_code);
         if !is_fetch_redirect_status {
             if deps.is_stream_upload && status_code == 401 {
                 let error = "Streaming upload failed on 401 authentication challenge".to_string();

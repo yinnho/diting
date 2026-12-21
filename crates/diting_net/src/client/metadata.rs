@@ -107,14 +107,6 @@ pub(crate) fn cross_origin_cors_hop(
     Some((origin, same_origin_creds))
 }
 
-pub(crate) fn cross_origin_cors(
-    rt: ResourceType,
-    initiator: Option<&url::Url>,
-    target: &url::Url,
-) -> Option<(String, bool)> {
-    cross_origin_cors_hop(rt, initiator, target, false, false)
-}
-
 /// CDP `Network.ResourceType`-shaped label for a request. Drives
 /// `RequestInfo.resource_type` and the page's NetworkEvent kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

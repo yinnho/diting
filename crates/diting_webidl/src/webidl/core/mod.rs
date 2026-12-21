@@ -23,4 +23,3 @@ pub(crate) mod value_families;
 pub(crate) mod webapi_shims;
 pub(crate) mod webapi_takeovers;
 pub(crate) mod world_membrane;
-pub(crate) mod xml_wellformed;

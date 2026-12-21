@@ -478,6 +478,18 @@ pub fn png_of(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
 /// CSS px → PDF points (96dpi assumption, the same one CSS `px` carries).
 const PX_TO_PT: f64 = 72.0 / 96.0;
 
+/// Optional paper box + margin placement for [`pdf_of_pages_with_layout`]
+/// (used by CDP `Page.printToPDF`). All box coordinates are in PDF points
+/// (72 pt = 1 in); `scale` multiplies CSS px into PDF points (`PX_TO_PT * scale`).
+#[derive(Debug, Clone, Copy)]
+pub struct PdfPageLayout {
+    pub paper_width_pt: f64,
+    pub paper_height_pt: f64,
+    pub margin_left_pt: f64,
+    pub margin_top_pt: f64,
+    pub scale: f64,
+}
+
 /// Pack per-page JPEGs + vector text layers as a PDF 1.4: each page embeds
 /// the painted band as a DCTDecode XObject (`/Filter /DCTDecode` — the JPEG
 /// stream goes in verbatim, no re-encode) and redraws vectorizable text on
@@ -488,6 +500,15 @@ const PX_TO_PT: f64 = 72.0 / 96.0;
 /// writer — zero new dependencies.
 pub fn pdf_of_pages(
     pages: &[(u32, u32, &[u8], &[diting::diting_layout::paint::PdfOp])],
+) -> Vec<u8> {
+    pdf_of_pages_with_layout(pages, None)
+}
+
+/// [`pdf_of_pages`] with an optional explicit paper MediaBox, margin offset,
+/// and scale factor (CDP `Page.printToPDF`).
+pub fn pdf_of_pages_with_layout(
+    pages: &[(u32, u32, &[u8], &[diting::diting_layout::paint::PdfOp])],
+    layout: Option<PdfPageLayout>,
 ) -> Vec<u8> {
     use diting::diting_layout::paint::PdfOp;
     use diting::diting_layout::text::PdfFace;
@@ -629,8 +650,34 @@ pub fn pdf_of_pages(
     );
 
     for (i, &(w, h, jpeg, text_ops)) in pages.iter().enumerate() {
-        let wpt = w as f64 * PX_TO_PT;
-        let hpt = h as f64 * PX_TO_PT;
+        let (px_to_pt, media_w, media_h, offset_x, band_top_pt, img_w_pt, img_h_pt, img_bottom_pt) =
+            match layout {
+                Some(l) => {
+                    let s = if l.scale.is_finite() && l.scale > 0.0 {
+                        PX_TO_PT * l.scale
+                    } else {
+                        PX_TO_PT
+                    };
+                    let iw = w as f64 * s;
+                    let ih = h as f64 * s;
+                    let top = l.paper_height_pt - l.margin_top_pt;
+                    (
+                        s,
+                        l.paper_width_pt,
+                        l.paper_height_pt,
+                        l.margin_left_pt,
+                        top,
+                        iw,
+                        ih,
+                        top - ih,
+                    )
+                }
+                None => {
+                    let iw = w as f64 * PX_TO_PT;
+                    let ih = h as f64 * PX_TO_PT;
+                    (PX_TO_PT, iw, ih, 0.0, ih, iw, ih, 0.0)
+                }
+            };
         let page_num = 3 + 3 * i;
         let img_num = page_num + 1;
         let content_num = page_num + 2;
@@ -646,7 +693,13 @@ pub fn pdf_of_pages(
 
         // Text layer over the flattened raster: clip brackets re-expressed
         // as `q re W n` pairs, then BT/Tf/Tm/Tj runs with decoration fills.
-        let mut content = format!("q {wpt:.2} 0 0 {hpt:.2} 0 0 cm /Im0 Do Q\n");
+        let mut content = if offset_x == 0.0 && img_bottom_pt == 0.0 {
+            format!("q {img_w_pt:.2} 0 0 {img_h_pt:.2} 0 0 cm /Im0 Do Q\n")
+        } else {
+            format!(
+                "q {img_w_pt:.2} 0 0 {img_h_pt:.2} {offset_x:.2} {img_bottom_pt:.2} cm /Im0 Do Q\n"
+            )
+        };
         let mut clip_depth = 0usize;
         for op in text_ops {
             match op {
@@ -654,10 +707,10 @@ pub fn pdf_of_pages(
                     if !x.is_finite() || !y.is_finite() || !cw.is_finite() || !ch.is_finite() {
                         continue;
                     }
-                    let clip_x = *x as f64 * PX_TO_PT;
-                    let clip_y = (h as f64 - (*y as f64 + *ch as f64)) * PX_TO_PT;
-                    let clip_w = *cw as f64 * PX_TO_PT;
-                    let clip_h = *ch as f64 * PX_TO_PT;
+                    let clip_x = offset_x + *x as f64 * px_to_pt;
+                    let clip_y = band_top_pt - (*y as f64 + *ch as f64) * px_to_pt;
+                    let clip_w = *cw as f64 * px_to_pt;
+                    let clip_h = *ch as f64 * px_to_pt;
                     if !clip_x.is_finite()
                         || !clip_y.is_finite()
                         || !clip_w.is_finite()
@@ -696,28 +749,28 @@ pub fn pdf_of_pages(
                             content.push_str(&format!(
                                 "/{} {:.3} Tf\n",
                                 res_name(&glyph.face),
-                                l.font_size as f64 * PX_TO_PT,
+                                l.font_size as f64 * px_to_pt,
                             ));
                             cur = Some(glyph.face);
                         }
                         content.push_str(&format!(
                             "1 0 0 1 {:.2} {:.2} Tm <{:04X}> Tj\n",
-                            glyph.x as f64 * PX_TO_PT,
-                            (h as f64 - glyph.y as f64) * PX_TO_PT,
+                            offset_x + glyph.x as f64 * px_to_pt,
+                            band_top_pt - glyph.y as f64 * px_to_pt,
                             glyph.gid,
                         ));
                     }
                     content.push_str("ET\n");
                     let th = (l.font_size as f64 / 16.0).round().max(1.0);
-                    let th_pt = th * PX_TO_PT;
+                    let th_pt = th * px_to_pt;
                     if th_pt.is_finite() {
                         for &(sx, sy, sw) in &l.strokes {
                             if !sx.is_finite() || !sy.is_finite() || !sw.is_finite() {
                                 continue;
                             }
-                            let stroke_x = sx as f64 * PX_TO_PT;
-                            let stroke_y = (h as f64 - (sy as f64 + th)) * PX_TO_PT;
-                            let stroke_w = sw as f64 * PX_TO_PT;
+                            let stroke_x = offset_x + sx as f64 * px_to_pt;
+                            let stroke_y = band_top_pt - (sy as f64 + th) * px_to_pt;
+                            let stroke_w = sw as f64 * px_to_pt;
                             if !stroke_x.is_finite()
                                 || !stroke_y.is_finite()
                                 || !stroke_w.is_finite()
@@ -740,7 +793,7 @@ pub fn pdf_of_pages(
         out.extend_from_slice(
             format!(
                 "{page_num} 0 obj\n<< /Type /Page /Parent 2 0 R \
-                 /MediaBox [0 0 {wpt:.2} {hpt:.2}] \
+                 /MediaBox [0 0 {media_w:.2} {media_h:.2}] \
                  /Resources <<{font_res} /XObject << /Im0 {img_num} 0 R >> >> \
                  /Contents {content_num} 0 R >>\nendobj\n"
             )

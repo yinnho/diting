@@ -360,13 +360,11 @@ pub struct ScreenshotResponse {
     /// CSS-pixel rects (page-relative) for the `selector` match(es). Present
     /// only when a selector was given. Single match = the cropped region.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub selector_rects: Option<Vec<crate::screenshot::ElementRect>>,
-    /// The same rects computed by the diting engine (diting_dom/css/layout)
-    /// as an independent pass over the page HTML — the Blitz/Stylo pipeline's
-    /// cross-check. Present only when a selector was given and the request
-    /// opted in with `diting_rects`.
+    pub selector_rects: Option<Vec<crate::server::ElementRect>>,
+    /// Same live engine element rects, retained for backward compatibility when
+    /// callers opt in with `diting_rects: true`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub selector_rects_diting: Option<Vec<crate::screenshot::ElementRect>>,
+    pub selector_rects_diting: Option<Vec<crate::server::ElementRect>>,
 }
 
 #[cfg(feature = "screenshot")]

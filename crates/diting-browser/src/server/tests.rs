@@ -920,7 +920,7 @@ mod cost_knob_tests {
     #[test]
     fn resource_facts_dims_and_stable_order() {
         let png = STANDARD.decode(DOT_PNG_B64).unwrap();
-        let mut fetched = crate::screenshot::PrefetchedResources::new();
+        let mut fetched = crate::server::PrefetchedResources::new();
         fetched.insert("https://a/z.png".into(), std::sync::Arc::new(png));
         fetched.insert("https://a/a.bin".into(), std::sync::Arc::new(vec![1, 2, 3]));
         let rows = resource_facts(&fetched);

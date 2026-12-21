@@ -186,7 +186,7 @@ async fn search_and_resolve(
         match req.send().await {
             Ok(resp) => {
                 let status = resp.status();
-                if status.is_redirection() {
+                if diting::diting_net::is_redirect_status(status.as_u16()) {
                     if let Some(location) = resp.headers().get("location") {
                         let loc = location.to_str().unwrap_or("");
                         if loc.contains("/antispider") {
@@ -194,10 +194,9 @@ async fn search_and_resolve(
                         } else if is_weixin_article_url(loc) {
                             tracing::debug!("sogou_wechat: resolved {} -> {}", result.url, loc);
                             result.url = loc.to_string();
-                        } else if let Ok(hop_url) = url::Url::parse(loc) {
-                            // Follow one more SSRF-validated HTTP(S) hop.
-                            if matches!(hop_url.scheme(), "http" | "https")
-                                && diting::diting_net::client::validate_url(&hop_url, false).is_ok()
+                        } else if let Ok(base) = url::Url::parse(&result.url) {
+                            if let Ok(hop_url) =
+                                diting::diting_net::resolve_redirect_url(&base, loc, false, true)
                             {
                                 if let Ok(next) = plain_client
                                     .get(hop_url.as_str())
@@ -205,7 +204,9 @@ async fn search_and_resolve(
                                     .send()
                                     .await
                                 {
-                                    if next.status().is_redirection() {
+                                    if diting::diting_net::is_redirect_status(
+                                        next.status().as_u16(),
+                                    ) {
                                         if let Some(loc2) = next.headers().get("location") {
                                             let loc2_str = loc2.to_str().unwrap_or("");
                                             if is_weixin_article_url(loc2_str) {

@@ -488,6 +488,7 @@ impl DomTree {
                 // different node — its scroll offset must not follow it.
                 inner.scroll_offsets.remove(&id);
                 inner.open_popovers.remove(&id);
+                inner.cdata_nodes.remove(&id);
                 inner.tool_forms.remove(&id);
                 inner.tool_submits.remove(&id);
                 inner.defined_custom_elements.remove(&id);

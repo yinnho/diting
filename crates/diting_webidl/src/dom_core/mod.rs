@@ -376,6 +376,14 @@ impl DomCore {
         ))
     }
 
+    pub fn parse_detached_xml(
+        &self,
+        dom: &DomTree,
+        xml: &str,
+    ) -> Result<crate::layout_host::DomDetachedXmlResult, String> {
+        mutate::parse_detached_xml(self, dom, xml)
+    }
+
     pub fn scan_append(
         &self,
         dom: &DomTree,

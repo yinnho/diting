@@ -198,16 +198,25 @@ webidl_cb!(pub(crate) fn cb_const_get(scope, args, mut rv) {
                     Some(pv) if pv.is_null() => pv,
                     Some(pv) if pv.is_string() && pv.boolean_value(scope) => pv,
                     _ => {
-                        let tk = istr(scope, b"tagName");
-                        this.get(scope, tk.into())
-                            .filter(|v| v.is_string())
-                            .and_then(|v| {
-                                let s = v.to_rust_string_lossy(scope);
-                                s.split_once(':').map(|(p, _)| p.to_string())
+                        if let Some(pfx) = crate::webidl::dom::domcore_node::nid_i32(scope, this)
+                            .and_then(|nid| {
+                                crate::dom_direct::with_dom_tree_ref(scope, |h| h.elem_prefix(nid))
+                                    .flatten()
                             })
-                            .filter(|p| !p.is_empty())
-                            .map(|p| v8::String::new(scope, &p).unwrap().into())
-                            .unwrap_or_else(|| v8::null(scope).into())
+                        {
+                            v8::String::new(scope, &pfx).unwrap().into()
+                        } else {
+                            let tk = istr(scope, b"tagName");
+                            this.get(scope, tk.into())
+                                .filter(|v| v.is_string())
+                                .and_then(|v| {
+                                    let s = v.to_rust_string_lossy(scope);
+                                    s.split_once(':').map(|(p, _)| p.to_string())
+                                })
+                                .filter(|p| !p.is_empty())
+                                .map(|p| v8::String::new(scope, &p).unwrap().into())
+                                .unwrap_or_else(|| v8::null(scope).into())
+                        }
                     }
                 }
             }

@@ -9,6 +9,17 @@ use super::browser::{inject_cookies, run_on_local_runtime};
 use crate::{ScreenshotRequest, ScreenshotResponse};
 use anyhow::Result;
 
+/// Bounding box of a laid-out element in CSS pixels, relative to the page
+/// origin (top-left of the root element's content).
+#[cfg(feature = "screenshot")]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct ElementRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn open_output_page(
     url: &str,
@@ -57,19 +68,18 @@ async fn open_output_page(
     Ok((browser, page))
 }
 
-/// /screenshot: render the JS-rendered DOM of a page to a PNG via the diting
-/// engine.
-///
-/// Unlike /fetch (which can short-circuit to raw HTTP for static pages), this
-/// always drives the diting browser so SPA/JS-rendered content is captured.
-/// The page's `document.documentElement.outerHTML` is then fed to the diting
-/// engine (own css+layout+paint stack) — no Chromium. Sub-resources (images,
-/// head stylesheets) are pre-fetched through the page's own HTTP client (same
-/// cookies/UA/proxy, plus stealth TLS when enabled) and served to the renderer
-/// synchronously by PrefetchedNetProvider; misses answer empty so nothing
-/// blocks paint.
+/// /screenshot: capture the live JS-rendered page directly to PNG via
+/// `diting_page::Page::capture_rgba` (own CSS + Taffy layout + paint stack —
+/// no `outerHTML` re-parse, no Chromium). Preserves live form values, Shadow
+/// DOM, dynamic stylesheets, and canvas bitmaps across viewport, full-page,
+/// and selector modes with a single PNG encode pass.
 #[cfg(feature = "screenshot")]
 pub fn do_screenshot(req: ScreenshotRequest) -> Result<ScreenshotResponse> {
+    if let Some(e) = req.engine.as_deref().filter(|e| *e != "diting") {
+        anyhow::bail!(
+            "engine={e:?} is not available (\"blitz\" was retired 2026-11-06; this build renders with diting only)"
+        );
+    }
     run_on_local_runtime(move |_rt| {
         Box::pin(async move {
             let (browser, mut page) = open_output_page(
@@ -96,87 +106,54 @@ pub fn do_screenshot(req: ScreenshotRequest) -> Result<ScreenshotResponse> {
                     .filter(|s| !s.is_empty())
             };
 
-            // JS-rendered DOM — the same source /fetch uses for OutputFormat::Html.
-            let html = page.content();
-            // Pre-fetch while the page (its cookie'd HTTP client) is still alive.
-            let resources = crate::screenshot::prefetch_render_resources(
-                &page,
-                &final_url,
-                &html,
-                req.width as f32,
-            )
-            .await;
+            let frame = page
+                .inner
+                .capture_rgba(diting::diting_browser::CaptureRgbaRequest {
+                    width: Some(req.width),
+                    height: Some(req.height),
+                    full_page: req.full_page,
+                    selector: req.selector.as_deref(),
+                    selector_all: req.selector_all,
+                    scale: req.scale,
+                })
+                .await
+                .map_err(anyhow::Error::msg)?;
             drop(page);
             drop(browser);
 
-            // Render off-thread-ish: layout/paint is sync and CPU-bound.
-            // We're already on a blocking runtime thread, so just call it directly.
-            // diting — our own css+layout+paint stack (no Stylo/vello/parley in
-            // the path) — is the only engine; "blitz" (the retired comparison
-            // pipeline, deleted 2026-11-06) gets an explicit error.
-            if let Some(e) = req.engine.as_deref().filter(|e| *e != "diting") {
-                anyhow::bail!(
-                    "engine={e:?} is not available (\"blitz\" was retired 2026-11-06; this build renders with diting only)"
-                );
-            }
-            let rendered = crate::screenshot::render_html_to_png_diting(
-                &html,
-                &final_url,
-                req.width,
-                req.height,
-                req.scale,
-                req.full_page,
-                req.selector.as_deref(),
-                req.selector_all,
-                &[],
-                Some(&resources),
-            )?;
+            let png = diting::diting_layout::image::encode_png_rgba(
+                frame.width.max(1),
+                frame.height.max(1),
+                &frame.rgba,
+            )
+            .map_err(anyhow::Error::msg)?;
+            let rects: Vec<ElementRect> = frame
+                .rects
+                .into_iter()
+                .map(|[x, y, width, height]| ElementRect {
+                    x,
+                    y,
+                    width,
+                    height,
+                })
+                .collect();
 
-            // Computed before the response struct moves `final_url`.
-            let css_urls = crate::screenshot::stylesheet_hrefs(&html, &final_url);
             Ok(ScreenshotResponse {
                 url: final_url,
                 title,
-                width: rendered.pixel_width,
-                height: rendered.pixel_height,
-                image_base64: base64_png(&rendered.png),
+                width: frame.width,
+                height: frame.height,
+                image_base64: base64_png(&png),
                 format: "png".to_string(),
                 selector_rects: if req.selector.is_some() {
-                    Some(rendered.rects)
+                    Some(rects.clone())
                 } else {
                     None
                 },
-                selector_rects_diting: match req.selector.as_deref().filter(|_| req.diting_rects) {
-                    Some(sel) => {
-                        // css_urls computed above the response struct (before
-                        // `final_url` moved) — link hrefs resolved absolute,
-                        // not a `.css` suffix guess (MediaWiki's load.php
-                        // sheets have no extension).
-                        crate::screenshot::element_rects_diting(
-                            &html,
-                            sel,
-                            req.selector_all,
-                            req.width as f32,
-                            req.height as f32,
-                            // External <link> sheet bodies the prefetch pass already
-                            // fetched — feed them to diting so its cascade sees what
-                            // Blitz saw. Inline <style> blocks come from the HTML.
-                            Some(
-                                &resources
-                                    .iter()
-                                    .filter(|(k, v)| {
-                                        !v.is_empty()
-                                            && (css_urls.contains(k.as_str())
-                                                || k.ends_with(".css"))
-                                    })
-                                    .map(|(_, v)| String::from_utf8_lossy(v.as_ref()).into_owned())
-                                    .collect::<Vec<_>>()
-                                    .join("\n"),
-                            ),
-                        )
-                        .ok()
-                    }
-                    None => None,
+                selector_rects_diting: if req.selector.is_some() && req.diting_rects {
+                    Some(rects)
+                } else {
+                    None
                 },
             })
         })

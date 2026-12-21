@@ -18,6 +18,19 @@ pub struct ScreenOverride {
     pub orientation: Option<(String, i64)>,
 }
 
+/// Request parameters for [`Page::capture_rgba`], the single-source live RGBA
+/// screenshot capture entrypoint.
+#[cfg(feature = "screenshot")]
+#[derive(Debug, Clone, Copy)]
+pub struct CaptureRgbaRequest<'a> {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub full_page: bool,
+    pub selector: Option<&'a str>,
+    pub selector_all: bool,
+    pub scale: f32,
+}
+
 /// Emulated media environment from CDP `Emulation.setEmulatedMedia`
 /// (Playwright's `page.emulateMedia`). `features` holds `prefers-*`
 /// (name, value) pairs; `media` is the emulated media type, `Some(None)`
@@ -49,6 +62,47 @@ impl Page {
     /// commit (matching Chromium's deferred activation semantics).
     pub fn set_scrollbars_hidden(&mut self, hidden: bool) {
         self.emulated_scrollbars_hidden = hidden;
+    }
+
+    /// Snapshot the current emulated media override so scoped renders
+    /// (`Page.printToPDF`) can restore it verbatim afterward.
+    pub fn emulated_media(&self) -> Option<EmulatedMedia> {
+        self.emulated_media.clone()
+    }
+
+    /// Restore a previously snapshotted emulated media state.
+    pub fn restore_emulated_media(&mut self, prev: Option<EmulatedMedia>) {
+        self.emulated_media = prev;
+        if self.emulated_media.is_some() {
+            self.apply_emulated_media();
+        } else if let Some(js) = &mut self.js {
+            js.set_media_features("[]", "screen");
+        }
+    }
+
+    /// Snapshot the current screen override so scoped viewport pins can restore it.
+    pub fn screen_override(&self) -> Option<ScreenOverride> {
+        self.screen_override.clone()
+    }
+
+    /// Restore a previously snapshotted viewport/DPR/screen override tuple.
+    pub fn restore_viewport_state(
+        &mut self,
+        vp: Option<(f32, f32, bool)>,
+        dpr: Option<f64>,
+        screen: Option<ScreenOverride>,
+    ) {
+        self.viewport_override = vp;
+        self.dpr_override = dpr;
+        self.screen_override = screen;
+        if self.viewport_override.is_some() {
+            self.apply_viewport_override();
+        } else if let Some(js) = &mut self.js {
+            js.clear_viewport_emulation();
+            if self.screen_override.is_some() {
+                self.apply_screen_override();
+            }
+        }
     }
 
     /// Set the emulated media environment (CDP `Emulation.setEmulatedMedia`).
@@ -275,6 +329,86 @@ impl Page {
     ) -> Option<diting_js::ops::BandFrame> {
         let js = self.js.as_ref()?;
         js.with_state(|st| diting_js::ops::band_frame_subdoc(st, root_nid, viewport, scale))
+    }
+
+    /// Single-source live RGBA screenshot capture serving REST `/screenshot`,
+    /// session screenshots, CDP `Page.captureScreenshot`, CDP screencast, and
+    /// Firecrawl screenshot mode. Preserves live form values, Shadow DOM,
+    /// dynamic stylesheets, and canvas bitmaps, fetching demanded CSS/image
+    /// resources and compositing root background-image tiling in one pass.
+    #[cfg(feature = "screenshot")]
+    pub async fn capture_rgba(
+        &mut self,
+        req: CaptureRgbaRequest<'_>,
+    ) -> Result<diting_js::ops::LiveCaptureFrame, String> {
+        self.materialize_deferred_realm();
+
+        let resized = req.width.is_some() || req.height.is_some();
+        let prev_vp = self.viewport_override();
+        let prev_dpr = self.dpr_override();
+        let prev_screen = self.screen_override();
+
+        if resized {
+            let (cur_w, cur_h) = self.effective_viewport();
+            let w = req
+                .width
+                .map(|v| v.clamp(1, 16_384) as f32)
+                .unwrap_or(cur_w);
+            let h = req
+                .height
+                .map(|v| v.clamp(1, 16_384) as f32)
+                .unwrap_or(cur_h);
+            self.set_viewport_override(w, h, false, prev_dpr);
+        }
+
+        let (_, root_bg_url) = self.load_demanded_css_background_images().await;
+        self.load_demanded_css_resources().await;
+        self.sync_canvas_bitmaps();
+
+        let (vw, vh) = self.effective_viewport();
+        let scroll = if req.full_page || req.selector.is_some() || resized {
+            (0.0, 0.0)
+        } else {
+            self.scroll_offset()
+        };
+        let opts = diting_js::ops::LiveCaptureOptions {
+            viewport: (vw.max(1.0), vh.max(1.0)),
+            scroll,
+            scale: req.scale,
+            full_page: req.full_page,
+            selector: req.selector,
+            selector_all: req.selector_all,
+            splice_scrollbars: !req.full_page && req.selector.is_none() && !resized,
+            root_bg_url: root_bg_url.as_deref(),
+        };
+
+        let capture_once =
+            |page: &Self| -> Result<(diting_js::ops::LiveCaptureFrame, Vec<String>), String> {
+                let js = page
+                    .js
+                    .as_ref()
+                    .ok_or_else(|| "no live document available for capture".to_string())?;
+                js.with_state(|st| diting_js::ops::capture_live_rgba(st, &opts))
+            };
+
+        let result = match capture_once(self) {
+            Ok((frame, missing)) => {
+                let frame = if missing.is_empty() {
+                    frame
+                } else {
+                    self.fetch_band_images(missing).await;
+                    capture_once(self).map(|(f, _)| f).unwrap_or(frame)
+                };
+                Ok(frame)
+            }
+            Err(e) => Err(e),
+        };
+
+        if resized {
+            self.restore_viewport_state(prev_vp, prev_dpr, prev_screen);
+        }
+
+        result
     }
 
     /// Page-cut band frame (print/slides pumps, #60): `(x, y)` is a

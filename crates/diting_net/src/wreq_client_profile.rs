@@ -130,7 +130,7 @@ pub fn chrome_client_builder() -> diting_wire::ClientBuilder {
 }
 
 /// GETs are idempotent, so a connection reset mid-request is safe to retry once.
-pub(super) async fn send_get_with_connection_reset_retry(
+pub(crate) async fn send_get_with_connection_reset_retry(
     request: diting_wire::RequestBuilder,
     url: &Url,
 ) -> Result<diting_wire::Response, diting_wire::Error> {
@@ -149,7 +149,7 @@ pub(super) async fn send_get_with_connection_reset_retry(
 
 /// Merge Chrome's canonical header order with author-supplied `request_headers`
 /// so HTTP/1.1 preserves the exact original casing of author header names.
-pub(super) fn merge_orig_header_order(
+pub(crate) fn merge_orig_header_order(
     base: diting_wire::header::OrigHeaderMap,
     request_headers: Option<&std::collections::HashMap<String, String>>,
 ) -> diting_wire::header::OrigHeaderMap {

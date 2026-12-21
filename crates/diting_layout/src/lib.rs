@@ -132,6 +132,8 @@ mod fork_table_deltas;
 // blitz references and never did import any; ARCHITECTURE.md §2 rule R2.)
 
 #[cfg(test)]
+mod screenshot_regression_tests;
+#[cfg(test)]
 mod scrollbar_tests;
 #[cfg(test)]
 mod tests;

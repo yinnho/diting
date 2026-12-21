@@ -56,8 +56,6 @@ mod render;
 mod robots;
 mod routers;
 mod sanitize;
-#[cfg(feature = "screenshot")]
-mod screenshot;
 mod search;
 mod server;
 mod session;

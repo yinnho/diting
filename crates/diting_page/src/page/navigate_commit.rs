@@ -1,7 +1,7 @@
 //! Single-hop document fetch, commit, stylesheet expansion, and parser-park
 //! handoff split out of `page/navigate.rs`.
 
-use diting_dom::{parse_html, parse_xml, DomTree};
+use diting_dom::{parse_html, parse_xml_with_error_doc, DomTree};
 use url::Url;
 
 use super::load::{decode_data_uri, subresource_allowed};
@@ -894,7 +894,7 @@ impl Page {
                 .is_some_and(|ct| ct.starts_with("image/svg"));
             let is_xhtml_doc = content_type.as_deref() == Some("application/xhtml+xml");
             if is_svg_doc {
-                let dom = parse_xml(&body_text);
+                let dom = parse_xml_with_error_doc(&body_text);
                 if let Some(svg_id) = dom.query_selector("svg").ok().flatten() {
                     let (vw, vh) = self.effective_viewport();
                     dom.with_node_mut(svg_id, |n| {
@@ -908,7 +908,7 @@ impl Page {
                 }
                 dom
             } else if is_xhtml_doc {
-                parse_xml(&body_text)
+                parse_xml_with_error_doc(&body_text)
             } else if content_type
                 .as_deref()
                 .is_some_and(renders_as_text_document)
@@ -924,7 +924,7 @@ impl Page {
             .is_some_and(|ct| ct.starts_with("image/svg"))
             || content_type.as_deref() == Some("application/xhtml+xml")
         {
-            parse_xml(&body_text)
+            parse_xml_with_error_doc(&body_text)
         } else if content_type
             .as_deref()
             .is_some_and(renders_as_text_document)

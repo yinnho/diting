@@ -559,6 +559,28 @@ pub enum SessionCommand {
         dpr: Option<f32>,
         reply: oneshot::Sender<Result<String, String>>,
     },
+    /// Raw live RGBA capture for CDP `Page.captureScreenshot` and
+    /// `Page.startScreencast` (zero intermediate PNG/base64 round-trips).
+    #[cfg(feature = "screenshot")]
+    CaptureRgba {
+        full_page: bool,
+        scale: f32,
+        reply: CaptureRgbaReply,
+    },
+    /// Render the session's live DOM to a real multi-page vector-text PDF via
+    /// `diting_authoring::pages` (CDP `Page.printToPDF`).
+    #[cfg(all(feature = "screenshot", feature = "authoring"))]
+    PrintToPdf {
+        paper_w_in: f64,
+        paper_h_in: f64,
+        margin_top: f64,
+        margin_bottom: f64,
+        margin_left: f64,
+        margin_right: f64,
+        scale: f64,
+        page_ranges: String,
+        reply: oneshot::Sender<Result<Result<Vec<u8>, PrintToPdfError>, String>>,
+    },
     /// Poll until a CSS selector matches or a JS predicate turns truthy,
     /// driving the page's event loop between checks so async work (fetches,
     /// timers, promise chains) actually progresses — a plain sleep does not
@@ -764,7 +786,9 @@ impl SessionCommand {
             | SessionCommand::NetWatchHits { .. }
             | SessionCommand::LoginSnapshot { .. } => false,
             #[cfg(feature = "screenshot")]
-            SessionCommand::SubdocRaster { .. } => false,
+            SessionCommand::SubdocRaster { .. } | SessionCommand::CaptureRgba { .. } => false,
+            #[cfg(all(feature = "screenshot", feature = "authoring"))]
+            SessionCommand::PrintToPdf { .. } => false,
             SessionCommand::Dialog { action, .. } if action == "list" => false,
             _ => true,
         }
@@ -772,7 +796,105 @@ impl SessionCommand {
 }
 
 #[cfg(feature = "screenshot")]
+pub type CaptureRgbaReply = oneshot::Sender<Result<(u32, u32, Vec<u8>), String>>;
+
+#[cfg(feature = "screenshot")]
 pub type SubdocRasterReply = oneshot::Sender<Result<Option<(u32, u32, Vec<u8>)>, String>>;
+
+/// Typed error returned by [`SessionCommand::PrintToPdf`] and
+/// [`parse_pdf_page_ranges`] so the CDP face maps invalid page ranges (`-32602`)
+/// and range-overflow refusals (`-32000`) identically to Chrome.
+#[derive(Debug)]
+pub enum PrintToPdfError {
+    InvalidParams(String),
+    Refused(String),
+    #[cfg(all(feature = "screenshot", feature = "authoring"))]
+    Failed(String),
+}
+
+/// Upper bound on comma-separated segments in a `pageRanges` spec.
+pub const MAX_PAGE_RANGE_SEGMENTS: usize = 1024;
+
+/// Parse a 1-based Chrome `pageRanges` specification (e.g. `"1-3, 5, 8-"`)
+/// against `total_pages`, deduplicating in first-seen order.
+pub fn parse_pdf_page_ranges(
+    spec: &str,
+    total_pages: usize,
+) -> Result<Vec<usize>, PrintToPdfError> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Ok((1..=total_pages).collect());
+    }
+    let mut pages = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (idx, part) in trimmed.split(',').enumerate() {
+        if idx >= MAX_PAGE_RANGE_SEGMENTS {
+            return Err(PrintToPdfError::InvalidParams(
+                "Invalid page range".to_string(),
+            ));
+        }
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((start_s, end_s)) = part.split_once('-') {
+            let start: usize = if start_s.trim().is_empty() {
+                1
+            } else {
+                start_s
+                    .trim()
+                    .parse()
+                    .map_err(|_| PrintToPdfError::InvalidParams("Invalid page range".to_string()))?
+            };
+            let end: usize = if end_s.trim().is_empty() {
+                total_pages
+            } else {
+                end_s
+                    .trim()
+                    .parse()
+                    .map_err(|_| PrintToPdfError::InvalidParams("Invalid page range".to_string()))?
+            };
+            if start == 0 || end < start {
+                return Err(PrintToPdfError::InvalidParams(
+                    "Invalid page range".to_string(),
+                ));
+            }
+            if start > total_pages {
+                return Err(PrintToPdfError::Refused(
+                    "Page range exceeds page count".to_string(),
+                ));
+            }
+            for p in start..=end.min(total_pages) {
+                if seen.insert(p) {
+                    pages.push(p);
+                }
+            }
+        } else {
+            let p: usize = part
+                .parse()
+                .map_err(|_| PrintToPdfError::InvalidParams("Invalid page range".to_string()))?;
+            if p == 0 {
+                return Err(PrintToPdfError::InvalidParams(
+                    "Invalid page range".to_string(),
+                ));
+            }
+            if p > total_pages {
+                return Err(PrintToPdfError::Refused(
+                    "Page range exceeds page count".to_string(),
+                ));
+            }
+            if seen.insert(p) {
+                pages.push(p);
+            }
+        }
+    }
+    if pages.is_empty() {
+        return Err(PrintToPdfError::Refused(
+            "Page range exceeds page count".to_string(),
+        ));
+    }
+    Ok(pages)
+}
 
 #[derive(Debug, Deserialize, Clone, Copy)]
 #[serde(rename_all = "lowercase")]

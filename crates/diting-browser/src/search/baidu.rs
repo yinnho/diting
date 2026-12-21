@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use super::{strip_tags, RawSearchResult, SearchEngine, SearchEngineError, SearchParams};
 
 pub struct BaiduEngine {
-    stealth: std::sync::Arc<diting::diting_net::wreq_client::StealthHttpClient>,
+    stealth: std::sync::Arc<diting::diting_net::HttpClient>,
 }
 
 impl BaiduEngine {

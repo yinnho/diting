@@ -263,6 +263,13 @@ pub struct DomDetachedHtmlResult {
     pub quirks: bool,
 }
 
+/// Typed result of `DOMParser` / iframe detached strict XML parsing.
+#[derive(Clone, Debug)]
+pub struct DomDetachedXmlResult {
+    pub root_id: i32,
+    pub dt: Option<[String; 3]>,
+}
+
 /// Typed `NavigationActivation` payload passed from the host navigation commit
 /// to the new realm without JSON serialization.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

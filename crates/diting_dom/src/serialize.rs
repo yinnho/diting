@@ -25,15 +25,22 @@ enum SerializeWork {
 }
 
 impl DomTree {
-    pub fn outer_html(&self, node_id: NodeId) -> String {
+    /// Single-source-of-truth XML serialization of `node_id` (shared by
+    /// `XMLSerializer.prototype.serializeToString` and XML `outerHTML`).
+    pub fn serialize_xml(&self, node_id: NodeId) -> String {
         let mut buf = String::new();
+        let mut prefix_map: HashMap<Option<String>, Vec<String>> = HashMap::new();
+        prefix_map.insert(Some(XML_NS.to_string()), vec!["xml".to_string()]);
+        let mut prefix_index = 1u32;
+        self.serialize_xml_node(node_id, None, &prefix_map, &mut prefix_index, &mut buf, 0);
+        buf
+    }
+
+    pub fn outer_html(&self, node_id: NodeId) -> String {
         if self.is_xml_document() {
-            let mut prefix_map: HashMap<Option<String>, Vec<String>> = HashMap::new();
-            prefix_map.insert(Some(XML_NS.to_string()), vec!["xml".to_string()]);
-            let mut prefix_index = 1u32;
-            self.serialize_xml_node(node_id, None, &prefix_map, &mut prefix_index, &mut buf, 0);
-            return buf;
+            return self.serialize_xml(node_id);
         }
+        let mut buf = String::new();
         self.serialize_worklist(vec![SerializeWork::Node(node_id, true)], None, &mut buf);
         buf
     }
@@ -318,25 +325,16 @@ impl DomTree {
                 name,
                 public_id,
                 system_id,
-            } => {
-                buf.push_str("<!DOCTYPE ");
-                buf.push_str(name);
-                if !public_id.is_empty() {
-                    buf.push_str(" PUBLIC \"");
-                    buf.push_str(public_id);
-                    buf.push('"');
+            } => format_xml_doctype(name, public_id, system_id, buf),
+            NodeData::Text { contents } => {
+                if self.is_cdata(node_id) {
+                    buf.push_str("<![CDATA[");
+                    buf.push_str(contents);
+                    buf.push_str("]]>");
+                } else {
+                    escape_xml_text(contents, buf);
                 }
-                if !system_id.is_empty() {
-                    if public_id.is_empty() {
-                        buf.push_str(" SYSTEM");
-                    }
-                    buf.push_str(" \"");
-                    buf.push_str(system_id);
-                    buf.push('"');
-                }
-                buf.push('>');
             }
-            NodeData::Text { contents } => escape_xml_text(contents, buf),
             NodeData::Comment { contents } => {
                 buf.push_str("<!--");
                 buf.push_str(contents);
@@ -534,7 +532,28 @@ impl DomTree {
     }
 }
 
-fn escape_xml_text(s: &str, buf: &mut String) {
+/// Format an XML `DocumentType` declaration into `buf` per DOM Parsing §3.
+pub fn format_xml_doctype(name: &str, public_id: &str, system_id: &str, buf: &mut String) {
+    buf.push_str("<!DOCTYPE ");
+    buf.push_str(name);
+    if !public_id.is_empty() {
+        buf.push_str(" PUBLIC \"");
+        buf.push_str(public_id);
+        buf.push('"');
+    }
+    if !system_id.is_empty() {
+        if public_id.is_empty() {
+            buf.push_str(" SYSTEM");
+        }
+        buf.push_str(" \"");
+        buf.push_str(system_id);
+        buf.push('"');
+    }
+    buf.push('>');
+}
+
+/// Escape text content for XML serialization (`&`, `<`, `>`).
+pub fn escape_xml_text(s: &str, buf: &mut String) {
     for c in s.chars() {
         match c {
             '&' => buf.push_str("&amp;"),

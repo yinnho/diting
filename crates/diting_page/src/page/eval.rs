@@ -33,28 +33,6 @@ impl Page {
         self.js.as_mut().and_then(|js| js.history_len())
     }
 
-    /// Document-order canvas snapshots from the last
-    /// [`Self::sync_canvas_bitmaps`] — `(width, height, straight RGBA)`.
-    /// The re-parse screenshot path renders a fresh tree with no JS realm,
-    /// so it pairs these with that tree's canvases by document order.
-    #[cfg(feature = "screenshot")]
-    pub fn canvas_bitmaps_in_order(&self) -> Vec<(u32, u32, std::sync::Arc<Vec<u8>>)> {
-        let Some(js) = &self.js else {
-            return Vec::new();
-        };
-        let ids = match js.with_dom(|dom| dom.query_selector_all("canvas")) {
-            Some(Ok(v)) => v,
-            _ => return Vec::new(),
-        };
-        js.with_state(|st| {
-            let map = st.canvas_images.borrow();
-            ids.iter()
-                .filter_map(|id| map.get(id))
-                .map(|img| (img.width, img.height, std::sync::Arc::clone(&img.rgba)))
-                .collect()
-        })
-    }
-
     pub fn with_dom<R>(&self, f: impl FnOnce(&DomTree) -> R) -> Option<R> {
         if let Some(js) = &self.js {
             return js.with_dom(f);

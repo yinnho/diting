@@ -14,7 +14,7 @@ use super::{RawSearchResult, SearchEngine, SearchEngineError, SearchParams};
 /// SearXNG migrated its whole fleet to curl_cffi for the same reason):
 /// direct first, then DITING_PROXY.
 pub struct DuckDuckGoEngine {
-    stealth: std::sync::Arc<diting::diting_net::wreq_client::StealthHttpClient>,
+    stealth: std::sync::Arc<diting::diting_net::HttpClient>,
 }
 
 impl DuckDuckGoEngine {
@@ -28,10 +28,8 @@ impl DuckDuckGoEngine {
 
     /// Proxied stealth client resolved via the unified top-level proxy
     /// resolver (`super::build_stealth_client(true)`), which reuses the
-    /// process-global `STEALTH_POOLS` TLS/H2 connection pool.
-    fn stealth_proxied(
-        &self,
-    ) -> Option<std::sync::Arc<diting::diting_net::wreq_client::StealthHttpClient>> {
+    /// process-global unified `client::pool` TLS/H2 connection pool.
+    fn stealth_proxied(&self) -> Option<std::sync::Arc<diting::diting_net::HttpClient>> {
         crate::config::proxy_from_env().map(|_| super::build_stealth_client(true))
     }
 

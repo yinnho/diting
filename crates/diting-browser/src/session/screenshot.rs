@@ -27,78 +27,11 @@ pub(crate) fn cached_frame_json(url: &str, width: u32, height: u32, png: &[u8]) 
     .to_string()
 }
 
-/// Demand paint-triggered CSS `background-image: url(...)` resources through the
-/// page's JS realm natively via `diting_page::Page::load_demanded_css_background_images`.
-async fn load_demanded_css_background_images(page: &mut Page) -> (bool, Option<String>) {
-    page.inner.load_demanded_css_background_images().await
-}
-
-fn composite_root_bg_image(
-    page: &Page,
-    root_bg_url: Option<&str>,
-    width: u32,
-    height: u32,
-    rgba: &mut [u8],
-) {
-    let Some(url) = root_bg_url else {
-        return;
-    };
-    let Some(bytes) = page
-        .inner
-        .js
-        .as_ref()
-        .and_then(|js| js.get_image_bytes(url))
-    else {
-        return;
-    };
-    let Some(decoded) = diting::diting_layout::image::decode_bytes(&bytes) else {
-        return;
-    };
-    let (iw, ih) = (decoded.width as usize, decoded.height as usize);
-    if iw == 0 || ih == 0 || decoded.rgba.len() < iw * ih * 4 {
-        return;
-    }
-    let (w, h) = (width as usize, height as usize);
-    for y in 0..h {
-        let sy = y % ih;
-        for x in 0..w {
-            let dst_idx = (y * w + x) * 4;
-            if dst_idx + 3 >= rgba.len() {
-                continue;
-            }
-            // Only paint canvas-white background pixels so foreground text/boxes remain crisp.
-            if rgba[dst_idx] == 255
-                && rgba[dst_idx + 1] == 255
-                && rgba[dst_idx + 2] == 255
-                && rgba[dst_idx + 3] == 255
-            {
-                let sx = x % iw;
-                let src_idx = (sy * iw + sx) * 4;
-                let sa = decoded.rgba[src_idx + 3] as f32 / 255.0;
-                if sa >= 1.0 {
-                    rgba[dst_idx] = decoded.rgba[src_idx];
-                    rgba[dst_idx + 1] = decoded.rgba[src_idx + 1];
-                    rgba[dst_idx + 2] = decoded.rgba[src_idx + 2];
-                    rgba[dst_idx + 3] = 255;
-                } else if sa > 0.0 {
-                    for c in 0..3 {
-                        let v = decoded.rgba[src_idx + c] as f32 * sa + 255.0 * (1.0 - sa);
-                        rgba[dst_idx + c] = v.round().clamp(0.0, 255.0) as u8;
-                    }
-                    rgba[dst_idx + 3] = 255;
-                }
-            }
-        }
-    }
-}
-
-/// The no-argument default is the hosted live page's frame poll: it paints
-/// the LIVE tree's viewport band. The serialized re-parse below drops
-/// everything Chrome's outerHTML drops — dirty form values first of all:
-/// the live page exists to watch the agent type, and typed text lives in
-/// NodeData::Element::live_value, which a re-parse of page.content()
-/// cannot see. Any explicit size/full_page/selector request keeps the
-/// re-parse path unchanged.
+/// Capture the session's live page via the single `Page::capture_rgba`
+/// pipeline (preserving dirty form values, Shadow DOM, dynamic stylesheets,
+/// and canvas bitmaps across viewport, explicit-size, full-page, and selector
+/// modes). Default-shape viewport polls check the damage-signature PNG cache
+/// first so static polling pays zero re-rasterization.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn screenshot(
     page: &mut Page,
@@ -111,29 +44,14 @@ pub(super) async fn screenshot(
 ) -> Result<String, String> {
     let url = page.url();
     let scale = resolve_dpr(dpr);
+    let default_viewport = !full_page && selector.is_none() && width.is_none() && height.is_none();
 
-    // Default path: the live band, with the CDP screencast pump's damage
-    // signature (realm gen, dom epoch, layout rev, scroll, viewport) plus
-    // the requested dpr checked FIRST (#189). A poll on a static page —
-    // browser86's display path, the hosted live view — used to pay a full
-    // band re-raster + PNG encode every call (4-13s on a settled baidu);
-    // an unchanged signature now returns the cached PNG at base64 cost.
-    // Viewport and scroll come from the engine-side mirrors the screencast
-    // path uses, so HTTP frames and screencast frames key identically (and
-    // the poll no longer needs the four JS evaluates to size itself).
-    if !full_page && selector.is_none() && width.is_none() && height.is_none() {
-        // Demand paint-triggered CSS `@font-face` and `background-image`
-        // resources so intercepted / SW loads settle and update layout/bitmaps
-        // before the band signature and raster run.
-        let (loaded_bg, root_bg_url) = load_demanded_css_background_images(page).await;
+    if default_viewport {
+        let (loaded_bg, _) = page.inner.load_demanded_css_background_images().await;
         if loaded_bg {
             page.band_frame_cache = None;
         }
         page.inner.load_demanded_css_resources().await;
-        // Canvas pixels live in the JS realm (#210): push any drawn canvases
-        // into the layout bitmap table before the signature is read — a
-        // changed buffer moves layout_rev, which is exactly what the band
-        // cache below keys on.
         page.inner.sync_canvas_bitmaps();
         let (sx, sy) = page.inner.scroll_offset();
         let (vw, vh) = page.inner.effective_viewport();
@@ -153,89 +71,52 @@ pub(super) async fn screenshot(
                 return Ok(cached_frame_json(&url, hit.width, hit.height, &hit.png));
             }
         }
-        let vp = (vw.max(1.0), vh.max(1.0));
-        let grab = |scale: f32| {
-            if (scale - 1.0).abs() < f32::EPSILON {
-                page.inner.viewport_band_frame(sx, sy, vp)
-            } else {
-                page.inner.viewport_band_frame_dpr(sx, sy, vp, scale)
-            }
-        };
-        if let Some((frame, missing)) = grab(scale) {
-            // Lazily fetch the images the band found missing and repaint
-            // once — a frame with placeholders beats a stall (same deal as
-            // the video pump).
-            let mut frame = if missing.is_empty() {
-                frame
-            } else {
-                page.inner.fetch_band_images(missing).await;
-                grab(scale).map(|(f, _)| f).unwrap_or(frame)
-            };
-            composite_root_bg_image(
-                page,
-                root_bg_url.as_deref(),
-                frame.width,
-                frame.height,
-                &mut frame.rgba,
-            );
-            if let Ok(png) = diting::diting_layout::image::encode_png_rgba(
-                frame.width.max(1),
-                frame.height.max(1),
-                &frame.rgba,
-            ) {
-                page.band_frame_cache = Some(BandFrameCache {
-                    sig,
-                    width: frame.width,
-                    height: frame.height,
-                    png: png.clone(),
-                });
-                return Ok(cached_frame_json(&url, frame.width, frame.height, &png));
-            }
-        }
-        // No live band (pre-navigation) or encode failure: fall through to
-        // the re-parse path below.
+        let frame = page
+            .inner
+            .capture_rgba(diting::diting_browser::CaptureRgbaRequest {
+                width: None,
+                height: None,
+                full_page: false,
+                selector: None,
+                selector_all: false,
+                scale,
+            })
+            .await
+            .map_err(|e| format!("screenshot failed: {e}"))?;
+        let png = diting::diting_layout::image::encode_png_rgba(
+            frame.width.max(1),
+            frame.height.max(1),
+            &frame.rgba,
+        )
+        .map_err(|e| format!("screenshot png encode failed: {e}"))?;
+        page.band_frame_cache = Some(BandFrameCache {
+            sig,
+            width: frame.width,
+            height: frame.height,
+            png: png.clone(),
+        });
+        return Ok(cached_frame_json(&url, frame.width, frame.height, &png));
     }
 
-    let vw = page.evaluate_with_timeout("innerWidth", crate::page::INTERACTION_EVAL_TIMEOUT);
-    let vh = page.evaluate_with_timeout("innerHeight", crate::page::INTERACTION_EVAL_TIMEOUT);
-    let w = width
-        .unwrap_or_else(|| vw.as_f64().unwrap_or(1280.0) as u32)
-        .clamp(1, 16384);
-    let h = height
-        .unwrap_or_else(|| vh.as_f64().unwrap_or(800.0) as u32)
-        .clamp(1, 16384);
-
-    let html = page.content();
-    // Canvas pixels live only in the JS realm; the re-parse below builds a
-    // fresh tree with no realm at all, so carry them across by document
-    // order (#210).
-    page.inner.sync_canvas_bitmaps();
-    let canvases = page.inner.canvas_bitmaps_in_order();
-    let resources = crate::screenshot::prefetch_render_resources(page, &url, &html, w as f32).await;
-    crate::screenshot::render_html_to_png_diting(
-        &html,
-        &url,
-        w,
-        h,
-        scale,
-        full_page,
-        selector,
-        selector_all,
-        &canvases,
-        Some(&resources),
-    )
-    .map_err(|e| format!("screenshot failed: {e}"))
-    .map(|rendered| {
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
-        serde_json::json!({
-            "url": url,
-            "width": rendered.pixel_width,
-            "height": rendered.pixel_height,
-            "image_base64": STANDARD.encode(&rendered.png),
-            "format": "png",
+    let frame = page
+        .inner
+        .capture_rgba(diting::diting_browser::CaptureRgbaRequest {
+            width,
+            height,
+            full_page,
+            selector,
+            selector_all,
+            scale,
         })
-        .to_string()
-    })
+        .await
+        .map_err(|e| format!("screenshot failed: {e}"))?;
+    let png = diting::diting_layout::image::encode_png_rgba(
+        frame.width.max(1),
+        frame.height.max(1),
+        &frame.rgba,
+    )
+    .map_err(|e| format!("screenshot png encode failed: {e}"))?;
+    Ok(cached_frame_json(&url, frame.width, frame.height, &png))
 }
 
 #[cfg(test)]

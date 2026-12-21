@@ -352,6 +352,9 @@ pub(crate) struct DomTreeInner {
     /// Elements currently in the popover `showing` state (`showPopover()`),
     /// matching `:popover-open` and exempt from the `[popover]` UA `display: none`.
     pub(crate) open_popovers: HashSet<NodeId>,
+    /// Text nodes created as XML `<![CDATA[...]]>` sections (`nodeType === 4`),
+    /// preserved across cloning/import and emitted verbatim by `serialize_xml`.
+    pub(crate) cdata_nodes: HashSet<NodeId>,
     /// WebMCP declarative execution state: forms matching `:tool-form-active`
     /// and submit buttons matching `:tool-submit-active`.
     pub(crate) tool_forms: HashSet<NodeId>,
@@ -486,6 +489,7 @@ impl DomTree {
                 css_target: String::new(),
                 selection: None,
                 open_popovers: HashSet::new(),
+                cdata_nodes: HashSet::new(),
                 tool_forms: HashSet::new(),
                 tool_submits: HashSet::new(),
                 defined_custom_elements: HashSet::new(),
@@ -512,6 +516,14 @@ impl DomTree {
 
     pub fn document(&self) -> NodeId {
         self.inner.borrow().document
+    }
+
+    pub fn is_cdata(&self, id: NodeId) -> bool {
+        self.inner.borrow().cdata_nodes.contains(&id)
+    }
+
+    pub fn mark_cdata(&self, id: NodeId) {
+        self.inner.borrow_mut().cdata_nodes.insert(id);
     }
 
     // Document generation stamp: bumps on every allocation/free — and on

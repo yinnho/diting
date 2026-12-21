@@ -6,6 +6,8 @@ pub mod profiles;
 
 pub use context::BrowserContext;
 pub use diting_js::LayoutPolicy;
+#[cfg(feature = "screenshot")]
+pub use page::CaptureRgbaRequest;
 pub use page::{ExportedDom, NavigationRecord, Page, RenderedMarkdownOptions};
 
 static DEFAULT_SCROLLBARS_HIDDEN: std::sync::atomic::AtomicBool =

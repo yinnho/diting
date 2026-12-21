@@ -54,15 +54,15 @@ pub(crate) use browser::shared_cookie_jar_for_tests;
 
 pub(crate) use challenge::maybe_bypass_challenge;
 pub use fetch::{do_click, do_eval, do_fetch, do_fetch_with_prefetch, FetchWaitUntil};
-#[cfg(feature = "screenshot")]
-#[allow(unused_imports)]
-pub(crate) use fetch_facts::resource_facts;
 #[cfg(test)]
 pub(crate) use fetch_facts::{media_from_eval, parse_layout_facts};
 #[cfg(feature = "screenshot")]
-pub use outputs::do_screenshot;
+#[allow(unused_imports)]
+pub(crate) use fetch_facts::{resource_facts, PrefetchedResources};
 #[cfg(all(feature = "screenshot", feature = "authoring"))]
 pub use outputs::{do_pdf, do_video};
+#[cfg(feature = "screenshot")]
+pub use outputs::{do_screenshot, ElementRect};
 
 pub(crate) use search::search_engine_health;
 pub use search::{do_search, SearchError};

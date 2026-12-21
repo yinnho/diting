@@ -624,6 +624,41 @@ pub(crate) fn parse_detached_html(
     }
 }
 
+pub(crate) fn parse_detached_xml(
+    core: &DomCore,
+    dom: &DomTree,
+    xml: &str,
+) -> Result<crate::layout_host::DomDetachedXmlResult, String> {
+    let parsed = diting_dom::parse_xml_strict(xml).map_err(|e| e.message)?;
+    let mut doctype_info: Option<[String; 3]> = None;
+    let mut parsed_root: Option<NodeId> = None;
+    for child in parsed.children(parsed.document()) {
+        parsed.with_node(child, |n| match &n.data {
+            NodeData::Doctype {
+                name,
+                public_id,
+                system_id,
+            } if doctype_info.is_none() => {
+                doctype_info = Some([name.clone(), public_id.clone(), system_id.clone()]);
+            }
+            NodeData::Element { .. } if parsed_root.is_none() => {
+                parsed_root = Some(child);
+            }
+            _ => {}
+        });
+    }
+    let src_root = parsed_root
+        .ok_or_else(|| "error on line 1: document must have a root element".to_string())?;
+    let root_id = dom
+        .import_detached_subtree_from(&parsed, src_root)
+        .ok_or_else(|| "error while importing parsed XML tree".to_string())?;
+    mark_script_subtree_started(core, dom, root_id);
+    Ok(crate::layout_host::DomDetachedXmlResult {
+        root_id: root_id.raw() as i32,
+        dt: doctype_info,
+    })
+}
+
 pub(crate) fn ce_mark(
     core: &DomCore,
     dom: &DomTree,

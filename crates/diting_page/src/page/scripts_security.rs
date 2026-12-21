@@ -1003,54 +1003,37 @@ impl Page {
                     if let Ok(parsed_url) = Url::parse(&url) {
                         let asig = accept_sig.clone();
                         let transport_client = self.subresource_transport().client;
-                        let allow_priv = transport_client.allow_private_network
-                            || diting_net::env_allows_private_network();
                         let refetch_fut = async move {
                             const MAX_SRI_REDIRECTS: usize = 5;
                             const MAX_SRI_BODY_BYTES: usize = 32 * 1024 * 1024;
-                            let mut cur = parsed_url;
-                            for _ in 0..=MAX_SRI_REDIRECTS {
-                                if !matches!(cur.scheme(), "http" | "https")
-                                    || diting_net::client::validate_url(&cur, allow_priv).is_err()
-                                {
-                                    return None;
-                                }
-                                let client = transport_client
-                                    .request_client_vetted(cur.as_str())
-                                    .await
-                                    .ok()?;
-                                let mut r = client
-                                    .get(cur.as_str())
-                                    .timeout(std::time::Duration::from_secs(15))
-                                    .header("Accept-Signature", asig.as_str())
-                                    .send()
-                                    .await
-                                    .ok()?;
-                                let status = r.status().as_u16();
-                                if matches!(status, 301 | 302 | 303 | 307 | 308) {
-                                    let loc = r
-                                        .headers()
-                                        .get("location")
-                                        .and_then(|v| v.to_str().ok())?;
-                                    cur = cur.join(loc.trim()).ok()?;
-                                    continue;
-                                }
-                                if diting_net::validate_content_encoding_layers(r.headers())
-                                    .is_err()
-                                {
-                                    return None;
-                                }
-                                let headers = diting_net::collect_response_headers(r.headers());
-                                let mut body = Vec::new();
-                                while let Some(chunk) = r.chunk().await.ok()? {
-                                    if body.len().saturating_add(chunk.len()) > MAX_SRI_BODY_BYTES {
-                                        return None;
-                                    }
-                                    body.extend_from_slice(&chunk);
-                                }
-                                return Some((status, cur, headers, body));
+                            let mut extra = HashMap::new();
+                            extra.insert("Accept-Signature".to_string(), asig);
+                            let stream = tokio::time::timeout(
+                                std::time::Duration::from_secs(15),
+                                transport_client.fetch_stream_with_redirects(
+                                    &parsed_url,
+                                    Some(&extra),
+                                    MAX_SRI_REDIRECTS,
+                                    true,
+                                ),
+                            )
+                            .await
+                            .ok()?
+                            .ok()?;
+                            let mut r = stream.response;
+                            let status = r.status().as_u16();
+                            if diting_net::validate_content_encoding_layers(r.headers()).is_err() {
+                                return None;
                             }
-                            None
+                            let headers = diting_net::collect_response_headers(r.headers());
+                            let mut body = Vec::new();
+                            while let Some(chunk) = r.chunk().await.ok()? {
+                                if body.len().saturating_add(chunk.len()) > MAX_SRI_BODY_BYTES {
+                                    return None;
+                                }
+                                body.extend_from_slice(&chunk);
+                            }
+                            Some((status, stream.url, headers, body))
                         };
                         let refetched = match tokio::runtime::Handle::try_current() {
                             Ok(handle)

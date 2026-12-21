@@ -214,16 +214,34 @@ impl<'a> DirectDom<'a> {
             NodeData::Document => "#document".to_string(),
             NodeData::DocumentFragment => "#document-fragment".to_string(),
             NodeData::Element { name, .. } => {
+                let qn = match name.prefix.as_deref().filter(|p| !p.is_empty()) {
+                    Some(p) => format!("{p}:{}", name.local),
+                    None => name.local.as_str().to_string(),
+                };
                 if name.ns == diting_html5ever::ns!(html) {
-                    name.local.as_str().to_ascii_uppercase()
+                    qn.to_ascii_uppercase()
                 } else {
-                    name.local.as_str().to_string()
+                    qn
                 }
             }
             NodeData::Text { .. } => "#text".to_string(),
             NodeData::Comment { .. } => "#comment".to_string(),
             NodeData::Doctype { name, .. } => name.clone(),
             NodeData::ProcessingInstruction { target, .. } => target.clone(),
+        })
+    }
+
+    pub(crate) fn elem_prefix(self, nid: i32) -> Option<String> {
+        self.with_node_or(nid, None, |n| {
+            let name = n.as_element()?;
+            if let Some(p) = name.prefix.as_deref().filter(|p| !p.is_empty()) {
+                return Some(p.to_string());
+            }
+            name.local
+                .as_str()
+                .split_once(':')
+                .filter(|(p, l)| !p.is_empty() && !l.is_empty())
+                .map(|(p, _)| p.to_string())
         })
     }
 
@@ -238,23 +256,33 @@ impl<'a> DirectDom<'a> {
             let Some(name) = n.as_element() else {
                 return String::new();
             };
+            let qn = match name.prefix.as_deref().filter(|p| !p.is_empty()) {
+                Some(p) => format!("{p}:{}", name.local),
+                None => name.local.as_str().to_string(),
+            };
             if doc_is_html && name.ns == diting_html5ever::ns!(html) {
-                name.local.as_str().to_ascii_uppercase()
+                qn.to_ascii_uppercase()
             } else {
-                name.local.as_str().to_string()
+                qn
             }
         })
     }
 
     pub(crate) fn wrap_meta(self, nid: i32) -> DomWrapMeta {
         self.with_node_or(nid, DomWrapMeta::default(), |n| match &n.data {
-            NodeData::Element { name, .. } => DomWrapMeta {
-                node_type: 1,
-                is_html_ns: name.ns == diting_html5ever::ns!(html),
-                is_svg_ns: name.ns == diting_html5ever::ns!(svg),
-                is_mathml_ns: name.ns == diting_html5ever::ns!(mathml),
-                raw_tag: name.local.as_str().to_string(),
-            },
+            NodeData::Element { name, .. } => {
+                let raw_tag = match name.prefix.as_deref().filter(|p| !p.is_empty()) {
+                    Some(p) => format!("{p}:{}", name.local),
+                    None => name.local.as_str().to_string(),
+                };
+                DomWrapMeta {
+                    node_type: 1,
+                    is_html_ns: name.ns == diting_html5ever::ns!(html),
+                    is_svg_ns: name.ns == diting_html5ever::ns!(svg),
+                    is_mathml_ns: name.ns == diting_html5ever::ns!(mathml),
+                    raw_tag,
+                }
+            }
             NodeData::Text { .. } => DomWrapMeta {
                 node_type: 3,
                 ..DomWrapMeta::default()
@@ -439,6 +467,35 @@ impl<'a> DirectDom<'a> {
                 contents: data.to_string(),
             })
             .raw() as i32
+    }
+
+    #[inline]
+    pub(crate) fn create_cdata_section(self, data: &str) -> i32 {
+        let id = self.0.new_node(NodeData::Text {
+            contents: data.to_string(),
+        });
+        self.0.mark_cdata(id);
+        id.raw() as i32
+    }
+
+    #[inline]
+    pub(crate) fn is_cdata(self, nid: i32) -> bool {
+        nid >= 0 && self.0.is_cdata(NodeId::new(nid as u32))
+    }
+
+    #[inline]
+    pub(crate) fn is_main_document(self, nid: i32) -> bool {
+        nid >= 0 && NodeId::new(nid as u32) == self.0.document()
+    }
+
+    #[inline]
+    pub(crate) fn serialize_xml(self, nid: i32) -> Option<String> {
+        if nid < 0 {
+            return None;
+        }
+        let id = NodeId::new(nid as u32);
+        self.0.get_node(id)?;
+        Some(self.0.serialize_xml(id))
     }
 
     #[inline]

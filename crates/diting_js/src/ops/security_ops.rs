@@ -1241,7 +1241,7 @@ async fn op_csp_fetch_url_body(
         let acao = combined_cors_header_value(resp.headers(), "access-control-allow-origin");
         let acac = combined_cors_header_value(resp.headers(), "access-control-allow-credentials");
 
-        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+        if diting_net::is_redirect_status(status) {
             if let Some(loc) = resp_headers.get("location").filter(|s| !s.is_empty()) {
                 if cors_tainted && !cors_response_allows(creds, &effective_origin, &acao, &acac) {
                     return fail_reply(false, 0, "CORS error on redirect", current_url.as_str());
