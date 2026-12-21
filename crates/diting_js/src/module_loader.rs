@@ -923,9 +923,7 @@ impl ModuleLoader for DitingModuleLoader {
             if let Some(handle) = cache.preloaded.remove(&url) {
                 let landed = handle.rx.borrow().clone();
                 match landed {
-                    Some(Ok(entry))
-                        if !entry.content_type.to_ascii_lowercase().contains("charset=") =>
-                    {
+                    Some(Ok(entry)) => {
                         let validated =
                             validate_and_synthesize_module_source(&url, entry.clone(), module_type);
                         if validated
@@ -944,7 +942,7 @@ impl ModuleLoader for DitingModuleLoader {
                         }
                         return ModuleLoadResponse::Sync(validated);
                     }
-                    Some(Ok(_)) | Some(Err(_)) => None,
+                    Some(Err(_)) => None,
                     None => Some(handle),
                 }
             } else {
@@ -1017,12 +1015,7 @@ impl ModuleLoader for DitingModuleLoader {
         ModuleLoadResponse::Async(Pin::from(Box::new(async move {
             let preloaded_ok = if let Some(mut handle) = preloaded_handle {
                 match handle.rx.wait_for(|v| v.is_some()).await {
-                    Ok(guard_val) => guard_val.as_ref().and_then(|r| {
-                        r.as_ref()
-                            .ok()
-                            .filter(|e| !e.content_type.to_ascii_lowercase().contains("charset="))
-                            .cloned()
-                    }),
+                    Ok(guard_val) => guard_val.as_ref().and_then(|r| r.as_ref().ok().cloned()),
                     Err(_) => None,
                 }
             } else {

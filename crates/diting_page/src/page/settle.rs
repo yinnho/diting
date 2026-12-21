@@ -102,12 +102,22 @@ impl Page {
         let mut idle_count = 0u32;
         let mut idle_sleep_ms = 1u64;
         let mut import_stall_since: Option<tokio::time::Instant> = None;
+        let mut saw_pending_import = false;
         loop {
             let now = tokio::time::Instant::now();
             if ceiling.is_some_and(|c| now >= c) {
                 break;
             }
             let import_pending = js.has_pending_dynamic_imports();
+            if import_pending {
+                saw_pending_import = true;
+            } else if saw_pending_import {
+                // Dynamic import graph finished: promote completed preloads and
+                // drop any unconsumed speculative `modulepreload` streams so
+                // unused trickling hints cannot keep `active_requests() > 0`.
+                js.clear_pending_module_preloads();
+                saw_pending_import = false;
+            }
             let pending_subwork = js.has_pending_module_load()
                 || js.has_pending_dynamic_scripts()
                 || js.has_pending_iframe_loads();

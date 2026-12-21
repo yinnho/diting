@@ -85,6 +85,12 @@ pub fn build_browser_with_jar(
     let mut builder = Browser::builder().stealth(stealth);
     if share_cookies {
         builder = builder.shared_cookie_jar(SHARED_COOKIE_JAR.clone());
+    } else {
+        // Interactive anonymous sessions get an isolated 8 MiB / 2 MiB HTTP
+        // cache (matching CDP BrowserContext) so multi-step flows on heavy
+        // SPAs do not re-download >512 KiB immutable vendor bundles on every
+        // navigation.
+        builder = builder.shared_http_cache(Arc::new(diting::diting_net::HttpCache::new()));
     }
     if let Some(fp) = tls_fingerprint {
         builder = builder.tls_fingerprint(fp);
@@ -113,7 +119,10 @@ pub fn build_browser_for_account(
     user_agent: Option<&str>,
 ) -> Result<Browser> {
     let stealth = diting::env_knobs::stealth_enabled();
-    let mut builder = Browser::builder().stealth(stealth).shared_cookie_jar(jar);
+    let mut builder = Browser::builder()
+        .stealth(stealth)
+        .shared_cookie_jar(jar)
+        .shared_http_cache(Arc::new(diting::diting_net::HttpCache::new()));
     if let Some(ua) = user_agent {
         builder = builder.user_agent(ua);
     }

@@ -261,7 +261,18 @@ impl Page {
                 blocking,
             });
         }
-        self.preloaded_scripts.clear();
+        // Preserve any remaining `<link rel="modulepreload">` entries (e.g.
+        // pages with no parser `<script type="module">` whose inline bootloader
+        // dynamically injects `<script type="module" async>` or calls `import()`)
+        // instead of aborting their warm HTTP/2 transfers and discarding already
+        // downloaded module bodies.
+        let unconsumed_module_preloads: Vec<(String, super::super::preload::PreloadedScript)> =
+            std::mem::take(&mut self.preloaded_scripts)
+                .into_iter()
+                .filter_map(|((url, rt), handle)| {
+                    (rt == diting_net::ResourceType::ModuleScript).then_some((url, handle))
+                })
+                .collect();
         let (fetched_mod_res, wave_inflight_handoff) = fetch_module_sources_wave(
             mod_tasks,
             self.subresource_transport(),
@@ -394,12 +405,48 @@ impl Page {
                 }
             }
             let mut combined_inflight = wave_inflight_handoff;
+            for (url, preloaded) in unconsumed_module_preloads {
+                if module_sources.contains_key(&url) || self.url_blocked(&url) {
+                    continue;
+                }
+                let ready_outcome = preloaded.watch_rx().borrow().clone();
+                match ready_outcome {
+                    Some(diting_js::ops::DocumentPreloadOutcome::Ok(resp_arc, _)) => {
+                        let content_type = resp_arc.content_type().unwrap_or("").to_string();
+                        if (200..=299).contains(&resp_arc.status)
+                            && super::super::scripts_security::subresource_passes_corp_and_sri(
+                                &resp_arc,
+                                self.url.as_ref(),
+                                None,
+                                None,
+                            )
+                            .is_ok()
+                            && diting_js::module_loader::is_javascript_mime_essence(&content_type)
+                        {
+                            let code = helpers::decode_utf8_bom_only(&resp_arc.body);
+                            js.seed_module_cache_entry(
+                                url,
+                                resp_arc.url.to_string(),
+                                content_type,
+                                code,
+                            );
+                        }
+                    }
+                    Some(
+                        diting_js::ops::DocumentPreloadOutcome::Failed(_)
+                        | diting_js::ops::DocumentPreloadOutcome::Aborted,
+                    ) => {}
+                    None => {
+                        let handle =
+                            preloaded.into_module_preload_handle(url.clone(), self.url.clone());
+                        combined_inflight.entry(url).or_insert(handle);
+                    }
+                }
+            }
             if let Some(graph) = self.preloaded_module_graph.take() {
                 let (completed, inflight) = graph.into_handoff();
                 for (url, entry) in completed {
-                    if !module_sources.contains_key(&url)
-                        && !entry.content_type.to_ascii_lowercase().contains("charset=")
-                    {
+                    if !module_sources.contains_key(&url) {
                         js.seed_module_cache_entry(
                             url,
                             entry.final_url,
@@ -585,7 +632,6 @@ impl Page {
                 js.finalize_parser_csp_sweep(&sweep_ctx.done_link_nids);
                 sweep_ctx.done_link_nids.clear();
             }
-            js.clear_pending_module_preloads();
             let dcl_wd = js.arm_watchdog(std::time::Duration::from_secs(5));
             js.set_ready_state("interactive");
             js.dispatch_lifecycle_event(
@@ -604,9 +650,19 @@ impl Page {
             self.settle_until_idle(50).await;
             if let Some(js) = &self.js {
                 js.set_document_script_preloads(HashMap::new());
-                js.clear_module_source_cache();
+                js.clear_pending_module_preloads();
+                if !js.has_pending_dynamic_imports() {
+                    js.clear_module_source_cache();
+                }
             }
             return;
+        }
+        if async_module_specs.is_empty() {
+            if let Some(js) = &self.js {
+                if !js.has_pending_dynamic_imports() {
+                    js.clear_pending_module_preloads();
+                }
+            }
         }
 
         if !late_async_classic.is_empty() {
@@ -757,6 +813,7 @@ impl Page {
         if self.pending_parser_media.is_empty() {
             self.settle_pending_work_until(pre_load_ceil, None).await;
             if let Some(js) = &mut self.js {
+                js.clear_pending_module_preloads();
                 let load_wd = js.arm_watchdog(std::time::Duration::from_secs(5));
                 js.set_ready_state("complete");
                 js.dispatch_lifecycle_event(
@@ -791,7 +848,10 @@ impl Page {
         }
         if let Some(js) = &self.js {
             js.set_document_script_preloads(HashMap::new());
-            js.clear_module_source_cache();
+            js.clear_pending_module_preloads();
+            if !js.has_pending_dynamic_imports() {
+                js.clear_module_source_cache();
+            }
         }
     }
 }

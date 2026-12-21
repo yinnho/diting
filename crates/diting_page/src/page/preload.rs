@@ -621,10 +621,8 @@ impl PreloadedScript {
                     } else {
                         let content_type = resp_arc.content_type().unwrap_or("").to_string();
                         if diting_js::module_loader::is_javascript_mime_essence(&content_type) {
-                            let code = diting_net::decode_non_html(
-                                &resp_arc.body,
-                                resp_arc.content_type(),
-                            );
+                            let code =
+                                super::scripts::helpers::decode_utf8_bom_only(&resp_arc.body);
                             Ok(diting_js::module_loader::CachedModuleEntry {
                                 code,
                                 final_url: resp_arc.url.to_string(),
@@ -901,7 +899,7 @@ fn spawn_transitive_module_deps(
                     if !diting_js::module_loader::is_javascript_mime_essence(&content_type) {
                         return Err(format!("Module {full_url} non-JS MIME ({content_type})"));
                     }
-                    let code = diting_net::decode_non_html(&resp.body, resp.content_type());
+                    let code = super::scripts::helpers::decode_utf8_bom_only(&resp.body);
                     let final_url = resp.url.to_string();
                     if !inner_bg
                         .stop_spawning
@@ -1057,7 +1055,7 @@ pub(super) fn spawn_script_prefetches(
                                 )
                             {
                                 let code =
-                                    diting_net::decode_non_html(&resp.body, resp.content_type());
+                                    super::scripts::helpers::decode_utf8_bom_only(&resp.body);
                                 spawn_transitive_module_deps(&graph, &resp.url, &code, 0);
                             }
                         }

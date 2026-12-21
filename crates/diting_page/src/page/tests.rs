@@ -4587,6 +4587,99 @@ async fn round48_speculative_modulepreload_does_not_stall_entry_module_and_hands
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn dynamic_module_bootloader_reuses_modulepreload_without_parser_module_tags() {
+    let _net = net_test_guard();
+    let _deadline = script_deadline_guard("5000");
+    // 1. An unused `<link rel="modulepreload">` that hangs without sending headers.
+    let hung = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let hung_port = hung.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        use std::io::Read as _;
+        if let Ok((mut stream, _)) = hung.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            std::thread::sleep(std::time::Duration::from_secs(10));
+        }
+    });
+    // 2. A needed `<link rel="modulepreload">` served with `charset=utf-8` (like
+    //    major CDNs) taking 700ms and counting hits to prove zero-abort handoff
+    //    when NO parser `<script type="module">` tags exist in the document.
+    let dep_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dep_hits_bg = dep_hits.clone();
+    let slow_dep = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let slow_dep_port = slow_dep.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = slow_dep.accept() else {
+                break;
+            };
+            dep_hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = "export const depVal = 'from-dynamic-preload-dep';";
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/javascript; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.flush();
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    let port = local_http_server_typed(vec![
+        (
+            "/doc.html",
+            200,
+            "text/html",
+            format!(
+                r#"<html><head>
+                        <link rel="modulepreload" href="http://127.0.0.1:{hung_port}/hung-unused.mjs">
+                        <link rel="modulepreload" href="http://127.0.0.1:{slow_dep_port}/dep.mjs">
+                        <script>
+                            var s = document.createElement('script');
+                            s.type = 'module';
+                            s.setAttribute('async', '');
+                            s.src = '/entry.mjs';
+                            document.head.appendChild(s);
+                        </script>
+                    </head><body>ok</body></html>"#
+            ),
+        ),
+        (
+            "/entry.mjs",
+            200,
+            "application/javascript; charset=utf-8",
+            format!(
+                "import {{ depVal }} from 'http://127.0.0.1:{slow_dep_port}/dep.mjs';\nwindow.__dyn_entry_result = depVal;"
+            ),
+        ),
+    ]);
+    let t0 = std::time::Instant::now();
+    let mut p = test_page();
+    p.navigate(&format!("http://127.0.0.1:{port}/doc.html"))
+        .await
+        .unwrap();
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert_eq!(
+        p.evaluate("window.__dyn_entry_result"),
+        serde_json::json!("from-dynamic-preload-dep"),
+        "dynamically injected async module must receive the preloaded dependency"
+    );
+    assert!(
+        elapsed_ms < 3_500,
+        "unused hung modulepreload must be aborted once dynamic import settles (took {elapsed_ms}ms)"
+    );
+    assert_eq!(
+        dep_hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "modulepreload must be preserved and handed off to dynamic <script type=module> without abort/refetch"
+    );
+}
+
 /// The per-script 5s guard's other half: a script killed by ITS OWN
 /// watchdog (not the phase deadline's) used to leave V8's termination
 /// flag pending, so every later script on the page died instantly —

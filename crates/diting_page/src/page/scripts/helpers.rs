@@ -88,7 +88,7 @@ impl ParserClassicSweepCtx {
 /// WHATWG Encoding §4.2 "UTF-8 decode": strip ONLY a leading UTF-8 BOM
 /// (`0xEF 0xBB 0xBF`) — never sniff UTF-16 BOMs or honor HTTP `charset=` —
 /// and decode the remaining bytes as UTF-8 with U+FFFD replacement.
-pub(super) fn decode_utf8_bom_only(bytes: &[u8]) -> String {
+pub(in crate::page) fn decode_utf8_bom_only(bytes: &[u8]) -> String {
     let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     String::from_utf8_lossy(stripped).into_owned()
 }
