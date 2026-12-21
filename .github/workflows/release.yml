@@ -101,7 +101,21 @@ jobs:
         if: ${{ !matrix.alpine }}
         with:
           # v2: _ptrcomp librusty_v8.a ABI change in OUT_DIR (v8_enable_pointer_compression).
-          key: release-v2-${{ matrix.target }}
+          # v3: guard Cargo 1.100 build/v8 layout with rusty_v8 archive heal step below.
+          key: release-v3-${{ matrix.target }}
+      - name: Heal missing cached rusty_v8 archive
+        if: ${{ !matrix.alpine }}
+        shell: bash
+        run: |
+          for base in target/release "target/${{ matrix.target }}/release"; do
+            [ -d "$base" ] || continue
+            if [ ! -f "$base/gn_out/obj/librusty_v8.a" ] \
+              && [ ! -f "$base/build/gn_out/obj/librusty_v8.a" ] \
+              && [ ! -f "$base/gn_out/obj/rusty_v8.lib" ] \
+              && [ ! -f "$base/build/gn_out/obj/rusty_v8.lib" ]; then
+              rm -rf "$base/build/v8" "$base/build/v8-"* "$base/.fingerprint/v8-"*
+            fi
+          done
       - name: Build
         shell: bash
         run: |

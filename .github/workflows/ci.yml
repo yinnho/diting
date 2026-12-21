@@ -37,18 +37,16 @@ jobs:
           # v5 (2026-12-20): refresh poisoned v4 cache + self-heal step below.
           key: test-screenshot-v5
       - name: Heal missing cached rusty_v8 archive
-        # Swatinem/rust-cache occasionally replays v8's build-script fingerprint
-        # without OUT_DIR/librusty_v8.a, causing `could not find native static
-        # library rusty_v8`. Drop only v8's build dir + fingerprint when absent
-        # so cargo re-runs v8's build script cleanly without losing other caches.
+        # Swatinem/rust-cache can replay v8's build-script fingerprint without
+        # `gn_out/obj/librusty_v8.a`, causing `could not find native static
+        # library rusty_v8`. Drop only v8's build dirs + fingerprints whenever
+        # the archive is missing (covering both Cargo <1.100 `build/v8-*` /
+        # `gn_out/obj` and Cargo >=1.100 `build/v8/` / `build/gn_out/obj`).
         run: |
-          for d in target/debug/build/v8-*/out; do
-            [ -d "$d" ] || continue
-            if [ ! -f "$d/librusty_v8.a" ]; then
-              rm -rf target/debug/build/v8-* target/debug/.fingerprint/v8-*
-              break
-            fi
-          done
+          if [ ! -f target/debug/gn_out/obj/librusty_v8.a ] \
+            && [ ! -f target/debug/build/gn_out/obj/librusty_v8.a ]; then
+            rm -rf target/debug/build/v8 target/debug/build/v8-* target/debug/.fingerprint/v8-*
+          fi
       - name: Test
         # #64 ⑤-3: nextest over libtest = per-process isolation (feature
         # bleed between tests in one binary dies), retries (.config/
@@ -114,16 +112,14 @@ jobs:
           # Separate cache: clippy check fingerprints differ from the check/test
           # jobs; same v8 OUT_DIR poisoning caveat as the test job applies.
           # v4: _ptrcomp librusty_v8.a ABI change in OUT_DIR (v8_enable_pointer_compression).
-          key: clippy-v4
+          # v5 (2026-12-21): refresh poisoned v4 cache + Cargo 1.100 `build/v8/` heal below.
+          key: clippy-v5
       - name: Heal missing cached rusty_v8 archive
         run: |
-          for d in target/debug/build/v8-*/out; do
-            [ -d "$d" ] || continue
-            if [ ! -f "$d/librusty_v8.a" ]; then
-              rm -rf target/debug/build/v8-* target/debug/.fingerprint/v8-*
-              break
-            fi
-          done
+          if [ ! -f target/debug/gn_out/obj/librusty_v8.a ] \
+            && [ ! -f target/debug/build/gn_out/obj/librusty_v8.a ]; then
+            rm -rf target/debug/build/v8 target/debug/build/v8-* target/debug/.fingerprint/v8-*
+          fi
       - name: Clippy
         run: cargo clippy --workspace --all-targets --features stealth,screenshot -- -D warnings
       - name: Feature-combination compile gates
@@ -162,7 +158,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Audit
-        run: python3 scripts/audit_layers.py
+        run: |
+          python3 scripts/audit_layers.py --self-test
+          python3 scripts/audit_layers.py
       - name: RefCell re-borrow gate
         # 0e1c0304: a RefCell guard held by an `if let` scrutinee and borrowed
         # again in the block compiles, panics at run time, and under an op
