@@ -207,10 +207,18 @@ footer { border-top: 1px solid var(--border); padding: 36px 0 48px; text-align: 
 
 <section>
   <div class="container">
-    <h2 class="sec-title">Progress Across Eight Verified Commits</h2>
-    <p class="sec-desc">Historical progression chart through <code>v0.16.0</code> (43.97% → 81.20%). <strong>v0.18.1</strong> (<code>ebf2d8cb</code>, table below) advances further to <strong>83.24% (8,463 / 10,167 cases, 99.08% subtests, 8 suites at 100%)</strong>.</p>
-    <div class="chart-frame">
-      <img src="/charts/fig4-wpt-tier-a-evolution-en.png" alt="Diting v0.16.0 official upstream WPT Tier-A 47-suite progress chart: 43.97% to 81.20% (8,256 / 10,167 cases, 98.91% subtests, WebCryptoAPI 100%)">
+    <h2 class="sec-title">Progress Across Nine Verified Commits (43.97% → 83.24%)</h2>
+    <p class="sec-desc">Monotonic single-run progression from 43.97% (<code>559af0f0</code>) to <strong>83.24%</strong> (<code>v0.18.1 / ebf2d8cb</code>, 8,463 / 10,167 cases, 99.08% subtests, 8 suites at 100%, and non-<code>encoding</code> 46 suites crossing 80.89%) on unmodified upstream WPT.</p>
+    <div class="chart-frame" style="background:#faf8f3;">
+      <img src="/charts/fig4-wpt-tier-a-evolution-en.png" alt="Diting v0.18.1 official upstream WPT Tier-A 47-suite progress chart: 43.97% to 83.24% (8,463 / 10,167 cases, 99.08% subtests, 8 suites at 100%, non-encoding 46 suites 80.89%)">
+    </div>
+    <div style="display:grid;grid-template-columns:1fr;gap:18px;margin-top:18px;">
+      <div class="chart-frame" style="background:#f7f5ee;">
+        <img src="/charts/fig14-wpt-v0181-gains-en.png" alt="Zero Chromium: +338 more WPT tests passed in Diting v0.18.1 — top 12 suite breakthroughs from v0.18.0 (79.92%) to v0.18.1 (83.24%) including CSP +67, HTML scripting +50, DOM +47, Trusted Types +25, IndexedDB +20, DOMParsing +15, and compression 100%">
+      </div>
+      <div class="chart-frame" style="background:#0a0f1c;">
+        <img src="/charts/fig13-wpt-47-suites-scorecard-en.png" alt="Complete 47-Suite Upstream WPT Scorecard for Diting v0.18.1 (ebf2d8cb) across 8 web-platform capability domains: 8,463 / 10,167 cases (83.24%), 99.08% subtests, 8 suites at 100%">
+      </div>
     </div>
   </div>
 </section>
