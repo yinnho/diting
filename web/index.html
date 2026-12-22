@@ -262,7 +262,7 @@ footer a { color: var(--accent); }
 
 <section id="benchmarks">
   <div class="container">
-    <h2 class="section-title">Verified v0.16.3 Benchmarks — Reproducible Locally</h2>
+    <h2 class="section-title">Verified Benchmarks — Reproducible Locally</h2>
     <p class="section-desc">Every figure below comes from real measurements on our Apache-2.0 engine binary with in-repo runners and explicit scope disclosures.</p>
 
     <div class="bench-grid">
@@ -374,10 +374,10 @@ footer a { color: var(--accent); }
         <video src="/videos/diting-v0170-launch-en.mp4" poster="/charts/v0170-hero-en.png" controls muted playsinline style="width:100%; display:block;"></video>
       </div>
       <div class="chart-frame" style="background:#faf8f3;">
-        <img src="/charts/fig4-wpt-tier-a-evolution-en.png" alt="Diting v0.18.1 official upstream WPT Tier-A 47-suite progress from 43.97% to 83.24% (8,463 / 10,167 cases, 99.08% subtests, 8 suites at 100%, non-encoding 46 suites 80.89%)">
+        <img src="/charts/fig4-wpt-tier-a-evolution-en.png?v=0.18.1" alt="Diting v0.18.1 official upstream WPT Tier-A 47-suite progress from 43.97% to 83.24% (8,463 / 10,167 cases, 99.08% subtests, 8 suites at 100%, non-encoding 46 suites 80.89%)">
       </div>
       <div class="chart-frame" style="background:#f7f5ee;">
-        <img src="/charts/fig14-wpt-v0181-gains-en.png" alt="Zero Chromium: +338 more WPT tests passed in Diting v0.18.1 — top 12 suite breakthroughs from v0.18.0 to v0.18.1">
+        <img src="/charts/fig14-wpt-v0181-gains-en.png?v=0.18.1" alt="Zero Chromium: +338 more WPT tests passed in Diting v0.18.1 — top 12 suite breakthroughs from v0.18.0 (79.92%) to v0.18.1 (83.24%)">
       </div>
     </div>
 
@@ -470,7 +470,7 @@ footer a { color: var(--accent); }
 
 <section id="wedge" class="pain">
   <div class="container">
-    <h2 class="section-title">Architecture Highlights in v0.16.3</h2>
+    <h2 class="section-title">Architecture Highlights</h2>
     <p class="section-desc">Built like a real web engine where correctness matters, without dragging in a 400 MB desktop browser runtime.</p>
     <div class="wb-grid">
       <div class="wb-card">
@@ -519,7 +519,7 @@ footer a { color: var(--accent); }
       </div>
       <div class="sp-card">
         <h4>📄 Transparent Receipts &amp; Open Builds</h4>
-        <p>Every response reports serving tier, redirect chain, and content hash. Four-platform release binaries build transparently via GitHub Actions from Apache-2.0 source.</p>
+        <p>Every response reports serving tier, redirect chain, and content hash. Five-platform release binaries build transparently via GitHub Actions from Apache-2.0 source.</p>
       </div>
     </div>
   </div>
@@ -532,7 +532,7 @@ footer a { color: var(--accent); }
 
     <div class="step">
       <div class="h"><span class="num">1</span> Install and start Diting</div>
-      <pre><span class="c"># macOS (Apple Silicon arm64), Linux (x86_64 / arm64-musl), Windows (git-bash)</span>
+      <pre><span class="c"># macOS (Apple Silicon arm64), Linux (x86_64 gnu &amp; static musl / arm64-musl), Windows (git-bash)</span>
 curl -fsSL https://raw.githubusercontent.com/yinnho/diting/main/install.sh -o install.sh
 less install.sh &amp;&amp; sh install.sh
 diting &amp;

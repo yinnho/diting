@@ -210,14 +210,14 @@ footer { border-top: 1px solid var(--border); padding: 36px 0 48px; text-align: 
     <h2 class="sec-title">Progress Across Nine Verified Commits (43.97% → 83.24%)</h2>
     <p class="sec-desc">Monotonic single-run progression from 43.97% (<code>559af0f0</code>) to <strong>83.24%</strong> (<code>v0.18.1 / ebf2d8cb</code>, 8,463 / 10,167 cases, 99.08% subtests, 8 suites at 100%, and non-<code>encoding</code> 46 suites crossing 80.89%) on unmodified upstream WPT.</p>
     <div class="chart-frame" style="background:#faf8f3;">
-      <img src="/charts/fig4-wpt-tier-a-evolution-en.png" alt="Diting v0.18.1 official upstream WPT Tier-A 47-suite progress chart: 43.97% to 83.24% (8,463 / 10,167 cases, 99.08% subtests, 8 suites at 100%, non-encoding 46 suites 80.89%)">
+      <img src="/charts/fig4-wpt-tier-a-evolution-en.png?v=0.18.1" alt="Diting v0.18.1 official upstream WPT Tier-A 47-suite progress chart: 43.97% to 83.24% (8,463 / 10,167 cases, 99.08% subtests, 8 suites at 100%, non-encoding 46 suites 80.89%)">
     </div>
     <div style="display:grid;grid-template-columns:1fr;gap:18px;margin-top:18px;">
       <div class="chart-frame" style="background:#f7f5ee;">
-        <img src="/charts/fig14-wpt-v0181-gains-en.png" alt="Zero Chromium: +338 more WPT tests passed in Diting v0.18.1 — top 12 suite breakthroughs from v0.18.0 (79.92%) to v0.18.1 (83.24%) including CSP +67, HTML scripting +50, DOM +47, Trusted Types +25, IndexedDB +20, DOMParsing +15, and compression 100%">
+        <img src="/charts/fig14-wpt-v0181-gains-en.png?v=0.18.1" alt="Zero Chromium: +338 more WPT tests passed in Diting v0.18.1 — top 12 suite breakthroughs from v0.18.0 (79.92%) to v0.18.1 (83.24%) including CSP +67, HTML scripting +50, DOM +47, Trusted Types +25, IndexedDB +20, DOMParsing +15, and compression 100%">
       </div>
       <div class="chart-frame" style="background:#0a0f1c;">
-        <img src="/charts/fig13-wpt-47-suites-scorecard-en.png" alt="Complete 47-Suite Upstream WPT Scorecard for Diting v0.18.1 (ebf2d8cb) across 8 web-platform capability domains: 8,463 / 10,167 cases (83.24%), 99.08% subtests, 8 suites at 100%">
+        <img src="/charts/fig13-wpt-47-suites-scorecard-en.png?v=0.18.1" alt="Complete 47-Suite Upstream WPT Scorecard for Diting v0.18.1 (ebf2d8cb) across 8 web-platform capability domains: 8,463 / 10,167 cases (83.24%), 99.08% subtests, 8 suites at 100%">
       </div>
     </div>
   </div>
@@ -228,12 +228,13 @@ footer { border-top: 1px solid var(--border); padding: 36px 0 48px; text-align: 
     <h2 class="sec-title">All 47 Suites — Interactive Breakdown</h2>
     <p class="sec-desc">Click any column header to sort, filter by pass-rate tier, or search by suite name. Showing <strong id="visible-count">47</strong> of 47 suites.</p>
 
-    <form id="wpt-tool-form" toolname="filter_wpt_suites" tooldescription="Filter the interactive Diting Phase 12 (ebf2d8cb) official upstream WPT Tier-A 47-suite scorecard table by suite name substring and pass-rate tier." class="controls">
+    <form id="wpt-tool-form" toolname="filter_wpt_suites" tooldescription="Filter the interactive Diting v0.18.1 (ebf2d8cb) official upstream WPT Tier-A 47-suite scorecard table by suite name substring and pass-rate tier." class="controls">
       <div class="filter-group" id="filters">
         <button type="button" class="fbtn active" data-filter="all">All (47)</button>
         <button type="button" class="fbtn" data-filter="100">100% Perfect (8)</button>
         <button type="button" class="fbtn" data-filter="90">&gt;= 90% (16)</button>
         <button type="button" class="fbtn" data-filter="80">&gt;= 80% (29)</button>
+        <button type="button" class="fbtn" data-filter="improved_v0180">Gained vs. v0.18.0 (27)</button>
         <button type="button" class="fbtn" data-filter="improved">Gained vs. v0.16.0 (25)</button>
       </div>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -242,6 +243,7 @@ footer { border-top: 1px solid var(--border); padding: 36px 0 48px; text-align: 
           <option value="100">Tier: 100% Perfect (8)</option>
           <option value="90">Tier: &gt;= 90% (16)</option>
           <option value="80">Tier: &gt;= 80% (29)</option>
+          <option value="improved_v0180">Tier: Gained vs. v0.18.0 (27)</option>
           <option value="improved">Tier: Gained vs. v0.16.0 (25)</option>
         </select>
         <input class="search-input" id="search" name="query" type="search" placeholder="Filter suite name (e.g. csp, css, worker)..." aria-label="Filter suite name">
@@ -254,11 +256,12 @@ footer { border-top: 1px solid var(--border); padding: 36px 0 48px; text-align: 
           <tr>
             <th data-sort="rank">#</th>
             <th data-sort="suite">Upstream WPT Suite</th>
-            <th data-sort="rate">Phase 12 Pass Rate</th>
+            <th data-sort="rate">v0.18.1 Pass Rate</th>
             <th class="num" data-sort="pass">Cases Passed</th>
             <th class="num" data-sort="sub_rate">Subtest Rate</th>
             <th class="num" data-sort="d_base">vs. Baseline</th>
             <th class="num" data-sort="d_v0160">vs. v0.16.0</th>
+            <th class="num" data-sort="d_v0180">vs. v0.18.0</th>
           </tr>
         </thead>
         <tbody id="suite-tbody"></tbody>
@@ -269,7 +272,7 @@ footer { border-top: 1px solid var(--border); padding: 36px 0 48px; text-align: 
 
 <section id="other-suites">
   <div class="container">
-    <h2 class="sec-title">Companion Verification Suites (v0.16.0 / v0.16.1)</h2>
+    <h2 class="sec-title">Companion Verification Suites</h2>
     <p class="sec-desc">Every suite carries explicit scope and methodology disclosure — zero cherry-picking.</p>
     <div class="other-grid">
       <div class="card">
@@ -315,7 +318,7 @@ footer { border-top: 1px solid var(--border); padding: 36px 0 48px; text-align: 
   <div class="container">
     <h2 class="sec-title">Reproduce Locally</h2>
     <p class="sec-desc">Zero modified tests, zero <code>/etc/hosts</code> edits — build the single binary and run against unmodified upstream WPT yourself.</p>
-    <pre><span class="c"># 1. Build Diting v0.18.1 + standalone upstream WPT runner</span>
+    <pre><span class="c"># 1. Build Diting (v0.18.2 latest; WPT 47-suite scorecard verified on v0.18.1 / ebf2d8cb) + standalone upstream WPT runner</span>
 cargo build --release -p diting-browser --features stealth,screenshot
 cargo build --release --manifest-path tools/diting-wpt-runner/Cargo.toml
 
@@ -333,8 +336,8 @@ node examples/webmcp-demo/benchmark_vs_dom.mjs --rounds 5</pre>
 
 <footer>
   <div class="container">
-    <p><a href="/">首页</a> · <a href="/en.html">English Home</a> · <a href="/integrations/playwright/">Playwright</a> · <a href="/blog/en.html">Blog</a> · <a href="https://github.com/yinnho/diting">GitHub</a> · <a href="https://github.com/yinnho/diting/wiki">Wiki</a> · <a href="https://github.com/yinnho/diting/releases/tag/v0.18.1">v0.18.1 Release</a></p>
-    <p style="margin-top:10px; font-size:12.5px; color:#5b6f85;">Diting Information Engine · Apache-2.0 Open Source · Verified 2026-12-22 (ebf2d8cb)</p>
+    <p><a href="/">首页</a> · <a href="/en.html">English Home</a> · <a href="/integrations/playwright/">Playwright</a> · <a href="/blog/en.html">Blog</a> · <a href="https://github.com/yinnho/diting">GitHub</a> · <a href="https://github.com/yinnho/diting/wiki">Wiki</a> · <a href="https://github.com/yinnho/diting/releases/tag/v0.18.2">v0.18.2 Release</a></p>
+    <p style="margin-top:10px; font-size:12.5px; color:#5b6f85;">Diting Information Engine · Apache-2.0 Open Source · WPT Scorecard Verified 2026-12-22 (v0.18.1 / ebf2d8cb)</p>
   </div>
 </footer>
 
@@ -365,6 +368,7 @@ function render() {
     if (currentFilter === '100') return s.pass === s.total;
     if (currentFilter === '90') return s.rate >= 90;
     if (currentFilter === '80') return s.rate >= 80;
+    if (currentFilter === 'improved_v0180') return s.d_v0180 > 0;
     if (currentFilter === 'improved') return s.d_v0160 > 0;
     return true;
   });
@@ -390,6 +394,7 @@ function render() {
       <td class="num" title="${s.sub_pass.toLocaleString()} / ${s.sub_total.toLocaleString()}">${s.sub_rate.toFixed(1)}%</td>
       <td class="num">${fmtDelta(s.d_base)}</td>
       <td class="num">${fmtDelta(s.d_v0160)}</td>
+      <td class="num">${fmtDelta(s.d_v0180)}</td>
     </tr>
   `).join('');
 }
@@ -433,6 +438,7 @@ render();
       if (tier === '100') return s.pass === s.total;
       if (tier === '90') return s.rate >= 90;
       if (tier === '80') return s.rate >= 80;
+      if (tier === 'improved_v0180') return s.d_v0180 > 0;
       if (tier === 'improved') return s.d_v0160 > 0;
       return true;
     });
@@ -469,22 +475,22 @@ render();
   const tools = [
     {
       name: 'query_wpt_suites',
-      description: 'Query Diting Phase 12 (ebf2d8cb) official upstream WPT Tier-A 47-suite pass rates (83.24%, 8 suites 100%), subtest pass rates, and baseline deltas by suite substring or pass-rate tier.',
+      description: 'Query Diting v0.18.1 (ebf2d8cb) official upstream WPT Tier-A 47-suite pass rates (83.24%, 8 suites 100%), subtest pass rates, and baseline/v0.16.0/v0.18.0 deltas by suite substring or pass-rate tier.',
       inputSchema: {
         type: 'object',
         properties: {
           query: { type: 'string', description: 'Optional suite name substring (e.g. dom, fetch, csp, workers, webmcp).' },
-          tier: { type: 'string', enum: ['all', '100', '90', '80', 'improved'], description: 'Pass-rate filter tier.' },
+          tier: { type: 'string', enum: ['all', '100', '90', '80', 'improved_v0180', 'improved'], description: 'Pass-rate filter tier.' },
         },
       },
       execute: async (input) => runSuiteQuery(input || {}),
     },
     {
       name: 'get_diting_summary',
-      description: 'Return verified Diting v0.18.1 metrics (native V8 InternalField DOM & zero-JSON WebIDL kernel, native Rust event-loop/timer kernel, per-runtime HTTP/2 pool isolation & lossless session revival, 7.1–7.2 MB cold PhysFP / 11.8–11.9 MB RSS, 1→N V8 pooling at +3.74–5.00 MB/session, 10 tabs in 56.2–67.5 MB, 84.9 MB full GitHub SPA reclaiming flat to 22.8–25.0 MB across 4 SPAs, 3x–10x faster heavy SPA navigation with 0 watchdog hangs, 83.24% WPT Tier-A measured on v0.18.1 (ebf2d8cb), 8 suites 100%, Firecrawl v1/v2 API, 15-tool built-in MCP stdio, -92.0% agent context tokens) and explicit scope caveats.',
+      description: 'Return verified Diting v0.18.2 metrics (native V8 InternalField DOM & zero-JSON WebIDL kernel, native Rust event-loop/timer kernel, per-runtime HTTP/2 pool isolation & lossless session revival, 7.1–7.2 MB cold PhysFP / 11.8–11.9 MB RSS, 1→N V8 pooling at +3.74–5.00 MB/session, 10 tabs in 56.2–67.5 MB, 84.9 MB full GitHub SPA reclaiming flat to 22.8–25.0 MB across 4 SPAs, 3x–10x faster heavy SPA navigation with 0 watchdog hangs, 83.24% WPT Tier-A measured on v0.18.1 (ebf2d8cb), 8 suites 100%, Firecrawl v1/v2 API, 15-tool built-in MCP stdio, -92.0% agent context tokens) and explicit scope caveats.',
       inputSchema: { type: 'object', properties: {} },
       execute: async () => ({
-        version: 'v0.18.1',
+        version: 'v0.18.2',
         license: 'Apache-2.0',
         repo: 'https://github.com/yinnho/diting',
         scorecard: 'https://diting.aginx.net/wpt.html',
@@ -508,7 +514,7 @@ render();
     },
     {
       name: 'get_diting_install_command',
-      description: 'Return verified Diting v0.18.1 installation commands (Homebrew tap, install.sh, built-in diting mcp, and GitHub Release binary URL) for macOS, Linux (gnu or static musl), or Windows.',
+      description: 'Return verified Diting v0.18.2 installation commands (Homebrew tap, install.sh, built-in diting mcp, and GitHub Release binary URL) for macOS, Linux (gnu or static musl), or Windows.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -526,13 +532,13 @@ render();
         };
         const t = targets[plat] || targets['macos-arm64'];
         return {
-          version: 'v0.18.1',
+          version: 'v0.18.2',
           platform: plat,
           homebrew: plat.startsWith('windows') ? null : 'brew install yinnho/tap/diting',
           installer: 'curl -fsSL https://diting.aginx.net/install.sh -o install.sh && sh install.sh',
           start: 'DITING_BIND=127.0.0.1:8089 diting',
           mcp_stdio: 'diting mcp',
-          archive_url: `https://github.com/yinnho/diting/releases/download/v0.18.1/diting-0.18.1-${t}.tar.gz`,
+          archive_url: `https://github.com/yinnho/diting/releases/download/v0.18.2/diting-0.18.2-${t}.tar.gz`,
         };
       },
     },
