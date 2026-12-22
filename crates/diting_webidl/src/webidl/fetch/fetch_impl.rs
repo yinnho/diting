@@ -523,6 +523,14 @@ pub(crate) fn continue_network_fetch<'s>(
         ),
     );
 
+    if crate::webidl::core::v8_util::get_priv_bool(
+        scope,
+        init,
+        crate::webidl::core::v8_util::PRIV_FETCH_SKIP_DOC_CSP,
+    ) {
+        set_prop_str(scope, hdr_obj, "__diting_skip_doc_csp", "1");
+    }
+
     let op_call = call_method(
         scope,
         ops,

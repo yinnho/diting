@@ -233,11 +233,8 @@ impl Page {
                                 continue;
                             };
                             let tag = el.local.as_str();
-                            if (tag.eq_ignore_ascii_case("iframe")
-                                && (node.get_attribute("src").is_some()
-                                    || node.get_attribute("srcdoc").is_some()))
-                                || (tag.eq_ignore_ascii_case("frame")
-                                    && node.get_attribute("src").is_some())
+                            if tag.eq_ignore_ascii_case("iframe")
+                                || tag.eq_ignore_ascii_case("frame")
                             {
                                 found_frame = true;
                                 break;
@@ -248,12 +245,6 @@ impl Page {
                 })
             })
             .unwrap_or((false, false));
-        if has_shadow || has_frames {
-            if let Some(js) = &mut self.js {
-                js.load_iframe_srcs(has_shadow);
-            }
-        }
-
         if self.fetch_parser_media {
             if let Some(items) = self.with_dom(|dom_ref| {
                 super::load::collect_parser_media_resources(
@@ -273,7 +264,11 @@ impl Page {
         // listeners never registered, frameworks never bootstrapped,
         // page.click() handlers were no-ops. Now scripts run regardless
         // of waitUntil and DCL means "DOM parsed AND scripts executed".
-        self.execute_scripts(nav_deadline, wait_until).await;
+        // Parser iframes are booted in document order during `execute_scripts`
+        // so frames after `<head>` scripts do not emit CSP/load microtasks
+        // before earlier scripts register listeners.
+        self.execute_scripts(nav_deadline, wait_until, has_frames, has_shadow)
+            .await;
         let scripts_ms = t_scripts.elapsed().as_micros();
 
         // One structured line per navigation (DITING_NAV_TIMING). The

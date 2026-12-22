@@ -22,8 +22,12 @@ use crate::webidl::finalize::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
 };
 use crate::webidl::worker::worker_core::call_method;
-pub(crate) use extra::check_iframe_script_attr_csp;
 pub use extra::parse_reporting_endpoints;
+pub(crate) use extra::{
+    append_iframe_meta_csp, check_iframe_script_attr_csp, check_iframe_subresource_csp,
+    check_iframe_timer_csp, consume_prechecked_img_csp, init_iframe_csp_for_el,
+    is_same_doc_fragment_nav as is_same_doc_fragment_nav_pub,
+};
 use v8::{Local, Name, PropertyAttribute};
 
 const PRIV_CSP_BODY: &str = "diting:csp_report_body";
@@ -35,8 +39,8 @@ const MAX_BUFFERED_REPORTS: u32 = 100;
 
 #[rustfmt::skip]
 const CSP_BODY_FIELDS: [&str; 11] = [
-    "documentURL", "referrer", "blockedURL", "effectiveDirective", "originalPolicy",
-    "sourceFile", "sample", "disposition", "statusCode", "lineNumber", "columnNumber",
+    "blockedURL", "columnNumber", "disposition", "documentURL", "effectiveDirective",
+    "lineNumber", "originalPolicy", "referrer", "sample", "sourceFile", "statusCode",
 ];
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -137,25 +141,25 @@ fn build_csp_body_values<'s>(
     let col = u32_prop(scope, v, "columnNumber");
 
     let items: [Local<v8::Value>; 11] = [
-        v8_str(scope, &doc_uri).into(),
-        v8_str(scope, &referrer).into(),
         str_or_null(scope, &blocked),
-        v8_str(scope, &eff_dir).into(),
-        v8_str(scope, &orig_pol).into(),
-        str_or_null(scope, &src_file),
-        v8_str(scope, &sample).into(),
-        v8_str(scope, disp_s).into(),
-        v8::Integer::new_from_unsigned(scope, status).into(),
-        if line == 0 && src_file.is_empty() {
-            v8::null(scope).into()
-        } else {
-            v8::Number::new(scope, f64::from(line)).into()
-        },
         if col == 0 && src_file.is_empty() {
             v8::null(scope).into()
         } else {
             v8::Number::new(scope, f64::from(col)).into()
         },
+        v8_str(scope, disp_s).into(),
+        v8_str(scope, &doc_uri).into(),
+        v8_str(scope, &eff_dir).into(),
+        if line == 0 && src_file.is_empty() {
+            v8::null(scope).into()
+        } else {
+            v8::Number::new(scope, f64::from(line)).into()
+        },
+        v8_str(scope, &orig_pol).into(),
+        v8_str(scope, &referrer).into(),
+        v8_str(scope, &sample).into(),
+        str_or_null(scope, &src_file),
+        v8::Integer::new_from_unsigned(scope, status).into(),
     ];
     let arr = v8::Array::new(scope, 11);
     for (i, item) in items.into_iter().enumerate() {
@@ -180,20 +184,13 @@ fn body_array_to_plain_obj<'s>(
 
 fn make_csp_report_object<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _global: Local<'_, v8::Object>,
     v: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Object> {
     let vals = build_csp_body_values(scope, v);
-    let body = if let Some(proto) = prop_obj(scope, global, "CSPViolationReportBody")
-        .and_then(|c| get_prop(scope, c, "prototype"))
-    {
-        v8::Object::with_prototype_and_properties(scope, proto, &[], &[])
-    } else {
-        v8::Object::new(scope)
-    };
-    set_priv(scope, body, PRIV_CSP_BODY, vals.into());
-    let tv = v8::Boolean::new(scope, true);
-    set_priv(scope, body, PRIV_REPORT_BODY_BRAND, tv.into());
+    // CSP3 `dictionary CSPViolationReportBody : ReportBody`: ReportingObserver
+    // receives a plain dictionary object (`Object.prototype`, own keys, no `toJSON`).
+    let body = body_array_to_plain_obj(scope, vals);
 
     let report = v8::Object::new(scope);
     let ty_v = v8_str(scope, "csp-violation");
@@ -1123,13 +1120,29 @@ webidl_cb!(fn cb_csp_load_iframe_src(scope, global, args) -> Option<()> {
         || low.starts_with("blob:")
         || low.starts_with("data:");
     let is_same_doc_hash = extra::is_same_doc_fragment_nav(scope, global, el_val, trimmed);
-    if !is_same_doc_hash
-        && !trimmed.is_empty()
-        && low != "about:blank"
-        && low != "about:srcdoc"
-        && !low.starts_with("javascript:")
-        && !check_element_csp(scope, global, "frame", trimmed, "")
+    let frame_allowed = if is_same_doc_hash
+        || trimmed.is_empty()
+        || low == "about:blank"
+        || low == "about:srcdoc"
+        || low.starts_with("javascript:")
     {
+        true
+    } else if let Some(od) = as_obj(el_val)
+        .and_then(|el| prop_obj(scope, el, "ownerDocument"))
+        .filter(|d| prop_obj(scope, *d, "_iframeEl").is_some())
+    {
+        extra::check_iframe_subresource_csp(
+            scope,
+            global,
+            od,
+            as_obj(el_val),
+            "frame",
+            trimmed,
+        )
+    } else {
+        check_element_csp(scope, global, "frame", trimmed, "")
+    };
+    if !frame_allowed {
         if let Some(el) = as_obj(el_val) {
             let tv = v8::Boolean::new(scope, true);
             let k = v8_str(scope, "_iframeBlocked");

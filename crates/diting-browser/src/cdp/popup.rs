@@ -54,7 +54,11 @@ function _resolve(u) {
   if (u === undefined || u === null || u === '' || u === 'about:blank') return 'about:blank';
   try { return new URL(String(u), location.href).href; } catch (e) { return String(u); }
 }
+var _prevOpen = typeof window.open === 'function' ? window.open : null;
 window.open = function open(url, target, features) {
+  if (url !== undefined && url !== null && /^\s*javascript:/i.test(String(url)) && _prevOpen) {
+    return _prevOpen.apply(this, arguments);
+  }
   var tgt = (target === undefined || target === null) ? '' : String(target);
   var resolved = _resolve(url);
   if (tgt === '_self') {
@@ -119,6 +123,7 @@ window.open = function open(url, target, features) {
     }
   } catch (e) {}
   _popups[pid] = handle;
+  try { Object.defineProperty(handle, '__ditingPopupId', { value: pid, configurable: true }); } catch (e) {}
   if (handle.name) _namedPopups[handle.name] = handle;
   var featRaw = (features === undefined || features === null) ? '' : String(features);
   _send('Page.windowOpen', {
@@ -127,15 +132,18 @@ window.open = function open(url, target, features) {
     windowFeatures: featRaw ? featRaw.split(',').map(function(s){ return s.trim(); }).filter(Boolean) : [],
     userGesture: true
   });
-  _send('__diting_window_open', {
-    popupId: pid,
-    url: resolved,
-    target: tgt,
-    noopener: noopener,
-    background: false,
-    openerOrigin: openerOrigin,
-    sessionSnapshot: sessionSnapshot
-  });
+  var _isLocalInIsolate = /^(?:blob|data):/i.test(resolved);
+  if (!_isLocalInIsolate) {
+    _send('__diting_window_open', {
+      popupId: pid,
+      url: resolved,
+      target: tgt,
+      noopener: noopener,
+      background: false,
+      openerOrigin: openerOrigin,
+      sessionSnapshot: sessionSnapshot
+    });
+  }
   return noopener ? null : handle;
 };
 function _intL(fn) {

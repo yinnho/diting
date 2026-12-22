@@ -8,7 +8,7 @@ use v8::{Local, PropertyDescriptor};
 
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, idx_arr, idx_bool, idx_fn, idx_i32, idx_map, idx_obj, idx_set, idx_str_lossy,
-    istr, prop_arr, prop_fn, prop_obj, webidl_cb,
+    istr, priv_get, priv_set, prop_fn, prop_obj, set_prop_str, webidl_cb,
 };
 use crate::webidl::dom::domcore_node::ops_obj;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
@@ -17,7 +17,7 @@ use crate::webidl::perf::navigator_subs::{dir_scope, make_sw_registration, new_d
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_sw_promise_exec, cb_sw_wself_fn, cb_sw_clients_fn, cb_sw_wait_until, cb_sw_reg_method,
-    cb_sw_post_msg_task,
+    cb_sw_post_msg_task, cb_worker_swc_method,
 );
 
 // Per-realm SW state stored in `v8::Private("diting:swst")` on `global` (Array len 6):
@@ -352,9 +352,17 @@ pub(crate) fn sw_ready_promise<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Value>> {
-    let st = ensure_sw_state(scope, global);
     let (href, _) = doc_href_and_origin(scope, global);
-    if let Some(entry) = find_matching_reg_entry(scope, global, st, &href) {
+    sw_ready_promise_for_base(scope, global, &href)
+}
+
+pub(crate) fn sw_ready_promise_for_base<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    href: &str,
+) -> Option<Local<'s, v8::Value>> {
+    let st = ensure_sw_state(scope, global);
+    if let Some(entry) = find_matching_reg_entry(scope, global, st, href) {
         let reg_obj = entry.get_index(scope, RE_REG_OBJ)?;
         let is_active = as_obj(reg_obj)
             .and_then(|ro| get_prop(scope, ro, "active"))
@@ -372,7 +380,7 @@ pub(crate) fn sw_ready_promise<'s>(
         }
         return Some(p);
     }
-    if has_inflight_for_url(scope, st, &href) {
+    if has_inflight_for_url(scope, st, href) {
         let (p, res_fn) = new_waiter_promise(scope, global)?;
         if let Some(waiters) = idx_arr(scope, st, ST_READY_WAITERS) {
             if waiters.length() < 1024 {
@@ -381,7 +389,7 @@ pub(crate) fn sw_ready_promise<'s>(
         }
         return Some(p);
     }
-    let reg = make_sw_registration(scope, &dir_scope(&href));
+    let reg = make_sw_registration(scope, &dir_scope(href));
     let resolver = v8::PromiseResolver::new(scope)?;
     let _ = resolver.resolve(scope, reg.into());
     Some(resolver.get_promise(scope).into())
@@ -392,14 +400,24 @@ pub(crate) fn sw_get_registration<'s>(
     global: Local<'s, v8::Object>,
     client_url_arg: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
-    let st = ensure_sw_state(scope, global);
     let (doc_href, doc_origin) = doc_href_and_origin(scope, global);
+    sw_get_registration_for_base(scope, global, &doc_href, &doc_origin, client_url_arg)
+}
+
+pub(crate) fn sw_get_registration_for_base<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    doc_href: &str,
+    doc_origin: &str,
+    client_url_arg: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Value>> {
+    let st = ensure_sw_state(scope, global);
     let target_url = if client_url_arg.is_undefined() {
-        doc_href
+        doc_href.to_string()
     } else {
         let resolved = {
             v8::tc_scope!(let tc, scope);
-            let dh = v8_str(tc, &doc_href);
+            let dh = v8_str(tc, doc_href);
             prop_fn(tc, global, "URL")
                 .and_then(|u| u.new_instance(tc, &[client_url_arg, dh.into()]))
                 .and_then(|u| get_prop(tc, u, "href"))
@@ -444,8 +462,16 @@ pub(crate) fn sw_get_registrations<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Value>> {
-    let st = ensure_sw_state(scope, global);
     let (_, doc_origin) = doc_href_and_origin(scope, global);
+    sw_get_registrations_for_origin(scope, global, &doc_origin)
+}
+
+pub(crate) fn sw_get_registrations_for_origin<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    doc_origin: &str,
+) -> Option<Local<'s, v8::Value>> {
+    let st = ensure_sw_state(scope, global);
     let out = v8::Array::new(scope, 0);
     if let Some(regs) = idx_map(scope, st, ST_REGS) {
         let flat = regs.as_array(scope);
@@ -468,6 +494,84 @@ pub(crate) fn sw_get_registrations<'s>(
     let resolver = v8::PromiseResolver::new(scope)?;
     let _ = resolver.resolve(scope, out.into());
     Some(resolver.get_promise(scope).into())
+}
+
+// Worker `navigator.serviceWorker` container callbacks (bound to worker `surf`):
+// 0: register(scriptURL, opts), 1: getRegistration(clientURL), 2: getRegistrations(),
+// 3: get ready, 4: startMessages()
+webidl_cb!(fn cb_worker_swc_method(scope, global, args, mut rv) -> Option<()> {
+    let ctx = as_arr(args.data())?;
+    let op = idx_i32(scope, ctx, 0).unwrap_or(-1);
+    let surf = idx_obj(scope, ctx, 1)?;
+    let (href, origin) = doc_href_and_origin(scope, surf);
+    let out = match op {
+        0 => crate::webidl::perf::navigator_subs::sw_register_with_base(
+            scope,
+            global,
+            &href,
+            &origin,
+            args.get(0),
+            args.get(1),
+        ),
+        1 => sw_get_registration_for_base(scope, global, &href, &origin, args.get(0)),
+        2 => sw_get_registrations_for_origin(scope, global, &origin),
+        3 => sw_ready_promise_for_base(scope, global, &href),
+        _ => None,
+    };
+    if let Some(v) = out {
+        rv.set(v);
+    }
+});
+
+pub(crate) fn make_worker_sw_container<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    surf: Local<'s, v8::Object>,
+) -> Local<'s, v8::Object> {
+    let proto = proto_or_et(scope, global, "ServiceWorkerContainer");
+    let swc = v8::Object::with_prototype_and_properties(scope, proto, &[], &[]);
+    let nv = v8::null(scope);
+    def_own_val(scope, swc, "controller", nv.into(), true);
+    def_own_val(scope, swc, "oncontrollerchange", nv.into(), true);
+    def_own_val(scope, swc, "onmessage", nv.into(), true);
+    def_own_val(scope, swc, "onmessageerror", nv.into(), true);
+    let f_reg = mk_ctx_fn(scope, cb_worker_swc_method, "register", 1, 0, surf.into());
+    let f_get = mk_ctx_fn(
+        scope,
+        cb_worker_swc_method,
+        "getRegistration",
+        0,
+        1,
+        surf.into(),
+    );
+    let f_gets = mk_ctx_fn(
+        scope,
+        cb_worker_swc_method,
+        "getRegistrations",
+        0,
+        2,
+        surf.into(),
+    );
+    let f_start = mk_ctx_fn(
+        scope,
+        cb_worker_swc_method,
+        "startMessages",
+        0,
+        4,
+        surf.into(),
+    );
+    def_own_val(scope, swc, "register", f_reg.into(), true);
+    def_own_val(scope, swc, "getRegistration", f_get.into(), true);
+    def_own_val(scope, swc, "getRegistrations", f_gets.into(), true);
+    def_own_val(scope, swc, "startMessages", f_start.into(), true);
+    let f_ready = mk_ctx_fn(scope, cb_worker_swc_method, "get ready", 0, 3, surf.into());
+    let undef_v: Local<v8::Value> = v8::undefined(scope).into();
+    let mut desc = PropertyDescriptor::new_from_get_set(f_ready.into(), undef_v);
+    desc.set_enumerable(true);
+    desc.set_configurable(true);
+    let rk = v8_str(scope, "ready");
+    let _ = swc.define_property(scope, rk.into(), &desc);
+    swc
 }
 
 // 0: reg.update(), 1: reg.unregister(), 2: sw.postMessage(msg)
@@ -627,53 +731,23 @@ webidl_cb!(fn cb_sw_post_msg_task(scope, global, args) -> Option<()> {
 });
 
 // `wself` methods:
-// 0: addEventListener(type, fn)
-// 1: removeEventListener(type, fn)
+// 0: addEventListener(type, fn, opts) -> forwards to EventTarget `et`
+// 1: removeEventListener(type, fn, opts) -> forwards to EventTarget `et`
 // 2: skipWaiting()
-// 3: sw_self_fetch(input, init) -> bypasses SW re-entrancy
-// 4: noop importScripts
+// 3: sw_self_fetch(input, init) -> bypasses SW re-entrancy & document CSP
 webidl_cb!(fn cb_sw_wself_fn(scope, global, args, mut rv) -> Option<()> {
     let ctx = as_arr(args.data())?;
     let op = idx_i32(scope, ctx, 0).unwrap_or(-1);
     match op {
         0 | 1 => {
-            let wself = idx_obj(scope, ctx, 1)?;
-            let ty = args.get(0).to_rust_string_lossy(scope);
-            let cb = args.get(1);
-            if !cb.is_function() {
-                return None;
-            }
-            let tbl = prop_obj(scope, wself, "_swListeners")?;
-            let list = prop_arr(scope, tbl, &ty).unwrap_or_else(|| {
-                let a = v8::Array::new(scope, 0);
-                set_prop(scope, tbl, &ty, a.into());
-                a
-            });
-            if op == 0 {
-                for i in 0..list.length() {
-                    if list
-                        .get_index(scope, i)
-                        .is_some_and(|v| v.strict_equals(cb))
-                    {
-                        return None;
-                    }
-                }
-                if list.length() < 1024 {
-                    list.set_index(scope, list.length(), cb);
-                }
+            let et = idx_obj(scope, ctx, 1)?;
+            let method = if op == 0 {
+                "addEventListener"
             } else {
-                let fresh = v8::Array::new(scope, 0);
-                let mut idx = 0u32;
-                for i in 0..list.length() {
-                    if let Some(v) = list.get_index(scope, i) {
-                        if !v.strict_equals(cb) {
-                            fresh.set_index(scope, idx, v);
-                            idx += 1;
-                        }
-                    }
-                }
-                set_prop(scope, tbl, &ty, fresh.into());
-            }
+                "removeEventListener"
+            };
+            let fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
+            let _ = call_method(scope, et, method, &fwd);
         }
         2 => {
             if let Some(entry) = idx_arr(scope, ctx, 1) {
@@ -811,17 +885,36 @@ fn boot_service_worker<'s>(
     global: Local<'s, v8::Object>,
     entry: Local<'s, v8::Array>,
     code: &str,
+    resp_hdrs: Option<&super::service_worker_fetch::SwRespHeaders>,
 ) -> Result<Local<'s, v8::Object>, Local<'s, v8::Value>> {
-    let noop_imp = mk_ctx_fn(scope, cb_sw_wself_fn, "importScripts", 0, 4, entry.into());
-    let kind_s = v8_str(scope, "service");
     let su_v = entry
         .get_index(scope, RE_SCRIPT_URL)
         .unwrap_or_else(|| v8_str(scope, "").into());
+    let shim = v8::Object::new(scope);
+    set_prop(scope, shim, "_url", su_v);
+    if let Some(h) = resp_hdrs {
+        for (k, v) in [
+            ("_respCsp", &h.csp),
+            ("_respCspReportOnly", &h.csp_ro),
+            ("_respReportingEndpoints", &h.reporting_endpoints),
+            ("_respReportTo", &h.report_to),
+            ("_respReferrerPolicy", &h.referrer_policy),
+        ] {
+            if !v.is_empty() {
+                set_prop_str(scope, shim, k, v);
+            }
+        }
+    }
+    let imp_fn =
+        call_global(scope, global, "_workerImportScripts", &[shim.into()]).unwrap_or_else(|| {
+            mk_ctx_fn(scope, cb_sw_wself_fn, "importScripts", 0, 4, entry.into()).into()
+        });
+    let kind_s = v8_str(scope, "service");
     let wself_template = call_global(
         scope,
         global,
         "_workerSurfaceCommon",
-        &[noop_imp.into(), kind_s.into(), su_v],
+        &[imp_fn, kind_s.into(), su_v],
     )
     .and_then(as_obj)
     .unwrap_or_else(|| v8::Object::new(scope));
@@ -849,6 +942,39 @@ fn boot_service_worker<'s>(
     set_prop(scope, wself_template, "onactivate", nv.into());
     set_prop(scope, wself_template, "onfetch", nv.into());
     set_prop(scope, wself_template, "onmessage", nv.into());
+    set_prop(scope, wself_template, "onerror", nv.into());
+
+    // Wire single-stack worker networking (URL resolution against scriptURL,
+    // document-CSP bypass, and worker connect-src enforcement), real EventTarget
+    // dispatch, response-header CSP/Trusted Types hooks, and worker timers.
+    super::worker_net::attach_worker_network_wrappers(
+        scope,
+        global,
+        wself_template,
+        "",
+        Some(shim),
+    );
+    let et = prop_fn(scope, global, "EventTarget")
+        .and_then(|c| c.new_instance(scope, &[]))
+        .unwrap_or_else(|| v8::Object::new(scope));
+    let f_add = mk_ctx_fn(scope, cb_sw_wself_fn, "addEventListener", 2, 0, et.into());
+    let f_rem = mk_ctx_fn(
+        scope,
+        cb_sw_wself_fn,
+        "removeEventListener",
+        2,
+        1,
+        et.into(),
+    );
+    set_prop(scope, wself_template, "addEventListener", f_add.into());
+    set_prop(scope, wself_template, "removeEventListener", f_rem.into());
+    if let Some(dis_fn) = prop_obj(scope, et, "dispatchEvent") {
+        if let Some(bound) = call_method(scope, dis_fn, "bind", &[et.into()]) {
+            set_prop(scope, wself_template, "dispatchEvent", bound);
+        }
+    }
+    super::worker_csp::install_worker_csp_checker(scope, global, wself_template, shim, Some(et));
+    super::worker_classic::attach_worker_timers(scope, global, wself_template, shim, et, None, -1);
 
     // Boot ServiceWorker inside a real `BARE_CONTEXT_SNAPSHOT_INDEX` child
     // `v8::Context` (genuine per-realm ES intrinsics, native global lexical
@@ -863,29 +989,9 @@ fn boot_service_worker<'s>(
         return Err(v8::undefined(scope).into());
     };
     let wself = Local::new(scope, &wg_g);
-
-    let null_proto = v8::null(scope);
-    let listeners = v8::Object::with_prototype_and_properties(scope, null_proto.into(), &[], &[]);
-    def_own_val(scope, wself, "_swListeners", listeners.into(), false);
-    let f_add = mk_ctx_fn(
-        scope,
-        cb_sw_wself_fn,
-        "addEventListener",
-        2,
-        0,
-        wself.into(),
-    );
-    let f_rem = mk_ctx_fn(
-        scope,
-        cb_sw_wself_fn,
-        "removeEventListener",
-        2,
-        1,
-        wself.into(),
-    );
-    set_prop(scope, wself, "addEventListener", f_add.into());
-    set_prop(scope, wself, "removeEventListener", f_rem.into());
-    set_prop(scope, wself, "importScripts", noop_imp.into());
+    set_prop(scope, shim, "_workerSelf", wself.into());
+    set_prop(scope, shim, "_workerRaw", wself.into());
+    priv_set(scope, wself, b"diting#sw_et", et.into());
 
     let scope_str = idx_str_lossy(scope, entry, RE_SCOPE).unwrap_or_default();
     if let Some(realm) = crate::realm_state::ensure_realm_from_scope(scope) {
@@ -1022,29 +1128,13 @@ fn dispatch_wself_event_in_scope(
             tc.reset();
         }
     }
-    if let Some(list) = prop_obj(tc, wself, "_swListeners")
-        .and_then(|t| get_prop(tc, t, ty))
-        .and_then(as_arr)
-    {
-        const MAX_SW_LISTENERS: u32 = 4096;
-        let snap_len = list.length().min(MAX_SW_LISTENERS);
-        let mut fns = Vec::with_capacity((snap_len as usize).min(64));
-        for i in 0..snap_len {
-            if tc.is_execution_terminating() {
+    if let Some(et) = priv_get(tc, wself, b"diting#sw_et").and_then(as_obj) {
+        let _ = call_method(tc, et, "dispatchEvent", &[ev.into()]);
+        if tc.has_caught() {
+            if tc.has_terminated() {
                 return;
             }
-            if let Some(f) = idx_fn(tc, list, i) {
-                fns.push(f);
-            }
-        }
-        for f in fns {
-            let _ = f.call(tc, wself.into(), &[ev.into()]);
-            if tc.has_caught() {
-                if tc.has_terminated() {
-                    return;
-                }
-                tc.reset();
-            }
+            tc.reset();
         }
     }
 }
@@ -1087,6 +1177,7 @@ pub(crate) fn make_extendable_event<'s>(
     (ev, wait_arr)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn create_reg_and_sw_objects<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
@@ -1095,6 +1186,7 @@ pub(crate) fn create_reg_and_sw_objects<'s>(
     code: &str,
     already_active: bool,
     reuse_reg: Option<Local<'s, v8::Object>>,
+    resp_hdrs: Option<&super::service_worker_fetch::SwRespHeaders>,
 ) -> Result<Local<'s, v8::Array>, Local<'s, v8::Value>> {
     let entry = v8::Array::new(scope, 10);
     let sc_v = v8_str(scope, scope_str);
@@ -1173,7 +1265,7 @@ pub(crate) fn create_reg_and_sw_objects<'s>(
     def_own_val(scope, reg_obj, "unregister", f_unr.into(), true);
     def_own_val(scope, sw_obj, "postMessage", f_pm.into(), true);
 
-    boot_service_worker(scope, global, entry, code)?;
+    boot_service_worker(scope, global, entry, code, resp_hdrs)?;
     Ok(entry)
 }
 
@@ -1222,7 +1314,8 @@ fn maybe_hydrate_from_host<'s>(
         if sc.is_empty() {
             continue;
         }
-        if let Ok(entry) = create_reg_and_sw_objects(scope, global, &sc, &su, &cd, true, None) {
+        if let Ok(entry) = create_reg_and_sw_objects(scope, global, &sc, &su, &cd, true, None, None)
+        {
             entry.set_index(scope, RE_CLAIMED, tv.into());
             let sc_v = v8_str(scope, &sc);
             let _ = regs.set(scope, sc_v.into(), entry.into());

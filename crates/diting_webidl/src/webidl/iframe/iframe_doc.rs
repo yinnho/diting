@@ -1119,6 +1119,7 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
                                 }
                             }
                         }
+                        super::iframe_runner::boot_iframe_parser_images(scope, global, this);
                         return;
                     }
                 }
@@ -1134,6 +1135,7 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
                     scope, global, body, next,
                 );
             }
+            super::iframe_runner::boot_iframe_parser_images(scope, global, this);
         }
         16 => {
             let mut chunk = String::new();
@@ -1145,6 +1147,23 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
             let _ = call_method(scope, this, "write", &[next.into()]);
         }
         17 => {
+            // HTML §8.4.2 step 16: `document.open()` aborts any in-flight navigation
+            // on the hosting browsing context while preserving its Policy Container.
+            if let Some(el) = prop_obj(scope, this, "_iframeEl") {
+                let cur_seq = get_prop(scope, el, "_iframeLoadSeq")
+                    .and_then(|v| v.number_value(scope))
+                    .filter(|n| n.is_finite() && *n > 0.0)
+                    .unwrap_or(0.0);
+                if cur_seq > 0.0 {
+                    let next_seq = v8::Number::new(scope, cur_seq + 1.0);
+                    crate::webidl::html::htmlelem_core::def_own_hidden(
+                        scope,
+                        el,
+                        "_iframeLoadSeq",
+                        next_seq.into(),
+                    );
+                }
+            }
             if let Some(old_root) = prop_obj(scope, this, "_root") {
                 set_prop_bool(scope, old_root, "_isIframeDocRoot", false);
             }
@@ -1162,6 +1181,7 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
                 set_prop_str(scope, this, "_writeBuf", "");
                 populate_iframe_doc_html(scope, global, this, &buf);
                 super::iframe_scripts::run_iframe_close_scripts(scope, global, this);
+                super::iframe_runner::boot_iframe_parser_images(scope, global, this);
             }
         }
         19 | 20 => {

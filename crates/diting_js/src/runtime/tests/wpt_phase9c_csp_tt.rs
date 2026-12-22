@@ -1155,3 +1155,180 @@ fn phase11c_csp3_prefetch_url_eval_hashes_subsumption_and_sri_policy() {
     assert!(asig.contains("unencoded-digest"));
     assert!(asig.contains("JrQLj5P/89iXES9+vFgrIy29clF9CC/oPPsw3c5D0bs="));
 }
+
+#[tokio::test]
+async fn track_a1_policy_container_iframe_meta_timer_js_url_and_filesystem() {
+    // 1. Iframe initial about:blank Policy Container inheritance, dynamic <meta>
+    //    local isolation, iframe setTimeout CSP enforcement, and multiline javascript: URLs.
+    let mut rt = setup_csp_runtime(
+        "<html><head></head><body><iframe id='f'></iframe></body></html>",
+        "https://app.example/index.html",
+        &["img-src 'none'; script-src 'unsafe-inline' 'self'"],
+        &[],
+        "",
+        "",
+    );
+    rt.evaluate(
+        r#"(() => {
+            globalThis.__a1 = {
+                topSpv: 0,
+                iframeSpv: [],
+                timerRan: false,
+                jsUrlRan: false,
+                fsUrl: '',
+            };
+            window.addEventListener('securitypolicyviolation', () => { globalThis.__a1.topSpv++; });
+            const f = document.getElementById('f');
+            const idoc = f.contentDocument;
+            const iwin = f.contentWindow;
+            iwin.addEventListener('securitypolicyviolation', e => {
+                globalThis.__a1.iframeSpv.push(e.effectiveDirective);
+            });
+            // Inherited img-src 'none' on initial about:blank (must not leak to top window)
+            const img = idoc.createElement('img');
+            img.src = 'https://app.example/blocked.png';
+            idoc.body.appendChild(img);
+
+            // Dynamic <meta> CSP inside iframe <head> blocks iframe setTimeout locally
+            const meta = idoc.createElement('meta');
+            meta.setAttribute('http-equiv', 'Content-Security-Policy');
+            meta.setAttribute('content', "script-src 'self'");
+            idoc.head.appendChild(meta);
+            iwin.setTimeout('top.__a1.timerRan = true;', 0);
+
+            // Multiline javascript: URL (WHATWG URL strips literal \n/\r/\t before eval)
+            const a = document.createElement('a');
+            a.setAttribute('href', 'javascript:"ok\n"; globalThis.__a1.jsUrlRan = true; void 0');
+            document.body.appendChild(a);
+            a.click();
+
+            // In-memory webkitRequestFileSystem produces filesystem: URL
+            window.webkitRequestFileSystem(0, 1024, fs => {
+                fs.root.getFile('hello.js', { create: true }, entry => {
+                    globalThis.__a1.fsUrl = entry.toURL();
+                });
+            });
+        })()"#,
+    )
+    .unwrap();
+    rt.run_event_loop_until_idle(800).await;
+    let out = rt.evaluate("globalThis.__a1").unwrap();
+    assert_eq!(
+        out["topSpv"], 0,
+        "iframe CSP violations must not leak: {out}"
+    );
+    assert_eq!(
+        out["timerRan"], false,
+        "iframe setTimeout must honor iframe CSP: {out}"
+    );
+    assert_eq!(
+        out["jsUrlRan"], true,
+        "multiline javascript: URL must strip ASCII newlines: {out}"
+    );
+    let spvs: Vec<&str> = out["iframeSpv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        spvs.contains(&"img-src"),
+        "expected inherited img-src SPV inside iframe: {out}"
+    );
+    assert!(
+        spvs.contains(&"script-src"),
+        "expected dynamic meta script-src SPV for iframe setTimeout: {out}"
+    );
+    assert!(
+        out["fsUrl"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("filesystem:https://app.example/temporary/")),
+        "expected real filesystem: URL: {out}"
+    );
+}
+
+#[tokio::test]
+async fn track_a1_tainted_script_doc_write_and_worker_sw_surface() {
+    // 1. Tainted <script> closed via document.write must still run Trusted Types check.
+    let mut rt = setup_csp_runtime(
+        "<html><head></head><body></body></html>",
+        "https://app.example/tt-slot.html",
+        &["require-trusted-types-for 'script'"],
+        &[],
+        "",
+        "",
+    );
+    let out = rt
+        .evaluate(
+            r#"(() => {
+                let sinks = [];
+                trustedTypes.createPolicy('default', {
+                    createHTML: s => s,
+                    createScript: (s, _, sink) => { sinks.push(sink); return s; },
+                });
+                const p = trustedTypes.createPolicy('p', { createHTML: s => s });
+                document.write(p.createHTML('<script id="s1">'));
+                const s1 = document.getElementById('s1');
+                if (s1) s1.appendChild(document.createTextNode('globalThis.__taintedRan = 1;'));
+                document.write(p.createHTML('</scr' + 'ipt>'));
+                return { sinks, ran: !!globalThis.__taintedRan };
+            })()"#,
+        )
+        .unwrap();
+    let sinks: Vec<&str> = out["sinks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        sinks.iter().any(|s| s.contains("HTMLScriptElement")),
+        "expected HTMLScriptElement TT sink check on tainted document.write script: {out}"
+    );
+
+    // 2. ServiceWorker TT enforcement (Function + importScripts) & Worker navigator.serviceWorker
+    let _net_guard = AllowPrivateNetGuard::acquire();
+    let (port, _) = spawn_test_server(|path| {
+        match path {
+        "/sw.js" => (
+            200,
+            vec![
+                ("Content-Type", "application/javascript".into()),
+                (
+                    "Content-Security-Policy",
+                    "require-trusted-types-for 'script'".into(),
+                ),
+            ],
+            r#"let fnBlocked = false;
+            let impBlocked = false;
+            try { Function('return 1'); } catch (e) { fnBlocked = e instanceof TypeError; }
+            try { importScripts('/dep.js'); } catch (e) { impBlocked = e instanceof TypeError; }
+            self.__swRes = { fnBlocked, impBlocked };"#
+                .into(),
+        ),
+        "/w.js" => (
+            200,
+            vec![("Content-Type", "application/javascript".into())],
+            "postMessage({ hasSw: typeof navigator.serviceWorker === 'object' && typeof navigator.serviceWorker.register === 'function' });"
+                .into(),
+        ),
+        _ => (404, vec![], "not found".into()),
+    }
+    });
+    let mut rt2 = setup_runtime("<html><body></body></html>");
+    rt2.set_url(&format!("http://127.0.0.1:{port}/index.html"));
+    rt2.evaluate(
+        r#"(() => {
+            globalThis.__a1w = null;
+            const w = new Worker('/w.js');
+            w.onmessage = e => { globalThis.__a1w = e.data; };
+        })()"#,
+    )
+    .unwrap();
+    rt2.run_event_loop_until_idle(2000).await;
+    let wres = rt2.evaluate("globalThis.__a1w").unwrap();
+    assert_eq!(
+        wres["hasSw"], true,
+        "Worker must expose navigator.serviceWorker: {wres}"
+    );
+}

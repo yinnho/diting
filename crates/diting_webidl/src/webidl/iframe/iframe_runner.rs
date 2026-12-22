@@ -99,6 +99,48 @@ fn dispatch_frame_event(
     }
 }
 
+/// Single-stack parser `<img>` loader for elements parsed inside an iframe or
+/// auxiliary popup (`srcdoc`, `blob:`, `data:`, `document.write`, `innerHTML`).
+pub(crate) fn boot_iframe_parser_images_in(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    root: Local<'_, v8::Object>,
+) {
+    v8::tc_scope!(let tc, scope);
+    let sel = v8_str(tc, "img[src]");
+    let Some(list) = call_method(tc, root, "querySelectorAll", &[sel.into()]).and_then(as_obj)
+    else {
+        if tc.has_caught() {
+            tc.reset();
+        }
+        return;
+    };
+    let len = prop_u32(tc, list, "length").unwrap_or(0);
+    for i in 0..len {
+        let Some(img) = idx_obj(tc, list, i) else {
+            continue;
+        };
+        if prop_bool(tc, img, "_ditingIframeImgBooted") || prop_bool(tc, img, "_ditingRtBooted") {
+            continue;
+        }
+        set_prop_bool(tc, img, "_ditingIframeImgBooted", true);
+        crate::webidl::html::htmlelem_img_win::trigger_img_load(tc, global, img);
+    }
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
+
+pub(crate) fn boot_iframe_parser_images(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+) {
+    if let Some(root) = prop_obj(scope, doc, "_root") {
+        boot_iframe_parser_images_in(scope, global, root);
+    }
+}
+
 fn finish_srcdoc(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -147,6 +189,44 @@ fn finish_srcdoc(
             if is_seq_live(scope, el, seq) {
                 let win_et = super::iframe_proxy::event_target_for_iframe_win(scope, global, win);
                 dispatch_frame_event(scope, ev_ctor, win_et, "load", false);
+                if is_seq_live(scope, el, seq)
+                    && !super::iframe_nav::is_sandboxed_no_scripts(scope, el)
+                {
+                    let ps_k = v8_str(scope, "onpageshow");
+                    if let Some(body) = prop_obj(scope, doc, "body") {
+                        if let Some(code) = call_method(scope, body, "getAttribute", &[ps_k.into()])
+                            .filter(|v| v.is_string())
+                            .map(|v| v.to_rust_string_lossy(scope))
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            if crate::webidl::security::csp_report::check_iframe_script_attr_csp(
+                                scope,
+                                global,
+                                doc,
+                                Some(body),
+                                &code,
+                            ) {
+                                let nl = v8::null(scope);
+                                eval_in_frame(
+                                    scope,
+                                    global,
+                                    el,
+                                    doc,
+                                    win,
+                                    seq,
+                                    nl.into(),
+                                    &code,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    if is_seq_live(scope, el, seq) {
+                        let ps_ctor =
+                            prop_fn(scope, global, "PageTransitionEvent").unwrap_or(ev_ctor);
+                        dispatch_frame_event(scope, ps_ctor, win_et, "pageshow", false);
+                    }
+                }
             }
         }
         super::iframe_nav::restore_incumbent_window(scope, global, saved_inc);
@@ -446,6 +526,7 @@ fn run_srcdoc_step(
         }
         return;
     }
+    boot_iframe_parser_images(scope, global, doc);
     end_srcdoc_inflight(scope, global, guard);
     finish_srcdoc(scope, global, el, seq);
 }

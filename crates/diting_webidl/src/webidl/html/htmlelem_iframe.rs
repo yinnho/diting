@@ -82,7 +82,7 @@ fn in_iframe_doc(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) ->
     false
 }
 
-fn build_iframe_doc_win(
+pub(crate) fn build_iframe_doc_win(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
@@ -93,7 +93,7 @@ fn build_iframe_doc_win(
     build_iframe_doc_win_ct(scope, global, el, html, url, use_def_hidden, "");
 }
 
-fn build_iframe_doc_win_ct(
+pub(crate) fn build_iframe_doc_win_ct(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
@@ -134,6 +134,31 @@ fn build_iframe_doc_win_ct(
     };
     def_own_hidden(scope, el, "_iframeDoc", idoc.into());
     def_own_hidden(scope, el, "_iframeWin", iwin.into());
+    if prop_bool(scope, el, "_isAuxPopup") {
+        let opener_v = get_prop(scope, el, "_auxOpener")
+            .filter(|v| !v.is_undefined())
+            .unwrap_or_else(|| v8::null(scope).into());
+        let null_v: Local<v8::Value> = v8::null(scope).into();
+        let aux_face = prop_obj(scope, el, "_auxPopupReturn")
+            .map(Local::<v8::Value>::from)
+            .unwrap_or_else(|| iwin.into());
+        set_prop(scope, iwin, "opener", opener_v);
+        set_prop(scope, iwin, "top", aux_face);
+        set_prop(scope, iwin, "parent", aux_face);
+        set_prop(scope, iwin, "self", aux_face);
+        set_prop(scope, iwin, "window", aux_face);
+        set_prop(scope, iwin, "frameElement", null_v);
+        if let Some(perf) = prop_obj(scope, el, "_auxPerf") {
+            set_prop(scope, iwin, "performance", perf.into());
+        }
+        if let Some(stop_fn) = prop_fn(scope, el, "_auxStop") {
+            set_prop(scope, iwin, "stop", stop_fn.into());
+        }
+        if let Some(nm) = prop_str(scope, el, "_auxName").filter(|s| !s.is_empty()) {
+            let nsv = v8_str(scope, &nm);
+            set_prop(scope, iwin, "name", nsv.into());
+        }
+    }
     super::htmlelem_sub::install_iframe_screen(scope, global, el, iwin);
     if let (Some(slot_v), Some(main_css_proto)) = (
         priv_get(scope, global, b"diting#g:ssWmSlot"),
@@ -172,6 +197,9 @@ fn finish_empty_iframe_load(
     );
     let pwin = get_prop(scope, el, "_parentWin").unwrap_or_else(|| v8::undefined(scope).into());
     let _ = call_global(scope, global, "_registerIframe", &[el.into(), pwin]);
+    if fin_url != "data:text/html," {
+        crate::webidl::security::csp_report::init_iframe_csp_for_el(scope, global, el);
+    }
     {
         v8::tc_scope!(let tc, scope);
         let nav_s = v8_str(tc, "navigated");
@@ -317,47 +345,50 @@ pub(crate) fn load_iframe_request_impl(
     body: &str,
     force: bool,
 ) {
-    if !iframe_owner_doc_has_browsing_context(scope, el) {
+    if !prop_bool(scope, el, "_isAuxPopup") && !iframe_owner_doc_has_browsing_context(scope, el) {
         return;
     }
     let is_get = method.eq_ignore_ascii_case("GET");
     let srcdoc = el_get_attr(scope, el, "srcdoc");
     if is_get {
-        if let (Some(sd), false) = (srcdoc, force) {
-            let cur_u = get_prop(scope, el, "_iframeLoadUrl")
-                .filter(|v| !v.is_null_or_undefined())
-                .and_then(|v| v.to_string(scope))
-                .map(|s| s.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            let cur_seq = get_prop(scope, el, "_iframeLoadSeq")
-                .filter(|v| v.is_number())
-                .and_then(|v| v.number_value(scope))
-                .filter(|n| !n.is_nan())
-                .unwrap_or(0.0);
-            if cur_u == "about:srcdoc" && cur_seq > 0.0 {
+        if let Some(sd) = srcdoc {
+            if !force || url.trim().eq_ignore_ascii_case("about:srcdoc") {
+                let cur_u = get_prop(scope, el, "_iframeLoadUrl")
+                    .filter(|v| !v.is_null_or_undefined())
+                    .and_then(|v| v.to_string(scope))
+                    .map(|s| s.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                let cur_seq = get_prop(scope, el, "_iframeLoadSeq")
+                    .filter(|v| v.is_number())
+                    .and_then(|v| v.number_value(scope))
+                    .filter(|n| !n.is_nan())
+                    .unwrap_or(0.0);
+                if !force && cur_u == "about:srcdoc" && cur_seq > 0.0 {
+                    return;
+                }
+                let seq = cur_seq + 1.0;
+                let seq_num = v8::Number::new(scope, seq);
+                let sd_url = v8_str(scope, "about:srcdoc");
+                def_own_hidden(scope, el, "_iframeLoadSeq", seq_num.into());
+                def_own_hidden(scope, el, "_iframeLoadUrl", sd_url.into());
+                v8::tc_scope!(let tc, scope);
+                build_iframe_doc_win(tc, global, el, &sd, "about:srcdoc", false);
+                let pwin =
+                    get_prop(tc, el, "_parentWin").unwrap_or_else(|| v8::undefined(tc).into());
+                let _ = call_global(tc, global, "_registerIframe", &[el.into(), pwin]);
+                let seq_v = v8::Number::new(tc, seq);
+                let _ = call_global(tc, global, "_runSrcdocScripts", &[el.into(), seq_v.into()]);
+                if let Some(ex) = tc.exception() {
+                    tc.reset();
+                    let _ = crate::webidl::core::v8_util::priv_call(
+                        tc,
+                        global,
+                        b"diting#g:reportUncaughtError",
+                        &[ex],
+                    );
+                }
                 return;
             }
-            let seq = cur_seq + 1.0;
-            let seq_num = v8::Number::new(scope, seq);
-            let sd_url = v8_str(scope, "about:srcdoc");
-            def_own_hidden(scope, el, "_iframeLoadSeq", seq_num.into());
-            def_own_hidden(scope, el, "_iframeLoadUrl", sd_url.into());
-            v8::tc_scope!(let tc, scope);
-            build_iframe_doc_win(tc, global, el, &sd, "about:srcdoc", false);
-            let pwin = get_prop(tc, el, "_parentWin").unwrap_or_else(|| v8::undefined(tc).into());
-            let _ = call_global(tc, global, "_registerIframe", &[el.into(), pwin]);
-            let seq_v = v8::Number::new(tc, seq);
-            let _ = call_global(tc, global, "_runSrcdocScripts", &[el.into(), seq_v.into()]);
-            if let Some(ex) = tc.exception() {
-                tc.reset();
-                let _ = crate::webidl::core::v8_util::priv_call(
-                    tc,
-                    global,
-                    b"diting#g:reportUncaughtError",
-                    &[ex],
-                );
-            }
-            return;
         }
     }
 
@@ -1185,6 +1216,14 @@ fn ensure_lazy_iframe_pair(
         &lazy_url,
         true,
     );
+    let low = lazy_url.to_ascii_lowercase();
+    if low == "about:blank"
+        || low == "about:srcdoc"
+        || low.starts_with("blob:")
+        || low.starts_with("data:")
+    {
+        crate::webidl::security::csp_report::init_iframe_csp_for_el(scope, global, this);
+    }
 }
 
 webidl_cb!(pub(crate) fn cb_iframe_content_doc_get(scope, global, args, mut rv) -> Option<()> {

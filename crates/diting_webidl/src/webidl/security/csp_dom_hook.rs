@@ -229,6 +229,40 @@ webidl_cb!(fn cb_allows_inline_wrap(scope, global, args, mut rv) -> Option<()> {
                     break;
                 }
             }
+            // Also search open and closed shadow trees for matching `<style>`/`<script>`.
+            if matched.is_none() {
+                let mut roots = vec![doc];
+                let mut seen_roots = 0usize;
+                while let Some(root) = roots.pop() {
+                    if seen_roots >= 256 {
+                        break;
+                    }
+                    seen_roots += 1;
+                    let all = qsa_objs(tc, root, "*");
+                    for el in all {
+                        if let Some(sr) = get_prop(tc, el, "_shadowRoot")
+                            .filter(|v| v.is_object() && !v.is_null())
+                            .and_then(as_obj)
+                        {
+                            for s_el in qsa_objs(tc, sr, &kind_s) {
+                                if !prop_bool(tc, s_el, flag)
+                                    && truthy_str(tc, s_el, "textContent") == src_str
+                                {
+                                    matched = Some(s_el);
+                                    break;
+                                }
+                            }
+                            if matched.is_some() {
+                                break;
+                            }
+                            roots.push(sr);
+                        }
+                    }
+                    if matched.is_some() {
+                        break;
+                    }
+                }
+            }
             if matched.is_none() && kind_s == "style" {
                 matched = els.into_iter().find(|&el| !prop_bool(tc, el, flag));
             }

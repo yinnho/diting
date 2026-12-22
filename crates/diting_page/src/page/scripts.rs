@@ -175,6 +175,41 @@ impl Page {
             return;
         }
         let is_ext = script.src.is_some();
+        if let Some(raw_src) = script
+            .src
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let eff_base = (!script.base_url.is_empty())
+                .then(|| Url::parse(&script.base_url).ok())
+                .flatten();
+            let base_ref = eff_base.as_ref().or(self.url.as_ref());
+            let full_url = if raw_src.starts_with("http://") || raw_src.starts_with("https://") {
+                raw_src.to_string()
+            } else if let Some(b) = base_ref {
+                b.join(raw_src)
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|_| raw_src.to_string())
+            } else {
+                raw_src.to_string()
+            };
+            if let Some(js) = &mut self.js {
+                if js.has_csp() {
+                    let allowed = Url::parse(&full_url)
+                        .ok()
+                        .is_none_or(|u| js.csp_allows_external_script(&u, script.nonce.as_deref()));
+                    if js.has_csp_violations() {
+                        js.flush_csp_violations(Some(script.nid), 0, 0);
+                    }
+                    if !allowed {
+                        tracing::info!("Blocked external script by CSP: {}", full_url);
+                        self.fire_parser_script_event(script.nid, "error");
+                        return;
+                    }
+                }
+            }
+        }
         let sec = ClassicScriptSecurity {
             nonce: script.nonce.as_deref(),
             integrity: script.integrity.as_deref(),
@@ -408,10 +443,13 @@ impl Page {
                 }
                 if let Some(js) = &self.js {
                     let allowed = Url::parse(&full_url).ok().is_some_and(|u| {
-                        js.csp_allows_external_script(&u, script.nonce.as_deref())
+                        js.csp_allows_external_script_quiet(&u, script.nonce.as_deref())
                     });
                     if !allowed {
-                        tracing::info!("Blocked external script by CSP: {}", full_url);
+                        tracing::info!(
+                            "Blocked external script by CSP (pre-fetch skip): {}",
+                            full_url
+                        );
                         continue;
                     }
                 }
@@ -501,6 +539,8 @@ impl Page {
         fetched: &mut HashMap<usize, (String, String, diting_net::Response)>,
         intercept_ids: &HashMap<usize, String>,
         sweep_ctx: &mut helpers::ParserClassicSweepCtx,
+        has_frames: bool,
+        has_shadow: bool,
     ) {
         // #79: execution gets its own budget, armed AFTER the fetch phase.
         // The soft deadline bounds the serial classic loop; the watchdog is
@@ -561,16 +601,10 @@ impl Page {
                 &mut next_deferred_meta,
                 spos,
             );
-            if next_deferred_meta > 0
-                && script.src.is_some()
-                && super::scripts_security::external_script_blocked_after_meta(
-                    self.js.as_ref(),
-                    fetched.get(&i).map(|(u, _, _)| u.as_str()),
-                    script.nonce.as_deref(),
-                )
-            {
-                self.fire_parser_script_event(script.nid, "error");
-                continue;
+            if has_frames || has_shadow {
+                if let Some(js) = &mut self.js {
+                    js.load_iframe_srcs_up_to(has_shadow, Some(script.nid));
+                }
             }
             let ceiling = parser_idx.get(&script.nid).map(|x| *x as i64).unwrap_or(-1);
             if ceiling > 0 {
@@ -612,6 +646,9 @@ impl Page {
         // the last classic script's ceiling would otherwise stay armed.
         if let Some(js) = &mut self.js {
             js.set_global_i32("__parserScriptCeiling", -1);
+            if has_frames || has_shadow {
+                js.load_iframe_srcs_up_to(has_shadow, None);
+            }
         }
 
         if let Some(token) = exec_wd.take() {
@@ -630,6 +667,8 @@ impl Page {
         &mut self,
         nav_deadline: tokio::time::Instant,
         wait_until: crate::lifecycle::WaitUntil,
+        has_frames: bool,
+        has_shadow: bool,
     ) {
         tracing::info!(
             "execute_scripts called, js runtime exists: {}",
@@ -903,6 +942,8 @@ impl Page {
             &mut fetched,
             &intercept_ids,
             &mut sweep_ctx,
+            has_frames,
+            has_shadow,
         );
 
         let prepared_mods = self

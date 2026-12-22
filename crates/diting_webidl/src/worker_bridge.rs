@@ -252,14 +252,23 @@ fn strip_blob_fragment(url: &str) -> &str {
 }
 
 pub fn extract_blob_url_origin(blob_url: &str) -> String {
-    if !blob_url
+    if blob_url
         .as_bytes()
         .get(..5)
         .is_some_and(|p| p.eq_ignore_ascii_case(b"blob:"))
     {
-        return "null".to_string();
+        return diting_runtime::whatwg_url_origin_str(blob_url)
+            .unwrap_or_else(|| "null".to_string());
     }
-    diting_runtime::whatwg_url_origin_str(blob_url).unwrap_or_else(|| "null".to_string())
+    if blob_url
+        .as_bytes()
+        .get(..11)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"filesystem:"))
+    {
+        return diting_runtime::whatwg_url_origin_str(&blob_url[11..])
+            .unwrap_or_else(|| "null".to_string());
+    }
+    "null".to_string()
 }
 
 // ============================================================================
@@ -912,6 +921,7 @@ pub struct WorkerSpawnSpec {
     pub navigator: WorkerNavigatorInit,
     pub snapshotted_blob: Option<SharedBlobEntry>,
     pub nesting_depth: u32,
+    pub parent_wid: Option<String>,
     pub parent_waker: Option<RealmWaker>,
 }
 

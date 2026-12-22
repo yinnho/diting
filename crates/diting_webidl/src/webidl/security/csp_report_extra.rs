@@ -16,6 +16,10 @@ pub(crate) use fetch_hook::{
     check_iframe_script_attr_csp, ensure_ops_fetch_hooked, record_inserted_subresource_meta,
     record_pending_iframe_csp, record_pending_img_meta,
 };
+pub(crate) use iframe_csp::{
+    append_iframe_meta_csp, check_iframe_subresource_csp, check_iframe_timer_csp,
+    init_iframe_csp_for_el,
+};
 
 use super::{
     cb_report_to_json, check_element_csp, get_priv, mk_runtime_fn, push_typed_report_to_observers,
@@ -25,8 +29,8 @@ use crate::webidl::core::convert::{illegal_invocation, throw_type_error};
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
     as_arr, as_fn, as_map, as_obj, as_set, idx_arr, idx_i32, idx_obj, idx_u32, priv_call,
-    priv_get_arr, priv_get_obj, priv_set, prop_arr, prop_bool, prop_fn, prop_i32, prop_obj,
-    prop_str, set_prop_bool, set_prop_str, webidl_cb,
+    priv_get_arr, priv_get_obj, priv_set, prop_bool, prop_fn, prop_i32, prop_obj, set_prop_bool,
+    set_prop_str, webidl_cb,
 };
 use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_core::{get_own_desc, obj_helpers, ObjHelpers};
@@ -252,7 +256,7 @@ pub(super) fn resolve_connected_spv_target<'s>(
     connected.or(doc_opt).unwrap_or(global)
 }
 
-pub(super) fn is_same_doc_fragment_nav(
+pub(crate) fn is_same_doc_fragment_nav(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el_val: Local<'_, v8::Value>,
@@ -260,6 +264,9 @@ pub(super) fn is_same_doc_fragment_nav(
 ) -> bool {
     if !trimmed.contains('#') {
         return false;
+    }
+    if trimmed.starts_with('#') {
+        return true;
     }
     let Some(el) = as_obj(el_val) else {
         return false;
@@ -270,14 +277,28 @@ pub(super) fn is_same_doc_fragment_nav(
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    if cur.is_empty() || cur == "about:blank" || cur == "about:srcdoc" {
+    if cur.is_empty() {
         return false;
     }
-    let base = prop_obj(scope, global, "location")
-        .and_then(|l| get_prop(scope, l, "href"))
+    let cur_no_frag = cur.split('#').next().unwrap_or(&cur);
+    let tgt_no_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    if cur_no_frag.eq_ignore_ascii_case("about:blank")
+        || cur_no_frag.eq_ignore_ascii_case("about:srcdoc")
+    {
+        return tgt_no_frag.eq_ignore_ascii_case(cur_no_frag);
+    }
+    let base = prop_obj(scope, el, "ownerDocument")
+        .and_then(|d| get_prop(scope, d, "baseURI"))
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+        .filter(|s| s.contains("://"))
+        .unwrap_or_else(|| {
+            prop_obj(scope, global, "location")
+                .and_then(|l| get_prop(scope, l, "href"))
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default()
+        });
     let Some(mut target_abs) = url::Url::parse(trimmed).ok().or_else(|| {
         url::Url::parse(&base)
             .ok()
@@ -349,7 +370,7 @@ fn record_prechecked_img_csp(
 /// Consume a one-shot skip token recorded by `HTMLImageElement.prototype.src`
 /// so `cb_img_fetch_start` does not double-check/double-report an image whose
 /// CSP check already ran synchronously at the JS callsite.
-pub(super) fn consume_prechecked_img_csp(
+pub(crate) fn consume_prechecked_img_csp(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     url: &str,
@@ -554,17 +575,12 @@ webidl_cb!(fn cb_csp_img_src_set(scope, args) -> Option<()> {
         return None;
     }
     let global = scope.get_current_context().global(scope);
-    let owner_doc = prop_obj(scope, this, "ownerDocument");
-    let iframe_csp_obj = owner_doc
-        .and_then(|d| get_prop(scope, d, "__diting_iframeCsp"))
-        .and_then(as_obj);
-    let full_url = if let Some(od) = owner_doc.filter(|_| iframe_csp_obj.is_some()) {
-        let base = get_prop(scope, od, "baseURI")
-            .or_else(|| get_prop(scope, od, "_url"))
-            .or_else(|| get_prop(scope, od, "URL"))
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+    let owner_doc = crate::webidl::core::v8_util::owner_doc_get(scope, this.into())
+        .and_then(as_obj)
+        .or_else(|| prop_obj(scope, this, "ownerDocument"));
+    let is_iframe_doc = owner_doc.is_some_and(|d| prop_obj(scope, d, "_iframeEl").is_some());
+    let full_url = if let Some(od) = owner_doc.filter(|_| is_iframe_doc) {
+        let base = crate::webidl::iframe::iframe_scripts::iframe_doc_base_url(scope, global, od);
         url::Url::parse(trimmed)
             .ok()
             .or_else(|| {
@@ -581,103 +597,9 @@ webidl_cb!(fn cb_csp_img_src_set(scope, args) -> Option<()> {
             .unwrap_or_else(|| trimmed.to_string())
     };
 
-    let allowed = if let (Some(ic), Some(od)) = (iframe_csp_obj, owner_doc) {
-        let csp_s = prop_str(scope, ic, "csp").unwrap_or_default();
-        let csp_ro_s = prop_str(scope, ic, "cspRo").unwrap_or_default();
-        let doc_u = prop_str(scope, ic, "docUrl").unwrap_or_default();
-        let mut meta_list = Vec::new();
-        if let Some(ma) = prop_arr(scope, ic, "metaPolicies") {
-            for i in 0..ma.length() {
-                if let Some(mv) = ma.get_index(scope, i).filter(|v| v.is_string()) {
-                    meta_list.push(mv.to_rust_string_lossy(scope));
-                }
-            }
-        }
-        if csp_s.is_empty() && csp_ro_s.is_empty() && meta_list.is_empty() {
-            true
-        } else {
-            let pobj = v8::Object::new(scope);
-            let cv = v8_str(scope, &csp_s);
-            let crv = v8_str(scope, &csp_ro_s);
-            let duv = v8_str(scope, &doc_u);
-            let kv_img = v8_str(scope, "img");
-            let tuv = v8_str(scope, &full_url);
-            let flv = v8::Boolean::new(scope, false);
-            let marr = v8::Array::new(scope, meta_list.len() as i32);
-            for (mi, ms) in meta_list.iter().enumerate() {
-                let msv = v8_str(scope, ms);
-                marr.set_index(scope, mi as u32, msv.into());
-            }
-            set_prop(scope, pobj, "csp", cv.into());
-            set_prop(scope, pobj, "cspRo", crv.into());
-            set_prop(scope, pobj, "metaPolicies", marr.into());
-            set_prop(scope, pobj, "docUrl", duv.into());
-            set_prop(scope, pobj, "kind", kv_img.into());
-            set_prop(scope, pobj, "targetUrl", tuv.into());
-            set_prop(scope, pobj, "isInline", flv.into());
-            let raw = v8::json::stringify(scope, pobj.into())
-                .and_then(|pv| {
-                    let ops = prop_obj(scope, global, "_OPS")?;
-                    let emp = v8_str(scope, "");
-                    let kv = v8_str(scope, "__csp_check_iframe__");
-                    call_method(
-                        scope,
-                        ops,
-                        "op_csp_check_policy",
-                        &[pv.into(), emp.into(), kv.into(), emp.into()],
-                    )
-                })
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            if raw.is_empty() {
-                true
-            } else {
-                let parsed = {
-                    v8::tc_scope!(let tc, scope);
-                    let rv = v8_str(tc, &raw);
-                    v8::json::parse(tc, rv).and_then(as_obj)
-                };
-                if let Some(res_obj) = parsed {
-                    if let Some(vs) = prop_arr(scope, res_obj, "violations") {
-                        if let Some(ctor) = prop_fn(scope, global, "SecurityPolicyViolationEvent") {
-                            for vi in 0..vs.length() {
-                                let Some(viol) = idx_obj(scope, vs, vi) else {
-                                    continue;
-                                };
-                                let init = v8::Object::new(scope);
-                                let tv = v8::Boolean::new(scope, true);
-                                set_prop(scope, init, "bubbles", tv.into());
-                                set_prop(scope, init, "composed", tv.into());
-                                for f in [
-                                    "documentURI",
-                                    "referrer",
-                                    "blockedURI",
-                                    "violatedDirective",
-                                    "effectiveDirective",
-                                    "originalPolicy",
-                                    "disposition",
-                                    "sourceFile",
-                                    "sample",
-                                ] {
-                                    if let Some(fv) = get_prop(scope, viol, f) {
-                                        set_prop(scope, init, f, fv);
-                                    }
-                                }
-                                let ty = v8_str(scope, "securitypolicyviolation");
-                                v8::tc_scope!(let tc, scope);
-                                if let Some(ev) = ctor.new_instance(tc, &[ty.into(), init.into()]) {
-                                    let _ = call_method(tc, od, "dispatchEvent", &[ev.into()]);
-                                }
-                            }
-                        }
-                    }
-                    !prop_bool(scope, res_obj, "blocked")
-                } else {
-                    true
-                }
-            }
-        }
+    let allowed = if let Some(od) = owner_doc.filter(|_| is_iframe_doc) {
+        let spv_tgt = prop_bool(scope, this, "isConnected").then_some(this);
+        iframe_csp::check_iframe_subresource_csp(scope, global, od, spv_tgt, "img", &full_url)
     } else {
         check_element_csp(scope, global, "img", &full_url, "")
     };
@@ -697,18 +619,11 @@ webidl_cb!(fn cb_csp_img_src_set(scope, args) -> Option<()> {
         return None;
     }
     let low = full_url.to_ascii_lowercase();
-    if !low.starts_with("data:") && !low.starts_with("blob:") {
-        record_prechecked_img_csp(scope, global, &full_url);
-        if iframe_csp_obj.is_none() && (low.starts_with("http://") || low.starts_with("https://")) {
-            record_pending_img_meta(scope, global, this, &full_url);
-        }
+    record_prechecked_img_csp(scope, global, &full_url);
+    if !is_iframe_doc && (low.starts_with("http://") || low.starts_with("https://")) {
+        record_pending_img_meta(scope, global, this, &full_url);
     }
-    let pass_val: Local<v8::Value> = if iframe_csp_obj.is_some() && full_url != trimmed {
-        v8_str(scope, &full_url).into()
-    } else {
-        val_v8_s.into()
-    };
-    let _ = orig_set.call(scope, this.into(), &[pass_val]);
+    let _ = orig_set.call(scope, this.into(), &[val_v8_s.into()]);
 });
 
 pub(super) fn install_csp_extra_wrappers(

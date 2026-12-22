@@ -19,7 +19,8 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_get_elements_by_class_name, cb_dialog_escape_close, cb_platform_from_ua,
     cb_uadata_platform_from_ua,
     cb_chrome_major_from_ua, cb_brand_list, cb_nearest_build, cb_create_object_url,
-    cb_revoke_object_url,
+    cb_revoke_object_url, cb_webkit_request_fs, cb_fs_get_file, cb_fs_entry_to_url,
+    cb_fs_entry_create_writer, cb_fs_entry_remove, cb_fs_writer_write, cb_fs_writer_fire_end,
 );
 
 // ============================================================================
@@ -550,6 +551,155 @@ webidl_cb!(fn cb_revoke_object_url(scope, global, args) {
     }
 });
 
+fn fs_entry_url(scope: &mut v8::PinScope<'_, '_>, entry: Local<'_, v8::Object>) -> String {
+    prop_str(scope, entry, "_fsUrl").unwrap_or_default()
+}
+
+webidl_cb!(fn cb_fs_entry_to_url(scope, args, mut rv) {
+    let url = fs_entry_url(scope, args.this());
+    rv.set(v8_str(scope, &url).into());
+});
+
+webidl_cb!(fn cb_fs_writer_fire_end(scope, args) {
+    let Some(writer) = as_obj(args.data()) else {
+        return;
+    };
+    if let Some(on_end) = get_prop(scope, writer, "onwriteend")
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        let ev = v8::Object::new(scope);
+        let t = v8_str(scope, "writeend");
+        set_prop(scope, ev, "type", t.into());
+        let _ = on_end.call(scope, writer.into(), &[ev.into()]);
+    }
+});
+
+webidl_cb!(fn cb_fs_writer_write(scope, global, args) {
+    let this = args.this();
+    let url = prop_str(scope, this, "_fsUrl").unwrap_or_default();
+    let blob_val = args.get(0);
+    if !url.is_empty() {
+        if let Some(blob_obj) = as_obj(blob_val) {
+            let (caller_origin, caller_part) = blob_caller_context(scope, global);
+            if let Some(objs) = prop_obj(scope, global, "__blobObjs") {
+                let uk = v8_str(scope, &url);
+                let _ = objs.set(scope, uk.into(), blob_val);
+            }
+            let raw_bytes = extract_blob_raw_bytes(scope, blob_obj);
+            let mime_rust = prop_str(scope, blob_obj, "type").unwrap_or_default();
+            crate::worker_bridge::blob_registry_insert_for_context(
+                scope,
+                &url,
+                raw_bytes,
+                &mime_rust,
+                &caller_origin,
+                &caller_part,
+            );
+        }
+    }
+    if let Some(cb) = make_native_fn(scope, cb_fs_writer_fire_end, "", 0, Some(this.into())) {
+        let _ = crate::webidl::fetch::blob_form::call_global(
+            scope,
+            global,
+            "queueMicrotask",
+            &[cb.into()],
+        );
+    }
+});
+
+webidl_cb!(fn cb_fs_entry_create_writer(scope, args) {
+    let this = args.this();
+    let url = fs_entry_url(scope, this);
+    let writer = v8::Object::new(scope);
+    let uv = v8_str(scope, &url);
+    set_prop(scope, writer, "_fsUrl", uv.into());
+    if let Some(wf) = make_native_fn(scope, cb_fs_writer_write, "write", 1, None) {
+        set_prop(scope, writer, "write", wf.into());
+    }
+    if let Ok(cb) = Local::<v8::Function>::try_from(args.get(0)) {
+        let undef = v8::undefined(scope);
+        let _ = cb.call(scope, undef.into(), &[writer.into()]);
+    }
+});
+
+webidl_cb!(fn cb_fs_entry_remove(scope, global, args) {
+    let url = fs_entry_url(scope, args.this());
+    if !url.is_empty() {
+        let (caller_origin, caller_part) = blob_caller_context(scope, global);
+        crate::worker_bridge::blob_registry_remove_for_context(
+            scope,
+            &url,
+            &caller_origin,
+            &caller_part,
+        );
+        if let Some(objs) = prop_obj(scope, global, "__blobObjs") {
+            let uk = v8_str(scope, &url);
+            del_prop(scope, objs, uk.into());
+        }
+    }
+    if let Ok(cb) = Local::<v8::Function>::try_from(args.get(0)) {
+        let undef = v8::undefined(scope);
+        let _ = cb.call(scope, undef.into(), &[]);
+    }
+});
+
+webidl_cb!(fn cb_fs_get_file(scope, args) {
+    let this = args.this();
+    let base = prop_str(scope, this, "_fsBase").unwrap_or_default();
+    let raw_name = args
+        .get(0)
+        .to_string(scope)
+        .map(|s| s.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let name = raw_name.trim_start_matches('/');
+    let url = format!("{base}/{name}");
+    let entry = v8::Object::new(scope);
+    let uv = v8_str(scope, &url);
+    let nv = v8_str(scope, name);
+    let fp = v8_str(scope, &format!("/{name}"));
+    let tr = v8::Boolean::new(scope, true);
+    let fl = v8::Boolean::new(scope, false);
+    set_prop(scope, entry, "_fsUrl", uv.into());
+    set_prop(scope, entry, "name", nv.into());
+    set_prop(scope, entry, "fullPath", fp.into());
+    set_prop(scope, entry, "isFile", tr.into());
+    set_prop(scope, entry, "isDirectory", fl.into());
+    if let Some(f) = make_native_fn(scope, cb_fs_entry_to_url, "toURL", 0, None) {
+        set_prop(scope, entry, "toURL", f.into());
+    }
+    if let Some(f) = make_native_fn(scope, cb_fs_entry_create_writer, "createWriter", 1, None) {
+        set_prop(scope, entry, "createWriter", f.into());
+    }
+    if let Some(f) = make_native_fn(scope, cb_fs_entry_remove, "remove", 1, None) {
+        set_prop(scope, entry, "remove", f.into());
+    }
+    if let Ok(cb) = Local::<v8::Function>::try_from(args.get(2)) {
+        let undef = v8::undefined(scope);
+        let _ = cb.call(scope, undef.into(), &[entry.into()]);
+    }
+});
+
+webidl_cb!(fn cb_webkit_request_fs(scope, global, args) {
+    let kind = args.get(0).int32_value(scope).unwrap_or(0);
+    let bucket = if kind == 1 { "persistent" } else { "temporary" };
+    let (origin, _) = blob_caller_context(scope, global);
+    let fs_base = format!("filesystem:{origin}/{bucket}");
+    let root = v8::Object::new(scope);
+    let bv = v8_str(scope, &fs_base);
+    set_prop(scope, root, "_fsBase", bv.into());
+    if let Some(gf) = make_native_fn(scope, cb_fs_get_file, "getFile", 2, None) {
+        set_prop(scope, root, "getFile", gf.into());
+    }
+    let fs = v8::Object::new(scope);
+    let fs_name = v8_str(scope, &format!("{origin}:{bucket}"));
+    set_prop(scope, fs, "name", fs_name.into());
+    set_prop(scope, fs, "root", root.into());
+    if let Ok(cb) = Local::<v8::Function>::try_from(args.get(2)) {
+        let undef = v8::undefined(scope);
+        let _ = cb.call(scope, undef.into(), &[fs.into()]);
+    }
+});
+
 pub fn install_blob_urls(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let null_v = v8::null(scope);
     set_prop(scope, global, "opener", null_v.into());
@@ -569,5 +719,14 @@ pub fn install_blob_urls(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
                 set_prop(scope, url_obj, "revokeObjectURL", f.into());
             }
         }
+    }
+    if let Some(f) = make_native_fn(
+        scope,
+        cb_webkit_request_fs,
+        "webkitRequestFileSystem",
+        3,
+        None,
+    ) {
+        set_prop(scope, global, "webkitRequestFileSystem", f.into());
     }
 }

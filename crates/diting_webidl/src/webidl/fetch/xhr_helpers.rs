@@ -381,9 +381,10 @@ pub(crate) fn parse_xhr_document<'s>(
         return v8::null(tc).into();
     }
     let mv = v8_str(tc, mime_arg);
-    let Some(doc) =
-        call_method(tc, dp, "parseFromString", &[text.into(), mv.into()]).and_then(as_obj)
-    else {
+    let Some(doc) = crate::webidl::security::trusted_types::with_skip_attr_tt_check(|| {
+        call_method(tc, dp, "parseFromString", &[text.into(), mv.into()])
+    })
+    .and_then(as_obj) else {
         return v8::null(tc).into();
     };
     if tc.has_caught() {

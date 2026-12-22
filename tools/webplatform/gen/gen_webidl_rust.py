@@ -1281,7 +1281,6 @@ def generate_reflect():
             ("HTMLScriptElement", "htmlFor"), ("HTMLParamElement", "value"),
             ("HTMLFormElement", "method"), ("HTMLBaseElement", "href"),
             ("HTMLStyleElement", "disabled"), ("HTMLTitleElement", "text"),
-            ("HTMLFrameElement", "contentDocument"), ("HTMLFrameElement", "contentWindow"),
             ("HTMLObjectElement", "contentDocument"), ("HTMLObjectElement", "contentWindow"),
             ("HTMLFieldSetElement", "type"), ("HTMLOutputElement", "type"),
             ("HTMLSelectElement", "type"), ("HTMLButtonElement", "type"),
@@ -1303,8 +1302,6 @@ def generate_reflect():
         ("HTMLTrackElement", "ERROR"): 3,
     }
     const_getter = {
-        ("HTMLFrameElement", "contentDocument"): "ConstGetterVal::Null",
-        ("HTMLFrameElement", "contentWindow"): "ConstGetterVal::Null",
         ("HTMLObjectElement", "contentDocument"): "ConstGetterVal::Null",
         ("HTMLObjectElement", "contentWindow"): "ConstGetterVal::Null",
         ("HTMLFieldSetElement", "type"): 'ConstGetterVal::Str("fieldset")',
@@ -1354,6 +1351,7 @@ def generate_reflect():
     leave_set = (
         {("HTMLFormElement", n) for n in ("checkValidity", "reportValidity", "reset", "elements", "length")}
         | {("HTMLIFrameElement", n) for n in ("contentDocument", "contentWindow")}
+        | {("HTMLFrameElement", n) for n in ("contentDocument", "contentWindow")}
         | {("HTMLLinkElement", "sheet"), ("HTMLStyleElement", "sheet"), ("HTMLAnchorElement", "origin")}
     )
     token_supported = {}

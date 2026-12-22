@@ -39,6 +39,22 @@ pub(crate) fn with_skip_attr_tt_check<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+struct RestoreAttrTtGuard(u32);
+impl Drop for RestoreAttrTtGuard {
+    fn drop(&mut self) {
+        SKIP_ATTR_TT_DEPTH.with(|c| c.set(self.0));
+    }
+}
+
+/// Temporarily re-enable Trusted Types checks inside an enclosing
+/// `with_skip_attr_tt_check` scope (e.g., preparing a tainted `<script>` whose
+/// closing `</script>` arrived via `document.write()`).
+pub(crate) fn with_attr_tt_check_enabled<R>(f: impl FnOnce() -> R) -> R {
+    let prev = SKIP_ATTR_TT_DEPTH.with(|c| c.replace(0));
+    let _g = RestoreAttrTtGuard(prev);
+    f()
+}
+
 pub(crate) fn is_skip_attr_tt_check() -> bool {
     SKIP_ATTR_TT_DEPTH.with(|c| c.get() > 0)
 }
@@ -733,7 +749,7 @@ pub(crate) fn check_script_text_on_prepare<'s>(
     } else {
         "HTMLScriptElement text"
     };
-    let out_opt = {
+    let out_opt = with_attr_tt_check_enabled(|| {
         v8::tc_scope!(let tc, scope);
         let r = get_trusted_type_compliant_string(tc, global, 1, code_v, sink)
             .map(|(s, _)| s.to_rust_string_lossy(tc));
@@ -743,7 +759,7 @@ pub(crate) fn check_script_text_on_prepare<'s>(
         } else {
             r
         }
-    };
+    });
     out_opt.map(|s| v8_str(scope, &s).into())
 }
 
@@ -758,10 +774,18 @@ pub(crate) fn is_script_element(
 }
 
 pub(crate) fn decode_js_url_body(raw_trimmed: &str) -> Option<String> {
-    if !raw_trimmed.to_ascii_lowercase().starts_with("javascript:") {
+    // WHATWG URL §4.3: strip all ASCII tab and newline characters from input
+    // before scheme matching and percent-decoding (percent-encoded `%09`/`%0A`/`%0D`
+    // survive URL parsing and decode to literal control characters below).
+    let stripped: String = raw_trimmed
+        .trim_matches(|c: char| c <= '\u{0020}')
+        .chars()
+        .filter(|&c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    if stripped.len() < 11 || !stripped.as_bytes()[..11].eq_ignore_ascii_case(b"javascript:") {
         return None;
     }
-    let bytes = &raw_trimmed.as_bytes()["javascript:".len()..];
+    let bytes = &stripped.as_bytes()[11..];
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {

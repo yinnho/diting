@@ -849,6 +849,9 @@ pub(crate) fn window_proxy_for_receiver<'s>(
         }
     }
     if let Some(fe) = frame_el_of_win(scope, sw) {
+        if let Some(aux_ret) = prop_obj(scope, fe, "_auxPopupReturn") {
+            return aux_ret.into();
+        }
         if let Some(proxy) = frame_window_face_for(scope, global, fe) {
             return proxy;
         }
@@ -902,7 +905,7 @@ pub(crate) fn is_iframe_win_live(
     let Some(fe) = super::iframe_nav::frame_el_of_win(scope, win) else {
         return true;
     };
-    if prop_bool(scope, fe, "isConnected") {
+    if prop_bool(scope, fe, "isConnected") || prop_bool(scope, fe, "_isAuxPopup") {
         return true;
     }
     let mut cur = get_prop(scope, fe, "parentNode");

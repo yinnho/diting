@@ -1092,13 +1092,15 @@ impl super::CspPolicyList {
         kind: &str,
         target_url: &Url,
     ) -> Vec<super::CspViolation> {
-        let Some((eff_name, chain, _)) = super::url_directive_chain(kind) else {
+        let Some((eff_name, chain, ext_kind)) = super::url_directive_chain(kind) else {
             return Vec::new();
         };
         let mut out = Vec::new();
         for p in &self.policies {
             if let Some((_, srcs)) = p.effective_named(chain) {
-                if !super::sources_allow_url(srcs, doc_url, target_url) {
+                if !super::directive_allows_external(
+                    srcs, doc_url, target_url, None, None, None, ext_kind, false,
+                ) {
                     out.push(super::CspViolation {
                         effective_directive: eff_name.to_string(),
                         violated_directive: eff_name.to_string(),

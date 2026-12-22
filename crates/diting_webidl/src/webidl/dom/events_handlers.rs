@@ -788,6 +788,10 @@ pub(crate) fn iframe_doc_is_fully_active(
         let Some(el) = prop_obj(scope, cur_doc, "_iframeEl") else {
             return true;
         };
+        if prop_bool(scope, el, "_isAuxPopup") {
+            return !prop_obj(scope, el, "_iframeWin")
+                .is_some_and(|w| prop_bool(scope, w, "closed"));
+        }
         if get_prop(scope, el, "_iframeDoc")
             .filter(|v| v.is_object() && !v.is_null())
             .is_some_and(|d| !d.strict_equals(cur_doc.into()))

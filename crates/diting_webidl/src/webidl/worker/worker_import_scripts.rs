@@ -39,7 +39,7 @@ fn load_import_script_sync<'s>(
     url: &str,
 ) -> Option<(Local<'s, v8::Value>, String)> {
     let lower = url.to_ascii_lowercase();
-    if lower.starts_with("blob:") {
+    if lower.starts_with("blob:") || lower.starts_with("filesystem:") {
         let (caller_origin, caller_part) = super::worker_core::context_partition_key(scope, global);
         if let Some(entry) = crate::worker_bridge::blob_registry_get_for_context(
             scope,
@@ -87,7 +87,7 @@ fn load_import_script_sync<'s>(
         return None;
     }
     v8::tc_scope!(let tc, scope);
-    let ops = prop_obj(tc, global, "_OPS")?;
+    let ops = crate::webidl::dom::domcore_node::ops_obj(tc, global)?;
     let page_origin = prop_obj(tc, global, "location")
         .and_then(|l| get_prop(tc, l, "origin"))
         .filter(|v| v.is_string())
@@ -227,6 +227,8 @@ fn strict_resolve_import_url(
             if let Some(rest) = wu
                 .strip_prefix("blob:")
                 .or_else(|| wu.strip_prefix("BLOB:"))
+                .or_else(|| wu.strip_prefix("filesystem:"))
+                .or_else(|| wu.strip_prefix("FILESYSTEM:"))
             {
                 if let Ok(parsed) = url::Url::parse(rest) {
                     let origin_base = format!("{}/", parsed.origin().ascii_serialization());
@@ -288,10 +290,14 @@ webidl_cb!(pub(crate) fn cb_import_scripts_call(scope, args) {
             );
             return;
         };
-        let prepared_blob = if u.to_ascii_lowercase().starts_with("blob:") {
+        let prepared_blob = {
+            let ul = u.to_ascii_lowercase();
+            ul.starts_with("blob:") || ul.starts_with("filesystem:")
+        }
+        .then(|| {
             let (caller_origin, caller_part) =
                 super::worker_core::context_partition_key(scope, global);
-            let snap = if let Some(entry) = crate::worker_bridge::blob_registry_get_for_context(
+            if let Some(entry) = crate::worker_bridge::blob_registry_get_for_context(
                 scope,
                 &u,
                 &caller_origin,
@@ -320,11 +326,8 @@ webidl_cb!(pub(crate) fn cb_import_scripts_call(scope, args) {
                         let s = String::from_utf8_lossy(&bytes);
                         Some(v8_str(scope, &s).into())
                     })
-            };
-            Some(snap)
-        } else {
-            None
-        };
+            }
+        });
         resolved_targets.push((raw, u, prepared_blob));
     }
 

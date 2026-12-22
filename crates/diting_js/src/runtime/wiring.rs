@@ -101,6 +101,19 @@ impl JsRuntime {
         *state.current_script.borrow_mut() = nid;
     }
 
+    /// Perform the HTML "clean up after running script" microtask checkpoint while
+    /// preserving the active parser's `document.write()` insertion point (without
+    /// keeping `document.currentScript` non-null during microtasks).
+    pub fn perform_post_script_microtasks(&mut self, parser_script_nid: u32) {
+        self.runtime.with_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            let nv = v8::Integer::new(scope, parser_script_nid as i32);
+            diting_webidl::global_priv_set(scope, global, b"diting#g:parserWriteAnchor", nv.into());
+            diting_runtime::vm::perform_current_microtask_checkpoint(scope);
+            diting_webidl::global_priv_delete(scope, global, b"diting#g:parserWriteAnchor");
+        });
+    }
+
     pub fn with_state<R>(&self, f: impl FnOnce(&JsState) -> R) -> R {
         let state = self.state.borrow();
         f(&state)
@@ -237,6 +250,23 @@ impl JsRuntime {
         );
         *gs.csp_report_only_headers.borrow_mut() =
             (csp_report_only, reporting_endpoints, report_to);
+    }
+
+    /// Read-only enforced CSP check for parser pre-fetching: avoids network
+    /// fetches for blocked scripts without recording/emitting violations before
+    /// the script's exact parser encounter position.
+    pub fn csp_allows_external_script_quiet(
+        &self,
+        script_url: &url::Url,
+        nonce: Option<&str>,
+    ) -> bool {
+        let gs = self.state.borrow();
+        let csp = gs.csp.borrow();
+        if csp.is_empty() {
+            return true;
+        }
+        let doc_url = url::Url::parse(&gs.document.url()).ok();
+        csp.allows_external_script(doc_url.as_ref(), script_url, nonce)
     }
 
     pub fn csp_allows_external_script(&self, script_url: &url::Url, nonce: Option<&str>) -> bool {

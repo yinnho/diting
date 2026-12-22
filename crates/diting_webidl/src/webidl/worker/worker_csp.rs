@@ -31,7 +31,7 @@ fn inherit_doc_csp_if_local_worker(
         return;
     }
     let low = url_hint.trim_start().to_ascii_lowercase();
-    if !low.starts_with("blob:") && !low.starts_with("data:") {
+    if !low.starts_with("blob:") && !low.starts_with("data:") && !low.starts_with("filesystem:") {
         return;
     }
     let global = scope.get_current_context().global(scope);
@@ -276,6 +276,12 @@ fn resolve_base_for_reports(base_url: &str) -> &str {
         .is_some_and(|p| p.eq_ignore_ascii_case(b"blob:"))
     {
         &base_url[5..]
+    } else if base_url
+        .as_bytes()
+        .get(..11)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"filesystem:"))
+    {
+        &base_url[11..]
     } else {
         base_url
     }

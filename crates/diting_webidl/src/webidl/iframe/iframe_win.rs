@@ -804,9 +804,19 @@ webidl_cb!(fn cb_post_msg_microtask(scope, global, args, mut rv) -> Option<()> {
             }
             2 => {
                 if let Some(code_v) = cfg.get_index(scope, 2) {
+                    let code_s = code_v
+                        .to_string(scope)
+                        .map(|s| s.to_rust_string_lossy(scope))
+                        .unwrap_or_default();
                     rv_opt(
                         &mut rv,
-                        super::iframe_context::eval_in_child(scope, global, target_win, code_v),
+                        super::iframe_proxy::exec_script_in_iframe_window(
+                            scope,
+                            global,
+                            target_win,
+                            &code_s,
+                            None,
+                        ),
                     );
                 }
             }
@@ -1040,7 +1050,26 @@ webidl_cb!(fn cb_iframe_win_method(scope, global, args, mut rv) {
         }
         1 | 3 => {
             let fn_name = if op == 1 { "setTimeout" } else { "setInterval" };
-            let Some(wrapped) = wrap_iframe_timer_cb(scope, this, args.get(0), true) else {
+            let sink_name = if op == 1 {
+                "Window setTimeout"
+            } else {
+                "Window setInterval"
+            };
+            let raw_cb = args.get(0);
+            let checked_cb = if raw_cb.is_function() {
+                raw_cb
+            } else {
+                match crate::webidl::security::csp_report::check_iframe_timer_csp(
+                    scope, global, this, raw_cb, sink_name,
+                ) {
+                    Some(v) => v,
+                    None => {
+                        rv.set_int32(0);
+                        return;
+                    }
+                }
+            };
+            let Some(wrapped) = wrap_iframe_timer_cb(scope, this, checked_cb, true) else {
                 return;
             };
             let argc = args.length().max(1) as usize;
@@ -1094,6 +1123,15 @@ webidl_cb!(fn cb_iframe_win_method(scope, global, args, mut rv) {
         }
         10 => {
             set_prop_bool(scope, this, "closed", true);
+            if let Some(cdp_h) = super::iframe_nav::frame_el_of_win(scope, this)
+                .and_then(|fe| prop_obj(scope, fe, "_cdpPopupHandle"))
+            {
+                v8::tc_scope!(let tc, scope);
+                let _ = call_method(tc, cdp_h, "close", &[]);
+                if tc.has_caught() {
+                    tc.reset();
+                }
+            }
             crate::webidl::streams::websocket::close_iframe_owned_websockets(scope, this);
             super::iframe_context::dispose_for_win_safe(scope, this);
         }

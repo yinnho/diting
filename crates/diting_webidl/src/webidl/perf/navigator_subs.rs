@@ -241,80 +241,17 @@ webidl_cb!(pub(crate) fn cb_sub_method(scope, args, mut rv) {
                 .and_then(|l| get_prop(scope, l, "origin"))
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_default();
-            let su_res = {
-                v8::tc_scope!(let tc, scope);
-                let lh = v8_str(tc, &loc_href);
-                prop_fn(tc, global, "URL")
-                    .and_then(|u| u.new_instance(tc, &[args.get(0), lh.into()]))
-                    .map(|u| {
-                        let href = prop_str_lossy(tc, u, "href").unwrap_or_default();
-                        let origin = prop_str_lossy(tc, u, "origin").unwrap_or_default();
-                        (href, origin)
-                    })
-            };
-            let Some((su_href, su_origin)) = su_res else {
-                let err = new_type_error(
-                    scope,
-                    "Failed to register a ServiceWorker: The URL is not valid.",
-                );
-                rv_opt(&mut rv, promise_reject(scope, global, err));
-                return;
-            };
-            let mut scope_str = dir_scope(&su_href);
-            if let Some(opts) = as_obj(args.get(1)) {
-                if let Some(sc_v) = get_prop(scope, opts, "scope") {
-                    if sc_v.boolean_value(scope) {
-                        let parsed = {
-                            v8::tc_scope!(let tc, scope);
-                            let lh = v8_str(tc, &loc_href);
-                            prop_fn(tc, global, "URL")
-                                .and_then(|u| u.new_instance(tc, &[sc_v, lh.into()]))
-                                .and_then(|u| get_prop(tc, u, "href"))
-                                .map(|v| v.to_rust_string_lossy(tc))
-                        };
-                        scope_str = parsed.unwrap_or_else(|| dir_scope(&loc_href));
-                    }
-                }
-            }
-            if su_origin != loc_origin {
-                let err = new_dom_exception(
+            rv_opt(
+                &mut rv,
+                sw_register_with_base(
                     scope,
                     global,
-                    &format!(
-                        "Failed to register a ServiceWorker: The origin of the provided scriptURL ('{su_origin}') does not match the current origin ('{loc_origin}')."
-                    ),
-                    Some("SecurityError"),
-                );
-                rv_opt(&mut rv, promise_reject(scope, global, err));
-                return;
-            }
-            let ctx = v8::Array::new(scope, 2);
-            let sc_v = v8_str(scope, &scope_str);
-            let hu_v = v8_str(scope, &su_href);
-            ctx.set_index(scope, 0, sc_v.into());
-            ctx.set_index(scope, 1, hu_v.into());
-            crate::webidl::worker::service_worker::note_inflight_register(scope, global, &scope_str);
-            crate::webidl::worker::service_worker::enter_internal_sw_fetch(scope, global);
-            let fp = call_global(scope, global, "fetch", &[hu_v.into()]);
-            crate::webidl::worker::service_worker::exit_internal_sw_fetch(scope, global);
-            if let Some(fp) = fp {
-                if let Some(po) = as_obj(fp) {
-                    if let Some(then_f) = prop_fn(scope, po, "then") {
-                        if let (Some(on_ok), Some(on_err)) = (
-                            make_native_fn(scope, cb_sw_reg_then, "", 1, Some(ctx.into())),
-                            make_native_fn(scope, cb_sw_reg_catch, "", 1, Some(ctx.into())),
-                        ) {
-                            if let Some(res) =
-                                then_f.call(scope, po.into(), &[on_ok.into(), on_err.into()])
-                            {
-                                rv.set(res);
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-            crate::webidl::worker::service_worker::clear_inflight_register(scope, global, &scope_str);
+                    &loc_href,
+                    &loc_origin,
+                    args.get(0),
+                    args.get(1),
+                ),
+            );
         }
         16 => {
             let a1 = args.get(1);
@@ -439,6 +376,101 @@ webidl_cb!(pub(crate) fn cb_sub_method(scope, args, mut rv) {
         _ => {}
     }
 });
+
+pub(crate) fn sw_register_with_base<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    base_href: &str,
+    base_origin: &str,
+    script_arg: Local<'_, v8::Value>,
+    opts_arg: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::Value>> {
+    let su_res = {
+        v8::tc_scope!(let tc, scope);
+        let lh = v8_str(tc, base_href);
+        prop_fn(tc, global, "URL")
+            .and_then(|u| u.new_instance(tc, &[script_arg, lh.into()]))
+            .map(|u| {
+                let href = prop_str_lossy(tc, u, "href").unwrap_or_default();
+                let origin = prop_str_lossy(tc, u, "origin").unwrap_or_default();
+                (href, origin)
+            })
+    };
+    let Some((su_href, su_origin)) = su_res else {
+        let err = new_type_error(
+            scope,
+            "Failed to register a ServiceWorker: The URL is not valid.",
+        );
+        return promise_reject(scope, global, err);
+    };
+    let mut scope_str = dir_scope(&su_href);
+    if let Some(opts) = as_obj(opts_arg) {
+        if let Some(sc_v) = get_prop(scope, opts, "scope") {
+            if sc_v.boolean_value(scope) {
+                let parsed = {
+                    v8::tc_scope!(let tc, scope);
+                    let lh = v8_str(tc, base_href);
+                    prop_fn(tc, global, "URL")
+                        .and_then(|u| u.new_instance(tc, &[sc_v, lh.into()]))
+                        .and_then(|u| get_prop(tc, u, "href"))
+                        .map(|v| v.to_rust_string_lossy(tc))
+                };
+                scope_str = parsed.unwrap_or_else(|| dir_scope(base_href));
+            }
+        }
+    }
+    if su_origin != base_origin {
+        let err = new_dom_exception(
+            scope,
+            global,
+            &format!(
+                "Failed to register a ServiceWorker: The origin of the provided scriptURL ('{su_origin}') does not match the current origin ('{base_origin}')."
+            ),
+            Some("SecurityError"),
+        );
+        return promise_reject(scope, global, err);
+    }
+    let ctx = v8::Array::new(scope, 2);
+    let sc_v = v8_str(scope, &scope_str);
+    let hu_v = v8_str(scope, &su_href);
+    ctx.set_index(scope, 0, sc_v.into());
+    ctx.set_index(scope, 1, hu_v.into());
+    crate::webidl::worker::service_worker::note_inflight_register(scope, global, &scope_str);
+    let sw_init = v8::Object::new(scope);
+    crate::webidl::core::v8_util::set_priv_bool(
+        scope,
+        sw_init,
+        crate::webidl::core::v8_util::PRIV_FETCH_SKIP_DOC_CSP,
+        true,
+    );
+    crate::webidl::worker::service_worker::enter_internal_sw_fetch(scope, global);
+    let fp = call_global(scope, global, "fetch", &[hu_v.into(), sw_init.into()]).or_else(|| {
+        call_global(
+            scope,
+            global,
+            "__ditingFetchShim",
+            &[hu_v.into(), sw_init.into()],
+        )
+    });
+    crate::webidl::worker::service_worker::exit_internal_sw_fetch(scope, global);
+    if let Some(fp) = fp {
+        if let Some(po) = as_obj(fp) {
+            if let Some(then_f) = prop_fn(scope, po, "then") {
+                if let (Some(on_ok), Some(on_err)) = (
+                    make_native_fn(scope, cb_sw_reg_then, "", 1, Some(ctx.into())),
+                    make_native_fn(scope, cb_sw_reg_catch, "", 1, Some(ctx.into())),
+                ) {
+                    if let Some(res) = then_f.call(scope, po.into(), &[on_ok.into(), on_err.into()])
+                    {
+                        return Some(res);
+                    }
+                }
+            }
+        }
+    }
+    crate::webidl::worker::service_worker::clear_inflight_register(scope, global, &scope_str);
+    None
+}
 
 webidl_cb!(pub(crate) fn cb_sw_reg_then(scope, global, args, mut rv) -> Option<()> {
     let ctx = as_arr(args.data())?;

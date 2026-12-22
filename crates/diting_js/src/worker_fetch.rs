@@ -570,7 +570,7 @@ pub(crate) async fn resolve_top_level_worker_script(
     seq_counter: &AtomicU64,
 ) -> Result<ResolvedTopScript, String> {
     let lower = spec.script_url.to_ascii_lowercase();
-    if lower.starts_with("blob:") {
+    if lower.starts_with("blob:") || lower.starts_with("filesystem:") {
         let entry = spec
             .snapshotted_blob
             .clone()
@@ -800,6 +800,7 @@ mod tests {
             navigator: WorkerNavigatorInit::default(),
             snapshotted_blob: Some(big_blob),
             nesting_depth: 0,
+            parent_wid: None,
             parent_waker: None,
         };
         let seq = AtomicU64::new(1);

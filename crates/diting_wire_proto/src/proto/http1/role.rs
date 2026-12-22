@@ -108,7 +108,6 @@ impl Http1Transaction for Client {
 
     type Outgoing = RequestLine;
 
-
     fn parse(
         buf: &mut BytesMut,
         ctx: ParseContext<'_>,
@@ -169,28 +168,26 @@ impl Http1Transaction for Client {
 
                         (0, StatusCode::OK, None, Version::HTTP_09, 0)
                     }
-                    Err(httparse::Error::HeaderValue) => {
-                        match parse_response_lenient(bytes, &mut headers_indices) {
-                            Some(parsed) => parsed,
-                            None => return Err(httparse::Error::HeaderValue.into()),
-                        }
-                    }
+                    Err(
+                        e @ (httparse::Error::HeaderValue
+                        | httparse::Error::HeaderName
+                        | httparse::Error::NewLine),
+                    ) => match parse_response_lenient(bytes, &mut headers_indices) {
+                        LenientParse::Complete(parsed) => parsed,
+                        LenientParse::Partial => return Ok(None),
+                        LenientParse::Invalid => return Err(e.into()),
+                    },
                     Err(e) => return Err(e.into()),
                 }
             };
 
             let mut slice = buf.split_to(len);
 
-            if ctx
-                .h1_parser_config
-                .obsolete_multiline_headers_in_responses_are_allowed()
-            {
-                for header in &mut headers_indices[..headers_len] {
-                    // SAFETY: array is valid up to `headers_len`
-                    #[allow(unsafe_code)]
-                    let header = unsafe { header.assume_init_mut() };
-                    Client::obs_fold_line(&mut slice, header);
-                }
+            for header in &mut headers_indices[..headers_len] {
+                // SAFETY: array is valid up to `headers_len`
+                #[allow(unsafe_code)]
+                let header = unsafe { header.assume_init_mut() };
+                Client::obs_fold_line(&mut slice, header);
             }
 
             let slice = slice.freeze();
@@ -541,10 +538,17 @@ impl Client {
 
         let buf = &mut all[idx.value.0..idx.value.1];
 
-        // look for a newline, otherwise bail out
+        // look for a newline or bare CR, otherwise bail out
         let first_nl = match buf.iter().position(|b| *b == b'\n') {
             Some(i) => i,
-            None => return,
+            None => {
+                for b in buf.iter_mut() {
+                    if *b == b'\r' {
+                        *b = b' ';
+                    }
+                }
+                return;
+            }
         };
 
         // not on standard slices because whatever, sigh
@@ -580,6 +584,11 @@ impl Client {
         for line in buf[first_nl + 1..].split(|b| *b == b'\n') {
             unfolded.push(b' ');
             unfolded.extend_from_slice(trim(line));
+        }
+        for b in &mut unfolded {
+            if *b == b'\r' {
+                *b = b' ';
+            }
         }
         buf[..unfolded.len()].copy_from_slice(&unfolded);
         idx.value.1 = idx.value.0 + unfolded.len();
@@ -625,10 +634,16 @@ struct HeaderIndices {
     value: (usize, usize),
 }
 
+enum LenientParse {
+    Complete((usize, StatusCode, Option<Bytes>, Version, usize)),
+    Partial,
+    Invalid,
+}
+
 fn parse_response_lenient(
     bytes: &[u8],
     indices: &mut [MaybeUninit<HeaderIndices>],
-) -> Option<(usize, StatusCode, Option<Bytes>, Version, usize)> {
+) -> LenientParse {
     // Locate header block terminator (`\r\n\r\n` or `\n\n`).
     let mut header_end = None;
     let mut i = 0usize;
@@ -643,8 +658,16 @@ fn parse_response_lenient(
         }
         i += 1;
     }
-    let total_len = header_end?;
-    let first_lf = bytes[..total_len].iter().position(|&b| b == b'\n')?;
+    let Some(total_len) = header_end else {
+        return if bytes.len() < 65_536 {
+            LenientParse::Partial
+        } else {
+            LenientParse::Invalid
+        };
+    };
+    let Some(first_lf) = bytes[..total_len].iter().position(|&b| b == b'\n') else {
+        return LenientParse::Invalid;
+    };
     let status_line_end = if first_lf > 0 && bytes[first_lf - 1] == b'\r' {
         first_lf - 1
     } else {
@@ -656,20 +679,27 @@ fn parse_response_lenient(
     } else if status_line.starts_with(b"HTTP/1.0 ") {
         Version::HTTP_10
     } else {
-        return None;
+        return LenientParse::Invalid;
     };
     let rest = &status_line[9..];
     if rest.len() < 3 || !rest[..3].iter().all(|b| b.is_ascii_digit()) {
-        return None;
+        return LenientParse::Invalid;
     }
-    let code_u16 = std::str::from_utf8(&rest[..3]).ok()?.parse::<u16>().ok()?;
-    let status = StatusCode::from_u16(code_u16).ok()?;
+    let Ok(code_s) = std::str::from_utf8(&rest[..3]) else {
+        return LenientParse::Invalid;
+    };
+    let Ok(code_u16) = code_s.parse::<u16>() else {
+        return LenientParse::Invalid;
+    };
+    let Ok(status) = StatusCode::from_u16(code_u16) else {
+        return LenientParse::Invalid;
+    };
     let reason_bytes = if rest.len() > 3 && rest[3] == b' ' {
         &rest[4..]
     } else if rest.len() == 3 {
         &b""[..]
     } else {
-        return None;
+        return LenientParse::Invalid;
     };
     let reason = if status
         .canonical_reason()
@@ -683,7 +713,9 @@ fn parse_response_lenient(
     let mut pos = first_lf + 1;
     let mut count = 0usize;
     while pos < total_len {
-        let rel_lf = bytes[pos..total_len].iter().position(|&b| b == b'\n')?;
+        let Some(rel_lf) = bytes[pos..total_len].iter().position(|&b| b == b'\n') else {
+            return LenientParse::Invalid;
+        };
         let line_end = if rel_lf > 0 && bytes[pos + rel_lf - 1] == b'\r' {
             pos + rel_lf - 1
         } else {
@@ -692,11 +724,33 @@ fn parse_response_lenient(
         if line_end == pos {
             break;
         }
-        let colon = bytes[pos..line_end].iter().position(|&b| b == b':')?;
+        // RFC 7230 obs-fold continuation line (`SP` / `HTAB` prefix) — or a bare-LF
+        // split inside a header value with no valid `Header-Name:` prefix — extends
+        // the preceding header value; `Client::obs_fold_line` unfolds it in-place.
+        let colon_opt = bytes[pos..line_end].iter().position(|&b| b == b':');
+        let is_valid_hdr_start = colon_opt
+            .is_some_and(|c| c > 0 && HeaderName::from_bytes(&bytes[pos..pos + c]).is_ok());
+        if matches!(bytes[pos], b' ' | b'\t') || !is_valid_hdr_start {
+            if count == 0 {
+                return LenientParse::Invalid;
+            }
+            if bytes[pos..line_end].contains(&0) {
+                return LenientParse::Invalid;
+            }
+            // SAFETY: `count - 1` was written on an earlier iteration.
+            #[allow(unsafe_code)]
+            let prev = unsafe { indices[count - 1].assume_init_mut() };
+            prev.value.1 = line_end;
+            pos = pos + rel_lf + 1;
+            continue;
+        }
+        let Some(colon) = colon_opt else {
+            return LenientParse::Invalid;
+        };
         let name_start = pos;
         let name_end = pos + colon;
         if HeaderName::from_bytes(&bytes[name_start..name_end]).is_err() {
-            return None;
+            return LenientParse::Invalid;
         }
         let mut val_start = name_end + 1;
         let mut val_end = line_end;
@@ -708,12 +762,12 @@ fn parse_response_lenient(
         }
         if bytes[val_start..val_end]
             .iter()
-            .any(|&b| b == 0 || b == b'\r' || b == b'\n')
+            .any(|&b| b == 0 || b == b'\n')
         {
-            return None;
+            return LenientParse::Invalid;
         }
         if count >= indices.len() {
-            return None;
+            return LenientParse::Invalid;
         }
         indices[count].write(HeaderIndices {
             name: (name_start, name_end),
@@ -722,7 +776,7 @@ fn parse_response_lenient(
         count += 1;
         pos = pos + rel_lf + 1;
     }
-    Some((total_len, status, reason, version, count))
+    LenientParse::Complete((total_len, status, reason, version, count))
 }
 
 fn record_header_indices(

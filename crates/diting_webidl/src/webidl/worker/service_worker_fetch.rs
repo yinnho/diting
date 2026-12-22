@@ -31,12 +31,54 @@ crate::webidl::core::v8_util::ext_refs!(=>
 const MAX_SW_SCRIPT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SW_REGISTRATIONS: usize = 64;
 
+#[derive(Default, Clone)]
+pub(crate) struct SwRespHeaders {
+    pub(crate) csp: String,
+    pub(crate) csp_ro: String,
+    pub(crate) reporting_endpoints: String,
+    pub(crate) report_to: String,
+    pub(crate) referrer_policy: String,
+}
+
+fn read_resp_hdr(
+    scope: &mut v8::PinScope<'_, '_>,
+    headers: Local<'_, v8::Object>,
+    name: &str,
+) -> String {
+    let Some(get_fn) = prop_fn(scope, headers, "get") else {
+        return String::new();
+    };
+    let k = v8_str(scope, name);
+    get_fn
+        .call(scope, headers.into(), &[k.into()])
+        .filter(|v| !v.is_null_or_undefined())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default()
+}
+
+fn extract_sw_resp_headers(
+    scope: &mut v8::PinScope<'_, '_>,
+    resp: Local<'_, v8::Object>,
+) -> SwRespHeaders {
+    let Some(hdrs) = prop_obj(scope, resp, "headers") else {
+        return SwRespHeaders::default();
+    };
+    SwRespHeaders {
+        csp: read_resp_hdr(scope, hdrs, "content-security-policy"),
+        csp_ro: read_resp_hdr(scope, hdrs, "content-security-policy-report-only"),
+        reporting_endpoints: read_resp_hdr(scope, hdrs, "reporting-endpoints"),
+        report_to: read_resp_hdr(scope, hdrs, "report-to"),
+        referrer_policy: read_resp_hdr(scope, hdrs, "referrer-policy"),
+    }
+}
+
 fn finish_sw_register<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
     scope_str: &str,
     script_url: &str,
     code: &str,
+    resp_hdrs: Option<&SwRespHeaders>,
 ) -> Option<Local<'s, v8::Value>> {
     let st = ensure_sw_state(scope, global);
     if let Some(inf) = idx_set(scope, st, ST_INFLIGHT) {
@@ -72,7 +114,7 @@ fn finish_sw_register<'s>(
     let reuse_reg = existing_entry.and_then(|e| idx_obj(scope, e, RE_REG_OBJ));
     let old_sw = existing_entry.and_then(|e| e.get_index(scope, RE_SW_OBJ));
     let entry = match create_reg_and_sw_objects(
-        scope, global, scope_str, script_url, code, false, reuse_reg,
+        scope, global, scope_str, script_url, code, false, reuse_reg, resp_hdrs,
     ) {
         Ok(e) => e,
         Err(ex) => {
@@ -107,20 +149,6 @@ fn finish_sw_register<'s>(
             );
         }
     }
-    if let Some(reg_obj) = idx_obj(scope, entry, RE_REG_OBJ) {
-        if reuse_reg.is_some() {
-            if let Some(ev_ctor) = prop_fn(scope, global, "Event") {
-                let ty = v8_str(scope, "updatefound");
-                if let Some(ev) = ev_ctor.new_instance(scope, &[ty.into()]) {
-                    v8::tc_scope!(let tc, scope);
-                    if let Some(on_uf) = prop_fn(tc, reg_obj, "onupdatefound") {
-                        let _ = on_uf.call(tc, reg_obj.into(), &[ev.into()]);
-                    }
-                    let _ = call_method(tc, reg_obj, "dispatchEvent", &[ev.into()]);
-                }
-            }
-        }
-    }
     if let Some(task_fn) = make_native_fn(scope, cb_sw_install_task, "", 0, Some(entry.into())) {
         let z = v8::Integer::new(scope, 0);
         let _ = call_global(
@@ -140,6 +168,20 @@ webidl_cb!(fn cb_sw_install_task(scope, global, args) -> Option<()> {
             set_sw_state_prop(scope, global, sw_obj, "redundant");
         }
         return None;
+    }
+    // W3C Service Workers §4.3.2 Update: fire `updatefound` asynchronously on
+    // the registration after `register()` resolves and before `install` settles.
+    if let Some(reg_obj) = idx_obj(scope, entry, RE_REG_OBJ) {
+        if let Some(ev_ctor) = prop_fn(scope, global, "Event") {
+            let ty = v8_str(scope, "updatefound");
+            if let Some(ev) = ev_ctor.new_instance(scope, &[ty.into()]) {
+                v8::tc_scope!(let tc, scope);
+                if let Some(on_uf) = prop_fn(tc, reg_obj, "onupdatefound") {
+                    let _ = on_uf.call(tc, reg_obj.into(), &[ev.into()]);
+                }
+                let _ = call_method(tc, reg_obj, "dispatchEvent", &[ev.into()]);
+            }
+        }
     }
     let wself = idx_obj(scope, entry, RE_WSELF)?;
     let (ev, wait_arr) = make_extendable_event(scope, global, "install");
@@ -216,8 +258,18 @@ webidl_cb!(fn cb_sw_body_ok(scope, global, args, mut rv) -> Option<()> {
     let ctx = as_arr(args.data())?;
     let scope_str = idx_str_lossy(scope, ctx, 0).unwrap_or_default();
     let su_href = idx_str_lossy(scope, ctx, 1).unwrap_or_default();
+    let hdrs = SwRespHeaders {
+        csp: idx_str_lossy(scope, ctx, 2).unwrap_or_default(),
+        csp_ro: idx_str_lossy(scope, ctx, 3).unwrap_or_default(),
+        reporting_endpoints: idx_str_lossy(scope, ctx, 4).unwrap_or_default(),
+        report_to: idx_str_lossy(scope, ctx, 5).unwrap_or_default(),
+        referrer_policy: idx_str_lossy(scope, ctx, 6).unwrap_or_default(),
+    };
     let code = args.get(0).to_rust_string_lossy(scope);
-    rv_opt(&mut rv, finish_sw_register(scope, global, &scope_str, &su_href, &code));
+    rv_opt(
+        &mut rv,
+        finish_sw_register(scope, global, &scope_str, &su_href, &code, Some(&hdrs)),
+    );
 });
 
 webidl_cb!(fn cb_sw_body_err(scope, global, args) -> Option<()> {
@@ -236,22 +288,38 @@ webidl_cb!(fn cb_sw_body_err(scope, global, args) -> Option<()> {
 pub(crate) fn complete_sw_register_from_response<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
-    ctx: Local<'s, v8::Array>,
+    _ctx: Local<'s, v8::Array>,
     scope_str: &str,
     su_href: &str,
     resp: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Value>> {
+    let hdrs = extract_sw_resp_headers(scope, resp);
+    let body_ctx = v8::Array::new(scope, 7);
+    let v0 = v8_str(scope, scope_str);
+    let v1 = v8_str(scope, su_href);
+    let v2 = v8_str(scope, &hdrs.csp);
+    let v3 = v8_str(scope, &hdrs.csp_ro);
+    let v4 = v8_str(scope, &hdrs.reporting_endpoints);
+    let v5 = v8_str(scope, &hdrs.report_to);
+    let v6 = v8_str(scope, &hdrs.referrer_policy);
+    body_ctx.set_index(scope, 0, v0.into());
+    body_ctx.set_index(scope, 1, v1.into());
+    body_ctx.set_index(scope, 2, v2.into());
+    body_ctx.set_index(scope, 3, v3.into());
+    body_ctx.set_index(scope, 4, v4.into());
+    body_ctx.set_index(scope, 5, v5.into());
+    body_ctx.set_index(scope, 6, v6.into());
     if let Some(text_fn) = prop_fn(scope, resp, "text") {
         if let Some(tp) = text_fn.call(scope, resp.into(), &[]).and_then(as_obj) {
             if let (Some(on_ok), Some(on_err)) = (
-                make_native_fn(scope, cb_sw_body_ok, "", 1, Some(ctx.into())),
-                make_native_fn(scope, cb_sw_body_err, "", 1, Some(ctx.into())),
+                make_native_fn(scope, cb_sw_body_ok, "", 1, Some(body_ctx.into())),
+                make_native_fn(scope, cb_sw_body_err, "", 1, Some(body_ctx.into())),
             ) {
                 return call_method(scope, tp, "then", &[on_ok.into(), on_err.into()]);
             }
         }
     }
-    finish_sw_register(scope, global, scope_str, su_href, "")
+    finish_sw_register(scope, global, scope_str, su_href, "", Some(&hdrs))
 }
 
 webidl_cb!(fn cb_sw_respond_with(scope, global, args) -> Option<()> {
@@ -1003,6 +1071,7 @@ mod tests {
                     "https://example.com/",
                     "https://example.com/sw.js",
                     &oversized,
+                    None,
                 )
                 .is_none());
                 assert!(tc.has_caught());
@@ -1021,6 +1090,7 @@ mod tests {
                     "https://example.com/overflow/",
                     "https://example.com/sw.js",
                     "",
+                    None,
                 )
                 .is_none());
                 assert!(tc.has_caught());

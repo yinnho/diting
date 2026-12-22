@@ -437,8 +437,6 @@ pub static PLAN: &[ReflectIfacePlan] = &[
         ReflectEntry::Reflect { member: "frameBorder", spec_idx: 64, force: false, wrap: WrapConv::Str },
         ReflectEntry::Reflect { member: "longDesc", spec_idx: 65, force: false, wrap: WrapConv::Str },
         ReflectEntry::Reflect { member: "noResize", spec_idx: 66, force: false, wrap: WrapConv::None },
-        ReflectEntry::ConstGetter { member: "contentDocument", val: ConstGetterVal::Null, force: true },
-        ReflectEntry::ConstGetter { member: "contentWindow", val: ConstGetterVal::Null, force: true },
         ReflectEntry::Reflect { member: "marginHeight", spec_idx: 67, force: false, wrap: WrapConv::Nte },
         ReflectEntry::Reflect { member: "marginWidth", spec_idx: 68, force: false, wrap: WrapConv::Nte }
         ],

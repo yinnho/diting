@@ -255,8 +255,26 @@ webidl_cb!(fn cb_tt_js_url_wrap(scope, global, args, mut rv) -> Option<()> {
             && low != "about:blank"
             && low != "about:srcdoc"
             && !low.starts_with("javascript:")
-            && prop_bool(scope, this, "isConnected")
-            && !super::csp_report::check_element_csp(scope, global, "frame", trimmed, "")
+            && !super::csp_report::is_same_doc_fragment_nav_pub(scope, global, this.into(), trimmed)
+            && (prop_bool(scope, this, "isConnected")
+                || prop_obj(scope, this, "ownerDocument")
+                    .is_some_and(|d| prop_obj(scope, d, "_iframeEl").is_some()))
+            && !{
+                if let Some(od) = prop_obj(scope, this, "ownerDocument")
+                    .filter(|d| prop_obj(scope, *d, "_iframeEl").is_some())
+                {
+                    super::csp_report::check_iframe_subresource_csp(
+                        scope,
+                        global,
+                        od,
+                        Some(this),
+                        "frame",
+                        trimmed,
+                    )
+                } else {
+                    super::csp_report::check_element_csp(scope, global, "frame", trimmed, "")
+                }
+            }
         {
             let sk = v8_str(scope, "src");
             crate::webidl::dom::domcore_elem_attr::set_element_attr_native(
@@ -936,6 +954,11 @@ pub fn install_trusted_types_sinks(
     if let Some(if_p) = get_proto_obj(scope, global, "HTMLIFrameElement") {
         wrap_accessor_setter(scope, global, if_p, "src", cb_tt_js_url_wrap, |s, orig| {
             wrap_js_url_cfg(s, orig, "HTMLIFrameElement src", true, false)
+        });
+    }
+    if let Some(fr_p) = get_proto_obj(scope, global, "HTMLFrameElement") {
+        wrap_accessor_setter(scope, global, fr_p, "src", cb_tt_js_url_wrap, |s, orig| {
+            wrap_js_url_cfg(s, orig, "HTMLFrameElement src", true, false)
         });
     }
 

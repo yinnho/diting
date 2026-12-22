@@ -21,7 +21,7 @@ pub(crate) enum ClassicEvalResult<'s> {
 const WNAV_PROPS: &[&str] = &[
     "appCodeName", "appName", "appVersion", "platform", "product", "userAgent", "onLine",
     "hardwareConcurrency", "language", "languages", "deviceMemory", "userAgentData",
-    "webdriver", "storage", "locks", "permissions", "connection",
+    "webdriver", "storage", "locks", "permissions", "connection", "serviceWorker",
 ];
 
 const WLOC_PROPS: &[&str] = &[

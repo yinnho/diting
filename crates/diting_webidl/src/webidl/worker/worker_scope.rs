@@ -59,7 +59,8 @@ const SURFACE_COPIES_EXTRA: &[&str] = &[
     "IDBDatabase", "IDBTransaction", "IDBObjectStore", "IDBIndex", "IDBCursor",
     "IDBCursorWithValue", "IDBKeyRange", "ImageData", "OffscreenCanvas", "ImageBitmap",
     "CanvasGradient", "CanvasPattern", "TextMetrics", "Path2D", "createImageBitmap",
-    "queueMicrotask", "structuredClone", "caches", "Cache", "CacheStorage",
+    "queueMicrotask", "structuredClone", "caches", "Cache", "CacheStorage", "ServiceWorker",
+    "ServiceWorkerContainer", "ServiceWorkerRegistration",
 ];
 
 fn build_worker_iface_ctor<'s>(
@@ -390,10 +391,17 @@ pub(crate) fn build_worker_surface<'s>(
             }
         }
     }
+    let parent_sec = get_prop(scope, global, "isSecureContext")
+        .map(|v| v.boolean_value(scope))
+        .unwrap_or(true);
     let f_v = v8::Boolean::new(scope, false);
     let t_v = v8::Boolean::new(scope, true);
     set_prop(scope, wnav_state, "webdriver", f_v.into());
     set_prop(scope, wnav_state, "onLine", t_v.into());
+    if parent_sec && resolved_origin != "null" {
+        let swc = super::service_worker::make_worker_sw_container(scope, global, surf);
+        set_prop(scope, wnav_state, "serviceWorker", swc.into());
+    }
     stamp_worker_priv_state(scope, wnav, "diting#wnav", wnav_state);
     set_prop(scope, surf, "navigator", wnav.into());
 
@@ -421,9 +429,6 @@ pub(crate) fn build_worker_surface<'s>(
         set_prop(scope, surf, "caches", caches.into());
     }
 
-    let parent_sec = get_prop(scope, global, "isSecureContext")
-        .map(|v| v.boolean_value(scope))
-        .unwrap_or(true);
     let sec_v = v8::Boolean::new(scope, parent_sec);
     let w_orig_v = v8_str(scope, &resolved_origin);
     set_prop(scope, surf, "isSecureContext", sec_v.into());

@@ -232,19 +232,6 @@ pub(super) fn flush_deferred_meta_csp(
     }
 }
 
-pub(super) fn external_script_blocked_after_meta(
-    js: Option<&diting_js::runtime::JsRuntime>,
-    url: Option<&str>,
-    nonce: Option<&str>,
-) -> bool {
-    let (Some(js), Some(u)) = (js, url) else {
-        return false;
-    };
-    url::Url::parse(u)
-        .ok()
-        .is_some_and(|pu| !js.csp_allows_external_script(&pu, nonce))
-}
-
 /// CSP `sandbox` directive delivered by an HTTP `Content-Security-Policy`
 /// header: the document gets an opaque origin unless the token list carries
 /// `allow-same-origin` (HTML §7.5.2 "sandboxed origin browsing context flag").
@@ -1188,6 +1175,7 @@ impl Page {
                         );
                     }
                     js.set_current_script(0);
+                    js.perform_post_script_microtasks(nid);
                 }
                 self.fire_parser_script_event(nid, "load");
             } else {
@@ -1307,6 +1295,7 @@ impl Page {
                     );
                 }
                 js.set_current_script(0);
+                js.perform_post_script_microtasks(nid);
             }
         }
     }

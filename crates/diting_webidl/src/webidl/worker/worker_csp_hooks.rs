@@ -510,6 +510,7 @@ fn sw_tt_compliant(
             }
         }
     }
+    let (src_file, line, col) = crate::webidl::security::trusted_types::capture_js_callsite(scope);
     let payload = format!("{sink_name}\0{s}");
     let _ = run_special_check_impl(
         scope,
@@ -519,9 +520,9 @@ fn sw_tt_compliant(
             kind: "__check_tt_sink__",
             payload: &payload,
             fallback_blocked: "trusted-types-sink",
-            src_file: "",
-            line: 0,
-            col: 0,
+            src_file: &src_file,
+            line,
+            col,
         },
     );
     if enforced {
@@ -858,6 +859,72 @@ webidl_cb!(fn cb_sw_worker_ctor(scope, global, args, mut rv) -> Option<()> {
     }
 });
 
+webidl_cb!(fn cb_sw_swc_register(scope, global, args, mut rv) -> Option<()> {
+    let pack = as_arr(args.data())?;
+    let ctx = pack.get_index(scope, 0).and_then(as_arr)?;
+    let orig_reg = idx_fn(scope, pack, 1)?;
+    let mut fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
+    if args.length() >= 1 {
+        let tt_res: Result<Option<String>, Local<v8::Value>> = {
+            v8::tc_scope!(let tc, scope);
+            let out = sw_tt_compliant(
+                tc,
+                global,
+                ctx,
+                2,
+                args.get(0),
+                "ServiceWorkerContainer register",
+            );
+            if tc.has_caught() {
+                let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
+                tc.reset();
+                Err(ex)
+            } else {
+                Ok(out.map(|(s, _)| s))
+            }
+        };
+        let url_str = match tt_res {
+            Err(ex) => {
+                rv_opt(
+                    &mut rv,
+                    crate::webidl::core::v8_util::promise_reject(scope, global, ex),
+                );
+                return None;
+            }
+            Ok(Some(s)) => s,
+            Ok(None) => return None,
+        };
+        let base = {
+            let d = get_doc_uri(scope, ctx);
+            if !d.is_empty() {
+                d
+            } else {
+                prop_obj(scope, global, "location")
+                    .and_then(|l| prop_str(scope, l, "href"))
+                    .unwrap_or_default()
+            }
+        };
+        let resolved = resolve_url_against(&url_str, &base).unwrap_or_else(|| url_str.clone());
+        if !check_worker_csp_impl(scope, global, ctx, "worker", &resolved, None) {
+            let exc = crate::webidl::perf::navigator_subs::new_dom_exception(
+                scope,
+                global,
+                &format!(
+                    "Failed to register a ServiceWorker: Refused to load the script '{resolved}' because it violates Content Security Policy."
+                ),
+                Some("SecurityError"),
+            );
+            rv_opt(
+                &mut rv,
+                crate::webidl::core::v8_util::promise_reject(scope, global, exc),
+            );
+            return None;
+        }
+        fwd[0] = v8_str(scope, &url_str).into();
+    }
+    rv_opt(&mut rv, orig_reg.call(scope, args.this().into(), &fwd));
+});
+
 webidl_cb!(fn cb_sw_timer_wrapped(scope, global, args, mut rv) -> Option<()> {
     let pack = as_arr(args.data())?;
     let ctx = pack.get_index(scope, 0).and_then(as_arr)?;
@@ -1014,6 +1081,17 @@ pub(crate) fn install_worker_csp_checker_native(
                 set_prop(scope, wrapped.into(), "prototype", orig_proto);
             }
             set_prop(scope, surf, "Worker", wrapped.into());
+        }
+        if let Some(swc) =
+            prop_obj(scope, surf, "navigator").and_then(|n| prop_obj(scope, n, "serviceWorker"))
+        {
+            if let Some(orig_reg) = prop_fn(scope, swc, "register") {
+                let pack = v8::Array::new(scope, 2);
+                let _ = pack.set_index(scope, 0, ctx.into());
+                let _ = pack.set_index(scope, 1, orig_reg.into());
+                let wrapped = mk_fn(scope, cb_sw_swc_register, "register", 1, pack.into());
+                set_prop(scope, swc, "register", wrapped.into());
+            }
         }
         for (timer_prop, sink_name) in [
             ("setTimeout", "WorkerGlobalScope setTimeout"),

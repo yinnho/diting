@@ -187,7 +187,7 @@ pub(crate) fn snapshot_creator_csp_for_module_worker(
     let mut csp_ro = String::new();
     let mut ep = String::new();
     let mut rt = String::new();
-    if let Some(ops) = prop_obj(scope, global, "_OPS") {
+    if let Some(ops) = crate::webidl::core::v8_util::ops_obj(scope, global) {
         if let Some(parsed) = call_method(scope, ops, "op_csp_get_serialized", &[]).and_then(as_obj)
         {
             csp = prop_str(scope, parsed, "csp").unwrap_or_default();
@@ -232,7 +232,7 @@ pub(crate) fn try_construct_threaded_worker(
         return true;
     }
 
-    let snapshotted_blob = if lower.starts_with("blob:") {
+    let snapshotted_blob = if lower.starts_with("blob:") || lower.starts_with("filesystem:") {
         let blob_origin = crate::worker_bridge::extract_blob_url_origin(resolved_url);
         if !caller_origin.is_empty() && blob_origin != caller_origin {
             let pk = priv_key(scope, "diting:threaded_wid");
@@ -322,7 +322,9 @@ pub(crate) fn try_construct_threaded_worker(
     };
 
     let low_url = resolved_url.trim_start().to_ascii_lowercase();
-    let is_local_scheme = low_url.starts_with("blob:") || low_url.starts_with("data:");
+    let is_local_scheme = low_url.starts_with("blob:")
+        || low_url.starts_with("data:")
+        || low_url.starts_with("filesystem:");
     let (
         creator_csp,
         creator_csp_ro,
@@ -339,6 +341,16 @@ pub(crate) fn try_construct_threaded_worker(
             String::new(),
             String::new(),
         )
+    };
+
+    let wid_pk = priv_key(scope, "diting:worker_wid");
+    let parent_wid = if cur_depth > 0 && global.has_private(scope, wid_pk) == Some(true) {
+        global
+            .get_private(scope, wid_pk)
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+    } else {
+        None
     };
 
     let spec = WorkerSpawnSpec {
@@ -361,6 +373,7 @@ pub(crate) fn try_construct_threaded_worker(
         navigator: snapshot_navigator_init(scope, global),
         snapshotted_blob,
         nesting_depth: cur_depth + 1,
+        parent_wid,
         parent_waker: crate::worker_bridge::realm_waker_of(scope),
     };
 

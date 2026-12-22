@@ -13,7 +13,7 @@ use crate::webidl::core::convert::{
     dom_string, double, fail, illegal_invocation, unsigned_long, usv_string,
 };
 use crate::webidl::core::v8_helpers::rv_opt;
-use crate::webidl::core::v8_util::{as_arr, as_fn, as_obj, idx_obj, istr, priv_call, webidl_cb};
+use crate::webidl::core::v8_util::{as_arr, as_fn, as_obj, idx_obj, istr, webidl_cb};
 use crate::webidl::finalize::finalize_core::{get_proto, obj_helpers};
 use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn};
 use v8::{Local, Name, PropertyAttribute};
@@ -1029,38 +1029,9 @@ fn run_single_activation_behavior(
             if trimmed.is_empty() {
                 return;
             }
-            if el_tag_upper(scope, act_el) == "AREA" {
-                if trimmed.len() >= 11
-                    && trimmed.as_bytes()[..11].eq_ignore_ascii_case(b"javascript:")
-                {
-                    let code = &trimmed[11..];
-                    let code_v = crate::webidl::fetch::blob_form::v8_str(scope, code);
-                    v8::tc_scope!(let tc, scope);
-                    let _ = crate::webidl::fetch::blob_form::call_global(
-                        tc,
-                        global,
-                        "eval",
-                        &[code_v.into()],
-                    );
-                    if tc.has_caught() {
-                        tc.reset();
-                    }
-                    return;
-                }
-                let hv = crate::webidl::fetch::blob_form::v8_str(scope, &href);
-                let fl = v8::Boolean::new(scope, false);
-                let tr = v8::Boolean::new(scope, true);
-                let _ = priv_call(
-                    scope,
-                    global,
-                    b"diting#g:locNav",
-                    &[hv.into(), fl.into(), tr.into()],
-                );
-                return;
-            }
-            // Delegate `<a href>` (including `javascript:` URLs) to the wrapped
-            // `_postClickActivation` so CSP `'unsafe-hashes'`, TrustedTypes,
-            // `target="_blank"`, and `rel="opener"` semantics stay intact.
+            // Delegate `<a href>` and `<area href>` (including `javascript:` URLs)
+            // to the wrapped `_postClickActivation` so CSP `'unsafe-hashes'`,
+            // TrustedTypes, `target`, and `rel="opener"` semantics stay intact.
             let pk = orig_post_click_priv(scope);
             if let Some(orig_fn) = global.get_private(scope, pk).and_then(as_fn) {
                 let _ = orig_fn.call(scope, global.into(), &[act_el.into()]);

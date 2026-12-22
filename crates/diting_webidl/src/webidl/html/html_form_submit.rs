@@ -686,6 +686,66 @@ pub(crate) fn navigate_form_submit(
             "op_navigate",
             &[tu.into(), md.into(), bd.into()],
         );
+    } else if crate::webidl::perf::js_nav::is_js_url(&target_url) {
+        if let Some(fe) = iframe_target {
+            crate::webidl::perf::js_nav::queue_js_nav(
+                scope,
+                global,
+                &target_url,
+                crate::webidl::perf::js_nav::TARGET_IFRAME,
+                Some(fe),
+                Some(el),
+            );
+            return;
+        }
+        if let Some(tname) = popup_target {
+            let ttrim = tname.trim();
+            let self_name =
+                crate::webidl::core::v8_util::prop_str(scope, global, "name").unwrap_or_default();
+            if !ttrim.is_empty() && ttrim == self_name {
+                crate::webidl::perf::js_nav::queue_js_nav(
+                    scope,
+                    global,
+                    &target_url,
+                    crate::webidl::perf::js_nav::TARGET_SELF,
+                    None,
+                    Some(el),
+                );
+                return;
+            }
+            let rel_raw = el_get_attr(scope, el, "rel").unwrap_or_default();
+            let rel_tokens: Vec<String> = rel_raw
+                .split_ascii_whitespace()
+                .map(|t| t.to_ascii_lowercase())
+                .collect();
+            let has_noopener = rel_tokens
+                .iter()
+                .any(|t| t == "noreferrer" || t == "noopener")
+                || (ttrim.eq_ignore_ascii_case("_blank")
+                    && !rel_tokens.iter().any(|t| t == "opener"));
+            let kind = if has_noopener {
+                crate::webidl::perf::js_nav::TARGET_BLANK_NOOPENER
+            } else {
+                crate::webidl::perf::js_nav::TARGET_BLANK_OPENER
+            };
+            crate::webidl::perf::js_nav::queue_js_nav(
+                scope,
+                global,
+                &target_url,
+                kind,
+                None,
+                Some(el),
+            );
+            return;
+        }
+        crate::webidl::perf::js_nav::queue_js_nav(
+            scope,
+            global,
+            &target_url,
+            crate::webidl::perf::js_nav::TARGET_SELF,
+            None,
+            Some(el),
+        );
     } else {
         let target_url_plain = target_url.clone();
         // HTML §4.10.21.3 mutate action URL: strip existing query & fragment before appending `?encoded`.

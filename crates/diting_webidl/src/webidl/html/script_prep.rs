@@ -419,8 +419,19 @@ fn start_fetch_attempt(
             && !fallback_cs.eq_ignore_ascii_case("utf-8")
             && !fallback_cs.eq_ignore_ascii_case("utf8");
         let h_obj = v8::Object::new(scope);
+        let is_parser_script =
+            idx_obj(scope, fctx, 1).is_some_and(|s| prop_bool(scope, s, "_ditingParserInserted"));
         set_prop_str(scope, h_obj, "__diting_preload_dest", "script");
-        set_prop_str(scope, h_obj, "__diting_csp_kind", "script-dynamic");
+        set_prop_str(
+            scope,
+            h_obj,
+            "__diting_csp_kind",
+            if is_parser_script {
+                "script"
+            } else {
+                "script-dynamic"
+            },
+        );
         let nonce_h = idx_str(scope, fctx, 7).unwrap_or_default();
         if !nonce_h.is_empty() {
             set_prop_str(scope, h_obj, "__diting_csp_nonce", &nonce_h);
@@ -585,7 +596,10 @@ webidl_cb!(fn cb_sp_async_step(scope, args) -> Option<()> {
                 }
                 return None;
             }
-            if full_url.starts_with("data:") || full_url.starts_with("blob:") {
+            if full_url.starts_with("data:")
+                || full_url.starts_with("blob:")
+                || full_url.starts_with("filesystem:")
+            {
                 if let Some(ops) = sp_state(scope, global, slot)
                     .and_then(|s| s.get_index(scope, 1))
                     .and_then(as_obj)
@@ -651,7 +665,7 @@ webidl_cb!(fn cb_sp_async_step(scope, args) -> Option<()> {
                 }
                 return None;
             }
-            if full_url.starts_with("blob:") {
+            if full_url.starts_with("blob:") || full_url.starts_with("filesystem:") {
                 let bytes_val = prop_obj(scope, global, "__blobObjs")
                     .and_then(|m| get_prop(scope, m, &full_url))
                     .and_then(as_obj)
@@ -1132,10 +1146,16 @@ webidl_cb!(fn cb_prepare_inserted_script(scope, args) -> Option<()> {
             }
             return None;
         };
-        // CSP3 `script-src-elem` / `script-src` / `default-src` check
-        // (non-parser-inserted so `'strict-dynamic'` propagates trust).
+        // CSP3 `script-src-elem` / `script-src` / `default-src` check:
+        // `document.write()`-emitted `<script>` elements are parser-inserted (`"script"`),
+        // whereas DOM-inserted `<script>` elements are non-parser-inserted (`"script-dynamic"`).
         if !no_csp_fast && crate::webidl::security::csp_report::doc_has_csp_fast(scope, ops) {
-            let kv = v8_str(scope, "script-dynamic");
+            let csp_kind = if prop_bool(scope, script, "_ditingParserInserted") {
+                "script"
+            } else {
+                "script-dynamic"
+            };
+            let kv = v8_str(scope, csp_kind);
             let uv_csp = v8_str(scope, &full_url);
             let nv_csp = v8_str(scope, &nonce_s);
             let csp_ok = call_method(

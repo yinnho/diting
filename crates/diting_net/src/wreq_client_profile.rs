@@ -121,12 +121,18 @@ pub fn chrome_client_builder() -> diting_wire::ClientBuilder {
     let profile = parse_tls_fingerprint(DEFAULT_TLS_FINGERPRINT)
         .unwrap_or_else(diting_env::chrome_target::target_tls_profile);
     let os = emulation_os_for_ua(&effective_env_ua());
-    builder.emulation(
-        diting_profiles::Emulation::builder()
-            .profile(profile)
-            .platform(os)
-            .build(),
-    )
+    builder
+        .emulation(
+            diting_profiles::Emulation::builder()
+                .profile(profile)
+                .platform(os)
+                .build(),
+        )
+        .http1_options(
+            diting_wire::http1::Http1Options::builder()
+                .allow_obsolete_multiline_headers_in_responses(true)
+                .build(),
+        )
 }
 
 /// GETs are idempotent, so a connection reset mid-request is safe to retry once.

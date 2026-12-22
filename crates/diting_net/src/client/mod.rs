@@ -165,6 +165,11 @@ pub fn client_builder_no_env_proxy() -> diting_wire::ClientBuilder {
 pub(crate) fn tuned_builder(builder: diting_wire::ClientBuilder) -> diting_wire::ClientBuilder {
     builder
         .redirect(Policy::none())
+        .http1_options(
+            diting_wire::http1::Http1Options::builder()
+                .allow_obsolete_multiline_headers_in_responses(true)
+                .build(),
+        )
         .read_timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(10))
         .pool_idle_timeout(Duration::from_secs(20))

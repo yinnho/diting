@@ -32,12 +32,12 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_iframe_js_wrap, cb_record_timing_fa_wrap, cb_media_src_csp_microtask,
 );
 
-const TARGET_SELF: i32 = 0;
-const TARGET_BLANK_NOOPENER: i32 = 1;
-const TARGET_BLANK_OPENER: i32 = 2;
-const TARGET_IFRAME: i32 = 3;
+pub(crate) const TARGET_SELF: i32 = 0;
+pub(crate) const TARGET_BLANK_NOOPENER: i32 = 1;
+pub(crate) const TARGET_BLANK_OPENER: i32 = 2;
+pub(crate) const TARGET_IFRAME: i32 = 3;
 
-fn is_js_url(raw: &str) -> bool {
+pub(crate) fn is_js_url(raw: &str) -> bool {
     let trimmed = raw.trim_start_matches(|c: char| c <= '\u{0020}');
     trimmed
         .as_bytes()
@@ -49,7 +49,7 @@ fn is_connected(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> 
     prop_bool(scope, el, "isConnected")
 }
 
-fn queue_js_nav(
+pub(crate) fn queue_js_nav(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     raw_url: &str,
@@ -117,6 +117,8 @@ fn eval_in_current_window(
     global: Local<'_, v8::Object>,
     code: &str,
 ) {
+    let nav_seq_before =
+        crate::webidl::core::v8_util::priv_get_i32(scope, global, b"diting#g:nav_seq").unwrap_or(0);
     let str_res = {
         v8::tc_scope!(let tc, scope);
         let src_s = v8_str(tc, code);
@@ -130,16 +132,23 @@ fn eval_in_current_window(
                 .map(|v| v.to_rust_string_lossy(tc))
         }
     };
+    let nav_seq_after =
+        crate::webidl::core::v8_util::priv_get_i32(scope, global, b"diting#g:nav_seq").unwrap_or(0);
+    if nav_seq_after != nav_seq_before {
+        return;
+    }
     if let Some(html) = str_res {
         if let Some(doc) = prop_obj(scope, global, "document") {
-            v8::tc_scope!(let tc, scope);
-            let _ = call_method(tc, doc, "open", &[]);
-            let hv = v8_str(tc, &html);
-            let _ = call_method(tc, doc, "write", &[hv.into()]);
-            let _ = call_method(tc, doc, "close", &[]);
-            if tc.has_caught() {
-                tc.reset();
-            }
+            crate::webidl::security::trusted_types::with_skip_attr_tt_check(|| {
+                v8::tc_scope!(let tc, scope);
+                let _ = call_method(tc, doc, "open", &[]);
+                let hv = v8_str(tc, &html);
+                let _ = call_method(tc, doc, "write", &[hv.into()]);
+                let _ = call_method(tc, doc, "close", &[]);
+                if tc.has_caught() {
+                    tc.reset();
+                }
+            });
         }
     }
 }
@@ -203,20 +212,24 @@ fn eval_in_iframe(
     iframe_el: Local<'_, v8::Object>,
     code: &str,
 ) {
-    if !is_connected(scope, iframe_el) {
+    let is_aux = prop_bool(scope, iframe_el, "_isAuxPopup");
+    if !is_aux && !is_connected(scope, iframe_el) {
         return;
     }
     let cwin = prop_obj(scope, iframe_el, "_iframeWin")
         .or_else(|| prop_obj(scope, iframe_el, "contentWindow"));
+    let cdoc = prop_obj(scope, iframe_el, "_iframeDoc")
+        .or_else(|| prop_obj(scope, iframe_el, "contentDocument"));
     // Stamp inherited CSP onto the iframe window & document BEFORE executing
     // `javascript:` code or writing its return HTML so nested `eval`/`Function`,
     // WebAssembly, Trusted Types, and injected `<script>`s are all enforced.
-    if let Some(cdoc) = prop_obj(scope, iframe_el, "contentDocument") {
-        stamp_inherited_csp(scope, global, cdoc);
+    if let Some(d) = cdoc {
+        stamp_inherited_csp(scope, global, d);
     }
     if let Some(cw) = cwin {
         stamp_inherited_csp(scope, global, cw);
     }
+    crate::webidl::security::csp_report::init_iframe_csp_for_el(scope, global, iframe_el);
     let str_res = if let Some(cw) = cwin {
         v8::tc_scope!(let tc, scope);
         let res = crate::webidl::iframe::iframe_proxy::exec_script_in_iframe_window(
@@ -233,25 +246,27 @@ fn eval_in_iframe(
         None
     };
     if let Some(html) = str_res {
-        if let Some(cdoc) = prop_obj(scope, iframe_el, "contentDocument") {
-            stamp_inherited_csp(scope, global, cdoc);
+        if let Some(d) = prop_obj(scope, iframe_el, "_iframeDoc")
+            .or_else(|| prop_obj(scope, iframe_el, "contentDocument"))
+        {
+            stamp_inherited_csp(scope, global, d);
             v8::tc_scope!(let tc, scope);
             crate::webidl::security::trusted_types::with_skip_attr_tt_check(|| {
-                let _ = call_method(tc, cdoc, "open", &[]);
+                let _ = call_method(tc, d, "open", &[]);
                 let hv = v8_str(tc, &html);
-                let _ = call_method(tc, cdoc, "write", &[hv.into()]);
-                let _ = call_method(tc, cdoc, "close", &[]);
+                let _ = call_method(tc, d, "write", &[hv.into()]);
+                let _ = call_method(tc, d, "close", &[]);
             });
             if tc.has_caught() {
                 tc.reset();
             }
-            stamp_inherited_csp(tc, global, cdoc);
+            stamp_inherited_csp(tc, global, d);
         }
     }
     if let Some(cw) = cwin {
         stamp_inherited_csp(scope, global, cw);
     }
-    if is_connected(scope, iframe_el) {
+    if !is_aux && is_connected(scope, iframe_el) {
         if let Some(ev_ctor) = prop_fn(scope, global, "Event") {
             let lv = v8_str(scope, "load");
             if let Some(ev) = ev_ctor.new_instance(scope, &[lv.into()]) {
@@ -494,7 +509,13 @@ webidl_cb!(fn cb_js_nav_microtask(scope, global, args) -> Option<()> {
 
     // 3. Evaluate decoded script body in target browsing context.
     match target_kind {
-        TARGET_BLANK_OPENER => eval_in_blank_popup(scope, global, &final_body, true),
+        TARGET_BLANK_OPENER => {
+            if let Some(aux_el) = target_obj {
+                eval_in_iframe(scope, global, aux_el, &final_body);
+            } else {
+                eval_in_blank_popup(scope, global, &final_body, true);
+            }
+        }
         TARGET_BLANK_NOOPENER => eval_in_blank_popup(scope, global, &final_body, false),
         TARGET_IFRAME => {
             if let Some(iframe_el) = target_obj {
@@ -605,7 +626,9 @@ webidl_cb!(fn cb_click_js_wrap(scope, global, args, mut rv) -> Option<()> {
                     && !tgt_trim.eq_ignore_ascii_case("_parent")
                     && !tgt_trim.eq_ignore_ascii_case("_top")
                 {
-                    if let Some(f) = resolve_named_iframe(scope, global, tgt_trim) {
+                    if prop_str(scope, global, "name").as_deref() == Some(tgt_trim) {
+                        (TARGET_SELF, None)
+                    } else if let Some(f) = resolve_named_iframe(scope, global, tgt_trim) {
                         (TARGET_IFRAME, Some(f))
                     } else {
                         (TARGET_BLANK_OPENER, None)
@@ -649,7 +672,9 @@ webidl_cb!(fn cb_open_js_wrap(scope, global, args, mut rv) -> Option<()> {
                 let (tkind, tobj) = if ttrim.eq_ignore_ascii_case("_self") {
                     (TARGET_SELF, None)
                 } else if !ttrim.is_empty() && !ttrim.eq_ignore_ascii_case("_blank") {
-                    if let Some(f) = resolve_named_iframe(scope, global, ttrim) {
+                    if prop_str(scope, global, "name").as_deref() == Some(ttrim) {
+                        (TARGET_SELF, None)
+                    } else if let Some(f) = resolve_named_iframe(scope, global, ttrim) {
                         (TARGET_IFRAME, Some(f))
                     } else if noopener {
                         (TARGET_BLANK_NOOPENER, None)
@@ -661,9 +686,27 @@ webidl_cb!(fn cb_open_js_wrap(scope, global, args, mut rv) -> Option<()> {
                 } else {
                     (TARGET_BLANK_OPENER, None)
                 };
-                queue_js_nav(scope, global, &raw, tkind, tobj, None);
+                let (eff_tobj, aux_ret) = if tkind == TARGET_BLANK_OPENER && tobj.is_none() {
+                    let pname = if ttrim.eq_ignore_ascii_case("_blank") {
+                        ""
+                    } else {
+                        ttrim
+                    };
+                    if let Some((aux_el, aux_proxy)) = super::perf_popup::create_aux_popup_window(
+                        scope, global, pname, true, None, None, None,
+                    ) {
+                        (Some(aux_el), Some(aux_proxy))
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (tobj, None)
+                };
+                queue_js_nav(scope, global, &raw, tkind, eff_tobj, None);
                 if tkind == TARGET_SELF {
                     rv.set(global.into());
+                } else if let Some(proxy) = aux_ret {
+                    rv.set(proxy.into());
                 } else {
                     rv.set_null();
                 }

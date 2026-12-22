@@ -303,6 +303,19 @@ fn setup_iframe_csp_on_srcdoc<'s>(
     ) else {
         return;
     };
+    if let Some(restored) = prop_obj(tc, el, "_ditingRestoredIframeCsp") {
+        let undef: Local<v8::Value> = v8::undefined(tc).into();
+        set_prop(tc, el, "_ditingRestoredIframeCsp", undef);
+        v8::tc_scope!(let itc, tc);
+        def_hidden_rw(itc, doc, "__diting_iframeCsp", restored.into());
+        def_hidden_rw(itc, win, "__diting_iframeCsp", restored.into());
+        if itc.has_caught() {
+            itc.reset();
+            set_prop(itc, doc, "__diting_iframeCsp", restored.into());
+            set_prop(itc, win, "__diting_iframeCsp", restored.into());
+        }
+        return;
+    }
     let doc_url = [truthy_str(tc, doc, "_url"), truthy_str(tc, doc, "URL")]
         .into_iter()
         .find(|s| !s.is_empty())
@@ -311,7 +324,8 @@ fn setup_iframe_csp_on_srcdoc<'s>(
         || doc_url == "about:blank"
         || doc_url == "about:srcdoc"
         || doc_url.starts_with("blob:")
-        || doc_url.starts_with("data:");
+        || doc_url.starts_with("data:")
+        || doc_url.starts_with("javascript:");
     let rec = (!doc_url.is_empty())
         .then(|| {
             let dk = v8_str(tc, &doc_url);
@@ -321,9 +335,13 @@ fn setup_iframe_csp_on_srcdoc<'s>(
 
     let mut csp = rec.map(|r| truthy_str(tc, r, "csp")).unwrap_or_default();
     let mut csp_ro = rec.map(|r| truthy_str(tc, r, "cspRo")).unwrap_or_default();
-    let mut required_csp = rec
-        .map(|r| truthy_str(tc, r, "requiredCsp"))
-        .unwrap_or_default();
+    let mut required_csp = get_prop(tc, el, "__diting_activeRequiredCsp")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(tc))
+        .unwrap_or_else(|| {
+            rec.map(|r| truthy_str(tc, r, "requiredCsp"))
+                .unwrap_or_default()
+        });
     let mut ep = rec.map(|r| truthy_str(tc, r, "ep")).unwrap_or_default();
     let mut rt = rec.map(|r| truthy_str(tc, r, "rt")).unwrap_or_default();
     let ip_enf = rec.map(|r| truthy_str(tc, r, "ipEnf")).unwrap_or_default();
@@ -386,6 +404,22 @@ fn setup_iframe_csp_on_srcdoc<'s>(
             meta_policies.push(t.to_string());
         }
     };
+    if is_local {
+        if let Some(pc_meta) = prop_obj(tc, el, "_parentWin")
+            .and_then(|p| prop_obj(tc, p, "__diting_iframeCsp"))
+            .and_then(|pc| prop_arr(tc, pc, "metaPolicies"))
+        {
+            for i in 0..pc_meta.length() {
+                if let Some(s) = pc_meta
+                    .get_index(tc, i)
+                    .filter(|v| v.boolean_value(tc))
+                    .and_then(|v| v.to_string(tc))
+                {
+                    push_meta(&s.to_rust_string_lossy(tc));
+                }
+            }
+        }
+    }
     if let Some(rm) = rec.and_then(|r| prop_arr(tc, r, "rawMetaPolicies")) {
         for i in 0..rm.length() {
             if let Some(s) = rm
@@ -527,18 +561,21 @@ fn setup_iframe_csp_on_srcdoc<'s>(
             }
             if !fname.is_empty() {
                 let pwin = prop_obj(itc, el, "_parentWin").unwrap_or(global);
-                let fk: Local<Name> = v8_str(itc, &fname).into();
-                let pd = get_own_desc(itc, &h, pwin, fk);
-                let can_def = pd.is_none_or(|d| {
-                    prop_bool(itc, d, "configurable")
-                        && prop_obj(itc, d, "get")
-                            .is_some_and(|g| prop_bool(itc, g, "_ditingNamedFrame"))
-                });
-                if can_def {
-                    if let Some(g) = make_native_fn(itc, cb_named_frame_get, "", 0, Some(el.into()))
-                    {
-                        set_prop_bool(itc, g.into(), "_ditingNamedFrame", true);
-                        define_accessor(itc, &h, pwin, fk, Some(g), None, false, true);
+                if !pwin.strict_equals(global.into()) {
+                    let fk: Local<Name> = v8_str(itc, &fname).into();
+                    let pd = get_own_desc(itc, &h, pwin, fk);
+                    let can_def = pd.is_none_or(|d| {
+                        prop_bool(itc, d, "configurable")
+                            && prop_obj(itc, d, "get")
+                                .is_some_and(|g| prop_bool(itc, g, "_ditingNamedFrame"))
+                    });
+                    if can_def {
+                        if let Some(g) =
+                            make_native_fn(itc, cb_named_frame_get, "", 0, Some(el.into()))
+                        {
+                            set_prop_bool(itc, g.into(), "_ditingNamedFrame", true);
+                            define_accessor(itc, &h, pwin, fk, Some(g), None, false, true);
+                        }
                     }
                 }
             }
@@ -863,4 +900,270 @@ pub(super) fn install_iframe_csp_hooks<'s>(
             set_prop(scope, global, "_runSrcdocScripts", w.into());
         }
     }
+}
+
+/// Eagerly initialize the CSP Policy Container on an iframe or auxiliary popup
+/// element (`about:blank`, `about:srcdoc`, `blob:`, `data:`, `javascript:`) so
+/// initial/transient documents inherit parent CSP immediately before scripts run.
+pub(crate) fn init_iframe_csp_for_el(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) {
+    super::fetch_hook::ensure_ops_fetch_hooked(scope, global);
+    let Some(ops) = prop_obj(scope, global, "_OPS") else {
+        return;
+    };
+    let iframe_resp_headers =
+        crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:iframeRespHeaders")
+            .and_then(crate::webidl::core::v8_util::as_map)
+            .unwrap_or_else(|| v8::Map::new(scope));
+    v8::tc_scope!(let tc, scope);
+    let el_l = Local::new(tc, el);
+    setup_iframe_csp_on_srcdoc(tc, global, ops, iframe_resp_headers, el_l);
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
+
+/// Append a dynamically inserted `<meta http-equiv="Content-Security-Policy">`
+/// content string to an iframe document's local Policy Container (`metaPolicies`).
+pub(crate) fn append_iframe_meta_csp(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+    content: &str,
+) {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let ic = prop_obj(scope, doc, "__diting_iframeCsp").or_else(|| {
+        let el = prop_obj(scope, doc, "_iframeEl")?;
+        init_iframe_csp_for_el(scope, global, el);
+        prop_obj(scope, doc, "__diting_iframeCsp")
+    });
+    let Some(iframe_csp) = ic else {
+        return;
+    };
+    let mp_arr = match prop_arr(scope, iframe_csp, "metaPolicies") {
+        Some(a) => a,
+        None => {
+            let a = v8::Array::new(scope, 0);
+            set_prop(scope, iframe_csp, "metaPolicies", a.into());
+            a
+        }
+    };
+    for i in 0..mp_arr.length() {
+        if let Some(s) = mp_arr
+            .get_index(scope, i)
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+        {
+            if s == trimmed {
+                return;
+            }
+        }
+    }
+    let idx = mp_arr.length();
+    let sv = v8_str(scope, trimmed);
+    mp_arr.set_index(scope, idx, sv.into());
+}
+
+/// Evaluate an iframe subresource/navigation CSP check (`img`, `frame`, `style`,
+/// `connect`, etc.) against `owner_doc`'s local Policy Container and queue any
+/// resulting `securitypolicyviolation` events inside the iframe realm.
+pub(crate) fn check_iframe_subresource_csp(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    owner_doc: Local<'_, v8::Object>,
+    target_el: Option<Local<'_, v8::Object>>,
+    kind: &str,
+    url: &str,
+) -> bool {
+    let ic = prop_obj(scope, owner_doc, "__diting_iframeCsp").or_else(|| {
+        let el = prop_obj(scope, owner_doc, "_iframeEl")?;
+        init_iframe_csp_for_el(scope, global, el);
+        prop_obj(scope, owner_doc, "__diting_iframeCsp")
+    });
+    let Some(iframe_csp) = ic else {
+        return true;
+    };
+    let has_ic = !truthy_str(scope, iframe_csp, "csp").is_empty()
+        || !truthy_str(scope, iframe_csp, "cspRo").is_empty()
+        || prop_arr(scope, iframe_csp, "metaPolicies").is_some_and(|a| a.length() > 0);
+    if !has_ic {
+        return true;
+    }
+    let Some(ops) = prop_obj(scope, global, "_OPS") else {
+        return true;
+    };
+    let base = {
+        let db = truthy_str(scope, owner_doc, "baseURI");
+        if is_http_url(&db) {
+            db
+        } else {
+            let du = truthy_str(scope, iframe_csp, "docUrl");
+            if is_http_url(&du) {
+                du
+            } else {
+                prop_obj(scope, global, "location")
+                    .map(|l| truthy_str(scope, l, "href"))
+                    .unwrap_or_default()
+            }
+        }
+    };
+    let resolved = resolve_url_str(url.trim(), &base);
+    let payload = v8::Object::new(scope);
+    set_prop_str(scope, payload, "kind", kind);
+    set_prop_str(scope, payload, "targetUrl", &resolved);
+    set_prop_bool(scope, payload, "isInline", false);
+    let chk = eval_iframe_csp_action(
+        scope,
+        global,
+        ops,
+        Some(iframe_csp),
+        Some(owner_doc),
+        payload.into(),
+    );
+    let win_v: Local<v8::Value> = prop_obj(scope, owner_doc, "_iframeEl")
+        .and_then(|el| prop_obj(scope, el, "_iframeWin"))
+        .map(Into::into)
+        .unwrap_or_else(|| v8::null(scope).into());
+    let tgt_v: Local<v8::Value> = target_el
+        .map(Into::into)
+        .unwrap_or_else(|| owner_doc.into());
+    queue_iframe_spvs(
+        scope,
+        global,
+        owner_doc.into(),
+        win_v,
+        tgt_v,
+        chk.violations,
+    );
+    !chk.blocked
+}
+
+/// Enforce W3C Trusted Types (`Window setTimeout` / `Window setInterval`) and
+/// CSP3 `'unsafe-eval'` against an iframe window's local Policy Container for
+/// string-valued timer callbacks.
+/// Returns `Some(final_code_string)` if execution is allowed, or `None` if
+/// blocked (throwing `TypeError` on TT enforcement failure, or silently
+/// suppressing with SPV queued on CSP `'unsafe-eval'` denial).
+pub(crate) fn check_iframe_timer_csp<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+    code_val: Local<'s, v8::Value>,
+    sink_name: &str,
+) -> Option<Local<'s, v8::Value>> {
+    let is_ts = as_obj(code_val)
+        .and_then(|o| crate::webidl::html::html_insert::read_tt_kind(scope, o))
+        == Some(1);
+    let mut is_trusted_script = is_ts;
+    let mut code_str = if is_ts {
+        as_obj(code_val)
+            .map(|o| {
+                crate::webidl::html::html_insert::read_tt_val_v8_str(scope, o)
+                    .to_rust_string_lossy(scope)
+            })
+            .unwrap_or_default()
+    } else {
+        code_val.to_string(scope)?.to_rust_string_lossy(scope)
+    };
+    let doc = prop_obj(scope, win, "document").or_else(|| prop_obj(scope, win, "_iframeDoc"));
+    let ic = prop_obj(scope, win, "__diting_iframeCsp")
+        .or_else(|| doc.and_then(|d| prop_obj(scope, d, "__diting_iframeCsp")))
+        .or_else(|| {
+            let el = crate::webidl::iframe::iframe_nav::frame_el_of_win(scope, win)?;
+            init_iframe_csp_for_el(scope, global, el);
+            prop_obj(scope, win, "__diting_iframeCsp")
+        });
+    let Some(iframe_csp) = ic else {
+        return Some(v8_str(scope, &code_str).into());
+    };
+    let has_ic = !truthy_str(scope, iframe_csp, "csp").is_empty()
+        || !truthy_str(scope, iframe_csp, "cspRo").is_empty()
+        || prop_arr(scope, iframe_csp, "metaPolicies").is_some_and(|a| a.length() > 0);
+    if !has_ic {
+        return Some(v8_str(scope, &code_str).into());
+    }
+    let Some(ops) = prop_obj(scope, global, "_OPS") else {
+        return Some(v8_str(scope, &code_str).into());
+    };
+    let doc_v: Local<v8::Value> = doc.map(Into::into).unwrap_or_else(|| win.into());
+    let (src_file, line_no, col_no) =
+        crate::webidl::security::trusted_types::capture_js_callsite(scope);
+
+    // 1. Trusted Types check (`require-trusted-types-for 'script'`).
+    if !is_trusted_script {
+        let q = v8::Object::new(scope);
+        set_prop_str(scope, q, "kind", "tt-sink");
+        set_prop_bool(scope, q, "recordViolation", false);
+        let q_chk = eval_iframe_csp_action(scope, global, ops, Some(iframe_csp), doc, q.into());
+        if q_chk.tt_enforced || q_chk.tt_report_only {
+            let outcome = {
+                let win_tt = prop_obj(scope, win, "trustedTypes");
+                match win_tt {
+                    Some(tt) => {
+                        crate::webidl::security::trusted_types::invoke_default_policy_on_factory(
+                            scope, tt, 1, &code_str, sink_name,
+                        )
+                    }
+                    None => {
+                        crate::webidl::security::trusted_types::EvalDefaultPolicyResult::Rejected
+                    }
+                }
+            };
+            match outcome {
+                crate::webidl::security::trusted_types::EvalDefaultPolicyResult::Allowed(
+                    sanitized,
+                ) => {
+                    code_str = sanitized;
+                    is_trusted_script = true;
+                }
+                crate::webidl::security::trusted_types::EvalDefaultPolicyResult::Threw => {
+                    return None;
+                }
+                crate::webidl::security::trusted_types::EvalDefaultPolicyResult::Rejected => {
+                    let r = v8::Object::new(scope);
+                    set_prop_str(scope, r, "kind", "tt-sink");
+                    set_prop_bool(scope, r, "recordViolation", true);
+                    set_prop_str(scope, r, "sinkName", sink_name);
+                    set_prop_str(scope, r, "sample", &code_str);
+                    set_prop_str(scope, r, "sourceFile", &src_file);
+                    set_prop_i32(scope, r, "lineNumber", line_no as i32);
+                    set_prop_i32(scope, r, "columnNumber", col_no as i32);
+                    let r_chk =
+                        eval_iframe_csp_action(scope, global, ops, Some(iframe_csp), doc, r.into());
+                    queue_iframe_spvs(scope, global, doc_v, win.into(), doc_v, r_chk.violations);
+                    if q_chk.tt_enforced {
+                        throw_type_error(
+                            scope,
+                            &format!(
+                                "Failed to execute '{}' on 'Window': This document requires 'TrustedScript' assignment.",
+                                sink_name.strip_prefix("Window ").unwrap_or(sink_name)
+                            ),
+                        );
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. CSP `'unsafe-eval'` check.
+    let ev = v8::Object::new(scope);
+    set_prop_str(scope, ev, "kind", "eval");
+    set_prop_bool(scope, ev, "isTrustedScript", is_trusted_script);
+    set_prop_str(scope, ev, "inlineCode", &code_str);
+    set_prop_str(scope, ev, "sourceFile", &src_file);
+    set_prop_i32(scope, ev, "lineNumber", line_no as i32);
+    set_prop_i32(scope, ev, "columnNumber", col_no as i32);
+    let chk = eval_iframe_csp_action(scope, global, ops, Some(iframe_csp), doc, ev.into());
+    queue_iframe_spvs(scope, global, doc_v, win.into(), doc_v, chk.violations);
+    if chk.blocked {
+        return None;
+    }
+    Some(v8_str(scope, &code_str).into())
 }

@@ -215,6 +215,11 @@ fn build_client_inner(
 
     builder = builder
         .redirect(Policy::none())
+        .http1_options(
+            diting_wire::http1::Http1Options::builder()
+                .allow_obsolete_multiline_headers_in_responses(true)
+                .build(),
+        )
         .pool_idle_timeout(Duration::from_secs(20))
         .pool_max_idle_per_host(6)
         .tcp_keepalive(Duration::from_secs(30));

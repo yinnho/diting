@@ -149,11 +149,16 @@ pub(crate) fn eval_script_in_worker_context<'s>(
     script_url: Option<&str>,
     rethrow_on_scope: bool,
 ) -> Option<ClassicEvalResult<'s>> {
-    let realm_id = realm_id_for_global(scope, wself_raw)?;
-    let reg = registry_from_scope(scope)?;
-    let wctx_g = {
+    let wctx_g = if let Some(realm_id) = realm_id_for_global(scope, wself_raw) {
+        let reg = registry_from_scope(scope)?;
         let borrow = reg.borrow();
         borrow.realms.get(&realm_id)?.context.clone()
+    } else {
+        let cur_ctx = scope.get_current_context();
+        let c = wself_raw
+            .get_creation_context(scope)
+            .filter(|ctx| *ctx != cur_ctx)?;
+        v8::Global::new(scope, c)
     };
     let prev_self = swap_win_slot_self(scope, global, wself_raw.into());
     let url_str = script_url.unwrap_or("");

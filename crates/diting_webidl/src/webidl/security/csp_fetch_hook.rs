@@ -30,7 +30,7 @@ use fetch_async::{
     cb_prefetch_fetch_then, decode_local_data_or_blob_json, emit_integrity_violation,
     IntegrityViol, CTX_CREDS, CTX_ELEM_META, CTX_FLAGS, CTX_HDR_STR, CTX_IFRAME_HDRS,
     CTX_INTEGRITY, CTX_MODE, CTX_OPS, CTX_ORIG_FETCH, CTX_PAGE_ORIGIN, CTX_REQ_IFRAME_CSP, CTX_URL,
-    FLAG_INTEGRITY_HAS_ED25519, FLAG_IS_SCRIPT_DEST, FLAG_VERIFY_MANUAL_CORS,
+    FLAG_INTEGRITY_HAS_ED25519, FLAG_IS_SCRIPT_DEST, FLAG_SKIP_DOC_CSP, FLAG_VERIFY_MANUAL_CORS,
 };
 pub(super) use fetch_async::{
     cb_op_fetch_url_sync_wrap, cb_scan_prefetch_subtree, extract_raw_meta_csp,
@@ -775,6 +775,11 @@ webidl_cb!(fn cb_op_fetch_url_wrap(scope, global, args, mut rv) {
         }
     }
 
+    let skip_doc_csp = !get_header_ci(scope, global, hdr_obj, "__diting_skip_doc_csp").is_empty();
+    if skip_doc_csp {
+        let sk = v8_str(scope, "__diting_skip_doc_csp");
+        let _ = hdr_obj.delete(scope, sk.into());
+    }
     let hdr_ct_s = get_header_ci(scope, global, hdr_obj, "content-type");
     let hdr_ct_v8 = v8_str(scope, &hdr_ct_s);
     let Some(p_val) = orig_fetch.call(
@@ -791,7 +796,8 @@ webidl_cb!(fn cb_op_fetch_url_wrap(scope, global, args, mut rv) {
 
     let flags = (if is_script_dest { FLAG_IS_SCRIPT_DEST } else { 0 })
         | (if verify_manual_cors { FLAG_VERIFY_MANUAL_CORS } else { 0 })
-        | (if integrity_has_ed25519 { FLAG_INTEGRITY_HAS_ED25519 } else { 0 });
+        | (if integrity_has_ed25519 { FLAG_INTEGRITY_HAS_ED25519 } else { 0 })
+        | (if skip_doc_csp { FLAG_SKIP_DOC_CSP } else { 0 });
     let ctx = v8::Array::new(scope, 12);
     let null_v: Local<v8::Value> = v8::null(scope).into();
     let (uv, mv, iv, pov, cv) = (

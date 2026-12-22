@@ -93,7 +93,15 @@ webidl_cb!(fn cb_doc_write(scope, global, args) -> Option<()> {
     }
     let this = args.this();
     let body = prop_obj(scope, this, "body")?;
-    let cur_script = crate::document::current_script_nid(scope);
+    let cur_script = {
+        let cs = crate::document::current_script_nid(scope);
+        if cs != 0 {
+            cs
+        } else {
+            crate::webidl::core::v8_util::priv_get_i32(scope, global, b"diting#g:parserWriteAnchor")
+                .unwrap_or(0)
+        }
+    };
     if cur_script == 0
         && !prop_bool(scope, this, "_writeStreamOpen")
         && call_method(scope, this, "open", &[]).is_none()
@@ -102,7 +110,15 @@ webidl_cb!(fn cb_doc_write(scope, global, args) -> Option<()> {
     }
     let placements = with_layout_host_ref(scope, |h| h.document_write(Some(&html))).unwrap_or_default();
 
-    let script_nid_i = crate::document::current_script_nid(scope);
+    let script_nid_i = {
+        let cs = crate::document::current_script_nid(scope);
+        if cs != 0 {
+            cs
+        } else {
+            crate::webidl::core::v8_util::priv_get_i32(scope, global, b"diting#g:parserWriteAnchor")
+                .unwrap_or(0)
+        }
+    };
     let script_nid = script_nid_i as f64;
     let mut after_opt: Option<Local<v8::Object>> = None;
     if script_nid_i != 0 {
@@ -146,7 +162,9 @@ webidl_cb!(fn cb_doc_write(scope, global, args) -> Option<()> {
             // stamp its parser-only `[[ScriptText]]`, clear force-async so external scripts
             // execute in parser insertion order, clear pending flag, and run prepare-a-script.
             let f_v = v8::Boolean::new(scope, false);
+            let t_v = v8::Boolean::new(scope, true);
             def_own_hidden(scope, node_o, "_ditingWriteScriptPending", f_v.into());
+            def_own_hidden(scope, node_o, "_ditingParserInserted", t_v.into());
             if let Some(ops) = prop_obj(scope, global, "_OPS") {
                 let _ = call_method(scope, ops, "op_script_async_clear", &[nnv.into()]);
             }
@@ -164,7 +182,10 @@ webidl_cb!(fn cb_doc_write(scope, global, args) -> Option<()> {
         if flags == 1 {
             let t_v = v8::Boolean::new(scope, true);
             def_own_hidden(scope, node_o, "_ditingWriteScriptPending", t_v.into());
+            def_own_hidden(scope, node_o, "_ditingParserInserted", t_v.into());
         } else if flags == 3 {
+            let t_v = v8::Boolean::new(scope, true);
+            def_own_hidden(scope, node_o, "_ditingParserInserted", t_v.into());
             if let Some(ops) = prop_obj(scope, global, "_OPS") {
                 let _ = call_method(scope, ops, "op_script_async_clear", &[nnv.into()]);
             }

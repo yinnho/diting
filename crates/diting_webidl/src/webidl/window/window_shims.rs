@@ -595,6 +595,10 @@ fn loc_go_raw(
         }
     }
     priv_set_bool(scope, global, b"diting#g:nav_replace", replace);
+    let next_seq = crate::webidl::core::v8_util::priv_get_i32(scope, global, b"diting#g:nav_seq")
+        .unwrap_or(0)
+        .wrapping_add(1);
+    crate::webidl::core::v8_util::priv_set_i32(scope, global, b"diting#g:nav_seq", next_seq);
     if let Some(ops) = ops {
         let nk = istr(scope, b"op_navigate");
         if let Some(nf) = ops.get(scope, nk.into()).and_then(as_fn) {
@@ -642,8 +646,29 @@ webidl_cb!(fn cb_loc_nav(scope, global, args) {
     loc_go(scope, global, args.get(0), rep, fc);
 });
 
+fn dispatch_loc_nav(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<v8::Object>,
+    url_val: Local<v8::Value>,
+    replace: bool,
+    from_click: bool,
+) {
+    let rv = v8::Boolean::new(scope, replace);
+    let fv = v8::Boolean::new(scope, from_click);
+    if crate::webidl::core::v8_util::priv_call(
+        scope,
+        global,
+        b"diting#g:locNav",
+        &[url_val, rv.into(), fv.into()],
+    )
+    .is_none()
+    {
+        loc_go(scope, global, url_val, replace, from_click);
+    }
+}
+
 webidl_cb!(fn cb_loc_href_set(scope, global, args) {
-    loc_go(scope, global, args.get(0), false, false);
+    dispatch_loc_nav(scope, global, args.get(0), false, false);
 });
 
 webidl_cb!(fn cb_loc_assign(scope, args) {
@@ -651,7 +676,7 @@ webidl_cb!(fn cb_loc_assign(scope, args) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    loc_go(scope, global, args.get(0), false, false);
+    dispatch_loc_nav(scope, global, args.get(0), false, false);
 });
 
 webidl_cb!(fn cb_loc_replace(scope, args) {
@@ -659,7 +684,7 @@ webidl_cb!(fn cb_loc_replace(scope, args) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    loc_go(scope, global, args.get(0), true, false);
+    dispatch_loc_nav(scope, global, args.get(0), true, false);
 });
 
 const LOC_PARTS: [&str; 6] = ["protocol", "host", "hostname", "port", "pathname", "search"];

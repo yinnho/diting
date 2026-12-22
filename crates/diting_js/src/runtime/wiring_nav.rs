@@ -27,6 +27,13 @@ impl JsRuntime {
     /// Kick off iframe/frame loads across `document` (and shadow roots when
     /// `pierce_shadow` is true) natively without compiling JS.
     pub fn load_iframe_srcs(&mut self, pierce_shadow: bool) {
+        self.load_iframe_srcs_up_to(pierce_shadow, None);
+    }
+
+    /// Boot parser-discovered iframes up to `max_nid` (exclusive) so frames
+    /// appearing after `<head>` scripts never fire blocked-load or CSP
+    /// violation microtasks before earlier scripts run.
+    pub fn load_iframe_srcs_up_to(&mut self, pierce_shadow: bool, max_nid: Option<u32>) {
         self.runtime.with_scope(|scope| {
             v8::tc_scope!(let tc, scope);
             let g = tc.get_current_context().global(tc);
@@ -39,8 +46,7 @@ impl JsRuntime {
             let Some(qsa_k) = v8::String::new(tc, "querySelectorAll") else {
                 return;
             };
-            let Some(sel_frames) = v8::String::new(tc, "iframe[src],iframe[srcdoc],frame[src]")
-            else {
+            let Some(sel_frames) = v8::String::new(tc, "iframe,frame") else {
                 return;
             };
             let Some(sel_all) = v8::String::new(tc, "*") else {
@@ -143,7 +149,28 @@ impl JsRuntime {
                 }
             }
 
+            let Some(booted_k) = v8::String::new(tc, "_ditingParserFrameBooted") else {
+                return;
+            };
+            let booted_priv = v8::Private::for_api(tc, Some(booted_k));
             for f in frames {
+                if f.has_private(tc, booted_priv) == Some(true) {
+                    continue;
+                }
+                if let Some(limit) = max_nid {
+                    match diting_webidl::dom_wrapper::dom_node_nid(tc, f) {
+                        Some(fnid) if fnid >= 0 && (fnid as u32) < limit => {}
+                        _ => continue,
+                    }
+                }
+                let tv = v8::Boolean::new(tc, true);
+                let _ = f.set_private(tc, booted_priv, tv.into());
+                if let Some(reg_fn) = v8::String::new(tc, "_registerIframe")
+                    .and_then(|k| g.get(tc, k.into()))
+                    .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+                {
+                    let _ = reg_fn.call(tc, g.into(), &[f.into(), g.into()]);
+                }
                 let is_iframe = f
                     .get(tc, tag_k.into())
                     .map(|v| v.to_rust_string_lossy(tc) == "IFRAME")
@@ -178,7 +205,14 @@ impl JsRuntime {
                             b"diting#g:loadIframeSrc",
                             &[f.into(), src_v],
                         );
+                        continue;
                     }
+                }
+                if let Some(bl_fn) = v8::String::new(tc, "__iframeBlankLoad")
+                    .and_then(|k| g.get(tc, k.into()))
+                    .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+                {
+                    let _ = bl_fn.call(tc, g.into(), &[f.into()]);
                 }
             }
             if tc.has_caught() {

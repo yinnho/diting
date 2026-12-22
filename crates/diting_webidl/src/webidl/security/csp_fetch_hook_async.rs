@@ -32,6 +32,7 @@ const PRIV_BLOCKED_FRAME_SEQ: &str = "diting:blocked_frame_seq";
 pub(super) const FLAG_IS_SCRIPT_DEST: i32 = 1;
 pub(super) const FLAG_VERIFY_MANUAL_CORS: i32 = 2;
 pub(super) const FLAG_INTEGRITY_HAS_ED25519: i32 = 4;
+pub(super) const FLAG_SKIP_DOC_CSP: i32 = 8;
 
 // Layout of `ctx` passed to `cb_fetch_post_resp`:
 // [0] ops, [1] orig_fetch_raw, [2] iframe_resp_headers, [3] url_str,
@@ -137,7 +138,7 @@ pub(super) fn decode_local_data_or_blob_json<'s>(
         let text = decode_uri_component(data_part)?;
         return build_local_resp_json(scope, url_str, mime, &text, &encode_std(text.as_bytes()));
     }
-    if url_str.starts_with("blob:") {
+    if url_str.starts_with("blob:") || url_str.starts_with("filesystem:") {
         let blob =
             prop_obj(scope, global, "__blobObjs").and_then(|s| prop_obj(scope, s, url_str))?;
         let bytes = blob_bytes_copy(scope, blob);
@@ -582,6 +583,7 @@ webidl_cb!(pub(super) fn cb_fetch_post_resp(scope, global, args, mut rv) {
     let is_script_dest = (flags & FLAG_IS_SCRIPT_DEST) != 0;
     let verify_manual_cors = (flags & FLAG_VERIFY_MANUAL_CORS) != 0;
     let integrity_has_ed25519 = (flags & FLAG_INTEGRITY_HAS_ED25519) != 0;
+    let skip_doc_csp = (flags & FLAG_SKIP_DOC_CSP) != 0;
     let elem_meta = idx_obj(scope, ctx, CTX_ELEM_META);
     let req_iframe_csp = idx_obj(scope, ctx, CTX_REQ_IFRAME_CSP);
 
@@ -631,6 +633,7 @@ webidl_cb!(pub(super) fn cb_fetch_post_resp(scope, global, args, mut rv) {
     let is_window_realm =
         get_prop(scope, global, "document").is_some_and(|v| v.is_object() && !v.is_null());
     if is_window_realm
+        && !skip_doc_csp
         && prop_bool(scope, parsed, "redirected")
         && doc_has_csp
         && !hdr_str.contains("application/csp-report")

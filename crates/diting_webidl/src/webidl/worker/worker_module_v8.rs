@@ -1176,6 +1176,15 @@ pub(crate) fn populate_bare_worker_context(
                 set_prop(wscope, wg, "fetch", wrapped_fetch.into());
             }
         }
+        // Wrap `Function` / `AsyncFunction` / `GeneratorFunction` /
+        // `AsyncGeneratorFunction` inside `wctx` so `new Function(trustedScript)`
+        // unwraps TrustedScript arguments and flags `is_trusted_function_args`
+        // for V8's CSP / Trusted Types codegen callback.
+        diting_runtime::vm::with_internal_codegen_allowed(wscope, |s| {
+            crate::webidl::security::trusted_types_sinks::wrap_function_ctor_family_in_context(
+                s, wg, false,
+            );
+        });
         define_readonly_self(wscope, wg, wg);
         // A worker realm has no `window` / `document` / frame tree; make sure no
         // main-thread alias leaked in through the context's own bootstrap.

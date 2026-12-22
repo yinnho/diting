@@ -264,6 +264,7 @@ fn source_matches_url(
     let blob_inner = doc_url.and_then(|du| {
         du.as_str()
             .strip_prefix("blob:")
+            .or_else(|| du.as_str().strip_prefix("filesystem:"))
             .and_then(|inner| Url::parse(inner).ok())
     });
     let doc_url = blob_inner.as_ref().or(doc_url);

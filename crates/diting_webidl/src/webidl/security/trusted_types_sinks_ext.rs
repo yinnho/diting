@@ -138,6 +138,52 @@ pub(super) fn scan_head_meta_csp(
     }
 }
 
+fn scan_iframe_head_meta_csp(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    iframe_doc: Local<'_, v8::Object>,
+    head: Local<'_, v8::Object>,
+) {
+    let sel = v8_str(scope, "meta[http-equiv]");
+    let Some(metas) = call_method(scope, head, "querySelectorAll", &[sel.into()]).and_then(as_obj)
+    else {
+        return;
+    };
+    let len = prop_u32(scope, metas, "length").unwrap_or(0);
+    if len == 0 {
+        return;
+    }
+    let applied_pk = priv_key(scope, PRIV_META_CSP_APPLIED);
+    let he_k = v8_str(scope, "http-equiv");
+    let ct_k = v8_str(scope, "content");
+    let tv = v8::Boolean::new(scope, true);
+    for i in 0..len {
+        let Some(m) = idx_obj(scope, metas, i) else {
+            continue;
+        };
+        if m.has_private(scope, applied_pk) == Some(true) {
+            continue;
+        }
+        let he = call_method(scope, m, "getAttribute", &[he_k.into()])
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        if !he.trim().eq_ignore_ascii_case("content-security-policy") {
+            continue;
+        }
+        let content = call_method(scope, m, "getAttribute", &[ct_k.into()])
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        let _ = m.set_private(scope, applied_pk, tv.into());
+        if !content.trim().is_empty() {
+            crate::webidl::security::csp_report::append_iframe_meta_csp(
+                scope, global, iframe_doc, &content,
+            );
+        }
+    }
+}
+
 pub(super) fn lookup_nnm_owner<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     _global: Local<'_, v8::Object>,
@@ -921,6 +967,12 @@ fn tt_head_insert_slow(
     };
     if is_doc_head(scope, global, this) {
         scan_head_meta_csp(scope, global, this);
+    } else if prop_str(scope, this, "tagName").is_some_and(|t| t.eq_ignore_ascii_case("head")) {
+        if let Some(od) = prop_obj(scope, this, "ownerDocument")
+            .filter(|d| prop_obj(scope, *d, "_iframeEl").is_some())
+        {
+            scan_iframe_head_meta_csp(scope, global, od, this);
+        }
     }
     rv.set(res);
 }
@@ -1355,6 +1407,14 @@ webidl_cb!(fn cb_tt_sw_register_wrap(scope, global, args, mut rv) -> Option<()> 
         let resolved = call_global(scope, global, "_resolveUrl", &[uv.into()])
             .and_then(|v| v.to_string(scope))
             .map(|s| s.to_rust_string_lossy(scope))
+            .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+            .or_else(|| {
+                let loc_href = prop_obj(scope, global, "location")
+                    .and_then(|l| get_prop(scope, l, "href"))
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope))?;
+                crate::webidl::worker::worker_csp::resolve_url_against(&url_str, &loc_href)
+            })
             .unwrap_or_else(|| url_str.clone());
         if !check_element_csp(scope, global, "worker", &resolved, "") {
             let exc = new_dom_exception(

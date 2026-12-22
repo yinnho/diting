@@ -761,6 +761,7 @@ pub fn dress_dedicated_worker_global_scope(
                 "locks",
                 "permissions",
                 "connection",
+                "serviceWorker",
             ] {
                 if let Some(val) = get_prop(scope, gnav, prop).filter(|x| !x.is_undefined()) {
                     v.push((prop, val));
@@ -919,6 +920,10 @@ pub fn dress_dedicated_worker_global_scope(
         let depth_pk = priv_key(scope, "diting:worker_depth");
         let dv = v8::Integer::new_from_unsigned(scope, init.nesting_depth);
         let _ = global.set_private(scope, depth_pk, dv.into());
+
+        let wid_pk = priv_key(scope, "diting:worker_wid");
+        let wv = v8_str(scope, &init.wid);
+        let _ = global.set_private(scope, wid_pk, wv.into());
     }
 
     if let Some(bag) = ifaces {
@@ -1044,6 +1049,10 @@ pub fn dress_dedicated_worker_global_scope(
         if prop == "userAgentData" && !init.parent_is_secure_context {
             continue;
         }
+        if prop == "serviceWorker" && (!init.parent_is_secure_context || resolved_origin == "null")
+        {
+            continue;
+        }
         set_prop(scope, wnav_state, prop, val);
     }
     if !init.parent_is_secure_context {
@@ -1053,9 +1062,19 @@ pub fn dress_dedicated_worker_global_scope(
         {
             let uk = v8_str(scope, "userAgentData");
             let _ = wnav_p.delete(scope, uk.into());
+            let sk = v8_str(scope, "serviceWorker");
+            let _ = wnav_p.delete(scope, sk.into());
         }
         let nak = v8_str(scope, "NavigatorUAData");
         let _ = global.delete(scope, nak.into());
+    } else if resolved_origin == "null" {
+        if let Some(wnav_p) = ifaces
+            .and_then(|b| get_prop(scope, b, "_wnavProto"))
+            .and_then(as_obj)
+        {
+            let sk = v8_str(scope, "serviceWorker");
+            let _ = wnav_p.delete(scope, sk.into());
+        }
     }
     stamp_worker_priv_state(scope, wnav, "diting#wnav", wnav_state);
     set_prop(scope, global, "navigator", wnav.into());

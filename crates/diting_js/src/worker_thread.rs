@@ -44,7 +44,14 @@ use crate::runtime::{
     ISOLATE_CONSTRUCT_LOCK,
 };
 use crate::worker_fetch::{build_sync_import_fetcher, resolve_top_level_worker_script};
-use crate::worker_telemetry::{WorkerTelemetryInner, WorkerTelemetrySink};
+use crate::worker_telemetry::{
+    dec_active_profiled_workers, record_harvested_worker_profile, start_worker_v8_profiler,
+    stop_worker_v8_profiler, WorkerTelemetryInner, WorkerTelemetrySink, ACTIVE_PROFILED_WORKERS,
+    LIVE_SUPERVISORS, WORKER_CPU_PROFILER_ACTIVE,
+};
+pub use crate::worker_telemetry::{
+    set_worker_cpu_profiler_active, stop_and_harvest_worker_cpu_profiles,
+};
 
 // WPT `hr-time/clamped-time-origin.html` spawns 99 sequential Dedicated Workers
 // without terminating them; 128 per page / 256 globally keeps WPT green while
@@ -52,7 +59,6 @@ use crate::worker_telemetry::{WorkerTelemetryInner, WorkerTelemetrySink};
 const MAX_LIVE_WORKERS_PER_PAGE: usize = 128;
 const MAX_GLOBAL_LIVE_WORKERS: usize = 256;
 const MAX_WORKER_NESTING_DEPTH: u32 = 8;
-const MAX_HARVESTED_PROFILES: usize = 128;
 
 /// OS stack size for Dedicated Web Worker threads: MUST match the process-wide
 /// `DITING_JS_STACK_MB` ceiling configured for V8 `--stack-size` (2 MiB lower),
@@ -106,10 +112,6 @@ fn send_bootstrap_error(
         false
     }
 }
-static WORKER_CPU_PROFILER_ACTIVE: AtomicBool = AtomicBool::new(false);
-static ACTIVE_PROFILED_WORKERS: AtomicUsize = AtomicUsize::new(0);
-static HARVESTED_WORKER_PROFILES: Mutex<Vec<String>> = Mutex::new(Vec::new());
-static LIVE_SUPERVISORS: Mutex<Vec<std::sync::Weak<JsWorkerSupervisor>>> = Mutex::new(Vec::new());
 
 /// Hook invoked on Worker Isolate startup (`Some((handle, active_js, cdp_terminated))`)
 /// and teardown (`None`) so `diting-browser` can register `<session>#worker:<wid>`
@@ -159,94 +161,6 @@ fn apply_env_overrides(
             }
         }
     });
-}
-
-fn start_worker_v8_profiler(vm: &mut SerializedDropRuntime) -> bool {
-    let _ = vm.inspector_dispatch(1, r#"{"id":1,"method":"Profiler.enable","params":{}}"#);
-    let _ = vm.inspector_dispatch(
-        2,
-        r#"{"id":2,"method":"Profiler.setSamplingInterval","params":{"interval":100}}"#,
-    );
-    vm.inspector_dispatch(3, r#"{"id":3,"method":"Profiler.start","params":{}}"#)
-        .is_ok()
-}
-
-fn stop_worker_v8_profiler(vm: &mut SerializedDropRuntime) -> Option<String> {
-    vm.revive();
-    let _ = vm.take_cdp_terminated();
-    vm.inspector_dispatch(4, r#"{"id":4,"method":"Profiler.stop","params":{}}"#)
-        .ok()
-}
-
-fn dec_active_profiled_workers() {
-    let mut cur = ACTIVE_PROFILED_WORKERS.load(Ordering::SeqCst);
-    while cur > 0 {
-        match ACTIVE_PROFILED_WORKERS.compare_exchange_weak(
-            cur,
-            cur - 1,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        ) {
-            Ok(_) => break,
-            Err(next) => cur = next,
-        }
-    }
-}
-
-/// Enable or disable browser-global V8 CPU profiling across all live and newly
-/// spawned Dedicated Worker Isolates (`Tracing.start` with `v8.cpu_profiler`).
-pub fn set_worker_cpu_profiler_active(active: bool) {
-    if let Ok(mut h) = HARVESTED_WORKER_PROFILES.lock() {
-        h.clear();
-    }
-    WORKER_CPU_PROFILER_ACTIVE.store(active, Ordering::SeqCst);
-    let sups: Vec<Arc<JsWorkerSupervisor>> = match LIVE_SUPERVISORS.lock() {
-        Ok(mut list) => {
-            list.retain(|w| w.strong_count() > 0);
-            list.iter().filter_map(|w| w.upgrade()).collect()
-        }
-        Err(_) => Vec::new(),
-    };
-    for sup in sups {
-        sup.broadcast_cpu_profiler(active);
-    }
-}
-
-/// Stop V8 CPU profiling on all live Dedicated Worker Isolates and return every
-/// harvested `Profiler.stop` JSON response (including workers terminated during
-/// the active `Tracing` session).
-pub async fn stop_and_harvest_worker_cpu_profiles() -> Vec<String> {
-    WORKER_CPU_PROFILER_ACTIVE.store(false, Ordering::SeqCst);
-    let sups: Vec<Arc<JsWorkerSupervisor>> = match LIVE_SUPERVISORS.lock() {
-        Ok(mut list) => {
-            list.retain(|w| w.strong_count() > 0);
-            list.iter().filter_map(|w| w.upgrade()).collect()
-        }
-        Err(_) => Vec::new(),
-    };
-    let mut rxs = Vec::new();
-    for sup in sups {
-        rxs.extend(sup.request_cpu_profiler_harvest());
-    }
-    for rx in rxs {
-        if let Ok(Ok(Some(profile_json))) =
-            tokio::time::timeout(Duration::from_millis(250), rx).await
-        {
-            if let Ok(mut h) = HARVESTED_WORKER_PROFILES.lock() {
-                if h.len() < MAX_HARVESTED_PROFILES {
-                    h.push(profile_json);
-                }
-            }
-        }
-    }
-    let deadline = Instant::now() + Duration::from_millis(250);
-    while ACTIVE_PROFILED_WORKERS.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
-    HARVESTED_WORKER_PROFILES
-        .lock()
-        .map(|mut h| std::mem::take(&mut *h))
-        .unwrap_or_default()
 }
 
 struct ManagedWorkerEntry {
@@ -334,7 +248,7 @@ impl JsWorkerSupervisor {
         }
     }
 
-    fn broadcast_cpu_profiler(&self, active: bool) {
+    pub(crate) fn broadcast_cpu_profiler(&self, active: bool) {
         let ctrls: Vec<Arc<ThreadedWorkerControl>> = match self.workers.lock() {
             Ok(g) => g.values().map(|e| e.ctrl.clone()).collect(),
             Err(_) => return,
@@ -349,7 +263,9 @@ impl JsWorkerSupervisor {
         }
     }
 
-    fn request_cpu_profiler_harvest(&self) -> Vec<tokio::sync::oneshot::Receiver<Option<String>>> {
+    pub(crate) fn request_cpu_profiler_harvest(
+        &self,
+    ) -> Vec<tokio::sync::oneshot::Receiver<Option<String>>> {
         let ctrls: Vec<Arc<ThreadedWorkerControl>> = match self.workers.lock() {
             Ok(g) => g.values().map(|e| e.ctrl.clone()).collect(),
             Err(_) => return Vec::new(),
@@ -448,6 +364,38 @@ impl JsWorkerSupervisor {
             }
         }
         self.parent_notify.notify_one();
+    }
+
+    pub(crate) fn push_nested_csp_violations(
+        &self,
+        parent_wid: &str,
+        violations: Vec<crate::security::QueuedCspViolation>,
+    ) {
+        if violations.is_empty() {
+            return;
+        }
+        if let Ok(mut t) = self.telemetry.lock() {
+            let q = t
+                .nested_csp_violations
+                .entry(parent_wid.to_string())
+                .or_default();
+            for v in violations {
+                if q.len() < 256 {
+                    q.push(v);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn drain_nested_csp_violations(
+        &self,
+        wid: &str,
+    ) -> Vec<crate::security::QueuedCspViolation> {
+        self.telemetry
+            .lock()
+            .ok()
+            .and_then(|mut t| t.nested_csp_violations.remove(wid))
+            .unwrap_or_default()
     }
 
     pub fn drain_creator_csp_violations(&self) -> Vec<crate::security::QueuedCspViolation> {
@@ -947,11 +895,16 @@ fn run_dedicated_worker_thread(
                     spec.creator_report_to.clone(),
                 );
                 let sup_for_csp = sup.clone();
+                let parent_wid_for_csp = spec.parent_wid.clone();
                 let direct_waker_for_csp = spec.parent_waker.clone();
                 let report_creator_violations: Arc<
                     dyn Fn(Vec<crate::security::QueuedCspViolation>) + Send + Sync,
                 > = Arc::new(move |vs| {
-                    sup_for_csp.push_creator_csp_violations(vs);
+                    if let Some(ref pwid) = parent_wid_for_csp {
+                        sup_for_csp.push_nested_csp_violations(pwid, vs);
+                    } else {
+                        sup_for_csp.push_creator_csp_violations(vs);
+                    }
                     if let Some(ref w) = direct_waker_for_csp {
                         w();
                     }
@@ -1122,6 +1075,9 @@ fn run_dedicated_worker_thread(
                             }
                             let _ = runtime.with_scope(poll_realm_worker_bridges);
                             let _ = runtime.poll_event_loop(cx);
+                            for v in sup.drain_nested_csp_violations(&spec.wid) {
+                                state_rc.borrow().csp.borrow_mut().push_violation(v);
+                            }
                             if state_rc.borrow().csp.borrow().has_pending_violations() {
                                 runtime.with_scope(flush_worker_csp_violations);
                             }
@@ -1211,11 +1167,7 @@ fn run_dedicated_worker_thread(
             if boot_failed {
                 if profiler_running {
                     if let Some(p_json) = stop_worker_v8_profiler(&mut runtime) {
-                        if let Ok(mut h) = HARVESTED_WORKER_PROFILES.lock() {
-                            if h.len() < MAX_HARVESTED_PROFILES {
-                                h.push(p_json);
-                            }
-                        }
+                        record_harvested_worker_profile(p_json);
                     }
                     profiler_running = false;
                     dec_active_profiled_workers();
@@ -1347,11 +1299,7 @@ fn run_dedicated_worker_thread(
                                     Some(reply) => reply(out),
                                     None => {
                                         if let Some(p_json) = out {
-                                            if let Ok(mut h) = HARVESTED_WORKER_PROFILES.lock() {
-                                                if h.len() < MAX_HARVESTED_PROFILES {
-                                                    h.push(p_json);
-                                                }
-                                            }
+                                            record_harvested_worker_profile(p_json);
                                         }
                                     }
                                 }
@@ -1371,6 +1319,9 @@ fn run_dedicated_worker_thread(
                 active_js.store(true, Ordering::SeqCst);
                 let bridged = runtime.with_scope(poll_realm_worker_bridges);
                 let poll_res = runtime.poll_event_loop(cx);
+                for v in sup.drain_nested_csp_violations(&spec.wid) {
+                    state_rc.borrow().csp.borrow_mut().push_violation(v);
+                }
                 if state_rc.borrow().csp.borrow().has_pending_violations() {
                     runtime.with_scope(flush_worker_csp_violations);
                 }
@@ -1453,11 +1404,7 @@ fn run_dedicated_worker_thread(
             drop(pending_cdp_evals);
             if profiler_running {
                 if let Some(p_json) = stop_worker_v8_profiler(&mut runtime) {
-                    if let Ok(mut h) = HARVESTED_WORKER_PROFILES.lock() {
-                        if h.len() < MAX_HARVESTED_PROFILES {
-                            h.push(p_json);
-                        }
-                    }
+                    record_harvested_worker_profile(p_json);
                 }
                 dec_active_profiled_workers();
             }

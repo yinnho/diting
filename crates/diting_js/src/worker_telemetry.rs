@@ -2,10 +2,13 @@
 //! Dedicated Web Worker threads and their parent [`crate::worker_thread::JsWorkerSupervisor`].
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::ops::{JsNetworkEvent, JsState, StoredNetworkResponseBody};
+use crate::runtime::SerializedDropRuntime;
+use crate::worker_thread::JsWorkerSupervisor;
 
 pub(crate) const MAX_WORKER_CONSOLE_CALLS: usize = 2048;
 const MAX_WORKER_NETWORK_EVENTS: usize = 4096;
@@ -92,6 +95,7 @@ pub(crate) struct WorkerTelemetryInner {
     pub(crate) response_bodies: HashMap<String, StoredNetworkResponseBody>,
     pub(crate) response_body_order: VecDeque<String>,
     pub(crate) response_body_bytes: usize,
+    pub(crate) nested_csp_violations: HashMap<String, Vec<crate::security::QueuedCspViolation>>,
 }
 
 impl WorkerTelemetryInner {
@@ -153,7 +157,9 @@ pub(crate) fn resolve_effective_worker_csp(
     Option<String>,
 ) {
     let eff_low = effective_url.trim_start().to_ascii_lowercase();
-    let is_local_scheme = eff_low.starts_with("blob:") || eff_low.starts_with("data:");
+    let is_local_scheme = eff_low.starts_with("blob:")
+        || eff_low.starts_with("data:")
+        || eff_low.starts_with("filesystem:");
     let has_resp_csp = resp_csp.as_deref().is_some_and(|s| !s.trim().is_empty())
         || resp_csp_ro.as_deref().is_some_and(|s| !s.trim().is_empty());
     if is_local_scheme && !has_resp_csp {
@@ -204,4 +210,104 @@ pub(crate) fn strip_insecure_worker_crypto_surface(vm: &mut diting_runtime::Vm) 
             del(scope, proto, "subtle");
         }
     });
+}
+
+const MAX_HARVESTED_PROFILES: usize = 128;
+
+pub(crate) static WORKER_CPU_PROFILER_ACTIVE: AtomicBool = AtomicBool::new(false);
+pub(crate) static ACTIVE_PROFILED_WORKERS: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static HARVESTED_WORKER_PROFILES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+pub(crate) static LIVE_SUPERVISORS: Mutex<Vec<std::sync::Weak<JsWorkerSupervisor>>> =
+    Mutex::new(Vec::new());
+
+pub(crate) fn record_harvested_worker_profile(p_json: String) {
+    if let Ok(mut h) = HARVESTED_WORKER_PROFILES.lock() {
+        if h.len() < MAX_HARVESTED_PROFILES {
+            h.push(p_json);
+        }
+    }
+}
+
+pub(crate) fn start_worker_v8_profiler(vm: &mut SerializedDropRuntime) -> bool {
+    let _ = vm.inspector_dispatch(1, r#"{"id":1,"method":"Profiler.enable","params":{}}"#);
+    let _ = vm.inspector_dispatch(
+        2,
+        r#"{"id":2,"method":"Profiler.setSamplingInterval","params":{"interval":100}}"#,
+    );
+    vm.inspector_dispatch(3, r#"{"id":3,"method":"Profiler.start","params":{}}"#)
+        .is_ok()
+}
+
+pub(crate) fn stop_worker_v8_profiler(vm: &mut SerializedDropRuntime) -> Option<String> {
+    vm.revive();
+    let _ = vm.take_cdp_terminated();
+    vm.inspector_dispatch(4, r#"{"id":4,"method":"Profiler.stop","params":{}}"#)
+        .ok()
+}
+
+pub(crate) fn dec_active_profiled_workers() {
+    let mut cur = ACTIVE_PROFILED_WORKERS.load(Ordering::SeqCst);
+    while cur > 0 {
+        match ACTIVE_PROFILED_WORKERS.compare_exchange_weak(
+            cur,
+            cur - 1,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => break,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+/// Enable or disable browser-global V8 CPU profiling across all live and newly
+/// spawned Dedicated Worker Isolates (`Tracing.start` with `v8.cpu_profiler`).
+pub fn set_worker_cpu_profiler_active(active: bool) {
+    if let Ok(mut h) = HARVESTED_WORKER_PROFILES.lock() {
+        h.clear();
+    }
+    WORKER_CPU_PROFILER_ACTIVE.store(active, Ordering::SeqCst);
+    let sups: Vec<Arc<JsWorkerSupervisor>> = match LIVE_SUPERVISORS.lock() {
+        Ok(mut list) => {
+            list.retain(|w| w.strong_count() > 0);
+            list.iter().filter_map(|w| w.upgrade()).collect()
+        }
+        Err(_) => Vec::new(),
+    };
+    for sup in sups {
+        sup.broadcast_cpu_profiler(active);
+    }
+}
+
+/// Stop V8 CPU profiling on all live Dedicated Worker Isolates and return every
+/// harvested `Profiler.stop` JSON response (including workers terminated during
+/// the active `Tracing` session).
+pub async fn stop_and_harvest_worker_cpu_profiles() -> Vec<String> {
+    WORKER_CPU_PROFILER_ACTIVE.store(false, Ordering::SeqCst);
+    let sups: Vec<Arc<JsWorkerSupervisor>> = match LIVE_SUPERVISORS.lock() {
+        Ok(mut list) => {
+            list.retain(|w| w.strong_count() > 0);
+            list.iter().filter_map(|w| w.upgrade()).collect()
+        }
+        Err(_) => Vec::new(),
+    };
+    let mut rxs = Vec::new();
+    for sup in sups {
+        rxs.extend(sup.request_cpu_profiler_harvest());
+    }
+    for rx in rxs {
+        if let Ok(Ok(Some(profile_json))) =
+            tokio::time::timeout(Duration::from_millis(250), rx).await
+        {
+            record_harvested_worker_profile(profile_json);
+        }
+    }
+    let deadline = Instant::now() + Duration::from_millis(250);
+    while ACTIVE_PROFILED_WORKERS.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    HARVESTED_WORKER_PROFILES
+        .lock()
+        .map(|mut h| std::mem::take(&mut *h))
+        .unwrap_or_default()
 }

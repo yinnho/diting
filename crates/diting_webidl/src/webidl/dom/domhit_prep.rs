@@ -1241,11 +1241,6 @@ webidl_cb!(fn cb_prepare_initial_stylesheets(scope, global, _) -> Option<()> {
         .unwrap_or(empty_l);
     prepare_styles_in(scope, global, root.into(), true, y_list);
     prepare_stylesheet_links_in(scope, global, root.into(), true, l_list, true);
-    if let Some(sc) = scan {
-        if prop_arr(scope, sc, "f").is_some_and(|a| a.length() > 0) {
-            super::domcore_scan::register_iframes_in_host(scope, global, root.into(), sc.into());
-        }
-    }
 });
 
 webidl_cb!(fn cb_fire_parser_script_event(scope, global, args) -> Option<()> {
