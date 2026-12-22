@@ -466,9 +466,13 @@ pub(crate) fn cs_item_impl(
     }
     if let Some(ctx) = as_arr(args.data()) {
         let global = scope.get_current_context().global(scope);
-        let custom = super::computed_style_proxy::collect_custom_props(scope, global, ctx);
-        if let Some(s) = custom.get(idx.saturating_sub(COMPUTED_PROPS_KEBAB.len())) {
-            rv.set(v8_str(scope, s).into());
+        if let Some(sv) = super::computed_style_proxy::custom_prop_at(
+            scope,
+            global,
+            ctx,
+            idx - COMPUTED_PROPS_KEBAB.len(),
+        ) {
+            rv.set(sv);
             return;
         }
     }

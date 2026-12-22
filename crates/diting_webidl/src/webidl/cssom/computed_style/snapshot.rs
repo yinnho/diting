@@ -111,6 +111,7 @@ pub(super) fn try_fast_prop_lookup(
                         set_prop(scope, snapshot, "epoch", neg1.into());
                         set_prop(scope, snapshot, "rendered", nul.into());
                         set_prop(scope, snapshot, "customAll", f.into());
+                        set_prop(scope, snapshot, "customKeys", nul.into());
                         set_prop(scope, snapshot, "hasLayout", f.into());
                     }
                     return FastPropOutcome::Hit(val);
@@ -233,6 +234,7 @@ pub(super) fn refresh_rendered(
     set_prop(scope, snapshot, "epoch", nv.into());
     set_prop(scope, snapshot, "rendered", nul.into());
     set_prop(scope, snapshot, "customAll", f.into());
+    set_prop(scope, snapshot, "customKeys", nul.into());
     set_prop(scope, snapshot, "hasLayout", hl.into());
 
     let Some((nid, mut arg2_str)) = el_nid_and_arg2(scope, global, el, pseudo_name) else {

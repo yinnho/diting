@@ -3745,3 +3745,71 @@ fn computed_style_pseudo_element_face() {
         "0"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn computed_style_custom_props_enumeration_cached_and_invalidated() {
+    use std::fmt::Write;
+    let mut vars = String::with_capacity(16_000);
+    for i in 0..800 {
+        let _ = write!(&mut vars, "--tok-{i}:{i}px;");
+    }
+    let html = format!("<html><head><style>:root{{{vars}}}</style></head><body>x</body></html>");
+    let mut rt = setup_runtime(&html);
+    let script = r#"async () => {
+        const G = getComputedStyle(document.documentElement, "");
+        const U = {};
+        let customCount = 0;
+        for (var K in G) {
+            if (!isNaN(K)) {
+                const name = G[K];
+                if (name && name.startsWith('--tok-')) customCount++;
+                U[name] = G[K];
+            }
+        }
+        const lenBefore = G.length;
+        const itemSample = G.item(lenBefore - 1);
+        const hasLast = String(lenBefore - 1) in G;
+        const hasOob = String(lenBefore) in G;
+        document.documentElement.style.setProperty('--tok-added', '42px');
+        const lenAfterAdd = G.length;
+        let foundAdded = false;
+        for (let i = 0; i < G.length; i++) {
+            if (G[i] === '--tok-added') { foundAdded = true; break; }
+        }
+        document.documentElement.style.removeProperty('--tok-added');
+        const lenAfterRemove = G.length;
+        return {
+            customCount,
+            hasFirst: U['--tok-0'] === '--tok-0',
+            hasLastTok: U['--tok-799'] === '--tok-799',
+            lenBefore,
+            itemSample,
+            hasLast,
+            hasOob,
+            lenAfterAdd,
+            foundAdded,
+            lenAfterRemove,
+        };
+    }"#;
+    let result = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap();
+    let v = result.value.unwrap();
+    assert_eq!(v["customCount"], serde_json::json!(800));
+    assert_eq!(v["hasFirst"], serde_json::json!(true));
+    assert_eq!(v["hasLastTok"], serde_json::json!(true));
+    assert_eq!(v["hasLast"], serde_json::json!(true));
+    assert_eq!(v["hasOob"], serde_json::json!(false));
+    assert!(v["itemSample"].as_str().unwrap().starts_with("--tok-"));
+    assert_eq!(
+        v["lenAfterAdd"].as_u64().unwrap(),
+        v["lenBefore"].as_u64().unwrap() + 1,
+        "setProperty('--tok-added') must invalidate snapshot.customKeys"
+    );
+    assert_eq!(v["foundAdded"], serde_json::json!(true));
+    assert_eq!(
+        v["lenAfterRemove"], v["lenBefore"],
+        "removeProperty('--tok-added') must invalidate snapshot.customKeys"
+    );
+}

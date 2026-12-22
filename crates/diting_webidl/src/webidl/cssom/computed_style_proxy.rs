@@ -22,65 +22,115 @@ use crate::webidl::crypto::crypto_keys::{set_bool, set_str};
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
 
-pub(crate) fn collect_custom_props(
-    scope: &mut v8::PinScope<'_, '_>,
+/// Cached `v8::Array` of custom property names (`--*`) stored on
+/// `snapshot.customKeys` for the active mutation epoch. Keeps indexed
+/// `CSSStyleDeclaration` access (`G[i]`, `G.item(i)`, `getOwnPropertyDescriptor`,
+/// `i in G`, `G.length`) O(1) instead of rescanning `rendered` on every index
+/// (O(N²) in `for (var k in getComputedStyle(document.documentElement))` on
+/// design-system pages with 1,500+ `:root` CSS variables).
+fn custom_props_array<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     ctx: Local<'_, v8::Array>,
-) -> Vec<String> {
+) -> Option<Local<'s, v8::Array>> {
     if is_empty_computed_style(scope, ctx) {
-        return Vec::new();
+        return None;
+    }
+    if let Some(snapshot) = idx_obj(scope, ctx, 3) {
+        let now = crate::webidl::core::bootstrap::current_mutation_epoch(scope, global);
+        let cur_ep = get_prop(scope, snapshot, "epoch")
+            .and_then(|v| v.number_value(scope))
+            .unwrap_or(-1.0);
+        if cur_ep == now {
+            if let Some(cached) = get_prop(scope, snapshot, "customKeys").and_then(as_arr) {
+                return Some(cached);
+            }
+        }
     }
     refresh_rendered_for_ctx(scope, global, ctx);
-    let mut out: Vec<String> = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut push = |name: String| {
-        if name.starts_with("--") && seen.insert(name.clone()) {
-            out.push(name);
-        }
-    };
-    let rend_opt = idx_obj(scope, ctx, 3)
+    let snapshot_opt = idx_obj(scope, ctx, 3);
+    let rend_opt = snapshot_opt
         .and_then(|s| get_prop(scope, s, "rendered"))
         .filter(|v| !v.is_null_or_undefined())
         .and_then(as_obj);
     if let Some(rend) = rend_opt {
+        let arr = v8::Array::new(scope, 0);
+        let mut out_idx: u32 = 0;
         if let Some(names) = rend.get_own_property_names(scope, Default::default()) {
             for i in 0..names.length() {
                 if let Some(k) = names.get_index(scope, i) {
-                    push(k.to_rust_string_lossy(scope));
-                }
-            }
-        }
-        // Snapshot is authoritative for connected elements; do not re-expose
-        // guaranteed-invalid inline custom properties.
-        return out;
-    }
-    let pseudo_is_none = ctx.get_index(scope, 2).is_none_or(|v| !v.is_string());
-    if pseudo_is_none {
-        if let Some(target) = idx_obj(scope, ctx, 1) {
-            const MAX_STYLE_CUSTOM_SCAN: u32 = 16_384;
-            v8::tc_scope!(let tc, scope);
-            let len = prop_u32(tc, target, "length")
-                .unwrap_or(0)
-                .min(MAX_STYLE_CUSTOM_SCAN);
-            for i in 0..len {
-                if tc.has_caught() || !tc.can_continue() {
-                    break;
-                }
-                let iv = v8::Integer::new_from_unsigned(tc, i);
-                if let Some(pv) = call_method(tc, target, "item", &[iv.into()])
-                    .or_else(|| target.get_index(tc, i))
-                {
-                    if pv.is_string() {
-                        push(pv.to_rust_string_lossy(tc));
+                    if k.is_string() && k.to_rust_string_lossy(scope).starts_with("--") {
+                        arr.set_index(scope, out_idx, k);
+                        out_idx += 1;
                     }
                 }
             }
-            if tc.has_caught() && tc.can_continue() {
-                tc.reset();
+        }
+        if let Some(snapshot) = snapshot_opt {
+            set_prop(scope, snapshot, "customKeys", arr.into());
+        }
+        // Snapshot is authoritative for connected elements; do not re-expose
+        // guaranteed-invalid inline custom properties.
+        return Some(arr);
+    }
+    let pseudo_is_none = ctx.get_index(scope, 2).is_none_or(|v| !v.is_string());
+    if !pseudo_is_none {
+        return None;
+    }
+    let target = idx_obj(scope, ctx, 1)?;
+    const MAX_STYLE_CUSTOM_SCAN: u32 = 16_384;
+    let arr = v8::Array::new(scope, 0);
+    let mut out_idx: u32 = 0;
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    v8::tc_scope!(let tc, scope);
+    let len = prop_u32(tc, target, "length")
+        .unwrap_or(0)
+        .min(MAX_STYLE_CUSTOM_SCAN);
+    for i in 0..len {
+        if tc.has_caught() || !tc.can_continue() {
+            break;
+        }
+        let iv = v8::Integer::new_from_unsigned(tc, i);
+        if let Some(pv) =
+            call_method(tc, target, "item", &[iv.into()]).or_else(|| target.get_index(tc, i))
+        {
+            if pv.is_string() {
+                let s = pv.to_rust_string_lossy(tc);
+                if s.starts_with("--") && seen.insert(s) {
+                    arr.set_index(tc, out_idx, pv);
+                    out_idx += 1;
+                }
             }
         }
     }
-    out
+    if tc.has_caught() && tc.can_continue() {
+        tc.reset();
+    }
+    Some(arr)
+}
+
+fn custom_props_len(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    ctx: Local<'_, v8::Array>,
+) -> u32 {
+    custom_props_array(scope, global, ctx)
+        .map(|a| a.length())
+        .unwrap_or(0)
+}
+
+pub(crate) fn custom_prop_at<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    ctx: Local<'_, v8::Array>,
+    rel_idx: usize,
+) -> Option<Local<'s, v8::Value>> {
+    let idx_u32 = u32::try_from(rel_idx).ok()?;
+    let arr = custom_props_array(scope, global, ctx)?;
+    if idx_u32 >= arr.length() {
+        return None;
+    }
+    arr.get_index(scope, idx_u32)
 }
 
 webidl_cb!(pub(crate) fn cb_cs_item_checked(scope, args, mut rv) {
@@ -205,7 +255,7 @@ webidl_cb!(pub(crate) fn cb_cs_px_get(scope, args, mut rv) {
             if is_empty_computed_style(scope, ctx) {
                 return rv.set_uint32(0);
             }
-            let extra = collect_custom_props(scope, global, ctx).len();
+            let extra = custom_props_len(scope, global, ctx) as usize;
             return rv.set(
                 v8::Integer::new_from_unsigned(scope, (COMPUTED_PROPS_KEBAB.len() + extra) as u32)
                     .into(),
@@ -225,9 +275,8 @@ webidl_cb!(pub(crate) fn cb_cs_px_get(scope, args, mut rv) {
             rv.set(v8_str(scope, kv).into());
             return;
         }
-        let custom = collect_custom_props(scope, global, ctx);
-        if let Some(cv) = custom.get(idx - COMPUTED_PROPS_KEBAB.len()) {
-            rv.set(v8_str(scope, cv).into());
+        if let Some(cv) = custom_prop_at(scope, global, ctx, idx - COMPUTED_PROPS_KEBAB.len()) {
+            rv.set(cv);
             return;
         }
         // Out-of-bounds integer index `style[i]` returns `undefined` (while
@@ -254,7 +303,7 @@ webidl_cb!(pub(crate) fn cb_cs_px_own_keys(scope, global, args, mut rv) {
         0
     } else {
         as_arr(args.data())
-            .map(|ctx| collect_custom_props(scope, global, ctx).len() as u32)
+            .map(|ctx| custom_props_len(scope, global, ctx))
             .unwrap_or(0)
     };
     let list_opt = priv_get_obj(scope, global, b"diting#g:cssNames")
@@ -293,17 +342,13 @@ webidl_cb!(pub(crate) fn cb_cs_px_gopd(scope, args, mut rv) -> Option<()> {
                 rv.set_undefined();
                 return None;
             }
-            let prop_name: Option<String> = COMPUTED_PROPS_KEBAB
+            let prop_val: Option<Local<v8::Value>> = COMPUTED_PROPS_KEBAB
                 .get(idx)
-                .map(|&s| s.to_string())
-                .or_else(|| {
-                    collect_custom_props(scope, global, ctx)
-                        .get(idx - COMPUTED_PROPS_KEBAB.len())
-                        .cloned()
-                });
-            if let Some(kv) = prop_name {
+                .map(|&s| v8_str(scope, s).into())
+                .or_else(|| custom_prop_at(scope, global, ctx, idx - COMPUTED_PROPS_KEBAB.len()));
+            if let Some(kv) = prop_val {
                 let d = v8::Object::new(scope);
-                set_str(scope, d, "value", &kv);
+                set_prop(scope, d, "value", kv);
                 set_bool(scope, d, "writable", false);
                 set_bool(scope, d, "enumerable", true);
                 set_bool(scope, d, "configurable", true);
@@ -343,7 +388,7 @@ webidl_cb!(pub(crate) fn cb_cs_px_has(scope, args, mut rv) -> Option<()> {
             }
             let total = COMPUTED_PROPS_KEBAB.len()
                 + as_arr(args.data())
-                    .map(|ctx| collect_custom_props(scope, global, ctx).len())
+                    .map(|ctx| custom_props_len(scope, global, ctx) as usize)
                     .unwrap_or(0);
             rv.set_bool(idx < total);
             return None;

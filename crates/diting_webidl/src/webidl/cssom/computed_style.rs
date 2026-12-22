@@ -363,6 +363,7 @@ fn new_empty_snapshot<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Obj
     set_prop(scope, snap, "rendered", nul.into());
     set_prop(scope, snap, "epoch", neg1.into());
     set_prop(scope, snap, "customAll", f.into());
+    set_prop(scope, snap, "customKeys", nul.into());
     set_prop(scope, snap, "hasLayout", f.into());
     snap
 }
