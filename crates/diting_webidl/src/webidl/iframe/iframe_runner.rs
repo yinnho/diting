@@ -228,6 +228,16 @@ fn finish_srcdoc(
                     }
                 }
             }
+            if is_seq_live(scope, el, seq) {
+                let frame_url = crate::webidl::core::v8_util::prop_str_lossy(scope, doc, "_url")
+                    .or_else(|| crate::webidl::core::v8_util::prop_str_lossy(scope, win, "_url"))
+                    .unwrap_or_default();
+                if frame_url.contains('#') {
+                    crate::webidl::window::window_shims::loc_scroll_to_fragment_on(
+                        scope, global, doc, &frame_url, false,
+                    );
+                }
+            }
         }
         super::iframe_nav::restore_incumbent_window(scope, global, saved_inc);
     }
@@ -527,8 +537,28 @@ fn run_srcdoc_step(
         return;
     }
     boot_iframe_parser_images(scope, global, doc);
-    end_srcdoc_inflight(scope, global, guard);
-    finish_srcdoc(scope, global, el, seq);
+    let mut deferred = false;
+    if let Some(st_fn) = prop_fn(scope, global, "setTimeout") {
+        let fctx = v8::Array::new(scope, 4);
+        let k0 = v8::Integer::new(scope, 0);
+        fctx.set_index(scope, 0, k0.into());
+        fctx.set_index(scope, 1, el.into());
+        fctx.set_index(scope, 2, seq);
+        if let Some(g) = guard {
+            fctx.set_index(scope, 3, g.into());
+        } else {
+            fctx.set_index(scope, 3, v8::undefined(scope).into());
+        }
+        let fin_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 0, fctx.into());
+        let z = v8::Integer::new(scope, 0);
+        deferred = st_fn
+            .call(scope, global.into(), &[fin_fn.into(), z.into()])
+            .is_some();
+    }
+    if !deferred {
+        end_srcdoc_inflight(scope, global, guard);
+        finish_srcdoc(scope, global, el, seq);
+    }
 }
 
 webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option<()> {

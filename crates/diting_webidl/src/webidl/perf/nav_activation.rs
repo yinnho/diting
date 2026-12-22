@@ -243,6 +243,13 @@ pub(crate) fn nav_async_hist_traverse(
             nav_entry_change(scope, global, nav, Some("traverse"), from_entry);
         }
     }
+    if hist_urls_hash_changed(&prev_url, &next_url) {
+        if let Some(doc) = prop_obj(scope, global, "document") {
+            crate::webidl::window::window_shims::loc_scroll_to_fragment_on(
+                scope, global, doc, &next_url, true,
+            );
+        }
+    }
     super::history_mo::hist_queue_popstate_and_hashchange(
         scope, global, st_v, &prev_url, &next_url,
     );

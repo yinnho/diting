@@ -546,6 +546,13 @@ webidl_cb!(fn cb_fnav_method(scope, global, args, mut rv) -> Option<()> {
                 set_prop(scope, win, "_url", uv.into());
                 if let Some(doc) = prop_obj(scope, win, "document") {
                     set_prop(scope, doc, "_url", uv.into());
+                    if crate::webidl::perf::nav_activation::hist_urls_hash_changed(
+                        &cur_url, &u_href,
+                    ) {
+                        crate::webidl::window::window_shims::loc_scroll_to_fragment_on(
+                            scope, global, doc, &u_href, true,
+                        );
+                    }
                 }
                 fnav_fire_currententrychange(scope, global, st, Some(nav_type), from);
                 fnav_fire_win_popstate(scope, global, win, nl.into());

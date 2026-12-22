@@ -990,6 +990,281 @@ fn do_submit_form(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object
     }
 }
 
+fn num_p(scope: &mut v8::PinScope<'_, '_>, o: Local<'_, v8::Object>, k: &str) -> f64 {
+    get_prop(scope, o, k)
+        .and_then(|v| v.number_value(scope))
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+}
+
+fn interrupt_smooth_on(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) {
+    let opts = v8::Object::new(scope);
+    let inst = s_val(scope, "instant");
+    set_prop(scope, opts, "behavior", inst.into());
+    let sl = num_p(scope, el, "scrollLeft");
+    let st = num_p(scope, el, "scrollTop");
+    let sl_v = v8::Number::new(scope, sl);
+    let st_v = v8::Number::new(scope, st);
+    set_prop(scope, opts, "left", sl_v.into());
+    set_prop(scope, opts, "top", st_v.into());
+    let _ = call_method(scope, el, "scrollTo", &[opts.into()]);
+}
+
+fn dispatch_scroll_only_ev(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    is_root: bool,
+    ev_name: &str,
+) {
+    let ev_t = if is_root {
+        get_obj(scope, el, "ownerDocument").unwrap_or(el)
+    } else {
+        el
+    };
+    if let Some(ctor) = get_fn(scope, global, "Event") {
+        let init = v8::Object::new(scope);
+        let bub = v8::Boolean::new(scope, is_root);
+        set_prop(scope, init, "bubbles", bub.into());
+        let nm = s_val(scope, ev_name);
+        if let Some(ev) = ctor.new_instance(scope, &[nm.into(), init.into()]) {
+            let _ = dispatch_native(scope, global, ev_t, ev);
+        }
+    }
+}
+
+fn handle_scroll_or_caret_key(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    key: &str,
+    modifiers: i64,
+) {
+    let is_scroll_key = matches!(
+        key,
+        "ArrowDown"
+            | "ArrowUp"
+            | "ArrowLeft"
+            | "ArrowRight"
+            | "PageDown"
+            | "PageUp"
+            | "Home"
+            | "End"
+            | " "
+    );
+    if !is_scroll_key {
+        return;
+    }
+    let Some(ctx) = resolve_active(scope, global) else {
+        return;
+    };
+    let doc = ctx.doc;
+    let active = ctx
+        .el
+        .or_else(|| get_obj(scope, doc, "body"))
+        .or_else(|| get_obj(scope, doc, "documentElement"));
+    let Some(active) = active else {
+        return;
+    };
+    let tag = get_str_opt(scope, active, "localName").unwrap_or_default();
+    if tag == "input" || tag == "textarea" {
+        if key == " " {
+            return;
+        }
+        let val = get_str_opt(scope, active, "value").unwrap_or_default();
+        let vlen = val.encode_utf16().count() as i64;
+        let cur_pos = get_prop(scope, active, "selectionEnd")
+            .and_then(|v| v.int32_value(scope))
+            .map(i64::from)
+            .unwrap_or(0)
+            .clamp(0, vlen);
+        let next_pos = match key {
+            "ArrowRight" => (cur_pos + 1).min(vlen),
+            "ArrowLeft" => (cur_pos - 1).max(0),
+            "Home" => 0,
+            "End" => vlen,
+            "ArrowDown" | "PageDown" => vlen,
+            "ArrowUp" | "PageUp" => 0,
+            _ => cur_pos,
+        };
+        let pv = v8::Integer::new(scope, next_pos as i32);
+        let _ = call_method(scope, active, "setSelectionRange", &[pv.into(), pv.into()]);
+        let cw = num_p(scope, active, "clientWidth");
+        let sw = num_p(scope, active, "scrollWidth");
+        let max_x = (sw - cw).max(0.0);
+        let char_w = if vlen > 0 && sw > 0.0 {
+            (sw / vlen as f64).max(8.0)
+        } else {
+            8.0
+        };
+        let caret_x = next_pos as f64 * char_w;
+        let sl = num_p(scope, active, "scrollLeft");
+        let want_sl = if caret_x > sl + cw {
+            Some((caret_x - cw + char_w).min(if max_x > 0.0 { max_x } else { caret_x }))
+        } else if caret_x < sl {
+            Some(caret_x.max(0.0))
+        } else {
+            None
+        };
+        if let Some(nsl) = want_sl {
+            if (nsl - sl).abs() > 0.5 {
+                let nsl_v = v8::Number::new(scope, nsl);
+                set_prop(scope, active, "scrollLeft", nsl_v.into());
+                // Ensure scroll event fires even when mock layout didn't mark overflow.
+                if num_p(scope, active, "scrollLeft") == sl {
+                    dispatch_scroll_only_ev(scope, global, active, false, "scroll");
+                }
+            }
+        }
+        return;
+    }
+    if get_bool(scope, active, "isContentEditable") {
+        return;
+    }
+    // Interrupt any active smooth scroll on ancestor scrollers and viewport root.
+    let root =
+        get_obj(scope, doc, "scrollingElement").or_else(|| get_obj(scope, doc, "documentElement"));
+    if let Some(r) = root {
+        interrupt_smooth_on(scope, r);
+    }
+    let mut cur_int = Some(active);
+    for _ in 0..64 {
+        let Some(c) = cur_int else { break };
+        interrupt_smooth_on(scope, c);
+        cur_int = get_obj(scope, c, "parentElement");
+    }
+
+    let shift = (modifiers & 8) != 0;
+    let is_horiz = matches!(key, "ArrowLeft" | "ArrowRight");
+    let sign = match key {
+        "ArrowDown" | "ArrowRight" | "PageDown" | "End" => 1.0,
+        "ArrowUp" | "ArrowLeft" | "PageUp" | "Home" => -1.0,
+        " " => {
+            if shift {
+                -1.0
+            } else {
+                1.0
+            }
+        }
+        _ => 0.0,
+    };
+
+    // Find nearest scrollable container (starting at activeElement up to document root).
+    let mut chosen: Option<(Local<'_, v8::Object>, bool)> = None;
+    let mut cur = Some(active);
+    for _ in 0..128 {
+        let Some(c) = cur else { break };
+        let ln = get_str_opt(scope, c, "localName").unwrap_or_default();
+        if ln == "html" || ln == "body" {
+            break;
+        }
+        let cs = call_method(scope, ctx.win, "getComputedStyle", &[c.into()])
+            .or_else(|| {
+                get_fn(scope, global, "getComputedStyle")
+                    .and_then(|f| f.call(scope, global.into(), &[c.into()]))
+            })
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        let ov = cs
+            .and_then(|s| get_str_opt(scope, s, if is_horiz { "overflowX" } else { "overflowY" }))
+            .unwrap_or_default();
+        if matches!(ov.as_str(), "auto" | "scroll" | "overlay") {
+            let (cur_v, max_v) = if is_horiz {
+                (
+                    num_p(scope, c, "scrollLeft"),
+                    (num_p(scope, c, "scrollWidth") - num_p(scope, c, "clientWidth")).max(0.0),
+                )
+            } else {
+                (
+                    num_p(scope, c, "scrollTop"),
+                    (num_p(scope, c, "scrollHeight") - num_p(scope, c, "clientHeight")).max(0.0),
+                )
+            };
+            let has_room = if sign > 0.0 {
+                cur_v < max_v - 0.5
+            } else {
+                cur_v > 0.5
+            };
+            if has_room {
+                chosen = Some((c, false));
+                break;
+            }
+        }
+        cur = get_obj(scope, c, "parentElement");
+    }
+    if chosen.is_none() {
+        if let Some(r) = root {
+            chosen = Some((r, true));
+        }
+    }
+    let Some((sc, is_root)) = chosen else {
+        return;
+    };
+    let (prop, cur_v, cli_v, max_v) = if is_horiz {
+        let cw = num_p(scope, sc, "clientWidth").max(40.0);
+        (
+            "scrollLeft",
+            num_p(scope, sc, "scrollLeft"),
+            cw,
+            (num_p(scope, sc, "scrollWidth") - cw).max(0.0),
+        )
+    } else {
+        let ch = num_p(scope, sc, "clientHeight").max(40.0);
+        (
+            "scrollTop",
+            num_p(scope, sc, "scrollTop"),
+            ch,
+            (num_p(scope, sc, "scrollHeight") - ch).max(0.0),
+        )
+    };
+    let step = match key {
+        "ArrowDown" | "ArrowUp" | "ArrowLeft" | "ArrowRight" => 40.0 * sign,
+        "PageDown" | "PageUp" | " " => (cli_v * 0.875).max(40.0) * sign,
+        "Home" => -max_v,
+        "End" => max_v,
+        _ => 0.0,
+    };
+    let next_v = (cur_v + step).clamp(0.0, max_v);
+    if (next_v - cur_v).abs() <= 0.5 {
+        return;
+    }
+    let t_v = v8::Boolean::new(scope, true);
+    let nv = v8::Number::new(scope, next_v);
+    let f_v = v8::Boolean::new(scope, false);
+    set_prop(scope, sc, "_scrollSuppress", t_v.into());
+    set_prop(scope, sc, prop, nv.into());
+    set_prop(scope, sc, "_scrollSuppress", f_v.into());
+    let after_v = num_p(scope, sc, prop);
+    if (after_v - cur_v).abs() > 0.5 {
+        dispatch_scroll_only_ev(scope, global, sc, is_root, "scroll");
+        let pend = v8::Object::new(scope);
+        let ir_v = v8::Boolean::new(scope, is_root);
+        let kv = s_val(scope, key);
+        set_prop(scope, pend, "target", sc.into());
+        set_prop(scope, pend, "isRoot", ir_v.into());
+        set_prop(scope, pend, "key", kv.into());
+        set_prop(scope, global, "__diting_key_scroll_pending", pend.into());
+    }
+}
+
+fn flush_key_scrollend_on_keyup(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    key: &str,
+) {
+    let Some(pend) = get_obj(scope, global, "__diting_key_scroll_pending") else {
+        return;
+    };
+    let pkey = get_str_opt(scope, pend, "key").unwrap_or_default();
+    if pkey != key {
+        return;
+    }
+    let nv = v8::null(scope);
+    set_prop(scope, global, "__diting_key_scroll_pending", nv.into());
+    if let Some(sc) = get_obj(scope, pend, "target") {
+        let is_root = get_bool(scope, pend, "isRoot");
+        dispatch_scroll_only_ev(scope, global, sc, is_root, "scrollend");
+    }
+}
+
 impl JsRuntime {
     pub fn insert_text_native(&mut self, text: &str, timeout: Duration) -> Result<(), String> {
         if text.is_empty() {
@@ -1055,6 +1330,7 @@ impl JsRuntime {
                         0,
                         ev.vk,
                     );
+                    flush_key_scrollend_on_keyup(tc, global, key);
                 }
                 NativeKeyKind::RawKeyDown => {
                     if dispatch_key_ev(
@@ -1080,6 +1356,8 @@ impl JsRuntime {
                             || has_cmd("deleteForward")
                         {
                             do_delete(tc, global, true);
+                        } else {
+                            handle_scroll_or_caret_key(tc, global, key, ev.modifiers);
                         }
                     }
                 }
@@ -1135,7 +1413,12 @@ impl JsRuntime {
                                 press_code,
                             )
                         {
+                            if key == " " {
+                                handle_scroll_or_caret_key(tc, global, key, ev.modifiers);
+                            }
                             run_text_insert(tc, global, &ev.text, false, false);
+                        } else {
+                            handle_scroll_or_caret_key(tc, global, key, ev.modifiers);
                         }
                     }
                 }

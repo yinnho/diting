@@ -32,10 +32,7 @@ pub(super) fn icb_inline(
 /// a containing block for BOTH `position: absolute` and `position: fixed`.
 #[cfg(feature = "screenshot")]
 fn is_fixed_cb_ancestor(st: &diting_css::ComputedStyle) -> bool {
-    st.effective_transform().is_some()
-        || st.filter.is_some()
-        || st.perspective.is_some()
-        || st.backdrop_blur.is_some()
+    st.creates_fixed_containing_block()
 }
 
 /// True when `st` is a non-replaced inline or `display: contents` box that
@@ -751,11 +748,50 @@ pub(crate) fn compute_resolved_extras(
                     auto_margins[1] = Some(avail - ml);
                 }
             }
-            if mt_auto {
-                auto_margins[0] = Some(0.0);
-            }
-            if mb_auto {
-                auto_margins[2] = Some(0.0);
+            let parent_flex_cb_h = dom.with_node(nid, |n| n.parent).flatten().and_then(|p| {
+                let ps = styles.get(&p)?;
+                if !matches!(ps.display, Some(Display::Flex)) {
+                    return None;
+                }
+                let pr = rects.get(&p)?;
+                let b_tb = if ps.border_style.is_some() {
+                    used_px(&ps.border_width.top) + used_px(&ps.border_width.bottom)
+                } else {
+                    0.0
+                };
+                let p_tb = used_px(&ps.padding.top) + used_px(&ps.padding.bottom);
+                let u_tb = ps.used_scrollbar.map_or(0.0, |u| u.top + u.bottom);
+                Some((pr[3] - b_tb - p_tb - u_tb).max(0.0))
+            });
+            if let (Some(cb_h), Some((border, _))) = (parent_flex_cb_h, local_geom.get(&nid)) {
+                let avail_h = (cb_h - border[3]).max(0.0);
+                if mt_auto && mb_auto {
+                    auto_margins[0] = Some(avail_h / 2.0);
+                    auto_margins[2] = Some(avail_h / 2.0);
+                } else if mt_auto {
+                    let mb = s
+                        .margin
+                        .bottom
+                        .as_ref()
+                        .map(|v| len_against(v, cb_h))
+                        .unwrap_or(0.0);
+                    auto_margins[0] = Some((avail_h - mb).max(0.0));
+                } else if mb_auto {
+                    let mt = s
+                        .margin
+                        .top
+                        .as_ref()
+                        .map(|v| len_against(v, cb_h))
+                        .unwrap_or(0.0);
+                    auto_margins[2] = Some((avail_h - mt).max(0.0));
+                }
+            } else {
+                if mt_auto {
+                    auto_margins[0] = Some(0.0);
+                }
+                if mb_auto {
+                    auto_margins[2] = Some(0.0);
+                }
             }
         }
     }

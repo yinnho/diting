@@ -897,10 +897,24 @@ pub(crate) fn accum_css_zoom(
 
 pub(crate) fn query_local_geom_full(
     scope: &mut v8::PinScope<'_, '_>,
-    _global: Local<v8::Object>,
+    global: Local<v8::Object>,
     el: Local<v8::Object>,
 ) -> Option<[f64; 10]> {
     let nid = super::domcore_node::nid_i32(scope, el)?;
+    if crate::webidl::cssom::font_presence::is_iframe_doc_fast(scope, global, el) {
+        let ivp = call_global(scope, global, "_ditingIframeViewport", &[el.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+        let iw = get_prop(scope, ivp, "w")
+            .and_then(|v| v.number_value(scope))
+            .unwrap_or(300.0) as f32;
+        let ih = get_prop(scope, ivp, "h")
+            .and_then(|v| v.number_value(scope))
+            .unwrap_or(150.0) as f32;
+        return crate::layout_host::with_layout_host_ref(scope, |h| {
+            h.local_geom(nid, Some((iw, ih)))
+        })
+        .flatten();
+    }
     crate::layout_host::with_layout_host_ref(scope, |h| h.local_geom(nid, None)).flatten()
 }
 

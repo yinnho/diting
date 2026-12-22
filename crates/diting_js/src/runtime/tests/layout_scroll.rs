@@ -3,29 +3,33 @@ use super::common::setup_runtime;
 
 #[tokio::test(flavor = "current_thread")]
 async fn test_element_scroll_offsets_and_scroll_event_coalescing() {
-    // Upstream 29e20ae + 1c7402d: scrollTop/scrollLeft round-trip, direct
-    // assignment fires a scroll event (only on change), and scroll
-    // operations coalesce to one event per call.
+    // Upstream 29e20ae + 1c7402d + CSSOM View §4.4: scrollTop/scrollLeft
+    // round-trip, direct assignment fires a scroll event (only on change),
+    // multiple synchronous scroll operations in the same frame coalesce to
+    // one scroll event, and a subsequent frame's scroll fires another.
     let mut rt = setup_runtime("<html><body></body></html>");
     let script = r#"async () => {
             const el = document.createElement('div');
             document.body.appendChild(el);
             let events = 0;
             el.addEventListener('scroll', () => events++);
-            el.scrollTop = 100;          // changed -> 1 event
+            el.scrollTop = 100;          // changed -> schedules coalesced event
             el.scrollTop = 100;          // unchanged -> no event
-            el.scrollTo(0, 250);         // one coalesced event
+            el.scrollTo(0, 250);         // coalesces into same frame's event
             el.scrollBy({ left: 30, top: 50 });
-            el.scroll(0, -5);            // clamps both axes back to 0, 1 event
+            el.scroll(0, -5);            // clamps both axes back to 0
             const offsets = [el.scrollTop, el.scrollLeft];
             await new Promise(r => setTimeout(r, 10));
-            return [offsets, events];
+            const afterFrame1 = events;
+            el.scrollTop = 40;           // new frame -> 2nd event
+            await new Promise(r => setTimeout(r, 10));
+            return [offsets, afterFrame1, events];
         }"#;
     let result = rt
         .call_function_on_remote(script, None, &[], true, true)
         .await
         .unwrap();
-    assert_eq!(result.value.unwrap(), serde_json::json!([[0, 0], 4]));
+    assert_eq!(result.value.unwrap(), serde_json::json!([[0, 0], 1, 2]));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -55,9 +59,8 @@ async fn test_window_scroll_moves_page_offset_shared_with_scrolling_element() {
             document.addEventListener('scroll', () => doc++);
             window.scrollBy(0, 400);
             await new Promise(r => setTimeout(r, 10));
-            // Six viewport scroll ops ran in total (four window scrolls +
-            // scrollingElement.scrollTop = 90 + final scrollBy); each fires
-            // a bubbling scroll event at document reaching window.
+            // Multiple synchronous viewport scroll ops in one frame coalesce
+            // into one bubbling scroll event at document reaching window.
             return [isDocEl, afterTo, afterBy, afterOptions, afterClamp, viaWindow, win, doc, window.scrollY];
         }"#;
     let result = rt
@@ -66,7 +69,7 @@ async fn test_window_scroll_moves_page_offset_shared_with_scrolling_element() {
         .unwrap();
     assert_eq!(
         result.value.unwrap(),
-        serde_json::json!([true, [0, 500], [0, 700], [10, 40], 0, 90, 6, 6, 490])
+        serde_json::json!([true, [0, 500], [0, 700], [10, 40], 0, 90, 1, 1, 490])
     );
 }
 
@@ -148,21 +151,42 @@ async fn test_focus_and_scrollintoview_move_viewport() {
 #[tokio::test(flavor = "current_thread")]
 #[cfg(feature = "screenshot")]
 async fn test_root_scroll_mirrors_to_native_band_paint_state() {
-    // AginxOS P0: the CDP band painter reads the root scroll offset from
-    // JsState. window.scrollTo and direct root writes (through either the
-    // html or the body wrapper — CSSOM View proxies body to the scrolling
-    // element) must all land in that one native pair.
-    // Tall AND wide: the root scroller clamps to the real scroll range on
-    // both axes now, so the horizontal writes below need a wide document
-    // to stay inside the range (a viewport-wide page pins scrollLeft at 0,
-    // the same way Chrome does).
-    let mut rt = setup_runtime(
-        r#"<html><body><div style="height:5000px"></div><div style="width:5000px;height:1px"></div></body></html>"#,
+    // AginxOS P0 + CSSOM View Quirks vs Standards: the CDP band painter reads
+    // the root scroll offset from JsState. window.scrollTo and writes to the
+    // mode-appropriate scrollingElement (documentElement in Standards Mode,
+    // body in Quirks Mode) must land in that one native pair while the
+    // non-scrolling partner stays at 0.
+    let mut rt_std = setup_runtime(
+        r#"<!DOCTYPE html><html><body><div style="height:5000px"></div><div style="width:5000px;height:1px"></div></body></html>"#,
     );
-    let script = r#"async () => {
+    let script_std = r#"async () => {
             window.scrollTo(0, 300);
             document.documentElement.scrollLeft = 20;
-            document.body.scrollTop = 1000;   // proxies to the scrolling element
+            document.documentElement.scrollTop = 1000;
+            document.body.scrollTop = 500;   // standards mode: body does not scroll viewport
+            await new Promise(r => setTimeout(r, 10));
+            return [
+                window.scrollY,
+                document.documentElement.scrollTop,
+                document.body.scrollTop,
+            ];
+        }"#;
+    let res_std = rt_std
+        .call_function_on_remote(script_std, None, &[], true, true)
+        .await
+        .unwrap();
+    assert_eq!(res_std.value.unwrap(), serde_json::json!([1000, 1000, 0]));
+    let (sx, sy) = rt_std.with_state(|st| st.scroll_offset);
+    assert_eq!((sx, sy), (20.0, 1000.0));
+
+    let mut rt_quirks = setup_runtime(
+        r#"<html><body><div style="height:5000px"></div><div style="width:5000px;height:1px"></div></body></html>"#,
+    );
+    let script_quirks = r#"async () => {
+            window.scrollTo(0, 300);
+            document.body.scrollLeft = 20;
+            document.body.scrollTop = 1000;
+            document.documentElement.scrollTop = 500; // quirks mode: html does not scroll viewport
             await new Promise(r => setTimeout(r, 10));
             return [
                 window.scrollY,
@@ -170,13 +194,16 @@ async fn test_root_scroll_mirrors_to_native_band_paint_state() {
                 document.documentElement.scrollTop,
             ];
         }"#;
-    let result = rt
-        .call_function_on_remote(script, None, &[], true, true)
+    let res_quirks = rt_quirks
+        .call_function_on_remote(script_quirks, None, &[], true, true)
         .await
         .unwrap();
-    assert_eq!(result.value.unwrap(), serde_json::json!([1000, 1000, 1000]));
-    let (sx, sy) = rt.with_state(|st| st.scroll_offset);
-    assert_eq!((sx, sy), (20.0, 1000.0));
+    assert_eq!(
+        res_quirks.value.unwrap(),
+        serde_json::json!([1000, 1000, 0])
+    );
+    let (qx, qy) = rt_quirks.with_state(|st| st.scroll_offset);
+    assert_eq!((qx, qy), (20.0, 1000.0));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -440,13 +467,13 @@ fn test_document_scroll_height_tracks_page_extent_with_viewport_floor() {
         "html extent contains the body extent"
     );
 
-    let mut rt = setup_runtime("<html><body><p>short</p></body></html>");
+    let mut rt = setup_runtime("<!DOCTYPE html><html><body><p>short</p></body></html>");
     let result = rt
         .evaluate(
             r#"
             return [document.documentElement.scrollHeight === innerHeight,
-                    document.body.scrollHeight === innerHeight,
-                    document.documentElement.clientHeight === innerHeight];
+                    document.documentElement.clientHeight === innerHeight,
+                    document.body.clientHeight < innerHeight];
         "#,
         )
         .unwrap();
@@ -454,13 +481,44 @@ fn test_document_scroll_height_tracks_page_extent_with_viewport_floor() {
     assert_eq!(
         parts[0],
         serde_json::json!(true),
-        "short page clamps the root scrolling area up to the viewport"
+        "short page clamps the standards-mode root scrolling area up to the viewport"
     );
-    assert_eq!(parts[1], serde_json::json!(true));
+    assert_eq!(
+        parts[1],
+        serde_json::json!(true),
+        "standards-mode documentElement.clientHeight keeps the viewport contract"
+    );
     assert_eq!(
         parts[2],
         serde_json::json!(true),
-        "clientHeight keeps the viewport contract"
+        "standards-mode body.clientHeight tracks body content height"
+    );
+
+    let mut rt_q = setup_runtime("<html><body><p>short</p></body></html>");
+    let res_q = rt_q
+        .evaluate(
+            r#"
+            return [document.body.scrollHeight === innerHeight,
+                    document.body.clientHeight === innerHeight,
+                    document.documentElement.clientHeight < innerHeight];
+        "#,
+        )
+        .unwrap();
+    let qparts = res_q.as_array().expect("array result");
+    assert_eq!(
+        qparts[0],
+        serde_json::json!(true),
+        "short quirks-mode page clamps body.scrollHeight up to the viewport"
+    );
+    assert_eq!(
+        qparts[1],
+        serde_json::json!(true),
+        "quirks-mode body.clientHeight keeps the viewport contract"
+    );
+    assert_eq!(
+        qparts[2],
+        serde_json::json!(true),
+        "quirks-mode documentElement.clientHeight tracks root box height"
     );
 }
 
@@ -600,5 +658,111 @@ fn test_bare_text_body_scroll_height_serves_text_extent() {
         parts[2],
         serde_json::json!(true),
         "html extent contains the body extent"
+    );
+}
+
+#[cfg(feature = "screenshot")]
+#[tokio::test(flavor = "current_thread")]
+async fn track_b1_scroll_overflow_coalescing_clamping_and_fixed_cb() {
+    let mut rt = setup_runtime(
+        r#"<!DOCTYPE html><html><head><style>
+            html, body { margin: 0; padding: 0; }
+            #neg-wrap { width: 90px; border: 10px solid #ccc; overflow: hidden; }
+            #neg-in { width: 100px; height: 100px; margin: -10px; }
+            #pad-vis { width: 20px; padding: 10px 20px; display: flex; flex-direction: column; overflow: visible; }
+            #pad-vis > div { margin: -5px -7px; }
+            #pad-vis > div > div { width: 20px; height: 20px; }
+            #rev-col { box-sizing: border-box; display: flex; flex-direction: column-reverse; overflow-y: auto; width: 100px; height: 206px; padding: 100px 0; }
+            #rev-col > div { flex-shrink: 0; height: 38px; }
+            #contain-flex { contain: layout; width: 0; height: 0; padding: 2px; display: flex; }
+            #contain-inline { contain: layout; width: 0; height: 0; display: inline; overflow: scroll; }
+            #clamp-box { width: 100px; height: 100px; overflow: auto; }
+            #clamp-child { width: 50px; height: 400px; }
+            #fixed-box { position: fixed; top: 50px; left: 50px; width: 200px; height: 200px; overflow: auto; }
+            #fixed-abs { position: absolute; width: 40px; height: 40px; margin-top: 300px; }
+            #vrl { writing-mode: vertical-rl; padding-inline-start: 25px; width: 100px; height: 100px; border-top: 10px solid #000; }
+        </style></head><body>
+            <div id="neg-wrap"><div id="neg-in"></div></div>
+            <div id="pad-vis"><div><div></div></div><div><div></div></div><div><div></div></div><div><div></div></div></div>
+            <div id="rev-col"><div></div><div></div></div>
+            <div id="contain-flex"><div style="height:2000px"></div></div>
+            <div id="contain-inline"><div style="height:2000px"></div></div>
+            <div id="clamp-box"><div id="clamp-child"></div></div>
+            <div id="fixed-box"><div id="fixed-abs"></div></div>
+            <div id="vrl"></div>
+        </body></html>"#,
+    );
+    let out = rt
+        .evaluate(
+            r#"(() => {
+                const nw = document.getElementById('neg-wrap');
+                const pv = document.getElementById('pad-vis');
+                const rc = document.getElementById('rev-col');
+                const cf = document.getElementById('contain-flex');
+                const cfVisW = cf.scrollWidth;
+                cf.style.overflow = 'auto';
+                const cfAutoW = cf.scrollWidth;
+                const ci = document.getElementById('contain-inline');
+                const vrl = document.getElementById('vrl');
+                const fb = document.getElementById('fixed-box');
+                const fa = document.getElementById('fixed-abs');
+                fa.scrollIntoView({ block: 'start', inline: 'start' });
+                return {
+                    negW: nw.scrollWidth,
+                    negH: nw.scrollHeight,
+                    padVisDiffH: pv.scrollHeight - pv.clientHeight,
+                    padVisDiffW: pv.scrollWidth - pv.clientWidth,
+                    revH: rc.scrollHeight,
+                    cfMatch: cfVisW === cfAutoW,
+                    ciW: ci.scrollWidth,
+                    vrlPadTop: getComputedStyle(vrl).paddingTop,
+                    fixedScrollTop: fb.scrollTop,
+                };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(out["negW"], serde_json::json!(90), "{out}");
+    assert_eq!(out["negH"], serde_json::json!(90), "{out}");
+    assert_eq!(out["padVisDiffH"], serde_json::json!(0), "{out}");
+    assert_eq!(out["padVisDiffW"], serde_json::json!(0), "{out}");
+    assert_eq!(out["revH"], serde_json::json!(276), "{out}");
+    assert_eq!(out["cfMatch"], serde_json::json!(true), "{out}");
+    assert_eq!(out["ciW"], serde_json::json!(0), "{out}");
+    assert_eq!(out["vrlPadTop"], serde_json::json!("25px"), "{out}");
+    assert!(
+        out["fixedScrollTop"].as_f64().unwrap_or(0.0) >= 100.0,
+        "abs child inside fixed scroller must keep CB-relative static pos: {out}"
+    );
+
+    // Layout clamping on rAF + scrollend event when overflow shrinks.
+    rt.evaluate(
+        r#"(() => {
+            window.__clampEvents = [];
+            const box = document.getElementById('clamp-box');
+            const ch = document.getElementById('clamp-child');
+            box.scrollTop = 200;
+            box.addEventListener('scrollend', () => window.__clampEvents.push(box.scrollTop));
+            ch.style.height = '120px';
+            requestAnimationFrame(() => {});
+        })()"#,
+    )
+    .unwrap();
+    for _ in 0..8 {
+        rt.run_event_loop_until_idle(25).await;
+    }
+    let clamped = rt
+        .evaluate(
+            "[document.getElementById('clamp-box').scrollTop, window.__clampEvents.slice(-1)[0]]",
+        )
+        .unwrap();
+    assert_eq!(
+        clamped[0],
+        serde_json::json!(20),
+        "rAF layout clamping must reduce scrollTop to new maxScroll: {clamped}"
+    );
+    assert_eq!(
+        clamped[1],
+        serde_json::json!(20),
+        "rAF layout clamping must fire scrollend at clamped offset: {clamped}"
     );
 }

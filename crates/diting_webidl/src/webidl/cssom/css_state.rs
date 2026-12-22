@@ -669,6 +669,23 @@ webidl_cb!(fn cb_win_scroll_hook(scope, global, args, mut rv) -> Option<()> {
     let mname = idx_str(scope, pack, 2)
         .unwrap_or_else(|| if is_by { "scrollBy" } else { "scrollTo" }.to_string());
     let this = args.this();
+    let is_win = this.strict_equals(global.into())
+        || crate::webidl::core::value_families::is_instance_of_global(
+            scope,
+            global,
+            this.into(),
+            "Window",
+        );
+    if !is_win {
+        rv_opt(
+            &mut rv,
+            crate::webidl::dom::domcore_elem_scroll::promises::make_type_error_rejected_promise(
+                scope,
+                "Illegal invocation",
+            ),
+        );
+        return None;
+    }
     let (left_num, top_num, behavior) =
         match crate::webidl::dom::domcore_elem_scroll::promises::eval_scroll_coords(
             scope, &args, "Window", &mname,
@@ -676,7 +693,12 @@ webidl_cb!(fn cb_win_scroll_hook(scope, global, args, mut rv) -> Option<()> {
             Ok(v) => v,
             Err(exc) => {
                 if let Some(e) = exc {
-                    scope.throw_exception(e);
+                    rv_opt(
+                        &mut rv,
+                        crate::webidl::dom::domcore_elem_scroll::promises::make_rejected_promise(
+                            scope, e,
+                        ),
+                    );
                 }
                 return None;
             }

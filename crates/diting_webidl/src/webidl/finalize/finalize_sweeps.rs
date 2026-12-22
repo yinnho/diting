@@ -269,6 +269,20 @@ webidl_cb!(fn cb_win_slot_get(scope, global, args, mut rv) -> Option<()> {
 });
 
 webidl_cb!(fn cb_win_slot_set(scope, global, args) -> Option<()> {
+    let this_v: Local<v8::Value> = args.this().into();
+    if !this_v.is_null_or_undefined() && !this_v.strict_equals(global.into()) {
+        let win_ok = v8::String::new(scope, "Window")
+            .and_then(|wk| global.get(scope, wk.into()))
+            .and_then(as_obj)
+            .and_then(|wctor| args.this().instance_of(scope, wctor))
+            .unwrap_or(false);
+        if !win_ok {
+            let msg = istr(scope, b"Illegal invocation");
+            let err = v8::Exception::type_error(scope, msg);
+            scope.throw_exception(err);
+            return None;
+        }
+    }
     let slot = priv_get_obj(scope, global, PRIV_WIN_SLOT)?;
     let key = args.data();
     let coerce = matches!(key.to_rust_string_lossy(scope).as_str(), "name" | "status");

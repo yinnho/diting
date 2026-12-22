@@ -254,8 +254,10 @@ fn plan_for(
     plan_axes(style, ox, oy, forced_for(id), true)
 }
 
-/// Fold an element's reservation into its taffy padding. Called once per
-/// element when its style is built.
+/// Fold an element's classic scrollbar reservation into its taffy border box
+/// inset so BOTH in-flow children and out-of-flow (`position: absolute;
+/// right: 0; bottom: 0`) descendants stay strictly inside the scrollport
+/// (CSS Positioning §2.1: scrollbar gutters shrink the padding-box CB).
 pub(crate) fn apply(
     tree: &DomTree,
     styles: &HashMap<NodeId, ComputedStyle>,
@@ -266,17 +268,19 @@ pub(crate) fn apply(
     let Some(u) = plan_for(tree, styles, id, style) else {
         return;
     };
+    let bline = style.border_style.is_some();
+    let bpx = |l: &Option<Length>| if bline { padding_px(l) } else { 0.0 };
     if u.left > 0.0 {
-        s.padding.left = LengthPercentage::length(padding_px(&style.padding.left) + u.left);
+        s.border.left = LengthPercentage::length(bpx(&style.border_width.left) + u.left);
     }
     if u.right > 0.0 {
-        s.padding.right = LengthPercentage::length(padding_px(&style.padding.right) + u.right);
+        s.border.right = LengthPercentage::length(bpx(&style.border_width.right) + u.right);
     }
     if u.top > 0.0 {
-        s.padding.top = LengthPercentage::length(padding_px(&style.padding.top) + u.top);
+        s.border.top = LengthPercentage::length(bpx(&style.border_width.top) + u.top);
     }
     if u.bottom > 0.0 {
-        s.padding.bottom = LengthPercentage::length(padding_px(&style.padding.bottom) + u.bottom);
+        s.border.bottom = LengthPercentage::length(bpx(&style.border_width.bottom) + u.bottom);
     }
 }
 
@@ -367,7 +371,8 @@ fn walk(
         let (x, y) = (ox + l.location.x, oy + l.location.y);
         ext.right = ext.right.max(x + l.size.width);
         ext.bottom = ext.bottom.max(y + l.size.height);
-        let clips = style.is_some_and(|s| s.clips_descendants())
+        let clips = style
+            .is_some_and(|s| s.clips_descendants() || s.contain_layout || s.contain_paint)
             && !transparent.iter().any(|t| t.is_some() && *t == dom);
         if !clips {
             walk(solved, styles, c, x, y, transparent, ext, depth + 1);
@@ -540,12 +545,67 @@ pub(crate) fn finalize(
 }
 
 impl SolvedGeometry {
-    /// Copy each scroll container's settled scrollbar reservation onto its
-    /// computed style, where CSSOM geometry and paint read it.
+    /// Copy each scroll container's settled scrollbar reservation and any
+    /// direct `::before`/`::after` pseudo-box overflow onto its computed style,
+    /// where CSSOM geometry and paint read them.
     pub fn annotate_styles(&self, styles: &mut HashMap<NodeId, ComputedStyle>) {
         for (id, u) in &self.used_scrollbars {
             if let Some(s) = styles.get_mut(id) {
                 s.used_scrollbar = Some(*u);
+            }
+        }
+        for (&tnid, &dom_id) in &self.node_map {
+            let has_pseudos = styles.get(&dom_id).is_some_and(|s| s.pseudos.is_some());
+            if !has_pseudos {
+                continue;
+            }
+            let Ok(children) = self.taffy_tree.children(tnid) else {
+                continue;
+            };
+            let mut max_r = 0.0f32;
+            let mut max_b = 0.0f32;
+            let mut found = false;
+            for c in children {
+                if !matches!(
+                    self.taffy_tree.get_node_context(c),
+                    Some(crate::text_run::TextLeaf::Pseudo { .. })
+                ) {
+                    continue;
+                }
+                if let Ok(cl) = self.taffy_tree.layout(c) {
+                    max_r = max_r.max(cl.location.x + cl.size.width);
+                    max_b = max_b.max(cl.location.y + cl.size.height);
+                    found = true;
+                }
+            }
+            if found {
+                if let Some(s) = styles.get_mut(&dom_id) {
+                    let bline = s.border_style.is_some();
+                    let bl = if bline {
+                        side_px(s.border_width.left)
+                    } else {
+                        0.0
+                    };
+                    let bt = if bline {
+                        side_px(s.border_width.top)
+                    } else {
+                        0.0
+                    };
+                    let u = s.used_scrollbar.unwrap_or_default();
+                    let ext = [
+                        (max_r - bl - u.left).max(0.0),
+                        (max_b - bt - u.top).max(0.0),
+                    ];
+                    if let Some(pp) = s.pseudos.as_mut() {
+                        pp.overflow_extent = Some(ext);
+                    } else {
+                        s.pseudos = Some(Box::new(diting_css::PseudoPair {
+                            before: None,
+                            after: None,
+                            overflow_extent: Some(ext),
+                        }));
+                    }
+                }
             }
         }
     }

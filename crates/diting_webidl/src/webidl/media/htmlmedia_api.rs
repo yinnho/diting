@@ -213,10 +213,52 @@ fn ensure_text_tracks<'s>(
 
 // getter tags:
 // 0=volume, 1=muted, 2=preservesPitch, 3=defaultPlaybackRate, 4=mediaKeys,
-// 5=srcObject, 6=textTracks, 7=remote, 8=controlsList, 9=complete
+// 5=srcObject, 6=textTracks, 7=remote, 8=controlsList, 9=complete,
+// 10=HTMLImageElement.x, 11=HTMLImageElement.y
 webidl_cb!(fn cb_media_get(scope, args, mut rv) {
     let tag = args.data().int32_value(scope).unwrap_or(-1);
     let el = args.this();
+    if tag == 10 || tag == 11 {
+        let global = scope.get_current_context().global(scope);
+        if !is_instance_of_global(scope, global, el.into(), "HTMLImageElement") {
+            crate::webidl::core::convert::illegal_invocation(scope);
+            return;
+        }
+        let connected = crate::webidl::fetch::blob_form::get_prop(scope, el, "isConnected")
+            .is_some_and(|v| v.boolean_value(scope));
+        if !connected
+            || crate::webidl::cssom::font_presence::display_none_rust(scope, global, el)
+        {
+            rv.set_int32(0);
+            return;
+        }
+        let Some(nid) = crate::webidl::dom::domcore_node::nid_i32(scope, el) else {
+            rv.set_int32(0);
+            return;
+        };
+        let is_y = tag == 11;
+        let coord = crate::layout_host::with_layout_host(scope, |h| {
+            let mut val = if let Some(g) = h.local_geom(nid, None) {
+                if is_y { g[1] } else { g[0] }
+            } else {
+                let r = h.layout_rect(nid, None)?;
+                if is_y { r[1] } else { r[0] }
+            };
+            if !h.is_viewport_fixed(nid) {
+                let (sx, sy) = h.scroll_pos(0, true);
+                let sc = if is_y { sy } else { sx };
+                if sc.is_finite() {
+                    val -= sc;
+                }
+            }
+            Some(val)
+        })
+        .flatten()
+        .unwrap_or(0.0);
+        let rounded = if coord.is_finite() { coord.round() as i32 } else { 0 };
+        rv.set_int32(rounded);
+        return;
+    }
     if tag == 9 {
         rv.set_bool(true);
         return;
@@ -1114,8 +1156,8 @@ pub fn install_htmlmedia_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     add_refl(scope, img, "HTMLImageElement", "vspace", false);
     add_refl(scope, img, "HTMLImageElement", "longDesc", false);
     add_refl(scope, img, "HTMLImageElement", "border", false);
-    add_const(scope, img, "x", 2);
-    add_const(scope, img, "y", 2);
+    add_get(scope, img, "x", 10);
+    add_get(scope, img, "y", 11);
     add_fn(scope, img, "decode", 0, 8);
     add_refl(scope, img, "HTMLImageElement", "browsingTopics", false);
     add_refl(scope, img, "HTMLImageElement", "attributionSrc", false);

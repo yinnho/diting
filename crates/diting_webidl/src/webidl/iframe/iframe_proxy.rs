@@ -11,8 +11,8 @@ use super::iframe_nav::{
 };
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
-    as_arr, as_obj, idx_arr, idx_i32, idx_obj, priv_get_obj, priv_set, prop_bool, prop_obj,
-    set_prop_bool, webidl_cb,
+    as_arr, as_obj, idx_arr, idx_i32, idx_obj, priv_call, priv_get_obj, priv_set, prop_arr,
+    prop_bool, prop_obj, set_prop_bool, webidl_cb,
 };
 use crate::webidl::core::value_families::call_method;
 use crate::webidl::fetch::blob_form::{get_prop, set_prop};
@@ -621,6 +621,25 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
                 }
                 if let Some(t) = cur_win {
                     if is_ascii_digits(ps) || is_xo_allowed(ps) {
+                        if is_ascii_digits(ps) {
+                            if let Ok(idx) = ps.parse::<u32>() {
+                                let child_w = t
+                                    .get(scope, prop)
+                                    .filter(|v| !v.is_undefined())
+                                    .or_else(|| {
+                                        let arr = prop_arr(scope, t, "__ditingFrames")?;
+                                        let fe = idx_obj(scope, arr, idx)?;
+                                        priv_call(scope, global, b"diting#g:frameWindowFace", &[fe.into()])
+                                            .or_else(|| get_prop(scope, fe, "contentWindow"))
+                                    });
+                                if let Some(cw) = child_w {
+                                    rv.set(cw);
+                                    return None;
+                                }
+                                rv.set_undefined();
+                                return None;
+                            }
+                        }
                         if let Some(v) = t.get(scope, prop) {
                             if v.is_function() {
                                 // Wrap cross-origin allowed methods (`postMessage`, `close`,

@@ -831,7 +831,68 @@ match tag {
             }
         }
         1 => {
-            let _ = call_m(scope, el, "scrollIntoView", &[]);
+            // Element.prototype.scrollIntoViewIfNeeded(centerIfNeeded = true)
+            let center_if_needed = args.length() == 0
+                || args.get(0).is_undefined()
+                || args.get(0).boolean_value(scope);
+            let global = scope.get_current_context().global(scope);
+            let is_conn = crate::webidl::fetch::blob_form::get_prop(scope, el, "isConnected")
+                .is_some_and(|v| v.boolean_value(scope));
+            if !is_conn {
+                return None;
+            }
+            if let Some(r) = call_m(scope, el, "getBoundingClientRect", &[]).and_then(as_obj) {
+                let num = |sc: &mut v8::PinScope<'_, '_>, o: Local<'_, v8::Object>, k: &str| {
+                    crate::webidl::fetch::blob_form::get_prop(sc, o, k)
+                        .and_then(|v| v.number_value(sc))
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(0.0)
+                };
+                let (et, eb, el_l, er) = (
+                    num(scope, r, "top"),
+                    num(scope, r, "bottom"),
+                    num(scope, r, "left"),
+                    num(scope, r, "right"),
+                );
+                // Check nearest scroll container or viewport to see if already visible.
+                let mut clip = (
+                    0.0,
+                    crate::webidl::dom::domcore_elem_box::win_dim(scope, global, false),
+                    0.0,
+                    crate::webidl::dom::domcore_elem_box::win_dim(scope, global, true),
+                );
+                let mut cur =
+                    crate::webidl::fetch::blob_form::get_prop(scope, el, "parentElement")
+                        .and_then(as_obj);
+                for _ in 0..256 {
+                    let Some(anc) = cur else { break };
+                    if crate::webidl::dom::domcore_elem_box::is_native_scroll_container(
+                        scope, global, anc,
+                    ) {
+                        if let Some(ar) =
+                            call_m(scope, anc, "getBoundingClientRect", &[]).and_then(as_obj)
+                        {
+                            let ct = num(scope, ar, "top") + num(scope, anc, "clientTop");
+                            let cl = num(scope, ar, "left") + num(scope, anc, "clientLeft");
+                            let cw = num(scope, anc, "clientWidth");
+                            let ch = num(scope, anc, "clientHeight");
+                            clip = (ct, ct + ch, cl, cl + cw);
+                        }
+                        break;
+                    }
+                    cur = crate::webidl::fetch::blob_form::get_prop(scope, anc, "parentElement")
+                        .and_then(as_obj);
+                }
+                let fully_in_view = et >= clip.0 && eb <= clip.1 && el_l >= clip.2 && er <= clip.3;
+                if !fully_in_view {
+                    let opts = v8::Object::new(scope);
+                    let align = if center_if_needed { "center" } else { "nearest" };
+                    let av = crate::webidl::fetch::blob_form::v8_str(scope, align);
+                    crate::webidl::fetch::blob_form::set_prop(scope, opts, "block", av.into());
+                    crate::webidl::fetch::blob_form::set_prop(scope, opts, "inline", av.into());
+                    let _ = call_m(scope, el, "scrollIntoView", &[opts.into()]);
+                }
+            }
         }
         2 => {
             if !require_args(

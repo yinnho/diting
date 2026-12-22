@@ -654,6 +654,7 @@ pub fn install_tail_members(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         }
         def_m_i32(scope, cp, "pseudo", 1, cb_elem_pseudo, 0);
         def_m_i32(scope, ep, "pseudo", 1, cb_elem_pseudo, 0);
+        crate::webidl::cssom::geometry_utils::install_geometry_utils_on_proto(scope, cp);
         seat_ctor_last(scope, global, cp);
         ensure_to_string_tag(scope, cp, "CSSPseudoElement");
     }

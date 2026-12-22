@@ -821,10 +821,11 @@ pub(crate) fn build_table(
     // `collapse` = shared borders → zero gaps; separate (the UA initial)
     // gets Chrome's default 2px border-spacing. Same value on both axes:
     // vertical between row wrappers, horizontal between cells.
-    let gap = match style.border_collapse {
-        Some(diting_css::BorderCollapse::Collapse) => 0.0,
-        _ => 2.0,
+    let (gap_x, gap_y) = match style.border_collapse {
+        Some(diting_css::BorderCollapse::Collapse) => (0.0, 0.0),
+        _ => style.border_spacing.unwrap_or((2.0, 2.0)),
     };
+    let gap = gap_x;
 
     let n_rows = rows.len();
     let mut occupied: Vec<Vec<bool>> = vec![Vec::new(); n_rows];
@@ -932,7 +933,7 @@ pub(crate) fn build_table(
     // of scope for v1). Previously the element was dropped entirely — no box
     // built — so wikipedia infobox captions were invisible.
     let mut table_children: Vec<diting_taffy::tree::NodeId> =
-        Vec::with_capacity(row_wrappers.len() + 1);
+        Vec::with_capacity(row_wrappers.len());
     let mut caption_node: Option<diting_taffy::tree::NodeId> = None;
     if let Some(cap) = caption_id {
         if let Some(cap_node) = build_element(
@@ -950,7 +951,6 @@ pub(crate) fn build_table(
             // A caption sizes the table by its longest word, not its line.
             taffy_tree.mark_min_as_max(cap_node);
             caption_node = Some(cap_node);
-            table_children.push(cap_node);
         }
     }
     // Re-group consecutive rows that share a thead/tbody/tfoot ancestor
@@ -986,7 +986,7 @@ pub(crate) fn build_table(
                         flex_wrap: FlexWrap::NoWrap,
                         gap: diting_taffy::geometry::Size {
                             width: LengthPercentage::length(0.0),
-                            height: LengthPercentage::length(gap),
+                            height: LengthPercentage::length(gap_y),
                         },
                         ..Default::default()
                     };
@@ -1000,49 +1000,120 @@ pub(crate) fn build_table(
             }
         }
     }
+    let mut grid_style = to_taffy_style(style, pct_height_resolves(tree, styles, id));
+    let mut wrapper_outer_style: Option<Style> = None;
+    if caption_node.is_some() {
+        // CSS 2.1 §17.4: the table wrapper box wraps caption + table grid
+        // box with zero gap/border/padding, carrying the table's outer
+        // margin and positioning while the grid box keeps width/height/border/padding.
+        let mut ws = Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::STRETCH,
+            flex_wrap: FlexWrap::NoWrap,
+            position: grid_style.position,
+            inset: grid_style.inset,
+            margin: grid_style.margin,
+            ..Default::default()
+        };
+        if style.display_inline_table {
+            ws.align_self = grid_style.align_self;
+        }
+        grid_style.position = diting_taffy::prelude::Position::Relative;
+        grid_style.inset = diting_taffy::geometry::Rect::auto();
+        grid_style.margin = diting_taffy::geometry::Rect::zero();
+        wrapper_outer_style = Some(ws);
+    }
     let table_node = if table_children.is_empty() {
-        taffy_tree
-            .new_leaf(to_taffy_style(style, pct_height_resolves(tree, styles, id)))
-            .ok()?
+        taffy_tree.new_leaf(grid_style).ok()?
     } else {
         taffy_tree
-            .new_with_children(
-                to_taffy_style(style, pct_height_resolves(tree, styles, id)),
-                &table_children,
-            )
+            .new_with_children(grid_style, &table_children)
             .ok()?
     };
-    node_map.insert(table_node, id);
 
-    if row_wrappers.is_empty() {
-        return Some(table_node);
+    if !row_wrappers.is_empty() {
+        let (col_gutter, row_gutter) = collapsed_gutters(
+            style,
+            styles,
+            taffy_tree,
+            n_rows,
+            &row_wrappers,
+            &span_cells,
+        );
+        size_table(
+            style,
+            styles,
+            fonts,
+            taffy_tree,
+            meta,
+            &col_authored,
+            fixed,
+            gap,
+            n_rows,
+            &row_wrappers,
+            &mut span_cells,
+            caption_node,
+            table_node,
+            &col_gutter,
+            &row_gutter,
+        );
     }
 
-    let (col_gutter, row_gutter) = collapsed_gutters(
-        style,
-        styles,
-        taffy_tree,
-        n_rows,
-        &row_wrappers,
-        &span_cells,
-    );
-    size_table(
-        style,
-        styles,
-        fonts,
-        taffy_tree,
-        meta,
-        &col_authored,
-        fixed,
-        gap,
-        n_rows,
-        &row_wrappers,
-        &mut span_cells,
-        caption_node,
-        table_node,
-        &col_gutter,
-        &row_gutter,
-    );
+    if let (Some(cap_node), Some(mut ws)) = (caption_node, wrapper_outer_style) {
+        let cap_margin_x = caption_id
+            .and_then(|cid| styles.get(&cid))
+            .map(|cs| side_px(cs.margin.left) + side_px(cs.margin.right))
+            .unwrap_or(0.0);
+        let cap_has_explicit_w = caption_id
+            .and_then(|cid| styles.get(&cid))
+            .is_some_and(|cs| matches!(cs.width, Some(diting_css::Length::Px(_))));
+        let cap_avail = if cap_has_explicit_w || row_wrappers.is_empty() {
+            diting_taffy::prelude::AvailableSpace::MaxContent
+        } else {
+            diting_taffy::prelude::AvailableSpace::MinContent
+        };
+        let cap_w = {
+            let space = diting_taffy::geometry::Size {
+                width: cap_avail,
+                height: diting_taffy::prelude::AvailableSpace::MaxContent,
+            };
+            taffy_tree.disable_rounding();
+            let _ = taffy_tree.compute_layout_with_block_measure(
+                cap_node,
+                space,
+                |inputs, nid, ctx, st, block| {
+                    crate::float_lines::measure_node(fonts, inputs, nid, ctx, st, block)
+                },
+            );
+            let w = taffy_tree
+                .layout(cap_node)
+                .ok()
+                .map(|l| l.size.width)
+                .unwrap_or(0.0);
+            taffy_tree.enable_rounding();
+            w + cap_margin_x
+        };
+        let grid_px_w = taffy_tree
+            .style(table_node)
+            .ok()
+            .and_then(|st| st.size.width.into_option());
+        if let Some(gw) = grid_px_w {
+            ws.size.width = Dimension::length(gw.max(cap_w));
+        } else if row_wrappers.is_empty() && style.width.is_none() && cap_w > 0.0 {
+            ws.size.width = Dimension::length(cap_w);
+        }
+        let kids = if style.caption_side_bottom {
+            [table_node, cap_node]
+        } else {
+            [cap_node, table_node]
+        };
+        if let Ok(wrapper_node) = taffy_tree.new_with_children(ws, &kids) {
+            node_map.insert(wrapper_node, id);
+            return Some(wrapper_node);
+        }
+    }
+    node_map.insert(table_node, id);
     Some(table_node)
 }
 

@@ -289,20 +289,58 @@ pub(super) fn paint_replaced(
             _ => (render.user_scale, 0.0, 0.0, bg_rect.x, bg_rect.y),
         };
         for &(cid, [ux, uy, uw, uh]) in &render.node_boxes {
-            let local_r = Rect {
-                x: ox + (ux - vbx) * s,
-                y: oy + (uy - vby) * s,
-                width: uw * s,
-                height: uh * s,
-            };
-            let screen_r = if prebake {
-                local_r
+            if let Some(&([lx, ly, lw, lh], lm)) = render.node_local.get(&cid) {
+                // Compose SVG user-space transform with viewBox->screen affine
+                // so both `rects` (gBCR) and `local_geom` (getBoxQuads) map the
+                // true local corners without double-AABB inflation.
+                let vb_xf = Xf {
+                    a: s,
+                    b: 0.0,
+                    c: 0.0,
+                    d: s,
+                    e: ox - vbx * s,
+                    f: oy - vby * s,
+                };
+                let loc_xf = Xf {
+                    a: lm[0],
+                    b: lm[1],
+                    c: lm[2],
+                    d: lm[3],
+                    e: lm[4],
+                    f: lm[5],
+                };
+                let full_xf = if prebake {
+                    Xf::compose(vb_xf, loc_xf)
+                } else {
+                    Xf::compose(Xf::compose(child_xf, vb_xf), loc_xf)
+                };
+                let loc_r = Rect {
+                    x: lx,
+                    y: ly,
+                    width: lw,
+                    height: lh,
+                };
+                let screen_r = full_xf.map_rect(loc_r);
+                out.rects.insert(cid, screen_r);
+                out.paint_order.push(cid);
+                out.local_geom.insert(cid, (loc_r, full_xf.to_array()));
             } else {
-                child_xf.map_rect(local_r)
-            };
-            out.rects.insert(cid, screen_r);
-            out.local_geom
-                .insert(cid, (screen_r, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+                let local_r = Rect {
+                    x: ox + (ux - vbx) * s,
+                    y: oy + (uy - vby) * s,
+                    width: uw * s,
+                    height: uh * s,
+                };
+                let screen_r = if prebake {
+                    local_r
+                } else {
+                    child_xf.map_rect(local_r)
+                };
+                out.rects.insert(cid, screen_r);
+                out.paint_order.push(cid);
+                out.local_geom
+                    .insert(cid, (screen_r, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+            }
         }
         out.items.push(PaintItem::Svg {
             rect: bg_rect,

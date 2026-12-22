@@ -13,6 +13,8 @@ use super::dom::parse_nid;
 #[cfg(feature = "screenshot")]
 pub(super) use super::hit_test::hit_test_point_impl;
 #[cfg(feature = "screenshot")]
+use super::hit_test::is_in_viewport_fixed_subtree_root;
+#[cfg(feature = "screenshot")]
 use super::layout_run::{
     ensure_layout_run, ensure_paint_layout_run, iframe_layout_run, iframe_layout_run_opts,
     is_element_scroller, is_in_viewport_fixed_subtree, is_viewport_fixed, parse_iframe_viewport,
@@ -116,6 +118,83 @@ pub(super) fn root_html_node(
 }
 
 #[cfg(feature = "screenshot")]
+fn is_text_clip_input(dom: &DomTree, nid: NodeId) -> bool {
+    dom.with_node(nid, |n| {
+        let Some(e) = n.as_element() else {
+            return false;
+        };
+        if !e.local.as_str().eq_ignore_ascii_case("input") {
+            return false;
+        }
+        let ty = n.get_attribute("type").unwrap_or("text");
+        !matches!(
+            ty.to_ascii_lowercase().as_str(),
+            "hidden"
+                | "checkbox"
+                | "radio"
+                | "button"
+                | "submit"
+                | "reset"
+                | "image"
+                | "file"
+                | "range"
+                | "color"
+        )
+    })
+    .unwrap_or(false)
+}
+
+#[cfg(feature = "screenshot")]
+fn is_vertical_writing_mode(style: &diting_css::ComputedStyle) -> bool {
+    matches!(
+        style.writing_mode,
+        Some(
+            diting_css::WritingMode::VerticalRl
+                | diting_css::WritingMode::VerticalLr
+                | diting_css::WritingMode::SidewaysRl
+                | diting_css::WritingMode::SidewaysLr
+        )
+    )
+}
+
+#[cfg(feature = "screenshot")]
+fn input_value_advance_px(
+    gs: &JsState,
+    dom: &DomTree,
+    nid: NodeId,
+    root: NodeId,
+    st: &diting_css::ComputedStyle,
+) -> f32 {
+    let text = dom
+        .with_node(nid, |n| {
+            n.live_value()
+                .map(str::to_string)
+                .or_else(|| n.get_attribute("value").map(str::to_string))
+        })
+        .flatten()
+        .unwrap_or_default();
+    if text.is_empty() {
+        return 0.0;
+    }
+    let fs = st.font_size.unwrap_or(16.0).max(1.0);
+    let bold = st.font_weight.unwrap_or(400) >= 600;
+    let mono = st.font_family.as_deref().is_some_and(|f| {
+        f.to_ascii_lowercase().contains("monospace") || f.to_ascii_lowercase().contains("ahem")
+    });
+    let doc_id = if root == dom.document() {
+        0
+    } else {
+        root.raw()
+    };
+    let fonts = diting_layout::diting_fonts::font_book();
+    super::fonts::with_doc_web_fonts(gs, dom, doc_id, || {
+        diting_layout::web_fonts::with_style_web_font(Some(st), || {
+            fonts.advance_width(&text, fs, bold, mono, None)
+        })
+    })
+}
+
+#[cfg(feature = "screenshot")]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn compute_client_offset_box(
     dom: &DomTree,
@@ -134,15 +213,32 @@ pub(super) fn compute_client_offset_box(
     let (ct, cl, cw, ch) = match styles.get(&nid) {
         Some(st) if is_non_replaced_inline(dom, nid, st) => (0, 0, 0, 0),
         Some(st) => {
-            let [bt, br, bb, bl] = border_sides_px(st);
+            // CSS 2.1 §17.4: the principal CSSOM box of a table is its
+            // borderless table wrapper box (the table border lives on the
+            // inner table grid box).
+            let [bt, br, bb, bl] = if matches!(st.display, Some(diting_css::Display::Table)) {
+                [0.0; 4]
+            } else {
+                border_sides_px(st)
+            };
             let [ut, ur, ub, ul] = st
                 .used_scrollbar
                 .map_or([0.0; 4], |u| [u.top, u.right, u.bottom, u.left]);
+            let (in_pt, in_pr, in_pb, in_pl) = if is_text_clip_input(dom, nid) {
+                let [pt, pr, pb, pl] = padding_sides_px(st);
+                if is_vertical_writing_mode(st) {
+                    (pt, 0.0, pb, 0.0)
+                } else {
+                    (0.0, pr, 0.0, pl)
+                }
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
             (
-                ((bt + ut) * inv_z).round() as i32,
-                ((bl + ul) * inv_z).round() as i32,
-                ((bw - bl - br - ul - ur).max(0.0) * inv_z).round() as i32,
-                ((bh - bt - bb - ut - ub).max(0.0) * inv_z).round() as i32,
+                ((bt + ut + in_pt) * inv_z).round() as i32,
+                ((bl + ul + in_pl) * inv_z).round() as i32,
+                ((bw - bl - br - ul - ur - in_pl - in_pr).max(0.0) * inv_z).round() as i32,
+                ((bh - bt - bb - ut - ub - in_pt - in_pb).max(0.0) * inv_z).round() as i32,
             )
         }
         None => (
@@ -189,24 +285,32 @@ pub(super) fn compute_client_offset_box(
 }
 
 #[cfg(feature = "screenshot")]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn compute_scroll_extent(
+    gs: &JsState,
     dom: &DomTree,
     nid: NodeId,
     root: NodeId,
     rects: &HashMap<NodeId, [f32; 4]>,
     styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    local_geom: &HashMap<NodeId, ([f32; 4], [f32; 6])>,
     viewport: (f32, f32),
     ink_extent: impl FnOnce() -> (f32, f32),
 ) -> Option<(f32, f32)> {
-    let &[ox, oy, ow, oh] = rects.get(&nid)?;
+    let [ox, oy, ow, oh] = local_geom
+        .get(&nid)
+        .map(|(r, _)| *r)
+        .or_else(|| rects.get(&nid).copied())?;
     let is_root = dom
         .with_node(nid, |n| {
             n.as_element()
-                .map(|e| matches!(e.local.to_ascii_lowercase().as_str(), "html" | "body"))
+                .is_some_and(|e| str::eq_ignore_ascii_case(&e.local, "html"))
         })
-        .flatten()
         .unwrap_or(false);
-    let [bt, br, bb, bl] = if !is_root {
+    let is_table = styles
+        .get(&nid)
+        .is_some_and(|st| matches!(st.display, Some(diting_css::Display::Table)));
+    let [bt, br, bb, bl] = if !is_root && !is_table {
         styles.get(&nid).map(border_sides_px).unwrap_or([0.0; 4])
     } else {
         [0.0; 4]
@@ -216,19 +320,154 @@ pub(super) fn compute_scroll_extent(
         .and_then(|st| st.used_scrollbar)
         .filter(|_| !is_root)
         .unwrap_or_default();
+    if !is_root && is_text_clip_input(dom, nid) {
+        if let Some(st) = styles.get(&nid) {
+            let [pt, pr, pb, pl] = padding_sides_px(st);
+            let vertical = is_vertical_writing_mode(st);
+            let base_w = if vertical {
+                (ow - bl - br - reserved.left - reserved.right).max(0.0)
+            } else {
+                (ow - bl - br - pl - pr - reserved.left - reserved.right).max(0.0)
+            };
+            let base_h = if vertical {
+                (oh - bt - bb - pt - pb - reserved.top - reserved.bottom).max(0.0)
+            } else {
+                (oh - bt - bb - reserved.top - reserved.bottom).max(0.0)
+            };
+            let adv = input_value_advance_px(gs, dom, nid, root, st);
+            return if vertical {
+                Some((base_w, base_h.max(adv)))
+            } else {
+                Some((base_w.max(adv), base_h))
+            };
+        }
+    }
     let origin_x = ox + bl + reserved.left;
     let origin_y = oy + bt + reserved.top;
-    let mut max_w = (ow - bl - br - reserved.left - reserved.right).max(0.0);
-    let mut max_h = (oh - bt - bb - reserved.top - reserved.bottom).max(0.0);
-    let mut stack = dom.children(nid);
-    while let Some(cur) = stack.pop() {
+    let base_w = (ow - bl - br - reserved.left - reserved.right).max(0.0);
+    let base_h = (oh - bt - bb - reserved.top - reserved.bottom).max(0.0);
+    let mut max_w = base_w;
+    let mut max_h = base_h;
+    let self_st = styles.get(&nid);
+    let [pt, pr, pb, pl] = self_st.map(padding_sides_px).unwrap_or([0.0; 4]);
+    let content_w = (max_w - pl - pr).max(0.0);
+    let content_h = (max_h - pt - pb).max(0.0);
+    if let Some([pw, ph]) = self_st
+        .and_then(|s| s.pseudos.as_deref())
+        .and_then(|p| p.overflow_extent)
+    {
+        max_w = max_w.max(pw);
+        max_h = max_h.max(ph);
+        if pw > pl + content_w + 0.5 {
+            max_w = max_w.max(pw + pr);
+        }
+        if ph > pt + content_h + 0.5 {
+            max_h = max_h.max(ph + pb);
+        }
+    }
+    let mut child_min_l = f32::INFINITY;
+    let mut child_min_t = f32::INFINITY;
+    let mut child_max_r = f32::NEG_INFINITY;
+    let mut child_max_b = f32::NEG_INFINITY;
+    let direct_kids: Vec<NodeId> = dom.children(nid);
+    let mut stack: Vec<(NodeId, bool)> = direct_kids.into_iter().map(|c| (c, true)).collect();
+    while let Some((cur, is_direct)) = stack.pop() {
         if is_viewport_fixed(dom, styles, cur, nid) {
             continue;
         }
-        stack.extend(dom.children(cur));
-        if let Some(&[x, y, w, h]) = rects.get(&cur) {
-            max_w = max_w.max((x + w - origin_x).max(0.0));
-            max_h = max_h.max((y + h - origin_y).max(0.0));
+        let cur_st = styles.get(&cur);
+        // CSS Overflow 3 §2.2: use post-transform `rects` for scrollable
+        // overflow of descendants (transforms extend scrollable overflow).
+        if let Some([x, y, w, h]) = rects
+            .get(&cur)
+            .copied()
+            .or_else(|| local_geom.get(&cur).map(|(r, _)| *r))
+        {
+            let r_rel = x + w - origin_x;
+            let b_rel = y + h - origin_y;
+            let l_rel = x - origin_x;
+            let t_rel = y - origin_y;
+            max_w = max_w.max(r_rel.max(0.0));
+            max_h = max_h.max(b_rel.max(0.0));
+            if is_direct && (w > 0.0 || h > 0.0) {
+                let mpx = |l: &Option<diting_css::Length>| match l {
+                    Some(diting_css::Length::Px(v)) if v.is_finite() => *v,
+                    _ => 0.0,
+                };
+                let (mt, mr, mb, ml) = cur_st
+                    .map(|s| {
+                        (
+                            mpx(&s.margin.top),
+                            mpx(&s.margin.right),
+                            mpx(&s.margin.bottom),
+                            mpx(&s.margin.left),
+                        )
+                    })
+                    .unwrap_or((0.0, 0.0, 0.0, 0.0));
+                // Apply only negative margins to the direct-child extent used
+                // for end-side padding: positive collapsed margins do not
+                // create scrollable overflow, while negative margins pull the
+                // margin edge back inside the container's end padding.
+                child_min_l = child_min_l.min(l_rel - ml.min(0.0));
+                child_min_t = child_min_t.min(t_rel - mt.min(0.0));
+                child_max_r = child_max_r.max(r_rel + mr.min(0.0));
+                child_max_b = child_max_b.max(b_rel + mb.min(0.0));
+            }
+        }
+        // Stop descending past elements that clip or contain their overflow
+        // (unless `cur` is `<body>` whose overflow propagated to the viewport).
+        let is_body_prop = is_root
+            && dom
+                .with_node(cur, |n| {
+                    n.as_element()
+                        .is_some_and(|e| str::eq_ignore_ascii_case(&e.local, "body"))
+                })
+                .unwrap_or(false)
+            && diting_layout::body_overflow_propagates(dom, styles, cur, |id| {
+                rects.contains_key(&id)
+            });
+        let clips_here = !is_body_prop
+            && cur_st.is_some_and(|s| s.clips_descendants() || s.contain_layout || s.contain_paint);
+        if !clips_here {
+            stack.extend(dom.children(cur).into_iter().map(|c| (c, false)));
+        }
+    }
+    // CSS Overflow 3 §2.2: when in-flow/descendant content overflows the
+    // container's content box, include end-side padding in scrollable overflow.
+    // Start-edge negative overflow (`child_min_l < pl` / `child_min_t < pt`)
+    // only contributes to scrollable overflow on reverse-direction axes (e.g.
+    // `flex-direction: row-reverse` / `column-reverse`, `direction: rtl`,
+    // `writing-mode: vertical-rl`), never in normal LTR/TTB containers.
+    if !is_root && child_max_r.is_finite() {
+        let rev_x = self_st.is_some_and(|s| {
+            matches!(
+                s.flex_direction,
+                Some(diting_css::FlexDirection::RowReverse)
+            ) || matches!(s.direction, Some(diting_css::TextDirection::Rtl))
+                || matches!(
+                    s.writing_mode,
+                    Some(diting_css::WritingMode::VerticalRl | diting_css::WritingMode::SidewaysRl)
+                )
+        });
+        let rev_y = self_st.is_some_and(|s| {
+            matches!(
+                s.flex_direction,
+                Some(diting_css::FlexDirection::ColumnReverse)
+            )
+        });
+        let end_x_limit = (base_w - pr).max(0.0);
+        let end_y_limit = (base_h - pb).max(0.0);
+        if child_max_r > end_x_limit + 0.5 {
+            max_w = max_w.max(child_max_r + pr);
+        }
+        if rev_x && child_min_l < pl - 0.5 {
+            max_w = max_w.max((child_max_r - child_min_l) + pl + pr);
+        }
+        if child_max_b > end_y_limit + 0.5 {
+            max_h = max_h.max(child_max_b + pb);
+        }
+        if rev_y && child_min_t < pt - 0.5 {
+            max_h = max_h.max((child_max_b - child_min_t) + pt + pb);
         }
     }
     if is_root {
@@ -262,12 +501,20 @@ pub(crate) fn ext_sheet_put_impl(gs: &JsState, key: &str, value: &str) {
 
 #[cfg(feature = "screenshot")]
 fn is_svg_descendant(dom: &DomTree, nid: NodeId) -> bool {
-    dom.with_node(nid, |n| {
-        n.as_element().is_some_and(|e| {
-            e.ns == diting_html5ever::ns!(svg) && !str::eq_ignore_ascii_case(&e.local, "svg")
-        })
-    })
-    .unwrap_or(false)
+    let mut cur = dom.get_node(nid).and_then(|n| n.parent);
+    while let Some(p) = cur {
+        if dom
+            .with_node(p, |n| {
+                n.as_element()
+                    .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("svg"))
+            })
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        cur = dom.get_node(p).and_then(|n| n.parent);
+    }
+    false
 }
 
 #[cfg(feature = "screenshot")]
@@ -398,10 +645,66 @@ pub(super) fn iframe_layout_rect_vals(
         return None;
     }
     let run = iframe_layout_run(gs, dom, root, vw, vh);
-    Some(match run.0.get(&nid) {
-        Some(&[x, y, w, h]) => [f64::from(x), f64::from(y), f64::from(w), f64::from(h)],
-        None => [0.0; 4],
-    })
+    let Some(&[mut x, mut y, w, h]) = run.0.get(&nid) else {
+        return Some([0.0; 4]);
+    };
+    let scrolls = dom.scroll_offsets();
+    if !scrolls.is_empty() {
+        let html_root = root_html_node(dom, root, &run.2);
+        let fixed_to_vp = is_in_viewport_fixed_subtree_root(dom, &run.2, nid, root);
+        // Walk up the containing-block chain within the iframe subtracting
+        // each scrolled element scroller's offset, then the iframe root scroll
+        // when not fixed to the iframe viewport.
+        let mut cur = nid;
+        for _ in 0..512 {
+            let cst = run.2.get(&cur);
+            let is_fixed = cst.is_some_and(|s| s.position == Some(diting_css::PositionMode::Fixed));
+            let is_abs =
+                cst.is_some_and(|s| s.position == Some(diting_css::PositionMode::Absolute));
+            let mut next_cb = None;
+            let mut p = dom.get_node(cur).and_then(|n| n.parent);
+            while let Some(anc) = p {
+                if anc == root {
+                    break;
+                }
+                let ast = run.2.get(&anc);
+                let qualifies = if is_fixed {
+                    ast.is_some_and(|s| s.creates_fixed_containing_block())
+                } else if is_abs {
+                    ast.is_some_and(|s| {
+                        !matches!(s.position, None | Some(diting_css::PositionMode::Static))
+                            || s.creates_fixed_containing_block()
+                    })
+                } else {
+                    true
+                };
+                if qualifies {
+                    next_cb = Some(anc);
+                    break;
+                }
+                p = dom.get_node(anc).and_then(|n| n.parent);
+            }
+            let Some(cb) = next_cb else {
+                break;
+            };
+            if Some(cb) != html_root && is_element_scroller(dom, &run.0, &run.2, cb) {
+                if let Some(o) = scrolls.get(&cb) {
+                    x -= o[0];
+                    y -= o[1];
+                }
+            }
+            cur = cb;
+        }
+        if !fixed_to_vp {
+            if let Some(hr) = html_root {
+                if let Some(o) = scrolls.get(&hr) {
+                    x -= o[0];
+                    y -= o[1];
+                }
+            }
+        }
+    }
+    Some([f64::from(x), f64::from(y), f64::from(w), f64::from(h)])
 }
 
 #[cfg(feature = "screenshot")]
@@ -516,9 +819,40 @@ pub(super) fn event_offset_vals(
     }
     let epoch = dom.layout_epoch();
     ensure_layout_run(gs, dom, epoch);
+    // CSSOM View §10.1: for SVG descendant targets (anything inside an <svg>
+    // other than the outermost <svg> itself), offsetX/offsetY are relative to
+    // the padding edge of the outermost enclosing <svg> element.
+    let target_nid = if is_svg_descendant(dom, nid) {
+        let mut root_svg = nid;
+        let mut cur = dom.get_node(nid).and_then(|n| n.parent);
+        while let Some(anc) = cur {
+            let is_svg_el = dom
+                .with_node(anc, |n| {
+                    n.as_element()
+                        .is_some_and(|e| e.ns == diting_html5ever::ns!(svg))
+                })
+                .unwrap_or(false);
+            if !is_svg_el {
+                break;
+            }
+            if dom
+                .with_node(anc, |n| {
+                    n.as_element()
+                        .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("svg"))
+                })
+                .unwrap_or(false)
+            {
+                root_svg = anc;
+            }
+            cur = dom.get_node(anc).and_then(|n| n.parent);
+        }
+        root_svg
+    } else {
+        nid
+    };
     let guard = gs.layout_cache.borrow();
     let (_, run) = guard.as_ref().filter(|(e, _)| *e == epoch)?;
-    let &([bx, by, _, _], [a, b, c, d, ex, ey]) = run.4.get(&nid)?;
+    let &([bx, by, _, _], [a, b, c, d, ex, ey]) = run.4.get(&target_nid)?;
     let det = a * d - b * c;
     if det.abs() < 1e-9 {
         return None;
@@ -532,7 +866,7 @@ pub(super) fn event_offset_vals(
         Some(diting_css::Length::Px(v)) => *v,
         _ => 0.0,
     };
-    if let Some(style) = run.2.get(&nid) {
+    if let Some(style) = run.2.get(&target_nid) {
         let ox = lx - bx - edge(&style.border_width.left) - edge(&style.padding.left);
         let oy = ly - by - edge(&style.border_width.top) - edge(&style.padding.top);
         Some([f64::from(ox), f64::from(oy)])
@@ -723,11 +1057,19 @@ pub(super) fn scroll_extent_vals(
     let epoch = dom.layout_epoch();
     ensure_layout_run(gs, dom, epoch);
     let guard = gs.layout_cache.borrow();
-    let (_, (rects, _, styles, _items, _, _, _)) = guard.as_ref().filter(|(e, _)| *e == epoch)?;
-    let (max_w, max_h) =
-        compute_scroll_extent(dom, nid, dom.document(), rects, styles, gs.viewport, || {
-            gs.layout_text_ink_extent.get()
-        })?;
+    let (_, (rects, _, styles, _items, local_geom, _, _)) =
+        guard.as_ref().filter(|(e, _)| *e == epoch)?;
+    let (max_w, max_h) = compute_scroll_extent(
+        gs,
+        dom,
+        nid,
+        dom.document(),
+        rects,
+        styles,
+        local_geom,
+        gs.viewport,
+        || gs.layout_text_ink_extent.get(),
+    )?;
     Some([f64::from(max_w), f64::from(max_h)])
 }
 

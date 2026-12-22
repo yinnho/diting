@@ -545,6 +545,11 @@ webidl_cb!(fn cb_raf_frame(scope, _args) -> Option<()> {
     let raf_ts_k = istr(scope, b"diting:raf_ts");
     let raf_ts_sym = v8::Private::for_api(scope, Some(raf_ts_k));
     let _ = global.set_private(scope, raf_ts_sym, ts);
+    // HTML "Update the rendering": clamp tracked scroll offsets against the
+    // latest layout range before running requestAnimationFrame callbacks.
+    crate::webidl::dom::domcore_elem_scroll::cross_frame::clamp_tracked_scrollers_on_frame(
+        scope, global,
+    );
     for f in fns {
         let tc = std::pin::pin!(v8::TryCatch::new(scope));
         let mut tc = tc.init();

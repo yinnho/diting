@@ -495,6 +495,12 @@ fn make_rect_list_from_val<'s>(
 
 webidl_cb!(fn cb_el_get_client_rects(scope, global, args, mut rv) {
     let this = args.this();
+    if !crate::dom_wrapper::dom_node_nid_and_brand(scope, this)
+        .is_some_and(|(_, b)| (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0)
+    {
+        crate::webidl::core::convert::illegal_invocation(scope);
+        return;
+    }
     let orig_fn = priv_get_fn(scope, global, b"diting#s:orig_get_client_rects");
 
     if prop_bool(scope, this, "isConnected") {
@@ -634,7 +640,9 @@ fn walk_range_rects<'s>(
     collapsed: bool,
     out: &mut Vec<Local<'s, v8::Value>>,
 ) {
-    walk_range_rects_depth(scope, global, n, root, sc, so, ec, eo, collapsed, out, 0);
+    walk_range_rects_depth(
+        scope, global, n, root, sc, so, ec, eo, collapsed, false, out, 0,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -648,6 +656,7 @@ fn walk_range_rects_depth<'s>(
     ec: Local<'_, v8::Value>,
     eo: i32,
     collapsed: bool,
+    ancestor_emitted_box: bool,
     out: &mut Vec<Local<'s, v8::Value>>,
     depth: usize,
 ) {
@@ -681,18 +690,21 @@ fn walk_range_rects_depth<'s>(
         }
         return;
     }
-    if nt == 1 && !n.strict_equals(root) && rng_node_contained(scope, global, n, sc, so, ec, eo) {
-        let parent_contained = prop_obj(scope, n, "parentNode").is_some_and(|p| {
-            !p.strict_equals(root) && rng_node_contained(scope, global, p, sc, so, ec, eo)
-        });
-        if !parent_contained {
-            if let Some(rs_v) = call_method(scope, n, "getClientRects", &[]) {
-                if let Some(rs) = as_obj(rs_v) {
-                    let len = prop_u32(scope, rs, "length").unwrap_or(0).min(65_536);
-                    for i in 0..len {
-                        if let Some(r) = rs.get_index(scope, i) {
-                            out.push(r);
-                        }
+    let mut child_ancestor_emitted = ancestor_emitted_box;
+    if nt == 1
+        && !ancestor_emitted_box
+        && !n.strict_equals(root)
+        && rng_node_contained(scope, global, n, sc, so, ec, eo)
+    {
+        if let Some(rs_v) = call_method(scope, n, "getClientRects", &[]) {
+            if let Some(rs) = as_obj(rs_v) {
+                let len = prop_u32(scope, rs, "length").unwrap_or(0).min(65_536);
+                if len > 0 {
+                    child_ancestor_emitted = true;
+                }
+                for i in 0..len {
+                    if let Some(r) = rs.get_index(scope, i) {
+                        out.push(r);
                     }
                 }
             }
@@ -717,6 +729,7 @@ fn walk_range_rects_depth<'s>(
                             ec,
                             eo,
                             collapsed,
+                            child_ancestor_emitted,
                             out,
                             depth + 1,
                         );
@@ -780,12 +793,32 @@ fn collect_range_rects<'s>(
 }
 
 webidl_cb!(fn cb_range_get_client_rects(scope, global, args, mut rv) {
-    let rs = collect_range_rects(scope, global, args.this());
+    let this = args.this();
+    if !crate::webidl::core::value_families::is_instance_of_global(
+        scope,
+        global,
+        this.into(),
+        "Range",
+    ) {
+        crate::webidl::core::convert::illegal_invocation(scope);
+        return;
+    }
+    let rs = collect_range_rects(scope, global, this);
     rv.set(make_rect_list(scope, global, &rs));
 });
 
 webidl_cb!(fn cb_range_get_bounding_client_rect(scope, global, args, mut rv) {
-    let rs = collect_range_rects(scope, global, args.this());
+    let this = args.this();
+    if !crate::webidl::core::value_families::is_instance_of_global(
+        scope,
+        global,
+        this.into(),
+        "Range",
+    ) {
+        crate::webidl::core::convert::illegal_invocation(scope);
+        return;
+    }
+    let rs = collect_range_rects(scope, global, this);
     if rs.is_empty() {
         rv.set(make_rect(scope, global, 0.0, 0.0, 0.0, 0.0));
         return;

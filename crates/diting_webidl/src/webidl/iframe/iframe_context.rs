@@ -29,7 +29,70 @@ use crate::webidl::core::v8_util::{
     as_fn, as_obj, priv_get, priv_get_obj, priv_set, prop_bool, prop_fn, prop_i32, prop_obj,
     prop_u32, webidl_cb,
 };
-use crate::webidl::fetch::blob_form::{get_prop, v8_str};
+use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
+
+// HTML §7.3.3 named access on iframe child `Window`: resolves `<el id="...">`
+// inside the iframe's own document when not shadowed by own/prototype
+// properties on `child_proxy` / `child_proto`.
+webidl_cb!(fn cb_child_named_get(scope, args, mut rv) -> Option<()> {
+    let target = as_obj(args.get(0))?;
+    let prop = args.get(1);
+    let receiver = as_obj(args.get(2)).unwrap_or(target);
+    if let Some(v) = target.get_with_receiver(scope, prop, receiver) {
+        if !v.is_undefined() {
+            rv.set(v);
+            return None;
+        }
+    }
+    if prop.is_string() {
+        if let Some(win) = as_obj(args.data()) {
+            let name_s = prop.to_rust_string_lossy(scope);
+            if !name_s.is_empty() && !name_s.starts_with('_') {
+                if let Some(doc) = prop_obj(scope, win, "document") {
+                    v8::tc_scope!(let tc, scope);
+                    if let Some(el) = call_method(tc, doc, "getElementById", &[prop])
+                        .filter(|v| !v.is_null_or_undefined())
+                    {
+                        rv.set(el);
+                        return None;
+                    }
+                    if tc.has_caught() {
+                        tc.reset();
+                    }
+                }
+            }
+        }
+    }
+    rv.set_undefined();
+});
+
+webidl_cb!(fn cb_child_named_has(scope, args, mut rv) -> Option<()> {
+    let target = as_obj(args.get(0))?;
+    let prop = args.get(1);
+    if target.has(scope, prop).unwrap_or(false) {
+        rv.set_bool(true);
+        return None;
+    }
+    if prop.is_string() {
+        if let Some(win) = as_obj(args.data()) {
+            let name_s = prop.to_rust_string_lossy(scope);
+            if !name_s.is_empty() && !name_s.starts_with('_') {
+                if let Some(doc) = prop_obj(scope, win, "document") {
+                    v8::tc_scope!(let tc, scope);
+                    let found = call_method(tc, doc, "getElementById", &[prop])
+                        .is_some_and(|v| !v.is_null_or_undefined());
+                    if tc.has_caught() {
+                        tc.reset();
+                    } else if found {
+                        rv.set_bool(true);
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    rv.set_bool(false);
+});
 
 const PRIV_IFRAME_CTX_ID: &[u8] = b"diting#iframeCtxId";
 const PRIV_IFRAME_CHILD_WIN: &[u8] = b"diting#iframeChildWin";
@@ -462,11 +525,31 @@ pub(crate) fn ensure_child_context_for_win<'s>(
             }
         }
 
-        // Link the child context's global object prototype directly to
-        // `child_proto` so fresh V8 intrinsics (`Object`, `Array`, `Function`,
-        // `Promise`, `Error`, `eval`, ...) and author globals remain own
-        // properties of the child context.
-        let _ = child_proxy.set_prototype(cscope, child_proto.into());
+        // Link the child context's global object prototype through a thin
+        // WindowProperties Proxy over `child_proto` so fresh V8 intrinsics and
+        // author globals remain own properties of the child context while
+        // HTML §7.3.3 named ID access (`target`, `window.target`) resolves
+        // elements inside the iframe's own document.
+        let named_handler = v8::Object::new(cscope);
+        let f_ng = v8::FunctionTemplate::builder_raw(cb_child_named_get)
+            .data(win.into())
+            .build(cscope)
+            .get_function(cscope);
+        let f_nh = v8::FunctionTemplate::builder_raw(cb_child_named_has)
+            .data(win.into())
+            .build(cscope)
+            .get_function(cscope);
+        if let (Some(ng), Some(nh)) = (f_ng, f_nh) {
+            set_prop(cscope, named_handler, "get", ng.into());
+            set_prop(cscope, named_handler, "has", nh.into());
+            if let Some(named_proxy) = v8::Proxy::new(cscope, child_proto, named_handler) {
+                let _ = child_proxy.set_prototype(cscope, named_proxy.into());
+            } else {
+                let _ = child_proxy.set_prototype(cscope, child_proto.into());
+            }
+        } else {
+            let _ = child_proxy.set_prototype(cscope, child_proto.into());
+        }
         priv_set(cscope, child_proxy, PRIV_IFRAME_CHILD_WIN, win.into());
         priv_set(
             cscope,

@@ -1060,6 +1060,17 @@ fn set_property_core(
     // Coerce all JS arguments BEFORE borrowing `NativeArena<CssDeclState>`.
     let is_empty_remove =
         val.is_null() || (val.is_string() && val.to_rust_string_lossy(scope).is_empty());
+    // Snapshot pre-change computed style before setting `transition*` so
+    // an inline style change on the same tick can launch transitions against
+    // the actual before-change values (CSS Transitions §3).
+    if !is_empty_remove && k_str.starts_with("transition") {
+        if let Some(owner) = decl_owner_obj(scope, raw) {
+            let global = scope.get_current_context().global(scope);
+            crate::webidl::anim::anim_transition::ensure_before_change_snapshot(
+                scope, global, owner,
+            );
+        }
+    }
     let changed = if is_empty_remove {
         with_decl_state_mut(scope, raw, |st| {
             if k_str == "all" {
@@ -1327,6 +1338,13 @@ webidl_cb!(fn cb_css_decl_csstext_set(scope, global, args) -> Option<()> {
         val.to_rust_string_lossy(scope)
     };
     let rk = decl_rule_kind(scope, raw);
+    if text.to_ascii_lowercase().contains("transition") {
+        if let Some(owner) = decl_owner_obj(scope, raw) {
+            crate::webidl::anim::anim_transition::ensure_before_change_snapshot(
+                scope, global, owner,
+            );
+        }
+    }
     let _ = with_decl_state_mut(scope, raw, |st| {
         st.parse_css_str(&text, rk.as_deref(), false);
     });

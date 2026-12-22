@@ -533,6 +533,65 @@ impl DitingWorker {
                     .await
                     .map(|_| Value::Bool(true))
                 }
+                "dispatch_mouse_move" => {
+                    let x = req.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+                    let y = req.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+                    let buttons = req.get("buttons").and_then(Value::as_i64).unwrap_or(0);
+                    self.cdp_call(
+                        "Input.dispatchMouseEvent",
+                        json!({
+                            "type": "mouseMoved",
+                            "x": x,
+                            "y": y,
+                            "buttons": buttons
+                        }),
+                        Some(active_sid),
+                        call_timeout,
+                    )
+                    .await
+                    .map(|_| Value::Bool(true))
+                }
+                "dispatch_wheel" => {
+                    let x = req.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+                    let y = req.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+                    let dx = req.get("deltaX").and_then(Value::as_f64).unwrap_or(0.0);
+                    let dy = req.get("deltaY").and_then(Value::as_f64).unwrap_or(0.0);
+                    self.cdp_call(
+                        "Input.dispatchMouseEvent",
+                        json!({
+                            "type": "mouseWheel",
+                            "x": x,
+                            "y": y,
+                            "deltaX": dx,
+                            "deltaY": dy
+                        }),
+                        Some(active_sid),
+                        call_timeout,
+                    )
+                    .await
+                    .map(|_| Value::Bool(true))
+                }
+                "dispatch_key_down" | "dispatch_key_up" => {
+                    let kind = if cmd == "dispatch_key_down" { "rawKeyDown" } else { "keyUp" };
+                    let key = req.get("key").and_then(Value::as_str).unwrap_or("");
+                    let code = req.get("code").and_then(Value::as_str).unwrap_or("");
+                    let vk = req.get("keyCode").and_then(Value::as_i64).unwrap_or(0);
+                    let modifiers = req.get("modifiers").and_then(Value::as_i64).unwrap_or(0);
+                    self.cdp_call(
+                        "Input.dispatchKeyEvent",
+                        json!({
+                            "type": kind,
+                            "key": key,
+                            "code": code,
+                            "windowsVirtualKeyCode": vk,
+                            "modifiers": modifiers
+                        }),
+                        Some(active_sid),
+                        call_timeout,
+                    )
+                    .await
+                    .map(|_| Value::Bool(true))
+                }
                 other => Err(anyhow!("unsupported WPT bridge command: {other}")),
             };
             let (err_lit, val_lit) = match outcome {

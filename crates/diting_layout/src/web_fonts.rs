@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use diting_css::{ComputedStyle, FontStyle};
 use diting_dom::tree::{DomTree, NodeId};
+use diting_swash::proxy::MetricsProxy;
 use diting_swash::shape::ShapeContext;
 use diting_swash::FontRef;
 
@@ -513,10 +514,7 @@ pub(crate) fn with_node_web_font<R>(
 }
 
 /// Bind active web fonts directly from a cascaded `ComputedStyle`.
-pub(crate) fn with_style_web_font<R>(
-    style_opt: Option<&ComputedStyle>,
-    f: impl FnOnce() -> R,
-) -> R {
+pub fn with_style_web_font<R>(style_opt: Option<&ComputedStyle>, f: impl FnOnce() -> R) -> R {
     if !has_active_web_fonts() {
         return f();
     }
@@ -532,7 +530,7 @@ pub(crate) fn with_style_web_font<R>(
     with_resolved_web_font(fams, weight, style, stretch, f)
 }
 
-fn with_resolved_web_font<R>(
+pub(crate) fn with_resolved_web_font<R>(
     fams: &str,
     weight: f32,
     style: FontStyle,
@@ -613,6 +611,30 @@ pub(crate) fn try_advance_width(text: &str, font_size: f32) -> Option<f32> {
             flush(prev, &text[seg_start..], &mut total);
         }
         matched_any.then_some(total)
+    })
+}
+
+/// If a custom web font is currently bound, return scaled `(ascent, ascent + descent)`
+/// for `font_size`.
+pub(crate) fn try_metrics(font_size: f32) -> Option<(f32, f32)> {
+    if !font_size.is_finite() || font_size <= 0.0 {
+        return None;
+    }
+    CURRENT_BOUND.with_borrow(|bound| {
+        for face in bound.iter() {
+            if let Some(bytes) = face.bytes.as_deref() {
+                if let Some(font) = FontRef::from_index(bytes, 0) {
+                    let m = MetricsProxy::from_font(&font).materialize_metrics(&font, &[]);
+                    if m.units_per_em > 0 {
+                        let scale = font_size / m.units_per_em as f32;
+                        let asc = m.ascent * scale;
+                        let desc = m.descent.abs() * scale;
+                        return Some((asc, asc + desc));
+                    }
+                }
+            }
+        }
+        None
     })
 }
 

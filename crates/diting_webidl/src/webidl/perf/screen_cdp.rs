@@ -14,8 +14,9 @@ use crate::webidl::window::tail_dom_canvas::alloc_patch_slot;
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_illegal_ctor, cb_scr_getter, cb_scr_orient_type_get, cb_scr_orient_angle_get,
     cb_scr_onchange_get, cb_scr_onchange_set, cb_screen_apply, cb_screen_override,
-    cb_vv_slot_get, cb_vv_page_get, cb_make_visual_viewport, cb_vp_metric_get, cb_vp_metric_set,
-    cb_install_vp_accessors, cb_cdp_set_persona, cb_cdp_emulation_dispatch,
+    cb_vv_slot_get, cb_vv_page_get, cb_vv_on_get, cb_vv_on_set, cb_make_visual_viewport,
+    cb_vp_metric_get, cb_vp_metric_set, cb_win_vp_dim_get, cb_install_vp_accessors,
+    cb_cdp_set_persona, cb_cdp_emulation_dispatch,
 );
 
 use crate::webidl::core::v8_util::{
@@ -23,7 +24,9 @@ use crate::webidl::core::v8_util::{
     read_slot_obj, set_prop_bool, set_prop_i32, webidl_cb,
 };
 
+const PRIV_SCREEN: &[u8] = b"diting#screen";
 const PRIV_VISUAL_VIEWPORT: &[u8] = b"diting#visual_viewport";
+const PRIV_VV_HANDLERS: &[u8] = b"diting#vv_handlers";
 
 use crate::webidl::core::v8_util::define_hidden_live_accessor;
 
@@ -53,6 +56,10 @@ webidl_cb!(fn cb_illegal_ctor(scope, args) {
 });
 
 webidl_cb!(fn cb_scr_getter(scope, global, args, mut rv) {
+    if !priv_get_bool(scope, args.this(), PRIV_SCREEN) {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    }
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let slot = packed >> 4;
     let idx = (packed & 0xF) as usize;
@@ -187,25 +194,80 @@ webidl_cb!(fn cb_screen_override(scope, global, args) -> Option<()> {
 });
 
 webidl_cb!(fn cb_vv_slot_get(scope, args, mut rv) {
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_VISUAL_VIEWPORT) else {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    };
     let idx = args.data().int32_value(scope).unwrap_or(-1) as usize;
     let Some(&key) = VV_KEYS.get(idx) else {
         return;
     };
     let default_num = if key == "scale" { 1.0 } else { 0.0 };
-    let val = priv_get_obj(scope, args.this(), PRIV_VISUAL_VIEWPORT)
-        .and_then(|st| get_prop(scope, st, key))
+    let val = get_prop(scope, st, key)
         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
         .unwrap_or_else(|| v8::Number::new(scope, default_num).into());
     rv.set(val);
 });
 
 webidl_cb!(fn cb_vv_page_get(scope, global, args, mut rv) {
+    if priv_get_obj(scope, args.this(), PRIV_VISUAL_VIEWPORT).is_none() {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    }
     let is_top = args.data().int32_value(scope).unwrap_or(0) != 0;
     let prop = if is_top { "scrollY" } else { "scrollX" };
     let val = get_prop(scope, global, prop)
         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
         .unwrap_or_else(|| v8::Integer::new(scope, 0).into());
     rv.set(val);
+});
+
+const VV_EVENTS: &[&str] = &["resize", "scroll", "scrollend"];
+
+webidl_cb!(fn cb_vv_on_get(scope, args, mut rv) {
+    let this = args.this();
+    if priv_get_obj(scope, this, PRIV_VISUAL_VIEWPORT).is_none() {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    }
+    let idx = args.data().int32_value(scope).unwrap_or(-1) as usize;
+    let Some(&ev) = VV_EVENTS.get(idx) else {
+        rv.set_null();
+        return;
+    };
+    let val = priv_get_obj(scope, this, PRIV_VV_HANDLERS)
+        .and_then(|h| get_prop(scope, h, ev))
+        .filter(|v| v.is_function())
+        .unwrap_or_else(|| v8::null(scope).into());
+    rv.set(val);
+});
+
+webidl_cb!(fn cb_vv_on_set(scope, args) {
+    let this = args.this();
+    if priv_get_obj(scope, this, PRIV_VISUAL_VIEWPORT).is_none() {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    }
+    let idx = args.data().int32_value(scope).unwrap_or(-1) as usize;
+    let Some(&ev) = VV_EVENTS.get(idx) else {
+        return;
+    };
+    let val = args.get(0);
+    let coerced: Local<v8::Value> = if val.is_function() {
+        val
+    } else {
+        v8::null(scope).into()
+    };
+    let bag = match priv_get_obj(scope, this, PRIV_VV_HANDLERS) {
+        Some(o) => o,
+        None => {
+            let o = v8::Object::new(scope);
+            priv_set(scope, this, PRIV_VV_HANDLERS, o.into());
+            o
+        }
+    };
+    set_prop(scope, bag, ev, coerced);
+    crate::native::event_target::sync_on_handler_listener(scope, this, ev, coerced);
 });
 
 fn make_vv_instance<'s>(
@@ -259,6 +321,28 @@ webidl_cb!(fn cb_vp_metric_set(scope, global, args) {
     }
 });
 
+webidl_cb!(fn cb_win_vp_dim_get(scope, global, args, mut rv) {
+    let this = args.this();
+    if !this.strict_equals(global.into())
+        && !crate::webidl::core::value_families::is_instance_of_global(
+            scope,
+            global,
+            this.into(),
+            "Window",
+        )
+    {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    }
+    let packed = args.data().int32_value(scope).unwrap_or(0);
+    let slot = packed >> 4;
+    let idx = (packed & 0xF) as usize;
+    let Some(&key) = VP_METRIC_KEYS.get(idx) else {
+        return;
+    };
+    rv_opt(&mut rv, read_slot_obj(scope, global, slot).and_then(|st| get_prop(scope, st, key)));
+});
+
 webidl_cb!(fn cb_install_vp_accessors(scope, global, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     for (idx, prop) in ["innerWidth", "innerHeight", "outerWidth", "outerHeight"]
@@ -267,7 +351,7 @@ webidl_cb!(fn cb_install_vp_accessors(scope, global, args) {
     {
         v8::tc_scope!(let tc, scope);
         let packed = v8::Integer::new(tc, (slot << 4) | (idx as i32));
-        let g = mk_fn(tc, cb_vp_metric_get, prop, 0, packed.into());
+        let g = mk_fn(tc, cb_win_vp_dim_get, prop, 0, packed.into());
         let k = v8_str(tc, prop);
         let mut d = v8::PropertyDescriptor::new_from_get_set(g.into(), v8::undefined(tc).into());
         d.set_enumerable(true);
@@ -347,6 +431,15 @@ pub fn install_screen_viewport(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     let scr_ctor = mk_ctor(scope, cb_illegal_ctor, "Screen", 0, undef);
     let scr_proto = prop_obj(scope, scr_ctor.into(), "prototype");
     if let Some(sp) = scr_proto {
+        let pk = v8_str(scope, "prototype");
+        let _ = scr_ctor.define_own_property(
+            scope,
+            pk.into(),
+            sp.into(),
+            v8::PropertyAttribute::READ_ONLY
+                | v8::PropertyAttribute::DONT_ENUM
+                | v8::PropertyAttribute::DONT_DELETE,
+        );
         for (idx, k) in SCR_KEYS.iter().enumerate() {
             let packed: Local<v8::Value> =
                 v8::Integer::new(scope, (scr_slot << 4) | (idx as i32)).into();
@@ -406,6 +499,12 @@ pub fn install_screen_viewport(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     if let Some(sp) = scr_proto {
         let _ = screen_obj.set_prototype(scope, sp.into());
     }
+    priv_set(
+        scope,
+        screen_obj,
+        PRIV_SCREEN,
+        v8::Boolean::new(scope, true).into(),
+    );
     set_prop(scope, global, "screen", screen_obj.into());
 
     let f_apply = mk_fn(scope, cb_screen_apply, "screenApply", 2, scr_slot_v);
@@ -415,7 +514,24 @@ pub fn install_screen_viewport(scope: &mut v8::PinScope<'_, '_>, global: Local<v
 
     // VisualViewport (v8::Private-backed — ZERO own properties on visualViewport!)
     let vv_ctor = mk_ctor(scope, cb_illegal_ctor, "VisualViewport", 0, undef);
+    if let Some(et_ctor) = prop_obj(scope, global, "EventTarget") {
+        let _ = vv_ctor.set_prototype(scope, et_ctor.into());
+    }
     if let Some(vp) = prop_obj(scope, vv_ctor.into(), "prototype") {
+        let pk = v8_str(scope, "prototype");
+        let _ = vv_ctor.define_own_property(
+            scope,
+            pk.into(),
+            vp.into(),
+            v8::PropertyAttribute::READ_ONLY
+                | v8::PropertyAttribute::DONT_ENUM
+                | v8::PropertyAttribute::DONT_DELETE,
+        );
+        if let Some(et_proto) =
+            prop_obj(scope, global, "EventTarget").and_then(|et| get_prop(scope, et, "prototype"))
+        {
+            let _ = vp.set_prototype(scope, et_proto);
+        }
         for (idx, key) in VV_KEYS.iter().enumerate() {
             let d: Local<v8::Value> = v8::Integer::new(scope, idx as i32).into();
             def_acc_data(scope, vp, key, cb_vv_slot_get, None, Some(d));
@@ -424,6 +540,10 @@ pub fn install_screen_viewport(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         let d1: Local<v8::Value> = v8::Integer::new(scope, 1).into();
         def_acc_data(scope, vp, "pageLeft", cb_vv_page_get, None, Some(d0));
         def_acc_data(scope, vp, "pageTop", cb_vv_page_get, None, Some(d1));
+        for (idx, prop) in ["onresize", "onscroll", "onscrollend"].iter().enumerate() {
+            let d: Local<v8::Value> = v8::Integer::new(scope, idx as i32).into();
+            def_acc_data(scope, vp, prop, cb_vv_on_get, Some(cb_vv_on_set), Some(d));
+        }
     }
     set_prop(scope, global, "VisualViewport", vv_ctor.into());
 

@@ -522,6 +522,7 @@ fn cascade_leave(
         cs.pseudos = Some(Box::new(diting_css::PseudoPair {
             before: before_pseudo.map(|b| *b),
             after: after_pseudo.map(|b| *b),
+            overflow_extent: None,
         }));
     }
     pop_out_of_scope(counters, depth);

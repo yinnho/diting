@@ -39,6 +39,7 @@ mod raster;
 
 pub use diting_imgcodec::parse_view_box;
 pub(crate) use diting_imgcodec::{parse_svg_attr_len, SvgAttrLen};
+pub use geom::point_near_polylines;
 pub use measure::{build_path_measure, PathMeasure};
 use raster::{fill_even_odd, polyline_length, stroke_polyline};
 
@@ -46,12 +47,16 @@ use raster::{fill_even_odd, polyline_length, stroke_polyline};
 /// box origin) plus the flattened op list in user units. Group transforms
 /// are already baked into every coordinate at compile time, so paint is a
 /// pure affine map away.
+pub type SvgStrokePaths = HashMap<NodeId, (Vec<Vec<(f32, f32)>>, f32)>;
+
 #[derive(Debug, Clone)]
 pub struct SvgRender {
     pub view_box: Option<(f32, f32, f32, f32)>,
     pub user_scale: f32,
     pub ops: Vec<SvgOp>,
     pub node_boxes: Vec<(NodeId, [f32; 4])>,
+    pub node_local: HashMap<NodeId, ([f32; 4], [f32; 6])>,
+    pub stroke_paths: SvgStrokePaths,
 }
 
 impl Default for SvgRender {
@@ -61,6 +66,8 @@ impl Default for SvgRender {
             user_scale: 1.0,
             ops: Vec::new(),
             node_boxes: Vec::new(),
+            node_local: HashMap::new(),
+            stroke_paths: HashMap::new(),
         }
     }
 }
@@ -127,8 +134,6 @@ fn is_non_visual(tag: &str) -> bool {
             | "marker"
             | "animate"
             | "animateTransform"
-            | "use"
-            | "foreignObject"
     )
 }
 
@@ -173,6 +178,8 @@ pub fn compile_svg_with_fonts(
         },
         ops: Vec::new(),
         node_boxes: Vec::new(),
+        node_local: HashMap::new(),
+        stroke_paths: HashMap::new(),
     };
     let root_cs = styles.get(&root);
     let root_z = root_cs
@@ -207,6 +214,8 @@ pub fn compile_svg_with_fonts(
         &markers,
         &mut out.ops,
         &mut out.node_boxes,
+        &mut out.node_local,
+        &mut out.stroke_paths,
         0,
     );
     out
@@ -311,6 +320,8 @@ fn walk(
     markers: &HashMap<String, MarkerDef>,
     ops: &mut Vec<SvgOp>,
     node_boxes: &mut Vec<(NodeId, [f32; 4])>,
+    node_local: &mut HashMap<NodeId, ([f32; 4], [f32; 6])>,
+    stroke_paths: &mut SvgStrokePaths,
     depth: usize,
 ) -> Option<[f32; 4]> {
     if depth >= MAX_SVG_DEPTH {
@@ -502,6 +513,13 @@ fn walk(
         }
     };
 
+    let box_slot = if id != root {
+        let idx = node_boxes.len();
+        node_boxes.push((id, [0.0, 0.0, 0.0, 0.0]));
+        Some(idx)
+    } else {
+        None
+    };
     let bbox: Option<[f32; 4]> = match tag.as_str() {
         "rect" => {
             let (x, y) = (
@@ -513,6 +531,9 @@ fn walk(
                 attr_f(tree, id, "height").unwrap_or(0.0),
             );
             if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+                if let Some(idx) = box_slot {
+                    node_boxes.remove(idx);
+                }
                 return None;
             }
             let mut rx = attr_f(tree, id, "rx").unwrap_or(0.0);
@@ -536,6 +557,9 @@ fn walk(
             let poly = rounded_rect_poly(x, y, w, h, rx, ry);
             let mapped = map_all(&poly);
             let bb = geom::pts_bbox(&mapped);
+            if m[1] != 0.0 || m[2] != 0.0 {
+                node_local.insert(id, ([x, y, w, h], m));
+            }
             let (d, dof) = norm_dash(&mapped, true);
             emit_fill_stroke(
                 mapped,
@@ -564,6 +588,9 @@ fn walk(
                 )
             };
             if rx <= 0.0 || ry <= 0.0 {
+                if let Some(idx) = box_slot {
+                    node_boxes.remove(idx);
+                }
                 return None;
             }
             let segs = if rx <= 2.0 && ry <= 2.0 { 12 } else { 48 };
@@ -587,6 +614,7 @@ fn walk(
             );
             let mapped = vec![apply(&m, p1), apply(&m, p2)];
             let bb = geom::pts_bbox(&mapped);
+            stroke_paths.insert(id, (vec![mapped.clone()], sw));
             let (d, dof) = norm_dash(&mapped, false);
             emit_stroke_if_any(mapped.clone(), false, stroke_rgba, sw, d.as_ref(), dof, ops);
             emit_markers(tree, id, markers, &[mapped], sw, ops);
@@ -600,6 +628,9 @@ fn walk(
                 .map(|v| parse_points(&v))
                 .unwrap_or_default();
             if pts.len() < 2 {
+                if let Some(idx) = box_slot {
+                    node_boxes.remove(idx);
+                }
                 return None;
             }
             let mapped = map_all(&pts);
@@ -617,6 +648,9 @@ fn walk(
                     ops,
                 );
             } else {
+                if fill_rgba.is_none_or(|c| c[3] == 0) {
+                    stroke_paths.insert(id, (vec![mapped.clone()], sw));
+                }
                 emit_stroke_if_any(mapped.clone(), false, stroke_rgba, sw, d.as_ref(), dof, ops);
             }
             emit_markers(tree, id, markers, &[mapped], sw, ops);
@@ -629,11 +663,16 @@ fn walk(
                 .unwrap_or_default();
             let subpaths = parse_path(&d, &m);
             if subpaths.is_empty() {
+                if let Some(idx) = box_slot {
+                    node_boxes.remove(idx);
+                }
                 return None;
             }
             let all: Vec<Vec<(f32, f32)>> = subpaths.iter().map(|s| s.pts.clone()).collect();
             let bb = geom::subpaths_bbox(&all);
-            if let Some(c) = fill_rgba.filter(|c| c[3] > 0) {
+            if fill_rgba.is_none_or(|c| c[3] == 0) {
+                stroke_paths.insert(id, (all.clone(), sw));
+            } else if let Some(c) = fill_rgba.filter(|c| c[3] > 0) {
                 if all.iter().any(|p| p.len() >= 3) {
                     ops.push(SvgOp::Fill {
                         polys: all.clone(),
@@ -656,41 +695,53 @@ fn walk(
             emit_markers(tree, id, markers, &all, sw, ops);
             bb
         }
-        "text" => {
-            let (x, y) = (
-                attr_f(tree, id, "x").unwrap_or(0.0),
-                attr_f(tree, id, "y").unwrap_or(0.0),
-            );
-            let anchor = match tree
-                .with_node(id, |n| n.get_attribute("text-anchor").map(str::to_string))
-                .flatten()
-                .as_deref()
-                .map(str::trim)
-            {
-                Some("middle") => TextAnchor::Middle,
-                Some("end") => TextAnchor::End,
-                _ => TextAnchor::Start,
-            };
-            let content = collect_text(tree, id, 0);
-            if content.trim().is_empty() {
-                return None;
-            }
-            let (tx, ty) = apply(&m, (x, y));
-            let bb = Some(geom::text_bbox(
-                fonts, &content, tx, ty, anchor, font_size, bold,
-            ));
-            if let Some(c) = fill_rgba.filter(|c| c[3] > 0) {
-                ops.push(SvgOp::Text {
-                    content,
-                    x: tx,
-                    y: ty,
-                    anchor,
-                    font_size,
-                    bold,
-                    color: c,
-                });
+        "image" => geom::rect_box_mapped(tree, id, &m, view_box_extent).map(|(bb, loc)| {
+            if m[1] != 0.0 || m[2] != 0.0 {
+                node_local.insert(id, (loc, m));
             }
             bb
+        }),
+        "foreignObject" => geom::layout_foreign_object(
+            tree,
+            styles,
+            id,
+            &m,
+            view_box_extent,
+            node_boxes,
+            node_local,
+        ),
+        "use" => geom::href_fragment_id(tree, id)
+            .and_then(|fid| geom::find_element_by_id(tree, &fid))
+            .and_then(|target| {
+                let ux = attr_f(tree, id, "x").unwrap_or(0.0);
+                let uy = attr_f(tree, id, "y").unwrap_or(0.0);
+                let mut uctx = next.clone();
+                if ux != 0.0 || uy != 0.0 {
+                    uctx.m = mul(&uctx.m, &[1.0, 0.0, 0.0, 1.0, ux, uy]);
+                }
+                let mut scratch_boxes = Vec::new();
+                let mut scratch_local = HashMap::new();
+                let mut scratch_strokes = HashMap::new();
+                walk(
+                    tree,
+                    styles,
+                    fonts,
+                    root,
+                    target,
+                    uctx,
+                    markers,
+                    ops,
+                    &mut scratch_boxes,
+                    &mut scratch_local,
+                    &mut scratch_strokes,
+                    depth + 1,
+                )
+            }),
+        "text" => {
+            let user_fs = attr_fs.or(unzoomed_cs_fs).unwrap_or(ctx.font_size);
+            geom::layout_svg_text(
+                tree, styles, fonts, id, &m, user_fs, bold, fill_rgba, ops, node_boxes, node_local,
+            )
         }
         // g, nested svg, unknown containers: recurse and union child bboxes.
         _ => {
@@ -706,6 +757,8 @@ fn walk(
                     markers,
                     ops,
                     node_boxes,
+                    node_local,
+                    stroke_paths,
                     depth + 1,
                 ) {
                     acc = Some(geom::union_bbox(acc, cb));
@@ -714,9 +767,11 @@ fn walk(
             acc
         }
     };
-    if id != root {
+    if let Some(idx) = box_slot {
         if let Some(bb) = bbox {
-            node_boxes.push((id, bb));
+            node_boxes[idx].1 = bb;
+        } else {
+            node_boxes.remove(idx);
         }
     }
     bbox

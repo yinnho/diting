@@ -614,9 +614,23 @@ pub(crate) fn build_replaced_leaf(
         (ratio_transfer && nat_w > 0.0 && nat_h > 0.0).then(|| nat_w / (nat_h + strut_descent));
     // min-width / max-width / min-height / max-height clamp replaced boxes
     // just like normal boxes (e.g. `<svg width="-80" style="min-width:80px">`).
+    let (pt, pr, pb, pl) = (
+        side_px(style.padding.top),
+        side_px(style.padding.right),
+        side_px(style.padding.bottom),
+        side_px(style.padding.left),
+    );
+    s.padding = diting_taffy::geometry::Rect {
+        top: LengthPercentage::length(pt),
+        right: LengthPercentage::length(pr),
+        bottom: LengthPercentage::length(pb),
+        left: LengthPercentage::length(pl),
+    };
     let border_box = matches!(style.box_sizing, Some(diting_css::BoxSizing::BorderBox));
-    let bx_extra = if bline && !border_box { bl + br } else { 0.0 };
-    let by_extra = if bline && !border_box { bt + bb } else { 0.0 };
+    let bw_x = if bline { bl + br } else { 0.0 };
+    let bw_y = if bline { bt + bb } else { 0.0 };
+    let bx_extra = if !border_box { bw_x + pl + pr } else { 0.0 };
+    let by_extra = if !border_box { bw_y + pt + pb } else { 0.0 };
     s.min_size = Size {
         width: crate::style_map::lpa_clamp(style.min_width, bx_extra),
         height: crate::style_map::lpa_clamp(style.min_height, by_extra),
@@ -632,11 +646,9 @@ pub(crate) fn build_replaced_leaf(
     // rather than grow an axis the rect shrink could not undo exactly.
     s.size = Size {
         width: match style.width {
-            Some(diting_css::Length::Px(w)) => Dimension::length(if border_box {
-                w
-            } else {
-                w + if bline { bl + br } else { 0.0 }
-            }),
+            Some(diting_css::Length::Px(w)) => {
+                Dimension::length(if border_box { w } else { w + bw_x + pl + pr })
+            }
             Some(diting_css::Length::Percent(p)) => Dimension::percent(p / 100.0),
             // Percent-only placeholder (same convention as to_taffy_style).
             Some(diting_css::Length::Calc { percent, .. }) => Dimension::percent(percent / 100.0),
@@ -648,18 +660,12 @@ pub(crate) fn build_replaced_leaf(
                 | diting_css::Length::MaxContent
                 | diting_css::Length::FitContent,
             )
-            | None => {
-                Dimension::length(derived_w.unwrap_or(nat_w) + if bline { bl + br } else { 0.0 })
-            }
+            | None => Dimension::length(derived_w.unwrap_or(nat_w) + bw_x + pl + pr),
         },
         height: match style.height {
-            Some(diting_css::Length::Px(h)) => Dimension::length(
-                (if border_box {
-                    h
-                } else {
-                    h + if bline { bt + bb } else { 0.0 }
-                }) + strut_descent,
-            ),
+            Some(diting_css::Length::Px(h)) => {
+                Dimension::length((if border_box { h } else { h + bw_y + pt + pb }) + strut_descent)
+            }
             Some(diting_css::Length::Percent(p)) if pct_height_resolves(tree, styles, id) => {
                 Dimension::percent(p / 100.0)
             }
@@ -681,9 +687,9 @@ pub(crate) fn build_replaced_leaf(
                 | diting_css::Length::Percent(_)
                 | diting_css::Length::Calc { .. },
             )
-            | None => Dimension::length(
-                derived_h.unwrap_or(nat_h) + if bline { bt + bb } else { 0.0 } + strut_descent,
-            ),
+            | None => {
+                Dimension::length(derived_h.unwrap_or(nat_h) + bw_y + pt + pb + strut_descent)
+            }
         },
     };
 

@@ -206,6 +206,9 @@ macro_rules! css_wide_longhands {
                         style.display_inline_list_item = src.display_inline_list_item;
                         style.webkit_box = src.webkit_box;
                     }
+                    "pointer-events" => {
+                        style.pointer_events_bounding_box = src.pointer_events_bounding_box;
+                    }
                     _ => {}
                 }
             }
@@ -249,6 +252,7 @@ css_wide_longhands! {
     "text-align-last" => text_align_last, true;
     "direction" => direction, true;
     "list-style-type" => list_style_type, true;
+    "list-style-position" => list_style_position_inside, true;
     "quotes" => quotes, true;
     "text-shadow" => text_shadow, true;
     "visibility" => visibility, true;

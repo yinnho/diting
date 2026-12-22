@@ -1,6 +1,13 @@
 //! SVG geometry, length/unit parsing, and element bounding-box helpers.
 
-use super::TextAnchor;
+use std::collections::HashMap;
+
+use diting_css::{ComputedStyle, FontStyle, Length};
+use diting_dom::tree::{DomTree, NodeId};
+
+use super::{
+    apply, attr_f, mul, parse_path, parse_transform, scale_of, SvgOp, TextAnchor, IDENTITY,
+};
 #[cfg(test)]
 use super::{parse_svg_attr_len, SvgAttrLen};
 use crate::FontBook;
@@ -113,7 +120,9 @@ pub(super) fn text_bbox(
         return [tx, ty, 0.0, 0.0];
     }
     let w = fonts.advance_width(content, font_size, bold, false, None);
-    let (ascent, height) = match fonts.metrics(font_size, bold) {
+    let (ascent, height) = crate::web_fonts::try_metrics(font_size).unwrap_or_else(|| match fonts
+        .metrics(font_size, bold)
+    {
         Some(m) => {
             let h = fonts
                 .normal_line_height(font_size, bold)
@@ -121,13 +130,474 @@ pub(super) fn text_bbox(
             (m.ascent, h)
         }
         None => (font_size * 0.8, font_size * 1.2),
-    };
+    });
     let x_off = match anchor {
         TextAnchor::Start => 0.0,
         TextAnchor::Middle => -w / 2.0,
         TextAnchor::End => -w,
     };
-    [tx + x_off, ty - ascent, w, height]
+    // Quantize to 1/64 px (exact binary fractions in f32/f64, matching Blink
+    // LayoutUnit) so `getBoxQuads()[0].getBounds()` (`max - min`) agrees
+    // bit-for-bit with `getBoundingClientRect()` without 1-ULP subtraction drift.
+    let q = |v: f32| (v * 64.0).round() / 64.0;
+    [q(tx + x_off), q(ty - ascent), q(w), q(height)]
+}
+
+/// Find the first element in `tree` whose `id` attribute matches `target_id`.
+pub(super) fn find_element_by_id(tree: &DomTree, target_id: &str) -> Option<NodeId> {
+    if target_id.is_empty() {
+        return None;
+    }
+    let mut stack = vec![tree.document()];
+    while let Some(nid) = stack.pop() {
+        let hit = tree
+            .with_node(nid, |n| n.get_attribute("id") == Some(target_id))
+            .unwrap_or(false);
+        if hit {
+            return Some(nid);
+        }
+        let kids = tree.children(nid);
+        for c in kids.into_iter().rev() {
+            stack.push(c);
+        }
+    }
+    None
+}
+
+/// Extract a local fragment target (`#id`) from `href` or `xlink:href`.
+pub(super) fn href_fragment_id(tree: &DomTree, id: NodeId) -> Option<String> {
+    let raw = tree
+        .with_node(id, |n| {
+            n.get_attribute("href")
+                .or_else(|| n.get_attribute("xlink:href"))
+                .map(str::to_string)
+        })
+        .flatten()?;
+    let frag = raw.trim().strip_prefix('#')?;
+    (!frag.is_empty()).then(|| frag.to_string())
+}
+
+/// Parse an SVG coordinate/dimension attribute with optional `%` against `pct_base`.
+pub(super) fn attr_len_pct(tree: &DomTree, id: NodeId, name: &str, pct_base: f32) -> Option<f32> {
+    let raw = tree
+        .with_node(id, |n| n.get_attribute(name).map(str::to_string))
+        .flatten()?;
+    parse_svg_len_pct(&raw, pct_base)
+}
+
+/// Compute mapped bounding box (and optional pre-transform local box) for a
+/// rectangular SVG element (`<image>`, `<foreignObject>`).
+pub(super) fn rect_box_mapped(
+    tree: &DomTree,
+    id: NodeId,
+    m: &[f32; 6],
+    view_box_extent: Option<(f32, f32)>,
+) -> Option<([f32; 4], [f32; 4])> {
+    let (vb_w, vb_h) = view_box_extent.unwrap_or((0.0, 0.0));
+    let x = attr_len_pct(tree, id, "x", vb_w).unwrap_or(0.0);
+    let y = attr_len_pct(tree, id, "y", vb_h).unwrap_or(0.0);
+    let w = attr_len_pct(tree, id, "width", vb_w).unwrap_or(0.0);
+    let h = attr_len_pct(tree, id, "height", vb_h).unwrap_or(0.0);
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let corners = [
+        apply(m, (x, y)),
+        apply(m, (x + w, y)),
+        apply(m, (x + w, y + h)),
+        apply(m, (x, y + h)),
+    ];
+    Some((pts_bbox(&corners)?, [x, y, w, h]))
+}
+
+/// Layout simple HTML children inside an SVG `<foreignObject>` box so CSSOM
+/// `getBoundingClientRect` and `elementsFromPoint` see the hosted HTML subtree.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn layout_foreign_object(
+    tree: &DomTree,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    id: NodeId,
+    m: &[f32; 6],
+    view_box_extent: Option<(f32, f32)>,
+    node_boxes: &mut Vec<(NodeId, [f32; 4])>,
+    node_local: &mut HashMap<NodeId, ([f32; 4], [f32; 6])>,
+) -> Option<[f32; 4]> {
+    let (fo_bb, [fx, fy, fw, fh]) = rect_box_mapped(tree, id, m, view_box_extent)?;
+    if m[1] != 0.0 || m[2] != 0.0 {
+        node_local.insert(id, ([fx, fy, fw, fh], *m));
+    }
+    fn resolve_dim(l: &Option<Length>, base: f32) -> Option<f32> {
+        match l {
+            Some(Length::Px(v)) if v.is_finite() => Some(*v),
+            Some(Length::Percent(p)) if p.is_finite() => Some(p * base / 100.0),
+            Some(Length::Calc { percent, px }) => Some(percent * base / 100.0 + px),
+            _ => None,
+        }
+    }
+    fn walk_fo_html(
+        tree: &DomTree,
+        styles: &HashMap<NodeId, ComputedStyle>,
+        parent: NodeId,
+        px: f32,
+        py: f32,
+        pw: f32,
+        ph: f32,
+        m: &[f32; 6],
+        node_boxes: &mut Vec<(NodeId, [f32; 4])>,
+        node_local: &mut HashMap<NodeId, ([f32; 4], [f32; 6])>,
+        depth: usize,
+    ) {
+        if depth >= 32 {
+            return;
+        }
+        let mut cursor_y = py;
+        for child in tree.children(parent) {
+            let is_el = tree
+                .with_node(child, |n| n.as_element().is_some())
+                .unwrap_or(false);
+            if !is_el {
+                continue;
+            }
+            let cs = styles.get(&child);
+            if cs.and_then(|s| s.display) == Some(diting_css::Display::None) {
+                continue;
+            }
+            let ml = cs
+                .and_then(|s| resolve_dim(&s.margin.left, pw))
+                .unwrap_or(0.0);
+            let mr = cs
+                .and_then(|s| resolve_dim(&s.margin.right, pw))
+                .unwrap_or(0.0);
+            let mt = cs
+                .and_then(|s| resolve_dim(&s.margin.top, ph))
+                .unwrap_or(0.0);
+            let mb = cs
+                .and_then(|s| resolve_dim(&s.margin.bottom, ph))
+                .unwrap_or(0.0);
+            let cw = cs
+                .and_then(|s| resolve_dim(&s.width, pw))
+                .unwrap_or((pw - ml - mr).max(0.0));
+            let ch = cs.and_then(|s| resolve_dim(&s.height, ph)).unwrap_or(0.0);
+            let cx = px + ml;
+            let cy = cursor_y + mt;
+            if cw > 0.0 && ch > 0.0 {
+                let corners = [
+                    apply(m, (cx, cy)),
+                    apply(m, (cx + cw, cy)),
+                    apply(m, (cx + cw, cy + ch)),
+                    apply(m, (cx, cy + ch)),
+                ];
+                if let Some(bb) = pts_bbox(&corners) {
+                    node_boxes.push((child, bb));
+                    if m[1] != 0.0 || m[2] != 0.0 {
+                        node_local.insert(child, ([cx, cy, cw, ch], *m));
+                    }
+                }
+            }
+            walk_fo_html(
+                tree,
+                styles,
+                child,
+                cx,
+                cy,
+                cw,
+                if ch > 0.0 { ch } else { ph },
+                m,
+                node_boxes,
+                node_local,
+                depth + 1,
+            );
+            cursor_y = cy + ch + mb;
+        }
+    }
+    walk_fo_html(
+        tree, styles, id, fx, fy, fw, fh, m, node_boxes, node_local, 0,
+    );
+    Some(fo_bb)
+}
+
+/// Resolve an SVG text element's effective font-family (CSS > attr > ancestor).
+fn svg_font_family(
+    tree: &DomTree,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    id: NodeId,
+) -> Option<String> {
+    let mut cur = Some(id);
+    while let Some(nid) = cur {
+        if let Some(f) = styles.get(&nid).and_then(|s| s.font_family.as_deref()) {
+            return Some(f.to_string());
+        }
+        if let Some(attr) = tree
+            .with_node(nid, |n| n.get_attribute("font-family").map(str::to_string))
+            .flatten()
+        {
+            if !attr.trim().is_empty() {
+                return Some(attr);
+            }
+        }
+        cur = tree.with_node(nid, |n| n.parent).flatten();
+    }
+    None
+}
+
+/// Measure a run with web font binding and map its local bbox through `m`.
+#[allow(clippy::too_many_arguments)]
+fn measure_svg_run(
+    fonts: &FontBook,
+    fams: Option<&str>,
+    content: &str,
+    x: f32,
+    y: f32,
+    anchor: TextAnchor,
+    user_fs: f32,
+    bold: bool,
+    m: &[f32; 6],
+) -> ([f32; 4], [f32; 4], f32) {
+    let run = || {
+        let local = text_bbox(fonts, content, x, y, anchor, user_fs, bold);
+        let corners = [
+            apply(m, (local[0], local[1])),
+            apply(m, (local[0] + local[2], local[1])),
+            apply(m, (local[0] + local[2], local[1] + local[3])),
+            apply(m, (local[0], local[1] + local[3])),
+        ];
+        let mapped = pts_bbox(&corners).unwrap_or(local);
+        (mapped, local, local[2])
+    };
+    if let Some(f) = fams {
+        let weight = if bold { 700.0 } else { 400.0 };
+        crate::web_fonts::with_resolved_web_font(f, weight, FontStyle::Normal, 100.0, run)
+    } else {
+        run()
+    }
+}
+
+/// Layout and emit ops/boxes for an SVG `<text>` element including direct text
+/// runs, `<tspan>`, and `<textPath>` descendants.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn layout_svg_text(
+    tree: &DomTree,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    fonts: &FontBook,
+    id: NodeId,
+    m: &[f32; 6],
+    user_fs: f32,
+    bold: bool,
+    fill_rgba: Option<[u8; 4]>,
+    ops: &mut Vec<SvgOp>,
+    node_boxes: &mut Vec<(NodeId, [f32; 4])>,
+    node_local: &mut HashMap<NodeId, ([f32; 4], [f32; 6])>,
+) -> Option<[f32; 4]> {
+    let x0 = attr_f(tree, id, "x").unwrap_or(0.0);
+    let y0 = attr_f(tree, id, "y").unwrap_or(0.0);
+    let anchor = match tree
+        .with_node(id, |n| n.get_attribute("text-anchor").map(str::to_string))
+        .flatten()
+        .as_deref()
+        .map(str::trim)
+    {
+        Some("middle") => TextAnchor::Middle,
+        Some("end") => TextAnchor::End,
+        _ => TextAnchor::Start,
+    };
+    let text_fams = svg_font_family(tree, styles, id);
+    let k = scale_of(m);
+    let rotated = m[1] != 0.0 || m[2] != 0.0;
+    let mut cur_x = x0;
+    let mut cur_y = y0;
+    let mut acc_mapped: Option<[f32; 4]> = None;
+    let mut acc_local: Option<[f32; 4]> = None;
+
+    for child in tree.children(id) {
+        if let Some(raw_text) = tree
+            .with_node(child, |n| n.text_content_of_text_node().map(str::to_string))
+            .flatten()
+        {
+            if raw_text.trim().is_empty() {
+                continue;
+            }
+            let (mapped, local, adv) = measure_svg_run(
+                fonts,
+                text_fams.as_deref(),
+                &raw_text,
+                cur_x,
+                cur_y,
+                anchor,
+                user_fs,
+                bold,
+                m,
+            );
+            acc_mapped = Some(union_bbox(acc_mapped, mapped));
+            acc_local = Some(union_bbox(acc_local, local));
+            if let Some(c) = fill_rgba.filter(|c| c[3] > 0) {
+                let (tx, ty) = apply(m, (cur_x, cur_y));
+                ops.push(SvgOp::Text {
+                    content: raw_text,
+                    x: tx,
+                    y: ty,
+                    anchor,
+                    font_size: user_fs * k,
+                    bold,
+                    color: c,
+                });
+            }
+            cur_x += adv;
+            continue;
+        }
+        let ctag = tree
+            .with_node(child, |n| n.as_element().map(|e| e.local.to_string()))
+            .flatten();
+        match ctag.as_deref() {
+            Some("tspan") => {
+                let c_cs = styles.get(&child);
+                if c_cs.and_then(|s| s.display) == Some(diting_css::Display::None) {
+                    continue;
+                }
+                if let Some(nx) = attr_f(tree, child, "x") {
+                    cur_x = nx;
+                }
+                if let Some(ny) = attr_f(tree, child, "y") {
+                    cur_y = ny;
+                }
+                cur_x += attr_f(tree, child, "dx").unwrap_or(0.0);
+                cur_y += attr_f(tree, child, "dy").unwrap_or(0.0);
+                let c_fs = tree
+                    .with_node(child, |n| n.get_attribute("font-size").map(str::to_string))
+                    .flatten()
+                    .and_then(|v| parse_svg_font_size(&v, user_fs, 16.0))
+                    .or_else(|| c_cs.and_then(|s| s.font_size))
+                    .unwrap_or(user_fs);
+                let c_fams = svg_font_family(tree, styles, child);
+                let content = super::collect_text(tree, child, 0);
+                if content.trim().is_empty() {
+                    continue;
+                }
+                let cm = tree
+                    .with_node(child, |n| n.get_attribute("transform").map(str::to_string))
+                    .flatten()
+                    .and_then(|t| parse_transform(&t))
+                    .map(|tf| mul(m, &tf))
+                    .unwrap_or(*m);
+                let (mapped, local, adv) = measure_svg_run(
+                    fonts,
+                    c_fams.as_deref(),
+                    &content,
+                    cur_x,
+                    cur_y,
+                    anchor,
+                    c_fs,
+                    bold,
+                    &cm,
+                );
+                node_boxes.push((child, mapped));
+                if cm[1] != 0.0 || cm[2] != 0.0 {
+                    node_local.insert(child, (local, cm));
+                }
+                acc_mapped = Some(union_bbox(acc_mapped, mapped));
+                acc_local = Some(union_bbox(acc_local, local));
+                if let Some(c) = fill_rgba.filter(|c| c[3] > 0) {
+                    let (tx, ty) = apply(&cm, (cur_x, cur_y));
+                    ops.push(SvgOp::Text {
+                        content,
+                        x: tx,
+                        y: ty,
+                        anchor,
+                        font_size: c_fs * scale_of(&cm),
+                        bold,
+                        color: c,
+                    });
+                }
+                cur_x += adv;
+            }
+            Some("textPath") => {
+                let c_cs = styles.get(&child);
+                if c_cs.and_then(|s| s.display) == Some(diting_css::Display::None) {
+                    continue;
+                }
+                let content = super::collect_text(tree, child, 0);
+                if content.trim().is_empty() {
+                    continue;
+                }
+                let (px, py) = href_fragment_id(tree, child)
+                    .and_then(|fid| find_element_by_id(tree, &fid))
+                    .and_then(|pid| {
+                        tree.with_node(pid, |n| n.get_attribute("d").map(str::to_string))
+                            .flatten()
+                    })
+                    .and_then(|d| {
+                        parse_path(&d, &IDENTITY)
+                            .first()
+                            .and_then(|sp| sp.pts.first().copied())
+                    })
+                    .unwrap_or((cur_x, cur_y));
+                let c_fams = svg_font_family(tree, styles, child);
+                let (mapped, local, adv) = measure_svg_run(
+                    fonts,
+                    c_fams.as_deref(),
+                    &content,
+                    px,
+                    py,
+                    anchor,
+                    user_fs,
+                    bold,
+                    m,
+                );
+                node_boxes.push((child, mapped));
+                if rotated {
+                    node_local.insert(child, (local, *m));
+                }
+                acc_mapped = Some(union_bbox(acc_mapped, mapped));
+                acc_local = Some(union_bbox(acc_local, local));
+                if let Some(c) = fill_rgba.filter(|c| c[3] > 0) {
+                    let (tx, ty) = apply(m, (px, py));
+                    ops.push(SvgOp::Text {
+                        content,
+                        x: tx,
+                        y: ty,
+                        anchor,
+                        font_size: user_fs * k,
+                        bold,
+                        color: c,
+                    });
+                }
+                cur_x = px + adv;
+                cur_y = py;
+            }
+            _ => {}
+        }
+    }
+    if rotated {
+        if let Some(loc) = acc_local {
+            node_local.insert(id, (loc, *m));
+        }
+    }
+    acc_mapped
+}
+
+/// True if `(px, py)` lies within `half_w` of any polyline segment.
+pub fn point_near_polylines(polylines: &[Vec<(f32, f32)>], px: f32, py: f32, half_w: f32) -> bool {
+    let thresh_sq = half_w * half_w;
+    for poly in polylines {
+        for seg in poly.windows(2) {
+            let (ax, ay) = seg[0];
+            let (bx, by) = seg[1];
+            let dx = bx - ax;
+            let dy = by - ay;
+            let len_sq = dx * dx + dy * dy;
+            let t = if len_sq > 0.0 {
+                (((px - ax) * dx + (py - ay) * dy) / len_sq).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let cx = ax + t * dx;
+            let cy = ay + t * dy;
+            let d2 = (px - cx) * (px - cx) + (py - cy) * (py - cy);
+            if d2 <= thresh_sq {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Normalized SVG viewport diagonal for `%` stroke/dash lengths:

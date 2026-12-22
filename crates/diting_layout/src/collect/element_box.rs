@@ -193,6 +193,7 @@ pub(super) fn element_box(
     alpha: f32,
     strut_pad: f32,
     t_lin: (f32, f32, f32, f32),
+    t_tr: (f32, f32),
     xf: Xf,
     st: BoxState,
 ) -> BoxState {
@@ -214,28 +215,13 @@ pub(super) fn element_box(
         mut child_xf,
         mut text_gradient,
     } = st;
-    let mut rect = Rect {
+    let rect = Rect {
         x: abs.0,
         y: abs.1,
         width: layout.size.width,
         height: layout.size.height - strut_pad,
     };
-    // Static-position override (the harvest pass above): a
-    // both-auto axis of an out-of-flow box takes its ORIGINAL flow
-    // coordinate, not the post-reparent CB flow tail taffy fell
-    // back to. Sizes stay taffy's (shrink-to-fit against the CB is
-    // correct per CSS).
-    if let Some((sx, sy)) = static_pos.get(dom_id) {
-        let s = styles.get(dom_id);
-        let x_auto = s.is_none_or(|s| s.left.is_none() && s.right.is_none());
-        let y_auto = s.is_none_or(|s| s.top.is_none() && s.bottom.is_none());
-        if x_auto {
-            rect.x = *sx;
-        }
-        if y_auto {
-            rect.y = *sy;
-        }
-    }
+    let _ = static_pos;
     // The transform's linear part pivots on the element's own
     // (already translate-folded) box: the center (50% 50%) by
     // default, or the declared transform-origin (#244) — keywords
@@ -265,7 +251,7 @@ pub(super) fn element_box(
             blend_bracket = true;
         }
     }
-    let prebake = if t_lin != (1.0f32, 0.0, 0.0, 1.0) {
+    let prebake = if t_lin != (1.0f32, 0.0, 0.0, 1.0) || t_tr != (0.0f32, 0.0) {
         let origin = |l: diting_css::Length, basis: f32| match l {
             diting_css::Length::Px(v) => v,
             diting_css::Length::Percent(p) => p / 100.0 * basis,
@@ -283,8 +269,8 @@ pub(super) fn element_box(
             b: t_lin.1,
             c: t_lin.2,
             d: t_lin.3,
-            e: rcx - (t_lin.0 * rcx + t_lin.2 * rcy),
-            f: rcy - (t_lin.1 * rcx + t_lin.3 * rcy),
+            e: rcx - (t_lin.0 * rcx + t_lin.2 * rcy) + t_tr.0,
+            f: rcy - (t_lin.1 * rcx + t_lin.3 * rcy) + t_tr.1,
         };
         child_xf = Xf::compose(xf, own);
         if !cx.collect_paint {

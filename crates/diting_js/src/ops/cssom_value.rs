@@ -115,6 +115,7 @@ pub(crate) const COMPUTED_STYLE_PROPS: &[&str] = &[
     "display",
     "visibility",
     "pointer-events",
+    "list-style-position",
     "float",
     "clear",
     "content",
@@ -395,6 +396,14 @@ fn computed_box(
             .into()
         }),
         "pointer-events" => s.pointer_events_none.then(|| "none".into()),
+        "list-style-position" => Some(
+            if s.list_style_position_inside == Some(true) {
+                "inside"
+            } else {
+                "outside"
+            }
+            .into(),
+        ),
         "border-collapse" => Some(
             match s.border_collapse {
                 Some(BorderCollapse::Collapse) => "collapse",

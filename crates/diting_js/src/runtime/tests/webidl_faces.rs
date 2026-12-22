@@ -693,8 +693,8 @@ async fn test_list_reflection_indeterminate_font_family_ec_jwk_order() {
         ":checked follows the dirty checkedness"
     );
     assert_eq!(
-        v["ff"], "\"Foo Bar\", serif|Menlo, monospace|Arial|\"Times New Roman\", \"serif\"|",
-        "invalid unquoted family drops the whole declaration"
+        v["ff"], "Foo Bar, serif|Menlo, monospace|Arial|Times New Roman, \"serif\"|",
+        "invalid unquoted family drops the whole declaration (CSSOM §6.7.2 unquoted multi-word serialization)"
     );
     assert_eq!(v["set"], "-3,false");
 

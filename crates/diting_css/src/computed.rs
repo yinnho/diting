@@ -471,6 +471,11 @@ pub struct ComputedStyle {
     /// merge (we realize this as zero cell gaps), separate = the HTML
     /// default 2px `border-spacing`. `None` = not declared (separate).
     pub border_collapse: Option<BorderCollapse>,
+    /// `border-spacing` (table layout, inherited): `(horizontal, vertical)` px.
+    /// `None` = UA default `(2.0, 2.0)`.
+    pub border_spacing: Option<(f32, f32)>,
+    /// `caption-side` (table layout, inherited): `true` = `bottom`, `false` = `top`.
+    pub caption_side_bottom: bool,
     /// `table-layout` (table layout): `fixed` = column widths come from
     /// authored sources only (colgroup/col attributes, first-row cell
     /// widths) and later-row content never widens a column; `auto` = the
@@ -482,6 +487,9 @@ pub struct ComputedStyle {
     /// marker use site. `Some(None)` is the author reset (`list-style:
     /// none`), which suppresses the marker.
     pub list_style_type: Option<ListStyleType>,
+    /// `list-style-position`, INHERITED (`Some(true)` = `inside`,
+    /// `Some(false)` / `None` = `outside`).
+    pub list_style_position_inside: Option<bool>,
     /// `vertical-align` on table cells (blitz#508); None = not declared
     /// (the UA middle default applies at the cell alignment site). The
     /// valign attribute feeds the same slot as a presentational hint, so
@@ -549,6 +557,17 @@ pub struct ComputedStyle {
     pub content_visibility: Option<crate::style_kw::ContentVisibility>,
     /// `pointer-events` (UI Events / SVG2), inherited (`true` = `none`, `false` = hit-testable).
     pub pointer_events_none: bool,
+    /// `pointer-events: bounding-box | all` (SVG2), inherited; lets SVG
+    /// container elements (`<g>`, nested `<svg>`) and transparent regions hit-test
+    /// by bounding box.
+    pub pointer_events_bounding_box: bool,
+    /// `contain` layout/paint containment flags (CSS Containment 2), non-inherited.
+    pub contain_layout: bool,
+    pub contain_paint: bool,
+    /// `will-change` creates a containing block for `position: fixed`/`absolute`
+    /// descendants when listing `transform`/`perspective`/`filter`/`backdrop-filter`/`contain`
+    /// (CSS Will Change Level 1 §2.2), non-inherited.
+    pub will_change_cb: bool,
 }
 
 impl ComputedStyle {
@@ -601,6 +620,19 @@ impl ComputedStyle {
     pub fn clips_descendants(&self) -> bool {
         let (x, y) = self.resolved_overflow();
         x != Overflow::Visible || y != Overflow::Visible
+    }
+
+    /// True when this element establishes a containing block for `position: fixed`
+    /// (and `position: absolute`) descendants per CSS Transforms / Filter Effects /
+    /// CSS Containment / CSS Will Change.
+    pub fn creates_fixed_containing_block(&self) -> bool {
+        self.effective_transform().is_some()
+            || self.filter.is_some()
+            || self.perspective.is_some()
+            || self.backdrop_blur.is_some()
+            || self.contain_layout
+            || self.contain_paint
+            || self.will_change_cb
     }
 }
 
@@ -786,9 +818,11 @@ impl ComputedStyle {
         self.outline_width = None;
         self.outline_offset = None;
         self.pointer_events_none = false;
+        self.pointer_events_bounding_box = false;
         self.custom = Default::default();
         self.raw_custom_with_var = None;
         if let Some(pair) = self.pseudos.as_mut() {
+            pair.overflow_extent = None;
             if let Some(before) = pair.before.as_mut() {
                 before.strip_paint_for_solve_eq();
             }
@@ -948,8 +982,11 @@ impl ComputedStyle {
             clip: _,
             font_family,
             border_collapse,
+            border_spacing,
+            caption_side_bottom,
             table_layout,
             list_style_type,
+            list_style_position_inside,
             vertical_align,
             text_decoration_line: _,
             text_decoration_style: _,
@@ -970,9 +1007,16 @@ impl ComputedStyle {
             visibility_declared,
             content_visibility,
             pointer_events_none: _,
+            pointer_events_bounding_box: _,
+            contain_layout,
+            contain_paint,
+            will_change_cb,
         } = self;
 
         hash_opt_disc(display, h);
+        contain_layout.hash(h);
+        contain_paint.hash(h);
+        will_change_cb.hash(h);
         display_from_ua.hash(h);
         display_inline_flex.hash(h);
         display_inline_grid.hash(h);
@@ -1073,8 +1117,13 @@ impl ComputedStyle {
         hash_opt_disc(clear_side, h);
         font_family.hash(h);
         hash_opt_disc(border_collapse, h);
+        border_spacing
+            .map(|(x, y)| (x.to_bits(), y.to_bits()))
+            .hash(h);
+        caption_side_bottom.hash(h);
         hash_opt_disc(table_layout, h);
         hash_opt_disc(list_style_type, h);
+        list_style_position_inside.hash(h);
         hash_opt_vertical_align(*vertical_align, h);
         match content {
             None => 0u8.hash(h),

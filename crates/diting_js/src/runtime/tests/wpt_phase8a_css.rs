@@ -529,14 +529,14 @@ async fn phase8a_cluster6_scrollend_bubbles_scrollto_validation_and_zoom() {
                 await new Promise(r => setTimeout(r, 30));
                 out.rootScrollEnd = [docSe, winSe, docBub];
 
-                // 3. scrollTo / scroll / scrollBy 1-arg dictionary & behavior validation
-                const errOf = f => { try { f(); return ''; } catch (e) { return e.name; } };
-                out.scrollToNumErr = errOf(() => box.scrollTo(123));
-                out.scrollStrErr = errOf(() => box.scroll('bad'));
-                out.scrollByBoolErr = errOf(() => box.scrollBy(true));
-                out.badBehaviorErr = errOf(() => box.scrollTo({ top: 10, behavior: 'bogus' }));
-                out.scrollToNullOk = errOf(() => box.scrollTo(null));
-                out.scrollTo2ArgOk = errOf(() => box.scrollTo(0, 20));
+                // 3. scrollTo / scroll / scrollBy 1-arg dictionary & behavior validation (Scroll Promises reject)
+                const errOf = async f => { try { await f(); return ''; } catch (e) { return e.name; } };
+                out.scrollToNumErr = await errOf(() => box.scrollTo(123));
+                out.scrollStrErr = await errOf(() => box.scroll('bad'));
+                out.scrollByBoolErr = await errOf(() => box.scrollBy(true));
+                out.badBehaviorErr = await errOf(() => box.scrollTo({ top: 10, behavior: 'bogus' }));
+                out.scrollToNullOk = await errOf(() => box.scrollTo(null));
+                out.scrollTo2ArgOk = await errOf(() => box.scrollTo(0, 20));
 
                 // 4. currentCSSZoom & CSS zoom scaling consistency
                 out.detZoom = det.currentCSSZoom;

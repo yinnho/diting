@@ -227,7 +227,7 @@ pub(crate) fn iframe_scroll_extent(
     let (vw, vh) = super::layout_run::parse_iframe_viewport(ivp_arg);
     let run = super::layout_run::iframe_layout_run(gs, dom, root, vw, vh);
     let Some((max_w, max_h)) =
-        compute_scroll_extent(dom, nid, root, &run.0, &run.2, (vw, vh), || {
+        compute_scroll_extent(gs, dom, nid, root, &run.0, &run.2, &run.4, (vw, vh), || {
             diting_layout::paint::text_ink_extent(&run.3)
         })
     else {
@@ -308,7 +308,13 @@ fn hit_bar_geom(
         if y >= ty + pos + len {
             return Some((1, (cur + page).clamp(0.0, max_y)));
         }
-        return Some((2, 0.0));
+        // Vertical thumb hit: axis=3, value = scroll px per track px.
+        let ratio = if max_y > 0.0 {
+            max_y / (tl - len).max(1.0)
+        } else {
+            0.0
+        };
+        return Some((3, ratio));
     }
     if u.horizontal && x >= x0 && x < x0 + cw && y >= hy && y < hy + t {
         let max_x = (scroll[0] - cw).max(0.0);
@@ -333,7 +339,13 @@ fn hit_bar_geom(
         if x >= tx + pos + len {
             return Some((0, (cur + page).clamp(0.0, max_x)));
         }
-        return Some((2, 0.0));
+        // Horizontal thumb hit: axis=4, value = scroll px per track px.
+        let ratio = if max_x > 0.0 {
+            max_x / (tl - len).max(1.0)
+        } else {
+            0.0
+        };
+        return Some((4, ratio));
     }
     None
 }

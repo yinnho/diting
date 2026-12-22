@@ -2734,3 +2734,101 @@ async fn wpt_upstream_worker_message_fifo_and_range_replace_data() {
     let order = rt.evaluate("window.__workerOrder").unwrap();
     assert_eq!(order, serde_json::json!(["result", "complete"]));
 }
+
+#[cfg(feature = "screenshot")]
+#[test]
+fn track_b1_svg_hittest_img_xy_border_radius_imagemap_and_list_marker() {
+    let mut rt = setup_runtime(
+        r##"<!DOCTYPE html><html><head><style>
+            html, body { margin: 0; padding: 0; }
+            #img-t { position: absolute; left: 48px; top: 32px; width: 20px; height: 20px; transform: translate(-40px, -20px); }
+            #round-box { position: absolute; left: 200px; top: 0; width: 60px; height: 60px; border-radius: 100px; }
+            #map-img { position: absolute; left: 0; top: 100px; width: 200px; height: 40px; }
+            #svg-root { position: absolute; left: 0; top: 160px; width: 300px; height: 300px; }
+            #g-hit { pointer-events: bounding-box; }
+            #ul-out { position: absolute; left: 320px; top: 0; padding-left: 40px; font-size: 10px; }
+            #ul-in { position: absolute; left: 320px; top: 80px; padding-left: 40px; font-size: 10px; list-style-position: inside; }
+        </style></head><body>
+            <img id="img-t" width="20" height="20">
+            <div id="round-box"></div>
+            <img id="map-img" usemap="#m1" width="200" height="40">
+            <map name="m1"><area id="a1" shape="rect" coords="0,0,90,40" href="#"></map>
+            <svg id="svg-root" width="300" height="300">
+                <defs>
+                    <rect id="def-r" width="40" height="40" fill="blue"></rect>
+                    <path id="tp-path" d="M10,180h200"></path>
+                </defs>
+                <g id="g-hit"><rect id="r1" x="10" y="10" width="50" height="50"></rect></g>
+                <g id="g-nohit"><rect id="r2" x="80" y="10" width="50" height="50"></rect></g>
+                <path id="stroke-only" d="M10,80 L100,80 L100,140" fill="none" stroke="black" stroke-width="4"></path>
+                <use id="u1" href="#def-r" x="200" y="200"></use>
+                <text id="txt1" x="10" y="160"><tspan id="ts1">hello</tspan></text>
+                <text id="txt2"><textPath id="tp1" href="#tp-path">along</textPath></text>
+                <foreignObject id="fo1" x="150" y="10" width="60" height="60">
+                    <div id="fo-div" style="width:60px;height:60px"></div>
+                </foreignObject>
+            </svg>
+            <ul id="ul-out"><li id="li-out">Out</li></ul>
+            <ul id="ul-in"><li id="li-in">In</li></ul>
+        </body></html>"##,
+    );
+    let out = rt
+        .evaluate(
+            r#"(() => {
+                const img = document.getElementById('img-t');
+                const roundHit = document.elementFromPoint(203, 3)?.id || '';
+                const areaHit = document.elementFromPoint(30, 120)?.id || '';
+                const imgHit = document.elementFromPoint(150, 120)?.id || '';
+                const gHitIds = document.elementsFromPoint(25, 185).map(e => e.id).filter(Boolean);
+                const gNoHitIds = document.elementsFromPoint(95, 185).map(e => e.id).filter(Boolean);
+                const strokeMiss = document.elementFromPoint(30, 275)?.id || '';
+                const useRect = document.getElementById('u1').getBoundingClientRect();
+                const ts1 = document.getElementById('ts1');
+                const tsBcr = ts1.getBoundingClientRect();
+                const tsQuad = ts1.getBoxQuads()[0].getBounds();
+                const foHits = document.elementsFromPoint(170, 190).map(e => e.id).filter(Boolean);
+                const liOut = document.getElementById('li-out');
+                const liOutRect = liOut.getBoundingClientRect();
+                const liIn = document.getElementById('li-in');
+                return {
+                    imgXY: [img.x, img.y],
+                    roundHit,
+                    areaHit,
+                    imgHit,
+                    gHitIds: gHitIds.slice(0, 3),
+                    gNoHitHasG: gNoHitIds.includes('g-nohit'),
+                    strokeMiss,
+                    useLeftTop: [useRect.left, useRect.top, useRect.width, useRect.height],
+                    quadHeightExact: tsBcr.height === tsQuad.height && tsBcr.width === tsQuad.width,
+                    foTopTwo: foHits.slice(0, 2),
+                    liOutMarkerHit: document.elementFromPoint(liOutRect.left - 8, (liOutRect.top + liOutRect.bottom) / 2)?.id || '',
+                    liInPos: getComputedStyle(liIn).listStylePosition,
+                };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(out["imgXY"], serde_json::json!([48, 32]), "{out}");
+    assert_ne!(out["roundHit"], serde_json::json!("round-box"), "{out}");
+    assert_eq!(out["areaHit"], serde_json::json!("a1"), "{out}");
+    assert_eq!(out["imgHit"], serde_json::json!("map-img"), "{out}");
+    assert_eq!(
+        out["gHitIds"],
+        serde_json::json!(["r1", "g-hit", "svg-root"]),
+        "{out}"
+    );
+    assert_eq!(out["gNoHitHasG"], serde_json::json!(false), "{out}");
+    assert_eq!(out["strokeMiss"], serde_json::json!("svg-root"), "{out}");
+    assert_eq!(
+        out["useLeftTop"],
+        serde_json::json!([200, 360, 40, 40]),
+        "{out}"
+    );
+    assert_eq!(out["quadHeightExact"], serde_json::json!(true), "{out}");
+    assert_eq!(
+        out["foTopTwo"],
+        serde_json::json!(["fo-div", "fo1"]),
+        "{out}"
+    );
+    assert_eq!(out["liOutMarkerHit"], serde_json::json!("li-out"), "{out}");
+    assert_eq!(out["liInPos"], serde_json::json!("inside"), "{out}");
+}

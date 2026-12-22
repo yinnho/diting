@@ -239,6 +239,86 @@ fn build_touch_obj<'s>(
     init
 }
 
+fn wheel_computed_style_props(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    props: &[&str],
+) -> Option<Vec<String>> {
+    let win = get_obj(scope, el, "ownerDocument")
+        .and_then(|d| get_obj(scope, d, "defaultView"))
+        .unwrap_or_else(|| Local::new(scope, global));
+    v8::tc_scope!(let tc, scope);
+    let cs = call_method(tc, win, "getComputedStyle", &[el.into()])
+        .or_else(|| {
+            get_fn(tc, global, "getComputedStyle")
+                .and_then(|f| f.call(tc, global.into(), &[el.into()]))
+        })
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    if tc.has_caught() {
+        tc.reset();
+        return None;
+    }
+    let cs = cs?;
+    Some(
+        props
+            .iter()
+            .map(|p| get_str_opt(tc, cs, p).unwrap_or_default())
+            .collect(),
+    )
+}
+
+fn user_wheel_allows_axis(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    axis_x: bool,
+) -> bool {
+    let prop = if axis_x { "overflowX" } else { "overflowY" };
+    if let Some(vals) = wheel_computed_style_props(scope, global, el, &[prop, "overflow"]) {
+        let ov = if !vals[0].is_empty() {
+            &vals[0]
+        } else {
+            &vals[1]
+        };
+        return matches!(ov.as_str(), "auto" | "scroll" | "overlay");
+    }
+    is_scrollable_el(scope, global, el, false)
+}
+
+fn overscroll_blocks_chain(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    axis_x: bool,
+) -> bool {
+    let prop = if axis_x {
+        "overscrollBehaviorX"
+    } else {
+        "overscrollBehaviorY"
+    };
+    let Some(vals) = wheel_computed_style_props(scope, global, el, &[prop, "overscrollBehavior"])
+    else {
+        return false;
+    };
+    let ob = if !vals[0].is_empty() {
+        &vals[0]
+    } else {
+        &vals[1]
+    };
+    matches!(ob.as_str(), "contain" | "none")
+}
+
+fn remaining_room(cur: f64, max: f64, delta: f64) -> bool {
+    if delta > 0.0 {
+        cur < max - 0.5
+    } else if delta < 0.0 {
+        cur > 0.5
+    } else {
+        false
+    }
+}
+
 impl JsRuntime {
     pub fn dispatch_wheel_native(
         &mut self,
@@ -256,48 +336,88 @@ impl JsRuntime {
             let Some(doc) = get_obj(tc, global, "document") else {
                 return;
             };
-            let hit = hit_target(tc, global, x, y);
-            let target = hit
-                .map(|(e, _, _)| e)
-                .or_else(|| get_obj(tc, doc, "body"))
-                .or_else(|| get_obj(tc, doc, "documentElement"));
-            let Some(target) = target else {
-                return;
-            };
-            let (ex, ey) = hit.map(|(_, hx, hy)| (hx, hy)).unwrap_or((x, y));
-            let fsc = frame_scope_of(tc, global, target);
-            let in_iframe = fsc.is_some();
-
-            let mut scroller: Option<Local<'_, v8::Object>> = None;
-            let mut cur = Some(target);
-            while let Some(c) = cur {
-                let nt = get_prop(tc, c, "nodeType")
-                    .and_then(|v| v.int32_value(tc))
-                    .unwrap_or(0);
-                if nt != 1 || get_bool(tc, c, "_isIframeDocRoot") {
-                    break;
-                }
-                if is_scrollable_el(tc, global, c, in_iframe) {
-                    let mx =
-                        (num_prop(tc, c, "scrollWidth") - num_prop(tc, c, "clientWidth")).max(0.0);
-                    let my = (num_prop(tc, c, "scrollHeight") - num_prop(tc, c, "clientHeight"))
-                        .max(0.0);
-                    if (dx != 0.0 && mx > 0.0) || (dy != 0.0 && my > 0.0) {
-                        scroller = Some(c);
-                        break;
+            // Wheel event transaction target latch (WPT wheel-event-transactions-*):
+            // consecutive wheel events at the same cursor position within 450ms
+            // keep targeting the initial hit element while it remains connected.
+            let now_ms = get_obj(tc, global, "performance")
+                .and_then(|p| call_method(tc, p, "now", &[]))
+                .and_then(|v| v.number_value(tc))
+                .unwrap_or(0.0);
+            let latched = get_obj(tc, global, "__diting_wheel_txn").and_then(|txn| {
+                let ts = get_prop(tc, txn, "ts").and_then(|v| v.number_value(tc))?;
+                let ox = get_prop(tc, txn, "x").and_then(|v| v.number_value(tc))?;
+                let oy = get_prop(tc, txn, "y").and_then(|v| v.number_value(tc))?;
+                let t = get_obj(tc, txn, "target")?;
+                if (now_ms - ts) <= 450.0
+                    && (x - ox).abs() < 2.0
+                    && (y - oy).abs() < 2.0
+                    && get_bool(tc, t, "isConnected")
+                {
+                    // Invalidate transaction latch if the target lost its layout box
+                    // (`display: none` / `display: contents`) or was moved in the DOM.
+                    if let Some(disp) = wheel_computed_style_props(tc, global, t, &["display"]) {
+                        if matches!(disp[0].as_str(), "none" | "contents") {
+                            return None;
+                        }
                     }
+                    let same_val = |a: Option<Local<'_, v8::Value>>,
+                                    b: Option<Local<'_, v8::Value>>|
+                     -> bool {
+                        match (a, b) {
+                            (Some(va), Some(vb)) => va.strict_equals(vb),
+                            (None, None) => true,
+                            _ => false,
+                        }
+                    };
+                    if !same_val(get_prop(tc, txn, "parent"), get_prop(tc, t, "parentNode"))
+                        || !same_val(
+                            get_prop(tc, txn, "prev"),
+                            get_prop(tc, t, "previousSibling"),
+                        )
+                        || !same_val(get_prop(tc, txn, "next"), get_prop(tc, t, "nextSibling"))
+                    {
+                        return None;
+                    }
+                    let (ex, ey) = map_to_el_frame(tc, global, t, x, y);
+                    Some((t, ex, ey))
+                } else {
+                    None
                 }
-                cur = get_obj(tc, c, "parentNode");
+            });
+            let (target, ex, ey) = if let Some(l) = latched {
+                l
+            } else {
+                let hit = hit_target(tc, global, x, y);
+                let Some(t) = hit
+                    .map(|(e, _, _)| e)
+                    .or_else(|| get_obj(tc, doc, "body"))
+                    .or_else(|| get_obj(tc, doc, "documentElement"))
+                else {
+                    return;
+                };
+                let (hx, hy) = hit.map(|(_, hx, hy)| (hx, hy)).unwrap_or((x, y));
+                (t, hx, hy)
+            };
+            let txn = v8::Object::new(tc);
+            set_prop(tc, txn, "target", target.into());
+            let ts_v = v8::Number::new(tc, now_ms);
+            let xv = v8::Number::new(tc, x);
+            let yv = v8::Number::new(tc, y);
+            set_prop(tc, txn, "ts", ts_v.into());
+            set_prop(tc, txn, "x", xv.into());
+            set_prop(tc, txn, "y", yv.into());
+            if let Some(pv) = get_prop(tc, target, "parentNode") {
+                set_prop(tc, txn, "parent", pv);
             }
-            let prev_sx = scroller
-                .map(|s| num_prop(tc, s, "scrollLeft"))
-                .unwrap_or(0.0);
-            let prev_sy = scroller
-                .map(|s| num_prop(tc, s, "scrollTop"))
-                .unwrap_or(0.0);
-            let prev_wx = num_prop(tc, global, "scrollX");
-            let prev_wy = num_prop(tc, global, "scrollY");
+            if let Some(pv) = get_prop(tc, target, "previousSibling") {
+                set_prop(tc, txn, "prev", pv);
+            }
+            if let Some(nv) = get_prop(tc, target, "nextSibling") {
+                set_prop(tc, txn, "next", nv);
+            }
+            set_prop(tc, global, "__diting_wheel_txn", txn.into());
 
+            let fsc = frame_scope_of(tc, global, target);
             let mut prevented = false;
             in_frame_scope(tc, global, fsc, |s, win| {
                 if let Some(ctor) = get_native_ctor(s, global, "WheelEvent") {
@@ -310,6 +430,7 @@ impl JsRuntime {
                     let dy_v = v8::Number::new(s, dy);
                     set_prop(s, init, "bubbles", tv.into());
                     set_prop(s, init, "cancelable", tv.into());
+                    set_prop(s, init, "composed", tv.into());
                     set_prop(s, init, "view", win.into());
                     set_prop(s, init, "clientX", ex_v.into());
                     set_prop(s, init, "clientY", ey_v.into());
@@ -326,60 +447,157 @@ impl JsRuntime {
             if prevented {
                 return;
             }
-            if let Some(sc) = scroller {
-                if num_prop(tc, sc, "scrollLeft") == prev_sx
-                    && num_prop(tc, sc, "scrollTop") == prev_sy
-                {
-                    let max_x = (num_prop(tc, sc, "scrollWidth") - num_prop(tc, sc, "clientWidth"))
+
+            // Direction-aware scroll chaining across elements, visibility:hidden
+            // ancestors, overscroll-behavior boundaries, and iframes -> parent doc.
+            let mut rem_dx = dx;
+            let mut rem_dy = dy;
+            let mut cur = Some(target);
+            for _ in 0..512 {
+                let Some(c) = cur else { break };
+                if rem_dx == 0.0 && rem_dy == 0.0 {
+                    break;
+                }
+                let nt = get_prop(tc, c, "nodeType")
+                    .and_then(|v| v.int32_value(tc))
+                    .unwrap_or(0);
+                if nt == 9 {
+                    // Reached a Document (iframe or main). Try scrolling its viewport.
+                    let root = get_obj(tc, c, "scrollingElement")
+                        .or_else(|| get_obj(tc, c, "documentElement"));
+                    if let Some(r) = root {
+                        let is_main_doc = c.strict_equals(doc.into());
+                        let (can_x, can_y) = {
+                            let root_ov = get_obj(tc, c, "documentElement").and_then(|el| {
+                                wheel_computed_style_props(
+                                    tc,
+                                    global,
+                                    el,
+                                    &["overflowX", "overflowY"],
+                                )
+                            });
+                            let body_ov = get_obj(tc, c, "body").and_then(|el| {
+                                wheel_computed_style_props(
+                                    tc,
+                                    global,
+                                    el,
+                                    &["overflowX", "overflowY", "display"],
+                                )
+                            });
+                            let use_body = root_ov
+                                .as_ref()
+                                .is_some_and(|rc| rc[0] == "visible" && rc[1] == "visible")
+                                && body_ov
+                                    .as_ref()
+                                    .is_some_and(|bc| bc[2] != "none" && bc[2] != "contents");
+                            let (ox, oy) = if use_body {
+                                let b = body_ov.as_ref().unwrap();
+                                (b[0].as_str(), b[1].as_str())
+                            } else if let Some(r_ov) = root_ov.as_ref() {
+                                (r_ov[0].as_str(), r_ov[1].as_str())
+                            } else {
+                                ("visible", "visible")
+                            };
+                            (
+                                ox != "hidden" && ox != "clip",
+                                oy != "hidden" && oy != "clip",
+                            )
+                        };
+                        let cur_x = num_prop(tc, r, "scrollLeft");
+                        let cur_y = num_prop(tc, r, "scrollTop");
+                        let max_x = (num_prop(tc, r, "scrollWidth")
+                            - num_prop(tc, r, "clientWidth"))
                         .max(0.0);
-                    let max_y = (num_prop(tc, sc, "scrollHeight")
-                        - num_prop(tc, sc, "clientHeight"))
-                    .max(0.0);
-                    if dx != 0.0 && max_x > 0.0 {
-                        let nx = v8::Number::new(tc, (prev_sx + dx).clamp(0.0, max_x));
-                        set_prop(tc, sc, "scrollLeft", nx.into());
+                        let max_y = (num_prop(tc, r, "scrollHeight")
+                            - num_prop(tc, r, "clientHeight"))
+                        .max(0.0);
+                        let do_x = can_x && remaining_room(cur_x, max_x, rem_dx);
+                        let do_y = can_y && remaining_room(cur_y, max_y, rem_dy);
+                        if do_x || do_y {
+                            if is_main_doc {
+                                let sx_v = v8::Number::new(tc, if do_x { rem_dx } else { 0.0 });
+                                let sy_v = v8::Number::new(tc, if do_y { rem_dy } else { 0.0 });
+                                let _ = call_method(
+                                    tc,
+                                    global,
+                                    "scrollBy",
+                                    &[sx_v.into(), sy_v.into()],
+                                );
+                            } else {
+                                if do_x {
+                                    let nx = (cur_x + rem_dx).clamp(0.0, max_x);
+                                    let nx_v = v8::Number::new(tc, nx);
+                                    set_prop(tc, r, "scrollLeft", nx_v.into());
+                                }
+                                if do_y {
+                                    let ny = (cur_y + rem_dy).clamp(0.0, max_y);
+                                    let ny_v = v8::Number::new(tc, ny);
+                                    set_prop(tc, r, "scrollTop", ny_v.into());
+                                }
+                            }
+                            break;
+                        }
+                        if overscroll_blocks_chain(tc, global, r, true) {
+                            rem_dx = 0.0;
+                        }
+                        if overscroll_blocks_chain(tc, global, r, false) {
+                            rem_dy = 0.0;
+                        }
                     }
-                    if dy != 0.0 && max_y > 0.0 {
-                        let ny = v8::Number::new(tc, (prev_sy + dy).clamp(0.0, max_y));
-                        set_prop(tc, sc, "scrollTop", ny.into());
+                    // Chain out of an iframe into its enclosing parent element.
+                    if let Some(ife) =
+                        diting_webidl::get_iframe_el(tc, c).or_else(|| get_obj(tc, c, "_iframeEl"))
+                    {
+                        cur = get_obj(tc, ife, "parentNode");
+                        continue;
+                    }
+                    break;
+                }
+                if nt == 1 {
+                    let ln = get_str_opt(tc, c, "localName").unwrap_or_default();
+                    let is_doc_root =
+                        ln == "html" || ln == "body" || get_bool(tc, c, "_isIframeDocRoot");
+                    if !is_doc_root {
+                        let allow_x = rem_dx != 0.0 && user_wheel_allows_axis(tc, global, c, true);
+                        let allow_y = rem_dy != 0.0 && user_wheel_allows_axis(tc, global, c, false);
+                        if allow_x || allow_y {
+                            let cur_x = num_prop(tc, c, "scrollLeft");
+                            let cur_y = num_prop(tc, c, "scrollTop");
+                            let max_x = (num_prop(tc, c, "scrollWidth")
+                                - num_prop(tc, c, "clientWidth"))
+                            .max(0.0);
+                            let max_y = (num_prop(tc, c, "scrollHeight")
+                                - num_prop(tc, c, "clientHeight"))
+                            .max(0.0);
+                            let do_x = allow_x && remaining_room(cur_x, max_x, rem_dx);
+                            let do_y = allow_y && remaining_room(cur_y, max_y, rem_dy);
+                            if do_x || do_y {
+                                if do_x {
+                                    let nx = (cur_x + rem_dx).clamp(0.0, max_x);
+                                    let nx_v = v8::Number::new(tc, nx);
+                                    set_prop(tc, c, "scrollLeft", nx_v.into());
+                                }
+                                if do_y {
+                                    let ny = (cur_y + rem_dy).clamp(0.0, max_y);
+                                    let ny_v = v8::Number::new(tc, ny);
+                                    set_prop(tc, c, "scrollTop", ny_v.into());
+                                }
+                                break;
+                            }
+                            if allow_x && overscroll_blocks_chain(tc, global, c, true) {
+                                rem_dx = 0.0;
+                            }
+                            if allow_y && overscroll_blocks_chain(tc, global, c, false) {
+                                rem_dy = 0.0;
+                            }
+                        }
+                    }
+                    if ln == "html" || get_bool(tc, c, "_isIframeDocRoot") {
+                        cur = get_obj(tc, c, "ownerDocument");
+                        continue;
                     }
                 }
-                return;
-            }
-            if !in_iframe
-                && num_prop(tc, global, "scrollX") == prev_wx
-                && num_prop(tc, global, "scrollY") == prev_wy
-            {
-                let gcs = get_fn(tc, global, "getComputedStyle");
-                let root_cs = get_obj(tc, doc, "documentElement").and_then(|el| {
-                    gcs.and_then(|f| f.call(tc, global.into(), &[el.into()]))
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                });
-                let body_cs = get_obj(tc, doc, "body").and_then(|el| {
-                    gcs.and_then(|f| f.call(tc, global.into(), &[el.into()]))
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                });
-                let use_body = root_cs.is_some_and(|rc| {
-                    get_str_opt(tc, rc, "overflowX").as_deref() == Some("visible")
-                        && get_str_opt(tc, rc, "overflowY").as_deref() == Some("visible")
-                }) && body_cs.is_some_and(|bc| {
-                    let disp = get_str_opt(tc, bc, "display").unwrap_or_default();
-                    disp != "none" && disp != "contents"
-                });
-                let src_cs = if use_body { body_cs } else { root_cs };
-                let vp_ox = src_cs
-                    .and_then(|c| get_str_opt(tc, c, "overflowX"))
-                    .unwrap_or_else(|| "visible".to_string());
-                let vp_oy = src_cs
-                    .and_then(|c| get_str_opt(tc, c, "overflowY"))
-                    .unwrap_or_else(|| "visible".to_string());
-                let can_x = vp_ox != "hidden" && vp_ox != "clip";
-                let can_y = vp_oy != "hidden" && vp_oy != "clip";
-                if (can_x && dx != 0.0) || (can_y && dy != 0.0) {
-                    let sx_v = v8::Number::new(tc, if can_x { dx } else { 0.0 });
-                    let sy_v = v8::Number::new(tc, if can_y { dy } else { 0.0 });
-                    let _ = call_method(tc, global, "scrollBy", &[sx_v.into(), sy_v.into()]);
-                }
+                cur = get_obj(tc, c, "parentNode").or_else(|| get_obj(tc, c, "host"));
             }
             if tc.has_caught() {
                 tc.reset();

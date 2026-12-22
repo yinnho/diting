@@ -138,6 +138,9 @@ impl ContentValue {
 pub struct PseudoPair {
     pub before: Option<ComputedStyle>,
     pub after: Option<ComputedStyle>,
+    /// Post-layout scrollable overflow extent `[w, h]` contributed by
+    /// `::before` / `::after` boxes relative to the host's padding-box origin.
+    pub overflow_extent: Option<[f32; 2]>,
 }
 
 /// Parse a `content` value: a single part or a space-separated list of

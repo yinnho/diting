@@ -367,6 +367,9 @@ fn subtree_last_baseline(
 /// runs every dy is zero, leaving existing geometry bit-identical — only
 /// runs mixing font metrics or atomic boxes move.
 fn compute_baseline_shifts(
+    tree: &DomTree,
+    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    styles: &HashMap<NodeId, ComputedStyle>,
     taffy_tree: &TaffyTree<TextLeaf>,
     run_wrappers: &[diting_taffy::tree::NodeId],
     fonts: &FontBook,
@@ -398,6 +401,9 @@ fn compute_baseline_shifts(
                 if let Ok(l) = taffy_tree.layout(only) {
                     if l.size.height > 0.0 {
                         let b = item_baseline(
+                            tree,
+                            node_map,
+                            styles,
                             taffy_tree,
                             only,
                             &shifts,
@@ -423,6 +429,9 @@ fn compute_baseline_shifts(
                 continue;
             }
             let b = item_baseline(
+                tree,
+                node_map,
+                styles,
                 taffy_tree,
                 child,
                 &shifts,
@@ -440,11 +449,17 @@ fn compute_baseline_shifts(
         }
         lines.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         if let Some((_, items)) = lines.first() {
-            let b = items.iter().fold(0.0f32, |m, (_, b)| m.max(*b));
+            let b = items
+                .iter()
+                .fold(f32::NEG_INFINITY, |m, (_, b)| m.max(*b))
+                .max(0.0);
             first_baselines.insert(wrapper, b);
         }
         for (_, items) in lines {
-            let line_b = items.iter().fold(0.0f32, |m, (_, b)| m.max(*b));
+            let line_b = items
+                .iter()
+                .fold(f32::NEG_INFINITY, |m, (_, b)| m.max(*b))
+                .max(0.0);
             for (child, b) in items {
                 let dy = line_b - b;
                 if dy > 0.01 {
@@ -456,8 +471,55 @@ fn compute_baseline_shifts(
     shifts
 }
 
+/// Baseline raise from CSS `vertical-align` on an atomic inline-level box
+/// (inline-block or replaced): positive values raise the box (increase its
+/// effective baseline offset from top so siblings drop relative to it),
+/// negative values lower the box below the line baseline.
+fn atomic_vertical_align_raise(
+    tree: &DomTree,
+    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    child: diting_taffy::tree::NodeId,
+    fonts: &FontBook,
+) -> f32 {
+    let Some(&dom_id) = node_map.get(&child) else {
+        return 0.0;
+    };
+    let Some(st) = styles.get(&dom_id) else {
+        return 0.0;
+    };
+    match st.vertical_align {
+        Some(diting_css::VerticalAlign::Length(px)) => px,
+        Some(diting_css::VerticalAlign::Percent(p)) => {
+            let own_lh = crate::text_run::font_context(tree, dom_id, styles, fonts).2;
+            (p / 100.0) * own_lh
+        }
+        Some(diting_css::VerticalAlign::Sub) => {
+            let pfs = tree
+                .with_node(dom_id, |n| n.parent)
+                .flatten()
+                .map(|p| crate::text_run::font_context(tree, p, styles, fonts).0)
+                .unwrap_or(16.0);
+            -0.2 * pfs
+        }
+        Some(diting_css::VerticalAlign::Super) => {
+            let pfs = tree
+                .with_node(dom_id, |n| n.parent)
+                .flatten()
+                .map(|p| crate::text_run::font_context(tree, p, styles, fonts).0)
+                .unwrap_or(16.0);
+            0.4 * pfs
+        }
+        _ => 0.0,
+    }
+}
+
 /// Baseline of one run item below its border-box top.
+#[allow(clippy::too_many_arguments)]
 fn item_baseline(
+    tree: &DomTree,
+    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    styles: &HashMap<NodeId, ComputedStyle>,
     taffy_tree: &TaffyTree<TextLeaf>,
     child: diting_taffy::tree::NodeId,
     shifts: &HashMap<diting_taffy::tree::NodeId, f32>,
@@ -484,24 +546,27 @@ fn item_baseline(
             height - pad - line_height + text_baseline(fonts, *font_size, *bold, *line_height)
                 - baseline_shift
         }
-        Some(TextLeaf::Replaced { strut_descent }) => height - strut_descent,
+        Some(TextLeaf::Replaced { strut_descent }) => {
+            height - strut_descent
+                + atomic_vertical_align_raise(tree, node_map, styles, child, fonts)
+        }
         // A pseudo box is textless (#172): bottom-edge fallback, same as a
         // textless box.
         Some(TextLeaf::Pseudo { .. }) | None => {
             if let Some(b) = first_baselines.get(&child) {
                 return *b;
             }
-            if taffy_tree.children(child).map_or(0, |c| c.len()) > 0 {
+            let base = if taffy_tree.children(child).map_or(0, |c| c.len()) > 0 {
                 // Atomic inline-level box: last in-flow line baseline.
                 let mut best = None;
                 subtree_last_baseline(taffy_tree, child, 0.0, shifts, fonts, &mut best, 0);
-                if let Some(b) = best {
-                    return b;
-                }
-            }
-            // Textless box: bottom edge (CSS bottom margin-edge fallback —
-            // run items carry no vertical margins in this model).
-            height
+                best.unwrap_or(height)
+            } else {
+                // Textless box: bottom edge (CSS bottom margin-edge fallback —
+                // run items carry no vertical margins in this model).
+                height
+            };
+            base + atomic_vertical_align_raise(tree, node_map, styles, child, fonts)
         }
     }
 }
@@ -853,8 +918,14 @@ pub fn layout_solve_rooted_with_cache(
                     )
                     .is_ok();
                 if re_ok {
-                    solved.baseline_shifts =
-                        compute_baseline_shifts(&solved.taffy_tree, &solved.run_wrappers, fonts);
+                    solved.baseline_shifts = compute_baseline_shifts(
+                        tree,
+                        &solved.node_map,
+                        styles,
+                        &solved.taffy_tree,
+                        &solved.run_wrappers,
+                        fonts,
+                    );
                     solved.float_lines = float_lines::take_slots();
                     continue;
                 }
@@ -1157,7 +1228,8 @@ fn solve_pass(
         && !has_table_spans;
     // Baseline alignment of inline runs (blitz#750 family): per-line shifts
     // computed against the FINAL layout, applied during the collect walk.
-    let baseline_shifts = compute_baseline_shifts(&taffy_tree, &run_wrappers, fonts);
+    let baseline_shifts =
+        compute_baseline_shifts(tree, &node_map, styles, &taffy_tree, &run_wrappers, fonts);
 
     (
         SolvedGeometry {

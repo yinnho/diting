@@ -169,48 +169,57 @@ pub(crate) fn to_taffy_style(style: &ComputedStyle, pct_h_resolves: bool) -> Sty
     // Border widths (batch 4b): taffy insets the content box by them, like
     // blitz does. A `none`/unset style computes the widths to 0.
     let bline = style.border_style.is_some();
+    let is_collapsed_table = display == CssDisplay::Table
+        && style.border_collapse == Some(diting_css::BorderCollapse::Collapse);
+    let bmul = if is_collapsed_table { 0.5 } else { 1.0 };
     let (bt, br, bb, bl) = (
         if bline {
-            side_px(style.border_width.top)
+            side_px(style.border_width.top) * bmul
         } else {
             0.0
         },
         if bline {
-            side_px(style.border_width.right)
+            side_px(style.border_width.right) * bmul
         } else {
             0.0
         },
         if bline {
-            side_px(style.border_width.bottom)
+            side_px(style.border_width.bottom) * bmul
         } else {
             0.0
         },
         if bline {
-            side_px(style.border_width.left)
+            side_px(style.border_width.left) * bmul
         } else {
             0.0
         },
     );
+    if is_collapsed_table {
+        s.padding = diting_taffy::geometry::Rect::zero();
+    }
     s.border = diting_taffy::geometry::Rect {
         top: LengthPercentage::length(bt),
         right: LengthPercentage::length(br),
         bottom: LengthPercentage::length(bb),
         left: LengthPercentage::length(bl),
     };
-    // CSS's initial box-sizing is content-box while taffy sizes are
-    // border-box; authored `box-sizing: border-box` (the universal `*` reset
-    // idiom) measures width/min/max to the border edge instead, so only the
-    // content-box case maps authored px over by the padding + border widths.
-    // Percent sizes pass through as percent in both modes — "percent +
-    // padding px" has no taffy Dimension shape, so a % size keeps its padding
-    // inside (border-box behavior) even under authored content-box.
+    let (pt_sz, pr_sz, pb_sz, pl_sz) = if is_collapsed_table {
+        (0.0, 0.0, 0.0, 0.0)
+    } else {
+        (
+            side_px(style.padding.top),
+            side_px(style.padding.right),
+            side_px(style.padding.bottom),
+            side_px(style.padding.left),
+        )
+    };
     let border_box = matches!(style.box_sizing, Some(diting_css::BoxSizing::BorderBox));
     s.size = Size {
         width: match style.width {
             Some(diting_css::Length::Px(w)) => Dimension::length(if border_box {
                 w
             } else {
-                w + side_px(style.padding.left) + side_px(style.padding.right) + bl + br
+                w + pl_sz + pr_sz + bl + br
             }),
             Some(diting_css::Length::Percent(p)) => Dimension::percent(p / 100.0),
             // Mixed calc rides in as a percent-only placeholder; the px part
@@ -233,7 +242,7 @@ pub(crate) fn to_taffy_style(style: &ComputedStyle, pct_h_resolves: bool) -> Sty
             Some(diting_css::Length::Px(h)) => Dimension::length(if border_box {
                 h
             } else {
-                h + side_px(style.padding.top) + side_px(style.padding.bottom) + bt + bb
+                h + pt_sz + pb_sz + bt + bb
             }),
             Some(diting_css::Length::Percent(p)) if pct_h_resolves => Dimension::percent(p / 100.0),
             Some(diting_css::Length::Calc { percent, .. }) if pct_h_resolves => {
@@ -356,15 +365,15 @@ pub(crate) fn to_taffy_style(style: &ComputedStyle, pct_h_resolves: bool) -> Sty
     };
     if display == CssDisplay::Table {
         // `border-collapse: collapse` means shared borders — realized as
-        // zero gaps between rows/cells; `separate` (the UA initial) gets
-        // Chrome's default 2px border-spacing.
-        let gap = match style.border_collapse {
-            Some(diting_css::BorderCollapse::Collapse) => 0.0,
-            _ => 2.0,
+        // zero gaps between rows/cells; `separate` uses `border-spacing`
+        // (defaulting to Chrome's 2px UA value).
+        let (gx, gy) = match style.border_collapse {
+            Some(diting_css::BorderCollapse::Collapse) => (0.0, 0.0),
+            _ => style.border_spacing.unwrap_or((2.0, 2.0)),
         };
         s.gap = Size {
-            width: LengthPercentage::length(gap),
-            height: LengthPercentage::length(gap),
+            width: LengthPercentage::length(gx),
+            height: LengthPercentage::length(gy),
         };
     }
     s.grid_auto_flow = match style.grid_auto_flow_specified.as_deref() {

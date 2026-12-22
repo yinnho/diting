@@ -607,8 +607,41 @@
           rect = origin.getBoundingClientRect();
         } catch (_) {}
       }
-      const cx = rect.left + rect.width / 2;
-      const cy = rect.top + rect.height / 2;
+      // W3C WebDriver §15.4.1 in-view center point: intersect the element's
+      // rectangle with the viewport and any clipping scroll ancestors so tall
+      // elements inside scroll containers target their visible region.
+      let visLeft = Math.max(0, rect.left);
+      let visTop = Math.max(0, rect.top);
+      let visRight = Math.min(vw, rect.right);
+      let visBottom = Math.min(vh, rect.bottom);
+      try {
+        let anc = origin.parentElement;
+        for (let d = 0; anc && anc.nodeType === 1 && d < 32; d++) {
+          const cs = elWin && typeof elWin.getComputedStyle === "function"
+            ? elWin.getComputedStyle(anc)
+            : null;
+          if (cs && (cs.overflowX !== "visible" || cs.overflowY !== "visible")) {
+            const ar = anc.getBoundingClientRect();
+            const al = ar.left + (anc.clientLeft || 0);
+            const at = ar.top + (anc.clientTop || 0);
+            const aright = anc.clientWidth > 0 ? al + anc.clientWidth : ar.right;
+            const abottom = anc.clientHeight > 0 ? at + anc.clientHeight : ar.bottom;
+            if (cs.overflowX !== "visible") {
+              visLeft = Math.max(visLeft, al);
+              visRight = Math.min(visRight, aright);
+            }
+            if (cs.overflowY !== "visible") {
+              visTop = Math.max(visTop, at);
+              visBottom = Math.min(visBottom, abottom);
+            }
+          }
+          anc = anc.parentElement;
+        }
+      } catch (_) {}
+      const cx =
+        visRight > visLeft ? (visLeft + visRight) / 2 : rect.left + rect.width / 2;
+      const cy =
+        visBottom > visTop ? (visTop + visBottom) / 2 : rect.top + rect.height / 2;
       return { x: cx + ox, y: cy + oy, originEl: origin, win: elWin, doc: elDoc };
     }
     return { x: ox, y: oy, originEl: null, win, doc };
@@ -938,7 +971,102 @@
     }
   }
 
-  function performKeyDown(win, doc, inputState, rawValue) {
+  function toTopViewportPoint(win, x, y) {
+    let tx = Number(x) || 0;
+    let ty = Number(y) || 0;
+    let cur = win;
+    for (let d = 0; cur && d < 16; d++) {
+      let fe = null;
+      try {
+        if (cur === cur.parent || cur === global.top) break;
+        fe = cur.frameElement;
+      } catch (_) {
+        break;
+      }
+      if (!fe || typeof fe.getBoundingClientRect !== "function") break;
+      try {
+        const r = fe.getBoundingClientRect();
+        tx += r.left + (fe.clientLeft || 0);
+        ty += r.top + (fe.clientTop || 0);
+        cur = cur.parent;
+      } catch (_) {
+        break;
+      }
+    }
+    return { x: tx, y: ty };
+  }
+
+  function isScrollOrCaretKey(key) {
+    return (
+      key === "ArrowDown" ||
+      key === "ArrowUp" ||
+      key === "ArrowLeft" ||
+      key === "ArrowRight" ||
+      key === "PageDown" ||
+      key === "PageUp" ||
+      key === "Home" ||
+      key === "End" ||
+      key === " "
+    );
+  }
+
+  function modsBitmask(m) {
+    if (!m) return 0;
+    return (
+      (m.altKey ? 1 : 0) |
+      (m.ctrlKey ? 2 : 0) |
+      (m.metaKey ? 4 : 0) |
+      (m.shiftKey ? 8 : 0)
+    );
+  }
+
+  function isPointOnScrollbar(doc, x, y) {
+    if (!doc) return false;
+    try {
+      const win = doc.defaultView || global;
+      const de = doc.documentElement;
+      if (de) {
+        const vw = win.innerWidth || 0;
+        const vh = win.innerHeight || 0;
+        const cw = de.clientWidth || 0;
+        const ch = de.clientHeight || 0;
+        if (vw - cw > 1 && x >= cw && x <= vw && y >= 0 && y <= vh) return true;
+        if (vh - ch > 1 && y >= ch && y <= vh && x >= 0 && x <= vw) return true;
+      }
+      let el = typeof doc.elementFromPoint === "function" ? doc.elementFromPoint(x, y) : null;
+      for (let d = 0; el && el.nodeType === 1 && d < 32; d++) {
+        const sbw = (el.offsetWidth || 0) - (el.clientWidth || 0);
+        const sbh = (el.offsetHeight || 0) - (el.clientHeight || 0);
+        if (sbw > 1 || sbh > 1) {
+          const r = el.getBoundingClientRect();
+          const cl = el.clientLeft || 0;
+          const ct = el.clientTop || 0;
+          if (
+            sbw > 1 &&
+            x >= r.left + cl + el.clientWidth &&
+            x <= r.right &&
+            y >= r.top &&
+            y <= r.bottom
+          ) {
+            return true;
+          }
+          if (
+            sbh > 1 &&
+            y >= r.top + ct + el.clientHeight &&
+            y <= r.bottom &&
+            x >= r.left &&
+            x <= r.right
+          ) {
+            return true;
+          }
+        }
+        el = el.parentElement;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  async function performKeyDown(win, doc, inputState, rawValue) {
     const info = mapWebDriverKey(rawValue);
     const repeat = inputState.keysPressed.has(info.key);
     inputState.keysPressed.add(info.key);
@@ -949,6 +1077,17 @@
     if (!target) return;
     if (info.key !== "Escape") {
       triggerUserActivation(win);
+    }
+    if (getBridgeHost() && isScrollOrCaretKey(info.key)) {
+      try {
+        await callCdpBridge("dispatch_key_down", {
+          key: info.key,
+          code: info.code,
+          keyCode: info.keyCode,
+          modifiers: modsBitmask(inputState.modifiers),
+        });
+        return;
+      } catch (_) {}
     }
     const KE = winCtor(win, "KeyboardEvent");
     const evInit = {
@@ -1038,7 +1177,7 @@
     }
   }
 
-  function performKeyUp(win, doc, inputState, rawValue) {
+  async function performKeyUp(win, doc, inputState, rawValue) {
     const info = mapWebDriverKey(rawValue);
     inputState.keysPressed.delete(info.key);
     if (info.modifier) {
@@ -1046,6 +1185,17 @@
     }
     const target = getActiveTarget(doc);
     if (!target) return;
+    if (getBridgeHost() && isScrollOrCaretKey(info.key)) {
+      try {
+        await callCdpBridge("dispatch_key_up", {
+          key: info.key,
+          code: info.code,
+          keyCode: info.keyCode,
+          modifiers: modsBitmask(inputState.modifiers),
+        });
+        return;
+      } catch (_) {}
+    }
     const KE = winCtor(win, "KeyboardEvent");
     let kuOk = true;
     if (KE) {
@@ -1092,6 +1242,17 @@
       ps.x = resolved.x;
       ps.y = resolved.y;
       ps.originHint = resolved.originEl || null;
+      if (ps.pointerType !== "touch" && ps.nativeScrollbarActive && getBridgeHost()) {
+        const pt = toTopViewportPoint(activeWin, ps.x, ps.y);
+        try {
+          await callCdpBridge("dispatch_mouse_move", {
+            x: pt.x,
+            y: pt.y,
+            buttons: ps.pressedButtons.has(0) ? 1 : 0,
+          });
+          return;
+        } catch (_) {}
+      }
       const newTarget = hitTestElement(activeDoc, ps.x, ps.y, ps.originHint);
       dispatchHoverTransition(activeWin, ps, mods, ps.lastTarget, newTarget);
       ps.lastTarget = newTarget;
@@ -1128,6 +1289,21 @@
         (ps.originHint && ps.originHint.isConnected && ps.originHint.ownerDocument) || doc;
       const targetWin = (targetDoc && targetDoc.defaultView) || win;
       triggerUserActivation(targetWin);
+      if (
+        ps.pointerType !== "touch" &&
+        btn === 0 &&
+        getBridgeHost() &&
+        isPointOnScrollbar(targetDoc, ps.x, ps.y)
+      ) {
+        const pt = toTopViewportPoint(targetWin, ps.x, ps.y);
+        try {
+          ps.nativeScrollbarActive = true;
+          await callCdpBridge("dispatch_mouse_down", { x: pt.x, y: pt.y });
+          return;
+        } catch (_) {
+          ps.nativeScrollbarActive = false;
+        }
+      }
       const target = hitTestElement(targetDoc, ps.x, ps.y, ps.originHint);
       if (target !== ps.lastTarget) {
         dispatchHoverTransition(targetWin, ps, mods, ps.lastTarget, target);
@@ -1178,6 +1354,14 @@
         (ps.originHint && ps.originHint.isConnected && ps.originHint.ownerDocument) || doc;
       const targetWin = (targetDoc && targetDoc.defaultView) || win;
       triggerUserActivation(targetWin);
+      if (ps.pointerType !== "touch" && ps.nativeScrollbarActive && getBridgeHost()) {
+        ps.nativeScrollbarActive = false;
+        const pt = toTopViewportPoint(targetWin, ps.x, ps.y);
+        try {
+          await callCdpBridge("dispatch_mouse_up", { x: pt.x, y: pt.y });
+          return;
+        } catch (_) {}
+      }
       const target = hitTestElement(targetDoc, ps.x, ps.y, ps.originHint);
       const init = makePointerInit(targetWin, ps, mods, act, {
         button: btn,
@@ -1219,10 +1403,22 @@
     const resolved = resolveOriginPoint(win, doc, ps, act);
     const activeWin = resolved.win;
     const activeDoc = resolved.doc;
-    const target = hitTestElement(activeDoc, resolved.x, resolved.y, resolved.originEl);
-    if (!target) return;
     const dx = Number(act.deltaX || 0);
     const dy = Number(act.deltaY || 0);
+    if (getBridgeHost()) {
+      const pt = toTopViewportPoint(activeWin, resolved.x, resolved.y);
+      try {
+        await callCdpBridge("dispatch_wheel", {
+          x: pt.x,
+          y: pt.y,
+          deltaX: dx,
+          deltaY: dy,
+        });
+        return;
+      } catch (_) {}
+    }
+    const target = hitTestElement(activeDoc, resolved.x, resolved.y, resolved.originEl);
+    if (!target) return;
     const WE = winCtor(activeWin, "WheelEvent");
     const Ev = winCtor(activeWin, "Event");
     let ok = true;
@@ -1332,9 +1528,9 @@
         if (act.type === "pause") continue;
         if (src.type === "key") {
           if (act.type === "keyDown") {
-            performKeyDown(win, doc, inputState, act.value);
+            await performKeyDown(win, doc, inputState, act.value);
           } else if (act.type === "keyUp") {
-            performKeyUp(win, doc, inputState, act.value);
+            await performKeyUp(win, doc, inputState, act.value);
           }
         } else if (src.type === "pointer") {
           await performPointerAction(win, doc, inputState, src, act);
@@ -1418,8 +1614,8 @@
     const inputState = getInputState(win);
     const text = String(keys == null ? "" : keys);
     for (const ch of text) {
-      performKeyDown(win, doc, inputState, ch);
-      performKeyUp(win, doc, inputState, ch);
+      await performKeyDown(win, doc, inputState, ch);
+      await performKeyUp(win, doc, inputState, ch);
     }
     const Ev = winCtor(win, "Event");
     if ("value" in element && Ev) {

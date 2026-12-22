@@ -437,14 +437,59 @@ pub fn install_uadata(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
 // 3. location_nav.js
 // ---------------------------------------------------------------------------
 
-fn loc_scroll_to_fragment(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>, href: &str) {
-    let Some((_, raw_frag)) = href.split_once('#') else {
+fn scroll_doc_to_top(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<v8::Object>,
+    doc: Local<v8::Object>,
+) {
+    let win = doc
+        .get(scope, istr(scope, b"defaultView").into())
+        .and_then(as_obj)
+        .unwrap_or(global);
+    let st_k = istr(scope, b"scrollTo");
+    if let Some(stf) = win.get(scope, st_k.into()).and_then(as_fn) {
+        let opts = v8::Object::new(scope);
+        let z = v8::Number::new(scope, 0.0);
+        let auto_s = istr(scope, b"auto");
+        let lk = istr(scope, b"left");
+        let tk = istr(scope, b"top");
+        let bk = istr(scope, b"behavior");
+        opts.set(scope, lk.into(), z.into());
+        opts.set(scope, tk.into(), z.into());
+        opts.set(scope, bk.into(), auto_s.into());
+        let _ = stf.call(scope, win.into(), &[opts.into()]);
+    }
+}
+
+/// HTML §7.4.6.2 "scroll to the fragment" for any document (top-level or iframe).
+/// When `scroll_top_if_empty` is true (e.g., history traversal back to a URL
+/// without `#frag`), scrolls the document's viewport to `(0, 0)` with
+/// `behavior: "auto"` (honoring `scroll-behavior: smooth`).
+pub(crate) fn loc_scroll_to_fragment_on(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<v8::Object>,
+    doc: Local<v8::Object>,
+    href: &str,
+    scroll_top_if_empty: bool,
+) {
+    let raw_frag_opt = href.split_once('#').map(|(_, f)| f);
+    v8::tc_scope!(let tc, scope);
+    let Some(raw_frag) = raw_frag_opt else {
+        if scroll_top_if_empty {
+            scroll_doc_to_top(tc, global, doc);
+        }
+        if tc.has_caught() {
+            tc.reset();
+        }
         return;
     };
     if raw_frag.is_empty() {
+        scroll_doc_to_top(tc, global, doc);
+        if tc.has_caught() {
+            tc.reset();
+        }
         return;
     }
-    v8::tc_scope!(let tc, scope);
     let frag = {
         let dck = istr(tc, b"decodeURIComponent");
         let rs = v8::String::new(tc, raw_frag).unwrap();
@@ -459,32 +504,60 @@ fn loc_scroll_to_fragment(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
             dec.and_then(|v| v.to_string(tc)).unwrap_or(rs)
         }
     };
-    let dk = istr(tc, b"document");
-    if let Some(doc) = global.get(tc, dk.into()).and_then(as_obj) {
-        let gebi = istr(tc, b"getElementById");
-        let gebn = istr(tc, b"getElementsByName");
-        let el = doc
-            .get(tc, gebi.into())
-            .and_then(as_fn)
-            .and_then(|f| f.call(tc, doc.into(), &[frag.into()]))
-            .and_then(as_obj)
-            .or_else(|| {
-                doc.get(tc, gebn.into())
-                    .and_then(as_fn)
-                    .and_then(|f| f.call(tc, doc.into(), &[frag.into()]))
-                    .and_then(as_obj)
-                    .and_then(|list| list.get_index(tc, 0))
-                    .and_then(as_obj)
-            });
-        if let Some(e) = el {
-            let siv = istr(tc, b"scrollIntoView");
-            if let Some(sf) = e.get(tc, siv.into()).and_then(as_fn) {
-                let _ = sf.call(tc, e.into(), &[]);
+    let gebi = istr(tc, b"getElementById");
+    let gebn = istr(tc, b"getElementsByName");
+    let el = doc
+        .get(tc, gebi.into())
+        .and_then(as_fn)
+        .and_then(|f| f.call(tc, doc.into(), &[frag.into()]))
+        .and_then(as_obj)
+        .or_else(|| {
+            let list = doc
+                .get(tc, gebn.into())
+                .and_then(as_fn)
+                .and_then(|f| f.call(tc, doc.into(), &[frag.into()]))
+                .and_then(as_obj)?;
+            let len = list
+                .get(tc, istr(tc, b"length").into())
+                .and_then(|v| v.uint32_value(tc))
+                .unwrap_or(0)
+                .min(256);
+            let mut first_any = None;
+            let lnk = istr(tc, b"localName");
+            for i in 0..len {
+                if let Some(item) = list.get_index(tc, i).and_then(as_obj) {
+                    if first_any.is_none() {
+                        first_any = Some(item);
+                    }
+                    if item
+                        .get(tc, lnk.into())
+                        .map(|v| v.to_rust_string_lossy(tc))
+                        .as_deref()
+                        == Some("a")
+                    {
+                        return Some(item);
+                    }
+                }
             }
+            first_any
+        });
+    if let Some(e) = el {
+        let siv = istr(tc, b"scrollIntoView");
+        if let Some(sf) = e.get(tc, siv.into()).and_then(as_fn) {
+            let _ = sf.call(tc, e.into(), &[]);
         }
+    } else if raw_frag.eq_ignore_ascii_case("top") {
+        scroll_doc_to_top(tc, global, doc);
     }
     if tc.has_caught() {
         tc.reset();
+    }
+}
+
+fn loc_scroll_to_fragment(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>, href: &str) {
+    let dk = istr(scope, b"document");
+    if let Some(doc) = global.get(scope, dk.into()).and_then(as_obj) {
+        loc_scroll_to_fragment_on(scope, global, doc, href, false);
     }
 }
 

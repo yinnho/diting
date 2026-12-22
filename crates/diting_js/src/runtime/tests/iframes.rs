@@ -424,10 +424,13 @@ fn test_iframe_document_viewport_is_independent() {
                     doc.body.innerHTML = '<p>hi</p>';
                     const rRoot = doc.documentElement.getBoundingClientRect();
                     const rBody = doc.body.getBoundingClientRect();
+                    doc.body.style.margin = '0';
+                    const rBodyZero = doc.body.getBoundingClientRect();
                     const main = document.getElementById('main').getBoundingClientRect();
                     return {
                         rootW: rRoot.width, rootH: rRoot.height,
                         bodyW: rBody.width, bodyH: rBody.height,
+                        bodyZeroW: rBodyZero.width,
                         mainW: main.width, mainH: main.height,
                     };
                 })())"#,
@@ -440,8 +443,20 @@ fn test_iframe_document_viewport_is_independent() {
         "iframe html spans the 300x150 default box"
     );
     assert_eq!(v["rootH"], serde_json::json!(150));
-    assert_eq!(v["bodyW"], serde_json::json!(300));
-    assert_eq!(v["bodyH"], serde_json::json!(150));
+    assert_eq!(
+        v["bodyW"],
+        serde_json::json!(284),
+        "iframe body lays out inside the 300px iframe width minus 16px UA margin"
+    );
+    assert!(
+        v["bodyH"].as_f64().unwrap_or(0.0) > 0.0 && v["bodyH"].as_f64().unwrap_or(999.0) < 150.0,
+        "iframe body height tracks its content, not host viewport: {v}"
+    );
+    assert_eq!(
+        v["bodyZeroW"],
+        serde_json::json!(300),
+        "iframe body with margin:0 fills the 300px iframe viewport"
+    );
     assert_eq!(
         v["mainW"],
         serde_json::json!(400),

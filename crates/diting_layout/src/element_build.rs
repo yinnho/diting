@@ -1120,7 +1120,7 @@ fn build_element_inner(
         Some(diting_css::Length::Percent(_) | diting_css::Length::Calc { .. })
     ) && pct_height_resolves(tree, styles, id);
     let mut taffy_style = to_taffy_style(&style, pct_h);
-    crate::scrollbars::apply(tree, styles, id, &style, &mut taffy_style);
+    crate::scrollbars::apply(tree, styles, id, raw_style, &mut taffy_style);
     // #313: the wrap path keeps the host a plain block container — taffy
     // floats only exist in its block algorithm, and the flex-column promote
     // would demote them to misaligned flex items. Line alignment moves into

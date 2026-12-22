@@ -250,6 +250,43 @@ pub(crate) fn apply_display(
             };
             true
         }
+        "border-spacing" => {
+            let parts: Vec<&str> = v.split_whitespace().collect();
+            let parse_px = |tok: &str| -> Option<f32> {
+                match parse_css_length(tok)? {
+                    CssLength::Px(n) if n >= 0.0 => Some(n),
+                    other => match resolve_len(other, fonts) {
+                        Length::Px(n) if n >= 0.0 => Some(n),
+                        _ => None,
+                    },
+                }
+            };
+            match parts.as_slice() {
+                [a] => {
+                    let Some(x) = parse_px(a) else {
+                        return Some(false);
+                    };
+                    style.border_spacing = Some((x, x));
+                    true
+                }
+                [a, b] => {
+                    let (Some(x), Some(y)) = (parse_px(a), parse_px(b)) else {
+                        return Some(false);
+                    };
+                    style.border_spacing = Some((x, y));
+                    true
+                }
+                _ => return Some(false),
+            }
+        }
+        "caption-side" => {
+            style.caption_side_bottom = match v {
+                "top" => false,
+                "bottom" => true,
+                _ => return Some(false),
+            };
+            true
+        }
         "table-layout" => {
             style.table_layout = match v {
                 "auto" => Some(TableLayout::Auto),
@@ -262,14 +299,30 @@ pub(crate) fn apply_display(
             style.list_style_type = parse_list_style_type(v);
             true
         }
+        "list-style-position" => {
+            style.list_style_position_inside = match v {
+                "inside" => Some(true),
+                "outside" => Some(false),
+                _ => return Some(false),
+            };
+            true
+        }
         "list-style" => {
-            // Shorthand: each token feeds its own slot; position
-            // (inside/outside) parses but has no v1 paint distinction,
-            // images (url()) drop. `none` alone is the classic marker
-            // reset.
+            // Shorthand: each token feeds its own slot (`type`, `position`);
+            // images (url()) drop. `none` alone resets the marker type.
             let mut seen = false;
             for tok in v.split_whitespace() {
-                if matches!(tok, "inside" | "outside") || tok.starts_with("url(") {
+                if tok == "inside" {
+                    style.list_style_position_inside = Some(true);
+                    seen = true;
+                    continue;
+                }
+                if tok == "outside" {
+                    style.list_style_position_inside = Some(false);
+                    seen = true;
+                    continue;
+                }
+                if tok.starts_with("url(") {
                     continue;
                 }
                 if let Some(t) = parse_list_style_type(tok) {
@@ -531,12 +584,15 @@ pub(crate) fn apply_paint_text(
             true
         }
         "pointer-events" => {
-            style.pointer_events_none = match v {
-                "none" => true,
+            let (none, bbox) = match v {
+                "none" => (true, false),
+                "bounding-box" | "all" => (false, true),
                 "auto" | "visiblepainted" | "visiblefill" | "visiblestroke" | "visible"
-                | "painted" | "fill" | "stroke" | "all" | "bounding-box" => false,
+                | "painted" | "fill" | "stroke" => (false, false),
                 _ => return Some(false),
             };
+            style.pointer_events_none = none;
+            style.pointer_events_bounding_box = bbox;
             true
         }
         _ => return None,

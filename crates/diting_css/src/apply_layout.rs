@@ -19,7 +19,7 @@ use crate::shadow_parse::{
 use crate::sheet::ContainerType;
 use crate::style_kw::{
     BoxSizing, ClearSide, FloatSide, ObjectFit, ObjectPositionPart, Overflow, PositionMode,
-    TextOverflow, WhiteSpace,
+    TextOverflow, WhiteSpace, WritingMode,
 };
 use crate::transform::{
     parse_transform_3d_mat4, parse_transform_origin, parse_transform_with_fonts,
@@ -28,6 +28,7 @@ use crate::transition::{
     parse_easing_token, parse_rotate_prop, parse_scale_prop, parse_transition_shorthand,
     parse_translate_prop, Easing, TransitionSpec,
 };
+use crate::TextDirection;
 
 /// Parse an arbitrarily long CSS `<integer>` token and clamp to `i32::MIN..=i32::MAX`.
 pub(crate) fn parse_clamped_css_i32(v: &str) -> Option<i32> {
@@ -411,18 +412,87 @@ pub(crate) fn apply_logical_motion(
             } else {
                 len(v)
             };
-            // Direct slot write — set_side keys on the full physical name's
-            // "-top"-style suffix, which a bare side word never matches.
+            // Resolve logical sides against the element's writing-mode & direction
+            // (CSS Logical Properties 1 §3).
+            let wm = style.writing_mode;
+            let rtl = matches!(style.direction, Some(TextDirection::Rtl));
             let sides = if name.starts_with("margin") {
                 &mut style.margin
             } else {
                 &mut style.padding
             };
-            match name {
-                "margin-block-start" | "padding-block-start" => sides.top = len_v,
-                "margin-block-end" | "padding-block-end" => sides.bottom = len_v,
-                "margin-inline-start" | "padding-inline-start" => sides.left = len_v,
-                _ => sides.right = len_v,
+            let is_block_start = matches!(name, "margin-block-start" | "padding-block-start");
+            let is_block_end = matches!(name, "margin-block-end" | "padding-block-end");
+            let is_inline_start = matches!(name, "margin-inline-start" | "padding-inline-start");
+            match wm {
+                Some(WritingMode::VerticalRl | WritingMode::SidewaysRl) => {
+                    if is_block_start {
+                        sides.right = len_v;
+                    } else if is_block_end {
+                        sides.left = len_v;
+                    } else if is_inline_start {
+                        if rtl {
+                            sides.bottom = len_v;
+                        } else {
+                            sides.top = len_v;
+                        }
+                    } else if rtl {
+                        sides.top = len_v;
+                    } else {
+                        sides.bottom = len_v;
+                    }
+                }
+                Some(WritingMode::VerticalLr) => {
+                    if is_block_start {
+                        sides.left = len_v;
+                    } else if is_block_end {
+                        sides.right = len_v;
+                    } else if is_inline_start {
+                        if rtl {
+                            sides.bottom = len_v;
+                        } else {
+                            sides.top = len_v;
+                        }
+                    } else if rtl {
+                        sides.top = len_v;
+                    } else {
+                        sides.bottom = len_v;
+                    }
+                }
+                Some(WritingMode::SidewaysLr) => {
+                    if is_block_start {
+                        sides.left = len_v;
+                    } else if is_block_end {
+                        sides.right = len_v;
+                    } else if is_inline_start {
+                        if rtl {
+                            sides.top = len_v;
+                        } else {
+                            sides.bottom = len_v;
+                        }
+                    } else if rtl {
+                        sides.bottom = len_v;
+                    } else {
+                        sides.top = len_v;
+                    }
+                }
+                _ => {
+                    if is_block_start {
+                        sides.top = len_v;
+                    } else if is_block_end {
+                        sides.bottom = len_v;
+                    } else if is_inline_start {
+                        if rtl {
+                            sides.right = len_v;
+                        } else {
+                            sides.left = len_v;
+                        }
+                    } else if rtl {
+                        sides.left = len_v;
+                    } else {
+                        sides.right = len_v;
+                    }
+                }
             }
             true
         }
@@ -452,18 +522,63 @@ pub(crate) fn apply_logical_motion(
                 _ => return Some(false),
             };
             let block = name.ends_with("block");
+            let wm = style.writing_mode;
+            let rtl = matches!(style.direction, Some(TextDirection::Rtl));
             let margins = name.starts_with("margin");
             let sides = if margins {
                 &mut style.margin
             } else {
                 &mut style.padding
             };
-            if block {
-                sides.top = Some(start);
-                sides.bottom = Some(end);
-            } else {
-                sides.left = Some(start);
-                sides.right = Some(end);
+            match wm {
+                Some(WritingMode::VerticalRl | WritingMode::SidewaysRl) => {
+                    if block {
+                        sides.right = Some(start);
+                        sides.left = Some(end);
+                    } else if rtl {
+                        sides.bottom = Some(start);
+                        sides.top = Some(end);
+                    } else {
+                        sides.top = Some(start);
+                        sides.bottom = Some(end);
+                    }
+                }
+                Some(WritingMode::VerticalLr) => {
+                    if block {
+                        sides.left = Some(start);
+                        sides.right = Some(end);
+                    } else if rtl {
+                        sides.bottom = Some(start);
+                        sides.top = Some(end);
+                    } else {
+                        sides.top = Some(start);
+                        sides.bottom = Some(end);
+                    }
+                }
+                Some(WritingMode::SidewaysLr) => {
+                    if block {
+                        sides.left = Some(start);
+                        sides.right = Some(end);
+                    } else if rtl {
+                        sides.top = Some(start);
+                        sides.bottom = Some(end);
+                    } else {
+                        sides.bottom = Some(start);
+                        sides.top = Some(end);
+                    }
+                }
+                _ => {
+                    if block {
+                        sides.top = Some(start);
+                        sides.bottom = Some(end);
+                    } else if rtl {
+                        sides.right = Some(start);
+                        sides.left = Some(end);
+                    } else {
+                        sides.left = Some(start);
+                        sides.right = Some(end);
+                    }
+                }
             }
             true
         }
@@ -750,6 +865,76 @@ pub(crate) fn apply_position(
                 _ => return Some(false),
             };
             true
+        }
+        "contain" => {
+            let low = v.to_ascii_lowercase();
+            if low == "none" {
+                style.contain_layout = false;
+                style.contain_paint = false;
+                true
+            } else if low == "strict" || low == "content" {
+                style.contain_layout = true;
+                style.contain_paint = true;
+                true
+            } else {
+                let mut layout = false;
+                let mut paint = false;
+                let mut valid = false;
+                for tok in low.split_whitespace() {
+                    match tok {
+                        "layout" => {
+                            layout = true;
+                            valid = true;
+                        }
+                        "paint" => {
+                            paint = true;
+                            valid = true;
+                        }
+                        "size" | "inline-size" | "style" => {
+                            valid = true;
+                        }
+                        _ => return Some(false),
+                    }
+                }
+                if !valid {
+                    return Some(false);
+                }
+                style.contain_layout = layout;
+                style.contain_paint = paint;
+                true
+            }
+        }
+        "will-change" => {
+            let low = v.to_ascii_lowercase();
+            if low == "auto" {
+                style.will_change_cb = false;
+                true
+            } else {
+                let mut cb = false;
+                let mut any = false;
+                for tok in low.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                    any = true;
+                    if matches!(
+                        tok,
+                        "transform"
+                            | "perspective"
+                            | "filter"
+                            | "backdrop-filter"
+                            | "contain"
+                            | "transform-style"
+                            | "translate"
+                            | "rotate"
+                            | "scale"
+                    ) {
+                        cb = true;
+                    }
+                }
+                if !any {
+                    return Some(false);
+                }
+                style.will_change_cb = cb;
+                true
+            }
         }
         "content" => match parse_content_value(value) {
             // none/normal (or unparseable) leave the field unset: no pseudo

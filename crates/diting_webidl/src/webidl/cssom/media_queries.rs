@@ -973,7 +973,19 @@ fn mql_mod_listener<'s>(
         throw_type_error(scope, "Illegal invocation");
         return;
     };
-    if args.length() < 1 || args.get(0).is_null_or_undefined() {
+    if args.length() < 1 {
+        let name = if is_add {
+            "addListener"
+        } else {
+            "removeListener"
+        };
+        throw_type_error(
+            scope,
+            &format!("Failed to execute '{name}' on 'MediaQueryList': 1 argument required, but only 0 present."),
+        );
+        return;
+    }
+    if args.get(0).is_null_or_undefined() {
         return;
     }
     let cb = args.get(0);
@@ -1103,11 +1115,23 @@ fn mq_async_cb<'s>(
 }
 
 webidl_cb!(fn cb_match_media(scope, args, mut rv) -> Option<()> {
+    let global = scope.get_current_context().global(scope);
+    let this = args.this();
+    if !this.strict_equals(global.into())
+        && !crate::webidl::core::value_families::is_instance_of_global(
+            scope,
+            global,
+            this.into(),
+            "Window",
+        )
+    {
+        throw_type_error(scope, "Illegal invocation");
+        return None;
+    }
     if !crate::webidl::finalize::finalize_ladders::check_min_args(scope, args.length(), 1, "Window", "matchMedia") {
         return None;
     }
     let slot = args.data().int32_value(scope).unwrap_or(-1);
-    let global = scope.get_current_context().global(scope);
     let ctor = prop_fn(scope, global, "MediaQueryList")?;
     let mq = ctor.new_instance(scope, &[args.get(0)])?;
     if let Some(st) = mq_state(scope, global, slot) {
@@ -1156,10 +1180,11 @@ pub fn install_media_queries(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
 
     let ctor = mk_ctor(scope, cb_mql_ctor, "MediaQueryList", 1, slot_v);
     let proto = prop_obj(scope, ctor.into(), "prototype").unwrap();
-    if let Some(et_proto) =
-        prop_obj(scope, global, "EventTarget").and_then(|et| get_prop(scope, et, "prototype"))
-    {
-        let _ = proto.set_prototype(scope, et_proto);
+    if let Some(et_ctor) = prop_obj(scope, global, "EventTarget") {
+        let _ = ctor.set_prototype(scope, et_ctor.into());
+        if let Some(et_proto) = get_prop(scope, et_ctor, "prototype") {
+            let _ = proto.set_prototype(scope, et_proto);
+        }
     }
     def_acc_data(
         scope,

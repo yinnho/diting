@@ -578,6 +578,13 @@ webidl_cb!(fn cb_hist_go(scope, global, args) -> Option<()> {
     let st_v = idx_obj(scope, stack, next as u32)
         .and_then(|e| get_prop(scope, e, "state"))
         .unwrap_or_else(|| v8::null(scope).into());
+    if super::nav_activation::hist_urls_hash_changed(&prev_url, &next_url) {
+        if let Some(doc) = prop_obj(scope, global, "document") {
+            crate::webidl::window::window_shims::loc_scroll_to_fragment_on(
+                scope, global, doc, &next_url, true,
+            );
+        }
+    }
     hist_fire_popstate(scope, global, st_v);
     hist_queue_hashchange(scope, global, &prev_url, &next_url);
 });

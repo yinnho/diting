@@ -60,11 +60,32 @@ pub(crate) fn query_current_css_zoom(
     query_node_css_zoom(scope, global, el)
 }
 
+fn check_elem_brand(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    require_html: bool,
+) -> bool {
+    let want = if require_html {
+        crate::dom_wrapper::DOM_BRAND_HTML
+    } else {
+        crate::dom_wrapper::DOM_BRAND_ELEMENT
+    };
+    if crate::dom_wrapper::dom_node_nid_and_brand(scope, this).is_some_and(|(_, b)| (b & want) != 0)
+    {
+        return true;
+    }
+    crate::webidl::core::convert::illegal_invocation(scope);
+    false
+}
+
 webidl_cb!(fn cb_el_current_css_zoom_get(scope, args, mut rv) {
     if scope.is_execution_terminating() {
         return;
     }
     let this = args.this();
+    if !check_elem_brand(scope, this, false) {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let z = query_current_css_zoom(scope, global, this);
     rv.set_double(z);
@@ -76,19 +97,73 @@ pub(crate) fn is_viewport_root(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
 ) -> bool {
+    let mut tag_is_html = false;
+    let mut tag_is_body = false;
     if let Some(nid) = nid_i32(scope, el) {
-        if let Some(is_candidate) = crate::dom_direct::with_dom_tree(scope, |h| {
+        if let Some((h, b)) = crate::dom_direct::with_dom_tree(scope, |h| {
             let tag = h.raw_tag_name(nid);
-            tag.eq_ignore_ascii_case("html") || tag.eq_ignore_ascii_case("body")
+            (
+                tag.eq_ignore_ascii_case("html"),
+                tag.eq_ignore_ascii_case("body"),
+            )
         }) {
-            if !is_candidate {
+            if !h && !b {
                 return false;
             }
+            tag_is_html = h;
+            tag_is_body = b;
         }
     }
-    get_prop(scope, el, "tagName")
-        .and_then(|v| v.to_string(scope))
-        .is_some_and(|s| matches!(s.to_rust_string_lossy(scope).as_str(), "HTML" | "BODY"))
+    if !tag_is_html && !tag_is_body {
+        match get_prop(scope, el, "tagName")
+            .and_then(|v| v.to_string(scope))
+            .map(|s| s.to_rust_string_lossy(scope))
+            .as_deref()
+        {
+            Some("HTML") => tag_is_html = true,
+            Some("BODY") => tag_is_body = true,
+            _ => return false,
+        }
+    }
+    let Some(doc) = get_prop(scope, el, "ownerDocument")
+        .filter(|v| v.is_object() && !v.is_null())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return tag_is_html;
+    };
+    let is_quirks = get_prop(scope, doc, "compatMode")
+        .is_some_and(|v| v.to_rust_string_lossy(scope) == "BackCompat");
+    if !is_quirks {
+        return tag_is_html
+            && get_prop(scope, doc, "documentElement").is_some_and(|r| r.strict_equals(el.into()));
+    }
+    tag_is_body
+        && get_prop(scope, doc, "scrollingElement")
+            .is_some_and(|se| !se.is_null_or_undefined() && se.strict_equals(el.into()))
+}
+
+/// Returns the document's root `<html>` element when `el` is the viewport
+/// scrolling element (so viewport scroll extent and iframe viewport scroll
+/// offsets share one canonical storage node even in Quirks Mode where
+/// `document.scrollingElement === document.body`).
+pub(crate) fn viewport_storage_el<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'s, v8::Object>,
+) -> Local<'s, v8::Object> {
+    if is_viewport_root(scope, el) {
+        let doc = get_prop(scope, el, "ownerDocument")
+            .filter(|v| v.is_object() && !v.is_null())
+            .or_else(|| get_prop(scope, global, "document"))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+        if let Some(root) = doc
+            .and_then(|d| get_prop(scope, d, "documentElement"))
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            return root;
+        }
+    }
+    el
 }
 
 pub(crate) fn is_node_viewport_fixed(
@@ -152,27 +227,10 @@ pub(crate) fn query_client_offset_geom(
 }
 
 pub(crate) fn root_scroller<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    _scope: &mut v8::PinScope<'s, '_>,
+    _global: Local<'_, v8::Object>,
     el: Local<'s, v8::Object>,
 ) -> Local<'s, v8::Object> {
-    let is_body = get_prop(scope, el, "tagName")
-        .and_then(|v| v.to_string(scope))
-        .is_some_and(|s| s.to_rust_string_lossy(scope) == "BODY");
-    if is_body {
-        let doc = get_prop(scope, el, "ownerDocument")
-            .filter(|v| v.is_object() && !v.is_null())
-            .or_else(|| get_prop(scope, global, "document"))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-        if let Some(root) = doc
-            .and_then(|d| get_prop(scope, d, "documentElement"))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if !root.strict_equals(el.into()) {
-                return root;
-            }
-        }
-    }
     el
 }
 
@@ -472,8 +530,12 @@ webidl_cb!(fn cb_el_geom_get(scope, args, mut rv) {
         return;
     }
     let this = args.this();
+    let mode = args.data().int32_value(scope).unwrap_or(0);
+    if !check_elem_brand(scope, this, mode <= 4) {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
-    match args.data().int32_value(scope).unwrap_or(0) {
+    match mode {
         0 | 1 => {
             let axis_w = args.data().int32_value(scope).unwrap_or(0) == 0;
             let conn = get_prop(scope, this, "isConnected").is_some_and(|v| v.boolean_value(scope))
@@ -616,12 +678,14 @@ webidl_cb!(fn cb_el_geom_get(scope, args, mut rv) {
             rv.set_double(n);
         }
         7 => {
-            let n = el_scroll_extent(scope, global, this, true)
+            let extent_el = viewport_storage_el(scope, global, this);
+            let n = el_scroll_extent(scope, global, extent_el, true)
                 .unwrap_or_else(|| el_extent(scope, global, this, true, 100.0));
             rv.set_double(n);
         }
         _ => {
-            let n = el_scroll_extent(scope, global, this, false)
+            let extent_el = viewport_storage_el(scope, global, this);
+            let n = el_scroll_extent(scope, global, extent_el, false)
                 .unwrap_or_else(|| el_extent(scope, global, this, false, 20.0));
             rv.set_double(n);
         }
@@ -650,6 +714,9 @@ webidl_cb!(fn cb_el_gbcr(scope, args, mut rv) {
         return;
     }
     let this = args.this();
+    if !check_elem_brand(scope, this, false) {
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:clickTarget", this.into());
 
@@ -805,8 +872,12 @@ webidl_cb!(fn cb_el_gbcr(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_el_gcr(scope, args, mut rv) {
+    let this = args.this();
+    if !check_elem_brand(scope, this, false) {
+        return;
+    }
     let out = v8::Array::new(scope, 1);
-    if let Some(r) = call_method(scope, args.this(), "getBoundingClientRect", &[]) {
+    if let Some(r) = call_method(scope, this, "getBoundingClientRect", &[]) {
         out.set_index(scope, 0, r);
     }
     rv.set(out.into());
@@ -1018,6 +1089,9 @@ webidl_cb!(fn cb_el_check_visibility(scope, args, mut rv) {
         return;
     }
     let this = args.this();
+    if !check_elem_brand(scope, this, false) {
+        return;
+    }
     if !get_prop(scope, this, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
         rv.set_bool(false);
         return;

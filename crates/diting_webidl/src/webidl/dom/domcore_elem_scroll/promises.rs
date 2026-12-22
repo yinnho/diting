@@ -202,27 +202,11 @@ pub(super) fn settle_smooth_resolvers(
 
 pub(super) fn is_scroller_detached(
     scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
     scroller: Local<'_, v8::Object>,
 ) -> bool {
-    if !is_viewport_root(scope, scroller)
-        && !get_prop(scope, scroller, "isConnected").is_some_and(|v| v.boolean_value(scope))
-    {
-        return true;
-    }
-    if let Some(doc) = get_prop(scope, scroller, "ownerDocument")
-        .filter(|v| v.is_object() && !v.is_null())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if let Some(ife) = get_prop(scope, doc, "_iframeEl")
-            .filter(|v| v.is_object() && !v.is_null())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if !get_prop(scope, ife, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
-                return true;
-            }
-        }
-    }
-    false
+    !is_viewport_root(scope, scroller)
+        && !super::cross_frame::is_el_connected_any_frame(scope, global, scroller)
 }
 
 /// Scans matching stylesheet rules + inline style on `el` for a single CSS property.
@@ -398,10 +382,16 @@ pub(super) fn has_smooth_scroll_behavior_elem(
     global: Local<'_, v8::Object>,
     styled_el: Local<'_, v8::Object>,
 ) -> bool {
+    let own_win = get_prop(scope, styled_el, "ownerDocument")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|d| get_prop(scope, d, "defaultView"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
     let cs_smooth = {
         v8::tc_scope!(let tc, scope);
-        call_global(tc, global, "getComputedStyle", &[styled_el.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        let cs = own_win
+            .and_then(|w| call_method(tc, w, "getComputedStyle", &[styled_el.into()]))
+            .or_else(|| call_global(tc, global, "getComputedStyle", &[styled_el.into()]));
+        cs.and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .is_some_and(|cs| cs_str(tc, cs, "scrollBehavior") == "smooth")
     };
     if cs_smooth {
@@ -414,6 +404,26 @@ pub(crate) enum ContainingBlock<'s> {
     Element(Local<'s, v8::Object>),
     Root,
     Viewport,
+}
+
+fn elem_computed_style<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let own_win = get_prop(scope, el, "ownerDocument")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|d| get_prop(scope, d, "defaultView"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    if let Some(w) = own_win {
+        if let Some(cs) = call_method(scope, w, "getComputedStyle", &[el.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            return Some(cs);
+        }
+    }
+    call_global(scope, global, "getComputedStyle", &[el.into()])
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
 }
 
 /// Walks one containing-block step upward from `el` using `parent_fn`.
@@ -429,8 +439,7 @@ where
 {
     let el_pos = {
         v8::tc_scope!(let tc, scope);
-        call_global(tc, global, "getComputedStyle", &[el.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        elem_computed_style(tc, global, el)
             .map(|cs| cs_get_prop(tc, cs, "position"))
             .unwrap_or_else(|| "static".to_string())
     };
@@ -453,11 +462,7 @@ where
                 ContainingBlock::Root
             };
         }
-        let cs_opt = {
-            v8::tc_scope!(let tc, scope);
-            call_global(tc, global, "getComputedStyle", &[anc.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        };
+        let cs_opt = elem_computed_style(scope, global, anc);
         let disp = cs_opt
             .map(|cs| cs_get_prop(scope, cs, "display"))
             .unwrap_or_default();

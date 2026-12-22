@@ -35,6 +35,42 @@ impl Drop for TransProbeGuard {
     }
 }
 
+/// Establish before-change snapshot for `el` when inline `transition` is
+/// authored before a property mutation (so `el.style.transition = ...;
+/// el.style.transform = ...;` starts a transition without requiring a prior
+/// `getComputedStyle(el)` flush).
+pub(crate) fn ensure_before_change_snapshot(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) {
+    if IN_TRANS_STYLE_PROBE.with(|c| c.get()) {
+        return;
+    }
+    if priv_get_obj(scope, el, PRIV_TRANS_LAST).is_some() {
+        return;
+    }
+    if prop_i32(scope, el, "nodeType") != Some(1) || !node_in_document(scope, global, el.into()) {
+        return;
+    }
+    IN_TRANS_STYLE_PROBE.with(|c| c.set(true));
+    let _guard = TransProbeGuard;
+    let Some(cs) = call_global(scope, global, "getComputedStyle", &[el.into()]).and_then(as_obj)
+    else {
+        return;
+    };
+    let snap_obj = v8::Object::new(scope);
+    for &p in &TRANS_WATCHED {
+        let pv = v8_str(scope, p);
+        let v = call_method(scope, cs, "getPropertyValue", &[pv.into()])
+            .filter(|v| !v.is_null_or_undefined())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        set_prop_str(scope, snap_obj, p, &v);
+    }
+    priv_set(scope, el, PRIV_TRANS_LAST, snap_obj.into());
+}
+
 /// Called from `getComputedStyle(el)` to establish before-change style on a
 /// forced style flush (so `getComputedStyle(el).opacity; el.style.transition = ...;
 /// el.style.opacity = 0; getComputedStyle(el).opacity;` starts transitions).
@@ -216,6 +252,9 @@ webidl_cb!(fn cb_trans_end_timer(scope, args) -> Option<()> {
         return None;
     }
     dispatch_transition_event(scope, global, el, "transitionend", &prop, duration);
+    crate::webidl::dom::domcore_elem_scroll::cross_frame::clamp_tracked_scrollers_on_frame(
+        scope, global,
+    );
 });
 
 fn arm_transition_events(

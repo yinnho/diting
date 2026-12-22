@@ -3,8 +3,7 @@
 
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_obj, as_str, priv_get_arr, priv_set, prop_fn, prop_obj, prop_u32,
-    set_prop_bool, set_prop_f64, set_prop_str, webidl_cb,
+    as_fn, as_obj, as_str, priv_get_arr, priv_set, prop_obj, prop_u32, set_prop_str, webidl_cb,
 };
 use v8::{self, Local};
 
@@ -487,10 +486,9 @@ pub(crate) fn do_window_scroll_on(
     y: Local<'_, v8::Value>,
     relative: bool,
 ) {
-    let Some((doc, root)) = scroll_doc_and_root(scope, global, win_obj) else {
+    let Some((_doc, root)) = scroll_doc_and_root(scope, global, win_obj) else {
         return;
     };
-    let is_main = win_obj.strict_equals(global.into());
     let before_left = num_prop_or_zero(scope, root, "scrollLeft");
     let before_top = num_prop_or_zero(scope, root, "scrollTop");
 
@@ -508,16 +506,6 @@ pub(crate) fn do_window_scroll_on(
         (x, y, "auto".to_string())
     };
 
-    if relative && is_main {
-        let dx_req = num_or_zero(scope, Some(left_v));
-        let dy_req = num_or_zero(scope, Some(top_v));
-        if crate::webidl::dom::event_hooks::consume_wheel_container_scroll(
-            scope, global, dx_req, dy_req,
-        ) {
-            return;
-        }
-    }
-
     let left_num = if !left_v.is_undefined() {
         let base = if relative { before_left } else { 0.0 };
         Some(base + num_or_zero(scope, Some(left_v)))
@@ -530,86 +518,9 @@ pub(crate) fn do_window_scroll_on(
     } else {
         None
     };
-    if is_main {
-        crate::webidl::dom::domcore_elem_scroll::perform_scroll_to_coords(
-            scope, global, root, left_num, top_num, &behavior,
-        );
-        return;
-    }
-
-    crate::webidl::dom::domcore_elem_scroll::cancel_smooth_scroll(scope, root);
-    set_prop_bool(scope, root, "_scrollSuppress", true);
-    if let Some(lv) = left_num {
-        set_prop_f64(scope, root, "scrollLeft", lv);
-    }
-    if let Some(tv_n) = top_num {
-        set_prop_f64(scope, root, "scrollTop", tv_n);
-    }
-    set_prop_bool(scope, root, "_scrollSuppress", false);
-
-    let after_left = num_prop_or_zero(scope, root, "scrollLeft");
-    let after_top = num_prop_or_zero(scope, root, "scrollTop");
-    if after_left == before_left && after_top == before_top {
-        return;
-    }
-    crate::webidl::dom::intersection_api::schedule_intersection_recheck(scope, global);
-
-    let win_et = if is_main {
-        Local::new(scope, global)
-    } else {
-        crate::webidl::iframe::iframe_proxy::event_target_for_iframe_win(scope, global, win_obj)
-    };
-    let targets = v8::Array::new(scope, 2);
-    let _ = targets.set_index(scope, 0, doc.into());
-    let _ = targets.set_index(scope, 1, win_et.into());
-
-    if let Some(cb) = v8::Function::builder(
-        |scope: &mut v8::PinScope<'_, '_>,
-         args: v8::FunctionCallbackArguments<'_>,
-         rv: v8::ReturnValue<'_>| {
-            diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |scope, args, _rv| {
-                v8::tc_scope!(let tc, scope);
-                let global = tc.get_current_context().global(tc);
-                let arr = as_arr(args.data());
-                let doc = arr.and_then(|a| a.get_index(tc, 0)).and_then(as_obj);
-                let win_target = arr
-                    .and_then(|a| a.get_index(tc, 1))
-                    .and_then(as_obj)
-                    .unwrap_or(global);
-                let ev_ctor = prop_fn(tc, global, "Event");
-                if let Some(ctor) = ev_ctor {
-                    let scroll_s = v8_str(tc, "scroll");
-                    let no_bub = v8::Object::new(tc);
-                    set_prop_bool(tc, no_bub, "bubbles", false);
-                    if let Some(d) = doc {
-                        if let Some(ev) = ctor.new_instance(tc, &[scroll_s.into(), no_bub.into()]) {
-                            let _ = call_method(tc, d, "dispatchEvent", &[ev.into()]);
-                        }
-                    }
-                    if let Some(ev) = ctor.new_instance(tc, &[scroll_s.into(), no_bub.into()]) {
-                        let _ = call_method(tc, win_target, "dispatchEvent", &[ev.into()]);
-                    }
-                    if let Some(d) = doc {
-                        let se_s = v8_str(tc, "scrollend");
-                        let bub = v8::Object::new(tc);
-                        set_prop_bool(tc, bub, "bubbles", true);
-                        if let Some(ev) = ctor.new_instance(tc, &[se_s.into(), bub.into()]) {
-                            let _ = call_method(tc, d, "dispatchEvent", &[ev.into()]);
-                        }
-                    }
-                }
-                if tc.has_caught() && !tc.has_terminated() {
-                    tc.reset();
-                }
-            });
-        },
-    )
-    .data(targets.into())
-    .build(scope)
-    {
-        let zero = v8::Integer::new(scope, 0);
-        let _ = call_global(scope, global, "setTimeout", &[cb.into(), zero.into()]);
-    }
+    crate::webidl::dom::domcore_elem_scroll::perform_scroll_to_coords(
+        scope, global, root, left_num, top_num, &behavior,
+    );
 }
 
 fn do_window_scroll(
@@ -636,6 +547,18 @@ webidl_cb!(pub(crate) fn cb_scroll_alias(scope, global, args) {
 
 // data: 0 = scrollLeft, 1 = scrollTop
 webidl_cb!(pub(crate) fn cb_scroll_offset_get(scope, global, args, mut rv) {
+    let this = args.this();
+    if !this.strict_equals(global.into())
+        && !crate::webidl::core::value_families::is_instance_of_global(
+            scope,
+            global,
+            this.into(),
+            "Window",
+        )
+    {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    }
     let prop = if args.data().int32_value(scope).unwrap_or(0) == 0 {
         "scrollLeft"
     } else {

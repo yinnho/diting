@@ -78,6 +78,7 @@ fn is_geometry_node(
     is_instance_of_global(scope, global, val, "Element")
         || is_instance_of_global(scope, global, val, "Text")
         || is_instance_of_global(scope, global, val, "Document")
+        || is_instance_of_global(scope, global, val, "CSSPseudoElement")
 }
 
 /// 2D affine matrix `[a, b, c, d, tx, ty]` mapping local `(x, y)` to viewport:
@@ -110,6 +111,19 @@ impl Affine2D {
         )
     }
 
+    /// Compose `self ∘ inner` (apply `inner` first, then `self`).
+    #[inline]
+    fn compose(self, inner: Self) -> Self {
+        Self {
+            a: self.a * inner.a + self.c * inner.b,
+            b: self.b * inner.a + self.d * inner.b,
+            c: self.a * inner.c + self.c * inner.d,
+            d: self.b * inner.c + self.d * inner.d,
+            tx: self.a * inner.tx + self.c * inner.ty + self.tx,
+            ty: self.b * inner.tx + self.d * inner.ty + self.ty,
+        }
+    }
+
     #[inline]
     fn apply_inv(self, vx: f64, vy: f64) -> (f64, f64) {
         let det = self.a * self.d - self.b * self.c;
@@ -125,36 +139,233 @@ impl Affine2D {
     }
 }
 
-fn iframe_content_offset(
+fn node_owner_doc<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    node: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    if prop_i32(scope, node, "nodeType") == Some(9) {
+        return Some(Local::new(scope, node));
+    }
+    if is_instance_of_global(scope, global, node.into(), "CSSPseudoElement") {
+        if let Some(host) = prop_obj(scope, node, "element") {
+            return prop_obj(scope, host, "ownerDocument")
+                .or_else(|| prop_obj(scope, global, "document"));
+        }
+    }
+    prop_obj(scope, node, "ownerDocument").or_else(|| prop_obj(scope, global, "document"))
+}
+
+fn throw_receiver_dom_exception(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    receiver: Local<'_, v8::Object>,
+    name: &str,
+    msg: &str,
+) {
+    let ctor = node_owner_doc(scope, global, receiver)
+        .and_then(|d| prop_obj(scope, d, "defaultView"))
+        .and_then(|w| prop_fn(scope, w, "DOMException"))
+        .or_else(|| prop_fn(scope, global, "DOMException"));
+    if let Some(c) = ctor {
+        let mv = v8_str(scope, msg);
+        let nv = v8_str(scope, name);
+        if let Some(ex) = c.new_instance(scope, &[mv.into(), nv.into()]) {
+            scope.throw_exception(ex.into());
+            return;
+        }
+    }
+    crate::webidl::core::convert::throw_dom_exception(scope, msg, name);
+}
+
+fn collect_doc_chain<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    start: Local<'s, v8::Object>,
+) -> Vec<(Local<'s, v8::Object>, Option<Local<'s, v8::Object>>)> {
+    let mut out = Vec::new();
+    let mut cur = start;
+    for _ in 0..16 {
+        let ife = prop_obj(scope, cur, "_iframeEl");
+        out.push((cur, ife));
+        let Some(el) = ife else { break };
+        let Some(pdoc) =
+            prop_obj(scope, el, "ownerDocument").or_else(|| prop_obj(scope, global, "document"))
+        else {
+            break;
+        };
+        if pdoc.strict_equals(cur.into()) {
+            break;
+        }
+        cur = pdoc;
+    }
+    out
+}
+
+/// Checks CSSOM View / csswg#14170: every frame hop between `receiver` and
+/// `other` up to their lowest common ancestor document must be same-origin,
+/// preventing A-B-A frame path leaks. Throws receiver-realm `SecurityError`
+/// and returns `false` when any hop is cross-origin.
+fn check_same_origin_geometry_path(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    receiver: Local<'_, v8::Object>,
+    other: Local<'_, v8::Object>,
+    pre: &str,
+) -> bool {
+    let (Some(d1), Some(d2)) = (
+        node_owner_doc(scope, global, receiver),
+        node_owner_doc(scope, global, other),
+    ) else {
+        return true;
+    };
+    if d1.strict_equals(d2.into()) {
+        return true;
+    }
+    let c1 = collect_doc_chain(scope, global, d1);
+    let c2 = collect_doc_chain(scope, global, d2);
+    // Find lowest common ancestor document index in c1 and c2.
+    let mut lca1 = c1.len();
+    let mut lca2 = c2.len();
+    'outer: for (i, (doc_a, _)) in c1.iter().enumerate() {
+        for (j, (doc_b, _)) in c2.iter().enumerate() {
+            if doc_a.strict_equals((*doc_b).into()) {
+                lca1 = i;
+                lca2 = j;
+                break 'outer;
+            }
+        }
+    }
+    let mut cross = false;
+    for (doc, ife_opt) in c1.iter().take(lca1).chain(c2.iter().take(lca2)) {
+        if let Some(ife) = ife_opt {
+            if !crate::webidl::dom::domcore_elem_scroll::cross_frame::is_same_origin_with_parent_iframe(
+                scope, global, *ife, *doc,
+            ) {
+                cross = true;
+                break;
+            }
+        }
+    }
+    if cross {
+        throw_receiver_dom_exception(
+            scope,
+            global,
+            receiver,
+            "SecurityError",
+            &format!("{pre}: Geometry conversion across a cross-origin frame path is not allowed."),
+        );
+        return false;
+    }
+    true
+}
+
+fn node_computed_style<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    if let Some(win) =
+        prop_obj(scope, el, "ownerDocument").and_then(|d| prop_obj(scope, d, "defaultView"))
+    {
+        if let Some(cs) = call_method(scope, win, "getComputedStyle", &[el.into()]).and_then(as_obj)
+        {
+            return Some(cs);
+        }
+    }
+    call_global(scope, global, "getComputedStyle", &[el.into()]).and_then(as_obj)
+}
+
+/// Full 2D affine mapping from `node`'s iframe viewport coordinates to the
+/// top-level document's viewport coordinates (including nested iframe
+/// borders, padding, scroll, and CSS transforms).
+fn iframe_content_transform(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    node: Local<'_, v8::Object>,
+) -> Affine2D {
+    let Some(mut cur_doc) = node_owner_doc(scope, global, node) else {
+        return Affine2D::IDENTITY;
+    };
+    let mut total = Affine2D::IDENTITY;
+    for _ in 0..16 {
+        let Some(iframe_el) = prop_obj(scope, cur_doc, "_iframeEl") else {
+            break;
+        };
+        let cs = node_computed_style(scope, global, iframe_el);
+        let zoom = prop_f64(scope, iframe_el, "currentCSSZoom")
+            .filter(|z| z.is_finite() && *z > 0.0)
+            .unwrap_or(1.0);
+        let (bl, bt, pl, pt) = cs.map_or((0.0, 0.0, 0.0, 0.0), |c| {
+            (
+                cs_px(scope, c, "borderLeftWidth") * zoom,
+                cs_px(scope, c, "borderTopWidth") * zoom,
+                cs_px(scope, c, "paddingLeft") * zoom,
+                cs_px(scope, c, "paddingTop") * zoom,
+            )
+        });
+        let hop = if let Some(lg) = query_local_geom_full(scope, global, iframe_el) {
+            let [lx0, ly0, _lw, _lh, a, b, c, d, e, f] = lg;
+            let (sx, sy) = if is_iframe_doc_fast(scope, global, iframe_el) {
+                iframe_doc_scroll_xy(scope, global, iframe_el)
+            } else if nid_i32(scope, iframe_el)
+                .is_some_and(|id| is_node_viewport_fixed(scope, global, id))
+            {
+                (0.0, 0.0)
+            } else {
+                root_scroll_xy(scope, global)
+            };
+            let u0 = lx0 + bl + pl;
+            let v0 = ly0 + bt + pt;
+            let tx = a * u0 + c * v0 + e - sx;
+            let ty = b * u0 + d * v0 + f - sy;
+            Affine2D { a, b, c, d, tx, ty }
+        } else if let Some(bcr) =
+            call_method(scope, iframe_el, "getBoundingClientRect", &[]).and_then(as_obj)
+        {
+            let (bx, by, _, _) = rect_nums(scope, bcr);
+            Affine2D {
+                tx: bx + bl + pl,
+                ty: by + bt + pt,
+                ..Affine2D::IDENTITY
+            }
+        } else {
+            Affine2D::IDENTITY
+        };
+        total = hop.compose(total);
+        let Some(pdoc) = prop_obj(scope, iframe_el, "ownerDocument") else {
+            break;
+        };
+        if pdoc.strict_equals(cur_doc.into()) {
+            break;
+        }
+        cur_doc = pdoc;
+    }
+    total
+}
+
+fn iframe_doc_scroll_xy(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     node: Local<'_, v8::Object>,
 ) -> (f64, f64) {
-    if !is_iframe_doc_fast(scope, global, node) {
-        return (0.0, 0.0);
-    }
-    let Some(iframe_el) = call_global(scope, global, "_ditingIframeDoc", &[node.into()])
-        .and_then(as_obj)
-        .and_then(|d| get_prop(scope, d, "_iframeEl"))
-        .and_then(as_obj)
-    else {
+    let Some(doc) = node_owner_doc(scope, global, node) else {
         return (0.0, 0.0);
     };
-    let Some(bcr) = call_method(scope, iframe_el, "getBoundingClientRect", &[]).and_then(as_obj)
-    else {
+    let Some(de) = prop_obj(scope, doc, "documentElement") else {
         return (0.0, 0.0);
     };
-    let (bx, by, _, _) = rect_nums(scope, bcr);
-    let cs = call_global(scope, global, "getComputedStyle", &[iframe_el.into()]).and_then(as_obj);
-    let (bl, bt, pl, pt) = cs.map_or((0.0, 0.0, 0.0, 0.0), |c| {
+    let Some(rnid) = nid_i32(scope, de) else {
+        return (0.0, 0.0);
+    };
+    crate::layout_host::with_layout_host_ref(scope, |h| {
+        let (x, y) = h.scroll_pos(rnid, false);
         (
-            cs_px(scope, c, "borderLeftWidth"),
-            cs_px(scope, c, "borderTopWidth"),
-            cs_px(scope, c, "paddingLeft"),
-            cs_px(scope, c, "paddingTop"),
+            if x.is_nan() { 0.0 } else { x },
+            if y.is_nan() { 0.0 } else { y },
         )
-    });
-    (bx + bl + pl, by + bt + pt)
+    })
+    .unwrap_or((0.0, 0.0))
 }
 
 fn box_insets(
@@ -200,7 +411,7 @@ fn node_viewport_quads(
 
     // Document (nodeType == 9)
     if nt == 9 {
-        let (ox, oy) = iframe_content_offset(scope, global, node);
+        let frame_m = iframe_content_transform(scope, global, node);
         let (vw, vh) = if is_iframe_doc_fast(scope, global, node) {
             prop_obj(scope, node, "documentElement")
                 .and_then(|de| call_global(scope, global, "_ditingIframeViewport", &[de.into()]))
@@ -214,11 +425,74 @@ fn node_viewport_quads(
         } else {
             implicit_root_viewport(scope, global)
         };
-        let q = [(ox, oy), (ox + vw, oy), (ox + vw, oy + vh), (ox, oy + vh)];
+        let q = [
+            frame_m.apply(0.0, 0.0),
+            frame_m.apply(vw, 0.0),
+            frame_m.apply(vw, vh),
+            frame_m.apply(0.0, vh),
+        ];
+        return (vec![q], frame_m);
+    }
+
+    // CSSPseudoElement (e.g. el.pseudo("::before") / el.pseudo("::after"))
+    if is_instance_of_global(scope, global, node.into(), "CSSPseudoElement") {
+        let Some(host) = prop_obj(scope, node, "element") else {
+            return (Vec::new(), Affine2D::IDENTITY);
+        };
+        let ptype = get_prop(scope, node, "type")
+            .and_then(|v| v.to_string(scope))
+            .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        if !prop_bool(scope, host, "isConnected") || has_display_none_in_chain(scope, global, host)
+        {
+            return (Vec::new(), Affine2D::IDENTITY);
+        }
+        let pt_v = v8_str(scope, &ptype);
+        let pcs = call_global(
+            scope,
+            global,
+            "getComputedStyle",
+            &[host.into(), pt_v.into()],
+        )
+        .and_then(as_obj);
+        let Some(pcs) = pcs else {
+            return (Vec::new(), Affine2D::IDENTITY);
+        };
+        let content = cs_str(scope, pcs, "content");
+        let disp = cs_str(scope, pcs, "display");
+        if content.is_empty() || content == "none" || content == "normal" || disp == "none" {
+            return (Vec::new(), Affine2D::IDENTITY);
+        }
+        let zoom = prop_f64(scope, host, "currentCSSZoom")
+            .filter(|z| z.is_finite() && *z > 0.0)
+            .unwrap_or(1.0);
+        let (host_quads, host_m) = node_viewport_quads(scope, global, host, CssBox::Content);
+        let Some(hq) = host_quads.first() else {
+            return (Vec::new(), Affine2D::IDENTITY);
+        };
+        let pw = cs_px(scope, pcs, "width") * zoom;
+        let ph = cs_px(scope, pcs, "height") * zoom;
+        let (dx0, dy0, dx1, dy1) = box_insets(scope, pcs, css_box, zoom);
+        let (bx0, by0) = hq[0];
+        let bw = if pw > 0.0 {
+            pw
+        } else {
+            (hq[1].0 - hq[0].0).max(0.0)
+        };
+        let bh = if ph > 0.0 {
+            ph
+        } else {
+            (hq[3].1 - hq[0].1).max(0.0)
+        };
+        let x0 = bx0 + dx0;
+        let y0 = by0 + dy0;
+        let x1 = (bx0 + bw - dx1).max(x0);
+        let y1 = (by0 + bh - dy1).max(y0);
+        let q = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
         let m = Affine2D {
-            tx: ox,
-            ty: oy,
-            ..Affine2D::IDENTITY
+            tx: x0,
+            ty: y0,
+            ..host_m
         };
         return (vec![q], m);
     }
@@ -236,7 +510,7 @@ fn node_viewport_quads(
         }
         let doc =
             prop_obj(scope, node, "ownerDocument").or_else(|| prop_obj(scope, global, "document"));
-        let (ox, oy) = iframe_content_offset(scope, global, node);
+        let frame_m = iframe_content_transform(scope, global, node);
         let mut quads = Vec::new();
         if let Some(range) = doc
             .and_then(|d| call_method(scope, d, "createRange", &[]))
@@ -249,10 +523,10 @@ fn node_viewport_quads(
                     if let Some(r) = idx_obj(scope, rects, i) {
                         let (rx, ry, rw, rh) = rect_nums(scope, r);
                         quads.push([
-                            (ox + rx, oy + ry),
-                            (ox + rx + rw, oy + ry),
-                            (ox + rx + rw, oy + ry + rh),
-                            (ox + rx, oy + ry + rh),
+                            frame_m.apply(rx, ry),
+                            frame_m.apply(rx + rw, ry),
+                            frame_m.apply(rx + rw, ry + rh),
+                            frame_m.apply(rx, ry + rh),
                         ]);
                     }
                 }
@@ -263,18 +537,20 @@ fn node_viewport_quads(
             .map(|q| Affine2D {
                 tx: q[0].0,
                 ty: q[0].1,
-                ..Affine2D::IDENTITY
+                ..frame_m
             })
-            .unwrap_or(Affine2D::IDENTITY);
+            .unwrap_or(frame_m);
         return (quads, m);
     }
 
     // Element (nodeType == 1)
-    let conn = prop_bool(scope, node, "isConnected");
+    let conn = crate::webidl::dom::domcore_elem_scroll::cross_frame::is_el_connected_any_frame(
+        scope, global, node,
+    );
     if !conn || has_display_none_in_chain(scope, global, node) {
         return (Vec::new(), Affine2D::IDENTITY);
     }
-    let cs = call_global(scope, global, "getComputedStyle", &[node.into()]).and_then(as_obj);
+    let cs = node_computed_style(scope, global, node);
     let display = cs.map(|c| cs_str(scope, c, "display")).unwrap_or_default();
     if display == "none" || display == "contents" {
         return (Vec::new(), Affine2D::IDENTITY);
@@ -286,30 +562,43 @@ fn node_viewport_quads(
         box_insets(scope, c, css_box, zoom)
     });
     let clamp_inner = matches!(css_box, CssBox::Padding | CssBox::Content);
-    let (ox, oy) = iframe_content_offset(scope, global, node);
+    let frame_m = iframe_content_transform(scope, global, node);
 
     // Inline multi-fragment fallback via getClientRects() when > 1 rect.
+    // CSS Break 3 §5.4: `box-decoration-break: slice` (initial) applies the
+    // inline-start box edge only to the first fragment and inline-end only to
+    // the last fragment.
     if display == "inline" {
         if let Some(rects) = call_method(scope, node, "getClientRects", &[]).and_then(as_obj) {
             let len = prop_u32(scope, rects, "length").unwrap_or(0);
             if len > 1 {
+                let is_clone = cs
+                    .map(|c| cs_str(scope, c, "boxDecorationBreak") == "clone")
+                    .unwrap_or(false);
                 let mut quads = Vec::with_capacity(len as usize);
                 for i in 0..len {
                     if let Some(r) = idx_obj(scope, rects, i) {
                         let (rx, ry, rw, rh) = rect_nums(scope, r);
-                        let x0 = ox + rx + dx0;
-                        let y0 = oy + ry + dy0;
+                        let l_dx = if is_clone || i == 0 { dx0 } else { 0.0 };
+                        let r_dx = if is_clone || i + 1 == len { dx1 } else { 0.0 };
+                        let x0 = rx + l_dx;
+                        let y0 = ry + dy0;
                         let x1 = if clamp_inner {
-                            (ox + rx + rw - dx1).max(x0)
+                            (rx + rw - r_dx).max(x0)
                         } else {
-                            ox + rx + rw - dx1
+                            rx + rw - r_dx
                         };
                         let y1 = if clamp_inner {
-                            (oy + ry + rh - dy1).max(y0)
+                            (ry + rh - dy1).max(y0)
                         } else {
-                            oy + ry + rh - dy1
+                            ry + rh - dy1
                         };
-                        quads.push([(x0, y0), (x1, y0), (x1, y1), (x0, y1)]);
+                        quads.push([
+                            frame_m.apply(x0, y0),
+                            frame_m.apply(x1, y0),
+                            frame_m.apply(x1, y1),
+                            frame_m.apply(x0, y1),
+                        ]);
                     }
                 }
                 let m = quads
@@ -317,55 +606,70 @@ fn node_viewport_quads(
                     .map(|q| Affine2D {
                         tx: q[0].0,
                         ty: q[0].1,
-                        ..Affine2D::IDENTITY
+                        ..frame_m
                     })
-                    .unwrap_or(Affine2D::IDENTITY);
+                    .unwrap_or(frame_m);
                 return (quads, m);
             }
         }
     }
 
-    // Prefer `local_geom` so 2D CSS transforms produce exact transformed quads.
+    // Prefer `local_geom` (both main doc and same-origin iframes) so 2D CSS
+    // transforms produce exact transformed quads.
     let is_iframe = is_iframe_doc_fast(scope, global, node);
-    if !is_iframe {
-        if let Some(lg) = query_local_geom_full(scope, global, node) {
-            let [lx0, ly0, lw, lh, a, b, c, d, e, f] = lg;
-            let (sx, sy) = if nid_i32(scope, node)
-                .is_some_and(|id| is_node_viewport_fixed(scope, global, id))
-            {
+    if let Some(lg) = query_local_geom_full(scope, global, node) {
+        let [raw_lx0, raw_ly0, raw_lw, raw_lh, a, b, c, d, e, f] = lg;
+        let is_identity = a == 1.0 && b == 0.0 && c == 0.0 && d == 1.0 && e == 0.0 && f == 0.0;
+        let (lx0, ly0, lw, lh) = if is_identity {
+            super::font_presence::clean_rect4([raw_lx0, raw_ly0, raw_lw, raw_lh])
+        } else {
+            (raw_lx0, raw_ly0, raw_lw, raw_lh)
+        };
+        let (sx, sy) = if is_iframe {
+            let pos = cs
+                .map(|st| cs_str(scope, st, "position"))
+                .unwrap_or_default();
+            if pos == "fixed" {
                 (0.0, 0.0)
             } else {
-                root_scroll_xy(scope, global)
-            };
-            let u0 = lx0 + dx0;
-            let v0 = ly0 + dy0;
-            let u1 = if clamp_inner {
-                (lx0 + lw - dx1).max(u0)
-            } else {
-                lx0 + lw - dx1
-            };
-            let v1 = if clamp_inner {
-                (ly0 + lh - dy1).max(v0)
-            } else {
-                ly0 + lh - dy1
-            };
-            let map = |u: f64, v: f64| -> (f64, f64) {
-                (ox + a * u + c * v + e - sx, oy + b * u + d * v + f - sy)
-            };
-            let p1 = map(u0, v0);
-            let p2 = map(u1, v0);
-            let p3 = map(u1, v1);
-            let p4 = map(u0, v1);
-            let m = Affine2D {
-                a: a * zoom,
-                b: b * zoom,
-                c: c * zoom,
-                d: d * zoom,
-                tx: p1.0,
-                ty: p1.1,
-            };
-            return (vec![[p1, p2, p3, p4]], m);
-        }
+                iframe_doc_scroll_xy(scope, global, node)
+            }
+        } else if nid_i32(scope, node).is_some_and(|id| is_node_viewport_fixed(scope, global, id)) {
+            (0.0, 0.0)
+        } else {
+            root_scroll_xy(scope, global)
+        };
+        let u0 = lx0 + dx0;
+        let v0 = ly0 + dy0;
+        let u1 = if clamp_inner {
+            (lx0 + lw - dx1).max(u0)
+        } else {
+            lx0 + lw - dx1
+        };
+        let v1 = if clamp_inner {
+            (ly0 + lh - dy1).max(v0)
+        } else {
+            ly0 + lh - dy1
+        };
+        let map = |u: f64, v: f64| -> (f64, f64) {
+            let lx = a * u + c * v + e - sx;
+            let ly = b * u + d * v + f - sy;
+            frame_m.apply(lx, ly)
+        };
+        let p1 = map(u0, v0);
+        let p2 = map(u1, v0);
+        let p3 = map(u1, v1);
+        let p4 = map(u0, v1);
+        let local_m = Affine2D {
+            a: a * zoom,
+            b: b * zoom,
+            c: c * zoom,
+            d: d * zoom,
+            tx: a * u0 + c * v0 + e - sx,
+            ty: b * u0 + d * v0 + f - sy,
+        };
+        let m = frame_m.compose(local_m);
+        return (vec![[p1, p2, p3, p4]], m);
     }
 
     // Fallback: getBoundingClientRect() + CSS box offsets.
@@ -373,26 +677,32 @@ fn node_viewport_quads(
         return (Vec::new(), Affine2D::IDENTITY);
     };
     let (rx, ry, rw, rh) = rect_nums(scope, bcr);
-    let x0 = ox + rx + dx0;
-    let y0 = oy + ry + dy0;
+    let x0 = rx + dx0;
+    let y0 = ry + dy0;
     let x1 = if clamp_inner {
-        (ox + rx + rw - dx1).max(x0)
+        (rx + rw - dx1).max(x0)
     } else {
-        ox + rx + rw - dx1
+        rx + rw - dx1
     };
     let y1 = if clamp_inner {
-        (oy + ry + rh - dy1).max(y0)
+        (ry + rh - dy1).max(y0)
     } else {
-        oy + ry + rh - dy1
+        ry + rh - dy1
     };
-    let q = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
-    let m = Affine2D {
+    let q = [
+        frame_m.apply(x0, y0),
+        frame_m.apply(x1, y0),
+        frame_m.apply(x1, y1),
+        frame_m.apply(x0, y1),
+    ];
+    let local_m = Affine2D {
         a: zoom,
         d: zoom,
         tx: x0,
         ty: y0,
         ..Affine2D::IDENTITY
     };
+    let m = frame_m.compose(local_m);
     (vec![q], m)
 }
 
@@ -480,6 +790,11 @@ webidl_cb!(fn cb_gu_get_box_quads(scope, global, args, mut rv) -> Option<()> {
         None
     };
 
+    if let Some(rel) = rel_node {
+        if !check_same_origin_geometry_path(scope, global, this, rel, PRE) {
+            return None;
+        }
+    }
     let (quads, _) = node_viewport_quads(scope, global, this, css_box);
     if quads.is_empty() {
         rv.set(v8::Array::new(scope, 0).into());
@@ -487,7 +802,7 @@ webidl_cb!(fn cb_gu_get_box_quads(scope, global, args, mut rv) -> Option<()> {
     }
     let rel_m = if let Some(rel) = rel_node {
         node_viewport_quads(scope, global, rel, CssBox::Border).1
-    } else if let Some(od) = prop_obj(scope, this, "ownerDocument") {
+    } else if let Some(od) = node_owner_doc(scope, global, this) {
         node_viewport_quads(scope, global, od, CssBox::Border).1
     } else {
         Affine2D::IDENTITY
@@ -546,9 +861,22 @@ webidl_cb!(fn cb_gu_convert_point(scope, global, args, mut rv) -> Option<()> {
     }
     const PRE: &str = "Failed to execute 'convertPointFromNode' on 'GeometryUtils'";
     let (from, from_box, to_box) = parse_convert_common(scope, global, &args, PRE)?;
+    if !check_same_origin_geometry_path(scope, global, this, from, PRE) {
+        return None;
+    }
     let (x, y, z, w) = read_point_init(scope, args.get(0), PRE)?;
-    let m_from = node_viewport_quads(scope, global, from, from_box).1;
-    let m_to = node_viewport_quads(scope, global, this, to_box).1;
+    let (from_quads, m_from) = node_viewport_quads(scope, global, from, from_box);
+    let (to_quads, m_to) = node_viewport_quads(scope, global, this, to_box);
+    if from_quads.is_empty() || to_quads.is_empty() {
+        throw_receiver_dom_exception(
+            scope,
+            global,
+            this,
+            "NotFoundError",
+            &format!("{PRE}: Either the source or target node has no CSS layout box."),
+        );
+        return None;
+    }
     let (vx, vy) = m_from.apply(x, y);
     let (tx, ty) = m_to.apply_inv(vx, vy);
     rv_opt(&mut rv, new_dom_point(scope, global, tx, ty, z, w));
@@ -562,6 +890,9 @@ webidl_cb!(fn cb_gu_convert_quad(scope, global, args, mut rv) -> Option<()> {
     }
     const PRE: &str = "Failed to execute 'convertQuadFromNode' on 'GeometryUtils'";
     let (from, from_box, to_box) = parse_convert_common(scope, global, &args, PRE)?;
+    if !check_same_origin_geometry_path(scope, global, this, from, PRE) {
+        return None;
+    }
     let q_val = args.get(0);
     if !q_val.is_undefined() && !q_val.is_null() && !q_val.is_object() {
         throw_type_error(
@@ -570,8 +901,18 @@ webidl_cb!(fn cb_gu_convert_quad(scope, global, args, mut rv) -> Option<()> {
         );
         return None;
     }
-    let m_from = node_viewport_quads(scope, global, from, from_box).1;
-    let m_to = node_viewport_quads(scope, global, this, to_box).1;
+    let (from_quads, m_from) = node_viewport_quads(scope, global, from, from_box);
+    let (to_quads, m_to) = node_viewport_quads(scope, global, this, to_box);
+    if from_quads.is_empty() || to_quads.is_empty() {
+        throw_receiver_dom_exception(
+            scope,
+            global,
+            this,
+            "NotFoundError",
+            &format!("{PRE}: Either the source or target node has no CSS layout box."),
+        );
+        return None;
+    }
     let mut pts = [(0.0, 0.0, 0.0, 1.0); 4];
     for (i, k) in ["p1", "p2", "p3", "p4"].iter().enumerate() {
         let pv = if let Some(qo) = as_obj(q_val) {
@@ -597,6 +938,9 @@ webidl_cb!(fn cb_gu_convert_rect(scope, global, args, mut rv) -> Option<()> {
     }
     const PRE: &str = "Failed to execute 'convertRectFromNode' on 'GeometryUtils'";
     let (from, from_box, to_box) = parse_convert_common(scope, global, &args, PRE)?;
+    if !check_same_origin_geometry_path(scope, global, this, from, PRE) {
+        return None;
+    }
     let r_val = args.get(0);
     if !r_val.is_object() || r_val.is_null() {
         throw_type_error(
@@ -607,8 +951,18 @@ webidl_cb!(fn cb_gu_convert_rect(scope, global, args, mut rv) -> Option<()> {
     }
     let ro = as_obj(r_val)?;
     let (x, y, w, h) = rect_nums(scope, ro);
-    let m_from = node_viewport_quads(scope, global, from, from_box).1;
-    let m_to = node_viewport_quads(scope, global, this, to_box).1;
+    let (from_quads, m_from) = node_viewport_quads(scope, global, from, from_box);
+    let (to_quads, m_to) = node_viewport_quads(scope, global, this, to_box);
+    if from_quads.is_empty() || to_quads.is_empty() {
+        throw_receiver_dom_exception(
+            scope,
+            global,
+            this,
+            "NotFoundError",
+            &format!("{PRE}: Either the source or target node has no CSS layout box."),
+        );
+        return None;
+    }
     let corners = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)];
     let mut pts = [(0.0, 0.0, 0.0, 1.0); 4];
     for (i, (cx, cy)) in corners.iter().enumerate() {
@@ -619,36 +973,43 @@ webidl_cb!(fn cb_gu_convert_rect(scope, global, args, mut rv) -> Option<()> {
     rv_opt(&mut rv, new_dom_quad(scope, global, pts));
 });
 
+pub(crate) fn install_geometry_utils_on_proto(
+    scope: &mut v8::PinScope<'_, '_>,
+    proto: Local<'_, v8::Object>,
+) {
+    svg_dmth(scope, proto, "getBoxQuads", 0, cb_gu_get_box_quads, None);
+    svg_dmth(
+        scope,
+        proto,
+        "convertQuadFromNode",
+        2,
+        cb_gu_convert_quad,
+        None,
+    );
+    svg_dmth(
+        scope,
+        proto,
+        "convertRectFromNode",
+        2,
+        cb_gu_convert_rect,
+        None,
+    );
+    svg_dmth(
+        scope,
+        proto,
+        "convertPointFromNode",
+        2,
+        cb_gu_convert_point,
+        None,
+    );
+}
+
 pub fn install_geometry_utils(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    for iface in ["Element", "Text", "Document"] {
+    for iface in ["Element", "Text", "Document", "CSSPseudoElement"] {
         let Some((_, proto)) = svg_proto(scope, global, iface) else {
             continue;
         };
-        svg_dmth(scope, proto, "getBoxQuads", 0, cb_gu_get_box_quads, None);
-        svg_dmth(
-            scope,
-            proto,
-            "convertQuadFromNode",
-            2,
-            cb_gu_convert_quad,
-            None,
-        );
-        svg_dmth(
-            scope,
-            proto,
-            "convertRectFromNode",
-            2,
-            cb_gu_convert_rect,
-            None,
-        );
-        svg_dmth(
-            scope,
-            proto,
-            "convertPointFromNode",
-            2,
-            cb_gu_convert_point,
-            None,
-        );
+        install_geometry_utils_on_proto(scope, proto);
     }
 }
 
@@ -770,6 +1131,15 @@ webidl_cb!(pub(crate) fn cb_doc_or_sr_from_point(scope, args, mut rv) -> Option<
     }
     let this = args.this();
     let global = scope.get_current_context().global(scope);
+    let receiver_ok = if is_sr {
+        is_instance_of_global(scope, global, this.into(), "ShadowRoot")
+    } else {
+        is_instance_of_global(scope, global, this.into(), "Document")
+    };
+    if !receiver_ok {
+        illegal_invocation(scope);
+        return None;
+    }
     let fn_s = v8_str(
         scope,
         if is_plural {
@@ -814,12 +1184,44 @@ webidl_cb!(pub(crate) fn cb_doc_or_sr_from_point(scope, args, mut rv) -> Option<
     } else {
         this
     };
-    let vw = prop_f64(scope, global, "innerWidth")
-        .filter(|v| *v > 0.0 && v.is_finite())
-        .unwrap_or(1280.0);
-    let vh = prop_f64(scope, global, "innerHeight")
-        .filter(|v| *v > 0.0 && v.is_finite())
-        .unwrap_or(720.0);
+    // CSSOM View §6: a Document without a browsing context (defaultView === null)
+    // has no viewport and must return null / [].
+    let Some(view) = prop_obj(scope, doc, "defaultView") else {
+        empty_ret(scope, &mut rv);
+        return None;
+    };
+    let (vw, vh) = if !view.strict_equals(global.into()) {
+        if let Some(ivp) = call_global(scope, global, "_ditingIframeViewport", &[doc.into()])
+            .and_then(as_obj)
+        {
+            (
+                prop_f64(scope, ivp, "w")
+                    .filter(|v| *v > 0.0 && v.is_finite())
+                    .unwrap_or(300.0),
+                prop_f64(scope, ivp, "h")
+                    .filter(|v| *v > 0.0 && v.is_finite())
+                    .unwrap_or(150.0),
+            )
+        } else {
+            (
+                prop_f64(scope, view, "innerWidth")
+                    .filter(|v| *v > 0.0 && v.is_finite())
+                    .unwrap_or(300.0),
+                prop_f64(scope, view, "innerHeight")
+                    .filter(|v| *v > 0.0 && v.is_finite())
+                    .unwrap_or(150.0),
+            )
+        }
+    } else {
+        (
+            prop_f64(scope, global, "innerWidth")
+                .filter(|v| *v > 0.0 && v.is_finite())
+                .unwrap_or(1280.0),
+            prop_f64(scope, global, "innerHeight")
+                .filter(|v| *v > 0.0 && v.is_finite())
+                .unwrap_or(720.0),
+        )
+    };
     if x < 0.0 || y < 0.0 || x >= vw || y >= vh {
         empty_ret(scope, &mut rv);
         return None;
@@ -847,28 +1249,25 @@ webidl_cb!(pub(crate) fn cb_doc_or_sr_from_point(scope, args, mut rv) -> Option<
         for i in 0..arr.length() {
             if let Some(el) = idx_obj(scope, arr, i) {
                 let retargeted = retarget_hit_node(scope, el, this);
-                if !out_els.iter().any(|p| p.strict_equals(retargeted.into())) {
+                // Consecutive-only dedup so elements split across stacking layers
+                // (e.g. a host element + its pseudo-element separated by another box)
+                // keep their full hit stack.
+                if out_els
+                    .last()
+                    .is_none_or(|p| !p.strict_equals(retargeted.into()))
+                {
                     out_els.push(retargeted);
                 }
             }
         }
     }
-    let doc_body =
-        prop_obj(scope, doc, "body").filter(|b| hit_el_style_check(scope, global, *b, true));
     if !is_plural {
         if let Some(first) = out_els.first() {
             rv.set((*first).into());
-        } else if let Some(b) = doc_body {
-            rv.set(b.into());
         } else {
             rv.set(root_el.into());
         }
         return None;
-    }
-    if let Some(b) = doc_body {
-        if !out_els.iter().any(|p| p.strict_equals(b.into())) {
-            out_els.push(b);
-        }
     }
     out_els.retain(|p| !p.strict_equals(root_el.into()));
     out_els.push(root_el);

@@ -885,9 +885,25 @@ webidl_cb!(fn cb_post_click_activation(scope, global, args, mut rv) {
                     if let Some(iframe_el) = iframe_target {
                         let resolved = {
                             v8::tc_scope!(let tc, scope);
-                            let base = prop_obj(tc, global, "document")
-                                .and_then(|d| get_prop(tc, d, "baseURI"))
-                                .filter(|v| v.is_string() && v.boolean_value(tc))
+                            let base = prop_obj(tc, a, "ownerDocument")
+                                .and_then(|d| {
+                                    get_prop(tc, d, "baseURI")
+                                        .filter(|v| v.is_string() && v.boolean_value(tc))
+                                        .or_else(|| {
+                                            get_prop(tc, d, "_url")
+                                                .filter(|v| v.is_string() && v.boolean_value(tc))
+                                        })
+                                })
+                                .or_else(|| {
+                                    prop_obj(tc, iframe_el, "_iframeWin")
+                                        .and_then(|w| get_prop(tc, w, "_url"))
+                                        .filter(|v| v.is_string() && v.boolean_value(tc))
+                                })
+                                .or_else(|| {
+                                    prop_obj(tc, global, "document")
+                                        .and_then(|d| get_prop(tc, d, "baseURI"))
+                                        .filter(|v| v.is_string() && v.boolean_value(tc))
+                                })
                                 .unwrap_or_else(|| {
                                     prop_obj(tc, global, "location")
                                         .and_then(|l| get_prop(tc, l, "href"))
@@ -904,14 +920,56 @@ webidl_cb!(fn cb_post_click_activation(scope, global, args, mut rv) {
                                 res.unwrap_or_else(|| href.clone())
                             }
                         };
-                        let res_v = v8_str(scope, &resolved);
-                        let tr = v8::Boolean::new(scope, true);
-                        let _ = priv_call(
-                            scope,
-                            global,
-                            b"diting#g:loadIframeSrc",
-                            &[iframe_el.into(), res_v.into(), tr.into()],
-                        );
+                        let cur_iframe_url = prop_obj(scope, iframe_el, "_iframeWin")
+                            .and_then(|w| get_prop(scope, w, "_url"))
+                            .filter(|v| v.is_string())
+                            .map(|v| v.to_rust_string_lossy(scope))
+                            .unwrap_or_default();
+                        let same_doc_frag = resolved.contains('#')
+                            && !cur_iframe_url.is_empty()
+                            && resolved.split('#').next() == cur_iframe_url.split('#').next();
+                        if same_doc_frag {
+                            let res_v = v8_str(scope, &resolved);
+                            if let Some(iwin) = prop_obj(scope, iframe_el, "_iframeWin") {
+                                set_prop(scope, iwin, "_url", res_v.into());
+                                if let Some(idoc) = prop_obj(scope, iframe_el, "_iframeDoc") {
+                                    set_prop(scope, idoc, "_url", res_v.into());
+                                    crate::webidl::window::window_shims::loc_scroll_to_fragment_on(
+                                        scope, global, idoc, &resolved, false,
+                                    );
+                                }
+                                if cur_iframe_url != resolved {
+                                    if let Some(hc_ctor) = prop_fn(scope, global, "HashChangeEvent")
+                                        .or_else(|| prop_fn(scope, global, "Event"))
+                                    {
+                                        let ty = v8_str(scope, "hashchange");
+                                        let init = v8::Object::new(scope);
+                                        let ou = v8_str(scope, &cur_iframe_url);
+                                        set_prop(scope, init, "oldURL", ou.into());
+                                        set_prop(scope, init, "newURL", res_v.into());
+                                        if let Some(ev) =
+                                            hc_ctor.new_instance(scope, &[ty.into(), init.into()])
+                                        {
+                                            let win_et =
+                                                crate::webidl::iframe::iframe_proxy::event_target_for_iframe_win(
+                                                    scope, global, iwin,
+                                                );
+                                            let _ =
+                                                call_method(scope, win_et, "dispatchEvent", &[ev.into()]);
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            let res_v = v8_str(scope, &resolved);
+                            let tr = v8::Boolean::new(scope, true);
+                            let _ = priv_call(
+                                scope,
+                                global,
+                                b"diting#g:loadIframeSrc",
+                                &[iframe_el.into(), res_v.into(), tr.into()],
+                            );
+                        }
                     } else if priv_get_fn(scope, global, b"diting#g:locNav").is_some() {
                         let fl = v8::Boolean::new(scope, false);
                         let tr = v8::Boolean::new(scope, true);

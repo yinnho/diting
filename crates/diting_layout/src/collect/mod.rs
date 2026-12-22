@@ -205,14 +205,14 @@ fn collect_depth(
     if let Some(dom_id) = node_map.get(&node) {
         out.paint_order.push(*dom_id);
     }
-    // transform (obscura #740 lineage, widened twice): the translate
-    // part resolves against the element's own border box (percent
-    // included) and folds into the offset — the element's rect, paint
-    // items and whole subtree move together, layout never sees it
-    // (Chrome: transforms don't affect layout). The linear part waits
-    // for the box below: it pivots on the box center.
+    // transform: keep both the translate `(t_tx, t_ty)` and linear part
+    // `t_lin` in the element's affine (`own: Xf`), leaving `offset` and
+    // `local_geom` strictly pre-transform (so CSSOM `HTMLImageElement.x/y`
+    // and `offsetLeft/Top` ignore ancestor translates while `rects` and
+    // paint still apply the full composed transform).
     let mut offset = offset;
     let mut t_lin = (1.0f32, 0.0f32, 0.0f32, 1.0f32);
+    let mut t_tr = (0.0f32, 0.0f32);
     if let Some(dom_id) = node_map.get(&node) {
         if let Some(t) = styles.get(dom_id).and_then(|s| s.effective_transform()) {
             let resolve = |l: diting_css::Length, basis: f32| match l {
@@ -224,8 +224,10 @@ fn collect_depth(
                 | diting_css::Length::MaxContent
                 | diting_css::Length::FitContent => 0.0,
             };
-            offset.0 += resolve(t.tx, layout.size.width);
-            offset.1 += resolve(t.ty, layout.size.height);
+            t_tr = (
+                resolve(t.tx, layout.size.width),
+                resolve(t.ty, layout.size.height),
+            );
             t_lin = (t.a, t.b, t.c, t.d);
         }
     }
@@ -256,7 +258,22 @@ fn collect_depth(
         Some(TextLeaf::Replaced { strut_descent }) => *strut_descent,
         _ => 0.0,
     };
-    let abs = (offset.0 + layout.location.x, offset.1 + layout.location.y);
+    let mut abs = (offset.0 + layout.location.x, offset.1 + layout.location.y);
+    // Static-position override (the harvest pass): a both-auto axis of a
+    // reparented/flex/grid out-of-flow box takes its harvested offset
+    // relative to its containing block (`offset`), and ALL descendants
+    // inherit that shifted origin together.
+    if let Some(dom_id) = node_map.get(&node) {
+        if let Some((sx, sy)) = cx.static_pos.get(dom_id) {
+            let s = styles.get(dom_id);
+            if s.is_none_or(|s| s.left.is_none() && s.right.is_none()) {
+                abs.0 = offset.0 + *sx;
+            }
+            if s.is_none_or(|s| s.top.is_none() && s.bottom.is_none()) {
+                abs.1 = offset.1 + *sy;
+            }
+        }
+    }
     // The map handed to descendants (animation batch B): upgraded below
     // once this element's own box is final, since the scale part pivots
     // on the box center.
@@ -313,6 +330,7 @@ fn collect_depth(
             alpha,
             strut_pad,
             t_lin,
+            t_tr,
             xf,
             BoxState {
                 clips,

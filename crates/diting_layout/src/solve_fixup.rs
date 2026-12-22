@@ -90,9 +90,60 @@ pub(crate) fn harvest_static_positions(
                     (0.0, 0.0),
                     &mut now,
                 );
+                let dom_of: HashMap<NodeId, diting_taffy::tree::NodeId> =
+                    node_map.iter().map(|(k, v)| (*v, *k)).collect();
+                let find_cb_tnid = |dom_id: NodeId| -> diting_taffy::tree::NodeId {
+                    let fixed = styles
+                        .get(&dom_id)
+                        .is_some_and(|s| s.position == Some(PositionMode::Fixed));
+                    let mut cur = tree.with_node(dom_id, |n| n.parent).flatten();
+                    while let Some(nid) = cur {
+                        let ancestor = styles.get(&nid);
+                        let transformed =
+                            ancestor.is_some_and(|s| s.creates_fixed_containing_block());
+                        if transformed
+                            || (!fixed
+                                && ancestor.is_some_and(|s| {
+                                    matches!(
+                                        s.position,
+                                        Some(PositionMode::Relative)
+                                            | Some(PositionMode::Absolute)
+                                            | Some(PositionMode::Fixed)
+                                    )
+                                }))
+                        {
+                            break;
+                        }
+                        cur = tree.with_node(nid, |n| n.parent).flatten();
+                    }
+                    cur.and_then(|d| dom_of.get(&d).copied())
+                        .unwrap_or(icb_node)
+                };
                 for (tnid, dom_id) in &needs_static {
+                    let cb_tnid = find_cb_tnid(*dom_id);
+                    let current_parent = taffy_tree.parent(*tnid);
+                    let parent_is_flex_or_grid = tree
+                        .with_node(*dom_id, |n| n.parent)
+                        .flatten()
+                        .and_then(|pd| styles.get(&pd))
+                        .is_some_and(|p| {
+                            matches!(p.display, Some(CssDisplay::Flex) | Some(CssDisplay::Grid))
+                        });
+                    // Only nodes that will actually be reparented to a different
+                    // containing block (or flex/grid children needing self-alignment
+                    // fixup) require a harvested static position; nodes staying
+                    // under their existing CB let Taffy compute their exact
+                    // post-reparent flow offset natively.
+                    if current_parent == Some(cb_tnid) && !parent_is_flex_or_grid {
+                        continue;
+                    }
                     if let Some(r) = now.get(tnid) {
-                        static_pos.insert(*dom_id, (r.x, r.y));
+                        let cb_orig = if cb_tnid == icb_node {
+                            (0.0, 0.0)
+                        } else {
+                            now.get(&cb_tnid).map_or((0.0, 0.0), |cr| (cr.x, cr.y))
+                        };
+                        static_pos.insert(*dom_id, (r.x - cb_orig.0, r.y - cb_orig.1));
                     }
                 }
 
@@ -109,8 +160,6 @@ pub(crate) fn harvest_static_positions(
                 // against the parent's content box. Recompute each axis
                 // whose insets are both auto; the harvested position stands
                 // everywhere else.
-                let dom_of: HashMap<NodeId, diting_taffy::tree::NodeId> =
-                    node_map.iter().map(|(k, v)| (*v, *k)).collect();
                 for (tnid, dom_id) in &needs_static {
                     let (Some(style), Some(parent_dom), Some(entry)) = (
                         styles.get(dom_id),
@@ -136,11 +185,16 @@ pub(crate) fn harvest_static_positions(
                     ) else {
                         continue;
                     };
-                    // The parent's content box in absolute coordinates, from
-                    // taffy's resolved border/padding (Rect<f32> in Layout).
+                    let cb_tnid = find_cb_tnid(*dom_id);
+                    let cb_orig = if cb_tnid == icb_node {
+                        (0.0, 0.0)
+                    } else {
+                        now.get(&cb_tnid).map_or((0.0, 0.0), |cr| (cr.x, cr.y))
+                    };
+                    // The parent's content box relative to this node's containing block.
                     let (pb, pp) = (playout.border, playout.padding);
-                    let ox = prect.x + pb.left + pp.left;
-                    let oy = prect.y + pb.top + pp.top;
+                    let ox = prect.x - cb_orig.0 + pb.left + pp.left;
+                    let oy = prect.y - cb_orig.1 + pb.top + pp.top;
                     let cw =
                         (playout.size.width - pb.left - pb.right - pp.left - pp.right).max(0.0);
                     let ch =
@@ -251,12 +305,8 @@ pub(crate) fn reparent_out_of_flow(
                         // those are the only ancestor kinds that override
                         // the viewport — a merely positioned ancestor
                         // doesn't pin it.
-                        let transformed = ancestor.is_some_and(|s| {
-                            s.effective_transform().is_some()
-                                || s.filter.is_some()
-                                || s.perspective.is_some()
-                                || s.backdrop_blur.is_some()
-                        });
+                        let transformed =
+                            ancestor.is_some_and(|s| s.creates_fixed_containing_block());
                         if transformed
                             || (!fixed
                                 && ancestor.is_some_and(|s| {

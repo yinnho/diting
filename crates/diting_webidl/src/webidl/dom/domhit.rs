@@ -378,30 +378,35 @@ webidl_cb!(pub(crate) fn cb_hit_candidates(scope, args, mut rv) {
         };
         let doc_el = get_prop(scope, this, "documentElement");
         let doc_body = get_prop(scope, this, "body");
+        let is_quirks = get_prop(scope, this, "compatMode")
+            .is_some_and(|v| v.to_rust_string_lossy(scope) == "BackCompat");
         let arr = v8::Array::new(scope, 0);
         let mut idx = 0u32;
         for el in all {
             if !get_prop(scope, el, "getBoundingClientRect").is_some_and(|v| v.is_function()) {
                 continue;
             }
-            if doc_el.is_some_and(|d| d.strict_equals(el.into()))
-                || doc_body.is_some_and(|b| b.strict_equals(el.into()))
-            {
+            if doc_el.is_some_and(|d| d.strict_equals(el.into())) {
                 continue;
             }
+            let is_body = doc_body.is_some_and(|b| b.strict_equals(el.into()));
             let Some(r) = call_method(scope, el, "getBoundingClientRect", &[]).and_then(as_obj)
             else {
                 continue;
             };
-            let rw = prop_f64(scope, r, "width").unwrap_or(0.0);
-            let rh = prop_f64(scope, r, "height").unwrap_or(0.0);
-            if rw == 0.0 || rh == 0.0 {
-                continue;
-            }
             let rl = prop_f64(scope, r, "left").unwrap_or(0.0);
             let rt = prop_f64(scope, r, "top").unwrap_or(0.0);
             let rr = prop_f64(scope, r, "right").unwrap_or(0.0);
-            let rb = prop_f64(scope, r, "bottom").unwrap_or(0.0);
+            let mut rb = prop_f64(scope, r, "bottom").unwrap_or(0.0);
+            let rw = prop_f64(scope, r, "width").unwrap_or(0.0);
+            let mut rh = prop_f64(scope, r, "height").unwrap_or(0.0);
+            if is_body && is_quirks && h > rt {
+                rb = rb.max(h);
+                rh = (rb - rt).max(rh);
+            }
+            if rw == 0.0 || rh == 0.0 {
+                continue;
+            }
             let vl = v8::Number::new(scope, rl);
             let vt = v8::Number::new(scope, rt);
             let vr = v8::Number::new(scope, rr);

@@ -457,6 +457,9 @@ fn cascade_element_with_candidates(
         style.scrollbar_color = style.scrollbar_color.or(parent.scrollbar_color);
         style.text_align_last = style.text_align_last.or(parent.text_align_last);
         style.list_style_type = style.list_style_type.or(parent.list_style_type);
+        style.list_style_position_inside = style
+            .list_style_position_inside
+            .or(parent.list_style_position_inside);
         style.line_height = parent.line_height;
         style.word_spacing = style.word_spacing.or(parent.word_spacing);
         style.white_space = style.white_space.or(parent.white_space);
@@ -477,6 +480,9 @@ fn cascade_element_with_candidates(
         style.lang = parent.lang.clone();
         style.visibility = parent.visibility;
         style.pointer_events_none = parent.pointer_events_none;
+        style.pointer_events_bounding_box = parent.pointer_events_bounding_box;
+        style.border_spacing = parent.border_spacing;
+        style.caption_side_bottom = parent.caption_side_bottom;
     }
     if let Some(own) = hints.lang {
         style.lang = Some(own);
@@ -512,6 +518,7 @@ fn cascade_element_with_candidates(
     match tag {
         "sub" => style.vertical_align = Some(VerticalAlign::Sub),
         "sup" => style.vertical_align = Some(VerticalAlign::Super),
+        "table" => style.box_sizing = Some(crate::BoxSizing::BorderBox),
         _ => {}
     }
     if let Some(ws) = ua_white_space(tag) {
@@ -698,6 +705,52 @@ fn cascade_element_with_candidates(
     let raw_custom = collect_cascaded_custom(candidates, &important_order, inline_block.as_ref());
     if !raw_custom.is_empty() {
         super::vars::resolve_custom_properties_layered(&mut style, &raw_custom, &fonts, parent);
+    }
+
+    // Resolve `writing-mode` and `direction` before author box declarations so
+    // logical properties (`padding-inline`, `padding-block`, `margin-inline`,
+    // `margin-block`) map onto the element's final physical axes even when
+    // `writing-mode` is declared in a later/higher-specificity rule.
+    if !has_revert_any {
+        let scan_wm_dir = |st: &mut ComputedStyle, block: &ParsedDeclBlock, want_imp: bool| {
+            for d in block.decls() {
+                if d.important != want_imp {
+                    continue;
+                }
+                if d.name == "writing-mode" || d.name == "direction" {
+                    let resolved_v = if d.has_var {
+                        super::vars::substitute_vars(&d.value, &st.custom, 0)
+                    } else {
+                        Some(d.value.clone())
+                    };
+                    if let Some(rv) = resolved_v {
+                        super::apply_decl::apply_resolved_normal_decl(
+                            st, &d.name, &rv, &fonts, parent,
+                        );
+                    }
+                }
+            }
+        };
+        for c in candidates {
+            if c.block.has_normal_decl() {
+                scan_wm_dir(&mut style, c.block, false);
+            }
+        }
+        if let Some(ref inline) = inline_block {
+            if inline.has_normal_decl() {
+                scan_wm_dir(&mut style, inline, false);
+            }
+        }
+        for c in &important_order {
+            if c.block.has_important_decl() {
+                scan_wm_dir(&mut style, c.block, true);
+            }
+        }
+        if let Some(ref inline) = inline_block {
+            if inline.has_important_decl() {
+                scan_wm_dir(&mut style, inline, true);
+            }
+        }
     }
 
     // Author declarations in two passes (CSS 2.1 §6.4.1). Normal pass:

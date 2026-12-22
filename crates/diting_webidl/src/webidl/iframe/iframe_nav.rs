@@ -947,6 +947,11 @@ webidl_cb!(fn cb_frame_hist_method(scope, global, args) -> Option<()> {
         let old_hash = old_url.split_once('#').map(|(_, h)| h).unwrap_or("");
         let new_hash = new_url.split_once('#').map(|(_, h)| h).unwrap_or("");
         if old_base == new_base && old_hash != new_hash {
+            if let Some(idoc) = prop_obj(scope, win, "document") {
+                crate::webidl::window::window_shims::loc_scroll_to_fragment_on(
+                    scope, global, idoc, &new_url, true,
+                );
+            }
             if let Some(hc_ctor) = prop_fn(scope, global, "HashChangeEvent") {
                 let ty = v8_str(scope, "hashchange");
                 let init = v8::Object::new(scope);

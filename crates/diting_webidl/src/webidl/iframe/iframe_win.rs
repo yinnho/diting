@@ -1146,6 +1146,46 @@ webidl_cb!(fn cb_iframe_win_method(scope, global, args, mut rv) {
                 op == 13,
             );
         }
+        14 | 15 => {
+            // resizeTo(w, h) / resizeBy(dw, dh): clamp popup window dimensions to >= 1px
+            let is_by = op == 15;
+            let raw_w = args.get(0).number_value(scope).unwrap_or(0.0);
+            let raw_h = args.get(1).number_value(scope).unwrap_or(0.0);
+            if raw_w.is_finite() && raw_h.is_finite() {
+                let is_popup = super::iframe_nav::frame_el_of_win(scope, this)
+                    .and_then(|fe| get_prop(scope, fe, "_isAuxPopup"))
+                    .is_some_and(|v| v.boolean_value(scope));
+                if is_popup {
+                    let cur_w = get_prop(scope, this, "outerWidth")
+                        .and_then(|v| v.number_value(scope))
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or(600.0);
+                    let cur_h = get_prop(scope, this, "outerHeight")
+                        .and_then(|v| v.number_value(scope))
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or(450.0);
+                    let nw = (if is_by { cur_w + raw_w } else { raw_w }).max(1.0);
+                    let nh = (if is_by { cur_h + raw_h } else { raw_h }).max(1.0);
+                    let wv = v8::Number::new(scope, nw);
+                    let hv = v8::Number::new(scope, nh);
+                    for (k, val) in [
+                        ("outerWidth", wv),
+                        ("innerWidth", wv),
+                        ("outerHeight", hv),
+                        ("innerHeight", hv),
+                    ] {
+                        let ks = v8_str(scope, k);
+                        let _ = this.define_own_property(
+                            scope,
+                            ks.into(),
+                            val.into(),
+                            PropertyAttribute::NONE,
+                        );
+                    }
+                }
+            }
+        }
+        16 => {}
         _ => {}
     }
 });
@@ -1207,7 +1247,7 @@ pub fn install_iframe_realm(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         let wname = v8_str(scope, "_IframeWindow");
         let _ = global.delete(scope, wname.into());
 
-        let methods: [(&str, i32, i32); 16] = [
+        let methods: [(&str, i32, i32); 20] = [
             ("postMessage", 2, 0),
             ("setTimeout", 2, 1),
             ("clearTimeout", 1, 2),
@@ -1224,6 +1264,10 @@ pub fn install_iframe_realm(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
             ("scrollTo", 2, 12),
             ("scroll", 2, 12),
             ("scrollBy", 2, 13),
+            ("resizeTo", 2, 14),
+            ("resizeBy", 2, 15),
+            ("moveTo", 2, 16),
+            ("moveBy", 2, 16),
         ];
         for (name, len, op) in methods {
             let dv = v8::Integer::new(scope, op);

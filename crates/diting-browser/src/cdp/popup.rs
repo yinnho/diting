@@ -74,10 +74,46 @@ window.open = function open(url, target, features) {
   }
   var pid = 'popup_' + (++_seq);
   var curUrl = resolved;
+  var featStr = (features === undefined || features === null) ? '' : String(features);
+  var _wm = /(?:^|[,\s])width\s*=\s*(-?\d+)/i.exec(featStr);
+  var _hm = /(?:^|[,\s])height\s*=\s*(-?\d+)/i.exec(featStr);
+  var _pw = _wm ? Math.max(100, parseInt(_wm[1], 10) || 100) : (window.outerWidth || 800);
+  var _ph = _hm ? Math.max(100, parseInt(_hm[1], 10) || 100) : (window.outerHeight || 600);
+  var _px = 0, _py = 0;
   var handle = {
     closed: false,
     opener: window,
     name: (tgt && tgt !== '_blank') ? tgt : '',
+    get innerWidth() { return _pw; },
+    get innerHeight() { return _ph; },
+    get outerWidth() { return _pw; },
+    get outerHeight() { return _ph; },
+    get screenX() { return _px; },
+    get screenY() { return _py; },
+    get screenLeft() { return _px; },
+    get screenTop() { return _py; },
+    resizeTo: function(w, h) {
+      if (handle.closed) return;
+      var nw = Number(w), nh = Number(h);
+      if (isFinite(nw)) _pw = Math.max(100, Math.round(nw));
+      if (isFinite(nh)) _ph = Math.max(100, Math.round(nh));
+    },
+    resizeBy: function(dw, dh) {
+      handle.resizeTo(_pw + Number(dw), _ph + Number(dh));
+    },
+    moveTo: function(x, y) {
+      var nx = Number(x), ny = Number(y);
+      if (isFinite(nx)) _px = Math.round(nx);
+      if (isFinite(ny)) _py = Math.round(ny);
+    },
+    moveBy: function(dx, dy) {
+      handle.moveTo(_px + Number(dx), _py + Number(dy));
+    },
+    document: { readyState: 'complete' },
+    addEventListener: function(ty, fn) {
+      if (ty === 'load' && typeof fn === 'function') setTimeout(function(){ try { fn({ type: 'load' }); } catch(_) {} }, 0);
+    },
+    removeEventListener: function() {},
     location: {
       get href() { return curUrl; },
       set href(v) {

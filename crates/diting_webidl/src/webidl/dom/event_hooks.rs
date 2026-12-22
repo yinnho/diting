@@ -72,8 +72,8 @@ pub(crate) fn is_instance_of_ctor(
 
 use super::events_handlers::{iframe_doc_is_fully_active, target_is_fully_active};
 use crate::webidl::core::v8_util::{
-    as_arr, as_obj, as_set, evx_get, idx_f64, idx_obj, priv_get, priv_set, prop_bool, prop_f64,
-    prop_fn, prop_i32, prop_obj, prop_set, prop_str_lossy, set_prop_bool, set_prop_f64, webidl_cb,
+    as_arr, as_obj, as_set, evx_get, idx_obj, priv_get, priv_set, prop_bool, prop_f64, prop_fn,
+    prop_i32, prop_obj, prop_set, prop_str_lossy, set_prop_bool, set_prop_f64, webidl_cb,
 };
 
 fn doc_is_fully_active(
@@ -877,7 +877,6 @@ webidl_cb!(fn cb_eh_act_post(scope, args, mut rv) -> Option<()> {
         }
         return None;
     }
-    let dp = prop_bool(scope, ev, "defaultPrevented");
     let is_doc_dcl = ty == "DOMContentLoaded"
         && get_prop(scope, global, "document").is_some_and(|d| target.strict_equals(d));
     if target.strict_equals(global.into()) || is_doc_dcl {
@@ -923,11 +922,6 @@ webidl_cb!(fn cb_eh_act_post(scope, args, mut rv) -> Option<()> {
         }
         return None;
     }
-    if ty == "wheel" && !dp {
-        if let Some(tobj) = as_obj(target) {
-            try_scroll_overflow_wheel(scope, global, tobj, ev);
-        }
-    }
 });
 
 webidl_cb!(fn cb_eh_registered(scope, args) -> Option<()> {
@@ -961,95 +955,6 @@ webidl_cb!(fn cb_eh_registered(scope, args) -> Option<()> {
         }
     }
 });
-
-fn wheel_priv_sym<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
-    let k = v8_str(scope, "__diting_wheel_consumed");
-    v8::Private::for_api(scope, Some(k))
-}
-
-fn try_scroll_overflow_wheel(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    target: Local<'_, v8::Object>,
-    ev: Local<'_, v8::Object>,
-) {
-    let dx = prop_f64(scope, ev, "deltaX")
-        .filter(|n| n.is_finite())
-        .unwrap_or(0.0);
-    let dy = prop_f64(scope, ev, "deltaY")
-        .filter(|n| n.is_finite())
-        .unwrap_or(0.0);
-    if dx == 0.0 && dy == 0.0 {
-        return;
-    }
-    let doc = prop_obj(scope, global, "document");
-    let doc_el = doc.and_then(|d| get_prop(scope, d, "documentElement"));
-    let doc_body = doc.and_then(|d| get_prop(scope, d, "body"));
-    let mut cur: Option<Local<v8::Object>> = Some(target);
-    for _ in 0..64 {
-        let Some(el) = cur else {
-            break;
-        };
-        if doc_el.is_some_and(|v| v.strict_equals(el.into()))
-            || doc_body.is_some_and(|v| v.strict_equals(el.into()))
-        {
-            break;
-        }
-        let cs = call_global(scope, global, "getComputedStyle", &[el.into()]).and_then(as_obj);
-        if let Some(style) = cs {
-            let ox = prop_str_lossy(scope, style, "overflowX").unwrap_or_default();
-            let oy = prop_str_lossy(scope, style, "overflowY").unwrap_or_default();
-            let scroll_x_ok = matches!(ox.as_str(), "auto" | "scroll" | "overlay");
-            let scroll_y_ok = matches!(oy.as_str(), "auto" | "scroll" | "overlay");
-            if scroll_x_ok || scroll_y_ok {
-                let sw = prop_f64(scope, el, "scrollWidth").unwrap_or(0.0);
-                let cw = prop_f64(scope, el, "clientWidth").unwrap_or(0.0);
-                let sh = prop_f64(scope, el, "scrollHeight").unwrap_or(0.0);
-                let ch = prop_f64(scope, el, "clientHeight").unwrap_or(0.0);
-                let max_x = (sw - cw).max(0.0);
-                let max_y = (sh - ch).max(0.0);
-                let can_x = scroll_x_ok && max_x > 0.0 && dx != 0.0;
-                let can_y = scroll_y_ok && max_y > 0.0 && dy != 0.0;
-                if can_x || can_y {
-                    if can_x {
-                        let cur_l = prop_f64(scope, el, "scrollLeft").unwrap_or(0.0);
-                        let next_l = (cur_l + dx).clamp(0.0, max_x);
-                        set_prop_f64(scope, el, "scrollLeft", next_l);
-                    }
-                    if can_y {
-                        let cur_t = prop_f64(scope, el, "scrollTop").unwrap_or(0.0);
-                        let next_t = (cur_t + dy).clamp(0.0, max_y);
-                        set_prop_f64(scope, el, "scrollTop", next_t);
-                    }
-                    let pair = v8::Array::new(scope, 2);
-                    pair.set_index(scope, 0, v8::Number::new(scope, dx).into());
-                    pair.set_index(scope, 1, v8::Number::new(scope, dy).into());
-                    let sym = wheel_priv_sym(scope);
-                    let _ = global.set_private(scope, sym, pair.into());
-                    super::intersection_api::schedule_intersection_recheck(scope, global);
-                    return;
-                }
-            }
-        }
-        cur = prop_obj(scope, el, "parentElement");
-    }
-}
-
-pub(crate) fn consume_wheel_container_scroll(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    dx: f64,
-    dy: f64,
-) -> bool {
-    let sym = wheel_priv_sym(scope);
-    let Some(pair) = global.get_private(scope, sym).and_then(as_arr) else {
-        return false;
-    };
-    let _ = global.delete_private(scope, sym);
-    let cdx = idx_f64(scope, pair, 0).unwrap_or(f64::NAN);
-    let cdy = idx_f64(scope, pair, 1).unwrap_or(f64::NAN);
-    (cdx - dx).abs() < 1e-6 && (cdy - dy).abs() < 1e-6
-}
 
 webidl_cb!(fn cb_eh_unregistered(scope, args) -> Option<()> {
     let target = as_obj(args.get(0))?;

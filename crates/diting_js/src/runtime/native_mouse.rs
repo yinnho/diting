@@ -506,6 +506,44 @@ fn scrollbar_mouse_down(
             set_prop(scope, el, "scrollTop", pos_v.into());
             return true;
         }
+        if axis == 3 || axis == 4 {
+            // Scrollbar thumb hit: arm thumb-drag session on `__diting_mouse_down`.
+            let is_horiz = axis == 4;
+            let cur_scroll = get_prop(scope, el, if is_horiz { "scrollLeft" } else { "scrollTop" })
+                .and_then(|v| v.number_value(scope))
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+            let md = v8::Object::new(scope);
+            let tv = v8::Boolean::new(scope, true);
+            let fv = v8::Boolean::new(scope, false);
+            set_prop(scope, md, "scrollbar", tv.into());
+            set_prop(scope, md, "thumb", tv.into());
+            set_prop(scope, md, "el", el.into());
+            set_prop(scope, md, "isRoot", v8::Boolean::new(scope, is_root).into());
+            set_prop(
+                scope,
+                md,
+                "axis",
+                v8::Integer::new(scope, if is_horiz { 0 } else { 1 }).into(),
+            );
+            set_prop(
+                scope,
+                md,
+                "startCoord",
+                v8::Number::new(scope, if is_horiz { x } else { y }).into(),
+            );
+            set_prop(
+                scope,
+                md,
+                "startScroll",
+                v8::Number::new(scope, cur_scroll).into(),
+            );
+            set_prop(scope, md, "ratio", v8::Number::new(scope, pos).into());
+            set_prop(scope, md, "scrolled", fv.into());
+            set_prop(scope, md, "button", v8::Integer::new(scope, 0).into());
+            set_prop(scope, global, "__diting_mouse_down", md.into());
+            return true;
+        }
         false
     };
 
@@ -923,12 +961,16 @@ impl JsRuntime {
             match ev.kind {
                 NativeMouseKind::Down => {
                     if ev.button_code == 0 && scrollbar_mouse_down(tc, global, ev.x, ev.y) {
-                        let md = v8::Object::new(tc);
-                        let tv = v8::Boolean::new(tc, true);
-                        let zv = v8::Integer::new(tc, 0);
-                        set_prop(tc, md, "scrollbar", tv.into());
-                        set_prop(tc, md, "button", zv.into());
-                        set_prop(tc, global, "__diting_mouse_down", md.into());
+                        if !get_obj(tc, global, "__diting_mouse_down")
+                            .is_some_and(|m| get_bool(tc, m, "thumb"))
+                        {
+                            let md = v8::Object::new(tc);
+                            let tv = v8::Boolean::new(tc, true);
+                            let zv = v8::Integer::new(tc, 0);
+                            set_prop(tc, md, "scrollbar", tv.into());
+                            set_prop(tc, md, "button", zv.into());
+                            set_prop(tc, global, "__diting_mouse_down", md.into());
+                        }
                         return;
                     }
                     let hit = hit_target(tc, global, ev.x, ev.y);
@@ -1009,6 +1051,64 @@ impl JsRuntime {
                     });
                 }
                 NativeMouseKind::Move => {
+                    // Pointer movement ends any active wheel-event target transaction.
+                    let nv_null = v8::null(tc);
+                    set_prop(tc, global, "__diting_wheel_txn", nv_null.into());
+                    if let Some(md) = get_obj(tc, global, "__diting_mouse_down") {
+                        if get_bool(tc, md, "thumb") {
+                            if let Some(el) = get_obj(tc, md, "el") {
+                                let axis = get_prop(tc, md, "axis")
+                                    .and_then(|v| v.int32_value(tc))
+                                    .unwrap_or(1);
+                                let start_c = get_prop(tc, md, "startCoord")
+                                    .and_then(|v| v.number_value(tc))
+                                    .unwrap_or(0.0);
+                                let start_s = get_prop(tc, md, "startScroll")
+                                    .and_then(|v| v.number_value(tc))
+                                    .unwrap_or(0.0);
+                                let ratio = get_prop(tc, md, "ratio")
+                                    .and_then(|v| v.number_value(tc))
+                                    .unwrap_or(1.0);
+                                let cur_c = if axis == 0 { ev.x } else { ev.y };
+                                let next_s = (start_s + (cur_c - start_c) * ratio).max(0.0);
+                                let prop = if axis == 0 { "scrollLeft" } else { "scrollTop" };
+                                let prev = get_prop(tc, el, prop)
+                                    .and_then(|v| v.number_value(tc))
+                                    .unwrap_or(0.0);
+                                let tv = v8::Boolean::new(tc, true);
+                                let nv = v8::Number::new(tc, next_s);
+                                let fv = v8::Boolean::new(tc, false);
+                                set_prop(tc, el, "_scrollSuppress", tv.into());
+                                set_prop(tc, el, prop, nv.into());
+                                set_prop(tc, el, "_scrollSuppress", fv.into());
+                                let after = get_prop(tc, el, prop)
+                                    .and_then(|v| v.number_value(tc))
+                                    .unwrap_or(0.0);
+                                if (after - prev).abs() > 1e-6 {
+                                    let sv = v8::Boolean::new(tc, true);
+                                    set_prop(tc, md, "scrolled", sv.into());
+                                    let is_root = get_bool(tc, md, "isRoot");
+                                    let ev_t = if is_root {
+                                        get_obj(tc, el, "ownerDocument").unwrap_or(el)
+                                    } else {
+                                        el
+                                    };
+                                    if let Some(ctor) = get_native_ctor(tc, global, "Event") {
+                                        let init = v8::Object::new(tc);
+                                        let bub = v8::Boolean::new(tc, is_root);
+                                        set_prop(tc, init, "bubbles", bub.into());
+                                        let sn = s_val(tc, "scroll");
+                                        if let Some(e) =
+                                            ctor.new_instance(tc, &[sn.into(), init.into()])
+                                        {
+                                            let _ = dispatch_native_event(tc, global, ev_t, e);
+                                        }
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                    }
                     let one = v8::Integer::new(tc, 1);
                     let cap = diting_webidl::global_priv_call(
                         tc,
@@ -1072,6 +1172,36 @@ impl JsRuntime {
                     });
                 }
                 NativeMouseKind::Up => {
+                    if let Some(md) = get_obj(tc, global, "__diting_mouse_down") {
+                        if get_bool(tc, md, "thumb") {
+                            let scrolled = get_bool(tc, md, "scrolled");
+                            let is_root = get_bool(tc, md, "isRoot");
+                            let el = get_obj(tc, md, "el");
+                            let nv_null = v8::null(tc);
+                            set_prop(tc, global, "__diting_mouse_down", nv_null.into());
+                            if scrolled {
+                                if let Some(el) = el {
+                                    let ev_t = if is_root {
+                                        get_obj(tc, el, "ownerDocument").unwrap_or(el)
+                                    } else {
+                                        el
+                                    };
+                                    if let Some(ctor) = get_native_ctor(tc, global, "Event") {
+                                        let init = v8::Object::new(tc);
+                                        let bub = v8::Boolean::new(tc, is_root);
+                                        set_prop(tc, init, "bubbles", bub.into());
+                                        let sn = s_val(tc, "scrollend");
+                                        if let Some(e) =
+                                            ctor.new_instance(tc, &[sn.into(), init.into()])
+                                        {
+                                            let _ = dispatch_native_event(tc, global, ev_t, e);
+                                        }
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                    }
                     let one = v8::Integer::new(tc, 1);
                     let cap = diting_webidl::global_priv_call(
                         tc,

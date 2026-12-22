@@ -625,6 +625,19 @@ webidl_cb!(pub(crate) fn cb_doc_get(scope, args, mut rv) {
             rv.set(ae);
         }
         26 => {
+            let is_doc = is_detached
+                || crate::dom_wrapper::dom_node_nid_and_brand(scope, this)
+                    .is_some_and(|(_, b)| (b & crate::dom_wrapper::DOM_BRAND_DOCUMENT) != 0)
+                || crate::webidl::core::value_families::is_instance_of_global(
+                    scope,
+                    global,
+                    this.into(),
+                    "Document",
+                );
+            if !is_doc {
+                crate::webidl::core::convert::illegal_invocation(scope);
+                return;
+            }
             let is_quirks = get_prop(scope, this, "compatMode")
                 .is_some_and(|v| v.to_rust_string_lossy(scope) == "BackCompat");
             let de_opt = get_prop(scope, this, "documentElement")

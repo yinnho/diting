@@ -46,9 +46,10 @@ pub(crate) fn is_viewport_fixed(
         if id == root {
             return true;
         }
-        if styles.get(&id).is_some_and(|st| {
-            st.effective_transform().is_some() || st.filter.is_some() || st.perspective.is_some()
-        }) {
+        if styles
+            .get(&id)
+            .is_some_and(|st| st.creates_fixed_containing_block())
+        {
             return false;
         }
         cur = flat_parent(dom, id);
@@ -57,12 +58,12 @@ pub(crate) fn is_viewport_fixed(
 }
 
 #[cfg(feature = "screenshot")]
-pub(crate) fn is_in_viewport_fixed_subtree(
+pub(crate) fn is_in_viewport_fixed_subtree_root(
     dom: &DomTree,
     styles: &HashMap<NodeId, diting_css::ComputedStyle>,
     node: NodeId,
+    root: NodeId,
 ) -> bool {
-    let root = dom.document();
     let mut cur = Some(node);
     while let Some(id) = cur {
         if id == root {
@@ -74,6 +75,15 @@ pub(crate) fn is_in_viewport_fixed_subtree(
         cur = flat_parent(dom, id);
     }
     false
+}
+
+#[cfg(feature = "screenshot")]
+pub(crate) fn is_in_viewport_fixed_subtree(
+    dom: &DomTree,
+    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    node: NodeId,
+) -> bool {
+    is_in_viewport_fixed_subtree_root(dom, styles, node, dom.document())
 }
 
 /// A real element scroll container for sticky v2: boxed, clipping, scrollable
@@ -91,15 +101,18 @@ pub(crate) fn is_element_scroller(
     let Some(s) = styles.get(&id) else {
         return false;
     };
-    if !(s.clips_descendants() && s.effective_overflow() != diting_css::Overflow::Clip) {
-        return false;
-    }
     let tag = dom
         .with_node(id, |n| {
             n.as_element()
                 .map(|e| e.local.to_ascii_lowercase().to_string())
         })
         .flatten();
+    if tag.as_deref() == Some("input") {
+        return true;
+    }
+    if !(s.clips_descendants() && s.effective_overflow() != diting_css::Overflow::Clip) {
+        return false;
+    }
     match tag.as_deref() {
         Some("html") => false,
         Some("body") => {
@@ -235,10 +248,14 @@ pub(crate) fn sticky_shifts(gs: &JsState, dom: &DomTree) -> std::rc::Rc<HashMap<
         let mut port: Option<([f32; 4], [f32; 2])> = None;
         let mut cur = dom.get_node(nid).and_then(|nd| nd.parent);
         while let Some(p) = cur {
-            if let Some(st) = styles.get(&p) {
-                if st.position == Some(PositionMode::Fixed) || st.effective_transform().is_some() {
-                    gated = true;
-                    break;
+            if !scroller_source {
+                if let Some(st) = styles.get(&p) {
+                    if st.position == Some(PositionMode::Fixed)
+                        || st.effective_transform().is_some()
+                    {
+                        gated = true;
+                        break;
+                    }
                 }
             }
             if cb.is_none() {
@@ -338,12 +355,64 @@ pub(crate) fn sticky_shifts(gs: &JsState, dom: &DomTree) -> std::rc::Rc<HashMap<
             ([dx, dy], true)
         };
         let total = [own[0] + base[0], own[1] + base[1]];
+        let scroller_is_pos_cb = !covers_self
+            && styles.get(&nid).is_some_and(|st| {
+                !matches!(st.position, None | Some(diting_css::PositionMode::Static))
+                    || st.creates_fixed_containing_block()
+            });
+        let scroller_is_fixed_cb = !covers_self
+            && styles
+                .get(&nid)
+                .is_some_and(|st| st.creates_fixed_containing_block());
+        let oof_escapes_scroller = |cur: NodeId| -> bool {
+            if covers_self {
+                return false;
+            }
+            let Some(cst) = styles.get(&cur) else {
+                return false;
+            };
+            let is_fixed = cst.position == Some(diting_css::PositionMode::Fixed);
+            let is_abs = cst.position == Some(diting_css::PositionMode::Absolute);
+            if !is_fixed && !is_abs {
+                return false;
+            }
+            let mut a = dom.get_node(cur).and_then(|n| n.parent);
+            while let Some(anc) = a {
+                if anc == nid {
+                    return if is_fixed {
+                        !scroller_is_fixed_cb
+                    } else {
+                        !scroller_is_pos_cb
+                    };
+                }
+                if let Some(ast) = styles.get(&anc) {
+                    let xf_cb = ast.creates_fixed_containing_block();
+                    if is_fixed && xf_cb {
+                        return false;
+                    }
+                    if is_abs
+                        && (xf_cb
+                            || !matches!(
+                                ast.position,
+                                None | Some(diting_css::PositionMode::Static)
+                            ))
+                    {
+                        return false;
+                    }
+                }
+                a = dom.get_node(anc).and_then(|n| n.parent);
+            }
+            true
+        };
         let mut stack = if covers_self {
             vec![nid]
         } else {
             dom.children(nid)
         };
         while let Some(cur) = stack.pop() {
+            if oof_escapes_scroller(cur) {
+                continue;
+            }
             out.insert(cur, total);
             stack.extend(dom.children(cur));
         }
@@ -439,6 +508,202 @@ fn hit_point_clipped_by_ancestors(
     false
 }
 
+#[cfg(feature = "screenshot")]
+fn point_in_rounded_box(st: &diting_css::ComputedStyle, px: f32, py: f32, w: f32, h: f32) -> bool {
+    let Some(corners) = st.corner_radii.as_ref() else {
+        return true;
+    };
+    let res = |l: &diting_css::Length, base: f32| match l {
+        diting_css::Length::Px(v) if v.is_finite() => (*v).max(0.0),
+        diting_css::Length::Percent(p) if p.is_finite() => (p * base / 100.0).max(0.0),
+        diting_css::Length::Calc { percent, px } => (percent * base / 100.0 + px).max(0.0),
+        _ => 0.0,
+    };
+    let mut r = [
+        (res(&corners[0].0, w), res(&corners[0].1, h)),
+        (res(&corners[1].0, w), res(&corners[1].1, h)),
+        (res(&corners[2].0, w), res(&corners[2].1, h)),
+        (res(&corners[3].0, w), res(&corners[3].1, h)),
+    ];
+    if r.iter().all(|&(rx, ry)| rx <= 0.0 || ry <= 0.0) {
+        return true;
+    }
+    let mut f = 1.0f32;
+    let top_sum = r[0].0 + r[1].0;
+    if top_sum > w && top_sum > 0.0 {
+        f = f.min(w / top_sum);
+    }
+    let bot_sum = r[3].0 + r[2].0;
+    if bot_sum > w && bot_sum > 0.0 {
+        f = f.min(w / bot_sum);
+    }
+    let left_sum = r[0].1 + r[3].1;
+    if left_sum > h && left_sum > 0.0 {
+        f = f.min(h / left_sum);
+    }
+    let right_sum = r[1].1 + r[2].1;
+    if right_sum > h && right_sum > 0.0 {
+        f = f.min(h / right_sum);
+    }
+    if f < 1.0 {
+        for c in &mut r {
+            c.0 *= f;
+            c.1 *= f;
+        }
+    }
+    // TL, TR, BR, BL corner ellipse checks.
+    if px < r[0].0 && py < r[0].1 && r[0].0 > 0.0 && r[0].1 > 0.0 {
+        let dx = (r[0].0 - px) / r[0].0;
+        let dy = (r[0].1 - py) / r[0].1;
+        if dx * dx + dy * dy > 1.0 {
+            return false;
+        }
+    }
+    if px > w - r[1].0 && py < r[1].1 && r[1].0 > 0.0 && r[1].1 > 0.0 {
+        let dx = (px - (w - r[1].0)) / r[1].0;
+        let dy = (r[1].1 - py) / r[1].1;
+        if dx * dx + dy * dy > 1.0 {
+            return false;
+        }
+    }
+    if px > w - r[2].0 && py > h - r[2].1 && r[2].0 > 0.0 && r[2].1 > 0.0 {
+        let dx = (px - (w - r[2].0)) / r[2].0;
+        let dy = (py - (h - r[2].1)) / r[2].1;
+        if dx * dx + dy * dy > 1.0 {
+            return false;
+        }
+    }
+    if px < r[3].0 && py > h - r[3].1 && r[3].0 > 0.0 && r[3].1 > 0.0 {
+        let dx = (r[3].0 - px) / r[3].0;
+        let dy = (py - (h - r[3].1)) / r[3].1;
+        if dx * dx + dy * dy > 1.0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// HTML §4.8.14 image-map hit test: if `img_nid` carries `usemap="#name"`,
+/// return the first matching `<area>` inside `<map name="...">` at image-local
+/// `(lx, ly)`.
+#[cfg(feature = "screenshot")]
+fn hit_test_image_map(dom: &DomTree, img_nid: NodeId, lx: f32, ly: f32) -> Option<NodeId> {
+    let raw = dom
+        .with_node(img_nid, |n| {
+            n.as_element()
+                .filter(|e| e.local.as_str().eq_ignore_ascii_case("img"))
+                .and_then(|_| n.get_attribute("usemap").map(str::to_string))
+        })
+        .flatten()?;
+    let map_name = raw.trim().strip_prefix('#')?;
+    if map_name.is_empty() {
+        return None;
+    }
+    let mut stack = vec![dom.document()];
+    let mut map_nid = None;
+    while let Some(id) = stack.pop() {
+        let matched = dom
+            .with_node(id, |n| {
+                n.as_element()
+                    .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("map"))
+                    && (n
+                        .get_attribute("name")
+                        .is_some_and(|v| v.eq_ignore_ascii_case(map_name))
+                        || n.get_attribute("id") == Some(map_name))
+            })
+            .unwrap_or(false);
+        if matched {
+            map_nid = Some(id);
+            break;
+        }
+        for c in dom.children(id).into_iter().rev() {
+            stack.push(c);
+        }
+    }
+    let map_nid = map_nid?;
+    let mut areas = Vec::new();
+    let mut astack = vec![map_nid];
+    while let Some(id) = astack.pop() {
+        let is_area = dom
+            .with_node(id, |n| {
+                n.as_element()
+                    .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("area"))
+            })
+            .unwrap_or(false);
+        if is_area {
+            areas.push(id);
+        }
+        for c in dom.children(id).into_iter().rev() {
+            astack.push(c);
+        }
+    }
+    for area in areas {
+        let (shape, coords_raw) = dom
+            .with_node(area, |n| {
+                (
+                    n.get_attribute("shape")
+                        .unwrap_or("rect")
+                        .trim()
+                        .to_ascii_lowercase(),
+                    n.get_attribute("coords").unwrap_or("").to_string(),
+                )
+            })
+            .unwrap_or_default();
+        let nums: Vec<f32> = coords_raw
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<f32>().ok().filter(|v| v.is_finite()))
+            .collect();
+        let hit = match shape.as_str() {
+            "default" => true,
+            "rect" | "rectangle" | "" => {
+                if nums.len() >= 4 {
+                    let x0 = nums[0].min(nums[2]);
+                    let x1 = nums[0].max(nums[2]);
+                    let y0 = nums[1].min(nums[3]);
+                    let y1 = nums[1].max(nums[3]);
+                    lx >= x0 && lx < x1 && ly >= y0 && ly < y1
+                } else {
+                    false
+                }
+            }
+            "circle" | "circ" => {
+                if nums.len() >= 3 && nums[2] >= 0.0 {
+                    let dx = lx - nums[0];
+                    let dy = ly - nums[1];
+                    dx * dx + dy * dy <= nums[2] * nums[2]
+                } else {
+                    false
+                }
+            }
+            "poly" | "polygon" => {
+                let n = nums.len() / 2;
+                if n >= 3 {
+                    let mut inside = false;
+                    let mut j = n - 1;
+                    for i in 0..n {
+                        let (xi, yi) = (nums[2 * i], nums[2 * i + 1]);
+                        let (xj, yj) = (nums[2 * j], nums[2 * j + 1]);
+                        if ((yi > ly) != (yj > ly)) && (lx < (xj - xi) * (ly - yi) / (yj - yi) + xi)
+                        {
+                            inside = !inside;
+                        }
+                        j = i;
+                    }
+                    inside
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if hit {
+            return Some(area);
+        }
+    }
+    None
+}
+
 /// Native Rust hit-test over the cached layout run (`rects` + `sticky_shifts` +
 /// `local_geom` transform inverse check + `paint_order` ranking) with strict
 /// half-open viewport `[0, vw) × [0, vh)` and box `[left, right)` bounds.
@@ -453,6 +718,25 @@ pub(super) fn hit_test_point_impl(gs: &JsState, dom: &DomTree, x: f32, y: f32) -
     }
     let epoch = dom.layout_epoch();
     ensure_layout_run(gs, dom, epoch);
+    if !gs.layout_paint_ready.get() {
+        let has_svg = gs
+            .layout_cache
+            .borrow()
+            .as_ref()
+            .filter(|(e, _)| *e == epoch)
+            .is_some_and(|(_, (rects, ..))| {
+                rects.keys().any(|id| {
+                    dom.with_node(*id, |n| {
+                        n.as_element()
+                            .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("svg"))
+                    })
+                    .unwrap_or(false)
+                })
+            });
+        if has_svg {
+            super::layout_run::ensure_paint_layout_run(gs, dom, epoch);
+        }
+    }
     let (sx, sy) = gs.scroll_offset;
     let shifts = sticky_shifts(gs, dom);
     let doc_el = dom.children(dom.document()).into_iter().find(|id| {
@@ -472,17 +756,48 @@ pub(super) fn hit_test_point_impl(gs: &JsState, dom: &DomTree, x: f32, y: f32) -
         })
     });
     let guard = gs.layout_cache.borrow();
-    let (_, (rects, order, styles, _, local_geom, _, _)) =
+    let (_, (rects, order, styles, items, local_geom, _, _)) =
         guard.as_ref().filter(|(e, _)| *e == epoch)?;
     let mut cands: Vec<NodeId> = Vec::new();
     for (&nid, &[rx, ry, rw, rh]) in rects.iter() {
-        if Some(nid) == doc_el || Some(nid) == doc_body {
+        if Some(nid) == doc_el {
             continue;
+        }
+        // CSS Quirks Mode §3.3 ("The body element fills the html element quirk"):
+        // in BackCompat mode, an auto-height <body> spans the viewport minus margins.
+        let mut ry = ry;
+        let mut rh = rh;
+        if Some(nid) == doc_body && dom.is_quirks() {
+            let is_auto_h = styles
+                .get(&nid)
+                .is_none_or(|s| matches!(s.height, None | Some(diting_css::Length::Auto)));
+            if is_auto_h {
+                let mt = styles
+                    .get(&nid)
+                    .map(|s| match s.margin.top {
+                        Some(diting_css::Length::Px(v)) => v.max(0.0),
+                        _ => 0.0,
+                    })
+                    .unwrap_or(0.0);
+                let mb = styles
+                    .get(&nid)
+                    .map(|s| match s.margin.bottom {
+                        Some(diting_css::Length::Px(v)) => v.max(0.0),
+                        _ => 0.0,
+                    })
+                    .unwrap_or(0.0);
+                if ry > mt {
+                    rh += ry - mt;
+                    ry = mt;
+                }
+                rh = rh.max((vh - ry - mb).max(0.0));
+            }
         }
         if rw <= 0.0 || rh <= 0.0 {
             continue;
         }
-        if styles.get(&nid).is_some_and(|s| {
+        let st = styles.get(&nid);
+        if st.is_some_and(|s| {
             s.pointer_events_none
                 || matches!(
                     s.visibility,
@@ -490,6 +805,50 @@ pub(super) fn hit_test_point_impl(gs: &JsState, dom: &DomTree, x: f32, y: f32) -
                 )
         }) {
             continue;
+        }
+        let pe_bbox = st.is_some_and(|s| s.pointer_events_bounding_box);
+        let (is_svg_el, tag_lc) = dom
+            .with_node(nid, |n| {
+                n.as_element().map(|e| {
+                    (
+                        e.ns == diting_html5ever::ns!(svg),
+                        e.local.as_str().to_ascii_lowercase(),
+                    )
+                })
+            })
+            .flatten()
+            .unwrap_or((false, String::new()));
+        if is_svg_el && !pe_bbox {
+            if tag_lc == "g" {
+                continue;
+            }
+            if tag_lc == "svg" {
+                let nested_svg = dom
+                    .get_node(nid)
+                    .and_then(|n| n.parent)
+                    .and_then(|p| {
+                        dom.with_node(p, |pn| {
+                            pn.as_element()
+                                .is_some_and(|e| e.ns == diting_html5ever::ns!(svg))
+                        })
+                    })
+                    .unwrap_or(false);
+                if nested_svg {
+                    continue;
+                }
+            }
+            if tag_lc == "text" {
+                let has_direct_text = dom.children(nid).into_iter().any(|c| {
+                    dom.with_node(c, |cn| {
+                        cn.text_content_of_text_node()
+                            .is_some_and(|t| !t.trim().is_empty())
+                    })
+                    .unwrap_or(false)
+                });
+                if !has_direct_text {
+                    continue;
+                }
+            }
         }
         let (eff_sx, eff_sy) = if is_in_viewport_fixed_subtree(dom, styles, nid) {
             (0.0, 0.0)
@@ -501,8 +860,38 @@ pub(super) fn hit_test_point_impl(gs: &JsState, dom: &DomTree, x: f32, y: f32) -
         let sh = shifts.get(&nid).copied().unwrap_or([0.0, 0.0]);
         let left = rx + sh[0] - eff_sx;
         let top = ry + sh[1] - eff_sy;
-        if !(x >= left && x < left + rw && y >= top && y < top + rh) {
+        let in_box = x >= left && x < left + rw && y >= top && y < top + rh;
+        let in_outside_marker = if !in_box
+            && !is_svg_el
+            && tag_lc == "li"
+            && y >= top
+            && y < top + rh
+            && st.is_some_and(|s| {
+                matches!(s.display, Some(diting_css::Display::Block))
+                    && s.list_style_type != Some(diting_css::ListStyleType::None)
+                    && s.list_style_position_inside != Some(true)
+            }) {
+            let fs = st.and_then(|s| s.font_size).unwrap_or(16.0);
+            let pad = (fs * 1.6).max(18.0);
+            let rtl =
+                st.is_some_and(|s| matches!(s.direction, Some(diting_css::TextDirection::Rtl)));
+            if rtl {
+                x >= left + rw && x < left + rw + pad
+            } else {
+                x >= left - pad && x < left
+            }
+        } else {
+            false
+        };
+        if !in_box && !in_outside_marker {
             continue;
+        }
+        if in_box {
+            if let Some(s) = st {
+                if !point_in_rounded_box(s, x - left, y - top, rw, rh) {
+                    continue;
+                }
+            }
         }
         if let Some(([lx0, ly0, lw, lh], [a, b, c, d, e, f])) = local_geom.get(&nid).copied() {
             if b != 0.0 || c != 0.0 {
@@ -518,6 +907,40 @@ pub(super) fn hit_test_point_impl(gs: &JsState, dom: &DomTree, x: f32, y: f32) -
                 }
             }
         }
+        if is_svg_el && !pe_bbox {
+            let mut rejected_stroke = false;
+            for item in items.iter() {
+                if let diting_layout::PaintItem::Svg { rect, render, .. } = item {
+                    if let Some((polys, sw)) = render.stroke_paths.get(&nid) {
+                        let (s, vbx, vby, ox, oy) = match render.view_box {
+                            Some((vx, vy, vw, vh)) if vw > 0.0 && vh > 0.0 => {
+                                let sc = (rect.width / vw).min(rect.height / vh);
+                                (
+                                    sc,
+                                    vx,
+                                    vy,
+                                    rect.x + (rect.width - vw * sc) / 2.0,
+                                    rect.y + (rect.height - vh * sc) / 2.0,
+                                )
+                            }
+                            _ => (render.user_scale, 0.0, 0.0, rect.x, rect.y),
+                        };
+                        if s > 0.0 {
+                            let ux = (gx - sh[0] - ox) / s + vbx;
+                            let uy = (gy - sh[1] - oy) / s + vby;
+                            let hw = (*sw * 0.5).max(1.0 / s);
+                            if !diting_layout::svg::point_near_polylines(polys, ux, uy, hw) {
+                                rejected_stroke = true;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            if rejected_stroke {
+                continue;
+            }
+        }
         if hit_point_clipped_by_ancestors(
             dom, rects, styles, &shifts, doc_el, doc_body, sx, sy, x, y, nid,
         ) {
@@ -525,7 +948,7 @@ pub(super) fn hit_test_point_impl(gs: &JsState, dom: &DomTree, x: f32, y: f32) -
         }
         cands.push(nid);
     }
-    if cands.len() > 1 {
+    let ordered: Vec<NodeId> = if cands.len() > 1 {
         let rank_of = |nid: NodeId| -> i32 {
             let mut cur = Some(nid);
             while let Some(id) = cur {
@@ -539,7 +962,27 @@ pub(super) fn hit_test_point_impl(gs: &JsState, dom: &DomTree, x: f32, y: f32) -
         let mut ranked: Vec<(i32, NodeId)> =
             cands.into_iter().map(|id| (rank_of(id), id)).collect();
         ranked.sort_by(|(ra, a), (rb, b)| rb.cmp(ra).then_with(|| b.raw().cmp(&a.raw())));
-        return Some(ranked.into_iter().map(|(_, id)| id.raw() as i32).collect());
+        ranked.into_iter().map(|(_, id)| id).collect()
+    } else {
+        cands
+    };
+    let mut out_ids = Vec::with_capacity(ordered.len());
+    for id in ordered {
+        let mut resolved = id;
+        if let Some(&[rx, ry, _, _]) = rects.get(&id) {
+            let (eff_sx, eff_sy) = if is_in_viewport_fixed_subtree(dom, styles, id) {
+                (0.0, 0.0)
+            } else {
+                (sx, sy)
+            };
+            let sh = shifts.get(&id).copied().unwrap_or([0.0, 0.0]);
+            let lx = x - (rx + sh[0] - eff_sx);
+            let ly = y - (ry + sh[1] - eff_sy);
+            if let Some(area) = hit_test_image_map(dom, id, lx, ly) {
+                resolved = area;
+            }
+        }
+        out_ids.push(resolved.raw() as i32);
     }
-    Some(cands.into_iter().map(|id| id.raw() as i32).collect())
+    Some(out_ids)
 }
