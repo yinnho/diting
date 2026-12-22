@@ -6,6 +6,9 @@
 //! borrow (`ACTIVE_WEBIDL_REALM`) — ZERO `&dyn LayoutStyleHost` vtable dispatch and
 //! ZERO `SharedState` (`RefCell<JsState>`) borrow!
 
+mod collections;
+pub(crate) use collections::is_html_all_named_tag;
+
 use std::sync::OnceLock;
 
 use diting_dom::diting_html5ever::{self, LocalName, Namespace, QualName};
@@ -102,7 +105,12 @@ impl<'a> DirectDom<'a> {
         }
         !self
             .0
-            .with_node(id, |n| matches!(n.data, NodeData::Document))
+            .with_node(id, |n| {
+                matches!(n.data, NodeData::Document)
+                    || n.as_element()
+                        .and_then(|name| name.local.as_str().rsplit(':').next())
+                        .is_some_and(|local| local.eq_ignore_ascii_case("script"))
+            })
             .unwrap_or(false)
     }
 
@@ -442,6 +450,10 @@ impl<'a> DirectDom<'a> {
     }
 
     pub(crate) fn create_element(self, name: &str, ns: &str) -> i32 {
+        self.create_element_qname(None, name, ns)
+    }
+
+    pub(crate) fn create_element_qname(self, prefix: Option<&str>, local: &str, ns: &str) -> i32 {
         let ns = if ns == "http://www.w3.org/1999/xhtml" {
             diting_html5ever::ns!(html)
         } else {
@@ -449,7 +461,11 @@ impl<'a> DirectDom<'a> {
         };
         self.0
             .new_node(NodeData::Element {
-                name: QualName::new(None, ns, LocalName::from(name)),
+                name: QualName::new(
+                    prefix.map(diting_html5ever::Prefix::from),
+                    ns,
+                    LocalName::from(local),
+                ),
                 attrs: vec![],
                 template_contents: None,
                 mathml_annotation_xml_integration_point: false,
@@ -822,10 +838,7 @@ impl<'a> DirectDom<'a> {
             let Some(node) = view.get(cid) else {
                 break;
             };
-            if node
-                .as_element()
-                .is_some_and(|name| name.local.as_str() == "html")
-            {
+            if node.as_element().is_some() {
                 return cid.raw() as i32;
             }
             cur = node.next_sibling;
@@ -833,6 +846,37 @@ impl<'a> DirectDom<'a> {
         -1
     }
     // --- Wave 10B: Direct live form, focus, shadow, CE-state & selector state ---
+
+    pub(crate) fn hidden_nonce(self, nid: i32) -> Option<String> {
+        (nid >= 0)
+            .then(|| self.0.hidden_nonce(NodeId::new(nid as u32)))
+            .flatten()
+    }
+
+    pub(crate) fn hide_nonce_if_present(self, nid: i32) {
+        if nid >= 0 {
+            self.0.hide_nonce_if_present(NodeId::new(nid as u32));
+        }
+    }
+
+    pub(crate) fn hide_nonces_in_subtree(self, nid: i32) {
+        if nid < 0 {
+            return;
+        }
+        for desc in self.0.descendants(NodeId::new(nid as u32)) {
+            self.0.hide_nonce_if_present(desc);
+        }
+    }
+
+    pub(crate) fn parser_form_owner(self, nid: i32) -> i32 {
+        if nid < 0 {
+            return -1;
+        }
+        self.0
+            .parser_form_owner(NodeId::new(nid as u32))
+            .map(|id| id.raw() as i32)
+            .unwrap_or(-1)
+    }
 
     pub(crate) fn ancestor_local_name(self, nid: i32, local: &str) -> i32 {
         if nid < 0 {
@@ -1229,140 +1273,6 @@ impl<'a> DirectDom<'a> {
             self.0.set_custom_invalid(NodeId::new(nid as u32), invalid);
         }
     }
-
-    fn walk_descendant_elements(self, root_nid: i32, mut visit: impl FnMut(i32, &Node) -> bool) {
-        let root = self.query_root(root_nid);
-        let view = self.0.read_view();
-        let cap = view.node_slot_count();
-        let mut stack = Vec::new();
-        if let Some(fc) = view.get(root).and_then(|n| n.first_child) {
-            stack.push(fc);
-        }
-        let mut steps = 0usize;
-        while let Some(id) = stack.pop() {
-            steps += 1;
-            if steps > cap {
-                break;
-            }
-            let Some(node) = view.get(id) else {
-                continue;
-            };
-            if let Some(ns) = node.next_sibling {
-                stack.push(ns);
-            }
-            if let Some(fc) = node.first_child {
-                stack.push(fc);
-            }
-            if node.is_element() && !visit(id.raw() as i32, node) {
-                break;
-            }
-        }
-    }
-
-    /// All descendant `Element` node IDs in tree order under `root_nid`
-    /// (`root_nid < 0` walks the main document).
-    pub(crate) fn all_element_nids(self, root_nid: i32) -> Vec<i32> {
-        let mut out = Vec::new();
-        self.walk_descendant_elements(root_nid, |nid, _| {
-            out.push(nid);
-            true
-        });
-        out
-    }
-
-    /// Count of descendant `Element` nodes under `root_nid` without allocating.
-    pub(crate) fn all_element_count(self, root_nid: i32) -> u32 {
-        let mut count = 0u32;
-        self.walk_descendant_elements(root_nid, |_, _| {
-            count = count.saturating_add(1);
-            true
-        });
-        count
-    }
-
-    /// Returns the `idx`-th descendant `Element` node ID in tree order.
-    pub(crate) fn all_element_at(self, root_nid: i32, idx: u32) -> Option<i32> {
-        let mut cur = 0u32;
-        let mut hit = None;
-        self.walk_descendant_elements(root_nid, |nid, _| {
-            if cur == idx {
-                hit = Some(nid);
-                return false;
-            }
-            cur += 1;
-            true
-        });
-        hit
-    }
-
-    /// HTML Living Standard §2.6.2.1 `HTMLAllCollection` named lookup:
-    /// elements in tree order whose `id` equals `want`, OR HTML-namespace
-    /// `"all"-named` elements whose `name` attribute equals `want`.
-    pub(crate) fn all_named_nids(self, root_nid: i32, want: &str) -> Vec<i32> {
-        if want.is_empty() {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        self.walk_descendant_elements(root_nid, |nid, node| {
-            if node.get_attribute("id") == Some(want)
-                || (is_html_all_named_node(node) && node.get_attribute("name") == Some(want))
-            {
-                out.push(nid);
-            }
-            true
-        });
-        out
-    }
-
-    /// Deduplicated tree-order list of supported property names for
-    /// `HTMLAllCollection` (`document.all`).
-    pub(crate) fn all_supported_names(self, root_nid: i32) -> Vec<String> {
-        let mut seen = std::collections::HashSet::new();
-        let mut out = Vec::new();
-        self.walk_descendant_elements(root_nid, |_, node| {
-            if let Some(id) = node.get_attribute("id").filter(|s| !s.is_empty()) {
-                if seen.insert(id.to_string()) {
-                    out.push(id.to_string());
-                }
-            }
-            if is_html_all_named_node(node) {
-                if let Some(nm) = node.get_attribute("name").filter(|s| !s.is_empty()) {
-                    if seen.insert(nm.to_string()) {
-                        out.push(nm.to_string());
-                    }
-                }
-            }
-            true
-        });
-        out
-    }
-}
-
-#[inline]
-pub(crate) fn is_html_all_named_tag(local: &str) -> bool {
-    matches!(
-        local,
-        "a" | "button"
-            | "embed"
-            | "form"
-            | "frame"
-            | "frameset"
-            | "iframe"
-            | "img"
-            | "input"
-            | "map"
-            | "meta"
-            | "object"
-            | "select"
-            | "textarea"
-    )
-}
-
-#[inline]
-fn is_html_all_named_node(node: &Node) -> bool {
-    node.as_element().is_some_and(|qn| {
-        qn.ns == diting_html5ever::ns!(html) && is_html_all_named_tag(qn.local.as_str())
-    })
 }
 
 static KNOWN_HTML_LOCAL_NAMES: OnceLock<[LocalName; 111]> = OnceLock::new();

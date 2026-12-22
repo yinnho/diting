@@ -28,6 +28,7 @@ const AST_IDX: u32 = 3;
 const AST_URL: u32 = 4;
 const AST_SW_RESP: u32 = 5;
 const AST_SW_B64: u32 = 6;
+const AST_T0: u32 = 7;
 
 static FALLBACK_FACE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -374,6 +375,10 @@ fn advance_source_loop(
         let undef: Local<v8::Value> = v8::undefined(scope).into();
         ast.set_index(scope, AST_SW_RESP, undef);
         ast.set_index(scope, AST_SW_B64, undef);
+        let t0 = prop_obj(scope, global, "performance")
+            .and_then(|p| call_method(scope, p, "now", &[]))
+            .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
+        ast.set_index(scope, AST_T0, t0);
 
         if let Some(fetch_fn) = prop_fn(scope, global, "fetch") {
             let init = v8::Object::new(scope);
@@ -417,7 +422,7 @@ pub(crate) fn start_async_font_load(
     sources: Local<'_, v8::Array>,
     start_idx: u32,
 ) {
-    let ast = v8::Array::new(scope, 7);
+    let ast = v8::Array::new(scope, 8);
     ast.set_index(scope, AST_FACE, face.into());
     ast.set_index(scope, AST_ST, st.into());
     ast.set_index(scope, AST_SOURCES, sources.into());
@@ -592,6 +597,20 @@ webidl_cb!(fn cb_ff_async_step(scope, global, args) -> Option<()> {
                 as_obj(raw_res)
             };
             if let Some(parsed) = parsed_opt {
+                if !resolved.is_empty() && !resolved.starts_with("data:") {
+                    let t0 = ast
+                        .get_index(scope, AST_T0)
+                        .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
+                    let rv_u = v8_str(scope, &resolved);
+                    let init_v = v8_str(scope, "css");
+                    v8::tc_scope!(let tc, scope);
+                    let _ = crate::webidl::fetch::blob_form::call_global(
+                        tc,
+                        global,
+                        "__recordFetchTiming",
+                        &[t0, rv_u.into(), init_v.into(), parsed.into()],
+                    );
+                }
                 let status = prop_f64(scope, parsed, "status").unwrap_or(0.0);
                 if (200.0..300.0).contains(&status) {
                     if let Some(b64_v) = get_prop(scope, parsed, "bodyBase64") {

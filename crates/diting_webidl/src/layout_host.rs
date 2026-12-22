@@ -8,6 +8,18 @@
 
 use std::rc::Rc;
 
+/// One node placement emitted by `DocumentWriteStream::write`.
+#[derive(Clone, Debug)]
+pub struct WritePlacement {
+    pub parent: i32,
+    pub node: i32,
+    /// `0` = normal, `1` = open `<script>` (defer exec),
+    /// `2` = open `<script>` closed (`</script>`, prepare now),
+    /// `3` = complete `<script>` (stamp parser text then insert).
+    pub flags: u8,
+    pub script_text: Option<String>,
+}
+
 /// Combined wrapper metadata fetched in one Rust call during `_wrap(nid)`.
 #[derive(Clone, Debug, Default)]
 pub struct DomWrapMeta {
@@ -339,12 +351,15 @@ pub trait LayoutStyleHost {
     /// When `add` is `Some(meta)`, appends a `<meta http-equiv="Content-Security-Policy">`
     /// policy; always returns whether any CSP policy is active on the realm.
     fn csp_meta(&self, add: Option<&str>) -> bool;
+    fn has_header_csp(&self) -> bool {
+        false
+    }
     fn set_viewport(&self, w: f32, h: f32);
     fn set_media_env(&self, features: Vec<(String, String)>, is_print: bool);
     fn document_base_url(&self) -> String;
     /// When `html` is `Some(chunk)`, feeds `document.write(chunk)` and returns
-    /// inserted `(parent_nid, child_nid)` pairs; when `None`, resets the write stream.
-    fn document_write(&self, html: Option<&str>) -> Vec<(i32, i32)>;
+    /// inserted placements; when `None`, resets the write stream.
+    fn document_write(&self, html: Option<&str>) -> Vec<WritePlacement>;
 
     // --- CSS computed style, custom/registered properties & animations ---
     fn computed_style_prop(&self, nid: i32, arg2: &str) -> String;

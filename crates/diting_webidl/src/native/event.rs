@@ -59,7 +59,6 @@ pub(crate) const S_PATH: u32 = 15;
 pub(crate) const S_PATH_DONE: u32 = 16;
 pub(crate) const S_UNINITIALIZED: u32 = 17;
 pub(crate) const S_WAS_DISPATCHED: u32 = 18;
-const S_LEN: u32 = 19;
 
 /// The private-slot key under which an object carries its event state.
 /// Presence of the slot IS the Event brand (unforgeable: page scripts can
@@ -374,26 +373,30 @@ crate::webidl::core::v8_util::webidl_cb!(fn ctor(scope, args) {
     let fc: Local<v8::Value> = b(scope, cancelable);
     let fp: Local<v8::Value> = b(scope, composed);
     let empty_path: Local<v8::Value> = v8::Array::new(scope, 0).into();
-    let st = v8::Array::new(scope, S_LEN as i32);
-    put(scope, st, S_TYPE, ty.into());
-    put(scope, st, S_TARGET, null);
-    put(scope, st, S_CURRENT, null);
-    put(scope, st, S_PHASE, zero);
-    put(scope, st, S_BUBBLES, fb);
-    put(scope, st, S_CANCELABLE, fc);
-    put(scope, st, S_COMPOSED, fp);
-    put(scope, st, S_PREVENTED, f_false);
-    put(scope, st, S_STOPPED, f_false);
-    put(scope, st, S_IMMEDIATE, f_false);
-    put(scope, st, S_PASSIVE, f_false);
-    put(scope, st, S_STAMP, stamp);
-    put(scope, st, S_TRUSTED, f_false);
-    put(scope, st, S_DISPATCHED, f_false);
-    put(scope, st, S_DETAIL, detail);
-    put(scope, st, S_PATH, empty_path);
-    put(scope, st, S_PATH_DONE, f_false);
-    put(scope, st, S_UNINITIALIZED, f_false);
-    put(scope, st, S_WAS_DISPATCHED, f_false);
+    let st = v8::Array::new_with_elements(
+        scope,
+        &[
+            ty.into(),
+            null,
+            null,
+            zero,
+            fb,
+            fc,
+            fp,
+            f_false,
+            f_false,
+            f_false,
+            f_false,
+            stamp,
+            f_false,
+            f_false,
+            detail,
+            empty_path,
+            f_false,
+            f_false,
+            f_false,
+        ],
+    );
     let this = args.this();
     let key = state_key(scope);
     this.set_private(scope, key, st.into());

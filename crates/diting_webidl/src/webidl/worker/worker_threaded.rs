@@ -199,39 +199,6 @@ pub(crate) fn snapshot_creator_csp_for_module_worker(
     let mut referrer = String::new();
     if let Some(doc) = prop_obj(scope, global, "document") {
         referrer = prop_str(scope, doc, "referrer").unwrap_or_default();
-        if let Some(head) = prop_obj(scope, doc, "head") {
-            let sel = v8_str(scope, "meta[http-equiv]");
-            if let Some(metas) =
-                call_method(scope, head, "querySelectorAll", &[sel.into()]).and_then(as_obj)
-            {
-                let len = prop_u32(scope, metas, "length").unwrap_or(0);
-                let he_k = v8_str(scope, "http-equiv");
-                let ct_k = v8_str(scope, "content");
-                for i in 0..len {
-                    let Some(m) = idx_obj(scope, metas, i) else {
-                        continue;
-                    };
-                    let he = call_method(scope, m, "getAttribute", &[he_k.into()])
-                        .filter(|v| v.is_string())
-                        .map(|v| v.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
-                    if !he.trim().eq_ignore_ascii_case("content-security-policy") {
-                        continue;
-                    }
-                    let content = call_method(scope, m, "getAttribute", &[ct_k.into()])
-                        .filter(|v| v.is_string())
-                        .map(|v| v.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
-                    let trimmed = content.trim();
-                    if !trimmed.is_empty() {
-                        if !csp.is_empty() {
-                            csp.push_str(", ");
-                        }
-                        csp.push_str(trimmed);
-                    }
-                }
-            }
-        }
     }
     (csp, csp_ro, ep, rt, referrer)
 }

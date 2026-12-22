@@ -788,10 +788,22 @@ impl HttpClient {
 
 pub(super) fn insert_header_map_overrides(headers: &mut HeaderMap, ov: &HashMap<String, String>) {
     for (k, v) in ov {
-        if let (Ok(name), Ok(val)) = (
-            HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(v),
-        ) {
+        let Ok(name) = HeaderName::from_bytes(k.as_bytes()) else {
+            continue;
+        };
+        if let Ok(val) = HeaderValue::from_str(v) {
+            headers.insert(name, val);
+            continue;
+        }
+        let iso: Vec<u8> = v
+            .chars()
+            .map(|c| if (c as u32) <= 0xFF { c as u8 } else { b'?' })
+            .collect();
+        if let Ok(val) = HeaderValue::from_bytes(&iso) {
+            headers.insert(name, val);
+        } else if !iso.iter().any(|&b| b == 0 || b == b'\r' || b == b'\n') {
+            // SAFETY: CR/LF/NUL-free Latin-1 header values allowed by WHATWG Fetch.
+            let val = unsafe { HeaderValue::from_maybe_shared_unchecked(iso) };
             headers.insert(name, val);
         }
     }

@@ -366,6 +366,16 @@ pub(crate) struct DomTreeInner {
     pub(crate) custom_states: HashMap<NodeId, HashSet<String>>,
     /// Form-associated custom elements (`static formAssociated = true`).
     pub(crate) form_associated_elements: HashSet<NodeId>,
+    /// Parser-assigned form owners (`TreeSink::associate_with_form`, HTML §4.10.18.3),
+    /// preserved across foster parenting and pruned when tree mutations separate
+    /// a control from its parser form owner's home subtree.
+    pub(crate) parser_form_owners: HashMap<NodeId, NodeId>,
+    /// Nesting depth of active `TreeSink` reparenting operations so adoption-agency
+    /// moves during HTML parsing do not prematurely clear `parser_form_owners`.
+    pub(crate) parser_reparent_depth: u32,
+    /// HTML §2.6.9 hidden cryptographic nonces (`[[CryptographicNonce]]`) stored
+    /// when header-delivered CSP clears the DOM `nonce` content attribute to `""`.
+    pub(crate) hidden_nonces: HashMap<NodeId, String>,
     /// Custom/form elements currently marked invalid (`setValidity`), for `:valid`/`:invalid`.
     pub(crate) custom_invalid_elements: HashSet<NodeId>,
     /// Per-node element-scroller offsets (scrollTop/scrollLeft mirrors,
@@ -501,6 +511,9 @@ impl DomTree {
                 defined_custom_elements: HashSet::new(),
                 custom_states: HashMap::new(),
                 form_associated_elements: HashSet::new(),
+                parser_form_owners: HashMap::new(),
+                parser_reparent_depth: 0,
+                hidden_nonces: HashMap::new(),
                 custom_invalid_elements: HashSet::new(),
                 scroll_offsets: HashMap::new(),
                 backend_next: 1,
@@ -533,6 +546,96 @@ impl DomTree {
 
     pub fn mark_cdata(&self, id: NodeId) {
         self.inner.borrow_mut().cdata_nodes.insert(id);
+    }
+
+    pub fn set_parser_form_owner(&self, target: NodeId, form: NodeId) {
+        self.inner
+            .borrow_mut()
+            .parser_form_owners
+            .insert(target, form);
+    }
+
+    pub(crate) fn inc_parser_reparent(&self) {
+        self.inner.borrow_mut().parser_reparent_depth += 1;
+    }
+
+    pub(crate) fn dec_parser_reparent(&self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.parser_reparent_depth = inner.parser_reparent_depth.saturating_sub(1);
+    }
+
+    pub fn parser_form_owner(&self, target: NodeId) -> Option<NodeId> {
+        let inner = self.inner.borrow();
+        let &form = inner.parser_form_owners.get(&target)?;
+        if inner.generations.get(form.index()).copied() != Some(form.generation())
+            || inner
+                .nodes
+                .get(form.index())
+                .and_then(Option::as_ref)
+                .is_none()
+        {
+            return None;
+        }
+        if Self::root_of_inner(&inner, target) == Self::root_of_inner(&inner, form) {
+            Some(form)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn root_of_inner(inner: &DomTreeInner, mut id: NodeId) -> NodeId {
+        for _ in 0..16_384 {
+            match inner
+                .nodes
+                .get(id.index())
+                .and_then(Option::as_ref)
+                .and_then(|n| n.parent)
+            {
+                Some(p) => id = p,
+                None => break,
+            }
+        }
+        id
+    }
+
+    pub fn same_home_subtree(&self, a: NodeId, b: NodeId) -> bool {
+        let inner = self.inner.borrow();
+        Self::root_of_inner(&inner, a) == Self::root_of_inner(&inner, b)
+    }
+
+    pub fn hidden_nonce(&self, id: NodeId) -> Option<String> {
+        self.inner.borrow().hidden_nonces.get(&id).cloned()
+    }
+
+    pub fn set_hidden_nonce(&self, id: NodeId, nonce: String) {
+        self.inner.borrow_mut().hidden_nonces.insert(id, nonce);
+    }
+
+    /// Effective cryptographic nonce for CSP checks: prefers a non-empty
+    /// content attribute and falls back to `hidden_nonces` after HTML §2.6.9
+    /// nonce hiding has emptied the DOM attribute.
+    pub fn effective_nonce(&self, id: NodeId) -> Option<String> {
+        self.with_node(id, |n| {
+            n.get_attribute("nonce")
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .flatten()
+        .or_else(|| self.hidden_nonce(id))
+    }
+
+    /// HTML §2.6.9 cryptographic nonce hiding: move a non-empty `nonce` content
+    /// attribute into `hidden_nonces` and clear the DOM attribute to `""` so CSS
+    /// selectors (`[nonce=abc]`), `getAttribute('nonce')`, and `cloneNode()` observe
+    /// the emptied attribute while `.nonce` / CSP checks retain the original nonce.
+    pub fn hide_nonce_if_present(&self, id: NodeId) {
+        let raw = self
+            .with_node(id, |n| n.get_attribute("nonce").map(str::to_string))
+            .flatten();
+        if let Some(val) = raw.filter(|s| !s.is_empty()) {
+            self.inner.borrow_mut().hidden_nonces.insert(id, val);
+            let _ = self.set_attribute_fast(id, "nonce", "", false, false);
+        }
     }
 
     // Document generation stamp: bumps on every allocation/free — and on

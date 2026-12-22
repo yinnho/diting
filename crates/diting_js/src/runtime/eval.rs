@@ -695,7 +695,7 @@ impl super::JsRuntime {
                 let tag = el.local.as_str();
                 if tag.eq_ignore_ascii_case("style") {
                     let txt = dom.text_content(nid);
-                    let nonce = node.get_attribute("nonce").map(str::to_string);
+                    let nonce = dom.effective_nonce(nid);
                     styles.push((raw, txt, nonce));
                 }
                 if let Some(attrs) = node.attrs() {
@@ -730,7 +730,7 @@ impl super::JsRuntime {
                                 .map(str::trim)
                                 .filter(|h| !h.is_empty())
                             {
-                                let nonce = node.get_attribute("nonce").map(str::to_string);
+                                let nonce = dom.effective_nonce(nid);
                                 links.push((raw, href.to_string(), nonce));
                             }
                         }

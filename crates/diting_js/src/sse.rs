@@ -51,7 +51,7 @@ fn sse_site_url(doc_url: &str) -> Option<url::Url> {
 fn sanitize_last_event_id(raw: &str) -> String {
     let clean: String = raw
         .chars()
-        .filter(|&c| !matches!(c, '\r' | '\n' | '\0'))
+        .filter(|&c| !matches!(c, '\r' | '\n' | '\0' | '\x7f'))
         .collect();
     if clean.len() <= MAX_SSE_LAST_EVENT_ID_BYTES {
         clean
@@ -91,6 +91,9 @@ pub(crate) enum SseInbound {
     },
     Error {
         fatal: bool,
+    },
+    CspBlocked {
+        next_url: String,
     },
     Eof {
         retry_ms: Option<u64>,
@@ -134,6 +137,12 @@ impl SseInbound {
             SseInbound::Error { fatal } => {
                 format!("{{\"kind\":\"error\",\"fatal\":{fatal}}}")
             }
+            SseInbound::CspBlocked { next_url } => serde_json::json!({
+                "kind": "error",
+                "fatal": true,
+                "cspBlockedUrl": next_url
+            })
+            .to_string(),
             SseInbound::Eof { retry_ms } => match retry_ms {
                 Some(ms) => serde_json::json!({ "kind": "eof", "retry": ms }).to_string(),
                 None => "{\"kind\":\"eof\"}".to_string(),
@@ -731,7 +740,7 @@ pub(crate) async fn op_sse_open_body(
                 let mut req = client.get(cur_url.as_str());
                 if let Some(ov_h) = intercept_hdr_override {
                     for (k, v) in ov_h {
-                        req = req.header(&k, v);
+                        req = req.header(&k, v.as_bytes());
                     }
                 } else {
                     req = req
@@ -741,7 +750,7 @@ pub(crate) async fn op_sse_open_body(
                         req = req.header("Origin", eff_origin);
                     }
                     if !last_event_id.is_empty() {
-                        req = req.header("Last-Event-ID", &last_event_id);
+                        req = req.header("Last-Event-ID", last_event_id.as_bytes());
                     }
                     if let Some(c) = cookie_header
                         .as_deref()
@@ -820,8 +829,19 @@ pub(crate) async fn op_sse_open_body(
                         .await;
                         return;
                     };
+                    if !csp.allows_connect(doc_url_parsed.as_ref(), &next_url) {
+                        let _ = send_inbound(
+                            &in_tx,
+                            &inbound_bytes_task,
+                            &mut abort_rx,
+                            SseInbound::CspBlocked {
+                                next_url: next_url.to_string(),
+                            },
+                        )
+                        .await;
+                        return;
+                    }
                     if super::ops::validate_fetch_url_with_private(&next_url, allow_priv).is_err()
-                        || !csp.allows_connect(doc_url_parsed.as_ref(), &next_url)
                         || blocked_urls.iter().any(|p| {
                             p == "*"
                                 || next_url.as_str().contains(p.as_str())
@@ -979,6 +999,23 @@ pub(crate) async fn op_sse_next_body(gs_cell: SharedState, id: u64) -> String {
     .await;
     match next {
         Some(ev) => {
+            if let SseInbound::CspBlocked { ref next_url } = ev {
+                if let Ok(target) = url::Url::parse(next_url) {
+                    let gs = gs_cell.borrow();
+                    let doc_url_s = gs.document.url();
+                    let doc_ref_s = gs.document.referrer();
+                    let doc_u = url::Url::parse(&doc_url_s).ok();
+                    let ctx = crate::security::ViolationCtx::simple(
+                        doc_u.as_ref(),
+                        &doc_url_s,
+                        &doc_ref_s,
+                    );
+                    let _ = gs
+                        .csp
+                        .borrow_mut()
+                        .check_url_and_record(ctx, "connect", &target, None, true);
+                }
+            }
             let bytes = ev.payload_bytes();
             if bytes > 0 {
                 let _ = inbound_bytes.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {

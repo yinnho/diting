@@ -334,9 +334,10 @@ fn sanitize_children_depth(
     }
 }
 
-fn parse_html_nodes<'s>(
+fn parse_html_nodes_in_ctx<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
+    ctx_tag: &str,
     html: &str,
     safe: bool,
     cfg: Option<Local<'_, v8::Object>>,
@@ -344,15 +345,30 @@ fn parse_html_nodes<'s>(
     let Some(doc) = prop_obj(scope, global, "document") else {
         return Vec::new();
     };
-    let t_tag = v8_str(scope, "template");
-    let Some(tpl) = call_method(scope, doc, "createElement", &[t_tag.into()]).and_then(as_obj)
-    else {
-        return Vec::new();
+    let use_template = ctx_tag.is_empty()
+        || matches!(
+            ctx_tag,
+            "template" | "head" | "body" | "#document" | "#document-fragment"
+        );
+    let host_el = if use_template {
+        let t_tag = v8_str(scope, "template");
+        let Some(tpl) = call_method(scope, doc, "createElement", &[t_tag.into()]).and_then(as_obj)
+        else {
+            return Vec::new();
+        };
+        let Some(content) = prop_obj(scope, tpl, "content") else {
+            return Vec::new();
+        };
+        content
+    } else {
+        let tag_v = v8_str(scope, ctx_tag);
+        let Some(el) = call_method(scope, doc, "createElement", &[tag_v.into()]).and_then(as_obj)
+        else {
+            return Vec::new();
+        };
+        el
     };
-    let Some(content) = prop_obj(scope, tpl, "content") else {
-        return Vec::new();
-    };
-    if let Some(cnid) = crate::dom_wrapper::dom_node_nid_opt(scope, content) {
+    if let Some(cnid) = crate::dom_wrapper::dom_node_nid_opt(scope, host_el) {
         if crate::webidl::core::bootstrap::check_dom_numeric_arg_val(scope, cnid) {
             if let Some(cnid_i) = cnid.int32_value(scope) {
                 let _ = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
@@ -364,10 +380,88 @@ fn parse_html_nodes<'s>(
     if safe {
         let c = cfg.or_else(|| default_cfg(scope, global, None));
         if let Some(c) = c {
-            sanitize_children(scope, content, c, false);
+            sanitize_children(scope, host_el, c, false);
         }
     }
-    snapshot_child_nodes(scope, content)
+    snapshot_child_nodes(scope, host_el)
+}
+
+fn check_html_hierarchy_precondition(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<'_, v8::Object>,
+    how: &str,
+) -> bool {
+    let is_html_elem = |s: &mut v8::PinScope<'_, '_>, o: Local<'_, v8::Object>, want: &str| {
+        prop_i32(s, o, "nodeType") == Some(1)
+            && prop_str_lossy(s, o, "localName").as_deref() == Some(want)
+            && get_prop(s, o, "namespaceURI").is_none_or(|v| {
+                v.is_null_or_undefined()
+                    || v.to_rust_string_lossy(s) == "http://www.w3.org/1999/xhtml"
+            })
+    };
+    let bad = match how {
+        "append" | "prepend" => is_html_elem(scope, this, "html"),
+        "before" | "after" | "replaceWith" => prop_obj(scope, this, "parentNode")
+            .is_some_and(|p| is_html_elem(scope, p, "html") || is_html_elem(scope, p, "template")),
+        _ => false,
+    };
+    if bad {
+        crate::webidl::dom::domcore_node::throw_dom_in_node_realm(
+            scope,
+            this,
+            "HTML insertion method cannot modify children of <html> or <template> directly.",
+            "HierarchyRequestError",
+        );
+        return false;
+    }
+    true
+}
+
+pub(crate) fn run_inserted_scripts_async(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    nodes: &[Local<'_, v8::Object>],
+) {
+    let q = v8_str(scope, "script");
+    let tr = v8::Boolean::new(scope, true);
+    let mut scripts: Vec<Local<v8::Object>> = Vec::new();
+    for &n in nodes {
+        let nt = prop_i32(scope, n, "nodeType").unwrap_or(0);
+        if nt != 1 && nt != 11 {
+            continue;
+        }
+        if prop_str_lossy(scope, n, "localName").as_deref() == Some("script") {
+            scripts.push(n);
+        } else if let Some(list) =
+            call_method(scope, n, "querySelectorAll", &[q.into()]).and_then(as_obj)
+        {
+            let len = prop_u32(scope, list, "length").unwrap_or(0);
+            for i in 0..len {
+                if let Some(s) = idx_obj(scope, list, i) {
+                    scripts.push(s);
+                }
+            }
+        }
+    }
+    for s in scripts {
+        set_prop(scope, s, "async", tr.into());
+        set_prop(
+            scope,
+            s,
+            "_ditingScriptStarted",
+            v8::Boolean::new(scope, false).into(),
+        );
+        if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, s) {
+            let _ = crate::dom_core::with_dom_core_ref(scope, |c| {
+                c.already_started_scripts
+                    .borrow_mut()
+                    .remove(&diting_dom::NodeId::new(nid as u32));
+            });
+        }
+        if prop_bool(scope, s, "isConnected") {
+            let _ = call_global(scope, global, "__prepareInsertedScript", &[s.into()]);
+        }
+    }
 }
 
 fn iface_of(
@@ -413,37 +507,71 @@ webidl_cb!(fn cb_html_sync_insert(scope, args) -> Option<()> {
         );
         return None;
     }
+    let opt = if args.length() > 1 {
+        args.get(1)
+    } else {
+        v8::undefined(scope).into()
+    };
+    let run_scripts = !safe
+        && as_obj(opt)
+            .and_then(|o| get_prop(scope, o, "runScripts"))
+            .is_some_and(|v| v.boolean_value(scope));
     let cfg = if safe {
-        let opt = if args.length() > 1 {
-            args.get(1)
-        } else {
-            v8::undefined(scope).into()
-        };
         let c = read_cfg(scope, global, opt, name, iface)?;
         Some(c)
     } else {
         None
     };
-    let html_s = args.get(0).to_string(scope)?;
+    let html_s = if !safe {
+        let is_child_node = matches!(how, "before" | "after" | "replaceWith");
+        let sink_name = if is_child_node || iface == "CharacterData" {
+            format!("Node {name}")
+        } else {
+            format!("{iface} {name}")
+        };
+        let (ts, _) = crate::webidl::security::trusted_types::get_trusted_type_compliant_string(
+            scope,
+            global,
+            0,
+            args.get(0),
+            &sink_name,
+        )?;
+        ts
+    } else {
+        args.get(0).to_string(scope)?
+    };
+    if !check_html_hierarchy_precondition(scope, this, how) {
+        return None;
+    }
     let html = html_s.to_rust_string_lossy(scope);
-    let list = parse_html_nodes(scope, global, &html, safe, cfg);
+    let ctx_tag = if matches!(how, "before" | "after" | "replaceWith") {
+        prop_obj(scope, this, "parentNode")
+            .and_then(|p| prop_str_lossy(scope, p, "localName"))
+            .unwrap_or_default()
+    } else {
+        prop_str_lossy(scope, this, "localName").unwrap_or_default()
+    };
+    let list = parse_html_nodes_in_ctx(scope, global, &ctx_tag, &html, safe, cfg);
     if matches!(how, "before" | "after" | "replaceWith")
         && get_prop(scope, this, "parentNode").is_none_or(|v| !v.boolean_value(scope))
     {
         return None;
     }
-    let vals: Vec<Local<v8::Value>> = list.into_iter().map(Into::into).collect();
+    let vals: Vec<Local<v8::Value>> = list.iter().copied().map(Into::into).collect();
     let mname = if how == "replace" {
         "replaceChildren"
     } else {
         how
     };
     let _ = call_method(scope, this, mname, &vals);
+    if run_scripts {
+        run_inserted_scripts_async(scope, global, &list);
+    }
 });
 
 webidl_cb!(fn cb_html_stream_write(scope, args) -> Option<()> {
     let st = as_arr(args.data())?;
-    // st: [buf, nodes_arr, mode_str, parent, marker, safe_bool]
+    // st: [buf, nodes_arr, mode_str, parent, marker, safe_bool, cfg_or_null, run_scripts_bool]
     let global = scope.get_current_context().global(scope);
     let prev_buf = idx_str_lossy(scope, st, 0).unwrap_or_default();
     let chunk = args
@@ -455,39 +583,66 @@ webidl_cb!(fn cb_html_stream_write(scope, args) -> Option<()> {
     let bv = v8_str(scope, &new_buf);
     st.set_index(scope, 0, bv.into());
 
+    let mode = idx_str_lossy(scope, st, 2).unwrap_or_default();
+    let parent = idx_obj(scope, st, 3)?;
+    let mut marker = st
+        .get_index(scope, 4)
+        .unwrap_or_else(|| v8::null(scope).into());
     if let Some(old_nodes) = idx_arr(scope, st, 1) {
-        for i in 0..old_nodes.length() {
+        let olen = old_nodes.length();
+        if olen > 0 && (mode == "replace" || mode == "append") && marker.is_null_or_undefined() {
+            if let Some(last) = idx_obj(scope, old_nodes, olen - 1) {
+                if let Some(ns) = get_prop(scope, last, "nextSibling") {
+                    if !ns.is_null_or_undefined() {
+                        marker = ns;
+                        st.set_index(scope, 4, marker);
+                    }
+                }
+            }
+        }
+        for i in 0..olen {
             if let Some(n) = idx_obj(scope, old_nodes, i) {
                 let _ = call_method(scope, n, "remove", &[]);
             }
         }
     }
     let safe = idx_bool(scope, st, 5);
-    let nodes = parse_html_nodes(scope, global, &new_buf, safe, None);
+    let cfg = idx_obj(scope, st, 6);
+    let ctx_tag = prop_str_lossy(scope, parent, "localName").unwrap_or_default();
+    let mut nodes = parse_html_nodes_in_ctx(scope, global, &ctx_tag, &new_buf, safe, cfg);
+    // Coalesce leading Text node with immediately preceding sibling Text node.
+    if let Some(&first) = nodes.first() {
+        if prop_i32(scope, first, "nodeType") == Some(3) {
+            let prev_sib = if marker.is_null_or_undefined() {
+                prop_obj(scope, parent, "lastChild")
+            } else {
+                as_obj(marker).and_then(|m| prop_obj(scope, m, "previousSibling"))
+            };
+            if let Some(ps) = prev_sib.filter(|p| prop_i32(scope, *p, "nodeType") == Some(3)) {
+                let mut combined = prop_str_lossy(scope, ps, "data").unwrap_or_default();
+                combined.push_str(&prop_str_lossy(scope, first, "data").unwrap_or_default());
+                let cv = v8_str(scope, &combined);
+                set_prop(scope, ps, "data", cv.into());
+                nodes.remove(0);
+            }
+        }
+    }
     let new_arr = v8::Array::new(scope, nodes.len() as i32);
     for (i, &n) in nodes.iter().enumerate() {
         new_arr.set_index(scope, i as u32, n.into());
     }
     st.set_index(scope, 1, new_arr.into());
-
-    let parent = idx_obj(scope, st, 3)?;
-    let mode = idx_str_lossy(scope, st, 2).unwrap_or_default();
-    if mode == "replace" || mode == "append" {
-        let vals: Vec<Local<v8::Value>> = nodes.into_iter().map(Into::into).collect();
-        let _ = call_method(scope, parent, "append", &vals);
-    } else {
-        let marker = st
-            .get_index(scope, 4)
-            .unwrap_or_else(|| v8::null(scope).into());
-        for n in nodes {
-            let _ = call_method(scope, parent, "insertBefore", &[n.into(), marker]);
-        }
+    for &n in &nodes {
+        let _ = call_method(scope, parent, "insertBefore", &[n.into(), marker]);
+    }
+    if idx_bool(scope, st, 7) {
+        run_inserted_scripts_async(scope, global, &nodes);
     }
 });
 
 webidl_cb!(fn cb_html_stream_open(scope, args, mut rv) {
     let idx = args.data().int32_value(scope).unwrap_or(0) as usize;
-    let Some(&(_, mode, safe)) = STREAM_ENTRIES.get(idx) else {
+    let Some(&(name, mode, safe)) = STREAM_ENTRIES.get(idx) else {
         return;
     };
     let anchor = args.this();
@@ -495,30 +650,95 @@ webidl_cb!(fn cb_html_stream_open(scope, args, mut rv) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let st = v8::Array::new(scope, 6);
+    let iface = iface_of(scope, global, anchor);
+    let opt = if args.length() > 0 {
+        args.get(0)
+    } else {
+        v8::undefined(scope).into()
+    };
+    let eff_opt = if !safe {
+        let Some(eo) =
+            crate::webidl::window::tail_chrome157::resolve_stream_parser_options(scope, global, opt)
+        else {
+            return;
+        };
+        eo
+    } else {
+        opt
+    };
+    let run_scripts = !safe
+        && as_obj(eff_opt)
+            .and_then(|o| get_prop(scope, o, "runScripts"))
+            .is_some_and(|v| v.boolean_value(scope));
+    let cfg = if safe
+        || as_obj(eff_opt)
+            .and_then(|o| get_prop(scope, o, "sanitizer"))
+            .is_some_and(|v| !v.is_null_or_undefined())
+    {
+        let Some(c) = read_cfg(scope, global, eff_opt, name, iface) else {
+            return;
+        };
+        Some(c)
+    } else {
+        None
+    };
+    if !safe {
+        let is_child_node = matches!(mode, "before" | "after" | "replaceWith");
+        let sink_name = if is_child_node || iface == "CharacterData" {
+            format!("Node {name}")
+        } else {
+            format!("{iface} {name}")
+        };
+        let empty_v = v8_str(scope, "");
+        if crate::webidl::security::trusted_types::get_trusted_type_compliant_string(
+            scope,
+            global,
+            0,
+            empty_v.into(),
+            &sink_name,
+        )
+        .is_none()
+        {
+            return;
+        }
+    }
+    if !check_html_hierarchy_precondition(scope, anchor, mode) {
+        return;
+    }
+    let st = v8::Array::new(scope, 8);
     let empty_s = v8_str(scope, "");
     let empty_a = v8::Array::new(scope, 0);
     let mode_s = v8_str(scope, mode);
     let nv: Local<v8::Value> = v8::null(scope).into();
     let sb = v8::Boolean::new(scope, safe);
+    let rsb = v8::Boolean::new(scope, run_scripts);
     st.set_index(scope, 0, empty_s.into());
     st.set_index(scope, 1, empty_a.into());
     st.set_index(scope, 2, mode_s.into());
     st.set_index(scope, 3, nv);
     st.set_index(scope, 4, nv);
     st.set_index(scope, 5, sb.into());
+    st.set_index(scope, 6, cfg.map(Into::into).unwrap_or(nv));
+    st.set_index(scope, 7, rsb.into());
 
+    let target = if matches!(mode, "replace" | "append" | "prepend")
+        && prop_str_lossy(scope, anchor, "localName").as_deref() == Some("template")
+    {
+        prop_obj(scope, anchor, "content").unwrap_or(anchor)
+    } else {
+        anchor
+    };
     match mode {
         "replace" => {
-            let _ = call_method(scope, anchor, "replaceChildren", &[]);
-            st.set_index(scope, 3, anchor.into());
+            let _ = call_method(scope, target, "replaceChildren", &[]);
+            st.set_index(scope, 3, target.into());
         }
         "append" => {
-            st.set_index(scope, 3, anchor.into());
+            st.set_index(scope, 3, target.into());
         }
         "prepend" => {
-            st.set_index(scope, 3, anchor.into());
-            let fc = get_prop(scope, anchor, "firstChild").unwrap_or(nv);
+            st.set_index(scope, 3, target.into());
+            let fc = get_prop(scope, target, "firstChild").unwrap_or(nv);
             st.set_index(scope, 4, fc);
         }
         _ => {

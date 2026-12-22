@@ -275,6 +275,20 @@ impl DomTree {
         // OUTSIDE the subtree flip with no structure change of their own,
         // so the state rules re-match too.
         if let Some(parent_id) = parent_id {
+            if inner.parser_reparent_depth == 0 && !inner.parser_form_owners.is_empty() {
+                // HTML §4.10.18.3: once a form or control is detached from its
+                // home subtree, reset any parser-assigned form owner whose root
+                // no longer matches the control's root.
+                let mut dead = Vec::new();
+                for (&ctrl, &form) in &inner.parser_form_owners {
+                    if Self::root_of_inner(&inner, ctrl) != Self::root_of_inner(&inner, form) {
+                        dead.push(ctrl);
+                    }
+                }
+                for ctrl in dead {
+                    inner.parser_form_owners.remove(&ctrl);
+                }
+            }
             if let Some(anc) = detach_anc {
                 if anc.connected {
                     inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
@@ -497,6 +511,11 @@ impl DomTree {
                 inner.defined_custom_elements.remove(&id);
                 inner.custom_states.remove(&id);
                 inner.form_associated_elements.remove(&id);
+                inner.hidden_nonces.remove(&id);
+                if !inner.parser_form_owners.is_empty() {
+                    inner.parser_form_owners.remove(&id);
+                    inner.parser_form_owners.retain(|_, &mut form| form != id);
+                }
                 inner.custom_invalid_elements.remove(&id);
                 inner.shadow_root_flags.remove(&id);
                 inner.manual_slot_assignments.remove(&id);

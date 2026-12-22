@@ -898,6 +898,39 @@ impl<'s> WireEncoder<'s> {
             return Ok(Some(WireVal::Node(id)));
         }
 
+        // DOMMatrix / DOMMatrixReadOnly (check mutable subclass before ReadOnly parent)
+        let is_mat = get_ctor_obj(scope, global, "DOMMatrix")
+            .is_some_and(|mc| val.instance_of(scope, mc).unwrap_or(false));
+        let is_mat_ro = !is_mat
+            && get_ctor_obj(scope, global, "DOMMatrixReadOnly")
+                .is_some_and(|mc| val.instance_of(scope, mc).unwrap_or(false));
+        if is_mat || is_mat_ro {
+            let is_2d = get_prop(scope, obj, "is2D").is_some_and(|v| v.boolean_value(scope));
+            let mut values = [0.0f64; 16];
+            for (idx, k) in [
+                "m11", "m12", "m13", "m14", "m21", "m22", "m23", "m24", "m31", "m32", "m33", "m34",
+                "m41", "m42", "m43", "m44",
+            ]
+            .iter()
+            .enumerate()
+            {
+                values[idx] = prop_f64(scope, obj, k).unwrap_or(0.0);
+            }
+            let id = self
+                .alloc_and_mark(
+                    scope,
+                    seen,
+                    val,
+                    WireNode::DomMatrix {
+                        readonly: is_mat_ro,
+                        is_2d,
+                        values,
+                    },
+                )
+                .ok_or(())?;
+            return Ok(Some(WireVal::Node(id)));
+        }
+
         // DOMException (must run before generic Error / EventTarget checks)
         if get_ctor_obj(scope, global, "DOMException")
             .is_some_and(|dc| val.instance_of(scope, dc).unwrap_or(false))

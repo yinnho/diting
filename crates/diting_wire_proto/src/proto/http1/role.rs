@@ -169,6 +169,12 @@ impl Http1Transaction for Client {
 
                         (0, StatusCode::OK, None, Version::HTTP_09, 0)
                     }
+                    Err(httparse::Error::HeaderValue) => {
+                        match parse_response_lenient(bytes, &mut headers_indices) {
+                            Some(parsed) => parsed,
+                            None => return Err(httparse::Error::HeaderValue.into()),
+                        }
+                    }
                     Err(e) => return Err(e.into()),
                 }
             };
@@ -617,6 +623,106 @@ fn set_content_length(headers: &mut HeaderMap, len: u64) -> Encoder {
 struct HeaderIndices {
     name: (usize, usize),
     value: (usize, usize),
+}
+
+fn parse_response_lenient(
+    bytes: &[u8],
+    indices: &mut [MaybeUninit<HeaderIndices>],
+) -> Option<(usize, StatusCode, Option<Bytes>, Version, usize)> {
+    // Locate header block terminator (`\r\n\r\n` or `\n\n`).
+    let mut header_end = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && bytes.get(i + 1..i + 4) == Some(&b"\n\r\n"[..]) {
+            header_end = Some(i + 4);
+            break;
+        }
+        if bytes[i] == b'\n' && bytes.get(i + 1) == Some(&b'\n') {
+            header_end = Some(i + 2);
+            break;
+        }
+        i += 1;
+    }
+    let total_len = header_end?;
+    let first_lf = bytes[..total_len].iter().position(|&b| b == b'\n')?;
+    let status_line_end = if first_lf > 0 && bytes[first_lf - 1] == b'\r' {
+        first_lf - 1
+    } else {
+        first_lf
+    };
+    let status_line = &bytes[..status_line_end];
+    let version = if status_line.starts_with(b"HTTP/1.1 ") {
+        Version::HTTP_11
+    } else if status_line.starts_with(b"HTTP/1.0 ") {
+        Version::HTTP_10
+    } else {
+        return None;
+    };
+    let rest = &status_line[9..];
+    if rest.len() < 3 || !rest[..3].iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let code_u16 = std::str::from_utf8(&rest[..3]).ok()?.parse::<u16>().ok()?;
+    let status = StatusCode::from_u16(code_u16).ok()?;
+    let reason_bytes = if rest.len() > 3 && rest[3] == b' ' {
+        &rest[4..]
+    } else if rest.len() == 3 {
+        &b""[..]
+    } else {
+        return None;
+    };
+    let reason = if status
+        .canonical_reason()
+        .is_some_and(|canon| canon.as_bytes() == reason_bytes)
+    {
+        None
+    } else {
+        Some(Bytes::copy_from_slice(reason_bytes))
+    };
+
+    let mut pos = first_lf + 1;
+    let mut count = 0usize;
+    while pos < total_len {
+        let rel_lf = bytes[pos..total_len].iter().position(|&b| b == b'\n')?;
+        let line_end = if rel_lf > 0 && bytes[pos + rel_lf - 1] == b'\r' {
+            pos + rel_lf - 1
+        } else {
+            pos + rel_lf
+        };
+        if line_end == pos {
+            break;
+        }
+        let colon = bytes[pos..line_end].iter().position(|&b| b == b':')?;
+        let name_start = pos;
+        let name_end = pos + colon;
+        if HeaderName::from_bytes(&bytes[name_start..name_end]).is_err() {
+            return None;
+        }
+        let mut val_start = name_end + 1;
+        let mut val_end = line_end;
+        while val_start < val_end && matches!(bytes[val_start], b' ' | b'\t') {
+            val_start += 1;
+        }
+        while val_end > val_start && matches!(bytes[val_end - 1], b' ' | b'\t') {
+            val_end -= 1;
+        }
+        if bytes[val_start..val_end]
+            .iter()
+            .any(|&b| b == 0 || b == b'\r' || b == b'\n')
+        {
+            return None;
+        }
+        if count >= indices.len() {
+            return None;
+        }
+        indices[count].write(HeaderIndices {
+            name: (name_start, name_end),
+            value: (val_start, val_end),
+        });
+        count += 1;
+        pos = pos + rel_lf + 1;
+    }
+    Some((total_len, status, reason, version, count))
 }
 
 fn record_header_indices(

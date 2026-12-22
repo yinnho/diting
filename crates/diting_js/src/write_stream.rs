@@ -38,16 +38,27 @@ impl Tracer for RetainedNodes {
 pub(crate) struct Placement {
     pub(crate) parent: Option<NodeId>,
     pub(crate) node: NodeId,
+    /// `0` = normal node, `1` = open `<script>` still retained (insert without preparing),
+    /// `2` = previously open `<script>` now closed (run prepare-a-script),
+    /// `3` = complete `<script>` closed in this call (stamp parser text then insert).
+    pub(crate) flags: u8,
+    pub(crate) script_text: Option<String>,
 }
 
-/// A `<script>` runs as soon as it is inserted, so a half-written one must not.
+fn is_script_elem(source: &DomTree, node: NodeId) -> bool {
+    source
+        .get_node(node)
+        .and_then(|n| n.as_element().map(|name| name.local.clone()))
+        .is_some_and(|local| local == local_name!("script"))
+}
+
 /// A `<template>` keeps its children in its own contents document, which a child walk does
 /// not reach, so it can only be copied as a whole.
 fn needs_to_be_complete(source: &DomTree, node: NodeId) -> bool {
     source
         .get_node(node)
         .and_then(|n| n.as_element().map(|name| name.local.clone()))
-        .is_some_and(|local| local == local_name!("script") || local == local_name!("template"))
+        .is_some_and(|local| local == local_name!("template"))
 }
 
 pub(crate) struct DocumentWriteStream {
@@ -57,6 +68,8 @@ pub(crate) struct DocumentWriteStream {
     handed_over: HashMap<NodeId, NodeId>,
     /// Staging for copying a whole subtree, reused.
     staging: Option<NodeId>,
+    /// Open `<script>` elements already handed over shallow, awaiting `</script>` pop.
+    pending_scripts: Vec<(NodeId, NodeId)>,
 }
 
 impl DocumentWriteStream {
@@ -68,6 +81,7 @@ impl DocumentWriteStream {
             parser: parse_fragment(DomTree::new(), ParseOpts::default(), context, vec![], true),
             handed_over: HashMap::new(),
             staging: None,
+            pending_scripts: Vec::new(),
         }
     }
 
@@ -114,6 +128,7 @@ impl DocumentWriteStream {
         let source = &self.parser.tokenizer.sink.sink;
         let handed_over = &mut self.handed_over;
         let staging = &mut self.staging;
+        let pending_scripts = &mut self.pending_scripts;
 
         let root = source.fragment_root();
         let mut placements = Vec::new();
@@ -121,6 +136,19 @@ impl DocumentWriteStream {
         // the input stream written so far is long, so quadratic over a thousand calls. Measured at
         // 5000 calls: 852 ms versus 4130 ms.
         let mut stack: Vec<NodeId> = fresh_children(source, root, handed_over);
+
+        // Emit exec notifications for previously open `<script>` elements that
+        // have now been closed (`</script>` popped them off the open-element stack),
+        // AFTER any text/children appended to them are synced below.
+        let mut ready_scripts: Vec<(NodeId, NodeId)> = Vec::new();
+        pending_scripts.retain(|&(src_id, copy_id)| {
+            if retained.contains(&src_id) {
+                true
+            } else {
+                ready_scripts.push((src_id, copy_id));
+                false
+            }
+        });
 
         while let Some(current) = stack.pop() {
             let node = match source.get_node(current) {
@@ -166,7 +194,48 @@ impl DocumentWriteStream {
                 };
                 dom.detach(copy);
                 map_subtree(source, current, dom, copy, handed_over);
-                placements.push(Placement { parent, node: copy });
+                placements.push(Placement {
+                    parent,
+                    node: copy,
+                    flags: 0,
+                    script_text: None,
+                });
+                continue;
+            }
+
+            if is_script_elem(source, current) {
+                if retained.contains(&current) {
+                    // Open `<script>` (no `</script>` yet): hand over shallow so JS
+                    // sees it in the DOM immediately without executing until `</script>`.
+                    let copy = dom.new_node(node.data.clone());
+                    handed_over.insert(current, copy);
+                    pending_scripts.push((current, copy));
+                    placements.push(Placement {
+                        parent,
+                        node: copy,
+                        flags: 1,
+                        script_text: None,
+                    });
+                    for child in fresh_children(source, current, handed_over) {
+                        stack.push(child);
+                    }
+                    continue;
+                }
+                // Closed `<script>` in this write call: import complete subtree and
+                // carry parser-written `[[ScriptText]]` for Trusted Types.
+                let container =
+                    *staging.get_or_insert_with(|| dom.new_node(NodeData::DocumentFragment));
+                let Some(copy) = dom.import_node_from(container, source, current) else {
+                    continue;
+                };
+                dom.detach(copy);
+                map_subtree(source, current, dom, copy, handed_over);
+                placements.push(Placement {
+                    parent,
+                    node: copy,
+                    flags: 3,
+                    script_text: Some(source.text_content(current)),
+                });
                 continue;
             }
 
@@ -174,10 +243,39 @@ impl DocumentWriteStream {
             // never closed appear at once instead of never.
             let copy = dom.new_node(node.data.clone());
             handed_over.insert(current, copy);
-            placements.push(Placement { parent, node: copy });
+            placements.push(Placement {
+                parent,
+                node: copy,
+                flags: 0,
+                script_text: None,
+            });
             for child in fresh_children(source, current, handed_over) {
                 stack.push(child);
             }
+        }
+
+        // Now that any trailing text/children inside a just-closed `<script>` have
+        // been placed above, insert its ready-to-execute marker right BEFORE any
+        // subsequent sibling nodes? Wait: any sibling elements parsed after `</script>`
+        // were already pushed into `placements` above, so push `ready_scripts` right
+        // BEFORE placements that follow it — simplest: emit `ready_scripts` at the
+        // front if no new children of that script were placed, or right after the
+        // last child placement belonging to that script!
+        for (src_id, copy_id) in ready_scripts {
+            let text = source.text_content(src_id);
+            let insert_pos = placements
+                .iter()
+                .rposition(|p| p.parent == Some(copy_id))
+                .map_or(0, |idx| idx + 1);
+            placements.insert(
+                insert_pos,
+                Placement {
+                    parent: None,
+                    node: copy_id,
+                    flags: 2,
+                    script_text: Some(text),
+                },
+            );
         }
 
         placements

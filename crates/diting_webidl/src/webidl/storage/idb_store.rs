@@ -58,6 +58,7 @@ fn idb_os<'s>(
     if prop_bool(scope, t, "done")
         || prop_bool(scope, t, "aborted")
         || prop_bool(scope, t, "committing")
+        || prop_bool(scope, t, "cloning")
     {
         throw_idb_ex(
             scope,
@@ -110,6 +111,7 @@ webidl_cb!(fn cb_os_name_set(scope, global, args) -> Option<()> {
     if prop_bool(scope, t, "done")
         || prop_bool(scope, t, "aborted")
         || prop_bool(scope, t, "committing")
+        || prop_bool(scope, t, "cloning")
     {
         throw_idb_err(
             scope,
@@ -420,7 +422,24 @@ webidl_cb!(fn cb_os_put_or_add(scope, global, args, mut rv) -> Option<()> {
         );
         return None;
     }
-    let clone = idb_clone(scope, global, args.get(0), meth, "IDBObjectStore")?;
+    set_prop_bool(scope, t, "cloning", true);
+    let (clone_opt, caught_exc) = {
+        v8::tc_scope!(let tc, scope);
+        let c = idb_clone(tc, global, args.get(0), meth, "IDBObjectStore");
+        if tc.has_caught() {
+            let ex = tc.exception();
+            tc.reset();
+            (None, ex)
+        } else {
+            (c, None)
+        }
+    };
+    set_prop_bool(scope, t, "cloning", false);
+    if let Some(ex) = caught_exc {
+        scope.throw_exception(ex);
+        return None;
+    }
+    let clone = clone_opt?;
     let key = args.get(1);
     let kp = get_prop(scope, srec, "keyPath").unwrap_or_else(|| v8::null(scope).into());
     let ai = prop_bool(scope, srec, "autoIncrement");

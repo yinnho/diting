@@ -300,7 +300,7 @@ impl Page {
                 });
                 Some((
                     node.get_attribute("href")?.to_string(),
-                    node.get_attribute("nonce").map(str::to_string),
+                    dom.effective_nonce(nid),
                     node.get_attribute("integrity").map(str::to_string),
                     node.get_attribute("crossorigin").map(str::to_string),
                     in_head || explicit_blocking,
@@ -394,9 +394,7 @@ impl Page {
             .unwrap_or_default()
             .into_iter()
             .filter_map(|nid| {
-                let nonce = dom
-                    .get_node(nid)
-                    .and_then(|n| n.get_attribute("nonce").map(str::to_string));
+                let nonce = dom.effective_nonce(nid);
                 let raw = dom.text_content(nid);
                 if !doc_csp.is_empty() && !doc_csp.allows_inline_style(&raw, nonce.as_deref()) {
                     return None;

@@ -1,6 +1,10 @@
 //! Native WebIDL `_IframeDocument` implementation.
 //! Split partner of `iframe_nav_d1n.rs` and `iframe_win_d1n.rs`.
 
+use super::iframe_html::{
+    extract_body_content, extract_head_inner, extract_inter_head_body_ws,
+    extract_outer_frameset_inner, parse_open_tag_attrs,
+};
 use super::iframe_nav::cb_frame_window_face;
 use crate::webidl::core::v8_helpers::{priv_set_fn, rv_opt};
 use crate::webidl::core::v8_util::{
@@ -15,287 +19,6 @@ use v8::{Local, PropertyAttribute};
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_iframe_doc_ctor, cb_iframe_doc_acc, cb_iframe_doc_method,
 );
-
-fn find_tag_ci(haystack: &str, needle_lower: &str, from: usize) -> Option<usize> {
-    let h = haystack.as_bytes();
-    let n = needle_lower.as_bytes();
-    if n.is_empty() || from + n.len() > h.len() {
-        return None;
-    }
-    for i in from..=(h.len() - n.len()) {
-        let mut ok = true;
-        for j in 0..n.len() {
-            if h[i + j].to_ascii_lowercase() != n[j] {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
-            return Some(i);
-        }
-    }
-    None
-}
-
-fn extract_head_inner(html: &str) -> Option<String> {
-    let mut pos = 0;
-    while let Some(s) = find_tag_ci(html, "<head", pos) {
-        let after = s + 5;
-        let next = html.as_bytes().get(after).copied();
-        if next.is_none()
-            || next == Some(b'>')
-            || next.map(|c| c.is_ascii_whitespace()).unwrap_or(false)
-        {
-            let gt = html[after..].find('>')? + after;
-            let close = find_tag_ci(html, "</head>", gt + 1)?;
-            let inner = &html[gt + 1..close];
-            if !inner.trim().is_empty() {
-                return Some(inner.to_string());
-            }
-            return None;
-        }
-        pos = after;
-    }
-    None
-}
-
-fn decode_basic_attr_entities(raw: &str) -> String {
-    if !raw.contains('&') {
-        return raw.to_string();
-    }
-    raw.replace("&quot;", "\"")
-        .replace("&#34;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
-}
-
-fn parse_open_tag_attrs(html: &str, tag_lower: &str) -> Vec<(String, String)> {
-    let needle = format!("<{tag_lower}");
-    let mut pos = 0;
-    while let Some(s) = find_tag_ci(html, &needle, pos) {
-        let after = s + needle.len();
-        let next = html.as_bytes().get(after).copied();
-        if next.is_some_and(|b| b != b'>' && b != b'/' && !b.is_ascii_whitespace()) {
-            pos = after;
-            continue;
-        }
-        let bytes = html.as_bytes();
-        let mut i = after;
-        let mut in_quote: Option<u8> = None;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if let Some(q) = in_quote {
-                if b == q {
-                    in_quote = None;
-                }
-            } else if b == b'"' || b == b'\'' {
-                in_quote = Some(b);
-            } else if b == b'>' {
-                break;
-            }
-            i += 1;
-        }
-        if i >= bytes.len() {
-            return Vec::new();
-        }
-        let mut raw = &html[after..i];
-        if let Some(stripped) = raw.strip_suffix('/') {
-            raw = stripped;
-        }
-        let mut out = Vec::new();
-        let ab = raw.as_bytes();
-        let mut k = 0;
-        while k < ab.len() {
-            while k < ab.len() && ab[k].is_ascii_whitespace() {
-                k += 1;
-            }
-            if k >= ab.len() {
-                break;
-            }
-            let ns = k;
-            while k < ab.len() && !ab[k].is_ascii_whitespace() && ab[k] != b'=' {
-                k += 1;
-            }
-            let name = &raw[ns..k];
-            while k < ab.len() && ab[k].is_ascii_whitespace() {
-                k += 1;
-            }
-            let mut val = String::new();
-            if k < ab.len() && ab[k] == b'=' {
-                k += 1;
-                while k < ab.len() && ab[k].is_ascii_whitespace() {
-                    k += 1;
-                }
-                if k < ab.len() && (ab[k] == b'"' || ab[k] == b'\'') {
-                    let q = ab[k];
-                    k += 1;
-                    let vs = k;
-                    while k < ab.len() && ab[k] != q {
-                        k += 1;
-                    }
-                    val = decode_basic_attr_entities(&raw[vs..k]);
-                    if k < ab.len() {
-                        k += 1;
-                    }
-                } else {
-                    let vs = k;
-                    while k < ab.len() && !ab[k].is_ascii_whitespace() {
-                        k += 1;
-                    }
-                    val = decode_basic_attr_entities(&raw[vs..k]);
-                }
-            }
-            if !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
-            {
-                out.push((name.to_ascii_lowercase(), val));
-            }
-        }
-        return out;
-    }
-    Vec::new()
-}
-
-fn is_tag_delim(b: Option<u8>, allow_slash: bool) -> bool {
-    match b {
-        Some(b'>') => true,
-        Some(b'/') if allow_slash => true,
-        Some(c) if c.is_ascii_whitespace() => true,
-        _ => false,
-    }
-}
-
-fn strip_tag_ci(input: &str, tag_lower: &str) -> String {
-    let open_pat = format!("<{tag_lower}");
-    let close_pat = format!("</{tag_lower}");
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-    let bytes = input.as_bytes();
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            let rem = &input[i..];
-            let is_open = rem
-                .get(..open_pat.len())
-                .is_some_and(|p| p.eq_ignore_ascii_case(&open_pat))
-                && is_tag_delim(rem.as_bytes().get(open_pat.len()).copied(), true);
-            let is_close = rem
-                .get(..close_pat.len())
-                .is_some_and(|p| p.eq_ignore_ascii_case(&close_pat))
-                && is_tag_delim(rem.as_bytes().get(close_pat.len()).copied(), false);
-            if is_open || is_close {
-                if let Some(gt) = rem.find('>') {
-                    i += gt + 1;
-                    continue;
-                }
-            }
-        }
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn extract_outer_frameset_inner(body_content: &str) -> Option<String> {
-    let trimmed = body_content.trim_start();
-    if !trimmed
-        .get(..9)
-        .is_some_and(|p| p.eq_ignore_ascii_case("<frameset"))
-        || !is_tag_delim(trimmed.as_bytes().get(9).copied(), true)
-    {
-        return None;
-    }
-    let gt = trimmed[9..].find('>')? + 9;
-    let rest = &trimmed[gt + 1..];
-    let mut last_close = None;
-    let mut pos = 0;
-    while let Some(idx) = find_tag_ci(rest, "</frameset", pos) {
-        if is_tag_delim(rest.as_bytes().get(idx + 10).copied(), false) {
-            last_close = Some(idx);
-        }
-        pos = idx + 10;
-    }
-    Some(match last_close {
-        Some(end) => rest[..end].to_string(),
-        None => rest.to_string(),
-    })
-}
-
-fn extract_inter_head_body_ws(html: &str) -> Option<&str> {
-    let hend = find_tag_ci(html, "</head>", 0)?;
-    let rest = &html[hend + 7..];
-    let ws_len = rest.bytes().take_while(|b| b.is_ascii_whitespace()).count();
-    if ws_len == 0 {
-        return None;
-    }
-    let after = &rest[ws_len..];
-    let is_body = after
-        .get(..5)
-        .is_some_and(|p| p.eq_ignore_ascii_case("<body"))
-        && is_tag_delim(after.as_bytes().get(5).copied(), true);
-    let is_frameset = after
-        .get(..9)
-        .is_some_and(|p| p.eq_ignore_ascii_case("<frameset"))
-        && is_tag_delim(after.as_bytes().get(9).copied(), true);
-    (is_body || is_frameset).then_some(&rest[..ws_len])
-}
-
-fn extract_body_content(html: &str) -> String {
-    // When an explicit `<body>` open tag is present, preserve leading
-    // whitespace inside `<body>` (HTML5 "in body" mode) instead of trimming it.
-    let mut bpos = 0;
-    while let Some(bstart) = find_tag_ci(html, "<body", bpos) {
-        if !is_tag_delim(html.as_bytes().get(bstart + 5).copied(), true) {
-            bpos = bstart + 5;
-            continue;
-        }
-        if let Some(gt_rel) = html[bstart + 5..].find('>') {
-            let inner = &html[bstart + 5 + gt_rel + 1..];
-            let s = strip_tag_ci(inner, "body");
-            return strip_tag_ci(&s, "html");
-        }
-        break;
-    }
-    let mut s = html.trim_start().to_string();
-    // ^<!DOCTYPE[^>]*>
-    if s.get(..9)
-        .is_some_and(|p| p.eq_ignore_ascii_case("<!doctype"))
-    {
-        if let Some(gt) = s.find('>') {
-            s = s[gt + 1..].to_string();
-        }
-    }
-    // strip </?html[^>]*>
-    s = strip_tag_ci(&s, "html");
-    // strip <head(?=[>\s/])[^>]*>[\s\S]*?</head>
-    let mut hpos = 0;
-    while let Some(hstart) = find_tag_ci(&s, "<head", hpos) {
-        if !is_tag_delim(s.as_bytes().get(hstart + 5).copied(), true) {
-            hpos = hstart + 5;
-            continue;
-        }
-        let Some(gt_rel) = s[hstart + 5..].find('>') else {
-            break;
-        };
-        let gt = hstart + 5 + gt_rel;
-        let Some(hend) = find_tag_ci(&s, "</head>", gt + 1) else {
-            break;
-        };
-        let mut next = String::with_capacity(s.len());
-        next.push_str(&s[..hstart]);
-        next.push_str(&s[hend + 7..]);
-        s = next;
-        hpos = hstart;
-    }
-    // strip </?body[^>]*>
-    s = strip_tag_ci(&s, "body");
-    s.trim_start().to_string()
-}
 
 pub(crate) fn def_own_val(
     scope: &mut v8::PinScope<'_, '_>,
@@ -571,6 +294,22 @@ webidl_cb!(fn cb_iframe_doc_acc(scope, global, args, mut rv) {
         }
         1 | 10 => rv.set_null(),
         2 => {
+            if let Some(root) = prop_obj(scope, this, "_root") {
+                if let Some(ch) = prop_obj(scope, root, "children") {
+                    let len = prop_u32(scope, ch, "length").unwrap_or(0);
+                    for i in 0..len {
+                        if let Some(el) = idx_obj(scope, ch, i) {
+                            let tn = prop_str_lossy(scope, el, "tagName").unwrap_or_default();
+                            if tn.eq_ignore_ascii_case("HEAD") {
+                                rv.set(el.into());
+                                return;
+                            }
+                        }
+                    }
+                    rv.set_null();
+                    return;
+                }
+            }
             rv_opt(&mut rv, get_prop(scope, this, "_head"));
         }
         3 => {
@@ -658,6 +397,12 @@ webidl_cb!(fn cb_iframe_doc_acc(scope, global, args, mut rv) {
         }
         13 => {
             if let Some(fe) = prop_obj(scope, this, "_iframeEl") {
+                if prop_obj(scope, fe, "_iframeDoc")
+                    .is_some_and(|cur| !cur.strict_equals(this.into()))
+                {
+                    rv.set(v8_str(scope, "").into());
+                    return;
+                }
                 if super::iframe_nav::is_sandboxed_opaque(scope, fe) {
                     crate::webidl::core::convert::throw_dom_exception(
                         scope,
@@ -707,6 +452,11 @@ webidl_cb!(fn cb_iframe_doc_acc(scope, global, args, mut rv) {
         }
         14 => {
             if let Some(fe) = prop_obj(scope, this, "_iframeEl") {
+                if prop_obj(scope, fe, "_iframeDoc")
+                    .is_some_and(|cur| !cur.strict_equals(this.into()))
+                {
+                    return;
+                }
                 if super::iframe_nav::is_sandboxed_opaque(scope, fe) {
                     crate::webidl::core::convert::throw_dom_exception(
                         scope,
@@ -785,22 +535,134 @@ webidl_cb!(fn cb_iframe_doc_acc(scope, global, args, mut rv) {
             {
                 let sel = v8_str(scope, "base[href]");
                 let href_k = v8_str(scope, "href");
-                if let Some(raw_href) =
-                    call_method(scope, search_root, "querySelector", &[sel.into()])
-                        .and_then(as_obj)
-                        .and_then(|b| call_method(scope, b, "getAttribute", &[href_k.into()]))
-                        .filter(|v| !v.is_null_or_undefined())
-                        .map(|v| v.to_rust_string_lossy(scope))
-                {
-                    if let Ok(resolved) = url::Url::parse(&fallback)
-                        .and_then(|b| b.join(raw_href.trim()))
-                        .or_else(|_| url::Url::parse(raw_href.trim()))
-                    {
-                        out = resolved.to_string();
+                let bases_opt = call_method(scope, search_root, "querySelectorAll", &[sel.into()])
+                    .and_then(as_obj);
+                if let Some(bases) = bases_opt {
+                    let blen = prop_u32(scope, bases, "length").unwrap_or(0);
+                    for bi in 0..blen {
+                        let Some(b) = idx_obj(scope, bases, bi) else {
+                            continue;
+                        };
+                        if prop_bool(scope, b, "_ditingCspBaseBlocked") {
+                            continue;
+                        }
+                        let Some(raw_href) = call_method(scope, b, "getAttribute", &[href_k.into()])
+                            .filter(|v| !v.is_null_or_undefined())
+                            .map(|v| v.to_rust_string_lossy(scope))
+                        else {
+                            continue;
+                        };
+                        if let Ok(resolved) = url::Url::parse(&fallback)
+                            .and_then(|u| u.join(raw_href.trim()))
+                            .or_else(|_| url::Url::parse(raw_href.trim()))
+                        {
+                            let res_s = resolved.to_string();
+                            // If this iframe carries CSP, re-verify dynamic `<base>` elements too.
+                            let mut blocked = false;
+                            if let Some(iframe_csp) = prop_obj(scope, this, "__diting_iframeCsp") {
+                                let win = prop_obj(scope, this, "__diting_iframeWin")
+                                    .or_else(|| prop_obj(scope, this, "_win"))
+                                    .unwrap_or(global);
+                                let opts = v8::Object::new(scope);
+                                set_prop_str(scope, opts, "kind", "base-uri");
+                                set_prop_str(scope, opts, "targetUrl", &res_s);
+                                set_prop_bool(scope, opts, "isInline", false);
+                                set_prop_bool(scope, opts, "recordViolation", false);
+                                if let Some(chk) = crate::webidl::security::trusted_types::eval_iframe_csp_action(
+                                    scope, global, iframe_csp, this, win, b, opts,
+                                ) {
+                                    blocked = prop_bool(scope, chk, "blocked");
+                                }
+                            }
+                            if !blocked {
+                                out = res_s;
+                                break;
+                            }
+                        }
                     }
                 }
             }
             rv.set(v8_str(scope, &out).into());
+        }
+        25 => {
+            if let Some(ov) = get_prop(scope, this, "_domainOverride").filter(|v| !v.is_undefined())
+            {
+                rv.set(ov);
+                return;
+            }
+            if let Some(fe) = prop_obj(scope, this, "_iframeEl") {
+                if super::iframe_nav::is_sandboxed_opaque(scope, fe) {
+                    rv.set(v8_str(scope, "").into());
+                    return;
+                }
+            }
+            let doc_url = prop_str(scope, this, "_url").unwrap_or_default();
+            let host = if let Ok(u) = url::Url::parse(&doc_url) {
+                if matches!(u.scheme(), "http" | "https") {
+                    u.host_str().unwrap_or("").to_string()
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            let host = if !host.is_empty() {
+                host
+            } else if super::iframe_nav::url_inherits_parent_origin(&doc_url) {
+                prop_obj(scope, global, "document")
+                    .and_then(|d| get_prop(scope, d, "domain"))
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            rv.set(v8_str(scope, &host).into());
+        }
+        26 => {
+            if let Some(fe) = prop_obj(scope, this, "_iframeEl") {
+                if super::iframe_nav::is_sandboxed_opaque(scope, fe) {
+                    crate::webidl::core::convert::throw_dom_exception(
+                        scope,
+                        "Failed to set the 'domain' property on 'Document': Assignment is forbidden for sandboxed iframes.",
+                        "SecurityError",
+                    );
+                    return;
+                }
+            }
+            let Some(vs_js) = args.get(0).to_string(scope) else {
+                return;
+            };
+            let vs = vs_js.to_rust_string_lossy(scope).trim().to_ascii_lowercase();
+            let cur = get_prop(scope, this, "domain")
+                .and_then(|v| v.to_string(scope))
+                .map(|s| s.to_rust_string_lossy(scope).trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            fn unbracket(h: &str) -> &str {
+                h.strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(h)
+            }
+            let is_ip = unbracket(&vs).parse::<std::net::IpAddr>().is_ok()
+                || unbracket(&cur).parse::<std::net::IpAddr>().is_ok();
+            let is_same = !vs.is_empty() && vs == cur;
+            let is_valid_suffix = !vs.is_empty()
+                && !is_ip
+                && cur.ends_with(&format!(".{vs}"))
+                && !diting_runtime::is_known_public_suffix(&vs)
+                && (vs.contains('.') || vs == "localhost");
+            if is_same || is_valid_suffix {
+                let norm_v = v8_str(scope, &vs);
+                def_own_val(scope, global, this, "_domainOverride", norm_v.into());
+                let tv = v8::Boolean::new(scope, true);
+                def_own_val(scope, global, this, "_domainSet", tv.into());
+            } else {
+                crate::webidl::core::convert::throw_dom_exception(
+                    scope,
+                    &format!("Illegal document.domain value \"{vs}\""),
+                    "SecurityError",
+                );
+            }
         }
         18 => {
             let cs =
@@ -1261,13 +1123,16 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
                     }
                 }
             }
+            // HTML §8.4.3: calling `document.write()` with no active insertion point
+            // implicitly performs `document.open()` (clearing existing document content
+            // and opening a fresh write buffer) before writing the chunk.
+            set_prop_bool(scope, this, "_writeOpen", true);
+            set_prop_str(scope, this, "_writeBuf", &chunk);
             if let Some(body) = prop_obj(scope, this, "_body") {
-                let prev =
-                    crate::webidl::dom::domcore_elem::get_element_inner_html_native(scope, global, body)
-                        .map(|v| v.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
-                let next = v8_str(scope, &format!("{prev}{chunk}"));
-                crate::webidl::dom::domcore_elem::set_element_inner_html_native(scope, global, body, next);
+                let next = v8_str(scope, &chunk);
+                crate::webidl::dom::domcore_elem::set_element_inner_html_native(
+                    scope, global, body, next,
+                );
             }
         }
         16 => {
@@ -1299,6 +1164,151 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
                 super::iframe_scripts::run_iframe_close_scripts(scope, global, this);
             }
         }
+        19 | 20 => {
+            // appendChild(node) / insertBefore(node, refChild)
+            let Some(node) = as_obj(args.get(0)) else {
+                crate::webidl::core::convert::throw_type_error(
+                    scope,
+                    "Failed to execute node insertion on 'Document': parameter 1 is not of type 'Node'.",
+                );
+                return;
+            };
+            let attach_one = |scope: &mut v8::PinScope<'_, '_>,
+                              item: Local<'_, v8::Object>|
+             -> bool {
+                if let Some(p) = prop_obj(scope, item, "parentNode") {
+                    if !p.strict_equals(this.into()) {
+                        let _ = call_method(scope, p, "removeChild", &[item.into()]);
+                    }
+                }
+                let nt = crate::webidl::core::v8_util::prop_i32(scope, item, "nodeType")
+                    .unwrap_or(0);
+                match nt {
+                    10 => {
+                        set_prop(scope, this, "_doctype", item.into());
+                        crate::webidl::core::v8_util::owner_doc_set(
+                            scope,
+                            global,
+                            item.into(),
+                            this.into(),
+                        );
+                        true
+                    }
+                    1 => {
+                        if let Some(existing) = prop_obj(scope, this, "_root") {
+                            if !existing.strict_equals(item.into()) {
+                                crate::webidl::core::convert::throw_dom_exception(
+                                    scope,
+                                    "Only one element on document allowed.",
+                                    "HierarchyRequestError",
+                                );
+                                return false;
+                            }
+                        }
+                        set_prop(scope, this, "_root", item.into());
+                        let nl = v8::null(scope);
+                        set_prop(scope, this, "_head", nl.into());
+                        set_prop(scope, this, "_body", nl.into());
+                        set_prop_bool(scope, item, "_isIframeDocRoot", true);
+                        set_prop(scope, item, "_ownerDoc", this.into());
+                        crate::webidl::dom::domcore_node::raise_foreign_doc_state(
+                            scope,
+                            global,
+                            crate::webidl::dom::domcore_node::FOREIGN_DOC_DETACHED,
+                        );
+                        true
+                    }
+                    _ => true,
+                }
+            };
+            let nt = crate::webidl::core::v8_util::prop_i32(scope, node, "nodeType").unwrap_or(0);
+            if nt == 11 {
+                let mut kids = Vec::new();
+                if let Some(cn) = prop_obj(scope, node, "childNodes") {
+                    let len = prop_u32(scope, cn, "length").unwrap_or(0);
+                    for i in 0..len {
+                        if let Some(k) = idx_obj(scope, cn, i) {
+                            kids.push(k);
+                        }
+                    }
+                }
+                for k in kids {
+                    if !attach_one(scope, k) {
+                        return;
+                    }
+                }
+            } else if !attach_one(scope, node) {
+                return;
+            }
+            rv.set(node.into());
+        }
+        21 => {
+            // removeChild(child)
+            let Some(child) = as_obj(args.get(0)) else {
+                crate::webidl::core::convert::throw_type_error(
+                    scope,
+                    "Failed to execute 'removeChild' on 'Node': parameter 1 is not of type 'Node'.",
+                );
+                return;
+            };
+            let nl = v8::null(scope);
+            if prop_obj(scope, this, "_root").is_some_and(|r| r.strict_equals(child.into())) {
+                set_prop(scope, this, "_root", nl.into());
+                set_prop(scope, this, "_head", nl.into());
+                set_prop(scope, this, "_body", nl.into());
+                set_prop_bool(scope, child, "_isIframeDocRoot", false);
+                rv.set(child.into());
+                return;
+            }
+            if prop_obj(scope, this, "_doctype").is_some_and(|d| d.strict_equals(child.into())) {
+                set_prop(scope, this, "_doctype", nl.into());
+                rv.set(child.into());
+                return;
+            }
+            crate::webidl::core::convert::throw_dom_exception(
+                scope,
+                "Failed to execute 'removeChild' on 'Node': The node to be removed is not a child of this node.",
+                "NotFoundError",
+            );
+        }
+        22 => {
+            // replaceChild(newChild, oldChild)
+            let (Some(new_child), Some(old_child)) = (as_obj(args.get(0)), as_obj(args.get(1)))
+            else {
+                crate::webidl::core::convert::throw_type_error(
+                    scope,
+                    "Failed to execute 'replaceChild' on 'Node': 2 Node arguments required.",
+                );
+                return;
+            };
+            let nl = v8::null(scope);
+            let removed = if prop_obj(scope, this, "_root")
+                .is_some_and(|r| r.strict_equals(old_child.into()))
+            {
+                set_prop(scope, this, "_root", nl.into());
+                set_prop(scope, this, "_head", nl.into());
+                set_prop(scope, this, "_body", nl.into());
+                set_prop_bool(scope, old_child, "_isIframeDocRoot", false);
+                true
+            } else if prop_obj(scope, this, "_doctype")
+                .is_some_and(|d| d.strict_equals(old_child.into()))
+            {
+                set_prop(scope, this, "_doctype", nl.into());
+                true
+            } else {
+                false
+            };
+            if !removed {
+                crate::webidl::core::convert::throw_dom_exception(
+                    scope,
+                    "Failed to execute 'replaceChild' on 'Node': The node to be replaced is not a child of this node.",
+                    "NotFoundError",
+                );
+                return;
+            }
+            let _ = call_method(scope, this, "appendChild", &[new_child.into()]);
+            rv.set(old_child.into());
+        }
         _ => {}
     }
 });
@@ -1321,7 +1331,7 @@ pub(crate) fn install_iframe_doc_and_xo<'s>(
 
     let obj_ctor = prop_obj(scope, global, "Object");
     if let Some(oc) = obj_ctor {
-        let accs: [(&str, i32, Option<i32>); 23] = [
+        let accs: [(&str, i32, Option<i32>); 24] = [
             ("documentElement", 0, None),
             ("parentNode", 1, None),
             ("head", 2, None),
@@ -1330,6 +1340,7 @@ pub(crate) fn install_iframe_doc_and_xo<'s>(
             ("URL", 6, None),
             ("documentURI", 7, None),
             ("baseURI", 17, None),
+            ("domain", 25, Some(26)),
             ("currentScript", 18, None),
             ("readyState", 19, None),
             ("doctype", 20, None),
@@ -1375,7 +1386,7 @@ pub(crate) fn install_iframe_doc_and_xo<'s>(
         }
     }
 
-    let methods: [(&str, i32, i32); 19] = [
+    let methods: [(&str, i32, i32); 23] = [
         ("getElementById", 1, 0),
         ("querySelector", 1, 1),
         ("querySelectorAll", 1, 2),
@@ -1395,6 +1406,10 @@ pub(crate) fn install_iframe_doc_and_xo<'s>(
         ("writeln", 1, 16),
         ("open", 0, 17),
         ("close", 0, 18),
+        ("appendChild", 1, 19),
+        ("insertBefore", 2, 20),
+        ("removeChild", 1, 21),
+        ("replaceChild", 2, 22),
     ];
     for (name, len, op) in methods {
         let dv = v8::Integer::new(scope, op);

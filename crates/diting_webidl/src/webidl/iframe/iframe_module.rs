@@ -341,6 +341,51 @@ pub(crate) fn try_iframe_dynamic_import<'s>(
         .then(|| resource_name.to_rust_string_lossy(scope))
         .filter(|s| !s.is_empty() && s != "<anonymous>" && s != "undefined");
 
+    // Lazily initialize the iframe's module realm if a classic iframe script
+    // calls dynamic `import()` before any `<script type="module">` has run.
+    let needs_init = !reg.borrow().modules.contains_key(&ctx_id);
+    if needs_init {
+        let child_global = cur_ctx.global(scope);
+        if let (Some(win), Some(top_global)) = (
+            super::iframe_context::win_for_child_global(scope, child_global),
+            super::iframe_context::top_global_for_child_global(scope, child_global),
+        ) {
+            if let Some(el) = super::iframe_nav::frame_el_of_win(scope, win) {
+                let doc = prop_obj(scope, el, "_iframeDoc")
+                    .or_else(|| prop_obj(scope, win, "document"))
+                    .unwrap_or(el);
+                let base_url = prop_str(scope, doc, "baseURI")
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        prop_obj(scope, win, "location")
+                            .and_then(|l| prop_str(scope, l, "href"))
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or_else(|| "about:blank".to_string());
+                let main_ctx = top_global.get_creation_context(scope).unwrap_or(cur_ctx);
+                let mut borrow = reg.borrow_mut();
+                borrow
+                    .modules
+                    .entry(ctx_id)
+                    .or_insert_with(|| IframeModuleRealm {
+                        context: v8::Global::new(scope, cur_ctx),
+                        main_context: v8::Global::new(scope, main_ctx),
+                        main_global: v8::Global::new(scope, top_global),
+                        el: v8::Global::new(scope, el),
+                        doc: v8::Global::new(scope, doc),
+                        win: v8::Global::new(scope, win),
+                        slot: -1,
+                        base_url,
+                        cred_inc: false,
+                        graph: ChildModuleGraph::with_import_map(),
+                        in_flight: HashMap::new(),
+                        pending_resolvers: HashMap::new(),
+                        next_resolver_id: 0,
+                    });
+            }
+        }
+    }
+
     let (resolved_res, main_ctx_g, main_global_g) = {
         let mut borrow = reg.borrow_mut();
         let Some(realm) = borrow.modules.get_mut(&ctx_id) else {

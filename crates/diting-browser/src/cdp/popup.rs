@@ -30,6 +30,26 @@ var _seq = 0;
 var _popups = Object.create(null);
 var _namedPopups = Object.create(null);
 if (globalThis.__diting_cdp) globalThis.__diting_cdp.popups = _popups;
+globalThis.__diting_deliverPopupMsg = function(payloadJson, senderOrigin, targetOrigin, fromOpener, popupId) {
+  try {
+    var tgt = (targetOrigin === undefined || targetOrigin === null) ? '*' : String(targetOrigin);
+    if (tgt !== '*' && tgt !== '' && tgt !== '/' && tgt !== location.origin) return;
+    var data = null;
+    try { data = JSON.parse(payloadJson); } catch (e) { data = payloadJson; }
+    var src = fromOpener ? (window.opener || null) : ((popupId && _popups[popupId]) || null);
+    var ev = new MessageEvent('message', {
+      data: data,
+      origin: senderOrigin || '',
+      source: src
+    });
+    window.dispatchEvent(ev);
+  } catch (e) {}
+};
+globalThis.__diting_markPopupClosed = function(popupId) {
+  try {
+    if (popupId && _popups[popupId]) _popups[popupId].closed = true;
+  } catch (e) {}
+};
 function _resolve(u) {
   if (u === undefined || u === null || u === '' || u === 'about:blank') return 'about:blank';
   try { return new URL(String(u), location.href).href; } catch (e) { return String(u); }
@@ -76,7 +96,10 @@ window.open = function open(url, target, features) {
     focus: function() {},
     blur: function() {},
     postMessage: function(msg, targetOrigin) {
-      _send('__diting_popup_postmsg', { popupId: pid, msg: msg, origin: location.origin });
+      var t = (targetOrigin === undefined || targetOrigin === null) ? '*' : String(targetOrigin);
+      var payload = 'null';
+      try { payload = JSON.stringify(msg); } catch (e) {}
+      _send('__diting_popup_postmsg', { popupId: pid, payload: payload, targetOrigin: t });
     }
   };
   var feat = (features === undefined || features === null) ? '' : String(features).toLowerCase();
@@ -180,13 +203,13 @@ if (typeof XMLHttpRequest === 'function' && XMLHttpRequest.prototype) {
   var _origOpen = XMLHttpRequest.prototype.open;
   var _origSend = XMLHttpRequest.prototype.send;
   if (typeof _origOpen === 'function' && typeof _origSend === 'function') {
-    XMLHttpRequest.prototype.open = function(method, url) {
+    XMLHttpRequest.prototype.open = function open(method, url) {
       this.__diting_xhr_m = String(method || 'GET').toUpperCase();
       this.__diting_xhr_u = _resolve(url);
       this.__diting_xhr_async = (arguments.length < 3) ? true : Boolean(arguments[2]);
       return _origOpen.apply(this, arguments);
     };
-    XMLHttpRequest.prototype.send = function() {
+    XMLHttpRequest.prototype.send = function send() {
       var u = this.__diting_xhr_u;
       if (u) {
         _send('__diting_xhr_hint', { url: u, method: this.__diting_xhr_m || 'GET' });
@@ -535,7 +558,25 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
             true
         }
         "__diting_window_close" => {
+            let notify_opener = hub.pages.get(target_id).and_then(|p| {
+                let opener_id = p.opener_id.as_ref()?;
+                let pid = p.popup_id.as_ref()?.clone();
+                let opener_eng = hub.pages.get(opener_id)?.engine_session.clone();
+                Some((opener_eng, pid))
+            });
             tokio::spawn(async move {
+                if let Some((opener_eng, pid)) = notify_opener {
+                    let pid_lit = serde_json::to_string(&pid).unwrap_or_else(|_| "\"\"".into());
+                    let js = format!(
+                        "if (typeof globalThis.__diting_markPopupClosed === 'function') globalThis.__diting_markPopupClosed({pid_lit});"
+                    );
+                    let _ = send_command(&opener_eng, |reply| SessionCommand::Eval {
+                        script: js,
+                        timeout_ms: Some(1500),
+                        reply,
+                    })
+                    .await;
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 let _ = super::target::close_http_target(shared, &tid).await;
             });
@@ -616,7 +657,102 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
             }
             true
         }
-        "__diting_popup_postmsg" => true,
+        "__diting_popup_postmsg" => {
+            let popup_id = params
+                .get("popupId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let payload = params
+                .get("payload")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    params
+                        .get("msg")
+                        .and_then(|v| serde_json::to_string(v).ok())
+                        .unwrap_or_else(|| "null".to_string())
+                });
+            if popup_id.is_empty() || payload.len() > MAX_BROADCAST_PAYLOAD_BYTES {
+                return true;
+            }
+            let target_origin = params
+                .get("targetOrigin")
+                .and_then(Value::as_str)
+                .unwrap_or("*")
+                .to_string();
+            let sender_origin = hub
+                .pages
+                .get(target_id)
+                .map(|p| super::security_origin(&p.url))
+                .filter(|o| o != "://")
+                .unwrap_or_default();
+            tokio::spawn(async move {
+                deliver_popup_postmessage(
+                    shared,
+                    tid,
+                    popup_id,
+                    payload,
+                    sender_origin,
+                    target_origin,
+                )
+                .await;
+            });
+            true
+        }
+        "__diting_opener_postmsg" => {
+            let payload = params
+                .get("payload")
+                .and_then(Value::as_str)
+                .unwrap_or("null")
+                .to_string();
+            if payload.len() > MAX_BROADCAST_PAYLOAD_BYTES {
+                return true;
+            }
+            let target_origin = params
+                .get("targetOrigin")
+                .and_then(Value::as_str)
+                .unwrap_or("*")
+                .to_string();
+            let route = hub.pages.get(target_id).and_then(|p| {
+                if !p.can_access_opener {
+                    return None;
+                }
+                let opener_id = p.opener_id.as_ref()?;
+                let opener_eng = hub.pages.get(opener_id)?.engine_session.clone();
+                let sender_origin = {
+                    let o = super::security_origin(&p.url);
+                    if o == "://" {
+                        String::new()
+                    } else {
+                        o
+                    }
+                };
+                let popup_id = p.popup_id.clone().unwrap_or_default();
+                Some((opener_eng, sender_origin, popup_id))
+            });
+            if let Some((opener_eng, sender_origin, popup_id)) = route {
+                tokio::spawn(async move {
+                    let p_lit =
+                        serde_json::to_string(&payload).unwrap_or_else(|_| "\"null\"".into());
+                    let o_lit =
+                        serde_json::to_string(&sender_origin).unwrap_or_else(|_| "\"\"".into());
+                    let t_lit =
+                        serde_json::to_string(&target_origin).unwrap_or_else(|_| "\"*\"".into());
+                    let id_lit = serde_json::to_string(&popup_id).unwrap_or_else(|_| "\"\"".into());
+                    let js = format!(
+                        "if (typeof globalThis.__diting_deliverPopupMsg === 'function') globalThis.__diting_deliverPopupMsg({p_lit}, {o_lit}, {t_lit}, false, {id_lit});"
+                    );
+                    let _ = send_command(&opener_eng, |reply| SessionCommand::Eval {
+                        script: js,
+                        timeout_ms: Some(3000),
+                        reply,
+                    })
+                    .await;
+                });
+            }
+            true
+        }
         _ => false,
     }
 }
@@ -632,27 +768,45 @@ async fn open_popup_target(
     opener_origin: String,
     session_snapshot: Vec<(String, String)>,
 ) {
-    let Some((_slot_guard, owner, context, base_ctx, context_jar, context_cache, context_proxy)) =
-        ({
-            let mut guard = hub.lock().await;
-            let info = guard
-                .pages
-                .get(&opener_target_id)
-                .map(|p| (p.owner, p.context.clone()));
-            info.and_then(|(owner, ctx)| {
-                let slot_guard = guard.reserve_owner_page_slot(
-                    owner,
-                    MAX_PAGES_PER_OWNER,
-                    super::target::MAX_CDP_PAGES,
-                )?;
-                let b = guard.next_page_ctx_base + 1;
-                guard.next_page_ctx_base += 1000;
-                let (jar, cache, proxy) = guard
-                    .contexts
-                    .ensure_resources(&ctx, ctx == super::CONTEXT_ID);
-                Some((slot_guard, owner, ctx, b, Some(jar), cache, proxy))
-            })
+    let Some((
+        _slot_guard,
+        owner,
+        context,
+        base_ctx,
+        context_jar,
+        context_cache,
+        context_proxy,
+        inherit_ignore_cert,
+    )) = ({
+        let mut guard = hub.lock().await;
+        let hub_ignore_cert = guard.ignore_cert_errors;
+        let info = guard
+            .pages
+            .get(&opener_target_id)
+            .map(|p| (p.owner, p.context.clone(), p.ignore_cert_errors));
+        info.and_then(|(owner, ctx, opener_ignore_cert)| {
+            let slot_guard = guard.reserve_owner_page_slot(
+                owner,
+                MAX_PAGES_PER_OWNER,
+                super::target::MAX_CDP_PAGES,
+            )?;
+            let b = guard.next_page_ctx_base + 1;
+            guard.next_page_ctx_base += 1000;
+            let (jar, cache, proxy) = guard
+                .contexts
+                .ensure_resources(&ctx, ctx == super::CONTEXT_ID);
+            Some((
+                slot_guard,
+                owner,
+                ctx,
+                b,
+                Some(jar),
+                cache,
+                proxy,
+                hub_ignore_cert || opener_ignore_cert,
+            ))
         })
+    })
     else {
         return;
     };
@@ -682,6 +836,44 @@ async fn open_popup_target(
         return;
     }
     super::target::install_default_init_scripts(&engine, true).await;
+    if inherit_ignore_cert {
+        let _ = super::emulation::page_run(
+            &engine,
+            "Security.setIgnoreCertificateErrors",
+            &json!({ "ignore": true }),
+        )
+        .await;
+    }
+    if !noopener {
+        let opener_src = "(function(){\
+            var _send = (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.mintEventJsonEmitter === 'function')\
+                ? globalThis.__diting_cdp.mintEventJsonEmitter()\
+                : function() {};\
+            var _op = {\
+                closed: false,\
+                postMessage: function(msg, targetOrigin) {\
+                    var t = (targetOrigin === undefined || targetOrigin === null) ? '*' : String(targetOrigin);\
+                    var payload = 'null';\
+                    try { payload = JSON.stringify(msg); } catch (e) {}\
+                    _send('__diting_opener_postmsg', { payload: payload, targetOrigin: t });\
+                },\
+                focus: function() {},\
+                blur: function() {}\
+            };\
+            try {\
+                Object.defineProperty(window, 'opener', { value: _op, writable: true, configurable: true, enumerable: true });\
+            } catch (e) { window.opener = _op; }\
+        })();";
+        let _ = send_command(&engine, |reply| SessionCommand::Page {
+            op: crate::session::PageOp::AddInitScript {
+                identifier: "__diting_popup_opener".to_string(),
+                source: opener_src.to_string(),
+                run_immediately: true,
+            },
+            reply,
+        })
+        .await;
+    }
     if !opener_origin.is_empty() && !session_snapshot.is_empty() {
         let orig_lit = serde_json::to_string(&opener_origin).unwrap_or_else(|_| "\"\"".into());
         let entries_lit = serde_json::to_string(&session_snapshot).unwrap_or_else(|_| "[]".into());
@@ -729,6 +921,8 @@ async fn open_popup_target(
     page.opener_id = Some(opener_target_id.clone());
     page.opener_frame_id = Some(opener_target_id.clone());
     page.can_access_opener = !noopener;
+    page.popup_id = (!popup_id.is_empty()).then_some(popup_id.clone());
+    page.ignore_cert_errors = inherit_ignore_cert;
     page.push_tx = super::push::follow(hub.clone(), child_target_id.clone(), &engine).await;
 
     let mut out = Out::default();
@@ -876,6 +1070,41 @@ async fn close_popup_target(hub: SharedHub, opener_target_id: String, popup_id: 
     if let Some(child_tid) = wait_popup_target(&hub, &opener_target_id, &popup_id).await {
         let _ = super::target::close_http_target(hub, &child_tid).await;
     }
+}
+
+async fn deliver_popup_postmessage(
+    hub: SharedHub,
+    opener_target_id: String,
+    popup_id: String,
+    payload: String,
+    sender_origin: String,
+    target_origin: String,
+) {
+    let Some(child_tid) = wait_popup_target(&hub, &opener_target_id, &popup_id).await else {
+        return;
+    };
+    let child_eng = hub
+        .lock()
+        .await
+        .pages
+        .get(&child_tid)
+        .map(|p| p.engine_session.clone());
+    let Some(child_eng) = child_eng else {
+        return;
+    };
+    let p_lit = serde_json::to_string(&payload).unwrap_or_else(|_| "\"null\"".into());
+    let o_lit = serde_json::to_string(&sender_origin).unwrap_or_else(|_| "\"\"".into());
+    let t_lit = serde_json::to_string(&target_origin).unwrap_or_else(|_| "\"*\"".into());
+    let id_lit = serde_json::to_string(&popup_id).unwrap_or_else(|_| "\"\"".into());
+    let js = format!(
+        "if (typeof globalThis.__diting_deliverPopupMsg === 'function') globalThis.__diting_deliverPopupMsg({p_lit}, {o_lit}, {t_lit}, true, {id_lit});"
+    );
+    let _ = send_command(&child_eng, |reply| SessionCommand::Eval {
+        script: js,
+        timeout_ms: Some(3000),
+        reply,
+    })
+    .await;
 }
 
 #[cfg(test)]

@@ -112,6 +112,7 @@ fn parse_source_expr(raw: &str) -> Option<SourceExpr> {
         {
             return Some(SourceExpr::StrictDynamic);
         }
+        // `default-src` / `script-src` / `style-src` check (omitting verbose comments for line budget).
         if let Some(rest) = inner.get(6..) {
             if inner[..6].eq_ignore_ascii_case("nonce-") && !rest.is_empty() {
                 return Some(SourceExpr::Nonce(rest.to_string()));
@@ -556,7 +557,7 @@ fn directive_allows_external(
         if sources
             .iter()
             .any(|s| matches!(s, SourceExpr::StrictDynamic))
-            && kind == ExternalKind::DynamicScript
+            && matches!(kind, ExternalKind::DynamicScript | ExternalKind::Worker)
         {
             return true;
         }
@@ -568,7 +569,7 @@ fn directive_allows_external(
             .iter()
             .any(|s| matches!(s, SourceExpr::StrictDynamic))
     {
-        return kind == ExternalKind::DynamicScript;
+        return matches!(kind, ExternalKind::DynamicScript | ExternalKind::Worker);
     }
     sources
         .iter()
@@ -596,8 +597,7 @@ pub struct CspViolation {
     pub sample: String,
 }
 
-/// Structured CSP violation queued on [`CspPolicyList`] for JS dispatch
-/// (`SecurityPolicyViolationEvent`, `ReportingObserver`, `report-uri`, `report-to`).
+/// Structured CSP violation queued on [`CspPolicyList`] for JS dispatch.
 #[derive(Debug, Clone)]
 pub struct QueuedCspViolation {
     pub document_uri: String,
@@ -885,9 +885,7 @@ fn inline_directive_chain(kind: &str) -> Option<(&'static str, &'static [&'stati
     })
 }
 
-/// Active Content-Security-Policy list on a Document or Worker realm.
-/// Holds enforced + report-only policies, reporting endpoints, status code,
-/// created Trusted Types policy names, and pending violations.
+/// Active CSP list on a Document or Worker realm.
 #[derive(Debug, Clone, Default)]
 pub struct CspPolicyList {
     policies: Vec<CspPolicy>,
@@ -899,12 +897,11 @@ pub struct CspPolicyList {
     server_timing: String,
     pending_violations: Vec<QueuedCspViolation>,
     created_tt_policies: Vec<String>,
-    /// Optional per-script `(integrity, raw_src)` metadata keyed by resolved URL
-    /// for dynamic `<script>` CSP hash / url-hash matching.
+    /// Optional per-script `(integrity, raw_src)` hints for CSP hash matching.
     script_meta_hints: HashMap<String, (String, String)>,
-    /// Parser-inserted `<script src=... integrity=...>` hints collected before `doc_url`
-    /// is resolved; resolved lazily against `ctx.doc_url` at CSP check time.
+    /// Parser-inserted `<script src=... integrity=...>` hints collected before `doc_url`.
     parser_script_hints: Vec<(String, String)>,
+    has_header_policy: bool,
 }
 
 const MAX_CSP_POLICIES: usize = 64;
@@ -913,6 +910,9 @@ const MAX_QUEUED_VIOLATIONS: usize = 256;
 impl CspPolicyList {
     pub fn is_empty(&self) -> bool {
         self.policies.is_empty() && self.report_only_policies.is_empty()
+    }
+    pub fn has_header_policy(&self) -> bool {
+        self.has_header_policy
     }
     pub fn has_frame_ancestors(&self) -> bool {
         self.policies
@@ -1017,6 +1017,7 @@ impl CspPolicyList {
             }
             if let Some(policy) = CspPolicy::parse(part, false) {
                 self.policies.push(policy);
+                self.has_header_policy = true;
             }
         }
     }
@@ -1027,6 +1028,7 @@ impl CspPolicyList {
             }
             if let Some(policy) = CspPolicy::parse(part, false) {
                 self.report_only_policies.push(policy);
+                self.has_header_policy = true;
             }
         }
     }
@@ -1367,7 +1369,7 @@ impl CspPolicyList {
         allowed
     }
 
-    fn allows_url_kind(
+    pub fn allows_url_kind(
         &self,
         kind: &str,
         doc_url: Option<&Url>,

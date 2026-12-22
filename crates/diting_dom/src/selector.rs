@@ -874,17 +874,7 @@ impl<'a> Element for DomElement<'a> {
                     if !ns_match || attr.name.local != local_name.0 {
                         return false;
                     }
-                    // HTML §2.6.9 cryptographic nonce hiding: connected elements expose an
-                    // empty `nonce` content attribute to CSS attribute selectors.
-                    let val: &str = if attr.name.ns == diting_html5ever::ns!()
-                        && str::eq_ignore_ascii_case(&attr.name.local, "nonce")
-                        && self.tree.is_connected(self.node_id)
-                    {
-                        ""
-                    } else {
-                        &attr.value
-                    };
-                    operation.eval_str(val)
+                    operation.eval_str(&attr.value)
                 })
             })
             .unwrap_or(false)

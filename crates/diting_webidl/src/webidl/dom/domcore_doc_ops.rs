@@ -131,7 +131,8 @@ webidl_cb!(fn cb_doc_write(scope, global, args) -> Option<()> {
         }
     }
 
-    for (p_nid, n_nid) in placements {
+    for pl in placements {
+        let (p_nid, n_nid, flags) = (pl.parent, pl.node, pl.flags);
         let nnv = v8::Integer::new(scope, n_nid);
         let node_v = wrap_node(scope, global, nnv.into());
         let Some(node_o) = as_obj(node_v) else {
@@ -139,6 +140,42 @@ webidl_cb!(fn cb_doc_write(scope, global, args) -> Option<()> {
         };
         if !node_v.boolean_value(scope) {
             continue;
+        }
+        if flags == 2 {
+            // Open parser `<script>` from an earlier `document.write()` just closed (`</script>`):
+            // stamp its parser-only `[[ScriptText]]`, clear force-async so external scripts
+            // execute in parser insertion order, clear pending flag, and run prepare-a-script.
+            let f_v = v8::Boolean::new(scope, false);
+            def_own_hidden(scope, node_o, "_ditingWriteScriptPending", f_v.into());
+            if let Some(ops) = prop_obj(scope, global, "_OPS") {
+                let _ = call_method(scope, ops, "op_script_async_clear", &[nnv.into()]);
+            }
+            if let Some(ref stxt) = pl.script_text {
+                let pk = crate::webidl::security::trusted_types::priv_key(
+                    scope,
+                    crate::webidl::security::trusted_types::PRIV_SCRIPT_TEXT,
+                );
+                let sv = v8_str(scope, stxt);
+                let _ = node_o.set_private(scope, pk, sv.into());
+            }
+            let _ = call_global(scope, global, "__prepareInsertedScript", &[node_o.into()]);
+            continue;
+        }
+        if flags == 1 {
+            let t_v = v8::Boolean::new(scope, true);
+            def_own_hidden(scope, node_o, "_ditingWriteScriptPending", t_v.into());
+        } else if flags == 3 {
+            if let Some(ops) = prop_obj(scope, global, "_OPS") {
+                let _ = call_method(scope, ops, "op_script_async_clear", &[nnv.into()]);
+            }
+            if let Some(ref stxt) = pl.script_text {
+                let pk = crate::webidl::security::trusted_types::priv_key(
+                    scope,
+                    crate::webidl::security::trusted_types::PRIV_SCRIPT_TEXT,
+                );
+                let sv = v8_str(scope, stxt);
+                let _ = node_o.set_private(scope, pk, sv.into());
+            }
         }
         if p_nid != 0 {
             let pnv = v8::Integer::new(scope, p_nid);

@@ -839,7 +839,14 @@ webidl_cb!(fn cb_idb_drain_mt(scope, args) {
 });
 
 pub(crate) fn idb_drain(scope: &mut v8::PinScope<'_, '_>, rec: Local<'_, v8::Object>) {
-    if !idb_live_conns(scope, rec).is_empty() {
+    if prop_bool(scope, rec, "upgrading") || !idb_live_conns(scope, rec).is_empty() {
+        return;
+    }
+    idb_drain_next(scope, rec);
+}
+
+pub(crate) fn idb_drain_next(scope: &mut v8::PinScope<'_, '_>, rec: Local<'_, v8::Object>) {
+    if prop_bool(scope, rec, "upgrading") {
         return;
     }
     let Some(parked) = prop_arr(scope, rec, "parked") else {
@@ -867,7 +874,7 @@ pub(crate) fn idb_park(
         }
     };
     parked.set_index(scope, parked.length(), run.into());
-    if idb_live_conns(scope, rec).is_empty() {
+    if !prop_bool(scope, rec, "upgrading") && idb_live_conns(scope, rec).is_empty() {
         idb_drain(scope, rec);
     }
 }

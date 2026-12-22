@@ -312,6 +312,19 @@ pub(crate) fn get_element_inner_html_native<'s>(
         crate::webidl::core::convert::illegal_invocation(scope);
         return None;
     };
+    let xml_err = crate::dom_core::with_dom_core_and_tree(scope, |_, dom| {
+        if dom.is_xml_document() && nid_i >= 0 {
+            dom.validate_xml_well_formed(diting_dom::NodeId::new(nid_i as u32), true)
+                .err()
+        } else {
+            None
+        }
+    })
+    .flatten();
+    if let Some(msg) = xml_err {
+        super::domcore_node::throw_dom_in_node_realm(scope, this, msg, "InvalidStateError");
+        return None;
+    }
     let s = crate::dom_direct::with_dom_tree_ref(scope, |h| h.inner_html(nid_i))?;
     Some(v8_str(scope, &s).into())
 }

@@ -88,6 +88,7 @@ pub struct DiscoveredUpstreamCase {
     pub url_path_and_query: String,
     pub https: bool,
     pub h2: bool,
+    pub subdomain_www: bool,
     pub suite_name: String,
 }
 
@@ -550,6 +551,10 @@ fn make_discovered_case(
         actions: Vec::new(),
         notes: "auto-discovered upstream WPT case".to_string(),
     };
+    let (var_https, var_h2, var_www) = parse_wpt_flags_from_url(url_path_and_query);
+    let https = https || var_https || var_h2;
+    let h2 = h2 || var_h2;
+    let subdomain_www = var_www || rel_source_path.contains(".www.");
     let plan = WptCasePlan {
         test,
         expected: WptExpectation {
@@ -562,8 +567,34 @@ fn make_discovered_case(
         url_path_and_query: url_path_and_query.to_string(),
         https,
         h2,
+        subdomain_www,
         suite_name: suite_name.to_string(),
     }
+}
+
+/// Extract upstream WPT `wpt_flags` query parameters (`https`, `h2`, `www`)
+/// matching `tools/manifest/item.py` (`URLManifestItem._flags`).
+fn parse_wpt_flags_from_url(url_path_and_query: &str) -> (bool, bool, bool) {
+    let Some((_, query)) = url_path_and_query.split_once('?') else {
+        return (false, false, false);
+    };
+    let query = query.split('#').next().unwrap_or(query);
+    let mut https = false;
+    let mut h2 = false;
+    let mut www = false;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == "wpt_flags"
+        {
+            match v {
+                "https" => https = true,
+                "h2" => h2 = true,
+                "www" => www = true,
+                _ => {}
+            }
+        }
+    }
+    (https, h2, www)
 }
 
 #[derive(Deserialize)]
@@ -616,20 +647,20 @@ impl UpstreamServerHandle {
     }
 
     pub fn build_request(&self, item: &DiscoveredUpstreamCase) -> WptCaseRequest {
-        let (http_port, https_port, h2_port) = match self {
+        let (host, http_port, https_port, h2_port) = match self {
             Self::Wptserve {
                 http_port,
                 https_port,
                 h2_port,
                 ..
-            } => (*http_port, *https_port, *h2_port),
+            } => ("web-platform.test", *http_port, *https_port, *h2_port),
             Self::NativeRust {
                 http_port,
                 https_port,
                 ..
-            } => (*http_port, *https_port, None),
+            } => ("localhost", *http_port, *https_port, None),
         };
-        build_upstream_case_request(item, http_port, https_port, h2_port)
+        build_upstream_case_request_for_host(item, host, http_port, https_port, h2_port)
     }
 
     fn spawn_wptserve(wpt_root: &Path) -> Result<Self> {
@@ -734,21 +765,37 @@ impl Drop for UpstreamServerHandle {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build_upstream_case_request(
     item: &DiscoveredUpstreamCase,
     http_port: u16,
     https_port: u16,
     h2_port: Option<u16>,
 ) -> WptCaseRequest {
+    build_upstream_case_request_for_host(item, "localhost", http_port, https_port, h2_port)
+}
+
+pub(crate) fn build_upstream_case_request_for_host(
+    item: &DiscoveredUpstreamCase,
+    browser_host: &str,
+    http_port: u16,
+    https_port: u16,
+    h2_port: Option<u16>,
+) -> WptCaseRequest {
     const INSECURE_HOST: &str = "0.0.0.0";
+    let host_owned: String;
     let host = if !item.https
+        && browser_host == "localhost"
         && item
             .url_path_and_query
             .starts_with("/WebCryptoAPI/historical.any.")
     {
         INSECURE_HOST
+    } else if item.subdomain_www && browser_host == "web-platform.test" {
+        host_owned = format!("www.{browser_host}");
+        host_owned.as_str()
     } else {
-        "localhost"
+        browser_host
     };
     let url = if item.h2 {
         let port = h2_port.unwrap_or(https_port);

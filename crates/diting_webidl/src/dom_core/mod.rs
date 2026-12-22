@@ -341,12 +341,23 @@ impl DomCore {
         target: i32,
         ctx: Option<i32>,
         html: &str,
-    ) -> DomHtmlWrite {
+    ) -> Result<DomHtmlWrite, String> {
         if target < 0 {
-            return DomHtmlWrite::default();
+            return Ok(DomHtmlWrite::default());
         }
         let ctx_nid = ctx.filter(|&c| c >= 0).map(|c| NodeId::new(c as u32));
-        mutate::set_inner_html_impl(
+        if dom.is_xml_document() {
+            return mutate::set_xml_fragment_impl(
+                self,
+                dom,
+                host,
+                NodeId::new(target as u32),
+                ctx_nid,
+                html,
+                true,
+            );
+        }
+        Ok(mutate::set_inner_html_impl(
             self,
             dom,
             host,
@@ -354,6 +365,29 @@ impl DomCore {
             html,
             false,
             Some(ctx_nid),
+        ))
+    }
+
+    pub fn set_xml_fragment(
+        &self,
+        dom: &DomTree,
+        host: Option<&dyn LayoutStyleHost>,
+        target: i32,
+        ctx: Option<i32>,
+        xml: &str,
+    ) -> Result<DomHtmlWrite, String> {
+        if target < 0 {
+            return Ok(DomHtmlWrite::default());
+        }
+        let ctx_nid = ctx.filter(|&c| c >= 0).map(|c| NodeId::new(c as u32));
+        mutate::set_xml_fragment_impl(
+            self,
+            dom,
+            host,
+            NodeId::new(target as u32),
+            ctx_nid,
+            xml,
+            false,
         )
     }
 

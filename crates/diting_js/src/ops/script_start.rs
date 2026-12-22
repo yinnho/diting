@@ -139,11 +139,47 @@ pub(super) fn op_script_prepare(state: &OpState, nid: u32) -> ScriptPrepVerdict 
     let lang_attr = attr("language");
     let for_attr = attr("for");
     let event_attr = attr("event");
-    let src_attr = attr("src").filter(|s| !s.is_empty());
+    let is_svg_script = dom
+        .with_node(node_id, |n| {
+            n.as_element()
+                .is_some_and(|e| &*e.ns == "http://www.w3.org/2000/svg")
+        })
+        .unwrap_or(false);
+    let src_attr = if is_svg_script {
+        dom.with_node(node_id, |n| {
+            if let Some(h) = n.get_attribute("href").filter(|s| !s.is_empty()) {
+                return Some(h.to_string());
+            }
+            if let Some(attrs) = n.attrs() {
+                for a in attrs {
+                    if &*a.name.local == "href"
+                        && &*a.name.ns == "http://www.w3.org/1999/xlink"
+                        && !a.value.is_empty()
+                    {
+                        return Some(a.value.clone());
+                    }
+                }
+            }
+            n.get_attribute("xlink:href")
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .flatten()
+    } else {
+        attr("src").filter(|s| !s.is_empty())
+    };
     let code = if src_attr.is_some() {
         String::new()
     } else {
-        dom.text_content(node_id)
+        let mut buf = String::new();
+        for ch in dom.children(node_id) {
+            dom.with_node(ch, |n| {
+                if let Some(t) = n.text_content_of_text_node() {
+                    buf.push_str(t);
+                }
+            });
+        }
+        buf
     };
     let classified = crate::module_loader::classify_script_attributes(
         type_attr.as_deref(),
@@ -201,7 +237,7 @@ pub(super) fn op_script_prepare(state: &OpState, nid: u32) -> ScriptPrepVerdict 
     // same atomic op rather than a second crossing.
     // Only external scripts join the queue — inline ones never fetch, so
     // they execute in their insertion step regardless of force-async.
-    let inorder = flavor == "classic"
+    let inorder = matches!(flavor, "classic" | "module")
         && src_attr.is_some()
         && attr("async").is_none()
         && state.script_async_cleared.borrow().contains(&node_id);
@@ -214,7 +250,7 @@ pub(super) fn op_script_prepare(state: &OpState, nid: u32) -> ScriptPrepVerdict 
         has_src_field: true,
         code: Some(code),
         inorder: Some(inorder),
-        nonce: Some(attr("nonce").unwrap_or_default()),
+        nonce: Some(dom.effective_nonce(node_id).unwrap_or_default()),
         integrity: Some(attr("integrity").unwrap_or_default()),
     }
 }

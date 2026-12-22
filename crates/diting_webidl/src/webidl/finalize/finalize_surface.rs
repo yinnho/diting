@@ -11,6 +11,7 @@ use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
     as_fn, as_obj, istr, priv_get_obj, priv_set, webidl_cb, PRIV_TOM_STATE,
 };
+use crate::webidl::fetch::blob_form::get_prop;
 use v8::{Local, Name, PropertyAttribute};
 
 #[derive(Clone, Copy)]
@@ -229,10 +230,18 @@ webidl_cb!(fn cb_client_info_get(scope, global, _, mut rv) {
     rv_opt(&mut rv, global.get(scope, nk.into()));
 });
 
-webidl_cb!(fn cb_window_event_get(scope, global, _, mut rv) {
+webidl_cb!(fn cb_window_event_get(scope, global, args, mut rv) {
+    let target = crate::webidl::iframe::iframe_context::unwrap_iframe_win(scope, args.this());
+    let holder = if target.strict_equals(global.into())
+        || crate::webidl::core::v8_util::prop_bool(scope, target, "_isIframeWin")
+    {
+        target
+    } else {
+        global
+    };
     let pk = istr(scope, b"diting#current-event");
     let priv_key = v8::Private::for_api(scope, Some(pk));
-    if let Some(val) = global.get_private(scope, priv_key) {
+    if let Some(val) = holder.get_private(scope, priv_key) {
         rv.set(val);
         return;
     }
@@ -245,7 +254,15 @@ webidl_cb!(fn cb_window_event_set(scope, args) {
     let _ = this.define_own_property(scope, k, args.get(0), v8::PropertyAttribute::NONE);
 });
 
-webidl_cb!(fn cb_window_stub_method(scope, args) {
+webidl_cb!(fn cb_window_stub_method(scope, global, args) {
+    let this = args.this();
+    let is_win = this.strict_equals(global.into())
+        || get_prop(scope, this, "_iframeDoc").is_some_and(|v| v.is_object())
+        || get_prop(scope, this, "window").is_some_and(|w| w.strict_equals(this.into()));
+    if !is_win {
+        crate::webidl::core::convert::illegal_invocation(scope);
+        return;
+    }
     let raw = args.data().to_rust_string_lossy(scope);
     let mut parts = raw.splitn(2, '\x1f');
     let name = parts.next().unwrap_or_default();

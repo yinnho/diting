@@ -387,6 +387,10 @@ webidl_cb!(pub(crate) fn cb_eventsource_ctor(scope, args, mut rv) {
                     set_prop(scope, params, "type", ty_v.into());
                     sse_emit_cdp(scope, global, "Network.requestWillBeSent", params);
                 }
+                let t0 = prop_obj(scope, global, "performance")
+                    .and_then(|p| call_method(scope, p, "now", &[]))
+                    .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
+                set_prop(scope, ctx, "rtStart", t0);
                 let Some(p_v) =
                     call_method(scope, ops, "op_sse_open", &[url_v, lid_v, wc_v.into()])
                 else {
@@ -589,6 +593,28 @@ webidl_cb!(pub(crate) fn cb_eventsource_ctor(scope, args, mut rv) {
                         set_prop(scope, params, "response", resp_obj.into());
                         sse_emit_cdp(scope, global, "Network.responseReceived", params);
                     }
+                    // Record W3C Resource Timing entry for EventSource (initiatorType = "other").
+                    {
+                        let url_v =
+                            get_prop(scope, ctx, "url").unwrap_or_else(|| v8_str(scope, "").into());
+                        let t0 = get_prop(scope, ctx, "rtStart")
+                            .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
+                        let init_v = v8_str(scope, "other");
+                        let rt_resp = v8::Object::new(scope);
+                        let st_v = v8::Integer::new(scope, 200);
+                        let hdrs = v8::Object::new(scope);
+                        let ct_v = v8_str(scope, "text/event-stream");
+                        set_prop(scope, hdrs, "content-type", ct_v.into());
+                        set_prop(scope, rt_resp, "status", st_v.into());
+                        set_prop(scope, rt_resp, "headers", hdrs.into());
+                        v8::tc_scope!(let tc, scope);
+                        let _ = call_global(
+                            tc,
+                            global,
+                            "__recordFetchTiming",
+                            &[t0, url_v, init_v.into(), rt_resp.into()],
+                        );
+                    }
                     dispatch_simple_event(scope, global, es, "open");
                     if let Some(pf) = prop_fn(scope, ctx, "pump") {
                         let u = v8::undefined(scope);
@@ -692,6 +718,11 @@ webidl_cb!(pub(crate) fn cb_eventsource_ctor(scope, args, mut rv) {
                     }
                 }
                 _ => {
+                    if get_prop(scope, obj, "cspBlockedUrl")
+                        .is_some_and(|v| v.is_string() && v.boolean_value(scope))
+                    {
+                        crate::webidl::security::csp_report::flush_csp_violations(scope, global);
+                    }
                     let f_v = v8::Boolean::new(scope, false);
                     call_def(scope, global, es, "_sseActive", f_v.into());
                     let req_id = prop_str_lossy(scope, ctx, "reqId").unwrap_or_default();

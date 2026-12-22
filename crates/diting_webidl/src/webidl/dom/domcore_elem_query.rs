@@ -761,31 +761,47 @@ webidl_cb!(fn cb_el_insert_adj_html(scope, args) -> Option<()> {
     } else {
         this_nid_i
     };
-    let tag = crate::dom_direct::with_dom_tree(scope, |h| {
-        if h.node_type(ctx_nid_i) == 1 {
-            let raw = h.raw_tag_name(ctx_nid_i).to_ascii_lowercase();
-            if raw.is_empty() || raw == "html" {
-                "body".to_string()
-            } else {
-                raw
-            }
-        } else {
-            "body".to_string()
-        }
-    })
-    .unwrap_or_else(|| "body".to_string());
-    let holder_nid_i = crate::dom_direct::with_dom_tree(scope, |h| {
-        if tag == "template" {
-            h.create_document_fragment()
-        } else {
-            h.create_element(&tag, "http://www.w3.org/1999/xhtml")
-        }
-    })
-    .filter(|&id| id >= 0)?;
+    let is_xml = crate::dom_core::with_dom_core_and_tree(scope, |_, dom| dom.is_xml_document())
+        .unwrap_or(false);
     let html_s = html_js.to_rust_string_lossy(scope);
-    crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
-        c.set_inner_html(dom, h, holder_nid_i, &html_s, false)
-    })?;
+    let holder_nid_i = if is_xml {
+        let holder = crate::dom_direct::with_dom_tree(scope, |h| h.create_document_fragment())
+            .filter(|&id| id >= 0)?;
+        let res = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+            c.set_xml_fragment(dom, h, holder, Some(ctx_nid_i), &html_s)
+        })?;
+        if let Err(msg) = res {
+            super::domcore_node::throw_dom_in_node_realm(scope, args.this(), &msg, "SyntaxError");
+            return None;
+        }
+        holder
+    } else {
+        let tag = crate::dom_direct::with_dom_tree(scope, |h| {
+            if h.node_type(ctx_nid_i) == 1 {
+                let raw = h.raw_tag_name(ctx_nid_i).to_ascii_lowercase();
+                if raw.is_empty() || raw == "html" {
+                    "body".to_string()
+                } else {
+                    raw
+                }
+            } else {
+                "body".to_string()
+            }
+        })
+        .unwrap_or_else(|| "body".to_string());
+        let holder = crate::dom_direct::with_dom_tree(scope, |h| {
+            if tag == "template" {
+                h.create_document_fragment()
+            } else {
+                h.create_element(&tag, "http://www.w3.org/1999/xhtml")
+            }
+        })
+        .filter(|&id| id >= 0)?;
+        crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+            c.set_inner_html(dom, h, holder, &html_s, false)
+        })?;
+        holder
+    };
     let child_i32s = crate::dom_direct::with_dom_tree(scope, |h| {
         let mut out = Vec::new();
         let mut c = h.first_child(holder_nid_i);
@@ -1044,47 +1060,79 @@ webidl_cb!(pub(crate) fn cb_resolve_inline_handler(scope, args, mut rv) {
         let base_s = doc_base.to_rust_string_lossy(scope);
         crate::document::sync_script_doc_base(scope, &base_s);
     }
+    let iframe_child_ctx = owner_doc
+        .filter(|d| crate::webidl::core::v8_util::priv_has(scope, *d, b"diting#iframeEl"))
+        .and_then(|d| {
+            crate::webidl::core::v8_util::priv_get_obj(scope, d, b"diting#iframeEl")
+                .or_else(|| get_prop(scope, d, "_iframeEl").and_then(|v| Local::<v8::Object>::try_from(v).ok()))
+        })
+        .and_then(|fe| get_prop(scope, fe, "_iframeWin").and_then(|v| Local::<v8::Object>::try_from(v).ok()))
+        .and_then(|win| {
+            crate::webidl::iframe::iframe_context::ensure_child_context_for_win(scope, global, win)
+        });
     let mut compile_err: Option<Local<v8::Value>> = None;
     let fn_val = {
-        v8::tc_scope!(let tc, scope);
-        let raw_src = src_v.to_rust_string_lossy(tc);
+        let raw_src = src_v.to_rust_string_lossy(scope);
         // Compile the inline handler body directly via V8's `compile_function`
         // rather than interpolating into `(function(event){...})`: prevents
         // syntax breakout (`}); evil(); (function(){`) and guarantees zero JS
         // executes while internal codegen bypass is active.
-        let compiled = diting_runtime::vm::with_internal_codegen_allowed(tc, |s| {
-            let src_s = v8_str(s, &raw_src);
-            let name_s = v8_str(s, "<inline-handler>");
-            let origin = v8::ScriptOrigin::new(
-                s,
-                name_s.into(),
-                0,
-                0,
-                false,
-                -1,
-                None,
-                false,
-                false,
-                false,
-                None,
-            );
-            let mut source = v8::script_compiler::Source::new(src_s, Some(&origin));
-            let arg_name = v8_str(s, "event");
-            v8::script_compiler::compile_function(
-                s,
-                &mut source,
-                &[arg_name],
-                &[],
-                v8::script_compiler::CompileOptions::NoCompileOptions,
-                v8::script_compiler::NoCacheReason::NoReason,
-            )
-            .map(Local::<v8::Value>::from)
-        });
-        if tc.has_caught() {
-            compile_err = tc.exception();
-            tc.reset();
+        // For iframe-owned elements, compile inside the iframe's child realm so
+        // bare globals and intrinsics resolve against the iframe window.
+        let compile_in_scope = |s: &mut v8::PinScope<'_, '_>| -> (Option<v8::Global<v8::Value>>, Option<v8::Global<v8::Value>>) {
+            v8::tc_scope!(let tc, s);
+            let compiled = diting_runtime::vm::with_internal_codegen_allowed(tc, |cs| {
+                let src_s = v8_str(cs, &raw_src);
+                let name_s = v8_str(cs, "<inline-handler>");
+                let origin = v8::ScriptOrigin::new(
+                    cs,
+                    name_s.into(),
+                    0,
+                    0,
+                    false,
+                    -1,
+                    None,
+                    false,
+                    false,
+                    false,
+                    None,
+                );
+                let mut source = v8::script_compiler::Source::new(src_s, Some(&origin));
+                let arg_name = v8_str(cs, "event");
+                v8::script_compiler::compile_function(
+                    cs,
+                    &mut source,
+                    &[arg_name],
+                    &[],
+                    v8::script_compiler::CompileOptions::NoCompileOptions,
+                    v8::script_compiler::NoCacheReason::NoReason,
+                )
+                .map(|f| v8::Global::new(cs, Local::<v8::Value>::from(f)))
+            });
+            let err = if tc.has_caught() {
+                let ex = tc.exception().map(|e| v8::Global::new(tc, e));
+                tc.reset();
+                ex
+            } else {
+                None
+            };
+            (compiled, err)
+        };
+        let (compiled_g, err_g) = if let Some(child_ctx) = iframe_child_ctx {
+            let child_ctx_g = v8::Global::new(scope, child_ctx);
+            v8::scope!(let hs, scope);
+            let ctx_l = Local::new(hs, &child_ctx_g);
+            let cs = &mut v8::ContextScope::new(hs, ctx_l);
+            compile_in_scope(cs)
+        } else {
+            compile_in_scope(scope)
+        };
+        if let Some(eg) = err_g {
+            compile_err = Some(Local::new(scope, &eg));
         }
-        compiled.unwrap_or(nl)
+        compiled_g
+            .map(|fg| Local::new(scope, &fg))
+            .unwrap_or(nl)
     };
     let _ = cache.set(scope, name_v, fn_val);
     if let Some(err) = compile_err {

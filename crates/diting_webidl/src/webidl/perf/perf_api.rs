@@ -174,6 +174,47 @@ fn nav_timing<'s>(
     Some(e)
 }
 
+pub(crate) fn elem_is_blocking_render(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> bool {
+    let bk = v8_str(scope, "blocking");
+    call_method(scope, el, "getAttribute", &[bk.into()])
+        .filter(|v| v.is_string())
+        .is_some_and(|v| {
+            v.to_rust_string_lossy(scope)
+                .split_ascii_whitespace()
+                .any(|t| t.eq_ignore_ascii_case("render"))
+        })
+}
+
+pub(crate) fn bump_render_blockers(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    delta: i32,
+) {
+    let cur = crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:renderBlockers")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    let next = (cur + delta).max(0);
+    let nv = v8::Integer::new(scope, next);
+    crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:renderBlockers", nv.into());
+    if cur > 0 && next == 0 {
+        let now_ms = prop_obj(scope, global, "performance")
+            .and_then(|p| call_method(scope, p, "now", &[]))
+            .and_then(|v| v.number_value(scope))
+            .filter(|n| n.is_finite() && *n > 0.0)
+            .unwrap_or(1.0);
+        let umv = v8::Number::new(scope, now_ms);
+        crate::webidl::core::v8_util::priv_set(
+            scope,
+            global,
+            b"diting#g:renderUnblockMs",
+            umv.into(),
+        );
+    }
+}
+
 fn paint_timings<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -187,6 +228,13 @@ fn paint_timings<'s>(
     if let Some(cached) = prop_arr(scope, ps, "_paintEntries") {
         return cached;
     }
+    let blockers =
+        crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:renderBlockers")
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0);
+    if blockers > 0 {
+        return v8::Array::new(scope, 0);
+    }
     let t = prop_obj(scope, this, "timing");
     let nav0 = t
         .and_then(|o| get_prop(scope, o, "navigationStart"))
@@ -196,14 +244,34 @@ fn paint_timings<'s>(
         .and_then(|o| get_prop(scope, o, "domContentLoadedEventEnd"))
         .and_then(|v| v.number_value(scope))
         .filter(|&n| n != 0.0 && !n.is_nan());
-    let dcl = match (nav0, dcl_end) {
-        (Some(n0), Some(de)) => (de - n0).max(1.0),
-        _ => 300.0,
+    if nav0.is_some() && dcl_end.is_none() {
+        let still_loading = prop_obj(scope, global, "document")
+            .and_then(|d| get_prop(scope, d, "readyState"))
+            .is_some_and(|v| v.to_rust_string_lossy(scope) == "loading");
+        if still_loading {
+            return v8::Array::new(scope, 0);
+        }
+    }
+    let unblock_ms =
+        crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:renderUnblockMs")
+            .and_then(|v| v.number_value(scope))
+            .filter(|n| n.is_finite() && *n > 0.0)
+            .unwrap_or(0.0);
+    let now_ms = call_method(scope, this, "now", &[])
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .unwrap_or(0.0);
+    let (fp, fcp) = if unblock_ms > 0.0 || dcl_end.is_some() {
+        let base = now_ms.max(unblock_ms).max(1.0);
+        (base, base + 1.0)
+    } else {
+        let dcl = 300.0;
+        let r1 = fp_rand(scope, global, 644);
+        let r2 = fp_rand(scope, global, 645);
+        let fp0 = (dcl * (0.55 + r1 * 0.25)).floor().max(1.0);
+        let fcp0 = (dcl * (0.78 + r2 * 0.2)).floor().max(fp0 + 1.0);
+        (fp0, fcp0)
     };
-    let r1 = fp_rand(scope, global, 644);
-    let r2 = fp_rand(scope, global, 645);
-    let fp = (dcl * (0.55 + r1 * 0.25)).floor().max(1.0);
-    let fcp = (dcl * (0.78 + r2 * 0.2)).floor().max(fp + 1.0);
     let arr = v8::Array::new(scope, 2);
     if let Some(p1) = mint_paint(scope, global, st, "first-paint", fp) {
         arr.set_index(scope, 0, p1.into());

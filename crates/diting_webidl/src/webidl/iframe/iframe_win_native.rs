@@ -514,6 +514,20 @@ pub(crate) fn install_iframe_globals_native(
         }
     }
 
+    // 2b. Per-iframe isolated TrustedTypePolicyFactory so iframe policies and
+    // CSP metadata do not collide with the parent window's `trustedTypes`.
+    if let Some(tt_proto) = prop_obj(scope, host_global, "TrustedTypePolicyFactory")
+        .and_then(|c| get_prop(scope, c, "prototype"))
+    {
+        let isolated = v8::Object::with_prototype_and_properties(scope, tt_proto, &[], &[]);
+        let tk = v8_str(scope, "trustedTypes");
+        v8::tc_scope!(let tc, scope);
+        let _ = win.define_own_property(tc, tk.into(), isolated.into(), PropertyAttribute::NONE);
+        if tc.has_caught() {
+            tc.reset();
+        }
+    }
+
     // 3. Copy & wrap snapshot frame globals
     for i in 0..fg.length() {
         let Some(entry) = idx_arr(scope, fg, i) else {
@@ -522,8 +536,11 @@ pub(crate) fn install_iframe_globals_native(
         let (Some(k), Some(d_val)) = (entry.get_index(scope, 0), entry.get_index(scope, 1)) else {
             continue;
         };
-        if k.is_string() && k.to_rust_string_lossy(scope) == "onerror" {
-            continue;
+        if k.is_string() {
+            let ks = k.to_rust_string_lossy(scope);
+            if ks == "onerror" || ks == "trustedTypes" {
+                continue;
+            }
         }
         if win.has(scope, k).unwrap_or(true) {
             continue;

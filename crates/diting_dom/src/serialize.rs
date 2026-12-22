@@ -64,6 +64,96 @@ impl DomTree {
         buf
     }
 
+    /// W3C DOM Parsing "require well-formed" XML serialization check.
+    pub fn validate_xml_well_formed(
+        &self,
+        node_id: NodeId,
+        children_only: bool,
+    ) -> Result<(), &'static str> {
+        fn is_xml_char(c: char) -> bool {
+            let u = c as u32;
+            u == 0x9
+                || u == 0xA
+                || u == 0xD
+                || (0x20..=0xD7FF).contains(&u)
+                || (0xE000..=0xFFFD).contains(&u)
+                || (0x10000..=0x10FFFF).contains(&u)
+        }
+        fn is_valid_local(s: &str) -> bool {
+            !s.is_empty()
+                && !s.contains(':')
+                && s.chars().all(is_xml_char)
+                && !s.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '.')
+        }
+        let mut stack: Vec<NodeId> = if children_only {
+            self.children(self.content_source(node_id))
+                .into_iter()
+                .rev()
+                .collect()
+        } else {
+            vec![node_id]
+        };
+        while let Some(id) = stack.pop() {
+            let check = self.with_node(id, |node| -> Result<(), &'static str> {
+                match &node.data {
+                    NodeData::Element { name, attrs, .. } => {
+                        if !is_valid_local(name.local.as_str()) {
+                            return Err("Element localName is not a valid XML Name");
+                        }
+                        if name
+                            .prefix
+                            .as_ref()
+                            .is_some_and(|p| p.as_str() == "xmlns" && &*name.ns != XMLNS_NS)
+                        {
+                            return Err("Element prefix 'xmlns' is reserved");
+                        }
+                        for a in attrs {
+                            if !is_valid_local(a.name.local.as_str())
+                                || !a.value.chars().all(is_xml_char)
+                            {
+                                return Err("Attribute is not XML well-formed");
+                            }
+                        }
+                        Ok(())
+                    }
+                    NodeData::Text { contents: t } => {
+                        if t.chars().all(is_xml_char) {
+                            Ok(())
+                        } else {
+                            Err("Text contains invalid XML Char")
+                        }
+                    }
+                    NodeData::Comment { contents: c } => {
+                        if !c.chars().all(is_xml_char) || c.contains("--") || c.ends_with('-') {
+                            Err("Comment is not XML well-formed")
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    NodeData::ProcessingInstruction { target, data } => {
+                        if !is_valid_local(target)
+                            || target.eq_ignore_ascii_case("xml")
+                            || !data.chars().all(is_xml_char)
+                            || data.contains("?>")
+                        {
+                            Err("ProcessingInstruction is not XML well-formed")
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    _ => Ok(()),
+                }
+            });
+            if let Some(Err(e)) = check {
+                return Err(e);
+            }
+            for ch in self.children(id).into_iter().rev() {
+                stack.push(ch);
+            }
+        }
+        Ok(())
+    }
+
     /// WHATWG HTML `Element.prototype.getHTML` / `ShadowRoot.prototype.getHTML`
     /// serialization, mirroring Moli's `HtmlEscapingWriter::shadow_template_start`.
     pub fn get_html(
@@ -394,11 +484,14 @@ impl DomTree {
                 let qualified_name: String;
 
                 if next_default_ns.as_deref() == el_ns.as_deref() {
-                    if local_default_ns.is_some()
-                        || attrs.iter().any(|a| {
-                            a.name.prefix.as_deref().unwrap_or("").is_empty()
-                                && a.name.local.as_str() == "xmlns"
-                        })
+                    let has_empty_prefix_decl =
+                        el_ns.is_none() && map.get(&None).is_some_and(|v| !v.is_empty());
+                    if !has_empty_prefix_decl
+                        && (local_default_ns.is_some()
+                            || attrs.iter().any(|a| {
+                                a.name.prefix.as_deref().unwrap_or("").is_empty()
+                                    && a.name.local.as_str() == "xmlns"
+                            }))
                     {
                         ignore_ns_def_attr = true;
                     }
@@ -471,20 +564,23 @@ impl DomTree {
                             alocal.to_string()
                         }
                     } else if let Some(ref ns_uri) = ans {
-                        let pfx =
-                            if let Some(existing) = map.get(&ans).and_then(|v| v.last()).cloned() {
-                                existing
-                            } else {
-                                let g = format!("ns{}", *prefix_index);
-                                *prefix_index += 1;
-                                map.entry(ans.clone()).or_default().push(g.clone());
-                                buf.push_str(" xmlns:");
-                                buf.push_str(&g);
-                                buf.push_str("=\"");
-                                escape_xml_attr(ns_uri, buf);
-                                buf.push('"');
-                                g
-                            };
+                        let pfx = if ns_uri == XML_NS {
+                            "xml".to_string()
+                        } else if let Some(existing) = map.get(&ans).and_then(|v| v.last()).cloned()
+                        {
+                            existing
+                        } else {
+                            let g = format!("ns{}", *prefix_index);
+                            *prefix_index += 1;
+                            map.entry(ans.clone()).or_default().push(g.clone());
+                            local_prefixes.insert(g.clone(), ans.clone());
+                            buf.push_str(" xmlns:");
+                            buf.push_str(&g);
+                            buf.push_str("=\"");
+                            escape_xml_attr(ns_uri, buf);
+                            buf.push('"');
+                            g
+                        };
                         format!("{pfx}:{alocal}")
                     } else if let Some(p) = apfx {
                         format!("{p}:{alocal}")

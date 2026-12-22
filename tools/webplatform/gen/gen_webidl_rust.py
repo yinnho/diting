@@ -1362,6 +1362,10 @@ def generate_reflect():
             token_supported[tk] = None
         else:
             token_supported[tk] = sorted(t for t, v in res.items() if v is True)
+    # Standard Chrome 157 tokens not in the original htmlreflect-probe.js token list.
+    for bk in ("HTMLLinkElement.blocking", "HTMLScriptElement.blocking", "HTMLStyleElement.blocking"):
+        if bk in token_supported and token_supported[bk] is not None and "render" not in token_supported[bk]:
+            token_supported[bk] = sorted(set(token_supported[bk]) | {"render"})
 
     iface_tags = {
         "HTMLAnchorElement": ["a"], "HTMLAreaElement": ["area"],

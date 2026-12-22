@@ -13,7 +13,8 @@ use super::idb_keys::{
 use super::idb_range::{idb_clone, idb_in_range, idb_to_range};
 use super::idb_tx::{idb_new_req, idb_queue, idb_snap};
 use crate::webidl::core::v8_util::{
-    as_arr, as_obj, idx_obj, idx_u32, prop_bool, prop_map, prop_obj, prop_str_lossy, webidl_cb,
+    as_arr, as_obj, idx_obj, idx_u32, prop_bool, prop_map, prop_obj, prop_str_lossy, set_prop_bool,
+    webidl_cb,
 };
 use crate::webidl::core::value_families::{build_iface, seal_iface};
 use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
@@ -598,6 +599,7 @@ fn idb_cursor_gate<'s>(
     if prop_bool(scope, t, "done")
         || prop_bool(scope, t, "aborted")
         || prop_bool(scope, t, "committing")
+        || prop_bool(scope, t, "cloning")
     {
         throw_idb_ex(
             scope,
@@ -924,7 +926,24 @@ webidl_cb!(fn cb_cu_update(scope, args, mut rv) {
         );
         return;
     }
-    let Some(clone) = idb_clone(scope, global, args.get(0), "update", "IDBCursor") else {
+    set_prop_bool(scope, t, "cloning", true);
+    let (clone_opt, caught_exc) = {
+        v8::tc_scope!(let tc, scope);
+        let c = idb_clone(tc, global, args.get(0), "update", "IDBCursor");
+        if tc.has_caught() {
+            let ex = tc.exception();
+            tc.reset();
+            (None, ex)
+        } else {
+            (c, None)
+        }
+    };
+    set_prop_bool(scope, t, "cloning", false);
+    if let Some(ex) = caught_exc {
+        scope.throw_exception(ex);
+        return;
+    }
+    let Some(clone) = clone_opt else {
         return;
     };
     let (Some(srec), Some(tx), Some(pk)) = (

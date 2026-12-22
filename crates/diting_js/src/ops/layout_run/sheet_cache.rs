@@ -194,15 +194,15 @@ pub(in crate::ops) fn collect_light_sheets<'a>(
                         .map(str::trim)
                         .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("all"))
                         .map(|m| m.to_string()),
-                    n.get_attribute("nonce").map(|v| v.to_string()),
                     n.get_attribute("title")
                         .filter(|t| !t.is_empty())
                         .map(|t| t.to_string()),
                 ))
             });
-            let Some((tag, rel, href, media, nonce, title)) = meta.flatten() else {
+            let Some((tag, rel, href, media, title)) = meta.flatten() else {
                 continue;
             };
+            let nonce = dom.effective_nonce(el);
             match &*tag {
                 "style" => {
                     let edited = ext_map

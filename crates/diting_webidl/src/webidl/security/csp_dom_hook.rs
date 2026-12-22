@@ -14,7 +14,7 @@ use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
     as_arr, as_fn, as_obj, as_set, cb_noop, idx_fn, idx_map, idx_obj, idx_set, priv_get,
     priv_get_fn, priv_get_obj, priv_set, promise_resolve, prop_arr, prop_bool, prop_fn, prop_i32,
-    prop_obj, prop_u32, set_prop_bool, set_prop_i32, set_prop_str, webidl_cb,
+    prop_obj, prop_str, prop_u32, set_prop_bool, set_prop_i32, set_prop_str, webidl_cb,
 };
 use std::cell::Cell;
 
@@ -28,8 +28,8 @@ use v8::{Local, Name};
 use super::fetch_hook::{
     call_orig_fetch_simple, cb_op_fetch_url_sync_wrap, cb_scan_prefetch_subtree, def_hidden_ro,
     elem_attr_str, elem_has_attr, elem_tag_lower, is_http_url, mk_rt_fn, nonce_of, op_check_el,
-    parse_json_obj, parse_reporting_endpoints, post_json_report, qsa_objs, resolve_url_str,
-    truthy_str, val_or_empty_str, SimpleFetchReq,
+    parse_reporting_endpoints, post_json_report, qsa_objs, resolve_url_str, truthy_str,
+    val_or_empty_str, SimpleFetchReq,
 };
 
 const PRIV_DOM_HOOK_STATE: &str = "diting:extra_csp_dom_state";
@@ -142,11 +142,36 @@ fn flush_csp_for_el(
 // 1. `_elementSheet`, `op_csp_allows_inline`, `op_csp_allows_url`
 // ============================================================================
 
-webidl_cb!(fn cb_element_sheet_wrap(scope, args, mut rv) -> Option<()> {
+webidl_cb!(fn cb_element_sheet_wrap(scope, global, args, mut rv) -> Option<()> {
     let orig = as_fn(args.data())?;
-    if as_obj(args.get(0)).is_some_and(|el| prop_bool(scope, el, "_ditingCspBlockedStyle")) {
-        rv.set_null();
-        return None;
+    if let Some(el) = as_obj(args.get(0)) {
+        if !prop_bool(scope, el, "_ditingStyleCspChecked")
+            && truthy_str(scope, el, "tagName").eq_ignore_ascii_case("style")
+        {
+            if let Some(ops) = prop_obj(scope, global, "_OPS") {
+                if has_doc_csp(scope, ops) {
+                    let nonce_s = prop_str(scope, el, "nonce")
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_default();
+                    let nonce = v8_str(scope, &nonce_s);
+                    let txt = get_prop(scope, el, "textContent")
+                        .filter(|v| v.is_string())
+                        .unwrap_or_else(|| v8_str(scope, "").into());
+                    let kv = v8_str(scope, "style");
+                    let _ = call_method(
+                        scope,
+                        ops,
+                        "op_csp_allows_inline",
+                        &[kv.into(), nonce.into(), txt],
+                    );
+                    flush_csp_for_el(scope, global, &[]);
+                }
+            }
+        }
+        if prop_bool(scope, el, "_ditingCspBlockedStyle") {
+            rv.set_null();
+            return None;
+        }
     }
     let fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
     rv_opt(&mut rv, orig.call(scope, args.this().into(), &fwd));
@@ -532,31 +557,51 @@ fn check_style_attr_on_el(
 }
 
 webidl_cb!(fn cb_obj_redirect_then(scope, global, args) -> Option<()> {
-    let raw_v = args.get(0);
-    if !raw_v.is_string() {
-        return None;
-    }
-    let raw_s = raw_v.to_rust_string_lossy(scope);
-    if raw_s.is_empty() {
-        return None;
-    }
+    let parsed = crate::webidl::core::v8_util::as_obj_or_parse_json(scope, args.get(0))?;
     let cfg = as_arr(args.data())?;
     let (Some(ops), Some(el)) = (idx_obj(scope, cfg, 0), idx_obj(scope, cfg, 1)) else {
         return None;
     };
-    let abs_url = cfg.get_index(scope, 2).map(|v| v.to_rust_string_lossy(scope)).unwrap_or_default();
-    if let Some(parsed) = parse_json_obj(scope, &raw_s) {
-        let fin = [truthy_str(scope, parsed, "final_url"), truthy_str(scope, parsed, "url")]
-            .into_iter()
-            .find(|s| !s.is_empty())
-            .unwrap_or_default();
-        if prop_bool(scope, parsed, "redirected") && !fin.is_empty() && fin != abs_url {
-            v8::tc_scope!(let tc, scope);
-            let _ = op_check_el(tc, ops, "object:redirect", &fin, &format!("__orig_url__{abs_url}"));
-            flush_csp_for_el(tc, global, &[el.into()]);
-            if tc.has_caught() {
-                tc.reset();
+    let abs_url = cfg
+        .get_index(scope, 2)
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let orig_tag = format!("__orig_url__{abs_url}");
+    let mut hops: Vec<String> = Vec::new();
+    if let Some(chain) = get_prop(scope, parsed, "redirect_chain").and_then(as_arr) {
+        for i in 0..chain.length() {
+            if let Some(s) = chain
+                .get_index(scope, i)
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .filter(|s| !s.is_empty() && s != &abs_url)
+            {
+                if !hops.contains(&s) {
+                    hops.push(s);
+                }
             }
+        }
+    }
+    let fin = [
+        truthy_str(scope, parsed, "final_url"),
+        truthy_str(scope, parsed, "url"),
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty())
+    .unwrap_or_default();
+    if (prop_bool(scope, parsed, "redirected") || !hops.is_empty())
+        && !fin.is_empty()
+        && fin != abs_url
+        && !hops.contains(&fin)
+    {
+        hops.push(fin);
+    }
+    for hop in hops {
+        v8::tc_scope!(let tc, scope);
+        let _ = op_check_el(tc, ops, "object:redirect", &hop, &orig_tag);
+        flush_csp_for_el(tc, global, &[el.into()]);
+        if tc.has_caught() {
+            tc.reset();
         }
     }
 });
@@ -854,11 +899,7 @@ fn sweep_parser_csp(
 
     if ceiling_val.is_none() {
         for el in qsa_objs(tc, doc, "object, embed") {
-            let tag = elem_tag_lower(tc, el);
-            let raw = elem_attr_str(tc, el, if tag == "object" { "data" } else { "src" });
-            if raw.trim().is_empty() {
-                check_object_or_embed_el(tc, global, ops, el);
-            }
+            check_object_or_embed_el(tc, global, ops, el);
         }
     }
     if tc.has_caught() {

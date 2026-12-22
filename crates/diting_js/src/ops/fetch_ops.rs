@@ -615,6 +615,8 @@ pub(crate) async fn op_fetch_url_body(
     let is_stream_upload =
         take_header_ci(&mut custom_headers, "__diting_stream_upload").as_deref() == Some("1");
     let preload_dest = take_header_ci(&mut custom_headers, "__diting_preload_dest");
+    let csp_kind = take_header_ci(&mut custom_headers, "__diting_csp_kind");
+    let csp_nonce = take_header_ci(&mut custom_headers, "__diting_csp_nonce");
     let custom_rt = take_header_ci(&mut custom_headers, "__diting_resource_type");
     let require_b64_hdr =
         take_header_ci(&mut custom_headers, "__diting_require_b64").as_deref() == Some("1");
@@ -776,6 +778,11 @@ pub(crate) async fn op_fetch_url_body(
         }
     }
 
+    let csp_policy = csp_kind.as_ref().map(|_| {
+        let shared = state.borrow().borrow::<SharedState>().clone();
+        let policy = shared.borrow().csp.borrow().clone();
+        policy
+    });
     let mut deps = FetchWalkDeps {
         url,
         method,
@@ -815,11 +822,38 @@ pub(crate) async fn op_fetch_url_body(
         force_preflight,
         is_stream_upload,
         require_b64,
+        csp_policy,
+        csp_kind,
+        csp_nonce,
+        csp_blocked_url: None,
     };
 
     let mut outcome = match fetch_url_walk(&mut deps).await {
         Ok(outcome) => outcome,
         Err(e) => {
+            if let (Some(blocked_s), Some(kind)) =
+                (deps.csp_blocked_url.as_deref(), deps.csp_kind.as_deref())
+            {
+                if let Ok(target_u) = url::Url::parse(blocked_s) {
+                    let shared = state.borrow().borrow::<SharedState>().clone();
+                    let gs = shared.borrow();
+                    let doc_url_s = gs.document.url();
+                    let doc_ref_s = gs.document.referrer();
+                    let doc_u = url::Url::parse(&doc_url_s).ok();
+                    let ctx = crate::security::ViolationCtx::simple(
+                        doc_u.as_ref(),
+                        &doc_url_s,
+                        &doc_ref_s,
+                    );
+                    let _ = gs.csp.borrow_mut().check_url_and_record(
+                        ctx,
+                        kind,
+                        &target_u,
+                        deps.csp_nonce.as_deref(),
+                        true,
+                    );
+                }
+            }
             replay_fetch_failures(
                 &state.borrow(),
                 &deps.failures,
@@ -846,6 +880,25 @@ pub(crate) async fn op_fetch_url_body(
         .await
         {
             return Ok(FetchOpPayload::response(short_circuit_resp));
+        }
+    }
+    if let (Some(blocked_s), Some(kind)) =
+        (deps.csp_blocked_url.as_deref(), deps.csp_kind.as_deref())
+    {
+        if let Ok(target_u) = url::Url::parse(blocked_s) {
+            let shared = state.borrow().borrow::<SharedState>().clone();
+            let gs = shared.borrow();
+            let doc_url_s = gs.document.url();
+            let doc_ref_s = gs.document.referrer();
+            let doc_u = url::Url::parse(&doc_url_s).ok();
+            let ctx = crate::security::ViolationCtx::simple(doc_u.as_ref(), &doc_url_s, &doc_ref_s);
+            let _ = gs.csp.borrow_mut().check_url_and_record(
+                ctx,
+                kind,
+                &target_u,
+                deps.csp_nonce.as_deref(),
+                true,
+            );
         }
     }
     replay_fetch_failures(
@@ -1202,6 +1255,10 @@ pub(super) fn op_fetch_url_sync(
         force_preflight,
         is_stream_upload: false,
         require_b64: true,
+        csp_policy: None,
+        csp_kind: None,
+        csp_nonce: None,
+        csp_blocked_url: None,
     };
 
     let (tx, rx) = std::sync::mpsc::channel();

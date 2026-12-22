@@ -746,6 +746,15 @@ pub(crate) fn attach_hop_headers_to_req(
                 req = req.header(hname, hval);
                 continue;
             }
+            if !iso.iter().any(|&b| b == 0 || b == b'\r' || b == b'\n') {
+                // SAFETY: Fetch allows 0x00-free, CR/LF-free byte sequences (including
+                // non-ASCII / 0x01-0x1F control bytes) in HTTP header values.
+                let hval = unsafe {
+                    diting_net::wire::header::HeaderValue::from_maybe_shared_unchecked(iso)
+                };
+                req = req.header(hname, hval);
+                continue;
+            }
         }
         req = req.header(k.as_str(), v.as_str());
     }

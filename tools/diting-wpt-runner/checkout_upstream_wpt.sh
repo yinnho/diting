@@ -20,6 +20,11 @@ git sparse-checkout set \
   common \
   interfaces \
   images \
+  fonts \
+  media \
+  fetch/connection-pool/resources \
+  worklets/resources \
+  security/resources \
   css/support \
   html/resources \
   html/semantics/resources \
@@ -80,6 +85,9 @@ git sparse-checkout set \
   IndexedDB \
   FileAPI \
   cookies \
+  cookiestore/resources \
+  html/semantics/embedded-content/the-img-element/resources \
+  loading/resources \
   css/cssom \
   css/cssom-view \
   css/selectors \

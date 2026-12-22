@@ -576,7 +576,7 @@ pub static PLAN: &[ReflectIfacePlan] = &[
         ReflectEntry::Reflect { member: "rev", spec_idx: 134, force: false, wrap: WrapConv::Str },
         ReflectEntry::Reflect { member: "target", spec_idx: 135, force: false, wrap: WrapConv::Str },
         ReflectEntry::Reflect { member: "integrity", spec_idx: 136, force: false, wrap: WrapConv::Str },
-        ReflectEntry::TokenList { member: "blocking", attr: "blocking", supported: Some(&[]) }
+        ReflectEntry::TokenList { member: "blocking", attr: "blocking", supported: Some(&["render"]) }
         ],
         order: &["disabled", "href", "crossOrigin", "rel", "relList", "media", "hreflang", "type", "as", "referrerPolicy", "sizes", "fetchPriority", "imageSrcset", "imageSizes", "charset", "rev", "target", "sheet", "integrity", "blocking", "constructor"],
     },
@@ -769,7 +769,7 @@ pub static PLAN: &[ReflectIfacePlan] = &[
         ReflectEntry::Reflect { member: "event", spec_idx: 193, force: false, wrap: WrapConv::Str },
         ReflectEntry::Reflect { member: "htmlFor", spec_idx: 194, force: true, wrap: WrapConv::Str },
         ReflectEntry::Reflect { member: "integrity", spec_idx: 195, force: false, wrap: WrapConv::Str },
-        ReflectEntry::TokenList { member: "blocking", attr: "blocking", supported: Some(&[]) },
+        ReflectEntry::TokenList { member: "blocking", attr: "blocking", supported: Some(&["render"]) },
         ReflectEntry::ImplAccessor { member: "textContent", key: "Script.textContent", force: false, wrap: WrapConv::None, wrap_own: false },
         ReflectEntry::ImplAccessor { member: "innerText", key: "Script.innerText", force: false, wrap: WrapConv::None, wrap_own: false },
         ReflectEntry::Reflect { member: "attributionSrc", spec_idx: 196, force: false, wrap: WrapConv::Str }
@@ -836,7 +836,7 @@ pub static PLAN: &[ReflectIfacePlan] = &[
         ReflectEntry::ImplAccessor { member: "disabled", key: "Style.disabled", force: true, wrap: WrapConv::Str, wrap_own: false },
         ReflectEntry::Reflect { member: "media", spec_idx: 211, force: false, wrap: WrapConv::Str },
         ReflectEntry::Reflect { member: "type", spec_idx: 212, force: false, wrap: WrapConv::Str },
-        ReflectEntry::TokenList { member: "blocking", attr: "blocking", supported: Some(&[]) }
+        ReflectEntry::TokenList { member: "blocking", attr: "blocking", supported: Some(&["render"]) }
         ],
         order: &["disabled", "media", "type", "sheet", "blocking", "constructor"],
     },

@@ -222,6 +222,10 @@ impl ScriptCtxRegistry {
         self.doc_base_override = (!doc_base.is_empty()).then(|| doc_base.to_string());
     }
 
+    pub fn active_base_url(&self) -> Option<&str> {
+        self.stack.last().map(|meta| meta.base_url.as_str())
+    }
+
     pub fn nonce_for_resolved(&self, resolved: &str) -> Option<String> {
         self.by_referrer
             .get(resolved)

@@ -554,15 +554,46 @@ webidl_cb!(fn cb_tb_global_fn(scope, global, args, mut rv) -> Option<()> {
 });
 
 webidl_cb!(fn cb_tb_str_eval(scope, _global, args) {
-    let Some(src) = args.data().to_string(scope) else {
-        return;
+    let (src, base_url_opt) = if let Some(pair) = as_arr(args.data()) {
+        let Some(sv) = pair.get_index(scope, 0).and_then(|v| v.to_string(scope)) else {
+            return;
+        };
+        let bu = pair
+            .get_index(scope, 1)
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .filter(|s| !s.is_empty());
+        (sv, bu)
+    } else {
+        let Some(sv) = args.data().to_string(scope) else {
+            return;
+        };
+        (sv, None)
     };
     // Compile-only internal gate: `setTimeout`/`setInterval` already enforced
     // CSP/Trusted Types when the timer was scheduled; executing `script.run`
     // outside `with_internal_codegen_allowed` ensures nested `eval()` /
     // `new Function()` / `WebAssembly.compile()` remain fully gated.
     let compiled = diting_runtime::vm::with_internal_codegen_allowed(scope, |s| {
-        v8::Script::compile(s, src, None)
+        if let Some(ref bu) = base_url_opt {
+            let name_s = v8_str(s, bu);
+            let origin = v8::ScriptOrigin::new(
+                s,
+                name_s.into(),
+                0,
+                0,
+                false,
+                -1,
+                None,
+                false,
+                false,
+                false,
+                None,
+            );
+            v8::Script::compile(s, src, Some(&origin))
+        } else {
+            v8::Script::compile(s, src, None)
+        }
     });
     if let Some(script) = compiled {
         let _ = script.run(scope);
@@ -726,7 +757,27 @@ webidl_cb!(fn cb_tb_timer_api(scope, global, args, mut rv) -> Option<()> {
                     rv.set_int32(0);
                     return None;
                 }
-                make_native_fn(scope, cb_tb_str_eval, "", 0, Some(s.into())).inspect(|f| {
+                let pair = v8::Array::new(scope, 2);
+                pair.set_index(scope, 0, s.into());
+                let base_url = crate::realm_state::realm_from_scope(scope)
+                    .and_then(|r| {
+                        r.script_ctx
+                            .borrow()
+                            .borrow()
+                            .active_base_url()
+                            .map(str::to_string)
+                    })
+                    .filter(|u| !u.is_empty())
+                    .or_else(|| {
+                        prop_obj(scope, global, "document")
+                            .and_then(|d| get_prop(scope, d, "baseURI"))
+                            .filter(|v| v.is_string())
+                            .map(|v| v.to_rust_string_lossy(scope))
+                    })
+                    .unwrap_or_default();
+                let bu_v = v8_str(scope, &base_url);
+                pair.set_index(scope, 1, bu_v.into());
+                make_native_fn(scope, cb_tb_str_eval, "", 0, Some(pair.into())).inspect(|f| {
                     set_prop_bool(scope, (*f).into(), "_isTimerStrEval", true);
                 })
             };

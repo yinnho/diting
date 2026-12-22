@@ -21,11 +21,6 @@ use crate::dom_wrapper::{
 use crate::layout_host::with_layout_host_ref;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 
-#[inline]
-fn doc_ct_kind_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
-    let k = istr(scope, b"diting::docCtKind");
-    v8::Private::for_api(scope, Some(k))
-}
 use super::domcore_doc_impl::{
     cb_doc_create_event, cb_doc_create_leaf, cb_doc_create_range, cb_doc_get_selection,
     cb_doc_impl_mth,
@@ -235,6 +230,9 @@ fn find_doc_title_elem<'s>(
         let (ns, ln) = elem_ns_and_local(scope, de);
         if ns.as_deref() == Some(SVG_NS) && ln == "svg" {
             return find_direct_child_elem(scope, global, de, SVG_NS, &["title"]);
+        }
+        if ns.as_deref() != Some(HTML_NS) {
+            return None;
         }
     }
     let elems =
@@ -722,6 +720,10 @@ webidl_cb!(pub(crate) fn cb_doc_set(scope, args) -> Option<()> {
                 let (ns, ln) = elem_ns_and_local(scope, de);
                 ns.as_deref() == Some(SVG_NS) && ln == "svg"
             });
+            let is_html_root = de_opt.is_some_and(|de| {
+                let (ns, _) = elem_ns_and_local(scope, de);
+                ns.as_deref() == Some(HTML_NS)
+            });
             let tk = v8_str(scope, "title");
             if is_svg_root {
                 let de = de_opt.unwrap();
@@ -739,7 +741,7 @@ webidl_cb!(pub(crate) fn cb_doc_set(scope, args) -> Option<()> {
                 if let Some(tel) = tel_opt {
                     set_prop(scope, tel, "textContent", vs.into());
                 }
-            } else {
+            } else if is_html_root {
                 let tel_opt = find_doc_title_elem(scope, global, this).or_else(|| {
                     let head = get_prop(scope, this, "head")
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
@@ -785,10 +787,12 @@ webidl_cb!(pub(crate) fn cb_doc_set(scope, args) -> Option<()> {
                 && !is_ip
                 && cur.ends_with(&format!(".{vs}"))
                 && !diting_runtime::is_known_public_suffix(&vs)
-                && vs.contains('.');
+                && (vs.contains('.') || vs == "localhost");
             if is_same || is_valid_suffix {
                 let norm_v = v8_str(scope, &vs);
                 def_own_hidden(scope, this, "_domainOverride", norm_v.into());
+                let tv = v8::Boolean::new(scope, true);
+                def_own_hidden(scope, this, "_domainSet", tv.into());
             } else {
                 svg_throw_dom(
                     scope,
@@ -988,45 +992,23 @@ fn doc_html_flags(
     doc: Local<'_, v8::Object>,
     is_main: bool,
 ) -> (bool, bool) {
+    let ct = doc_content_type_str(scope, global, doc);
+    let code: i8 = if ct == "text/html" {
+        0
+    } else if ct == "application/xhtml+xml" {
+        1
+    } else {
+        2
+    };
     if is_main {
-        let pk = doc_ct_kind_priv_key(scope);
-        if let Some(code) = doc
-            .get_private(scope, pk)
-            .and_then(|v| v.int32_value(scope))
-        {
-            if let Some(dn) = dom_node_nid_unwrapped(scope, doc).filter(|&n| n >= 0) {
-                if with_layout_host_ref(scope, |_| ()).is_some() {
-                    set_cached_main_doc_info(scope, dn, code as i8);
-                    set_cached_main_doc_is_html(scope, code == 0);
-                }
-            }
-            return match code {
-                0 => (true, true),
-                1 => (false, true),
-                _ => (false, false),
-            };
-        }
-        let ct = doc_content_type_str(scope, global, doc);
-        let code = if ct == "text/html" {
-            0
-        } else if ct == "application/xhtml+xml" {
-            1
-        } else {
-            2
-        };
-        let cv = v8::Integer::new(scope, code);
-        let _ = doc.set_private(scope, pk, cv.into());
         if let Some(dn) = dom_node_nid_unwrapped(scope, doc).filter(|&n| n >= 0) {
             if with_layout_host_ref(scope, |_| ()).is_some() {
-                set_cached_main_doc_info(scope, dn, code as i8);
+                set_cached_main_doc_info(scope, dn, code);
                 set_cached_main_doc_is_html(scope, code == 0);
             }
         }
-        return (code == 0, code <= 1);
     }
-    let ct = doc_content_type_str(scope, global, doc);
-    let is_html_doc = ct == "text/html";
-    (is_html_doc, is_html_doc || ct == "application/xhtml+xml")
+    (code == 0, code <= 1)
 }
 
 fn finish_created_elem(
@@ -1178,8 +1160,9 @@ pub(crate) fn doc_create_elem_ns_direct<'s>(
     } else {
         v8_str(scope, &lname)
     };
-    let nid_i32 =
-        crate::dom_direct::with_dom_tree_ref(scope, |h| h.create_element(&name_rust, ns_str))?;
+    let nid_i32 = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+        h.create_element_qname(pfx_opt.as_deref(), &lname, ns_str)
+    })?;
     let has_prefix = pfx_opt.is_some() || name_rust.contains(':');
     let el_v = if is_html_ns {
         wrap_new_html_elem_direct_ex(scope, global, nid_i32, &lname, lnv, has_prefix)

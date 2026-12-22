@@ -609,6 +609,9 @@ fn trusted_types_policy_creation_idl_and_all_sinks() {
 fn nonce_hiding_and_clone_node_preservation() {
     let mut rt =
         setup_runtime("<html><body><script id='s1' nonce='secret123'></script></body></html>");
+    let mut csp = crate::security::CspPolicyList::default();
+    csp.add_header_value("script-src 'nonce-secret123'");
+    rt.set_csp(csp);
     let out = rt
         .evaluate(
             r#"(() => {                 const s1 = document.getElementById('s1');

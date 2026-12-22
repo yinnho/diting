@@ -407,6 +407,14 @@ webidl_cb!(fn cb_popup_open_wrap(scope, global, args, mut rv) -> Option<()> {
         set_prop(scope, perf, "getEntriesByType", f.into());
     }
 
+    if let Some(et_proto) =
+        prop_obj(scope, global, "EventTarget").and_then(|c| prop_obj(scope, c, "prototype"))
+    {
+        let _ = h.set_prototype(scope, et_proto.into());
+    }
+    if let Some(stop_fn) = mk_popup_cb(scope, pst, 16, "stop", 0) {
+        set_prop(scope, h, "stop", stop_fn.into());
+    }
     if let Some(arr_ctor) = get_prop(scope, global, "Array") {
         set_prop(scope, h, "Array", arr_ctor);
     }

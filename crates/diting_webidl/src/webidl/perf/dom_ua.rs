@@ -378,7 +378,9 @@ pub(crate) fn blob_caller_context(
         }
         return (wo, ctx_part);
     }
-    let origin = if !ctx_origin.is_empty() && ctx_origin != "null" {
+    let origin = if ctx_origin == "null" && ctx_part.starts_with("opaque:") {
+        "null".to_string()
+    } else if !ctx_origin.is_empty() && ctx_origin != "null" {
         ctx_origin
     } else {
         prop_obj(scope, global, "location")

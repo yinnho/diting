@@ -29,12 +29,13 @@ use crate::webidl::core::v8_util::{
     as_fn, as_obj, priv_get, priv_get_obj, priv_set, prop_bool, prop_fn, prop_i32, prop_obj,
     prop_u32, webidl_cb,
 };
-use crate::webidl::fetch::blob_form::v8_str;
+use crate::webidl::fetch::blob_form::{get_prop, v8_str};
 
 const PRIV_IFRAME_CTX_ID: &[u8] = b"diting#iframeCtxId";
 const PRIV_IFRAME_CHILD_WIN: &[u8] = b"diting#iframeChildWin";
 const PRIV_IFRAME_CHILD_TOP_GLOBAL: &[u8] = b"diting#iframeChildTopGlobal";
 const PRIV_IFRAME_IS_XO_OR_SB: &[u8] = b"diting#iframeIsXoOrSb";
+const PRIV_PROXY_REALM_MAP: &[u8] = b"diting#g:proxyRealmMap";
 
 /// True when `_IframeWindow` `win` belongs to a cross-origin or opaque-sandboxed
 /// iframe that must remain isolated from the parent realm.
@@ -56,6 +57,8 @@ const CHILD_BOUND_METHODS: &[&str] = &[
     "postMessage", "setTimeout", "clearTimeout", "setInterval", "clearInterval",
     "requestAnimationFrame", "cancelAnimationFrame", "getComputedStyle", "matchMedia",
     "getSelection", "fetch", "close", "focus", "blur", "scrollTo", "scroll", "scrollBy",
+    "reportError", "queueMicrotask", "structuredClone", "atob", "btoa",
+    "createImageBitmap", "requestIdleCallback", "cancelIdleCallback", "open", "stop", "print",
 ];
 
 #[derive(Default)]
@@ -178,6 +181,92 @@ webidl_cb!(fn cb_child_method_forward(scope, args, mut rv) -> Option<()> {
     }
     rv_opt(&mut rv, orig.call(scope, args.this().into(), &fwd));
 });
+
+fn ensure_proxy_realm_map<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    top_global: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    if let Some(wm) = priv_get_obj(scope, top_global, PRIV_PROXY_REALM_MAP) {
+        return Some(wm);
+    }
+    let wm_ctor = prop_fn(scope, top_global, "WeakMap")?;
+    let wm = wm_ctor.new_instance(scope, &[])?;
+    priv_set(scope, top_global, PRIV_PROXY_REALM_MAP, wm.into());
+    Some(wm)
+}
+
+webidl_cb!(fn cb_child_proxy_revocable(scope, args, mut rv) -> Option<()> {
+    let data = Local::<v8::Array>::try_from(args.data()).ok()?;
+    let orig = data.get_index(scope, 0).and_then(as_fn)?;
+    let top_global = data.get_index(scope, 1).and_then(as_obj)?;
+    let win = data.get_index(scope, 2).and_then(as_obj)?;
+    let argc = args.length().max(0) as usize;
+    let mut fwd = Vec::with_capacity(argc);
+    for i in 0..argc {
+        fwd.push(args.get(i as i32));
+    }
+    let res = orig.call(scope, args.this().into(), &fwd)?;
+    if let Some(res_obj) = as_obj(res) {
+        if let Some(proxy_v) = crate::webidl::fetch::blob_form::get_prop(scope, res_obj, "proxy") {
+            if proxy_v.is_object() {
+                if let Some(wm) = ensure_proxy_realm_map(scope, top_global) {
+                    let _ = crate::webidl::core::value_families::call_method(
+                        scope,
+                        wm,
+                        "set",
+                        &[proxy_v, win.into()],
+                    );
+                }
+            }
+        }
+    }
+    rv.set(res);
+});
+
+/// Look up the `_IframeWindow` associated with an arbitrary JS object's realm
+/// (including revoked `Proxy` instances created via `iframe.Proxy.revocable`).
+pub(crate) fn object_iframe_win<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    top_global: Local<'_, v8::Object>,
+    obj: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    if obj.is_proxy() {
+        if let Some(wm) = priv_get_obj(scope, top_global, PRIV_PROXY_REALM_MAP) {
+            if let Some(w) =
+                crate::webidl::core::value_families::call_method(scope, wm, "get", &[obj.into()])
+                    .and_then(as_obj)
+            {
+                return Some(w);
+            }
+        }
+    }
+    let ctx = obj.get_creation_context(scope)?;
+    if ctx == scope.get_current_context() {
+        return None;
+    }
+    let cg = ctx.global(scope);
+    win_for_child_global(scope, cg)
+}
+
+/// Return the `v8::Context` for `obj`'s realm, including revoked `Proxy`
+/// objects created inside an iframe child context.
+pub(crate) fn object_realm_context<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    top_global: Local<'_, v8::Object>,
+    obj: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Context>> {
+    if obj.is_proxy() {
+        if let Some(wm) = priv_get_obj(scope, top_global, PRIV_PROXY_REALM_MAP) {
+            if let Some(w) =
+                crate::webidl::core::value_families::call_method(scope, wm, "get", &[obj.into()])
+                    .and_then(as_obj)
+            {
+                return existing_child_context_for_win(scope, w);
+            }
+        }
+    }
+    obj.get_creation_context(scope)
+}
 
 /// Look up the `_IframeWindow` backing object for a child `v8::Context` global
 /// (`JSGlobalProxy` or inner `JSGlobalObject`).
@@ -418,11 +507,17 @@ pub(crate) fn ensure_child_context_for_win<'s>(
         // and `history` wrappers directly on `child_proxy` so `*.constructor.constructor`
         // stays strictly inside `child_ctx` and cannot reach parent `Function`.
         if is_xo_or_sb {
+            let is_sb_opaque = super::iframe_nav::frame_el_of_win(cscope, win).is_some_and(|fe| {
+                super::iframe_nav::is_sandboxed_opaque(cscope, fe)
+                    || get_prop(cscope, win, "origin")
+                        .is_some_and(|v| v.to_rust_string_lossy(cscope) == "null")
+            });
             super::iframe_xo_isolation::install_isolated_child_globals(
                 cscope,
                 top_global,
                 child_proxy,
                 win,
+                is_sb_opaque,
             );
         }
         // Snapshot pristine event constructors + `dispatchEvent` + value setters
@@ -433,6 +528,32 @@ pub(crate) fn ensure_child_context_for_win<'s>(
             crate::webidl::core::v8_util::priv_get(cscope, child_proxy, b"diting#g:inputNatives")
         {
             crate::webidl::core::v8_util::priv_set(cscope, win, b"diting#g:inputNatives", nat);
+        }
+        // Track `Proxy.revocable` instances created in this child realm so even
+        // after `revoke()`, WebIDL callbacks (`EventListener`, `NodeFilter`)
+        // still throw `TypeError` in this child realm.
+        if let Some(proxy_ctor) = prop_obj(cscope, child_proxy, "Proxy") {
+            if let Some(orig_rev) = prop_fn(cscope, proxy_ctor, "revocable") {
+                let d = v8::Array::new(cscope, 3);
+                d.set_index(cscope, 0, orig_rev.into());
+                d.set_index(cscope, 1, top_global.into());
+                d.set_index(cscope, 2, win.into());
+                if let Some(wf) = crate::webidl::finalize::finalize_window::make_native_fn(
+                    cscope,
+                    cb_child_proxy_revocable,
+                    "revocable",
+                    2,
+                    Some(d.into()),
+                ) {
+                    let rk = v8_str(cscope, "revocable");
+                    let _ = proxy_ctor.define_own_property(
+                        cscope,
+                        rk.into(),
+                        wf.into(),
+                        PropertyAttribute::DONT_ENUM,
+                    );
+                }
+            }
         }
     }
 

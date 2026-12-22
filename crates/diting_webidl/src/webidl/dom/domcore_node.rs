@@ -440,7 +440,9 @@ pub(crate) fn maybe_mark_parser_script_started_before_mutation(
     if !is_script_elem_fast(scope, global, el) {
         return;
     }
-    if get_prop(scope, el, "_ditingScriptStarted").is_some_and(|v| v.boolean_value(scope)) {
+    if get_prop(scope, el, "_ditingScriptStarted").is_some_and(|v| v.boolean_value(scope))
+        || get_prop(scope, el, "_ditingNonParserScript").is_some_and(|v| v.boolean_value(scope))
+    {
         return;
     }
     if !get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
@@ -490,7 +492,9 @@ pub(crate) fn notify_element_children_changed(
             .filter(|v| v.is_object())
             .is_some_and(|p| proto.strict_equals(p));
     if is_script {
-        if get_prop(scope, parent, "isConnected").is_some_and(|v| v.boolean_value(scope)) {
+        if !crate::webidl::security::trusted_types_sinks::ext::is_in_script_tt_rewrite()
+            && get_prop(scope, parent, "isConnected").is_some_and(|v| v.boolean_value(scope))
+        {
             v8::tc_scope!(let tc, scope);
             let _ = call_global(tc, global, "__prepareInsertedScript", &[parent.into()]);
         }

@@ -309,6 +309,37 @@ fn decode_leaf_node<'s>(
                 .new_instance(scope, &[xv.into(), yv.into(), zv.into(), wv.into()])?
                 .into()
         }
+        WireNode::DomMatrix {
+            readonly,
+            is_2d,
+            values,
+        } => {
+            let ctor_name = if *readonly {
+                "DOMMatrixReadOnly"
+            } else {
+                "DOMMatrix"
+            };
+            let arr = if *is_2d {
+                let elems: [Local<v8::Value>; 6] = [
+                    v8::Number::new(scope, values[0]).into(),
+                    v8::Number::new(scope, values[1]).into(),
+                    v8::Number::new(scope, values[4]).into(),
+                    v8::Number::new(scope, values[5]).into(),
+                    v8::Number::new(scope, values[12]).into(),
+                    v8::Number::new(scope, values[13]).into(),
+                ];
+                v8::Array::new_with_elements(scope, &elems)
+            } else {
+                let elems: Vec<Local<v8::Value>> = values
+                    .iter()
+                    .map(|&x| v8::Number::new(scope, x).into())
+                    .collect();
+                v8::Array::new_with_elements(scope, &elems)
+            };
+            get_ctor(scope, global, ctor_name)?
+                .new_instance(scope, &[arr.into()])?
+                .into()
+        }
         WireNode::DomException { name, message } => {
             let msg_str = String::from_utf16_lossy(message);
             new_dom_exception(scope, &msg_str, name)

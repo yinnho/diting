@@ -170,12 +170,15 @@ pub(crate) fn hard_wrap_textarea_value(val: &str, cols: usize) -> String {
     out_lines.join("\n")
 }
 
-fn next_planned_nav_seq(scope: &mut v8::PinScope<'_, '_>, form: Local<'_, v8::Object>) -> u32 {
-    let prev = prop_u32(scope, form, "__diting_planned_nav_seq").unwrap_or(0);
+fn next_planned_nav_seq(
+    scope: &mut v8::PinScope<'_, '_>,
+    target_nav: Local<'_, v8::Object>,
+) -> u32 {
+    let prev = prop_u32(scope, target_nav, "__diting_planned_nav_seq").unwrap_or(0);
     let next = prev.wrapping_add(1);
     let seq = if next == 0 { 1 } else { next };
     let sv = v8::Integer::new_from_unsigned(scope, seq);
-    def_own_hidden(scope, form, "__diting_planned_nav_seq", sv.into());
+    def_own_hidden(scope, target_nav, "__diting_planned_nav_seq", sv.into());
     seq
 }
 
@@ -360,17 +363,28 @@ pub(crate) fn navigate_form_submit(
             .and_then(|so| el_get_attr(scope, so, k))
             .filter(|s| !s.is_empty())
     };
+    let doc_obj_early =
+        prop_obj(scope, el, "ownerDocument").or_else(|| prop_obj(scope, global, "document"));
+    let base_target = doc_obj_early
+        .and_then(|d| {
+            let q = v8_str(scope, "base[target]");
+            call_method(scope, d, "querySelector", &[q.into()]).and_then(as_obj)
+        })
+        .and_then(|b| el_get_attr(scope, b, "target"))
+        .filter(|s| !s.is_empty());
     let target = sub_attr(scope, "formtarget")
         .or_else(|| el_get_attr(scope, el, "target").filter(|s| !s.is_empty()))
+        .or(base_target)
         .unwrap_or_default();
     let target_trim = target.trim();
     let mut iframe_target: Option<Local<'_, v8::Object>> = None;
+    let mut popup_target: Option<String> = None;
     if !target_trim.is_empty() {
         let tl = target_trim.to_ascii_lowercase();
         if !matches!(tl.as_str(), "_self" | "_top" | "_parent") {
             iframe_target = find_named_iframe_element(scope, global, target_trim);
             if iframe_target.is_none() {
-                return;
+                popup_target = Some(target_trim.to_string());
             }
         }
     }
@@ -690,6 +704,31 @@ pub(crate) fn navigate_form_submit(
                 full
             };
             schedule_planned_form_nav(scope, global, el, fe, nav_seq, &fe_url, "GET", "{}", "");
+            return;
+        }
+        if let Some(tname) = popup_target {
+            let rel_raw = el_get_attr(scope, el, "rel").unwrap_or_default();
+            let rel_tokens: Vec<String> = rel_raw
+                .split_ascii_whitespace()
+                .map(|t| t.to_ascii_lowercase())
+                .collect();
+            let has_noreferrer = rel_tokens.iter().any(|t| t == "noreferrer");
+            let has_noopener = has_noreferrer
+                || rel_tokens.iter().any(|t| t == "noopener")
+                || (tname.eq_ignore_ascii_case("_blank")
+                    && !rel_tokens.iter().any(|t| t == "opener"));
+            let mut feats = Vec::new();
+            if has_noreferrer {
+                feats.push("noreferrer");
+            }
+            if has_noopener {
+                feats.push("noopener");
+            }
+            let feats_s = feats.join(",");
+            let uv = v8_str(scope, &full);
+            let tv = v8_str(scope, &tname);
+            let fv = v8_str(scope, &feats_s);
+            let _ = call_global(scope, global, "open", &[uv.into(), tv.into(), fv.into()]);
             return;
         }
         let tu = v8_str(scope, &full);

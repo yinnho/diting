@@ -43,7 +43,7 @@ pub(crate) fn minimize_content_type(raw: &str) -> String {
 
 /// Check W3C Resource Timing `Timing-Allow-Origin` header against `page_origin`.
 pub(crate) fn tao_header_allows(tao_header: &str, page_origin: &str) -> bool {
-    let valid_origin = !page_origin.is_empty() && page_origin != "null";
+    let valid_origin = !page_origin.is_empty();
     for raw_tok in tao_header.split(',') {
         let tok = raw_tok.trim_matches(|c: char| matches!(c, ' ' | '\t'));
         if tok == "*" {
@@ -329,6 +329,21 @@ fn is_http_url(s: &str) -> bool {
 /// `loading-resource-lib.js` attribute to their caller), falling back to
 /// `document.currentScript.src` for `<script src=...>` executed under generic
 /// script names, and finally to `document.URL` / `location.href`.
+/// Strip synthetic `#inline-<nid>` / `#inline-module-<n>` disambiguation suffixes
+/// appended to inline script names in V8 stack frames so `initiatorUrl` matches
+/// the owning document URL.
+fn strip_synthetic_inline_fragment(url: &str) -> &str {
+    for marker in ["#inline-module-", "#inline-"] {
+        if let Some(pos) = url.rfind(marker) {
+            let tail = &url[pos + marker.len()..];
+            if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+                return &url[..pos];
+            }
+        }
+    }
+    url
+}
+
 pub(crate) fn capture_initiator_url(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -345,8 +360,9 @@ pub(crate) fn capture_initiator_url(
             if let Some(bottom) = st.get_frame(scope, count - 1) {
                 if let Some(sn) = bottom.get_script_name(scope) {
                     let s = sn.to_rust_string_lossy(scope);
-                    if is_http_url(&s) {
-                        return s;
+                    let clean = strip_synthetic_inline_fragment(&s);
+                    if is_http_url(clean) {
+                        return clean.to_string();
                     }
                 }
             }

@@ -320,10 +320,10 @@ webidl_cb!(pub(crate) fn cb_xhr_resp_catch(scope, args) -> Option<()> {
     }
     clear_timeout_timer(scope, global, bag);
     super::xhr_helpers::xhr_unregister_stop_hook(scope, global, bag);
-    set_prop_bool(scope, bag, "sent", false);
     if prop_bool(scope, bag, "aborted") || prop_bool(scope, bag, "stopPending") {
         return None;
     }
+    set_prop_bool(scope, bag, "sent", false);
     super::xhr_helpers::xhr_clear_response_fields(scope, global, xhr, bag);
     let saved_inc = get_prop(scope, bag, "incumbentWin")
         .filter(|v| v.is_object() && !v.is_null())

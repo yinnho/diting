@@ -203,6 +203,16 @@ where
                 }
             }
             if ready!(self.poll_read_from_io(cx)).map_err(Error::new_io)? == 0 {
+                if parse_ctx.req_method.is_some() && self.read_buf.ends_with(b"\n") {
+                    self.read_buf.extend_from_slice(b"\r\n");
+                    if let Ok(Some(mut msg)) =
+                        super::role::parse_headers::<S>(&mut self.read_buf, None, parse_ctx)
+                    {
+                        msg.keep_alive = false;
+                        self.partial_len = None;
+                        return Poll::Ready(Ok(msg));
+                    }
+                }
                 trace!("parse eof");
                 return Poll::Ready(Err(Error::new_incomplete()));
             }

@@ -38,6 +38,9 @@ impl DomTree {
         if self.is_cdata(source_node_id) {
             self.mark_cdata(cloned_root);
         }
+        if let Some(hn) = self.hidden_nonce(source_node_id) {
+            self.set_hidden_nonce(cloned_root, hn);
+        }
         let mut visited: HashSet<NodeId> = HashSet::new();
         visited.insert(source_node_id);
         let mut stack = Vec::new();
@@ -55,6 +58,9 @@ impl DomTree {
             let cloned_node = self.new_node(source_data);
             if self.is_cdata(source_node) {
                 self.mark_cdata(cloned_node);
+            }
+            if let Some(hn) = self.hidden_nonce(source_node) {
+                self.set_hidden_nonce(cloned_node, hn);
             }
             self.append_child(dest_parent, cloned_node);
             self.prepare_cloned_children(source_node, src_contents, cloned_node, true, &mut stack);

@@ -53,6 +53,25 @@ pub fn throw_type_error(scope: &mut v8::PinScope<'_, '_>, message: &str) {
     scope.throw_exception(e);
 }
 
+/// Throw a plain `TypeError` in the active caller/entered realm when it
+/// differs from the callee's creation context (e.g. a SharedWorker or child
+/// iframe calling a native WebIDL method created in the main context).
+pub fn throw_type_error_in_caller_realm(scope: &mut v8::PinScope<'_, '_>, message: &str) {
+    let entered = scope.get_entered_or_microtask_context();
+    let cur = scope.get_current_context();
+    if entered != cur {
+        let entered_g = v8::Global::new(scope, entered);
+        v8::scope!(let hs, scope);
+        let entered_l = Local::new(hs, &entered_g);
+        let cs = &mut v8::ContextScope::new(hs, entered_l);
+        let m = safe_err_v8_str(cs, message);
+        let e = v8::Exception::type_error(cs, m);
+        cs.throw_exception(e);
+        return;
+    }
+    throw_type_error(scope, message);
+}
+
 pub fn throw_range_error(scope: &mut v8::PinScope<'_, '_>, message: &str) {
     let m = safe_err_v8_str(scope, message);
     let e = v8::Exception::range_error(scope, m);

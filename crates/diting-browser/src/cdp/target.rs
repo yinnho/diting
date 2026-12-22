@@ -89,7 +89,11 @@ pub(super) async fn browser_method(
         "Security.setIgnoreCertificateErrors" => {
             let ignore = super::params::boolean(params, "ignore")?;
             let engines: Vec<String> = {
-                let guard = hub.lock().await;
+                let mut guard = hub.lock().await;
+                guard.ignore_cert_errors = ignore;
+                for page in guard.pages.values_mut() {
+                    page.ignore_cert_errors = ignore;
+                }
                 guard
                     .pages
                     .values()

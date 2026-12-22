@@ -74,12 +74,13 @@ impl Page {
         let Some(js) = self.js.as_mut() else { return };
         let env_dynamic_ms = std::env::var("DITING_DYNAMIC_SCRIPT_SETTLE_MS")
             .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(1_200)
-            .max(100);
+            .and_then(|s| s.parse::<u64>().ok());
         let dynamic_settle_ms = match dynamic_cap_ms {
-            Some(cap) => env_dynamic_ms.min(cap.max(50)),
-            None => env_dynamic_ms,
+            Some(cap) => env_dynamic_ms.unwrap_or(1_200).max(100).min(cap.max(50)),
+            // Pre-`load` settle (no explicit cap) gives dynamic scripts /
+            // trickling subresources up to 3s before firing `window.onload`,
+            // while post-load or `domcontentloaded` capped waits stay at 1.2s.
+            None => env_dynamic_ms.unwrap_or(3_000).max(100),
         };
         let started = tokio::time::Instant::now();
         if ceiling.is_some_and(|c| started >= c) {

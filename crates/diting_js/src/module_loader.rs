@@ -158,39 +158,25 @@ pub struct DitingModuleLoader {
     /// document URL after runtime creation so `resolve`, `blob:`, and dynamic
     /// module CORS checks see the live document origin.
     dynamic_base_url: RefCell<Option<String>>,
-    /// Storage partition key for `blob:` URL isolation (non-empty for opaque
-    /// `data:` workers so they cannot load parent or sibling opaque blobs).
+    /// Storage partition key for `blob:` URL isolation.
     blob_partition_key: RefCell<String>,
     /// Proxy URL threaded through to every dynamic ES-module fetch (#139).
-    /// `None` keeps the pre-#139 direct-connection behaviour for callers
-    /// that haven't been updated.
     pub proxy_url: Option<String>,
-    /// Document import maps, shared with JsState and the runtime so parser
-    /// scripts, dynamically inserted maps and this loader all see one map.
+    /// Document import maps, shared with JsState and the runtime.
     pub(crate) import_map: Rc<RefCell<ImportMap>>,
-    /// Lossless cross-Isolate `blob:` URL registry shared across the main Page
-    /// Isolate and all Dedicated/Nested Worker Isolates (`v0.15.0`).
+    /// Lossless cross-Isolate `blob:` URL registry (`v0.15.0`).
     pub blob_store: diting_webidl::worker_bridge::SharedBlobRegistry,
-    /// The page's context `HttpClient` (handles both plain and stealth pages,
-    /// cookies, redirects, and auto-proxy routing). `None` only in standalone
-    /// `JsRuntime` unit tests with no owning page.
+    /// The page's context `HttpClient` (`None` only in standalone `JsRuntime` tests).
     pub(crate) http_client: RefCell<Option<std::sync::Arc<diting_net::HttpClient>>>,
-    /// Per-document module source cache + in-flight singleflight dedup table.
     cache: Rc<RefCell<ModuleCache>>,
-    /// CDP Network.setBlockedURLs patterns enforced on module fetches and redirect hops.
     blocked_urls: RefCell<Vec<String>>,
-    /// Document CSP policy list shared with `JsState::csp` for dynamic & transitive module checks.
     csp: RefCell<Rc<RefCell<crate::security::CspPolicyList>>>,
-    /// Synchronous `blob:` snapshots captured at `resolve()` time so immediate
-    /// `URL.revokeObjectURL(u)` after `import(u)` still resolves per Fetch/HTML spec.
     blob_snapshots:
         RefCell<HashMap<String, VecDeque<Option<diting_webidl::worker_bridge::SharedBlobEntry>>>>,
-    /// Active script nonces captured synchronously at `resolve()` time for `load_with_type`.
     pending_import_nonces: RefCell<HashMap<String, VecDeque<Option<String>>>>,
-    /// Per-realm script execution context stack & referrer table shared with `JsState` & `WebidlRealmState`.
     script_ctx: RefCell<Rc<RefCell<diting_webidl::ScriptCtxRegistry>>>,
-    /// Optional Dedicated Worker module policy (`None` on normal Page realms).
     worker_cfg: RefCell<Option<WorkerModuleConfig>>,
+    referrer_policy: RefCell<String>,
 }
 
 impl DitingModuleLoader {
@@ -229,7 +215,12 @@ impl DitingModuleLoader {
                 diting_webidl::ScriptCtxRegistry::default(),
             ))),
             worker_cfg: RefCell::new(None),
+            referrer_policy: RefCell::new(String::new()),
         }
+    }
+
+    pub(crate) fn set_referrer_policy(&self, policy: &str) {
+        *self.referrer_policy.borrow_mut() = policy.to_string();
     }
 
     pub(crate) fn set_worker_module_config(&self, cfg: WorkerModuleConfig) {
@@ -837,10 +828,10 @@ impl ModuleLoader for DitingModuleLoader {
                     }
                 }
             } else {
-                let csp_kind = if module_type == RequestedModuleType::Json {
-                    "connect"
-                } else {
-                    "script-elem"
+                let csp_kind = match module_type {
+                    RequestedModuleType::Json | RequestedModuleType::Text => "connect",
+                    RequestedModuleType::Css => "style",
+                    RequestedModuleType::JavaScript => "script-elem",
                 };
                 let csp_rc = self.csp.borrow().clone();
                 let mut csp_ref = csp_rc.borrow_mut();
@@ -862,14 +853,24 @@ impl ModuleLoader for DitingModuleLoader {
                 }
             }
         } else {
-            let csp_snapshot = self.csp.borrow().borrow().clone();
-            if !csp_snapshot.is_empty() {
-                let doc_url = ModuleSpecifier::parse(&eff_base).ok();
-                if !csp_snapshot.allows_dynamic_script(
-                    doc_url.as_ref(),
+            let csp_kind = match module_type {
+                RequestedModuleType::Json | RequestedModuleType::Text => "connect",
+                RequestedModuleType::Css => "style",
+                RequestedModuleType::JavaScript => "script-dynamic",
+            };
+            let csp_rc = self.csp.borrow().clone();
+            let mut csp_ref = csp_rc.borrow_mut();
+            if !csp_ref.is_empty() {
+                let doc_u = ModuleSpecifier::parse(&eff_base).ok();
+                let ctx = crate::security::ViolationCtx::simple(doc_u.as_ref(), &eff_base, "");
+                let allowed = csp_ref.check_url_and_record(
+                    ctx,
+                    csp_kind,
                     module_specifier,
                     active_nonce.as_deref(),
-                ) {
+                    false,
+                );
+                if !allowed {
                     return ModuleLoadResponse::Sync(Err(io_err(format!(
                         "Failed to fetch module {}: violates Content Security Policy",
                         url
@@ -1006,6 +1007,7 @@ impl ModuleLoader for DitingModuleLoader {
             .unwrap_or_else(|| doc_base.clone());
         let cache_rc = self.cache.clone();
         let worker_csp_rc = self.csp.borrow().clone();
+        let doc_ref_policy = self.referrer_policy.borrow().clone();
         let guard = InflightGuard {
             cache: cache_rc.clone(),
             key: cache_key,
@@ -1160,6 +1162,7 @@ impl ModuleLoader for DitingModuleLoader {
                             &url,
                             &doc_base,
                             &http_referrer,
+                            &doc_ref_policy,
                             proxy_url.as_deref(),
                             http_client,
                             module_type,

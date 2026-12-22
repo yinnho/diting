@@ -345,6 +345,62 @@ fn san_from_config<'s>(
         }
         set_prop(scope, st, "replaced", out.into());
     }
+    if let Some(rem_in) = prop_arr(scope, cfg, "removeElements") {
+        let mut to_remove: Vec<(String, String)> = Vec::new();
+        for i in 0..rem_in.length().min(MAX_SANITIZER_ITEMS) {
+            if let Some(it) = rem_in.get_index(scope, i) {
+                to_remove.push(san_item_name_ns(scope, it));
+            }
+        }
+        for key in ["elements", "replaced"] {
+            if let Some(arr) = prop_arr(scope, st, key) {
+                let kept = v8::Array::new(scope, 0);
+                let mut klen = 0u32;
+                for i in 0..arr.length() {
+                    if let Some(el) = arr.get_index(scope, i).and_then(as_obj) {
+                        let nm = get_prop(scope, el, "name")
+                            .map(|v| v.to_rust_string_lossy(scope))
+                            .unwrap_or_default();
+                        let ns = get_prop(scope, el, "namespace")
+                            .map(|v| v.to_rust_string_lossy(scope))
+                            .unwrap_or_else(|| NS_XHTML.to_string());
+                        if !to_remove.iter().any(|(rn, rns)| rn == &nm && rns == &ns) {
+                            kept.set_index(scope, klen, el.into());
+                            klen += 1;
+                        }
+                    }
+                }
+                set_prop(scope, st, key, kept.into());
+            }
+        }
+    }
+    if let Some(rem_a) = prop_arr(scope, cfg, "removeAttributes") {
+        let mut to_remove: Vec<String> = Vec::new();
+        for i in 0..rem_a.length().min(MAX_SANITIZER_ITEMS) {
+            if let Some(it) = rem_a.get_index(scope, i) {
+                let (nm, _) = san_item_name_ns(scope, it);
+                if !nm.is_empty() {
+                    to_remove.push(nm);
+                }
+            }
+        }
+        if let Some(attrs) = prop_arr(scope, st, "attributes") {
+            let kept = v8::Array::new(scope, 0);
+            let mut klen = 0u32;
+            for i in 0..attrs.length() {
+                if let Some(ao) = attrs.get_index(scope, i).and_then(as_obj) {
+                    let nm = get_prop(scope, ao, "name")
+                        .map(|v| v.to_rust_string_lossy(scope))
+                        .unwrap_or_default();
+                    if !to_remove.iter().any(|r| r == &nm) {
+                        kept.set_index(scope, klen, ao.into());
+                        klen += 1;
+                    }
+                }
+            }
+            set_prop(scope, st, "attributes", kept.into());
+        }
+    }
     let ck = v8_str(scope, "comments");
     let comments = if cfg.has(scope, ck.into()).unwrap_or(false) {
         prop_bool(scope, cfg, "comments")

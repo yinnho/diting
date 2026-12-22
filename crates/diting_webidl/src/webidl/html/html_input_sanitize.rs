@@ -397,23 +397,30 @@ pub(crate) fn resolve_control_form_owner<'s>(
     // ignoring any `form` content attribute on `<option>` itself.
     let ln = prop_str(scope, ctrl, "localName").unwrap_or_default();
     if ln == "option" {
-        let is_select = |sc: &mut v8::PinScope<'_, '_>, o: Local<'_, v8::Object>| -> bool {
-            get_prop(sc, o, "localName").is_some_and(|v| v.to_rust_string_lossy(sc) == "select")
-        };
-        let is_optgroup = |sc: &mut v8::PinScope<'_, '_>, o: Local<'_, v8::Object>| -> bool {
-            get_prop(sc, o, "localName").is_some_and(|v| v.to_rust_string_lossy(sc) == "optgroup")
-        };
-        if let Some(p) = prop_obj(scope, ctrl, "parentNode") {
-            let sel = if is_select(scope, p) {
-                Some(p)
-            } else if is_optgroup(scope, p) {
-                prop_obj(scope, p, "parentNode").filter(|gp| is_select(scope, *gp))
-            } else {
-                None
+        // HTML §4.10.10 (customizable select): walk ancestors up to owning `<select>`,
+        // stopping at nested `<option>`, `<hr>`, or a second `<optgroup>`.
+        let mut seen_optgroup = false;
+        let mut cur = prop_obj(scope, ctrl, "parentNode");
+        for _ in 0..256 {
+            let Some(p) = cur else {
+                break;
             };
-            if let Some(sel_el) = sel {
-                return resolve_control_form_owner(scope, global, sel_el);
+            let pln = get_prop(scope, p, "localName")
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            if pln == "select" {
+                return resolve_control_form_owner(scope, global, p);
             }
+            if pln == "option" || pln == "hr" {
+                break;
+            }
+            if pln == "optgroup" {
+                if seen_optgroup {
+                    break;
+                }
+                seen_optgroup = true;
+            }
+            cur = prop_obj(scope, p, "parentNode");
         }
         return v8::null(scope).into();
     }
@@ -509,8 +516,15 @@ pub(crate) fn resolve_control_form_owner<'s>(
     let Some(nid_i) = crate::dom_wrapper::dom_node_nid(scope, ctrl) else {
         return v8::null(scope).into();
     };
-    let a = crate::dom_direct::with_dom_tree_ref(scope, |d| d.ancestor_local_name(nid_i, "form"))
-        .unwrap_or(-1);
+    let a = crate::dom_direct::with_dom_tree_ref(scope, |d| {
+        let pfo = d.parser_form_owner(nid_i);
+        if pfo >= 0 {
+            pfo
+        } else {
+            d.ancestor_local_name(nid_i, "form")
+        }
+    })
+    .unwrap_or(-1);
     if a >= 0 {
         let av = v8::Integer::new(scope, a);
         if let Some(w) = Some::<Local<v8::Value>>(crate::webidl::dom::dom_wrap_sel::wrap_val_fast(

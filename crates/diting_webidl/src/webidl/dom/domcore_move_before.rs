@@ -280,6 +280,7 @@ pub(crate) fn notify_frag_insert(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     parent: Local<'_, v8::Object>,
+    frag_opt: Option<Local<'_, v8::Object>>,
     kids: &[Local<'_, v8::Object>],
 ) {
     if kids.is_empty() || !prop_bool(scope, global, "__moCount") {
@@ -292,13 +293,22 @@ pub(crate) fn notify_frag_insert(
     }
     let empty = v8::Array::new(scope, 0);
     let nl: Local<v8::Value> = v8::null(scope).into();
+    let cl = v8_str(scope, "childList");
+    if let Some(frag) = frag_opt {
+        let fnid = nid_val(scope, frag);
+        let _ = call_global(
+            scope,
+            global,
+            "__notifyMutation",
+            &[cl.into(), fnid, empty.into(), added.into(), nl, nl, nl, nl],
+        );
+    }
     let prev_nid = prop_obj(scope, kids[0], "previousSibling")
         .map(|o| nid_val(scope, o))
         .unwrap_or(nl);
     let next_nid = prop_obj(scope, kids[kids.len() - 1], "nextSibling")
         .map(|o| nid_val(scope, o))
         .unwrap_or(nl);
-    let cl = v8_str(scope, "childList");
     let pnid = nid_val(scope, parent);
     let _ = call_global(
         scope,
@@ -1415,6 +1425,7 @@ pub(crate) fn finish_single_insert_native(
         && (payload.conn || foreign_doc_state(scope, global) == Some(FOREIGN_DOC_NONE))
     {
         if payload.conn {
+            super::domhit_subres::on_connected_fast_insert(scope, global, c, c_is_elem);
             let anim_st = sr_arr.and_then(|a| a.get_index(scope, 4)).and_then(as_arr);
             crate::webidl::anim::anim_lifecycle::schedule_anim_insert_direct(
                 scope, global, anim_st, c_v, c_is_elem,

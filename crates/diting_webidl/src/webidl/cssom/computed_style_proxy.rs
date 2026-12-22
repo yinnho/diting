@@ -414,7 +414,15 @@ webidl_cb!(pub(crate) fn cb_get_computed_style(scope, args, mut rv) {
             set_prop(scope, handler, tname, tf.into());
         }
     }
-    rv_opt(&mut rv, crate::webidl::core::dispatch::new_platform_proxy(scope, style, handler));
+    let px = crate::webidl::core::dispatch::new_platform_proxy(scope, style, handler);
+    if pseudo_opt.is_none() {
+        if let (Some(eo), Some(cs_obj)) = (as_obj(el), px.and_then(as_obj)) {
+            crate::webidl::anim::anim_transition::on_computed_style_flush(
+                scope, global, eo, cs_obj,
+            );
+        }
+    }
+    rv_opt(&mut rv, px);
 });
 
 pub fn install_computed_style(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {

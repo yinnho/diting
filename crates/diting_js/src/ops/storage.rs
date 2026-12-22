@@ -113,21 +113,24 @@ fn store_image_bytes_with_limits(
     gs.drop_layout();
 }
 
-fn resolve_same_origin_cookie_url(realm_url_str: &str, doc_url_str: &str) -> Option<url::Url> {
+fn resolve_cookie_url_with_site(
+    realm_url_str: &str,
+    doc_url_str: &str,
+) -> Option<(url::Url, bool)> {
     let realm = url::Url::parse(realm_url_str).ok()?;
     let trimmed = doc_url_str.trim();
     if trimmed.is_empty()
         || trimmed.eq_ignore_ascii_case("about:blank")
         || trimmed.eq_ignore_ascii_case("about:srcdoc")
     {
-        return Some(realm);
+        return Some((realm, true));
     }
     let cand = url::Url::parse(trimmed).ok()?;
-    if cand.origin() == realm.origin() {
-        Some(cand)
-    } else {
-        None
+    if !matches!(cand.scheme(), "http" | "https") {
+        return None;
     }
+    let same_site = diting_net::site::is_same_site(&realm, &cand);
+    Some((cand, same_site))
 }
 
 #[diting_op]
@@ -155,10 +158,10 @@ pub(super) fn op_get_cookies_for(state: &OpState, #[string] doc_url: &str) -> St
         Some(j) => j,
         None => return String::new(),
     };
-    let Some(url) = resolve_same_origin_cookie_url(&gs.document.url(), doc_url) else {
+    let Some((url, same_site)) = resolve_cookie_url_with_site(&gs.document.url(), doc_url) else {
         return String::new();
     };
-    jar.get_js_visible_cookies(&url)
+    jar.get_js_visible_cookies_in_context(&url, same_site)
 }
 
 #[diting_op]
@@ -188,10 +191,10 @@ pub(super) fn op_set_cookie_for(
         Some(j) => j,
         None => return,
     };
-    let Some(url) = resolve_same_origin_cookie_url(&gs.document.url(), doc_url) else {
+    let Some((url, same_site)) = resolve_cookie_url_with_site(&gs.document.url(), doc_url) else {
         return;
     };
-    jar.set_cookie_from_js(cookie_str, &url);
+    jar.set_cookie_from_js_in_context(cookie_str, &url, same_site);
 }
 
 // localStorage persistence (obscura#629 class): the bootstrap store is a

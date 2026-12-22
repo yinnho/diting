@@ -117,7 +117,9 @@ impl TreeSink for DomTree {
     fn append(&self, parent: &NodeId, child: NodeOrText<NodeId>) {
         match child {
             NodeOrText::AppendNode(node_id) => {
+                self.inc_parser_reparent();
                 self.append_child(*parent, node_id);
+                self.dec_parser_reparent();
             }
             NodeOrText::AppendText(text) => {
                 self.append_text(*parent, &text);
@@ -175,21 +177,48 @@ impl TreeSink for DomTree {
         });
     }
 
+    fn associate_with_form(
+        &self,
+        target: &NodeId,
+        form: &NodeId,
+        nodes: (&NodeId, Option<&NodeId>),
+    ) {
+        let intended = match nodes.1 {
+            Some(alt)
+                if self
+                    .with_node(*nodes.0, |n| n.parent.is_none())
+                    .unwrap_or(false) =>
+            {
+                *alt
+            }
+            _ => *nodes.0,
+        };
+        if self.same_home_subtree(intended, *form) {
+            self.set_parser_form_owner(*target, *form);
+        }
+    }
+
     fn remove_from_parent(&self, target: &NodeId) {
+        self.inc_parser_reparent();
         self.detach(*target);
+        self.dec_parser_reparent();
     }
 
     fn reparent_children(&self, node: &NodeId, new_parent: &NodeId) {
         let children = self.children(*node);
+        self.inc_parser_reparent();
         for child_id in children {
             self.append_child(*new_parent, child_id);
         }
+        self.dec_parser_reparent();
     }
 
     fn append_before_sibling(&self, sibling: &NodeId, child: NodeOrText<NodeId>) {
         match child {
             NodeOrText::AppendNode(node_id) => {
+                self.inc_parser_reparent();
                 self.insert_before(*sibling, node_id);
+                self.dec_parser_reparent();
             }
             NodeOrText::AppendText(text) => {
                 let prev_text_id = {

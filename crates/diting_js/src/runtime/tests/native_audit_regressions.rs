@@ -3205,10 +3205,13 @@ async fn wave_f_isolation_cdp_iframe_csp_and_sanitizer_regressions() {
                 same.setAttribute('srcdoc', '<p>ok</p>');
                 document.body.appendChild(same);
 
-                // F2: data: iframe must be treated as opaque cross-origin (contentDocument === null).
+                // F2: data: iframe must be treated as opaque cross-origin (contentDocument === null)
+                // once its async navigation commits (HTML §7.4.2).
                 const dataIfr = document.createElement('iframe');
                 dataIfr.setAttribute('src', 'data:text/html,<p>opaque</p>');
+                const dataIfrLoaded = new Promise((resolve) => { dataIfr.onload = resolve; });
                 document.body.appendChild(dataIfr);
+                await dataIfrLoaded;
 
                 // F2: Sandboxed iframe WITH allow-scripts cannot escape via navigator.constructor.constructor
                 // or document._iframeEl or document._url cookie theft.

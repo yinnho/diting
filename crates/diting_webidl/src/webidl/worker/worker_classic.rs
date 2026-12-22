@@ -204,6 +204,15 @@ webidl_cb!(pub(crate) fn cb_worker_proto_get(scope, args, mut rv) {
         let _ = this.define_property(scope, k.into(), &desc);
         return;
     }
+    if op == 52 {
+        let pk = priv_key(scope, "diting#wgs_indexeddb");
+        let Some(idb) = this.get_private(scope, pk).filter(|v| !v.is_undefined()) else {
+            crate::webidl::core::convert::illegal_invocation(scope);
+            return;
+        };
+        rv.set(idb);
+        return;
+    }
     if (44..=51).contains(&op) {
         let key_name = match op {
             44 | 45 => "diting#wgs_onconnect",

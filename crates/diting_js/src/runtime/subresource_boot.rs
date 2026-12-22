@@ -83,6 +83,19 @@ pub(super) fn get_str_opt(
 }
 
 #[inline]
+fn is_rt_booted(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
+    diting_webidl::global_priv_get(scope, el, b"diting#rtBooted")
+        .is_some_and(|v| v.boolean_value(scope))
+        || get_bool(scope, el, "_ditingRtBooted")
+}
+
+#[inline]
+fn mark_rt_booted(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) {
+    let tv = v8::Boolean::new(scope, true);
+    diting_webidl::global_priv_set(scope, el, b"diting#rtBooted", tv.into());
+}
+
+#[inline]
 pub(super) fn get_bool(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<'_, v8::Object>,
@@ -664,7 +677,7 @@ impl JsRuntime {
                             }
                         }
                     }
-                    if get_bool(tc, el, "_ditingRtBooted") {
+                    if is_rt_booted(tc, el) {
                         continue;
                     }
                     let tag = get_str_opt(tc, el, "tagName")
@@ -725,7 +738,7 @@ impl JsRuntime {
                             let qv = s_val(tc, "source[src]");
                             asrc = call_method(tc, el, "querySelector", &[qv.into()])
                                 .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-                            asrc.filter(|s| !get_bool(tc, *s, "_ditingRtBooted"))
+                            asrc.filter(|s| !is_rt_booted(tc, *s))
                                 .and_then(|s| el_get_attr(tc, s, "src"))
                         };
                         if let Some(raw) = au {
@@ -772,7 +785,7 @@ impl JsRuntime {
                             let qv = s_val(tc, "source[src]");
                             vsrc = call_method(tc, el, "querySelector", &[qv.into()])
                                 .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-                            vsrc.filter(|s| !get_bool(tc, *s, "_ditingRtBooted"))
+                            vsrc.filter(|s| !is_rt_booted(tc, *s))
                                 .and_then(|s| el_get_attr(tc, s, "src"))
                         };
                         if let Some(raw) = vu {
@@ -888,9 +901,9 @@ impl JsRuntime {
             let perf_obj = get_obj(tc, global, "performance");
 
             for it in items {
-                set_prop(tc, it.el, "_ditingRtBooted", tv.into());
+                mark_rt_booted(tc, it.el);
                 if !it.err_target.same_value(it.el.into()) {
-                    set_prop(tc, it.err_target, "_ditingRtBooted", tv.into());
+                    mark_rt_booted(tc, it.err_target);
                 }
                 let is_img = (it.flags & FLAG_IS_IMG) != 0;
                 let is_media = (it.flags & FLAG_IS_MEDIA) != 0;

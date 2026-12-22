@@ -148,9 +148,24 @@ fn wrap_fn_for_xo_child<'s>(
             PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
         );
     }
-    // Mirror primitive static constants (e.g., `XMLHttpRequest.DONE`, `Node.ELEMENT_NODE`).
+    // Mirror static constants, static methods, and an isolated `.prototype`
+    // proxy so WebIDL constructors (`URL.createObjectURL`, `Response.json`,
+    // `Tool.prototype`, `XMLHttpRequest.DONE`, etc.) stay usable inside
+    // cross-origin / sandboxed iframes without leaking parent `Object.prototype`
+    // or parent `Function`.
+    if let Some(orig_proto) = prop_obj(cscope, orig.into(), "prototype") {
+        if let Some(proto_proxy) = build_xo_obj_proxy(cscope, orig_proto) {
+            let pk = v8_str(cscope, "prototype");
+            let _ = wrapper.define_own_property(
+                cscope,
+                pk.into(),
+                proto_proxy.into(),
+                PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
+            );
+        }
+    }
     if let Some(names) = orig.get_own_property_names(cscope, Default::default()) {
-        let n = names.length().min(64);
+        let n = names.length().min(256);
         for i in 0..n {
             let Some(k) = names.get_index(cscope, i) else {
                 continue;
@@ -159,18 +174,42 @@ fn wrap_fn_for_xo_child<'s>(
             if matches!(
                 ks.as_str(),
                 "prototype" | "length" | "name" | "arguments" | "caller"
-            ) {
+            ) || is_blocked_xo_window_prop(&ks)
+            {
                 continue;
             }
             if let Some(v) = orig.get(cscope, k) {
+                let kn = prop_to_name(cscope, k);
                 if v.is_number() || v.is_string() || v.is_boolean() {
-                    let kn = prop_to_name(cscope, k);
                     let _ = wrapper.define_own_property(
                         cscope,
                         kn,
                         v,
                         PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_DELETE,
                     );
+                } else if let Some(sf) = as_fn(v) {
+                    let pair = v8::Array::new(cscope, 2);
+                    pair.set_index(cscope, 0, sf.into());
+                    pair.set_index(cscope, 1, orig.into());
+                    let slen = prop_i32(cscope, sf.into(), "length").unwrap_or(0);
+                    if let Some(bound) = v8::Function::builder(cb_xo_bound_method_forward)
+                        .data(pair.into())
+                        .length(slen)
+                        .build(cscope)
+                    {
+                        if let Some(sn) =
+                            crate::webidl::fetch::blob_form::get_prop(cscope, sf.into(), "name")
+                                .and_then(|v| Local::<v8::String>::try_from(v).ok())
+                        {
+                            bound.set_name(sn);
+                        }
+                        let _ = wrapper.define_own_property(
+                            cscope,
+                            kn,
+                            bound.into(),
+                            PropertyAttribute::NONE,
+                        );
+                    }
                 }
             }
         }
@@ -474,6 +513,87 @@ fn build_xo_obj_proxy<'s>(
         });
     };
 
+    let own_keys_cb = |scope: &mut v8::PinScope<'_, '_>,
+                       args: v8::FunctionCallbackArguments<'_>,
+                       rv: v8::ReturnValue<'_, v8::Value>| {
+        diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |sc, args, mut rv| {
+            let Some(bk) = as_obj(args.data()) else {
+                rv.set(v8::Array::new(sc, 0).into());
+                return;
+            };
+            let out = v8::Array::new(sc, 0);
+            let mut idx = 0u32;
+            let kargs = v8::GetPropertyNamesArgsBuilder::new()
+                .mode(v8::KeyCollectionMode::OwnOnly)
+                .property_filter(v8::PropertyFilter::ALL_PROPERTIES)
+                .build();
+            if let Some(names) = bk.get_own_property_names(sc, kargs) {
+                let n = names.length().min(256);
+                for i in 0..n {
+                    let Some(k) = names.get_index(sc, i) else {
+                        continue;
+                    };
+                    if k.is_string() {
+                        let ks = k.to_rust_string_lossy(sc);
+                        if is_blocked_xo_window_prop(&ks) || is_object_proto_prop(&ks) {
+                            continue;
+                        }
+                    }
+                    let _ = out.set_index(sc, idx, k);
+                    idx += 1;
+                }
+            }
+            rv.set(out.into());
+        });
+    };
+
+    let gopd_cb = |scope: &mut v8::PinScope<'_, '_>,
+                   args: v8::FunctionCallbackArguments<'_>,
+                   rv: v8::ReturnValue<'_, v8::Value>| {
+        diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |sc, args, mut rv| {
+            let Some(bk) = as_obj(args.data()) else {
+                rv.set_undefined();
+                return;
+            };
+            let prop = args.get(1);
+            if prop.is_string() {
+                let ks = prop.to_rust_string_lossy(sc);
+                if is_blocked_xo_window_prop(&ks) || is_object_proto_prop(&ks) {
+                    rv.set_undefined();
+                    return;
+                }
+            }
+            let key_name = prop_to_name(sc, prop);
+            if bk.has_own_property(sc, key_name) != Some(true) {
+                rv.set_undefined();
+                return;
+            }
+            let desc = v8::Object::new(sc);
+            let tr = v8::Boolean::new(sc, true);
+            crate::webidl::fetch::blob_form::set_prop(sc, desc, "configurable", tr.into());
+            crate::webidl::fetch::blob_form::set_prop(sc, desc, "enumerable", tr.into());
+            if let Some(val) = bk.get(sc, prop) {
+                let wrapped = if let Some(f) = as_fn(val) {
+                    let pair = v8::Array::new(sc, 2);
+                    pair.set_index(sc, 0, f.into());
+                    pair.set_index(sc, 1, bk.into());
+                    let len = prop_i32(sc, f.into(), "length").unwrap_or(0);
+                    v8::Function::builder(cb_xo_bound_method_forward)
+                        .data(pair.into())
+                        .length(len)
+                        .build(sc)
+                        .map(Into::into)
+                        .unwrap_or(val)
+                } else {
+                    val
+                };
+                crate::webidl::fetch::blob_form::set_prop(sc, desc, "value", wrapped);
+                crate::webidl::fetch::blob_form::set_prop(sc, desc, "writable", tr.into());
+            }
+            rv.set(desc.into());
+        });
+    };
+
     let handler = v8::Object::new(cscope);
     if let Some(f) = v8::Function::builder(cb_xo_obj_proxy_get)
         .data(cfg.into())
@@ -497,6 +617,22 @@ fn build_xo_obj_proxy<'s>(
         .build(cscope)
     {
         let k = v8_str(cscope, "set");
+        let _ = handler.set(cscope, k.into(), f.into());
+    }
+    if let Some(f) = v8::Function::builder(own_keys_cb)
+        .data(backing.into())
+        .length(1)
+        .build(cscope)
+    {
+        let k = v8_str(cscope, "ownKeys");
+        let _ = handler.set(cscope, k.into(), f.into());
+    }
+    if let Some(f) = v8::Function::builder(gopd_cb)
+        .data(backing.into())
+        .length(2)
+        .build(cscope)
+    {
+        let k = v8_str(cscope, "getOwnPropertyDescriptor");
         let _ = handler.set(cscope, k.into(), f.into());
     }
     if let Some(f) = v8::Function::builder(cb_xo_bridge_get_proto)
@@ -526,6 +662,7 @@ pub(super) fn install_isolated_child_globals(
     top_global: Local<'_, v8::Object>,
     child_proxy: Local<'_, v8::Object>,
     win: Local<'_, v8::Object>,
+    is_sb_opaque: bool,
 ) {
     let copy_prim = |sc: &mut v8::PinScope<'_, '_>,
                      src: Local<'_, v8::Object>,
@@ -570,6 +707,49 @@ pub(super) fn install_isolated_child_globals(
         }
         let lk = v8_str(cscope, "languages");
         let _ = nav.set(cscope, lk.into(), langs.into());
+        // Mirror WebIDL sub-APIs (e.g. `modelContext`, `permissions`, `sendBeacon`,
+        // `serviceWorker`, `clipboard`, `userActivation`, `locks`, `storage`)
+        // through isolated child-realm proxies/bound forwarders.
+        let nav_src = prop_obj(cscope, win, "navigator").unwrap_or(top_nav);
+        for k in [
+            "modelContext",
+            "permissions",
+            "serviceWorker",
+            "clipboard",
+            "userActivation",
+            "locks",
+            "storage",
+            "credentials",
+            "mediaDevices",
+            "userAgentData",
+            "wakeLock",
+            "scheduling",
+        ] {
+            if let Some(sub) = prop_obj(cscope, nav_src, k) {
+                if let Some(sub_p) = build_xo_obj_proxy(cscope, sub) {
+                    let sk = v8_str(cscope, k);
+                    let _ = nav.set(cscope, sk.into(), sub_p.into());
+                }
+            }
+        }
+        for m in ["sendBeacon", "vibrate"] {
+            if let Some(mf) =
+                crate::webidl::fetch::blob_form::get_prop(cscope, nav_src, m).and_then(as_fn)
+            {
+                let pair = v8::Array::new(cscope, 2);
+                pair.set_index(cscope, 0, mf.into());
+                pair.set_index(cscope, 1, nav_src.into());
+                let len = prop_i32(cscope, mf.into(), "length").unwrap_or(0);
+                if let Some(bf) = v8::Function::builder(cb_xo_bound_method_forward)
+                    .data(pair.into())
+                    .length(len)
+                    .build(cscope)
+                {
+                    let mk = v8_str(cscope, m);
+                    let _ = nav.set(cscope, mk.into(), bf.into());
+                }
+            }
+        }
     }
     let nk = v8_str(cscope, "navigator");
     let _ = child_proxy.define_own_property(cscope, nk.into(), nav.into(), PropertyAttribute::NONE);
@@ -613,22 +793,80 @@ pub(super) fn install_isolated_child_globals(
     let ck = v8_str(cscope, "console");
     let _ = child_proxy.define_own_property(cscope, ck.into(), con.into(), PropertyAttribute::NONE);
 
-    // Child-realm `performance`
+    // Child-realm `performance` with 100us quantized monotonic `now()` (non-COI
+    // cross-origin frame posture) plus isolated proxies for timing methods.
     let perf = v8::Object::new(cscope);
+    let perf_to = crate::webidl::perf::perf_api::clock_ms_now();
+    let perf_state = v8::Array::new(cscope, 2);
+    perf_state.set_index(cscope, 0, v8::Number::new(cscope, perf_to).into());
+    perf_state.set_index(cscope, 1, v8::Number::new(cscope, 0.0).into());
     let now_cb = |scope: &mut v8::PinScope<'_, '_>,
                   args: v8::FunctionCallbackArguments<'_>,
                   rv: v8::ReturnValue<'_, v8::Value>| {
-        diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |sc, _, mut rv| {
-            let ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs_f64() * 1000.0)
+        diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |sc, args, mut rv| {
+            let Ok(st) = Local::<v8::Array>::try_from(args.data()) else {
+                rv.set(v8::Number::new(sc, 0.0).into());
+                return;
+            };
+            let to = st
+                .get_index(sc, 0)
+                .and_then(|v| v.number_value(sc))
                 .unwrap_or(0.0);
-            rv.set(v8::Number::new(sc, ms % 1_000_000.0).into());
+            let last = st
+                .get_index(sc, 1)
+                .and_then(|v| v.number_value(sc))
+                .unwrap_or(0.0);
+            let mut ms = crate::webidl::perf::perf_api::clock_ms_now() - to;
+            if ms < last {
+                ms = last;
+            }
+            let mv = v8::Number::new(sc, ms);
+            let _ = st.set_index(sc, 1, mv.into());
+            rv.set(mv.into());
         });
     };
-    if let Some(f) = v8::Function::new(cscope, now_cb) {
+    if let Some(f) = v8::Function::builder(now_cb)
+        .data(perf_state.into())
+        .length(0)
+        .build(cscope)
+    {
         let k = v8_str(cscope, "now");
         let _ = perf.set(cscope, k.into(), f.into());
+    }
+    let tok = v8_str(cscope, "timeOrigin");
+    let _ = perf.set(cscope, tok.into(), v8::Number::new(cscope, perf_to).into());
+    if let Some(raw_perf) =
+        prop_obj(cscope, win, "performance").or_else(|| prop_obj(cscope, top_global, "performance"))
+    {
+        for m in [
+            "getEntries",
+            "getEntriesByType",
+            "getEntriesByName",
+            "mark",
+            "measure",
+            "clearMarks",
+            "clearMeasures",
+            "clearResourceTimings",
+            "setResourceTimingBufferSize",
+            "toJSON",
+        ] {
+            if let Some(mf) =
+                crate::webidl::fetch::blob_form::get_prop(cscope, raw_perf, m).and_then(as_fn)
+            {
+                let pair = v8::Array::new(cscope, 2);
+                pair.set_index(cscope, 0, mf.into());
+                pair.set_index(cscope, 1, raw_perf.into());
+                let len = prop_i32(cscope, mf.into(), "length").unwrap_or(0);
+                if let Some(bf) = v8::Function::builder(cb_xo_bound_method_forward)
+                    .data(pair.into())
+                    .length(len)
+                    .build(cscope)
+                {
+                    let mk = v8_str(cscope, m);
+                    let _ = perf.set(cscope, mk.into(), bf.into());
+                }
+            }
+        }
     }
     let pk = v8_str(cscope, "performance");
     let _ =
@@ -727,6 +965,14 @@ pub(super) fn install_isolated_child_globals(
         let k = v8_str(cscope, "randomUUID");
         let _ = cry.set(cscope, k.into(), f.into());
     }
+    if let Some(top_cry) = prop_obj(cscope, top_global, "crypto") {
+        if let Some(subtle) = prop_obj(cscope, top_cry, "subtle") {
+            if let Some(sp) = build_xo_obj_proxy(cscope, subtle) {
+                let sk = v8_str(cscope, "subtle");
+                let _ = cry.set(cscope, sk.into(), sp.into());
+            }
+        }
+    }
     let crk = v8_str(cscope, "crypto");
     let _ =
         child_proxy.define_own_property(cscope, crk.into(), cry.into(), PropertyAttribute::NONE);
@@ -790,5 +1036,23 @@ pub(super) fn install_isolated_child_globals(
                 );
             }
         }
+    }
+
+    if is_sb_opaque {
+        let opaque_idb =
+            crate::webidl::worker::worker_net::make_opaque_indexed_db(cscope, top_global, None);
+        let ik = v8_str(cscope, "indexedDB");
+        let _ = child_proxy.define_own_property(
+            cscope,
+            ik.into(),
+            opaque_idb.into(),
+            PropertyAttribute::NONE,
+        );
+        let _ = win.define_own_property(
+            cscope,
+            ik.into(),
+            opaque_idb.into(),
+            PropertyAttribute::NONE,
+        );
     }
 }

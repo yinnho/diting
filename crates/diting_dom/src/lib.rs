@@ -21,7 +21,8 @@ pub use tree_sink::{
     parse_html_with_options, parse_template_fragment, parse_template_fragment_without_dsd,
 };
 pub use xml_parse::{
-    parse_xml, parse_xml_strict, parse_xml_with_error_doc, XmlParseError, XML_PARSERERROR_NS,
+    collect_in_scope_xml_ns, parse_xml, parse_xml_fragment_strict, parse_xml_strict,
+    parse_xml_with_error_doc, XmlParseError, XML_PARSERERROR_NS,
 };
 
 #[cfg(test)]

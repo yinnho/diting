@@ -377,7 +377,7 @@ webidl_cb!(fn cb_mst_member(scope, global, args, mut rv) -> Option<()> {
 webidl_cb!(fn cb_html_unsafe(scope, global, args, mut rv) -> Option<()> {
     match args.data().int32_value(scope).unwrap_or(-1) {
         0 => {
-            // Element.prototype.setHTMLUnsafe(html)
+            // Element.prototype.setHTMLUnsafe(html, options)
             if !crate::webidl::finalize::finalize_ladders::check_min_args(
                 scope,
                 args.length(),
@@ -388,12 +388,17 @@ webidl_cb!(fn cb_html_unsafe(scope, global, args, mut rv) -> Option<()> {
                 return None;
             }
             let a0 = args.get(0);
-            let s = if a0.is_null_or_undefined() {
-                v8_str(scope, "")
-            } else {
-                let js_s = a0.to_string(scope)?;
-                js_s
-            };
+            let (s, _) = crate::webidl::security::trusted_types::get_trusted_type_compliant_string(
+                scope,
+                global,
+                0,
+                a0,
+                "Element setHTMLUnsafe",
+            )?;
+            let run_scripts = args.length() > 1
+                && as_obj(args.get(1))
+                    .and_then(|o| get_prop(scope, o, "runScripts"))
+                    .is_some_and(|v| v.boolean_value(scope));
             crate::webidl::dom::domcore_elem::set_element_html_native_with_cmd(
                 scope,
                 global,
@@ -401,6 +406,14 @@ webidl_cb!(fn cb_html_unsafe(scope, global, args, mut rv) -> Option<()> {
                 s,
                 "set_html_unsafe",
             );
+            if run_scripts {
+                let this_o = args.this();
+                crate::webidl::html::html_insert::run_inserted_scripts_async(
+                    scope,
+                    global,
+                    &[this_o],
+                );
+            }
         }
         1 => {
             // Element.prototype.getHTML(options)

@@ -33,6 +33,7 @@ pub(crate) mod domcore_scan;
 pub(crate) mod domcore_sub;
 pub(crate) mod domhit;
 pub(crate) mod domhit_prep;
+pub(crate) mod domhit_subres;
 pub(crate) mod domparser;
 pub(crate) mod domsmall_api;
 pub(crate) mod event_classes;

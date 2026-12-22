@@ -344,46 +344,49 @@ pub(crate) fn attach_worker_extra_surface(
     }
 
     if resolved_origin == "null" {
-        let orig_idb =
-            prop_obj(scope, surf, "indexedDB").or_else(|| prop_obj(scope, global, "indexedDB"));
-        let idb_proto = prop_obj(scope, global, "IDBFactory")
-            .and_then(|c| get_prop(scope, c, "prototype"))
-            .or_else(|| {
-                prop_obj(scope, global, "Object").and_then(|o| get_prop(scope, o, "prototype"))
-            })
-            .unwrap_or_else(|| v8::null(scope).into());
-        let opaque_idb = prop_obj(scope, global, "Object")
-            .and_then(|o| call_method(scope, o, "create", &[idb_proto]))
-            .and_then(as_obj)
-            .unwrap_or_else(|| v8::Object::new(scope));
-        let open_k = v8_str(scope, "open");
-        let del_k = v8_str(scope, "deleteDatabase");
-        let undef: Local<v8::Value> = v8::undefined(scope).into();
-        let f_open = mk_fn(scope, cb_opaque_idb_deny, "open", 1, open_k.into());
-        let f_del = mk_fn(scope, cb_opaque_idb_deny, "deleteDatabase", 1, del_k.into());
-        let f_dbs = mk_fn(scope, cb_opaque_idb_databases, "databases", 0, undef);
-        set_prop(scope, opaque_idb, "open", f_open.into());
-        set_prop(scope, opaque_idb, "deleteDatabase", f_del.into());
-        set_prop(scope, opaque_idb, "databases", f_dbs.into());
-        if let Some(oidb) = orig_idb {
-            if let Some(cmp) = prop_fn(scope, oidb, "cmp") {
-                if let Some(bound) = call_method(scope, cmp.into(), "bind", &[oidb.into()]) {
-                    set_prop(scope, opaque_idb, "cmp", bound);
-                }
+        let opaque_idb = make_opaque_indexed_db(scope, global, Some(surf));
+        super::worker_classic::stamp_worker_priv_state(
+            scope,
+            surf,
+            "diting#wgs_indexeddb",
+            opaque_idb,
+        );
+    }
+}
+
+pub(crate) fn make_opaque_indexed_db<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    surf: Option<Local<'_, v8::Object>>,
+) -> Local<'s, v8::Object> {
+    let orig_idb = surf
+        .and_then(|s| prop_obj(scope, s, "indexedDB"))
+        .or_else(|| prop_obj(scope, global, "indexedDB"));
+    let idb_proto = prop_obj(scope, global, "IDBFactory")
+        .and_then(|c| get_prop(scope, c, "prototype"))
+        .or_else(|| prop_obj(scope, global, "Object").and_then(|o| get_prop(scope, o, "prototype")))
+        .unwrap_or_else(|| v8::null(scope).into());
+    let opaque_idb = prop_obj(scope, global, "Object")
+        .and_then(|o| call_method(scope, o, "create", &[idb_proto]))
+        .and_then(as_obj)
+        .unwrap_or_else(|| v8::Object::new(scope));
+    let open_k = v8_str(scope, "open");
+    let del_k = v8_str(scope, "deleteDatabase");
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
+    let f_open = mk_fn(scope, cb_opaque_idb_deny, "open", 1, open_k.into());
+    let f_del = mk_fn(scope, cb_opaque_idb_deny, "deleteDatabase", 1, del_k.into());
+    let f_dbs = mk_fn(scope, cb_opaque_idb_databases, "databases", 0, undef);
+    set_prop(scope, opaque_idb, "open", f_open.into());
+    set_prop(scope, opaque_idb, "deleteDatabase", f_del.into());
+    set_prop(scope, opaque_idb, "databases", f_dbs.into());
+    if let Some(oidb) = orig_idb {
+        if let Some(cmp) = prop_fn(scope, oidb, "cmp") {
+            if let Some(bound) = call_method(scope, cmp.into(), "bind", &[oidb.into()]) {
+                set_prop(scope, opaque_idb, "cmp", bound);
             }
         }
-        let ik = v8_str(scope, "indexedDB");
-        v8::tc_scope!(let tc, scope);
-        let ok = surf
-            .define_own_property(tc, ik.into(), opaque_idb.into(), PropertyAttribute::NONE)
-            .unwrap_or(false);
-        if tc.has_caught() {
-            tc.reset();
-        }
-        if !ok {
-            set_prop(tc, surf, "indexedDB", opaque_idb.into());
-        }
     }
+    opaque_idb
 }
 
 pub(crate) fn record_worker_owned_ports(

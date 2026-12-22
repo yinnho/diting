@@ -87,10 +87,13 @@ fn node_verdict(
     node: Local<v8::Object>,
 ) -> Option<u16> {
     let act_k = istr(scope, b"_active");
+    let ifk = istr(scope, b"_inFlight");
+    let fl = v8::Boolean::new(scope, false);
     if state
         .get(scope, act_k.into())
         .is_some_and(|v| v.boolean_value(scope))
     {
+        let _ = state.set(scope, ifk.into(), fl.into());
         crate::webidl::core::convert::throw_dom_exception(
             scope,
             "The iterator is already active.",
@@ -113,48 +116,106 @@ fn node_verdict(
     if filter.is_null_or_undefined() {
         return Some(1);
     }
+    let global = scope.get_current_context().global(scope);
+    let mut cb_ctx: Option<Local<v8::Context>> = None;
+    if let Some(fo) = as_obj(filter) {
+        if let Some(cw) =
+            crate::webidl::iframe::iframe_context::object_iframe_win(scope, global, fo)
+        {
+            if !crate::webidl::dom::events_handlers::iframe_win_is_fully_active(scope, global, cw) {
+                let _ = state.set(scope, ifk.into(), fl.into());
+                crate::webidl::core::convert::throw_type_error(
+                    scope,
+                    "Cannot invoke NodeFilter from a detached browsing context",
+                );
+                return None;
+            }
+        }
+        cb_ctx = crate::webidl::iframe::iframe_context::object_realm_context(scope, global, fo)
+            .filter(|c| *c != scope.get_current_context());
+    }
     let tr = v8::Boolean::new(scope, true);
-    let fl = v8::Boolean::new(scope, false);
     let _ = state.set(scope, act_k.into(), tr.into());
-    let (res_opt, caught_exc): (Option<f64>, Option<Local<v8::Value>>) = {
-        v8::tc_scope!(let tc, scope);
-        let call_res: Option<Local<v8::Value>> = if let Some(f) = as_fn(filter) {
-            let undef: Local<v8::Value> = v8::undefined(tc).into();
-            f.call(tc, undef, &[node.into()])
-        } else if let Some(fo) = as_obj(filter) {
-            let ak = istr(tc, b"acceptNode");
-            match fo.get(tc, ak.into()) {
-                None => None,
-                Some(av) => {
-                    if let Some(af) = as_fn(av) {
-                        af.call(tc, fo.into(), &[node.into()])
-                    } else {
-                        crate::webidl::core::convert::throw_type_error(
-                            tc,
-                            "NodeFilter object does not have a callable acceptNode property",
-                        );
-                        None
+    let (res_opt, caught_exc): (Option<f64>, Option<v8::Global<v8::Value>>) =
+        if let Some(ctx) = cb_ctx {
+            v8::scope!(let hs, scope);
+            let cs = &mut v8::ContextScope::new(hs, ctx);
+            v8::tc_scope!(let tc, cs);
+            let call_res: Option<Local<v8::Value>> = if let Some(f) = as_fn(filter) {
+                let undef: Local<v8::Value> = v8::undefined(tc).into();
+                f.call(tc, undef, &[node.into()])
+            } else if let Some(fo) = as_obj(filter) {
+                let ak = istr(tc, b"acceptNode");
+                match fo.get(tc, ak.into()) {
+                    None => None,
+                    Some(av) => {
+                        if let Some(af) = as_fn(av) {
+                            af.call(tc, fo.into(), &[node.into()])
+                        } else {
+                            crate::webidl::core::convert::throw_type_error(
+                                tc,
+                                "NodeFilter object does not have a callable acceptNode property",
+                            );
+                            None
+                        }
                     }
                 }
+            } else {
+                crate::webidl::core::convert::throw_type_error(
+                    tc,
+                    "NodeFilter is not an object or function",
+                );
+                None
+            };
+            let num = call_res.and_then(|v| v.number_value(tc));
+            if tc.has_caught() {
+                let ex = tc.exception().map(|e| v8::Global::new(tc, e));
+                tc.reset();
+                (None, ex)
+            } else {
+                (num, None)
             }
         } else {
-            crate::webidl::core::convert::throw_type_error(
-                tc,
-                "NodeFilter is not an object or function",
-            );
-            None
+            v8::tc_scope!(let tc, scope);
+            let call_res: Option<Local<v8::Value>> = if let Some(f) = as_fn(filter) {
+                let undef: Local<v8::Value> = v8::undefined(tc).into();
+                f.call(tc, undef, &[node.into()])
+            } else if let Some(fo) = as_obj(filter) {
+                let ak = istr(tc, b"acceptNode");
+                match fo.get(tc, ak.into()) {
+                    None => None,
+                    Some(av) => {
+                        if let Some(af) = as_fn(av) {
+                            af.call(tc, fo.into(), &[node.into()])
+                        } else {
+                            crate::webidl::core::convert::throw_type_error(
+                                tc,
+                                "NodeFilter object does not have a callable acceptNode property",
+                            );
+                            None
+                        }
+                    }
+                }
+            } else {
+                crate::webidl::core::convert::throw_type_error(
+                    tc,
+                    "NodeFilter is not an object or function",
+                );
+                None
+            };
+            let num = call_res.and_then(|v| v.number_value(tc));
+            if tc.has_caught() {
+                let ex = tc.exception().map(|e| v8::Global::new(tc, e));
+                tc.reset();
+                (None, ex)
+            } else {
+                (num, None)
+            }
         };
-        let num = call_res.and_then(|v| v.number_value(tc));
-        if tc.has_caught() {
-            let ex = tc.exception();
-            tc.reset();
-            (None, ex)
-        } else {
-            (num, None)
-        }
-    };
     let _ = state.set(scope, act_k.into(), fl.into());
-    if let Some(ex) = caught_exc {
+    if let Some(ex_g) = caught_exc {
+        let _ = state.set(scope, ifk.into(), fl.into());
+        let ex = Local::new(scope, &ex_g);
         scope.throw_exception(ex);
         return None;
     }
@@ -557,7 +618,6 @@ webidl_cb!(fn cb_ni_traverse(scope, args, mut rv) {
         let _ = st.set(scope, cbk.into(), v8::Boolean::new(scope, before).into());
         let _ = st.set(scope, ifk.into(), tr.into());
         let Some(v) = node_verdict(scope, st, node) else {
-            let _ = st.set(scope, ifk.into(), fl.into());
             return;
         };
         let cand_node = prop_node(scope, st, "_candNode").unwrap_or(node);

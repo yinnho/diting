@@ -553,6 +553,10 @@ pub(crate) struct FetchWalkDeps {
     pub(crate) force_preflight: bool,
     pub(crate) is_stream_upload: bool,
     pub(crate) require_b64: bool,
+    pub(crate) csp_policy: Option<crate::security::CspPolicyList>,
+    pub(crate) csp_kind: Option<String>,
+    pub(crate) csp_nonce: Option<String>,
+    pub(crate) csp_blocked_url: Option<String>,
 }
 
 impl FetchWalkDeps {

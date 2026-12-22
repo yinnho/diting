@@ -746,13 +746,58 @@
     return true;
   }
 
-  function dispatchTouch(win, target, type, ps, mods) {
+  async function hasNonPassiveAsync(win, target, type) {
+    const fn =
+      (win && typeof win.__diting_hasNonPassiveListener === "function" && win.__diting_hasNonPassiveListener) ||
+      (typeof global.__diting_hasNonPassiveListener === "function" && global.__diting_hasNonPassiveListener);
+    if (fn) {
+      try {
+        return !!fn(target, type);
+      } catch (_) {}
+    }
+    const host = getBridgeHost();
+    if (host) {
+      const prev = host.__ditingWptHnpTarget;
+      host.__ditingWptHnpTarget = target;
+      try {
+        const res = await callCdpBridge("has_non_passive_listener", { type });
+        if (typeof res === "boolean") return res;
+      } catch (_) {
+      } finally {
+        if (prev === undefined) {
+          delete host.__ditingWptHnpTarget;
+        } else {
+          host.__ditingWptHnpTarget = prev;
+        }
+      }
+    }
+    return true;
+  }
+
+  function isDisabledFormControl(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = String(el.tagName || "").toUpperCase();
+    if (
+      tag === "BUTTON" ||
+      tag === "INPUT" ||
+      tag === "SELECT" ||
+      tag === "TEXTAREA" ||
+      tag === "OPTION" ||
+      tag === "OPTGROUP" ||
+      tag === "FIELDSET"
+    ) {
+      return !!el.disabled;
+    }
+    return false;
+  }
+
+  async function dispatchTouch(win, target, type, ps, mods) {
     const TE = winCtor(win, "TouchEvent");
     const Ev = winCtor(win, "Event");
     if (!target) return true;
     let cancelable = type !== "touchcancel";
     if (type === "touchstart" || type === "touchmove") {
-      cancelable = hasNonPassive(win, target, type);
+      cancelable = await hasNonPassiveAsync(win, target, type);
     }
     try {
       if (TE) {
@@ -1034,7 +1079,7 @@
     }
   }
 
-  function performPointerAction(win, doc, inputState, source, act) {
+  async function performPointerAction(win, doc, inputState, source, act) {
     const pointerType =
       (source.parameters && source.parameters.pointerType) || "mouse";
     const ps = getPointerState(inputState, source.id, pointerType);
@@ -1054,7 +1099,7 @@
       if (ps.pointerType === "touch") {
         dispatchPointerOrMouse(activeWin, newTarget, "pointermove", null, init);
         if (ps.pressedButtons.size > 0) {
-          dispatchTouch(activeWin, newTarget, "touchmove", ps, mods);
+          await dispatchTouch(activeWin, newTarget, "touchmove", ps, mods);
         }
       } else {
         dispatchPointerOrMouse(activeWin, newTarget, "pointermove", "mousemove", init);
@@ -1097,7 +1142,7 @@
       let defaultAllowed = true;
       if (ps.pointerType === "touch") {
         defaultAllowed = dispatchPointerOrMouse(targetWin, target, "pointerdown", null, init);
-        defaultAllowed = dispatchTouch(targetWin, target, "touchstart", ps, mods) && defaultAllowed;
+        defaultAllowed = (await dispatchTouch(targetWin, target, "touchstart", ps, mods)) && defaultAllowed;
       } else {
         defaultAllowed = dispatchPointerOrMouse(
           targetWin,
@@ -1140,7 +1185,7 @@
       });
       if (ps.pointerType === "touch") {
         dispatchPointerOrMouse(targetWin, target, "pointerup", null, init);
-        dispatchTouch(targetWin, target, "touchend", ps, mods);
+        await dispatchTouch(targetWin, target, "touchend", ps, mods);
       } else {
         dispatchPointerOrMouse(targetWin, target, "pointerup", "mouseup", init);
       }
@@ -1152,7 +1197,7 @@
           ? commonAncestor(downTarget, target) || target
           : target;
       const ME = winCtor(targetWin, "MouseEvent");
-      if (clickTarget && clickTarget.isConnected && ME) {
+      if (clickTarget && clickTarget.isConnected && ME && !isDisabledFormControl(clickTarget)) {
         if (btn === 0) {
           clickTarget.dispatchEvent(new ME("click", init));
           if (ps.clickCount === 2) {
@@ -1168,7 +1213,7 @@
     }
   }
 
-  function performWheelAction(win, doc, inputState, source, act) {
+  async function performWheelAction(win, doc, inputState, source, act) {
     if (act.type !== "scroll") return;
     const ps = getPointerState(inputState, source.id || "wheel", "mouse");
     const resolved = resolveOriginPoint(win, doc, ps, act);
@@ -1181,7 +1226,7 @@
     const WE = winCtor(activeWin, "WheelEvent");
     const Ev = winCtor(activeWin, "Event");
     let ok = true;
-    const wheelCancelable = hasNonPassive(activeWin, target, "wheel");
+    const wheelCancelable = await hasNonPassiveAsync(activeWin, target, "wheel");
     if (WE) {
       ok = target.dispatchEvent(
         new WE("wheel", {
@@ -1202,7 +1247,7 @@
       );
     }
     if (ok && WE) {
-      const mwCancelable = hasNonPassive(activeWin, target, "mousewheel");
+      const mwCancelable = await hasNonPassiveAsync(activeWin, target, "mousewheel");
       const mw = new WE("mousewheel", {
         bubbles: true,
         cancelable: mwCancelable,
@@ -1292,9 +1337,9 @@
             performKeyUp(win, doc, inputState, act.value);
           }
         } else if (src.type === "pointer") {
-          performPointerAction(win, doc, inputState, src, act);
+          await performPointerAction(win, doc, inputState, src, act);
         } else if (src.type === "wheel") {
-          performWheelAction(win, doc, inputState, src, act);
+          await performWheelAction(win, doc, inputState, src, act);
         }
       }
       if (maxDuration > 0 || tick + 1 < maxTicks) {
@@ -1319,16 +1364,46 @@
         element.scrollIntoView({ block: "center", inline: "center" });
       } catch (_) {}
     }
+    if (doc === global.document && getBridgeHost() && typeof element.getBoundingClientRect === "function") {
+      try {
+        const rect = element.getBoundingClientRect();
+        if (rect && rect.width > 0 && rect.height > 0) {
+          const cx = rect.left + rect.width / 2;
+          const cy = rect.top + rect.height / 2;
+          const hit = typeof doc.elementFromPoint === "function" ? doc.elementFromPoint(cx, cy) : null;
+          if (hit && (hit === element || element.contains(hit))) {
+            await callCdpBridge("dispatch_mouse_down", { x: cx, y: cy });
+            const focusable = findFocusableTarget(element);
+            if (focusable && doc.activeElement !== focusable && typeof focusable.focus === "function") {
+              try {
+                focusable.focus();
+              } catch (_) {}
+            } else if (
+              !focusable &&
+              doc.activeElement &&
+              doc.activeElement !== doc.body &&
+              typeof doc.activeElement.blur === "function"
+            ) {
+              try {
+                doc.activeElement.blur();
+              } catch (_) {}
+            }
+            await callCdpBridge("dispatch_mouse_up", { x: cx, y: cy });
+            return;
+          }
+        }
+      } catch (_) {}
+    }
     const inputState = getInputState(win);
     const src = { id: "click-pointer", type: "pointer", parameters: { pointerType: "mouse" } };
-    performPointerAction(win, doc, inputState, src, {
+    await performPointerAction(win, doc, inputState, src, {
       type: "pointerMove",
       x: 0,
       y: 0,
       origin: element,
     });
-    performPointerAction(win, doc, inputState, src, { type: "pointerDown", button: 0 });
-    performPointerAction(win, doc, inputState, src, { type: "pointerUp", button: 0 });
+    await performPointerAction(win, doc, inputState, src, { type: "pointerDown", button: 0 });
+    await performPointerAction(win, doc, inputState, src, { type: "pointerUp", button: 0 });
   };
 
   internal.send_keys = async function (element, keys) {

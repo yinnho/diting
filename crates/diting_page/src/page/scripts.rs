@@ -241,6 +241,14 @@ impl Page {
                         );
                     }
                 }
+                let header_csp = self.js.as_ref().is_some_and(|j| j.has_header_csp());
+                if header_csp {
+                    for nid in dom.descendants(dom.document()) {
+                        if dom.get_node(nid).is_some_and(|n| n.is_element()) {
+                            dom.hide_nonce_if_present(nid);
+                        }
+                    }
+                }
                 let mut scripts = Vec::new();
 
                 for sid in script_ids {
@@ -269,7 +277,18 @@ impl Page {
                         };
 
                         let inline_code = if src.is_none() {
-                            dom.text_content(sid)
+                            // HTML §4.12.1.1 / SVG2: child text content is the
+                            // concatenation of direct child Text nodes only (not
+                            // text inside nested elements such as nested `<script>`).
+                            let mut buf = String::new();
+                            for child in dom.children(sid) {
+                                if let Some(cn) = dom.get_node(child) {
+                                    if let Some(t) = cn.text_content_of_text_node() {
+                                        buf.push_str(t);
+                                    }
+                                }
+                            }
+                            buf
                         } else {
                             String::new()
                         };
@@ -298,7 +317,7 @@ impl Page {
                                     .get(&sid.raw())
                                     .cloned()
                                     .unwrap_or_else(|| document_url.clone()),
-                                nonce: node.get_attribute("nonce").map(str::to_string),
+                                nonce: dom.effective_nonce(sid),
                                 integrity: node.get_attribute("integrity").map(str::to_string),
                                 crossorigin: node.get_attribute("crossorigin").map(str::to_string),
                                 charset: node.get_attribute("charset").map(str::to_string),
@@ -353,10 +372,16 @@ impl Page {
         let mut fetch_tasks: Vec<(usize, String, diting_net::ResourceType)> = Vec::new();
         for (i, script) in all_to_execute.iter().enumerate() {
             if let Some(src_url) = &script.src {
+                let effective_base = if !script.base_url.is_empty() {
+                    Url::parse(&script.base_url).ok()
+                } else {
+                    None
+                };
+                let base_ref = effective_base.as_ref().or(document_base);
                 let full_url = if src_url.starts_with("http://") || src_url.starts_with("https://")
                 {
                     src_url.clone()
-                } else if let Some(base) = document_base {
+                } else if let Some(base) = base_ref {
                     base.join(src_url)
                         .map(|u| u.to_string())
                         .unwrap_or_else(|_| src_url.clone())

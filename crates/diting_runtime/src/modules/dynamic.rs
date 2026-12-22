@@ -112,7 +112,12 @@ fn import_module_dynamically_inner<'s, 'i>(
 
     let global = scope.get_current_context().global(scope);
     if let Some(check_csp) = crate::hooks::runtime_hooks().and_then(|h| h.check_worker_csp) {
-        if !check_csp(scope, global, "script-elem", resolved_spec.as_str()) {
+        let csp_kind = match module_type {
+            crate::RequestedModuleType::Json | crate::RequestedModuleType::Text => "connect",
+            crate::RequestedModuleType::Css => "style",
+            crate::RequestedModuleType::JavaScript => "script-elem",
+        };
+        if !check_csp(scope, global, csp_kind, resolved_spec.as_str()) {
             let text = format!(
                 "Failed to fetch dynamically imported module: {resolved_spec} (violates Content Security Policy)"
             );

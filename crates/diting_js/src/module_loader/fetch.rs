@@ -65,6 +65,7 @@ pub(super) async fn fetch_module_code(
     url: &str,
     referrer: &str,
     http_referrer: &str,
+    referrer_policy: &str,
     proxy_url: Option<&str>,
     http_client: Option<std::sync::Arc<diting_net::HttpClient>>,
     module_type: RequestedModuleType,
@@ -86,7 +87,12 @@ pub(super) async fn fetch_module_code(
         ));
     }
     let doc_url = ModuleSpecifier::parse(referrer).ok();
-    if !csp.is_empty() && !csp.allows_dynamic_script(doc_url.as_ref(), &specifier, nonce) {
+    let csp_kind = match module_type {
+        RequestedModuleType::Json | RequestedModuleType::Text => "connect",
+        RequestedModuleType::Css => "style",
+        RequestedModuleType::JavaScript => "script-dynamic",
+    };
+    if !csp.is_empty() && !csp.allows_url_kind(csp_kind, doc_url.as_ref(), &specifier, nonce) {
         return Err(format!(
             "Failed to fetch module {}: violates Content Security Policy",
             url
@@ -108,6 +114,21 @@ pub(super) async fn fetch_module_code(
         RequestedModuleType::JavaScript => None,
     };
 
+    let eff_referer = {
+        let base_doc = doc_url.as_ref().unwrap_or(&specifier);
+        let computed = crate::ops::fetch_referer(
+            referrer_policy,
+            if http_referrer.is_empty() {
+                "about:client"
+            } else {
+                http_referrer
+            },
+            base_doc,
+            &specifier,
+        );
+        (!computed.is_empty()).then_some(computed)
+    };
+
     if let Some(hc) = http_client {
         let extra_hdrs = module_accept.map(|v| {
             let mut m = HashMap::new();
@@ -120,7 +141,7 @@ pub(super) async fn fetch_module_code(
                 extra_hdrs.as_ref(),
                 None,
                 diting_net::ResourceType::ModuleScript,
-                Some(http_referrer),
+                eff_referer.as_deref(),
             )
             .await
             .map_err(|e| format!("Failed to fetch module {}: {}", url, e))?;
@@ -136,7 +157,7 @@ pub(super) async fn fetch_module_code(
                     hop_u
                 ));
             }
-            if !csp.is_empty() && !csp.allows_dynamic_script(doc_url.as_ref(), hop_u, nonce) {
+            if !csp.is_empty() && !csp.allows_url_kind(csp_kind, doc_url.as_ref(), hop_u, nonce) {
                 return Err(format!(
                     "Failed to fetch module {}: redirect violates Content Security Policy",
                     hop_u
@@ -156,7 +177,7 @@ pub(super) async fn fetch_module_code(
                 ));
             }
             if let Ok(hu) = ModuleSpecifier::parse(&hop.url) {
-                if !csp.is_empty() && !csp.allows_dynamic_script(doc_url.as_ref(), &hu, nonce) {
+                if !csp.is_empty() && !csp.allows_url_kind(csp_kind, doc_url.as_ref(), &hu, nonce) {
                     return Err(format!(
                         "Failed to fetch module {}: redirect violates Content Security Policy",
                         hop.url
@@ -170,7 +191,7 @@ pub(super) async fn fetch_module_code(
                 resp.url
             ));
         }
-        if !csp.is_empty() && !csp.allows_dynamic_script(doc_url.as_ref(), &resp.url, nonce) {
+        if !csp.is_empty() && !csp.allows_url_kind(csp_kind, doc_url.as_ref(), &resp.url, nonce) {
             return Err(format!(
                 "Failed to fetch module {}: redirect violates Content Security Policy",
                 resp.url
@@ -271,7 +292,9 @@ pub(super) async fn fetch_module_code(
                         next_u
                     ));
                 }
-                if !csp.is_empty() && !csp.allows_dynamic_script(doc_url.as_ref(), &next_u, nonce) {
+                if !csp.is_empty()
+                    && !csp.allows_url_kind(csp_kind, doc_url.as_ref(), &next_u, nonce)
+                {
                     return Err(format!(
                         "Failed to fetch module {}: redirect violates Content Security Policy",
                         next_u

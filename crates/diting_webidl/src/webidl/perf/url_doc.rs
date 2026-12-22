@@ -740,22 +740,9 @@ webidl_cb!(fn cb_doc_is_utf8(scope, global, args, mut rv) {
     rv.set_bool(is_utf8);
 });
 
-webidl_cb!(fn cb_doc_content_type(scope, global, args, mut rv) {
-    let slot = args.data().int32_value(scope).unwrap_or(-1);
-    if let Some(cache) = read_slot_obj(scope, global, slot) {
-        if let Some(ct_v) = get_prop(scope, cache, "ct") {
-            if !ct_v.is_undefined() {
-                rv.set(ct_v);
-                return;
-            }
-        }
-        let ct_s = crate::document::document_content_type(scope);
-        let ct: Local<v8::Value> = v8_str(scope, &ct_s).into();
-        set_prop(scope, cache, "ct", ct);
-        rv.set(ct);
-        return;
-    }
-    rv.set(v8_str(scope, "").into());
+webidl_cb!(fn cb_doc_content_type(scope, _global, _args, mut rv) {
+    let ct_s = crate::document::document_content_type(scope);
+    rv.set(v8_str(scope, &ct_s).into());
 });
 
 webidl_cb!(fn cb_doc_base(scope, global, _, mut rv) {

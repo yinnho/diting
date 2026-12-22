@@ -9,7 +9,7 @@ use super::tail_dom_canvas::{
     seat_proto_str, to_number_or_fail,
 };
 use super::tail_transports::{def_brand_ro_const, def_priv_ro};
-use crate::webidl::core::convert::throw_type_error as fail;
+use crate::webidl::core::convert::throw_type_error_in_caller_realm as fail;
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
     priv_get, priv_get_obj, priv_key, priv_set, set_prop_bool, webidl_cb,
@@ -362,18 +362,70 @@ webidl_cb!(fn cb_tt_policy_op(scope, global, args, mut rv) {
         );
         return;
     };
-    let run_scripts = as_obj(options)
-        .and_then(|o| get_prop(scope, o, "runScripts"))
-        .is_some_and(|v| v.boolean_value(scope));
     let arg_obj = v8::Object::new(scope);
-    set_prop_bool(scope, arg_obj, "runScripts", run_scripts);
-    let undef = v8::undefined(scope);
-    if pf.call(scope, undef.into(), &[arg_obj.into()]).is_none() {
-        return;
+    if let Some(o) = as_obj(options) {
+        if let Some(rs) = get_prop(scope, o, "runScripts").filter(|v| !v.is_undefined()) {
+            let rs_b = rs.boolean_value(scope);
+            set_prop_bool(scope, arg_obj, "runScripts", rs_b);
+        } else {
+            set_prop_bool(scope, arg_obj, "runScripts", false);
+        }
+        if let Some(san) = get_prop(scope, o, "sanitizer").filter(|v| !v.is_undefined()) {
+            set_prop(scope, arg_obj, "sanitizer", san);
+        }
+    } else {
+        set_prop_bool(scope, arg_obj, "runScripts", false);
     }
-    rv_opt(&mut rv, proto_of(scope, global, "TrustedHTMLParserOptions")
-        .and_then(|op| obj_create_proto(scope, op)));
+    let undef = v8::undefined(scope);
+    let Some(out) = pf.call(scope, undef.into(), &[arg_obj.into()]) else {
+        return;
+    };
+    if let Some(res) = proto_of(scope, global, "TrustedHTMLParserOptions")
+        .and_then(|op| obj_create_proto(scope, op))
+    {
+        priv_set(scope, res, b"diting#ttParserOpts", out);
+        rv.set(res.into());
+    }
 });
+
+pub(crate) fn resolve_stream_parser_options<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    opt: Local<'s, v8::Value>,
+) -> Option<Local<'s, v8::Value>> {
+    if let Some(o) = as_obj(opt) {
+        if let Some(inner) =
+            crate::webidl::core::v8_util::priv_get(scope, o, b"diting#ttParserOpts")
+        {
+            return Some(inner);
+        }
+    }
+    if let Some(dp) = get_prop(scope, global, "trustedTypes")
+        .and_then(as_obj)
+        .and_then(|tt| get_prop(scope, tt, "defaultPolicy"))
+        .and_then(as_obj)
+    {
+        if priv_get_obj(scope, dp, PRIV_TT_POLICY)
+            .and_then(|r| get_fn(scope, r, "parse"))
+            .is_some()
+        {
+            let res = crate::webidl::core::value_families::call_method(
+                scope,
+                dp,
+                "createParserOptions",
+                &[opt],
+            )?;
+            if let Some(ro) = as_obj(res) {
+                if let Some(inner) =
+                    crate::webidl::core::v8_util::priv_get(scope, ro, b"diting#ttParserOpts")
+                {
+                    return Some(inner);
+                }
+            }
+        }
+    }
+    Some(opt)
+}
 
 // ---------------------------------------------------------------------------
 // 4. AnimationTrigger / TimelineTrigger / TimelineTriggerRangeList

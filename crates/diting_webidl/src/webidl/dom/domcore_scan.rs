@@ -87,6 +87,11 @@ pub(crate) fn run_post_scan_csp_and_prefetch(
         return;
     }
     if (bits & 0x010) != 0 {
+        if crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:scanPrefetchSubtree")
+            .is_none()
+        {
+            crate::webidl::security::csp_report::ensure_ops_fetch_hooked(scope, global);
+        }
         let _ = priv_call(scope, global, b"diting#g:scanPrefetchSubtree", &[node_v]);
     }
     if (bits & 0x10000) != 0 {

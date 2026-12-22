@@ -630,9 +630,12 @@ async fn page_method(
             inspector_v8::handle_page(hub, id, session, m, params).await
         }
         "Security.setIgnoreCertificateErrors" => {
+            let ignore = params::boolean(params, "ignore")?;
             let engine = {
-                let hub = hub.lock().await;
-                page_of(&hub, session)?.engine_session.clone()
+                let mut hub = hub.lock().await;
+                let page = page_of_mut(&mut hub, session)?;
+                page.ignore_cert_errors = ignore;
+                page.engine_session.clone()
             };
             let body = emulation::page_run(&engine, method, params).await?;
             Ok(Out::from_frames(vec![ok(id, on, body)]))

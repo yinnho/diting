@@ -380,8 +380,16 @@ webidl_cb!(pub(crate) fn cb_form_data_ctor(scope, args, mut rv) {
             } else {
                 (format!("{name_s}.x"), format!("{name_s}.y"))
             };
-            form_data_push_str(sc, h, kx, "0".to_string());
-            form_data_push_str(sc, h, ky, "0".to_string());
+            let (sx, sy) = get_prop(sc, sub, "_ditingLastClickXY")
+                .filter(|v| v.is_string())
+                .and_then(|v| {
+                    let raw = v.to_rust_string_lossy(sc);
+                    let (a, b) = raw.split_once(',')?;
+                    Some((a.to_string(), b.to_string()))
+                })
+                .unwrap_or_else(|| ("0".to_string(), "0".to_string()));
+            form_data_push_str(sc, h, kx, sx);
+            form_data_push_str(sc, h, ky, sy);
             return;
         }
         if !name_s.is_empty() {

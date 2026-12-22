@@ -611,6 +611,8 @@ impl super::PageSlot {
             opener_id: None,
             opener_frame_id: None,
             can_access_opener: false,
+            popup_id: None,
+            ignore_cert_errors: false,
             pending_popup_url: None,
             title,
             loader: 1,

@@ -231,6 +231,7 @@ struct AnimFacts {
     delay: f64,
     infinite: bool,
     iterations: f64,
+    display_none: bool,
 }
 
 fn anim_facts_of(
@@ -244,6 +245,7 @@ fn anim_facts_of(
         delay: 0.0,
         infinite: false,
         iterations: 1.0,
+        display_none: false,
     };
     v8::tc_scope!(let tc, scope);
     let Some(cs) = call_global(tc, global, "getComputedStyle", &[el.into()]).and_then(as_obj)
@@ -257,6 +259,10 @@ fn anim_facts_of(
             .map(|v| v.to_rust_string_lossy(s))
             .unwrap_or_default()
     };
+    if read_prop(tc, "display").trim() == "none" {
+        facts.display_none = true;
+        return facts;
+    }
     let raw = read_prop(tc, "animation-name");
     let raw_t = raw.trim();
     if !raw_t.is_empty() && raw_t != "none" {
@@ -375,6 +381,7 @@ webidl_cb!(fn cb_anim_iter_timer(scope, args) -> Option<()> {
     let infinite = idx_bool(scope, cfg, 6);
     let iterations = idx_f64(scope, cfg, 7).unwrap_or(1.0);
     let k = idx_f64(scope, cfg, 8).unwrap_or(1.0);
+    set_prop_f64(scope, entry, "nextIter", k + 1.0);
     dispatch_animation_event(
         scope,
         global,
@@ -448,6 +455,10 @@ fn start_animation(
     set_prop(scope, entry, "el", el.into());
     set_prop_str(scope, entry, "name", name);
     set_prop_f64(scope, entry, "startElapsed", start_elapsed);
+    let start_wall = date_now(scope, global);
+    set_prop_f64(scope, entry, "startWall", start_wall);
+    set_prop_f64(scope, entry, "delay", facts.delay);
+    set_prop_f64(scope, entry, "nextIter", 1.0);
     let null_v: Local<v8::Value> = v8::null(scope).into();
     set_prop(scope, entry, "endTimer", null_v);
     set_prop(scope, entry, "iterTimer", null_v);
@@ -554,9 +565,81 @@ fn animation_check_one(
         .and_then(|ex| get_prop(scope, ex, "name"))
         .map(|v| v.to_rust_string_lossy(scope));
     if let Some(ex) = existing {
-        if existing_name.as_deref() != facts.name.as_deref() {
+        if facts.display_none || existing_name.as_deref() != facts.name.as_deref() {
             cancel_animation(scope, global, state, nid, ex);
+        } else if let Some(ref name) = facts.name {
+            let prev_delay = prop_f64(scope, ex, "delay").unwrap_or(facts.delay);
+            if (prev_delay - facts.delay).abs() > 1e-6 {
+                set_prop_f64(scope, ex, "delay", facts.delay);
+                let null_v: Local<v8::Value> = v8::null(scope).into();
+                if let Some(et) =
+                    get_prop(scope, ex, "endTimer").filter(|v| !v.is_null_or_undefined())
+                {
+                    let _ = call_global(scope, global, "clearTimeout", &[et]);
+                    set_prop(scope, ex, "endTimer", null_v);
+                }
+                if let Some(it) =
+                    get_prop(scope, ex, "iterTimer").filter(|v| !v.is_null_or_undefined())
+                {
+                    let _ = call_global(scope, global, "clearTimeout", &[it]);
+                    set_prop(scope, ex, "iterTimer", null_v);
+                }
+                let start_wall =
+                    prop_f64(scope, ex, "startWall").unwrap_or_else(|| date_now(scope, global));
+                let elapsed_s = ((date_now(scope, global) - start_wall) / 1000.0) - facts.delay;
+                let k = prop_f64(scope, ex, "nextIter").unwrap_or(1.0);
+                if (facts.infinite || k < facts.iterations) && facts.duration > 0.0 {
+                    let wait_ms = ((facts.duration * k - elapsed_s).max(0.0)) * 1000.0;
+                    arm_iteration_timer(
+                        scope,
+                        global,
+                        state,
+                        el,
+                        ex,
+                        &IterSpec {
+                            name,
+                            delay: facts.delay,
+                            duration: facts.duration,
+                            infinite: facts.infinite,
+                            iterations: facts.iterations,
+                            k,
+                            wait_ms,
+                        },
+                    );
+                }
+                if !facts.infinite {
+                    let end_elapsed = facts.delay.max(0.0) + facts.duration * facts.iterations;
+                    let rem_ms =
+                        ((facts.duration * facts.iterations - elapsed_s).max(0.0)) * 1000.0;
+                    let start_elapsed = prop_f64(scope, ex, "startElapsed").unwrap_or(0.0);
+                    let cfg = v8::Array::new(scope, 6);
+                    cfg.set_index(scope, 0, state.into());
+                    cfg.set_index(scope, 1, el.into());
+                    cfg.set_index(scope, 2, ex.into());
+                    let nv2 = v8_str(scope, name);
+                    cfg.set_index(scope, 3, nv2.into());
+                    let sev2 = v8::Number::new(scope, start_elapsed);
+                    cfg.set_index(scope, 4, sev2.into());
+                    let eev = v8::Number::new(scope, end_elapsed);
+                    cfg.set_index(scope, 5, eev.into());
+                    if let Some(cb) =
+                        make_native_fn(scope, cb_anim_end_timer, "", 0, Some(cfg.into()))
+                    {
+                        let av = v8::Number::new(scope, rem_ms);
+                        if let Some(tid) =
+                            call_global(scope, global, "setTimeout", &[cb.into(), av.into()])
+                        {
+                            set_prop(scope, ex, "endTimer", tid);
+                        }
+                    }
+                }
+            }
         }
+    }
+    if facts.display_none {
+        let u: Local<v8::Value> = v8::undefined(scope).into();
+        priv_set(scope, el, PRIV_ANIM_STARTED, u);
+        return;
     }
     if let Some(ref name) = facts.name {
         if existing.is_none() || existing_name.as_deref() != Some(name.as_str()) {

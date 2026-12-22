@@ -5,14 +5,32 @@ use serde_json::{Value, json};
 
 pub const WPT_BRIDGE_BINDING_NAME: &str = "__ditingWptBridge";
 
-pub fn extract_bridge_binding_payload(val: &Value) -> Option<String> {
+pub fn extract_bridge_binding_payload(val: &Value) -> Option<(Option<String>, String)> {
     if val.get("method").and_then(Value::as_str) != Some("Runtime.bindingCalled") {
         return None;
     }
     if val.pointer("/params/name").and_then(Value::as_str) != Some(WPT_BRIDGE_BINDING_NAME) {
         return None;
     }
-    val.pointer("/params/payload")
+    let sid = val
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let payload = val
+        .pointer("/params/payload")
+        .and_then(Value::as_str)
+        .map(str::to_string)?;
+    Some((sid, payload))
+}
+
+pub fn extract_attached_popup_session(val: &Value) -> Option<String> {
+    if val.get("method").and_then(Value::as_str) != Some("Target.attachedToTarget") {
+        return None;
+    }
+    if val.pointer("/params/targetInfo/type").and_then(Value::as_str) != Some("page") {
+        return None;
+    }
+    val.pointer("/params/sessionId")
         .and_then(Value::as_str)
         .map(str::to_string)
 }
@@ -128,8 +146,8 @@ mod tests {
             }
         });
         assert_eq!(
-            extract_bridge_binding_payload(&matched).as_deref(),
-            Some("{\"id\":1,\"cmd\":\"delete_all_cookies\"}")
+            extract_bridge_binding_payload(&matched),
+            Some((None, "{\"id\":1,\"cmd\":\"delete_all_cookies\"}".to_string()))
         );
 
         let other = json!({

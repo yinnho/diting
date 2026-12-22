@@ -117,6 +117,10 @@ impl LayoutStyleHost for JsLayoutStyleHost {
         !csp.is_empty()
     }
 
+    fn has_header_csp(&self) -> bool {
+        self.shared.borrow().csp.borrow().has_header_policy()
+    }
+
     fn set_viewport(&self, w: f32, h: f32) {
         self.shared.borrow().dom_core.bump_mutation_epoch();
         super::dom::set_viewport_shared(&self.shared, w, h);
@@ -523,7 +527,10 @@ impl LayoutStyleHost for JsLayoutStyleHost {
         }
     }
 
-    fn document_write(&self, html: Option<&str>) -> Vec<(i32, i32)> {
+    fn document_write(
+        &self,
+        html: Option<&str>,
+    ) -> Vec<diting_webidl::layout_host::WritePlacement> {
         let Some(html) = html else {
             let gs = self.shared.borrow();
             #[cfg(feature = "screenshot")]
@@ -539,12 +546,12 @@ impl LayoutStyleHost for JsLayoutStyleHost {
             let stream = slot.get_or_insert_with(crate::write_stream::DocumentWriteStream::new);
             stream
                 .write(html, dom)
-                .iter()
-                .map(|p| {
-                    (
-                        p.parent.map_or(0, |id| id.raw() as i32),
-                        p.node.raw() as i32,
-                    )
+                .into_iter()
+                .map(|p| diting_webidl::layout_host::WritePlacement {
+                    parent: p.parent.map_or(0, |id| id.raw() as i32),
+                    node: p.node.raw() as i32,
+                    flags: p.flags,
+                    script_text: p.script_text,
                 })
                 .collect()
         })

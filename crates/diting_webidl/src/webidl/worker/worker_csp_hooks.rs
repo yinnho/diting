@@ -525,12 +525,10 @@ fn sw_tt_compliant(
         },
     );
     if enforced {
-        let msg = v8_str(
+        crate::webidl::core::convert::throw_type_error_in_caller_realm(
             scope,
             &format!("This document requires '{type_name}' assignment."),
         );
-        let te = v8::Exception::type_error(scope, msg);
-        scope.throw_exception(te);
         return None;
     }
     Some((s, false))

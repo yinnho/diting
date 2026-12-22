@@ -751,6 +751,7 @@ pub fn dress_dedicated_worker_global_scope(
     let global = scope.get_current_context().global(scope);
 
     let saved_crypto = prop_obj(scope, global, "crypto");
+    let saved_idb = prop_obj(scope, global, "indexedDB");
     let saved_nav_subs: Vec<(&str, Local<v8::Value>)> = prop_obj(scope, global, "navigator")
         .map(|gnav| {
             let mut v = Vec::new();
@@ -875,6 +876,7 @@ pub fn dress_dedicated_worker_global_scope(
         "onmessageerror",
         "isSecureContext",
         "crypto",
+        "indexedDB",
     ] {
         let kv = v8_str(scope, extra);
         let _ = global.delete(scope, kv.into());
@@ -980,6 +982,9 @@ pub fn dress_dedicated_worker_global_scope(
     define_readonly_self(scope, global, global);
     if let Some(c) = saved_crypto {
         stamp_worker_priv_state(scope, global, "diting#wgs_crypto", c);
+    }
+    if let Some(idb) = saved_idb {
+        stamp_worker_priv_state(scope, global, "diting#wgs_indexeddb", idb);
     }
     set_prop_str(scope, global, "name", &init.name);
     set_prop_str(scope, global, "origin", &resolved_origin);

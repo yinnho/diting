@@ -904,6 +904,8 @@ pub(crate) fn iframe_win_is_fully_active(
     global: Local<'_, v8::Object>,
     win: Local<'_, v8::Object>,
 ) -> bool {
+    let win =
+        crate::webidl::iframe::iframe_context::unwrap_iframe_win(scope, Local::new(scope, win));
     if win.strict_equals(global.into()) {
         return true;
     }
@@ -960,6 +962,11 @@ pub(crate) fn target_is_fully_active(
     }
     if let Some(rw) = prop_obj(scope, target, "_realmWin") {
         return iframe_win_is_fully_active(scope, global, rw);
+    }
+    if let Some(cw) =
+        crate::webidl::iframe::iframe_context::object_iframe_win(scope, global, target)
+    {
+        return iframe_win_is_fully_active(scope, global, cw);
     }
     if get_prop(scope, target, "frameElement").is_some_and(|v| v.is_object() && !v.is_null())
         || prop_bool(scope, target, "_isIframeWin")

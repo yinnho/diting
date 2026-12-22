@@ -12,7 +12,7 @@ use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
 use v8::Local;
 
 crate::webidl::core::v8_util::ext_refs!(=>
-    cb_select_opt_acc, cb_text_sel_acc, cb_option_factory,
+    cb_select_opt_acc, cb_text_sel_acc, cb_option_factory, cb_fire_select_event,
 );
 
 fn strip_collapse_ascii_ws(s: &str) -> String {
@@ -102,16 +102,66 @@ fn is_option_disabled(scope: &mut v8::PinScope<'_, '_>, opt: Local<'_, v8::Objec
     {
         return true;
     }
-    if let Some(p) = prop_obj(scope, opt, "parentNode") {
+    // HTML §4.10.10: walk ancestors up to `<select>` checking for a disabled `<optgroup>`
+    // (supports customizable-select wrapper elements between `<optgroup>` and `<option>`).
+    let mut cur = prop_obj(scope, opt, "parentNode");
+    for _ in 0..256 {
+        let Some(p) = cur else {
+            break;
+        };
         let ln = prop_str_lossy(scope, p, "localName").unwrap_or_default();
+        if ln == "select" || ln == "option" || ln == "hr" {
+            break;
+        }
         if ln == "optgroup"
             && call_method(scope, p, "hasAttribute", &[dk.into()])
                 .is_some_and(|v| v.boolean_value(scope))
         {
             return true;
         }
+        cur = prop_obj(scope, p, "parentNode");
     }
     false
+}
+
+fn collect_select_options_walk<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    parent: Local<'_, v8::Object>,
+    in_optgroup: bool,
+    depth: usize,
+    out: &mut Vec<Local<'s, v8::Object>>,
+) {
+    if depth >= 128 {
+        return;
+    }
+    let Some(cn) = prop_obj(scope, parent, "childNodes") else {
+        return;
+    };
+    let len = prop_u32(scope, cn, "length").unwrap_or(0);
+    for i in 0..len {
+        let Some(ch) = idx_obj(scope, cn, i) else {
+            continue;
+        };
+        if prop_i32(scope, ch, "nodeType").unwrap_or(0) != 1 {
+            continue;
+        }
+        let ln = prop_str_lossy(scope, ch, "localName").unwrap_or_default();
+        if ln == "option" {
+            out.push(ch);
+            // Do not descend into `<option>`.
+            continue;
+        }
+        if ln == "select" || ln == "hr" {
+            continue;
+        }
+        if ln == "optgroup" {
+            if !in_optgroup {
+                collect_select_options_walk(scope, ch, true, depth + 1, out);
+            }
+            continue;
+        }
+        collect_select_options_walk(scope, ch, in_optgroup, depth + 1, out);
+    }
 }
 
 pub(crate) fn eval_select_options<'s>(
@@ -119,39 +169,7 @@ pub(crate) fn eval_select_options<'s>(
     select_el: Local<'_, v8::Object>,
 ) -> Vec<Local<'s, v8::Object>> {
     let mut out = Vec::new();
-    let ok = v8_str(scope, "option");
-    let Some(list) =
-        call_method(scope, select_el, "querySelectorAll", &[ok.into()]).and_then(as_obj)
-    else {
-        return out;
-    };
-    let len = prop_u32(scope, list, "length").unwrap_or(0);
-    for i in 0..len {
-        let Some(opt) = idx_obj(scope, list, i) else {
-            continue;
-        };
-        // Skip options inside nested <select> elements.
-        let mut nested = false;
-        let mut cur = prop_obj(scope, opt, "parentNode");
-        let mut steps = 0usize;
-        while let Some(p) = cur {
-            if steps >= 16_384 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
-                break;
-            }
-            steps += 1;
-            if p.strict_equals(select_el.into()) {
-                break;
-            }
-            if prop_str_lossy(scope, p, "localName").as_deref() == Some("select") {
-                nested = true;
-                break;
-            }
-            cur = prop_obj(scope, p, "parentNode");
-        }
-        if !nested {
-            out.push(opt);
-        }
-    }
+    collect_select_options_walk(scope, select_el, false, 0, &mut out);
     out
 }
 
@@ -388,12 +406,9 @@ pub(crate) fn maybe_ask_select_reset(
     let is_optgroup = !is_select
         && og_proto
             .is_some_and(|p| crate::webidl::dom::domcore_node::has_proto_fast(scope, parent, p));
-    if !is_select && !is_optgroup {
-        return;
-    }
     let select_el = if is_select {
         parent
-    } else {
+    } else if is_optgroup {
         let Some(p) = prop_obj(scope, parent, "parentNode") else {
             return;
         };
@@ -401,9 +416,40 @@ pub(crate) fn maybe_ask_select_reset(
             .is_some_and(|sp| crate::webidl::dom::domcore_node::has_proto_fast(scope, p, sp))
         {
             p
+        } else if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, parent) {
+            let anc = crate::dom_direct::with_dom_tree_ref(scope, |d| {
+                d.ancestor_local_name(nid, "select")
+            })
+            .unwrap_or(-1);
+            if anc >= 0 {
+                let Some(sel_o) = as_obj(crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(
+                    scope, global, anc,
+                )) else {
+                    return;
+                };
+                sel_o
+            } else {
+                return;
+            }
         } else {
             return;
         }
+    } else if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, parent) {
+        let anc =
+            crate::dom_direct::with_dom_tree_ref(scope, |d| d.ancestor_local_name(nid, "select"))
+                .unwrap_or(-1);
+        if anc >= 0 {
+            let Some(sel_o) = as_obj(crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(
+                scope, global, anc,
+            )) else {
+                return;
+            };
+            sel_o
+        } else {
+            return;
+        }
+    } else {
+        return;
     };
     if let Some(ins) = inserted_node {
         let iln = prop_str(scope, ins, "localName").unwrap_or_default();
@@ -946,13 +992,22 @@ webidl_cb!(pub(crate) fn cb_text_sel_acc(scope, global, args, mut rv) -> Option<
 
                 v.uint32_value(scope)?
             };
+            let old_s = crate::webidl::dom::dom_wrap_sel::sel_start_get(scope, this).unwrap_or(0).min(len);
+            let old_e = crate::webidl::dom::dom_wrap_sel::sel_end_get(scope, this).unwrap_or(0).min(len);
+            let old_d = sel_dir_str(scope, this);
             let clamped = n.min(len);
-            let cur_end = crate::webidl::dom::dom_wrap_sel::sel_end_get(scope, this).unwrap_or(0);
+            let cur_end = old_e;
             crate::webidl::dom::dom_wrap_sel::sel_start_set(scope, this, clamped);
-            if cur_end < clamped {
+            let new_e = if cur_end < clamped {
                 crate::webidl::dom::dom_wrap_sel::sel_end_set(scope, this, clamped);
-            }
+                clamped
+            } else {
+                cur_end
+            };
             let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
+            if (clamped, new_e, old_d.as_str()) != (old_s, old_e, old_d.as_str()) {
+                queue_select_event(scope, global, this);
+            }
         }
         2 => {
             if !is_text_entry(scope, global, this) {
@@ -984,8 +1039,21 @@ webidl_cb!(pub(crate) fn cb_text_sel_acc(scope, global, args, mut rv) -> Option<
 
                 v.uint32_value(scope)?
             };
-            crate::webidl::dom::dom_wrap_sel::sel_end_set(scope, this, n.min(len));
+            let old_s = crate::webidl::dom::dom_wrap_sel::sel_start_get(scope, this).unwrap_or(0).min(len);
+            let old_e = crate::webidl::dom::dom_wrap_sel::sel_end_get(scope, this).unwrap_or(0).min(len);
+            let old_d = sel_dir_str(scope, this);
+            let clamped = n.min(len);
+            let new_s = if clamped < old_s {
+                crate::webidl::dom::dom_wrap_sel::sel_start_set(scope, this, clamped);
+                clamped
+            } else {
+                old_s
+            };
+            crate::webidl::dom::dom_wrap_sel::sel_end_set(scope, this, clamped);
             let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
+            if (new_s, clamped, old_d.as_str()) != (old_s, old_e, old_d.as_str()) {
+                queue_select_event(scope, global, this);
+            }
         }
         4 => {
             if !is_text_entry(scope, global, this) {
@@ -1003,6 +1071,7 @@ webidl_cb!(pub(crate) fn cb_text_sel_acc(scope, global, args, mut rv) -> Option<
                 throw_sel_type_err(scope, this, "selectionDirection");
                 return None;
             }
+            let old_d = sel_dir_str(scope, this);
             let s = args.get(0).to_rust_string_lossy(scope);
             let dir = if s == "forward" || s == "backward" {
                 s.as_str()
@@ -1010,6 +1079,9 @@ webidl_cb!(pub(crate) fn cb_text_sel_acc(scope, global, args, mut rv) -> Option<
                 "none"
             };
             crate::webidl::dom::dom_wrap_sel::sel_dir_set(scope, this, dir);
+            if dir != old_d.as_str() {
+                queue_select_event(scope, global, this);
+            }
         }
         6 => {
             // setSelectionRange(start, end, direction)
@@ -1048,8 +1120,12 @@ webidl_cb!(pub(crate) fn cb_text_sel_acc(scope, global, args, mut rv) -> Option<
                 .filter(|v| !v.is_null() && !v.is_undefined())
                 .map(|v| v.to_rust_string_lossy(scope).encode_utf16().count() as u32)
                 .unwrap_or(0);
-            let s = raw_s.min(cur_len);
-            let e = raw_e.min(cur_len).max(s);
+            let old_s = crate::webidl::dom::dom_wrap_sel::sel_start_get(scope, this).unwrap_or(0).min(cur_len);
+            let old_e = crate::webidl::dom::dom_wrap_sel::sel_end_get(scope, this).unwrap_or(0).min(cur_len);
+            let old_d = sel_dir_str(scope, this);
+            // HTML §4.10.5.2.9: clamp end to value length; if end < start, set start = end.
+            let e = raw_e.min(cur_len);
+            let s = raw_s.min(cur_len).min(e);
             let dir = if ds_raw == "forward" || ds_raw == "backward" {
                 ds_raw.as_str()
             } else {
@@ -1059,6 +1135,9 @@ webidl_cb!(pub(crate) fn cb_text_sel_acc(scope, global, args, mut rv) -> Option<
             crate::webidl::dom::dom_wrap_sel::sel_end_set(scope, this, e);
             crate::webidl::dom::dom_wrap_sel::sel_dir_set(scope, this, dir);
             let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
+            if (s, e, dir) != (old_s, old_e, old_d.as_str()) {
+                queue_select_event(scope, global, this);
+            }
         }
         7 => {
             // setRangeText(replacement, start, end, selectMode)
@@ -1121,8 +1200,9 @@ webidl_cb!(pub(crate) fn cb_text_sel_acc(scope, global, args, mut rv) -> Option<
             let start = raw_start.min(val_len);
             let end = raw_end.min(val_len);
             let repl_len = repl.encode_utf16().count() as u32;
-            let old_start = crate::webidl::dom::dom_wrap_sel::sel_start_get(scope, this).unwrap_or(start);
-            let old_end = crate::webidl::dom::dom_wrap_sel::sel_end_get(scope, this).unwrap_or(end);
+            let old_start = crate::webidl::dom::dom_wrap_sel::sel_start_get(scope, this).unwrap_or(start).min(val_len);
+            let old_end = crate::webidl::dom::dom_wrap_sel::sel_end_get(scope, this).unwrap_or(end).min(val_len);
+            let old_dir = sel_dir_str(scope, this);
             let new_val = format!(
                 "{}{}{}",
                 slice_utf16(&str_val, 0, Some(start as usize)),
@@ -1131,49 +1211,37 @@ webidl_cb!(pub(crate) fn cb_text_sel_acc(scope, global, args, mut rv) -> Option<
             );
             let new_len = new_val.encode_utf16().count() as u32;
             set_prop_str(scope, this, "value", &new_val);
-            match mode.as_str() {
-                "select" => {
-                    crate::webidl::dom::dom_wrap_sel::sel_start_set(scope, this, start);
-                    crate::webidl::dom::dom_wrap_sel::sel_end_set(scope, this, start + repl_len);
-                    crate::webidl::dom::dom_wrap_sel::sel_dir_set(scope, this, "none");
-                }
-                "start" => {
-                    crate::webidl::dom::dom_wrap_sel::sel_start_set(scope, this, start);
-                    crate::webidl::dom::dom_wrap_sel::sel_end_set(scope, this, start);
-                    crate::webidl::dom::dom_wrap_sel::sel_dir_set(scope, this, "none");
-                }
-                "end" => {
-                    crate::webidl::dom::dom_wrap_sel::sel_start_set(scope, this, start + repl_len);
-                    crate::webidl::dom::dom_wrap_sel::sel_end_set(scope, this, start + repl_len);
-                    crate::webidl::dom::dom_wrap_sel::sel_dir_set(scope, this, "none");
-                }
+            let (new_s, new_e, new_d) = match mode.as_str() {
+                "select" => (start, start + repl_len, "none"),
+                "start" => (start, start, "none"),
+                "end" => (start + repl_len, start + repl_len, "none"),
                 _ => {
-                    if old_start < end && old_end > start {
-                        crate::webidl::dom::dom_wrap_sel::sel_start_set(scope, this, start);
-                        crate::webidl::dom::dom_wrap_sel::sel_end_set(scope, this, start + repl_len);
+                    // HTML §4.10.5.2.9 step 14.4 ("preserve"):
+                    let delta = repl_len as i64 - (end as i64 - start as i64);
+                    let ns = if old_start > end {
+                        (old_start as i64 + delta).max(0) as u32
+                    } else if old_start > start {
+                        start
                     } else {
-                        let shift = |p: u32| -> u32 {
-                            if p > end {
-                                (p as i64 + repl_len as i64 - (end as i64 - start as i64)).max(0)
-                                    as u32
-                            } else {
-                                p
-                            }
-                        };
-                        crate::webidl::dom::dom_wrap_sel::sel_start_set(
-                            scope,
-                            this,
-                            shift(old_start).min(new_len),
-                        );
-                        crate::webidl::dom::dom_wrap_sel::sel_end_set(
-                            scope,
-                            this,
-                            shift(old_end).min(new_len),
-                        );
-                    }
+                        old_start
+                    };
+                    let ne = if old_end > end {
+                        (old_end as i64 + delta).max(0) as u32
+                    } else if old_end > start {
+                        start + repl_len
+                    } else {
+                        old_end
+                    };
+                    (ns.min(new_len), ne.min(new_len), old_dir.as_str())
                 }
-            }
+            };
+            crate::webidl::dom::dom_wrap_sel::sel_start_set(scope, this, new_s);
+            crate::webidl::dom::dom_wrap_sel::sel_end_set(scope, this, new_e);
+            crate::webidl::dom::dom_wrap_sel::sel_dir_set(scope, this, new_d);
             let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
+            if (new_s, new_e, new_d) != (old_start, old_end, old_dir.as_str()) {
+                queue_select_event(scope, global, this);
+            }
         }
         8 => {
             // select()
@@ -1182,13 +1250,64 @@ webidl_cb!(pub(crate) fn cb_text_sel_acc(scope, global, args, mut rv) -> Option<
                 return None;
             }
             let len = val.to_rust_string_lossy(scope).encode_utf16().count() as u32;
+            let old_s = crate::webidl::dom::dom_wrap_sel::sel_start_get(scope, this).unwrap_or(0).min(len);
+            let old_e = crate::webidl::dom::dom_wrap_sel::sel_end_get(scope, this).unwrap_or(0).min(len);
+            let old_d = sel_dir_str(scope, this);
             crate::webidl::dom::dom_wrap_sel::sel_start_set(scope, this, 0);
             crate::webidl::dom::dom_wrap_sel::sel_end_set(scope, this, len);
             crate::webidl::dom::dom_wrap_sel::sel_dir_set(scope, this, "none");
             let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
+            if (0, len, "none") != (old_s, old_e, old_d.as_str()) {
+                queue_select_event(scope, global, this);
+            }
         }
         _ => {}
     }
+});
+
+fn sel_dir_str(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) -> String {
+    crate::webidl::dom::dom_wrap_sel::sel_dir_get(scope, this)
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| "none".to_string())
+}
+
+fn queue_select_event(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) {
+    if prop_bool(scope, el, "_ditingSelectPending") {
+        return;
+    }
+    set_prop_bool(scope, el, "_ditingSelectPending", true);
+    if let Some(cb) = v8::Function::builder_raw(cb_fire_select_event)
+        .data(el.into())
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope)
+    {
+        let z = v8::Integer::new(scope, 0);
+        let _ = call_global(scope, global, "setTimeout", &[cb.into(), z.into()]);
+    }
+}
+
+webidl_cb!(pub(crate) fn cb_fire_select_event(scope, global, args) -> Option<()> {
+    let el = as_obj(args.data())?;
+    set_prop_bool(scope, el, "_ditingSelectPending", false);
+    let ev_ctor = crate::webidl::core::v8_util::prop_fn(scope, global, "Event")?;
+    let ty = v8_str(scope, "select");
+    let init = v8::Object::new(scope);
+    let tr = v8::Boolean::new(scope, true);
+    let fl = v8::Boolean::new(scope, false);
+    set_prop(scope, init, "bubbles", tr.into());
+    set_prop(scope, init, "cancelable", fl.into());
+    let ev = ev_ctor.new_instance(scope, &[ty.into(), init.into()])?;
+    let mk = crate::webidl::core::v8_util::priv_get_fn(scope, global, b"diting#g:markTrusted");
+    let ev_v: Local<v8::Value> = match mk {
+        Some(m) => m.call(scope, global.into(), &[ev.into()]).unwrap_or(ev.into()),
+        None => ev.into(),
+    };
+    let _ = call_method(scope, el, "dispatchEvent", &[ev_v]);
 });
 
 webidl_cb!(pub(crate) fn cb_option_factory(scope, args, mut rv) -> Option<()> {

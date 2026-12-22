@@ -499,12 +499,27 @@ fn compute_validity<'s>(
                 out.value_missing = true;
             } else if placeholder {
                 if let Some(&first_opt) = opts.first() {
-                    let direct_child = get_prop(scope, first_opt, "parentNode")
-                        .is_some_and(|p| p.strict_equals(el.into()));
+                    // HTML §4.10.7: placeholder label option must not have an
+                    // `<optgroup>` ancestor between it and the `<select>`.
+                    let mut inside_optgroup = false;
+                    let mut cur = prop_obj(scope, first_opt, "parentNode");
+                    for _ in 0..256 {
+                        let Some(p) = cur else {
+                            break;
+                        };
+                        if p.strict_equals(el.into()) {
+                            break;
+                        }
+                        if elem_local_name(scope, p) == "optgroup" {
+                            inside_optgroup = true;
+                            break;
+                        }
+                        cur = prop_obj(scope, p, "parentNode");
+                    }
                     let first_empty = prop_str_lossy(scope, first_opt, "value")
                         .unwrap_or_default()
                         .is_empty();
-                    if direct_child
+                    if !inside_optgroup
                         && first_empty
                         && sel.len() == 1
                         && sel[0].strict_equals(first_opt.into())

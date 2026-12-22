@@ -547,7 +547,110 @@ webidl_cb!(fn cb_media_call(scope, args, mut rv) -> Option<()> {
                     "EncodingError",
                 )
             } else {
-                promise_resolve_undef(scope)
+                let st_rec = img_state_get_rec(scope, el);
+                let is_complete = st_rec
+                    .and_then(|st| crate::webidl::fetch::blob_form::get_prop(scope, st, "complete"))
+                    .is_none_or(|v| v.boolean_value(scope));
+                if is_complete {
+                    let is_broken = st_rec
+                        .and_then(|st| {
+                            crate::webidl::fetch::blob_form::get_prop(scope, st, "broken")
+                        })
+                        .is_some_and(|v| v.boolean_value(scope));
+                    if is_broken {
+                        promise_reject_dom(
+                            scope,
+                            "The source image cannot be decoded.",
+                            "EncodingError",
+                        )
+                    } else {
+                        promise_resolve_undef(scope)
+                    }
+                } else {
+                    let global = scope.get_current_context().global(scope);
+                    let wr = crate::webidl::core::v8_util::prop_obj(scope, global, "Promise")
+                        .and_then(|pc| {
+                            crate::webidl::fetch::blob_form::call_method(
+                                scope,
+                                pc,
+                                "withResolvers",
+                                &[],
+                            )
+                        })
+                        .and_then(crate::webidl::core::v8_util::as_obj);
+                    if let Some(wr) = wr {
+                        let prom =
+                            crate::webidl::fetch::blob_form::get_prop(scope, wr, "promise");
+                        let res_fn =
+                            crate::webidl::core::v8_util::prop_fn(scope, wr, "resolve");
+                        let rej_fn =
+                            crate::webidl::core::v8_util::prop_fn(scope, wr, "reject");
+                        if let (Some(prom), Some(res_f), Some(rej_f)) = (prom, res_fn, rej_fn) {
+                            let opts = v8::Object::new(scope);
+                            let tr = v8::Boolean::new(scope, true);
+                            crate::webidl::fetch::blob_form::set_prop(
+                                scope,
+                                opts,
+                                "once",
+                                tr.into(),
+                            );
+                            let on_ok = v8::Function::builder(
+                                |s: &mut v8::PinScope<'_, '_>,
+                                 a: v8::FunctionCallbackArguments<'_>,
+                                 rv: v8::ReturnValue<'_>| {
+                                    diting_runtime::op_reg::guard_v8_fn(s, a, rv, |s, a, _| {
+                                        if let Ok(f) = Local::<v8::Function>::try_from(a.data()) {
+                                            let u = v8::undefined(s);
+                                            let _ = f.call(s, u.into(), &[u.into()]);
+                                        }
+                                    });
+                                },
+                            )
+                            .data(res_f.into())
+                            .build(scope);
+                            let on_err = v8::Function::builder(
+                                |s: &mut v8::PinScope<'_, '_>,
+                                 a: v8::FunctionCallbackArguments<'_>,
+                                 rv: v8::ReturnValue<'_>| {
+                                    diting_runtime::op_reg::guard_v8_fn(s, a, rv, |s, a, _| {
+                                        if let Ok(f) = Local::<v8::Function>::try_from(a.data()) {
+                                            let u = v8::undefined(s);
+                                            let err = crate::webidl::core::convert::new_dom_exception(
+                                                s,
+                                                "The source image cannot be decoded.",
+                                                "EncodingError",
+                                            );
+                                            let _ = f.call(s, u.into(), &[err]);
+                                        }
+                                    });
+                                },
+                            )
+                            .data(rej_f.into())
+                            .build(scope);
+                            if let (Some(ok_f), Some(er_f)) = (on_ok, on_err) {
+                                let lk = istr(scope, b"load");
+                                let ek = istr(scope, b"error");
+                                let _ = crate::webidl::fetch::blob_form::call_method(
+                                    scope,
+                                    el,
+                                    "addEventListener",
+                                    &[lk.into(), ok_f.into(), opts.into()],
+                                );
+                                let _ = crate::webidl::fetch::blob_form::call_method(
+                                    scope,
+                                    el,
+                                    "addEventListener",
+                                    &[ek.into(), er_f.into(), opts.into()],
+                                );
+                            }
+                            Some(prom)
+                        } else {
+                            promise_resolve_undef(scope)
+                        }
+                    } else {
+                        promise_resolve_undef(scope)
+                    }
+                }
             };
             rv_opt(&mut rv, p);
         }

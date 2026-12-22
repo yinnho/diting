@@ -38,22 +38,36 @@ fn holder_is_same_origin(
     global: Local<'_, v8::Object>,
     holder: Local<'_, v8::Array>,
 ) -> bool {
-    let Some(el) = idx_obj(scope, holder, 1) else {
+    if let Some(el) = idx_obj(scope, holder, 1) {
+        if prop_bool(scope, el, "_iframeBlocked") {
+            return false;
+        }
+        if let Some(inc) = super::iframe_nav::active_incumbent_window(scope, global) {
+            if holder
+                .get_index(scope, 0)
+                .is_some_and(|p| inc.strict_equals(p))
+                || live_win_from_holder(scope, holder).is_some_and(|w| inc.strict_equals(w.into()))
+            {
+                return true;
+            }
+        }
+        return is_same_origin_frame(scope, global, el);
+    }
+    let Some(target_win) = live_win_from_holder(scope, holder) else {
         return false;
     };
-    if prop_bool(scope, el, "_iframeBlocked") {
-        return false;
+    let caller_win = super::iframe_nav::active_incumbent_window(scope, global)
+        .and_then(as_obj)
+        .unwrap_or(global);
+    if caller_win.strict_equals(target_win.into()) {
+        return true;
     }
-    if let Some(inc) = super::iframe_nav::active_incumbent_window(scope, global) {
-        if holder
-            .get_index(scope, 0)
-            .is_some_and(|p| inc.strict_equals(p))
-            || live_win_from_holder(scope, holder).is_some_and(|w| inc.strict_equals(w.into()))
-        {
-            return true;
-        }
-    }
-    is_same_origin_frame(scope, global, el)
+    super::iframe_nav::is_same_origin_domain_windows(
+        scope,
+        global,
+        Some(caller_win),
+        Some(target_win),
+    )
 }
 
 pub(crate) fn unwrap_window_proxy_el<'s>(
@@ -139,6 +153,69 @@ webidl_cb!(pub(crate) fn cb_xo_loc_trap(scope, global, args, mut rv) -> Option<(
     let target = live_win_from_holder(scope, holder)?;
     let op = idx_i32(scope, cfg, 1).unwrap_or(-1);
     let prop = args.get(1);
+    if holder_is_same_origin(scope, global, holder) {
+        if let Some(loc) = prop_obj(scope, target, "location") {
+            if let Some(refl) = prop_obj(scope, global, "Reflect") {
+                match op {
+                    0 => {
+                        rv_opt(&mut rv, call_method(scope, refl, "get", &[loc.into(), prop]));
+                        return None;
+                    }
+                    1 => {
+                        rv_opt(
+                            &mut rv,
+                            call_method(scope, refl, "set", &[loc.into(), prop, args.get(2)]),
+                        );
+                        return None;
+                    }
+                    2 => {
+                        rv_opt(&mut rv, call_method(scope, refl, "has", &[loc.into(), prop]));
+                        return None;
+                    }
+                    3 => {
+                        rv_opt(
+                            &mut rv,
+                            call_method(
+                                scope,
+                                refl,
+                                "getOwnPropertyDescriptor",
+                                &[loc.into(), prop],
+                            ),
+                        );
+                        return None;
+                    }
+                    4 => {
+                        rv_opt(
+                            &mut rv,
+                            call_method(scope, refl, "deleteProperty", &[loc.into(), prop]),
+                        );
+                        return None;
+                    }
+                    5 => {
+                        rv_opt(
+                            &mut rv,
+                            call_method(
+                                scope,
+                                refl,
+                                "defineProperty",
+                                &[loc.into(), prop, args.get(2)],
+                            ),
+                        );
+                        return None;
+                    }
+                    6 => {
+                        rv_opt(&mut rv, call_method(scope, refl, "getPrototypeOf", &[loc.into()]));
+                        return None;
+                    }
+                    7 => {
+                        rv_opt(&mut rv, call_method(scope, refl, "ownKeys", &[loc.into()]));
+                        return None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
     let prop_str = if prop.is_string() {
         Some(prop.to_rust_string_lossy(scope))
     } else {
@@ -491,7 +568,12 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
                                         super::iframe_nav::is_same_origin_with_host(
                                             scope, global, fe,
                                         )
-                                    })
+                                    }) || super::iframe_nav::is_same_origin_domain_windows(
+                                        scope,
+                                        global,
+                                        Some(iw),
+                                        Some(global),
+                                    )
                                 });
                                 if !caller_same_with_top {
                                     if let Some(tp) = top_xo_window_proxy(scope, global) {
@@ -513,9 +595,15 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
                                         Some(vo),
                                         "",
                                     );
-                                    !caller_o.is_empty()
+                                    (!caller_o.is_empty()
                                         && caller_o != "null"
-                                        && caller_o == target_o
+                                        && caller_o == target_o)
+                                        || super::iframe_nav::is_same_origin_domain_windows(
+                                            scope,
+                                            global,
+                                            inc,
+                                            Some(vo),
+                                        )
                                 };
                                 if !same {
                                     if let Some(xp) =

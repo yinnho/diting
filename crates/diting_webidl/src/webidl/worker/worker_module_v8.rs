@@ -22,7 +22,7 @@ use super::worker_core::{
     call_method, log_console_error, mk_step_fn, promise_reject, promise_resolve,
 };
 use super::worker_module_eval::{cb_worker_mod_step, fire_bootstrap_fail};
-use crate::webidl::core::v8_util::{as_obj, prop_obj, prop_str, set_prop_str};
+use crate::webidl::core::v8_util::{as_fn, as_obj, prop_obj, prop_str, set_prop_str, webidl_cb};
 use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::make_native_fn;
 use crate::webidl::html::script_prep::decode_data_text_url_rust;
@@ -942,6 +942,82 @@ fn ensure_module_graph_opts<'s>(
     Some(p2)
 }
 
+fn remap_error_to_current_realm<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    err: Local<'s, v8::Value>,
+) -> Local<'s, v8::Value> {
+    let Some(obj) = as_obj(err) else {
+        return err;
+    };
+    let name = get_prop(scope, obj, "name")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let msg = get_prop(scope, obj, "message")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let msg_v = v8_str(scope, &msg);
+    match name.as_str() {
+        "TypeError" => v8::Exception::type_error(scope, msg_v),
+        "RangeError" => v8::Exception::range_error(scope, msg_v),
+        "SyntaxError" => v8::Exception::syntax_error(scope, msg_v),
+        "ReferenceError" => v8::Exception::reference_error(scope, msg_v),
+        "Error" => v8::Exception::error(scope, msg_v),
+        // Preserve DOMException and custom user errors as-is.
+        _ => err,
+    }
+}
+
+webidl_cb!(fn cb_bare_worker_fetch_rethrow(scope, args) {
+    let mapped = remap_error_to_current_realm(scope, args.get(0));
+    scope.throw_exception(mapped);
+});
+
+webidl_cb!(fn cb_bare_worker_fetch(scope, global, args, mut rv) -> Option<()> {
+    let orig = as_fn(args.data())?;
+    let argc = args.length().max(0) as usize;
+    let mut fwd = Vec::with_capacity(argc);
+    for i in 0..argc {
+        fwd.push(args.get(i as i32));
+    }
+    let prom_ctor = prop_obj(scope, global, "Promise");
+    let ret = {
+        v8::tc_scope!(let tc, scope);
+        let r = orig.call(tc, args.this().into(), &fwd);
+        if tc.has_caught() {
+            let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
+            let mapped = remap_error_to_current_realm(tc, ex);
+            if let Some(pc) = prom_ctor {
+                if let Some(rej) = call_method(tc, pc, "reject", &[mapped]) {
+                    rv.set(rej);
+                    return None;
+                }
+            }
+            tc.throw_exception(mapped);
+            return None;
+        }
+        r
+    };
+    let val = ret.unwrap_or_else(|| v8::undefined(scope).into());
+    if let Some(pc) = prom_ctor {
+        if let Some(w_prom) = call_method(scope, pc, "resolve", &[val]).and_then(as_obj) {
+            if let Some(on_err) =
+                make_native_fn(scope, cb_bare_worker_fetch_rethrow, "", 1, None)
+            {
+                let undef: Local<v8::Value> = v8::undefined(scope).into();
+                if let Some(chained) = call_method(scope, w_prom, "then", &[undef, on_err.into()]) {
+                    rv.set(chained);
+                    return None;
+                }
+            }
+            rv.set(w_prom.into());
+            return None;
+        }
+    }
+    rv.set(val);
+});
+
 pub(crate) fn populate_bare_worker_context(
     scope: &mut v8::PinScope<'_, '_>,
     main_ctx: Local<'_, v8::Context>,
@@ -955,6 +1031,8 @@ pub(crate) fn populate_bare_worker_context(
     let proto_opt = wself_raw.get_prototype(scope);
     let crypto_priv =
         crate::webidl::core::v8_util::priv_get(scope, wself_raw, b"diting#wgs_crypto");
+    let idb_priv =
+        crate::webidl::core::v8_util::priv_get(scope, wself_raw, b"diting#wgs_indexeddb");
     let perf_priv =
         crate::webidl::core::v8_util::priv_get(scope, wself_raw, b"diting#wgs_performance");
     let csp_chk_priv =
@@ -1018,6 +1096,9 @@ pub(crate) fn populate_bare_worker_context(
         if let Some(c) = crypto_priv {
             crate::webidl::core::v8_util::priv_set(wscope, wg, b"diting#wgs_crypto", c);
         }
+        if let Some(idb) = idb_priv {
+            crate::webidl::core::v8_util::priv_set(wscope, wg, b"diting#wgs_indexeddb", idb);
+        }
         if let Some(p) = perf_priv {
             crate::webidl::core::v8_util::priv_set(wscope, wg, b"diting#wgs_performance", p);
         }
@@ -1080,6 +1161,19 @@ pub(crate) fn populate_bare_worker_context(
                 Some(flag.into()),
             ) {
                 set_prop(wscope, wg, "importScripts", imp_fn.into());
+            }
+        }
+        // Wrap `fetch` inside `wctx` so rejections/throws carry the bare worker
+        // realm's own `TypeError`/`Error` intrinsics instead of the parent realm's.
+        if let Some(orig_fetch) = crate::webidl::core::v8_util::prop_fn(wscope, wg, "fetch") {
+            if let Some(wrapped_fetch) = make_native_fn(
+                wscope,
+                cb_bare_worker_fetch,
+                "fetch",
+                1,
+                Some(orig_fetch.into()),
+            ) {
+                set_prop(wscope, wg, "fetch", wrapped_fetch.into());
             }
         }
         define_readonly_self(wscope, wg, wg);

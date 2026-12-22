@@ -175,7 +175,7 @@ impl Page {
                                     true,
                                     node.get_attribute("crossorigin"),
                                 );
-                                let nonce = node.get_attribute("nonce").map(str::to_string);
+                                let nonce = dom.effective_nonce(nid);
                                 (!href.is_empty()).then(|| (href.to_string(), rt, nonce))
                             })
                             .take(MAX_MODULEPRELOAD_HINTS)

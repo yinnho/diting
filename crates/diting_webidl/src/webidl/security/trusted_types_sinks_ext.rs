@@ -5,12 +5,30 @@
 //! and dynamic `<meta http-equiv="Content-Security-Policy">` enforcement.
 
 use super::{get_proto_obj, wrap_accessor_getter, wrap_accessor_setter, wrap_method};
+use std::cell::Cell;
+
+thread_local! {
+    static IN_SCRIPT_TT_REWRITE: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn is_in_script_tt_rewrite() -> bool {
+    IN_SCRIPT_TT_REWRITE.with(Cell::get)
+}
+
+fn with_script_tt_rewrite<R>(f: impl FnOnce() -> R) -> R {
+    IN_SCRIPT_TT_REWRITE.with(|c| {
+        let prev = c.replace(true);
+        let out = f();
+        c.set(prev);
+        out
+    })
+}
 use crate::dom_wrapper::{
     dom_brand_tag_id, dom_node_brand, DOM_BRAND_COMMENT, DOM_BRAND_ELEMENT, DOM_BRAND_FRAGMENT,
     DOM_BRAND_SHADOW_ROOT, DOM_BRAND_TEXT, HTML_TAG_HEAD, HTML_TAG_IFRAME, HTML_TAG_LINK,
     HTML_TAG_SCRIPT,
 };
-use crate::webidl::core::convert::{illegal_invocation, new_dom_exception, throw_type_error};
+use crate::webidl::core::convert::{illegal_invocation, new_dom_exception};
 use crate::webidl::core::v8_util::{
     as_arr, as_fn, as_obj, as_set, idx_bool, idx_fn, idx_obj, priv_get_obj, priv_set,
     promise_reject as reject_promise, prop_bool, prop_fn, prop_obj, prop_str, prop_u32,
@@ -757,13 +775,15 @@ fn pre_prepare_single_script_tt(
         return;
     };
     let out_str = out_v8.to_rust_string_lossy(scope);
-    if out_str != cur_str {
-        with_skip_attr_tt_check(|| {
-            set_prop(scope, script, "textContent", out_v8);
-        });
-    }
     let _ = script.set_private(scope, st_pk, out_v8);
     let _ = script.delete_private(scope, taint_pk);
+    if out_str != cur_str {
+        with_script_tt_rewrite(|| {
+            with_skip_attr_tt_check(|| {
+                set_prop(scope, script, "textContent", out_v8);
+            });
+        });
+    }
     if ty_lower == "importmap" {
         let nonce_s = prop_str(scope, script, "nonce")
             .filter(|s| !s.is_empty())
@@ -1237,7 +1257,7 @@ webidl_cb!(fn cb_tt_create_policy_wrap(scope, args, mut rv) -> Option<()> {
             {
                 queue_iframe_csp_violations(scope, global, doc, win, doc, res_obj);
                 if prop_bool(scope, res_obj, "blocked") {
-                    throw_type_error(
+                    crate::webidl::core::convert::throw_type_error_in_caller_realm(
                         scope,
                         &format!(
                             "Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': Policy \"{name_rust}\" disallowed."
@@ -1284,7 +1304,7 @@ webidl_cb!(fn cb_tt_create_policy_wrap(scope, args, mut rv) -> Option<()> {
     )
     .is_none_or(|v| v.boolean_value(scope));
     if !allowed {
-        throw_type_error(
+        crate::webidl::core::convert::throw_type_error_in_caller_realm(
             scope,
             &format!(
                 "Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': Policy \"{name_rust}\" disallowed."

@@ -548,7 +548,7 @@ webidl_cb!(fn cb_sr_clone_node(scope) {
     );
 });
 
-webidl_cb!(fn cb_sr_set_html_unsafe(scope, args) {
+webidl_cb!(fn cb_sr_set_html_unsafe(scope, global, args) {
     if !crate::webidl::finalize::finalize_ladders::check_min_args(
         scope,
         args.length(),
@@ -558,7 +558,15 @@ webidl_cb!(fn cb_sr_set_html_unsafe(scope, args) {
     ) {
         return;
     }
-    set_sr_html_and_notify(scope, "set_html_unsafe", args.this(), args.get(0));
+    let this = args.this();
+    let run_scripts = args.length() > 1
+        && crate::webidl::core::v8_util::as_obj(args.get(1))
+            .and_then(|o| get_prop(scope, o, "runScripts"))
+            .is_some_and(|v| v.boolean_value(scope));
+    set_sr_html_and_notify(scope, "set_html_unsafe", this, args.get(0));
+    if run_scripts {
+        crate::webidl::html::html_insert::run_inserted_scripts_async(scope, global, &[this]);
+    }
 });
 
 webidl_cb!(fn cb_sr_get_html(scope, global, args, mut rv) {

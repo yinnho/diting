@@ -389,14 +389,29 @@ webidl_cb!(fn cb_dispatch_trusted_click(scope, global, args, mut rv) {
         && elem_attr(scope, target, "type").is_some_and(|t| t.eq_ignore_ascii_case("image"))
     {
         if let Some(ev_o) = as_obj(event) {
-            let ox = prop_f64(scope, ev_o, "offsetX")
+            let cx = prop_f64(scope, ev_o, "clientX")
                 .filter(|v| v.is_finite())
-                .unwrap_or(0.0)
-                .trunc() as i64;
-            let oy = prop_f64(scope, ev_o, "offsetY")
+                .unwrap_or(0.0);
+            let cy = prop_f64(scope, ev_o, "clientY")
                 .filter(|v| v.is_finite())
-                .unwrap_or(0.0)
-                .trunc() as i64;
+                .unwrap_or(0.0);
+            let (left, top) = {
+                v8::tc_scope!(let tc, scope);
+                call_method(tc, target, "getBoundingClientRect", &[])
+                    .and_then(as_obj)
+                    .map(|r| {
+                        let l = prop_f64(tc, r, "left")
+                            .filter(|n| n.is_finite())
+                            .unwrap_or(0.0);
+                        let t = prop_f64(tc, r, "top")
+                            .filter(|n| n.is_finite())
+                            .unwrap_or(0.0);
+                        (l, t)
+                    })
+                    .unwrap_or((0.0, 0.0))
+            };
+            let ox = (cx - left).floor() as i64;
+            let oy = (cy - top).floor() as i64;
             set_prop_str(scope, target, "_ditingLastClickXY", &format!("{ox},{oy}"));
         }
     }
@@ -419,6 +434,12 @@ webidl_cb!(fn cb_dispatch_trusted_click(scope, global, args, mut rv) {
                 } else {
                     let flip_changed = flip.and_then(as_obj).and_then(|fo| {
                         let fel = prop_obj(tc, fo, "el")?;
+                        let fel_type = elem_attr(tc, fel, "type")
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                        if !matches!(fel_type.as_str(), "checkbox" | "radio") {
+                            return None;
+                        }
                         let cur = prop_bool(tc, fel, "checked");
                         let old = prop_bool(tc, fo, "oldChecked");
                         if cur != old {

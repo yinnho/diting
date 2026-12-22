@@ -1053,6 +1053,45 @@ pub(crate) fn is_same_origin_with_host(
     fo != "null" && host_origin == fo
 }
 
+/// HTML §7.5 "same origin-domain" check: true when both `win_a` and `win_b`
+/// explicitly relaxed `document.domain` to the same effective domain and share
+/// a non-opaque URL scheme.
+pub(crate) fn is_same_origin_domain_windows(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    win_a: Option<Local<'_, v8::Object>>,
+    win_b: Option<Local<'_, v8::Object>>,
+) -> bool {
+    let doc_of = |sc: &mut v8::PinScope<'_, '_>,
+                  w: Option<Local<'_, v8::Object>>|
+     -> Option<(String, String)> {
+        let wo = w.unwrap_or(global);
+        let doc = if wo.strict_equals(global.into()) {
+            prop_obj(sc, global, "document")?
+        } else {
+            prop_obj(sc, wo, "_doc")
+                .or_else(|| frame_el_of_win(sc, wo).and_then(|fe| prop_obj(sc, fe, "_iframeDoc")))?
+        };
+        if !prop_bool(sc, doc, "_domainSet") {
+            return None;
+        }
+        let dom = prop_str(sc, doc, "_domainOverride").filter(|s| !s.is_empty())?;
+        let orig = window_origin(sc, global, Some(wo), "");
+        if orig.is_empty() || orig == "null" {
+            return None;
+        }
+        let scheme = orig.split("://").next().unwrap_or("").to_ascii_lowercase();
+        if scheme.is_empty() {
+            return None;
+        }
+        Some((scheme, dom))
+    };
+    let (Some((sa, da)), Some((sb, db))) = (doc_of(scope, win_a), doc_of(scope, win_b)) else {
+        return false;
+    };
+    sa == sb && da == db
+}
+
 pub(crate) fn is_same_origin_frame(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -1082,7 +1121,11 @@ pub(crate) fn is_same_origin_frame(
                             .is_some_and(|fe| !is_sandboxed_opaque(scope, fe))
                     }));
         }
-        return !caller_origin.is_empty() && caller_origin == host_origin;
+        if !caller_origin.is_empty() && caller_origin == host_origin {
+            return true;
+        }
+        let target_win = prop_obj(scope, el, "_iframeWin");
+        return is_same_origin_domain_windows(scope, global, inc, target_win);
     }
     if caller_origin.is_empty() || caller_origin == "null" {
         return false;
@@ -1090,7 +1133,11 @@ pub(crate) fn is_same_origin_frame(
     let Some(fo) = parse_origin_rust(&frame_url) else {
         return false;
     };
-    fo != "null" && caller_origin == fo
+    if fo != "null" && caller_origin == fo {
+        return true;
+    }
+    let target_win = prop_obj(scope, el, "_iframeWin");
+    is_same_origin_domain_windows(scope, global, inc, target_win)
 }
 
 pub(crate) fn find_named_child_frame<'s>(

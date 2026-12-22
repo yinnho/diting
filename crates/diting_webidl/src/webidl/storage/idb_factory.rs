@@ -15,8 +15,8 @@ use super::idb_keys::{
     throw_type_err, IDB_KEYERR, MAP_REGISTRY, WM_DB, WM_FA, WM_RQ, WM_TX,
 };
 use super::idb_range::{
-    enqueue_mt, idb_drain, idb_err_event, idb_fire, idb_live_conns, idb_new_event, idb_park,
-    idb_persist_meta, idb_record, install_idb_ranges, mint_idb_et,
+    enqueue_mt, idb_err_event, idb_fire, idb_live_conns, idb_new_event, idb_park, idb_persist_meta,
+    idb_record, install_idb_ranges, mint_idb_et,
 };
 use super::idb_store::install_idb_store;
 use super::idb_tx::{idb_abort, idb_new_req, idb_new_tx, install_idb_tx};
@@ -125,11 +125,13 @@ webidl_cb!(fn cb_fa_upgrade_ondone(scope, args) -> Option<()> {
     let global = scope.get_current_context().global(scope);
     let nul = v8::null(scope);
     set_prop(scope, d, "vtx", nul.into());
+    set_prop_bool(scope, rec, "upgrading", false);
     let how = args.get(0).to_rust_string_lossy(scope);
     let was_closed = prop_bool(scope, d, "closed");
     if how == "complete" && !was_closed {
         idb_persist_meta(scope, global, rec);
         factory_succeed(scope, global, rec, db, d, req, rs);
+        super::idb_range::idb_drain_next(scope, rec);
     } else {
         if how == "complete" {
             idb_persist_meta(scope, global, rec);
@@ -143,7 +145,7 @@ webidl_cb!(fn cb_fa_upgrade_ondone(scope, args) -> Option<()> {
         if let Some(ev) = idb_err_event(scope, global) {
             idb_fire(scope, req, ev);
         }
-        idb_drain(scope, rec);
+        super::idb_range::idb_drain_next(scope, rec);
     }
 });
 
@@ -164,6 +166,7 @@ fn start_upgrade_impl(
     let current = idx_f64(scope, ctx, 5).unwrap_or(0.0);
     let tv = idx_f64(scope, ctx, 6).unwrap_or(1.0);
 
+    set_prop_bool(scope, rec, "upgrading", true);
     set_prop_bool(scope, rs, "done", true);
     let snap_stores = v8::Map::new(scope);
     let snap_idx = v8::Map::new(scope);
@@ -288,6 +291,23 @@ webidl_cb!(fn cb_fa_open_mt(scope, args) {
     ) else {
         return;
     };
+    let is_queued_resume = idx_bool(scope, ctx, 3);
+    let has_parked = prop_arr(scope, rec, "parked").is_some_and(|p| p.length() > 0);
+    if prop_bool(scope, rec, "upgrading") || (!is_queued_resume && has_parked) {
+        let pctx = v8::Array::new(scope, 4);
+        pctx.set_index(scope, 0, nm_v);
+        pctx.set_index(scope, 1, target_v);
+        pctx.set_index(scope, 2, req.into());
+        pctx.set_index(scope, 3, v8::Boolean::new(scope, true).into());
+        if let Some(run_fn) = v8::Function::builder_raw(cb_fa_open_mt)
+            .data(pctx.into())
+            .constructor_behavior(v8::ConstructorBehavior::Throw)
+            .build(scope)
+        {
+            idb_park(scope, rec, run_fn);
+        }
+        return;
+    }
 
     let current = prop_f64(scope, rec, "version").unwrap_or(0.0);
     let tv = if target_v.is_undefined() {
@@ -368,6 +388,7 @@ webidl_cb!(fn cb_fa_open_mt(scope, args) {
         start_upgrade_impl(scope, global, up_ctx);
     } else {
         factory_succeed(scope, global, rec, db, d, req, rs);
+        super::idb_range::idb_drain_next(scope, rec);
     }
 });
 
@@ -431,6 +452,7 @@ webidl_cb!(fn cb_fa_delete_mt(scope, args) {
         return;
     };
     let is_parked_run = idx_bool(scope, ctx, 2);
+    let is_queued_resume = idx_bool(scope, ctx, 4);
     let global = scope.get_current_context().global(scope);
     let nm = nm_v.to_rust_string_lossy(scope);
     let (Some(rec), Some(rs)) = (
@@ -439,6 +461,23 @@ webidl_cb!(fn cb_fa_delete_mt(scope, args) {
     ) else {
         return;
     };
+    let has_parked = prop_arr(scope, rec, "parked").is_some_and(|p| p.length() > 0);
+    if !is_parked_run && (prop_bool(scope, rec, "upgrading") || (!is_queued_resume && has_parked)) {
+        let pctx = v8::Array::new(scope, 5);
+        pctx.set_index(scope, 0, nm_v);
+        pctx.set_index(scope, 1, req.into());
+        pctx.set_index(scope, 2, v8::Boolean::new(scope, false).into());
+        pctx.set_index(scope, 3, v8::Number::new(scope, 0.0).into());
+        pctx.set_index(scope, 4, v8::Boolean::new(scope, true).into());
+        if let Some(run_fn) = v8::Function::builder_raw(cb_fa_delete_mt)
+            .data(pctx.into())
+            .constructor_behavior(v8::ConstructorBehavior::Throw)
+            .build(scope)
+        {
+            idb_park(scope, rec, run_fn);
+        }
+        return;
+    }
     let old_v = if is_parked_run {
         idx_f64(scope, ctx, 3).unwrap_or(0.0)
     } else {
@@ -496,6 +535,7 @@ webidl_cb!(fn cb_fa_delete_mt(scope, args) {
     if let Some(ev) = new_vc_event(scope, global, "success", old_v, None) {
         idb_fire(scope, req, ev);
     }
+    super::idb_range::idb_drain_next(scope, rec);
 });
 
 webidl_cb!(fn cb_fa_delete_db(scope, global, args, mut rv) -> Option<()> {

@@ -10,8 +10,8 @@ use crate::dom_query::{self, attr, text_joined, DomTree, NodeData, NodeId};
 use diting::diting_dom::tree::Node;
 use diting::diting_dom::DomReadView;
 use diting_html2md::{
-    parse_srcset, prune_boilerplate, resource_url_attributes, Converter, Dom, NodeKind, Options,
-    Pruned,
+    has_main_landmark, parse_srcset, prune_boilerplate, resource_url_attributes,
+    should_keep_pruned, Converter, Dom, NodeKind, Options, Pruned,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -119,16 +119,21 @@ pub fn parse_main_html_filtered(
 ) -> String {
     let pruned = parse_html_with_options(html, true, base_url, exclude_selectors, reference_links);
     let pruned_len = pruned.trim().chars().count();
-    if pruned_len >= 200 {
-        let full =
-            parse_html_with_options(html, false, base_url, exclude_selectors, reference_links);
-        let full_len = full.trim().chars().count();
-        if full_len == 0 || pruned_len * 5 >= full_len {
-            return pruned;
-        }
-        return full;
+    let full = parse_html_with_options(html, false, base_url, exclude_selectors, reference_links);
+    let full_len = full.trim().chars().count();
+    let doc = dom_query::parse_html(html);
+    let view = doc.read_view();
+    let dom = StaticDom {
+        view: &view,
+        strip_chrome: false,
+        resolved_urls: HashMap::new(),
+    };
+    let has_landmark = has_main_landmark(&dom, view.document());
+    if should_keep_pruned(pruned_len, full_len, has_landmark) {
+        pruned
+    } else {
+        full
     }
-    parse_html_with_options(html, false, base_url, exclude_selectors, reference_links)
 }
 
 /// Convert an HTML document (or fragment) to markdown with explicit options.

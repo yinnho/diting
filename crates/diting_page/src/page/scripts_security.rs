@@ -1002,7 +1002,8 @@ impl Page {
                 {
                     if let Ok(parsed_url) = Url::parse(&url) {
                         let asig = accept_sig.clone();
-                        let transport_client = self.subresource_transport().client;
+                        let transport_client =
+                            self.subresource_transport().client.clone_fresh_pool();
                         let refetch_fut = async move {
                             const MAX_SRI_REDIRECTS: usize = 5;
                             const MAX_SRI_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -1287,24 +1288,17 @@ impl Page {
                 } else {
                     std::borrow::Cow::Borrowed(inline_code)
                 };
-                let pushed_nonce = eff_nonce.filter(|n| !n.is_empty());
-                let script_name_buf;
-                let exec_name = if let Some(n) = pushed_nonce {
-                    script_name_buf = format!("{doc_url}#inline-{nid}");
-                    js.push_script_ctx(&doc_url, n);
-                    js.register_script_ctx(&script_name_buf, &doc_url, n);
-                    script_name_buf.as_str()
-                } else {
-                    "<inline>"
-                };
+                let eff_nonce_s = eff_nonce.unwrap_or("");
+                let script_name_buf = format!("{doc_url}#inline-{nid}");
+                js.push_script_ctx(&doc_url, eff_nonce_s);
+                js.register_script_ctx(&script_name_buf, &doc_url, eff_nonce_s);
+                let exec_name = script_name_buf.as_str();
                 if let Err(e) = js.execute_script_guarded(exec_name, &exec_source) {
                     tracing::warn!("Inline script error: {}", e);
                     let msg = e.strip_prefix("JS error: ").unwrap_or(&e);
                     js.report_uncaught_error(msg, doc_url.as_str());
                 }
-                if pushed_nonce.is_some() {
-                    js.pop_script_ctx();
-                }
+                js.pop_script_ctx();
                 let inline_ms = inline_t0.elapsed().as_millis();
                 if inline_ms >= 100 {
                     tracing::warn!(

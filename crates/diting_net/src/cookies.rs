@@ -1013,6 +1013,10 @@ impl CookieJar {
     }
 
     pub fn get_js_visible_cookies(&self, url: &Url) -> String {
+        self.get_js_visible_cookies_in_context(url, true)
+    }
+
+    pub fn get_js_visible_cookies_in_context(&self, url: &Url, is_same_site: bool) -> String {
         let host = url.host_str().unwrap_or("");
         let path = url.path();
         let is_secure = is_trustworthy_origin(url);
@@ -1044,6 +1048,9 @@ impl CookieJar {
                 if entry.secure && !is_secure {
                     continue;
                 }
+                if !is_same_site && !entry.same_site.eq_ignore_ascii_case("None") {
+                    continue;
+                }
                 if !path_matches(path, &entry.path) {
                     continue;
                 }
@@ -1060,6 +1067,10 @@ impl CookieJar {
     }
 
     pub fn set_cookie_from_js(&self, cookie_str: &str, url: &Url) {
+        self.set_cookie_from_js_in_context(cookie_str, url, true);
+    }
+
+    pub fn set_cookie_from_js_in_context(&self, cookie_str: &str, url: &Url, is_same_site: bool) {
         if has_cookie_ctl(cookie_str) {
             return;
         }
@@ -1105,6 +1116,10 @@ impl CookieJar {
 
         // SameSite=None without Secure is refused on document.cookie too (Chrome / RFC 6265bis).
         if same_site == "None" && !secure {
+            return;
+        }
+        // RFC 6265bis §5.4: cross-site documents may only set SameSite=None; Secure cookies.
+        if !is_same_site && !same_site.eq_ignore_ascii_case("None") {
             return;
         }
 

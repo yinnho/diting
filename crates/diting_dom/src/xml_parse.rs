@@ -70,6 +70,106 @@ pub fn parse_xml_strict(input: &str) -> Result<DomTree, XmlParseError> {
     run_xml_parser(input, true)
 }
 
+/// Collect in-scope XML namespace bindings along the ancestor chain from the
+/// document root down to `start` (inclusive), combining each element's own
+/// namespace/prefix with its explicit `xmlns` / `xmlns:*` attributes.
+pub fn collect_in_scope_xml_ns(dom: &DomTree, start: NodeId) -> HashMap<Option<String>, String> {
+    let mut chain = Vec::new();
+    let mut cur = Some(start);
+    let mut steps = 0usize;
+    while let Some(id) = cur {
+        steps += 1;
+        if steps > MAX_XML_NODES {
+            break;
+        }
+        chain.push(id);
+        cur = dom.with_node(id, |n| n.parent).flatten();
+    }
+    chain.reverse();
+    let mut ns_map: HashMap<Option<String>, String> = HashMap::new();
+    for id in chain {
+        let _ = dom.with_node(id, |node| {
+            if let NodeData::Element { name, attrs, .. } = &node.data {
+                if let Some(pfx) = name.prefix.as_deref() {
+                    if !pfx.is_empty() && !name.ns.is_empty() {
+                        ns_map.insert(Some(pfx.to_string()), name.ns.to_string());
+                    }
+                } else {
+                    ns_map.insert(None, name.ns.to_string());
+                }
+                for a in attrs {
+                    if &*a.name.ns == XMLNS_NS {
+                        if a.name.prefix.is_none() && &*a.name.local == "xmlns" {
+                            ns_map.insert(None, a.value.clone());
+                        } else if a.name.prefix.as_deref() == Some("xmlns") {
+                            ns_map.insert(Some(a.name.local.to_string()), a.value.clone());
+                        }
+                    } else if a.name.ns.is_empty() {
+                        if a.name.prefix.is_none() && &*a.name.local == "xmlns" {
+                            ns_map.insert(None, a.value.clone());
+                        } else if let Some(pfx) = a.name.local.as_str().strip_prefix("xmlns:") {
+                            if !pfx.is_empty() {
+                                ns_map.insert(Some(pfx.to_string()), a.value.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+    ns_map
+}
+
+/// Strictly parse an XML fragment with the supplied in-scope namespace map
+/// (HTML §14.4 XML fragment parsing algorithm). Parsed top-level nodes are
+/// attached directly under `tree.document()`.
+pub fn parse_xml_fragment_strict(
+    input: &str,
+    in_scope_ns: HashMap<Option<String>, String>,
+) -> Result<DomTree, XmlParseError> {
+    let normalized;
+    let src = if input.contains('\r') {
+        normalized = normalize_xml_newlines(input);
+        normalized.as_str()
+    } else {
+        input
+    };
+    let tree = DomTree::new();
+    tree.set_xml_document(true);
+    let doc = tree.document();
+    let mut parser = XmlParser {
+        src,
+        bytes: src.as_bytes(),
+        pos: 0,
+        strict: true,
+        error: None,
+        tree,
+        stack: vec![(doc, doc, "\0fragment".to_string(), in_scope_ns)],
+        entities: HashMap::new(),
+        entity_bytes_used: 0,
+        node_count: 1,
+        roots_closed: 0,
+        has_root_elem: true,
+        has_doctype: false,
+        is_xhtml_dtd: false,
+    };
+    parser.parse_document();
+    if let Some(message) = parser.error {
+        return Err(XmlParseError { message });
+    }
+    if parser.stack.len() != 1 {
+        let top = parser
+            .stack
+            .last()
+            .map(|(_, _, n, _)| n.as_str())
+            .unwrap_or("");
+        return Err(XmlParseError {
+            message: format!("error on line 1: unclosed tag <{top}>"),
+        });
+    }
+    Ok(parser.tree)
+}
+
 /// Strictly parse an XML document; on well-formedness failure return an XML
 /// [`DomTree`] whose document element is `<parsererror xmlns="..."/>` carrying
 /// the diagnostic message (used by `application/xhtml+xml` and `image/svg+xml`

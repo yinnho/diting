@@ -689,7 +689,7 @@ pub(crate) fn node_append_child_direct<'s>(
             };
             inserted.push((k.into(), scan_v, k_is_elem));
         }
-        notify_frag_insert(scope, global, this, &kids);
+        notify_frag_insert(scope, global, this, Some(c), &kids);
         if this_is_elem {
             notify_element_children_changed(scope, global, this);
         }
@@ -1124,7 +1124,7 @@ pub(crate) fn node_insert_before_direct<'s>(
             };
             inserted.push((k.into(), scan_v, k_is_elem));
         }
-        notify_frag_insert(scope, global, this, &kids);
+        notify_frag_insert(scope, global, this, Some(n_o), &kids);
         if this_is_elem {
             notify_element_children_changed(scope, global, this);
         }

@@ -806,6 +806,12 @@ impl JsRuntime {
             match poll_result {
                 Ok(_) if stop.as_mut().is_some_and(|f| f(self)) => std::task::Poll::Ready(Ok(true)),
                 Ok(activity) => {
+                    let has_local_csp = self.state.borrow().csp.borrow().has_pending_violations();
+                    if has_local_csp {
+                        self.flush_csp_violations(None, 0, 0);
+                        cx.waker().wake_by_ref();
+                        return std::task::Poll::Pending;
+                    }
                     if !stall_checked {
                         stall_checked = true;
                         if self.heal_stalled_event_loop() {

@@ -16,6 +16,10 @@ use super::dom_shims_core::install_hidden_val;
 use super::dom_wrap_sel::mk_fn;
 pub use super::domhit::install_domhit;
 use super::domhit::{cb_hit_candidates, cb_hit_target, cb_point_args};
+pub(crate) use super::domhit_subres::maybe_hide_inserted_nonce;
+use super::domhit_subres::{
+    cb_subres_rt_settled, fetch_style_css_urls, maybe_prepare_object_or_embed,
+};
 use crate::webidl::cssom::geometry_utils::cb_doc_or_sr_from_point;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::make_native_fn;
@@ -27,6 +31,7 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_prepare_inserted_stylesheet_link, cb_prepare_initial_stylesheets,
     cb_fire_parser_script_event, cb_style_load_timer, cb_fire_link_event_timer,
     cb_sheet_fetch_settled, cb_sheet_fetch_rejected, cb_doc_or_sr_from_point,
+    cb_subres_rt_settled,
 );
 
 fn flush_csp_violations(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
@@ -45,7 +50,7 @@ fn flush_csp_violations(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::
 // insertion_prep.js: dynamic insertion pipeline & parser script events
 // =========================================================================
 
-fn fire_link_event(
+pub(super) fn fire_link_event(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
@@ -57,6 +62,12 @@ fn fire_link_event(
     let ts = v8_str(scope, ev_type);
     v8::tc_scope!(let tc, scope);
     if let Some(ev) = ev_ctor.new_instance(tc, &[ts.into()]) {
+        let _ = crate::webidl::core::v8_util::priv_call(
+            tc,
+            global,
+            b"diting#g:markTrusted",
+            &[ev.into()],
+        );
         let _ = call_method(tc, el, "dispatchEvent", &[ev.into()]);
     }
 }
@@ -75,31 +86,39 @@ webidl_cb!(fn cb_style_load_timer(scope, global, args) -> Option<()> {
     let in_doc = call_global(scope, global, "_nodeInDocument", &[el.into()])
         .is_some_and(|v| v.boolean_value(scope));
     if in_doc {
-        let allowed = prop_obj(scope, global, "_OPS")
-            .and_then(|ops| {
-                let nonce_s = prop_str(scope, el, "nonce")
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        let nk = v8_str(scope, "nonce");
-                        call_method(scope, el, "getAttribute", &[nk.into()])
-                            .filter(|v| v.is_string())
-                            .map(|v| v.to_rust_string_lossy(scope))
-                    })
-                    .unwrap_or_default();
-                let nonce = v8_str(scope, &nonce_s);
-                let txt = get_prop(scope, el, "textContent")
-                    .filter(|v| v.is_string())
-                    .unwrap_or_else(|| v8_str(scope, "").into());
-                let kv = v8_str(scope, "style");
-                call_method(
-                    scope,
-                    ops,
-                    "op_csp_allows_inline",
-                    &[kv.into(), nonce.into(), txt],
-                )
-            })
-            .is_none_or(|v| v.boolean_value(scope));
-        flush_csp_violations(scope, global);
+        let allowed = if prop_bool(scope, el, "_ditingStyleCspChecked") {
+            !prop_bool(scope, el, "_ditingCspBlockedStyle")
+        } else {
+            let ok = prop_obj(scope, global, "_OPS")
+                .and_then(|ops| {
+                    let nonce_s = prop_str(scope, el, "nonce")
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            let nk = v8_str(scope, "nonce");
+                            call_method(scope, el, "getAttribute", &[nk.into()])
+                                .filter(|v| v.is_string())
+                                .map(|v| v.to_rust_string_lossy(scope))
+                        })
+                        .unwrap_or_default();
+                    let nonce = v8_str(scope, &nonce_s);
+                    let txt = get_prop(scope, el, "textContent")
+                        .filter(|v| v.is_string())
+                        .unwrap_or_else(|| v8_str(scope, "").into());
+                    let kv = v8_str(scope, "style");
+                    call_method(
+                        scope,
+                        ops,
+                        "op_csp_allows_inline",
+                        &[kv.into(), nonce.into(), txt],
+                    )
+                })
+                .is_none_or(|v| v.boolean_value(scope));
+            flush_csp_violations(scope, global);
+            ok
+        };
+        if allowed {
+            fetch_style_css_urls(scope, global, el);
+        }
         fire_link_event(scope, global, el, if allowed { "load" } else { "error" });
     }
 });
@@ -175,6 +194,35 @@ fn prepare_styles_in(
         }
     }
     for el in styles {
+        if !prop_bool(scope, el, "_ditingStyleCspChecked") {
+            if let Some(ops) = prop_obj(scope, global, "_OPS") {
+                if call_method(scope, ops, "op_csp_has_policies", &[])
+                    .is_some_and(|v| v.boolean_value(scope))
+                {
+                    let nonce_s = prop_str(scope, el, "nonce")
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            let nk = v8_str(scope, "nonce");
+                            call_method(scope, el, "getAttribute", &[nk.into()])
+                                .filter(|v| v.is_string())
+                                .map(|v| v.to_rust_string_lossy(scope))
+                        })
+                        .unwrap_or_default();
+                    let nonce = v8_str(scope, &nonce_s);
+                    let txt = get_prop(scope, el, "textContent")
+                        .filter(|v| v.is_string())
+                        .unwrap_or_else(|| v8_str(scope, "").into());
+                    let kv = v8_str(scope, "style");
+                    let _ = call_method(
+                        scope,
+                        ops,
+                        "op_csp_allows_inline",
+                        &[kv.into(), nonce.into(), txt],
+                    );
+                    flush_csp_violations(scope, global);
+                }
+            }
+        }
         let cb = mk_fn(scope, cb_style_load_timer, "", 0, el.into());
         schedule_zero_timeout(scope, global, cb);
     }
@@ -264,6 +312,10 @@ webidl_cb!(fn cb_sheet_fetch_settled(scope, global, args) -> Option<()> {
             let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
         }
     }
+    let is_rb = idx_bool(scope, ctx, 10);
+    if is_rb {
+        crate::webidl::perf::perf_api::bump_render_blockers(scope, global, -1);
+    }
     let expected_gen = ctx
         .get_index(scope, 9)
         .filter(|v| v.is_int32())
@@ -281,7 +333,7 @@ webidl_cb!(fn cb_sheet_fetch_settled(scope, global, args) -> Option<()> {
     let abs_v = v8_str(scope, &abs);
     let init_v = v8_str(scope, "link");
     let opts = v8::Object::new(scope);
-    set_prop_bool(scope, opts, "renderBlocking", is_sheet);
+    set_prop_bool(scope, opts, "renderBlocking", is_sheet || is_rb);
     {
         v8::tc_scope!(let tc, scope);
         let _ = call_global(
@@ -439,6 +491,9 @@ webidl_cb!(fn cb_sheet_fetch_rejected(scope, global, args) -> Option<()> {
             let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
         }
     }
+    if idx_bool(scope, ctx, 10) {
+        crate::webidl::perf::perf_api::bump_render_blockers(scope, global, -1);
+    }
     let expected_gen = ctx
         .get_index(scope, 9)
         .filter(|v| v.is_int32())
@@ -560,8 +615,21 @@ fn prepare_stylesheet_link(
             return;
         }
     }
-    if cache_as_sheet {
-        let kv = v8_str(scope, "style");
+    let csp_kind = if cache_as_sheet {
+        Some("style")
+    } else if cache_as_script || is_modulepreload {
+        Some("script-elem")
+    } else if as_dest == "font" {
+        Some("font")
+    } else if as_dest == "image" {
+        Some("image")
+    } else if matches!(as_dest.as_str(), "audio" | "video" | "track") {
+        Some("media")
+    } else {
+        None
+    };
+    if let Some(kind) = csp_kind {
+        let kv = v8_str(scope, kind);
         let uv_csp = v8_str(scope, &abs);
         let nv_csp = v8_str(scope, &nonce_s);
         let url_blocked = call_method(
@@ -675,8 +743,12 @@ fn prepare_stylesheet_link(
     // speculative `modulepreload` / font / image preload hints must not delay settle
     // or the `load` event (HTML §4.6.6.11 / W3C Preload §3.1).
     let track_settle = is_sheet || cache_as_sheet || cache_as_script;
+    let is_rb = crate::webidl::perf::perf_api::elem_is_blocking_render(scope, link);
     if track_settle {
         let _ = call_method(scope, ops, "op_dyn_script_fetch_begin", &[]);
+    }
+    if is_rb {
+        crate::webidl::perf::perf_api::bump_render_blockers(scope, global, 1);
     }
     let abs_v = v8_str(scope, &abs);
 
@@ -744,6 +816,9 @@ fn prepare_stylesheet_link(
             if track_settle {
                 let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
             }
+            if is_rb {
+                crate::webidl::perf::perf_api::bump_render_blockers(scope, global, -1);
+            }
             report_sheet_error(scope, global, link, &abs, &msg);
         }
         Ok(Some(prom_val)) => {
@@ -768,7 +843,7 @@ fn prepare_stylesheet_link(
                         let _ = map.set(scope, kv.into(), po.into());
                     }
                 }
-                let ctx = v8::Array::new(scope, 10);
+                let ctx = v8::Array::new(scope, 11);
                 ctx.set_index(scope, 0, link.into());
                 ctx.set_index(scope, 1, abs_v.into());
                 ctx.set_index(scope, 2, t0);
@@ -786,6 +861,8 @@ fn prepare_stylesheet_link(
                 ctx.set_index(scope, 8, ts.into());
                 let lgv = v8::Integer::new(scope, load_gen);
                 ctx.set_index(scope, 9, lgv.into());
+                let rbv = v8::Boolean::new(scope, is_rb);
+                ctx.set_index(scope, 10, rbv.into());
                 let on_ok = mk_fn(scope, cb_sheet_fetch_settled, "", 1, ctx.into());
                 let on_err = mk_fn(scope, cb_sheet_fetch_rejected, "", 1, ctx.into());
                 let _ = call_method(scope, po, "then", &[on_ok.into(), on_err.into()]);
@@ -794,11 +871,17 @@ fn prepare_stylesheet_link(
             if track_settle {
                 let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
             }
+            if is_rb {
+                crate::webidl::perf::perf_api::bump_render_blockers(scope, global, -1);
+            }
             report_sheet_error(scope, global, link, &abs, "Preload promise unavailable");
         }
         Ok(None) => {
             if track_settle {
                 let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
+            }
+            if is_rb {
+                crate::webidl::perf::perf_api::bump_render_blockers(scope, global, -1);
             }
         }
     }
@@ -962,6 +1045,7 @@ pub(crate) fn prepare_inserted_subtree_direct(
                     }
                 }
                 if prop_bool(scope, script, "isConnected") {
+                    maybe_hide_inserted_nonce(scope, script);
                     let _ = call_global(
                         scope,
                         global,
@@ -1002,6 +1086,10 @@ pub(crate) fn prepare_inserted_subtree_direct(
         {
             prepare_styles_in(scope, global, root, true, y_arr.into());
         }
+    }
+    maybe_prepare_object_or_embed(scope, global, root);
+    if let Some(root_o) = as_obj(root) {
+        maybe_hide_inserted_nonce(scope, root_o);
     }
     crate::webidl::anim::anim_lifecycle::schedule_anim_insert_direct(
         scope,
@@ -1114,7 +1202,7 @@ webidl_cb!(fn cb_fire_parser_script_event(scope, global, args) -> Option<()> {
     let nv = v8::Number::new(scope, nid);
     let el = crate::webidl::dom::dom_wrap_sel::wrap_el_val_fast(scope, global, nv.into())?;
     let ev_type = args.get(1).to_rust_string_lossy(scope);
-    schedule_link_event(scope, global, el, &ev_type, None);
+    fire_link_event(scope, global, el, &ev_type);
 });
 
 pub fn install_insertion_prep(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {

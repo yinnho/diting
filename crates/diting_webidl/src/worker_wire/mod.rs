@@ -182,6 +182,11 @@ pub enum WireNode {
         z: f64,
         w: f64,
     },
+    DomMatrix {
+        readonly: bool,
+        is_2d: bool,
+        values: [f64; 16],
+    },
     DomException {
         name: String,
         message: Arc<[u16]>,

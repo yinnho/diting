@@ -171,9 +171,11 @@ pub(crate) fn cors_unsafe_request_header_names(
     let mut safelist_value_size = 0usize;
 
     for (name, value) in headers {
-        // `Origin` is a browser-generated CORS header, never an author header
-        // to be authorized via `Access-Control-Request-Headers`.
-        if name.eq_ignore_ascii_case("origin") {
+        // `Origin` and Fetch metadata headers (`Sec-Fetch-*`) are browser-generated
+        // headers, never author headers to be authorized via `Access-Control-Request-Headers`.
+        if name.eq_ignore_ascii_case("origin")
+            || (name.len() >= 10 && name.as_bytes()[..10].eq_ignore_ascii_case(b"sec-fetch-"))
+        {
             continue;
         }
         let multi_safelist = name.eq_ignore_ascii_case("accept")

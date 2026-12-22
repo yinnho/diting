@@ -914,6 +914,7 @@ fn run_single_activation_behavior(
     act_el: Local<'_, v8::Object>,
     kind: ActKind,
     orig_target: Local<'_, v8::Object>,
+    ev_opt: Option<Local<'_, v8::Object>>,
 ) {
     match kind {
         ActKind::Checkbox | ActKind::Radio => {}
@@ -933,6 +934,61 @@ fn run_single_activation_behavior(
                 if crate::webidl::fetch::blob_form::get_prop(scope, form, "isConnected")
                     .is_some_and(|v| v.boolean_value(scope))
                 {
+                    let is_img_input = el_tag_upper(scope, act_el) == "INPUT"
+                        && el_attr_str(scope, act_el, "type")
+                            .is_some_and(|t| t.eq_ignore_ascii_case("image"));
+                    if is_img_input {
+                        if let Some(ev) = ev_opt {
+                            let cx =
+                                crate::webidl::fetch::blob_form::get_prop(scope, ev, "clientX")
+                                    .and_then(|v| v.number_value(scope))
+                                    .filter(|n| n.is_finite())
+                                    .unwrap_or(0.0);
+                            let cy =
+                                crate::webidl::fetch::blob_form::get_prop(scope, ev, "clientY")
+                                    .and_then(|v| v.number_value(scope))
+                                    .filter(|n| n.is_finite())
+                                    .unwrap_or(0.0);
+                            let (left, top) = {
+                                v8::tc_scope!(let tc, scope);
+                                let rect = crate::webidl::fetch::blob_form::call_method(
+                                    tc,
+                                    act_el,
+                                    "getBoundingClientRect",
+                                    &[],
+                                )
+                                .and_then(as_obj);
+                                if tc.has_caught() {
+                                    tc.reset();
+                                }
+                                rect.map(|r| {
+                                    let l =
+                                        crate::webidl::fetch::blob_form::get_prop(tc, r, "left")
+                                            .and_then(|v| v.number_value(tc))
+                                            .filter(|n| n.is_finite())
+                                            .unwrap_or(0.0);
+                                    let t = crate::webidl::fetch::blob_form::get_prop(tc, r, "top")
+                                        .and_then(|v| v.number_value(tc))
+                                        .filter(|n| n.is_finite())
+                                        .unwrap_or(0.0);
+                                    (l, t)
+                                })
+                                .unwrap_or((0.0, 0.0))
+                            };
+                            let xy_s = format!(
+                                "{},{}",
+                                (cx - left).floor() as i64,
+                                (cy - top).floor() as i64
+                            );
+                            let xyv = crate::webidl::fetch::blob_form::v8_str(scope, &xy_s);
+                            crate::webidl::fetch::blob_form::set_prop(
+                                scope,
+                                act_el,
+                                "_ditingLastClickXY",
+                                xyv.into(),
+                            );
+                        }
+                    }
                     v8::tc_scope!(let tc, scope);
                     let _ = crate::webidl::fetch::blob_form::call_method(
                         tc,
@@ -942,6 +998,15 @@ fn run_single_activation_behavior(
                     );
                     if tc.has_caught() {
                         tc.reset();
+                    }
+                    if is_img_input {
+                        let undef = v8::undefined(tc);
+                        crate::webidl::fetch::blob_form::set_prop(
+                            tc,
+                            act_el,
+                            "_ditingLastClickXY",
+                            undef.into(),
+                        );
                     }
                 }
             }
@@ -1135,7 +1200,7 @@ pub(crate) fn act_post_click(
     if dp {
         return None;
     }
-    run_single_activation_behavior(scope, global, act_el, kind, orig_target);
+    run_single_activation_behavior(scope, global, act_el, kind, orig_target, Some(ev));
     None
 }
 
@@ -1143,7 +1208,7 @@ webidl_cb!(pub(crate) fn cb_post_click_activation_v2(scope, global, args) -> Opt
     let target = as_obj(args.get(0))?;
     if let Some((act_el, kind)) = find_single_activation_target(scope, target, true, true) {
         if !matches!(kind, ActKind::Checkbox | ActKind::Radio) {
-            run_single_activation_behavior(scope, global, act_el, kind, target);
+            run_single_activation_behavior(scope, global, act_el, kind, target, None);
         }
     }
 });

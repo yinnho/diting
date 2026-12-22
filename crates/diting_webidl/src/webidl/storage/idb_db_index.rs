@@ -88,8 +88,11 @@ fn idb_need_vtx<'s>(
         .and_then(as_obj);
     let vt = vtx.and_then(|tx| idb_get_obj(scope, WM_TX, tx.into()));
     match (vtx, vt) {
-        (Some(tx), Some(t)) if !prop_bool(scope, t, "done") && !prop_bool(scope, t, "aborted") => {
-            if prop_bool(scope, t, "committing") {
+        (Some(tx), Some(t)) if !prop_bool(scope, t, "done") => {
+            if prop_bool(scope, t, "committing")
+                || prop_bool(scope, t, "aborted")
+                || prop_bool(scope, t, "cloning")
+            {
                 throw_idb_ex(
                     scope,
                     global,
@@ -421,6 +424,7 @@ fn idb_ix<'s>(
     if prop_bool(scope, t, "done")
         || prop_bool(scope, t, "aborted")
         || prop_bool(scope, t, "committing")
+        || prop_bool(scope, t, "cloning")
     {
         throw_idb_ex(
             scope,
@@ -473,6 +477,7 @@ webidl_cb!(fn cb_ix_name_set(scope, global, args) -> Option<()> {
     if prop_bool(scope, t, "done")
         || prop_bool(scope, t, "aborted")
         || prop_bool(scope, t, "committing")
+        || prop_bool(scope, t, "cloning")
     {
         throw_idb_err(
             scope,

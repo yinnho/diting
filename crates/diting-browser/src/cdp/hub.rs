@@ -259,6 +259,8 @@ pub(super) struct Hub {
     pub(super) in_flight_by_owner: OwnerInFlightMap,
     /// Per-window bounds and target-to-window mapping (`Browser.*WindowBounds`).
     pub(super) windows: super::window::WindowStore,
+    /// Browser-wide `Security.setIgnoreCertificateErrors` state inherited by new targets/popups.
+    pub(super) ignore_cert_errors: bool,
 }
 
 type OwnerInFlightMap = std::sync::Arc<std::sync::Mutex<HashMap<u64, usize>>>;
@@ -348,6 +350,8 @@ pub(super) struct PageSlot {
     pub(super) opener_id: Option<String>,
     pub(super) opener_frame_id: Option<String>,
     pub(super) can_access_opener: bool,
+    pub(super) popup_id: Option<String>,
+    pub(super) ignore_cert_errors: bool,
     pub(super) pending_popup_url: Option<String>,
     pub(super) title: String,
     pub(super) loader: u64,

@@ -33,7 +33,7 @@ fn face_ever(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) ->
 
 pub(crate) fn dom_cmd_nid(
     scope: &mut v8::PinScope<'_, '_>,
-    _global: Local<'_, v8::Object>,
+    global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
     cmd: &str,
     arg2: &str,
@@ -49,6 +49,12 @@ pub(crate) fn dom_cmd_nid(
         "ce_validity_mark" => d.ce_validity_mark(nid, arg2 == "1"),
         _ => {}
     });
+    if matches!(
+        cmd,
+        "ce_state_add" | "ce_state_del" | "ce_state_clear" | "ce_validity_mark"
+    ) {
+        crate::webidl::core::bootstrap::bump_mutation_epoch(scope, global);
+    }
 }
 
 pub(crate) fn face_mark_if_needed(

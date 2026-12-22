@@ -36,7 +36,7 @@ pub(crate) const WORKER_MAIN_ONLY: &[&str] = &[
     "AbstractView", "AbstractWorker", "ApplicationCache", "BeforeUnloadEvent", "PopStateEvent",
     "HashChangeEvent", "PageTransitionEvent", "DOMImplementation", "IDBEnvironment", "Database",
     "UIEvent", "FocusEvent", "MouseEvent", "WheelEvent", "InputEvent", "KeyboardEvent",
-    "CompositionEvent", "VTTCue", "VTTRegion",
+    "CompositionEvent", "VTTCue", "VTTRegion", "fetchLater", "FetchLaterResult",
 ];
 
 #[rustfmt::skip]
@@ -55,7 +55,7 @@ const SURFACE_COPIES_EXTRA: &[&str] = &[
     "WritableStream", "TransformStream", "ByteLengthQueuingStrategy", "CountQueuingStrategy",
     "CompressionStream", "DecompressionStream", "Performance", "PerformanceEntry",
     "PerformanceMark", "PerformanceMeasure", "PerformanceObserver", "NavigatorUAData",
-    "indexedDB", "IDBFactory", "IDBRequest", "IDBOpenDBRequest", "IDBVersionChangeEvent",
+    "IDBFactory", "IDBRequest", "IDBOpenDBRequest", "IDBVersionChangeEvent",
     "IDBDatabase", "IDBTransaction", "IDBObjectStore", "IDBIndex", "IDBCursor",
     "IDBCursorWithValue", "IDBKeyRange", "ImageData", "OffscreenCanvas", "ImageBitmap",
     "CanvasGradient", "CanvasPattern", "TextMetrics", "Path2D", "createImageBitmap",
@@ -138,6 +138,21 @@ pub(crate) fn ensure_worker_ifaces<'s>(
         desc.set_enumerable(true);
         desc.set_configurable(true);
         let k = v8_str(scope, "crypto");
+        let _ = wgs_p.define_property(scope, k.into(), &desc);
+    }
+    let d_idb = v8::Integer::new(scope, 52);
+    if let Some(gf) = make_native_fn(
+        scope,
+        super::worker_classic::cb_worker_proto_get,
+        "get indexedDB",
+        0,
+        Some(d_idb.into()),
+    ) {
+        let undef_v: Local<v8::Value> = v8::undefined(scope).into();
+        let mut desc = v8::PropertyDescriptor::new_from_get_set(gf.into(), undef_v);
+        desc.set_enumerable(true);
+        desc.set_configurable(true);
+        let k = v8_str(scope, "indexedDB");
         let _ = wgs_p.define_property(scope, k.into(), &desc);
     }
     let d_perf_g = v8::Integer::new(scope, 42);
@@ -236,6 +251,9 @@ pub(crate) fn build_worker_surface<'s>(
     }
     if let Some(gc) = prop_obj(scope, global, "crypto") {
         stamp_worker_priv_state(scope, surf, "diting#wgs_crypto", gc);
+    }
+    if let Some(gidb) = prop_obj(scope, global, "indexedDB") {
+        stamp_worker_priv_state(scope, surf, "diting#wgs_indexeddb", gidb);
     }
 
     let win_to = prop_obj(scope, global, "performance")

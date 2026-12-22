@@ -484,11 +484,68 @@ impl SsrfGuardResolver {
     }
 }
 
+/// Opt-in host-to-IP override table (`DITING_HOST_MAP`) honored ONLY when
+/// private-network access is explicitly enabled (e.g. local WPT runs mapping
+/// `web-platform.test` / `*.web-platform.test` / `not-web-platform.test` to
+/// `127.0.0.1` without touching `/etc/hosts`).
+///
+/// Format: comma-separated rules evaluated left-to-right:
+/// - `!host` or `!*.suffix` -> explicit exclusion (returns `None`, falls through to DNS)
+/// - `host=ip` or `*.suffix=ip` -> maps matching hostnames to `ip`
+pub fn resolve_host_map_override(host: &str) -> Option<std::net::IpAddr> {
+    let raw = std::env::var("DITING_HOST_MAP").ok()?;
+    let trimmed_raw = raw.trim();
+    if trimmed_raw.is_empty() {
+        return None;
+    }
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() {
+        return None;
+    }
+    let matches_pat = |pat: &str| -> bool {
+        let p = pat.trim().trim_end_matches('.').to_ascii_lowercase();
+        if let Some(suffix) = p.strip_prefix("*.") {
+            !suffix.is_empty()
+                && h.len() > suffix.len() + 1
+                && h.ends_with(suffix)
+                && h.as_bytes()[h.len() - suffix.len() - 1] == b'.'
+        } else {
+            !p.is_empty() && h == p
+        }
+    };
+    for entry in trimmed_raw.split(',') {
+        let e = entry.trim();
+        if e.is_empty() {
+            continue;
+        }
+        if let Some(neg) = e.strip_prefix('!') {
+            if matches_pat(neg) {
+                return None;
+            }
+            continue;
+        }
+        if let Some((pat, ip_str)) = e.split_once('=') {
+            if matches_pat(pat) {
+                if let Ok(ip) = ip_str.trim().parse::<std::net::IpAddr>() {
+                    return Some(ip);
+                }
+            }
+        }
+    }
+    None
+}
+
 impl Resolve for SsrfGuardResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let allow = self.allow_flag.load(Ordering::Relaxed) || env_allows_private_network();
         let host = name.as_str().to_string();
         Box::pin(async move {
+            if allow {
+                if let Some(ip) = resolve_host_map_override(&host) {
+                    let iter: Addrs = Box::new(std::iter::once(SocketAddr::new(ip, 0)));
+                    return Ok(iter);
+                }
+            }
             let addrs: Vec<SocketAddr> =
                 isolated_lookup_host(host.clone(), Duration::from_secs(10))
                     .await

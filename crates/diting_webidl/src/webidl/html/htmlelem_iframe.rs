@@ -446,89 +446,165 @@ pub(crate) fn load_iframe_request_impl(
             .get(..5)
             .is_some_and(|b| b.eq_ignore_ascii_case(b"data:"))
     {
-        match super::script_prep::decode_data_url_bytes_rust(trimmed_url) {
-            Ok((meta, raw_bytes)) => {
-                let meta_ct: String = meta
-                    .split(';')
-                    .filter(|p| !p.trim().eq_ignore_ascii_case("base64"))
-                    .collect::<Vec<_>>()
-                    .join(";");
-                let (html, doc_charset) = if meta_ct.to_ascii_lowercase().contains("charset=") {
-                    let b64 = crate::webidl::fetch::fetch_helpers::encode_base64(&raw_bytes);
-                    let decoded_obj = prop_obj(scope, global, "_OPS")
-                        .and_then(|ops| {
-                            let bv = v8_str(scope, &b64);
-                            let ctv = v8_str(scope, &meta_ct);
-                            let pev = v8_str(scope, "");
-                            call_method(
-                                scope,
-                                ops,
-                                "op_decode_iframe_doc",
-                                &[bv.into(), ctv.into(), pev.into()],
-                            )
-                        })
-                        .and_then(|v| crate::webidl::core::v8_util::as_obj_or_parse_json(scope, v));
-                    if let Some(dobj) = decoded_obj {
-                        let txt = prop_str_lossy(scope, dobj, "text").unwrap_or_default();
-                        let cs = get_prop(scope, dobj, "charset")
-                            .filter(|v| v.is_string() && v.boolean_value(scope))
-                            .map(|v| v.to_rust_string_lossy(scope))
-                            .unwrap_or_else(|| "UTF-8".to_string());
-                        let pl = prop_bool(scope, dobj, "plain");
-                        let body_html = if pl {
-                            wrap_text_plain_as_html(&txt)
+        let decoded: Option<(String, Option<String>)> =
+            match super::script_prep::decode_data_url_bytes_rust(trimmed_url) {
+                Ok((meta, raw_bytes)) => {
+                    let meta_ct: String = meta
+                        .split(';')
+                        .filter(|p| !p.trim().eq_ignore_ascii_case("base64"))
+                        .collect::<Vec<_>>()
+                        .join(";");
+                    let (html, doc_charset) = if meta_ct.to_ascii_lowercase().contains("charset=") {
+                        let b64 = crate::webidl::fetch::fetch_helpers::encode_base64(&raw_bytes);
+                        let decoded_obj = prop_obj(scope, global, "_OPS")
+                            .and_then(|ops| {
+                                let bv = v8_str(scope, &b64);
+                                let ctv = v8_str(scope, &meta_ct);
+                                let pev = v8_str(scope, "");
+                                call_method(
+                                    scope,
+                                    ops,
+                                    "op_decode_iframe_doc",
+                                    &[bv.into(), ctv.into(), pev.into()],
+                                )
+                            })
+                            .and_then(|v| {
+                                crate::webidl::core::v8_util::as_obj_or_parse_json(scope, v)
+                            });
+                        if let Some(dobj) = decoded_obj {
+                            let txt = prop_str_lossy(scope, dobj, "text").unwrap_or_default();
+                            let cs = get_prop(scope, dobj, "charset")
+                                .filter(|v| v.is_string() && v.boolean_value(scope))
+                                .map(|v| v.to_rust_string_lossy(scope))
+                                .unwrap_or_else(|| "UTF-8".to_string());
+                            let pl = prop_bool(scope, dobj, "plain");
+                            let body_html = if pl {
+                                wrap_text_plain_as_html(&txt)
+                            } else {
+                                txt
+                            };
+                            (body_html, Some(cs))
                         } else {
-                            txt
-                        };
-                        (body_html, Some(cs))
+                            (String::from_utf8_lossy(&raw_bytes).into_owned(), None)
+                        }
                     } else {
                         (String::from_utf8_lossy(&raw_bytes).into_owned(), None)
-                    }
-                } else {
-                    (String::from_utf8_lossy(&raw_bytes).into_owned(), None)
+                    };
+                    Some((html, doc_charset))
+                }
+                Err(_) => None,
+            };
+        // Per HTML §7.4.2, `data:` iframe navigation commits asynchronously so
+        // the initial same-origin `about:blank` document remains synchronously
+        // observable right after insertion (e.g. DOMParser-parseFromString-regression).
+        let pack = v8::Array::new(scope, 5);
+        pack.set_index(scope, 0, el.into());
+        let sv = v8::Number::new(scope, seq);
+        pack.set_index(scope, 1, sv.into());
+        let uv = v8_str(scope, trimmed_url);
+        pack.set_index(scope, 2, uv.into());
+        match decoded {
+            Some((html, doc_charset)) => {
+                let hv = v8_str(scope, &html);
+                pack.set_index(scope, 3, hv.into());
+                let cv: Local<v8::Value> = match doc_charset {
+                    Some(cs) => v8_str(scope, &cs).into(),
+                    None => v8::null(scope).into(),
                 };
-                v8::tc_scope!(let tc, scope);
-                build_iframe_doc_win(tc, global, el, &html, trimmed_url, false);
-                if let Some(cs) = doc_charset {
-                    if let Some(idoc) = prop_obj(tc, el, "_iframeDoc") {
-                        let csv = v8_str(tc, &cs);
-                        crate::webidl::iframe::iframe_doc::def_own_val(
-                            tc,
-                            global,
-                            idoc,
-                            "characterSet",
-                            csv.into(),
-                        );
-                        crate::webidl::iframe::iframe_doc::def_own_val(
-                            tc,
-                            global,
-                            idoc,
-                            "inputEncoding",
-                            csv.into(),
-                        );
-                        crate::webidl::iframe::iframe_doc::def_own_val(
-                            tc,
-                            global,
-                            idoc,
-                            "charset",
-                            csv.into(),
-                        );
-                    }
-                }
-                let seq_v = v8::Number::new(tc, seq);
-                let _ = call_global(tc, global, "_runSrcdocScripts", &[el.into(), seq_v.into()]);
-                if let Some(ex) = tc.exception() {
-                    tc.reset();
-                    let _ = crate::webidl::core::v8_util::priv_call(
-                        tc,
-                        global,
-                        b"diting#g:reportUncaughtError",
-                        &[ex],
-                    );
-                }
+                pack.set_index(scope, 4, cv);
             }
-            Err(_) => {
-                finish_empty_iframe_load(scope, global, el, trimmed_url);
+            None => {
+                let nl: Local<v8::Value> = v8::null(scope).into();
+                pack.set_index(scope, 3, nl);
+                pack.set_index(scope, 4, nl);
+            }
+        }
+        if let Some(cb) = v8::Function::builder(
+            |sc: &mut v8::PinScope<'_, '_>,
+             args: FunctionCallbackArguments<'_>,
+             rv: ReturnValue<'_>| {
+                diting_runtime::op_reg::guard_v8_fn(sc, args, rv, |sc, args, _rv| {
+                    let global = sc.get_current_context().global(sc);
+                    let inflight = priv_get(sc, global, b"diting#g:inflightIframes")
+                        .and_then(|v| v.number_value(sc))
+                        .filter(|n| n.is_finite() && *n > 0.0)
+                        .unwrap_or(0.0);
+                    let nv: Local<v8::Value> =
+                        v8::Number::new(sc, (inflight - 1.0).max(0.0)).into();
+                    priv_set(sc, global, b"diting#g:inflightIframes", nv);
+                    let Some(arr) = as_arr(args.data()) else {
+                        return;
+                    };
+                    let Some(el) = idx_obj(sc, arr, 0) else {
+                        return;
+                    };
+                    let seq = idx_f64(sc, arr, 1).unwrap_or(-1.0);
+                    let cur_seq = prop_f64(sc, el, "_iframeLoadSeq").unwrap_or(-2.0);
+                    if cur_seq != seq {
+                        return;
+                    }
+                    let fin_url = idx_str_lossy(sc, arr, 2).unwrap_or_default();
+                    let html_v = arr.get_index(sc, 3).filter(|v| v.is_string());
+                    let cs_v = arr.get_index(sc, 4).filter(|v| v.is_string());
+                    if let Some(hv) = html_v {
+                        let html = hv.to_rust_string_lossy(sc);
+                        v8::tc_scope!(let tc, sc);
+                        build_iframe_doc_win(tc, global, el, &html, &fin_url, false);
+                        if let Some(csv) = cs_v {
+                            if let Some(idoc) = prop_obj(tc, el, "_iframeDoc") {
+                                crate::webidl::iframe::iframe_doc::def_own_val(
+                                    tc,
+                                    global,
+                                    idoc,
+                                    "characterSet",
+                                    csv,
+                                );
+                                crate::webidl::iframe::iframe_doc::def_own_val(
+                                    tc,
+                                    global,
+                                    idoc,
+                                    "inputEncoding",
+                                    csv,
+                                );
+                                crate::webidl::iframe::iframe_doc::def_own_val(
+                                    tc, global, idoc, "charset", csv,
+                                );
+                            }
+                        }
+                        let seq_v = v8::Number::new(tc, seq);
+                        let _ = call_global(
+                            tc,
+                            global,
+                            "_runSrcdocScripts",
+                            &[el.into(), seq_v.into()],
+                        );
+                        if let Some(ex) = tc.exception() {
+                            tc.reset();
+                            let _ = crate::webidl::core::v8_util::priv_call(
+                                tc,
+                                global,
+                                b"diting#g:reportUncaughtError",
+                                &[ex],
+                            );
+                        }
+                    } else {
+                        finish_empty_iframe_load(sc, global, el, &fin_url);
+                    }
+                });
+            },
+        )
+        .data(pack.into())
+        .build(scope)
+        {
+            if let Some(st) = prop_fn(scope, global, "setTimeout") {
+                let cnt = priv_get(scope, global, b"diting#g:inflightIframes")
+                    .and_then(|v| v.number_value(scope))
+                    .filter(|n| n.is_finite() && *n >= 0.0)
+                    .unwrap_or(0.0);
+                let nv: Local<v8::Value> = v8::Number::new(scope, cnt + 1.0).into();
+                priv_set(scope, global, b"diting#g:inflightIframes", nv);
+                let z = v8::Integer::new(scope, 0);
+                let _ = st.call(scope, global.into(), &[cb.into(), z.into()]);
             }
         }
         return;

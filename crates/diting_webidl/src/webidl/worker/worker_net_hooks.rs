@@ -95,7 +95,10 @@ fn wire_wrapped_ctor_proto(
             | PropertyAttribute::DONT_DELETE,
     );
     v8::tc_scope!(let tc, scope);
-    let _ = wrapped.set_prototype(tc, orig_ctor.into());
+    let target_proto = orig_ctor
+        .get_prototype(tc)
+        .unwrap_or_else(|| orig_ctor.into());
+    let _ = wrapped.set_prototype(tc, target_proto);
     if tc.has_caught() {
         tc.reset();
     }
@@ -515,7 +518,7 @@ fn install_worker_xhr(
             let pack = v8::Array::new(scope, 2);
             let _ = pack.set_index(scope, 0, surf.into());
             let _ = pack.set_index(scope, 1, orig_send.into());
-            let f = mk_fn(scope, cb_worker_xhr_send, "send", 1, pack.into());
+            let f = mk_fn(scope, cb_worker_xhr_send, "send", 0, pack.into());
             v8::tc_scope!(let tc, scope);
             let k = v8_str(tc, "send");
             let _ =
@@ -586,6 +589,20 @@ fn install_worker_xhr(
         }
     }
     wire_wrapped_ctor_proto(scope, wrapped, worker_proto.into(), orig_xhr);
+    for (cname, cval) in [
+        ("UNSENT", 0),
+        ("OPENED", 1),
+        ("HEADERS_RECEIVED", 2),
+        ("LOADING", 3),
+        ("DONE", 4),
+    ] {
+        let ck = v8_str(scope, cname);
+        let cv = v8::Integer::new(scope, cval);
+        let attrs = PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_DELETE;
+        let _ = wrapped.define_own_property(scope, ck.into(), cv.into(), attrs);
+        let attrs2 = PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_DELETE;
+        let _ = worker_proto.define_own_property(scope, ck.into(), cv.into(), attrs2);
+    }
     set_prop(scope, surf, "XMLHttpRequest", wrapped.into());
 }
 
@@ -770,7 +787,7 @@ pub(crate) fn attach_worker_network_wrappers_native(
         let _ = pack.set_index(scope, 0, surf.into());
         let _ = pack.set_index(scope, 1, req_c.into());
         let _ = pack.set_index(scope, 2, url_c.into());
-        let wrapped = mk_ctor(scope, cb_worker_request_ctor, "Request", 2, pack.into());
+        let wrapped = mk_ctor(scope, cb_worker_request_ctor, "Request", 1, pack.into());
         if let Some(proto) = get_prop(scope, req_c.into(), "prototype") {
             wire_wrapped_ctor_proto(scope, wrapped, proto, req_c);
         }
@@ -785,7 +802,7 @@ pub(crate) fn attach_worker_network_wrappers_native(
         let _ = pack.set_index(scope, 3, url_ctor.map(Into::into).unwrap_or(null_v));
         let _ = pack.set_index(scope, 4, headers_ctor.map(Into::into).unwrap_or(null_v));
         let _ = pack.set_index(scope, 5, wv.into());
-        let wrapped = mk_fn(scope, cb_worker_fetch, "fetch", 2, pack.into());
+        let wrapped = mk_fn(scope, cb_worker_fetch, "fetch", 1, pack.into());
         set_prop(scope, surf, "fetch", wrapped.into());
     }
     if let Some(ox) = orig_xhr {
@@ -796,9 +813,18 @@ pub(crate) fn attach_worker_network_wrappers_native(
         let _ = pack.set_index(scope, 0, surf.into());
         let _ = pack.set_index(scope, 1, ow.into());
         let _ = pack.set_index(scope, 2, url_ctor.map(Into::into).unwrap_or(null_v));
-        let wrapped = mk_ctor(scope, cb_worker_ws_ctor, "WebSocket", 2, pack.into());
+        let wrapped = mk_ctor(scope, cb_worker_ws_ctor, "WebSocket", 1, pack.into());
         if let Some(proto) = get_prop(scope, ow.into(), "prototype") {
             wire_wrapped_ctor_proto(scope, wrapped, proto, ow);
+            if let Some(proto_o) = as_obj(proto) {
+                let ck = v8_str(scope, "constructor");
+                let _ = proto_o.define_own_property(
+                    scope,
+                    ck.into(),
+                    wrapped.into(),
+                    PropertyAttribute::DONT_ENUM,
+                );
+            }
         }
         for c_name in ["CONNECTING", "OPEN", "CLOSING", "CLOSED"] {
             let ck = v8_str(scope, c_name);

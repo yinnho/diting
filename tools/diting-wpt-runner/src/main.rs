@@ -13,7 +13,10 @@ use diting_wpt_runner::{
     WPT_REPORT_COMPLETE_EXPRESSION, WptActualStatus, WptCasePlan, WptCasePlanAction,
     WptCaseRequest, WptCaseRun, WptFixtureServer, WptManifestAction, WptPageReport, WptRunCategory,
     WptSuiteReport, WptWaitUntil,
-    bridge::{WPT_BRIDGE_BINDING_NAME, cdp_cookie_to_webdriver, extract_bridge_binding_payload},
+    bridge::{
+        WPT_BRIDGE_BINDING_NAME, cdp_cookie_to_webdriver, extract_attached_popup_session,
+        extract_bridge_binding_payload,
+    },
     case_request, collect_wpt_report_snapshot_expression, completed_case_plan_from_report,
     decode_page_report_value, load_all_case_plans_including_excluded, load_selected_case_plans,
     prepare_case_plan,
@@ -182,7 +185,8 @@ struct DitingWorker {
     next_id: u64,
     cases_run_since_spawn: usize,
     recycle_every: usize,
-    pending_bridge_calls: VecDeque<String>,
+    pending_bridge_calls: VecDeque<(Option<String>, String)>,
+    pending_popup_sessions: VecDeque<String>,
 }
 
 impl DitingWorker {
@@ -195,12 +199,14 @@ impl DitingWorker {
             cases_run_since_spawn: 0,
             recycle_every,
             pending_bridge_calls: VecDeque::new(),
+            pending_popup_sessions: VecDeque::new(),
         }
     }
 
     fn kill_child(&mut self) {
         self.ws = None;
         self.pending_bridge_calls.clear();
+        self.pending_popup_sessions.clear();
         if let Some(mut child) = self.child.take() {
             let pid = child.id() as i32;
             if pid > 0 {
@@ -237,6 +243,10 @@ impl DitingWorker {
             .env("DITING_BIND", format!("127.0.0.1:{port}"))
             .env("DITING_EPHEMERAL", "1")
             .env("DITING_ALLOW_PRIVATE_NETWORK", "1")
+            .env(
+                "DITING_HOST_MAP",
+                "!nonexistent.web-platform.test,!nonexistent.not-web-platform.test,web-platform.test=127.0.0.1,*.web-platform.test=127.0.0.1,not-web-platform.test=127.0.0.1,*.not-web-platform.test=127.0.0.1",
+            )
             .env("DITING_STEALTH", "0")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -295,6 +305,7 @@ impl DitingWorker {
         ws.send(Message::Text(msg.to_string())).await?;
 
         let pending_bridge = &mut self.pending_bridge_calls;
+        let pending_popups = &mut self.pending_popup_sessions;
         let fut = async {
             loop {
                 let Some(frame) = ws.next().await else {
@@ -311,8 +322,11 @@ impl DitingWorker {
                     }
                     return Ok(val.get("result").cloned().unwrap_or(Value::Null));
                 }
-                if let Some(payload) = extract_bridge_binding_payload(&val) {
-                    pending_bridge.push_back(payload);
+                if let Some(item) = extract_bridge_binding_payload(&val) {
+                    pending_bridge.push_back(item);
+                }
+                if let Some(popup_sid) = extract_attached_popup_session(&val) {
+                    pending_popups.push_back(popup_sid);
                 }
             }
         };
@@ -334,11 +348,19 @@ impl DitingWorker {
             }
             match tokio::time::timeout(rem, ws.next()).await {
                 Ok(Some(Ok(Message::Text(txt)))) => {
-                    if let Ok(val) = serde_json::from_str::<Value>(&txt)
-                        && let Some(payload) = extract_bridge_binding_payload(&val)
-                    {
-                        self.pending_bridge_calls.push_back(payload);
-                        break;
+                    if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                        let mut woke = false;
+                        if let Some(item) = extract_bridge_binding_payload(&val) {
+                            self.pending_bridge_calls.push_back(item);
+                            woke = true;
+                        }
+                        if let Some(popup_sid) = extract_attached_popup_session(&val) {
+                            self.pending_popup_sessions.push_back(popup_sid);
+                            woke = true;
+                        }
+                        if woke {
+                            break;
+                        }
                     }
                 }
                 Ok(Some(Ok(_))) => {}
@@ -348,7 +370,33 @@ impl DitingWorker {
     }
 
     async fn process_bridge_calls(&mut self, session_id: &str) {
-        while let Some(raw_payload) = self.pending_bridge_calls.pop_front() {
+        let call_timeout = Duration::from_secs(5);
+        while let Some(popup_sid) = self.pending_popup_sessions.pop_front() {
+            if popup_sid == session_id {
+                continue;
+            }
+            let _ = self
+                .cdp_call("Runtime.enable", json!({}), Some(&popup_sid), call_timeout)
+                .await;
+            let _ = self
+                .cdp_call(
+                    "Runtime.addBinding",
+                    json!({ "name": WPT_BRIDGE_BINDING_NAME }),
+                    Some(&popup_sid),
+                    call_timeout,
+                )
+                .await;
+            let _ = self
+                .cdp_call(
+                    "Security.setIgnoreCertificateErrors",
+                    json!({ "ignore": true }),
+                    Some(&popup_sid),
+                    call_timeout,
+                )
+                .await;
+        }
+        while let Some((call_sid_opt, raw_payload)) = self.pending_bridge_calls.pop_front() {
+            let active_sid = call_sid_opt.as_deref().unwrap_or(session_id);
             let Ok(req) = serde_json::from_str::<Value>(&raw_payload) else {
                 continue;
             };
@@ -356,13 +404,12 @@ impl DitingWorker {
                 continue;
             };
             let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
-            let call_timeout = Duration::from_secs(5);
             let outcome: Result<Value> = match cmd {
                 "delete_all_cookies" => self
                     .cdp_call(
                         "Network.clearBrowserCookies",
                         json!({}),
-                        Some(session_id),
+                        Some(active_sid),
                         call_timeout,
                     )
                     .await
@@ -376,7 +423,7 @@ impl DitingWorker {
                         self.cdp_call(
                             "Network.getCookies",
                             json!({ "urls": [u] }),
-                            Some(session_id),
+                            Some(active_sid),
                             call_timeout,
                         )
                         .await
@@ -384,7 +431,7 @@ impl DitingWorker {
                         self.cdp_call(
                             "Network.getAllCookies",
                             json!({}),
-                            Some(session_id),
+                            Some(active_sid),
                             call_timeout,
                         )
                         .await
@@ -408,7 +455,7 @@ impl DitingWorker {
                         self.cdp_call(
                             "Network.getCookies",
                             json!({ "urls": [u] }),
-                            Some(session_id),
+                            Some(active_sid),
                             call_timeout,
                         )
                         .await
@@ -416,7 +463,7 @@ impl DitingWorker {
                         self.cdp_call(
                             "Network.getAllCookies",
                             json!({}),
-                            Some(session_id),
+                            Some(active_sid),
                             call_timeout,
                         )
                         .await
@@ -433,6 +480,58 @@ impl DitingWorker {
                             })
                             .unwrap_or(Value::Null)
                     })
+                }
+                "has_non_passive_listener" => {
+                    let ev_type = req.get("type").and_then(Value::as_str).unwrap_or("");
+                    self.check_has_non_passive_listener(active_sid, ev_type, call_timeout)
+                        .await
+                        .map(|b| json!(b))
+                }
+                "dispatch_mouse_down" => {
+                    let x = req.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+                    let y = req.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+                    let _ = self
+                        .cdp_call(
+                            "Input.dispatchMouseEvent",
+                            json!({ "type": "mouseMoved", "x": x, "y": y }),
+                            Some(active_sid),
+                            call_timeout,
+                        )
+                        .await;
+                    self.cdp_call(
+                        "Input.dispatchMouseEvent",
+                        json!({
+                            "type": "mousePressed",
+                            "x": x,
+                            "y": y,
+                            "button": "left",
+                            "buttons": 1,
+                            "clickCount": 1
+                        }),
+                        Some(active_sid),
+                        call_timeout,
+                    )
+                    .await
+                    .map(|_| Value::Bool(true))
+                }
+                "dispatch_mouse_up" => {
+                    let x = req.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+                    let y = req.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+                    self.cdp_call(
+                        "Input.dispatchMouseEvent",
+                        json!({
+                            "type": "mouseReleased",
+                            "x": x,
+                            "y": y,
+                            "button": "left",
+                            "buttons": 0,
+                            "clickCount": 1
+                        }),
+                        Some(active_sid),
+                        call_timeout,
+                    )
+                    .await
+                    .map(|_| Value::Bool(true))
                 }
                 other => Err(anyhow!("unsupported WPT bridge command: {other}")),
             };
@@ -453,11 +552,113 @@ impl DitingWorker {
                 .cdp_call(
                     "Runtime.evaluate",
                     json!({ "expression": resolve_expr }),
-                    Some(session_id),
+                    Some(active_sid),
                     call_timeout,
                 )
                 .await;
         }
+    }
+
+    async fn check_has_non_passive_listener(
+        &mut self,
+        session_id: &str,
+        ev_type: &str,
+        timeout: Duration,
+    ) -> Result<bool> {
+        let type_lit = serde_json::to_string(ev_type).unwrap_or_else(|_| "\"\"".to_string());
+        // Collect propagation path (element -> ancestors -> shadow hosts -> document -> window)
+        // and check inline `on<type>` attributes in one eval, returning path length.
+        let prep_expr = format!(
+            "(function(){{\
+                var t = window.__ditingWptHnpTarget;\
+                if (!t) return -1;\
+                var ty = {type_lit};\
+                var onAttr = 'on' + ty;\
+                var path = [];\
+                var cur = t;\
+                for (var i = 0; i < 256 && cur; i++) {{\
+                    path.push(cur);\
+                    if (cur.nodeType === 1 && cur.getAttribute && cur.getAttribute(onAttr) !== null) return -2;\
+                    if (cur === window) break;\
+                    if (cur === document) {{ cur = window; }}\
+                    else if (cur.parentNode) {{ cur = cur.parentNode; }}\
+                    else if (cur.host) {{ cur = cur.host; }}\
+                    else {{ break; }}\
+                }}\
+                window.__ditingWptHnpPath = path;\
+                return path.length;\
+            }})()"
+        );
+        let prep_res = self
+            .cdp_call(
+                "Runtime.evaluate",
+                json!({ "expression": prep_expr, "returnByValue": true }),
+                Some(session_id),
+                timeout,
+            )
+            .await?;
+        let count = prep_res
+            .pointer("/result/value")
+            .and_then(Value::as_i64)
+            .unwrap_or(-1);
+        if count == -2 {
+            return Ok(true);
+        }
+        if count <= 0 {
+            return Ok(false);
+        }
+        let mut found = false;
+        for idx in 0..(count as usize).min(64) {
+            let obj_res = self
+                .cdp_call(
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": format!("window.__ditingWptHnpPath && window.__ditingWptHnpPath[{idx}]"),
+                        "returnByValue": false,
+                    }),
+                    Some(session_id),
+                    timeout,
+                )
+                .await?;
+            let Some(oid) = obj_res.pointer("/result/objectId").and_then(Value::as_str) else {
+                continue;
+            };
+            let listeners_res = self
+                .cdp_call(
+                    "DOMDebugger.getEventListeners",
+                    json!({ "objectId": oid }),
+                    Some(session_id),
+                    timeout,
+                )
+                .await;
+            let _ = self
+                .cdp_call(
+                    "Runtime.releaseObject",
+                    json!({ "objectId": oid }),
+                    Some(session_id),
+                    timeout,
+                )
+                .await;
+            if let Ok(lv) = listeners_res
+                && let Some(arr) = lv.get("listeners").and_then(Value::as_array)
+                && arr.iter().any(|l| {
+                    l.get("type").and_then(Value::as_str) == Some(ev_type)
+                        && !l.get("passive").and_then(Value::as_bool).unwrap_or(false)
+                })
+            {
+                found = true;
+                break;
+            }
+        }
+        let _ = self
+            .cdp_call(
+                "Runtime.evaluate",
+                json!({ "expression": "delete window.__ditingWptHnpPath", "returnByValue": true }),
+                Some(session_id),
+                timeout,
+            )
+            .await;
+        Ok(found)
     }
 
     async fn run_one_case(
@@ -566,6 +767,19 @@ impl DitingWorker {
             .to_string();
 
         self.pending_bridge_calls.clear();
+        self.pending_popup_sessions.clear();
+        let _ = self
+            .cdp_call(
+                "Target.setAutoAttach",
+                json!({
+                    "autoAttach": true,
+                    "waitForDebuggerOnStart": false,
+                    "flatten": true,
+                }),
+                None,
+                cmd_timeout,
+            )
+            .await;
         self.cdp_call("Page.enable", json!({}), Some(&session_id), cmd_timeout)
             .await?;
         self.cdp_call("Runtime.enable", json!({}), Some(&session_id), cmd_timeout)

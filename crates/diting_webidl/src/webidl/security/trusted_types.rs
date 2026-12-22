@@ -8,7 +8,7 @@ use crate::webidl::core::v8_util::{
 };
 use std::cell::Cell;
 
-use crate::webidl::core::convert::throw_type_error;
+use crate::webidl::core::convert::throw_type_error_in_caller_realm as throw_type_error;
 pub(crate) use crate::webidl::core::v8_util::priv_key;
 use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
 use crate::webidl::html::html_insert::{read_tt_kind, read_tt_val_string, read_tt_val_v8_str};
@@ -88,6 +88,18 @@ pub(crate) fn tt_type_name(kind: i32) -> &'static str {
         1 => "TrustedScript",
         _ => "TrustedScriptURL",
     }
+}
+
+/// Detect V8's synthesized `Function` / `AsyncFunction` / `GeneratorFunction` /
+/// `AsyncGeneratorFunction` constructor wrapper when invoked from a bare child
+/// context (e.g. `SharedWorker` or iframe) whose intrinsics aren't wrapped by
+/// `trusted_types_sinks`.
+fn is_v8_synthesized_fn_ctor(raw: &str) -> bool {
+    raw.ends_with(')')
+        && (raw.starts_with("(function anonymous(")
+            || raw.starts_with("(async function anonymous(")
+            || raw.starts_with("(function* anonymous(")
+            || raw.starts_with("(async function* anonymous("))
 }
 
 /// Sorted allowlist of HTML/SVG/MathML event handler content attributes
@@ -939,9 +951,10 @@ fn evaluate_shared_worker_codegen<'s>(
     let tt_enforced = (gate_state & 2) != 0;
     let tt_ro = (gate_state & 4) != 0;
     let all_trusted = is_code_like || diting_runtime::vm::is_trusted_function_args(scope);
-    let in_fn_ctor = diting_runtime::vm::is_in_function_ctor(scope);
-    let sink_name = if in_fn_ctor { "Function" } else { "eval" };
     let raw_src = source.to_rust_string_lossy(scope);
+    let in_fn_ctor =
+        diting_runtime::vm::is_in_function_ctor(scope) || is_v8_synthesized_fn_ctor(&raw_src);
+    let sink_name = if in_fn_ctor { "Function" } else { "eval" };
     let src_str = if in_fn_ctor && raw_src.starts_with('(') && raw_src.ends_with(')') {
         raw_src[1..raw_src.len() - 1].to_string()
     } else {
@@ -1057,9 +1070,10 @@ fn evaluate_iframe_codegen<'s>(
         return allow_as_is();
     }
     let all_trusted = is_code_like || diting_runtime::vm::is_trusted_function_args(scope);
-    let in_fn_ctor = diting_runtime::vm::is_in_function_ctor(scope);
-    let sink_name = if in_fn_ctor { "Function" } else { "eval" };
     let raw_src = source.to_rust_string_lossy(scope);
+    let in_fn_ctor =
+        diting_runtime::vm::is_in_function_ctor(scope) || is_v8_synthesized_fn_ctor(&raw_src);
+    let sink_name = if in_fn_ctor { "Function" } else { "eval" };
     let src_str = if in_fn_ctor && raw_src.starts_with('(') && raw_src.ends_with(')') {
         raw_src[1..raw_src.len() - 1].to_string()
     } else {
@@ -1210,9 +1224,9 @@ pub(crate) fn evaluate_codegen_from_strings<'s>(
     let tt_enforced = (gate_state & 2) != 0;
     let tt_ro = (gate_state & 4) != 0;
     let all_trusted = is_code_like || diting_runtime::vm::is_trusted_function_args(scope);
+    let raw_src = source.to_rust_string_lossy(scope);
     let in_fn_ctor = diting_runtime::vm::is_in_function_ctor(scope);
     let sink_name = if in_fn_ctor { "Function" } else { "eval" };
-    let raw_src = source.to_rust_string_lossy(scope);
     // V8 wraps synthesized `new Function(...)` source in outer `(...)`, while
     // Trusted Types §4.3.2 passes the unwrapped `"function anonymous(\n) {\n...\n}"`
     // string to `defaultPolicy.createScript` and strips the function header

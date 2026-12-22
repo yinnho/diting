@@ -759,13 +759,13 @@ pub(super) fn expand_css_imports<'a>(
     })
 }
 
-/// Collect all HTML-namespace and SVG-namespace `<script>` elements in tree
-/// order (supporting XML prefixes such as `<h:script>` and `<svg:script>`).
+/// Collect all HTML-namespace and SVG-namespace `<script>` elements in
+/// closing-tag order (identical to tree order for siblings, and inner-first
+/// when an SVG `<script>` contains a nested `<script>`).
 pub(super) fn collect_script_nodes(dom: &diting_dom::DomTree) -> Vec<diting_dom::NodeId> {
     const HTML_NS: &str = "http://www.w3.org/1999/xhtml";
     const SVG_NS: &str = "http://www.w3.org/2000/svg";
-    let mut out = Vec::new();
-    for nid in dom.descendants(dom.document()) {
+    fn walk(dom: &diting_dom::DomTree, nid: diting_dom::NodeId, out: &mut Vec<diting_dom::NodeId>) {
         let is_script = dom
             .get_node(nid)
             .and_then(|n| {
@@ -773,10 +773,15 @@ pub(super) fn collect_script_nodes(dom: &diting_dom::DomTree) -> Vec<diting_dom:
                     .map(|e| &*e.local == "script" && (&*e.ns == HTML_NS || &*e.ns == SVG_NS))
             })
             .unwrap_or(false);
+        for child in dom.children(nid) {
+            walk(dom, child, out);
+        }
         if is_script {
             out.push(nid);
         }
     }
+    let mut out = Vec::new();
+    walk(dom, dom.document(), &mut out);
     out
 }
 

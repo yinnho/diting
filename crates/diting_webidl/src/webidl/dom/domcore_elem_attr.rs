@@ -3,7 +3,7 @@
 //! `getAttributeNames`, `hasAttribute`, `hasAttributes`, `toggleAttribute`),
 //! split out of `domcore_elem_d2.rs`.
 
-use crate::webidl::core::v8_util::{istr, priv_call, webidl_cb};
+use crate::webidl::core::v8_util::{priv_call, webidl_cb};
 use std::borrow::Cow;
 use std::mem::MaybeUninit;
 
@@ -15,40 +15,6 @@ use crate::dom_wrapper::{dom_node_nid_and_brand, DOM_BRAND_HTML};
 use crate::layout_host::DomAttrWrite;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, v8_str};
 use crate::webidl::svg::svg_values::svg_dmth;
-
-#[inline]
-fn is_elem_connected_fast(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    this: Local<'_, v8::Object>,
-    nid_opt: Option<i32>,
-    host_conn: Option<bool>,
-) -> bool {
-    let conn = host_conn.or_else(|| {
-        nid_opt.and_then(|nid| crate::dom_direct::with_dom_tree_ref(scope, |h| h.is_connected(nid)))
-    });
-    if let Some(c) = conn {
-        if c {
-            return true;
-        }
-        if matches!(
-            crate::dom_wrapper::cached_realm_doc_flags(scope),
-            Some((0, _))
-        ) {
-            return false;
-        }
-        let k = istr(scope, b"diting:foreign_doc_state");
-        let pk = v8::Private::for_api(scope, Some(k));
-        if global
-            .get_private(scope, pk)
-            .and_then(|v| v.int32_value(scope))
-            == Some(0)
-        {
-            return false;
-        }
-    }
-    get_prop(scope, this, "isConnected").is_some_and(|c| c.boolean_value(scope))
-}
 
 #[inline]
 fn resolve_elem_global<'s>(
@@ -123,19 +89,17 @@ fn get_element_attr_impl<'s>(
         return Some(v8::null(scope).into());
     };
     let res: Local<v8::Value> = v8_text_str(scope, &val_s).into();
-    // HTML §2.6.9 cryptographic nonce hiding: connected elements hide their
-    // `nonce` content attribute (returning "") while preserving [[CryptographicNonce]].
-    if is_nonce {
-        let global = resolve_elem_global_opt(scope, global_opt, this);
-        if crate::webidl::security::trusted_types::get_crypto_nonce_slot(scope, this).is_none()
-            && !val_s.is_empty()
-        {
-            crate::webidl::security::trusted_types::set_crypto_nonce_slot(scope, this, res);
-        }
-        if is_elem_connected_fast(scope, global, this, Some(nid), Some(host_conn)) {
-            return Some(v8::String::empty(scope).into());
-        }
+    // Preserve [[CryptographicNonce]] slot if not yet seeded; actual DOM attribute
+    // hiding happens at parse/insertion time when header-delivered CSP is active
+    // (HTML §2.6.9), so subsequent `setAttribute('nonce', ...)` and `<meta>` CSP
+    // keep the content attribute observable.
+    if is_nonce
+        && crate::webidl::security::trusted_types::get_crypto_nonce_slot(scope, this).is_none()
+        && !val_s.is_empty()
+    {
+        crate::webidl::security::trusted_types::set_crypto_nonce_slot(scope, this, res);
     }
+    let _ = (global_opt, host_conn);
     Some(res)
 }
 
@@ -421,12 +385,9 @@ fn set_element_attr_impl(
         };
         s
     };
-    let mut dom_val_s = val_s;
+    let dom_val_s = val_s;
     if n_s == "nonce" {
         crate::webidl::security::trusted_types::set_crypto_nonce_slot(scope, this, val_s.into());
-        if is_elem_connected_fast(scope, global, this, nid_opt, None) {
-            dom_val_s = v8::String::empty(scope);
-        }
     }
     if n_s == "style" {
         let mut s_buf = [MaybeUninit::<u8>::uninit(); 256];

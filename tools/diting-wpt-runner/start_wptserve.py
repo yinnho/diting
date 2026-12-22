@@ -224,8 +224,8 @@ def main() -> int:
     configured_h2_port = p_h2 if h2_supported else p_https1
 
     raw_cfg = {
-        "browser_host": "localhost",
-        "alternate_hosts": {"alt": "127.0.0.1"},
+        "browser_host": "web-platform.test",
+        "alternate_hosts": {"alt": "not-web-platform.test"},
         "doc_root": str(wpt_root),
         "server_host": "127.0.0.1",
         "ports": {
@@ -313,10 +313,90 @@ def main() -> int:
             active_h2_port: int | None = None
             if h2_supported:
                 try:
+                    # Subclass Http2WebTestRequestHandler to fix two upstream
+                    # wptserve H2 WebSocket bugs without patching /tmp/wpt_upstream:
+                    # 1) Acknowledge received H2 DATA bytes so >64 KiB frames do
+                    #    not exhaust the server flow-control window.
+                    # 2) Treat pywebsocket3 AbortedByUserException (remote-close
+                    #    ?abrupt=1) cleanly by ending/resetting the H2 stream.
+                    import queue as _q
+                    import threading as _th
+                    from h2.events import (
+                        ConnectionTerminated as _H2ConnTerm,
+                        DataReceived as _H2DataRec,
+                        StreamEnded as _H2StreamEnd,
+                        StreamReset as _H2StreamRst,
+                    )
+                    from h2.exceptions import (
+                        ProtocolError as _H2ProtoErr,
+                        StreamClosedError as _H2StreamClosedErr,
+                    )
+
+                    class _DitingH2Handler(wpt_server.Http2WebTestRequestHandler):
+                        def _stream_ws_thread(self, stream_id, queue, request_wrapper, stream_handler):
+                            with request_wrapper._wfile as wfile:
+                                t = _th.Thread(
+                                    target=_DitingH2Handler._stream_ws_sub_thread,
+                                    args=(self, request_wrapper, stream_handler, queue),
+                                )
+                                t.start()
+                                while not self.close_connection:
+                                    try:
+                                        frame = queue.get(True, 1)
+                                    except _q.Empty:
+                                        continue
+                                    if isinstance(frame, _H2DataRec):
+                                        wfile.write(frame.data)
+                                        fc_len = getattr(frame, "flow_controlled_length", len(frame.data))
+                                        if fc_len > 0:
+                                            with self.conn as connection:
+                                                try:
+                                                    connection.acknowledge_received_data(fc_len, stream_id)
+                                                    ack_bytes = connection.data_to_send()
+                                                    if ack_bytes:
+                                                        self.request.sendall(ack_bytes)
+                                                except (_H2StreamClosedErr, _H2ProtoErr, OSError):
+                                                    pass
+                                        if frame.stream_ended:
+                                            break
+                                    elif frame is None or isinstance(
+                                        frame, (_H2StreamRst, _H2StreamEnd, _H2ConnTerm)
+                                    ):
+                                        break
+                            t.join()
+
+                        def _stream_ws_sub_thread(self, request, stream_handler, queue):
+                            dispatcher = request._dispatcher
+                            aborted = False
+                            try:
+                                dispatcher.transfer_data(request)
+                            except (_H2StreamClosedErr, _H2ProtoErr):
+                                queue.put(None)
+                                return
+                            except Exception as exc:
+                                if type(exc).__name__ == "AbortedByUserException":
+                                    aborted = True
+                                else:
+                                    queue.put(None)
+                                    return
+                            stream_id = stream_handler.h2_stream_id
+                            with stream_handler.conn as connection:
+                                try:
+                                    if aborted:
+                                        connection.reset_stream(stream_id)
+                                    else:
+                                        connection.end_stream(stream_id)
+                                    data = connection.data_to_send()
+                                    if data:
+                                        stream_handler.request.sendall(data)
+                                except (_H2StreamClosedErr, _H2ProtoErr, OSError):
+                                    pass
+                            queue.put(None)
+
                     h2_kwargs = {
                         "host": "127.0.0.1",
                         "port": p_h2,
-                        "handler_cls": wpt_server.Http2WebTestRequestHandler,
+                        "handler_cls": _DitingH2Handler,
                         "doc_root": str(wpt_root),
                         "routes": custom_routes,
                         "rewrites": rewrites,

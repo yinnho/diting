@@ -55,7 +55,7 @@ pub(crate) fn collect_form_associated_controls<'s>(
         .map(|r| crate::webidl::core::dispatch::unwrap_platform_proxy(scope, r).unwrap_or(r))
         .filter(|r| get_prop(scope, *r, "querySelectorAll").is_some_and(|v| v.is_function()))
         .unwrap_or(form);
-    let has_face = priv_get_bool(scope, global, b"diting#g:faceEver");
+    let has_face = selector != "img" && priv_get_bool(scope, global, b"diting#g:faceEver");
     let qsel = v8_str(scope, if has_face { "*" } else { selector });
     let match_sel = has_face.then(|| v8_str(scope, selector));
     let out = v8::Array::new(scope, 0);
@@ -359,6 +359,40 @@ fn form_named_lookup<'s>(
                 let _ = map.set(scope, prop, ni);
             }
             return Some(ni);
+        }
+    }
+    // HTML §4.10.3: `<img>` elements associated with the form are also exposed
+    // by `id` or `name` via the form's named property getter.
+    if let Some(ks) = prop
+        .is_string()
+        .then(|| prop.to_rust_string_lossy(scope))
+        .filter(|s| !s.is_empty())
+    {
+        let global = scope.get_current_context().global(scope);
+        let imgs: Local<v8::Object> =
+            collect_form_associated_controls(scope, global, target, "img").into();
+        let ilen = prop_u32(scope, imgs, "length").unwrap_or(0);
+        for i in 0..ilen {
+            if let Some(img) = idx_obj(scope, imgs, i) {
+                let matched = el_get_attr(scope, img, "id").as_deref() == Some(ks.as_str())
+                    || el_get_attr(scope, img, "name").as_deref() == Some(ks.as_str());
+                if matched {
+                    if record_past {
+                        let map = prop_obj(scope, target, "_pastNamesMap").unwrap_or_else(|| {
+                            let m = v8::Object::new(scope);
+                            super::htmlelem_core::def_own_hidden(
+                                scope,
+                                target,
+                                "_pastNamesMap",
+                                m.into(),
+                            );
+                            m
+                        });
+                        let _ = map.set(scope, prop, img.into());
+                    }
+                    return Some(img.into());
+                }
+            }
         }
     }
     // Check past names map (HTML §4.10.3: if element is still associated with this form).

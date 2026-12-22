@@ -356,7 +356,7 @@ webidl_cb!(fn cb_idb_abort_mt(scope, args) -> Option<()> {
 
 pub(crate) fn idb_abort(
     scope: &mut v8::PinScope<'_, '_>,
-    _global: Local<'_, v8::Object>,
+    global: Local<'_, v8::Object>,
     tx: Local<'_, v8::Object>,
     error: Option<Local<'_, v8::Value>>,
 ) {
@@ -385,7 +385,19 @@ pub(crate) fn idb_abort(
         set_prop_i32(scope, undo.into(), "length", 0);
     }
     freeze_vc_tx_scope(scope, t);
-    enqueue_mt(scope, cb_idb_abort_mt, tx.into());
+    let scheduled_macro = v8::Function::builder_raw(cb_idb_abort_mt)
+        .data(tx.into())
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope)
+        .and_then(|f| {
+            let st = prop_fn(scope, global, "setTimeout")?;
+            let zero = v8::Integer::new(scope, 0);
+            st.call(scope, global.into(), &[f.into(), zero.into()])
+        })
+        .is_some();
+    if !scheduled_macro {
+        enqueue_mt(scope, cb_idb_abort_mt, tx.into());
+    }
 }
 
 fn freeze_vc_tx_scope(scope: &mut v8::PinScope<'_, '_>, t: Local<'_, v8::Object>) {

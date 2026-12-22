@@ -1,0 +1,282 @@
+//! Pure HTML string splitting helpers for `_IframeDocument` population.
+
+pub(super) fn find_tag_ci(haystack: &str, needle_lower: &str, from: usize) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || from + n.len() > h.len() {
+        return None;
+    }
+    for i in from..=(h.len() - n.len()) {
+        let mut ok = true;
+        for j in 0..n.len() {
+            if h[i + j].to_ascii_lowercase() != n[j] {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return Some(i);
+        }
+    }
+    None
+}
+
+pub(super) fn extract_head_inner(html: &str) -> Option<String> {
+    let mut pos = 0;
+    while let Some(s) = find_tag_ci(html, "<head", pos) {
+        let after = s + 5;
+        let next = html.as_bytes().get(after).copied();
+        if next.is_none()
+            || next == Some(b'>')
+            || next.map(|c| c.is_ascii_whitespace()).unwrap_or(false)
+        {
+            let gt = html[after..].find('>')? + after;
+            let close = find_tag_ci(html, "</head>", gt + 1)?;
+            let inner = &html[gt + 1..close];
+            if !inner.trim().is_empty() {
+                return Some(inner.to_string());
+            }
+            return None;
+        }
+        pos = after;
+    }
+    None
+}
+
+fn decode_basic_attr_entities(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_string();
+    }
+    raw.replace("&quot;", "\"")
+        .replace("&#34;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+pub(super) fn parse_open_tag_attrs(html: &str, tag_lower: &str) -> Vec<(String, String)> {
+    let needle = format!("<{tag_lower}");
+    let mut pos = 0;
+    while let Some(s) = find_tag_ci(html, &needle, pos) {
+        let after = s + needle.len();
+        let next = html.as_bytes().get(after).copied();
+        if next.is_some_and(|b| b != b'>' && b != b'/' && !b.is_ascii_whitespace()) {
+            pos = after;
+            continue;
+        }
+        let bytes = html.as_bytes();
+        let mut i = after;
+        let mut in_quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = in_quote {
+                if b == q {
+                    in_quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                in_quote = Some(b);
+            } else if b == b'>' {
+                break;
+            }
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return Vec::new();
+        }
+        let mut raw = &html[after..i];
+        if let Some(stripped) = raw.strip_suffix('/') {
+            raw = stripped;
+        }
+        let mut out = Vec::new();
+        let ab = raw.as_bytes();
+        let mut k = 0;
+        while k < ab.len() {
+            while k < ab.len() && ab[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k >= ab.len() {
+                break;
+            }
+            let ns = k;
+            while k < ab.len() && !ab[k].is_ascii_whitespace() && ab[k] != b'=' {
+                k += 1;
+            }
+            let name = &raw[ns..k];
+            while k < ab.len() && ab[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            let mut val = String::new();
+            if k < ab.len() && ab[k] == b'=' {
+                k += 1;
+                while k < ab.len() && ab[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < ab.len() && (ab[k] == b'"' || ab[k] == b'\'') {
+                    let q = ab[k];
+                    k += 1;
+                    let vs = k;
+                    while k < ab.len() && ab[k] != q {
+                        k += 1;
+                    }
+                    val = decode_basic_attr_entities(&raw[vs..k]);
+                    if k < ab.len() {
+                        k += 1;
+                    }
+                } else {
+                    let vs = k;
+                    while k < ab.len() && !ab[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    val = decode_basic_attr_entities(&raw[vs..k]);
+                }
+            }
+            if !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+            {
+                out.push((name.to_ascii_lowercase(), val));
+            }
+        }
+        return out;
+    }
+    Vec::new()
+}
+
+fn is_tag_delim(b: Option<u8>, allow_slash: bool) -> bool {
+    match b {
+        Some(b'>') => true,
+        Some(b'/') if allow_slash => true,
+        Some(c) if c.is_ascii_whitespace() => true,
+        _ => false,
+    }
+}
+
+fn strip_tag_ci(input: &str, tag_lower: &str) -> String {
+    let open_pat = format!("<{tag_lower}");
+    let close_pat = format!("</{tag_lower}");
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let bytes = input.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let rem = &input[i..];
+            let is_open = rem
+                .get(..open_pat.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(&open_pat))
+                && is_tag_delim(rem.as_bytes().get(open_pat.len()).copied(), true);
+            let is_close = rem
+                .get(..close_pat.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(&close_pat))
+                && is_tag_delim(rem.as_bytes().get(close_pat.len()).copied(), false);
+            if is_open || is_close {
+                if let Some(gt) = rem.find('>') {
+                    i += gt + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+pub(super) fn extract_outer_frameset_inner(body_content: &str) -> Option<String> {
+    let trimmed = body_content.trim_start();
+    if !trimmed
+        .get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case("<frameset"))
+        || !is_tag_delim(trimmed.as_bytes().get(9).copied(), true)
+    {
+        return None;
+    }
+    let gt = trimmed[9..].find('>')? + 9;
+    let rest = &trimmed[gt + 1..];
+    let mut last_close = None;
+    let mut pos = 0;
+    while let Some(idx) = find_tag_ci(rest, "</frameset", pos) {
+        if is_tag_delim(rest.as_bytes().get(idx + 10).copied(), false) {
+            last_close = Some(idx);
+        }
+        pos = idx + 10;
+    }
+    Some(match last_close {
+        Some(end) => rest[..end].to_string(),
+        None => rest.to_string(),
+    })
+}
+
+pub(super) fn extract_inter_head_body_ws(html: &str) -> Option<&str> {
+    let hend = find_tag_ci(html, "</head>", 0)?;
+    let rest = &html[hend + 7..];
+    let ws_len = rest.bytes().take_while(|b| b.is_ascii_whitespace()).count();
+    if ws_len == 0 {
+        return None;
+    }
+    let after = &rest[ws_len..];
+    let is_body = after
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("<body"))
+        && is_tag_delim(after.as_bytes().get(5).copied(), true);
+    let is_frameset = after
+        .get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case("<frameset"))
+        && is_tag_delim(after.as_bytes().get(9).copied(), true);
+    (is_body || is_frameset).then_some(&rest[..ws_len])
+}
+
+pub(super) fn extract_body_content(html: &str) -> String {
+    // When an explicit `<body>` open tag is present, preserve leading
+    // whitespace inside `<body>` (HTML5 "in body" mode) instead of trimming it.
+    let mut bpos = 0;
+    while let Some(bstart) = find_tag_ci(html, "<body", bpos) {
+        if !is_tag_delim(html.as_bytes().get(bstart + 5).copied(), true) {
+            bpos = bstart + 5;
+            continue;
+        }
+        if let Some(gt_rel) = html[bstart + 5..].find('>') {
+            let inner = &html[bstart + 5 + gt_rel + 1..];
+            let s = strip_tag_ci(inner, "body");
+            return strip_tag_ci(&s, "html");
+        }
+        break;
+    }
+    let mut s = html.trim_start().to_string();
+    // ^<!DOCTYPE[^>]*>
+    if s.get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case("<!doctype"))
+    {
+        if let Some(gt) = s.find('>') {
+            s = s[gt + 1..].to_string();
+        }
+    }
+    // strip </?html[^>]*>
+    s = strip_tag_ci(&s, "html");
+    // strip <head(?=[>\s/])[^>]*>[\s\S]*?</head>
+    let mut hpos = 0;
+    while let Some(hstart) = find_tag_ci(&s, "<head", hpos) {
+        if !is_tag_delim(s.as_bytes().get(hstart + 5).copied(), true) {
+            hpos = hstart + 5;
+            continue;
+        }
+        let Some(gt_rel) = s[hstart + 5..].find('>') else {
+            break;
+        };
+        let gt = hstart + 5 + gt_rel;
+        let Some(hend) = find_tag_ci(&s, "</head>", gt + 1) else {
+            break;
+        };
+        let mut next = String::with_capacity(s.len());
+        next.push_str(&s[..hstart]);
+        next.push_str(&s[hend + 7..]);
+        s = next;
+        hpos = hstart;
+    }
+    // strip </?body[^>]*>
+    s = strip_tag_ci(&s, "body");
+    s.trim_start().to_string()
+}

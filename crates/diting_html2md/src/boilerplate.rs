@@ -172,54 +172,56 @@ where
             cur = up;
         }
     }
-    let mut work = vec![(main_root.unwrap_or(root), 0usize)];
-    let mut work_steps = 0usize;
-    while let Some((id, depth)) = work.pop() {
-        if depth >= MAX_BOILERPLATE_DEPTH {
-            continue;
-        }
-        for child in dom.children(id) {
-            work_steps += 1;
-            if work_steps > MAX_BOILERPLATE_NODES {
-                break;
-            }
-            let NodeKind::Element(tag) = dom.node_kind(child) else {
-                continue;
-            };
-            if pruned.contains(&child) {
+    if root_text >= MAIN_MIN_CHARS {
+        let mut work = vec![(main_root.unwrap_or(root), 0usize)];
+        let mut work_steps = 0usize;
+        while let Some((id, depth)) = work.pop() {
+            if depth >= MAX_BOILERPLATE_DEPTH {
                 continue;
             }
-            let s = stats.get(&child).copied().unwrap_or_default();
-            let candidate = matches!(
-                tag,
-                "div"
-                    | "ul"
-                    | "ol"
-                    | "section"
-                    | "dl"
-                    | "p"
-                    | "span"
-                    | "table"
-                    | "center"
-                    | "form"
-                    | "li"
-            );
-            if candidate && s.text > 0 && !s.code && !s.math {
-                let free = s.text - s.link;
-                let dense = s.link * 100 >= s.text * LINK_DENSE_PERCENT;
-                let list_like = matches!(tag, "ul" | "ol") && dense && s.text >= 20;
-                // Large link-directory / navbox tables (>= 60% anchor text) are
-                // navigation indexes rather than prose data tables.
-                let link_table = tag == "table" && s.link * 100 >= s.text * 60 && s.text >= 100;
-                if (dense && free < LINK_DENSE_MAX_FREE_CHARS && s.text >= 12)
-                    || list_like
-                    || link_table
-                {
-                    pruned.insert(child);
+            for child in dom.children(id) {
+                work_steps += 1;
+                if work_steps > MAX_BOILERPLATE_NODES {
+                    break;
+                }
+                let NodeKind::Element(tag) = dom.node_kind(child) else {
+                    continue;
+                };
+                if pruned.contains(&child) || tag == "a" {
                     continue;
                 }
+                let s = stats.get(&child).copied().unwrap_or_default();
+                let candidate = matches!(
+                    tag,
+                    "div"
+                        | "ul"
+                        | "ol"
+                        | "section"
+                        | "dl"
+                        | "p"
+                        | "span"
+                        | "table"
+                        | "center"
+                        | "form"
+                        | "li"
+                );
+                if candidate && s.text > 0 && !s.code && !s.math {
+                    let free = s.text - s.link;
+                    let dense = s.link * 100 >= s.text * LINK_DENSE_PERCENT;
+                    let list_like = matches!(tag, "ul" | "ol") && dense && s.text >= 20;
+                    // Large link-directory / navbox tables (>= 60% anchor text) are
+                    // navigation indexes rather than prose data tables.
+                    let link_table = tag == "table" && s.link * 100 >= s.text * 60 && s.text >= 100;
+                    if (dense && free < LINK_DENSE_MAX_FREE_CHARS && s.text >= 12)
+                        || list_like
+                        || link_table
+                    {
+                        pruned.insert(child);
+                        continue;
+                    }
+                }
+                work.push((child, depth + 1));
             }
-            work.push((child, depth + 1));
         }
     }
     pruned
@@ -307,9 +309,93 @@ where
     }
 }
 
+const SUBSTANTIVE_LANDMARK_MIN_CHARS: usize = 60;
+
+fn subtree_non_ws_chars<D: Dom + ?Sized>(dom: &D, root: D::NodeId, cap: usize) -> usize {
+    let mut count = 0usize;
+    let mut stack = vec![root];
+    let mut visited = 0usize;
+    while let Some(node) = stack.pop() {
+        visited += 1;
+        if visited > MAX_BOILERPLATE_NODES {
+            break;
+        }
+        match dom.node_kind(node) {
+            NodeKind::Text(t) => {
+                count += t.chars().filter(|c| !c.is_whitespace()).count();
+                if count >= cap {
+                    return count;
+                }
+            }
+            NodeKind::Element(_) | NodeKind::Document => {
+                for child in dom.children(node) {
+                    stack.push(child);
+                }
+            }
+            NodeKind::Other => {}
+        }
+    }
+    count
+}
+
+/// Whether `root` contains an explicit HTML5/WAI-ARIA primary content landmark
+/// (`<main>`, `<article>`, or `[role="main"]`) carrying substantive text
+/// (`>= 60` non-whitespace chars — excluding empty or search-form-only `<main>`).
+pub fn has_main_landmark<D: Dom + ?Sized>(dom: &D, root: D::NodeId) -> bool {
+    let mut stack = vec![root];
+    let mut visited = 0usize;
+    while let Some(node) = stack.pop() {
+        visited += 1;
+        if visited > MAX_BOILERPLATE_NODES {
+            break;
+        }
+        if let NodeKind::Element(tag) = dom.node_kind(node) {
+            if (matches!(tag, "main" | "article")
+                || dom
+                    .attribute(node, "role")
+                    .is_some_and(|r| r.trim().eq_ignore_ascii_case("main")))
+                && subtree_non_ws_chars(dom, node, SUBSTANTIVE_LANDMARK_MIN_CHARS)
+                    >= SUBSTANTIVE_LANDMARK_MIN_CHARS
+            {
+                return true;
+            }
+        }
+        for child in dom.children(node) {
+            stack.push(child);
+        }
+    }
+    false
+}
+
+/// Decide whether pruned main-content output should be kept over the full
+/// unpruned tree.
+///
+/// Keeps pruned output when:
+/// - it has at least 200 chars and retains at least 20% of the full text, OR
+/// - the document declares a substantive `<main>`/`<article>`/`[role="main"]`
+///   landmark (`>= 60` non-ws chars) and pruning leaves `>= 40` chars (or
+///   `>= 20%` of full text), OR
+/// - on a short non-landmark page, pruning leaves `>= 40` chars and `>= 50%` of
+///   the full document text.
+pub fn should_keep_pruned(pruned_len: usize, full_len: usize, has_landmark: bool) -> bool {
+    if pruned_len == 0 {
+        return false;
+    }
+    if full_len == 0 {
+        return true;
+    }
+    if pruned_len >= 200 {
+        return pruned_len * 5 >= full_len;
+    }
+    if has_landmark {
+        return pruned_len * 5 >= full_len || pruned_len >= 40;
+    }
+    pruned_len >= 40 && pruned_len * 2 >= full_len
+}
+
 /// Convert the main-content view of `root`: landmark chrome, off-main
 /// siblings and link-dense blocks are hidden. Falls back to the full tree when
-/// pruning would leave under 200 characters or under 20% of the full text.
+/// pruning would drop too much of the document (see [`should_keep_pruned`]).
 pub fn convert_main_content<D: Dom + ?Sized>(
     converter: &crate::Converter,
     dom: &D,
@@ -324,14 +410,17 @@ where
     }
     let pruned = converter.convert(&Pruned::new(dom, hidden), root);
     let pruned_len = pruned.trim().chars().count();
-    if pruned_len >= 200 {
-        let full = converter.convert(dom, root);
-        if full.trim().is_empty() || pruned_len * 5 >= full.trim().chars().count() {
-            return pruned;
-        }
-        return full;
+    if pruned_len == 0 {
+        return converter.convert(dom, root);
     }
-    converter.convert(dom, root)
+    let full = converter.convert(dom, root);
+    let full_len = full.trim().chars().count();
+    let has_landmark = has_main_landmark(dom, root);
+    if should_keep_pruned(pruned_len, full_len, has_landmark) {
+        pruned
+    } else {
+        full
+    }
 }
 
 #[cfg(test)]

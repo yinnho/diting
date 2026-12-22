@@ -622,9 +622,36 @@ fn setup_iframe_csp_on_srcdoc<'s>(
         }
     }
 
-    // Enforce CSP on parser-inserted `<script>` and `<style>` elements in the iframe.
+    // Enforce CSP on parser-inserted `<base[href]>`, `<script>`, and `<style>` elements in the iframe.
     let deferred_spvs = v8::Array::new(tc, 0);
     let deferred_errs = v8::Array::new(tc, 0);
+    let doc_fallback_url = if !final_doc_url.is_empty() && is_http_url(&final_doc_url) {
+        final_doc_url.clone()
+    } else {
+        prop_obj(tc, global, "location")
+            .map(|l| truthy_str(tc, l, "href"))
+            .unwrap_or_default()
+    };
+    if let Some(r) = root.filter(|r| prop_fn(tc, *r, "querySelectorAll").is_some()) {
+        for b in qsa_objs(tc, r, "base[href]") {
+            let raw_href = elem_attr_str(tc, b, "href");
+            let trimmed = raw_href.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let target_url = resolve_url_str(trimmed, &doc_fallback_url);
+            let p = v8::Object::new(tc);
+            set_prop_str(tc, p, "kind", "base-uri");
+            set_prop_str(tc, p, "targetUrl", &target_url);
+            set_prop_bool(tc, p, "isInline", false);
+            let chk =
+                eval_iframe_csp_action(tc, global, ops, Some(iframe_csp), Some(doc), p.into());
+            push_deferred_spvs(tc, deferred_spvs, b, chk.violations);
+            if chk.blocked {
+                set_prop_bool(tc, b, "_ditingCspBaseBlocked", true);
+            }
+        }
+    }
     let db = truthy_str(tc, doc, "baseURI");
     let base_uri = if is_http_url(&db) {
         db

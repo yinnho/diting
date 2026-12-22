@@ -8,7 +8,7 @@ use super::iframe_win_native::{
 };
 use crate::webidl::core::v8_helpers::{def_hidden_fn, rv_opt};
 use crate::webidl::core::v8_util::{
-    as_arr, as_obj, idx_fn, idx_i32, idx_obj, priv_get_arr, priv_get_obj, priv_set, prop_fn,
+    as_arr, as_fn, as_obj, idx_fn, idx_i32, idx_obj, priv_get_arr, priv_get_obj, priv_set, prop_fn,
     prop_obj, set_prop_bool, set_prop_i32, set_prop_str, webidl_cb,
 };
 use crate::webidl::core::value_families::{build_iface, call_method, seal_iface};
@@ -347,7 +347,8 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
     } else if same_origin_with_parent {
         raw_parent_win.into()
     } else {
-        super::iframe_proxy::ensure_xo_window_proxy(scope, global, None, raw_parent_win)
+        let parent_el = super::iframe_nav::frame_el_of_win(scope, raw_parent_win);
+        super::iframe_proxy::ensure_xo_window_proxy(scope, global, parent_el, raw_parent_win)
             .unwrap_or_else(|| raw_parent_win.into())
     };
     set_prop(scope, this, "parent", parent_val);
@@ -781,6 +782,9 @@ fn wrap_iframe_timer_cb<'s>(
             f.into()
         });
     }
+    let cb_realm_win = as_fn(cb)
+        .and_then(|cbf| cbf.get_creation_context(scope))
+        .and_then(|ctx| super::iframe_context::win_for_child_global(scope, ctx.global(scope)));
     let cfg = v8::Array::new(scope, 3);
     let k1 = v8::Integer::new(scope, 1);
     cfg.set_index(scope, 0, k1.into());
@@ -789,7 +793,9 @@ fn wrap_iframe_timer_cb<'s>(
     Some(
         make_native_fn(scope, cb_post_msg_microtask, "", 0, Some(cfg.into()))
             .map(|f| {
-                priv_set(scope, f.into(), PRIV_TIMER_REALM_WIN, win.into());
+                if let Some(rw) = cb_realm_win {
+                    priv_set(scope, f.into(), PRIV_TIMER_REALM_WIN, rw.into());
+                }
                 f.into()
             })
             .unwrap_or(cb),

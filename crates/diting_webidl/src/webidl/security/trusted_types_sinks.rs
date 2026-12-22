@@ -373,10 +373,11 @@ webidl_cb!(fn cb_nonce_get_wrap(scope, args, mut rv) -> Option<()> {
     }
     if let Some(nid_i) = nid_val(scope, this).int32_value(scope) {
         if let Some(raw_s) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
-            h.get_attribute(nid_i, "nonce")
+            h.hidden_nonce(nid_i)
+                .filter(|s| !s.is_empty())
+                .or_else(|| h.get_attribute(nid_i, "nonce").filter(|s| !s.is_empty()))
         })
         .flatten()
-        .filter(|s| !s.is_empty())
         {
             let raw: Local<v8::Value> = v8_str(scope, &raw_s).into();
             set_crypto_nonce_slot(scope, this, raw);
@@ -408,10 +409,11 @@ webidl_cb!(fn cb_clone_node_nonce_wrap(scope, args, mut rv) -> Option<()> {
         } else if prop_i32(scope, this, "nodeType") == Some(1) {
             if let Some(nid_i) = nid_val(scope, this).int32_value(scope) {
                 if let Some(raw_s) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
-                    h.get_attribute(nid_i, "nonce")
+                    h.hidden_nonce(nid_i)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| h.get_attribute(nid_i, "nonce").filter(|s| !s.is_empty()))
                 })
                 .flatten()
-                .filter(|s| !s.is_empty())
                 {
                     let raw: Local<v8::Value> = v8_str(scope, &raw_s).into();
                     set_crypto_nonce_slot(scope, cloned_obj, raw);

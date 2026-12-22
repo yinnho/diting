@@ -164,6 +164,11 @@ impl JsRuntime {
 
     pub fn set_referrer_policy(&self, policy: &str) {
         self.state.borrow().document.set_referrer_policy(policy);
+        self.module_loader.set_referrer_policy(policy);
+    }
+
+    pub fn has_header_csp(&self) -> bool {
+        self.state.borrow().csp.borrow().has_header_policy()
     }
 
     pub fn set_blocked_urls(&self, patterns: Vec<String>) {
@@ -178,6 +183,15 @@ impl JsRuntime {
         let doc_url_str = gs.document.url();
         let referrer = gs.document.referrer();
         let doc_url = url::Url::parse(&doc_url_str).ok();
+        if csp.has_header_policy() {
+            if let Some(dom) = gs.dom.as_ref() {
+                for nid in dom.descendants(dom.document()) {
+                    if dom.get_node(nid).is_some_and(|n| n.is_element()) {
+                        dom.hide_nonce_if_present(nid);
+                    }
+                }
+            }
+        }
         if let Some(dom) = gs.dom.as_ref().filter(|d| d.may_have_base()) {
             if let Some(href) = dom
                 .query_selector("base[href]")

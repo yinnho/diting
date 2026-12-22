@@ -709,7 +709,7 @@ fn hide_on<'s>(
     if weakset_has(scope, ws, target) {
         return hide_underscore(scope, names);
     }
-    if target.is_object() && !target.is_function() {
+    if target.is_object() && !target.is_function() && !target.is_proxy() {
         if let Some(oc) = prop_obj(scope, global, "Object") {
             let pr = {
                 v8::tc_scope!(let tc, scope);
@@ -798,7 +798,7 @@ webidl_cb!(fn cb_gopds_wrap(scope, args, mut rv) -> Option<()> {
         if let Some(ws) = idx_obj(scope, state, 4) {
             let is_iface = weakset_has(scope, ws, target);
             let mut is_inst = false;
-            if !is_iface && target.is_object() && !target.is_function() {
+            if !is_iface && target.is_object() && !target.is_function() && !target.is_proxy() {
                 if let Some(oc) = prop_obj(scope, global, "Object") {
                     let pr = {
                         v8::tc_scope!(let tc, scope);
