@@ -3813,3 +3813,269 @@ async fn computed_style_custom_props_enumeration_cached_and_invalidated() {
         "removeProperty('--tok-added') must invalidate snapshot.customKeys"
     );
 }
+
+#[test]
+fn b3_computed_style_min_size_auto_margins_calc_and_ruby() {
+    let mut rt = setup_runtime(
+        r#"<!doctype html><html><head><style>
+            body { margin: 0; }
+            .cb { display: block; position: relative; width: 60px; height: 10px; }
+            .box { display: block; width: 40px; height: 10px; margin: auto; }
+            #abs { position: absolute; left: 0; right: 0; }
+            #rel { position: relative; }
+            .sized { width: 123px; height: 45px; }
+        </style></head><body>
+            <div class="cb"><div class="box" id="abs"></div></div>
+            <div class="cb"><div class="box" id="rel"></div></div>
+            <div id="ar1" style="aspect-ratio: 1/1"></div>
+            <div id="ar0" style="aspect-ratio: 0/1"></div>
+            <div id="ar2" style="aspect-ratio: auto 1/1"></div>
+            <div style="display:flex"><div id="flexi"></div></div>
+            <div style="display:none; font-size:20px" id="dnone">
+                <div id="dnone-ar" style="aspect-ratio:2/1"></div>
+                <div id="dnone-child"></div>
+            </div>
+            <ruby class="sized" id="rb-in">base</ruby>
+            <span id="rb-blk" style="display: block ruby; width: 10%">b</span>
+            <div id="host"><div id="unslotted"></div></div>
+            <iframe id="hid" srcdoc="<html></html>" style="display:none"></iframe>
+        </body></html>"#,
+    );
+    let out = rt
+        .evaluate(
+            r#"(() => {
+                const g = (id) => getComputedStyle(document.getElementById(id));
+                const dn = document.getElementById('dnone');
+                dn.style.setProperty('width', 'calc(100% - 1rem)');
+                const wCalc = g('dnone').width;
+                dn.style.setProperty('margin-left', 'calc(50% - 0.5rem)');
+                const mCalc = g('dnone').marginLeft;
+                const dc = document.getElementById('dnone-child');
+                dc.style.fontSize = 'calc(100% + 20px)';
+                const fsCalc = g('dnone-child').fontSize;
+                dc.style.fontSize = 'max(1rem, 150%)';
+                const fsMax = g('dnone-child').fontSize;
+                document.getElementById('host').attachShadow({ mode: 'open' });
+                const ifr = document.getElementById('hid');
+                return JSON.stringify({
+                    absMl: g('abs').marginLeft,
+                    absMr: g('abs').marginRight,
+                    relMl: g('rel').marginLeft,
+                    relMr: g('rel').marginRight,
+                    ar1: g('ar1').minWidth,
+                    ar0: g('ar0').minHeight,
+                    ar2: g('ar2').minWidth,
+                    flexi: g('flexi').minWidth,
+                    dnoneAr: g('dnone-ar').minWidth,
+                    wCalc,
+                    mCalc,
+                    fsCalc,
+                    fsMax,
+                    rbInW: g('rb-in').width,
+                    rbBlkW: g('rb-blk').width,
+                    unslottedLen: g('unslotted').length,
+                    hidLen: getComputedStyle(ifr.contentDocument.documentElement).length,
+                    hidWinLen: ifr.contentWindow.getComputedStyle(ifr.contentDocument.documentElement).length,
+                });
+            })()"#,
+        )
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(out.as_str().unwrap()).unwrap();
+    assert_eq!(v["absMl"], "10px");
+    assert_eq!(v["absMr"], "10px");
+    assert_eq!(v["relMl"], "10px");
+    assert_eq!(v["relMr"], "10px");
+    assert_eq!(v["ar1"], "auto");
+    assert_eq!(v["ar0"], "auto");
+    assert_eq!(v["ar2"], "auto");
+    assert_eq!(v["flexi"], "auto");
+    assert_eq!(v["dnoneAr"], "0px");
+    assert_eq!(v["wCalc"], "calc(100% - 16px)");
+    assert_eq!(v["mCalc"], "calc(50% - 8px)");
+    assert_eq!(v["fsCalc"], "40px");
+    assert_eq!(v["fsMax"], "30px");
+    assert_eq!(v["rbInW"], "123px");
+    assert_ne!(v["rbBlkW"], "10%");
+    assert_eq!(v["unslottedLen"], 0);
+    assert_eq!(v["hidLen"], 0);
+    assert_eq!(v["hidWinLen"], 0);
+}
+
+#[test]
+fn b3_cssom_all_shorthand_font_variant_and_custom_prop_escaping() {
+    let mut rt = setup_runtime("<!doctype html><html><body><div id='t'></div></body></html>");
+    let out = rt
+        .evaluate(
+            r#"(() => {
+                const s = document.createElement('div').style;
+                s.cssText = 'all: revert; width: 50px';
+                const allOverridden = s.getPropertyValue('all');
+                s.cssText = 'width: 50px; all: revert';
+                const allAfter = s.getPropertyValue('all');
+                const wFromAll = s.getPropertyValue('width');
+                s.cssText = 'width: 50px; color: green; direction: rtl';
+                s.removeProperty('all');
+                const afterRm = [s.getPropertyValue('width'), s.getPropertyValue('direction')];
+                s.cssText = 'width: 100px; --a: a; all: inherit; --b: b; height: inherit';
+                const allCssText = s.cssText;
+
+                const fv = document.createElement('div').style;
+                fv.fontVariant = 'normal';
+                const fvCaps = fv.fontVariantCaps;
+                fv.fontVariantLigatures = 'none';
+                const fvNone = fv.fontVariant;
+                fv.font = 'menu';
+                const fvMenu = [fv.fontVariant, fv.fontVariantLigatures, fv.fontVariantCaps];
+
+                const e1 = document.createElement('span');
+                e1.style = '--a\\;b:value';
+                const cp1Before = [e1.style.length, e1.style[0], e1.style.getPropertyValue('--a;b')];
+                e1.style = e1.style.cssText;
+                const cp1After = [e1.style.length, e1.style[0]];
+
+                const e2 = document.createElement('span');
+                e2.style = '--\\\\:value';
+                e2.style = e2.style.cssText;
+                const cp2After = e2.style[0];
+
+                const ff = document.getElementById('t');
+                ff.setAttribute('style', "font-family: 'Twisty Tie', '34J', \"serif\", 'Veronica'");
+                const ffSpec = ff.style.fontFamily;
+                const ffComp = getComputedStyle(ff).fontFamily;
+
+                return JSON.stringify({
+                    allOverridden, allAfter, wFromAll, afterRm, allCssText,
+                    fvCaps, fvNone, fvMenu, cp1Before, cp1After, cp2After, ffSpec, ffComp
+                });
+            })()"#,
+        )
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(out.as_str().unwrap()).unwrap();
+    assert_eq!(v["allOverridden"], "");
+    assert_eq!(v["allAfter"], "revert");
+    assert_eq!(v["wFromAll"], "revert");
+    assert_eq!(v["afterRm"], serde_json::json!(["", "rtl"]));
+    assert_eq!(v["allCssText"], "--a: a; all: inherit; --b: b;");
+    assert_eq!(v["fvCaps"], "normal");
+    assert_eq!(v["fvNone"], "none");
+    assert_eq!(v["fvMenu"], serde_json::json!(["", "", ""]));
+    assert_eq!(v["cp1Before"], serde_json::json!([1, "--a;b", "value"]));
+    assert_eq!(v["cp1After"], serde_json::json!([1, "--a;b"]));
+    assert_eq!(v["cp2After"], "--\\");
+    assert_eq!(v["ffSpec"], "Twisty Tie, \"34J\", \"serif\", Veronica");
+    assert_eq!(v["ffComp"], "Twisty Tie, \"34J\", \"serif\", Veronica");
+}
+
+#[test]
+fn b3_namespace_live_stylesheets_template_adoption_and_realms() {
+    let mut rt = setup_runtime(
+        r#"<!doctype html><html><head>
+            <style id="ns-st">
+                @namespace url(http://www.w3.org/1999/xhtml);
+                @namespace svg url(http://www.w3.org/2000/svg);
+                svg|*.s0 { background-color: rgb(0, 0, 255) !important; }
+                svg|*.s1 { background-color: rgb(255, 0, 255); }
+            </style>
+            <style id="dyn-st"></style>
+            <style id="base-st">div { min-width: 0px; }</style>
+        </head><body>
+            <svg id="sv" class="s1" width="10" height="10"></svg>
+            <div id="d"></div>
+            <div id="host"></div>
+            <template id="tpl"></template>
+            <iframe id="ifr"></iframe>
+        </body></html>"#,
+    );
+    let out = rt
+        .evaluate(
+            r#"(() => {
+                // 1. @namespace matching + selectorText setter
+                const nsSheet = document.getElementById('ns-st').sheet;
+                const r0 = nsSheet.cssRules[2];
+                const sv = document.getElementById('sv');
+                const bgBefore = getComputedStyle(sv).backgroundColor;
+                r0.selectorText = 'svg|*.s1  ';
+                const selNorm = r0.selectorText;
+                const bgAfterSvg = getComputedStyle(sv).backgroundColor;
+                r0.selectorText = '*|*.s1';
+                const selAny = r0.selectorText;
+                r0.selectorText = '.s1';
+                const bgHtmlOnly = getComputedStyle(sv).backgroundColor;
+
+                // 2. Empty-to-empty style.textContent = "" preserves CSSOM rule
+                const dyn = document.getElementById('dyn-st');
+                const d = document.getElementById('d');
+                dyn.sheet.insertRule('#d { min-width: 42px; }');
+                dyn.textContent = '';
+                const mwPreserved = getComputedStyle(d).minWidth;
+                dyn.textContent = ' ';
+                const mwCleared = getComputedStyle(d).minWidth;
+
+                // 3. Live document.styleSheets reflects DOM removal
+                const list = document.styleSheets;
+                const sameObj = list === document.styleSheets;
+                const lenBefore = list.length;
+                dyn.remove();
+                const lenAfter = list.length;
+
+                // 4. ShadowRoot adoptedStyleSheets preserved across <template> adoption
+                const sh = new CSSStyleSheet();
+                sh.replaceSync('div { color: rgb(0, 0, 255); }');
+                const host = document.getElementById('host');
+                const root = host.attachShadow({ mode: 'open' });
+                root.innerHTML = '<div></div>';
+                root.adoptedStyleSheets = [sh];
+                const tpl = document.getElementById('tpl');
+                tpl.content.appendChild(host);
+                const docMatchInTpl = host.ownerDocument === root.firstChild.ownerDocument;
+                const keptInTpl = root.adoptedStyleSheets.length;
+                document.body.appendChild(host);
+                const docMatchBack = host.ownerDocument === document && root.firstChild.ownerDocument === document;
+                const colorBack = getComputedStyle(root.firstChild).color;
+
+                // 5. Cross-realm getComputedStyle & insertRule (constructed + detached <style>)
+                const ifr = document.getElementById('ifr');
+                const iw = ifr.contentWindow;
+                const gcsProtoOk = Object.getPrototypeOf(getComputedStyle.call(iw, document.body)) === iw.CSSStyleDeclaration.prototype;
+                const ish = new iw.CSSStyleSheet();
+                ish.insertRule('.kaoru {}');
+                const ruleCtorOk = ish.cssRules[0].constructor === iw.CSSStyleRule;
+                const ts = ifr.contentDocument.createElement('style');
+                ifr.contentDocument.head.append(ts);
+                const detachedSheet = ts.sheet;
+                ts.remove();
+                detachedSheet.insertRule('*::before {}');
+                const detachedCtorOk = detachedSheet.cssRules[0].constructor === iw.CSSStyleRule;
+                const univPseudoSel = detachedSheet.cssRules[0].selectorText;
+
+                return JSON.stringify({
+                    bgBefore, selNorm, bgAfterSvg, selAny, bgHtmlOnly,
+                    mwPreserved, mwCleared, sameObj, lenBefore, lenAfter,
+                    docMatchInTpl, keptInTpl, docMatchBack, colorBack,
+                    gcsProtoOk, ruleCtorOk, detachedCtorOk, univPseudoSel
+                });
+            })()"#,
+        )
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(out.as_str().unwrap()).unwrap();
+    assert_eq!(v["bgBefore"], "rgb(255, 0, 255)");
+    assert_eq!(v["selNorm"], "svg|*.s1");
+    assert_eq!(v["bgAfterSvg"], "rgb(0, 0, 255)");
+    assert_eq!(v["selAny"], "*|*.s1");
+    assert_eq!(v["bgHtmlOnly"], "rgb(255, 0, 255)");
+    assert_eq!(v["mwPreserved"], "42px");
+    assert_eq!(v["mwCleared"], "0px");
+    assert_eq!(v["sameObj"], true);
+    assert_eq!(
+        v["lenAfter"].as_u64().unwrap() + 1,
+        v["lenBefore"].as_u64().unwrap()
+    );
+    assert_eq!(v["docMatchInTpl"], true);
+    assert_eq!(v["keptInTpl"], 1);
+    assert_eq!(v["docMatchBack"], true);
+    assert_eq!(v["colorBack"], "rgb(0, 0, 255)");
+    assert_eq!(v["gcsProtoOk"], true);
+    assert_eq!(v["ruleCtorOk"], true);
+    assert_eq!(v["detachedCtorOk"], true);
+    assert_eq!(v["univPseudoSel"], "::before");
+}

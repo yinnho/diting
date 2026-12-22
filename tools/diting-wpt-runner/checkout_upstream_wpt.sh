@@ -26,6 +26,7 @@ git sparse-checkout set \
   worklets/resources \
   security/resources \
   css/support \
+  css/css-fonts/support \
   html/resources \
   html/semantics/resources \
   html/semantics/popovers/resources \

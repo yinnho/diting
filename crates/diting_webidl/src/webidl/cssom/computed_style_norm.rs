@@ -426,7 +426,8 @@ pub(crate) fn prop_to_kebab(raw_prop: &str) -> String {
 pub(crate) fn is_rebuilt_shorthand(kebab: &str) -> bool {
     matches!(
         kebab,
-        "margin" | "padding" | "border" | "outline" | "border-top" | "border-right"
+        "margin" | "padding" | "border" | "border-width" | "border-style" | "border-color"
+        | "outline" | "border-top" | "border-right"
         | "border-bottom" | "border-left" | "font" | "flex" | "flex-flow" | "list-style"
         | "background" | "animation" | "transition" | "margin-block" | "margin-inline"
         | "padding-block" | "padding-inline" | "inset" | "inset-block" | "inset-inline"
@@ -487,4 +488,305 @@ pub(crate) fn parse_canonical_uint(s: &str) -> Option<usize> {
         return None;
     }
     s.parse::<usize>().ok()
+}
+
+pub(crate) const INVALID_PSEUDO_SENTINEL: &str = "\0invalid_pseudo";
+
+#[rustfmt::skip]
+const KNOWN_PSEUDOS: &[&str] = &[
+    "::before", "::after", "::first-line", "::first-letter", "::marker", "::backdrop",
+    "::placeholder", "::selection", "::file-selector-button", "::cue", "::target-text",
+    "::spelling-error", "::grammar-error", "::details-content", "::checkmark", "::picker-icon",
+    "::view-transition",
+];
+
+fn unescape_pseudo_ident(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    let mut first = true;
+    let mut after_single_dash = false;
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            let &next = chars.peek()?;
+            if matches!(next, '\n' | '\r' | '\x0c') {
+                return None;
+            }
+            let decoded = if next.is_ascii_hexdigit() {
+                let mut val = 0u32;
+                let mut digits = 0;
+                while digits < 6 {
+                    if let Some(&h) = chars.peek() {
+                        if let Some(d) = h.to_digit(16) {
+                            val = (val << 4) | d;
+                            digits += 1;
+                            chars.next();
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if let Some(&ws) = chars.peek() {
+                    if ws == '\r' {
+                        chars.next();
+                        if chars.peek() == Some(&'\n') {
+                            chars.next();
+                        }
+                    } else if matches!(ws, ' ' | '\t' | '\n' | '\x0c') {
+                        chars.next();
+                    }
+                }
+                if val == 0 || (0xD800..=0xDFFF).contains(&val) || val > 0x10_FFFF {
+                    '\u{FFFD}'
+                } else {
+                    char::from_u32(val).unwrap_or('\u{FFFD}')
+                }
+            } else {
+                chars.next().unwrap()
+            };
+            out.push(decoded);
+            first = false;
+            after_single_dash = false;
+            continue;
+        }
+        let valid_name = c.is_ascii_alphanumeric() || c == '-' || c == '_' || (c as u32) >= 0x80;
+        if !valid_name {
+            return None;
+        }
+        if first {
+            if c.is_ascii_digit() {
+                return None;
+            }
+            if c == '-' {
+                after_single_dash = true;
+            }
+            first = false;
+        } else if after_single_dash {
+            if c.is_ascii_digit() {
+                return None;
+            }
+            after_single_dash = false;
+        }
+        out.push(c);
+    }
+    if out == "-" {
+        return None;
+    }
+    Some(out)
+}
+
+/// CSSOM §6.4 `getComputedStyle(elt, pseudoElt)` pseudo-element parsing.
+pub(crate) fn normalize_pseudo_elt(
+    scope: &mut v8::PinScope<'_, '_>,
+    pseudo_val: v8::Local<'_, v8::Value>,
+) -> Result<Option<String>, ()> {
+    if pseudo_val.is_null_or_undefined() {
+        return Ok(None);
+    }
+    let Some(raw_js) = pseudo_val.to_string(scope) else {
+        return Err(());
+    };
+    let raw = raw_js.to_rust_string_lossy(scope);
+    if raw.is_empty() || !raw.starts_with(':') {
+        return Ok(None);
+    }
+    if raw.contains('\0') {
+        return Ok(Some(INVALID_PSEUDO_SENTINEL.to_string()));
+    }
+    let (double_colon, after_colons) = if let Some(r) = raw.strip_prefix("::") {
+        (true, r)
+    } else {
+        (false, &raw[1..])
+    };
+    if let Some(lp) = after_colons.find('(') {
+        if !double_colon {
+            return Ok(Some(INVALID_PSEUDO_SENTINEL.to_string()));
+        }
+        let fn_raw = &after_colons[..lp];
+        let Some(fn_name) = unescape_pseudo_ident(fn_raw).map(|x| x.to_ascii_lowercase()) else {
+            return Ok(Some(INVALID_PSEUDO_SENTINEL.to_string()));
+        };
+        let rest = &after_colons[lp + 1..];
+        let inner = if let Some(stripped) = rest.strip_suffix(')') {
+            stripped
+        } else if rest.contains(')') {
+            return Ok(Some(INVALID_PSEUDO_SENTINEL.to_string()));
+        } else {
+            rest
+        };
+        let arg = inner.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'));
+        if fn_name == "highlight" {
+            if let Some(id) = unescape_pseudo_ident(arg) {
+                return Ok(Some(format!("::highlight({id})")));
+            }
+        }
+        return Ok(Some(INVALID_PSEUDO_SENTINEL.to_string()));
+    }
+    let Some(ident) = unescape_pseudo_ident(after_colons).map(|x| x.to_ascii_lowercase()) else {
+        return Ok(Some(INVALID_PSEUDO_SENTINEL.to_string()));
+    };
+    if !double_colon {
+        if matches!(
+            ident.as_str(),
+            "before" | "after" | "first-line" | "first-letter"
+        ) {
+            return Ok(Some(format!("::{ident}")));
+        }
+        return Ok(Some(INVALID_PSEUDO_SENTINEL.to_string()));
+    }
+    let canon = format!("::{ident}");
+    if KNOWN_PSEUDOS.contains(&canon.as_str()) {
+        return Ok(Some(canon));
+    }
+    Ok(Some(INVALID_PSEUDO_SENTINEL.to_string()))
+}
+
+/// True when the computed-style proxy must behave as an empty
+/// `CSSStyleDeclaration` (`length === 0`, all values `""`).
+pub(crate) fn is_empty_computed_style(
+    scope: &mut v8::PinScope<'_, '_>,
+    ctx: v8::Local<'_, v8::Array>,
+) -> bool {
+    use crate::webidl::core::v8_util::{as_obj, prop_bool};
+    use crate::webidl::fetch::blob_form::{call_method, get_prop};
+    if ctx
+        .get_index(scope, 2)
+        .filter(|v| v.is_string())
+        .is_some_and(|v| v.to_rust_string_lossy(scope) == INVALID_PSEUDO_SENTINEL)
+    {
+        return true;
+    }
+    let Some(el) = ctx.get_index(scope, 0) else {
+        return false;
+    };
+    let Some(eo) = as_obj(el) else {
+        return false;
+    };
+    if el.is_null_or_undefined() {
+        return false;
+    }
+    let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, eo) else {
+        return false;
+    };
+    let global = scope.get_current_context().global(scope);
+    if let Some(conn) =
+        crate::webidl::dom::domcore_node::main_doc_connected_fast(scope, global, nid)
+    {
+        if !conn {
+            return true;
+        }
+        return is_outside_flat_tree(scope, eo);
+    }
+    let doc_opt = get_prop(scope, eo, "ownerDocument")
+        .filter(|v| v.is_object() && !v.is_null())
+        .and_then(as_obj);
+    let is_conn = prop_bool(scope, eo, "isConnected");
+    if is_conn {
+        if doc_opt
+            .and_then(|doc| get_prop(scope, doc, "defaultView"))
+            .is_some_and(|dv| dv.is_null())
+        {
+            return true;
+        }
+        if is_outside_flat_tree(scope, eo) {
+            return true;
+        }
+        return doc_opt.is_some_and(|doc| is_in_hidden_iframe(scope, doc));
+    }
+    if let Some(doc) = doc_opt {
+        if get_prop(scope, doc, "defaultView").is_some_and(|v| !v.is_null_or_undefined()) {
+            let doc_root = get_prop(scope, doc, "documentElement");
+            if doc_root.is_some_and(|dr| dr.strict_equals(el)) {
+                return is_in_hidden_iframe(scope, doc);
+            }
+            if let Some(contains) = get_prop(scope, doc, "contains") {
+                if contains.is_function()
+                    && call_method(scope, doc, "contains", &[el])
+                        .is_some_and(|v| v.boolean_value(scope))
+                {
+                    if is_outside_flat_tree(scope, eo) {
+                        return true;
+                    }
+                    return is_in_hidden_iframe(scope, doc);
+                }
+            }
+        }
+    }
+    true
+}
+
+fn is_outside_flat_tree(scope: &mut v8::PinScope<'_, '_>, el: v8::Local<'_, v8::Object>) -> bool {
+    let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(scope, el) else {
+        return false;
+    };
+    let Some(nid_i) = nid_v.int32_value(scope) else {
+        return false;
+    };
+    crate::dom_direct::with_dom_tree_ref(scope, |h| {
+        let dom = h.0;
+        let mut cur = diting_dom::NodeId::new(nid_i.max(0) as u32);
+        for _ in 0..256 {
+            let parent_opt = dom.with_node(cur, |n| n.parent).flatten();
+            let Some(p) = parent_opt else {
+                break;
+            };
+            if dom.shadow_root(p).is_some() && dom.assigned_slot(cur).is_none() {
+                return true;
+            }
+            cur = p;
+        }
+        false
+    })
+    .unwrap_or(false)
+}
+
+fn is_in_hidden_iframe(scope: &mut v8::PinScope<'_, '_>, doc: v8::Local<'_, v8::Object>) -> bool {
+    use crate::webidl::core::v8_util::as_obj;
+    use crate::webidl::fetch::blob_form::get_prop;
+    let mut cur_doc = Some(doc);
+    for _ in 0..16 {
+        let Some(d) = cur_doc else {
+            break;
+        };
+        let Some(iframe) = get_prop(scope, d, "_iframeEl")
+            .filter(|v| v.is_object() && !v.is_null())
+            .and_then(as_obj)
+            .or_else(|| {
+                get_prop(scope, d, "defaultView")
+                    .and_then(as_obj)
+                    .and_then(|w| get_prop(scope, w, "frameElement"))
+                    .filter(|v| v.is_object() && !v.is_null())
+                    .and_then(as_obj)
+            })
+        else {
+            break;
+        };
+        let mut cur_el = Some(iframe);
+        for _ in 0..64 {
+            let Some(e) = cur_el else {
+                break;
+            };
+            if let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(scope, e) {
+                if let Some(nid_i) = nid_v.int32_value(scope) {
+                    if let Some(disp) = crate::layout_host::with_layout_host_ref(scope, |h| {
+                        h.computed_style_prop(nid_i, "display|style_only")
+                    }) {
+                        if disp.eq_ignore_ascii_case("none") {
+                            return true;
+                        }
+                    }
+                }
+            }
+            cur_el = get_prop(scope, e, "parentElement")
+                .filter(|v| v.is_object() && !v.is_null())
+                .and_then(as_obj);
+        }
+        cur_doc = get_prop(scope, iframe, "ownerDocument")
+            .filter(|v| v.is_object() && !v.is_null())
+            .and_then(as_obj)
+            .filter(|od| !od.strict_equals(d.into()));
+    }
+    false
 }

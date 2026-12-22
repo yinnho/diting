@@ -4,7 +4,8 @@
 use super::cssom_used::side_css;
 #[cfg(feature = "screenshot")]
 pub(crate) use super::cssom_used::{
-    cb_inline_for, cb_pad_box, content_block_for, used_geometry, PlacedBox,
+    apply_resolved_extras, cb_inline_for, cb_pad_box, compute_resolved_extras,
+    compute_style_only_extras, content_block_for, used_geometry, PlacedBox, ResolvedExtras,
 };
 
 /// CSSOM §2.1 "serialize a string": wrap in `"..."`, escape `"` / `\`, replace
@@ -135,6 +136,11 @@ pub(crate) const COMPUTED_STYLE_PROPS: &[&str] = &[
     "outline-offset",
     "font-size",
     "font-weight",
+    "font-style",
+    "min-width",
+    "min-height",
+    "max-width",
+    "max-height",
     "text-align",
     "text-align-last",
     "direction",
@@ -150,7 +156,9 @@ pub(crate) const COMPUTED_STYLE_PROPS: &[&str] = &[
     "white-space-collapse",
     "writing-mode",
     "object-fit",
+    "background-position",
     "background-position-x",
+    "background-position-y",
     "container-type",
     "container-name",
     "white-space",
@@ -556,6 +564,61 @@ fn computed_text(
         }
         "font-size" => s.font_size.map(|f| format!("{}px", f)),
         "font-weight" => s.font_weight.map(|w| w.to_string()),
+        "font-style" => Some(match s.font_style {
+            Some(FontStyle::Italic) => "italic".into(),
+            Some(FontStyle::Oblique(deg)) => {
+                if (deg - 14.0).abs() < 1e-3 {
+                    "oblique".into()
+                } else {
+                    format!("oblique {}deg", format_number(deg))
+                }
+            }
+            _ => "normal".into(),
+        }),
+        "min-width" | "min-height" => {
+            let (slot, expr) = if prop == "min-width" {
+                (&s.min_width, &s.min_width_expr)
+            } else {
+                (&s.min_height, &None)
+            };
+            Some(if let Some(e) = expr.as_deref() {
+                e.to_string()
+            } else {
+                match slot {
+                    None | Some(Length::Auto) => "0px".into(),
+                    Some(Length::Px(v)) => format!("{}px", format_number(*v)),
+                    Some(Length::Percent(p)) => format!("{}%", format_number(*p)),
+                    Some(Length::Calc { percent, px }) => {
+                        super::cssom_used::format_calc_pct_px(*percent, *px)
+                    }
+                    Some(Length::MinContent) => "min-content".into(),
+                    Some(Length::MaxContent) => "max-content".into(),
+                    Some(Length::FitContent) => "fit-content".into(),
+                }
+            })
+        }
+        "max-width" | "max-height" => {
+            let (slot, expr) = if prop == "max-width" {
+                (&s.max_width, &s.max_width_expr)
+            } else {
+                (&s.max_height, &None)
+            };
+            Some(if let Some(e) = expr.as_deref() {
+                e.to_string()
+            } else {
+                match slot {
+                    None | Some(Length::Auto) => "none".into(),
+                    Some(Length::Px(v)) => format!("{}px", format_number(*v)),
+                    Some(Length::Percent(p)) => format!("{}%", format_number(*p)),
+                    Some(Length::Calc { percent, px }) => {
+                        super::cssom_used::format_calc_pct_px(*percent, *px)
+                    }
+                    Some(Length::MinContent) => "min-content".into(),
+                    Some(Length::MaxContent) => "max-content".into(),
+                    Some(Length::FitContent) => "fit-content".into(),
+                }
+            })
+        }
         "text-align" => Some(
             match s.text_align {
                 Some(TextAlign::Center) => "center",
@@ -1021,8 +1084,18 @@ fn computed_flex_grid(
             }
             .into(),
         ),
+        "background-position" => Some(format!(
+            "{} {}",
+            s.background_position_x.as_deref().unwrap_or("0%"),
+            s.background_position_y.as_deref().unwrap_or("0%")
+        )),
         "background-position-x" => Some(
             s.background_position_x
+                .clone()
+                .unwrap_or_else(|| "0%".into()),
+        ),
+        "background-position-y" => Some(
+            s.background_position_y
                 .clone()
                 .unwrap_or_else(|| "0%".into()),
         ),
@@ -1096,11 +1169,9 @@ fn computed_flex_grid(
                 None => "normal".into(),
                 Some(Length::Px(v)) => format!("{}px", format_number(*v)),
                 Some(Length::Percent(p)) => format!("{}%", format_number(*p)),
-                Some(Length::Calc { percent, px }) => format!(
-                    "calc({}% + {}px)",
-                    format_number(*percent),
-                    format_number(*px)
-                ),
+                Some(Length::Calc { percent, px }) => {
+                    super::cssom_used::format_calc_pct_px(*percent, *px)
+                }
                 _ => "normal".into(),
             })
         }

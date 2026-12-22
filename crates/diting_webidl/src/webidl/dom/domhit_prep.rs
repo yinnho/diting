@@ -18,7 +18,8 @@ pub use super::domhit::install_domhit;
 use super::domhit::{cb_hit_candidates, cb_hit_target, cb_point_args};
 pub(crate) use super::domhit_subres::maybe_hide_inserted_nonce;
 use super::domhit_subres::{
-    cb_subres_rt_settled, fetch_style_css_urls, maybe_prepare_object_or_embed,
+    cb_style_import_settled, cb_subres_rt_settled, fetch_style_css_urls,
+    maybe_prepare_object_or_embed, start_dynamic_style_imports,
 };
 use crate::webidl::cssom::geometry_utils::cb_doc_or_sr_from_point;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
@@ -31,7 +32,7 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_prepare_inserted_stylesheet_link, cb_prepare_initial_stylesheets,
     cb_fire_parser_script_event, cb_style_load_timer, cb_fire_link_event_timer,
     cb_sheet_fetch_settled, cb_sheet_fetch_rejected, cb_doc_or_sr_from_point,
-    cb_subres_rt_settled,
+    cb_subres_rt_settled, cb_style_import_settled,
 );
 
 fn flush_csp_violations(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
@@ -117,6 +118,9 @@ webidl_cb!(fn cb_style_load_timer(scope, global, args) -> Option<()> {
             ok
         };
         if allowed {
+            if start_dynamic_style_imports(scope, global, el) {
+                return None;
+            }
             fetch_style_css_urls(scope, global, el);
         }
         fire_link_event(scope, global, el, if allowed { "load" } else { "error" });
@@ -194,6 +198,18 @@ fn prepare_styles_in(
         }
     }
     for el in styles {
+        // CSSOM §6.1: latch the document's preferred stylesheet set name to the
+        // first connected titled `<style>` element (insertion order, not tree order).
+        let tk = v8_str(scope, "title");
+        if let Some(title_s) = call_method(scope, el, "getAttribute", &[tk.into()])
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .filter(|s| !s.is_empty())
+        {
+            if !crate::document::has_ext_sheet(scope, "\u{0}pref_title") {
+                crate::document::ext_sheet_put(scope, "\u{0}pref_title", &title_s);
+            }
+        }
         if !prop_bool(scope, el, "_ditingStyleCspChecked") {
             if let Some(ops) = prop_obj(scope, global, "_OPS") {
                 if call_method(scope, ops, "op_csp_has_policies", &[])
@@ -347,6 +363,16 @@ webidl_cb!(fn cb_sheet_fetch_settled(scope, global, args) -> Option<()> {
     let status = prop_f64(scope, parsed, "status").unwrap_or(0.0);
     if !(200.0..=299.0).contains(&status) {
         evict_script_preload(scope, global, &preload_key);
+        if cache_as_sheet {
+            let rk = format!("\u{0}rejected_sheet:{abs}");
+            crate::document::ext_sheet_put(scope, &rk, "1");
+            if let Some(map) = prop_obj(scope, global, "_extSheetsMap") {
+                let rkv = v8_str(scope, &rk);
+                let one = v8_str(scope, "1");
+                let _ = map.set(scope, rkv.into(), one.into());
+            }
+        }
+        set_prop_bool(scope, link, "_ditingLinkPending", false);
         let why = get_prop(scope, parsed, "error")
             .filter(|v| v.boolean_value(scope))
             .or_else(|| get_prop(scope, parsed, "corsError").filter(|v| v.boolean_value(scope)))
@@ -383,15 +409,30 @@ webidl_cb!(fn cb_sheet_fetch_settled(scope, global, args) -> Option<()> {
                     || get_prop(scope, d, "compatMode")
                         .is_some_and(|v| v.to_rust_string_lossy(scope) == "BackCompat")
             });
-            let same_origin = {
+            let cors_tainted = prop_bool(scope, parsed, "corsTainted");
+            let same_origin = if abs
+                .as_bytes()
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"data:"))
+            {
+                true
+            } else if cors_tainted {
+                false
+            } else {
                 let final_u = prop_str(scope, parsed, "final_url").unwrap_or_else(|| abs.clone());
                 let loc_u = prop_obj(scope, global, "location")
                     .and_then(|l| get_prop(scope, l, "href"))
                     .filter(|v| v.is_string())
                     .map(|v| v.to_rust_string_lossy(scope))
                     .unwrap_or_default();
-                match (url::Url::parse(&final_u), url::Url::parse(&loc_u)) {
-                    (Ok(a), Ok(b)) => a.origin() == b.origin(),
+                match (
+                    url::Url::parse(&abs),
+                    url::Url::parse(&final_u),
+                    url::Url::parse(&loc_u),
+                ) {
+                    (Ok(req), Ok(fin), Ok(doc)) => {
+                        req.origin() == doc.origin() && fin.origin() == doc.origin()
+                    }
                     _ => false,
                 }
             };
@@ -407,6 +448,7 @@ webidl_cb!(fn cb_sheet_fetch_settled(scope, global, args) -> Option<()> {
                 is_quirks && same_origin
             };
             if !mime_ok {
+                set_prop_bool(scope, link, "_ditingLinkPending", false);
                 report_sheet_error(
                     scope,
                     global,
@@ -415,6 +457,15 @@ webidl_cb!(fn cb_sheet_fetch_settled(scope, global, args) -> Option<()> {
                     &format!("Refused to apply stylesheet from {abs}: MIME type ({ct_raw}) is not text/css"),
                 );
                 return None;
+            }
+            if !same_origin && !has_co {
+                let dk = format!("\u{0}dirty_sheet:{abs}");
+                crate::document::ext_sheet_put(scope, &dk, "1");
+                if let Some(map) = prop_obj(scope, global, "_extSheetsMap") {
+                    let dkv = v8_str(scope, &dk);
+                    let one = v8_str(scope, "1");
+                    let _ = map.set(scope, dkv.into(), one.into());
+                }
             }
         }
         if !integrity.trim().is_empty() {

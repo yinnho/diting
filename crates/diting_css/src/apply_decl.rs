@@ -355,6 +355,7 @@ css_wide_longhands! {
     "animation-range-start" => animation_range_start, false;
     "animation-range-end" => animation_range_end, false;
     "background-position-x" => background_position_x, false;
+    "background-position-y" => background_position_y, false;
     "grid-template-rows" => grid_template_rows, false;
     "grid-template-columns" => grid_template_columns, false;
     "grid-template-areas" => grid_template_areas, false;
@@ -407,7 +408,13 @@ fn css_wide_expand(name: &str) -> Option<&'static [&'static str]> {
             "border-style",
             "border-color",
         ],
-        "background" => &["background-color", "background-image"],
+        "background" => &[
+            "background-color",
+            "background-image",
+            "background-position-x",
+            "background-position-y",
+        ],
+        "background-position" => &["background-position-x", "background-position-y"],
         "font" => &["font-size", "font-weight", "font-family", "line-height"],
         "flex" => &["flex-grow", "flex-shrink", "flex-basis"],
         "overflow" => &["overflow-x", "overflow-y"],
@@ -470,6 +477,9 @@ fn apply_css_wide_keyword(
             &initial_src
         };
         if css_wide_copy_field(style, src, long) {
+            if *long == "aspect-ratio" {
+                style.has_aspect_ratio_val = src.has_aspect_ratio_val;
+            }
             if *long == "visibility" {
                 if keyword == "initial" {
                     style.visibility = Some(crate::style_kw::Visibility::Visible);

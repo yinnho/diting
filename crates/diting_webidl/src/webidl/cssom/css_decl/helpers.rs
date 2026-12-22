@@ -179,10 +179,10 @@ pub(crate) fn prop_allowed_in_rule_kind(rule_kind: Option<&str>, prop: &str) -> 
 /// `expando`, `-var4` while accepting all real CSS/SVG/descriptor properties.
 pub(crate) fn is_known_css_property(prop: &str, rule_kind: Option<&str>) -> bool {
     if prop.starts_with("--") {
-        return prop.len() > 2
-            && !prop
-                .bytes()
-                .any(|b| b.is_ascii_whitespace() || matches!(b, b'{' | b'}' | b';' | b':'));
+        // CSS Custom Properties Level 1: after CSS ident unescaping, any
+        // non-empty `<dashed-ident>` payload is a valid custom property name
+        // (including escaped `;`, `:`, `{`, `}`, `\`, whitespace).
+        return prop.len() > 2;
     }
     if prop.is_empty()
         || prop
@@ -523,10 +523,18 @@ pub(crate) fn is_known_css_property(prop: &str, rule_kind: Option<&str>) -> bool
     )
 }
 
-/// Normalize comma spacing inside `clamp(...)`, `min(...)`, `max(...)` (`functional-values-comma.html`).
+/// Normalize comma spacing inside CSS math & gradient functions (`functional-values-comma.html`)
+/// and simplify simple `calc(a + b)` / `calc(a - b)` expressions (`style-width-calc-vh-vw.html`).
 pub(crate) fn canonicalize_math_fn_commas(trimmed: &str) -> String {
     let low = trimmed.to_ascii_lowercase();
-    if !(low.contains("clamp(") || low.contains("min(") || low.contains("max(")) {
+    if let Some(simplified) = simplify_simple_calc(trimmed, &low) {
+        return simplified;
+    }
+    if !(low.contains("clamp(")
+        || low.contains("min(")
+        || low.contains("max(")
+        || low.contains("gradient("))
+    {
         return trimmed.to_string();
     }
     let mut out = String::with_capacity(trimmed.len() + 8);
@@ -571,6 +579,92 @@ pub(crate) fn canonicalize_math_fn_commas(trimmed: &str) -> String {
         }
     }
     out
+}
+
+/// CSS Values 4 §10.9.1 simple `calc()` sum canonicalization:
+/// combines identical-unit terms (`calc(10px + 20px)` -> `calc(30px)`) and
+/// orders `%` before length units (`calc(10px + 20%)` -> `calc(20% + 10px)`).
+fn simplify_simple_calc(trimmed: &str, low: &str) -> Option<String> {
+    if !low.starts_with("calc(") || !trimmed.ends_with(')') {
+        return None;
+    }
+    let inner = trimmed[5..trimmed.len() - 1].trim();
+    if inner.is_empty() || inner.contains('(') || inner.contains('*') || inner.contains('/') {
+        return None;
+    }
+    let tokens: Vec<&str> = inner.split_whitespace().collect();
+    if tokens.is_empty() || tokens.len().is_multiple_of(2) {
+        return None;
+    }
+    let parse_dim = |tok: &str| -> Option<(f64, String)> {
+        let mut split = tok.len();
+        for (idx, b) in tok.bytes().enumerate() {
+            if !(b.is_ascii_digit() || b == b'.' || ((b == b'+' || b == b'-') && idx == 0)) {
+                split = idx;
+                break;
+            }
+        }
+        if split == 0 {
+            return None;
+        }
+        let num: f64 = tok[..split].parse().ok()?;
+        if !num.is_finite() {
+            return None;
+        }
+        let unit = tok[split..].to_ascii_lowercase();
+        if unit.is_empty() {
+            return None;
+        }
+        Some((num, unit))
+    };
+    let mut terms: Vec<(String, f64)> = Vec::new();
+    let (n0, u0) = parse_dim(tokens[0])?;
+    terms.push((u0, n0));
+    let mut i = 1;
+    while i + 1 < tokens.len() {
+        let sign = match tokens[i] {
+            "+" => 1.0,
+            "-" => -1.0,
+            _ => return None,
+        };
+        let (n, u) = parse_dim(tokens[i + 1])?;
+        if let Some(slot) = terms.iter_mut().find(|(unit, _)| *unit == u) {
+            slot.1 += sign * n;
+        } else {
+            terms.push((u, sign * n));
+        }
+        i += 2;
+    }
+    // CSS Values 4 canonical sort: `%` first, then unit ASCII order (px before vh/vw).
+    terms.sort_by(|a, b| {
+        let rank = |u: &str| if u == "%" { 0u8 } else { 1u8 };
+        rank(&a.0).cmp(&rank(&b.0)).then_with(|| a.0.cmp(&b.0))
+    });
+    let fmt_num = |v: f64| -> String {
+        let r = (v * 1000.0).round() / 1000.0;
+        if r.fract() == 0.0 {
+            format!("{}", r as i64)
+        } else {
+            format!("{r}")
+        }
+    };
+    let mut out = String::from("calc(");
+    for (idx, (u, v)) in terms.iter().enumerate() {
+        if idx == 0 {
+            out.push_str(&fmt_num(*v));
+            out.push_str(u);
+        } else if *v < 0.0 {
+            out.push_str(" - ");
+            out.push_str(&fmt_num(-*v));
+            out.push_str(u);
+        } else {
+            out.push_str(" + ");
+            out.push_str(&fmt_num(*v));
+            out.push_str(u);
+        }
+    }
+    out.push(')');
+    Some(out)
 }
 
 /// Quote unquoted `url(...)` payloads (`cssom-fontfacerule.html`, `serialize-values.html`).

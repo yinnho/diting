@@ -14,8 +14,9 @@ use super::dom::parse_nid;
 pub(super) use super::hit_test::hit_test_point_impl;
 #[cfg(feature = "screenshot")]
 use super::layout_run::{
-    ensure_layout_run, ensure_paint_layout_run, iframe_layout_run, is_element_scroller,
-    is_in_viewport_fixed_subtree, is_viewport_fixed, parse_iframe_viewport, sticky_shifts,
+    ensure_layout_run, ensure_paint_layout_run, iframe_layout_run, iframe_layout_run_opts,
+    is_element_scroller, is_in_viewport_fixed_subtree, is_viewport_fixed, parse_iframe_viewport,
+    parse_iframe_viewport_opts, sticky_shifts,
 };
 use super::JsState;
 
@@ -496,8 +497,8 @@ pub(super) fn iframe_host_geom_vals(
         };
         extract(run, sh, fixed)
     } else {
-        let (pw, ph) = parse_iframe_viewport(parent_vp);
-        let run = iframe_layout_run(gs, dom, root, pw, ph);
+        let (pw, ph, no_scroll) = parse_iframe_viewport_opts(parent_vp);
+        let run = iframe_layout_run_opts(gs, dom, root, pw, ph, no_scroll);
         extract(&run, [0.0, 0.0], 0.0)
     }
 }

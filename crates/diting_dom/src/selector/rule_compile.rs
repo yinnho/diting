@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use diting_selectors::parser::{self, SelectorList};
 
 use super::rule_deps::{RuleDepFlags, RuleDeps};
-use super::{parse_selector, DitingSelector};
+use super::{decode_ns_selector, parse_selector, parse_selector_with_ns, DitingSelector};
 use crate::split_top_level_commas;
 
 /// One rule's quirks-independent compiled selector state: the plain list,
@@ -249,6 +249,11 @@ type ParsedRuleParts = (
 /// Parse a rule selector into `(plain, routing, specificity)` or `None` when
 /// the selector is empty/invalid.
 fn parse_rule_parts(selector: &str) -> Option<ParsedRuleParts> {
+    let (ns_opt, selector) = decode_ns_selector(selector);
+    let parse_sel = |s: &str| match ns_opt.as_ref() {
+        Some(ns) => parse_selector_with_ns(s, ns),
+        None => parse_selector(s),
+    };
     if selector.trim().is_empty() {
         return None;
     }
@@ -293,7 +298,7 @@ fn parse_rule_parts(selector: &str) -> Option<ParsedRuleParts> {
             None => {
                 if let Some(unboxed_base) = strip_valid_unboxed_pseudo_element(p) {
                     let norm_base = normalize_pseudo_base(unboxed_base);
-                    if parse_selector(&norm_base).is_err() {
+                    if parse_sel(&norm_base).is_err() {
                         return None;
                     }
                     // Valid unmodeled pseudo-element (`::backdrop`,
@@ -309,17 +314,17 @@ fn parse_rule_parts(selector: &str) -> Option<ParsedRuleParts> {
     let plain = if plain_parts.is_empty() {
         None
     } else {
-        Some(parse_selector(&plain_parts.join(",")).ok()?)
+        Some(parse_sel(&plain_parts.join(",")).ok()?)
     };
     let before = if before_parts.is_empty() {
         None
     } else {
-        Some(parse_selector(&before_parts.join(",")).ok()?)
+        Some(parse_sel(&before_parts.join(",")).ok()?)
     };
     let after = if after_parts.is_empty() {
         None
     } else {
-        Some(parse_selector(&after_parts.join(",")).ok()?)
+        Some(parse_sel(&after_parts.join(",")).ok()?)
     };
     let routing = (before.is_some() || after.is_some()).then_some(PseudoRouting { before, after });
 

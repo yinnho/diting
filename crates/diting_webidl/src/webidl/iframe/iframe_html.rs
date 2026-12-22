@@ -40,6 +40,31 @@ pub(super) fn extract_head_inner(html: &str) -> Option<String> {
         }
         pos = after;
     }
+    // HTML5 implicit `<head>`: markup before an explicit `<body>` open tag
+    // (such as `<style>...</style><body>...</body>` written via `doc.write`)
+    // belongs in `<head>` rather than being discarded by `extract_body_content`.
+    let mut bpos = 0;
+    while let Some(bstart) = find_tag_ci(html, "<body", bpos) {
+        if !is_tag_delim(html.as_bytes().get(bstart + 5).copied(), true) {
+            bpos = bstart + 5;
+            continue;
+        }
+        let mut pre = html[..bstart].trim_start().to_string();
+        if pre
+            .get(..9)
+            .is_some_and(|p| p.eq_ignore_ascii_case("<!doctype"))
+        {
+            if let Some(gt) = pre.find('>') {
+                pre = pre[gt + 1..].to_string();
+            }
+        }
+        pre = strip_tag_ci(&pre, "html");
+        pre = strip_tag_ci(&pre, "head");
+        if !pre.trim().is_empty() {
+            return Some(pre);
+        }
+        break;
+    }
     None
 }
 

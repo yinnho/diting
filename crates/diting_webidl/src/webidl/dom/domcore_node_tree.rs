@@ -374,6 +374,7 @@ pub(crate) fn mark_foreign_doc_active(
     global: Local<'_, v8::Object>,
 ) {
     priv_set_bool(scope, global, b"diting#g:hasForeignDoc", true);
+    crate::dom_wrapper::set_cached_foreign_doc_state(scope, 1);
 }
 
 fn note_cross_doc_move_before_reparent(
@@ -586,7 +587,7 @@ pub(crate) fn node_append_child_direct<'s>(
     rv: &mut ReturnValue<v8::Value>,
 ) {
     let this = args.this();
-    if args.length() >= 1 {
+    if args.length() >= 1 && matches!(cached_realm_doc_flags(scope), Some((0, _))) {
         if let Ok(c_fast) = Local::<v8::Object>::try_from(args.get(0)) {
             if super::dom_tokens_life::try_append_child_detached_fast(scope, this, c_fast) {
                 rv.set(c_fast.into());

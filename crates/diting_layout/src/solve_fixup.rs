@@ -255,6 +255,7 @@ pub(crate) fn reparent_out_of_flow(
                             s.effective_transform().is_some()
                                 || s.filter.is_some()
                                 || s.perspective.is_some()
+                                || s.backdrop_blur.is_some()
                         });
                         if transformed
                             || (!fixed

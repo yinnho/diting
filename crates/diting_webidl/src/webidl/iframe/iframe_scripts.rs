@@ -90,6 +90,13 @@ pub(crate) fn mark_subtree_moved_between_docs(
         return;
     }
     crate::webidl::dom::domcore_node_tree::mark_foreign_doc_active(scope, global);
+    let old_root = get_prop(scope, old_doc, "_templateParentDoc")
+        .filter(|v| v.is_object() && !v.is_null())
+        .unwrap_or_else(|| old_doc.into());
+    let new_root = get_prop(scope, new_doc, "_templateParentDoc")
+        .filter(|v| v.is_object() && !v.is_null())
+        .unwrap_or_else(|| new_doc.into());
+    let same_template_family = old_root.strict_equals(new_root);
     let tr = v8::Boolean::new(scope, true);
     let mut stack = vec![Local::new(scope, subtree_root)];
     let mut visited = 0usize;
@@ -101,6 +108,16 @@ pub(crate) fn mark_subtree_moved_between_docs(
         crate::webidl::core::v8_util::owner_doc_set(scope, global, cur.into(), new_doc.into());
         let nt = prop_i32(scope, cur, "nodeType").unwrap_or(0);
         if nt == 1 {
+            if let Some(sr) = get_prop(scope, cur, "_shadowRoot")
+                .filter(|v| v.is_object() && !v.is_null())
+                .and_then(as_obj)
+            {
+                if !same_template_family {
+                    let empty = v8::Array::new(scope, 0);
+                    let _ = call_global(scope, global, "__adoptedSet", &[sr.into(), empty.into()]);
+                }
+                stack.push(sr);
+            }
             let ln = prop_str_lossy(scope, cur, "localName").unwrap_or_default();
             if ln.eq_ignore_ascii_case("script") {
                 let already_bound = get_prop(scope, cur, "_ditingPrepDoc")

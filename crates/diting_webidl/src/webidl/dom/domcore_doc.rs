@@ -661,27 +661,10 @@ webidl_cb!(pub(crate) fn cb_doc_get(scope, args, mut rv) {
             rv.set(get_or_create_doc_implementation(scope, global, this));
         }
         28 => {
-            let sel = v8_str(scope, "style, link");
-            let out = v8::Array::new(scope, 0);
-            if let Some(nl) = call_method(scope, this, "querySelectorAll", &[sel.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let len = get_prop(scope, nl, "length")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
-                let mut oi = 0u32;
-                for i in 0..len {
-                    if let Some(el) = nl.get_index(scope, i) {
-                        if let Some(sh) = call_global(scope, global, "_elementSheet", &[el])
-                            .filter(|v| v.boolean_value(scope))
-                        {
-                            out.set_index(scope, oi, sh);
-                            oi += 1;
-                        }
-                    }
-                }
-            }
-            rv_opt(&mut rv, call_global(scope, global, "_sheetList", &[out.into()]));
+            rv_opt(
+                &mut rv,
+                crate::webidl::core::value_families::make_live_sheet_list(scope, global, this),
+            );
         }
         29..=32 => {
             let kind = match args.data().int32_value(scope).unwrap_or(29) {

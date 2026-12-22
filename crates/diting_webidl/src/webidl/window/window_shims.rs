@@ -135,42 +135,42 @@ webidl_cb!(fn cb_css_escape(scope, args, mut rv) -> Option<()> {
         return None;
     }
     let ss = args.get(0).to_string(scope)?;
-    let s = ss.to_rust_string_lossy(scope);
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    let first = chars.next();
-    if let Some(first_c) = first {
-        let second = chars.next();
-        let is_only_char = second.is_none();
-        let push_escaped = |out: &mut String, idx: usize, c: char| {
-            let code = c as u32;
-            if code == 0 {
-                out.push('\u{FFFD}');
-            } else if (0x0001..=0x001F).contains(&code)
-                || code == 0x007F
-                || (idx == 0 && c.is_ascii_digit())
-                || (idx == 1 && first_c == '-' && c.is_ascii_digit())
-            {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\{code:x} ");
-            } else if idx == 0 && c == '-' && is_only_char {
-                out.push_str("\\-");
-            } else if code >= 0x0080 || c == '-' || c == '_' || c.is_ascii_alphanumeric() {
-                out.push(c);
-            } else {
-                out.push('\\');
-                out.push(c);
-            }
-        };
-        push_escaped(&mut out, 0, first_c);
-        if let Some(second_c) = second {
-            push_escaped(&mut out, 1, second_c);
-            for (offset, c) in chars.enumerate() {
-                push_escaped(&mut out, offset + 2, c);
-            }
+    let n = ss.length();
+    let mut units = vec![0u16; n];
+    if n > 0 {
+        ss.write_v2(scope, 0, &mut units, v8::WriteFlags::empty());
+    }
+    let mut out: Vec<u16> = Vec::with_capacity(n);
+    let first_u = units.first().copied();
+    let is_only_unit = n == 1;
+    for (idx, &u) in units.iter().enumerate() {
+        let code = u as u32;
+        if code == 0 {
+            out.push(0xFFFD);
+        } else if (0x0001..=0x001F).contains(&code)
+            || code == 0x007F
+            || (idx == 0 && (b'0' as u32..=b'9' as u32).contains(&code))
+            || (idx == 1
+                && first_u == Some(b'-' as u16)
+                && (b'0' as u32..=b'9' as u32).contains(&code))
+        {
+            let esc = format!("\\{code:x} ");
+            out.extend(esc.encode_utf16());
+        } else if idx == 0 && u == b'-' as u16 && is_only_unit {
+            out.push(b'\\' as u16);
+            out.push(b'-' as u16);
+        } else if code >= 0x0080
+            || u == b'-' as u16
+            || u == b'_' as u16
+            || (u < 0x80 && (u as u8).is_ascii_alphanumeric())
+        {
+            out.push(u);
+        } else {
+            out.push(b'\\' as u16);
+            out.push(u);
         }
     }
-    let Some(res) = v8::String::new(scope, &out) else {
+    let Some(res) = v8::String::new_from_two_byte(scope, &out, v8::NewStringType::Normal) else {
         let msg = istr(scope, b"Invalid string length");
         let err = v8::Exception::range_error(scope, msg);
         scope.throw_exception(err);

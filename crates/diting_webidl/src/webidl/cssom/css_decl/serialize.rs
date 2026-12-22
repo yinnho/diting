@@ -28,14 +28,46 @@ pub(super) fn serialize_css_props(entries: &[(String, String, bool)]) -> String 
     // Single-declaration fast path: no multi-longhand shorthand can merge.
     if entries.len() == 1 {
         let (k, v, imp) = &entries[0];
-        return if *imp {
-            format!("{k}: {v} !important;")
+        let mut out = String::with_capacity(k.len() + v.len() + 16);
+        if k.starts_with("--") {
+            push_escaped_custom_ident(k, &mut out);
         } else {
-            format!("{k}: {v};")
-        };
+            out.push_str(k);
+        }
+        out.push_str(": ");
+        out.push_str(v);
+        if *imp {
+            out.push_str(" !important");
+        }
+        out.push(';');
+        return out;
     }
 
-    let map: HashMap<&str, (&str, bool)> = entries
+    let all_entry = entries
+        .iter()
+        .enumerate()
+        .find(|(_, (k, _, _))| k == "all")
+        .map(|(idx, (_, v, imp))| (idx, v.as_str(), *imp));
+
+    let effective_entries: Vec<&(String, String, bool)> = entries
+        .iter()
+        .enumerate()
+        .filter(|&(entry_idx, (k, v, imp))| {
+            if let Some((all_idx, all_v, all_imp)) = all_entry {
+                if entry_idx > all_idx
+                    && !super::is_all_excluded_prop(k)
+                    && v == all_v
+                    && *imp == all_imp
+                {
+                    return false;
+                }
+            }
+            true
+        })
+        .map(|(_, e)| e)
+        .collect();
+
+    let map: HashMap<&str, (&str, bool)> = effective_entries
         .iter()
         .map(|(k, v, imp)| (k.as_str(), (v.as_str(), *imp)))
         .collect();
@@ -94,14 +126,14 @@ pub(super) fn serialize_css_props(entries: &[(String, String, bool)]) -> String 
                     Some((gid, _)) => {
                         let mut lo = usize::MAX;
                         let mut hi = 0usize;
-                        for (idx, (ek, _, _)) in entries.iter().enumerate() {
+                        for (idx, (ek, _, _)) in effective_entries.iter().enumerate() {
                             if lhs.contains(&ek.as_str()) {
                                 lo = lo.min(idx);
                                 hi = hi.max(idx);
                             }
                         }
                         !(lo..=hi).any(|idx| {
-                            let ek = entries[idx].0.as_str();
+                            let ek = effective_entries[idx].0.as_str();
                             !lhs.contains(&ek)
                                 && helpers::logical_prop_group(ek).is_some_and(|(g, _)| g == gid)
                         })
@@ -117,7 +149,7 @@ pub(super) fn serialize_css_props(entries: &[(String, String, bool)]) -> String 
 
     let mut out = String::new();
     let mut count = 0usize;
-    for (k, v, imp) in entries {
+    for (k, v, imp) in effective_entries {
         let mut handled_box = false;
         for (bi, &sh) in BOX_SHORTHANDS.iter().enumerate() {
             if !box_merge[bi] {
@@ -220,7 +252,11 @@ pub(super) fn serialize_css_props(entries: &[(String, String, bool)]) -> String 
             out.push_str("; ");
         }
         count += 1;
-        out.push_str(k);
+        if k.starts_with("--") {
+            push_escaped_custom_ident(k, &mut out);
+        } else {
+            out.push_str(k);
+        }
         out.push_str(": ");
         out.push_str(v);
         if *imp {
@@ -231,4 +267,21 @@ pub(super) fn serialize_css_props(entries: &[(String, String, bool)]) -> String 
         out.push(';');
     }
     out
+}
+
+fn push_escaped_custom_ident(s: &str, out: &mut String) {
+    use std::fmt::Write as _;
+    for c in s.chars() {
+        let code = c as u32;
+        if code == 0 {
+            out.push('\u{FFFD}');
+        } else if (0x0001..=0x001F).contains(&code) || code == 0x007F {
+            let _ = write!(out, "\\{code:x} ");
+        } else if code >= 0x0080 || c == '-' || c == '_' || c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else {
+            out.push('\\');
+            out.push(c);
+        }
+    }
 }

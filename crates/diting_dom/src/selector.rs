@@ -97,7 +97,7 @@ impl<'a> From<&'a str> for CssLocalName {
 
 impl ToCss for CssLocalName {
     fn to_css<W: std::fmt::Write>(&self, dest: &mut W) -> std::fmt::Result {
-        dest.write_str(&self.0)
+        diting_cssparser::serialize_identifier(&self.0, dest)
     }
 }
 
@@ -286,6 +286,143 @@ impl ToCss for PseudoElement {
     fn to_css<W: std::fmt::Write>(&self, _dest: &mut W) -> std::fmt::Result {
         match *self {}
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NsTable {
+    pub default_ns: Option<CssNamespace>,
+    pub prefixes: Vec<(String, CssNamespace)>,
+}
+
+impl NsTable {
+    pub fn is_empty(&self) -> bool {
+        self.default_ns.is_none() && self.prefixes.is_empty()
+    }
+
+    pub fn from_strings(default_ns: Option<&str>, prefixes: &[(String, String)]) -> Self {
+        Self {
+            default_ns: default_ns.map(|u| CssNamespace(Namespace::from(u))),
+            prefixes: prefixes
+                .iter()
+                .map(|(p, u)| (p.clone(), CssNamespace(Namespace::from(u.as_str()))))
+                .collect(),
+        }
+    }
+}
+
+/// Encode a stylesheet `@namespace` context onto a rule selector string so
+/// `rule_compile.rs` parses and matches namespaced selectors without altering
+/// downstream cache/index key types.
+pub fn encode_ns_selector(
+    sel: &str,
+    default_ns: Option<&str>,
+    prefixes: &[(String, String)],
+) -> String {
+    if default_ns.is_none() && prefixes.is_empty() {
+        return sel.to_string();
+    }
+    let mut out = String::with_capacity(sel.len() + 64);
+    out.push('\x01');
+    if let Some(d) = default_ns {
+        out.push_str(d);
+    }
+    for (p, u) in prefixes {
+        out.push('\x02');
+        out.push_str(p);
+        out.push('\x03');
+        out.push_str(u);
+    }
+    out.push('\x01');
+    out.push_str(sel);
+    out
+}
+
+pub fn decode_ns_selector(raw: &str) -> (Option<NsTable>, &str) {
+    let Some(rest) = raw.strip_prefix('\x01') else {
+        return (None, raw);
+    };
+    let Some(end) = rest.find('\x01') else {
+        return (None, raw);
+    };
+    let hdr = &rest[..end];
+    let sel = &rest[end + 1..];
+    let mut parts = hdr.split('\x02');
+    let def_raw = parts.next().unwrap_or("");
+    let default_ns = (!def_raw.is_empty()).then(|| CssNamespace(Namespace::from(def_raw)));
+    let mut prefixes = Vec::new();
+    for entry in parts {
+        if let Some((p, u)) = entry.split_once('\x03') {
+            prefixes.push((p.to_string(), CssNamespace(Namespace::from(u))));
+        }
+    }
+    let tbl = NsTable {
+        default_ns,
+        prefixes,
+    };
+    (if tbl.is_empty() { None } else { Some(tbl) }, sel)
+}
+
+pub struct NsSelectorParser<'a>(pub &'a NsTable);
+
+impl<'i, 'a> parser::Parser<'i> for NsSelectorParser<'a> {
+    type Impl = DitingSelector;
+    type Error = SelectorParseErrorKind;
+
+    fn parse_has(&self) -> bool {
+        true
+    }
+    fn parse_is_and_where(&self) -> bool {
+        true
+    }
+    fn parse_nth_child_of(&self) -> bool {
+        true
+    }
+    fn parse_host(&self) -> bool {
+        true
+    }
+    fn parse_slotted(&self) -> bool {
+        true
+    }
+    fn parse_part(&self) -> bool {
+        true
+    }
+    fn default_namespace(&self) -> Option<CssNamespace> {
+        self.0.default_ns.clone()
+    }
+    fn namespace_for_prefix(&self, prefix: &CssIdent) -> Option<CssNamespace> {
+        self.0
+            .prefixes
+            .iter()
+            .rev()
+            .find(|(p, _)| p == &prefix.0)
+            .map(|(_, u)| u.clone())
+    }
+    fn parse_non_ts_pseudo_class(
+        &self,
+        name: &str,
+    ) -> Result<PseudoClass, diting_cssparser::ParseError<Self::Error>> {
+        DitingSelectorParser.parse_non_ts_pseudo_class(name)
+    }
+    fn parse_non_ts_functional_pseudo_class(
+        &self,
+        name: &str,
+        parser: &mut diting_cssparser::Parser<'_>,
+        after_part: bool,
+    ) -> Result<PseudoClass, diting_cssparser::ParseError<Self::Error>> {
+        DitingSelectorParser.parse_non_ts_functional_pseudo_class(name, parser, after_part)
+    }
+}
+
+pub fn parse_selector_with_ns(
+    selector: &str,
+    ns: &NsTable,
+) -> Result<SelectorList<DitingSelector>, String> {
+    if query::selector_exceeds_depth_limit(selector) {
+        return Err("Failed to parse selector: nesting depth exceeded".to_string());
+    }
+    let mut parser = diting_cssparser::Parser::new(selector);
+    SelectorList::parse(&NsSelectorParser(ns), &mut parser, ParseRelative::No)
+        .map_err(|e| format!("Failed to parse selector '{}': {:?}", selector, e))
 }
 
 pub struct DitingSelectorParser;
@@ -1284,7 +1421,10 @@ pub(crate) use match_index::MatchCacheBox;
 pub use match_index::RuleMatchSets;
 pub use query::{clear_thread_selector_cache, parse_selector, CompiledSelector};
 pub(crate) use selector_pseudo::is_text_entry_node;
-pub use selector_pseudo::{parse_and_serialize_cssom_selector, supports_selector};
+pub use selector_pseudo::{
+    parse_and_serialize_cssom_selector, parse_and_serialize_cssom_selector_with_ns,
+    supports_selector,
+};
 #[cfg(test)]
 mod invalidation_tests;
 #[cfg(test)]

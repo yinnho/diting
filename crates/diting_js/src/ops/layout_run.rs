@@ -189,17 +189,7 @@ pub(super) fn layout_run_all(
             font_hint_exact,
             mut doc_base,
         } = sheet_cache::collect_light_sheets(gs, dom, ext_map);
-        let mut adopted_shadow_by_host: HashMap<u32, String> = HashMap::new();
-        for (k, v) in ext_map.iter() {
-            if let Some(rest) = k.strip_prefix("\u{0}adopted_shadow:") {
-                if let Ok(hnid) = rest.parse::<u32>() {
-                    if !v.is_empty() {
-                        adopted_shadow_by_host.insert(hnid, v.clone());
-                    }
-                }
-            }
-        }
-        let shadow_groups = diting_layout::shadow_scoped_style_roots(dom, &adopted_shadow_by_host);
+        let shadow_groups = sheet_cache::collect_shadow_groups(dom, ext_map);
         let reg_props_snap = gs.registered_props.borrow().clone();
 
         // Hash the sheet slices once in exact concatenated byte order.
@@ -995,14 +985,21 @@ pub(crate) fn ensure_paint_layout_run(gs: &JsState, dom: &DomTree, epoch: u64) {
 /// non-positive falls back to the CSS default replaced box 300x150 — the
 /// same box the fabricated `_IframeWindow` publishes before layout exists.
 #[cfg(feature = "screenshot")]
-pub(crate) fn parse_iframe_viewport(arg2: &str) -> (f32, f32) {
+pub(crate) fn parse_iframe_viewport_opts(arg2: &str) -> (f32, f32, bool) {
     let mut it = arg2.split(',');
     let w = it.next().and_then(|s| s.parse::<f32>().ok());
     let h = it.next().and_then(|s| s.parse::<f32>().ok());
+    let no_scroll = it.next().is_some_and(|s| s.trim() == "noscroll");
     match (w, h) {
-        (Some(w), Some(h)) if w > 0.0 && h > 0.0 => (w, h),
-        _ => (300.0, 150.0),
+        (Some(w), Some(h)) if w > 0.0 && h > 0.0 => (w, h, no_scroll),
+        _ => (300.0, 150.0, no_scroll),
     }
+}
+
+#[cfg(feature = "screenshot")]
+pub(crate) fn parse_iframe_viewport(arg2: &str) -> (f32, f32) {
+    let (w, h, _) = parse_iframe_viewport_opts(arg2);
+    (w, h)
 }
 
 /// One style+layout run over an ORPHAN SUBTREE — a fabricated iframe
@@ -1022,8 +1019,20 @@ pub(crate) fn iframe_layout_run(
     vw: f32,
     vh: f32,
 ) -> std::rc::Rc<LayoutRun> {
+    iframe_layout_run_opts(gs, dom, root, vw, vh, false)
+}
+
+#[cfg(feature = "screenshot")]
+pub(crate) fn iframe_layout_run_opts(
+    gs: &JsState,
+    dom: &DomTree,
+    root: NodeId,
+    vw: f32,
+    vh: f32,
+    no_scroll: bool,
+) -> std::rc::Rc<LayoutRun> {
     let epoch = dom.epoch();
-    let (vwb, vhb) = (vw.to_bits(), vh.to_bits());
+    let (vwb, vhb) = (if no_scroll { -vw } else { vw }.to_bits(), vh.to_bits());
     if let Some(hit) = gs
         .iframe_layout_cache
         .borrow()
@@ -1036,22 +1045,10 @@ pub(crate) fn iframe_layout_run(
     }
     // Clear stale iframe layout run before rebuilding to avoid 2x peak.
     *gs.iframe_layout_cache.borrow_mut() = None;
-    let mut css = String::new();
-    let mut stack = dom.children(root);
-    while let Some(cur) = stack.pop() {
-        stack.extend(dom.children(cur));
-        let is_style = dom
-            .with_node(cur, |n| {
-                n.as_element()
-                    .map(|e| *e.local.to_ascii_lowercase() == *"style")
-            })
-            .flatten()
-            .unwrap_or(false);
-        if is_style {
-            css.push_str(&dom.text_content(cur));
-            css.push('\n');
-        }
-    }
+    let css = {
+        let ext = gs.ext_sheets.borrow();
+        sheet_cache::collect_iframe_css(dom, root, &ext)
+    };
     let saved_props = diting_css::props::registry_snapshot();
     diting_css::props::restore_snapshot(&diting_css::props::RegistrySnapshot::default());
     let (rules, keyframes) =
@@ -1085,20 +1082,23 @@ pub(crate) fn iframe_layout_run(
     let fonts = diting_layout::diting_fonts::font_book();
     let (rects, items, paint_order, local_geom, sticky_spans, scroller_spans) =
         super::fonts::with_doc_web_fonts(gs, dom, root.raw(), || {
-            let solved = diting_layout::with_scrollbars_hidden(gs.scrollbars_hidden.get(), || {
-                diting_layout::layout_solve_rooted_with_cache(
-                    dom,
-                    &styles_map,
-                    &fonts,
-                    vw,
-                    vh,
-                    None,
-                    None,
-                    Some(root),
-                    Some(&gs.image_decode_cache),
-                    diting_layout::ImageDecodeMode::FullRgba,
-                )
-            });
+            let solved = diting_layout::with_scrollbars_hidden(
+                gs.scrollbars_hidden.get() || no_scroll,
+                || {
+                    diting_layout::layout_solve_rooted_with_cache(
+                        dom,
+                        &styles_map,
+                        &fonts,
+                        vw,
+                        vh,
+                        None,
+                        None,
+                        Some(root),
+                        Some(&gs.image_decode_cache),
+                        diting_layout::ImageDecodeMode::FullRgba,
+                    )
+                },
+            );
             solved.annotate_styles(&mut styles_map);
             let canvases = gs.canvas_images.borrow();
             let res = diting_layout::layout_collect_with_images(

@@ -915,11 +915,21 @@ webidl_cb!(
         let old_doc_opt =
             get_prop(scope, node, "ownerDocument").filter(|v| v.is_object() && !v.is_null());
         let doc_changed = old_doc_opt.is_none_or(|od| !od.strict_equals(this.into()));
+        let same_template_family = old_doc_opt.and_then(as_obj).is_some_and(|od| {
+            let r1 = get_prop(scope, od, "_templateParentDoc")
+                .filter(|v| v.is_object() && !v.is_null())
+                .unwrap_or_else(|| od.into());
+            let r2 = get_prop(scope, this, "_templateParentDoc")
+                .filter(|v| v.is_object() && !v.is_null())
+                .unwrap_or_else(|| this.into());
+            r1.strict_equals(r2)
+        });
         let out = crate::webidl::window::face::adopt_node_impl(scope, global, this, node.into());
         // HTML §4.12.3 template adopting steps & CSSOM constructable stylesheet
         // adoption steps: adopt every `<template>`'s content into the target
-        // document's template owner doc, and clear `adoptedStyleSheets` on any
-        // shadow roots when moving across documents.
+        // document's template owner doc, adopt shadow roots with their host,
+        // and clear `adoptedStyleSheets` only when moving across unrelated
+        // documents (NOT between a document and its inert template owner doc).
         let tpl_doc = crate::webidl::html::htmlelem_sub::appropriate_template_owner_doc(scope, global, this);
         let mut stack = vec![node];
         let mut visited = 0usize;
@@ -933,8 +943,11 @@ webidl_cb!(
                     .filter(|v| v.is_object() && !v.is_null())
                     .and_then(as_obj)
                 {
-                    let empty = v8::Array::new(scope, 0);
-                    let _ = call_global(scope, global, "__adoptedSet", &[sr.into(), empty.into()]);
+                    let _ = crate::webidl::window::face::adopt_node_impl(scope, global, this, sr.into());
+                    if !same_template_family {
+                        let empty = v8::Array::new(scope, 0);
+                        let _ = call_global(scope, global, "__adoptedSet", &[sr.into(), empty.into()]);
+                    }
                     stack.push(sr);
                 }
             }

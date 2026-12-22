@@ -41,6 +41,16 @@ fn adopted_cache_get<'s>(
     }
 }
 
+fn arr_set_data(
+    scope: &mut v8::PinScope<'_, '_>,
+    arr: Local<'_, v8::Array>,
+    idx: u32,
+    val: Local<'_, v8::Value>,
+) {
+    let k = v8_str(scope, &idx.to_string());
+    let _ = arr.create_data_property(scope, k.into(), val);
+}
+
 fn adopted_cache_set(
     scope: &mut v8::PinScope<'_, '_>,
     state: Local<'_, v8::Object>,
@@ -49,8 +59,8 @@ fn adopted_cache_set(
 ) {
     let epoch = prop_i32(scope, state, "cacheEpoch").unwrap_or(0);
     let pair = v8::Array::new(scope, 2);
-    pair.set_index(scope, 0, v8::Integer::new(scope, epoch).into());
-    pair.set_index(scope, 1, info.into());
+    arr_set_data(scope, pair, 0, v8::Integer::new(scope, epoch).into());
+    arr_set_data(scope, pair, 1, info.into());
     let pk = adopted_cache_priv(scope);
     let _ = sheet.set_private(scope, pk, pair.into());
 }
@@ -130,7 +140,7 @@ fn adopted_analyze_sheet<'s>(
     let mut shadow_scoped_lines: Vec<String> = Vec::new();
     for (i, t) in rule_texts.iter().enumerate() {
         let dl = v8_str(scope, t);
-        doc_lines.set_index(scope, i as u32, dl.into());
+        arr_set_data(scope, doc_lines, i as u32, dl.into());
         if contains_bare_host(t) {
             if !scope_sel.is_empty() {
                 host_only_lines.push(replace_bare_host(t, &scope_sel));
@@ -142,12 +152,12 @@ fn adopted_analyze_sheet<'s>(
     let shadow_host_arr = v8::Array::new(scope, host_only_lines.len() as i32);
     for (i, s) in host_only_lines.iter().enumerate() {
         let sv = v8_str(scope, s);
-        shadow_host_arr.set_index(scope, i as u32, sv.into());
+        arr_set_data(scope, shadow_host_arr, i as u32, sv.into());
     }
     let shadow_scoped_arr = v8::Array::new(scope, shadow_scoped_lines.len() as i32);
     for (i, s) in shadow_scoped_lines.iter().enumerate() {
         let sv = v8_str(scope, s);
-        shadow_scoped_arr.set_index(scope, i as u32, sv.into());
+        arr_set_data(scope, shadow_scoped_arr, i as u32, sv.into());
     }
     let shadow_scoped_text = if shadow_scoped_lines.is_empty() {
         String::new()
@@ -204,6 +214,49 @@ fn adopted_set_host_attr(
             tc.reset();
         }
     }
+}
+
+fn adopted_iframe_root_nid(
+    scope: &mut v8::PinScope<'_, '_>,
+    owner: Local<'_, v8::Object>,
+) -> Option<u32> {
+    let root = prop_obj(scope, owner, "_root")?;
+    if !prop_bool(scope, root, "_isIframeDocRoot") {
+        return None;
+    }
+    crate::dom_wrapper::dom_node_nid(scope, root).and_then(|n| u32::try_from(n).ok())
+}
+
+fn adopted_sync_owner_iframe<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    state: Local<'s, v8::Object>,
+    root_nid: u32,
+    items: &[Local<'s, v8::Value>],
+) {
+    let mut lines: Vec<String> = Vec::new();
+    for item in items {
+        let Some(sh) = as_obj(*item) else {
+            continue;
+        };
+        if prop_bool(scope, sh, "disabled") {
+            continue;
+        }
+        let info = adopted_analyze_sheet(scope, state, sh);
+        if let Some(doc_lines) = prop_arr(scope, info, "docLines") {
+            for li in 0..doc_lines.length() {
+                if let Some(lv) = doc_lines.get_index(scope, li) {
+                    lines.push(lv.to_rust_string_lossy(scope));
+                }
+            }
+        }
+    }
+    let text = if lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", lines.join("\n"))
+    };
+    let key = format!("\0adopted_iframe:{root_nid}");
+    crate::document::ext_sheet_put(scope, &key, &text);
 }
 
 fn adopted_is_shadow<'s>(
@@ -424,6 +477,9 @@ fn adopted_sync_global(
             continue;
         };
         let is_shadow = adopted_is_shadow(scope, owner).is_some();
+        if !is_shadow && adopted_iframe_root_nid(scope, owner).is_some() {
+            continue;
+        }
         let sheets = adopted_owner_sheets(scope, owner);
         let active_set = if is_shadow { next_shadow } else { next_doc };
         for sv in sheets.into_iter().rev() {
@@ -506,6 +562,9 @@ fn adopted_sync<'s>(
             {
                 active_hosts.insert(hnid);
             }
+        } else if let Some(rnid) = adopted_iframe_root_nid(scope, owner) {
+            let sheets = adopted_owner_sheets(scope, owner);
+            adopted_sync_owner_iframe(scope, state, rnid, &sheets);
         }
     }
     if let Some(last_shadow_map) = prop_map(scope, state, "lastShadowByHost") {
@@ -569,6 +628,9 @@ fn adopted_resync_single_sheet<'s>(
         if let Some(host) = adopted_is_shadow(scope, owner) {
             let sheets = adopted_owner_sheets(scope, owner);
             adopted_sync_owner_shadow(scope, global, state, owner, host, &sheets);
+        } else if let Some(rnid) = adopted_iframe_root_nid(scope, owner) {
+            let sheets = adopted_owner_sheets(scope, owner);
+            adopted_sync_owner_iframe(scope, state, rnid, &sheets);
         } else {
             has_doc_owner = true;
         }
@@ -604,6 +666,49 @@ webidl_cb!(pub(crate) fn cb_adopted_resync(scope, global, args) -> Option<()> {
     }
 });
 
+fn throw_dom_in_owner_realm(
+    scope: &mut v8::PinScope<'_, '_>,
+    owner: Local<'_, v8::Object>,
+    msg: &str,
+    name: &str,
+) {
+    let owner_doc = if prop_i32(scope, owner, "nodeType") == Some(9) {
+        Some(owner)
+    } else {
+        get_prop(scope, owner, "ownerDocument")
+            .filter(|v| v.is_object() && !v.is_null())
+            .and_then(as_obj)
+    };
+    if let Some(de_ctor) = owner_doc
+        .and_then(|d| prop_obj(scope, d, "_win"))
+        .and_then(|w| prop_fn(scope, w, "DOMException"))
+    {
+        let mv = v8_str(scope, msg);
+        let nv = v8_str(scope, name);
+        if let Some(err) = de_ctor.new_instance(scope, &[mv.into(), nv.into()]) {
+            scope.throw_exception(err.into());
+            return;
+        }
+    }
+    throw_dom_exception(scope, msg, name);
+}
+
+fn same_doc_family(
+    scope: &mut v8::PinScope<'_, '_>,
+    a: Local<'_, v8::Value>,
+    b: Local<'_, v8::Value>,
+) -> bool {
+    let r1 = as_obj(a)
+        .and_then(|o| get_prop(scope, o, "_templateParentDoc"))
+        .filter(|v| v.is_object() && !v.is_null())
+        .unwrap_or(a);
+    let r2 = as_obj(b)
+        .and_then(|o| get_prop(scope, o, "_templateParentDoc"))
+        .filter(|v| v.is_object() && !v.is_null())
+        .unwrap_or(b);
+    r1.strict_equals(r2)
+}
+
 fn validate_adopted_sheet(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -631,14 +736,15 @@ fn validate_adopted_sheet(
         return false;
     };
     if !prop_bool(scope, sh_obj, "_constructed") {
-        throw_dom_exception(
+        throw_dom_in_owner_realm(
             scope,
+            owner,
             "Failed to set the 'adoptedStyleSheets' property: Can't adopt non-constructed stylesheets.",
             "NotAllowedError",
         );
         return false;
     }
-    let owner_doc = if prop_i32(scope, owner, "nodeType") == Some(9) {
+    let owner_doc: Option<Local<v8::Value>> = if prop_i32(scope, owner, "nodeType") == Some(9) {
         Some(owner.into())
     } else {
         get_prop(scope, owner, "ownerDocument").filter(|v| v.is_object() && !v.is_null())
@@ -647,9 +753,10 @@ fn validate_adopted_sheet(
         owner_doc,
         get_prop(scope, sh_obj, "_ctorDoc").filter(|v| v.is_object() && !v.is_null()),
     ) {
-        if !od.strict_equals(cd) {
-            throw_dom_exception(
+        if !same_doc_family(scope, od, cd) {
+            throw_dom_in_owner_realm(
                 scope,
+                owner,
                 "Failed to set the 'adoptedStyleSheets' property: Sharing constructed stylesheets in multiple documents is not allowed.",
                 "NotAllowedError",
             );
@@ -701,10 +808,10 @@ pub(crate) fn get_or_create_adopted_proxy<'s>(
     let handler = v8::Object::new(scope);
     for (trap_name, tag) in [("set", 0i32), ("deleteProperty", 1), ("defineProperty", 2)] {
         let ctx = v8::Array::new(scope, 4);
-        ctx.set_index(scope, 0, state.into());
-        ctx.set_index(scope, 1, owner.into());
-        ctx.set_index(scope, 2, backing.into());
-        ctx.set_index(scope, 3, v8::Integer::new(scope, tag).into());
+        arr_set_data(scope, ctx, 0, state.into());
+        arr_set_data(scope, ctx, 1, owner.into());
+        arr_set_data(scope, ctx, 2, backing.into());
+        arr_set_data(scope, ctx, 3, v8::Integer::new(scope, tag).into());
         let f = mk_fn(scope, cb_adopted_proxy_trap, trap_name, 3, ctx.into());
         set_prop(scope, handler, trap_name, f.into());
     }
@@ -737,6 +844,9 @@ fn adopted_resync_proxy_owner<'s>(
     adopted_update_sheet_owners(scope, state, owner, prev_items, &items);
     if let Some(host) = adopted_is_shadow(scope, owner) {
         adopted_sync_owner_shadow(scope, global, state, owner, host, &items);
+    } else if let Some(rnid) = adopted_iframe_root_nid(scope, owner) {
+        adopted_sync_owner_iframe(scope, state, rnid, &items);
+        return;
     }
     adopted_sync_global(scope, global, state);
 }
@@ -1040,6 +1150,12 @@ webidl_cb!(pub(crate) fn cb_adopted_set(scope, global, args, mut rv) {
             }
         }
         adopted_sync_global(scope, global, state);
+        rv.set(list);
+        return;
+    }
+
+    if let Some(rnid) = adopted_iframe_root_nid(scope, owner) {
+        adopted_sync_owner_iframe(scope, state, rnid, &items);
         rv.set(list);
         return;
     }

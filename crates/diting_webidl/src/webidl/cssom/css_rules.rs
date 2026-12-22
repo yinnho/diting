@@ -211,14 +211,21 @@ pub(crate) fn as_rule_list<'s>(
     o.into()
 }
 
-pub(crate) fn mk_rule<'s>(
+pub(crate) use super::css_rules_sheet::{collect_sheet_ns_table, sheet_owner_window};
+
+pub(super) fn mk_rule<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
     _slot: i32,
     cls_name: &str,
     data: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let ctor = prop_obj(scope, global, cls_name).or_else(|| prop_obj(scope, global, "CSSRule"))?;
+    let realm_win =
+        get_prop(scope, data, "sheet").and_then(|sh| sheet_owner_window(scope, global, sh));
+    let ctor = realm_win
+        .and_then(|w| prop_obj(scope, w, cls_name))
+        .or_else(|| prop_obj(scope, global, cls_name))
+        .or_else(|| prop_obj(scope, global, "CSSRule"))?;
     let proto = get_prop(scope, ctor, "prototype")?;
     let r = v8::Object::with_prototype_and_properties(scope, proto, &[], &[]);
     let pk = css_priv(scope, PRIV_RULE_REC);
@@ -259,7 +266,8 @@ pub(crate) fn build_rule<'s>(
     parent: Local<'s, v8::Value>,
     sheet: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    build_rule_rec(scope, global, slot, item, parent, sheet, 0)
+    let ns_tbl = collect_sheet_ns_table(scope, global, slot, sheet);
+    build_rule_rec_ns(scope, global, slot, item, parent, sheet, 0, Some(&ns_tbl))
 }
 
 fn build_rule_rec<'s>(
@@ -271,6 +279,20 @@ fn build_rule_rec<'s>(
     sheet: Local<'s, v8::Value>,
     depth: usize,
 ) -> Option<Local<'s, v8::Object>> {
+    build_rule_rec_ns(scope, global, slot, item, parent, sheet, depth, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_rule_rec_ns<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    slot: i32,
+    item: &CssItem,
+    parent: Local<'s, v8::Value>,
+    sheet: Local<'s, v8::Value>,
+    depth: usize,
+    ns_tbl: Option<&diting_dom::selector::NsTable>,
+) -> Option<Local<'s, v8::Object>> {
     if depth >= MAX_CSS_RULE_DEPTH || item.head.is_empty() {
         return None;
     }
@@ -281,13 +303,22 @@ fn build_rule_rec<'s>(
         if !is_valid_selector_text(&item.head) {
             return None;
         }
-        let sel = match super::css_dom::fast_simple_canonical_selector(&item.head)
-            .or_else(|| validate_and_norm_selector_via_op(scope, global, &item.head))
-        {
+        let has_ns = ns_tbl.is_some_and(|t| !t.is_empty());
+        let sel = if has_ns {
+            diting_dom::selector::parse_and_serialize_cssom_selector_with_ns(&item.head, ns_tbl)
+                .filter(|s| !s.is_empty())
+        } else {
+            super::css_dom::fast_simple_canonical_selector(&item.head)
+                .or_else(|| validate_and_norm_selector_via_op(scope, global, &item.head))
+        };
+        let sel = match sel {
             Some(s) => s,
             None => {
                 let in_style_ctx = is_in_style_ctx(scope, global, slot, parent);
-                if !(in_style_ctx || item.head.contains('&') || has_named_ns_prefix(&item.head)) {
+                if !(in_style_ctx
+                    || item.head.contains('&')
+                    || (!has_ns && has_named_ns_prefix(&item.head)))
+                {
                     return None;
                 }
                 norm_selector(&item.head)
@@ -816,7 +847,16 @@ fn serialize_rule_depth(
             if prefix.is_empty() {
                 format!("@namespace url(\"{}\");", escape_css_string(&uri))
             } else {
-                format!("@namespace {prefix} url(\"{}\");", escape_css_string(&uri))
+                let mut esc_pfx = String::new();
+                for c in prefix.chars() {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii() {
+                        esc_pfx.push(c);
+                    } else {
+                        esc_pfx.push('\\');
+                        esc_pfx.push(c);
+                    }
+                }
+                format!("@namespace {esc_pfx} url(\"{}\");", escape_css_string(&uri))
             }
         }
         "keyframes" => {
@@ -991,8 +1031,32 @@ pub(crate) fn parse_rule_list<'s>(
     let out = attach_list_item(scope, global, v8::Array::new(scope, 0), slot);
     let null_v = v8::null(scope);
     let mut idx = 0u32;
+    let mut default_ns: Option<String> = None;
+    let mut ns_prefixes: Vec<(String, String)> = Vec::new();
+    let mut ns_allowed = true;
     for it in &scan_css(text) {
-        if let Some(r) = build_rule(scope, global, slot, it, null_v.into(), sheet) {
+        let ns_tbl =
+            diting_dom::selector::NsTable::from_strings(default_ns.as_deref(), &ns_prefixes);
+        let ns_ref = (!ns_tbl.is_empty()).then_some(&ns_tbl);
+        if let Some(r) = build_rule_rec_ns(scope, global, slot, it, null_v.into(), sheet, 0, ns_ref)
+        {
+            if let Some(d) = get_rec(scope, global, slot, r.into()) {
+                match prop_str_lossy(scope, d, "kind").as_deref() {
+                    Some("namespace") if ns_allowed => {
+                        let pfx = prop_str_lossy(scope, d, "prefix").unwrap_or_default();
+                        let uri = prop_str_lossy(scope, d, "uri").unwrap_or_default();
+                        if pfx.is_empty() {
+                            default_ns = Some(uri);
+                        } else {
+                            ns_prefixes.push((pfx, uri));
+                        }
+                    }
+                    Some("import") | Some("charset") | Some("layerstmt") => {}
+                    _ => {
+                        ns_allowed = false;
+                    }
+                }
+            }
             out.set_index(scope, idx, r.into());
             idx += 1;
         }
@@ -1298,7 +1362,15 @@ webidl_cb!(pub(crate) fn cb_rule_set(scope, args) -> Option<()> {
     let raw = args.get(0).to_rust_string_lossy(scope);
     match op {
         1 => {
-            if let Some(norm) = validate_and_norm_selector_via_op(scope, global, &raw) {
+            let sheet_v = get_prop(scope, d, "sheet").unwrap_or_else(|| v8::null(scope).into());
+            let ns_tbl = collect_sheet_ns_table(scope, global, slot, sheet_v);
+            let norm_opt = if !ns_tbl.is_empty() {
+                diting_dom::selector::parse_and_serialize_cssom_selector_with_ns(&raw, Some(&ns_tbl))
+                    .filter(|s| !s.is_empty())
+            } else {
+                validate_and_norm_selector_via_op(scope, global, &raw)
+            };
+            if let Some(norm) = norm_opt {
                 set_prop_str(scope, d, "selector", &norm);
                 notify_sheet_changed(scope, d);
             }

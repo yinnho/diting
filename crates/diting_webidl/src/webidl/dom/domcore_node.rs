@@ -901,16 +901,28 @@ pub(crate) fn node_text_content_set_elem_packed(
             s.to_rust_cow_lossy(scope, &mut text_buf)
         }
     };
-    let fast_ok = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
-        c.set_element_text_fast_checked(dom, h, nid_i, &text_cow, &|cid| {
+    let (fast_ok, had_children) = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+        let had = dom
+            .with_node(diting_dom::NodeId::new(nid_i.max(0) as u32), |n| {
+                n.first_child
+            })
+            .flatten()
+            .is_some();
+        let ok = c.set_element_text_fast_checked(dom, h, nid_i, &text_cow, &|cid| {
             crate::dom_wrapper::wrapper_is_live(scope, cid)
-        })
+        });
+        (ok, had)
     })
-    .unwrap_or(false);
+    .unwrap_or((false, false));
     if fast_ok {
-        if tag_id == 0
-            || tag_id == crate::dom_wrapper::HTML_TAG_SCRIPT
-            || tag_id == crate::dom_wrapper::HTML_TAG_STYLE
+        let is_style = tag_id == crate::dom_wrapper::HTML_TAG_STYLE
+            || (tag_id == 0
+                && is_style_elem_fast(scope, scope.get_current_context().global(scope), this));
+        let style_noop = is_style && !had_children && text_cow.is_empty();
+        if !style_noop
+            && (tag_id == 0
+                || tag_id == crate::dom_wrapper::HTML_TAG_SCRIPT
+                || tag_id == crate::dom_wrapper::HTML_TAG_STYLE)
         {
             let global = scope.get_current_context().global(scope);
             notify_element_children_changed(scope, global, this);
@@ -976,16 +988,33 @@ pub(crate) fn node_text_content_set_impl(
                 Some(s) => s.to_rust_cow_lossy(scope, &mut text_buf),
                 None => std::borrow::Cow::Borrowed(""),
             };
-            let fast_ok = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
-                c.set_element_text_fast_checked(dom, h, nid_i, &text_cow, &|cid| {
-                    crate::dom_wrapper::wrapper_is_live(scope, cid)
+            let (fast_ok, had_children) =
+                crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+                    let had = dom
+                        .with_node(diting_dom::NodeId::new(nid_i.max(0) as u32), |n| {
+                            n.first_child
+                        })
+                        .flatten()
+                        .is_some();
+                    let ok = c.set_element_text_fast_checked(dom, h, nid_i, &text_cow, &|cid| {
+                        crate::dom_wrapper::wrapper_is_live(scope, cid)
+                    });
+                    (ok, had)
                 })
-            })
-            .unwrap_or(false);
+                .unwrap_or((false, false));
             if fast_ok {
-                if tag_id == 0
-                    || tag_id == crate::dom_wrapper::HTML_TAG_SCRIPT
-                    || tag_id == crate::dom_wrapper::HTML_TAG_STYLE
+                let is_style = tag_id == crate::dom_wrapper::HTML_TAG_STYLE
+                    || (tag_id == 0
+                        && is_style_elem_fast(
+                            scope,
+                            scope.get_current_context().global(scope),
+                            this,
+                        ));
+                let style_noop = is_style && !had_children && text_cow.is_empty();
+                if !style_noop
+                    && (tag_id == 0
+                        || tag_id == crate::dom_wrapper::HTML_TAG_SCRIPT
+                        || tag_id == crate::dom_wrapper::HTML_TAG_STYLE)
                 {
                     let global = scope.get_current_context().global(scope);
                     notify_element_children_changed(scope, global, this);
@@ -1053,7 +1082,13 @@ pub(crate) fn node_text_content_set_impl(
         post_remove_scan_reactions_ex(scope, global, sr_arr, w, Some(sc), bits, false);
     }
     if t == 1 {
-        notify_element_children_changed(scope, global, this);
+        let style_noop = old_children.length() == 0
+            && added.length() == 0
+            && (tag_id == crate::dom_wrapper::HTML_TAG_STYLE
+                || (tag_id == 0 && is_style_elem_fast(scope, global, this)));
+        if !style_noop {
+            notify_element_children_changed(scope, global, this);
+        }
     }
 }
 

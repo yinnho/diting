@@ -964,10 +964,12 @@ pub(crate) fn filter_dom_query_pseudo_elements(sel: &str) -> Option<Option<Strin
     }
 }
 
-/// Validate a CSSOM selector list (for `CSSStyleRule.selectorText` and
-/// `op_selector_valid`) and return its canonical CSSOM serialization (e.g.
-/// normalizing `:is( .a , .b )` -> `:is(.a, .b)` and `:where( .x )` -> `:where(.x)`).
-pub fn parse_and_serialize_cssom_selector(sel: &str) -> Option<String> {
+/// Validate a CSSOM selector list with an optional stylesheet `@namespace`
+/// table (CSSOM §6.4 / Selectors 4) and return its canonical serialization.
+pub fn parse_and_serialize_cssom_selector_with_ns(
+    sel: &str,
+    ns: Option<&super::NsTable>,
+) -> Option<String> {
     let trimmed = sel.trim();
     if trimmed.is_empty() {
         return None;
@@ -985,22 +987,38 @@ pub fn parse_and_serialize_cssom_selector(sel: &str) -> Option<String> {
             out_parts.push(pe);
             continue;
         }
-        // Reject explicit `:__diting-host-has` from author CSS.
         if base_trimmed
             .to_ascii_lowercase()
             .contains(":__diting-host-has")
         {
             return None;
         }
-        let parsed = parse_selector(base_trimmed).ok()?;
+        let parsed = match ns {
+            Some(tbl) if !tbl.is_empty() => {
+                super::parse_selector_with_ns(base_trimmed, tbl).ok()?
+            }
+            _ => parse_selector(base_trimmed).ok()?,
+        };
         let mut s = String::new();
         parsed.to_css(&mut s).ok()?;
         if let Some(pe) = pe_opt {
+            if s == "*" {
+                s.clear();
+            } else if s.ends_with(" *") {
+                s.pop();
+            }
             s.push_str(&pe);
         }
         out_parts.push(s);
     }
     Some(out_parts.join(", "))
+}
+
+/// Validate a CSSOM selector list (for `CSSStyleRule.selectorText` and
+/// `op_selector_valid`) and return its canonical CSSOM serialization (e.g.
+/// normalizing `:is( .a , .b )` -> `:is(.a, .b)` and `:where( .x )` -> `:where(.x)`).
+pub fn parse_and_serialize_cssom_selector(sel: &str) -> Option<String> {
+    parse_and_serialize_cssom_selector_with_ns(sel, None)
 }
 
 /// Strict (non-forgiving) single complex-selector validation for

@@ -23,6 +23,81 @@ use crate::webidl::core::v8_util::{
 use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
 use v8::{Local, ReturnValue};
 
+pub(crate) fn sheet_owner_window<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    sheet_v: Local<'s, v8::Value>,
+) -> Option<Local<'s, v8::Object>> {
+    let sh = as_obj(sheet_v)?;
+    let doc = get_prop(scope, sh, "_ownerDoc")
+        .filter(|v| v.is_object() && !v.is_null())
+        .and_then(as_obj)
+        .or_else(|| {
+            get_prop(scope, sh, "_ctorDoc")
+                .filter(|v| v.is_object() && !v.is_null())
+                .and_then(as_obj)
+        })
+        .or_else(|| {
+            get_prop(scope, sh, "ownerNode")
+                .filter(|v| v.is_object() && !v.is_null())
+                .and_then(as_obj)
+                .and_then(|on| {
+                    get_prop(scope, on, "ownerDocument")
+                        .or_else(|| get_prop(scope, on, "_ownerDoc"))
+                        .filter(|v| v.is_object() && !v.is_null())
+                        .and_then(as_obj)
+                })
+        })?;
+    let win = get_prop(scope, doc, "defaultView")
+        .filter(|v| v.is_object() && !v.is_null())
+        .and_then(as_obj)
+        .or_else(|| {
+            get_prop(scope, doc, "_iframeEl")
+                .and_then(as_obj)
+                .and_then(|fe| get_prop(scope, fe, "contentWindow"))
+                .filter(|v| v.is_object() && !v.is_null())
+                .and_then(as_obj)
+        })?;
+    if win.strict_equals(global.into()) {
+        None
+    } else {
+        Some(win)
+    }
+}
+
+pub(crate) fn collect_sheet_ns_table(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    slot: i32,
+    sheet_v: Local<'_, v8::Value>,
+) -> diting_dom::selector::NsTable {
+    let mut default_ns: Option<String> = None;
+    let mut prefixes: Vec<(String, String)> = Vec::new();
+    if let Some(sh) = as_obj(sheet_v) {
+        if let Some(rules) = prop_arr(scope, sh, "_rules") {
+            let len = rules.length().min(4096);
+            for i in 0..len {
+                let Some(r) = rules.get_index(scope, i) else {
+                    continue;
+                };
+                let Some(d) = get_rec(scope, global, slot, r) else {
+                    continue;
+                };
+                if prop_str_lossy(scope, d, "kind").as_deref() == Some("namespace") {
+                    let pfx = prop_str_lossy(scope, d, "prefix").unwrap_or_default();
+                    let uri = prop_str_lossy(scope, d, "uri").unwrap_or_default();
+                    if pfx.is_empty() {
+                        default_ns = Some(uri);
+                    } else {
+                        prefixes.push((pfx, uri));
+                    }
+                }
+            }
+        }
+    }
+    diting_dom::selector::NsTable::from_strings(default_ns.as_deref(), &prefixes)
+}
+
 pub(crate) fn sync_media_list_indices(
     scope: &mut v8::PinScope<'_, '_>,
     ml: Local<'_, v8::Object>,
@@ -51,7 +126,7 @@ pub(crate) fn sync_media_list_indices(
 #[rustfmt::skip]
 const CHAIN_PAIRS: &[(&str, &str)] = &[
     ("CSSGroupingRule", "CSSRule"), ("CSSConditionRule", "CSSGroupingRule"),
-    ("CSSStyleRule", "CSSRule"), ("CSSMediaRule", "CSSConditionRule"),
+    ("CSSStyleRule", "CSSGroupingRule"), ("CSSMediaRule", "CSSConditionRule"),
     ("CSSSupportsRule", "CSSConditionRule"), ("CSSContainerRule", "CSSConditionRule"),
     ("CSSLayerBlockRule", "CSSGroupingRule"), ("CSSScopeRule", "CSSGroupingRule"),
     ("CSSStartingStyleRule", "CSSGroupingRule"), ("CSSPageRule", "CSSGroupingRule"),
@@ -308,6 +383,14 @@ webidl_cb!(pub(crate) fn cb_sheet_method(scope, args, mut rv) -> Option<()> {
             }
         }
         1 => {
+            if prop_bool(scope, this, "_originDirty") {
+                throw_dom_exception(
+                    scope,
+                    "Failed to execute 'insertRule' on 'CSSStyleSheet': Cannot access StyleSheet to insertRule",
+                    "SecurityError",
+                );
+                return None;
+            }
             if args.length() < 1 {
                 throw_type_error(
                     scope,
@@ -360,7 +443,7 @@ webidl_cb!(pub(crate) fn cb_sheet_method(scope, args, mut rv) -> Option<()> {
                 throw_dom_exception(
                     scope,
                     "Failed to execute 'insertRule' on 'CSSStyleSheet': @import rules are not allowed in constructed stylesheets.",
-                    "NotAllowedError",
+                    "SyntaxError",
                 );
                 return None;
             }
@@ -526,6 +609,14 @@ webidl_cb!(pub(crate) fn cb_sheet_method(scope, args, mut rv) -> Option<()> {
             rv.set(iv.into());
         }
         2 => {
+            if prop_bool(scope, this, "_originDirty") {
+                throw_dom_exception(
+                    scope,
+                    "Failed to execute 'deleteRule' on 'CSSStyleSheet': Cannot access StyleSheet to deleteRule",
+                    "SecurityError",
+                );
+                return None;
+            }
             if args.length() < 1 {
                 throw_type_error(
                     scope,
@@ -688,11 +779,27 @@ webidl_cb!(pub(crate) fn cb_sheet_method(scope, args, mut rv) -> Option<()> {
             }
         }
         7 => {
+            if prop_bool(scope, this, "_originDirty") {
+                throw_dom_exception(
+                    scope,
+                    "Failed to read the 'cssRules' property from 'CSSStyleSheet': Cannot access rules",
+                    "SecurityError",
+                );
+                return None;
+            }
             let rules = prop_arr(scope, this, "_rules").unwrap_or_else(|| v8::Array::new(scope, 0));
             let rl = as_rule_list(scope, global, slot, rules);
             rv.set(rl);
         }
         8 => {
+            if prop_bool(scope, this, "_originDirty") {
+                throw_dom_exception(
+                    scope,
+                    "Failed to read the 'rules' property from 'CSSStyleSheet': Cannot access rules",
+                    "SecurityError",
+                );
+                return None;
+            }
             if let Some(v) = get_prop(scope, this, "cssRules") {
                 rv.set(v);
             }

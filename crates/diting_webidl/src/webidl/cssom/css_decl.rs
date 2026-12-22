@@ -47,6 +47,27 @@ pub(crate) struct CssDeclState {
     pub(crate) entries: Vec<(String, String, bool)>,
 }
 
+pub(super) fn is_all_excluded_prop(k: &str) -> bool {
+    k.starts_with("--") || matches!(k, "direction" | "unicode-bidi")
+}
+
+pub(super) const FONT_VARIANT_LONGHANDS: [&str; 7] = [
+    "font-variant-ligatures",
+    "font-variant-caps",
+    "font-variant-alternates",
+    "font-variant-numeric",
+    "font-variant-east-asian",
+    "font-variant-position",
+    "font-variant-emoji",
+];
+
+fn is_system_font_kw(v: &str) -> bool {
+    matches!(
+        v.trim().to_ascii_lowercase().as_str(),
+        "caption" | "icon" | "menu" | "message-box" | "small-caption" | "status-bar"
+    )
+}
+
 impl CssDeclState {
     #[inline]
     pub(crate) fn len(&self) -> usize {
@@ -84,8 +105,57 @@ impl CssDeclState {
 
     fn remove_all_non_custom(&mut self) -> bool {
         let before = self.entries.len();
-        self.entries.retain(|e| e.0.starts_with("--"));
+        self.entries.retain(|e| is_all_excluded_prop(&e.0));
         self.entries.len() != before
+    }
+
+    fn set_all_shorthand(
+        &mut self,
+        kw: &str,
+        is_important: bool,
+        respect_existing_important: bool,
+    ) -> bool {
+        let mut changed = false;
+        let before = self.entries.len();
+        self.entries.retain(|e| {
+            if is_all_excluded_prop(&e.0) {
+                return true;
+            }
+            if respect_existing_important && e.2 && !is_important {
+                return true;
+            }
+            false
+        });
+        if self.entries.len() != before {
+            changed = true;
+        }
+        changed |= self.set_one_slot("all", kw, is_important, respect_existing_important, true);
+        changed
+    }
+
+    fn all_fallback(&self) -> Option<(usize, &str, bool)> {
+        self.entries
+            .iter()
+            .enumerate()
+            .find(|(_, e)| e.0 == "all")
+            .map(|(i, e)| (i, e.1.as_str(), e.2))
+    }
+
+    fn effective_longhand(&self, k: &str) -> Option<(&str, bool)> {
+        if let Some((idx, e)) = self.entries.iter().enumerate().find(|(_, e)| e.0 == k) {
+            if let Some((all_i, all_v, all_imp)) = self.all_fallback() {
+                if !is_all_excluded_prop(k) && idx < all_i && (!e.2 || all_imp) {
+                    return Some((all_v, all_imp));
+                }
+            }
+            return Some((e.1.as_str(), e.2));
+        }
+        if !is_all_excluded_prop(k) {
+            if let Some((_, all_v, all_imp)) = self.all_fallback() {
+                return Some((all_v, all_imp));
+            }
+        }
+        None
     }
 
     /// Clear pending-substitution (`var(...)`) shorthands that own `key`, returning
@@ -189,6 +259,58 @@ impl CssDeclState {
             }
             ch
         };
+        if k_str == "all" {
+            let low = val_trim.to_ascii_lowercase();
+            if is_css_wide_keyword(&low) {
+                return Some(self.set_all_shorthand(&low, is_important, from_block));
+            }
+            return Some(false);
+        }
+        if k_str == "font-variant" {
+            let low = val_trim.to_ascii_lowercase();
+            if is_css_wide_keyword(&low) {
+                let pairs: Vec<(&str, &str)> = FONT_VARIANT_LONGHANDS
+                    .iter()
+                    .map(|&lh| (lh, low.as_str()))
+                    .collect();
+                return Some(clear_and_set_pairs(self, &pairs));
+            }
+            if low == "normal" {
+                let pairs: Vec<(&str, &str)> = FONT_VARIANT_LONGHANDS
+                    .iter()
+                    .map(|&lh| (lh, "normal"))
+                    .collect();
+                return Some(clear_and_set_pairs(self, &pairs));
+            }
+            if low == "none" {
+                let pairs: [(&str, &str); 7] = [
+                    ("font-variant-ligatures", "none"),
+                    ("font-variant-caps", "normal"),
+                    ("font-variant-alternates", "normal"),
+                    ("font-variant-numeric", "normal"),
+                    ("font-variant-east-asian", "normal"),
+                    ("font-variant-position", "normal"),
+                    ("font-variant-emoji", "normal"),
+                ];
+                return Some(clear_and_set_pairs(self, &pairs));
+            }
+            return None;
+        }
+        if k_str == "font" && is_system_font_kw(val_trim) {
+            for lh in FONT_VARIANT_LONGHANDS {
+                if !self.is_important(lh) || is_important {
+                    self.remove(lh);
+                }
+            }
+            self.remove("font-variant");
+            return Some(self.set_one_slot(
+                "font",
+                &val_trim.to_ascii_lowercase(),
+                is_important,
+                from_block,
+                from_block,
+            ));
+        }
         if k_str == "overflow" {
             return Some(
                 canonicalize_overflow_shorthand(val_trim).is_some_and(|(ox, oy)| {
@@ -243,11 +365,12 @@ impl CssDeclState {
                 continue;
             }
             let raw_k = decl[..colon].trim();
+            let is_custom_raw = raw_k.starts_with("--");
             if raw_k.contains('{')
                 || raw_k.contains('}')
                 || raw_k.contains('&')
                 || raw_k.contains('@')
-                || raw_k.bytes().any(|b| b.is_ascii_whitespace())
+                || (!is_custom_raw && raw_k.bytes().any(|b| b.is_ascii_whitespace()))
             {
                 continue;
             }
@@ -322,15 +445,68 @@ impl CssDeclState {
     }
 
     fn read_prop_value(&self, k_str: &str) -> String {
+        if k_str == "all" {
+            let Some((all_i, all_v, all_imp)) = self.all_fallback() else {
+                return String::new();
+            };
+            let overridden = self.entries[all_i + 1..].iter().any(|(ek, ev, eimp)| {
+                !is_all_excluded_prop(ek) && (ev != all_v || *eimp != all_imp)
+            });
+            return if overridden {
+                String::new()
+            } else {
+                all_v.to_string()
+            };
+        }
+        if k_str == "font-variant" {
+            if let Some(v) = self.get("font-variant").filter(|v| !v.is_empty()) {
+                return v.to_string();
+            }
+            let mut vals: Vec<(&str, bool)> = Vec::with_capacity(7);
+            for &lh in &FONT_VARIANT_LONGHANDS {
+                let Some(pair) = self.effective_longhand(lh) else {
+                    return String::new();
+                };
+                vals.push(pair);
+            }
+            let p0 = vals[0].1;
+            if vals.iter().any(|&(_, p)| p != p0) {
+                return String::new();
+            }
+            let any_wide = vals.iter().any(|&(v, _)| is_css_wide_keyword(v));
+            if any_wide {
+                return if vals.iter().all(|&(v, _)| v == vals[0].0) {
+                    vals[0].0.to_string()
+                } else {
+                    String::new()
+                };
+            }
+            if vals.iter().all(|&(v, _)| v == "normal") {
+                return "normal".to_string();
+            }
+            if vals[0].0 == "none" {
+                return if vals[1..].iter().all(|&(v, _)| v == "normal") {
+                    "none".to_string()
+                } else {
+                    String::new()
+                };
+            }
+            let non_norm: Vec<&str> = vals
+                .iter()
+                .map(|&(v, _)| v)
+                .filter(|&v| v != "normal")
+                .collect();
+            return non_norm.join(" ");
+        }
         if let Some(v) = self.get(k_str).filter(|v| !v.is_empty()) {
             return v.to_string();
         }
         if k_str == "overflow" {
-            if let (Some(xs), Some(ys)) = (self.get("overflow-x"), self.get("overflow-y")) {
-                if self.is_important("overflow-x") == self.is_important("overflow-y")
-                    && !xs.is_empty()
-                    && !ys.is_empty()
-                {
+            if let (Some((xs, px)), Some((ys, py))) = (
+                self.effective_longhand("overflow-x"),
+                self.effective_longhand("overflow-y"),
+            ) {
+                if px == py && !xs.is_empty() && !ys.is_empty() {
                     return if xs == ys {
                         xs.to_string()
                     } else {
@@ -340,15 +516,11 @@ impl CssDeclState {
             }
         }
         if k_str == "background-position" {
-            if let (Some(xs), Some(ys)) = (
-                self.get("background-position-x"),
-                self.get("background-position-y"),
+            if let (Some((xs, px)), Some((ys, py))) = (
+                self.effective_longhand("background-position-x"),
+                self.effective_longhand("background-position-y"),
             ) {
-                if self.is_important("background-position-x")
-                    == self.is_important("background-position-y")
-                    && !xs.is_empty()
-                    && !ys.is_empty()
-                {
+                if px == py && !xs.is_empty() && !ys.is_empty() {
                     return join_bg_pos_layers(xs, ys);
                 }
             }
@@ -369,21 +541,18 @@ impl CssDeclState {
                     };
                 }
             }
+            if let Some((v, _)) = self.effective_longhand(k_str) {
+                return v.to_string();
+            }
             return String::new();
         }
         if k_str == "flex" {
-            if let (Some(gs), Some(ss), Some(bs)) = (
-                self.get("flex-grow"),
-                self.get("flex-shrink"),
-                self.get("flex-basis"),
+            if let (Some((gs, pg)), Some((ss, ps)), Some((bs, pb))) = (
+                self.effective_longhand("flex-grow"),
+                self.effective_longhand("flex-shrink"),
+                self.effective_longhand("flex-basis"),
             ) {
-                let pg = self.is_important("flex-grow");
-                if pg == self.is_important("flex-shrink")
-                    && pg == self.is_important("flex-basis")
-                    && !gs.is_empty()
-                    && !ss.is_empty()
-                    && !bs.is_empty()
-                {
+                if pg == ps && pg == pb && !gs.is_empty() && !ss.is_empty() && !bs.is_empty() {
                     let any_wide = is_css_wide_keyword(gs)
                         || is_css_wide_keyword(ss)
                         || is_css_wide_keyword(bs);
@@ -400,15 +569,20 @@ impl CssDeclState {
         }
         if let Some(lhs) = shorthand_longhands(k_str) {
             if !matches!(k_str, "overflow" | "flex" | "background-position") {
-                let p0 = self.is_important(lhs[0]);
                 let mut vals: Vec<&str> = Vec::with_capacity(lhs.len());
+                let mut p0: Option<bool> = None;
                 for &lh in lhs {
-                    if self.is_important(lh) != p0 {
-                        return String::new();
-                    }
-                    let Some(s) = self.get(lh).filter(|s| !s.is_empty()) else {
+                    let Some((s, p)) = self.effective_longhand(lh).filter(|(s, _)| !s.is_empty())
+                    else {
                         return String::new();
                     };
+                    if let Some(first_p) = p0 {
+                        if p != first_p {
+                            return String::new();
+                        }
+                    } else {
+                        p0 = Some(p);
+                    }
                     vals.push(s);
                 }
                 let any_wide = vals.iter().any(|v| is_css_wide_keyword(v));
@@ -418,8 +592,78 @@ impl CssDeclState {
                 return reconstruct_box_shorthand(&vals);
             }
         }
+        if !is_all_excluded_prop(k_str) {
+            if let Some((_, all_v, _)) = self.all_fallback() {
+                if k_str == "font" {
+                    let any_font_override = self
+                        .entries
+                        .iter()
+                        .any(|(ek, _, _)| ek.starts_with("font-") || ek == "line-height");
+                    return if any_font_override {
+                        String::new()
+                    } else {
+                        all_v.to_string()
+                    };
+                }
+                return all_v.to_string();
+            }
+        }
         String::new()
     }
+}
+
+fn unescape_css_ident(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            let Some(&next) = chars.peek() else {
+                out.push('\u{FFFD}');
+                break;
+            };
+            if next == '\n' || next == '\r' || next == '\x0c' {
+                return None;
+            }
+            if next.is_ascii_hexdigit() {
+                let mut val = 0u32;
+                let mut digits = 0;
+                while digits < 6 {
+                    if let Some(&h) = chars.peek() {
+                        if let Some(d) = h.to_digit(16) {
+                            val = (val << 4) | d;
+                            digits += 1;
+                            chars.next();
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if let Some(&ws) = chars.peek() {
+                    if ws == '\r' {
+                        chars.next();
+                        if chars.peek() == Some(&'\n') {
+                            chars.next();
+                        }
+                    } else if matches!(ws, ' ' | '\t' | '\n' | '\x0c') {
+                        chars.next();
+                    }
+                }
+                let decoded = if val == 0 || (0xD800..=0xDFFF).contains(&val) || val > 0x10_FFFF {
+                    '\u{FFFD}'
+                } else {
+                    char::from_u32(val).unwrap_or('\u{FFFD}')
+                };
+                out.push(decoded);
+            } else {
+                out.push(chars.next().unwrap());
+            }
+        } else if c.is_ascii_whitespace() {
+            return None;
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
 }
 
 fn normalize_css_prop_name(raw_k: &str, from_css_block: bool) -> String {
@@ -428,11 +672,17 @@ fn normalize_css_prop_name(raw_k: &str, from_css_block: bool) -> String {
         return String::new();
     }
     if t.starts_with("--") {
-        return if t.len() > 2 {
-            t.to_string()
+        let name = if from_css_block && t.contains('\\') {
+            match unescape_css_ident(t) {
+                Some(u) => u,
+                None => return String::new(),
+            }
+        } else if from_css_block && t.bytes().any(|b| b.is_ascii_whitespace()) {
+            return String::new();
         } else {
-            String::new()
+            t.to_string()
         };
+        return if name.len() > 2 { name } else { String::new() };
     }
     if from_css_block {
         return t.to_ascii_lowercase();

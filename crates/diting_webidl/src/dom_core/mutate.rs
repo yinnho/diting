@@ -470,9 +470,13 @@ pub(crate) fn set_element_text_fast_checked(
         return false;
     }
     let id = NodeId::new(nid as u32);
+    let had_children = dom.with_node(id, |n| n.first_child).flatten().is_some();
     let Some(connected) = dom.set_element_text_single_borrow(id, text, is_live) else {
         return false;
     };
+    if had_children || !text.is_empty() {
+        invalidate_style_elem_cssom(core, dom, host, id);
+    }
     if let Some(h) = host {
         if h.has_layout_observers() {
             h.invalidate_layout(connected);
@@ -506,10 +510,13 @@ pub(crate) fn set_inner_html_impl(
         d
     };
     let slot_before = snapshot_affected_shadow_slots(dom, &[target]);
+    let had_children = !children.is_empty();
     for child in children {
         dom.detach(child);
     }
-    invalidate_style_elem_cssom(core, dom, host, target);
+    if had_children || !html.is_empty() {
+        invalidate_style_elem_cssom(core, dom, host, target);
+    }
     let is_html_elem = !is_contextual
         && dom
             .with_node(target, |node| match &node.data {
@@ -626,10 +633,18 @@ pub(crate) fn set_xml_fragment_impl(
         d
     };
     let slot_before = snapshot_affected_shadow_slots(dom, &[target]);
+    let had_children = !children.is_empty();
     for child in children {
         dom.detach(child);
     }
-    invalidate_style_elem_cssom(core, dom, host, target);
+    if had_children
+        || fragment
+            .with_node(fragment.document(), |n| n.first_child)
+            .flatten()
+            .is_some()
+    {
+        invalidate_style_elem_cssom(core, dom, host, target);
+    }
     dom.import_children_from(target, &fragment, fragment.document());
     if !is_contextual {
         for child in dom.children(target) {

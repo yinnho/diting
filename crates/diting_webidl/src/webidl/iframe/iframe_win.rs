@@ -27,6 +27,7 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_iframe_win_forced_get, cb_iframe_win_on_get, cb_iframe_win_on_set, cb_iframe_win_method,
     cb_iframe_win_name_get, cb_iframe_win_name_set, cb_iframe_win_loc_get, cb_iframe_win_loc_set,
     cb_post_msg_microtask, cb_iframe_blank_load, cb_iframe_blank_reset,
+    cb_iframe_css_illegal_ctor,
 );
 
 webidl_cb!(fn cb_iframe_win_name_get(scope, args, mut rv) -> Option<()> {
@@ -517,6 +518,29 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
         {
             install_iframe_globals_native(scope, global, this, fg);
         }
+        if let Some(dobj) = as_obj(doc) {
+            let wm_v = crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:ssWmSlot")
+                .unwrap_or_else(|| v8::Integer::new(scope, 0).into());
+            let pair = v8::Array::new(scope, 2);
+            let k0 = v8_str(scope, "0");
+            let k1 = v8_str(scope, "1");
+            let _ = pair.create_data_property(scope, k0.into(), wm_v);
+            let _ = pair.create_data_property(scope, k1.into(), dobj.into());
+            let css_ctor = crate::webidl::dom::dom_wrap_sel::mk_ctor(
+                scope,
+                crate::webidl::cssom::cssom_sheets::cb_css_stylesheet_ctor,
+                "CSSStyleSheet",
+                0,
+                pair.into(),
+            );
+            if let Some(main_proto) = prop_obj(scope, global, "CSSStyleSheet")
+                .and_then(|c| get_prop(scope, c, "prototype"))
+            {
+                let pk = v8_str(scope, "prototype");
+                let _ = css_ctor.set(scope, pk.into(), main_proto);
+            }
+            set_prop(scope, this, "CSSStyleSheet", css_ctor.into());
+        }
 
         // Forced own properties
         let own_forced = [
@@ -704,8 +728,46 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
     let iframe_dp = crate::webidl::dom::domparser::make_iframe_domparser(scope, this);
     set_prop(scope, this, "DOMParser", iframe_dp.into());
 
+    // Per-iframe CSSOM sub-realm constructors (`getComputedStyle-realm.html`,
+    // `insertRule-across-context.html`) so `Object.getPrototypeOf(style)` and
+    // `rule.constructor` reflect the owning iframe's realm.
+    for css_iface in ["CSSStyleDeclaration", "CSSRule", "CSSStyleRule"] {
+        if let Some(main_proto) = prop_obj(scope, global, css_iface)
+            .and_then(|c| get_prop(scope, c, "prototype"))
+            .filter(|v| v.is_object())
+        {
+            if let Some(sub_ctor) =
+                make_native_fn(scope, cb_iframe_css_illegal_ctor, css_iface, 0, None)
+            {
+                let sub_proto = v8::Object::new(scope);
+                let _ = sub_proto.set_prototype(scope, main_proto);
+                let ck = v8_str(scope, "constructor");
+                let _ = sub_proto.define_own_property(
+                    scope,
+                    ck.into(),
+                    sub_ctor.into(),
+                    PropertyAttribute::DONT_ENUM,
+                );
+                let pk = v8_str(scope, "prototype");
+                let _ = sub_ctor.define_own_property(
+                    scope,
+                    pk.into(),
+                    sub_proto.into(),
+                    PropertyAttribute::READ_ONLY
+                        | PropertyAttribute::DONT_ENUM
+                        | PropertyAttribute::DONT_DELETE,
+                );
+                set_prop(scope, this, css_iface, sub_ctor.into());
+            }
+        }
+    }
+
     let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
     rv.set(this.into());
+});
+
+webidl_cb!(fn cb_iframe_css_illegal_ctor(scope) {
+    crate::webidl::core::convert::throw_type_error(scope, "Illegal constructor");
 });
 
 webidl_cb!(fn cb_post_msg_microtask(scope, global, args, mut rv) -> Option<()> {
@@ -1006,13 +1068,14 @@ webidl_cb!(fn cb_iframe_win_method(scope, global, args, mut rv) {
             rv_opt(&mut rv, call_global(scope, global, "requestAnimationFrame", &[wrapped]));
         }
         6 => {
-            if args.length() >= 2 {
-                rv_opt(
-                    &mut rv,
-                    call_global(scope, global, "getComputedStyle", &[args.get(0), args.get(1)]),
-                );
-            } else {
-                rv_opt(&mut rv, call_global(scope, global, "getComputedStyle", &[args.get(0)]));
+            if let Some(gcs) = prop_fn(scope, global, "getComputedStyle") {
+                let recv = args.this();
+                let res = if args.length() >= 2 {
+                    gcs.call(scope, recv.into(), &[args.get(0), args.get(1)])
+                } else {
+                    gcs.call(scope, recv.into(), &[args.get(0)])
+                };
+                rv_opt(&mut rv, res);
             }
         }
         7 => {

@@ -305,6 +305,7 @@ struct LayoutInputs {
     origin_box: Option<(f32, f32)>,
     placed: Option<cssom_value::PlacedBox>,
     sticky_port: (f32, f32),
+    extras: cssom_value::ResolvedExtras,
 }
 
 #[cfg(feature = "screenshot")]
@@ -364,12 +365,23 @@ fn compute_layout_inputs(
     } else {
         None
     };
+    let extras = cssom_value::compute_resolved_extras(
+        dom,
+        rects,
+        styles,
+        local_geom,
+        nid,
+        s,
+        pseudo_kind,
+        placed.as_ref(),
+    );
     LayoutInputs {
         cb,
         cb_block,
         origin_box,
         placed,
         sticky_port,
+        extras,
     }
 }
 
@@ -552,8 +564,11 @@ fn collect_computed_style_entries(
         }
     }
 
-    if pseudo_kind == 0 && has_zoom {
-        out.push(("_zoom_accum".to_string(), z.to_string()));
+    if pseudo_kind == 0 {
+        cssom_value::apply_resolved_extras(&mut out, &target, tag, &inputs.extras, inv_z);
+        if has_zoom {
+            out.push(("_zoom_accum".to_string(), z.to_string()));
+        }
     }
 
     if pseudo_kind == 0 {
@@ -641,10 +656,10 @@ pub(super) fn computed_style_snapshot_entries(
     let (tree_root, is_iframe_node) = is_iframe_subtree(dom, nid, vp_override);
     let epoch = dom.layout_epoch();
     if is_iframe_node {
-        let (vw, vh) = vp_override
-            .map(super::layout_run::parse_iframe_viewport)
-            .unwrap_or((300.0, 150.0));
-        let run = super::layout_run::iframe_layout_run(gs, dom, tree_root, vw, vh);
+        let (vw, vh, no_scroll) = vp_override
+            .map(super::layout_run::parse_iframe_viewport_opts)
+            .unwrap_or((300.0, 150.0, false));
+        let run = super::layout_run::iframe_layout_run_opts(gs, dom, tree_root, vw, vh, no_scroll);
         let (rects, _, styles, _, local_geom, _, _) = &*run;
         let s = styles.get(&nid)?;
         let inputs = compute_layout_inputs(
@@ -710,12 +725,15 @@ pub(super) fn computed_style_snapshot_entries(
     if let Some((e, styles)) = guard.as_ref() {
         if *e == epoch {
             if let Some(s) = styles.get(&nid) {
+                let extras =
+                    cssom_value::compute_style_only_extras(dom, styles, nid, s, pseudo_kind);
                 let inputs = LayoutInputs {
                     cb: None,
                     cb_block: None,
                     origin_box: None,
                     placed: None,
                     sticky_port: vp,
+                    extras,
                 };
                 return Some(collect_computed_style_entries(
                     gs,
@@ -798,6 +816,7 @@ fn resolve_single_prop_from_style(
     _epoch: u64,
     vp: (f32, f32),
     layout_refs: Option<LayoutRefs<'_>>,
+    style_map: Option<&HashMap<NodeId, diting_css::ComputedStyle>>,
 ) -> String {
     use diting_css::PositionMode;
     let (target, z, has_zoom, inv_z) = select_target_style(s, pseudo_kind);
@@ -934,16 +953,46 @@ fn resolve_single_prop_from_style(
             | "margin-inline-start"
             | "margin-inline-end"
     );
-    let cb_uz = if is_cb_prop && style_needs_cb_inline(&target) {
+    let tag = if pseudo_kind == 0 && matches!(prop, "display" | "width" | "height") {
+        cssom_ua_tag(dom, nid)
+    } else {
+        None
+    };
+    let all_styles = layout_refs.as_ref().map(|lr| lr.styles).or(style_map);
+    if matches!(
+        prop,
+        "min-width"
+            | "min-height"
+            | "margin-top"
+            | "margin-right"
+            | "margin-bottom"
+            | "margin-left"
+            | "width"
+            | "height"
+    ) {
+        if let Some(ov) = super::cssom_used::resolve_single_extra_prop(
+            dom,
+            layout_refs.as_ref().map(|lr| lr.rects),
+            all_styles,
+            layout_refs.as_ref().map(|lr| lr.local_geom),
+            nid,
+            s,
+            &target,
+            tag,
+            pseudo_kind,
+            vp,
+            inv_z,
+            prop,
+        ) {
+            return ov;
+        }
+    }
+    let has_box = pseudo_kind != 0 || super::cssom_used::element_has_box(dom, all_styles, nid, s);
+    let cb_uz = if has_box && is_cb_prop && style_needs_cb_inline(&target) {
         layout_refs
             .as_ref()
             .and_then(|lr| cb_inline_for(dom, lr.rects, lr.styles, nid, 8))
             .map(|v| v * inv_z)
-    } else {
-        None
-    };
-    let tag = if pseudo_kind == 0 && prop == "display" {
-        cssom_ua_tag(dom, nid)
     } else {
         None
     };
@@ -984,10 +1033,10 @@ pub(super) fn computed_style_prop_str(
     let (tree_root, is_iframe_node) = is_iframe_subtree(dom, nid, vp_override);
     let epoch = dom.layout_epoch();
     if is_iframe_node {
-        let (vw, vh) = vp_override
-            .map(super::layout_run::parse_iframe_viewport)
-            .unwrap_or((300.0, 150.0));
-        let run = super::layout_run::iframe_layout_run(gs, dom, tree_root, vw, vh);
+        let (vw, vh, no_scroll) = vp_override
+            .map(super::layout_run::parse_iframe_viewport_opts)
+            .unwrap_or((300.0, 150.0, false));
+        let run = super::layout_run::iframe_layout_run_opts(gs, dom, tree_root, vw, vh, no_scroll);
         let (rects, _, styles, _, local_geom, _, _) = &*run;
         let Some(s) = styles.get(&nid) else {
             return String::new();
@@ -1006,6 +1055,7 @@ pub(super) fn computed_style_prop_str(
                 styles,
                 local_geom,
             }),
+            Some(styles),
         );
     }
 
@@ -1031,6 +1081,7 @@ pub(super) fn computed_style_prop_str(
                             styles,
                             local_geom,
                         }),
+                        Some(styles),
                     );
                 }
             }
@@ -1051,6 +1102,7 @@ pub(super) fn computed_style_prop_str(
                     epoch,
                     vp,
                     None,
+                    Some(styles),
                 );
             }
         }

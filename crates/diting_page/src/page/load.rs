@@ -114,6 +114,29 @@ pub(super) fn decode_data_uri(uri: &str) -> Option<Vec<u8>> {
         .map(|d| d.bytes)
 }
 
+/// True when the response (and every hop in its redirect chain) shares the
+/// document's origin — or is a same-document `data:` URL. Used for both quirks
+/// MIME sniffing and CSSOM `origin-clean` (`SecurityError`) checks.
+pub(super) fn response_is_same_origin_chain(
+    resp: &Response,
+    req_url: Option<&Url>,
+    doc_url: &Url,
+) -> bool {
+    if req_url.is_some_and(|u| u.scheme().eq_ignore_ascii_case("data"))
+        || resp.url.scheme().eq_ignore_ascii_case("data")
+    {
+        return true;
+    }
+    let doc_orig = doc_url.origin();
+    if req_url.is_some_and(|u| u.origin() != doc_orig) {
+        return false;
+    }
+    if resp.url.origin() != doc_orig {
+        return false;
+    }
+    resp.redirected_from.iter().all(|u| u.origin() == doc_orig)
+}
+
 /// WHATWG HTML §4.2.4.1 stylesheet response gate:
 /// - Non-2xx responses (404/500 error pages) are never applied as CSS.
 /// - `X-Content-Type-Options: nosniff` requires `text/css`.
@@ -145,7 +168,7 @@ pub(super) fn should_accept_stylesheet_response(
     {
         return true;
     }
-    is_quirks && doc_url.origin() == resp.url.origin()
+    is_quirks && response_is_same_origin_chain(resp, None, doc_url)
 }
 
 const MAX_CSS_IMPORT_DEPTH: usize = 3;

@@ -1113,7 +1113,21 @@ pub(crate) fn canon_font_family(v: &str) -> Option<String> {
         };
         let low = name.to_ascii_lowercase();
         let is_gen = is_generic_family(&low);
-        if (!quoted && is_gen) || (is_css_ident(&name) && !(quoted && is_gen)) {
+        let is_wide_kw = matches!(
+            low.as_str(),
+            "initial" | "inherit" | "unset" | "default" | "revert" | "revert-layer" | "revert-rule"
+        );
+        // CSS Fonts 4 / CSSOM: unquote a family-name iff it is a single-space-
+        // separated sequence of valid CSS idents (no double spaces or leading/
+        // trailing whitespace), and when single-word is neither a generic
+        // keyword nor a CSS-wide/reserved keyword (`font-family-serialization-001.html`).
+        let can_unquote_ident_seq = !name.is_empty()
+            && !name.starts_with(' ')
+            && !name.ends_with(' ')
+            && !name.contains("  ")
+            && name.split(' ').all(|w| !w.is_empty() && is_css_ident(w))
+            && (name.contains(' ') || (!is_gen && !is_wide_kw));
+        if (!quoted && is_gen) || can_unquote_ident_seq {
             out.push(name);
         } else {
             let mut esc = String::with_capacity(name.len() + 2);

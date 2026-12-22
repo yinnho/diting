@@ -178,8 +178,25 @@ pub(in crate::ops) fn collect_light_sheets<'a>(
     let mut font_hint_exact = true;
     let els = collect_style_and_link_elements(dom);
     let mut doc_base: Option<Option<Url>> = None;
+    // Collect valid top-level `<?xml-stylesheet ...?>` ProcessingInstructions.
+    for child in dom.children(dom.document()) {
+        let pi_css = dom.with_node(child, |n| {
+            if let diting_dom::NodeData::ProcessingInstruction { target, data } = &n.data {
+                if target == "xml-stylesheet" {
+                    return extract_valid_xml_stylesheet_data_css(data);
+                }
+            }
+            None
+        });
+        if let Some(Some(css)) = pi_css {
+            push_sheet(&mut pieces, &mut css_bytes, Cow::Owned(css), None);
+        }
+    }
     if !els.is_empty() {
-        let mut preferred_title: Option<String> = None;
+        let mut preferred_title: Option<String> = ext_map
+            .get("\u{0}pref_title")
+            .filter(|t| !t.is_empty())
+            .cloned();
         for el in els {
             let meta = dom.with_node(el, |n| {
                 let tag = n.as_element()?.local.to_ascii_lowercase();
@@ -223,6 +240,7 @@ pub(in crate::ops) fn collect_light_sheets<'a>(
                             push_sheet(&mut pieces, &mut css_bytes, Cow::Borrowed(ed), media);
                         }
                         None => {
+                            let imp_expanded = ext_map.get(&format!("\u{0}style_imp:{}", el.raw()));
                             let raw_css = dom.text_content(el);
                             let csp_ok = {
                                 let csp = gs.csp.borrow();
@@ -231,7 +249,20 @@ pub(in crate::ops) fn collect_light_sheets<'a>(
                             };
                             if csp_ok {
                                 el.raw().hash(&mut font_meta_h);
-                                push_sheet(&mut pieces, &mut css_bytes, Cow::Owned(raw_css), media);
+                                match imp_expanded {
+                                    Some(exp) => push_sheet(
+                                        &mut pieces,
+                                        &mut css_bytes,
+                                        Cow::Borrowed(exp.as_str()),
+                                        media,
+                                    ),
+                                    None => push_sheet(
+                                        &mut pieces,
+                                        &mut css_bytes,
+                                        Cow::Owned(raw_css),
+                                        media,
+                                    ),
+                                }
                             } else {
                                 font_hint_exact = false;
                             }
@@ -284,7 +315,10 @@ pub(in crate::ops) fn collect_light_sheets<'a>(
                         .as_ref();
                     let abs = base.and_then(|b| b.join(&href).ok()).map(|u| u.to_string());
                     let Some(abs) = abs else { continue };
-                    if let Some(body) = ext_map.get(&abs) {
+                    if let Some(body) = ext_map
+                        .get(&format!("\u{0}expanded:{abs}"))
+                        .or_else(|| ext_map.get(&abs))
+                    {
                         el.raw().hash(&mut font_meta_h);
                         abs.hash(&mut font_meta_h);
                         push_sheet(
@@ -956,4 +990,155 @@ pub(in crate::ops) fn parse_css_pieces(
     let _ = (cache_hits, cache_misses);
 
     Arc::new((all_rules, all_keyframes, all_containers, final_snap))
+}
+
+/// Collect shadow-tree scoped stylesheets, honoring both `adoptedStyleSheets`
+/// (`\0adopted_shadow:{host_nid}`) and CSSOM edits to `<style>` elements
+/// (`\0style:{style_nid}`).
+pub(in crate::ops) fn collect_shadow_groups(
+    dom: &DomTree,
+    ext_map: &HashMap<String, String>,
+) -> Vec<(String, Vec<NodeId>)> {
+    let mut adopted_shadow_by_host: HashMap<u32, String> = HashMap::new();
+    let mut edited_styles: HashMap<u32, String> = HashMap::new();
+    for (k, v) in ext_map.iter() {
+        if let Some(rest) = k.strip_prefix("\u{0}adopted_shadow:") {
+            if let Ok(hnid) = rest.parse::<u32>() {
+                if !v.is_empty() {
+                    adopted_shadow_by_host.insert(hnid, v.clone());
+                }
+            }
+        } else if let Some(rest) = k.strip_prefix("\u{0}style:") {
+            if let Ok(snid) = rest.parse::<u32>() {
+                if let Some(ed) = v.strip_prefix('\u{2}') {
+                    edited_styles.insert(snid, ed.to_string());
+                }
+            }
+        }
+    }
+    diting_layout::shadow_scoped_style_roots_with_edits(
+        dom,
+        &adopted_shadow_by_host,
+        &edited_styles,
+    )
+}
+
+/// Collect CSS text for an iframe subtree (`<style>` elements in document order,
+/// honoring CSSOM edits `\0style:{nid}`, plus iframe-adopted stylesheets
+/// `\0adopted_iframe:{root_nid}`).
+pub(in crate::ops) fn collect_iframe_css(
+    dom: &DomTree,
+    root: NodeId,
+    ext_map: &HashMap<String, String>,
+) -> String {
+    let mut css = String::new();
+    let mut stack = dom.children(root);
+    stack.reverse();
+    while let Some(cur) = stack.pop() {
+        let mut kids = dom.children(cur);
+        kids.reverse();
+        stack.extend(kids);
+        let is_style = dom
+            .with_node(cur, |n| {
+                n.as_element()
+                    .map(|e| *e.local.to_ascii_lowercase() == *"style")
+            })
+            .flatten()
+            .unwrap_or(false);
+        if is_style {
+            if let Some(ed) = ext_map
+                .get(&format!("\u{0}style:{}", cur.raw()))
+                .and_then(|v| v.strip_prefix('\u{2}'))
+            {
+                css.push_str(ed);
+            } else {
+                css.push_str(&dom.text_content(cur));
+            }
+            css.push('\n');
+        }
+    }
+    if let Some(adopted) = ext_map.get(&format!("\u{0}adopted_iframe:{}", root.raw())) {
+        if !adopted.is_empty() {
+            css.push_str(adopted);
+            css.push('\n');
+        }
+    }
+    css
+}
+
+/// Strict W3C `xml-stylesheet` `PseudoAtts` parser for `data:text/css,...` PIs.
+fn extract_valid_xml_stylesheet_data_css(raw: &str) -> Option<String> {
+    let b = raw.as_bytes();
+    let mut i = 0usize;
+    let mut href: Option<String> = None;
+    let mut ty: Option<String> = None;
+    let skip_ws = |idx: &mut usize| {
+        while *idx < b.len() && matches!(b[*idx], b' ' | b'\t' | b'\r' | b'\n') {
+            *idx += 1;
+        }
+    };
+    let is_name_start = |c: u8| c.is_ascii_alphabetic() || c == b'_' || c == b':';
+    let is_name_char = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b':');
+    skip_ws(&mut i);
+    while i < b.len() {
+        if !is_name_start(b[i]) {
+            return None;
+        }
+        let n_start = i;
+        i += 1;
+        while i < b.len() && is_name_char(b[i]) {
+            i += 1;
+        }
+        let name = &raw[n_start..i];
+        skip_ws(&mut i);
+        if i >= b.len() || b[i] != b'=' {
+            return None;
+        }
+        i += 1;
+        skip_ws(&mut i);
+        if i >= b.len() || (b[i] != b'"' && b[i] != b'\'') {
+            return None;
+        }
+        let q = b[i];
+        i += 1;
+        let v_start = i;
+        while i < b.len() && b[i] != q {
+            if b[i] == b'<' {
+                return None;
+            }
+            i += 1;
+        }
+        if i >= b.len() {
+            return None;
+        }
+        let val = raw[v_start..i]
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'");
+        i += 1;
+        if name == "href" {
+            href = Some(val);
+        } else if name == "type" {
+            ty = Some(val);
+        }
+        let ws_start = i;
+        skip_ws(&mut i);
+        if i < b.len() && i == ws_start {
+            return None;
+        }
+    }
+    if let Some(ref t) = ty {
+        if !t.is_empty() && !t.eq_ignore_ascii_case("text/css") {
+            return None;
+        }
+    }
+    let h = href?;
+    let rest = h.strip_prefix("data:")?;
+    let (meta, body) = rest.split_once(',')?;
+    if !meta.to_ascii_lowercase().starts_with("text/css") {
+        return None;
+    }
+    Some(body.to_string())
 }

@@ -444,6 +444,41 @@ fn apply_stops(
     let t1 = resolve(stop_transform(s1, &style.custom));
     style.transform = lerp_transform(t0, t1, local);
 
+    // Sample `color` and `background-color` when any stop animates them.
+    let stop_color = |stop: &KeyframeStop, prop: &str, custom: &CustomProps| -> Option<Color> {
+        let (_, raw) = stop.decls.iter().rev().find(|(k, _)| k == prop)?;
+        let sub = substitute_vars(raw, custom, 0).unwrap_or_else(|| raw.clone());
+        crate::color::parse_color(&sub)
+    };
+    let lerp_color = |a: Color, b: Color, t: f32| -> Color {
+        let ch = |x: u8, y: u8| {
+            ((x as f32) + ((y as f32) - (x as f32)) * t)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        Color(ch(a.0, b.0), ch(a.1, b.1), ch(a.2, b.2), ch(a.3, b.3))
+    };
+    if stops
+        .iter()
+        .any(|st| st.decls.iter().any(|(k, _)| k == "color"))
+    {
+        let base = style.color.unwrap_or(Color(0, 0, 0, 255));
+        let c0 = stop_color(s0, "color", &style.custom).unwrap_or(base);
+        let c1 = stop_color(s1, "color", &style.custom).unwrap_or(base);
+        style.color = Some(lerp_color(c0, c1, local));
+        style.color_modern = None;
+    }
+    if stops
+        .iter()
+        .any(|st| st.decls.iter().any(|(k, _)| k == "background-color"))
+    {
+        let base = style.background_color.unwrap_or(Color(0, 0, 0, 0));
+        let c0 = stop_color(s0, "background-color", &style.custom).unwrap_or(base);
+        let c1 = stop_color(s1, "background-color", &style.custom).unwrap_or(base);
+        style.background_color = Some(lerp_color(c0, c1, local));
+        style.background_color_modern = None;
+    }
+
     // Sample `--*` custom properties declared across keyframe stops.
     let mut custom_names: Vec<&str> = Vec::new();
     for st in stops {

@@ -52,21 +52,44 @@ pub(crate) fn css_box_offset(slot: &mut Option<Length>, v: &str, fonts: &FontCtx
     }
 }
 
-/// `aspect-ratio: 1.5` or `16 / 9` (width / height).
-pub(crate) fn parse_aspect_ratio(v: &str) -> Option<f32> {
-    let v = v.trim();
-    if v == "auto" {
+/// `aspect-ratio: auto || <ratio>` (CSS Sizing 4 §5.1).
+/// Returns `Some((positive_ratio_for_layout, has_ratio_component))` when the
+/// syntax is valid, or `None` when invalid. Degenerate ratios like `0/1` or
+/// `auto 0/1` are valid CSS (so `has_ratio_component = true` preserves
+/// `min-width/min-height: auto`) while yielding `None` for layout sizing.
+pub(crate) fn parse_aspect_ratio_full(v: &str) -> Option<(Option<f32>, bool)> {
+    let trimmed = v.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    let (w, h) = match v.split_once('/') {
-        Some((w, h)) => (w.trim().css_f32()?, h.trim().css_f32()?),
-        None => (v.css_f32()?, 1.0),
-    };
-    if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
-        Some(w / h)
-    } else {
-        None
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Some((None, false));
     }
+    // Strip an optional leading or trailing `auto` keyword for `auto || <ratio>`.
+    let ratio_part = if let Some(rest) = trimmed
+        .strip_prefix("auto")
+        .or_else(|| trimmed.strip_prefix("AUTO"))
+        .filter(|r| r.starts_with(char::is_whitespace))
+    {
+        rest.trim()
+    } else if let Some(rest) = trimmed
+        .strip_suffix("auto")
+        .or_else(|| trimmed.strip_suffix("AUTO"))
+        .filter(|r| r.ends_with(char::is_whitespace))
+    {
+        rest.trim()
+    } else {
+        trimmed
+    };
+    let (w, h) = match ratio_part.split_once('/') {
+        Some((w, h)) => (w.trim().css_f32()?, h.trim().css_f32()?),
+        None => (ratio_part.css_f32()?, 1.0),
+    };
+    if !w.is_finite() || !h.is_finite() || w < 0.0 || h < 0.0 {
+        return None;
+    }
+    let pos = (w > 0.0 && h > 0.0).then_some(w / h);
+    Some((pos, true))
 }
 
 /// Plain number (flex-grow: 1).

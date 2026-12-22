@@ -498,6 +498,13 @@ pub(crate) fn canonicalize_css_decl_value(prop: &str, raw: &str) -> Option<Strin
         return None;
     }
     match prop {
+        "font-family" => {
+            if is_css_wide_keyword(trimmed) {
+                Some(trimmed.to_ascii_lowercase())
+            } else {
+                super::css_dom::canon_font_family(trimmed)
+            }
+        }
         "all" => {
             if is_css_wide_keyword(trimmed) {
                 Some(trimmed.to_ascii_lowercase())
@@ -540,7 +547,10 @@ pub(crate) fn canonicalize_css_decl_value(prop: &str, raw: &str) -> Option<Strin
             if contains_var_ci(trimmed) {
                 return Some(trimmed.to_string());
             }
-            Some(super::css_decl::helpers::canonicalize_url_tokens(trimmed))
+            let with_urls = super::css_decl::helpers::canonicalize_url_tokens(trimmed);
+            Some(super::css_decl::helpers::canonicalize_math_fn_commas(
+                &with_urls,
+            ))
         }
         "flex-basis" => {
             if is_css_wide_keyword(trimmed) {

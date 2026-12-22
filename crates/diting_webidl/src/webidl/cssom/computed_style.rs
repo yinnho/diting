@@ -19,10 +19,11 @@ use super::computed_style_norm::{
     emphasis_style, font_synthesis_bits, is_computed_color_prop, is_css_wide_kw, is_len_unit_tok,
     is_rebuilt_shorthand, parse_border_edge, parse_columns, parse_text_decoration, prop_to_kebab,
 };
+pub(crate) use super::computed_style_norm::{is_empty_computed_style, normalize_pseudo_elt};
 pub use super::computed_style_proxy::install_computed_style;
 use super::computed_style_proxy::{
-    cb_cs_get_prop_val, cb_cs_item_checked, cb_cs_px_get, cb_cs_px_gopd, cb_cs_px_has,
-    cb_cs_px_own_keys, cb_get_computed_style,
+    cb_cs_get_prop_val, cb_cs_item_checked, cb_cs_px_get, cb_cs_px_get_proto, cb_cs_px_gopd,
+    cb_cs_px_has, cb_cs_px_own_keys, cb_get_computed_style,
 };
 use super::computed_style_tables::default_kebab;
 use crate::webidl::core::v8_util::{
@@ -34,27 +35,8 @@ use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_get_computed_style, cb_cs_lookup_fn, cb_cs_get_prop_val, cb_cs_item_checked,
     cb_cs_px_get, cb_cs_px_set, cb_cs_px_own_keys, cb_cs_px_gopd, cb_cs_px_has,
-    cb_cs_readonly_throw,
+    cb_cs_px_get_proto, cb_cs_readonly_throw,
 );
-
-/// Sentinel pseudo name marking an invalid/unknown pseudo-element argument
-/// (e.g. `"::before(test)"`, `"::part(foo)"`, `":invalid"`), which per CSSOM
-/// produces an empty `CSSStyleDeclaration` (`length === 0`, all values `""`).
-pub(crate) const INVALID_PSEUDO_SENTINEL: &str = "\0invalid";
-
-fn is_valid_css_ident(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b >= 0x80)
-}
-
-#[rustfmt::skip]
-const KNOWN_PSEUDOS: &[&str] = &[
-    "::before", "::after", "::first-line", "::first-letter", "::marker", "::backdrop",
-    "::placeholder", "::selection", "::file-selector-button", "::cue", "::target-text",
-    "::spelling-error", "::grammar-error", "::details-content", "::checkmark", "::picker-icon",
-    "::view-transition",
-];
 
 #[rustfmt::skip]
 const CURRENTCOLOR_PROPS: &[&str] = &[
@@ -74,115 +56,6 @@ const EMPHASIS_KW: &[&str] = &[
     "filled",
     "open",
 ];
-
-/// CSSOM §6.4 `getComputedStyle(elt, pseudoElt)` pseudo-element parsing.
-/// Never throws `TypeError` for string inputs:
-/// - `null` / `undefined` / empty / string without leading `:` -> `Ok(None)` (element style)
-/// - known pseudo-element (`::before`, `:before`, `::after`, `:after`, `::first-line`,
-///   `::first-letter`, `::marker`, `::backdrop`, `::placeholder`, `::selection`, etc.)
-///   -> `Ok(Some(canonical))`
-/// - starts with `:` but unknown/invalid (`::before(test)`, `::part(foo)`, `:invalid`)
-///   -> `Ok(Some(INVALID_PSEUDO_SENTINEL))` (empty `CSSStyleDeclaration`)
-pub(crate) fn normalize_pseudo_elt(
-    scope: &mut v8::PinScope<'_, '_>,
-    pseudo_val: Local<'_, v8::Value>,
-) -> Result<Option<String>, ()> {
-    if pseudo_val.is_null_or_undefined() {
-        return Ok(None);
-    }
-    let Some(raw_js) = pseudo_val.to_string(scope) else {
-        return Err(());
-    };
-    let raw = raw_js.to_rust_string_lossy(scope);
-    let s = raw.trim().to_ascii_lowercase();
-    if s.is_empty() || !s.starts_with(':') {
-        return Ok(None);
-    }
-    if matches!(
-        s.as_str(),
-        ":before" | ":after" | ":first-line" | ":first-letter"
-    ) {
-        return Ok(Some(format!(":{s}")));
-    }
-    if KNOWN_PSEUDOS.contains(&s.as_str()) {
-        return Ok(Some(s));
-    }
-    if let Some(rest) = s
-        .strip_prefix("::highlight(")
-        .or_else(|| s.strip_prefix("::view-transition-group("))
-        .or_else(|| s.strip_prefix("::view-transition-image-pair("))
-        .or_else(|| s.strip_prefix("::view-transition-old("))
-        .or_else(|| s.strip_prefix("::view-transition-new("))
-    {
-        if let Some(arg) = rest.strip_suffix(')') {
-            let t = arg.trim();
-            if is_valid_css_ident(t) || t == "*" {
-                return Ok(Some(s));
-            }
-        }
-    }
-    Ok(Some(INVALID_PSEUDO_SENTINEL.to_string()))
-}
-
-/// True when the computed-style proxy must behave as an empty
-/// `CSSStyleDeclaration` (`length === 0`, all values `""`): either an
-/// unknown/invalid pseudo-element OR an element not connected to an active
-/// document (CSSOM §6.4).
-pub(crate) fn is_empty_computed_style(
-    scope: &mut v8::PinScope<'_, '_>,
-    ctx: Local<'_, v8::Array>,
-) -> bool {
-    if ctx
-        .get_index(scope, 2)
-        .filter(|v| v.is_string())
-        .is_some_and(|v| v.to_rust_string_lossy(scope) == INVALID_PSEUDO_SENTINEL)
-    {
-        return true;
-    }
-    let Some(el) = ctx.get_index(scope, 0) else {
-        return false;
-    };
-    let Some(eo) = as_obj(el) else {
-        return false;
-    };
-    if el.is_null_or_undefined() {
-        return false;
-    }
-    let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, eo) else {
-        return false;
-    };
-    let global = scope.get_current_context().global(scope);
-    if let Some(conn) =
-        crate::webidl::dom::domcore_node::main_doc_connected_fast(scope, global, nid)
-    {
-        return !conn;
-    }
-    let doc_opt = get_prop(scope, eo, "ownerDocument")
-        .filter(|v| v.is_object() && !v.is_null())
-        .and_then(as_obj);
-    let is_conn = prop_bool(scope, eo, "isConnected");
-    if is_conn {
-        return doc_opt
-            .and_then(|doc| get_prop(scope, doc, "defaultView"))
-            .is_some_and(|dv| dv.is_null());
-    }
-    if let Some(doc) = doc_opt {
-        if get_prop(scope, doc, "defaultView").is_some_and(|v| !v.is_null_or_undefined()) {
-            if let Some(iframe) = get_prop(scope, doc, "_iframeEl")
-                .filter(|v| v.is_object() && !v.is_null())
-                .and_then(as_obj)
-            {
-                if prop_bool(scope, iframe, "isConnected")
-                    && call_method(scope, doc, "contains", &[el])
-                        .is_some_and(|v| v.boolean_value(scope))
-                {
-                    return false;
-                }
-            }
-        }
-    }
-    true
-}
 
 /// Hard cap on per-realm cached `getComputedStyle` snapshots retained in
 /// `WebidlRealmState::cs_cache` (FIFO eviction ring prevents V8 wrapper retention
@@ -593,11 +466,19 @@ fn lookup_prop_base(
     let kebab = prop_to_kebab(raw_prop);
     let need_layout = super::computed_style_proxy::prop_needs_layout(&kebab);
     match try_fast_prop_lookup(scope, global, el, pseudo_ref, snapshot, &kebab, need_layout) {
-        FastPropOutcome::Hit(hit) => return hit,
+        FastPropOutcome::Hit(hit) => {
+            if kebab == "font-family" {
+                return super::css_dom::canon_font_family(&hit).unwrap_or(hit);
+            }
+            return hit;
+        }
         FastPropOutcome::SnapshotFreshMiss => {}
         FastPropOutcome::NeedsRefresh => {
             refresh_rendered(scope, global, el, pseudo_ref, snapshot, need_layout);
             if let Some(hit) = rendered_own_prop(scope, snapshot, &kebab) {
+                if kebab == "font-family" {
+                    return super::css_dom::canon_font_family(&hit).unwrap_or(hit);
+                }
                 return hit;
             }
         }
@@ -762,6 +643,18 @@ fn lookup_prop_base(
     ) {
         if let Some(v) = lookup_edge_tri(scope, global, ctx, &kebab) {
             return v;
+        }
+    }
+
+    if kebab == "border-width" || kebab == "border-style" || kebab == "border-color" {
+        let suf = &kebab["border-".len()..];
+        let t = lookup_prop(scope, global, ctx, &format!("border-top-{suf}"));
+        let r = lookup_prop(scope, global, ctx, &format!("border-right-{suf}"));
+        let b = lookup_prop(scope, global, ctx, &format!("border-bottom-{suf}"));
+        let l = lookup_prop(scope, global, ctx, &format!("border-left-{suf}"));
+        let c = css_collapse4(&t, &r, &b, &l);
+        if !c.is_empty() {
+            return c;
         }
     }
 

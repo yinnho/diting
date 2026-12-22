@@ -10,7 +10,8 @@ use crate::computed::ComputedStyle;
 use crate::content::{parse_content_value, parse_counter_modifiers, parse_quotes};
 use crate::geom::{FontCtx, Length};
 use crate::len_parse::{
-    css_box_offset, css_len, expand_sides, parse_aspect_ratio, parse_px_f32, split_sides, CssF32,
+    css_box_offset, css_len, expand_sides, parse_aspect_ratio_full, parse_px_f32, split_sides,
+    CssF32,
 };
 use crate::shadow_parse::{
     parse_backdrop_blur, parse_box_shadow, parse_mix_blend_mode, parse_text_shadow,
@@ -816,6 +817,11 @@ pub(crate) fn apply_position(
         // layout layer yet — they stay unparsed (drop to auto) rather than
         // parse-into-nothing.
         "min-width" => {
+            if v.eq_ignore_ascii_case("auto") {
+                style.min_width = None;
+                style.min_width_expr = None;
+                return Some(true);
+            }
             style.min_width = len(v);
             style.min_width_expr = None;
             if let (None, Some((l, e))) = (style.min_width, calc::pct_math(v, fonts)) {
@@ -824,6 +830,11 @@ pub(crate) fn apply_position(
             style.min_width.is_some()
         }
         "max-width" => {
+            if v.eq_ignore_ascii_case("none") {
+                style.max_width = None;
+                style.max_width_expr = None;
+                return Some(true);
+            }
             style.max_width = len(v);
             style.max_width_expr = None;
             if let (None, Some((l, e))) = (style.max_width, calc::pct_math(v, fonts)) {
@@ -832,17 +843,29 @@ pub(crate) fn apply_position(
             style.max_width.is_some()
         }
         "min-height" => {
+            if v.eq_ignore_ascii_case("auto") {
+                style.min_height = None;
+                return Some(true);
+            }
             style.min_height = len(v);
             style.min_height.is_some()
         }
         "max-height" => {
+            if v.eq_ignore_ascii_case("none") {
+                style.max_height = None;
+                return Some(true);
+            }
             style.max_height = len(v);
             style.max_height.is_some()
         }
         "aspect-ratio" => {
-            // `1.5` or `16 / 9`; `auto` and invalid ratios stay None.
-            style.aspect_ratio = parse_aspect_ratio(v);
-            style.aspect_ratio.is_some()
+            if let Some((ratio, has_ratio)) = parse_aspect_ratio_full(v) {
+                style.aspect_ratio = ratio;
+                style.has_aspect_ratio_val = has_ratio;
+                true
+            } else {
+                false
+            }
         }
         "box-sizing" => {
             style.box_sizing = match v {

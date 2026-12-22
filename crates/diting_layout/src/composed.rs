@@ -48,6 +48,17 @@ pub fn shadow_scoped_style_roots(
     tree: &diting_dom::DomTree,
     adopted_by_host: &std::collections::HashMap<u32, String>,
 ) -> Vec<(String, Vec<diting_dom::NodeId>)> {
+    let empty = std::collections::HashMap::new();
+    shadow_scoped_style_roots_with_edits(tree, adopted_by_host, &empty)
+}
+
+/// Like [`shadow_scoped_style_roots`], honoring CSSOM-edited `<style>` text
+/// (`edited_styles` keyed by style element `NodeId::raw()`).
+pub fn shadow_scoped_style_roots_with_edits(
+    tree: &diting_dom::DomTree,
+    adopted_by_host: &std::collections::HashMap<u32, String>,
+    edited_styles: &std::collections::HashMap<u32, String>,
+) -> Vec<(String, Vec<diting_dom::NodeId>)> {
     if tree.shadow_roots().is_empty() {
         return Vec::new();
     }
@@ -55,6 +66,7 @@ pub fn shadow_scoped_style_roots(
         tree: &diting_dom::DomTree,
         id: diting_dom::NodeId,
         adopted_by_host: &std::collections::HashMap<u32, String>,
+        edited_styles: &std::collections::HashMap<u32, String>,
         raw_pairs: &mut Vec<(String, diting_dom::NodeId)>,
         depth: usize,
     ) {
@@ -69,13 +81,23 @@ pub fn shadow_scoped_style_roots(
                     })
                     .unwrap_or(false);
                 if is_style {
-                    let css = tree.text_content(desc);
+                    let css = edited_styles
+                        .get(&desc.raw())
+                        .cloned()
+                        .unwrap_or_else(|| tree.text_content(desc));
                     if !css.trim().is_empty() {
                         raw_pairs.push((css, root));
                     }
                 }
                 if tree.shadow_root(desc).is_some() {
-                    collect_into(tree, desc, adopted_by_host, raw_pairs, depth + 1);
+                    collect_into(
+                        tree,
+                        desc,
+                        adopted_by_host,
+                        edited_styles,
+                        raw_pairs,
+                        depth + 1,
+                    );
                 }
             }
             if let Some(adopted) = adopted_by_host.get(&id.raw()) {
@@ -85,12 +107,26 @@ pub fn shadow_scoped_style_roots(
             }
         }
         for child in tree.children(id) {
-            collect_into(tree, child, adopted_by_host, raw_pairs, depth + 1);
+            collect_into(
+                tree,
+                child,
+                adopted_by_host,
+                edited_styles,
+                raw_pairs,
+                depth + 1,
+            );
         }
     }
 
     let mut raw_pairs: Vec<(String, diting_dom::NodeId)> = Vec::new();
-    collect_into(tree, tree.document(), adopted_by_host, &mut raw_pairs, 0);
+    collect_into(
+        tree,
+        tree.document(),
+        adopted_by_host,
+        edited_styles,
+        &mut raw_pairs,
+        0,
+    );
     if raw_pairs.is_empty() {
         return Vec::new();
     }

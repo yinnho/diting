@@ -38,12 +38,13 @@ fn stylesheet_base(doc_url: &Url, dom: &DomTree) -> Url {
 
 type CssHandleItem = (
     String,
-    diting_net::Response,
+    Option<diting_net::Response>,
     f64,
     f64,
     bool,
     bool,
-    Option<String>,
+    Option<(String, String)>,
+    bool,
 );
 
 struct CommitPrefetchHandles {
@@ -444,6 +445,41 @@ impl Page {
                 };
                 let parsed =
                     Url::parse(&url_str).unwrap_or_else(|_| Url::parse("about:blank").unwrap());
+                if parsed.scheme().eq_ignore_ascii_case("data") {
+                    drop(permit);
+                    if let Some(bytes) = super::load::decode_data_uri(&url_str) {
+                        let (raw_css, _) = diting_net::decode_css_stylesheet(
+                            &bytes,
+                            Some("text/css"),
+                            Some("utf-8"),
+                        );
+                        let dummy_resp = diting_net::Response {
+                            url: parsed,
+                            status: 200,
+                            headers: std::collections::HashMap::from([(
+                                "content-type".to_string(),
+                                "text/css".to_string(),
+                            )]),
+                            body: bytes,
+                            redirected_from: Vec::new(),
+                            redirect_hops: Vec::new(),
+                            request_headers: std::collections::HashMap::new(),
+                            from_cache: false,
+                            via_proxy: false,
+                        };
+                        return Some((
+                            url_str,
+                            Some(dummy_resp),
+                            0.0,
+                            0.0,
+                            co_opt.is_some(),
+                            is_render_blocking,
+                            Some((raw_css.clone(), raw_css)),
+                            true,
+                        ));
+                    }
+                    return None;
+                }
                 let rt_start_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs_f64() * 1000.0)
@@ -459,7 +495,16 @@ impl Page {
                     Ok(Ok(resp)) => resp,
                     Ok(Err(e)) => {
                         tracing::debug!("Failed to fetch stylesheet {}: {}", url_str, e);
-                        return None;
+                        return Some((
+                            url_str,
+                            None,
+                            rt_start_ms,
+                            rt_t0.elapsed().as_secs_f64() * 1000.0,
+                            co_opt.is_some(),
+                            is_render_blocking,
+                            None,
+                            false,
+                        ));
                     }
                     Err(_) => {
                         tracing::warn!(
@@ -467,10 +512,25 @@ impl Page {
                             url_str,
                             sheet_budget_ms
                         );
-                        return None;
+                        return Some((
+                            url_str,
+                            None,
+                            rt_start_ms,
+                            rt_t0.elapsed().as_secs_f64() * 1000.0,
+                            co_opt.is_some(),
+                            is_render_blocking,
+                            None,
+                            false,
+                        ));
                     }
                 };
                 let dur_ms = rt_t0.elapsed().as_secs_f64() * 1000.0;
+                let same_origin_chain = super::load::response_is_same_origin_chain(
+                    &resp,
+                    Some(&parsed),
+                    &import_ctx.doc_url,
+                );
+                let origin_clean = same_origin_chain || co_opt.is_some();
                 let accepted = super::scripts_security::subresource_passes_corp_and_sri(
                     &resp,
                     Some(&import_ctx.doc_url),
@@ -481,9 +541,9 @@ impl Page {
                     && super::load::should_accept_stylesheet_response(
                         &resp,
                         &import_ctx.doc_url,
-                        import_ctx.is_quirks,
+                        import_ctx.is_quirks && same_origin_chain,
                     );
-                let expanded_css = if accepted {
+                let css_pair = if accepted {
                     let (raw_css, sheet_enc) = diting_net::decode_css_stylesheet(
                         &resp.body,
                         resp.content_type(),
@@ -492,7 +552,7 @@ impl Page {
                     let mut visited = std::collections::HashSet::new();
                     visited.insert(url_str.clone());
                     visited.insert(resp.url.to_string());
-                    let css = super::load::expand_css_imports(
+                    let expanded = super::load::expand_css_imports(
                         &raw_css,
                         &resp.url,
                         sheet_enc,
@@ -501,18 +561,19 @@ impl Page {
                         &visited,
                     )
                     .await;
-                    Some(css)
+                    Some((raw_css, expanded))
                 } else {
                     None
                 };
                 Some((
                     url_str,
-                    resp,
+                    Some(resp),
                     rt_start_ms,
                     dur_ms,
                     co_opt.is_some(),
                     is_render_blocking,
-                    expanded_css,
+                    css_pair,
+                    origin_clean,
                 ))
             }));
         }
@@ -532,12 +593,8 @@ impl Page {
                     &visited,
                 )
                 .await;
-                (expanded != raw_inline_css).then(|| {
-                    (
-                        format!("\u{0}style:{style_nid}"),
-                        format!("\u{2}{expanded}"),
-                    )
-                })
+                (expanded != raw_inline_css)
+                    .then(|| (format!("\u{0}style_imp:{style_nid}"), expanded))
             }));
         }
 
@@ -592,13 +649,26 @@ impl Page {
             pre_rejected_css_urls,
             imported_css_log,
         } = handles;
-        let mut css_sources: Vec<(String, String)> = Vec::with_capacity(css_handles.len());
+        let mut css_sources: Vec<(String, String)> = Vec::with_capacity(css_handles.len() * 2);
+        let mut dirty_css_urls: Vec<String> = Vec::new();
         let mut rejected_css_urls: Vec<String> = pre_rejected_css_urls;
         let mut css_timings: Vec<diting_js::ops::ResourceTimingRecord> = Vec::new();
         for handle in css_handles {
-            let Some((url_str, resp, rt_start_ms, dur_ms, has_co, is_render_blocking, expanded)) =
-                handle.await.ok().flatten()
+            let Some((
+                url_str,
+                resp_opt,
+                rt_start_ms,
+                dur_ms,
+                has_co,
+                is_render_blocking,
+                css_pair,
+                origin_clean,
+            )) = handle.await.ok().flatten()
             else {
+                continue;
+            };
+            let Some(resp) = resp_opt else {
+                rejected_css_urls.push(url_str);
                 continue;
             };
             self.record_network_event_with_body(
@@ -620,8 +690,16 @@ impl Page {
                 Some(doc_url_for_css),
                 has_co,
             ));
-            match expanded {
-                Some(css) => css_sources.push((url_str, css)),
+            match css_pair {
+                Some((raw_css, expanded)) => {
+                    if expanded != raw_css {
+                        css_sources.push((format!("\u{0}expanded:{url_str}"), expanded));
+                    }
+                    if !origin_clean {
+                        dirty_css_urls.push(url_str.clone());
+                    }
+                    css_sources.push((url_str, raw_css));
+                }
                 None => {
                     tracing::debug!(
                         "Ignoring rejected stylesheet {} (status={}, content-type={:?})",
@@ -640,6 +718,7 @@ impl Page {
                 inline_expanded_sheets.push(entry);
             }
         }
+        let mut imported_raw_sheets: Vec<(String, String)> = Vec::new();
         if let Ok(mut imported) = imported_css_log.lock() {
             for (imp_url, imp_resp, imp_start_ms, imp_dur_ms) in imported.drain(..) {
                 self.record_network_event_with_body(
@@ -651,6 +730,14 @@ impl Page {
                     &imp_resp.request_headers,
                     &imp_resp.body,
                 );
+                if (200..300).contains(&imp_resp.status) {
+                    let (decoded, _) = diting_net::decode_css_stylesheet(
+                        &imp_resp.body,
+                        imp_resp.content_type(),
+                        Some("utf-8"),
+                    );
+                    imported_raw_sheets.push((imp_url.clone(), decoded));
+                }
                 css_timings.push(super::load::build_rt_record(
                     &imp_url,
                     "css",
@@ -666,8 +753,14 @@ impl Page {
         if let Some(js) = &mut self.js {
             let mut sheets: std::collections::HashMap<String, String> =
                 css_sources.into_iter().collect();
+            for (imp_url, imp_raw) in imported_raw_sheets {
+                sheets.entry(imp_url).or_insert(imp_raw);
+            }
             for (k, v) in inline_expanded_sheets {
                 sheets.insert(k, v);
+            }
+            for u in dirty_css_urls {
+                sheets.insert(format!("\u{0}dirty_sheet:{u}"), "1".to_string());
             }
             for u in rejected_css_urls {
                 sheets.insert(format!("\u{0}rejected_sheet:{u}"), "1".to_string());

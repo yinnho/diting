@@ -308,6 +308,7 @@ pub struct ComputedStyle {
     pub animation_range_start: Option<String>,
     pub animation_range_end: Option<String>,
     pub background_position_x: Option<String>,
+    pub background_position_y: Option<String>,
     /// Track list (px / rem / fr / auto / minmax). `None` = not declared.
     pub grid_template_columns: Option<Box<Vec<GridTrack>>>,
     pub grid_template_rows: Option<Box<Vec<GridTrack>>>,
@@ -346,6 +347,10 @@ pub struct ComputedStyle {
     pub max_height: Option<Length>,
     /// Declared aspect ratio (width/height); `auto` stays None.
     pub aspect_ratio: Option<f32>,
+    /// True when `aspect-ratio` declared a `<ratio>` component (including
+    /// degenerate ratios such as `0/1` or `auto 0/1`), so CSS Sizing 4
+    /// preserves `min-width/min-height: auto`.
+    pub has_aspect_ratio_val: bool,
     /// Replaced-content fit (batch 5c), non-inherited; initial Fill.
     pub object_fit: Option<ObjectFit>,
     /// (x, y) object-position parts, non-inherited; initial 50%/50%.
@@ -757,6 +762,7 @@ impl ComputedStyle {
         self.animation_range_start = None;
         self.animation_range_end = None;
         self.background_position_x = None;
+        self.background_position_y = None;
         self.column_span = None;
         self.font_variant_alternates = None;
         self.font_variant_emoji = None;
@@ -889,6 +895,7 @@ impl ComputedStyle {
             animation_range_start: _,
             animation_range_end: _,
             background_position_x: _,
+            background_position_y: _,
             grid_template_columns,
             grid_template_rows,
             grid_rows_specified,
@@ -913,6 +920,7 @@ impl ComputedStyle {
             min_height,
             max_height,
             aspect_ratio,
+            has_aspect_ratio_val,
             object_fit: _,
             object_position: _,
             z_index: _,
@@ -1056,6 +1064,7 @@ impl ComputedStyle {
         hash_opt_length(*min_height, h);
         hash_opt_length(*max_height, h);
         hash_opt_f32(*aspect_ratio, h);
+        has_aspect_ratio_val.hash(h);
         hash_opt_f32(*zoom, h);
         hash_opt_f32(*zoom_declared, h);
         hash_f32(*zoom_accum, h);

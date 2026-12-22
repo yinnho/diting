@@ -192,12 +192,16 @@ pub(crate) fn apply_display(
                 | "flow-root"
                 | "block flow"
                 | "block flow-root"
+                | "block ruby"
+                | "ruby block"
                 | "list-item"
                 | "block list-item"
                 | "list-item block"
                 | "list-item block flow" => Some(Display::Block),
                 "inline"
                 | "inline flow"
+                | "inline ruby"
+                | "ruby inline"
                 | "contents"
                 | "inline list-item"
                 | "inline flow list-item"
@@ -709,7 +713,10 @@ pub(crate) fn apply_font_image(
             style.background_image = None;
             style.background_color = None;
             style.background_color_modern = None;
+            style.background_position_x = None;
+            style.background_position_y = None;
             let mut applied = false;
+            let mut pos_toks: Vec<&str> = Vec::new();
             for tok in split_sides(v) {
                 let t = tok.trim();
                 if let Some((c, m)) = color::parse_color_with_scheme(t, scheme_dark_of(style)) {
@@ -721,9 +728,22 @@ pub(crate) fn apply_font_image(
                 {
                     style.background_image = Some(t.into());
                     applied = true;
+                } else if matches!(
+                    t.to_ascii_lowercase().as_str(),
+                    "left" | "right" | "top" | "bottom" | "center"
+                ) {
+                    pos_toks.push(t);
+                    applied = true;
                 } else if t.eq_ignore_ascii_case("none") {
                     // Recognized layer values this slice doesn't model.
                     applied = true;
+                }
+            }
+            if !pos_toks.is_empty() {
+                let joined = pos_toks.join(" ");
+                if let Some((bx, by)) = parse_bg_pos_pair(&joined, fonts) {
+                    style.background_position_x = Some(bx);
+                    style.background_position_y = Some(by);
                 }
             }
             applied
@@ -971,6 +991,11 @@ pub(crate) fn apply_text_sizing(
             l.map(|l| style.height = Some(l)).is_some()
         }
         "min-inline-size" => {
+            if v.eq_ignore_ascii_case("auto") {
+                style.min_width = None;
+                style.min_width_expr = None;
+                return Some(true);
+            }
             style.min_width = len(v);
             style.min_width_expr = None;
             if let (None, Some((l, e))) = (style.min_width, calc::pct_math(v, fonts)) {
@@ -992,6 +1017,10 @@ pub(crate) fn apply_text_sizing(
             style.max_width.is_some()
         }
         "min-block-size" => {
+            if v.eq_ignore_ascii_case("auto") {
+                style.min_height = None;
+                return Some(true);
+            }
             style.min_height = len(v);
             style.min_height.is_some()
         }
@@ -1211,34 +1240,28 @@ pub(crate) fn apply_text_sizing(
             };
             true
         }
-        "background-position-x" => {
-            let low = v.to_ascii_lowercase();
-            let norm = match low.as_str() {
-                "left" | "x-start" => Some("0%".to_string()),
-                "center" => Some("50%".to_string()),
-                "right" | "x-end" => Some("100%".to_string()),
-                _ => match len(v) {
-                    Some(Length::Px(px)) => Some(if (px - px.round()).abs() < f32::EPSILON {
-                        format!("{}px", px as i64)
-                    } else {
-                        format!("{px}px")
-                    }),
-                    Some(Length::Percent(p)) => Some(if (p - p.round()).abs() < f32::EPSILON {
-                        format!("{}%", p as i64)
-                    } else {
-                        format!("{p}%")
-                    }),
-                    _ => None,
-                },
-            };
-            match norm {
-                Some(s) => {
-                    style.background_position_x = Some(s);
-                    true
-                }
-                None => false,
+        "background-position-x" => match parse_bg_pos_axis(v, true, fonts) {
+            Some(s) => {
+                style.background_position_x = Some(s);
+                true
             }
-        }
+            None => false,
+        },
+        "background-position-y" => match parse_bg_pos_axis(v, false, fonts) {
+            Some(s) => {
+                style.background_position_y = Some(s);
+                true
+            }
+            None => false,
+        },
+        "background-position" => match parse_bg_pos_pair(v, fonts) {
+            Some((bx, by)) => {
+                style.background_position_x = Some(bx);
+                style.background_position_y = Some(by);
+                true
+            }
+            None => false,
+        },
         "text-transform" => {
             style.text_transform = match v {
                 "none" => Some(TextTransform::None),
@@ -1251,4 +1274,64 @@ pub(crate) fn apply_text_sizing(
         }
         _ => return None,
     })
+}
+
+fn format_bg_pos_len(l: Length) -> Option<String> {
+    match l {
+        Length::Px(px) => Some(if (px - px.round()).abs() < f32::EPSILON {
+            format!("{}px", px as i64)
+        } else {
+            format!("{px}px")
+        }),
+        Length::Percent(p) => Some(if (p - p.round()).abs() < f32::EPSILON {
+            format!("{}%", p as i64)
+        } else {
+            format!("{p}%")
+        }),
+        Length::Calc { percent, px } => Some(format!("calc({percent}% + {px}px)")),
+        _ => None,
+    }
+}
+
+fn parse_bg_pos_axis(v: &str, is_x: bool, fonts: &FontCtx) -> Option<String> {
+    let low = v.trim().to_ascii_lowercase();
+    match (is_x, low.as_str()) {
+        (true, "left" | "x-start") | (false, "top" | "y-start") => Some("0%".to_string()),
+        (_, "center") => Some("50%".to_string()),
+        (true, "right" | "x-end") | (false, "bottom" | "y-end") => Some("100%".to_string()),
+        _ => css_len(v.trim(), fonts).and_then(format_bg_pos_len),
+    }
+}
+
+fn parse_bg_pos_pair(v: &str, fonts: &FontCtx) -> Option<(String, String)> {
+    let parts = split_sides(v);
+    match parts.as_slice() {
+        [one] => {
+            let low = one.to_ascii_lowercase();
+            match low.as_str() {
+                "top" => Some(("50%".to_string(), "0%".to_string())),
+                "bottom" => Some(("50%".to_string(), "100%".to_string())),
+                "left" => Some(("0%".to_string(), "50%".to_string())),
+                "right" => Some(("100%".to_string(), "50%".to_string())),
+                "center" => Some(("50%".to_string(), "50%".to_string())),
+                _ => parse_bg_pos_axis(one, true, fonts).map(|x| (x, "50%".to_string())),
+            }
+        }
+        [a, b] => {
+            let al = a.to_ascii_lowercase();
+            let bl = b.to_ascii_lowercase();
+            let a_vert = matches!(al.as_str(), "top" | "bottom");
+            let b_horiz = matches!(bl.as_str(), "left" | "right");
+            if a_vert || b_horiz {
+                let bx = parse_bg_pos_axis(b, true, fonts)?;
+                let by = parse_bg_pos_axis(a, false, fonts)?;
+                Some((bx, by))
+            } else {
+                let bx = parse_bg_pos_axis(a, true, fonts)?;
+                let by = parse_bg_pos_axis(b, false, fonts)?;
+                Some((bx, by))
+            }
+        }
+        _ => None,
+    }
 }

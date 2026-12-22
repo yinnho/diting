@@ -89,7 +89,10 @@ pub use cascade::{
     compute_styles_shadow_scoped_cached, compute_styles_timed, compute_styles_timed_within,
     container_plan, container_rules_have_candidates, ContainerPlan,
 };
-pub use composed::{shadow_scoped_style_groups, shadow_scoped_style_roots, shadow_style_texts};
+pub use composed::{
+    shadow_scoped_style_groups, shadow_scoped_style_roots, shadow_scoped_style_roots_with_edits,
+    shadow_style_texts,
+};
 #[cfg(test)]
 use container_units::bake_container_units;
 pub use layout_collect::{

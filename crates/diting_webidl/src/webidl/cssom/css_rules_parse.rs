@@ -159,6 +159,13 @@ pub fn split_css_decls(input: &str) -> Vec<String> {
             i += ch.len_utf8();
             continue;
         }
+        if b == b'\\' && i + 1 < bytes.len() {
+            let ch = input[i + 1..].chars().next().unwrap();
+            cur.push('\\');
+            cur.push(ch);
+            i += 1 + ch.len_utf8();
+            continue;
+        }
         if depth == 0 && b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
             if let Some(rel) = input[i + 2..].find("*/") {
                 i += 2 + rel + 2;
@@ -180,9 +187,15 @@ pub fn split_css_decls(input: &str) -> Vec<String> {
             continue;
         }
         if b == b')' || b == b']' || b == b'}' {
+            let prev = depth;
             depth = depth.saturating_sub(1);
             cur.push(b as char);
             i += 1;
+            // CSS Syntax §5.4.5: an embedded block at-rule (`@media { ... }`)
+            // terminates at its closing `}` without requiring `;`.
+            if b == b'}' && prev == 1 && cur.trim_start().starts_with('@') {
+                out.push(std::mem::take(&mut cur));
+            }
             continue;
         }
         if b == b';' && depth == 0 {
@@ -290,7 +303,8 @@ pub(crate) fn has_named_ns_prefix(s: &str) -> bool {
             && bytes.get(i + 1) != Some(&b'=')
             && (bytes[i - 1].is_ascii_alphanumeric()
                 || bytes[i - 1] == b'_'
-                || bytes[i - 1] == b'-')
+                || bytes[i - 1] == b'-'
+                || (i >= 2 && bytes[i - 2] == b'\\'))
         {
             return true;
         }
@@ -949,10 +963,57 @@ pub(crate) fn parse_namespace_strict(rest: &str) -> Option<(String, String)> {
         || trimmed.starts_with('\'')
         || (trimmed.len() >= 4 && trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"url("));
     if !starts_url {
-        let mut end = 0;
-        for (i, c) in trimmed.char_indices() {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' || !c.is_ascii() {
-                end = i + c.len_utf8();
+        let mut end = 0usize;
+        let bytes = trimmed.as_bytes();
+        let mut unescaped = String::new();
+        while end < bytes.len() {
+            let b = bytes[end];
+            if b == b'\\' && end + 1 < bytes.len() {
+                let next_ch = trimmed[end + 1..].chars().next()?;
+                if matches!(next_ch, '\n' | '\r' | '\x0c') {
+                    return None;
+                }
+                if next_ch.is_ascii_hexdigit() {
+                    let mut p = end + 1;
+                    let mut val = 0u32;
+                    let mut digits = 0;
+                    while digits < 6 && p < bytes.len() {
+                        let hc = trimmed[p..].chars().next().unwrap();
+                        if let Some(d) = hc.to_digit(16) {
+                            val = (val << 4) | d;
+                            digits += 1;
+                            p += hc.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    if p < bytes.len() {
+                        if bytes[p] == b'\r' {
+                            p += 1;
+                            if p < bytes.len() && bytes[p] == b'\n' {
+                                p += 1;
+                            }
+                        } else if matches!(bytes[p], b' ' | b'\t' | b'\n' | b'\x0c') {
+                            p += 1;
+                        }
+                    }
+                    let ch = if val == 0 || (0xD800..=0xDFFF).contains(&val) || val > 0x10_FFFF {
+                        '\u{FFFD}'
+                    } else {
+                        char::from_u32(val).unwrap_or('\u{FFFD}')
+                    };
+                    unescaped.push(ch);
+                    end = p;
+                    continue;
+                }
+                unescaped.push(next_ch);
+                end += 1 + next_ch.len_utf8();
+                continue;
+            }
+            let ch = trimmed[end..].chars().next()?;
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || !ch.is_ascii() {
+                unescaped.push(ch);
+                end += ch.len_utf8();
             } else {
                 break;
             }
@@ -960,7 +1021,7 @@ pub(crate) fn parse_namespace_strict(rest: &str) -> Option<(String, String)> {
         if end == 0 || !trimmed[end..].starts_with(char::is_whitespace) {
             return None;
         }
-        prefix = trimmed[..end].to_string();
+        prefix = unescaped;
         tail = trimmed[end..].trim_start();
     }
     let (uri, after) = consume_css_url_or_string(tail)?;

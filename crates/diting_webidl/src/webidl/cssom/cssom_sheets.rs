@@ -500,6 +500,19 @@ fn sheet_from_css_text_impl<'s>(
         fl.into(),
         v8::PropertyAttribute::DONT_ENUM,
     );
+    if let Some(owner_doc) = as_obj(owner_node).and_then(|el| {
+        get_prop(scope, el, "ownerDocument")
+            .or_else(|| get_prop(scope, el, "_ownerDoc"))
+            .filter(|v| v.is_object() && !v.is_null())
+    }) {
+        let dk = v8_str(scope, "_ownerDoc");
+        let _ = sheet.define_own_property(
+            scope,
+            dk.into(),
+            owner_doc,
+            v8::PropertyAttribute::DONT_ENUM,
+        );
+    }
     let parsed = parse_sheet_rules_impl(scope, global, css_text, sheet.into());
     let _ = call_global(scope, global, "__cssSetRules", &[sheet.into(), parsed]);
 
@@ -691,23 +704,42 @@ webidl_cb!(fn cb_element_sheet(scope, global, args, mut rv) {
         };
         let bodies = ext_sheet_bodies_impl(scope, global, state);
         let abs_v = v8_str(scope, &abs);
+        let rej_k = v8_str(scope, &format!("\u{0}rejected_sheet:{abs}"));
+        let dirty_k = v8_str(scope, &format!("\u{0}dirty_sheet:{abs}"));
         let mut body_val = bodies
             .get(scope, abs_v.into())
             .filter(|v| !v.is_null_or_undefined());
-        if body_val.is_none() {
+        let mut is_rejected = bodies
+            .get(scope, rej_k.into())
+            .is_some_and(|v| v.is_string() && v.boolean_value(scope));
+        let mut is_dirty = bodies
+            .get(scope, dirty_k.into())
+            .is_some_and(|v| v.is_string() && v.boolean_value(scope));
+        if body_val.is_none() && !is_rejected {
             let null_v = v8::null(scope);
             set_prop(scope, state, "extMap", null_v.into());
             let refreshed = ext_sheet_bodies_impl(scope, global, state);
             body_val = refreshed
                 .get(scope, abs_v.into())
                 .filter(|v| !v.is_null_or_undefined());
+            is_rejected = refreshed
+                .get(scope, rej_k.into())
+                .is_some_and(|v| v.is_string() && v.boolean_value(scope));
+            is_dirty = refreshed
+                .get(scope, dirty_k.into())
+                .is_some_and(|v| v.is_string() && v.boolean_value(scope));
         }
-        let Some(bv) = body_val else {
-            rv.set_null();
-            return;
+        let origin_dirty = is_rejected || is_dirty;
+        let bv = match body_val {
+            Some(v) => v,
+            None if is_rejected => v8_str(scope, "").into(),
+            None => {
+                rv.set_null();
+                return;
+            }
         };
         let blen = bv.to_string(scope).map(|s| s.length()).unwrap_or(0);
-        let key = format!("\0link\0{abs}\0{blen}");
+        let key = format!("\0link\0{abs}\0{blen}\0{}", u8::from(origin_dirty));
         if let Some(existing) = prop_obj(scope, el, "_sheetObj") {
             let is_edited = prop_bool(scope, existing, "_cssomEdited");
             if is_edited {
@@ -744,6 +776,10 @@ webidl_cb!(fn cb_element_sheet(scope, global, args, mut rv) {
                 if is_alt && has_title && !explicitly_enabled {
                     set_prop_bool(scope, st, "disabled", true);
                 }
+            }
+            if origin_dirty {
+                let tr = v8::Boolean::new(scope, true);
+                install_hidden_val(scope, sheet, "_originDirty", tr.into());
             }
             set_prop(scope, el, "_sheetObj", sheet.into());
             rv.set(sheet.into());
@@ -811,6 +847,7 @@ pub fn install_cssom_sheets(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     set_prop(scope, global, "StyleSheet", ss_ctor.into());
 
     let css_ctor = mk_ctor(scope, cb_css_stylesheet_ctor, "CSSStyleSheet", 0, wm_v);
+    let _ = css_ctor.set_prototype(scope, ss_ctor.into());
     if let (Some(cp), Some(sp)) = (prop_obj(scope, css_ctor.into(), "prototype"), ss_proto) {
         let _ = cp.set_prototype(scope, sp.into());
     }

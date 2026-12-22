@@ -51,6 +51,7 @@ pub(crate) fn appropriate_template_owner_doc<'s>(
             let bt = v8::Boolean::new(scope, true);
             def_own_hidden(scope, inert, "_contentType", ct.into());
             def_own_hidden(scope, inert, "_isInertTemplateDoc", bt.into());
+            def_own_hidden(scope, inert, "_templateParentDoc", doc.into());
             def_own_hidden(scope, doc, "_inertTemplateDoc", inert.into());
             crate::webidl::dom::domcore_node_tree::mark_foreign_doc_active(scope, global);
             return inert;

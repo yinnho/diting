@@ -134,21 +134,27 @@ pub fn parse_color(v: &str) -> Option<Color> {
     Some(named)
 }
 
-/// Resolve a CSS Color 4 system color keyword (already ASCII-lowercased)
-/// without recursing back into `color_modern::parse`.
+/// Resolve a CSS Color 4 system color keyword (including deprecated CSS Color 4
+/// system colors, already ASCII-lowercased) without recursing back into
+/// `color_modern::parse`.
 pub(super) fn parse_system_color(low: &str) -> Option<Color> {
     let c = match low {
-        "canvas" | "field" => Color(255, 255, 255, 255),
-        "canvastext" | "buttontext" | "fieldtext" | "marktext" => Color(0, 0, 0, 255),
+        "canvas" | "field" | "window" | "appworkspace" | "background" | "infobackground" => {
+            Color(255, 255, 255, 255)
+        }
+        "canvastext" | "buttontext" | "fieldtext" | "marktext" | "windowtext" | "captiontext"
+        | "menutext" | "infotext" => Color(0, 0, 0, 255),
         "linktext" => Color(0, 0, 238, 255),
         "visitedtext" => Color(85, 26, 139, 255),
         "activetext" => Color(255, 0, 0, 255),
-        "buttonface" => Color(239, 239, 239, 255),
-        "buttonborder" => Color(118, 118, 118, 255),
-        "highlight" | "selecteditem" | "accentcolor" => Color(0, 120, 215, 255),
+        "buttonface" | "menu" | "threedface" | "buttonhighlight" | "threedhighlight"
+        | "threedlightshadow" | "scrollbar" => Color(239, 239, 239, 255),
+        "buttonborder" | "buttonshadow" | "threedshadow" | "threeddarkshadow" | "activeborder"
+        | "inactiveborder" | "windowframe" => Color(118, 118, 118, 255),
+        "highlight" | "selecteditem" | "accentcolor" | "activecaption" => Color(0, 120, 215, 255),
         "highlighttext" | "selecteditemtext" | "accentcolortext" => Color(255, 255, 255, 255),
         "mark" => Color(255, 255, 0, 255),
-        "graytext" => Color(128, 128, 128, 255),
+        "graytext" | "inactivecaption" | "inactivecaptiontext" => Color(128, 128, 128, 255),
         _ => return None,
     };
     Some(c)

@@ -401,6 +401,22 @@ webidl_cb!(pub(crate) fn cb_cs_px_has(scope, args, mut rv) -> Option<()> {
     rv.set_bool(target.has(scope, prop).unwrap_or(false));
 });
 
+webidl_cb!(pub(crate) fn cb_cs_px_get_proto(scope, args, mut rv) {
+    if let Some(ctx) = as_arr(args.data()) {
+        if let Some(p) = ctx.get_index(scope, 6).filter(|v| v.is_object() && !v.is_null()) {
+            rv.set(p);
+            return;
+        }
+    }
+    if let Some(target) = as_obj(args.get(0)) {
+        if let Some(p) = target.get_prototype(scope) {
+            rv.set(p);
+            return;
+        }
+    }
+    rv.set_null();
+});
+
 webidl_cb!(pub(crate) fn cb_get_computed_style(scope, args, mut rv) {
     if !crate::webidl::finalize::finalize_ladders::check_min_args(
         scope,
@@ -411,6 +427,13 @@ webidl_cb!(pub(crate) fn cb_get_computed_style(scope, args, mut rv) {
     ) {
         return;
     }
+    // Capture the receiver Window's `CSSStyleDeclaration.prototype` BEFORE
+    // WebIDL argument conversion (`pseudoElt.toString()`) so detaching or
+    // navigating the receiver during conversion still preserves its realm.
+    let recv_proto = get_prop(scope, args.this(), "CSSStyleDeclaration")
+        .and_then(as_obj)
+        .and_then(|c| get_prop(scope, c, "prototype"))
+        .filter(|v| v.is_object() && !v.is_null());
     let Ok(pseudo_opt) = normalize_pseudo_elt(scope, args.get(1)) else {
         return;
     };
@@ -442,6 +465,9 @@ webidl_cb!(pub(crate) fn cb_get_computed_style(scope, args, mut rv) {
     };
     ctx.set_index(scope, 2, pv);
     ctx.set_index(scope, 3, snapshot.into());
+    if let Some(rp) = recv_proto {
+        ctx.set_index(scope, 6, rp);
+    }
 
     let handler = v8::Object::new(scope);
     for (tname, tcb) in [
@@ -450,6 +476,7 @@ webidl_cb!(pub(crate) fn cb_get_computed_style(scope, args, mut rv) {
         ("ownKeys", cb_cs_px_own_keys as RawCb),
         ("getOwnPropertyDescriptor", cb_cs_px_gopd as RawCb),
         ("has", cb_cs_px_has as RawCb),
+        ("getPrototypeOf", cb_cs_px_get_proto as RawCb),
     ] {
         if let Some(tf) = v8::Function::builder_raw(tcb)
             .data(ctx.into())

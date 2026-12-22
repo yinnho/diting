@@ -679,25 +679,40 @@ fn iframe_doc_of_el<'s>(
         .and_then(as_obj)
 }
 
-/// Recursively resolve an iframe document element's viewport `(w, h)` from its
-/// host `<iframe>`'s pre-transform content box, supporting arbitrarily nested
-/// and CSS-transformed iframes.
-pub(crate) fn iframe_vp_wh(
+fn iframe_has_scrolling_no(scope: &mut v8::PinScope<'_, '_>, ifr: Local<'_, v8::Object>) -> bool {
+    let sk = v8_str(scope, "scrolling");
+    call_method(scope, ifr, "getAttribute", &[sk.into()])
+        .filter(|v| v.is_string())
+        .is_some_and(|v| {
+            let s = v.to_rust_string_lossy(scope);
+            let t = s.trim();
+            t.eq_ignore_ascii_case("no")
+                || t.eq_ignore_ascii_case("noscroll")
+                || t.eq_ignore_ascii_case("off")
+        })
+}
+
+fn iframe_vp_wh_opts(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
     depth: u8,
-) -> (f64, f64) {
+) -> (f64, f64, bool) {
     if depth >= 8 {
-        return (300.0, 150.0);
+        return (300.0, 150.0, false);
     }
     if let Some(doc) = iframe_doc_of_el(scope, global, el) {
         if let Some(ifr) = prop_obj(scope, doc, "_iframeEl") {
+            let no_scroll = iframe_has_scrolling_no(scope, ifr);
             if let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(scope, ifr) {
                 let nid = nid_v.int32_value(scope).unwrap_or(0);
                 let parent_arg = if iframe_doc_of_el(scope, global, ifr).is_some() {
-                    let (pw, ph) = iframe_vp_wh(scope, global, ifr, depth + 1);
-                    format!("{pw},{ph}")
+                    let (pw, ph, pns) = iframe_vp_wh_opts(scope, global, ifr, depth + 1);
+                    if pns {
+                        format!("{pw},{ph},noscroll")
+                    } else {
+                        format!("{pw},{ph}")
+                    }
                 } else {
                     String::new()
                 };
@@ -709,7 +724,7 @@ pub(crate) fn iframe_vp_wh(
                     let cw = g[2];
                     let ch = g[3];
                     if cw > 0.0 && ch > 0.0 {
-                        return (cw.round(), ch.round());
+                        return (cw.round(), ch.round(), no_scroll);
                     }
                 } else {
                     v8::tc_scope!(let tc, scope);
@@ -727,7 +742,7 @@ pub(crate) fn iframe_vp_wh(
                         {
                             let disp = prop_str_lossy(tc, cs, "display").unwrap_or_default();
                             if disp.eq_ignore_ascii_case("none") {
-                                return (0.0, 0.0);
+                                return (0.0, 0.0, no_scroll);
                             }
                         }
                         cur_opt = get_prop(tc, cur, "parentElement")
@@ -736,20 +751,38 @@ pub(crate) fn iframe_vp_wh(
                     }
                 }
             }
+            return (300.0, 150.0, no_scroll);
         }
     }
-    (300.0, 150.0)
+    (300.0, 150.0, false)
+}
+
+/// Recursively resolve an iframe document element's viewport `(w, h)` from its
+/// host `<iframe>`'s pre-transform content box, supporting arbitrarily nested
+/// and CSS-transformed iframes.
+pub(crate) fn iframe_vp_wh(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    depth: u8,
+) -> (f64, f64) {
+    let (w, h, _) = iframe_vp_wh_opts(scope, global, el, depth);
+    (w, h)
 }
 
 webidl_cb!(fn cb_iframe_vp_v2(scope, global, args, mut rv) {
-    let (w, h) = match Local::<v8::Object>::try_from(args.get(0)) {
-        Ok(el) => iframe_vp_wh(scope, global, el, 0),
-        Err(_) => (300.0, 150.0),
+    let (w, h, no_scroll) = match Local::<v8::Object>::try_from(args.get(0)) {
+        Ok(el) => iframe_vp_wh_opts(scope, global, el, 0),
+        Err(_) => (300.0, 150.0, false),
     };
     let out = v8::Object::new(scope);
     let wv = v8::Number::new(scope, w);
     let hv = v8::Number::new(scope, h);
-    let av = v8_str(scope, &format!("{w},{h}"));
+    let av = if no_scroll {
+        v8_str(scope, &format!("{w},{h},noscroll"))
+    } else {
+        v8_str(scope, &format!("{w},{h}"))
+    };
     set_prop(scope, out, "w", wv.into());
     set_prop(scope, out, "h", hv.into());
     set_prop(scope, out, "arg", av.into());

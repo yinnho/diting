@@ -36,7 +36,7 @@ pub(crate) fn write_lang_css<W: std::fmt::Write>(
         if idx > 0 {
             dest.write_str(", ")?;
         }
-        dest.write_str(r)?;
+        diting_cssparser::serialize_identifier(r, dest)?;
     }
     dest.write_str(")")
 }

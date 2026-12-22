@@ -295,6 +295,8 @@ fn parse_stylesheet_with_containers(
 ) -> (Vec<ParsedRule>, KeyframesMap) {
     let mut rules = Vec::new();
     let mut keyframes = KeyframesMap::new();
+    let mut ns_default: Option<String> = None;
+    let mut ns_prefixes: Vec<(String, String)> = Vec::new();
     let mut current_selector = String::new();
     let mut current_decls = String::new();
     let mut block_depth = 0usize;
@@ -405,8 +407,18 @@ fn parse_stylesheet_with_containers(
                     rules.extend(r);
                     keyframes.extend(k);
                 } else {
+                    let encoded_sel =
+                        if depth == 0 && (ns_default.is_some() || !ns_prefixes.is_empty()) {
+                            diting_dom::selector::encode_ns_selector(
+                                sel,
+                                ns_default.as_deref(),
+                                &ns_prefixes,
+                            )
+                        } else {
+                            sel.to_string()
+                        };
                     rules.push(ParsedRule::new(
-                        sel.to_string(),
+                        encoded_sel,
                         decls.to_string(),
                         layers::current(),
                     ));
@@ -417,13 +429,21 @@ fn parse_stylesheet_with_containers(
                 current_decls.push(c);
             }
         } else if c == ';' && block_depth == 0 {
-            // Statement at-rules (`@layer a;`) establish ordering slots but
-            // emit no rule; drop them so the prelude cannot bleed into the
-            // next selector.
+            // Statement at-rules (`@layer a;`, `@namespace ...;`).
             let trimmed = current_selector.trim();
             if let Some(at) = trimmed.strip_prefix('@') {
                 if let Some(p) = at_rule_prelude(at, "layer") {
                     layers::declare_list(p);
+                } else if depth == 0 {
+                    if let Some(p) = at_rule_prelude(at, "namespace") {
+                        if let Some((pfx, uri)) = parse_sheet_namespace(p) {
+                            if pfx.is_empty() {
+                                ns_default = Some(uri);
+                            } else {
+                                ns_prefixes.push((pfx, uri));
+                            }
+                        }
+                    }
                 }
             }
             current_selector.clear();
@@ -434,6 +454,60 @@ fn parse_stylesheet_with_containers(
         }
     }
     (rules, keyframes)
+}
+
+fn parse_sheet_namespace(prelude: &str) -> Option<(String, String)> {
+    let trimmed = prelude.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let starts_url = trimmed.starts_with('"')
+        || trimmed.starts_with('\'')
+        || (trimmed.len() >= 4 && trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"url("));
+    let (prefix, tail) = if starts_url {
+        (String::new(), trimmed)
+    } else {
+        let mut end = 0usize;
+        let bytes = trimmed.as_bytes();
+        let mut unesc = String::new();
+        while end < bytes.len() {
+            if bytes[end] == b'\\' && end + 1 < bytes.len() {
+                let ch = trimmed[end + 1..].chars().next()?;
+                unesc.push(ch);
+                end += 1 + ch.len_utf8();
+                continue;
+            }
+            let ch = trimmed[end..].chars().next()?;
+            if ch.is_whitespace() {
+                break;
+            }
+            unesc.push(ch);
+            end += ch.len_utf8();
+        }
+        if unesc.is_empty() {
+            return None;
+        }
+        (unesc, trimmed[end..].trim_start())
+    };
+    let uri = if let Some(rest) = tail
+        .strip_prefix("url(")
+        .or_else(|| tail.strip_prefix("URL("))
+    {
+        let inner = rest.strip_suffix(')')?.trim();
+        inner
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| inner.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(inner)
+            .to_string()
+    } else if let Some(s) = tail.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        s.to_string()
+    } else {
+        tail.strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))?
+            .to_string()
+    };
+    Some((prefix, uri))
 }
 
 /// Handle the at-rules whose bodies contain ordinary rules. `@media` applies

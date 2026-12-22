@@ -12,10 +12,12 @@
 
 use crate::webidl::core::convert::{dom_string, fail, illegal_invocation as illegal, usv_string};
 use crate::webidl::core::v8_helpers::{rv_opt, set_istr};
+use crate::webidl::core::v8_util::{prop_bool, prop_obj};
 use crate::webidl::core::value_families::{
     build_iface, build_sub_iface, define_method_on, is_instance_of_global, reflect_construct,
     require_args, require_new, seal_iface,
 };
+use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_core::obj_helpers;
 use crate::webidl::finalize::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot,
@@ -101,6 +103,64 @@ match tag {
         3 => {
             if !is_instance_of_global(scope, global, this.into(), "ProcessingInstruction") {
                 illegal(scope);
+                return;
+            }
+            let target = get_prop(scope, this, "target")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            if target != "xml-stylesheet" || !prop_bool(scope, this, "isConnected") {
+                rv.set_null();
+                return;
+            }
+            let data = get_prop(scope, this, "data")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let Some(attrs) = parse_xml_stylesheet_pseudo_attrs(&data) else {
+                rv.set_null();
+                return;
+            };
+            let Some((_, href)) = attrs.iter().find(|(k, _)| k == "href") else {
+                rv.set_null();
+                return;
+            };
+            if let Some((_, ty)) = attrs.iter().find(|(k, _)| k == "type") {
+                if !ty.is_empty() && !ty.eq_ignore_ascii_case("text/css") {
+                    rv.set_null();
+                    return;
+                }
+            }
+            if let Some(existing) = prop_obj(scope, this, "_sheetObj") {
+                rv.set(existing.into());
+                return;
+            }
+            let css_text = if let Some(rest) = href.strip_prefix("data:") {
+                if let Some((meta, body)) = rest.split_once(',') {
+                    let meta_low = meta.to_ascii_lowercase();
+                    if meta_low.starts_with("text/css") {
+                        body.to_string()
+                    } else {
+                        rv.set_null();
+                        return;
+                    }
+                } else {
+                    rv.set_null();
+                    return;
+                }
+            } else {
+                String::new()
+            };
+            let href_v = v8_str(scope, href);
+            let css_v = v8_str(scope, &css_text);
+            if let Some(sh) = call_global(
+                scope,
+                global,
+                "_sheetFromCssText",
+                &[this.into(), href_v.into(), css_v.into()],
+            ) {
+                set_prop(scope, this, "_sheetObj", sh);
+                rv.set(sh);
                 return;
             }
             rv.set_null();
@@ -908,4 +968,68 @@ pub fn install_domsmall_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         define_method_on(scope, proto, "toJSON", 0, cb_sdp_to_json, None);
         seal_iface(scope, ctor, proto);
     }
+}
+
+/// W3C `xml-stylesheet` §4 strict `PseudoAtts` parser:
+/// `S? (Name S? '=' S? ('"' [^"<&]* '"' | "'" [^'<&]* "'") S?)*`
+/// (with basic XML entity decoding inside values). Any trailing junk or
+/// malformed token returns `None` so the PI has `sheet === null`.
+fn parse_xml_stylesheet_pseudo_attrs(raw: &str) -> Option<Vec<(String, String)>> {
+    let b = raw.as_bytes();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+    let skip_ws = |idx: &mut usize| {
+        while *idx < b.len() && matches!(b[*idx], b' ' | b'\t' | b'\r' | b'\n') {
+            *idx += 1;
+        }
+    };
+    let is_name_start = |c: u8| c.is_ascii_alphabetic() || c == b'_' || c == b':';
+    let is_name_char = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b':');
+    skip_ws(&mut i);
+    while i < b.len() {
+        if !is_name_start(b[i]) {
+            return None;
+        }
+        let n_start = i;
+        i += 1;
+        while i < b.len() && is_name_char(b[i]) {
+            i += 1;
+        }
+        let name = raw[n_start..i].to_string();
+        skip_ws(&mut i);
+        if i >= b.len() || b[i] != b'=' {
+            return None;
+        }
+        i += 1;
+        skip_ws(&mut i);
+        if i >= b.len() || (b[i] != b'"' && b[i] != b'\'') {
+            return None;
+        }
+        let q = b[i];
+        i += 1;
+        let v_start = i;
+        while i < b.len() && b[i] != q {
+            if b[i] == b'<' {
+                return None;
+            }
+            i += 1;
+        }
+        if i >= b.len() {
+            return None;
+        }
+        let val = raw[v_start..i]
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'");
+        i += 1;
+        out.push((name, val));
+        let ws_start = i;
+        skip_ws(&mut i);
+        if i < b.len() && i == ws_start {
+            return None;
+        }
+    }
+    Some(out)
 }

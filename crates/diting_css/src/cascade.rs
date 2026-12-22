@@ -271,6 +271,7 @@ struct NodeCascadeHints {
     td_width: Option<f32>,
     td_valign: Option<VerticalAlign>,
     td_nowrap: bool,
+    iframe_frameborder_zero: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -290,6 +291,7 @@ fn cascade_element_with_candidates(
     let is_anchor = tag == "a";
     let is_td_th = matches!(tag, "td" | "th");
     let is_td_th_tr = is_td_th || tag == "tr";
+    let is_iframe = tag.eq_ignore_ascii_case("iframe");
 
     // Single RefCell borrow + single attribute slice scan for all UA / HTML
     // presentational hints on this element (replaces 5–9 separate borrows).
@@ -370,6 +372,12 @@ fn cascade_element_with_candidates(
                             }
                         }
                         "nowrap" if is_td_th => h.td_nowrap = true,
+                        "frameborder" if is_iframe => {
+                            let fb = val.trim();
+                            if fb == "0" || fb.eq_ignore_ascii_case("no") {
+                                h.iframe_frameborder_zero = true;
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -411,16 +419,18 @@ fn cascade_element_with_candidates(
     let is_input_hidden = hints.is_input_hidden;
     let has_controls_attr = hints.has_controls_attr;
     if let Some((px, line)) = ua_border(tag) {
-        style.border_width.top = Some(Length::Px(px));
-        style.border_width.right = Some(Length::Px(px));
-        style.border_width.bottom = Some(Length::Px(px));
-        style.border_width.left = Some(Length::Px(px));
-        style.border_style = Some(line);
-        // The UA button border is the gray `buttonborder`, not currentColor
-        // (which would paint black); the same value the FormRun shell uses,
-        // so a <button> and an <input type=button> read as one control.
-        if tag == "button" {
-            style.border_color = Some(Color(118, 118, 118, 255));
+        if !(is_iframe && hints.iframe_frameborder_zero) {
+            style.border_width.top = Some(Length::Px(px));
+            style.border_width.right = Some(Length::Px(px));
+            style.border_width.bottom = Some(Length::Px(px));
+            style.border_width.left = Some(Length::Px(px));
+            style.border_style = Some(line);
+            // The UA button border is the gray `buttonborder`, not currentColor
+            // (which would paint black); the same value the FormRun shell uses,
+            // so a <button> and an <input type=button> read as one control.
+            if tag == "button" {
+                style.border_color = Some(Color(118, 118, 118, 255));
+            }
         }
     }
 
@@ -552,6 +562,12 @@ fn cascade_element_with_candidates(
     let parent_fs = parent
         .and_then(|p| p.font_size)
         .unwrap_or(DEFAULT_ROOT_FONT_SIZE);
+    let parent_fonts = FontCtx {
+        own: parent_fs,
+        root: root_font_size,
+        viewport_w: viewport.0,
+        viewport_h: viewport.1,
+    };
     let mut fs_decl: Option<CssLength> = None;
     let mut fs_inherit = false;
     let has_revert_any = candidates.iter().any(|c| c.block.has_revert())
@@ -559,7 +575,7 @@ fn cascade_element_with_candidates(
     if !has_revert_any {
         for candidate in candidates {
             if candidate.block.has_font_size() {
-                let (d, inherit) = last_font_size_decl(candidate.block);
+                let (d, inherit) = last_font_size_decl(candidate.block, &parent_fonts);
                 if d.is_some() || inherit {
                     fs_decl = d;
                     fs_inherit = inherit;
@@ -568,7 +584,7 @@ fn cascade_element_with_candidates(
         }
         if let Some(ref inline) = inline_block {
             if inline.has_font_size() {
-                let (d, inherit) = last_font_size_decl(inline);
+                let (d, inherit) = last_font_size_decl(inline, &parent_fonts);
                 if d.is_some() || inherit {
                     fs_decl = d;
                     fs_inherit = inherit;
@@ -576,8 +592,12 @@ fn cascade_element_with_candidates(
             }
         }
     } else {
-        let (d, inherit) =
-            resolve_font_size_with_revert(candidates, &important_order, inline_block.as_ref());
+        let (d, inherit) = resolve_font_size_with_revert(
+            candidates,
+            &important_order,
+            inline_block.as_ref(),
+            &parent_fonts,
+        );
         fs_decl = d;
         fs_inherit = inherit;
     }
@@ -814,12 +834,30 @@ fn cascade_element_with_candidates(
 /// keyword `inherit` is not a CssLength, so it rides its own flag: an
 /// author's explicit inherit must beat the UA default the blitz#940 rows
 /// install for form controls.
-fn last_font_size_decl(block: &ParsedDeclBlock) -> (Option<CssLength>, bool) {
+fn parse_font_size_with_math(raw: &str, parent_fonts: &FontCtx) -> Option<CssLength> {
+    if let Some(d) = parse_font_size_len(raw) {
+        return Some(d);
+    }
+    let t = raw.trim();
+    if let Some(crate::geom::Length::Px(px)) =
+        crate::calc::eval_math_call_with(t, parent_fonts, Some(parent_fonts.own))
+    {
+        if px.is_finite() && px >= 0.0 {
+            return Some(CssLength::Px(px));
+        }
+    }
+    None
+}
+
+fn last_font_size_decl(
+    block: &ParsedDeclBlock,
+    parent_fonts: &FontCtx,
+) -> (Option<CssLength>, bool) {
     let mut found = None;
     let mut inherit = false;
     for decl in block.decls() {
         if decl.name == "font-size" {
-            if let Some(d) = parse_font_size_len(&decl.value) {
+            if let Some(d) = parse_font_size_with_math(&decl.value, parent_fonts) {
                 found = Some(d);
                 inherit = false;
             } else if decl.css_wide == Some(CssWideKeyword::Inherit) {
@@ -959,6 +997,7 @@ fn resolve_font_size_with_revert<'a>(
     candidates: &[CascadeCandidate<'a>],
     important_order: &[&CascadeCandidate<'a>],
     inline_block: Option<&'a ParsedDeclBlock>,
+    parent_fonts: &FontCtx,
 ) -> (Option<CssLength>, bool) {
     let mut entries: Vec<(LayerKey, &'a str)> = Vec::new();
     let mut push = |lk: LayerKey, block: &'a ParsedDeclBlock, want_imp: bool| {
@@ -1047,7 +1086,7 @@ fn resolve_font_size_with_revert<'a>(
             continue;
         }
         let vt = v.trim();
-        if let Some(d) = parse_font_size_len(vt) {
+        if let Some(d) = parse_font_size_with_math(vt, parent_fonts) {
             found = Some(d);
             inherit = false;
         } else if vt.eq_ignore_ascii_case("inherit") || vt.eq_ignore_ascii_case("unset") {
