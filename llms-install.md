@@ -24,7 +24,7 @@ Or download `diting-<version>-<target>.tar.gz` (or `.zip` on Windows) from https
 
 ```bash
 DITING_BIND=127.0.0.1:8089 diting &
-curl -sS http://127.0.0.1:8089/health   # → {"status":"ok","engine":"diting","version":"0.18.1",...}
+curl -sS http://127.0.0.1:8089/health   # → {"status":"ok","engine":"diting","version":"0.18.2",...}
 ```
 
 ## Or connect directly as an MCP stdio server (15 tools, zero Node.js)
