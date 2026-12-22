@@ -1,6 +1,6 @@
-# Diting Phase 12 (`ebf2d8cb` / `main`) — Official Upstream WPT Tier-A 47-Suite Scorecard
+# Diting `v0.18.1` (Phase 12) — Official Upstream WPT Tier-A 47-Suite Scorecard
 
-> **Measured Commit**: `ebf2d8cb` (single full 47-suite unadjusted run, verified 2026-12-22; current GitHub release is `v0.18.0`, next release pending)
+> **Measured Commit**: `ebf2d8cb` (single full 47-suite unadjusted run, verified 2026-12-22; shipped in `v0.18.1`)
 > **Upstream WPT Checkout**: unmodified `web-platform-tests/wpt @ 006e026e82`, executed via [`tools/diting-wpt-runner`](README.md) (`--upstream-wpt`, official Python `wptserve` + HTTP/2, `--jobs 8 --recycle-every 80`, `DITING_NO_PLUGINS=1`, single unadjusted run in 23m12s / 1,392.5s)
 > **Scope Disclosure**: This scorecard measures **47 curated Tier-A core web-platform suites (`10,167` executable testharness cases; `1,757` non-testharness files excluded: 801 reftests, 273 crashtests, 485 print/ref, 81 manual/visual, 117 non-testharness)**. It is a core web-platform subset, **not** the full multi-ten-thousand-file upstream WPT repository, and represents Diting's own single-run verification rather than a competitor ranking.
 
