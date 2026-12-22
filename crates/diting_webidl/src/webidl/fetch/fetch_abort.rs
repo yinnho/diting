@@ -298,7 +298,16 @@ webidl_cb!(pub(crate) fn cb_fetch_step(scope, args, mut rv) -> Option<()> {
                 let val = if kind == 2 {
                     args.get(0)
                 } else {
-                    let msg = v8_str(scope, "Failed to fetch");
+                    let raw_err = args
+                        .get(0)
+                        .to_string(scope)
+                        .map(|s| s.to_rust_string_lossy(scope))
+                        .unwrap_or_default();
+                    let msg = if raw_err.contains("XHR_TIMEOUT") {
+                        v8_str(scope, "XHR_TIMEOUT")
+                    } else {
+                        v8_str(scope, "Failed to fetch")
+                    };
                     v8::Exception::type_error(scope, msg)
                 };
                 let inc = ctx.get_index(scope, 3);

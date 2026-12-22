@@ -13,6 +13,28 @@ use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
 use v8::{Local, PropertyAttribute};
 
 pub(crate) const PRIV_FN_REALM_WIN: &[u8] = b"diting#fnRealmWin";
+pub(crate) const PRIV_CURRENT_REALM_WIN: &[u8] = b"diting#curRealmWin";
+
+/// Return the current settings object's `_IframeWindow` when running inside a
+/// wrapped iframe constructor or static/prototype method (e.g. `iframe.Request`,
+/// `iframe.Response.redirect`, `iframe.XMLHttpRequest`).
+pub(crate) fn current_realm_win<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    crate::webidl::core::v8_util::priv_get_obj(scope, global, PRIV_CURRENT_REALM_WIN)
+}
+
+fn swap_current_realm_win<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    win: Local<'_, v8::Value>,
+) -> Local<'s, v8::Value> {
+    let prev = crate::webidl::core::v8_util::priv_get(scope, global, PRIV_CURRENT_REALM_WIN)
+        .unwrap_or_else(|| v8::undefined(scope).into());
+    priv_set(scope, global, PRIV_CURRENT_REALM_WIN, win);
+    prev
+}
 
 webidl_cb!(
     fn cb_shadow_noop() {}
@@ -41,13 +63,17 @@ webidl_cb!(fn cb_iframe_fn_apply(scope, global, args, mut rv) -> Option<()> {
         this_arg
     };
     let reflect = prop_obj(scope, global, "Reflect")?;
-    rv_opt(&mut rv, call_method(scope, reflect, "apply", &[host_fn.into(), recv, arg_list]));
+    let prev_realm = swap_current_realm_win(scope, global, win_v);
+    let res = call_method(scope, reflect, "apply", &[host_fn.into(), recv, arg_list]);
+    priv_set(scope, global, PRIV_CURRENT_REALM_WIN, prev_realm);
+    rv_opt(&mut rv, res);
 });
 
 // pack: [0] hostFn, [1] win, [2] hostGlobal, [3] proxy
 webidl_cb!(fn cb_iframe_fn_construct(scope, global, args, mut rv) -> Option<()> {
     let pack = as_arr(args.data())?;
     let host_fn = idx_fn(scope, pack, 0)?;
+    let win_v = pack.get_index(scope, 1)?;
     let proxy_v = pack
         .get_index(scope, 3)
         .unwrap_or_else(|| v8::undefined(scope).into());
@@ -59,12 +85,18 @@ webidl_cb!(fn cb_iframe_fn_construct(scope, global, args, mut rv) -> Option<()> 
         new_target
     };
     let reflect = prop_obj(scope, global, "Reflect")?;
-    if let Some(res) = call_method(
+    let prev_realm = swap_current_realm_win(scope, global, win_v);
+    let constructed = call_method(
         scope,
         reflect,
         "construct",
         &[host_fn.into(), arg_list, eff_nt],
-    ) {
+    );
+    priv_set(scope, global, PRIV_CURRENT_REALM_WIN, prev_realm);
+    if let Some(res) = constructed {
+        if let Some(res_obj) = as_obj(res) {
+            priv_set(scope, res_obj, PRIV_FN_REALM_WIN, win_v);
+        }
         rv.set(res);
     }
 });
@@ -74,6 +106,16 @@ pub(crate) fn wrap_iframe_fn_native<'s>(
     host_global: Local<'_, v8::Object>,
     host_fn: Local<'_, v8::Function>,
     win: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Value>> {
+    wrap_iframe_fn_native_inner(scope, host_global, host_fn, win, true)
+}
+
+fn wrap_iframe_fn_native_inner<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    host_global: Local<'_, v8::Object>,
+    host_fn: Local<'_, v8::Function>,
+    win: Local<'_, v8::Object>,
+    wrap_static_fns: bool,
 ) -> Option<Local<'s, v8::Value>> {
     let obj_ctor = prop_obj(scope, host_global, "Object")?;
     let reflect = prop_obj(scope, host_global, "Reflect")?;
@@ -180,10 +222,24 @@ pub(crate) fn wrap_iframe_fn_native<'s>(
                 "getOwnPropertyDescriptor",
                 &[host_fn_obj.into(), k],
             )
-            .filter(|v| v.is_object())
+            .and_then(as_obj)
             {
+                if wrap_static_fns {
+                    if let Some(fv) = get_prop(scope, d, "value").and_then(as_fn) {
+                        if let Some(wf) =
+                            wrap_iframe_fn_native_inner(scope, host_global, fv, win, false)
+                        {
+                            set_prop(scope, d, "value", wf);
+                        }
+                    }
+                }
                 v8::tc_scope!(let tc, scope);
-                let _ = call_method(tc, obj_ctor, "defineProperty", &[shadow.into(), k, d]);
+                let _ = call_method(
+                    tc,
+                    obj_ctor,
+                    "defineProperty",
+                    &[shadow.into(), k, d.into()],
+                );
                 if tc.has_caught() {
                     tc.reset();
                 }

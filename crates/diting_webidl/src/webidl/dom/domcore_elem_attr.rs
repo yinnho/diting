@@ -16,6 +16,94 @@ use crate::layout_host::DomAttrWrite;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, v8_str};
 use crate::webidl::svg::svg_values::svg_dmth;
 
+const PRIV_RAW_SURROGATE_ATTRS: &[u8] = b"diting#rawDomAttrs";
+
+/// True when `s` contains an unpaired UTF-16 surrogate code unit (0xD800..=0xDFFF).
+pub(crate) fn v8_str_has_unpaired_surrogate(
+    scope: &mut v8::PinScope<'_, '_>,
+    s: Local<'_, v8::String>,
+) -> bool {
+    if s.contains_only_onebyte() {
+        return false;
+    }
+    let len = s.length();
+    let mut u16s = vec![0u16; len];
+    s.write_v2(scope, 0, &mut u16s, v8::WriteFlags::empty());
+    let mut i = 0usize;
+    while i < u16s.len() {
+        let cu = u16s[i];
+        if (0xD800..=0xDBFF).contains(&cu) {
+            if i + 1 < u16s.len() && (0xDC00..=0xDFFF).contains(&u16s[i + 1]) {
+                i += 2;
+                continue;
+            }
+            return true;
+        }
+        if (0xDC00..=0xDFFF).contains(&cu) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Record or clear an exact UTF-16 `DOMString` attribute sidecar on `el` so
+/// lone surrogates round-trip losslessly across `setAttribute` / `getAttribute`
+/// and reflected `DOMString` IDL attributes, with zero allocation for valid UTF-8.
+pub(crate) fn sync_raw_attr_surrogate(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    attr_lower: &str,
+    val_s: Local<'_, v8::String>,
+) {
+    if v8_str_has_unpaired_surrogate(scope, val_s) {
+        let map =
+            match crate::webidl::core::v8_util::priv_get_obj(scope, el, PRIV_RAW_SURROGATE_ATTRS) {
+                Some(m) => m,
+                None => {
+                    let m = v8::Object::new(scope);
+                    crate::webidl::core::v8_util::priv_set(
+                        scope,
+                        el,
+                        PRIV_RAW_SURROGATE_ATTRS,
+                        m.into(),
+                    );
+                    m
+                }
+            };
+        let k = v8_str(scope, attr_lower);
+        let _ = map.set(scope, k.into(), val_s.into());
+    } else if let Some(map) =
+        crate::webidl::core::v8_util::priv_get_obj(scope, el, PRIV_RAW_SURROGATE_ATTRS)
+    {
+        let k = v8_str(scope, attr_lower);
+        let _ = map.delete(scope, k.into());
+    }
+}
+
+pub(crate) fn clear_raw_attr_surrogate(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    attr_lower: &str,
+) {
+    if let Some(map) =
+        crate::webidl::core::v8_util::priv_get_obj(scope, el, PRIV_RAW_SURROGATE_ATTRS)
+    {
+        let k = v8_str(scope, attr_lower);
+        let _ = map.delete(scope, k.into());
+    }
+}
+
+pub(crate) fn get_raw_attr_surrogate<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    el: Local<'_, v8::Object>,
+    attr_lower: &str,
+) -> Option<Local<'s, v8::Value>> {
+    let map = crate::webidl::core::v8_util::priv_get_obj(scope, el, PRIV_RAW_SURROGATE_ATTRS)?;
+    let k = v8_str(scope, attr_lower);
+    map.get(scope, k.into()).filter(|v| v.is_string())
+}
+
 #[inline]
 fn resolve_elem_global<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -88,6 +176,14 @@ fn get_element_attr_impl<'s>(
     let Some(val_s) = val_opt else {
         return Some(v8::null(scope).into());
     };
+    let attr_key = if is_html_brand {
+        Cow::Owned(n_rust.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(n_rust.as_ref())
+    };
+    if let Some(raw_v) = get_raw_attr_surrogate(scope, this, &attr_key) {
+        return Some(raw_v);
+    }
     let res: Local<v8::Value> = v8_text_str(scope, &val_s).into();
     // Preserve [[CryptographicNonce]] slot if not yet seeded; actual DOM attribute
     // hiding happens at parse/insertion time when header-delivered CSP is active
@@ -339,6 +435,7 @@ fn set_element_attr_impl(
         let Some(nid) = nid_opt else {
             return;
         };
+        sync_raw_attr_surrogate(scope, this, n_s, val_s);
         let mut ascii_buf = [0u8; 256];
         let mut val_buf = [MaybeUninit::<u8>::uninit(); 256];
         let val_cow =

@@ -843,6 +843,9 @@ fn run_dedicated_worker_thread(
 
             let mut js_state = JsState::new();
             js_state.document.set_url(&top_script.effective_url);
+            if let Some(ref rp) = top_script.resp_referrer_policy {
+                js_state.document.set_referrer_policy(rp);
+            }
             js_state.cookie_jar = env.cookie_jar.clone();
             js_state.http_client = env
                 .http_client

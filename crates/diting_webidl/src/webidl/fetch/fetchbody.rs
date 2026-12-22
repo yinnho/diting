@@ -289,7 +289,7 @@ fn form_from_bytes<'s>(
                 .find(|l| l.to_ascii_lowercase().starts_with("content-type:"))
                 .and_then(|l| l.split_once(':'))
                 .map(|(_, v)| v.trim().to_string())
-                .unwrap_or_default();
+                .unwrap_or_else(|| "text/plain".to_string());
             if let Some(fctor) = file_ctor {
                 let chunks = v8::Array::new(scope, 1);
                 let u8a = u8_from_slice(scope, content);
@@ -496,6 +496,78 @@ pub(crate) fn own_stream<'s>(
     let tk = istr(scope, b"type");
     let tv: Local<v8::Value> = istr(scope, b"bytes").into();
     src.set(scope, tk.into(), tv);
+    let sig_k = istr(scope, b"__diting_abortSignal");
+    if let Some(sig_o) = rec.get(scope, sig_k.into()).and_then(as_obj) {
+        let start_fn = v8::Function::builder(
+            |sc: &mut v8::PinScope<'_, '_>,
+             args: v8::FunctionCallbackArguments<'_>,
+             _rv: v8::ReturnValue<'_>| {
+                let Some(sig) = as_obj(args.data()) else {
+                    return;
+                };
+                let Some(ctrl) = as_obj(args.get(0)) else {
+                    return;
+                };
+                let ab_k = istr(sc, b"aborted");
+                let re_k = istr(sc, b"reason");
+                if sig
+                    .get(sc, ab_k.into())
+                    .is_some_and(|v| v.boolean_value(sc))
+                {
+                    let reason = sig
+                        .get(sc, re_k.into())
+                        .unwrap_or_else(|| v8::undefined(sc).into());
+                    v8::tc_scope!(let tc, sc);
+                    let _ = call_method(tc, ctrl, "error", &[reason]);
+                    return;
+                }
+                let pair = v8::Array::new(sc, 2);
+                pair.set_index(sc, 0, ctrl.into());
+                pair.set_index(sc, 1, sig.into());
+                if let Some(on_ab) = v8::Function::builder(
+                    |sc2: &mut v8::PinScope<'_, '_>,
+                     args2: v8::FunctionCallbackArguments<'_>,
+                     _rv2: v8::ReturnValue<'_>| {
+                        let Ok(p) = Local::<v8::Array>::try_from(args2.data()) else {
+                            return;
+                        };
+                        let Some(c) = p.get_index(sc2, 0).and_then(as_obj) else {
+                            return;
+                        };
+                        let Some(s) = p.get_index(sc2, 1).and_then(as_obj) else {
+                            return;
+                        };
+                        let rk = istr(sc2, b"reason");
+                        let reason = s
+                            .get(sc2, rk.into())
+                            .unwrap_or_else(|| v8::undefined(sc2).into());
+                        v8::tc_scope!(let tc2, sc2);
+                        let _ = call_method(tc2, c, "error", &[reason]);
+                    },
+                )
+                .data(pair.into())
+                .build(sc)
+                {
+                    let ev = istr(sc, b"abort");
+                    let opts = v8::Object::new(sc);
+                    let ok = istr(sc, b"once");
+                    let tr: Local<v8::Value> = v8::Boolean::new(sc, true).into();
+                    opts.set(sc, ok.into(), tr);
+                    let _ = call_method(
+                        sc,
+                        sig,
+                        "addEventListener",
+                        &[ev.into(), on_ab.into(), opts.into()],
+                    );
+                }
+            },
+        )
+        .data(sig_o.into())
+        .build(scope);
+        if let Some(sf) = start_fn {
+            set_istr(scope, src, b"start", sf.into());
+        }
+    }
     set_istr(scope, src, b"pull", pull_fn.into());
 
     let global = scope.get_current_context().global(scope);
@@ -696,10 +768,14 @@ pub(crate) fn attach_consume_finish<'s>(
     p: Local<'_, v8::Promise>,
     tag: i32,
     ct: &str,
+    realm_win: Option<Local<'_, v8::Object>>,
 ) -> Option<Local<'s, v8::Value>> {
-    let data = v8::Array::new(scope, 2);
+    let data = v8::Array::new(scope, 3);
     data.set_index(scope, 0, v8::Integer::new(scope, tag).into());
     data.set_index(scope, 1, v8::String::new(scope, ct).unwrap().into());
+    if let Some(rw) = realm_win {
+        data.set_index(scope, 2, rw.into());
+    }
     let fin = v8::Function::builder_raw(cb_body_consume_finish)
         .length(1)
         .data(data.into())
@@ -819,6 +895,8 @@ pub(crate) fn follow_signal<'s>(
     let ac = ac_ctor.new_instance(scope, &[])?;
     let abk = istr(scope, b"aborted");
     let rk = istr(scope, b"reason");
+    let sk = istr(scope, b"signal");
+    let dep_sig_v = ac.get(scope, sk.into())?;
     if given
         .get(scope, abk.into())
         .map(|v| v.boolean_value(scope))
@@ -828,30 +906,54 @@ pub(crate) fn follow_signal<'s>(
             .get(scope, rk.into())
             .unwrap_or_else(|| v8::undefined(scope).into());
         call_method(scope, ac, "abort", &[reason]);
-    } else {
-        let pair = v8::Array::new(scope, 2);
-        pair.set_index(scope, 0, ac.into());
-        pair.set_index(scope, 1, given.into());
-        if let Some(cb) = v8::Function::builder_raw(cb_follow_signal_abort)
-            .length(0)
-            .data(pair.into())
-            .build(scope)
-        {
-            let ev_k: Local<v8::Value> = istr(scope, b"abort").into();
-            let opts = v8::Object::new(scope);
-            let ok = istr(scope, b"once");
-            let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
-            opts.set(scope, ok.into(), tv);
-            call_method(
-                scope,
-                given,
-                "addEventListener",
-                &[ev_k, cb.into(), opts.into()],
-            );
+    } else if let Some(dep_sig) = as_obj(dep_sig_v) {
+        // DOM §3.1: register as a dependent signal on native AbortSignal so `dep_sig`
+        // aborts AFTER all event listeners on `given` have fired (even listeners added later).
+        let sa_k = istr(scope, b"_signalAbort");
+        let is_native_sig = given
+            .get(scope, sa_k.into())
+            .is_some_and(|v| v.is_function());
+        if is_native_sig {
+            let dk = istr(scope, b"_depSignals");
+            let deps = match given.get(scope, dk.into()).and_then(as_arr) {
+                Some(a) => a,
+                None => {
+                    let a = v8::Array::new(scope, 0);
+                    let _ = given.define_own_property(
+                        scope,
+                        dk.into(),
+                        a.into(),
+                        v8::PropertyAttribute::DONT_ENUM,
+                    );
+                    a
+                }
+            };
+            let len = deps.length();
+            deps.set_index(scope, len, dep_sig.into());
+        } else {
+            let pair = v8::Array::new(scope, 2);
+            pair.set_index(scope, 0, ac.into());
+            pair.set_index(scope, 1, given.into());
+            if let Some(cb) = v8::Function::builder_raw(cb_follow_signal_abort)
+                .length(0)
+                .data(pair.into())
+                .build(scope)
+            {
+                let ev_k: Local<v8::Value> = istr(scope, b"abort").into();
+                let opts = v8::Object::new(scope);
+                let ok = istr(scope, b"once");
+                let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+                opts.set(scope, ok.into(), tv);
+                call_method(
+                    scope,
+                    given,
+                    "addEventListener",
+                    &[ev_k, cb.into(), opts.into()],
+                );
+            }
         }
     }
-    let sk = istr(scope, b"signal");
-    ac.get(scope, sk.into())
+    Some(dep_sig_v)
 }
 
 // ---------------------------------------------------------------------------
@@ -1004,6 +1106,7 @@ webidl_cb!(fn cb_body_consume_finish(scope, args, mut rv) -> Option<()> {
     let data = as_arr(args.data())?;
     let tag = idx_i32(scope, data, 0).unwrap_or(0);
     let ct = idx_str_lossy(scope, data, 1).unwrap_or_default();
+    let realm_win = idx_obj(scope, data, 2);
     let raw_arg = args.get(0);
     let bytes_val = if raw_arg.is_uint8_array() {
         raw_arg
@@ -1016,7 +1119,29 @@ webidl_cb!(fn cb_body_consume_finish(scope, args, mut rv) -> Option<()> {
     let bytes = read_u8_vec(scope, bytes_val).unwrap_or_default();
     match tag {
         0 => {
-            // arrayBuffer
+            // arrayBuffer — allocate in the receiver's realm when it came from an iframe.
+            if let Some(rw) = realm_win {
+                let global = scope.get_current_context().global(scope);
+                if let Some(ctx) = crate::webidl::iframe::iframe_context::ensure_child_context_for_win(
+                    scope, global, rw,
+                ) {
+                    let ab_g = {
+                        v8::scope!(let hs, scope);
+                        let cscope = &mut v8::ContextScope::new(hs, ctx);
+                        let ab = v8::ArrayBuffer::new(cscope, bytes.len());
+                        if !bytes.is_empty() {
+                            let store = ab.get_backing_store();
+                            for (i, &b) in bytes.iter().enumerate() {
+                                store[i].set(b);
+                            }
+                        }
+                        v8::Global::new(cscope, ab)
+                    };
+                    let ab_l = Local::new(scope, &ab_g);
+                    rv.set(ab_l.into());
+                    return None;
+                }
+            }
             let ab = v8::ArrayBuffer::new(scope, bytes.len());
             if !bytes.is_empty() {
                 let store = ab.get_backing_store();
@@ -1030,7 +1155,10 @@ webidl_cb!(fn cb_body_consume_finish(scope, args, mut rv) -> Option<()> {
             // blob
             let global = scope.get_current_context().global(scope);
             let bk = istr(scope, b"Blob");
-            if let Some(bctor) = global.get(scope, bk.into()).and_then(as_fn) {
+            let bctor_opt = realm_win
+                .and_then(|rw| rw.get(scope, bk.into()).and_then(as_fn))
+                .or_else(|| global.get(scope, bk.into()).and_then(as_fn));
+            if let Some(bctor) = bctor_opt {
                 let parts_a = v8::Array::new(scope, 1);
                 let u8a = u8_from_slice(scope, &bytes);
                 parts_a.set_index(scope, 0, u8a.into());
@@ -1057,7 +1185,23 @@ webidl_cb!(fn cb_body_consume_finish(scope, args, mut rv) -> Option<()> {
             rv.set(v8::String::new(scope, &dec).unwrap().into());
         }
         5 => {
-            // bytes
+            // bytes — allocate Uint8Array in the receiver's realm when it came from an iframe.
+            if let Some(rw) = realm_win {
+                let global = scope.get_current_context().global(scope);
+                if let Some(ctx) = crate::webidl::iframe::iframe_context::ensure_child_context_for_win(
+                    scope, global, rw,
+                ) {
+                    let u8_g = {
+                        v8::scope!(let hs, scope);
+                        let cscope = &mut v8::ContextScope::new(hs, ctx);
+                        let u8a = u8_from_slice(cscope, &bytes);
+                        v8::Global::new(cscope, u8a)
+                    };
+                    let u8_l = Local::new(scope, &u8_g);
+                    rv.set(u8_l.into());
+                    return None;
+                }
+            }
             let u8a = u8_from_slice(scope, &bytes);
             rv.set(u8a.into());
         }

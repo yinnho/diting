@@ -8,8 +8,8 @@ use super::iframe_win_native::{
 };
 use crate::webidl::core::v8_helpers::{def_hidden_fn, rv_opt};
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_obj, idx_fn, idx_i32, idx_obj, priv_get_arr, priv_get_obj, priv_set, prop_fn,
-    prop_obj, set_prop_bool, set_prop_i32, set_prop_str, webidl_cb,
+    as_arr, as_fn, as_obj, idx_fn, idx_i32, idx_obj, priv_get_arr, priv_get_obj, priv_set,
+    prop_arr, prop_bool, prop_fn, prop_obj, set_prop_bool, set_prop_i32, set_prop_str, webidl_cb,
 };
 use crate::webidl::core::value_families::{build_iface, call_method, seal_iface};
 use crate::webidl::dom::dom_shims_core::install_hidden_val;
@@ -1122,6 +1122,9 @@ webidl_cb!(fn cb_iframe_win_method(scope, global, args, mut rv) {
             rv_opt(&mut rv, r);
         }
         10 => {
+            if !prop_bool(scope, this, "closed") {
+                dispatch_win_unload_events(scope, global, this);
+            }
             set_prop_bool(scope, this, "closed", true);
             if let Some(cdp_h) = super::iframe_nav::frame_el_of_win(scope, this)
                 .and_then(|fe| prop_obj(scope, fe, "_cdpPopupHandle"))
@@ -1132,6 +1135,7 @@ webidl_cb!(fn cb_iframe_win_method(scope, global, args, mut rv) {
                     tc.reset();
                 }
             }
+            crate::webidl::fetch::xhr_helpers::terminate_window_xhrs(scope, global, this);
             crate::webidl::streams::websocket::close_iframe_owned_websockets(scope, this);
             super::iframe_context::dispose_for_win_safe(scope, this);
         }
@@ -1186,9 +1190,178 @@ webidl_cb!(fn cb_iframe_win_method(scope, global, args, mut rv) {
             }
         }
         16 => {}
+        17 => {
+            // iframe.contentWindow.open(url, target, features)
+            let raw_url = if args.length() >= 1 && !args.get(0).is_undefined() {
+                args.get(0)
+                    .to_string(scope)
+                    .map(|s| s.to_rust_string_lossy(scope))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let target = if args.length() >= 2 && !args.get(1).is_undefined() {
+                args.get(1)
+                    .to_string(scope)
+                    .map(|s| s.to_rust_string_lossy(scope))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let base_url = super::iframe_nav::window_base_url(scope, global, Some(this));
+            let trimmed = raw_url.trim();
+            let low = trimmed.to_ascii_lowercase();
+            let is_local = trimmed.is_empty()
+                || low == "about:blank"
+                || low.starts_with("blob:")
+                || low.starts_with("data:");
+            if is_local {
+                if let Some((aux_el, aux_proxy)) =
+                    crate::webidl::perf::perf_popup::create_aux_popup_window(
+                        scope, global, &target, true, None, None, None,
+                    )
+                {
+                    if let Some(idoc) = prop_obj(scope, aux_el, "_iframeDoc") {
+                        if !base_url.is_empty() && base_url != "about:blank" {
+                            let bv = v8_str(scope, &base_url);
+                            crate::webidl::html::htmlelem_core::def_own_hidden(
+                                scope,
+                                idoc,
+                                "_fallbackBaseUrl",
+                                bv.into(),
+                            );
+                        }
+                    }
+                    if let Some(iwin) = prop_obj(scope, aux_el, "_iframeWin") {
+                        set_prop(scope, iwin, "opener", this.into());
+                    }
+                    if low.starts_with("blob:") || low.starts_with("data:") {
+                        crate::webidl::html::htmlelem_iframe::load_iframe_src_impl(
+                            scope, global, aux_el, trimmed, true,
+                        );
+                    }
+                    rv.set(aux_proxy.into());
+                    return;
+                }
+            }
+            let resolved = if trimmed.is_empty() {
+                String::new()
+            } else {
+                url::Url::parse(&base_url)
+                    .ok()
+                    .and_then(|b| b.join(trimmed).ok())
+                    .or_else(|| url::Url::parse(trimmed).ok())
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|| trimmed.to_string())
+            };
+            let uv = v8_str(scope, &resolved);
+            let tv = v8_str(scope, &target);
+            let fv = args.get(2);
+            let saved = super::iframe_nav::swap_incumbent_window(scope, global, this.into());
+            let r = call_global(scope, global, "open", &[uv.into(), tv.into(), fv]);
+            super::iframe_nav::restore_incumbent_window(scope, global, saved);
+            rv_opt(&mut rv, r);
+        }
         _ => {}
     }
 });
+
+/// Dispatch trusted `pagehide` (`persisted: false`) and `unload` on an
+/// iframe/aux-popup window (and any nested child iframes) during removal or
+/// `close()` so `keepalive: true` fetches and `postMessage` notifications in
+/// unload handlers execute per HTML §7.5.10.
+pub(crate) fn dispatch_win_unload_events(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+) {
+    dispatch_win_unload_events_inner(scope, global, win, 0);
+}
+
+fn dispatch_win_unload_events_inner(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+    depth: u8,
+) {
+    if depth >= 8 {
+        return;
+    }
+    if let Some(children) = prop_arr(scope, win, "__ditingFrames") {
+        for i in 0..children.length() {
+            if let Some(child_win) =
+                idx_obj(scope, children, i).and_then(|fe| prop_obj(scope, fe, "_iframeWin"))
+            {
+                dispatch_win_unload_events_inner(scope, global, child_win, depth + 1);
+            }
+        }
+    }
+    let frame_el = if win.strict_equals(global.into()) {
+        None
+    } else {
+        super::iframe_nav::frame_el_of_win(scope, win)
+    };
+    if let Some(fe) = frame_el {
+        let tv = v8::Boolean::new(scope, true);
+        crate::webidl::html::htmlelem_core::def_own_hidden(
+            scope,
+            fe,
+            "_iframeUnloading",
+            tv.into(),
+        );
+    }
+    let is_xo = super::iframe_context::is_win_xo_or_sb(scope, win);
+    let saved = super::iframe_nav::swap_incumbent_window(scope, global, win.into());
+    {
+        let _xo_guard = crate::realm_state::enter_xo_child_guard(scope, is_xo);
+        v8::tc_scope!(let tc, scope);
+        let win_et = if win.strict_equals(global.into()) {
+            Local::new(tc, global)
+        } else {
+            super::iframe_proxy::event_target_for_iframe_win(tc, global, win)
+        };
+        if let Some(pte_ctor) =
+            prop_fn(tc, global, "PageTransitionEvent").or_else(|| prop_fn(tc, global, "Event"))
+        {
+            let nm = v8_str(tc, "pagehide");
+            let opts = v8::Object::new(tc);
+            set_prop_bool(tc, opts, "persisted", false);
+            if let Some(ev) = pte_ctor.new_instance(tc, &[nm.into(), opts.into()]) {
+                if let Some(st) = crate::native::event::state_of(tc, ev) {
+                    let tv = v8::Boolean::new(tc, true);
+                    st.set_index(tc, crate::native::event::S_TRUSTED, tv.into());
+                }
+                let _ = call_method(tc, win_et, "dispatchEvent", &[ev.into()]);
+            }
+        }
+        if tc.has_caught() {
+            tc.reset();
+        }
+        if let Some(ev_ctor) = prop_fn(tc, global, "Event") {
+            let nm = v8_str(tc, "unload");
+            if let Some(ev) = ev_ctor.new_instance(tc, &[nm.into()]) {
+                if let Some(st) = crate::native::event::state_of(tc, ev) {
+                    let tv = v8::Boolean::new(tc, true);
+                    st.set_index(tc, crate::native::event::S_TRUSTED, tv.into());
+                }
+                let _ = call_method(tc, win_et, "dispatchEvent", &[ev.into()]);
+            }
+        }
+        if tc.has_caught() {
+            tc.reset();
+        }
+    }
+    super::iframe_nav::restore_incumbent_window(scope, global, saved);
+    if let Some(fe) = frame_el {
+        let fl = v8::Boolean::new(scope, false);
+        crate::webidl::html::htmlelem_core::def_own_hidden(
+            scope,
+            fe,
+            "_iframeUnloading",
+            fl.into(),
+        );
+    }
+}
 
 webidl_cb!(fn cb_iframe_blank_reset(scope, args) {
     if let Some(f) = read_patch_slot(scope, args.data()).and_then(as_obj) {
@@ -1247,7 +1420,7 @@ pub fn install_iframe_realm(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         let wname = v8_str(scope, "_IframeWindow");
         let _ = global.delete(scope, wname.into());
 
-        let methods: [(&str, i32, i32); 20] = [
+        let methods: [(&str, i32, i32); 21] = [
             ("postMessage", 2, 0),
             ("setTimeout", 2, 1),
             ("clearTimeout", 1, 2),
@@ -1268,6 +1441,7 @@ pub fn install_iframe_realm(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
             ("resizeBy", 2, 15),
             ("moveTo", 2, 16),
             ("moveBy", 2, 16),
+            ("open", 3, 17),
         ];
         for (name, len, op) in methods {
             let dv = v8::Integer::new(scope, op);

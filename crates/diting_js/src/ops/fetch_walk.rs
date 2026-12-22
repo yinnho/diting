@@ -64,10 +64,16 @@ pub(crate) async fn fetch_url_walk(
     };
     let page_origin = deps.page_origin.clone();
     let document_url = deps.document_url.clone();
-    // The fetch's initiator for site classification: the document, else the
+    // The fetch's initiator for site classification: an explicit frame/incumbent
+    // initiator (or `"null"` when sandboxed-opaque), else the document, else the
     // origin string, else an opaque sentinel (bare tool fetch — no page).
-    let fetch_initiator: url::Url = url::Url::parse(&document_url)
-        .ok()
+    let initial_opaque_initiator = deps.initiator_url.as_deref() == Some("null");
+    let fetch_initiator: url::Url = deps
+        .initiator_url
+        .as_deref()
+        .filter(|s| *s != "null")
+        .and_then(|s| url::Url::parse(s).ok())
+        .or_else(|| url::Url::parse(&document_url).ok())
         .or_else(|| url::Url::parse(&page_origin).ok())
         .unwrap_or_else(|| url::Url::parse("about:blank").unwrap());
     let mut referrer_policy = deps.referrer_policy.clone();
@@ -114,6 +120,30 @@ pub(crate) async fn fetch_url_walk(
 
     let req_method: diting_net::wire::Method =
         method.parse().unwrap_or(diting_net::wire::Method::GET);
+
+    // W3C Mixed Content §4.1: block insecure `http://` fetches from `https://`
+    // document/window origins (excluding potentially trustworthy loopback/localhost
+    // hosts and ServiceWorker global fetches).
+    if mode != "navigate"
+        && !deps.skip_doc_csp
+        && super::fetch_auth::is_mixed_content_blocked(&page_origin, &url)
+    {
+        let error = format!(
+            "Mixed Content: blocked insecure request to '{}' from '{}'",
+            url, page_origin
+        );
+        deps.push_failure(
+            &method,
+            error.clone(),
+            diting_net::NetFailure::Other,
+            &url,
+            &[],
+        );
+        return Ok(FetchWalkOutcome {
+            resp: FetchOpResponse::blocked(url, Some(error)),
+            network: None,
+        });
+    }
 
     let is_cross_origin = request_origin(&url)
         .map(|initial| !page_origin.is_empty() && initial != page_origin)
@@ -201,6 +231,7 @@ pub(crate) async fn fetch_url_walk(
     // body headers with it. Both sticky for the rest of the chain.
     let mut strip_credentials = false;
     let mut strip_body_headers = false;
+    let mut explicit_basic_auth = deps.explicit_basic_auth.clone();
     // Fetch's response tainting: once a cors-mode request touches a
     // cross-origin URL, every response in the chain gets the CORS check —
     // including the intermediate redirect responses (obscura#973 same hole:
@@ -255,9 +286,26 @@ pub(crate) async fn fetch_url_walk(
         let current_is_cross_origin = request_origin(&current_url)
             .map(|o| o != page_origin)
             .unwrap_or(false);
+        if initial_opaque_initiator {
+            ever_crossed_site = true;
+        }
         if let Ok(parsed_cur) = Url::parse(&current_url) {
             if !diting_net::site::is_same_site(&fetch_initiator, &parsed_cur) {
                 ever_crossed_site = true;
+            }
+            if !ever_crossed_site {
+                for anc in &deps.site_chain {
+                    if anc == "null" {
+                        ever_crossed_site = true;
+                        break;
+                    }
+                    if let Ok(anc_u) = Url::parse(anc) {
+                        if !diting_net::site::is_same_site(&anc_u, &parsed_cur) {
+                            ever_crossed_site = true;
+                            break;
+                        }
+                    }
+                }
             }
             if fetch_initiator.origin() != parsed_cur.origin() {
                 ever_crossed_origin = true;
@@ -271,6 +319,26 @@ pub(crate) async fn fetch_url_walk(
         let mut hop_headers =
             filter_hop_custom_headers(&custom_headers, strip_credentials, strip_body_headers);
         let credentials_allowed = credentials.allows(&page_origin, &current_url);
+        let has_explicit_auth = hop_headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("authorization"));
+        let mut used_cached_auth = false;
+        if !has_explicit_auth
+            && credentials_allowed
+            && !current_is_cross_origin
+            && !strip_credentials
+            && explicit_basic_auth.is_none()
+        {
+            if let Some((u, p)) =
+                super::fetch_auth::lookup_basic_auth(&deps.basic_auth_store, &current_url)
+            {
+                hop_headers.insert(
+                    "Authorization".to_string(),
+                    super::fetch_auth::encode_basic_header(&u, &p),
+                );
+                used_cached_auth = true;
+            }
+        }
         let mut hop_cookie_header: Option<diting_net::wire::header::HeaderValue> = None;
         if credentials_allowed {
             if let Some(ref jar) = cookie_jar {
@@ -447,6 +515,9 @@ pub(crate) async fn fetch_url_walk(
             });
 
             let stealth_hop = if deps.intercept_tx.is_some()
+                || deps.force_stream
+                || explicit_basic_auth.is_some()
+                || used_cached_auth
                 || (deps.allow_stream && current_url.starts_with("http://"))
                 || (!custom_headers.is_empty() && current_url.starts_with("http://"))
             {
@@ -455,8 +526,13 @@ pub(crate) async fn fetch_url_walk(
                 match http_client.as_ref() {
                     Some(hc) => match url::Url::parse(&current_url) {
                         Ok(u) => {
-                            let doc_init =
-                                (!document_url.is_empty()).then_some(document_url.as_str());
+                            let doc_init = deps
+                                .initiator_url
+                                .as_deref()
+                                .filter(|s| *s != "null")
+                                .or_else(|| {
+                                    (!document_url.is_empty()).then_some(document_url.as_str())
+                                });
                             hc.scripted_stealth_single_hop_with_meta(
                                 &current_method,
                                 &u,
@@ -491,7 +567,116 @@ pub(crate) async fn fetch_url_walk(
                     return Err(deno_error::JsErrorBox::generic(e.to_string()));
                 }
                 None => {
-                    let resp = match req.send().await {
+                    let build_retry_req =
+                        |retry_client: &diting_net::wire::Client,
+                         force_close: bool,
+                         extra_auth: Option<&str>| {
+                            let mut r = retry_client
+                                .request(current_method.clone(), &current_url)
+                                .gzip(false)
+                                .deflate(false)
+                                .brotli(false)
+                                .zstd(false);
+                            if let Some(ref ck) = hop_cookie_header {
+                                r = r.header("Cookie", ck.clone());
+                            }
+                            r = attach_hop_headers_to_req(
+                                r,
+                                &hop_headers,
+                                hop_cookie_header.is_some(),
+                            );
+                            if let Some(auth_val) = extra_auth {
+                                r = r.header("Authorization", auth_val);
+                            }
+                            if force_close {
+                                r = r.header("Connection", "close");
+                            }
+                            if !current_body.is_empty() {
+                                r = r.body(current_body.clone());
+                            } else if matches!(current_method.as_str(), "POST" | "PUT") {
+                                r = r.body(Vec::new());
+                            }
+                            r
+                        };
+                    let fresh_retry_client = || {
+                        let http_client = http_client.clone();
+                        let current_url = current_url.clone();
+                        let fallback = client.clone();
+                        async move {
+                            match &http_client {
+                                Some(hc) => hc
+                                    .clone_fresh_pool()
+                                    .request_client_vetted(&current_url)
+                                    .await
+                                    .unwrap_or(fallback),
+                                None => fallback,
+                            }
+                        }
+                    };
+                    let mut resp_res = req.send().await;
+                    if let Err(ref e) = resp_res {
+                        let es = format!("{e:?}").to_ascii_lowercase();
+                        let stale_eof = !deps.is_stream_upload
+                            && (es.contains("incomplete")
+                                || es.contains("closed before message completed")
+                                || es.contains("unexpected eof")
+                                || es.contains("connection closed")
+                                || es.contains("broken pipe")
+                                || es.contains("connection reset")
+                                || es.contains("channel closed")
+                                || es.contains("parse")
+                                || es.contains("invalid"));
+                        if stale_eof {
+                            // RFC 9112 §9.6: automatically retry once on a fresh
+                            // connection pool when a reused pooled keep-alive socket
+                            // hits premature EOF after a server closed it.
+                            let rc = fresh_retry_client().await;
+                            resp_res = build_retry_req(&rc, true, None).send().await;
+                        }
+                    }
+                    // RFC 9110 §15.5.22: retry HTTP 421 Misdirected Request once
+                    // on a genuinely new non-coalesced connection when the body is replayable.
+                    if let Ok(ref r) = resp_res {
+                        if r.status().as_u16() == 421 && !deps.is_stream_upload {
+                            let rc = fresh_retry_client().await;
+                            resp_res = build_retry_req(&rc, true, None).send().await;
+                        }
+                    }
+                    // RFC 7617 / XHR §4.5.1: transparently answer an HTTP 401 Basic
+                    // challenge once when explicit XHR credentials or cached session
+                    // credentials are available and no explicit Authorization header
+                    // was supplied by the caller.
+                    if let Ok(ref r) = resp_res {
+                        if r.status().as_u16() == 401
+                            && !deps.is_stream_upload
+                            && credentials_allowed
+                            && !current_is_cross_origin
+                            && !strip_credentials
+                            && !has_explicit_auth
+                            && super::fetch_auth::has_basic_challenge(r.headers())
+                        {
+                            if let Some((u, p)) = explicit_basic_auth.clone().or_else(|| {
+                                super::fetch_auth::lookup_basic_auth(
+                                    &deps.basic_auth_store,
+                                    &current_url,
+                                )
+                            }) {
+                                super::fetch_auth::store_basic_auth(
+                                    &deps.basic_auth_store,
+                                    &current_url,
+                                    &u,
+                                    &p,
+                                );
+                                let auth_hdr = super::fetch_auth::encode_basic_header(&u, &p);
+                                final_hop_headers
+                                    .insert("Authorization".to_string(), auth_hdr.clone());
+                                let rc = fresh_retry_client().await;
+                                resp_res =
+                                    build_retry_req(&rc, false, Some(&auth_hdr)).send().await;
+                            }
+                        }
+                    }
+                    let resp = match resp_res {
                         Ok(r) => r,
                         Err(e) => {
                             drop(_in_flight);
@@ -665,6 +850,26 @@ pub(crate) async fn fetch_url_walk(
                 current_method.as_str(),
                 error,
                 super::fetch_gate::gate_failure(&next_url),
+                next_url.as_str(),
+                next_url.as_str(),
+                &redirect_hops,
+                &redirect_chain,
+                false,
+            ));
+        }
+        // W3C Mixed Content §4.1: block redirects from HTTPS origins to insecure HTTP URLs.
+        if mode != "navigate"
+            && !deps.skip_doc_csp
+            && super::fetch_auth::is_mixed_content_blocked(&page_origin, next_url.as_str())
+        {
+            let error = format!(
+                "Mixed Content: blocked redirected request to insecure '{}'",
+                next_url
+            );
+            return Ok(deps.blocked_outcome(
+                current_method.as_str(),
+                error,
+                diting_net::NetFailure::Other,
                 next_url.as_str(),
                 next_url.as_str(),
                 &redirect_hops,
@@ -890,6 +1095,7 @@ pub(crate) async fn fetch_url_walk(
             request_origin(next_url.as_str()) != request_origin(&current_url);
         if redirect_crosses_origin {
             strip_credentials = true;
+            explicit_basic_auth = None;
         }
         current_url = next_url.to_string();
         prune_redirect_headers(&mut custom_headers, strip_body_headers, strip_credentials);

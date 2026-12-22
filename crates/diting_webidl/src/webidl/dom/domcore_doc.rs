@@ -689,6 +689,12 @@ webidl_cb!(pub(crate) fn cb_doc_get(scope, args, mut rv) {
             rv_opt(&mut rv, super::live_collections::get_or_create_doc_collection(scope, global, this, kind));
         }
         _ => {
+            if is_detached
+                || get_prop(scope, this, "defaultView").is_some_and(|v| v.is_null_or_undefined())
+            {
+                rv.set(v8_str(scope, "").into());
+                return;
+            }
             let bf = v8::Boolean::new(scope, false);
             if call_global(scope, global, "__cookieGate", &[bf.into()]).is_none() {
                 return;
@@ -798,6 +804,11 @@ webidl_cb!(pub(crate) fn cb_doc_set(scope, args) -> Option<()> {
             }
         }
         _ => {
+            if get_prop(scope, this, "_detachedDoc").is_some_and(|v| v.boolean_value(scope))
+                || get_prop(scope, this, "defaultView").is_some_and(|v| v.is_null_or_undefined())
+            {
+                return None;
+            }
             let bt = v8::Boolean::new(scope, true);
             call_global(scope, global, "__cookieGate", &[bt.into()])?;
             if !val.boolean_value(scope) {

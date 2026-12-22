@@ -585,12 +585,27 @@ fn prepare_stylesheet_link(
         .filter(|v| v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_else(|| "inert".to_string());
-    if kind != "sheet" && kind != "preload" && kind != "modulepreload" {
+    let rel_attr = {
+        let rk = v8_str(scope, "rel");
+        call_method(scope, link, "getAttribute", &[rk.into()])
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+    let is_prefetch = !initial_parse && rel_attr.split_ascii_whitespace().any(|t| t == "prefetch");
+    let is_manifest = !initial_parse && rel_attr.split_ascii_whitespace().any(|t| t == "manifest");
+    if kind != "sheet"
+        && kind != "preload"
+        && kind != "modulepreload"
+        && !is_prefetch
+        && !is_manifest
+    {
         let _ = bump_link_load_gen(scope, link);
         set_prop_bool(scope, link, "_ditingLinkPending", false);
         return;
     }
     let is_sheet = kind == "sheet";
+    let is_preload = kind == "preload";
     let is_modulepreload = kind == "modulepreload";
     let as_dest = get_prop(scope, prep, "as")
         .filter(|v| v.boolean_value(scope))
@@ -609,6 +624,12 @@ fn prepare_stylesheet_link(
     let raw = get_prop(scope, prep, "href")
         .filter(|v| v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope))
+        .or_else(|| {
+            let hk = v8_str(scope, "href");
+            call_method(scope, link, "getAttribute", &[hk.into()])
+                .filter(|v| v.is_string() && v.boolean_value(scope))
+                .map(|v| v.to_rust_string_lossy(scope))
+        })
         .unwrap_or_default();
     let nonce_s = prop_str(scope, link, "nonce")
         .filter(|s| !s.is_empty())
@@ -814,7 +835,36 @@ fn prepare_stylesheet_link(
         None
     };
 
-    let fetch_res = if let Some(p) = reused_prom {
+    let link_dest: &str = if is_sheet {
+        "style"
+    } else if is_modulepreload {
+        "script"
+    } else if is_preload {
+        match as_dest.as_str() {
+            "fetch" | "" => "",
+            other => other,
+        }
+    } else if is_manifest {
+        "manifest"
+    } else {
+        ""
+    };
+    let sw_prom = if reused_prom.is_none() {
+        crate::webidl::worker::service_worker_fetch::sw_entry_for_element_or_incumbent(
+            scope,
+            global,
+            Some(link),
+        )
+        .and_then(|(sw_entry, cid)| {
+            crate::webidl::worker::service_worker_fetch::try_dispatch_sw_for_op_fetch(
+                scope, global, sw_entry, &abs, "GET", mode_str, link_dest, false, false, &cid,
+            )
+        })
+    } else {
+        None
+    };
+
+    let fetch_res = if let Some(p) = reused_prom.or(sw_prom) {
         Ok(Some(p))
     } else {
         let get_v = v8_str(scope, "GET");

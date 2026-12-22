@@ -1257,7 +1257,7 @@ pub(super) async fn run_if_waiting(
     session: &str,
 ) -> Result<Out, Failure> {
     let mut out = Out::default();
-    let mut deferred_popup_nav: Option<(String, String)> = None;
+    let mut deferred_popup_nav: Option<(String, super::hub::PendingPopupNav)> = None;
     {
         let mut guard = hub.lock().await;
         let was_waiting = guard
@@ -1315,8 +1315,8 @@ pub(super) async fn run_if_waiting(
             }
         }
     }
-    if let Some((tid, url)) = deferred_popup_nav {
-        super::navigation::navigate_target_bg(hub.clone(), tid, url).await;
+    if let Some((tid, nav)) = deferred_popup_nav {
+        super::navigation::navigate_target_bg_nav(hub.clone(), tid, nav).await;
     }
     out.frames.push(ok(id, Some(session), json!({})));
     Ok(out)

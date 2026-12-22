@@ -238,7 +238,8 @@ pub(crate) fn build_worker_surface<'s>(
         let kv = v8_str(scope, k);
         if global.has(scope, kv.into()) == Some(true) {
             if let Some(v) = global.get(scope, kv.into()) {
-                set_prop(scope, surf, k, v);
+                let _ =
+                    surf.define_own_property(scope, kv.into(), v, v8::PropertyAttribute::DONT_ENUM);
             }
         }
     }

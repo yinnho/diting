@@ -993,6 +993,8 @@ pub fn dress_dedicated_worker_global_scope(
     }
     set_prop_str(scope, global, "name", &init.name);
     set_prop_str(scope, global, "origin", &resolved_origin);
+    let ro_v = v8_str(scope, &resolved_origin);
+    priv_set(scope, global, b"diting#workerOrigin", ro_v.into());
     set_prop_bool(
         scope,
         global,

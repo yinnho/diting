@@ -335,6 +335,16 @@ pub(super) enum PauseKind {
     Instrumentation,
 }
 
+/// Deferred initial navigation for a CDP popup opened while `waitForDebuggerOnStart`
+/// holds the target paused until `Runtime.runIfWaitingForDebugger`.
+#[derive(Clone, Debug)]
+pub(super) struct PendingPopupNav {
+    pub(super) url: String,
+    pub(super) method: Option<String>,
+    pub(super) body: Option<String>,
+    pub(super) initiator_url: Option<String>,
+}
+
 pub(super) struct PageSlot {
     /// The browser socket that created the page. It is the only one that
     /// can name it.
@@ -352,7 +362,7 @@ pub(super) struct PageSlot {
     pub(super) can_access_opener: bool,
     pub(super) popup_id: Option<String>,
     pub(super) ignore_cert_errors: bool,
-    pub(super) pending_popup_url: Option<String>,
+    pub(super) pending_popup_url: Option<PendingPopupNav>,
     pub(super) title: String,
     pub(super) loader: u64,
     /// The document row each loader id was told as, for

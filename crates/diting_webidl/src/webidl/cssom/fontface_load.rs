@@ -247,6 +247,25 @@ fn start_fallback_fetch(
     ast: Local<'_, v8::Array>,
     resolved: &str,
 ) {
+    if let Some((sw_entry, cid)) =
+        crate::webidl::worker::service_worker_fetch::sw_entry_for_element_or_incumbent(
+            scope, global, None,
+        )
+    {
+        if let Some(sw_pr) =
+            crate::webidl::worker::service_worker_fetch::try_dispatch_sw_for_op_fetch(
+                scope, global, sw_entry, resolved, "GET", "cors", "font", false, false, &cid,
+            )
+            .and_then(|v| Local::<v8::Promise>::try_from(v).ok())
+        {
+            if let (Some(ok_cb), Some(err_cb)) =
+                (mk_step_cb(scope, ast, 4), mk_step_cb(scope, ast, 5))
+            {
+                let _ = sw_pr.then2(scope, ok_cb, err_cb);
+                return;
+            }
+        }
+    }
     let has_ops = prop_obj(scope, global, "_OPS")
         .and_then(|o| prop_fn(scope, o, "op_fetch_url"))
         .is_some();

@@ -164,15 +164,18 @@ fn load_import_script_sync<'s>(
         .or_else(|| get_prop(tc, parsed, "url").filter(|v| v.is_string() && v.boolean_value(tc)))
         .map(|v| v.to_rust_string_lossy(tc))
         .unwrap_or_else(|| url.to_string());
-    let b64 = get_prop(tc, parsed, "bodyBase64")
+    let b64_str = get_prop(tc, parsed, "bodyBase64")
         .filter(|v| v.is_string())
-        .unwrap_or_else(|| v8_str(tc, "").into());
-    let bytes = call_global(tc, global, "_base64ToUint8Array", &[b64])?;
-    let td_ctor = prop_fn(tc, global, "TextDecoder")?;
-    let utf8 = v8_str(tc, "utf-8");
-    let td = td_ctor.new_instance(tc, &[utf8.into()])?;
-    let text = call_method(tc, td, "decode", &[bytes])?;
-    if tc.has_caught() || !text.is_string() {
+        .map(|v| v.to_rust_string_lossy(tc))
+        .unwrap_or_default();
+    let raw_bytes =
+        crate::webidl::core::b64::decode_forgiving(b64_str.as_bytes()).unwrap_or_default();
+    let utf8_bytes = raw_bytes
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(&raw_bytes);
+    let decoded = String::from_utf8_lossy(utf8_bytes);
+    let text: Local<v8::Value> = v8_str(tc, &decoded).into();
+    if tc.has_caught() {
         return None;
     }
     Some((text, final_url))

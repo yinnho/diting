@@ -118,18 +118,35 @@ fn resolve_cookie_url_with_site(
     doc_url_str: &str,
 ) -> Option<(url::Url, bool)> {
     let realm = url::Url::parse(realm_url_str).ok()?;
-    let trimmed = doc_url_str.trim();
-    if trimmed.is_empty()
+    let (url_part, chain_part) = doc_url_str.split_once('\0').unwrap_or((doc_url_str, ""));
+    let trimmed = url_part.trim();
+    let cand = if trimmed.is_empty()
         || trimmed.eq_ignore_ascii_case("about:blank")
         || trimmed.eq_ignore_ascii_case("about:srcdoc")
     {
-        return Some((realm, true));
+        realm.clone()
+    } else {
+        let u = url::Url::parse(trimmed).ok()?;
+        if !matches!(u.scheme(), "http" | "https") {
+            return None;
+        }
+        u
+    };
+    let mut same_site = diting_net::site::is_same_site(&realm, &cand);
+    if same_site && !chain_part.is_empty() {
+        for anc in chain_part.split('\n').filter(|s| !s.is_empty()) {
+            if anc == "null" {
+                same_site = false;
+                break;
+            }
+            if let Ok(anc_u) = url::Url::parse(anc) {
+                if !diting_net::site::is_same_site(&anc_u, &cand) {
+                    same_site = false;
+                    break;
+                }
+            }
+        }
     }
-    let cand = url::Url::parse(trimmed).ok()?;
-    if !matches!(cand.scheme(), "http" | "https") {
-        return None;
-    }
-    let same_site = diting_net::site::is_same_site(&realm, &cand);
     Some((cand, same_site))
 }
 

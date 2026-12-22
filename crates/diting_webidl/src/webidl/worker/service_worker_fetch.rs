@@ -16,6 +16,10 @@ use super::service_worker::{
     settle_ready_waiters_if_possible, sync_sw_from_host, RE_REG_OBJ, RE_SW_OBJ, RE_UNREGISTERED,
     RE_WSELF, ST_CONTROLLER, ST_INFLIGHT, ST_INTERNAL_DEPTH, ST_REGS,
 };
+pub(crate) use super::service_worker_clients::{
+    attach_iframe_sw_controller, find_active_sw_entry_for_url, is_sw_entry_active, sw_clients_get,
+    sw_clients_match_all, sw_entry_for_element_or_incumbent,
+};
 use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::dom::domcore_node::ops_obj;
 use crate::webidl::dom::event_hooks::is_instance_of_ctor;
@@ -26,6 +30,7 @@ use crate::webidl::perf::navigator_subs::{new_dom_exception, promise_reject, pro
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_sw_body_ok, cb_sw_body_err, cb_sw_install_task, cb_sw_installed_ok, cb_sw_installed_err,
     cb_sw_activated_ok, cb_sw_respond_with, cb_sw_fetch_ok, cb_sw_fetch_err, cb_sw_mgr_method,
+    cb_sw_abort_bridge, cb_sw_resp_to_op, cb_sw_resp_bytes_to_op,
 );
 
 const MAX_SW_SCRIPT_BYTES: usize = 4 * 1024 * 1024;
@@ -516,6 +521,11 @@ webidl_cb!(fn cb_sw_fetch_ok(scope, global, args, mut rv) {
             let bv = v8_str(scope, "basic");
             def_own_val(scope, ro, "type", bv.into(), true);
         }
+        if let Some(caller_sig) = idx_obj(scope, fctx, 7) {
+            crate::webidl::fetch::fetch_stream::rebind_response_abort_signal(
+                scope, global, ro, caller_sig,
+            );
+        }
         if let (Some(t0), Some(uv), Some(iv)) = (
             fctx.get_index(scope, 0),
             fctx.get_index(scope, 1),
@@ -545,6 +555,151 @@ webidl_cb!(fn cb_sw_fetch_err(scope) {
     throw_type_error(scope, "Failed to fetch");
 });
 
+webidl_cb!(fn cb_sw_abort_bridge(scope, global, args) -> Option<()> {
+    let pair = as_arr(args.data())?;
+    let sw_ac = idx_obj(scope, pair, 0)?;
+    let caller_sig = idx_obj(scope, pair, 1)?;
+    let raw_reason =
+        get_prop(scope, caller_sig, "reason").unwrap_or_else(|| v8::undefined(scope).into());
+    let cloned_reason = {
+        v8::tc_scope!(let tc, scope);
+        let cloned = call_global(tc, global, "structuredClone", &[raw_reason]);
+        if tc.has_caught() {
+            tc.reset();
+            if let Some(ro) = as_obj(raw_reason) {
+                let name_s = get_prop(tc, ro, "name")
+                    .filter(|v| !v.is_undefined())
+                    .map(|v| v.to_rust_string_lossy(tc))
+                    .unwrap_or_else(|| "Error".to_string());
+                let msg_s = get_prop(tc, ro, "message")
+                    .filter(|v| !v.is_undefined())
+                    .map(|v| v.to_rust_string_lossy(tc))
+                    .unwrap_or_default();
+                let tc_global = tc.get_current_context().global(tc);
+                let is_dom_ex = prop_obj(tc, tc_global, "DOMException")
+                    .is_some_and(|c| c.is_function() && is_instance_of_ctor(tc, raw_reason, c))
+                    || get_prop(tc, ro, "code").is_some_and(|v| v.is_number());
+                if is_dom_ex {
+                    new_dom_exception(tc, tc_global, &msg_s, Some(&name_s))
+                } else {
+                    let mv = v8_str(tc, &msg_s);
+                    let err_o = prop_fn(tc, tc_global, "Error")
+                        .and_then(|c| c.new_instance(tc, &[mv.into()]))
+                        .unwrap_or_else(|| v8::Object::new(tc));
+                    set_prop_str(tc, err_o, "name", &name_s);
+                    set_prop_str(tc, err_o, "message", &msg_s);
+                    err_o.into()
+                }
+            } else {
+                raw_reason
+            }
+        } else {
+            cloned.unwrap_or(raw_reason)
+        }
+    };
+    let _ = call_method(scope, sw_ac, "abort", &[cloned_reason]);
+});
+
+webidl_cb!(fn cb_sw_resp_bytes_to_op(scope, _global, args, mut rv) -> Option<()> {
+    let meta = as_arr(args.data())?;
+    let out = idx_obj(scope, meta, 0)?;
+    let bytes_v = args.get(0);
+    let raw = crate::webidl::fetch::fetch_helpers::read_bytes_from_val(scope, bytes_v);
+    let b64 = crate::webidl::fetch::fetch_helpers::encode_base64(&raw);
+    let txt = String::from_utf8_lossy(&raw);
+    set_prop_str(scope, out, "bodyBase64", &b64);
+    set_prop_str(scope, out, "body", &txt);
+    rv.set(out.into());
+});
+
+webidl_cb!(fn cb_sw_resp_to_op(scope, global, args, mut rv) -> Option<()> {
+    let fallback_url = if args.data().is_string() {
+        args.data().to_rust_string_lossy(scope)
+    } else {
+        String::new()
+    };
+    let ro = as_obj(args.get(0))?;
+    let out = v8::Object::new(scope);
+    let status = prop_i32(scope, ro, "status").unwrap_or(200);
+    let st_v = v8::Integer::new(scope, status);
+    set_prop(scope, out, "status", st_v.into());
+    if let Some(st_txt) = get_prop(scope, ro, "statusText").filter(|v| v.is_string()) {
+        set_prop(scope, out, "status_text", st_txt);
+    }
+    let resp_url = get_prop(scope, ro, "url")
+        .filter(|v| v.is_string() && v.boolean_value(scope))
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or(fallback_url);
+    set_prop_str(scope, out, "url", &resp_url);
+    set_prop_str(scope, out, "final_url", &resp_url);
+    let hdr_out = v8::Object::new(scope);
+    if let Some(hdrs) = prop_obj(scope, ro, "headers") {
+        if let Some(wire_pairs) =
+            crate::webidl::fetch::headers_api::headers_wire_entries(scope, global, hdrs)
+        {
+            for (k, v) in wire_pairs {
+                set_prop_str(scope, hdr_out, &k.to_ascii_lowercase(), &v);
+            }
+        }
+    }
+    set_prop(scope, out, "headers", hdr_out.into());
+    set_prop_str(scope, out, "body", "");
+    set_prop_str(scope, out, "bodyBase64", "");
+    if let Some(ab_p) = call_method(scope, ro, "arrayBuffer", &[]).and_then(as_obj) {
+        let meta = v8::Array::new(scope, 1);
+        meta.set_index(scope, 0, out.into());
+        if let Some(cb) = make_native_fn(scope, cb_sw_resp_bytes_to_op, "", 1, Some(meta.into())) {
+            if let Some(chained) = call_method(scope, ab_p, "then", &[cb.into()]) {
+                rv.set(chained);
+                return None;
+            }
+        }
+    }
+    rv.set(out.into());
+});
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_dispatch_sw_for_op_fetch<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    sw_entry: Local<'_, v8::Array>,
+    url: &str,
+    method: &str,
+    mode: &str,
+    destination: &str,
+    is_reload: bool,
+    is_history: bool,
+    client_id: &str,
+) -> Option<Local<'s, v8::Value>> {
+    let init = v8::Object::new(scope);
+    set_prop_str(scope, init, "method", method);
+    if mode != "navigate" && !mode.is_empty() {
+        set_prop_str(scope, init, "mode", mode);
+    }
+    let uv = v8_str(scope, url);
+    let sw_p = try_dispatch_sw_fetch_ex(
+        scope,
+        global,
+        uv.into(),
+        init,
+        false,
+        url,
+        method,
+        None,
+        0.0,
+        destination,
+        Some(sw_entry),
+        destination,
+        (mode == "navigate").then_some("navigate"),
+        is_reload,
+        is_history,
+        Some(client_id),
+    )?;
+    let sw_po = as_obj(sw_p)?;
+    let cb = make_native_fn(scope, cb_sw_resp_to_op, "", 1, Some(uv.into()))?;
+    call_method(scope, sw_po, "then", &[cb.into()])
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_dispatch_sw_fetch<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -557,6 +712,39 @@ pub(crate) fn try_dispatch_sw_fetch<'s>(
     signal: Option<Local<'s, v8::Value>>,
     rt_t0: f64,
     rt_init: &str,
+) -> Option<Local<'s, v8::Value>> {
+    let dest = crate::webidl::core::v8_util::get_priv_val(
+        scope,
+        init,
+        crate::webidl::core::v8_util::PRIV_FETCH_DESTINATION,
+    )
+    .filter(|v| v.is_string())
+    .map(|v| v.to_rust_string_lossy(scope))
+    .unwrap_or_default();
+    try_dispatch_sw_fetch_ex(
+        scope, global, input, init, is_req, url, method, signal, rt_t0, rt_init, None, &dest, None,
+        false, false, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_dispatch_sw_fetch_ex<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    input: Local<'_, v8::Value>,
+    init: Local<'_, v8::Object>,
+    is_req: bool,
+    url: &str,
+    method: &str,
+    signal: Option<Local<'_, v8::Value>>,
+    rt_t0: f64,
+    rt_init: &str,
+    explicit_entry: Option<Local<'_, v8::Array>>,
+    destination: &str,
+    mode_override: Option<&str>,
+    is_reload: bool,
+    is_history: bool,
+    explicit_client_id: Option<&str>,
 ) -> Option<Local<'s, v8::Value>> {
     let sw_only = prop_bool(scope, init, "__diting_sw_only");
     let sw_miss = |scope: &mut v8::PinScope<'s, '_>| -> Option<Local<'s, v8::Value>> {
@@ -589,17 +777,70 @@ pub(crate) fn try_dispatch_sw_fetch<'s>(
         return sw_miss(scope);
     }
     if (flags & 2) != 0 {
-        sync_sw_from_host(scope, global);
+        let g = scope.get_current_context().global(scope);
+        sync_sw_from_host(scope, g);
     }
-    let Some(st) = peek_sw_state(scope, global) else {
-        return sw_miss(scope);
-    };
-    let Some(ctrl) = idx_arr(scope, st, ST_CONTROLLER) else {
-        return sw_miss(scope);
+    let (ctrl, client_id) = if let Some(entry) = explicit_entry {
+        if !is_sw_entry_active(scope, entry) {
+            return sw_miss(scope);
+        }
+        (
+            entry,
+            explicit_client_id
+                .unwrap_or("client-document-1")
+                .to_string(),
+        )
+    } else if let Some(iw) =
+        crate::webidl::iframe::iframe_win_native::current_realm_win(scope, global)
+            .or_else(|| crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global))
+    {
+        let Some(entry) = get_prop(scope, iw, "_swControllerEntry")
+            .and_then(as_arr)
+            .filter(|e| is_sw_entry_active(scope, *e))
+        else {
+            return sw_miss(scope);
+        };
+        let cid = get_prop(scope, iw, "_swClientId")
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_else(|| "client-document-1".to_string());
+        (entry, cid)
+    } else {
+        let Some(st) = peek_sw_state(scope, global) else {
+            return sw_miss(scope);
+        };
+        let Some(ctrl) = idx_arr(scope, st, ST_CONTROLLER) else {
+            return sw_miss(scope);
+        };
+        (ctrl, "client-document-1".to_string())
     };
     let Some(wself) = idx_obj(scope, ctrl, RE_WSELF) else {
         return sw_miss(scope);
     };
+
+    let sw_signal: Option<Local<v8::Value>> = signal.and_then(as_obj).and_then(|caller_sig| {
+        let ac_ctor = prop_fn(scope, global, "AbortController")?;
+        let sw_ac = ac_ctor.new_instance(scope, &[])?;
+        let pair = v8::Array::new(scope, 2);
+        pair.set_index(scope, 0, sw_ac.into());
+        pair.set_index(scope, 1, caller_sig.into());
+        if let Some(on_ab) = make_native_fn(scope, cb_sw_abort_bridge, "", 0, Some(pair.into())) {
+            if prop_bool(scope, caller_sig, "aborted") {
+                let _ = on_ab.call(scope, global.into(), &[]);
+            } else {
+                let ev = v8_str(scope, "abort");
+                let opts = v8::Object::new(scope);
+                set_prop_bool(scope, opts, "once", true);
+                let _ = call_method(
+                    scope,
+                    caller_sig,
+                    "addEventListener",
+                    &[ev.into(), on_ab.into(), opts.into()],
+                );
+            }
+        }
+        get_prop(scope, sw_ac, "signal")
+    });
 
     let Some(req_ctor) = prop_fn(scope, global, "Request") else {
         return sw_miss(scope);
@@ -608,10 +849,6 @@ pub(crate) fn try_dispatch_sw_fetch<'s>(
     let Some(sw_req): Option<Local<v8::Value>> = ({
         v8::tc_scope!(let tc, scope);
         let built = if is_req {
-            // Clone `input` rather than calling `new Request(input, init)`,
-            // which consumes `input`'s body and breaks network fallback
-            // (`__diting_reqTake(input)`) whenever a ServiceWorker fetch
-            // listener lets a POST/FormData request pass through unhandled.
             as_obj(input)
                 .and_then(|ro| call_method(tc, ro, "clone", &[]))
                 .and_then(as_obj)
@@ -633,6 +870,9 @@ pub(crate) fn try_dispatch_sw_fetch<'s>(
                     set_prop(tc, rinit, k, v);
                 }
             }
+            if let Some(sws) = sw_signal {
+                set_prop(tc, rinit, "signal", sws);
+            }
             req_ctor.new_instance(tc, &[uv.into(), rinit.into()])
         };
         if tc.has_caught() {
@@ -644,9 +884,28 @@ pub(crate) fn try_dispatch_sw_fetch<'s>(
     }) else {
         return sw_miss(scope);
     };
+    if is_req {
+        if let (Some(sws), Some(slot)) = (
+            sw_signal,
+            crate::webidl::fetch::request_api::read_req_slot_opt(scope, sw_req),
+        ) {
+            set_prop(scope, slot, "signal", sws);
+        }
+    }
+    if !destination.is_empty() || mode_override.is_some() || is_reload || is_history {
+        crate::webidl::fetch::request_api::set_request_nav_meta(
+            scope,
+            sw_req,
+            destination,
+            mode_override,
+            is_reload,
+            is_history,
+        );
+    }
 
-    let (fev, _wait_arr) = make_extendable_event(scope, global, "fetch");
-    let cid = v8_str(scope, "client-document-1");
+    let g_cur = scope.get_current_context().global(scope);
+    let (fev, _wait_arr) = make_extendable_event(scope, g_cur, "fetch");
+    let cid = v8_str(scope, &client_id);
     let empty_s = v8_str(scope, "");
     def_own_val(scope, fev, "request", sw_req, true);
     def_own_val(scope, fev, "clientId", cid.into(), true);
@@ -678,7 +937,7 @@ pub(crate) fn try_dispatch_sw_fetch<'s>(
     let pctor = prop_obj(scope, global, "Promise")?;
     let resolved = call_method(scope, pctor, "resolve", &[resp_arg]).and_then(as_obj)?;
 
-    let fctx = v8::Array::new(scope, 7);
+    let fctx = v8::Array::new(scope, 8);
     let t0_v = v8::Number::new(scope, rt_t0);
     let init_v = v8_str(scope, rt_init);
     let redir_v = get_prop(scope, init, "redirect")
@@ -698,6 +957,9 @@ pub(crate) fn try_dispatch_sw_fetch<'s>(
     fctx.set_index(scope, 4, fl_v.into());
     fctx.set_index(scope, 5, om_v.into());
     fctx.set_index(scope, 6, init.into());
+    if let Some(sig) = signal.filter(|v| v.is_object()) {
+        fctx.set_index(scope, 7, sig);
+    }
 
     let on_ok = make_native_fn(scope, cb_sw_fetch_ok, "", 1, Some(fctx.into()))?;
     let on_err = make_native_fn(scope, cb_sw_fetch_err, "", 1, None)?;

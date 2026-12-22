@@ -774,18 +774,23 @@ pub(crate) fn is_script_element(
 }
 
 pub(crate) fn decode_js_url_body(raw_trimmed: &str) -> Option<String> {
-    // WHATWG URL §4.3: strip all ASCII tab and newline characters from input
-    // before scheme matching and percent-decoding (percent-encoded `%09`/`%0A`/`%0D`
-    // survive URL parsing and decode to literal control characters below).
-    let stripped: String = raw_trimmed
-        .trim_matches(|c: char| c <= '\u{0020}')
-        .chars()
-        .filter(|&c| !matches!(c, '\t' | '\n' | '\r'))
-        .collect();
-    if stripped.len() < 11 || !stripped.as_bytes()[..11].eq_ignore_ascii_case(b"javascript:") {
+    // HTML §7.1.6.1 ("Evaluating a javascript: URL"):
+    // 1. Parse through the WHATWG URL parser (which strips C0/space edges and
+    //    ASCII tab/newline, validates authority/host/port, and normalizes path
+    //    dot segments such as `javascript://host/1%0a//../0/...`).
+    // 2. Reject inputs that fail URL parsing or whose scheme is not `javascript`.
+    // 3. Serialize excluding fragment (`#...`), drop leading `javascript:`, and
+    //    UTF-8 percent-decode the remaining path + query.
+    let parsed = url::Url::parse(raw_trimmed).ok()?;
+    if parsed.scheme() != "javascript" {
         return None;
     }
-    let bytes = &stripped.as_bytes()[11..];
+    let full = parsed.as_str();
+    let without_frag = full.split('#').next().unwrap_or(full);
+    let body = without_frag
+        .strip_prefix("javascript:")
+        .or_else(|| without_frag.get(11..))?;
+    let bytes = body.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {

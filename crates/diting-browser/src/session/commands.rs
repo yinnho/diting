@@ -346,6 +346,16 @@ pub enum SessionCommand {
         park: bool,
         reply: NavigateCdpReply,
     },
+    /// [`SessionCommand::NavigateCdp`] carrying optional HTTP method, body,
+    /// and initiating document URL (for popups and `<form target="_blank">`).
+    NavigateCdpOpts {
+        url: String,
+        park: bool,
+        method: Option<String>,
+        body: Option<String>,
+        initiator_url: Option<String>,
+        reply: NavigateCdpReply,
+    },
     /// [`SessionCommand::NavigateCdp`] for a step inside the session
     /// history (`Page.navigateToHistoryEntry`): the entry at `index` is
     /// navigated to, the cursor moves with it.

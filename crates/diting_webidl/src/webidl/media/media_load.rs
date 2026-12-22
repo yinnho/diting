@@ -392,10 +392,22 @@ fn start_direct_media_fetch(
     resolved: &str,
 ) {
     let (rt, dest) = media_rt_and_dest(tag);
+    let el_opt = idx_obj(scope, ast, 0);
+    let sw_prom = crate::webidl::worker::service_worker_fetch::sw_entry_for_element_or_incumbent(
+        scope, global, el_opt,
+    )
+    .and_then(|(sw_entry, cid)| {
+        crate::webidl::worker::service_worker_fetch::try_dispatch_sw_for_op_fetch(
+            scope, global, sw_entry, resolved, "GET", "no-cors", dest, false, false, &cid,
+        )
+    })
+    .and_then(|v| Local::<v8::Promise>::try_from(v).ok());
     let origin = page_origin(scope, global);
     let hdr_json = format!(r#"{{"__diting_resource_type":"{rt}","Sec-Fetch-Dest":"{dest}"}}"#);
     if let (Some(pr), Some(ok_cb), Some(err_cb)) = (
-        call_op_fetch_media(scope, global, resolved, "GET", &hdr_json, "", &origin),
+        sw_prom.or_else(|| {
+            call_op_fetch_media(scope, global, resolved, "GET", &hdr_json, "", &origin)
+        }),
         mk_step_cb(scope, ast, 4),
         mk_step_cb(scope, ast, 5),
     ) {

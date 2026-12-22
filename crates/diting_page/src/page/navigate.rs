@@ -262,6 +262,18 @@ impl Page {
         self.navigation_timeout_ms = ms;
     }
 
+    pub async fn navigate_with_wait_post_initiator(
+        &mut self,
+        url_str: &str,
+        wait_until: crate::lifecycle::WaitUntil,
+        method: &str,
+        body: &str,
+        initial_referrer: &str,
+    ) -> Result<(), PageError> {
+        self.navigate_with_wait_post_ref(url_str, wait_until, method, body, initial_referrer)
+            .await
+    }
+
     pub(super) async fn navigate_with_wait_post_ref(
         &mut self,
         url_str: &str,

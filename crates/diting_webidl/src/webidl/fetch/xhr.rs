@@ -11,7 +11,7 @@ use super::xhr_gate::{
     dispatch_xhr_upload_events, prepare_xhr_upload_body, send_sync_xhr, xhr_set_with_credentials,
 };
 use super::xhr_resp::{
-    cb_xhr_body_then, cb_xhr_hdr_foreach, cb_xhr_resp_catch, cb_xhr_resp_then,
+    cb_xhr_body_then, cb_xhr_hdr_foreach, cb_xhr_resp_catch, cb_xhr_resp_then, cb_xhr_stream_step,
     cb_xhr_timeout_timer, schedule_xhr_timeout_timer,
 };
 use crate::webidl::core::v8_helpers::rv_opt;
@@ -29,10 +29,10 @@ const XHR_CONSTS: [(&str, i32); 5] = [
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_xhr_ctor, cb_xhr_method, cb_xhr_timeout_timer, cb_xhr_resp_then, cb_xhr_body_then,
-    cb_xhr_resp_catch, cb_xhr_hdr_foreach, cb_xhr_event_handler,
+    cb_xhr_stream_step, cb_xhr_resp_catch, cb_xhr_hdr_foreach, cb_xhr_event_handler,
 );
 
-const PRIV_XHR_BAG: &[u8] = b"diting#xhr_bag";
+pub(crate) const PRIV_XHR_BAG: &[u8] = b"diting#xhr_bag";
 
 fn xhr_upload_brand_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
     let k = v8_str(scope, "diting:xhr_upload_brand");
@@ -263,10 +263,19 @@ webidl_cb!(fn cb_xhr_ctor(scope, args) -> Option<()> {
     set_prop(scope, bag, "timedOut", f.into());
     set_prop(scope, bag, "aborted", f.into());
     set_prop(scope, bag, "seq", z.into());
-    let inc_v: Local<v8::Value> = crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global)
-        .map(Into::into)
-        .unwrap_or(null_v);
+    let cur_realm = crate::webidl::iframe::iframe_win_native::current_realm_win(scope, global);
+    let inc_opt = cur_realm
+        .or_else(|| crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global));
+    let inc_v: Local<v8::Value> = inc_opt.map(Into::into).unwrap_or(null_v);
     set_prop(scope, bag, "incumbentWin", inc_v);
+    if let Some(aw) = inc_opt {
+        set_prop(scope, bag, "assocWin", aw.into());
+        if let Some(fe) = crate::webidl::iframe::iframe_nav::frame_el_of_win(scope, aw) {
+            set_prop(scope, bag, "assocFrameEl", fe.into());
+            let lseq = prop_i32(scope, fe, "_iframeLoadSeq").unwrap_or(0);
+            set_prop_i32(scope, bag, "assocLoadSeq", lseq);
+        }
+    }
     priv_set(scope, this, PRIV_XHR_BAG, bag.into());
 });
 
@@ -358,6 +367,11 @@ webidl_cb!(fn cb_xhr_method(scope, global, args, mut rv) -> Option<()> {
         }
         5 => {
             // send(body)
+            // WebIDL argument conversion (`XMLHttpRequestBodyInit`) runs BEFORE XHR §4.6.3
+            // state checks (e.g., `toString()` may call `open()`, `abort()`, or `send()`).
+            let raw_body = args.get(0);
+            let converted_body =
+                super::xhr_helpers::xhr_validate_send_body(scope, global, raw_body)?;
             let rs = prop_i32(scope, this, "readyState").unwrap_or(0);
             let sent = prop_bool(scope, bag, "sent");
             if rs != 1 || sent {
@@ -369,14 +383,10 @@ webidl_cb!(fn cb_xhr_method(scope, global, args, mut rv) -> Option<()> {
                 );
                 return None;
             }
-            if prop_bool(scope, bag, "aborted") {
+            if !super::xhr_helpers::xhr_check_doc_fully_active(scope, global, bag, "send") {
                 return None;
             }
-            let raw_body = args.get(0);
-            // WebIDL argument conversion runs BEFORE GET/HEAD body ignoring and before setting sent flag.
-            if !super::xhr_helpers::xhr_validate_send_body(scope, global, raw_body) {
-                return None;
-            }
+            set_prop_bool(scope, bag, "aborted", false);
             set_prop_bool(scope, bag, "sent", true);
             let iurl = crate::webidl::perf::perf_rt::capture_initiator_url(scope, global);
             set_prop_str(scope, bag, "_initiatorUrl", &iurl);
@@ -426,7 +436,7 @@ webidl_cb!(fn cb_xhr_method(scope, global, args, mut rv) -> Option<()> {
             {
                 v8::undefined(scope).into()
             } else {
-                raw_body
+                converted_body
             };
             let rtype_s = prop_str_lossy(scope, xs, "responseType").unwrap_or_default();
             let empty_resp = super::xhr_helpers::xhr_empty_response_for_type(scope, &rtype_s);
@@ -557,9 +567,7 @@ webidl_cb!(fn cb_xhr_method(scope, global, args, mut rv) -> Option<()> {
             let send_t0 = perf_now(scope, global);
             set_prop_f64(scope, bag, "sendStartMs", send_t0);
             super::xhr_helpers::xhr_register_stop_hook(scope, global, this, bag);
-            if timeout > 0.0 {
-                schedule_xhr_timeout_timer(scope, global, this, bag, cur_seq, timeout);
-            }
+            super::xhr_helpers::xhr_register_active_for_win(scope, this, bag);
 
             set_prop_str(scope, global, "_initiatorHint", "xmlhttprequest");
             let uv = v8_str(scope, &url);
@@ -572,6 +580,30 @@ webidl_cb!(fn cb_xhr_method(scope, global, args, mut rv) -> Option<()> {
                     let hdrs_for_fetch =
                         clone_headers_with_ct(scope, h, default_ct.as_deref(), is_utf8_body);
                     set_prop(scope, opts, "headers", hdrs_for_fetch.into());
+                }
+                if timeout > 0.0 {
+                    let t_ms = v8_str(scope, &(timeout.ceil() as u64).max(1).to_string());
+                    crate::webidl::core::v8_util::set_priv_val(
+                        scope,
+                        opts,
+                        "diting:fetch_xhr_timeout_ms",
+                        t_ms.into(),
+                    );
+                } else {
+                    crate::webidl::core::v8_util::set_priv_bool(
+                        scope,
+                        opts,
+                        "diting:fetch_stream_xhr",
+                        true,
+                    );
+                }
+                if let Some(ba) = get_prop(scope, bag, "basicAuth").filter(|v| v.is_string()) {
+                    crate::webidl::core::v8_util::set_priv_val(
+                        scope,
+                        opts,
+                        "diting:fetch_basic_auth",
+                        ba,
+                    );
                 }
                 set_prop(scope, opts, "body", eff_body);
                 set_prop_str(scope, opts, "mode", "cors");

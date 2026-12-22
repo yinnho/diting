@@ -76,6 +76,7 @@ webidl_cb!(pub(crate) fn cb_xhr_timeout_timer(scope, args) -> Option<()> {
     set_prop(scope, bag, "aborted", t.into());
     set_prop(scope, bag, "sent", f.into());
     super::xhr_helpers::xhr_unregister_stop_hook(scope, global, bag);
+    super::xhr_helpers::xhr_unregister_active_for_win(scope, xhr, bag);
     abort_xhr_controller(scope, bag);
     super::xhr_helpers::xhr_clear_response_fields(scope, global, xhr, bag);
     let saved_inc = get_prop(scope, bag, "incumbentWin")
@@ -182,6 +183,34 @@ webidl_cb!(pub(crate) fn cb_xhr_resp_then(scope, args, mut rv) -> Option<()> {
         return None;
     }
 
+    // WHATWG XHR §4.6.3: when `resp.body` exposes a live `ReadableStream`,
+    // pump chunks incrementally so `readyState = LOADING (3)` and `progress`
+    // fire as chunks arrive with growing `responseText`.
+    if let Some(body_stream) = prop_obj(scope, resp, "body")
+        .filter(|b| prop_fn(scope, *b, "getReader").is_some())
+    {
+        if let Some(reader) = call_method(scope, body_stream, "getReader", &[]).and_then(as_obj) {
+            let scfg = v8::Array::new(scope, 9);
+            scfg.set_index(scope, 0, xhr.into());
+            scfg.set_index(scope, 1, bag.into());
+            let ctv = v8_str(scope, &ctype);
+            scfg.set_index(scope, 2, ctv.into());
+            let seq_v = v8::Integer::new(scope, expected_seq);
+            scfg.set_index(scope, 3, seq_v.into());
+            let cl_num = v8::Number::new(scope, cl_val);
+            scfg.set_index(scope, 4, cl_num.into());
+            scfg.set_index(scope, 5, reader.into());
+            let chunks = v8::Array::new(scope, 0);
+            scfg.set_index(scope, 6, chunks.into());
+            let z0 = v8::Number::new(scope, 0.0);
+            scfg.set_index(scope, 7, z0.into());
+            let fl = v8::Boolean::new(scope, false);
+            scfg.set_index(scope, 8, fl.into());
+            rv_opt(&mut rv, xhr_stream_pump_next(scope, reader, scfg));
+            return None;
+        }
+    }
+
     let ab_p = call_method(scope, resp, "arrayBuffer", &[]).and_then(as_obj)?;
     let bcfg = v8::Array::new(scope, 5);
     bcfg.set_index(scope, 0, xhr.into());
@@ -197,6 +226,257 @@ webidl_cb!(pub(crate) fn cb_xhr_resp_then(scope, args, mut rv) -> Option<()> {
     }
 });
 
+fn cancel_reader_quiet(scope: &mut v8::PinScope<'_, '_>, reader: Local<'_, v8::Object>) {
+    v8::tc_scope!(let tc, scope);
+    if let Some(cp) = call_method(tc, reader, "cancel", &[]).and_then(as_obj) {
+        if let Some(noop) = v8::Function::builder(
+            |_: &mut v8::PinScope<'_, '_>,
+             _: v8::FunctionCallbackArguments<'_>,
+             _: v8::ReturnValue<'_>| {},
+        )
+        .build(tc)
+        {
+            let _ = call_method(tc, cp, "catch", &[noop.into()]);
+        }
+    }
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
+
+fn xhr_stream_pump_next<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    reader: Local<'_, v8::Object>,
+    scfg: Local<'s, v8::Array>,
+) -> Option<Local<'s, v8::Value>> {
+    let read_p = call_method(scope, reader, "read", &[]).and_then(as_obj)?;
+    let on_step = make_native_fn(scope, cb_xhr_stream_step, "", 1, Some(scfg.into()))?;
+    call_method(scope, read_p, "then", &[on_step.into()])
+}
+
+fn concat_chunk_bytes<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    chunks: Local<'_, v8::Array>,
+    total_len: usize,
+) -> (Local<'s, v8::ArrayBuffer>, Local<'s, v8::Uint8Array>) {
+    let ab = v8::ArrayBuffer::new(scope, total_len);
+    if total_len > 0 {
+        let store = ab.get_backing_store();
+        let mut off = 0usize;
+        for i in 0..chunks.length() {
+            let Some(v) = chunks.get_index(scope, i) else {
+                continue;
+            };
+            let Ok(view) = Local::<v8::ArrayBufferView>::try_from(v) else {
+                continue;
+            };
+            let n = view.byte_length().min(total_len.saturating_sub(off));
+            if n == 0 {
+                continue;
+            }
+            let mut tmp = vec![0u8; n];
+            view.copy_contents(&mut tmp);
+            for (j, &b) in tmp.iter().enumerate() {
+                store[off + j].set(b);
+            }
+            off += n;
+        }
+    }
+    let u8a = v8::Uint8Array::new(scope, ab, 0, total_len).expect("Uint8Array alloc");
+    (ab, u8a)
+}
+
+webidl_cb!(pub(crate) fn cb_xhr_stream_step(scope, args, mut rv) -> Option<()> {
+    let scfg = as_arr(args.data())?;
+    let global = scope.get_current_context().global(scope);
+    let (Some(xhr), Some(bag), Some(reader), Some(chunks)) = (
+        idx_obj(scope, scfg, 0),
+        idx_obj(scope, scfg, 1),
+        idx_obj(scope, scfg, 5),
+        scfg.get_index(scope, 6).and_then(as_arr),
+    ) else {
+        return None;
+    };
+    let expected_seq = idx_i32(scope, scfg, 3).unwrap_or(0);
+    if prop_bool(scope, bag, "aborted") || prop_i32(scope, bag, "seq") != Some(expected_seq) {
+        cancel_reader_quiet(scope, reader);
+        return None;
+    }
+    let res = as_obj(args.get(0))?;
+    let done = prop_bool(scope, res, "done");
+    let ctype = idx_str_lossy(scope, scfg, 2).unwrap_or_default();
+    let cl_hdr = idx_f64(scope, scfg, 4).unwrap_or(-1.0);
+    let mut loaded_bytes = idx_f64(scope, scfg, 7).unwrap_or(0.0);
+    let mut emitted_any = scfg
+        .get_index(scope, 8)
+        .is_some_and(|v| v.boolean_value(scope));
+    let xs = lift_slot(scope, global, xhr)?;
+    let status_cur = prop_i32(scope, xs, "status").unwrap_or(0);
+
+    if !done {
+        if let Some(chunk_v) = get_prop(scope, res, "value") {
+            if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(chunk_v) {
+                let n = view.byte_length();
+                if n > 0 {
+                    let idx = chunks.length();
+                    chunks.set_index(scope, idx, chunk_v);
+                    loaded_bytes += n as f64;
+                    let lv = v8::Number::new(scope, loaded_bytes);
+                    scfg.set_index(scope, 7, lv.into());
+                    let tv = v8::Boolean::new(scope, true);
+                    scfg.set_index(scope, 8, tv.into());
+                    emitted_any = true;
+
+                    let rtype_cur = prop_str_lossy(scope, xs, "responseType").unwrap_or_default();
+                    if rtype_cur.is_empty() || rtype_cur == "text" {
+                        let (_, u8a) = concat_chunk_bytes(scope, chunks, loaded_bytes as usize);
+                        let text = super::xhr_helpers::decode_xhr_response_text(
+                            scope,
+                            global,
+                            u8a.into(),
+                            &ctype,
+                            Some(bag),
+                            &rtype_cur,
+                        );
+                        set_prop(scope, xs, "responseText", text.into());
+                        set_prop(scope, xs, "response", text.into());
+                    }
+                    let (total_bytes, length_computable) =
+                        if cl_hdr > 0.0 && status_cur != 204 && loaded_bytes <= cl_hdr {
+                            (cl_hdr, true)
+                        } else {
+                            (0.0, false)
+                        };
+                    let saved_inc = get_prop(scope, bag, "incumbentWin")
+                        .filter(|v| v.is_object() && !v.is_null())
+                        .map(|inc| {
+                            crate::webidl::iframe::iframe_nav::swap_incumbent_window(
+                                scope, global, inc,
+                            )
+                        });
+                    set_ready_state(scope, global, xhr, 3);
+                    if !prop_bool(scope, bag, "aborted")
+                        && prop_i32(scope, bag, "seq") == Some(expected_seq)
+                    {
+                        fire_xhr_progress_event(
+                            scope,
+                            global,
+                            xhr,
+                            "progress",
+                            loaded_bytes,
+                            total_bytes,
+                            length_computable,
+                        );
+                    }
+                    if let Some(s) = saved_inc {
+                        crate::webidl::iframe::iframe_nav::restore_incumbent_window(
+                            scope, global, s,
+                        );
+                    }
+                }
+            }
+        }
+        if prop_bool(scope, bag, "aborted") || prop_i32(scope, bag, "seq") != Some(expected_seq) {
+            cancel_reader_quiet(scope, reader);
+            return None;
+        }
+        let _ = emitted_any;
+        rv_opt(&mut rv, xhr_stream_pump_next(scope, reader, scfg));
+        return None;
+    }
+
+    // Stream completed: finalize response object, readyState=4, load, loadend.
+    let (ab, u8a) = concat_chunk_bytes(scope, chunks, loaded_bytes as usize);
+    let rtype_cur = prop_str_lossy(scope, xs, "responseType").unwrap_or_default();
+    let text = super::xhr_helpers::decode_xhr_response_text(
+        scope,
+        global,
+        u8a.into(),
+        &ctype,
+        Some(bag),
+        &rtype_cur,
+    );
+    let saved_inc = get_prop(scope, bag, "incumbentWin")
+        .filter(|v| v.is_object() && !v.is_null())
+        .map(|inc| crate::webidl::iframe::iframe_nav::swap_incumbent_window(scope, global, inc));
+    let (total_bytes, length_computable) =
+        if cl_hdr > 0.0 && status_cur != 204 && loaded_bytes <= cl_hdr {
+            (cl_hdr, true)
+        } else {
+            (0.0, false)
+        };
+    set_prop(scope, xs, "responseText", text.into());
+    if rtype_cur.is_empty() || rtype_cur == "text" {
+        set_prop(scope, xs, "response", text.into());
+    } else {
+        let nv: Local<v8::Value> = v8::null(scope).into();
+        set_prop(scope, xs, "response", nv);
+    }
+    if !emitted_any {
+        if loaded_bytes > 0.0 {
+            set_ready_state(scope, global, xhr, 3);
+        }
+        if !prop_bool(scope, bag, "aborted") && prop_i32(scope, bag, "seq") == Some(expected_seq) {
+            fire_xhr_progress_event(
+                scope,
+                global,
+                xhr,
+                "progress",
+                loaded_bytes,
+                total_bytes,
+                length_computable,
+            );
+        }
+    }
+    if prop_bool(scope, bag, "aborted") || prop_i32(scope, bag, "seq") != Some(expected_seq) {
+        if let Some(s) = saved_inc {
+            crate::webidl::iframe::iframe_nav::restore_incumbent_window(scope, global, s);
+        }
+        return None;
+    }
+    super::xhr_helpers::xhr_unregister_stop_hook(scope, global, bag);
+    super::xhr_helpers::xhr_unregister_active_for_win(scope, xhr, bag);
+    set_prop_bool(scope, bag, "sent", false);
+    set_xhr_response_value(
+        scope,
+        global,
+        xhr,
+        xs,
+        Some(bag),
+        XhrResponseData {
+            text,
+            buf: ab.into(),
+            blob_part: ab.into(),
+            content_type: &ctype,
+        },
+    );
+    set_ready_state(scope, global, xhr, 4);
+    clear_timeout_timer(scope, global, bag);
+    if !prop_bool(scope, bag, "aborted") && prop_i32(scope, bag, "seq") == Some(expected_seq) {
+        fire_xhr_progress_event(
+            scope,
+            global,
+            xhr,
+            "load",
+            loaded_bytes,
+            total_bytes,
+            length_computable,
+        );
+        fire_xhr_progress_event(
+            scope,
+            global,
+            xhr,
+            "loadend",
+            loaded_bytes,
+            total_bytes,
+            length_computable,
+        );
+    }
+    if let Some(s) = saved_inc {
+        crate::webidl::iframe::iframe_nav::restore_incumbent_window(scope, global, s);
+    }
+});
+
 webidl_cb!(pub(crate) fn cb_xhr_body_then(scope, args) -> Option<()> {
     let cfg = as_arr(args.data())?;
     let global = scope.get_current_context().global(scope);
@@ -209,19 +489,21 @@ webidl_cb!(pub(crate) fn cb_xhr_body_then(scope, args) -> Option<()> {
         .and_then(|ctor| ctor.new_instance(scope, &[body_buf]))
         .map(Into::into)
         .unwrap_or(body_buf);
-    let text = super::xhr_helpers::decode_xhr_bytes_with_bom_and_charset(
-        scope,
-        global,
-        u8_val,
-        &ctype,
-        Some(bag),
-    );
     let expected_seq = idx_i32(scope, cfg, 3).unwrap_or(0);
     let cur_seq = prop_i32(scope, bag, "seq").unwrap_or(0);
     if prop_bool(scope, bag, "aborted") || cur_seq != expected_seq {
         return None;
     }
     let xs = lift_slot(scope, global, xhr)?;
+    let rtype_cur = prop_str_lossy(scope, xs, "responseType").unwrap_or_default();
+    let text = super::xhr_helpers::decode_xhr_response_text(
+        scope,
+        global,
+        u8_val,
+        &ctype,
+        Some(bag),
+        &rtype_cur,
+    );
     let saved_inc = get_prop(scope, bag, "incumbentWin")
         .filter(|v| v.is_object() && !v.is_null())
         .map(|inc| crate::webidl::iframe::iframe_nav::swap_incumbent_window(scope, global, inc));
@@ -232,12 +514,11 @@ webidl_cb!(pub(crate) fn cb_xhr_body_then(scope, args) -> Option<()> {
     let cl_hdr = idx_f64(scope, cfg, 4).unwrap_or(-1.0);
     let status_cur = prop_i32(scope, xs, "status").unwrap_or(0);
     let (total_bytes, length_computable) =
-        if cl_hdr >= 0.0 && status_cur != 204 && loaded_bytes <= cl_hdr {
+        if cl_hdr > 0.0 && status_cur != 204 && loaded_bytes <= cl_hdr {
             (cl_hdr, true)
         } else {
             (0.0, false)
         };
-    let rtype_cur = prop_str_lossy(scope, xs, "responseType").unwrap_or_default();
     set_prop(scope, xs, "responseText", text.into());
     if rtype_cur.is_empty() || rtype_cur == "text" {
         set_prop(scope, xs, "response", text.into());
@@ -266,6 +547,7 @@ webidl_cb!(pub(crate) fn cb_xhr_body_then(scope, args) -> Option<()> {
         return None;
     }
     super::xhr_helpers::xhr_unregister_stop_hook(scope, global, bag);
+    super::xhr_helpers::xhr_unregister_active_for_win(scope, xhr, bag);
     set_prop_bool(scope, bag, "sent", false);
     set_xhr_response_value(
         scope,
@@ -320,8 +602,18 @@ webidl_cb!(pub(crate) fn cb_xhr_resp_catch(scope, args) -> Option<()> {
     }
     clear_timeout_timer(scope, global, bag);
     super::xhr_helpers::xhr_unregister_stop_hook(scope, global, bag);
+    super::xhr_helpers::xhr_unregister_active_for_win(scope, xhr, bag);
     if prop_bool(scope, bag, "aborted") || prop_bool(scope, bag, "stopPending") {
         return None;
+    }
+    let is_timeout = args
+        .get(0)
+        .to_string(scope)
+        .map(|s| s.to_rust_string_lossy(scope))
+        .is_some_and(|s| s.contains("XHR_TIMEOUT"));
+    if is_timeout {
+        set_prop_bool(scope, bag, "timedOut", true);
+        set_prop_bool(scope, bag, "aborted", true);
     }
     set_prop_bool(scope, bag, "sent", false);
     super::xhr_helpers::xhr_clear_response_fields(scope, global, xhr, bag);
@@ -329,8 +621,9 @@ webidl_cb!(pub(crate) fn cb_xhr_resp_catch(scope, args) -> Option<()> {
         .filter(|v| v.is_object() && !v.is_null())
         .map(|inc| crate::webidl::iframe::iframe_nav::swap_incumbent_window(scope, global, inc));
     set_ready_state(scope, global, xhr, 4);
-    super::xhr_helpers::xhr_finish_upload_events(scope, global, xhr, bag, "error");
-    fire_xhr_event(scope, global, xhr, "error");
+    let ev_kind = if is_timeout { "timeout" } else { "error" };
+    super::xhr_helpers::xhr_finish_upload_events(scope, global, xhr, bag, ev_kind);
+    fire_xhr_event(scope, global, xhr, ev_kind);
     fire_xhr_event(scope, global, xhr, "loadend");
     if let Some(s) = saved_inc {
         crate::webidl::iframe::iframe_nav::restore_incumbent_window(scope, global, s);

@@ -576,6 +576,7 @@ webidl_cb!(fn cb_sw_ctor(scope, args) -> Option<()> {
         set_prop(scope, src_opts, "workerType", ty_v.into());
         set_prop(scope, src_opts, "credentials", cr_v.into());
         set_prop(scope, src_opts, "skipTiming", st_v.into());
+        crate::webidl::core::v8_util::set_prop_str(scope, src_opts, "destination", "sharedworker");
         if let Some(p1) = call_global(
             scope,
             global,

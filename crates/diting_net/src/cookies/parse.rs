@@ -58,7 +58,19 @@ pub(super) fn parse_cookie_attrs(
                 }
                 match key.to_ascii_lowercase().as_str() {
                     "domain" => {
-                        domain_attr = Some(val.trim_start_matches('.').to_lowercase());
+                        if val.is_empty() {
+                            // RFC 6265 §5.2.3: empty Domain attribute resets to host-only.
+                            domain_attr = None;
+                        } else if val == "." {
+                            // Single-dot Domain is invalid (rejects cookie unless overridden
+                            // by a later valid Domain attribute).
+                            domain_attr = Some(".".to_string());
+                        } else {
+                            // Strip AT MOST ONE leading '.' (double '..' or '. host' stay
+                            // invalid and are rejected in resolve_cookie_domain).
+                            let stripped = val.strip_prefix('.').unwrap_or(val);
+                            domain_attr = Some(stripped.to_lowercase());
+                        }
                     }
                     "path" => {
                         let p = val.to_string();
@@ -264,10 +276,10 @@ pub(super) fn resolve_cookie_domain(
     }
     let dom = match domain_attr {
         None => return Some((origin, true)),
-        Some(raw) => raw.trim().trim_start_matches('.').to_lowercase(),
+        Some(raw) => raw.to_lowercase(),
     };
-    if dom.is_empty() {
-        return Some((origin, true));
+    if dom.is_empty() || dom.starts_with('.') || dom.chars().any(char::is_whitespace) {
+        return None;
     }
     // An IP-literal origin never widens (#68): suffix matching on the
     // string "192.168.1.100" would let Domain=168.1.100 scope a cookie
@@ -369,4 +381,33 @@ pub(super) fn domain_matches(host: &str, domain: &str) -> bool {
         return false;
     }
     host[prefix_len..].eq_ignore_ascii_case(domain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_cookie_attrs_enforces_domain_path_and_samesite_rules() {
+        // Non-ASCII winning Path rejects the cookie; overridden non-ASCII Path succeeds.
+        assert!(parse_cookie_attrs(Some("Path=/\u{00E9}"), "/a", false).is_none());
+        let ok = parse_cookie_attrs(Some("Path=/\u{00E9}; Path=/ok"), "/a", false)
+            .expect("later ASCII path overrides");
+        assert_eq!(ok.path, "/ok");
+
+        // HttpOnly from JS must be rejected; from HTTP allowed.
+        assert!(parse_cookie_attrs(Some("HttpOnly"), "/", true).is_none());
+        let http = parse_cookie_attrs(Some("HttpOnly; Secure; SameSite=none"), "/", false)
+            .expect("http cookie");
+        assert!(http.http_only);
+        assert!(http.secure);
+        assert_eq!(http.same_site, "None");
+
+        // Single-dot Domain stays "." so domain resolution rejects it; empty Domain resets to host-only.
+        let dot = parse_cookie_attrs(Some("Domain=."), "/", false).expect("parsed");
+        assert_eq!(dot.domain_attr.as_deref(), Some("."));
+        let reset =
+            parse_cookie_attrs(Some("Domain=example.test; Domain="), "/", false).expect("reset");
+        assert_eq!(reset.domain_attr, None);
+    }
 }

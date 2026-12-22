@@ -339,21 +339,53 @@ webidl_cb!(fn cb_nav_method(scope, args, mut rv) {
         0 => rv.set(v8::Array::new(scope, 0).into()),
         1 | 10 => rv.set_bool(false),
         2 => {
-            let url_raw = args.get(0).to_rust_string_lossy(scope);
-            let abs = {
-                v8::tc_scope!(let tc, scope);
-                let base = call_global(tc, global, "_docBase", &[])
-                    .unwrap_or_else(|| v8::undefined(tc).into());
-                let uv = v8_str(tc, &url_raw);
-                prop_fn(tc, global, "URL")
-                    .and_then(|u| u.new_instance(tc, &[uv.into(), base]))
-                    .and_then(|u| get_prop(tc, u, "href"))
-                    .map(|v| v.to_rust_string_lossy(tc))
-            };
-            let Some(abs_href) = abs else {
-                rv.set_bool(false);
+            let Some(url_js) = args.get(0).to_string(scope) else {
                 return;
             };
+            let url_raw = url_js.to_rust_string_lossy(scope);
+            let win_opt = crate::webidl::iframe::iframe_win_native::current_realm_win(scope, global)
+                .or_else(|| {
+                    crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global)
+                });
+            let base_s = crate::webidl::iframe::iframe_nav::window_base_url(scope, global, win_opt);
+            let parsed_abs: Option<(String, String)> = {
+                v8::tc_scope!(let tc, scope);
+                let uv = v8_str(tc, &url_raw);
+                let bv = v8_str(tc, &base_s);
+                let u_obj = prop_fn(tc, global, "URL").and_then(|u| {
+                    if base_s.contains(':') {
+                        u.new_instance(tc, &[uv.into(), bv.into()])
+                    } else {
+                        u.new_instance(tc, &[uv.into()])
+                    }
+                });
+                if tc.has_caught() {
+                    tc.reset();
+                    None
+                } else {
+                    u_obj.and_then(|u| {
+                        let href = get_prop(tc, u, "href")?.to_rust_string_lossy(tc);
+                        let proto = get_prop(tc, u, "protocol")?.to_rust_string_lossy(tc);
+                        Some((href, proto))
+                    })
+                }
+            };
+            let Some((abs_href, proto)) = parsed_abs else {
+                throw_type_error(
+                    scope,
+                    &format!(
+                        "Failed to execute 'sendBeacon' on 'Navigator': The URL argument '{url_raw}' is invalid."
+                    ),
+                );
+                return;
+            };
+            if !proto.eq_ignore_ascii_case("http:") && !proto.eq_ignore_ascii_case("https:") {
+                throw_type_error(
+                    scope,
+                    "Failed to execute 'sendBeacon' on 'Navigator': Beacons are only supported over HTTP(S).",
+                );
+                return;
+            }
             let data = args.get(1);
             let mut body: Local<v8::Value> = if data.is_null_or_undefined() {
                 v8_str(scope, "").into()

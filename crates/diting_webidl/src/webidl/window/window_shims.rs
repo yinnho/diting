@@ -571,11 +571,43 @@ fn loc_go_raw(
     let Some(us) = url_val.to_string(scope) else {
         return;
     };
-    let r_val = call_global_1(scope, global, "_resolveUrl", us.into()).unwrap_or(us.into());
-    let r = r_val.to_rust_string_lossy(scope);
+    let raw_s = us.to_rust_string_lossy(scope);
     let cur = call_global_0(scope, global, "__currentUrl")
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
+    if !from_click {
+        let parsed_ok = {
+            v8::tc_scope!(let tc, scope);
+            let uk = istr(tc, b"URL");
+            let u_ctor = global.get(tc, uk.into()).and_then(as_fn);
+            let ok = if let Some(uc) = u_ctor {
+                let res = if !cur.is_empty() && cur.contains(':') {
+                    let cur_v = v8::String::new(tc, &cur).unwrap();
+                    uc.new_instance(tc, &[us.into(), cur_v.into()])
+                } else {
+                    uc.new_instance(tc, &[us.into()])
+                };
+                res.is_some() && !tc.has_caught()
+            } else {
+                true
+            };
+            if tc.has_caught() {
+                tc.reset();
+            }
+            ok
+        };
+        if !parsed_ok {
+            let err = crate::webidl::core::convert::new_dom_exception(
+                scope,
+                &format!("Failed to navigate 'Location': '{raw_s}' is not a valid URL."),
+                "SyntaxError",
+            );
+            scope.throw_exception(err);
+            return;
+        }
+    }
+    let r_val = call_global_1(scope, global, "_resolveUrl", us.into()).unwrap_or(us.into());
+    let r = r_val.to_rust_string_lossy(scope);
     let r_base = r.split('#').next().unwrap_or("");
     let cur_base = cur.split('#').next().unwrap_or("");
     if r.contains('#') && r_base == cur_base {
@@ -1009,12 +1041,21 @@ webidl_cb!(fn cb_win_open(scope, global, args, mut rv) {
             .filter(|v| v.boolean_value(scope))
             .map(|v| v.to_rust_string_lossy(scope))
             .unwrap_or_else(|| "about:blank".to_string());
-        url::Url::parse(&base)
-            .ok()
-            .and_then(|b| b.join(&raw_url).ok())
-            .or_else(|| url::Url::parse(&raw_url).ok())
-            .map(|u| u.to_string())
-            .unwrap_or(raw_url)
+        match crate::webidl::core::url_core::resolve_url(&raw_url, &base) {
+            Some(resolved_href) => resolved_href,
+            None => {
+                let msg = format!(
+                    "Failed to execute 'open' on 'Window': Unable to open a window with invalid URL '{raw_url}'."
+                );
+                let exc = crate::webidl::core::convert::new_dom_exception(
+                    scope,
+                    &msg,
+                    "SyntaxError",
+                );
+                scope.throw_exception(exc);
+                return;
+            }
+        }
     } else {
         raw_url
     };

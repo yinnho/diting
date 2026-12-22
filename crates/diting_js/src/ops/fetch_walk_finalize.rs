@@ -301,9 +301,13 @@ pub(super) async fn finalize_fetch_walk_response(
         && !is_compressed
         && !manual_redirect_hit
         && (200..300).contains(&status)
+        && status != 204
+        && status != 205
         && (!is_opaque_no_cors || deps.has_explicit_signal)
         && (allow_over_cl || advertised_cl.is_none_or(|n| n <= body_limit))
-        && (is_chunked || (!custom_tight_cap && (deps.has_explicit_signal || !has_small_cl)))
+        && (is_chunked
+            || (deps.force_stream && advertised_cl != Some(0))
+            || (!custom_tight_cap && (deps.has_explicit_signal || !has_small_cl)))
     {
         if let OpFetchOutcome::Live(live) = response {
             let event_request_headers = wire_request_headers

@@ -439,6 +439,8 @@ pub struct JsState {
         std::cell::RefCell<std::collections::HashMap<u32, diting_net::StreamTextDecoder>>,
     pub(crate) preflight_cache: std::sync::Arc<std::sync::Mutex<super::cors::CorsPreflightCache>>,
     pub(crate) http_cache: std::sync::Arc<diting_net::HttpCache>,
+    pub(crate) basic_auth_store:
+        std::sync::Arc<std::sync::Mutex<super::fetch_auth::BasicAuthStore>>,
     /// Viewport the layout pipeline should anchor the initial containing
     /// block to, published by the JS persona (`__diting_setPersona`) so
     /// getBoundingClientRect agrees with window.innerWidth/innerHeight.
@@ -1055,6 +1057,9 @@ impl JsState {
                 super::cors::CorsPreflightCache::default(),
             )),
             http_cache: std::sync::Arc::new(diting_net::HttpCache::for_session()),
+            basic_auth_store: std::sync::Arc::new(std::sync::Mutex::new(
+                super::fetch_auth::BasicAuthStore::default(),
+            )),
         }
     }
 

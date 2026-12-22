@@ -80,6 +80,22 @@ impl Page {
             .map_err(crate::error::navigation)
     }
 
+    /// Navigate to URL with explicit HTTP method, body, and initiating
+    /// document URL (used by script-initiated popups and `<form target="_blank">`).
+    pub async fn goto_with_wait_post_initiator(
+        &mut self,
+        url: &str,
+        wait_until: diting::diting_browser::lifecycle::WaitUntil,
+        method: &str,
+        body: &str,
+        initiator_url: &str,
+    ) -> Result<(), Error> {
+        self.inner
+            .navigate_with_wait_post_initiator(url, wait_until, method, body, initiator_url)
+            .await
+            .map_err(crate::error::navigation)
+    }
+
     /// Get current URL.
     pub fn url(&self) -> String {
         self.inner.url_string()

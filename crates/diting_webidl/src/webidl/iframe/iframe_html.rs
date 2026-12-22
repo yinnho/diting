@@ -21,6 +21,93 @@ pub(super) fn find_tag_ci(haystack: &str, needle_lower: &str, from: usize) -> Op
     None
 }
 
+fn skip_ascii_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+/// HTML5 §13.2.6.4.4 implicit `<head>` splitting when neither an explicit
+/// `<head>` nor an explicit `<body>` tag is present: leading metadata/head
+/// elements (`<style>`, `<script>`, `<title>`, `<noscript>`, `<template>`,
+/// `<meta>`, `<link>`, `<base>`) plus surrounding comments/whitespace belong
+/// in `<head>`, and everything starting at the first body element or text node
+/// belongs in `<body>`.
+fn split_implicit_head_body(html: &str) -> Option<(String, String)> {
+    let mut s = html.trim_start();
+    if s.get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case("<!doctype"))
+    {
+        if let Some(gt) = s.find('>') {
+            s = &s[gt + 1..];
+        }
+    }
+    let stripped_html = strip_tag_ci(s, "html");
+    let src = stripped_html.as_str();
+    let bytes = src.as_bytes();
+    let mut pos = 0usize;
+    let mut head_end = 0usize;
+    let mut saw_head_el = false;
+
+    loop {
+        let i = skip_ascii_ws(bytes, pos);
+        if i >= bytes.len() || bytes[i] != b'<' {
+            break;
+        }
+        // HTML comment `<!-- ... -->`
+        if src[i..].starts_with("<!--") {
+            let Some(end_rel) = src[i + 4..].find("-->") else {
+                break;
+            };
+            pos = i + 4 + end_rel + 3;
+            continue;
+        }
+        let rem = &src[i + 1..];
+        let name_len = rem.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+        if name_len == 0 {
+            break;
+        }
+        let tag_lower = rem[..name_len].to_ascii_lowercase();
+        let after_name = i + 1 + name_len;
+        if !is_tag_delim(bytes.get(after_name).copied(), true) {
+            break;
+        }
+        let Some(gt_rel) = src[after_name..].find('>') else {
+            break;
+        };
+        let open_end = after_name + gt_rel + 1;
+        match tag_lower.as_str() {
+            "meta" | "link" | "base" => {
+                saw_head_el = true;
+                pos = open_end;
+                head_end = pos;
+            }
+            "style" | "script" | "title" | "noscript" | "template" => {
+                let close_pat = format!("</{tag_lower}");
+                let Some(close_idx) = find_tag_ci(src, &close_pat, open_end) else {
+                    break;
+                };
+                let after_close = close_idx + close_pat.len();
+                let Some(cgt_rel) = src[after_close..].find('>') else {
+                    break;
+                };
+                saw_head_el = true;
+                pos = after_close + cgt_rel + 1;
+                head_end = pos;
+            }
+            _ => break,
+        }
+    }
+
+    if !saw_head_el {
+        return None;
+    }
+    let head_part = src[..head_end].to_string();
+    let body_part = src[head_end..].trim_start().to_string();
+    Some((head_part, body_part))
+}
+
 pub(super) fn extract_head_inner(html: &str) -> Option<String> {
     let mut pos = 0;
     while let Some(s) = find_tag_ci(html, "<head", pos) {
@@ -63,9 +150,11 @@ pub(super) fn extract_head_inner(html: &str) -> Option<String> {
         if !pre.trim().is_empty() {
             return Some(pre);
         }
-        break;
+        return None;
     }
-    None
+    split_implicit_head_body(html)
+        .map(|(h, _)| h)
+        .filter(|h| !h.trim().is_empty())
 }
 
 fn decode_basic_attr_entities(raw: &str) -> String {
@@ -302,6 +391,12 @@ pub(super) fn extract_body_content(html: &str) -> String {
         hpos = hstart;
     }
     // strip </?body[^>]*>
+    let had_explicit_head = find_tag_ci(html, "<head", 0).is_some();
+    if !had_explicit_head {
+        if let Some((_, body_part)) = split_implicit_head_body(html) {
+            return strip_tag_ci(&body_part, "body").trim_start().to_string();
+        }
+    }
     s = strip_tag_ci(&s, "body");
     s.trim_start().to_string()
 }

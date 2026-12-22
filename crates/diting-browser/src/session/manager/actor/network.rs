@@ -39,20 +39,179 @@ fn without_fragment(url: &str) -> &str {
 }
 
 impl SessionActor {
+    /// Navigate with optional method, body, and initiating document URL,
+    /// while keeping the command channel responsive to screenshot/url/close.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn on_navigate_opts(
+        &mut self,
+        url: String,
+        wait_until: Option<diting::diting_browser::lifecycle::WaitUntil>,
+        method: Option<String>,
+        body: Option<String>,
+        initiator_url: Option<String>,
+        reply: oneshot::Sender<Result<SessionNavResponse, String>>,
+        cmd_rx: &mut mpsc::Receiver<SessionCommand>,
+    ) {
+        let Self {
+            page,
+            recorder,
+            pages_loaded,
+            last_nav_error,
+            last_nav_failure,
+            element_map,
+            pending_replay,
+            nav_shared,
+            close_requested,
+            ..
+        } = self;
+        let mut nav_deferred: Vec<SessionCommand> = Vec::new();
+        let result = match crate::rate::check_page_budget(*pages_loaded)
+            .and_then(|_| crate::rate::check_domain(&url))
+        {
+            Err(reason) => Err(reason),
+            Ok(()) => {
+                let user = page.inner.user_preload_scripts().to_vec();
+                page.inner.set_preload_scripts(user);
+                #[cfg(feature = "screenshot")]
+                let nav_frame = page.band_frame_cache.clone();
+                #[cfg(feature = "screenshot")]
+                let nav_frame_url = page.url();
+                #[cfg(feature = "screenshot")]
+                nav_shared.begin(nav_frame_url.clone(), nav_frame.clone());
+                let engine_wait =
+                    wait_until.unwrap_or(diting::diting_browser::lifecycle::WaitUntil::Load);
+                let has_opts = method.is_some() || body.is_some() || initiator_url.is_some();
+                let m_str = method.as_deref().unwrap_or("GET");
+                let b_str = body.as_deref().unwrap_or("");
+                let init_str = initiator_url.as_deref().unwrap_or("");
+                let nav_result = {
+                    let mut goto = std::pin::pin!(async {
+                        if has_opts {
+                            page.goto_with_wait_post_initiator(
+                                &url,
+                                engine_wait,
+                                m_str,
+                                b_str,
+                                init_str,
+                            )
+                            .await
+                        } else {
+                            page.goto_with_wait(&url, engine_wait).await
+                        }
+                    });
+                    loop {
+                        tokio::select! {
+                            biased;
+                            r = &mut goto => break r,
+                            incoming = cmd_rx.recv() => {
+                                match incoming {
+                                    None => break Err(crate::error::Error::Navigation("session closed".into())),
+                                    Some(SessionCommand::Close { reply }) => {
+                                        close_requested.store(true, std::sync::atomic::Ordering::SeqCst);
+                                        nav_deferred.clear();
+                                        pending_replay.clear();
+                                        pending_replay.push_front(SessionCommand::Close { reply });
+                                        break Err(crate::error::Error::Navigation("session closed".into()));
+                                    }
+                                    #[cfg(feature = "screenshot")]
+                                    Some(SessionCommand::Screenshot { width: None, height: None, full_page: false, selector: None, selector_all: false, dpr, reply }) => {
+                                        let scale = crate::session::screenshot::resolve_dpr(dpr);
+                                        match nav_frame.as_ref().filter(|f| f.sig.8 == scale) {
+                                            Some(f) => {
+                                                let _ = reply.send(Ok(crate::session::screenshot::cached_frame_json(&nav_frame_url, f.width, f.height, &f.png)));
+                                            }
+                                            None => nav_deferred.push(SessionCommand::Screenshot { width: None, height: None, full_page: false, selector: None, selector_all: false, dpr, reply }),
+                                        }
+                                    }
+                                    Some(SessionCommand::Url { reply }) => {
+                                        let _ = reply.send(Ok(nav_shared.live_url()));
+                                    }
+                                    Some(other) => nav_deferred.push(other),
+                                }
+                            }
+                        }
+                    }
+                };
+                nav_shared.end();
+                nav_shared.set_live_url(&page.url());
+                match nav_result {
+                    Ok(()) => {
+                        if matches!(
+                            wait_until,
+                            Some(diting::diting_browser::lifecycle::WaitUntil::DomStable)
+                        ) {
+                            page.inner.wait_dom_stable(0, 15_000).await;
+                        }
+                        #[cfg(feature = "screenshot")]
+                        {
+                            page.band_frame_cache = None;
+                        }
+                        let final_url = page.url();
+                        let title = page
+                            .evaluate_with_timeout(
+                                "document.title",
+                                std::time::Duration::from_secs(5),
+                            )
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string());
+                        let challenge =
+                            crate::har::challenge_kind(&final_url).map(|s| s.to_string());
+                        element_map.clear();
+                        *pages_loaded += 1;
+                        *last_nav_error = None;
+                        Ok(SessionNavResponse {
+                            url: final_url,
+                            title,
+                            challenge,
+                            redirected_from: page.inner.navigation_record().redirect_chain,
+                            preloads: Vec::new(),
+                            same_document: false,
+                            post_load_same_doc: None,
+                            has_inflight_iframes: false,
+                            has_pending_parser_media: false,
+                            parser_parked: false,
+                        })
+                    }
+                    Err(e) => {
+                        let msg = format!("navigation failed: {}", e);
+                        *last_nav_error = Some(msg.clone());
+                        *last_nav_failure = Some(e.failure());
+                        Err(msg)
+                    }
+                }
+            }
+        };
+        let nav_ok = result.is_ok();
+        recorder.push(crate::session::record::RecordedAction::Navigate { ok: nav_ok, url });
+        let _ = reply.send(result);
+        if nav_ok {
+            crate::release_mem::release_to_os();
+        }
+        if !close_requested.load(std::sync::atomic::Ordering::Acquire) {
+            pending_replay.extend(nav_deferred);
+        }
+    }
+
     /// Navigate, then claim the request rows filed meanwhile: they come
     /// back with the answer, in order, and move the cursor so the idle
     /// pump does not push them a second time.
-    pub(super) async fn on_navigate_cdp(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn on_navigate_cdp_opts(
         &mut self,
         url: String,
         park: bool,
+        method: Option<String>,
+        body: Option<String>,
+        initiator_url: Option<String>,
         reply: NavigateCdpReply,
         cmd_rx: &mut mpsc::Receiver<SessionCommand>,
     ) {
         let (tx, rx) = oneshot::channel();
         self.last_nav_failure = None;
         self.page.inner.set_parser_commit(park);
-        self.on_navigate(url, None, tx, cmd_rx).await;
+        self.on_navigate_opts(url, None, method, body, initiator_url, tx, cmd_rx)
+            .await;
         self.page.inner.set_parser_commit(false);
         let mut nav = rx
             .await

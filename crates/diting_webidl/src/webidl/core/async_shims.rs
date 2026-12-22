@@ -265,6 +265,15 @@ pub(crate) fn pending_iframe_loads_native(
         .is_some_and(|n| n.is_finite() && n > 0.0)
 }
 
+pub(crate) fn pending_parser_subresources_native(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> bool {
+    priv_get(scope, global, b"diting#g:inflightParserSubres")
+        .and_then(|v| v.number_value(scope))
+        .is_some_and(|n| n.is_finite() && n > 0.0)
+}
+
 pub(crate) fn settle_quiet_native(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -277,7 +286,9 @@ pub(crate) fn settle_quiet_native(
         }
         clear_fetch_settlements(scope, global);
     }
-    if pending_iframe_loads_native(scope, global) {
+    if pending_iframe_loads_native(scope, global)
+        || pending_parser_subresources_native(scope, global)
+    {
         return false;
     }
     if let Some(snap) = crate::webidl::perf::timer_belt::timer_belt_snapshot(scope, global) {
@@ -360,9 +371,11 @@ pub(crate) fn probe_settle_state_native(
         }
     }
     let pending_iframe_loads = pending_iframe_loads_native(scope, global);
+    let pending_parser_subres = pending_parser_subresources_native(scope, global);
     if let Some(snap) = crate::webidl::perf::timer_belt::timer_belt_snapshot(scope, global) {
         let base_quiet = inflight_fetches == 0
             && !pending_iframe_loads
+            && !pending_parser_subres
             && snap.depth == 0.0
             && !snap.armed
             && snap.qlen == 0;

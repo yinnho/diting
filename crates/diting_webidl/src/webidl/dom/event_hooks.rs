@@ -111,7 +111,10 @@ fn iframe_win_for_target<'s>(
         return None;
     }
     let el = prop_obj(scope, doc, "_iframeEl")?;
-    if !prop_bool(scope, el, "isConnected") && !prop_bool(scope, el, "_isAuxPopup") {
+    if !prop_bool(scope, el, "isConnected")
+        && !prop_bool(scope, el, "_isAuxPopup")
+        && !prop_bool(scope, el, "_iframeUnloading")
+    {
         return None;
     }
     prop_obj(scope, el, "_iframeWin")

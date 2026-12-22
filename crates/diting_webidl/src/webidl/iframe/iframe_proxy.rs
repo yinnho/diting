@@ -924,7 +924,10 @@ pub(crate) fn is_iframe_win_live(
     let Some(fe) = super::iframe_nav::frame_el_of_win(scope, win) else {
         return true;
     };
-    if prop_bool(scope, fe, "isConnected") || prop_bool(scope, fe, "_isAuxPopup") {
+    if prop_bool(scope, fe, "isConnected")
+        || prop_bool(scope, fe, "_isAuxPopup")
+        || prop_bool(scope, fe, "_iframeUnloading")
+    {
         return true;
     }
     let mut cur = get_prop(scope, fe, "parentNode");
@@ -941,4 +944,86 @@ pub(crate) fn is_iframe_win_live(
         cur = get_prop(scope, co, "parentNode");
     }
     false
+}
+
+/// Effective URL of an iframe window for SameSite / site-for-cookies classification:
+/// `"null"` when its container iframe is sandboxed without `allow-same-origin`,
+/// otherwise its `http://`/`https://` URL when present.
+pub(crate) fn iframe_window_site_url(
+    scope: &mut v8::PinScope<'_, '_>,
+    win: Local<'_, v8::Object>,
+) -> Option<String> {
+    if let Some(fe) = frame_el_of_win(scope, win) {
+        if super::iframe_nav::is_sandboxed_opaque(scope, fe) {
+            return Some("null".to_string());
+        }
+    }
+    let raw = get_prop(scope, win, "_url")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .or_else(|| {
+            prop_obj(scope, win, "document")
+                .and_then(|d| get_prop(scope, d, "_url"))
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+        })?;
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        Some(raw)
+    } else {
+        None
+    }
+}
+
+/// Collect the `\n`-separated ancestor chain URLs (`"null"` for any sandboxed-opaque
+/// frame) used to compute RFC 6265bis §5.2.1 `site_for_cookies` without duplicating
+/// eTLD+1 logic outside `diting_net`.
+///
+/// - When `start_el_opt` is `Some(el)` (iframe navigation or `iframe.contentDocument.cookie`),
+///   `el`'s own sandbox-opaque flag is checked and then traversal walks `el._parentWin` up
+///   to the top-level document (skipping `el`'s previous URL so cross-site->same-site
+///   re-navigation does not poison post-commit `document.cookie`).
+/// - When `start_win_opt` is `Some(w)` (subresource fetch/XHR inside an iframe), `w`
+///   itself and every ancestor up to top-level are included.
+pub(crate) fn collect_ancestor_chain_urls(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    start_el_opt: Option<Local<'_, v8::Object>>,
+    start_win_opt: Option<Local<'_, v8::Object>>,
+) -> String {
+    let mut entries: Vec<String> = Vec::new();
+    let mut cur_win = if let Some(el) = start_el_opt {
+        if super::iframe_nav::is_sandboxed_opaque(scope, el) {
+            entries.push("null".to_string());
+        }
+        prop_obj(scope, el, "_parentWin")
+    } else {
+        start_win_opt
+    };
+    for _ in 0..32 {
+        let Some(w) = cur_win else {
+            break;
+        };
+        if w.strict_equals(global.into()) {
+            if let Some(du) = crate::document::document_url(scope) {
+                if du.starts_with("http://") || du.starts_with("https://") {
+                    entries.push(du);
+                }
+            }
+            break;
+        }
+        if let Some(fe) = frame_el_of_win(scope, w) {
+            if super::iframe_nav::is_sandboxed_opaque(scope, fe) {
+                entries.push("null".to_string());
+            } else if let Some(u) = iframe_window_site_url(scope, w) {
+                entries.push(u);
+            }
+            cur_win = prop_obj(scope, fe, "_parentWin");
+        } else {
+            if let Some(u) = iframe_window_site_url(scope, w) {
+                entries.push(u);
+            }
+            break;
+        }
+    }
+    entries.join("\n")
 }

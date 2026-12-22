@@ -22,7 +22,7 @@ mod page_op;
 use std::collections::HashMap;
 
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use super::super::commands::{
     ScrollDirection, SessionClickResponse, SessionCommand, SessionEvent, SessionNavResponse,
@@ -619,9 +619,37 @@ pub(crate) async fn run_session_actor_task(
                             url,
                             wait_until,
                             reply,
-                        } => actor.on_navigate(url, wait_until, reply, &mut cmd_rx).await,
+                        } => {
+                            actor
+                                .on_navigate_opts(url, wait_until, None, None, None, reply, &mut cmd_rx)
+                                .await
+                        }
                         SessionCommand::InitialNavigation { reply } => actor.on_initial_navigation(reply).await,
-                        SessionCommand::NavigateCdp { url, park, reply } => actor.on_navigate_cdp(url, park, reply, &mut cmd_rx).await,
+                        SessionCommand::NavigateCdp { url, park, reply } => {
+                            actor
+                                .on_navigate_cdp_opts(url, park, None, None, None, reply, &mut cmd_rx)
+                                .await
+                        }
+                        SessionCommand::NavigateCdpOpts {
+                            url,
+                            park,
+                            method,
+                            body,
+                            initiator_url,
+                            reply,
+                        } => {
+                            actor
+                                .on_navigate_cdp_opts(
+                                    url,
+                                    park,
+                                    method,
+                                    body,
+                                    initiator_url,
+                                    reply,
+                                    &mut cmd_rx,
+                                )
+                                .await
+                        }
                         SessionCommand::NavigateHistoryCdp { index, reply } => {
                             let realm_before = actor.page.inner.realm_epoch;
                             let had_js = actor.page.inner.has_js();
@@ -927,175 +955,6 @@ impl SessionActor {
             has_pending_parser_media: false,
             parser_parked: false,
         }));
-    }
-
-    async fn on_navigate(
-        &mut self,
-        url: String,
-        wait_until: Option<diting::diting_browser::lifecycle::WaitUntil>,
-        reply: oneshot::Sender<Result<SessionNavResponse, String>>,
-        cmd_rx: &mut mpsc::Receiver<SessionCommand>,
-    ) {
-        let Self {
-            page,
-            recorder,
-            pages_loaded,
-            last_nav_error,
-            last_nav_failure,
-            element_map,
-            pending_replay,
-            nav_shared,
-            close_requested,
-            ..
-        } = self;
-        // Budget first (local, free), then the per-domain
-        // rate gate — same stance as the stateless paths.
-        //
-        // #193: the load runs to completion inside this
-        // arm, but a biased select below keeps answering
-        // the command channel while it does. A
-        // default-shape screenshot poll is served the
-        // pre-navigation frame (Chrome keeps the old
-        // frame until the new document commits — a poll
-        // that instead hangs behind the load reads as a
-        // frozen browser); every other command parks in
-        // FIFO and replays after the load lands, in
-        // arrival order — the same order the cmd_rx
-        // queue gave them before this arm existed.
-        let mut nav_deferred: Vec<SessionCommand> = Vec::new();
-        let result = match crate::rate::check_page_budget(*pages_loaded)
-            .and_then(|_| crate::rate::check_domain(&url))
-        {
-            Err(reason) => Err(reason),
-            Ok(()) => {
-                // Document-start group + optional
-                // builtin names echoed on the nav
-                // response (empty while host
-                // auto-mount is off; recipe= still
-                // lands via the user group).
-                let user = page.inner.user_preload_scripts().to_vec();
-                page.inner.set_preload_scripts(user);
-                #[cfg(feature = "screenshot")]
-                let nav_frame = page.band_frame_cache.clone();
-                #[cfg(feature = "screenshot")]
-                let nav_frame_url = page.url();
-                // #195: publish the pre-navigation state and
-                // raise the in-flight flag BEFORE the load
-                // starts — from here the V8 thread may sit
-                // inside synchronous page JS for seconds,
-                // beyond this loop's polling reach (the
-                // in-arm serve below still answers while
-                // goto awaits the network; the sender side
-                // covers the script-held stretch).
-                #[cfg(feature = "screenshot")]
-                nav_shared.begin(nav_frame_url.clone(), nav_frame.clone());
-                // Scoped so the pinned goto (which holds
-                // page) drops before the post-landing
-                // bookkeeping borrows the page again.
-                let engine_wait =
-                    wait_until.unwrap_or(diting::diting_browser::lifecycle::WaitUntil::Load);
-                let nav_result = {
-                    let mut goto = std::pin::pin!(page.goto_with_wait(&url, engine_wait));
-                    loop {
-                        tokio::select! {
-                            biased;
-                            r = &mut goto => break r,
-                            incoming = cmd_rx.recv() => {
-                                match incoming {
-                                    None => break Err(crate::error::Error::Navigation("session closed".into())),
-                                    Some(SessionCommand::Close { reply }) => {
-                                        close_requested.store(true, std::sync::atomic::Ordering::SeqCst);
-                                        nav_deferred.clear();
-                                        pending_replay.clear();
-                                        pending_replay.push_front(SessionCommand::Close { reply });
-                                        break Err(crate::error::Error::Navigation("session closed".into()));
-                                    }
-                                    #[cfg(feature = "screenshot")]
-                                    Some(SessionCommand::Screenshot { width: None, height: None, full_page: false, selector: None, selector_all: false, dpr, reply }) => {
-                                        // Same shape and dpr as the cached frame:
-                                        // serve the pre-navigation PNG. Any other
-                                        // request (explicit size, full_page,
-                                        // selector, different dpr) needs the
-                                        // page and parks like everything else.
-                                        let scale = crate::session::screenshot::resolve_dpr(dpr);
-                                        match nav_frame.as_ref().filter(|f| f.sig.8 == scale) {
-                                            Some(f) => {
-                                                let _ = reply.send(Ok(crate::session::screenshot::cached_frame_json(&nav_frame_url, f.width, f.height, &f.png)));
-                                            }
-                                            None => nav_deferred.push(SessionCommand::Screenshot { width: None, height: None, full_page: false, selector: None, selector_all: false, dpr, reply }),
-                                        }
-                                    }
-                                    Some(SessionCommand::Url { reply }) => {
-                                        let _ = reply.send(Ok(nav_shared.live_url()));
-                                    }
-                                    Some(other) => nav_deferred.push(other),
-                                }
-                            }
-                        }
-                    }
-                };
-                // #195: the load is over (landed or failed)
-                // — sender-side old-frame answers stand
-                // down; polls go through the channel again.
-                nav_shared.end();
-                nav_shared.set_live_url(&page.url());
-                match nav_result {
-                    Ok(()) => {
-                        if matches!(
-                            wait_until,
-                            Some(diting::diting_browser::lifecycle::WaitUntil::DomStable)
-                        ) {
-                            page.inner.wait_dom_stable(0, 15_000).await;
-                        }
-                        #[cfg(feature = "screenshot")]
-                        {
-                            page.band_frame_cache = None;
-                        }
-                        let final_url = page.url();
-                        let title = page
-                            .evaluate_with_timeout(
-                                "document.title",
-                                std::time::Duration::from_secs(5),
-                            )
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .map(|s| s.to_string());
-                        let challenge =
-                            crate::har::challenge_kind(&final_url).map(|s| s.to_string());
-                        element_map.clear();
-                        *pages_loaded += 1;
-                        *last_nav_error = None;
-                        Ok(SessionNavResponse {
-                            url: final_url,
-                            title,
-                            challenge,
-                            redirected_from: page.inner.navigation_record().redirect_chain,
-                            preloads: Vec::new(),
-                            same_document: false,
-                            post_load_same_doc: None,
-                            has_inflight_iframes: false,
-                            has_pending_parser_media: false,
-                            parser_parked: false,
-                        })
-                    }
-                    Err(e) => {
-                        let msg = format!("navigation failed: {}", e);
-                        *last_nav_error = Some(msg.clone());
-                        *last_nav_failure = Some(e.failure());
-                        Err(msg)
-                    }
-                }
-            }
-        };
-        let nav_ok = result.is_ok();
-        recorder.push(RecordedAction::Navigate { ok: nav_ok, url });
-        let _ = reply.send(result);
-        if nav_ok {
-            crate::release_mem::release_to_os();
-        }
-        if !close_requested.load(std::sync::atomic::Ordering::Acquire) {
-            pending_replay.extend(nav_deferred);
-        }
     }
 
     async fn on_set_preload(

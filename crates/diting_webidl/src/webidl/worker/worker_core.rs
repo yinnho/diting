@@ -150,7 +150,8 @@ pub(crate) fn context_partition_key(
             }
         }
     }
-    let inc = crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global);
+    let inc = crate::webidl::iframe::iframe_win_native::current_realm_win(scope, global)
+        .or_else(|| crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global));
     let win = inc.unwrap_or(global);
     if crate::webidl::storage::storage_partition::check_win_storage_access(scope, win).is_err() {
         let pk = v8::String::new_from_one_byte(
@@ -337,7 +338,8 @@ pub(crate) fn resolve_worker_ctor_url(
     raw: &str,
     iface: &str,
 ) -> Option<String> {
-    let inc = crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global);
+    let inc = crate::webidl::iframe::iframe_win_native::current_realm_win(scope, global)
+        .or_else(|| crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global));
     let base_s = crate::webidl::iframe::iframe_nav::window_base_url(scope, global, inc);
     let fallback_base = prop_obj(scope, global, "location")
         .and_then(|l| get_prop(scope, l, "href"))
@@ -776,16 +778,21 @@ webidl_cb!(fn cb_worker_ctor(scope, args, mut rv) -> Option<()> {
     let wid_s = next_worker_wid("dw");
     set_prop_str(scope, worker, "__diting_wid", &wid_s);
 
-    if super::worker_threaded::try_construct_threaded_worker(
-        scope,
-        global,
-        worker,
-        &wid_s,
-        &resolved_ctor_url,
-        &opts.name,
-        &opts.worker_type,
-        &opts.credentials,
-    ) {
+    let sw_controlled =
+        super::service_worker_fetch::sw_entry_for_element_or_incumbent(scope, global, None)
+            .is_some();
+    if !sw_controlled
+        && super::worker_threaded::try_construct_threaded_worker(
+            scope,
+            global,
+            worker,
+            &wid_s,
+            &resolved_ctor_url,
+            &opts.name,
+            &opts.worker_type,
+            &opts.credentials,
+        )
+    {
         let _ = call_global(scope, global, "__hideOwn", &[worker.into()]);
         rv.set(worker.into());
         return None;
@@ -799,6 +806,7 @@ webidl_cb!(fn cb_worker_ctor(scope, args, mut rv) -> Option<()> {
     let src_opts = v8::Object::new(scope);
     set_prop(scope, src_opts, "workerType", ty_v.into());
     set_prop(scope, src_opts, "credentials", cr_v.into());
+    set_prop_str(scope, src_opts, "destination", "worker");
     if let Some(p0) = worker_source_for(scope, global, init_url_v.into(), Some(src_opts.into())) {
         if let Some(p0o) = as_obj(p0) {
             let f1 = mk_step_fn(scope, cb_async_step, "", 1, 20, wctx.into());

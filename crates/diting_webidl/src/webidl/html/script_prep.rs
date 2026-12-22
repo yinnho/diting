@@ -410,7 +410,22 @@ fn start_fetch_attempt(
         None
     };
 
-    let op_p = if let Some(p) = preloaded_p {
+    let sw_p = if preloaded_p.is_none() {
+        let script_el = idx_obj(scope, fctx, 1);
+        let url_s = url_v.to_rust_string_lossy(scope);
+        crate::webidl::worker::service_worker_fetch::sw_entry_for_element_or_incumbent(
+            scope, global, script_el,
+        )
+        .and_then(|(sw_entry, cid)| {
+            crate::webidl::worker::service_worker_fetch::try_dispatch_sw_for_op_fetch(
+                scope, global, sw_entry, &url_s, "GET", mode_s, "script", false, false, &cid,
+            )
+        })
+    } else {
+        None
+    };
+
+    let op_p = if let Some(p) = preloaded_p.or(sw_p) {
         Ok(Some(p))
     } else {
         let m = v8_str(scope, "GET");
@@ -836,6 +851,36 @@ webidl_cb!(fn cb_sp_async_step(scope, args) -> Option<()> {
                 };
                 if !verify_script_sri(scope, global, slot, payload_v, is_b64, &integrity) {
                     let mv = v8_str(scope, "Subresource Integrity check failed");
+                    let err = v8::Exception::error(scope, mv);
+                    handle_script_error(scope, global, slot, script, &full_url, inorder, err);
+                    return None;
+                }
+            }
+            // Fetch §4.1.10: unconditionally block `audio/*`, `video/*`, `image/*`,
+            // and `text/csv` MIME essences for `script` destination even without `nosniff`.
+            if let Some(ct_raw) = prop_obj(scope, parsed, "headers")
+                .and_then(|hdrs| {
+                    get_prop(scope, hdrs, "content-type")
+                        .or_else(|| get_prop(scope, hdrs, "Content-Type"))
+                })
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+            {
+                let essence = ct_raw
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if essence == "text/csv"
+                    || essence.starts_with("audio/")
+                    || essence.starts_with("video/")
+                    || essence.starts_with("image/")
+                {
+                    let mv = v8_str(
+                        scope,
+                        &format!("Refused to execute script with MIME type '{essence}'"),
+                    );
                     let err = v8::Exception::error(scope, mv);
                     handle_script_error(scope, global, slot, script, &full_url, inorder, err);
                     return None;

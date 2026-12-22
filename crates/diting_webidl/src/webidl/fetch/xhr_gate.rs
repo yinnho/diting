@@ -228,12 +228,14 @@ pub(crate) fn apply_local_xhr(
         ],
     );
 
-    let text = super::xhr_helpers::decode_xhr_bytes_with_bom_and_charset(
+    let rtype_cur = prop_str_lossy(scope, xs, "responseType").unwrap_or_default();
+    let text = super::xhr_helpers::decode_xhr_response_text(
         scope,
         global,
         eff_bytes.into(),
         &ctype,
         Some(bag),
+        &rtype_cur,
     );
     set_prop(scope, xs, "responseText", text.into());
     let buf = call_method(scope, eff_bytes, "slice", &[])
@@ -254,15 +256,16 @@ pub(crate) fn apply_local_xhr(
         },
     );
     set_prop_bool(scope, bag, "sent", false);
+    let comp = blen > 0.0;
     if is_async {
         set_ready_state(scope, global, xhr, 4);
-        fire_xhr_progress_event(scope, global, xhr, "progress", blen, blen, true);
-        fire_xhr_progress_event(scope, global, xhr, "load", blen, blen, true);
-        fire_xhr_progress_event(scope, global, xhr, "loadend", blen, blen, true);
+        fire_xhr_progress_event(scope, global, xhr, "progress", blen, blen, comp);
+        fire_xhr_progress_event(scope, global, xhr, "load", blen, blen, comp);
+        fire_xhr_progress_event(scope, global, xhr, "loadend", blen, blen, comp);
     } else {
         set_ready_state(scope, global, xhr, 4);
-        fire_xhr_progress_event(scope, global, xhr, "load", blen, blen, true);
-        fire_xhr_progress_event(scope, global, xhr, "loadend", blen, blen, true);
+        fire_xhr_progress_event(scope, global, xhr, "load", blen, blen, comp);
+        fire_xhr_progress_event(scope, global, xhr, "loadend", blen, blen, comp);
     }
 }
 
@@ -444,6 +447,13 @@ pub(crate) fn send_sync_xhr(
         let page_origin = crate::webidl::iframe::iframe_nav::window_origin(tc, global, bag_inc, "");
         let rt_t0 = perf_now(tc, global);
         let ops = prop_obj(tc, global, "_OPS");
+        if timeout > 0.0 {
+            let t_ms = (timeout.ceil() as u64).max(1).to_string();
+            set_prop_str(tc, hdrs, "__diting_sync_timeout_ms", &t_ms);
+        }
+        if let Some(ba) = get_prop(tc, bag, "basicAuth").filter(|v| v.is_string()) {
+            set_prop(tc, hdrs, "__diting_basic_auth", ba);
+        }
         let hdrs_json = v8::json::stringify(tc, hdrs.into()).unwrap_or_else(|| v8_str(tc, "{}"));
         let method = get_prop(tc, bag, "method").unwrap_or_else(|| v8_str(tc, "GET").into());
         let creds = if prop_bool(tc, xhr, "withCredentials") {
@@ -537,12 +547,14 @@ pub(crate) fn send_sync_xhr(
                     call_global(tc, global, "_base64ToUint8Array", &[emp.into()]).and_then(as_obj)
                 };
                 if let Some(bo) = bytes.filter(|_| !tc.has_caught()) {
-                    let text = super::xhr_helpers::decode_xhr_bytes_with_bom_and_charset(
+                    let rtype_sync = prop_str_lossy(tc, xs, "responseType").unwrap_or_default();
+                    let text = super::xhr_helpers::decode_xhr_response_text(
                         tc,
                         global,
                         bo.into(),
                         &ct,
                         Some(bag),
+                        &rtype_sync,
                     );
                     set_prop(tc, xs, "responseText", text.into());
                     let buf = call_method(tc, bo, "slice", &[])
@@ -572,8 +584,10 @@ pub(crate) fn send_sync_xhr(
                         if let Some(cl) = header_ci(tc, raw_rh, "content-length")
                             .and_then(|s| super::xhr_resp::parse_identical_content_length(&s))
                         {
-                            sync_computable = true;
-                            sync_total = cl as f64;
+                            if cl > 0 {
+                                sync_computable = true;
+                                sync_total = cl as f64;
+                            }
                         }
                     }
                     tc.has_caught()
@@ -582,19 +596,42 @@ pub(crate) fn send_sync_xhr(
                 }
             }
         } else {
+            if tc.has_caught() {
+                if let Some(ex) = tc.exception() {
+                    if ex
+                        .to_string(tc)
+                        .map(|s| s.to_rust_string_lossy(tc))
+                        .is_some_and(|s| s.contains("timed out"))
+                    {
+                        set_prop_bool(tc, bag, "timedOut", true);
+                    }
+                }
+            }
             true
         }
     };
     set_prop_bool(scope, bag, "sent", false);
     if failed {
+        let is_timeout = prop_bool(scope, bag, "timedOut");
         super::xhr_helpers::xhr_clear_response_fields(scope, global, xhr, bag);
         set_prop_i32(scope, xs, "readyState", 4);
-        throw_dom_exception(
-            scope,
-            global,
-            &format!("Failed to execute 'send' on 'XMLHttpRequest': Failed to load '{url}'."),
-            "NetworkError",
-        );
+        if is_timeout {
+            throw_dom_exception(
+                scope,
+                global,
+                &format!(
+                    "Failed to execute 'send' on 'XMLHttpRequest': Timed out loading '{url}'."
+                ),
+                "TimeoutError",
+            );
+        } else {
+            throw_dom_exception(
+                scope,
+                global,
+                &format!("Failed to execute 'send' on 'XMLHttpRequest': Failed to load '{url}'."),
+                "NetworkError",
+            );
+        }
     } else {
         set_ready_state(scope, global, xhr, 4);
         fire_xhr_progress_event(
@@ -919,8 +956,29 @@ pub(crate) fn set_xhr_response_value(
     let eff_ct = super::xhr_helpers::effective_xhr_mime(scope, bag, data.content_type);
     if rtype.is_empty() || rtype == "document" {
         let resp_url = prop_str(scope, xs, "responseURL").unwrap_or_default();
+        let doc_bytes: Local<v8::Value> = if data.blob_part.is_uint8_array() {
+            data.blob_part
+        } else if data.buf.is_array_buffer() {
+            prop_fn(scope, global, "Uint8Array")
+                .and_then(|c| c.new_instance(scope, &[data.buf]))
+                .map(Into::into)
+                .unwrap_or(data.blob_part)
+        } else {
+            data.blob_part
+        };
+        let doc_text = if Local::<v8::ArrayBufferView>::try_from(doc_bytes).is_ok() {
+            super::xhr_helpers::decode_xhr_doc_bytes(
+                scope,
+                global,
+                doc_bytes,
+                data.content_type,
+                bag,
+            )
+        } else {
+            data.text
+        };
         let xml_doc = super::xhr_helpers::parse_xhr_document(
-            scope, global, data.text, &eff_ct, &rtype, &resp_url,
+            scope, global, doc_text, &eff_ct, &rtype, &resp_url, bag,
         );
         set_prop(scope, xs, "responseXML", xml_doc);
         if rtype == "document" {

@@ -788,6 +788,9 @@ pub(crate) fn iframe_doc_is_fully_active(
         let Some(el) = prop_obj(scope, cur_doc, "_iframeEl") else {
             return true;
         };
+        if prop_bool(scope, el, "_iframeUnloading") {
+            return true;
+        }
         if prop_bool(scope, el, "_isAuxPopup") {
             return !prop_obj(scope, el, "_iframeWin")
                 .is_some_and(|w| prop_bool(scope, w, "closed"));
@@ -919,7 +922,7 @@ pub(crate) fn iframe_win_is_fully_active(
         if let Some(doc) = prop_obj(scope, el, "_iframeDoc") {
             return iframe_doc_is_fully_active(scope, global, doc);
         }
-        return prop_bool(scope, el, "isConnected");
+        return prop_bool(scope, el, "isConnected") || prop_bool(scope, el, "_iframeUnloading");
     }
     if prop_bool(scope, win, "closed") {
         return false;

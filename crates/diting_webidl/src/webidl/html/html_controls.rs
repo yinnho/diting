@@ -183,6 +183,18 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) -> Option<()> {
                 })
                 .flatten()
             {
+                if matches!(itype.as_str(), "text" | "search" | "tel" | "password" | "url") {
+                    if let Some(raw_v) = crate::webidl::core::v8_util::priv_get(
+                        scope,
+                        this,
+                        b"diting#rawLiveVal",
+                    )
+                    .filter(|v| v.is_string())
+                    {
+                        rv.set(raw_v);
+                        return None;
+                    }
+                }
                 let clean = sanitize_input_value_mode(scope, global, this, &itype, &live_s);
                 rv.set(v8_str(scope, &clean).into());
                 return None;
@@ -198,14 +210,14 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) -> Option<()> {
         3 => {
             // HTMLInputElement set value ([LegacyNullToEmptyString])
             let v = args.get(0);
-            let raw_s = if v.is_null() {
-                String::new()
+            let raw_v8_s: Option<Local<v8::String>> = if v.is_null() {
+                None
             } else {
-                {
-                    let s = v.to_string(scope)?;
-                    s.to_rust_string_lossy(scope)
-                }
+                Some(v.to_string(scope)?)
             };
+            let raw_s = raw_v8_s
+                .map(|s| s.to_rust_string_lossy(scope))
+                .unwrap_or_default();
             let itype = input_type(scope, this);
             let nid = crate::dom_wrapper::dom_node_nid_val(scope, this);
             if itype == "file" {
@@ -229,8 +241,10 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) -> Option<()> {
                 "hidden" | "submit" | "image" | "reset" | "button" | "checkbox" | "radio"
             ) {
                 let vk = v8_str(scope, "value");
-                let sv = v8_str(scope, &raw_s);
-                let _ = call_method(scope, this, "setAttribute", &[vk.into(), sv.into()]);
+                let sv: Local<v8::Value> = raw_v8_s
+                    .map(Into::into)
+                    .unwrap_or_else(|| v8_str(scope, "").into());
+                let _ = call_method(scope, this, "setAttribute", &[vk.into(), sv]);
                 return None;
             }
             if is_date_value_type(&itype) {
@@ -269,6 +283,26 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) -> Option<()> {
                     sanitize_input_value_mode(scope, global, this, &itype, &raw_attr)
                 });
             let shown = sanitize_input_value_mode(scope, global, this, &itype, &raw_s);
+            let raw_live_surr: Option<Local<v8::String>> = raw_v8_s.and_then(|js_s| {
+                if !matches!(itype.as_str(), "text" | "search" | "tel" | "password" | "url")
+                    || !crate::webidl::dom::domcore_elem_attr::v8_str_has_unpaired_surrogate(
+                        scope, js_s,
+                    )
+                {
+                    return None;
+                }
+                let len = js_s.length();
+                let mut u16s = vec![0u16; len];
+                js_s.write_v2(scope, 0, &mut u16s, v8::WriteFlags::empty());
+                u16s.retain(|&c| c != b'\r' as u16 && c != b'\n' as u16);
+                v8::String::new_from_two_byte(scope, &u16s, v8::NewStringType::Normal)
+            });
+            if let Some(rs_v) = raw_live_surr {
+                crate::webidl::core::v8_util::priv_set(scope, this, b"diting#rawLiveVal", rs_v.into());
+            } else {
+                let undef: Local<v8::Value> = v8::undefined(scope).into();
+                crate::webidl::core::v8_util::priv_set(scope, this, b"diting#rawLiveVal", undef);
+            }
             bump_mutation_epoch(scope, global);
             if let Some(nid_i) = nid.int32_value(scope) {
                 crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {

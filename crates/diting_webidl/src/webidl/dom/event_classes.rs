@@ -75,9 +75,41 @@ pub(crate) fn install_evx_accessors(
 // Unhandled / handled promise rejection routing
 // =========================================================================
 
+fn rejection_dispatch_target<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    promise: Local<'_, v8::Value>,
+) -> Local<'s, v8::Object> {
+    if let Some(po) = as_obj(promise) {
+        if let Some(iwin) =
+            crate::webidl::core::v8_util::priv_get_obj(scope, po, b"diting#promiseRealmWin")
+        {
+            if !iwin.strict_equals(global.into()) {
+                return crate::webidl::iframe::iframe_proxy::event_target_for_iframe_win(
+                    scope, global, iwin,
+                );
+            }
+        }
+        if let Some(pctx) = po.get_creation_context(scope) {
+            let pg = pctx.global(scope);
+            if !pg.strict_equals(global.into()) {
+                if let Some(iwin) =
+                    crate::webidl::iframe::iframe_context::win_for_child_global(scope, pg)
+                {
+                    return crate::webidl::iframe::iframe_proxy::event_target_for_iframe_win(
+                        scope, global, iwin,
+                    );
+                }
+            }
+        }
+    }
+    global
+}
+
 webidl_cb!(fn cb_unhandled_rejection(scope, global, args, mut rv) {
     let promise = args.get(0);
     let reason = args.get(1);
+    let target = rejection_dispatch_target(scope, global, promise);
     if let Some(pre) = prop_fn(scope, global, "PromiseRejectionEvent") {
         let init = v8::Object::new(scope);
         let tv = v8::Boolean::new(scope, true);
@@ -86,7 +118,7 @@ webidl_cb!(fn cb_unhandled_rejection(scope, global, args, mut rv) {
         set_prop(scope, init, "cancelable", tv.into());
         let ty = v8_str(scope, "unhandledrejection");
         if let Some(ev) = pre.new_instance(scope, &[ty.into(), init.into()]) {
-            let _ = call_method(scope, global, "dispatchEvent", &[ev.into()]);
+            let _ = call_method(scope, target, "dispatchEvent", &[ev.into()]);
             let dp = prop_bool(scope, ev, "defaultPrevented");
             if !dp {
                 if let Some(cons) = prop_obj(scope, global, "console") {
@@ -102,12 +134,15 @@ webidl_cb!(fn cb_unhandled_rejection(scope, global, args, mut rv) {
 
 webidl_cb!(fn cb_handled_rejection(scope, global, args) {
     let promise = args.get(0);
+    let reason = args.get(1);
+    let target = rejection_dispatch_target(scope, global, promise);
     if let Some(pre) = prop_fn(scope, global, "PromiseRejectionEvent") {
         let init = v8::Object::new(scope);
         set_prop(scope, init, "promise", promise);
+        set_prop(scope, init, "reason", reason);
         let ty = v8_str(scope, "rejectionhandled");
         if let Some(ev) = pre.new_instance(scope, &[ty.into(), init.into()]) {
-            let _ = call_method(scope, global, "dispatchEvent", &[ev.into()]);
+            let _ = call_method(scope, target, "dispatchEvent", &[ev.into()]);
         }
     }
 });

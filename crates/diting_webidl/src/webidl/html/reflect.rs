@@ -360,6 +360,13 @@ fn reflect_eval_get<'s>(
 ) -> Local<'s, v8::Value> {
     match spec.kind {
         ReflectKind::String | ReflectKind::StringNte => {
+            if attr.is_some() {
+                if let Some(raw_v) = crate::webidl::dom::domcore_elem_attr::get_raw_attr_surrogate(
+                    scope, this, spec.attr,
+                ) {
+                    return raw_v;
+                }
+            }
             let out = attr.as_deref().unwrap_or(spec.default);
             v8::String::new(scope, out).unwrap().into()
         }
@@ -560,19 +567,37 @@ fn reflect_eval_set(
             set_attr(scope, this, spec.attr, &s);
         }
         ReflectKind::StringNte => {
-            let s = if v.is_null() {
-                String::new()
+            if v.is_null() {
+                crate::webidl::dom::domcore_elem_attr::clear_raw_attr_surrogate(
+                    scope, this, spec.attr,
+                );
+                set_attr(scope, this, spec.attr, "");
             } else {
-                dom_string!()
-            };
-            set_attr(scope, this, spec.attr, &s);
+                let Some(js_s) = v.to_string(scope) else {
+                    return;
+                };
+                crate::webidl::dom::domcore_elem_attr::sync_raw_attr_surrogate(
+                    scope, this, spec.attr, js_s,
+                );
+                let s = js_s.to_rust_string_lossy(scope);
+                set_attr(scope, this, spec.attr, &s);
+            }
         }
         _ => {
             if spec.null_removes && (v.is_null() || v.is_undefined()) {
+                crate::webidl::dom::domcore_elem_attr::clear_raw_attr_surrogate(
+                    scope, this, spec.attr,
+                );
                 remove_attr(scope, this, spec.attr);
                 return;
             }
-            let s = dom_string!();
+            let Some(js_s) = v.to_string(scope) else {
+                return;
+            };
+            crate::webidl::dom::domcore_elem_attr::sync_raw_attr_surrogate(
+                scope, this, spec.attr, js_s,
+            );
+            let s = js_s.to_rust_string_lossy(scope);
             set_attr(scope, this, spec.attr, &s);
         }
     }

@@ -847,6 +847,7 @@ pub(super) fn collect_parser_media_resources(
     let mut seen: HashSet<(String, ResourceType)> = HashSet::new();
     let selectors: &[(&str, ResourceType, bool, bool)] = &[
         ("img", ResourceType::Image, true, false),
+        ("input", ResourceType::Image, false, false),
         ("audio", ResourceType::Media, false, false),
         ("video", ResourceType::Media, false, false),
         ("source", ResourceType::Media, false, false),
@@ -863,6 +864,13 @@ pub(super) fn collect_parser_media_resources(
             let Some(node) = dom.get_node(nid) else {
                 continue;
             };
+            if tag == "input"
+                && !node
+                    .get_attribute("type")
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("image"))
+            {
+                continue;
+            }
             if require_default && node.get_attribute("default").is_none() {
                 continue;
             }

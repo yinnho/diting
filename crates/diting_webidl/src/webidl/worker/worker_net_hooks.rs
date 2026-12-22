@@ -5,8 +5,8 @@
 use super::worker_core::call_method;
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_obj, idx_fn, idx_obj, idx_str_lossy, priv_get_fn, prop_arr, prop_bool,
-    prop_fn, prop_obj, prop_str, set_prop_bool, webidl_cb,
+    as_arr, as_obj, idx_fn, idx_obj, idx_str_lossy, priv_get_fn, prop_arr, prop_bool, prop_fn,
+    prop_obj, prop_str, set_prop_bool, webidl_cb,
 };
 use crate::webidl::dom::dom_wrap_sel::{def_acc_data, mk_ctor, mk_fn};
 use crate::webidl::dom::event_hooks::is_instance_of_ctor;
@@ -166,6 +166,20 @@ webidl_cb!(fn cb_worker_request_ctor(scope, global, args, mut rv) -> Option<()> 
 webidl_cb!(fn cb_worker_fetch(scope, global, args, mut rv) -> Option<()> {
     let pack = as_arr(args.data())?;
     let surf = idx_obj(scope, pack, 0)?;
+    let this_v: Local<v8::Value> = args.this().into();
+    let is_valid_this = this_v.is_null_or_undefined()
+        || this_v.strict_equals(global.into())
+        || this_v.strict_equals(surf.into())
+        || (!surf.strict_equals(global.into())
+            && as_obj(this_v).is_some_and(|o| {
+                get_prop(scope, o, "self").is_some_and(|s| s.strict_equals(this_v))
+            }));
+    if !is_valid_this {
+        let m = v8_str(scope, "Illegal invocation");
+        let te = v8::Exception::type_error(scope, m);
+        rv_opt(&mut rv, promise_reject(scope, global, te));
+        return None;
+    }
     let orig_fetch = idx_fn(scope, pack, 1)?;
     let orig_req = idx_fn(scope, pack, 2);
     let url_ctor = idx_fn(scope, pack, 3);
@@ -358,23 +372,6 @@ webidl_cb!(fn cb_worker_xhr_send(scope, global, args, mut rv) -> Option<()> {
     rv_opt(&mut rv, orig_send.call(scope, this.into(), &fwd));
 });
 
-webidl_cb!(fn cb_worker_xhr_response_text_get(scope, args, mut rv) -> Option<()> {
-    let orig_get = as_fn(args.data())?;
-    let this = args.this();
-    let rt = get_prop(scope, this, "responseType")
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    if !rt.is_empty() && rt != "text" {
-        crate::webidl::core::convert::throw_dom_exception(
-            scope,
-            "Failed to read the 'responseText' property from 'XMLHttpRequest': The value is only accessible if the object's 'responseType' is '' or 'text'.",
-            "InvalidStateError",
-        );
-        return None;
-    }
-    rv_opt(&mut rv, orig_get.call(scope, this.into(), &[]));
-});
-
 webidl_cb!(fn cb_worker_xhr_response_type_get(scope, args, mut rv) {
     if let Some(orig_get) = as_arr(args.data()).and_then(|p| idx_fn(scope, p, 0)) {
         rv_opt(&mut rv, orig_get.call(scope, args.this().into(), &[]));
@@ -526,25 +523,6 @@ fn install_worker_xhr(
             if tc.has_caught() {
                 tc.reset();
             }
-        }
-        let rt_k = v8_str(scope, "responseText");
-        if let Some(rt_get) = call_method(
-            scope,
-            obj_ctor,
-            "getOwnPropertyDescriptor",
-            &[orig_proto.into(), rt_k.into()],
-        )
-        .and_then(as_obj)
-        .and_then(|d| prop_fn(scope, d, "get"))
-        {
-            def_acc_data(
-                scope,
-                worker_proto,
-                "responseText",
-                cb_worker_xhr_response_text_get,
-                None,
-                Some(rt_get.into()),
-            );
         }
         let type_k = v8_str(scope, "responseType");
         if let Some(td) = call_method(
@@ -790,8 +768,27 @@ pub(crate) fn attach_worker_network_wrappers_native(
         let wrapped = mk_ctor(scope, cb_worker_request_ctor, "Request", 1, pack.into());
         if let Some(proto) = get_prop(scope, req_c.into(), "prototype") {
             wire_wrapped_ctor_proto(scope, wrapped, proto, req_c);
+            // Only rewrite `Request.prototype.constructor` in an isolated dedicated
+            // worker isolate (never mutate the main Window's shared Request.prototype).
+            if surf.strict_equals(global.into()) {
+                if let Some(proto_o) = as_obj(proto) {
+                    let ck = v8_str(scope, "constructor");
+                    let _ = proto_o.define_own_property(
+                        scope,
+                        ck.into(),
+                        wrapped.into(),
+                        PropertyAttribute::DONT_ENUM,
+                    );
+                }
+            }
         }
-        set_prop(scope, surf, "Request", wrapped.into());
+        let rk = v8_str(scope, "Request");
+        let _ = surf.define_own_property(
+            scope,
+            rk.into(),
+            wrapped.into(),
+            PropertyAttribute::DONT_ENUM,
+        );
     }
     if let Some(of) = orig_fetch {
         let pack = v8::Array::new(scope, 6);
@@ -803,7 +800,18 @@ pub(crate) fn attach_worker_network_wrappers_native(
         let _ = pack.set_index(scope, 4, headers_ctor.map(Into::into).unwrap_or(null_v));
         let _ = pack.set_index(scope, 5, wv.into());
         let wrapped = mk_fn(scope, cb_worker_fetch, "fetch", 1, pack.into());
-        set_prop(scope, surf, "fetch", wrapped.into());
+        if surf.strict_equals(global.into()) {
+            let target_host = prop_obj(scope, surf, "WorkerGlobalScope")
+                .and_then(|c| prop_obj(scope, c, "prototype"))
+                .unwrap_or(surf);
+            if !target_host.strict_equals(surf.into()) {
+                let fk = v8_str(scope, "fetch");
+                let _ = surf.delete(scope, fk.into());
+            }
+            set_prop(scope, target_host, "fetch", wrapped.into());
+        } else {
+            set_prop(scope, surf, "fetch", wrapped.into());
+        }
     }
     if let Some(ox) = orig_xhr {
         install_worker_xhr(scope, global, surf, ox, url_ctor, wid);
@@ -866,5 +874,357 @@ pub(crate) fn attach_worker_network_wrappers_native(
             wire_wrapped_ctor_proto(scope, wrapped, proto, omc);
         }
         set_prop(scope, surf, "MessageChannel", wrapped.into());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Bare-worker realm localization for XHR / ProgressEvent / FormData
+//    (ensures `TypeError` on prototype getters and `FormData` prototype chain
+//    belong to the worker's own `v8::Context` realm).
+// ---------------------------------------------------------------------------
+
+fn throw_worker_type_error(
+    scope: &mut v8::PinScope<'_, '_>,
+    wg_opt: Option<Local<'_, v8::Object>>,
+    msg: &str,
+) {
+    let m = v8_str(scope, msg);
+    if let Some(wg) = wg_opt {
+        if let Some(te_ctor) = prop_fn(scope, wg, "TypeError") {
+            if let Some(err) = te_ctor.new_instance(scope, &[m.into()]) {
+                scope.throw_exception(err.into());
+                return;
+            }
+        }
+    }
+    let te = v8::Exception::type_error(scope, m);
+    scope.throw_exception(te);
+}
+
+webidl_cb!(fn cb_bw_illegal_ctor(scope, args) {
+    throw_worker_type_error(scope, as_obj(args.data()), "Illegal constructor");
+});
+
+webidl_cb!(fn cb_bw_remap_fn(scope, args, mut rv) -> Option<()> {
+    let orig = crate::webidl::core::v8_util::as_fn(args.data())?;
+    let argc = args.length().max(0) as usize;
+    let mut fwd = Vec::with_capacity(argc);
+    for i in 0..argc {
+        fwd.push(args.get(i as i32));
+    }
+    let outcome: Result<Option<Local<v8::Value>>, Local<v8::Value>> = {
+        v8::tc_scope!(let tc, scope);
+        let res = orig.call(tc, args.this().into(), &fwd);
+        if tc.has_caught() {
+            let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
+            tc.reset();
+            Err(ex)
+        } else {
+            Ok(res)
+        }
+    };
+    match outcome {
+        Ok(Some(v)) => rv.set(v),
+        Ok(None) => {}
+        Err(ex) => {
+            let mapped = super::worker_module_v8::remap_error_to_current_realm(scope, ex);
+            scope.throw_exception(mapped);
+        }
+    }
+});
+
+webidl_cb!(fn cb_bw_ctor_proxy(scope, global, args, mut rv) -> Option<()> {
+    let pack = as_arr(args.data())?;
+    let orig = idx_fn(scope, pack, 0)?;
+    let iface = idx_str_lossy(scope, pack, 1).unwrap_or_default();
+    let wg_opt = pack.get_index(scope, 2).and_then(as_obj);
+    if !args.is_construct_call() {
+        throw_worker_type_error(
+            scope,
+            wg_opt,
+            &format!(
+                "Failed to construct '{iface}': Please use the 'new' operator, this DOM object constructor cannot be called as a function."
+            ),
+        );
+        return None;
+    }
+    let argc = args.length().max(0) as usize;
+    let mut fwd = Vec::with_capacity(argc);
+    for i in 0..argc {
+        fwd.push(args.get(i as i32));
+    }
+    let outcome: Result<Option<Local<v8::Value>>, Local<v8::Value>> = {
+        v8::tc_scope!(let tc, scope);
+        let res = reflect_construct(tc, global, orig, &fwd, orig.into());
+        if tc.has_caught() {
+            let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
+            tc.reset();
+            Err(ex)
+        } else {
+            Ok(res)
+        }
+    };
+    match outcome {
+        Ok(Some(res)) => {
+            if let Some(inst) = as_obj(res) {
+                if let Some(local_proto) =
+                    prop_obj(scope, global, &iface).and_then(|c| get_prop(scope, c, "prototype"))
+                {
+                    let _ = inst.set_prototype(scope, local_proto);
+                }
+            }
+            rv.set(res);
+        }
+        Ok(None) => {}
+        Err(ex) => {
+            let mapped = super::worker_module_v8::remap_error_to_current_realm(scope, ex);
+            scope.throw_exception(mapped);
+        }
+    }
+});
+
+fn wrap_proto_accessors_in_realm(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    dst_proto: Local<'_, v8::Object>,
+    src_proto: Local<'_, v8::Object>,
+) {
+    let Some(obj_ctor) = prop_obj(scope, global, "Object") else {
+        return;
+    };
+    let Some(reflect) = prop_obj(scope, global, "Reflect") else {
+        return;
+    };
+    let Some(keys) = call_method(scope, reflect, "ownKeys", &[src_proto.into()]).and_then(as_arr)
+    else {
+        return;
+    };
+    for i in 0..keys.length() {
+        let Some(k) = keys.get_index(scope, i) else {
+            continue;
+        };
+        if k.is_string() && k.to_rust_string_lossy(scope) == "constructor" {
+            continue;
+        }
+        let Some(desc) = call_method(
+            scope,
+            obj_ctor,
+            "getOwnPropertyDescriptor",
+            &[src_proto.into(), k],
+        )
+        .and_then(as_obj) else {
+            continue;
+        };
+        let mut changed = false;
+        let k_name = if k.is_string() {
+            k.to_rust_string_lossy(scope)
+        } else {
+            String::new()
+        };
+        if let Some(gf) = get_prop(scope, desc, "get").and_then(crate::webidl::core::v8_util::as_fn)
+        {
+            let wf = mk_fn(
+                scope,
+                cb_bw_remap_fn,
+                &format!("get {k_name}"),
+                0,
+                gf.into(),
+            );
+            set_prop(scope, desc, "get", wf.into());
+            changed = true;
+        }
+        if let Some(sf) = get_prop(scope, desc, "set").and_then(crate::webidl::core::v8_util::as_fn)
+        {
+            let wf = mk_fn(
+                scope,
+                cb_bw_remap_fn,
+                &format!("set {k_name}"),
+                1,
+                sf.into(),
+            );
+            set_prop(scope, desc, "set", wf.into());
+            changed = true;
+        }
+        if changed || !src_proto.strict_equals(dst_proto.into()) {
+            v8::tc_scope!(let tc, scope);
+            let _ = call_method(
+                tc,
+                obj_ctor,
+                "defineProperty",
+                &[dst_proto.into(), k, desc.into()],
+            );
+            if tc.has_caught() {
+                tc.reset();
+            }
+        }
+    }
+}
+
+pub(crate) fn localize_bare_worker_xhr_ifaces<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    wg: Local<'s, v8::Object>,
+) {
+    let Some(obj_ctor) = prop_obj(scope, wg, "Object") else {
+        return;
+    };
+    let Some(obj_proto) = get_prop(scope, obj_ctor, "prototype") else {
+        return;
+    };
+    let fn_proto = prop_obj(scope, wg, "Function").and_then(|c| get_prop(scope, c, "prototype"));
+
+    // 1. Localize XMLHttpRequestEventTarget prototype accessors onto a worker-owned proto.
+    let mut new_xhret_proto: Option<Local<v8::Object>> = None;
+    let mut new_xhret_ctor: Option<Local<v8::Function>> = None;
+    if let Some(orig_et_ctor) = prop_fn(scope, wg, "XMLHttpRequestEventTarget") {
+        if let Some(orig_et_proto) =
+            get_prop(scope, orig_et_ctor.into(), "prototype").and_then(as_obj)
+        {
+            let parent_proto = orig_et_proto.get_prototype(scope).unwrap_or(obj_proto);
+            if let Some(local_proto) =
+                call_method(scope, obj_ctor, "create", &[parent_proto]).and_then(as_obj)
+            {
+                wrap_proto_accessors_in_realm(scope, wg, local_proto, orig_et_proto);
+                let local_ctor = mk_ctor(
+                    scope,
+                    cb_bw_illegal_ctor,
+                    "XMLHttpRequestEventTarget",
+                    0,
+                    wg.into(),
+                );
+                let ck = v8_str(scope, "constructor");
+                let _ = local_proto.define_own_property(
+                    scope,
+                    ck.into(),
+                    local_ctor.into(),
+                    PropertyAttribute::DONT_ENUM,
+                );
+                wire_wrapped_ctor_proto(scope, local_ctor, local_proto.into(), orig_et_ctor);
+                set_prop(scope, wg, "XMLHttpRequestEventTarget", local_ctor.into());
+                new_xhret_proto = Some(local_proto);
+                new_xhret_ctor = Some(local_ctor);
+            }
+        }
+    }
+
+    // 1b. Localize XMLHttpRequestUpload so its ctor and prototype inherit from
+    // the worker-owned XMLHttpRequestEventTarget.
+    if let (Some(et_proto), Some(et_ctor)) = (new_xhret_proto, new_xhret_ctor) {
+        if let Some(orig_up_ctor) = prop_fn(scope, wg, "XMLHttpRequestUpload") {
+            if let Some(orig_up_proto) =
+                get_prop(scope, orig_up_ctor.into(), "prototype").and_then(as_obj)
+            {
+                if let Some(local_proto) =
+                    call_method(scope, obj_ctor, "create", &[et_proto.into()]).and_then(as_obj)
+                {
+                    wrap_proto_accessors_in_realm(scope, wg, local_proto, orig_up_proto);
+                    let local_ctor = mk_ctor(
+                        scope,
+                        cb_bw_illegal_ctor,
+                        "XMLHttpRequestUpload",
+                        0,
+                        wg.into(),
+                    );
+                    let ck = v8_str(scope, "constructor");
+                    let _ = local_proto.define_own_property(
+                        scope,
+                        ck.into(),
+                        local_ctor.into(),
+                        PropertyAttribute::DONT_ENUM,
+                    );
+                    let pk = v8_str(scope, "prototype");
+                    let _ = local_ctor.define_own_property(
+                        scope,
+                        pk.into(),
+                        local_proto.into(),
+                        PropertyAttribute::READ_ONLY
+                            | PropertyAttribute::DONT_ENUM
+                            | PropertyAttribute::DONT_DELETE,
+                    );
+                    let _ = local_ctor.set_prototype(scope, et_ctor.into());
+                    set_prop(scope, wg, "XMLHttpRequestUpload", local_ctor.into());
+                }
+            }
+        }
+    }
+
+    // 2. Localize XMLHttpRequest.prototype (already worker-owned via `install_worker_xhr`).
+    if let Some(xhr_ctor) = prop_obj(scope, wg, "XMLHttpRequest") {
+        if let Some(xhr_proto) = get_prop(scope, xhr_ctor, "prototype").and_then(as_obj) {
+            if let Some(etp) = new_xhret_proto {
+                let _ = xhr_proto.set_prototype(scope, etp.into());
+                if let Some(et_ctor) = prop_obj(scope, wg, "XMLHttpRequestEventTarget") {
+                    let _ = xhr_ctor.set_prototype(scope, et_ctor.into());
+                }
+            }
+            wrap_proto_accessors_in_realm(scope, wg, xhr_proto, xhr_proto);
+        }
+    }
+
+    // 3. Localize ProgressEvent.prototype accessors.
+    if let Some(orig_pe_ctor) = prop_fn(scope, wg, "ProgressEvent") {
+        if let Some(orig_pe_proto) =
+            get_prop(scope, orig_pe_ctor.into(), "prototype").and_then(as_obj)
+        {
+            let parent_proto = orig_pe_proto.get_prototype(scope).unwrap_or(obj_proto);
+            if let Some(local_proto) =
+                call_method(scope, obj_ctor, "create", &[parent_proto]).and_then(as_obj)
+            {
+                wrap_proto_accessors_in_realm(scope, wg, local_proto, orig_pe_proto);
+                let ppack = v8::Array::new(scope, 3);
+                let _ = ppack.set_index(scope, 0, orig_pe_ctor.into());
+                let pnm = v8_str(scope, "ProgressEvent");
+                let _ = ppack.set_index(scope, 1, pnm.into());
+                let _ = ppack.set_index(scope, 2, wg.into());
+                let local_ctor = mk_ctor(scope, cb_bw_ctor_proxy, "ProgressEvent", 1, ppack.into());
+                let ck = v8_str(scope, "constructor");
+                let _ = local_proto.define_own_property(
+                    scope,
+                    ck.into(),
+                    local_ctor.into(),
+                    PropertyAttribute::DONT_ENUM,
+                );
+                wire_wrapped_ctor_proto(scope, local_ctor, local_proto.into(), orig_pe_ctor);
+                set_prop(scope, wg, "ProgressEvent", local_ctor.into());
+            }
+        }
+    }
+
+    // 4. Localize FormData so its constructor & prototype link to worker intrinsics.
+    if let Some(orig_fd_ctor) = prop_fn(scope, wg, "FormData") {
+        if let Some(orig_fd_proto) =
+            get_prop(scope, orig_fd_ctor.into(), "prototype").and_then(as_obj)
+        {
+            if let Some(local_proto) =
+                call_method(scope, obj_ctor, "create", &[obj_proto]).and_then(as_obj)
+            {
+                wrap_proto_accessors_in_realm(scope, wg, local_proto, orig_fd_proto);
+                let fpack = v8::Array::new(scope, 3);
+                let _ = fpack.set_index(scope, 0, orig_fd_ctor.into());
+                let fnm = v8_str(scope, "FormData");
+                let _ = fpack.set_index(scope, 1, fnm.into());
+                let _ = fpack.set_index(scope, 2, wg.into());
+                let local_ctor = mk_ctor(scope, cb_bw_ctor_proxy, "FormData", 0, fpack.into());
+                let ck = v8_str(scope, "constructor");
+                let _ = local_proto.define_own_property(
+                    scope,
+                    ck.into(),
+                    local_ctor.into(),
+                    PropertyAttribute::DONT_ENUM,
+                );
+                let pk = v8_str(scope, "prototype");
+                let _ = local_ctor.define_own_property(
+                    scope,
+                    pk.into(),
+                    local_proto.into(),
+                    PropertyAttribute::READ_ONLY
+                        | PropertyAttribute::DONT_ENUM
+                        | PropertyAttribute::DONT_DELETE,
+                );
+                if let Some(fp) = fn_proto {
+                    let _ = local_ctor.set_prototype(scope, fp);
+                }
+                set_prop(scope, wg, "FormData", local_ctor.into());
+            }
+        }
     }
 }

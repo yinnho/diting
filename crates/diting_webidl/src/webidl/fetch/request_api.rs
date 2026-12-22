@@ -156,6 +156,7 @@ pub(crate) fn req_ctor_impl(
     let (
         url,
         mut method,
+        destination,
         mut referrer,
         mut referrer_policy,
         mut mode,
@@ -164,15 +165,28 @@ pub(crate) fn req_ctor_impl(
         mut redirect,
         mut integrity,
         mut keepalive,
+        mut is_reload_navigation,
+        mut is_history_navigation,
     ) = if let Some(f) = from {
         let kk = istr(scope, b"keepalive");
         let ka = f
             .get(scope, kk.into())
             .map(|v| v.boolean_value(scope))
             .unwrap_or(false);
+        let rk = istr(scope, b"isReloadNavigation");
+        let is_rel = f
+            .get(scope, rk.into())
+            .map(|v| v.boolean_value(scope))
+            .unwrap_or(false);
+        let hk = istr(scope, b"isHistoryNavigation");
+        let is_hist = f
+            .get(scope, hk.into())
+            .map(|v| v.boolean_value(scope))
+            .unwrap_or(false);
         (
             get_str(scope, f, "url"),
             get_str(scope, f, "method"),
+            get_str(scope, f, "destination"),
             get_str(scope, f, "referrer"),
             get_str(scope, f, "referrerPolicy"),
             get_str(scope, f, "mode"),
@@ -181,6 +195,8 @@ pub(crate) fn req_ctor_impl(
             get_str(scope, f, "redirect"),
             get_str(scope, f, "integrity"),
             ka,
+            is_rel,
+            is_hist,
         )
     } else {
         let raw = dom_string(scope, input, RPRE)?;
@@ -200,6 +216,7 @@ pub(crate) fn req_ctor_impl(
         (
             get_str(scope, u, "href"),
             "GET".to_string(),
+            String::new(),
             "about:client".to_string(),
             String::new(),
             "cors".to_string(),
@@ -207,6 +224,8 @@ pub(crate) fn req_ctor_impl(
             "default".to_string(),
             "follow".to_string(),
             String::new(),
+            false,
+            false,
             false,
         )
     };
@@ -247,7 +266,7 @@ pub(crate) fn req_ctor_impl(
     let Ok(mode_opt) = read_req_enum(scope, init_obj, "mode") else {
         return None;
     };
-    let Ok(_) = read_req_enum(scope, init_obj, "priority") else {
+    let Ok(prio_opt) = read_req_enum(scope, init_obj, "priority") else {
         return None;
     };
     let Ok(red_opt) = read_req_enum(scope, init_obj, "redirect") else {
@@ -267,6 +286,32 @@ pub(crate) fn req_ctor_impl(
         return None;
     };
     let signal_v = get_prop(scope, init_obj, "signal")?;
+    let win_v = get_prop(scope, init_obj, "window")?;
+
+    // Fetch §5.4 step 14: if `init` is not empty (any RequestInit member is present),
+    // reset mode from `"navigate"` to `"same-origin"` and clear reload/history flags.
+    let init_non_empty = !body_v.is_undefined()
+        || cache_opt.is_some()
+        || cred_opt.is_some()
+        || duplex_opt.is_some()
+        || !headers_init.is_undefined()
+        || int_opt.is_some()
+        || !ka_v.is_undefined()
+        || meth_opt.is_some()
+        || mode_opt.is_some()
+        || prio_opt.is_some()
+        || red_opt.is_some()
+        || ref_opt.is_some()
+        || rp_opt.is_some()
+        || !signal_v.is_undefined()
+        || !win_v.is_undefined();
+    if init_non_empty {
+        if mode == "navigate" {
+            mode = "same-origin".to_string();
+        }
+        is_reload_navigation = false;
+        is_history_navigation = false;
+    }
 
     if mode_opt.as_deref() == Some("navigate") {
         fail(
@@ -493,6 +538,7 @@ pub(crate) fn req_ctor_impl(
     let slot = v8::Object::new(scope);
     set_str(scope, slot, "url", &url);
     set_str(scope, slot, "method", &method);
+    set_str(scope, slot, "destination", &destination);
     set_str(scope, slot, "referrer", &referrer);
     set_str(scope, slot, "referrerPolicy", &referrer_policy);
     set_str(scope, slot, "mode", &mode);
@@ -503,6 +549,12 @@ pub(crate) fn req_ctor_impl(
     let kk = istr(scope, b"keepalive");
     let kav: Local<v8::Value> = v8::Boolean::new(scope, keepalive).into();
     slot.set(scope, kk.into(), kav);
+    let rnk = istr(scope, b"isReloadNavigation");
+    let rnv: Local<v8::Value> = v8::Boolean::new(scope, is_reload_navigation).into();
+    slot.set(scope, rnk.into(), rnv);
+    let hnk = istr(scope, b"isHistoryNavigation");
+    let hnv: Local<v8::Value> = v8::Boolean::new(scope, is_history_navigation).into();
+    slot.set(scope, hnk.into(), hnv);
     set_istr(scope, slot, b"headers", headers.into());
     set_istr(scope, slot, b"signal", signal);
     set_istr(scope, slot, b"rec", rec.into());
@@ -546,6 +598,29 @@ pub(crate) fn req_ctor_impl(
     }
     rv.set(self_v);
     Some(())
+}
+
+pub(crate) fn set_request_nav_meta(
+    scope: &mut v8::PinScope<'_, '_>,
+    req_val: Local<'_, v8::Value>,
+    destination: &str,
+    mode_opt: Option<&str>,
+    is_reload: bool,
+    is_history: bool,
+) {
+    let Some(slot) = read_req_slot_opt(scope, req_val) else {
+        return;
+    };
+    set_str(scope, slot, "destination", destination);
+    if let Some(m) = mode_opt {
+        set_str(scope, slot, "mode", m);
+    }
+    let rnk = istr(scope, b"isReloadNavigation");
+    let rnv: Local<v8::Value> = v8::Boolean::new(scope, is_reload).into();
+    slot.set(scope, rnk.into(), rnv);
+    let hnk = istr(scope, b"isHistoryNavigation");
+    let hnv: Local<v8::Value> = v8::Boolean::new(scope, is_history).into();
+    slot.set(scope, hnk.into(), hnv);
 }
 
 webidl_cb!(pub(crate) fn cb_req_getter(scope, args, mut rv) -> Option<()> {

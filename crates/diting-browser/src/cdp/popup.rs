@@ -54,13 +54,23 @@ function _resolve(u) {
   if (u === undefined || u === null || u === '' || u === 'about:blank') return 'about:blank';
   try { return new URL(String(u), location.href).href; } catch (e) { return String(u); }
 }
+function _resolveStrictOpen(u) {
+  if (u === undefined || u === null || u === '') return 'about:blank';
+  var s = String(u);
+  if (s === 'about:blank') return 'about:blank';
+  try {
+    return new URL(s, location.href).href;
+  } catch (e) {
+    throw new DOMException("Failed to execute 'open' on 'Window': Unable to open a window with invalid URL '" + s + "'.", 'SyntaxError');
+  }
+}
 var _prevOpen = typeof window.open === 'function' ? window.open : null;
 window.open = function open(url, target, features) {
-  if (url !== undefined && url !== null && /^\s*javascript:/i.test(String(url)) && _prevOpen) {
+  var tgt = (target === undefined || target === null) ? '' : String(target);
+  var resolved = _resolveStrictOpen(url);
+  if (url !== undefined && url !== null && /^\s*javascript:/i.test(String(url).replace(/[\t\n\r]/g, '')) && _prevOpen) {
     return _prevOpen.apply(this, arguments);
   }
-  var tgt = (target === undefined || target === null) ? '' : String(target);
-  var resolved = _resolve(url);
   if (tgt === '_self') {
     _send('__diting_self_nav', { url: resolved });
     return window;
@@ -84,6 +94,7 @@ window.open = function open(url, target, features) {
     closed: false,
     opener: window,
     name: (tgt && tgt !== '_blank') ? tgt : '',
+    get origin() { try { return new URL(curUrl).origin; } catch (e) { return ''; } },
     get innerWidth() { return _pw; },
     get innerHeight() { return _ph; },
     get outerWidth() { return _pw; },
@@ -182,6 +193,63 @@ window.open = function open(url, target, features) {
   }
   return noopener ? null : handle;
 };
+globalThis.__diting_openFormPostPopup = function(url, target, postMethod, postBody, noopener) {
+  var tgt = (target === undefined || target === null) ? '_blank' : String(target);
+  var resolved = _resolve(url);
+  var pid = 'popup_' + (++_seq);
+  var curUrl = resolved;
+  var handle = {
+    closed: false,
+    opener: window,
+    name: (tgt && tgt !== '_blank') ? tgt : '',
+    get origin() { try { return new URL(curUrl).origin; } catch (e) { return ''; } },
+    document: { readyState: 'complete' },
+    location: {
+      get href() { return curUrl; },
+      set href(v) {
+        curUrl = _resolve(v);
+        _send('__diting_popup_nav', { popupId: pid, url: curUrl });
+      },
+      assign: function(v) { handle.location.href = v; },
+      replace: function(v) { handle.location.href = v; },
+      toString: function() { return curUrl; }
+    },
+    close: function() {
+      if (!handle.closed) {
+        handle.closed = true;
+        if (handle.name && _namedPopups[handle.name] === handle) {
+          delete _namedPopups[handle.name];
+        }
+        _send('__diting_popup_close', { popupId: pid });
+      }
+    },
+    focus: function() {},
+    blur: function() {},
+    postMessage: function(msg, targetOrigin) {
+      var t = (targetOrigin === undefined || targetOrigin === null) ? '*' : String(targetOrigin);
+      var payload = 'null';
+      try { payload = JSON.stringify(msg); } catch (e) {}
+      _send('__diting_popup_postmsg', { popupId: pid, payload: payload, targetOrigin: t });
+    }
+  };
+  var openerOrigin = '';
+  try { openerOrigin = String(location.origin || ''); } catch (e) {}
+  _popups[pid] = handle;
+  try { Object.defineProperty(handle, '__ditingPopupId', { value: pid, configurable: true }); } catch (e) {}
+  if (handle.name) _namedPopups[handle.name] = handle;
+  _send('__diting_window_open', {
+    popupId: pid,
+    url: resolved,
+    target: tgt,
+    noopener: !!noopener,
+    background: false,
+    openerOrigin: openerOrigin,
+    sessionSnapshot: [],
+    postMethod: String(postMethod || 'POST'),
+    postBody: String(postBody || '')
+  });
+  return noopener ? null : handle;
+};
 function _intL(fn) {
   try { Object.defineProperty(fn, '__diting_internal_listener', { value: true }); } catch (e) {}
   return fn;
@@ -248,10 +316,17 @@ if (typeof XMLHttpRequest === 'function' && XMLHttpRequest.prototype) {
   var _origSend = XMLHttpRequest.prototype.send;
   if (typeof _origOpen === 'function' && typeof _origSend === 'function') {
     XMLHttpRequest.prototype.open = function open(method, url) {
-      this.__diting_xhr_m = String(method || 'GET').toUpperCase();
-      this.__diting_xhr_u = _resolve(url);
+      if (arguments.length < 2) {
+        return _origOpen.apply(this, arguments);
+      }
+      var m = String(method);
+      var u = String(url);
+      this.__diting_xhr_m = (m || 'GET').toUpperCase();
+      this.__diting_xhr_u = _resolve(u);
       this.__diting_xhr_async = (arguments.length < 3) ? true : Boolean(arguments[2]);
-      return _origOpen.apply(this, arguments);
+      var fwd = [m, u];
+      for (var i = 2; i < arguments.length; i++) fwd.push(arguments[i]);
+      return _origOpen.apply(this, fwd);
     };
     XMLHttpRequest.prototype.send = function send() {
       var u = this.__diting_xhr_u;
@@ -536,6 +611,21 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
                         .collect()
                 })
                 .unwrap_or_default();
+            let post_method = params
+                .get("postMethod")
+                .and_then(Value::as_str)
+                .filter(|m| {
+                    *m == "POST" || *m == "POST_TEXT_PLAIN" || m.starts_with("POST_MULTIPART:")
+                })
+                .map(str::to_string);
+            let post_body = post_method.as_ref().map(|_| {
+                params
+                    .get("postBody")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
+            });
+            let initiator_url = (!source_url.is_empty()).then_some(source_url);
             tokio::spawn(async move {
                 open_popup_target(
                     shared,
@@ -546,6 +636,9 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
                     background,
                     opener_origin,
                     session_snapshot,
+                    post_method,
+                    post_body,
+                    initiator_url,
                 )
                 .await;
             });
@@ -585,8 +678,9 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
             if !js_nav_allowed(&source_url, &url) {
                 return true;
             }
+            let initiator_url = (!source_url.is_empty()).then_some(source_url);
             tokio::spawn(async move {
-                navigate_popup_target(shared, tid, popup_id, url).await;
+                navigate_popup_target(shared, tid, popup_id, url, initiator_url).await;
             });
             true
         }
@@ -731,17 +825,20 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
                 .map(|p| super::security_origin(&p.url))
                 .filter(|o| o != "://")
                 .unwrap_or_default();
-            tokio::spawn(async move {
-                deliver_popup_postmessage(
-                    shared,
-                    tid,
-                    popup_id,
-                    payload,
-                    sender_origin,
-                    target_origin,
-                )
-                .await;
-            });
+            enqueue_postmsg_fifo(
+                format!("to_popup:{tid}:{popup_id}"),
+                Box::pin(async move {
+                    deliver_popup_postmessage(
+                        shared,
+                        tid,
+                        popup_id,
+                        payload,
+                        sender_origin,
+                        target_origin,
+                    )
+                    .await;
+                }),
+            );
             true
         }
         "__diting_opener_postmsg" => {
@@ -762,8 +859,8 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
                 if !p.can_access_opener {
                     return None;
                 }
-                let opener_id = p.opener_id.as_ref()?;
-                let opener_eng = hub.pages.get(opener_id)?.engine_session.clone();
+                let opener_id = p.opener_id.as_ref()?.clone();
+                let opener_eng = hub.pages.get(&opener_id)?.engine_session.clone();
                 let sender_origin = {
                     let o = super::security_origin(&p.url);
                     if o == "://" {
@@ -773,27 +870,31 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
                     }
                 };
                 let popup_id = p.popup_id.clone().unwrap_or_default();
-                Some((opener_eng, sender_origin, popup_id))
+                Some((opener_id, opener_eng, sender_origin, popup_id))
             });
-            if let Some((opener_eng, sender_origin, popup_id)) = route {
-                tokio::spawn(async move {
-                    let p_lit =
-                        serde_json::to_string(&payload).unwrap_or_else(|_| "\"null\"".into());
-                    let o_lit =
-                        serde_json::to_string(&sender_origin).unwrap_or_else(|_| "\"\"".into());
-                    let t_lit =
-                        serde_json::to_string(&target_origin).unwrap_or_else(|_| "\"*\"".into());
-                    let id_lit = serde_json::to_string(&popup_id).unwrap_or_else(|_| "\"\"".into());
-                    let js = format!(
-                        "if (typeof globalThis.__diting_deliverPopupMsg === 'function') globalThis.__diting_deliverPopupMsg({p_lit}, {o_lit}, {t_lit}, false, {id_lit});"
-                    );
-                    let _ = send_command(&opener_eng, |reply| SessionCommand::Eval {
-                        script: js,
-                        timeout_ms: Some(3000),
-                        reply,
-                    })
-                    .await;
-                });
+            if let Some((opener_id, opener_eng, sender_origin, popup_id)) = route {
+                enqueue_postmsg_fifo(
+                    format!("to_opener:{opener_id}"),
+                    Box::pin(async move {
+                        let p_lit =
+                            serde_json::to_string(&payload).unwrap_or_else(|_| "\"null\"".into());
+                        let o_lit =
+                            serde_json::to_string(&sender_origin).unwrap_or_else(|_| "\"\"".into());
+                        let t_lit = serde_json::to_string(&target_origin)
+                            .unwrap_or_else(|_| "\"*\"".into());
+                        let id_lit =
+                            serde_json::to_string(&popup_id).unwrap_or_else(|_| "\"\"".into());
+                        let js = format!(
+                            "if (typeof globalThis.__diting_deliverPopupMsg === 'function') globalThis.__diting_deliverPopupMsg({p_lit}, {o_lit}, {t_lit}, false, {id_lit});"
+                        );
+                        let _ = send_command(&opener_eng, |reply| SessionCommand::Eval {
+                            script: js,
+                            timeout_ms: Some(3000),
+                            reply,
+                        })
+                        .await;
+                    }),
+                );
             }
             true
         }
@@ -811,6 +912,9 @@ async fn open_popup_target(
     background: bool,
     opener_origin: String,
     session_snapshot: Vec<(String, String)>,
+    post_method: Option<String>,
+    post_body: Option<String>,
+    initiator_url: Option<String>,
 ) {
     let Some((
         _slot_guard,
@@ -895,6 +999,7 @@ async fn open_popup_target(
                 : function() {};\
             var _op = {\
                 closed: false,\
+                opener: null,\
                 postMessage: function(msg, targetOrigin) {\
                     var t = (targetOrigin === undefined || targetOrigin === null) ? '*' : String(targetOrigin);\
                     var payload = 'null';\
@@ -904,6 +1009,7 @@ async fn open_popup_target(
                 focus: function() {},\
                 blur: function() {}\
             };\
+            _op.top = _op; _op.self = _op; _op.window = _op; _op.parent = _op;\
             try {\
                 Object.defineProperty(window, 'opener', { value: _op, writable: true, configurable: true, enumerable: true });\
             } catch (e) { window.opener = _op; }\
@@ -995,7 +1101,12 @@ async fn open_popup_target(
             .collect();
         defer_for_debugger = want_nav && auto_clients.iter().any(|(_, _, w)| *w);
         if defer_for_debugger {
-            page.pending_popup_url = Some(url.clone());
+            page.pending_popup_url = Some(super::hub::PendingPopupNav {
+                url: url.clone(),
+                method: post_method.clone(),
+                body: post_body.clone(),
+                initiator_url: initiator_url.clone(),
+            });
         }
         let (_, win_bounds, sync_win_vp) = guard.windows.bind_target(
             &child_target_id,
@@ -1076,7 +1187,15 @@ async fn open_popup_target(
     }
     super::trace::maybe_start_page_profiler(&hub, &child_target_id).await;
     if want_nav && !defer_for_debugger {
-        super::navigation::navigate_target_bg(hub, child_target_id, url).await;
+        super::navigation::navigate_target_bg_opts(
+            hub,
+            child_target_id,
+            url,
+            post_method,
+            post_body,
+            initiator_url,
+        )
+        .await;
         if background {
             super::inspector_extra::set_page_visibility(&engine, false).await;
         }
@@ -1104,16 +1223,74 @@ async fn navigate_popup_target(
     opener_target_id: String,
     popup_id: String,
     url: String,
+    initiator_url: Option<String>,
 ) {
     if let Some(child_tid) = wait_popup_target(&hub, &opener_target_id, &popup_id).await {
-        super::navigation::navigate_target_bg(hub, child_tid, url).await;
+        super::navigation::navigate_target_bg_opts(hub, child_tid, url, None, None, initiator_url)
+            .await;
     }
 }
 
 async fn close_popup_target(hub: SharedHub, opener_target_id: String, popup_id: String) {
     if let Some(child_tid) = wait_popup_target(&hub, &opener_target_id, &popup_id).await {
+        let child_eng = hub
+            .lock()
+            .await
+            .pages
+            .get(&child_tid)
+            .map(|p| p.engine_session.clone());
+        if let Some(eng) = child_eng {
+            let _ = send_command(&eng, |reply| SessionCommand::Eval {
+                script: "if (typeof globalThis.__ditingDispatchPageUnload === 'function') globalThis.__ditingDispatchPageUnload();".to_string(),
+                timeout_ms: Some(3000),
+                reply,
+            })
+            .await;
+        }
         let _ = super::target::close_http_target(hub, &child_tid).await;
     }
+}
+
+type PostMsgFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+fn enqueue_postmsg_fifo(key: String, mut fut: PostMsgFuture) {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+    use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+
+    static QUEUES: LazyLock<Mutex<HashMap<String, UnboundedSender<PostMsgFuture>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    let mut map = QUEUES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(tx) = map.get(&key) {
+        match tx.send(fut) {
+            Ok(()) => return,
+            Err(e) => fut = e.0,
+        }
+    }
+    let (tx, mut rx) = unbounded_channel::<PostMsgFuture>();
+    let _ = tx.send(fut);
+    let key_drop = key.clone();
+    map.insert(key, tx);
+    drop(map);
+    tokio::spawn(async move {
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv()).await {
+                Ok(Some(f)) => f.await,
+                _ => {
+                    let mut m = QUEUES
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if rx.is_empty() {
+                        m.remove(&key_drop);
+                        break;
+                    }
+                }
+            }
+        }
+    });
 }
 
 async fn deliver_popup_postmessage(

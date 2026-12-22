@@ -539,6 +539,19 @@ pub(crate) fn navigate_form_submit(
             );
             return;
         }
+        if let Some(tname) = popup_target {
+            if submit_form_post_to_popup(
+                scope,
+                global,
+                el,
+                &tname,
+                &target_url,
+                &format!("POST_MULTIPART:{boundary}"),
+                &b64_str,
+            ) {
+                return;
+            }
+        }
         let tu = v8_str(scope, &target_url);
         let md = v8_str(scope, &format!("POST_MULTIPART:{boundary}"));
         let b64 = v8_str(scope, &b64_str);
@@ -631,6 +644,20 @@ pub(crate) fn navigate_form_submit(
             );
             return;
         }
+        if let Some(tname) = popup_target {
+            let bd_str = String::from_utf8_lossy(&encoded_bytes);
+            if submit_form_post_to_popup(
+                scope,
+                global,
+                el,
+                &tname,
+                &target_url,
+                "POST_TEXT_PLAIN",
+                &bd_str,
+            ) {
+                return;
+            }
+        }
         let tu = v8_str(scope, &target_url);
         let md = v8_str(scope, "POST_TEXT_PLAIN");
         let bd_str = String::from_utf8_lossy(&encoded_bytes);
@@ -676,6 +703,11 @@ pub(crate) fn navigate_form_submit(
                 &encoded,
             );
             return;
+        }
+        if let Some(tname) = popup_target {
+            if submit_form_post_to_popup(scope, global, el, &tname, &target_url, "POST", &encoded) {
+                return;
+            }
         }
         let tu = v8_str(scope, &target_url);
         let md = v8_str(scope, "POST");
@@ -801,6 +833,38 @@ pub(crate) fn navigate_form_submit(
             &[tu.into(), md.into(), bd.into()],
         );
     }
+}
+
+fn submit_form_post_to_popup(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    tname: &str,
+    target_url: &str,
+    post_method: &str,
+    post_body: &str,
+) -> bool {
+    let rel_raw = el_get_attr(scope, el, "rel").unwrap_or_default();
+    let rel_tokens: Vec<String> = rel_raw
+        .split_ascii_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    let has_noopener = rel_tokens
+        .iter()
+        .any(|t| t == "noreferrer" || t == "noopener")
+        || (tname.eq_ignore_ascii_case("_blank") && !rel_tokens.iter().any(|t| t == "opener"));
+    let uv = v8_str(scope, target_url);
+    let tv = v8_str(scope, tname);
+    let mv = v8_str(scope, post_method);
+    let bv = v8_str(scope, post_body);
+    let no_v = v8::Boolean::new(scope, has_noopener);
+    call_global(
+        scope,
+        global,
+        "__diting_openFormPostPopup",
+        &[uv.into(), tv.into(), mv.into(), bv.into(), no_v.into()],
+    )
+    .is_some()
 }
 
 webidl_cb!(pub(crate) fn cb_form_submit(scope, global, args) {

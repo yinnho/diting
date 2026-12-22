@@ -279,7 +279,14 @@ pub(crate) fn continue_network_fetch<'s>(
         keepalive_charge = body_byte_len;
         let next_v = v8::Number::new(scope, (cur + keepalive_charge) as f64);
         priv_set(scope, global, b"diting#g:keepaliveBytes", next_v.into());
-        priv_set(scope, global, b"diting#g:keepaliveBytes", next_v.into());
+        let has_explicit_sig = crate::webidl::core::v8_util::get_priv_bool(
+            scope,
+            init,
+            crate::webidl::core::v8_util::PRIV_FETCH_EXPLICIT_SIGNAL,
+        );
+        if !has_explicit_sig {
+            set_prop_str(scope, hdr_obj, "__diting_keepalive", "1");
+        }
     }
 
     if body_is_b64 && !body_str.is_empty() {
@@ -328,6 +335,18 @@ pub(crate) fn continue_network_fetch<'s>(
     }
     if crate::webidl::core::v8_util::get_priv_bool(scope, init, "diting:fetch_stream_upload") {
         set_prop_str(scope, hdr_obj, "__diting_stream_upload", "1");
+    }
+    if let Some(xto) =
+        crate::webidl::core::v8_util::get_priv_val(scope, init, "diting:fetch_xhr_timeout_ms")
+            .filter(|v| v.is_string())
+    {
+        set_prop(scope, hdr_obj, "__diting_xhr_timeout_ms", xto);
+    }
+    if let Some(ba) =
+        crate::webidl::core::v8_util::get_priv_val(scope, init, "diting:fetch_basic_auth")
+            .filter(|v| v.is_string())
+    {
+        set_prop(scope, hdr_obj, "__diting_basic_auth", ba);
     }
 
     let init_mode_opt = get_prop(scope, init, "mode")
@@ -475,8 +494,23 @@ pub(crate) fn continue_network_fetch<'s>(
         );
     }
 
-    let inc_win = crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global);
+    let inc_win = crate::webidl::iframe::iframe_win_native::current_realm_win(scope, global)
+        .or_else(|| crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global));
     let page_origin = crate::webidl::iframe::iframe_nav::window_origin(scope, global, inc_win, "");
+    if let Some(iw) = inc_win {
+        let sc = crate::webidl::iframe::iframe_proxy::collect_ancestor_chain_urls(
+            scope,
+            global,
+            None,
+            Some(iw),
+        );
+        if !sc.is_empty() {
+            set_prop_str(scope, hdr_obj, "__diting_site_chain", &sc);
+        }
+        if let Some(iu) = crate::webidl::iframe::iframe_proxy::iframe_window_site_url(scope, iw) {
+            set_prop_str(scope, hdr_obj, "__diting_initiator_url", &iu);
+        }
+    }
     let inc_val: Local<v8::Value> = inc_win
         .map(Into::into)
         .unwrap_or_else(|| v8::undefined(scope).into());
@@ -499,7 +533,16 @@ pub(crate) fn continue_network_fetch<'s>(
             init,
             crate::webidl::core::v8_util::PRIV_FETCH_EXPLICIT_SIGNAL,
         );
-    let st_flag = if explicit_sig
+    let stream_xhr =
+        crate::webidl::core::v8_util::get_priv_bool(scope, init, "diting:fetch_stream_xhr");
+    let st_flag = if stream_xhr
+        && !is_keepalive
+        && fetch_integrity.trim().is_empty()
+        && fetch_redirect != "manual"
+        && !method.eq_ignore_ascii_case("HEAD")
+    {
+        "stream_xhr"
+    } else if explicit_sig
         && signal.is_some()
         && fetch_integrity.trim().is_empty()
         && fetch_redirect != "manual"
@@ -516,10 +559,33 @@ pub(crate) fn continue_network_fetch<'s>(
     } else {
         ""
     };
+    let eff_fetch_ref = if fetch_ref == "about:client" {
+        let sw_u = crate::webidl::core::v8_util::get_priv_val(
+            scope,
+            init,
+            crate::webidl::core::v8_util::PRIV_FETCH_WORKER_WID,
+        )
+        .filter(|v| v.is_string())
+        .and_then(|v| {
+            let w = v.to_rust_string_lossy(scope);
+            lookup_shared_worker_url(scope, global, &w)
+        });
+        sw_u.or_else(|| {
+            inc_win.and_then(|iw| {
+                get_prop(scope, iw, "_url")
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+            })
+        })
+        .unwrap_or_else(|| fetch_ref.clone())
+    } else {
+        fetch_ref.clone()
+    };
     let ref_pack = v8_str(
         scope,
         &format!(
-            "{fetch_ref_pol}\0{fetch_ref}\0{fk_s}\0{fetch_redirect}\0{st_flag}\0{fetch_cache}"
+            "{fetch_ref_pol}\0{eff_fetch_ref}\0{fk_s}\0{fetch_redirect}\0{st_flag}\0{fetch_cache}"
         ),
     );
 
@@ -837,6 +903,36 @@ webidl_cb!(fn cb_fetch_entry(scope, args, mut rv) -> Option<()> {
         if prop_bool(scope, so, "aborted") {
             let reason =
                 get_prop(scope, so, "reason").unwrap_or_else(|| v8::undefined(scope).into());
+            // Fetch §5.5: synchronously cancel any ReadableStream request body with `reason`
+            // before returning the already-rejected Promise.
+            let up_stream = crate::webidl::core::v8_util::get_priv_val(
+                scope,
+                init,
+                "diting:fetch_upload_stream",
+            )
+            .and_then(as_obj)
+            .or_else(|| {
+                req_obj
+                    .and_then(|r| prop_obj(scope, r, "body"))
+                    .filter(|b| prop_fn(scope, *b, "cancel").is_some())
+            });
+            if let Some(stream) = up_stream {
+                v8::tc_scope!(let tc, scope);
+                if let Some(cp) = call_method(tc, stream, "cancel", &[reason]).and_then(as_obj) {
+                    if let Some(noop) = v8::Function::builder(
+                        |_: &mut v8::PinScope<'_, '_>,
+                         _: v8::FunctionCallbackArguments<'_>,
+                         _: v8::ReturnValue<'_>| {},
+                    )
+                    .build(tc)
+                    {
+                        let _ = call_method(tc, cp, "catch", &[noop.into()]);
+                    }
+                }
+                if tc.has_caught() {
+                    tc.reset();
+                }
+            }
             if let Some(p) = p_reject(scope, global, reason) {
                 rv.set(p);
             }
@@ -1118,6 +1214,11 @@ webidl_cb!(fn cb_fetch_entry(scope, args, mut rv) -> Option<()> {
     if let Some(p) = continue_network_fetch(
         scope, global, slot, input, init, &url, &method, signal, rt_t0, &rt_init, None,
     ) {
+        if let Some(inc) = crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global) {
+            if let Some(po) = as_obj(p) {
+                priv_set(scope, po, b"diting#promiseRealmWin", inc.into());
+            }
+        }
         rv.set(p);
     }
 });

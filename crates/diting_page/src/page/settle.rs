@@ -121,7 +121,8 @@ impl Page {
             }
             let pending_subwork = js.has_pending_module_load()
                 || js.has_pending_dynamic_scripts()
-                || js.has_pending_iframe_loads();
+                || js.has_pending_iframe_loads()
+                || js.has_pending_parser_subresources();
             // Dynamic scripts/stylesheets/iframes are bounded by `dynamic_deadline`
             // so slow third-party chunks never burn extra seconds; a live ES
             // `import()` graph gets up to `import_deadline` on the primary settle
@@ -151,7 +152,8 @@ impl Page {
             if idle {
                 let subwork_done = !js.has_pending_module_load()
                     && !js.has_pending_dynamic_scripts()
-                    && !js.has_pending_iframe_loads();
+                    && !js.has_pending_iframe_loads()
+                    && !js.has_pending_parser_subresources();
                 if self.http_client.active_requests() == 0 && subwork_done {
                     idle_count += 1;
                     if idle_count >= 2 {
@@ -168,7 +170,8 @@ impl Page {
                 idle_sleep_ms = 1;
                 let subwork_done = !js.has_pending_module_load()
                     && !js.has_pending_dynamic_scripts()
-                    && !js.has_pending_iframe_loads();
+                    && !js.has_pending_iframe_loads()
+                    && !js.has_pending_parser_subresources();
                 if self.http_client.active_requests() == 0 && subwork_done {
                     let left = deadline
                         .saturating_duration_since(tokio::time::Instant::now())

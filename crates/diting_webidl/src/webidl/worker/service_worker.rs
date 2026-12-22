@@ -8,7 +8,7 @@ use v8::{Local, PropertyDescriptor};
 
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, idx_arr, idx_bool, idx_fn, idx_i32, idx_map, idx_obj, idx_set, idx_str_lossy,
-    istr, priv_get, priv_set, prop_fn, prop_obj, set_prop_str, webidl_cb,
+    istr, priv_get, priv_set, prop_fn, prop_obj, prop_str, set_prop_str, webidl_cb,
 };
 use crate::webidl::dom::domcore_node::ops_obj;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
@@ -35,8 +35,8 @@ pub(crate) const ST_INTERNAL_DEPTH: u32 = 4;
 const ST_HYDRATED: u32 = 5;
 
 // `reg_entry` Array layout (len 9):
-const RE_SCOPE: u32 = 0;
-const RE_SCRIPT_URL: u32 = 1;
+pub(crate) const RE_SCOPE: u32 = 0;
+pub(crate) const RE_SCRIPT_URL: u32 = 1;
 const RE_CODE: u32 = 2;
 pub(crate) const RE_REG_OBJ: u32 = 3;
 pub(crate) const RE_SW_OBJ: u32 = 4;
@@ -117,7 +117,7 @@ pub(crate) fn def_own_val(
     let _ = obj.define_property(scope, k.into(), &d);
 }
 
-fn doc_href_and_origin(
+pub(crate) fn doc_href_and_origin(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> (String, String) {
@@ -133,7 +133,7 @@ fn doc_href_and_origin(
     (href, origin)
 }
 
-fn url_origin(
+pub(crate) fn url_origin(
     _scope: &mut v8::PinScope<'_, '_>,
     _global: Local<'_, v8::Object>,
     href: &str,
@@ -218,7 +218,7 @@ pub(crate) fn set_sw_state_prop(
     }
 }
 
-fn find_matching_reg_entry<'s>(
+pub(crate) fn find_matching_reg_entry<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     st: Local<'_, v8::Array>,
@@ -525,8 +525,8 @@ webidl_cb!(fn cb_worker_swc_method(scope, global, args, mut rv) -> Option<()> {
 
 pub(crate) fn make_worker_sw_container<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'s, v8::Object>,
-    surf: Local<'s, v8::Object>,
+    global: Local<'_, v8::Object>,
+    surf: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Object> {
     let proto = proto_or_et(scope, global, "ServiceWorkerContainer");
     let swc = v8::Object::with_prototype_and_properties(scope, proto, &[], &[]);
@@ -626,12 +626,15 @@ webidl_cb!(fn cb_sw_reg_method(scope, global, args, mut rv) -> Option<()> {
             };
             let origin_v = v8_str(scope, &origin_str);
             let dir_v = v8::Integer::new(scope, if op == 2 { 0 } else { 1 });
-            let tctx = v8::Array::new(scope, 5);
+            let tctx = v8::Array::new(scope, 6);
             tctx.set_index(scope, 0, dir_v.into());
             tctx.set_index(scope, 1, entry.into());
             tctx.set_index(scope, 2, cloned);
             tctx.set_index(scope, 3, ports_arr.into());
             tctx.set_index(scope, 4, origin_v.into());
+            if let Some(target_swc) = prop_obj(scope, args.this(), "__ditingClientSwc") {
+                tctx.set_index(scope, 5, target_swc.into());
+            }
             if let Some(tfn) = make_native_fn(scope, cb_sw_post_msg_task, "", 0, Some(tctx.into()))
             {
                 let z = v8::Integer::new(scope, 0);
@@ -647,17 +650,20 @@ webidl_cb!(fn cb_sw_reg_method(scope, global, args, mut rv) -> Option<()> {
     }
 });
 
-fn make_sw_client_obj<'s>(
+pub(crate) fn make_sw_client_obj_for<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
     entry: Local<'s, v8::Array>,
+    client_id: &str,
     doc_href: &str,
+    frame_type: &str,
+    target_swc: Option<Local<'s, v8::Object>>,
 ) -> Local<'s, v8::Object> {
     let cl = v8::Object::new(scope);
-    let id_v = v8_str(scope, "client-document-1");
+    let id_v = v8_str(scope, client_id);
     let url_v = v8_str(scope, doc_href);
     let ty_v = v8_str(scope, "window");
-    let ft_v = v8_str(scope, "top-level");
+    let ft_v = v8_str(scope, frame_type);
     let vs_v = v8_str(scope, "visible");
     let tr_v = v8::Boolean::new(scope, true);
     set_prop(scope, cl, "id", id_v.into());
@@ -666,10 +672,30 @@ fn make_sw_client_obj<'s>(
     set_prop(scope, cl, "frameType", ft_v.into());
     set_prop(scope, cl, "visibilityState", vs_v.into());
     set_prop(scope, cl, "focused", tr_v.into());
+    if let Some(swc) = target_swc {
+        def_own_val(scope, cl, "__ditingClientSwc", swc.into(), false);
+    }
     let f_post = mk_ctx_fn(scope, cb_sw_reg_method, "postMessage", 1, 3, entry.into());
     def_own_val(scope, cl, "postMessage", f_post.into(), true);
     let _ = global;
     cl
+}
+
+fn make_sw_client_obj<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    entry: Local<'s, v8::Array>,
+    doc_href: &str,
+) -> Local<'s, v8::Object> {
+    make_sw_client_obj_for(
+        scope,
+        global,
+        entry,
+        "client-document-1",
+        doc_href,
+        "top-level",
+        None,
+    )
 }
 
 webidl_cb!(fn cb_sw_post_msg_task(scope, global, args) -> Option<()> {
@@ -701,8 +727,10 @@ webidl_cb!(fn cb_sw_post_msg_task(scope, global, args) -> Option<()> {
         set_prop(scope, ev, "ports", ports_v);
         dispatch_wself_event(scope, global, wself, "message", ev);
     } else {
-        let nav = prop_obj(scope, global, "navigator")?;
-        let swc = prop_obj(scope, nav, "serviceWorker")?;
+        let swc = idx_obj(scope, tctx, 5).or_else(|| {
+            let nav = prop_obj(scope, global, "navigator")?;
+            prop_obj(scope, nav, "serviceWorker")
+        })?;
         let sw_src = entry
             .get_index(scope, RE_SW_OBJ)
             .unwrap_or_else(|| v8::null(scope).into());
@@ -762,16 +790,97 @@ webidl_cb!(fn cb_sw_wself_fn(scope, global, args, mut rv) -> Option<()> {
         }
         3 => {
             enter_internal_sw_fetch(scope, global);
+            let sw_url = idx_arr(scope, ctx, 1)
+                .and_then(|e| idx_str_lossy(scope, e, RE_SCRIPT_URL))
+                .unwrap_or_default();
+            let sw_rp = idx_arr(scope, ctx, 1)
+                .and_then(|e| prop_str(scope, e.into(), "_respReferrerPolicy"))
+                .unwrap_or_default();
             let res = {
                 v8::tc_scope!(let tc, scope);
-                let a0 = args.get(0);
-                let a1 = args.get(1);
-                let out = if args.length() >= 2 {
-                    call_global(tc, global, "__ditingFetchShim", &[a0, a1])
-                } else if args.length() == 1 {
-                    call_global(tc, global, "__ditingFetchShim", &[a0])
-                } else {
+                let mut a0 = args.get(0);
+                if args.length() >= 1 && a0.is_string() && !sw_url.is_empty() {
+                    let raw_u = a0.to_rust_string_lossy(tc);
+                    if let Ok(base) = url::Url::parse(&sw_url) {
+                        if let Ok(abs) = base.join(&raw_u) {
+                            a0 = v8_str(tc, abs.as_str()).into();
+                        }
+                    }
+                }
+                let is_req_input = args.length() >= 1
+                    && !a0.is_string()
+                    && prop_obj(tc, global, "Request").is_some_and(|c| {
+                        crate::webidl::dom::event_hooks::is_instance_of_ctor(tc, a0, c)
+                    });
+                let out = if args.length() == 0 {
                     call_global(tc, global, "__ditingFetchShim", &[])
+                } else {
+                    let init_obj = v8::Object::new(tc);
+                    let mut has_rp = false;
+                    let mut has_ref = false;
+                    if args.length() >= 2 {
+                        if let Some(src) = as_obj(args.get(1)) {
+                            if let Some(ks) = src.get_own_property_names(
+                                tc,
+                                v8::GetPropertyNamesArgs::default(),
+                            ) {
+                                for i in 0..ks.length() {
+                                    if let Some(k) = ks.get_index(tc, i) {
+                                        if let Some(v) = src.get(tc, k) {
+                                            let ks_s = k.to_rust_string_lossy(tc);
+                                            if ks_s == "referrerPolicy" && !v.is_undefined() {
+                                                has_rp = true;
+                                            }
+                                            if ks_s == "referrer" && !v.is_undefined() {
+                                                has_ref = true;
+                                            }
+                                            let _ = init_obj.set(tc, k, v);
+                                        }
+                                    }
+                                }
+                            }
+                            for sym in [
+                                crate::webidl::core::v8_util::PRIV_FETCH_SKIP_DOC_CSP,
+                                crate::webidl::core::v8_util::PRIV_FETCH_WORKER_OPAQUE,
+                                crate::webidl::core::v8_util::PRIV_FETCH_FORCE_PREFLIGHT,
+                            ] {
+                                if crate::webidl::core::v8_util::get_priv_bool(tc, src, sym) {
+                                    crate::webidl::core::v8_util::set_priv_bool(
+                                        tc, init_obj, sym, true,
+                                    );
+                                }
+                            }
+                            for sym in [
+                                crate::webidl::core::v8_util::PRIV_FETCH_SW_HOP,
+                                crate::webidl::core::v8_util::PRIV_FETCH_RESOURCE_TYPE,
+                                crate::webidl::core::v8_util::PRIV_FETCH_WORKER_WID,
+                                crate::webidl::core::v8_util::PRIV_SW_REDIR_COUNT,
+                            ] {
+                                if let Some(v) =
+                                    crate::webidl::core::v8_util::get_priv_val(tc, src, sym)
+                                {
+                                    crate::webidl::core::v8_util::set_priv_val(
+                                        tc, init_obj, sym, v,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    // ServiceWorker global `fetch()` runs under the SW's own policy,
+                    // not the host document's CSP / window mixed-content gate.
+                    crate::webidl::core::v8_util::set_priv_bool(
+                        tc,
+                        init_obj,
+                        crate::webidl::core::v8_util::PRIV_FETCH_SKIP_DOC_CSP,
+                        true,
+                    );
+                    if !has_ref && !is_req_input && !sw_url.is_empty() {
+                        set_prop_str(tc, init_obj, "referrer", &sw_url);
+                    }
+                    if !has_rp && !sw_rp.is_empty() {
+                        set_prop_str(tc, init_obj, "referrerPolicy", &sw_rp);
+                    }
+                    call_global(tc, global, "__ditingFetchShim", &[a0, init_obj.into()])
                 };
                 if tc.has_caught() {
                     let ex = tc.exception();
@@ -830,17 +939,12 @@ webidl_cb!(fn cb_sw_clients_fn(scope, global, args, mut rv) -> Option<()> {
             let include_uncontrolled = as_obj(args.get(0))
                 .and_then(|o| get_prop(scope, o, "includeUncontrolled"))
                 .is_some_and(|v| v.boolean_value(scope));
-            let st = ensure_sw_state(scope, global);
-            let is_ctrl = st
-                .get_index(scope, ST_CONTROLLER)
-                .is_some_and(|c| c.strict_equals(entry.into()));
-            let (doc_href, doc_origin) = doc_href_and_origin(scope, global);
-            let sc = idx_str_lossy(scope, entry, RE_SCOPE).unwrap_or_default();
-            let out = v8::Array::new(scope, 0);
-            if url_origin(scope, global, &sc) == doc_origin && (is_ctrl || include_uncontrolled) {
-                let cl = make_sw_client_obj(scope, global, entry, &doc_href);
-                out.set_index(scope, 0, cl.into());
-            }
+            let out = super::service_worker_fetch::sw_clients_match_all(
+                scope,
+                global,
+                entry,
+                include_uncontrolled,
+            );
             if let Some(resolver) = v8::PromiseResolver::new(scope) {
                 let _ = resolver.resolve(scope, out.into());
                 rv.set(resolver.get_promise(scope).into());
@@ -848,14 +952,7 @@ webidl_cb!(fn cb_sw_clients_fn(scope, global, args, mut rv) -> Option<()> {
         }
         2 => {
             let want = args.get(0).to_rust_string_lossy(scope);
-            let (doc_href, doc_origin) = doc_href_and_origin(scope, global);
-            let sc = idx_str_lossy(scope, entry, RE_SCOPE).unwrap_or_default();
-            let val: Local<v8::Value> =
-                if want == "client-document-1" && url_origin(scope, global, &sc) == doc_origin {
-                    make_sw_client_obj(scope, global, entry, &doc_href).into()
-                } else {
-                    v8::undefined(scope).into()
-                };
+            let val = super::service_worker_fetch::sw_clients_get(scope, global, entry, &want);
             if let Some(resolver) = v8::PromiseResolver::new(scope) {
                 let _ = resolver.resolve(scope, val);
                 rv.set(resolver.get_promise(scope).into());
@@ -871,7 +968,7 @@ fn mk_ctx_fn<'s>(
     name: &str,
     len: i32,
     op: i32,
-    target: Local<'s, v8::Value>,
+    target: Local<'_, v8::Value>,
 ) -> Local<'s, v8::Function> {
     let arr = v8::Array::new(scope, 2);
     let ov = v8::Integer::new(scope, op);
@@ -903,6 +1000,14 @@ fn boot_service_worker<'s>(
             if !v.is_empty() {
                 set_prop_str(scope, shim, k, v);
             }
+        }
+        if !h.referrer_policy.is_empty() {
+            set_prop_str(
+                scope,
+                entry.into(),
+                "_respReferrerPolicy",
+                &h.referrer_policy,
+            );
         }
     }
     let imp_fn =

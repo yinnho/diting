@@ -538,6 +538,7 @@ pub(crate) struct FetchWalkDeps {
     /// hop goes out.
     pub(crate) started_unix: f64,
     pub(crate) allow_stream: bool,
+    pub(crate) force_stream: bool,
     pub(crate) has_explicit_signal: bool,
     pub(crate) cache_mode: String,
     pub(crate) live_stream: Option<super::state::LiveFetchStream>,
@@ -550,6 +551,9 @@ pub(crate) struct FetchWalkDeps {
     pub(crate) cache_disabled: bool,
     pub(crate) preflight_cache: std::sync::Arc<std::sync::Mutex<super::cors::CorsPreflightCache>>,
     pub(crate) http_cache: std::sync::Arc<diting_net::HttpCache>,
+    pub(crate) basic_auth_store:
+        std::sync::Arc<std::sync::Mutex<super::fetch_auth::BasicAuthStore>>,
+    pub(crate) explicit_basic_auth: Option<(String, String)>,
     pub(crate) force_preflight: bool,
     pub(crate) is_stream_upload: bool,
     pub(crate) require_b64: bool,
@@ -557,6 +561,9 @@ pub(crate) struct FetchWalkDeps {
     pub(crate) csp_kind: Option<String>,
     pub(crate) csp_nonce: Option<String>,
     pub(crate) csp_blocked_url: Option<String>,
+    pub(crate) skip_doc_csp: bool,
+    pub(crate) site_chain: Vec<String>,
+    pub(crate) initiator_url: Option<String>,
 }
 
 impl FetchWalkDeps {

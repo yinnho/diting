@@ -739,6 +739,7 @@ webidl_cb!(fn cb_dp_doc_method(scope, global, args, mut rv) -> Option<()> {
                         let nv = v8::null(scope);
                         ctx.set_index(scope, 1, nv.into());
                         def_own_null_root(scope, args.this());
+                        clear_doc_root_parent(scope, r);
                         rv.set(n);
                         return None;
                     }
@@ -781,7 +782,7 @@ webidl_cb!(fn cb_dp_doc_method(scope, global, args, mut rv) -> Option<()> {
             if nt == 1 && root.is_none() {
                 ctx.set_index(scope, 1, n);
                 set_prop(scope, args.this(), "_root", n);
-                stamp_owner_doc(scope, global, no, args.this());
+                stamp_doc_root_parent(scope, global, no, args.this());
                 rv.set(n);
                 return None;
             }
@@ -933,10 +934,12 @@ webidl_cb!(fn cb_dp_doc_method(scope, global, args, mut rv) -> Option<()> {
                 return None;
             }
             if nt == 1 {
+                clear_doc_root_parent(scope, r);
                 ctx.set_index(scope, 1, new_v);
                 set_prop(scope, args.this(), "_root", new_v);
-                stamp_owner_doc(scope, global, new_o, args.this());
+                stamp_doc_root_parent(scope, global, new_o, args.this());
             } else {
+                clear_doc_root_parent(scope, r);
                 let nv = v8::null(scope);
                 ctx.set_index(scope, 1, nv.into());
                 def_own_null_root(scope, args.this());
@@ -950,6 +953,28 @@ webidl_cb!(fn cb_dp_doc_method(scope, global, args, mut rv) -> Option<()> {
 fn def_own_null_root(scope: &mut v8::PinScope<'_, '_>, doc_node: Local<'_, v8::Object>) {
     let nv = v8::null(scope);
     set_prop(scope, doc_node, "_root", nv.into());
+}
+
+fn stamp_doc_root_parent(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    root_el: Local<'_, v8::Object>,
+    doc_node: Local<'_, v8::Object>,
+) {
+    stamp_owner_doc(scope, global, root_el, doc_node);
+    let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+    crate::webidl::html::htmlelem_core::def_own_hidden(scope, root_el, "_isIframeDocRoot", tv);
+    crate::webidl::html::htmlelem_core::def_own_hidden(
+        scope,
+        root_el,
+        "_ownerDoc",
+        doc_node.into(),
+    );
+}
+
+fn clear_doc_root_parent(scope: &mut v8::PinScope<'_, '_>, root_el: Local<'_, v8::Object>) {
+    let fv: Local<v8::Value> = v8::Boolean::new(scope, false).into();
+    crate::webidl::html::htmlelem_core::def_own_hidden(scope, root_el, "_isIframeDocRoot", fv);
 }
 
 fn stamp_owner_doc(
@@ -1270,7 +1295,7 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
     if let Some(dt_obj) = as_obj(dt_val) {
         stamp_owner_doc(scope, global, dt_obj, doc_node);
     }
-    stamp_owner_doc(scope, global, root, doc_node);
+    stamp_doc_root_parent(scope, global, root, doc_node);
 
     let _ = priv_call(
         scope,

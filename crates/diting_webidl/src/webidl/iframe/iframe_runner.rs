@@ -734,6 +734,23 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
                     .filter(|v| v.is_string())
                     .unwrap_or_else(|| v8_str(scope, "include").into());
                 let refp = v8_str(scope, "\0about:client");
+                let mode_s = mode.to_rust_string_lossy(scope);
+                let abs_s = abs.to_rust_string_lossy(scope);
+                if let Some((sw_entry, cid)) =
+                    crate::webidl::worker::service_worker_fetch::sw_entry_for_element_or_incumbent(
+                        scope, global, None,
+                    )
+                {
+                    if let Some(sw_p) =
+                        crate::webidl::worker::service_worker_fetch::try_dispatch_sw_for_op_fetch(
+                            scope, global, sw_entry, &abs_s, "GET", &mode_s, "script", false,
+                            false, &cid,
+                        )
+                    {
+                        rv.set(sw_p);
+                        return None;
+                    }
+                }
                 if let Some(res) = call_method(
                     scope,
                     ops,

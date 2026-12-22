@@ -19,8 +19,9 @@ use crate::webidl::window::tail_dom_canvas::alloc_patch_slot;
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_emit_frame_event, cb_find_iframe_by_id, cb_list_frames, cb_frame_idx_get,
-    cb_register_iframe, cb_register_iframes_in, cb_prune_removed_frames, cb_run_srcdoc_cb,
-    cb_iframe_mod_step, cb_iframe_vp_v2, cb_iframe_box_v2, cb_iframe_mql_matches_get,
+    cb_register_iframe, cb_register_iframes_in, cb_prune_removed_frames, cb_dispatch_page_unload,
+    cb_run_srcdoc_cb, cb_iframe_mod_step, cb_iframe_vp_v2, cb_iframe_box_v2,
+    cb_iframe_mql_matches_get,
 );
 
 // Shared state slot layout (Array len 4):
@@ -549,6 +550,9 @@ webidl_cb!(fn cb_prune_removed_frames(scope, args) -> Option<()> {
             if !gone.has(scope, nid).unwrap_or(false) {
                 continue;
             }
+            if let Some(old_win) = prop_obj(scope, f, "_iframeWin") {
+                super::iframe_win::dispatch_win_unload_events(scope, global, old_win);
+            }
             host = Some(prop_obj(scope, f, "_parentWin").unwrap_or(global));
             let iv = v8::Integer::new_from_unsigned(scope, i);
             let one = v8::Integer::new(scope, 1);
@@ -564,6 +568,9 @@ webidl_cb!(fn cb_prune_removed_frames(scope, args) -> Option<()> {
             let sv = v8::Integer::new(scope, next_seq);
             crate::webidl::html::htmlelem_core::def_own_hidden(scope, f, "_iframeLoadSeq", sv.into());
             let nv = v8::null(scope);
+            if let Some(old_win) = prop_obj(scope, f, "_iframeWin") {
+                crate::webidl::fetch::xhr_helpers::terminate_window_xhrs(scope, global, old_win);
+            }
             if let Some(old_doc) = prop_obj(scope, f, "_iframeDoc") {
                 crate::webidl::dom::webmcp_api::on_iframe_doc_unload(scope, global, old_doc, true);
             }
@@ -612,6 +619,23 @@ pub(crate) fn has_registered_frames_in_state(
     false
 }
 
+webidl_cb!(fn cb_dispatch_page_unload(scope, args) {
+    let slot = args.data().int32_value(scope).unwrap_or(-1);
+    let global = scope.get_current_context().global(scope);
+    if let Some(st) = ir_state(scope, global, slot) {
+        if let Some(top_reg) = idx_arr(scope, st, 0) {
+            for i in 0..top_reg.length() {
+                if let Some(w) = idx_obj(scope, top_reg, i)
+                    .and_then(|fe| prop_obj(scope, fe, "_iframeWin"))
+                {
+                    super::iframe_win::dispatch_win_unload_events(scope, global, w);
+                }
+            }
+        }
+    }
+    super::iframe_win::dispatch_win_unload_events(scope, global, global);
+});
+
 pub fn install_iframe_registry(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let state = v8::Array::new(scope, 4);
     let top_reg = v8::Array::new(scope, 0);
@@ -647,18 +671,27 @@ pub fn install_iframe_registry(scope: &mut v8::PinScope<'_, '_>, global: Local<'
         slot_v,
     );
     let f_srcdoc = mk_fn(scope, cb_run_srcdoc_cb, "_runSrcdocScripts", 2, slot_v);
+    let f_unload = mk_fn(
+        scope,
+        cb_dispatch_page_unload,
+        "__ditingDispatchPageUnload",
+        0,
+        slot_v,
+    );
 
     priv_set(scope, global, b"diting#g:frameEvent", f_ev.into());
     priv_set(scope, global, b"diting#g:findIframeById", f_find.into());
     crate::webidl::core::v8_util::cdp_ns_set(scope, global, "findIframeById", f_find.into());
     priv_set(scope, global, b"diting#g:listFrames", f_list.into());
     crate::webidl::core::v8_util::cdp_ns_set(scope, global, "listFrames", f_list.into());
+    crate::webidl::core::v8_util::cdp_ns_set(scope, global, "dispatchPageUnload", f_unload.into());
     priv_set(
         scope,
         global,
         b"diting#g:pruneRemovedFrames",
         f_prune.into(),
     );
+    install_hidden_val(scope, global, "__ditingDispatchPageUnload", f_unload.into());
     install_hidden_val(scope, global, "_registerIframe", f_reg.into());
     install_hidden_val(scope, global, "_registerIframesIn", f_reg_in.into());
     install_hidden_val(scope, global, "_runSrcdocScripts", f_srcdoc.into());

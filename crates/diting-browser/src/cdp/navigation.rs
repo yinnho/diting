@@ -969,6 +969,33 @@ pub(super) fn emit_deferred_load(hub: &mut Hub, target_id: &str, local: u64, out
 /// in the background, broadcasting full `Page.*`/`Network.*`/`Runtime.*` events
 /// to every attached session on `target_id`.
 pub(super) async fn navigate_target_bg(hub: SharedHub, target_id: String, url: String) {
+    navigate_target_bg_opts(hub, target_id, url, None, None, None).await;
+}
+
+pub(super) async fn navigate_target_bg_nav(
+    hub: SharedHub,
+    target_id: String,
+    nav: super::hub::PendingPopupNav,
+) {
+    navigate_target_bg_opts(
+        hub,
+        target_id,
+        nav.url,
+        nav.method,
+        nav.body,
+        nav.initiator_url,
+    )
+    .await;
+}
+
+pub(super) async fn navigate_target_bg_opts(
+    hub: SharedHub,
+    target_id: String,
+    url: String,
+    method: Option<String>,
+    body: Option<String>,
+    initiator_url: Option<String>,
+) {
     let engine = {
         let guard = hub.lock().await;
         let Some(page) = guard.pages.get(&target_id) else {
@@ -978,9 +1005,12 @@ pub(super) async fn navigate_target_bg(hub: SharedHub, target_id: String, url: S
     };
     super::trace::maybe_harvest_page_profiler(&hub, &target_id).await;
     let (nav, rows, _failure, calls) =
-        match send_command(&engine, |reply| SessionCommand::NavigateCdp {
+        match send_command(&engine, |reply| SessionCommand::NavigateCdpOpts {
             url: url.clone(),
             park: false,
+            method,
+            body,
+            initiator_url,
             reply,
         })
         .await

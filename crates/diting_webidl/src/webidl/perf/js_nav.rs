@@ -39,10 +39,19 @@ pub(crate) const TARGET_IFRAME: i32 = 3;
 
 pub(crate) fn is_js_url(raw: &str) -> bool {
     let trimmed = raw.trim_start_matches(|c: char| c <= '\u{0020}');
-    trimmed
-        .as_bytes()
-        .get(..11)
-        .is_some_and(|b| b.eq_ignore_ascii_case(b"javascript:"))
+    let mut prefix = [0u8; 11];
+    let mut len = 0usize;
+    for b in trimmed.bytes() {
+        if matches!(b, b'\t' | b'\n' | b'\r') {
+            continue;
+        }
+        prefix[len] = b;
+        len += 1;
+        if len == 11 {
+            break;
+        }
+    }
+    len == 11 && prefix.eq_ignore_ascii_case(b"javascript:")
 }
 
 fn is_connected(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {

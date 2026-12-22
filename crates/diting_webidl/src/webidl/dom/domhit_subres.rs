@@ -107,9 +107,20 @@ pub(super) fn fetch_subres_for_rt(
     let Some(url_ctor) = prop_fn(scope, global, "URL") else {
         return;
     };
-    let base = prop_obj(scope, global, "document")
-        .and_then(|d| get_prop(scope, d, "baseURI"))
-        .filter(|v| v.boolean_value(scope))
+    let base = el_opt
+        .and_then(|el| get_prop(scope, el, "baseURI"))
+        .filter(|v| v.is_string() && v.boolean_value(scope))
+        .or_else(|| {
+            el_opt
+                .and_then(|el| prop_obj(scope, el, "ownerDocument"))
+                .and_then(|d| get_prop(scope, d, "baseURI"))
+                .filter(|v| v.is_string() && v.boolean_value(scope))
+        })
+        .or_else(|| {
+            prop_obj(scope, global, "document")
+                .and_then(|d| get_prop(scope, d, "baseURI"))
+                .filter(|v| v.boolean_value(scope))
+        })
         .or_else(|| {
             prop_obj(scope, global, "location")
                 .and_then(|l| get_prop(scope, l, "href"))
@@ -150,23 +161,50 @@ pub(super) fn fetch_subres_for_rt(
     let m_v = v8_str(scope, mode_str);
     let c_v = v8_str(scope, "same-origin");
     let rf_v = v8_str(scope, "\u{0000}about:client");
-    v8::tc_scope!(let tc, scope);
-    let Some(po) = call_method(
-        tc,
-        ops,
-        "op_fetch_url",
-        &[
-            abs_v.into(),
-            get_v.into(),
-            hdr_v.into(),
-            emp_v.into(),
-            po_v.into(),
-            m_v.into(),
-            c_v.into(),
-            rf_v.into(),
-        ],
+    let subres_dest = match initiator {
+        "css" | "img" | "image" | "use" => "image",
+        "font" => "font",
+        "link" | "style" => "style",
+        "script" => "script",
+        _ => "",
+    };
+    let sw_po = crate::webidl::worker::service_worker_fetch::sw_entry_for_element_or_incumbent(
+        scope, global, el_opt,
     )
-    .and_then(as_obj) else {
+    .and_then(|(sw_entry, cid)| {
+        crate::webidl::worker::service_worker_fetch::try_dispatch_sw_for_op_fetch(
+            scope,
+            global,
+            sw_entry,
+            &abs,
+            "GET",
+            mode_str,
+            subres_dest,
+            false,
+            false,
+            &cid,
+        )
+    })
+    .and_then(as_obj);
+    v8::tc_scope!(let tc, scope);
+    let Some(po) = sw_po.or_else(|| {
+        call_method(
+            tc,
+            ops,
+            "op_fetch_url",
+            &[
+                abs_v.into(),
+                get_v.into(),
+                hdr_v.into(),
+                emp_v.into(),
+                po_v.into(),
+                m_v.into(),
+                c_v.into(),
+                rf_v.into(),
+            ],
+        )
+        .and_then(as_obj)
+    }) else {
         return;
     };
     let ctx = v8::Array::new(tc, 4);
@@ -369,23 +407,36 @@ fn queue_one_style_import(
     let m_v = v8_str(scope, "no-cors");
     let c_v = v8_str(scope, "same-origin");
     let rf_v = v8_str(scope, "\u{0000}about:client");
-    v8::tc_scope!(let tc, scope);
-    let Some(po) = call_method(
-        tc,
-        ops,
-        "op_fetch_url",
-        &[
-            abs_v.into(),
-            get_v.into(),
-            hdr_v.into(),
-            emp_v.into(),
-            po_v.into(),
-            m_v.into(),
-            c_v.into(),
-            rf_v.into(),
-        ],
+    let sw_po = crate::webidl::worker::service_worker_fetch::sw_entry_for_element_or_incumbent(
+        scope,
+        global,
+        Some(el),
     )
-    .and_then(as_obj) else {
+    .and_then(|(sw_entry, cid)| {
+        crate::webidl::worker::service_worker_fetch::try_dispatch_sw_for_op_fetch(
+            scope, global, sw_entry, abs, "GET", "no-cors", "style", false, false, &cid,
+        )
+    })
+    .and_then(as_obj);
+    v8::tc_scope!(let tc, scope);
+    let Some(po) = sw_po.or_else(|| {
+        call_method(
+            tc,
+            ops,
+            "op_fetch_url",
+            &[
+                abs_v.into(),
+                get_v.into(),
+                hdr_v.into(),
+                emp_v.into(),
+                po_v.into(),
+                m_v.into(),
+                c_v.into(),
+                rf_v.into(),
+            ],
+        )
+        .and_then(as_obj)
+    }) else {
         return;
     };
     let prev = crate::webidl::core::v8_util::prop_i32(tc, state, "pending").unwrap_or(0);
@@ -422,9 +473,18 @@ pub(super) fn start_dynamic_style_imports(
     if imports.is_empty() {
         return false;
     }
-    let base = prop_obj(scope, global, "document")
-        .and_then(|d| get_prop(scope, d, "baseURI"))
-        .filter(|v| v.boolean_value(scope))
+    let base = get_prop(scope, el, "baseURI")
+        .filter(|v| v.is_string() && v.boolean_value(scope))
+        .or_else(|| {
+            prop_obj(scope, el, "ownerDocument")
+                .and_then(|d| get_prop(scope, d, "baseURI"))
+                .filter(|v| v.is_string() && v.boolean_value(scope))
+        })
+        .or_else(|| {
+            prop_obj(scope, global, "document")
+                .and_then(|d| get_prop(scope, d, "baseURI"))
+                .filter(|v| v.boolean_value(scope))
+        })
         .or_else(|| {
             prop_obj(scope, global, "location")
                 .and_then(|l| get_prop(scope, l, "href"))

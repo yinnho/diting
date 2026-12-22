@@ -1118,6 +1118,7 @@ pub(crate) fn uint8_array_from_slice<'s>(
 pub(crate) const PRIV_FETCH_SKIP_DOC_CSP: &str = "diting:fetch_skip_doc_csp";
 pub(crate) const PRIV_FETCH_SW_HOP: &str = "diting:fetch_sw_hop";
 pub(crate) const PRIV_FETCH_RESOURCE_TYPE: &str = "diting:fetch_resource_type";
+pub(crate) const PRIV_FETCH_DESTINATION: &str = "diting:fetch_destination";
 pub(crate) const PRIV_FETCH_WORKER_WID: &str = "diting:fetch_worker_wid";
 pub(crate) const PRIV_FETCH_WORKER_OPAQUE: &str = "diting:fetch_worker_opaque";
 pub(crate) const PRIV_FETCH_FORCE_PREFLIGHT: &str = "diting:fetch_force_preflight";
@@ -1250,6 +1251,7 @@ pub(crate) fn copy_fetch_internal_privs(
     for name in [
         PRIV_FETCH_SKIP_DOC_CSP,
         PRIV_FETCH_RESOURCE_TYPE,
+        PRIV_FETCH_DESTINATION,
         PRIV_FETCH_WORKER_WID,
         PRIV_FETCH_WORKER_OPAQUE,
         PRIV_FETCH_FORCE_PREFLIGHT,

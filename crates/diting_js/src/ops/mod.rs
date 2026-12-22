@@ -40,6 +40,7 @@ mod curve448;
 mod ecdsa;
 pub(crate) mod ed25519;
 mod encoding;
+mod fetch_auth;
 mod fetch_gate;
 mod fetch_intercept;
 mod fetch_stream;

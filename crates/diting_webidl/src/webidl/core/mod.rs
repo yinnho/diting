@@ -17,6 +17,7 @@ pub(crate) mod prelude_bridge;
 pub(crate) mod registry;
 pub(crate) mod runtime_shims;
 pub(crate) mod url_core;
+pub(crate) mod url_core_compat;
 pub(crate) mod v8_helpers;
 pub(crate) mod v8_util;
 pub(crate) mod value_families;

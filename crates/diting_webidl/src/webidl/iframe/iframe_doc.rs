@@ -445,7 +445,16 @@ webidl_cb!(fn cb_iframe_doc_acc(scope, global, args, mut rv) {
                 return;
             }
             if let Some(ops) = prop_obj(scope, global, "_OPS") {
-                let doc_url = v8_str(scope, &effective_url);
+                let fe_opt = prop_obj(scope, this, "_iframeEl");
+                let chain = super::iframe_proxy::collect_ancestor_chain_urls(
+                    scope, global, fe_opt, None,
+                );
+                let packed = if chain.is_empty() {
+                    effective_url
+                } else {
+                    format!("{effective_url}\0{chain}")
+                };
+                let doc_url = v8_str(scope, &packed);
                 let res = call_method(scope, ops, "op_get_cookies_for", &[doc_url.into()]);
                 rv_opt(&mut rv, res);
             }
@@ -503,7 +512,16 @@ webidl_cb!(fn cb_iframe_doc_acc(scope, global, args, mut rv) {
                 return;
             }
             if let Some(ops) = prop_obj(scope, global, "_OPS") {
-                let doc_url = v8_str(scope, &effective_url);
+                let fe_opt = prop_obj(scope, this, "_iframeEl");
+                let chain = super::iframe_proxy::collect_ancestor_chain_urls(
+                    scope, global, fe_opt, None,
+                );
+                let packed = if chain.is_empty() {
+                    effective_url
+                } else {
+                    format!("{effective_url}\0{chain}")
+                };
+                let doc_url = v8_str(scope, &packed);
                 let _ = call_method(scope, ops, "op_set_cookie_for", &[doc_url.into(), v]);
             }
         }

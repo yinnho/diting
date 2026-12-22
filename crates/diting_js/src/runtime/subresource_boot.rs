@@ -18,6 +18,20 @@ const FLAG_IS_IMG: u32 = 1 << 0;
 const FLAG_IS_MEDIA: u32 = 1 << 1;
 const FLAG_IS_POSTER: u32 = 1 << 2;
 const FLAG_IS_CORS: u32 = 1 << 3;
+const FLAG_DELAYS_LOAD: u32 = 1 << 4;
+
+fn adjust_inflight_parser_subres(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    delta: i32,
+) {
+    let cur = diting_webidl::global_priv_get(scope, global, b"diting#g:inflightParserSubres")
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(0);
+    let next = (cur + delta).max(0);
+    let nv = v8::Integer::new(scope, next);
+    diting_webidl::global_priv_set(scope, global, b"diting#g:inflightParserSubres", nv.into());
+}
 
 #[inline]
 fn s_key<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Local<'s, v8::String> {
@@ -434,6 +448,14 @@ fn cb_subres_done_inner(
     let Ok(ctx) = Local::<v8::Array>::try_from(args.data()) else {
         return;
     };
+    let flags = ctx
+        .get_index(scope, 11)
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    let global = scope.get_current_context().global(scope);
+    if (flags & FLAG_DELAYS_LOAD) != 0 {
+        adjust_inflight_parser_subres(scope, global, -1);
+    }
     let Some(el) = ctx
         .get_index(scope, 0)
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -464,16 +486,11 @@ fn cb_subres_done_inner(
     let t0_v = ctx
         .get_index(scope, 10)
         .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
-    let flags = ctx
-        .get_index(scope, 11)
-        .and_then(|v| v.uint32_value(scope))
-        .unwrap_or(0);
     let is_img = (flags & FLAG_IS_IMG) != 0;
     let is_media = (flags & FLAG_IS_MEDIA) != 0;
     let is_poster = (flags & FLAG_IS_POSTER) != 0;
     let is_cors = (flags & FLAG_IS_CORS) != 0;
 
-    let global = scope.get_current_context().global(scope);
     let parsed_opt = as_obj_or_parse_json(scope, args.get(0));
     if let Some(parsed) = parsed_opt {
         if let Some(final_url) = get_str_opt(scope, parsed, "url") {
@@ -578,6 +595,10 @@ fn cb_subres_fail(
             .get_index(scope, 11)
             .and_then(|v| v.uint32_value(scope))
             .unwrap_or(0);
+        let global = scope.get_current_context().global(scope);
+        if (flags & FLAG_DELAYS_LOAD) != 0 {
+            adjust_inflight_parser_subres(scope, global, -1);
+        }
         if (flags & FLAG_IS_POSTER) != 0 {
             return;
         }
@@ -587,7 +608,6 @@ fn cb_subres_fail(
         else {
             return;
         };
-        let global = scope.get_current_context().global(scope);
         dispatch_simple_event(scope, global, err_tgt, "error");
     });
 }
@@ -953,7 +973,10 @@ impl JsRuntime {
                     .and_then(|p| call_method(tc, p, "now", &[]))
                     .and_then(|v| v.number_value(tc))
                     .unwrap_or(0.0);
-                let flags = it.flags | if is_cors { FLAG_IS_CORS } else { 0 };
+                let delays_load = it.rt == "Image" && !is_poster;
+                let flags = it.flags
+                    | if is_cors { FLAG_IS_CORS } else { 0 }
+                    | if delays_load { FLAG_DELAYS_LOAD } else { 0 };
 
                 let ctx = v8::Array::new(tc, 12);
                 ctx.set_index(tc, 0, it.el.into());
@@ -996,7 +1019,12 @@ impl JsRuntime {
                         if let Some(p1) = call_method(tc, p0, "then", &[cb_start.into()])
                             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                         {
-                            let _ = call_method(tc, p1, "then", &[cb_done.into(), cb_fail.into()]);
+                            if call_method(tc, p1, "then", &[cb_done.into(), cb_fail.into()])
+                                .is_some()
+                                && delays_load
+                            {
+                                adjust_inflight_parser_subres(tc, global, 1);
+                            }
                         }
                     }
                 }

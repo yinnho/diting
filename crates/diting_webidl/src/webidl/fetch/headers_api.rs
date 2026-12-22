@@ -697,7 +697,10 @@ pub(crate) fn headers_copy<'s>(
     Some(c)
 }
 
-pub(crate) fn headers_add_lenient(
+/// Insert a response header already normalized per wire-line and joined by
+/// `diting_net::collect_response_headers` (so joined empty repeated headers
+/// like `", "` retain their trailing space per Fetch §2.2.2).
+pub(crate) fn headers_add_response_joined(
     scope: &mut v8::PinScope<'_, '_>,
     _hctx: Local<v8::Array>,
     h: Local<v8::Object>,
@@ -708,16 +711,15 @@ pub(crate) fn headers_add_lenient(
     if !is_http_token(&n) {
         return;
     }
-    let v = normalize_header_value(value);
-    if v.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+    if value.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
         return;
     }
     let Some(handle) = read_headers_handle(scope, h.into()) else {
         return;
     };
     let _ = with_headers_mut(scope, handle, |st| {
-        if !is_blocked(st.guard, &n, v) {
-            st.entries.push((n.clone(), v.to_string(), n));
+        if !is_blocked(st.guard, &n, value) {
+            st.entries.push((n.clone(), value.to_string(), n));
         }
     });
 }

@@ -131,6 +131,11 @@ pub(crate) fn worker_source_for<'s>(
     let skip_timing = opts_obj
         .and_then(|o| get_prop(scope, o, "skipTiming"))
         .is_some_and(|v| v.boolean_value(scope));
+    let dest = opts_obj
+        .and_then(|o| get_prop(scope, o, "destination"))
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| "worker".to_string());
     let url_js = url_val.to_string(scope)?;
     let url = url_js.to_rust_string_lossy(scope);
     let (caller_origin, _) = super::clone_worker::context_partition_key(scope, global);
@@ -193,11 +198,13 @@ pub(crate) fn worker_source_for<'s>(
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
         });
     let abs = if !has_scheme {
-        let base = prop_obj(scope, global, "location")
-            .and_then(|l| get_prop(scope, l, "href"))
-            .filter(|v| v.boolean_value(scope))
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_else(|| "https://example.com/".to_string());
+        let inc_win = crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global);
+        let base = crate::webidl::iframe::iframe_nav::window_base_url(scope, global, inc_win);
+        let base = if base.is_empty() {
+            "https://example.com/".to_string()
+        } else {
+            base
+        };
         let resolved = {
             v8::tc_scope!(let tc, scope);
             let uv = v8_str(tc, &url);
@@ -273,6 +280,12 @@ pub(crate) fn worker_source_for<'s>(
             init_o,
             crate::webidl::core::v8_util::PRIV_FETCH_RESOURCE_TYPE,
             "Script",
+        );
+        crate::webidl::core::v8_util::set_priv_str(
+            scope,
+            init_o,
+            crate::webidl::core::v8_util::PRIV_FETCH_DESTINATION,
+            &dest,
         );
         let hdrs_o = v8::Object::new(scope);
         set_prop_str(scope, hdrs_o, "__diting_resource_type", "Script");

@@ -96,7 +96,24 @@ webidl_cb!(fn cb_dm_last_modified(scope, args, mut rv) -> Option<()> {
     let global = scope.get_current_context().global(scope);
     let dk = istr(scope, b"Date");
     let date_ctor = global.get(scope, dk.into()).and_then(as_fn)?;
-    let d = date_ctor.new_instance(scope, &[])?;
+    let d = {
+        let lm_k = istr(scope, b"_lastModified");
+        let parsed = args
+            .this()
+            .get(scope, lm_k.into())
+            .filter(|v| v.is_string())
+            .and_then(|lm_v| {
+                let cand = date_ctor.new_instance(scope, &[lm_v])?;
+                let ok = call_method(scope, cand, "getTime", &[])
+                    .and_then(|t| t.number_value(scope))
+                    .is_some_and(|t| t.is_finite());
+                ok.then_some(cand)
+            });
+        match parsed {
+            Some(p) => p,
+            None => date_ctor.new_instance(scope, &[])?,
+        }
+    };
     let get_u = |sc: &mut v8::PinScope<'_, '_>, m: &str| -> i32 {
         call_method(sc, d, m, &[])
             .and_then(|v| v.int32_value(sc))

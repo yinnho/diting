@@ -942,7 +942,7 @@ fn ensure_module_graph_opts<'s>(
     Some(p2)
 }
 
-fn remap_error_to_current_realm<'s>(
+pub(crate) fn remap_error_to_current_realm<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     err: Local<'s, v8::Value>,
 ) -> Local<'s, v8::Value> {
@@ -1042,7 +1042,7 @@ pub(crate) fn populate_bare_worker_context(
         .property_filter(v8::PropertyFilter::ALL_PROPERTIES)
         .build();
     let own_keys = wself_raw.get_own_property_names(scope, keys_args);
-    let mut pairs: Vec<(String, Local<v8::Value>)> = Vec::new();
+    let mut pairs: Vec<(String, Local<v8::Value>, bool)> = Vec::new();
     let mut on_handlers: Vec<(&'static str, Local<v8::Value>)> = Vec::new();
     if let Some(keys) = own_keys {
         for i in 0..keys.length() {
@@ -1062,13 +1062,16 @@ pub(crate) fn populate_bare_worker_context(
             {
                 continue;
             }
+            let dont_enum = wself_raw
+                .get_property_attributes(scope, k)
+                .is_some_and(|a| a.is_dont_enum());
             if let Some(v) = wself_raw.get(scope, k) {
                 match ks.as_str() {
                     "onconnect" => on_handlers.push(("onconnect", v)),
                     "onmessage" => on_handlers.push(("onmessage", v)),
                     "onmessageerror" => on_handlers.push(("onmessageerror", v)),
                     "onerror" => on_handlers.push(("onerror", v)),
-                    _ => pairs.push((ks, v)),
+                    _ => pairs.push((ks, v, dont_enum)),
                 }
             }
         }
@@ -1105,8 +1108,14 @@ pub(crate) fn populate_bare_worker_context(
         if let Some(chk) = csp_chk_priv {
             crate::webidl::core::v8_util::priv_set(wscope, wg, b"diting#g:checkWorkerCsp", chk);
         }
-        for (ks, val) in pairs {
-            set_prop(wscope, wg, &ks, val);
+        for (ks, val, dont_enum) in pairs {
+            if dont_enum {
+                let k = v8_str(wscope, &ks);
+                let _ =
+                    wg.define_own_property(wscope, k.into(), val, v8::PropertyAttribute::DONT_ENUM);
+            } else {
+                set_prop(wscope, wg, &ks, val);
+            }
         }
         for (hname, init_val) in on_handlers {
             let (get_op, set_op, priv_tag) = match hname {
@@ -1176,6 +1185,7 @@ pub(crate) fn populate_bare_worker_context(
                 set_prop(wscope, wg, "fetch", wrapped_fetch.into());
             }
         }
+        super::worker_net_hooks::localize_bare_worker_xhr_ifaces(wscope, wg);
         // Wrap `Function` / `AsyncFunction` / `GeneratorFunction` /
         // `AsyncGeneratorFunction` inside `wctx` so `new Function(trustedScript)`
         // unwraps TrustedScript arguments and flags `is_trusted_function_args`

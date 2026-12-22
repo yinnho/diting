@@ -776,7 +776,7 @@ crate::webidl::core::v8_util::webidl_cb!(pub(super) fn dispatch(scope, args, mut
     // the onunload handler attribute is equally dead (k93-fire2 ul.hdl=0);
     // only the real page-unload pipeline reads that registry. The dispatch
     // itself still runs: target stamp, epilogue resets, true return.
-    let dead_unload = {
+    let dead_unload = !ev.truthy(scope, S_TRUSTED) && {
         let u: Local<v8::Value> = s(scope, "unload").into();
         let t: Local<v8::Value> = ty.into();
         t.strict_equals(u)

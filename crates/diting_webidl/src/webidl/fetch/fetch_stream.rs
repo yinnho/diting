@@ -437,10 +437,67 @@ pub(crate) fn make_streaming_fetch_body<'s>(
     let strategy = v8::Object::new(scope);
     set_prop_i32(scope, strategy, "highWaterMark", 1);
 
-    rs_ctor
-        .new_instance(scope, &[source.into(), strategy.into()])
-        .map(Local::<v8::Value>::from)
-        .unwrap_or(null_v)
+    if let Some(stream_obj) = rs_ctor.new_instance(scope, &[source.into(), strategy.into()]) {
+        crate::webidl::core::v8_util::priv_set(
+            scope,
+            stream_obj,
+            b"diting#fetchStreamSt",
+            st.into(),
+        );
+        return stream_obj.into();
+    }
+    null_v
+}
+
+/// Bind `caller_sig` onto a `Response` (e.g. returned from a Service Worker
+/// `FetchEvent`) so both body consumption methods (`text`/`json`/etc.) and
+/// `response.body` streaming reads reject with `caller_sig.reason` on abort.
+pub(crate) fn rebind_response_abort_signal(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    resp_obj: Local<'_, v8::Object>,
+    caller_sig: Local<'_, v8::Object>,
+) {
+    {
+        let k = v8_str(scope, "__diting_abortSignal");
+        let _ = resp_obj.define_own_property(
+            scope,
+            k.into(),
+            caller_sig.into(),
+            v8::PropertyAttribute::DONT_ENUM,
+        );
+    }
+    let Some(slot) = super::fetchapi_api::read_res_slot_opt(scope, resp_obj.into()) else {
+        return;
+    };
+    let Some(rec) = prop_obj(scope, slot, "rec") else {
+        return;
+    };
+    set_prop(scope, rec, "__diting_abortSignal", caller_sig.into());
+    let Some(stream_obj) = prop_obj(scope, rec, "body").and_then(|b| prop_obj(scope, b, "stream"))
+    else {
+        return;
+    };
+    if let Some(st) =
+        crate::webidl::core::v8_util::priv_get(scope, stream_obj, b"diting#fetchStreamSt")
+            .and_then(as_arr)
+    {
+        fs_remove_abort_listener(scope, st);
+        let _ = st.set_index(scope, FS_SIGNAL, caller_sig.into());
+        if prop_bool(scope, caller_sig, "aborted") {
+            fs_on_abort(scope, global, st);
+        } else if let Some(on_abort) = idx_fn(scope, st, FS_ON_ABORT) {
+            let ev = v8_str(scope, "abort");
+            let opts = v8::Object::new(scope);
+            set_prop_bool(scope, opts, "once", true);
+            let _ = call_method(
+                scope,
+                caller_sig,
+                "addEventListener",
+                &[ev.into(), on_abort.into(), opts.into()],
+            );
+        }
+    }
 }
 
 /// Validate `RequestInit.priority` enum and `GET`/`HEAD` body prohibition for `fetch()`.
@@ -574,6 +631,7 @@ pub(crate) fn build_validated_fetch_req<'s>(
         for sym in [
             crate::webidl::core::v8_util::PRIV_FETCH_SW_HOP,
             crate::webidl::core::v8_util::PRIV_FETCH_RESOURCE_TYPE,
+            crate::webidl::core::v8_util::PRIV_FETCH_DESTINATION,
             crate::webidl::core::v8_util::PRIV_FETCH_WORKER_WID,
             crate::webidl::core::v8_util::PRIV_SW_REDIR_COUNT,
         ] {
@@ -652,7 +710,8 @@ pub(crate) fn fetch_input_url(
         .get(..5)
         .is_some_and(|p| p.eq_ignore_ascii_case("data:") || p.eq_ignore_ascii_case("blob:"));
     if !is_local_scheme {
-        let inc = crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global);
+        let inc = crate::webidl::iframe::iframe_win_native::current_realm_win(scope, global)
+            .or_else(|| crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global));
         let base_s = crate::webidl::iframe::iframe_nav::window_base_url(scope, global, inc);
         v8::tc_scope!(let tc, scope);
         if let Some(uct) = prop_fn(tc, global, "URL") {

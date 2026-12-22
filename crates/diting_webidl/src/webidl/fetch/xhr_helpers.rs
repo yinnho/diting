@@ -38,16 +38,46 @@ pub(crate) fn effective_xhr_mime(
     content_type.to_string()
 }
 
-/// Decode XHR response bytes per WHATWG XHR §4.7.2 & Encoding §7:
-/// 1. BOM sniff (`EF BB BF` UTF-8, `FF FE` UTF-16LE, `FE FF` UTF-16BE) takes precedence.
-/// 2. Otherwise use `overrideMimeType`'s `charset=` (if valid) else `Content-Type`'s `charset=`.
-/// 3. Fallback to UTF-8.
-pub(crate) fn decode_xhr_bytes_with_bom_and_charset<'s>(
+/// WHATWG XHR §4.7.2: Decode `responseText` bytes. When `responseType` is `""`,
+/// an XML MIME type sniffs `<?xml ... encoding="..."?>` if no BOM or header
+/// charset is present; `text/html` and `responseType === "text"` NEVER sniff.
+pub(crate) fn decode_xhr_response_text<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     bytes: Local<'_, v8::Value>,
     content_type: &str,
     bag: Option<Local<'_, v8::Object>>,
+    rtype: &str,
+) -> Local<'s, v8::String> {
+    decode_xhr_bytes_inner(
+        scope,
+        global,
+        bytes,
+        content_type,
+        bag,
+        rtype.is_empty(),
+        false,
+    )
+}
+
+pub(crate) fn decode_xhr_doc_bytes<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    bytes: Local<'_, v8::Value>,
+    content_type: &str,
+    bag: Option<Local<'_, v8::Object>>,
+) -> Local<'s, v8::String> {
+    decode_xhr_bytes_inner(scope, global, bytes, content_type, bag, true, true)
+}
+
+fn decode_xhr_bytes_inner<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    bytes: Local<'_, v8::Value>,
+    content_type: &str,
+    bag: Option<Local<'_, v8::Object>>,
+    allow_xml_decl_sniff: bool,
+    allow_html_meta_sniff: bool,
 ) -> Local<'s, v8::String> {
     let raw_head = if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(bytes) {
         let n = view.byte_length().min(3);
@@ -87,7 +117,7 @@ pub(crate) fn decode_xhr_bytes_with_bom_and_charset<'s>(
                     candidates.push(ct_cs);
                 }
             }
-            if candidates.is_empty() {
+            if (allow_xml_decl_sniff || allow_html_meta_sniff) && candidates.is_empty() {
                 let eff_m = effective_xhr_mime(scope, bag, content_type);
                 let eff_e = eff_m
                     .split(';')
@@ -95,19 +125,23 @@ pub(crate) fn decode_xhr_bytes_with_bom_and_charset<'s>(
                     .unwrap_or("")
                     .trim()
                     .to_ascii_lowercase();
-                let is_doc_mime = eff_e.is_empty()
-                    || eff_e == "text/html"
-                    || eff_e == "text/xml"
-                    || eff_e == "application/xml"
-                    || eff_e.ends_with("+xml");
-                if is_doc_mime {
+                let is_xml_mime =
+                    eff_e == "text/xml" || eff_e == "application/xml" || eff_e.ends_with("+xml");
+                let is_html_mime = eff_e.is_empty() || eff_e == "text/html";
+                if (allow_xml_decl_sniff && is_xml_mime) || (allow_html_meta_sniff && is_html_mime)
+                {
                     if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(bytes) {
                         let n = view.byte_length().min(512);
                         let mut buf = vec![0u8; n];
                         if n > 0 {
                             view.copy_contents(&mut buf);
-                            if let Some(sniffed) = sniff_doc_decl_charset(&buf) {
-                                candidates.push(sniffed);
+                            let sniffed = if is_xml_mime {
+                                sniff_xml_decl_charset(&buf)
+                            } else {
+                                sniff_html_meta_charset(&buf)
+                            };
+                            if let Some(s) = sniffed {
+                                candidates.push(s);
                             }
                         }
                     }
@@ -198,10 +232,12 @@ fn is_valid_mime_essence(essence: &str) -> bool {
     })
 }
 
-/// Sniff `<?xml ... encoding="..."?>` or `<meta charset="...">` from the head
-/// of a document payload when no BOM or header charset was provided.
-fn sniff_doc_decl_charset(bytes: &[u8]) -> Option<String> {
-    let head = std::str::from_utf8(&bytes[..bytes.len().min(512)]).ok()?;
+/// Sniff `<?xml ... encoding="..."?>` from the head of an XML payload.
+fn sniff_xml_decl_charset(bytes: &[u8]) -> Option<String> {
+    let head: String = bytes[..bytes.len().min(512)]
+        .iter()
+        .map(|&b| if b < 0x80 { b as char } else { ' ' })
+        .collect();
     let low = head.to_ascii_lowercase();
     if let Some(xml_pos) = low.find("<?xml") {
         if let Some(end) = low[xml_pos..].find("?>") {
@@ -226,6 +262,16 @@ fn sniff_doc_decl_charset(bytes: &[u8]) -> Option<String> {
             }
         }
     }
+    None
+}
+
+/// Sniff `<meta charset="...">` from the head of an HTML document payload.
+fn sniff_html_meta_charset(bytes: &[u8]) -> Option<String> {
+    let head: String = bytes[..bytes.len().min(512)]
+        .iter()
+        .map(|&b| if b < 0x80 { b as char } else { ' ' })
+        .collect();
+    let low = head.to_ascii_lowercase();
     if let Some(mp) = low.find("charset=") {
         let rest = &head[mp + 8..];
         let rest = rest.trim_start_matches(['"', '\'', ' ']);
@@ -262,9 +308,11 @@ pub(crate) fn serialize_xhr_document(
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
         .unwrap_or_default();
-    let is_html = ctype == "text/html"
-        || (ctype.is_empty()
-            && crate::webidl::core::value_families::is_instance_of_global(
+    let is_xml_mime = ctype == "text/xml" || ctype == "application/xml" || ctype.ends_with("+xml");
+    let is_html = !is_xml_mime
+        && (ctype == "text/html"
+            || !ctype.is_empty()
+            || crate::webidl::core::value_families::is_instance_of_global(
                 scope,
                 global,
                 body,
@@ -342,6 +390,7 @@ pub(crate) fn parse_xhr_document<'s>(
     eff_ct: &str,
     rtype: &str,
     response_url: &str,
+    bag: Option<Local<'_, v8::Object>>,
 ) -> Local<'s, v8::Value> {
     let raw_essence = eff_ct
         .split(';')
@@ -407,6 +456,29 @@ pub(crate) fn parse_xhr_document<'s>(
     if !response_url.is_empty() {
         let uv = v8_str(tc, response_url);
         crate::webidl::html::htmlelem_core::def_own_hidden(tc, doc, "_url", uv.into());
+    }
+    if let Some(lm) = bag
+        .and_then(|b| prop_obj(tc, b, "responseHeaders"))
+        .and_then(|rh| {
+            let keys = rh.get_own_property_names(tc, Default::default())?;
+            for i in 0..keys.length() {
+                if let Some(k) = keys.get_index(tc, i) {
+                    if k.to_rust_string_lossy(tc)
+                        .eq_ignore_ascii_case("last-modified")
+                    {
+                        return rh
+                            .get(tc, k)
+                            .filter(|v| v.is_string())
+                            .map(|v| v.to_rust_string_lossy(tc));
+                    }
+                }
+            }
+            None
+        })
+        .filter(|s| !s.trim().is_empty())
+    {
+        let lv = v8_str(tc, &lm);
+        crate::webidl::html::htmlelem_core::def_own_hidden(tc, doc, "_lastModified", lv.into());
     }
     doc.into()
 }
@@ -551,23 +623,24 @@ pub(crate) fn xhr_validate_open_url(
     ok
 }
 
-/// Validate `xhr.send(body)` against WebIDL `XMLHttpRequestBodyInit`:
+/// Validate & convert `xhr.send(body)` against WebIDL `XMLHttpRequestBodyInit`:
 /// reject `SharedArrayBuffer` / views backed by `SharedArrayBuffer` with `TypeError`,
-/// and validate `ToString` coercion for plain ES objects.
-pub(crate) fn xhr_validate_send_body(
-    scope: &mut v8::PinScope<'_, '_>,
+/// and perform single-pass `ToString` coercion for plain ES objects (returning the
+/// converted `v8::String` so `toString()` is never invoked a second time downstream).
+pub(crate) fn xhr_validate_send_body<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-    body: Local<'_, v8::Value>,
-) -> bool {
+    body: Local<'s, v8::Value>,
+) -> Option<Local<'s, v8::Value>> {
     if body.is_null_or_undefined() || body.is_string() {
-        return true;
+        return Some(body);
     }
     if body.is_shared_array_buffer() {
         crate::webidl::core::convert::throw_type_error(
             scope,
             "Failed to execute 'send' on 'XMLHttpRequest': The provided ArrayBufferView value must not be shared.",
         );
-        return false;
+        return None;
     }
     if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(body) {
         if let Some(buf_v) = get_prop(scope, view.into(), "buffer") {
@@ -576,18 +649,18 @@ pub(crate) fn xhr_validate_send_body(
                     scope,
                     "Failed to execute 'send' on 'XMLHttpRequest': The provided ArrayBufferView value must not be shared.",
                 );
-                return false;
+                return None;
             }
         }
-        return true;
+        return Some(body);
     }
     if body.is_array_buffer() {
-        return true;
+        return Some(body);
     }
     for ctor_name in ["Blob", "FormData", "URLSearchParams", "Document"] {
         if let Some(ctor) = prop_obj(scope, global, ctor_name) {
             if crate::webidl::dom::event_hooks::is_instance_of_ctor(scope, body, ctor) {
-                return true;
+                return Some(body);
             }
         }
     }
@@ -597,9 +670,9 @@ pub(crate) fn xhr_validate_send_body(
             scope,
             "Failed to execute 'send' on 'XMLHttpRequest': Cannot convert a Symbol value to a string",
         );
-        return false;
+        return None;
     }
-    body.to_string(scope).is_some()
+    body.to_string(scope).map(Into::into)
 }
 
 pub(crate) fn xhr_register_stop_hook(
@@ -772,6 +845,7 @@ pub(crate) fn xhr_abort_impl(
     set_prop(scope, bag, "aborted", t.into());
     set_prop(scope, bag, "sent", f.into());
     xhr_unregister_stop_hook(scope, global, bag);
+    xhr_unregister_active_for_win(scope, xhr, bag);
     super::xhr_gate::abort_xhr_controller(scope, bag);
 
     if (rs == 1 && was_sent) || rs == 2 || rs == 3 {
@@ -782,11 +856,10 @@ pub(crate) fn xhr_abort_impl(
         if seq_now == abort_seq {
             xhr_finish_upload_events(scope, global, xhr, bag, "abort");
         }
-        let seq_now2 = prop_i32(scope, bag, "seq").unwrap_or(0);
-        if seq_now2 == abort_seq {
-            fire_xhr_event(scope, global, xhr, "abort");
-            fire_xhr_event(scope, global, xhr, "loadend");
-        }
+        // WHATWG XHR §4.6.4: `abort` and `loadend` fire unconditionally even if
+        // `onreadystatechange` or `upload.onabort` re-entrantly called `open()`.
+        fire_xhr_event(scope, global, xhr, "abort");
+        fire_xhr_event(scope, global, xhr, "loadend");
         let seq_now3 = prop_i32(scope, bag, "seq").unwrap_or(0);
         if seq_now3 == abort_seq {
             if let Some(xs) = lift_slot(scope, global, xhr) {
@@ -873,6 +946,146 @@ pub(crate) fn xhr_query_in_doc_charset(
     out
 }
 
+/// WHATWG XHR §4.5.1 / §4.6.3: Check whether the XHR's associated Document is
+/// still fully active (attached iframe/popup and same navigation generation).
+/// If not, throw an `InvalidStateError` `DOMException` in the associated realm.
+pub(crate) fn xhr_check_doc_fully_active(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    bag: Local<'_, v8::Object>,
+    method: &str,
+) -> bool {
+    let Some(aw) = prop_obj(scope, bag, "assocWin") else {
+        return true;
+    };
+    let mut active = !prop_bool(scope, aw, "closed");
+    if active {
+        if let Some(fe) = prop_obj(scope, bag, "assocFrameEl") {
+            let expected_seq = prop_i32(scope, bag, "assocLoadSeq").unwrap_or(0);
+            let cur_seq = prop_i32(scope, fe, "_iframeLoadSeq").unwrap_or(0);
+            let is_aux = prop_bool(scope, fe, "_isAuxPopup");
+            let is_reg = prop_bool(scope, fe, "_iframeRegistered");
+            if (!is_aux && !is_reg) || cur_seq != expected_seq {
+                active = false;
+            }
+            // Walk ancestor frames so a nested iframe inside a navigated/detached
+            // parent iframe or popup is also detected as non-fully-active.
+            let mut cur_fe = fe;
+            for _ in 0..16 {
+                if !active {
+                    break;
+                }
+                let Some(pw) = prop_obj(scope, cur_fe, "_parentWin") else {
+                    break;
+                };
+                if pw.strict_equals(global.into()) {
+                    break;
+                }
+                if prop_bool(scope, pw, "closed") {
+                    active = false;
+                    break;
+                }
+                let Some(pfe) = crate::webidl::iframe::iframe_nav::frame_el_of_win(scope, pw)
+                else {
+                    break;
+                };
+                if !prop_bool(scope, pfe, "_isAuxPopup")
+                    && !prop_bool(scope, pfe, "_iframeRegistered")
+                {
+                    active = false;
+                    break;
+                }
+                cur_fe = pfe;
+            }
+        }
+    }
+    if active {
+        return true;
+    }
+    let msg = format!(
+        "Failed to execute '{method}' on 'XMLHttpRequest': The associated document is not fully active."
+    );
+    if let Some(de_ctor) = prop_fn(scope, aw, "DOMException") {
+        let mv = v8_str(scope, &msg);
+        let nv = v8_str(scope, "InvalidStateError");
+        if let Some(ex) = de_ctor.new_instance(scope, &[mv.into(), nv.into()]) {
+            scope.throw_exception(ex.into());
+            return false;
+        }
+    }
+    throw_dom_exception(scope, global, &msg, "InvalidStateError");
+    false
+}
+
+pub(crate) fn xhr_register_active_for_win(
+    scope: &mut v8::PinScope<'_, '_>,
+    xhr: Local<'_, v8::Object>,
+    bag: Local<'_, v8::Object>,
+) {
+    let Some(aw) = prop_obj(scope, bag, "assocWin") else {
+        return;
+    };
+    let set = match priv_get_set(scope, aw, b"diting#winActiveXhrs") {
+        Some(s) => s,
+        None => {
+            let s = v8::Set::new(scope);
+            priv_set(scope, aw, b"diting#winActiveXhrs", s.into());
+            s
+        }
+    };
+    let _ = set.add(scope, xhr.into());
+}
+
+pub(crate) fn xhr_unregister_active_for_win(
+    scope: &mut v8::PinScope<'_, '_>,
+    xhr: Local<'_, v8::Object>,
+    bag: Local<'_, v8::Object>,
+) {
+    let Some(aw) = prop_obj(scope, bag, "assocWin") else {
+        return;
+    };
+    if let Some(set) = priv_get_set(scope, aw, b"diting#winActiveXhrs") {
+        let _ = set.delete(scope, xhr.into());
+    }
+}
+
+/// Terminate in-flight XHRs associated with a departing/detached iframe or popup
+/// window with error steps (`readyState = 4`, empty response, `error` + `loadend`).
+pub(crate) fn terminate_window_xhrs(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+) {
+    let Some(set) = priv_get_set(scope, win, b"diting#winActiveXhrs") else {
+        return;
+    };
+    let arr = set.as_array(scope);
+    set.clear();
+    for i in 0..arr.length() {
+        let Some(xhr) = idx_obj(scope, arr, i) else {
+            continue;
+        };
+        let Some(bag) =
+            crate::webidl::core::v8_util::priv_get_obj(scope, xhr, super::xhr::PRIV_XHR_BAG)
+        else {
+            continue;
+        };
+        if !prop_bool(scope, bag, "sent") || prop_bool(scope, bag, "aborted") {
+            continue;
+        }
+        set_prop_bool(scope, bag, "aborted", true);
+        set_prop_bool(scope, bag, "sent", false);
+        clear_timeout_timer(scope, global, bag);
+        xhr_unregister_stop_hook(scope, global, bag);
+        super::xhr_gate::abort_xhr_controller(scope, bag);
+        xhr_clear_response_fields(scope, global, xhr, bag);
+        set_ready_state(scope, global, xhr, 4);
+        xhr_finish_upload_events(scope, global, xhr, bag, "error");
+        fire_xhr_event(scope, global, xhr, "error");
+        fire_xhr_event(scope, global, xhr, "loadend");
+    }
+}
+
 pub(crate) fn xhr_open_impl(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -880,6 +1093,9 @@ pub(crate) fn xhr_open_impl(
     bag: Local<'_, v8::Object>,
     args: &FunctionCallbackArguments<'_>,
 ) {
+    if !xhr_check_doc_fully_active(scope, global, bag, "open") {
+        return;
+    }
     if args.length() < 2 {
         crate::webidl::core::convert::throw_type_error(
             scope,
@@ -938,18 +1154,22 @@ pub(crate) fn xhr_open_impl(
         args.get(2).boolean_value(scope)
     };
     // WebIDL USVString conversion for optional username (arg 3) & password (arg 4).
-    if args.length() >= 4
-        && !args.get(3).is_null_or_undefined()
-        && args.get(3).to_string(scope).is_none()
-    {
-        return;
-    }
-    if args.length() >= 5
-        && !args.get(4).is_null_or_undefined()
-        && args.get(4).to_string(scope).is_none()
-    {
-        return;
-    }
+    let open_user: Option<String> = if args.length() >= 4 && !args.get(3).is_null_or_undefined() {
+        let Some(us) = args.get(3).to_string(scope) else {
+            return;
+        };
+        Some(us.to_rust_string_lossy(scope))
+    } else {
+        None
+    };
+    let open_pass: Option<String> = if args.length() >= 5 && !args.get(4).is_null_or_undefined() {
+        let Some(ps) = args.get(4).to_string(scope) else {
+            return;
+        };
+        Some(ps.to_rust_string_lossy(scope))
+    } else {
+        None
+    };
     let is_worker_xhr = crate::webidl::core::v8_util::get_priv_bool(
         scope,
         this,
@@ -1020,10 +1240,23 @@ pub(crate) fn xhr_open_impl(
     } else {
         enc_url.clone()
     };
+    let (clean_resolved_url, auth_pair) =
+        extract_xhr_basic_auth(&resolved_url, open_user, open_pass);
     let uv = v8_str(scope, &enc_url);
     set_prop(scope, bag, "url", uv.into());
     set_prop(scope, bag, "rawUrl", uv.into());
-    set_prop_str(scope, bag, "resolvedUrl", &resolved_url);
+    set_prop_str(scope, bag, "resolvedUrl", &clean_resolved_url);
+    if let Some((au, ap)) = auth_pair {
+        let encoded = format!(
+            "{}:{}",
+            super::fetch_helpers::encode_base64(au.as_bytes()),
+            super::fetch_helpers::encode_base64(ap.as_bytes()),
+        );
+        set_prop_str(scope, bag, "basicAuth", &encoded);
+    } else {
+        let nl = v8::null(scope);
+        set_prop(scope, bag, "basicAuth", nl.into());
+    }
     // FileAPI §8.3: snapshot blob: URL entry at open() time so revoking
     // the URL between open() and send() still resolves the opened Blob.
     let null_snap: Local<v8::Value> = v8::null(scope).into();
@@ -1068,6 +1301,60 @@ pub(crate) fn xhr_open_impl(
     if prev_rs != 1 {
         set_ready_state(scope, global, this, 1);
     }
+}
+
+fn percent_decode_userinfo(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                out.push(((a << 4) | b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// WHATWG XHR §4.5.1 steps 9–10: extract URL userinfo, override with explicit
+/// non-null/non-undefined `username`/`password` arguments to `open()`, and
+/// strip credentials from the wire URL.
+fn extract_xhr_basic_auth(
+    resolved_url: &str,
+    open_user: Option<String>,
+    open_pass: Option<String>,
+) -> (String, Option<(String, String)>) {
+    let Ok(mut parsed) = url::Url::parse(resolved_url) else {
+        let auth = if open_user.is_some() || open_pass.is_some() {
+            Some((open_user.unwrap_or_default(), open_pass.unwrap_or_default()))
+        } else {
+            None
+        };
+        return (resolved_url.to_string(), auth);
+    };
+    let url_user = if parsed.username().is_empty() {
+        None
+    } else {
+        Some(percent_decode_userinfo(parsed.username()))
+    };
+    let url_pass = parsed.password().map(percent_decode_userinfo);
+    let eff_user = open_user.or(url_user);
+    let eff_pass = open_pass.or(url_pass);
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    let auth = if eff_user.is_some() || eff_pass.is_some() {
+        Some((eff_user.unwrap_or_default(), eff_pass.unwrap_or_default()))
+    } else {
+        None
+    };
+    (parsed.to_string(), auth)
 }
 
 pub(crate) fn xhr_set_request_header_impl(

@@ -133,16 +133,25 @@ webidl_cb!(fn cb_as_signal_abort(scope, global, args) {
     set_prop_bool(scope, this, "_aborted", true);
     set_prop(scope, this, "_reason", reason);
     let mut deps_to_fire: Vec<Local<v8::Object>> = Vec::new();
-    if let Some(deps) = prop_arr(scope, this, "_depSignals") {
-        for i in 0..deps.length() {
-            if let Some(dep) = idx_obj(scope, deps, i) {
-                if !prop_bool(scope, dep, "_aborted") {
-                    set_prop_bool(scope, dep, "_aborted", true);
-                    set_prop(scope, dep, "_reason", reason);
-                    deps_to_fire.push(dep);
+    let mut scan_idx = 0usize;
+    let mut cur_src = this;
+    loop {
+        if let Some(deps) = prop_arr(scope, cur_src, "_depSignals") {
+            for i in 0..deps.length() {
+                if let Some(dep) = idx_obj(scope, deps, i) {
+                    if !prop_bool(scope, dep, "_aborted") {
+                        set_prop_bool(scope, dep, "_aborted", true);
+                        set_prop(scope, dep, "_reason", reason);
+                        deps_to_fire.push(dep);
+                    }
                 }
             }
         }
+        if scan_idx >= deps_to_fire.len() {
+            break;
+        }
+        cur_src = deps_to_fire[scan_idx];
+        scan_idx += 1;
     }
     dispatch_trusted_abort(scope, global, this);
     for dep in deps_to_fire {
@@ -392,6 +401,17 @@ webidl_cb!(fn cb_abort_controller_ctor(scope, args, mut rv) {
     if let Some(as_ctor_v) = get_prop(scope, global, "AbortSignal") {
         if let Some(as_ctor) = as_fn(as_ctor_v) {
             if let Some(sig) = as_ctor.new_instance(scope, &[]) {
+                if let Some(rw) =
+                    crate::webidl::iframe::iframe_win_native::current_realm_win(scope, global)
+                {
+                    let rwk = v8_str(scope, "_realmWin");
+                    let _ = sig.define_own_property(
+                        scope,
+                        rwk.into(),
+                        rw.into(),
+                        PropertyAttribute::DONT_ENUM,
+                    );
+                }
                 let slot = crate::webidl::core::runtime_shims::ensure_lift_slot(scope, this);
                 set_prop(scope, slot, "signal", sig.into());
             }

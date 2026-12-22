@@ -49,7 +49,12 @@ pub(crate) fn page_origin(
     fallback: &str,
 ) -> String {
     if get_prop(scope, global, "document").is_none_or(|v| v.is_null_or_undefined()) {
-        if let Some(orig) = prop_str(scope, global, "origin").filter(|s| !s.is_empty()) {
+        if let Some(orig) =
+            crate::webidl::core::v8_util::priv_get(scope, global, b"diting#workerOrigin")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .filter(|s| !s.is_empty())
+        {
             return orig;
         }
         if let Some(loc_orig) = prop_obj(scope, global, "location")
@@ -59,6 +64,9 @@ pub(crate) fn page_origin(
             .filter(|s| !s.is_empty())
         {
             return loc_orig;
+        }
+        if let Some(orig) = prop_str(scope, global, "origin").filter(|s| !s.is_empty()) {
+            return orig;
         }
     }
     let du = crate::document::document_url(scope)
@@ -378,10 +386,23 @@ fn frame_loc_navigate(
             .map(|v| v.to_rust_string_lossy(scope))
             .unwrap_or_default()
     };
-    let next = parse_url_obj(scope, global, raw, Some(&base))
+    let Some(next) = parse_url_obj(scope, global, raw, Some(&base))
         .and_then(|u| get_prop(scope, u, "href"))
         .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_else(|| raw.to_string());
+    else {
+        let msg =
+            format!("Failed to set the 'href' property on 'Location': '{raw}' is not a valid URL.");
+        let err: Local<v8::Value> = prop_fn(scope, win, "DOMException")
+            .and_then(|ctor| {
+                let mv = v8_str(scope, &msg);
+                let nv = v8_str(scope, "SyntaxError");
+                ctor.new_instance(scope, &[mv.into(), nv.into()])
+            })
+            .map(Into::into)
+            .unwrap_or_else(|| new_dom_exception(scope, &msg, "SyntaxError"));
+        scope.throw_exception(err);
+        return;
+    };
     // HTML §7.4.2.2: fire cancelable `beforeunload` on the iframe window before
     // navigating to a different document (e.g. `iframe.contentWindow.location.href = ...`).
     if let Some(ev_ctor) =
@@ -522,6 +543,9 @@ webidl_cb!(fn cb_frame_loc_method(scope, global, args, mut rv) -> Option<()> {
             frame_loc_navigate(scope, global, win, iframe_el, &raw);
         }
         3 => {
+            if let Some(el) = iframe_el {
+                set_prop_bool(scope, el, "_ditingNavIsReload", true);
+            }
             let href = frame_loc_field(scope, global, win, "href");
             frame_loc_navigate(scope, global, win, iframe_el, &href);
         }

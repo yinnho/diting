@@ -21,7 +21,7 @@ use crate::{
 
 /// totally scientific
 const AVERAGE_HEADER_SIZE: usize = 30;
-pub(crate) const DEFAULT_MAX_HEADERS: usize = 100;
+pub(crate) const DEFAULT_MAX_HEADERS: usize = 1024;
 
 macro_rules! header_name {
     ($bytes:expr) => {{
@@ -93,7 +93,9 @@ fn is_complete_fast(bytes: &[u8], prev_len: usize) -> bool {
             if bytes[i + 1..].chunks(3).next() == Some(&b"\n\r\n"[..]) {
                 return true;
             }
-        } else if b == b'\n' && bytes.get(i + 1) == Some(&b'\n') {
+        } else if b == b'\n'
+            && (bytes.get(i + 1) == Some(&b'\n') || bytes.get(i + 1..i + 3) == Some(&b"\r\n"[..]))
+        {
             return true;
         }
     }
@@ -652,6 +654,10 @@ fn parse_response_lenient(
             header_end = Some(i + 4);
             break;
         }
+        if bytes[i] == b'\n' && bytes.get(i + 1..i + 3) == Some(&b"\r\n"[..]) {
+            header_end = Some(i + 3);
+            break;
+        }
         if bytes[i] == b'\n' && bytes.get(i + 1) == Some(&b'\n') {
             header_end = Some(i + 2);
             break;
@@ -724,13 +730,14 @@ fn parse_response_lenient(
         if line_end == pos {
             break;
         }
-        // RFC 7230 obs-fold continuation line (`SP` / `HTAB` prefix) — or a bare-LF
-        // split inside a header value with no valid `Header-Name:` prefix — extends
+        // RFC 9112 §5.2 obs-fold continuation line (`SP` / `HTAB` prefix) extends
         // the preceding header value; `Client::obs_fold_line` unfolds it in-place.
+        // Colonless non-whitespace lines after bare LF (e.g. `Set-Cookie: test=13\nZYX`)
+        // are ignored rather than concatenated onto the preceding header value.
         let colon_opt = bytes[pos..line_end].iter().position(|&b| b == b':');
         let is_valid_hdr_start = colon_opt
             .is_some_and(|c| c > 0 && HeaderName::from_bytes(&bytes[pos..pos + c]).is_ok());
-        if matches!(bytes[pos], b' ' | b'\t') || !is_valid_hdr_start {
+        if matches!(bytes[pos], b' ' | b'\t') {
             if count == 0 {
                 return LenientParse::Invalid;
             }
@@ -741,6 +748,10 @@ fn parse_response_lenient(
             #[allow(unsafe_code)]
             let prev = unsafe { indices[count - 1].assume_init_mut() };
             prev.value.1 = line_end;
+            pos = pos + rel_lf + 1;
+            continue;
+        }
+        if !is_valid_hdr_start {
             pos = pos + rel_lf + 1;
             continue;
         }

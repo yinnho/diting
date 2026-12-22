@@ -396,6 +396,20 @@ pub(crate) fn build_replaced_leaf(
                 "checkbox" | "radio" => (13.0, 13.0, false),
                 // Chrome's default slider box (blitz#456).
                 "range" => (129.0, 16.0, false),
+                "image" => {
+                    let img_ratio = images.get(&id).map(|i| i.width as f32 / i.height as f32);
+                    let (w, h) = match (aw, ah) {
+                        (Some(w), Some(h)) if h > 0.0 => (w, h),
+                        (Some(w), None) => (w, w / img_ratio.unwrap_or(1.0)),
+                        (None, Some(h)) => (h * img_ratio.unwrap_or(1.0), h),
+                        (None, None) => images
+                            .get(&id)
+                            .map(|i| (i.width as f32, i.height as f32))
+                            .unwrap_or((177.0, 22.0)),
+                        _ => (177.0, 22.0),
+                    };
+                    (w, h, true)
+                }
                 "button" | "submit" | "reset" => {
                     // Same precedence as the paint run: dirty value, then the
                     // parsed value attribute, then Chrome's default "Submit".

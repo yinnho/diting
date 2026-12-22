@@ -508,16 +508,25 @@ webidl_cb!(fn cb_as_signal_abort_ext(scope, global, args) {
     set_prop(scope, this, "_reason", reason);
 
     let mut deps_to_fire = Vec::new();
-    if let Some(deps) = prop_arr(scope, this, "_depSignals") {
-        for i in 0..deps.length() {
-            if let Some(dep) = arr_obj(scope, deps, i) {
-                if !prop_bool(scope, dep, "_aborted") {
-                    set_prop(scope, dep, "_aborted", tr);
-                    set_prop(scope, dep, "_reason", reason);
-                    deps_to_fire.push(dep);
+    let mut scan_idx = 0usize;
+    let mut cur_src = this;
+    loop {
+        if let Some(deps) = prop_arr(scope, cur_src, "_depSignals") {
+            for i in 0..deps.length() {
+                if let Some(dep) = arr_obj(scope, deps, i) {
+                    if !prop_bool(scope, dep, "_aborted") {
+                        set_prop(scope, dep, "_aborted", tr);
+                        set_prop(scope, dep, "_reason", reason);
+                        deps_to_fire.push(dep);
+                    }
                 }
             }
         }
+        if scan_idx >= deps_to_fire.len() {
+            break;
+        }
+        cur_src = deps_to_fire[scan_idx];
+        scan_idx += 1;
     }
 
     if !run_signal_abort_algos(scope, this, reason) {

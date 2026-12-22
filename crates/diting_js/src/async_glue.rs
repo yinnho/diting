@@ -202,21 +202,18 @@ fn op_fetch_url_impl(info: *const v8::FunctionCallbackInfo) -> usize {
         let credentials = to_string(scope, &args.get(7));
         let referrer = to_string(scope, &args.get(8));
         let state = opctx.state.clone();
-        Ok(async move {
-            super::ops::op_fetch_url_body(
-                state,
-                url,
-                method,
-                headers,
-                body,
-                origin,
-                mode,
-                credentials,
-                referrer,
-            )
-            .await
-            .map_err(|e| e.to_string())
-        })
+        let fut = super::ops::op_fetch_url_body(
+            state,
+            url,
+            method,
+            headers,
+            body,
+            origin,
+            mode,
+            credentials,
+            referrer,
+        );
+        Ok(async move { fut.await.map_err(|e| e.to_string()) })
     })
 }
 define_async_op!(pub op_fetch_url_decl, op_fetch_url_entry, op_fetch_url_impl, "op_fetch_url", 8);

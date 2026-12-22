@@ -196,13 +196,38 @@ webidl_cb!(pub(crate) fn cb_img_fetch_start(scope, args, mut rv) -> Option<()> {
         rv.set(v8_str(scope, "__diting_csp_blocked").into());
         return None;
     }
-    let ops = prop_obj(scope, global, "_OPS")?;
     let co_attr = el_get_attr(scope, img, "crossorigin");
     let (mode_str, cred_str) = match co_attr.as_deref() {
         Some(v) if v.trim().eq_ignore_ascii_case("use-credentials") => ("cors", "include"),
         Some(_) => ("cors", "same-origin"),
         None => ("no-cors", "include"),
     };
+    if let Some((sw_entry, cid)) =
+        crate::webidl::worker::service_worker_fetch::sw_entry_for_element_or_incumbent(
+            scope,
+            global,
+            Some(img),
+        )
+    {
+        if let Some(sw_p) =
+            crate::webidl::worker::service_worker_fetch::try_dispatch_sw_for_op_fetch(
+                scope,
+                global,
+                sw_entry,
+                &full_url_s,
+                "GET",
+                mode_str,
+                "image",
+                false,
+                false,
+                &cid,
+            )
+        {
+            rv.set(sw_p);
+            return None;
+        }
+    }
+    let ops = prop_obj(scope, global, "_OPS")?;
     let get_s = v8_str(scope, "GET");
     let hdr_s = v8_str(
         scope,

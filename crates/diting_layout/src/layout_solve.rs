@@ -682,6 +682,8 @@ impl SolvedGeometry {
             for (id, src) in img_srcs {
                 if let Some(img) = cache.resolve_rgba(&src, network_bytes) {
                     self.images.insert(id, (*img).clone());
+                } else if let Some((w, h)) = cache.resolve_dimensions(&src, network_bytes) {
+                    self.images.insert(id, DecodedImage::dimensions_only(w, h));
                 }
             }
         }
@@ -1000,10 +1002,13 @@ fn solve_pass(
         }
         let (is_img, first_child) = tree
             .with_node(id, |n| {
-                (
-                    n.as_element().is_some_and(|e| e.local.as_str() == "img"),
-                    n.first_child,
-                )
+                let is_img_el = n.as_element().is_some_and(|e| {
+                    e.local.as_str() == "img"
+                        || (e.local.as_str() == "input"
+                            && n.get_attribute("type")
+                                .is_some_and(|t| t.trim().eq_ignore_ascii_case("image")))
+                });
+                (is_img_el, n.first_child)
             })
             .unwrap_or((false, None));
         if is_img {
@@ -1058,6 +1063,9 @@ fn solve_pass(
                 for (id, src) in img_srcs.drain(..) {
                     if let Some(img) = image_cache.resolve_rgba(&src, network_bytes) {
                         images.insert(id, (*img).clone());
+                    } else if let Some((w, h)) = image_cache.resolve_dimensions(&src, network_bytes)
+                    {
+                        images.insert(id, DecodedImage::dimensions_only(w, h));
                     }
                 }
             }

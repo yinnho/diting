@@ -4027,4 +4027,61 @@ mod css_cascade_via_layout_tests {
         );
         assert!(!trects.is_empty());
     }
+
+    #[test]
+    fn input_image_svg_keeps_consistent_size_across_dimensions_only_and_full_rgba() {
+        let html = r#"<!doctype html><html><body style="margin:0">
+            <input id="btn" type="image" src="/images/rect.svg" style="border:0;padding:0">
+        </body></html>"#;
+        let tree = diting_dom::tree_sink::parse_html(html);
+        let styles = crate::compute_styles(&tree, &[], (800.0, 600.0));
+        let fonts = crate::diting_fonts::font_book();
+        let cache = crate::PersistentImageCache::new();
+        let svg_url = "http://example.test/images/rect.svg".to_string();
+        let svg_bytes = std::sync::Arc::new(
+            br#"<svg width="200" height="200" xmlns="http://www.w3.org/2000/svg"></svg>"#.to_vec(),
+        );
+        let mut net = std::collections::HashMap::new();
+        net.insert(svg_url, svg_bytes);
+        let btn_id = tree.query_selector("#btn").unwrap().unwrap();
+
+        let mut dims_solved = crate::layout_solve_with_cache(
+            &tree,
+            &styles,
+            &fonts,
+            800.0,
+            600.0,
+            Some(&net),
+            Some("http://example.test/page.html"),
+            Some(&cache),
+            crate::ImageDecodeMode::DimensionsOnly,
+        );
+        let dims_box = dims_solved.dom_boxes()[&btn_id];
+        assert_eq!(dims_box.0, 200.0, "SVG intrinsic width must be 200px");
+        assert!(dims_box.1 >= 200.0, "SVG intrinsic height must be >= 200px");
+
+        dims_solved.upgrade_images_for_paint(&cache, Some(&net));
+        assert_eq!(
+            dims_solved.dom_boxes()[&btn_id],
+            dims_box,
+            "upgrade_images_for_paint must preserve SVG intrinsic dimensions"
+        );
+
+        let full_solved = crate::layout_solve_with_cache(
+            &tree,
+            &styles,
+            &fonts,
+            800.0,
+            600.0,
+            Some(&net),
+            Some("http://example.test/page.html"),
+            Some(&cache),
+            crate::ImageDecodeMode::FullRgba,
+        );
+        let full_box = full_solved.dom_boxes()[&btn_id];
+        assert_eq!(
+            full_box, dims_box,
+            "FullRgba layout must match DimensionsOnly for SVG <input type=image>"
+        );
+    }
 }

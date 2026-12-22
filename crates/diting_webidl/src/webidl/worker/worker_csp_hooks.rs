@@ -1143,6 +1143,16 @@ webidl_cb!(fn cb_dw_timer_guard(scope, global, args, mut rv) -> Option<()> {
 });
 
 webidl_cb!(fn cb_dw_fetch(scope, global, args, mut rv) -> Option<()> {
+    let this_v: Local<v8::Value> = args.this().into();
+    if !this_v.is_null_or_undefined() && !this_v.strict_equals(global.into()) {
+        let m = v8_str(scope, "Illegal invocation");
+        let te = v8::Exception::type_error(scope, m);
+        if let Some(p) = v8::PromiseResolver::new(scope) {
+            let _ = p.reject(scope, te);
+            rv.set(p.get_promise(scope).into());
+        }
+        return None;
+    }
     let pack = as_arr(args.data())?;
     let orig_fetch = idx_fn(scope, pack, 0)?;
     let has_worker_csp = pack
@@ -1187,7 +1197,9 @@ webidl_cb!(fn cb_dw_fetch(scope, global, args, mut rv) -> Option<()> {
         fwd.push(args.get(i));
     }
     let prom = orig_fetch.call(scope, args.this().into(), &fwd)?;
-    if !has_worker_csp {
+    let already_rejected = Local::<v8::Promise>::try_from(prom)
+        .is_ok_and(|p| p.state() == v8::PromiseState::Rejected);
+    if !has_worker_csp || already_rejected {
         rv.set(prom);
         return None;
     }
@@ -1211,12 +1223,28 @@ pub(crate) fn install_dw_timers_and_fetch_native(
         }
     }
     if let Some(orig_fetch) = prop_fn(scope, global, "fetch") {
-        let has_worker_csp = priv_get_fn(scope, global, b"diting#g:checkWorkerCsp").is_some();
+        let has_worker_csp = priv_get_fn(scope, global, b"diting#g:checkWorkerCsp").is_some()
+            && (!prop_str(scope, global, "_respCsp")
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+                || !prop_str(scope, global, "_respCspReportOnly")
+                    .unwrap_or_default()
+                    .trim()
+                    .is_empty());
         let pack = v8::Array::new(scope, 2);
         let hv = v8::Boolean::new(scope, has_worker_csp);
         let _ = pack.set_index(scope, 0, orig_fetch.into());
         let _ = pack.set_index(scope, 1, hv.into());
-        let wrapped = mk_fn(scope, cb_dw_fetch, "fetch", 2, pack.into());
-        set_prop(scope, global, "fetch", wrapped.into());
+        let wrapped = mk_fn(scope, cb_dw_fetch, "fetch", 1, pack.into());
+        let wgs_proto = prop_obj(scope, global, "WorkerGlobalScope")
+            .and_then(|c| prop_obj(scope, c, "prototype"));
+        if let Some(wp) = wgs_proto {
+            let fk = v8_str(scope, "fetch");
+            let _ = global.delete(scope, fk.into());
+            set_prop(scope, wp, "fetch", wrapped.into());
+        } else {
+            set_prop(scope, global, "fetch", wrapped.into());
+        }
     }
 }

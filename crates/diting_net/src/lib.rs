@@ -60,10 +60,14 @@ pub fn collect_response_headers(
         // key is already the case-insensitive form every consumer expects.
         // Fetch treats header values as ISO-8859-1 ByteStrings (0x00..=0xFF),
         // so preserve high bytes rather than dropping non-UTF-8 values to "".
-        let val_str = match value.to_str() {
+        let raw_str = match value.to_str() {
             Ok(s) => s.to_string(),
             Err(_) => value.as_bytes().iter().map(|&b| char::from(b)).collect(),
         };
+        // Trim HTTP whitespace per individual header value BEFORE joining
+        // repeated headers with `", "` (Fetch §2.2.2) so empty repeated values
+        // preserve `", "` instead of being re-trimmed into `","`.
+        let val_str = raw_str.trim_matches(|c| c == ' ' || c == '\t').to_string();
         grouped
             .entry(name.as_str().to_string())
             .or_default()

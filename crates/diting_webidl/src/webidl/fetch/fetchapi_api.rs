@@ -8,7 +8,7 @@ use super::fetchbody::{
     req_ctor_post_fixup, to_bytes_u8,
 };
 use super::headers_api::{
-    headers_add_lenient, headers_add_raw, headers_copy, headers_get_raw, headers_has_raw,
+    headers_add_raw, headers_add_response_joined, headers_copy, headers_get_raw, headers_has_raw,
     headers_make, headers_set_guard, install_headers_api,
 };
 use super::request_api::{
@@ -55,7 +55,7 @@ fn priv_res_slot<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private>
     v8::Private::for_api(scope, Some(k))
 }
 
-fn read_res_slot_opt<'s>(
+pub(crate) fn read_res_slot_opt<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     val: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
@@ -138,9 +138,13 @@ pub(crate) fn parse_url<'s>(
     pre: &str,
 ) -> Option<Local<'s, v8::Object>> {
     let global = scope.get_current_context().global(scope);
-    let inc = crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global);
-    let base = if inc.is_some() {
-        crate::webidl::iframe::iframe_nav::window_base_url(scope, global, inc)
+    // Fetch §5.4 / §5.5: URL parsing in `new Request()` and `Response.redirect()`
+    // uses the *current* settings object (callee's realm) before falling back to
+    // the incumbent window or host document base URL.
+    let realm_win = crate::webidl::iframe::iframe_win_native::current_realm_win(scope, global)
+        .or_else(|| crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global));
+    let base = if realm_win.is_some() {
+        crate::webidl::iframe::iframe_nav::window_base_url(scope, global, realm_win)
     } else {
         doc_base(scope)
     };
@@ -539,7 +543,12 @@ webidl_cb!(fn cb_body_async_method(scope, args, mut rv) -> Option<()> {
         return None;
     }
     if let Some(p) = p_opt {
-        rv_opt(&mut rv, attach_consume_finish(&mut tc, p, kind, &ct));
+        let recv_realm = crate::webidl::core::v8_util::priv_get_obj(
+            &mut tc,
+            args.this(),
+            crate::webidl::iframe::iframe_win_native::PRIV_FN_REALM_WIN,
+        );
+        rv_opt(&mut rv, attach_consume_finish(&mut tc, p, kind, &ct, recv_realm));
     }
 });
 
@@ -593,6 +602,7 @@ webidl_cb!(fn cb_body_clone(scope, args, mut rv) -> Option<()> {
         for k in [
             "url",
             "method",
+            "destination",
             "referrer",
             "referrerPolicy",
             "mode",
@@ -601,6 +611,8 @@ webidl_cb!(fn cb_body_clone(scope, args, mut rv) -> Option<()> {
             "redirect",
             "integrity",
             "keepalive",
+            "isReloadNavigation",
+            "isHistoryNavigation",
         ] {
             let ks = v8::String::new(scope, k).unwrap();
             if let Some(v) = s.get(scope, ks.into()) {
@@ -797,7 +809,7 @@ webidl_cb!(fn cb_mk_response(scope, args, mut rv) -> Option<()> {
                     if let Some(val) = src.get(scope, kv) {
                         let ks = kv.to_rust_string_lossy(scope);
                         let vs = val.to_rust_string_lossy(scope);
-                        headers_add_lenient(scope, hctx, headers, &ks, &vs);
+                        headers_add_response_joined(scope, hctx, headers, &ks, &vs);
                     }
                 }
             }
@@ -916,12 +928,10 @@ pub fn install_fetchapi_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         return;
     };
     fctx.set_index(scope, 1, rp.into());
-    for m in ["method", "url", "headers"] {
+    for m in ["method", "url", "headers", "destination"] {
         let mk: Local<v8::Value> = v8::String::new(scope, m).unwrap().into();
         def_getter_key(scope, &h, rp, m, cb_req_getter, mk);
     }
-    let t1: Local<v8::Value> = v8::Integer::new(scope, 1).into();
-    def_getter_key(scope, &h, rp, "destination", cb_req_getter, t1);
     for m in [
         "referrer",
         "referrerPolicy",
@@ -937,16 +947,19 @@ pub fn install_fetchapi_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         def_getter_key(scope, &h, rp, m, cb_req_getter, mk);
     }
     let t2: Local<v8::Value> = v8::Integer::new(scope, 2).into();
-    let t3: Local<v8::Value> = v8::Integer::new(scope, 3).into();
     let t4: Local<v8::Value> = v8::Integer::new(scope, 4).into();
     let t5: Local<v8::Value> = v8::Integer::new(scope, 5).into();
     let t6: Local<v8::Value> = v8::Integer::new(scope, 6).into();
+    let k_hist: Local<v8::Value> = v8::String::new(scope, "isHistoryNavigation")
+        .unwrap()
+        .into();
+    let k_reload: Local<v8::Value> = v8::String::new(scope, "isReloadNavigation").unwrap().into();
     def_getter_key(scope, &h, rp, "duplex", cb_req_getter, t2);
-    def_getter_key(scope, &h, rp, "isHistoryNavigation", cb_req_getter, t3);
+    def_getter_key(scope, &h, rp, "isHistoryNavigation", cb_req_getter, k_hist);
     def_getter_key(scope, &h, rp, "bodyUsed", cb_req_getter, t5);
     def_body_methods(scope, rp, 0);
     def_getter_key(scope, &h, rp, "targetAddressSpace", cb_req_getter, t4);
-    def_getter_key(scope, &h, rp, "isReloadNavigation", cb_req_getter, t3);
+    def_getter_key(scope, &h, rp, "isReloadNavigation", cb_req_getter, k_reload);
     def_getter_key(scope, &h, rp, "body", cb_req_getter, t6);
     {
         let tag_bytes: Local<v8::Value> = v8::Integer::new(scope, 5).into();

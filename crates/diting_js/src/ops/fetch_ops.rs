@@ -15,7 +15,7 @@ use super::cors::request_origin;
 use super::fetch_gate::{gate_failure, validate_fetch_url_with_private};
 use super::fetch_intercept::{
     is_internal_diting_header, is_unsafe_port_only_error, pause_initial_hop,
-    run_post_walk_intercept, run_sync_walk_with_intercept, InitialInterceptOutcome,
+    run_post_walk_intercept, InitialInterceptOutcome,
 };
 use super::fetch_stream::{finish_blocked_fetch_kind, finish_fulfilled_fetch};
 use super::fetch_types::{FetchHeadersArg, FetchOpPayload, FetchOpResponse, FetchSettlement};
@@ -26,6 +26,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 
 #[path = "fetch_ops_preload.rs"]
 pub(super) mod fetch_ops_preload;
+#[path = "fetch_ops_xhr_bg.rs"]
+pub(super) mod fetch_ops_xhr_bg;
 use fetch_ops_preload::serve_document_script_preload;
 
 use super::{DocumentScriptPreload, SharedState};
@@ -86,6 +88,8 @@ pub(super) struct FetchRequestInit {
     pub(super) cache_disabled: bool,
     pub(super) preflight_cache: std::sync::Arc<std::sync::Mutex<super::cors::CorsPreflightCache>>,
     pub(super) http_cache: std::sync::Arc<diting_net::HttpCache>,
+    pub(super) basic_auth_store:
+        std::sync::Arc<std::sync::Mutex<super::fetch_auth::BasicAuthStore>>,
 }
 
 /// Shared front half of op_fetch_url and op_fetch_url_sync: the SSRF gate,
@@ -185,6 +189,7 @@ pub(super) fn gather_fetch_parts(
             cache_disabled: gs.cache_disabled.get(),
             preflight_cache: Arc::clone(&gs.preflight_cache),
             http_cache: Arc::clone(&gs.http_cache),
+            basic_auth_store: Arc::clone(&gs.basic_auth_store),
         };
         (init, blocked_pattern)
     };
@@ -515,7 +520,7 @@ pub(super) fn op_fetch_take(state: &mut OpState, #[string] key: String) -> Optio
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn op_fetch_url_body(
+pub(crate) fn op_fetch_url_body(
     state: Rc<RefCell<OpState>>,
     url: String,
     method: String,
@@ -526,15 +531,19 @@ pub(crate) async fn op_fetch_url_body(
     credentials: String,
     // "policy\0init" — bundled to stay under async op arg limit.
     referrer: String,
-) -> Result<FetchOpPayload, deno_error::JsErrorBox> {
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<FetchOpPayload, deno_error::JsErrorBox>> + 'static>,
+> {
     if method == "__DITING_STREAM_READ" || method == "__DITING_STREAM_ABORT" {
-        return super::fetch_stream::handle_stream_op(&state, &url, &method)
-            .await
-            .map(FetchOpPayload::Stream);
+        return Box::pin(async move {
+            super::fetch_stream::handle_stream_op(&state, &url, &method)
+                .await
+                .map(FetchOpPayload::Stream)
+        });
     }
     if method == "__DITING_SW_RECORD" || method == "__DITING_SW_FAIL" {
         super::fetch_stream::handle_sw_record_op(&state, &url, &method, &headers, &body);
-        return Ok(FetchOpPayload::Empty);
+        return Box::pin(async { Ok(FetchOpPayload::Empty) });
     }
     // deno_core async op codegen caps explicit args; the Referer pair rides one slot
     // (3rd segment: #226 settlement key; 4th segment: RequestRedirect mode; 5th: stream flag).
@@ -547,15 +556,13 @@ pub(crate) async fn op_fetch_url_body(
         other => other.to_string(),
     };
     let stream_seg = referrer_segs.next().unwrap_or("");
-    let mut allow_stream = matches!(stream_seg, "stream" | "stream_sig");
+    let mut allow_stream = matches!(stream_seg, "stream" | "stream_sig" | "stream_xhr");
+    let force_stream = stream_seg == "stream_xhr";
     let has_explicit_signal = stream_seg == "stream_sig";
     let cache_mode = match referrer_segs.next().unwrap_or("default") {
         "" => "default".to_string(),
         other => other.to_string(),
     };
-    // "" = the caller carried no explicit policy (fetch init unset, loaders,
-    // XHR): fall back to the document's own policy (Referrer-Policy header or
-    // <meta name=referrer>), else fetch_referer applies the spec default.
     let referrer_policy = if referrer_policy.is_empty() {
         resolve_document_referrer_policy(&state.borrow())
     } else {
@@ -567,22 +574,13 @@ pub(crate) async fn op_fetch_url_body(
         url
     );
 
-    // One entry stamp, every exit's truth (#229): rows stamped later —
-    // after the intercept wait or gate walk — would order behind requests
-    // dispatched after them.
     let started_unix = now_unix();
-    // Bind first: the `state.borrow()` temporary must drop before the arm
-    // body re-borrows for the settlement push (same nesting rule gather's
-    // own record_failed_fetch follows).
     let gathered = gather_fetch_parts(&state.borrow(), &url, &method, &headers, started_unix);
     let (init, body_is_base64) = match gathered {
         Ok(parts) => parts,
         Err(resp) => {
-            // Pre-walk short-circuit (SSRF / blocked pattern): still an
-            // op exit, still owes the probe its settlement (#226 — the
-            // mirror must cover every exit, not just the walk's).
             push_fetch_settlement(&state, &settle_key, FetchSettlement::Ok(resp.clone()));
-            return Ok(FetchOpPayload::Response(resp));
+            return Box::pin(async move { Ok(FetchOpPayload::Response(resp)) });
         }
     };
     let FetchRequestInit {
@@ -597,11 +595,10 @@ pub(crate) async fn op_fetch_url_body(
         cache_disabled,
         preflight_cache,
         http_cache,
+        basic_auth_store,
     } = init;
 
-    let mut url = url;
-    let mut method = method;
-    let mut body_bytes: Vec<u8> = if body_is_base64 {
+    let body_bytes: Vec<u8> = if body_is_base64 {
         BASE64.decode(&body).unwrap_or_default()
     } else {
         body.into_bytes()
@@ -610,6 +607,25 @@ pub(crate) async fn op_fetch_url_body(
     let mut custom_headers: std::collections::HashMap<String, String> = headers.headers;
     take_header_ci(&mut custom_headers, "__diting_body_b64");
     take_header_ci(&mut custom_headers, "__diting_sync_timeout_ms");
+    let xhr_timeout_ms = take_header_ci(&mut custom_headers, "__diting_xhr_timeout_ms")
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&ms| ms > 0);
+    let is_keepalive =
+        take_header_ci(&mut custom_headers, "__diting_keepalive").as_deref() == Some("1");
+    let skip_doc_csp =
+        take_header_ci(&mut custom_headers, "__diting_skip_doc_csp").as_deref() == Some("1");
+    let site_chain: Vec<String> = take_header_ci(&mut custom_headers, "__diting_site_chain")
+        .map(|s| {
+            s.split('\n')
+                .filter(|x| !x.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let initiator_url =
+        take_header_ci(&mut custom_headers, "__diting_initiator_url").filter(|s| !s.is_empty());
+    let explicit_basic_auth = take_header_ci(&mut custom_headers, "__diting_basic_auth")
+        .and_then(|s| super::fetch_auth::decode_explicit_auth(&s));
     let force_preflight =
         take_header_ci(&mut custom_headers, "__diting_force_preflight").as_deref() == Some("1");
     let is_stream_upload =
@@ -620,16 +636,20 @@ pub(crate) async fn op_fetch_url_body(
     let custom_rt = take_header_ci(&mut custom_headers, "__diting_resource_type");
     let require_b64_hdr =
         take_header_ci(&mut custom_headers, "__diting_require_b64").as_deref() == Some("1");
-    let fetch_rt = custom_rt.as_deref().unwrap_or("Fetch");
-    let sec_fetch_dest_b64 = custom_headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("sec-fetch-dest")
-            && matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "image" | "font" | "audio" | "video" | "iframe" | "frame" | "document"
-            )
-    });
+    let fetch_rt = custom_rt.clone().unwrap_or_else(|| "Fetch".to_string());
+    let is_image_dest = custom_headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("sec-fetch-dest") && v.trim().eq_ignore_ascii_case("image")
+    }) || fetch_rt.eq_ignore_ascii_case("Image");
+    let sec_fetch_dest_b64 = is_image_dest
+        || custom_headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("sec-fetch-dest")
+                && matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "font" | "audio" | "video" | "iframe" | "frame" | "document"
+                )
+        });
     let require_b64 = require_b64_hdr || sec_fetch_dest_b64;
-    let rt_sec_fetch_dest = super::fetch_stream::resource_type_sec_fetch_dest(fetch_rt);
+    let rt_sec_fetch_dest = super::fetch_stream::resource_type_sec_fetch_dest(&fetch_rt);
     if let Some(dest) = rt_sec_fetch_dest {
         if !custom_headers
             .keys()
@@ -653,299 +673,408 @@ pub(crate) async fn op_fetch_url_body(
         .map(|(_, v)| v.clone());
     let mut base_custom_headers = custom_headers.clone();
     base_custom_headers.retain(|k, _| !is_internal_diting_header(k));
-    let mut hop_headers_replaced = false;
-    let mut intercept_row_id: Option<String> = None;
-    let intercept_tx_post = intercept_tx.clone();
-    if let Some(tx) = intercept_tx.as_ref() {
-        let row_id = mint_fetch_row_id(&state.borrow());
-        intercept_row_id = Some(row_id.clone());
-        match pause_initial_hop(
-            tx,
-            &row_id,
-            fetch_rt,
-            &page_origin,
-            &mut url,
-            &mut method,
-            &mut custom_headers,
-            &mut body_bytes,
-        )
-        .await
-        {
-            InitialInterceptOutcome::Proceed {
-                headers_replaced,
-                intercept_response,
-            } => {
-                hop_headers_replaced = headers_replaced;
-                if intercept_response {
-                    allow_stream = false;
+
+    // Eager background-runtime path: launch `fetch_url_walk` on the dedicated
+    // multi-thread runtime synchronously for `xhr.timeout > 0` (so main-thread
+    // busy loops cannot cause false timeouts) and `keepalive: true` (so the
+    // request outlives `worker.close()`, `popup.close()`, and `iframe.remove()`).
+    if (xhr_timeout_ms.is_some() || is_keepalive) && intercept_tx.is_none() {
+        let intercept_row_id = worker_wid.as_deref().map(|wid| {
+            let row_id = mint_fetch_row_id(&state.borrow());
+            super::fetch_stream::announce_worker_request(
+                &state.borrow(),
+                wid,
+                &row_id,
+                &url,
+                &method,
+                &fetch_rt,
+            );
+            row_id
+        });
+        custom_headers.retain(|k, _| !is_internal_diting_header(k));
+        let parsed_creds = FetchCredentials::parse(&credentials);
+        let csp_policy = csp_kind.as_ref().map(|_| {
+            let shared = state.borrow().borrow::<SharedState>().clone();
+            let policy = shared.borrow().csp.borrow().clone();
+            policy
+        });
+        let bg_deps = FetchWalkDeps {
+            url,
+            method,
+            custom_headers,
+            body_bytes,
+            page_origin,
+            mode,
+            redirect_mode,
+            credentials: parsed_creds,
+            cookie_jar,
+            in_flight,
+            in_flight_list,
+            http_client: http_client.map(|c| std::sync::Arc::new(c.clone_fresh_pool())),
+            proxy_url,
+            document_url,
+            referrer_policy,
+            referrer_init,
+            callbacks,
+            failures: Vec::new(),
+            started_unix,
+            allow_stream: false,
+            force_stream: false,
+            has_explicit_signal,
+            cache_mode,
+            live_stream: None,
+            intercept_tx: None,
+            intercept_row_id: intercept_row_id.clone(),
+            intercept_resource_type: fetch_rt.clone(),
+            sw_initial_hop,
+            base_custom_headers,
+            hop_headers_replaced: false,
+            cache_disabled,
+            preflight_cache,
+            http_cache,
+            basic_auth_store,
+            explicit_basic_auth,
+            force_preflight,
+            is_stream_upload,
+            require_b64,
+            csp_policy,
+            csp_kind,
+            csp_nonce,
+            csp_blocked_url: None,
+            skip_doc_csp,
+            site_chain: site_chain.clone(),
+            initiator_url: initiator_url.clone(),
+        };
+        let spawned = fetch_ops_xhr_bg::spawn_bg_fetch_walk(bg_deps, xhr_timeout_ms);
+        return Box::pin(fetch_ops_xhr_bg::finish_timed_xhr_walk(
+            state,
+            spawned,
+            settle_key,
+            worker_wid,
+            intercept_row_id,
+            rt_sec_fetch_dest,
+        ));
+    }
+
+    Box::pin(async move {
+        let mut url = url;
+        let mut method = method;
+        let mut body_bytes = body_bytes;
+        let fetch_rt = fetch_rt.as_str();
+        let mut hop_headers_replaced = false;
+        let mut intercept_row_id: Option<String> = None;
+        let intercept_tx_post = intercept_tx.clone();
+        if let Some(tx) = intercept_tx.as_ref() {
+            let row_id = mint_fetch_row_id(&state.borrow());
+            intercept_row_id = Some(row_id.clone());
+            match pause_initial_hop(
+                tx,
+                &row_id,
+                fetch_rt,
+                &page_origin,
+                &mut url,
+                &mut method,
+                &mut custom_headers,
+                &mut body_bytes,
+            )
+            .await
+            {
+                InitialInterceptOutcome::Proceed {
+                    headers_replaced,
+                    intercept_response,
+                } => {
+                    hop_headers_replaced = headers_replaced;
+                    if intercept_response {
+                        allow_stream = false;
+                    }
                 }
-            }
-            InitialInterceptOutcome::Fulfill {
-                status,
-                headers: h,
-                body: b,
-                request_headers,
-            } => {
-                let post_data = (!body_bytes.is_empty())
-                    .then(|| String::from_utf8_lossy(&body_bytes).into_owned());
-                return Ok(FetchOpPayload::response(finish_fulfilled_fetch(
-                    &state,
-                    &settle_key,
-                    intercept_row_id.as_deref(),
-                    worker_wid.as_deref(),
-                    &redirect_mode,
-                    url,
-                    method,
+                InitialInterceptOutcome::Fulfill {
                     status,
-                    h,
+                    headers: h,
+                    body: b,
                     request_headers,
-                    b,
-                    started_unix,
-                    post_data,
-                )));
-            }
-            InitialInterceptOutcome::Fail {
-                url: f_url,
-                reason,
-                kind,
-            } => {
-                return Ok(FetchOpPayload::response(finish_blocked_fetch_kind(
-                    &state,
-                    &settle_key,
-                    intercept_row_id.as_deref(),
-                    fetch_rt == "Font",
-                    worker_wid.as_deref(),
-                    f_url,
-                    method,
+                } => {
+                    let post_data = (!body_bytes.is_empty())
+                        .then(|| String::from_utf8_lossy(&body_bytes).into_owned());
+                    return Ok(FetchOpPayload::response(finish_fulfilled_fetch(
+                        &state,
+                        &settle_key,
+                        intercept_row_id.as_deref(),
+                        worker_wid.as_deref(),
+                        &redirect_mode,
+                        url,
+                        method,
+                        status,
+                        h,
+                        request_headers,
+                        b,
+                        started_unix,
+                        post_data,
+                    )));
+                }
+                InitialInterceptOutcome::Fail {
+                    url: f_url,
                     reason,
                     kind,
-                    started_unix,
-                )));
-            }
-        }
-    } else if let Some(wid) = worker_wid.as_deref() {
-        let row_id = mint_fetch_row_id(&state.borrow());
-        super::fetch_stream::announce_worker_request(
-            &state.borrow(),
-            wid,
-            &row_id,
-            &url,
-            &method,
-            fetch_rt,
-        );
-        intercept_row_id = Some(row_id);
-    }
-    custom_headers.retain(|k, _| !is_internal_diting_header(k));
-
-    // W3C Preload §3: reuse an in-flight or completed document script preload
-    // (`<link rel="preload" as="script">` / parser `<script src>`) instead of
-    // issuing a duplicate wire request for the same URL + CORS/credentials key.
-    let parsed_creds = FetchCredentials::parse(&credentials);
-    if intercept_tx_post.is_none()
-        && preload_dest.as_deref() == Some("script")
-        && method.eq_ignore_ascii_case("GET")
-        && body_bytes.is_empty()
-        && custom_headers.is_empty()
-        && redirect_mode == "follow"
-    {
-        if let Some(rt) = preload_resource_type(&mode, parsed_creds) {
-            let maybe_preload: Option<DocumentScriptPreload> = {
-                let op_state = state.borrow();
-                let shared = op_state.borrow::<SharedState>();
-                let js_state = shared.borrow();
-                let mut map = js_state.document_script_preloads.borrow_mut();
-                map.remove(&(url.clone(), rt))
-            };
-            if let Some(preload) = maybe_preload {
-                if let Some(resp) = serve_document_script_preload(
-                    &state,
-                    preload,
-                    &url,
-                    &method,
-                    &page_origin,
-                    &mode,
-                    parsed_creds,
-                    &callbacks,
-                    started_unix,
-                    &settle_key,
-                    require_b64,
-                )
-                .await
-                {
-                    return Ok(FetchOpPayload::response(resp));
-                }
-            }
-        }
-    }
-
-    let csp_policy = csp_kind.as_ref().map(|_| {
-        let shared = state.borrow().borrow::<SharedState>().clone();
-        let policy = shared.borrow().csp.borrow().clone();
-        policy
-    });
-    let mut deps = FetchWalkDeps {
-        url,
-        method,
-        custom_headers,
-        body_bytes,
-        page_origin,
-        mode,
-        redirect_mode,
-        credentials: parsed_creds,
-        cookie_jar,
-        in_flight,
-        in_flight_list,
-        http_client,
-        proxy_url,
-        document_url,
-        referrer_policy,
-        referrer_init,
-        callbacks,
-        failures: Vec::new(),
-        // #229: op entry = request dispatch. Stamped before the first hop
-        // goes out so the HAR face can order concurrent requests by start,
-        // not by which response landed first.
-        started_unix,
-        allow_stream,
-        has_explicit_signal,
-        cache_mode,
-        live_stream: None,
-        intercept_tx,
-        intercept_row_id: intercept_row_id.clone(),
-        intercept_resource_type: fetch_rt.to_string(),
-        sw_initial_hop,
-        base_custom_headers,
-        hop_headers_replaced,
-        cache_disabled,
-        preflight_cache,
-        http_cache,
-        force_preflight,
-        is_stream_upload,
-        require_b64,
-        csp_policy,
-        csp_kind,
-        csp_nonce,
-        csp_blocked_url: None,
-    };
-
-    let mut outcome = match fetch_url_walk(&mut deps).await {
-        Ok(outcome) => outcome,
-        Err(e) => {
-            if let (Some(blocked_s), Some(kind)) =
-                (deps.csp_blocked_url.as_deref(), deps.csp_kind.as_deref())
-            {
-                if let Ok(target_u) = url::Url::parse(blocked_s) {
-                    let shared = state.borrow().borrow::<SharedState>().clone();
-                    let gs = shared.borrow();
-                    let doc_url_s = gs.document.url();
-                    let doc_ref_s = gs.document.referrer();
-                    let doc_u = url::Url::parse(&doc_url_s).ok();
-                    let ctx = crate::security::ViolationCtx::simple(
-                        doc_u.as_ref(),
-                        &doc_url_s,
-                        &doc_ref_s,
-                    );
-                    let _ = gs.csp.borrow_mut().check_url_and_record(
-                        ctx,
+                } => {
+                    return Ok(FetchOpPayload::response(finish_blocked_fetch_kind(
+                        &state,
+                        &settle_key,
+                        intercept_row_id.as_deref(),
+                        fetch_rt == "Font",
+                        worker_wid.as_deref(),
+                        f_url,
+                        method,
+                        reason,
                         kind,
-                        &target_u,
-                        deps.csp_nonce.as_deref(),
-                        true,
-                    );
+                        started_unix,
+                    )));
                 }
             }
-            replay_fetch_failures(
+        } else if let Some(wid) = worker_wid.as_deref() {
+            let row_id = mint_fetch_row_id(&state.borrow());
+            super::fetch_stream::announce_worker_request(
                 &state.borrow(),
-                &deps.failures,
-                worker_wid.as_deref(),
-                intercept_row_id.as_deref(),
+                wid,
+                &row_id,
+                &url,
+                &method,
+                fetch_rt,
             );
-            push_fetch_settlement(&state, &settle_key, FetchSettlement::Err(e.to_string()));
-            return Err(e);
+            intercept_row_id = Some(row_id);
         }
-    };
-    // CDP Fetch 401 auth challenge + Response-stage interception.
-    if let Some(tx) = intercept_tx_post.as_ref() {
-        if let Some(short_circuit_resp) = run_post_walk_intercept(
-            &state,
-            tx,
-            &mut deps,
-            &mut outcome,
-            fetch_rt,
-            &settle_key,
-            intercept_row_id.as_deref(),
-            worker_wid.as_deref(),
-            started_unix,
-        )
-        .await
+        custom_headers.retain(|k, _| !is_internal_diting_header(k));
+
+        // W3C Preload §3: reuse an in-flight or completed document script preload
+        // (`<link rel="preload" as="script">` / parser `<script src>`) instead of
+        // issuing a duplicate wire request for the same URL + CORS/credentials key.
+        let parsed_creds = FetchCredentials::parse(&credentials);
+        if intercept_tx_post.is_none()
+            && preload_dest.as_deref() == Some("script")
+            && method.eq_ignore_ascii_case("GET")
+            && body_bytes.is_empty()
+            && custom_headers.is_empty()
+            && redirect_mode == "follow"
         {
-            return Ok(FetchOpPayload::response(short_circuit_resp));
+            if let Some(rt) = preload_resource_type(&mode, parsed_creds) {
+                let maybe_preload: Option<DocumentScriptPreload> = {
+                    let op_state = state.borrow();
+                    let shared = op_state.borrow::<SharedState>();
+                    let js_state = shared.borrow();
+                    let mut map = js_state.document_script_preloads.borrow_mut();
+                    map.remove(&(url.clone(), rt))
+                };
+                if let Some(preload) = maybe_preload {
+                    if let Some(resp) = serve_document_script_preload(
+                        &state,
+                        preload,
+                        &url,
+                        &method,
+                        &page_origin,
+                        &mode,
+                        parsed_creds,
+                        &callbacks,
+                        started_unix,
+                        &settle_key,
+                        require_b64,
+                    )
+                    .await
+                    {
+                        return Ok(FetchOpPayload::response(resp));
+                    }
+                }
+            }
         }
-    }
-    if let (Some(blocked_s), Some(kind)) =
-        (deps.csp_blocked_url.as_deref(), deps.csp_kind.as_deref())
-    {
-        if let Ok(target_u) = url::Url::parse(blocked_s) {
+
+        let csp_policy = csp_kind.as_ref().map(|_| {
             let shared = state.borrow().borrow::<SharedState>().clone();
-            let gs = shared.borrow();
-            let doc_url_s = gs.document.url();
-            let doc_ref_s = gs.document.referrer();
-            let doc_u = url::Url::parse(&doc_url_s).ok();
-            let ctx = crate::security::ViolationCtx::simple(doc_u.as_ref(), &doc_url_s, &doc_ref_s);
-            let _ = gs.csp.borrow_mut().check_url_and_record(
-                ctx,
-                kind,
-                &target_u,
-                deps.csp_nonce.as_deref(),
-                true,
+            let policy = shared.borrow().csp.borrow().clone();
+            policy
+        });
+        let mut deps = FetchWalkDeps {
+            url,
+            method,
+            custom_headers,
+            body_bytes,
+            page_origin,
+            mode,
+            redirect_mode,
+            credentials: parsed_creds,
+            cookie_jar,
+            in_flight,
+            in_flight_list,
+            http_client,
+            proxy_url,
+            document_url,
+            referrer_policy,
+            referrer_init,
+            callbacks,
+            failures: Vec::new(),
+            // #229: op entry = request dispatch. Stamped before the first hop
+            // goes out so the HAR face can order concurrent requests by start,
+            // not by which response landed first.
+            started_unix,
+            allow_stream,
+            force_stream,
+            has_explicit_signal,
+            cache_mode,
+            live_stream: None,
+            intercept_tx,
+            intercept_row_id: intercept_row_id.clone(),
+            intercept_resource_type: fetch_rt.to_string(),
+            sw_initial_hop,
+            base_custom_headers,
+            hop_headers_replaced,
+            cache_disabled,
+            preflight_cache,
+            http_cache,
+            basic_auth_store,
+            explicit_basic_auth,
+            force_preflight,
+            is_stream_upload,
+            require_b64,
+            csp_policy,
+            csp_kind,
+            csp_nonce,
+            csp_blocked_url: None,
+            skip_doc_csp,
+            site_chain,
+            initiator_url,
+        };
+
+        let mut outcome = match fetch_url_walk(&mut deps).await {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                if let (Some(blocked_s), Some(kind)) =
+                    (deps.csp_blocked_url.as_deref(), deps.csp_kind.as_deref())
+                {
+                    if let Ok(target_u) = url::Url::parse(blocked_s) {
+                        let shared = state.borrow().borrow::<SharedState>().clone();
+                        let gs = shared.borrow();
+                        let doc_url_s = gs.document.url();
+                        let doc_ref_s = gs.document.referrer();
+                        let doc_u = url::Url::parse(&doc_url_s).ok();
+                        let ctx = crate::security::ViolationCtx::simple(
+                            doc_u.as_ref(),
+                            &doc_url_s,
+                            &doc_ref_s,
+                        );
+                        let _ = gs.csp.borrow_mut().check_url_and_record(
+                            ctx,
+                            kind,
+                            &target_u,
+                            deps.csp_nonce.as_deref(),
+                            true,
+                        );
+                    }
+                }
+                replay_fetch_failures(
+                    &state.borrow(),
+                    &deps.failures,
+                    worker_wid.as_deref(),
+                    intercept_row_id.as_deref(),
+                );
+                push_fetch_settlement(&state, &settle_key, FetchSettlement::Err(e.to_string()));
+                return Err(e);
+            }
+        };
+        // CDP Fetch 401 auth challenge + Response-stage interception.
+        if let Some(tx) = intercept_tx_post.as_ref() {
+            if let Some(short_circuit_resp) = run_post_walk_intercept(
+                &state,
+                tx,
+                &mut deps,
+                &mut outcome,
+                fetch_rt,
+                &settle_key,
+                intercept_row_id.as_deref(),
+                worker_wid.as_deref(),
+                started_unix,
+            )
+            .await
+            {
+                return Ok(FetchOpPayload::response(short_circuit_resp));
+            }
+        }
+        if let (Some(blocked_s), Some(kind)) =
+            (deps.csp_blocked_url.as_deref(), deps.csp_kind.as_deref())
+        {
+            if let Ok(target_u) = url::Url::parse(blocked_s) {
+                let shared = state.borrow().borrow::<SharedState>().clone();
+                let gs = shared.borrow();
+                let doc_url_s = gs.document.url();
+                let doc_ref_s = gs.document.referrer();
+                let doc_u = url::Url::parse(&doc_url_s).ok();
+                let ctx =
+                    crate::security::ViolationCtx::simple(doc_u.as_ref(), &doc_url_s, &doc_ref_s);
+                let _ = gs.csp.borrow_mut().check_url_and_record(
+                    ctx,
+                    kind,
+                    &target_u,
+                    deps.csp_nonce.as_deref(),
+                    true,
+                );
+            }
+        }
+        replay_fetch_failures(
+            &state.borrow(),
+            &deps.failures,
+            worker_wid.as_deref(),
+            intercept_row_id.as_deref(),
+        );
+        if let Some(mut ls) = deps.live_stream.take() {
+            ls.worker_wid = worker_wid.clone();
+            super::fetch_stream::register_live_stream(&state, ls, &mut outcome.resp);
+        }
+        if let Some(ev) = outcome.network.as_ref() {
+            let request_id = record_fetch_network_event(&state.borrow(), ev);
+            super::fetch_stream::tag_row_sec_fetch_dest(
+                &state.borrow(),
+                &request_id,
+                rt_sec_fetch_dest,
+            );
+            super::fetch_stream::tag_row_worker_wid(
+                &state.borrow(),
+                &request_id,
+                worker_wid.as_deref(),
+            );
+            if let Some(pre) = &intercept_row_id {
+                rekey_js_network_row(&state.borrow(), &request_id, pre);
+            }
+            // #224: status rides the line — the doudian post-mortem had 0-byte
+            // completions whose status was unknowable from the log, and
+            // "empty 200" vs "synthesized 0" are different bugs.
+            tracing::debug!(
+                "op_fetch_url completed: {} {} ({} bytes, status {}, network event {})",
+                ev.method,
+                ev.url,
+                ev.body_size,
+                ev.status,
+                request_id,
+            );
+            if is_image_dest && outcome.resp.status == 200 {
+                if let Some(b64) = outcome.resp.body_base64.as_deref() {
+                    if !b64.is_empty() && b64.len() <= 3 * 1024 * 1024 {
+                        if let Ok(bytes) = BASE64.decode(b64.as_bytes()) {
+                            if !bytes.is_empty() && bytes.len() <= 2 * 1024 * 1024 {
+                                let shared = state.borrow().borrow::<SharedState>().clone();
+                                let mut gs = shared.borrow_mut();
+                                super::storage::store_image_bytes(&mut gs, ev.url.clone(), bytes);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !settle_key.is_empty() {
+            push_fetch_settlement(
+                &state,
+                &settle_key,
+                FetchSettlement::ok(outcome.resp.clone()),
             );
         }
-    }
-    replay_fetch_failures(
-        &state.borrow(),
-        &deps.failures,
-        worker_wid.as_deref(),
-        intercept_row_id.as_deref(),
-    );
-    if let Some(mut ls) = deps.live_stream.take() {
-        ls.worker_wid = worker_wid.clone();
-        super::fetch_stream::register_live_stream(&state, ls, &mut outcome.resp);
-    }
-    if let Some(ev) = outcome.network.as_ref() {
-        let request_id = record_fetch_network_event(&state.borrow(), ev);
-        super::fetch_stream::tag_row_sec_fetch_dest(
-            &state.borrow(),
-            &request_id,
-            rt_sec_fetch_dest,
-        );
-        super::fetch_stream::tag_row_worker_wid(
-            &state.borrow(),
-            &request_id,
-            worker_wid.as_deref(),
-        );
-        if let Some(pre) = &intercept_row_id {
-            rekey_js_network_row(&state.borrow(), &request_id, pre);
-        }
-        // #224: status rides the line — the doudian post-mortem had 0-byte
-        // completions whose status was unknowable from the log, and
-        // "empty 200" vs "synthesized 0" are different bugs.
-        tracing::debug!(
-            "op_fetch_url completed: {} {} ({} bytes, status {}, network event {})",
-            ev.method,
-            ev.url,
-            ev.body_size,
-            ev.status,
-            request_id,
-        );
-    }
-    if !settle_key.is_empty() {
-        push_fetch_settlement(
-            &state,
-            &settle_key,
-            FetchSettlement::ok(outcome.resp.clone()),
-        );
-    }
-    Ok(FetchOpPayload::response(outcome.resp))
+        Ok(FetchOpPayload::response(outcome.resp))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1163,6 +1292,7 @@ pub(super) fn op_fetch_url_sync(
         cache_disabled,
         preflight_cache,
         http_cache,
+        basic_auth_store,
     } = init;
     let body_bytes = if body_is_base64 {
         BASE64.decode(&body).unwrap_or_default()
@@ -1195,7 +1325,19 @@ pub(super) fn op_fetch_url_sync(
     };
     let timeout_cap_ms = take_header_ci(&mut custom_headers, "__diting_sync_timeout_ms")
         .and_then(|s| s.parse::<u64>().ok())
-        .map(|ms| ms.max(50));
+        .map(|ms| ms.max(1));
+    let explicit_basic_auth = take_header_ci(&mut custom_headers, "__diting_basic_auth")
+        .and_then(|s| super::fetch_auth::decode_explicit_auth(&s));
+    let site_chain: Vec<String> = take_header_ci(&mut custom_headers, "__diting_site_chain")
+        .map(|s| {
+            s.split('\n')
+                .filter(|x| !x.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let initiator_url =
+        take_header_ci(&mut custom_headers, "__diting_initiator_url").filter(|s| !s.is_empty());
 
     let worker_origin_override = take_header_ci(&mut custom_headers, "__diting_worker_origin");
     let page_origin = resolve_fetch_page_origin(
@@ -1210,7 +1352,7 @@ pub(super) fn op_fetch_url_sync(
     if intercept_tx.is_none() {
         custom_headers.retain(|k, _| !is_internal_diting_header(k));
     }
-    let mut deps = FetchWalkDeps {
+    let deps = FetchWalkDeps {
         url,
         method,
         custom_headers,
@@ -1240,6 +1382,7 @@ pub(super) fn op_fetch_url_sync(
         // not by which response landed first.
         started_unix,
         allow_stream: false,
+        force_stream: false,
         has_explicit_signal: false,
         cache_mode: "default".to_string(),
         live_stream: None,
@@ -1252,6 +1395,8 @@ pub(super) fn op_fetch_url_sync(
         cache_disabled,
         preflight_cache,
         http_cache,
+        basic_auth_store,
+        explicit_basic_auth,
         force_preflight,
         is_stream_upload: false,
         require_b64: true,
@@ -1259,192 +1404,16 @@ pub(super) fn op_fetch_url_sync(
         csp_kind: None,
         csp_nonce: None,
         csp_blocked_url: None,
+        skip_doc_csp: false,
+        site_chain,
+        initiator_url,
     };
 
-    let (tx, rx) = std::sync::mpsc::channel();
-    // The driver can give up before the walk does: recv_timeout below fires
-    // while the worker is still mid-walk (multi-hop slow hops outlive it),
-    // and the worker's eventual failure replay then dies with the thread —
-    // the request would vanish from in_flight with no terminal row (#84
-    // observability: hung/failed requests must leave a trace). Captured
-    // here so the abandonment row can be recorded on the timeout branch.
-    let abandon_url = deps.url.clone();
-    let abandon_method = deps.method.clone();
-    let abandon_started = deps.started_unix;
     let mut timeout_ms = sync_xhr_timeout_ms().min(86_400_000);
     if let Some(cap) = timeout_cap_ms {
         timeout_ms = timeout_ms.min(cap);
     }
-    // Cloned before the wait loop. A script watchdog's TerminateExecution
-    // does not unwind a thread parked in recv; polling the flag is what
-    // lets the 5s script guard and the 30s navigation deadline actually
-    // return (hn.algolia.com held a fetch for 7 minutes this way).
-    let isolate = state.try_borrow::<v8::IsolateHandle>().cloned();
-    // Same bit the phase watchdog and the per-script guard set at fire
-    // time. The V8 flag stays false until the op returns and unwinding
-    // starts, so polling it never aborted a parked sync XHR (Nintendo's
-    // softPickup.js then held the classic phase for 30s and the footer
-    // scripts never ran).
-    let watchdog_fired = state
-        .try_borrow::<crate::runtime::StaleTerminationFlag>()
-        .map(|flag| flag.0.clone());
-    // Shared bounded sync-XHR runtime + concurrency semaphore: avoids spawning
-    // a new OS thread + Tokio runtime per synchronous XHR while keeping the
-    // transport completely decoupled from the parked V8 thread's runtime.
-    static SYNC_XHR_RUNTIME: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
-        std::sync::OnceLock::new();
-    static SYNC_XHR_SEM: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
-        std::sync::OnceLock::new();
-    let max_sync = std::env::var("DITING_MAX_SYNC_XHR")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .map(|n| n.clamp(1, 256))
-        .unwrap_or(32);
-    let sem = std::sync::Arc::clone(
-        SYNC_XHR_SEM.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(max_sync))),
-    );
-    let permit = sem.try_acquire_owned().map_err(|_| {
-        deno_error::JsErrorBox::generic(
-            "Too many concurrent synchronous XMLHttpRequests".to_string(),
-        )
-    })?;
-    let rt = SYNC_XHR_RUNTIME
-        .get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .max_blocking_threads(16)
-                .thread_name("sync-xhr-rt")
-                .enable_all()
-                .build()
-                .map_err(|e| format!("sync XHR transport runtime: {e}"))
-        })
-        .as_ref()
-        .map_err(|e| deno_error::JsErrorBox::generic(e.clone()))?;
-
-    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
-    let walk_budget = std::time::Duration::from_millis(timeout_ms.saturating_add(1_000));
-    rt.spawn(async move {
-        let _permit = permit;
-        let result = tokio::select! {
-            r = run_sync_walk_with_intercept(&mut deps) => r,
-            _ = cancel_rx => Err(deno_error::JsErrorBox::generic(
-                "sync XHR abandoned by the page thread",
-            )),
-            _ = tokio::time::sleep(walk_budget) => Err(deno_error::JsErrorBox::generic(
-                "sync XHR walk timed out",
-            )),
-        };
-        let failures = deps.failures;
-        let _ = tx.send((result, failures));
-    });
-    let _cancel_on_return = cancel_tx;
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-    let (result, failures) = loop {
-        if watchdog_fired
-            .as_ref()
-            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
-            || isolate
-                .as_ref()
-                .is_some_and(|handle| handle.is_execution_terminating())
-        {
-            let recorded = record_failed_fetch(
-                state,
-                &FetchFailure {
-                    url: abandon_url.clone(),
-                    method: abandon_method.clone(),
-                    reason: "synchronous XHR abandoned: script execution was terminated \
-                             — the worker's late result is not logged"
-                        .to_string(),
-                    kind: diting_net::NetFailure::Other,
-                    final_url: abandon_url,
-                    redirects: Vec::new(),
-                    started: abandon_started,
-                },
-            );
-            super::fetch_stream::tag_row_worker_wid(state, &recorded, worker_wid.as_deref());
-            if let Some(pre) = &intercept_row_id {
-                rekey_js_network_row(state, &recorded, pre);
-            }
-            return Err(deno_error::JsErrorBox::generic(
-                "Synchronous XMLHttpRequest aborted: script execution was terminated",
-            ));
-        }
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            // #84: the walk may still be running on the worker — its own
-            // failure replay will never be read (the channel's receiver
-            // is gone). Record the abandonment as the request's terminal
-            // state so /network keeps a row for it.
-            let recorded = record_failed_fetch(
-                state,
-                &FetchFailure {
-                    url: abandon_url.clone(),
-                    method: abandon_method.clone(),
-                    reason: format!(
-                        "synchronous XHR driver timed out after {timeout_ms}ms — \
-                         the worker's late result is not logged"
-                    ),
-                    kind: diting_net::NetFailure::Other,
-                    final_url: abandon_url,
-                    redirects: Vec::new(),
-                    started: abandon_started,
-                },
-            );
-            super::fetch_stream::tag_row_worker_wid(state, &recorded, worker_wid.as_deref());
-            if let Some(pre) = &intercept_row_id {
-                rekey_js_network_row(state, &recorded, pre);
-            }
-            return Err(deno_error::JsErrorBox::generic(
-                "Synchronous XMLHttpRequest timed out or its worker died",
-            ));
-        }
-        let slice =
-            std::time::Duration::from_millis(100).min(deadline.saturating_duration_since(now));
-        match rx.recv_timeout(slice) {
-            Ok(pair) => break pair,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                let recorded = record_failed_fetch(
-                    state,
-                    &FetchFailure {
-                        url: abandon_url.clone(),
-                        method: abandon_method.clone(),
-                        reason: "synchronous XHR worker died before replying — \
-                                 the worker's late result is not logged"
-                            .to_string(),
-                        kind: diting_net::NetFailure::Other,
-                        final_url: abandon_url,
-                        redirects: Vec::new(),
-                        started: abandon_started,
-                    },
-                );
-                super::fetch_stream::tag_row_worker_wid(state, &recorded, worker_wid.as_deref());
-                if let Some(pre) = &intercept_row_id {
-                    rekey_js_network_row(state, &recorded, pre);
-                }
-                return Err(deno_error::JsErrorBox::generic(
-                    "Synchronous XMLHttpRequest timed out or its worker died",
-                ));
-            }
-        }
-    };
-    for f in &failures {
-        let recorded = record_failed_fetch(state, f);
-        super::fetch_stream::tag_row_worker_wid(state, &recorded, worker_wid.as_deref());
-        if let Some(pre) = &intercept_row_id {
-            rekey_js_network_row(state, &recorded, pre);
-        }
-    }
-    let outcome = result?;
-    if let Some(ev) = outcome.network.as_ref() {
-        let recorded = record_fetch_network_event(state, ev);
-        super::fetch_stream::tag_row_worker_wid(state, &recorded, worker_wid.as_deref());
-        if let Some(pre) = &intercept_row_id {
-            rekey_js_network_row(state, &recorded, pre);
-        }
-    }
-    Ok(outcome.resp)
+    fetch_ops_xhr_bg::run_sync_xhr_driver(state, deps, timeout_ms, worker_wid, intercept_row_id)
 }
 
 #[cfg(test)]
