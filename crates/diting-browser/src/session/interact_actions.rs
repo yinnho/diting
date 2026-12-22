@@ -451,10 +451,13 @@ pub(super) async fn wait(
             page.inner.probe_selector(sel, eval_budget)
         } else {
             let pred = predicate.unwrap_or("false");
-            let pred_lit = serde_json::to_string(&format!("({pred}\n)"))
-                .unwrap_or_else(|_| "\"(false)\"".to_string());
+            // Compile `pred` directly inside the host-evaluated IIFE rather
+            // than calling JS `(0, eval)(...)`, which strict-CSP pages without
+            // `'unsafe-eval'` reject with `EvalError`. Using
+            // `evaluate_remote_outcome` preserves compile-time `SyntaxError`s
+            // in `last_error` as well as runtime throws.
             let js = format!(
-                "(function(){{ try {{ var v = (0, eval)({pred_lit}); \
+                "(function(){{ try {{ var v = ({pred}\n); \
                  if (!v) return {{truthy: false}}; \
                  return {{truthy: true, value: \
                  (typeof v === 'object' && v !== null \
@@ -462,16 +465,26 @@ pub(super) async fn wait(
                  }} catch (e) {{ return {{truthy: false, \
                  error: String(e).slice(0, 200)}}; }} }})()"
             );
-            let v = page.evaluate_with_timeout(&js, eval_budget);
-            if v.get("truthy").and_then(|t| t.as_bool()) == Some(true) {
-                v.get("value").cloned()
-            } else {
-                last_error = v
-                    .get("error")
-                    .and_then(|e| e.as_str())
-                    .map(str::to_string)
-                    .or(last_error);
+            let budget_ms = (eval_budget.as_millis() as u64).max(50);
+            let outcome = page
+                .inner
+                .evaluate_remote_outcome(&js, true, false, budget_ms, None)
+                .await;
+            if let Some(exc) = outcome.exception {
+                last_error = Some(exc.description.chars().take(200).collect());
                 None
+            } else {
+                let v = outcome.info.value.unwrap_or(serde_json::Value::Null);
+                if v.get("truthy").and_then(|t| t.as_bool()) == Some(true) {
+                    v.get("value").cloned()
+                } else {
+                    last_error = v
+                        .get("error")
+                        .and_then(|e| e.as_str())
+                        .map(str::to_string)
+                        .or(last_error);
+                    None
+                }
             }
         };
         if let Some(detail) = detail {

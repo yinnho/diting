@@ -4,7 +4,7 @@
 use std::future::Future;
 use std::rc::Rc;
 
-use super::active_realm_slots;
+use super::{active_realm_slots, realm_slots_from_scope};
 
 /// Typed V8 value settled directly into a JS Promise by [`spawn_async_op_v8`]
 /// without JSON stringification/parsing.
@@ -91,6 +91,27 @@ pub fn spawn_async_op(
     true
 }
 
+/// Park an async op future on the current context's `OpDriver` (resolving via
+/// `Context::get_slot::<RealmSlots>()` first, then `ActiveRealmSlot`) so async
+/// ops triggered from V8 foreground tasks outside `ActiveRealmGuard` still
+/// target the owning context.
+pub fn spawn_async_op_in_scope(
+    scope: &v8::PinScope<'_, '_>,
+    promise_id: i32,
+    fut: impl Future<Output = AsyncOpOutcome> + 'static,
+) -> bool {
+    let Some(realm) = realm_slots_from_scope(scope) else {
+        return false;
+    };
+    realm.driver.borrow_mut().spawn(async move {
+        match fut.await {
+            Ok(payload) => Triplet::new(promise_id, true, payload),
+            Err(message) => Triplet::new(promise_id, false, message),
+        }
+    });
+    true
+}
+
 /// Park an async op future that settles directly with a typed [`AsyncV8Value`]
 /// (zero JSON round-trip) on the active realm's `OpDriver`.
 pub fn spawn_async_op_v8<T: AsyncV8Value + 'static>(
@@ -110,10 +131,38 @@ pub fn spawn_async_op_v8<T: AsyncV8Value + 'static>(
     true
 }
 
+/// Context-aware twin of [`spawn_async_op_v8`] resolving the owning realm via
+/// `Context::get_slot::<RealmSlots>()` first.
+pub fn spawn_async_op_v8_in_scope<T: AsyncV8Value + 'static>(
+    scope: &v8::PinScope<'_, '_>,
+    promise_id: i32,
+    fut: impl Future<Output = Result<T, String>> + 'static,
+) -> bool {
+    let Some(realm) = realm_slots_from_scope(scope) else {
+        return false;
+    };
+    realm.driver.borrow_mut().spawn(async move {
+        match fut.await {
+            Ok(val) => Triplet::ok_v8(promise_id, val),
+            Err(message) => Triplet::new(promise_id, false, message),
+        }
+    });
+    true
+}
+
 /// Wake the currently active realm's event-loop waker directly without
 /// spawning an `op_sleep(0)` future or allocating a JS `Promise`.
 pub fn wake_active_loop(isolate: &v8::Isolate) {
     if let Some(realm) = active_realm_slots(isolate) {
+        realm.driver.borrow().wake_loop();
+    }
+}
+
+/// Context-aware twin of [`wake_active_loop`] resolving the owning realm via
+/// `Context::get_slot::<RealmSlots>()` first (so macrotasks/timers armed during
+/// a V8 foreground task wake their own owning context).
+pub fn wake_current_loop(scope: &v8::PinScope<'_, '_>) {
+    if let Some(realm) = realm_slots_from_scope(scope) {
         realm.driver.borrow().wake_loop();
     }
 }

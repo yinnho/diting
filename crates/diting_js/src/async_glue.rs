@@ -12,7 +12,7 @@ use diting_runtime::op_glue::{
     throw_error_one_byte_info, to_f64_option, to_i32_option, to_string, to_v8_slice, FromV8Arg,
 };
 use diting_runtime::op_reg::{OpCtx, OpDecl, SlowFn, SlowFnImpl};
-use diting_runtime::{spawn_async_op, spawn_async_op_v8, AsyncV8Value};
+use diting_runtime::{spawn_async_op_in_scope, spawn_async_op_v8_in_scope, AsyncV8Value};
 
 use super::ops::SharedState;
 
@@ -42,33 +42,33 @@ where
         &v8::FunctionCallbackArguments<'_>,
         &OpCtx,
     ) -> Result<T, &'static str>,
-    S: FnOnce(&v8::Isolate, i32, T) -> bool,
+    S: FnOnce(&v8::PinScope<'_, '_>, i32, T) -> bool,
 {
     // SAFETY: V8 invokes `SlowFn` with a valid, non-null `FunctionCallbackInfo`
     // for the duration of this synchronous callback.
     let info = unsafe { &*info };
     let parts: v8::FunctionCallbackInfoParts<'_> = info.get_parts();
     let args = v8::FunctionCallbackArguments::from_function_callback_info_parts(info, &parts);
-    // SAFETY: `parts.isolate` is the active isolate running this callback and
-    // does not outlive the call.
-    let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr(&parts.isolate) };
     let promise_id = to_i32_option(&args.get(0)).unwrap_or_default();
     // SAFETY: `args.data()` is the `v8::External` pointing to this op's boxed
     // `OpCtx` pinned in `OpSet` for the full lifetime of the isolate.
     let opctx = unsafe {
         &*(v8::Local::<v8::External>::cast_unchecked(args.data()).value() as *const OpCtx)
     };
-    let built = {
+    let err_msg = {
         // SAFETY: `info` is the active V8 `FunctionCallbackInfo` on this isolate thread.
         v8::callback_scope!(unsafe scope, info);
-        build(scope, &args, opctx)
-    };
-    match built {
-        Ok(fut) => {
-            let _ = spawn(isolate, promise_id, fut);
-            0
+        match build(scope, &args, opctx) {
+            Ok(fut) => {
+                let _ = spawn(scope, promise_id, fut);
+                None
+            }
+            Err(msg) => Some(msg),
         }
-        Err(msg) => {
+    };
+    match err_msg {
+        None => 0,
+        Some(msg) => {
             throw_error_one_byte_info(info, msg);
             1
         }
@@ -84,7 +84,7 @@ where
         &OpCtx,
     ) -> Result<Fut, &'static str>,
 {
-    dispatch_async_op_core(info, build, spawn_async_op)
+    dispatch_async_op_core(info, build, spawn_async_op_in_scope)
 }
 
 /// Shared V8 async-op trampoline for zero-JSON ops resolving an [`AsyncV8Value`].
@@ -101,7 +101,7 @@ where
         &OpCtx,
     ) -> Result<Fut, &'static str>,
 {
-    dispatch_async_op_core(info, build, spawn_async_op_v8)
+    dispatch_async_op_core(info, build, spawn_async_op_v8_in_scope)
 }
 
 /// Declare the `extern "C"` entry point and [`OpDecl`] builder for an async op.

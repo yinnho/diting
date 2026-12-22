@@ -926,7 +926,7 @@ webidl_cb!(fn cb_tb_queue_mt(scope, args) {
         return;
     };
     if let Some(runner) = make_native_fn(scope, cb_tb_run_mt, "", 0, Some(cb.into())) {
-        scope.enqueue_microtask(runner);
+        diting_runtime::vm::enqueue_current_microtask(scope, runner);
     }
 });
 

@@ -482,7 +482,7 @@ pub(crate) fn enqueue_mt(scope: &mut v8::PinScope<'_, '_>, cb: RawCb, data: Loca
         .constructor_behavior(v8::ConstructorBehavior::Throw)
         .build(scope)
     {
-        scope.enqueue_microtask(f);
+        diting_runtime::vm::enqueue_current_microtask(scope, f);
     }
 }
 

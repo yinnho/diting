@@ -739,7 +739,7 @@ pub(crate) fn dispose_for_win_safe(scope: &mut v8::PinScope<'_, '_>, win: Local<
             0,
             Some(win.into()),
         ) {
-            scope.enqueue_microtask(cb);
+            diting_runtime::vm::enqueue_current_microtask(scope, cb);
             return;
         }
     }

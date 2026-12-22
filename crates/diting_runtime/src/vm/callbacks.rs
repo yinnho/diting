@@ -7,7 +7,7 @@ use std::rc::Rc;
 use crate::driver::AfterTicks;
 
 use super::async_op::Triplet;
-use super::shared_isolate::{active_realm_slots, RealmSlots};
+use super::shared_isolate::{active_realm_slots, realm_slots_from_scope, RealmSlots};
 
 /// Isolate slot counter allowing internal engine shims (`script_prep_d1l`,
 /// `timer_belt_d1n`, `worker_*`) to invoke V8 `eval`/`Function` without
@@ -65,6 +65,25 @@ pub fn perform_current_microtask_checkpoint(scope: &mut v8::PinScope<'_, '_>) {
         scope.perform_microtask_checkpoint();
     }
     scope.clear_kept_objects();
+}
+
+/// Enqueue `microtask` onto the current context's own [`v8::MicrotaskQueue`]
+/// (falling back to the isolate's default queue only if the context has none).
+///
+/// Calling `scope.enqueue_microtask(...)` directly targets V8's isolate-wide
+/// default queue, which on a `SharedIsolate` both starves the owning context's
+/// explicit queue and leaks microtasks into sibling contexts whenever anything
+/// drains the default queue.
+pub fn enqueue_current_microtask(
+    scope: &mut v8::PinScope<'_, '_>,
+    microtask: v8::Local<'_, v8::Function>,
+) {
+    let context = scope.get_current_context();
+    if let Some(mq) = context.get_microtask_queue() {
+        mq.enqueue_microtask(scope, microtask);
+    } else {
+        scope.enqueue_microtask(microtask);
+    }
 }
 
 thread_local! {
@@ -343,7 +362,9 @@ pub(crate) unsafe extern "C" fn spawn_callback(info: *const v8::FunctionCallback
             .try_cast::<v8::String>()
             .map(|s| s.to_rust_string_lossy(isolate))
             .unwrap_or_default();
-        if let Some(realm) = active_realm_slots(isolate) {
+        // SAFETY: `info` is the active V8 `FunctionCallbackInfo` on this isolate thread.
+        v8::callback_scope!(unsafe scope, info);
+        if let Some(realm) = realm_slots_from_scope(scope) {
             realm.driver.borrow_mut().spawn(AfterTicks {
                 ticks,
                 triplet: Triplet::new(id as i32, true, payload),

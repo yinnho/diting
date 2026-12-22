@@ -560,7 +560,7 @@ webidl_cb!(fn cb_raf_frame(scope, _args) -> Option<()> {
         }
     }
     if let Some(clear_fn) = idx_fn(scope, rctx, 4) {
-        scope.enqueue_microtask(clear_fn);
+        diting_runtime::vm::enqueue_current_microtask(scope, clear_fn);
     } else {
         let undef_v: Local<v8::Value> = v8::undefined(scope).into();
         let _ = global.set_private(scope, raf_ts_sym, undef_v);

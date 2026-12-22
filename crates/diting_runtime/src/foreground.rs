@@ -244,6 +244,24 @@ pub(crate) fn set_waker(entry: &ForegroundEntry, context_id: i32, waker: &Waker)
         .insert(context_id, waker.clone());
 }
 
+/// Wake every registered context waker EXCEPT `except_context_id` so sibling
+/// contexts on a `SharedIsolate` whose foreground tasks just ran (resolving
+/// Promises or enqueuing microtasks on their explicit `MicrotaskQueue`) wake
+/// up promptly to drain their own turn.
+pub(crate) fn wake_other_wakers(entry: &ForegroundEntry, except_context_id: i32) {
+    let wakers: Vec<Waker> = entry
+        .wakers
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter(|(&id, _)| id != except_context_id)
+        .map(|(_, w)| w.clone())
+        .collect();
+    for waker in wakers {
+        waker.wake();
+    }
+}
+
 /// Remove a context's waker when that context is torn down.
 pub(crate) fn remove_waker(entry: &ForegroundEntry, context_id: i32) {
     entry

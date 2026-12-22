@@ -230,6 +230,21 @@ pub fn with_op_state<R>(
     Some(f(&slot))
 }
 
+/// Borrow the current context's [`OpState`] cell from an entered `PinScope`:
+/// checks fast TLS first (when inside `ActiveRealmGuard`), falling back to the
+/// current `v8::Context`'s own `RealmSlots` (handling V8 foreground tasks that
+/// run outside `ActiveRealmGuard`).
+#[inline]
+pub fn with_op_state_from_scope<R>(
+    scope: &v8::PinScope<'_, '_>,
+    f: impl FnOnce(&Rc<RefCell<OpState>>) -> R,
+) -> Option<R> {
+    let slot = active_op_state_fast(scope).or_else(|| {
+        realm_slots_from_scope(scope).and_then(|realm| realm.op_state.borrow().clone())
+    })?;
+    Some(f(&slot))
+}
+
 /// Copy the parent context's [`RealmSlots`] onto a child context (popup,
 /// module worker, AudioWorklet) so cross-context callbacks resolve the same
 /// realm bundle.
@@ -269,12 +284,17 @@ pub fn get_or_init_realm_attachment(
     }
     let att = init();
     *slots.attachment.borrow_mut() = Some(att.clone());
-    let iso: &v8::Isolate = scope;
-    let addr = isolate_identity(iso);
-    ACTIVE_ATTACHMENT.with(|cell| {
-        *cell.borrow_mut() = Some((addr, att.clone()));
-    });
-    att.clone().activate(addr);
+    // Only populate fast TLS when an `ActiveRealmGuard` owns the restore
+    // lifecycle; otherwise a bare `with_isolate` foreground task would leave
+    // stale TLS pointing at this realm after exit.
+    if active_realm_slots(scope).is_some() {
+        let iso: &v8::Isolate = scope;
+        let addr = isolate_identity(iso);
+        ACTIVE_ATTACHMENT.with(|cell| {
+            *cell.borrow_mut() = Some((addr, att.clone()));
+        });
+        att.clone().activate(addr);
+    }
     Some(att)
 }
 

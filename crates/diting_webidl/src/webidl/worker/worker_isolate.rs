@@ -123,10 +123,10 @@ impl WorkerSelfBridge {
 }
 
 fn with_worker_self_bridge<R>(
-    scope: &v8::Isolate,
+    scope: &v8::PinScope<'_, '_>,
     f: impl FnOnce(&WorkerSelfBridge) -> R,
 ) -> Option<R> {
-    crate::webidl::with_op_state(scope, |cell| {
+    crate::webidl::with_op_state_from_scope(scope, |cell| {
         let st = cell.try_borrow().ok()?;
         let b = st.try_borrow::<WorkerSelfBridge>()?;
         Some(f(b))
@@ -780,7 +780,7 @@ pub fn dress_dedicated_worker_global_scope(
         init.partition_key.clone()
     };
 
-    let _ = crate::webidl::with_op_state(scope, |cell| {
+    let _ = crate::webidl::with_op_state_from_scope(scope, |cell| {
         if let Ok(mut st) = cell.try_borrow_mut() {
             st.put(WorkerSelfBridge {
                 effective_url: init.effective_url.clone(),

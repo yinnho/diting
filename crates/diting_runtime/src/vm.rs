@@ -32,7 +32,8 @@ pub mod code_cache;
 mod entry;
 mod shared_isolate;
 pub use async_op::{
-    spawn_async_op, spawn_async_op_v8, wake_active_loop, AsyncOpOutcome, AsyncV8Value, Triplet,
+    spawn_async_op, spawn_async_op_in_scope, spawn_async_op_v8, spawn_async_op_v8_in_scope,
+    wake_active_loop, wake_current_loop, AsyncOpOutcome, AsyncV8Value, Triplet,
 };
 use bake::install_faces;
 pub use bake::{
@@ -43,10 +44,11 @@ use callbacks::{
     InternalCodegenBypassSlot, TrustedFunctionArgsSlot, WsIframeCspVerifiedSlot,
 };
 pub use callbacks::{
-    is_cdp_bridge_privileged, is_in_function_ctor, is_trusted_function_args,
-    is_ws_iframe_csp_verified, perform_current_microtask_checkpoint, with_cdp_bridge_privileged,
-    with_in_function_ctor, with_internal_codegen_allowed, with_next_codegen_allowed_once,
-    with_trusted_function_args, with_ws_iframe_csp_verified, without_cdp_bridge_privileged,
+    enqueue_current_microtask, is_cdp_bridge_privileged, is_in_function_ctor,
+    is_trusted_function_args, is_ws_iframe_csp_verified, perform_current_microtask_checkpoint,
+    with_cdp_bridge_privileged, with_in_function_ctor, with_internal_codegen_allowed,
+    with_next_codegen_allowed_once, with_trusted_function_args, with_ws_iframe_csp_verified,
+    without_cdp_bridge_privileged,
 };
 pub(crate) use callbacks::{promise_reject_callback, spawn_callback};
 pub use code_cache::{clear as clear_code_cache, stats as code_cache_stats, CodeCacheStats};
@@ -57,8 +59,8 @@ use entry::{
 };
 pub use shared_isolate::{
     active_op_state_fast, get_or_init_realm_attachment, inherit_realm_slots, isolate_identity,
-    realm_attachment_from_context, realm_attachment_from_scope, with_op_state, RealmAttachment,
-    SharedIsolate,
+    realm_attachment_from_context, realm_attachment_from_scope, with_op_state,
+    with_op_state_from_scope, RealmAttachment, SharedIsolate,
 };
 pub(crate) use shared_isolate::{
     active_realm_slots, realm_slots_from_scope, ActiveRealmGuard, ActiveRealmSlot, RealmSlots,
@@ -945,13 +947,24 @@ impl Vm {
                 queue,
                 realm_slots,
                 shared,
+                context_group_id,
                 ..
             } = self;
             let ctx = context.as_ref().expect("Vm context is alive");
             let sfn = settle_fn.as_ref().expect("Vm settle_fn is alive");
+            let context_group_id = *context_group_id;
             let mut shared_guard = shared.borrow_mut();
+            // Drain isolate-wide V8 foreground tasks (async Wasm compile,
+            // FinalizationRegistry cleanup, GC tasks) with ONLY the isolate
+            // entered and NO sibling `ActiveRealmGuard` pushed onto TLS.
+            // Otherwise a task that enters sibling Context A runs A's JS while
+            // Context B's `ACTIVE_WEBIDL_REALM` / `ACTIVE_OP_STATE` are active,
+            // routing A's macrotasks/patch-slots/console into B.
+            let ran_fg = shared_guard.with_isolate(|_iso| crate::foreground::drain(&fg_entry));
+            if ran_fg > 0 && shared_guard.active_contexts() > 1 {
+                crate::foreground::wake_other_wakers(&fg_entry, context_group_id);
+            }
             shared_guard.enter_realm(ctx, realm_slots, |iso, ctx, _| {
-                let _ran_fg = crate::foreground::drain(&fg_entry);
                 let mut delivered =
                     queue.deliver(BATCH_CAP, |batch| deliver_batch(iso, ctx, sfn, batch));
                 let rej_res = if delivered.is_ok() {
@@ -999,13 +1012,24 @@ impl Vm {
                 queue,
                 realm_slots,
                 shared,
+                context_group_id,
                 ..
             } = self;
             let ctx = context.as_ref().expect("Vm context is alive");
             let sfn = settle_fn.as_ref().expect("Vm settle_fn is alive");
+            let context_group_id = *context_group_id;
             let mut shared_guard = shared.borrow_mut();
+            // Drain isolate-wide V8 foreground tasks (async Wasm compile,
+            // FinalizationRegistry cleanup, GC tasks) with ONLY the isolate
+            // entered and NO sibling `ActiveRealmGuard` pushed onto TLS.
+            // Otherwise a task that enters sibling Context A runs A's JS while
+            // Context B's `ACTIVE_WEBIDL_REALM` / `ACTIVE_OP_STATE` are active,
+            // routing A's macrotasks/patch-slots/console into B.
+            let ran_fg = shared_guard.with_isolate(|_iso| crate::foreground::drain(&fg_entry));
+            if ran_fg > 0 && shared_guard.active_contexts() > 1 {
+                crate::foreground::wake_other_wakers(&fg_entry, context_group_id);
+            }
             shared_guard.enter_realm(ctx, realm_slots, |iso, ctx, _| {
-                let _ran_fg = crate::foreground::drain(&fg_entry);
                 let mut delivered =
                     queue.deliver(BATCH_CAP, |batch| deliver_batch(iso, ctx, sfn, batch));
                 let rej_res = if delivered.is_ok() {

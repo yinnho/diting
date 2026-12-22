@@ -1515,3 +1515,299 @@ fn snapshot_bakes_static_diting_init_before_runtime_init() {
     assert!(sib_isolated);
     assert_eq!(sv["winStillConfigurable"], true);
 }
+
+#[test]
+fn shared_isolate_webidl_microtasks_and_dispatch_stay_isolated() {
+    let _scope = super::super::enter_shared_isolate_scope().expect("shared isolate scope");
+    let mut rt_a = super::super::JsRuntime::with_base_url("https://a.example/");
+    let mut rt_b = super::super::JsRuntime::with_base_url("https://b.example/");
+    rt_a.set_dom(diting_dom::parse_html(
+        "<!doctype html><html><body><div id='a'></div></body></html>",
+    ));
+    rt_b.set_dom(diting_dom::parse_html(
+        "<!doctype html><html><body><div id='b'></div></body></html>",
+    ));
+
+    // In Context A, enqueue both `queueMicrotask` and a `MutationObserver`
+    // batch (both previously targeted the isolate-wide default MicrotaskQueue
+    // instead of A's per-context MicrotaskQueue) WITHOUT draining A yet.
+    rt_a.execute_script(
+        "<setup-a>",
+        r#"
+        window.__aLog = [];
+        const mo = new MutationObserver((recs) => {
+            window.__aLog.push('mo:' + recs.length + ':' + document.getElementById('a').id);
+        });
+        mo.observe(document.body, { childList: true, subtree: true });
+        document.getElementById('a').appendChild(document.createElement('span'));
+        queueMicrotask(() => {
+            const el = document.createElement('p');
+            document.body.appendChild(el);
+            window.__aLog.push('qm:' + el.tagName);
+        });
+        "#,
+    )
+    .expect("setup A");
+
+    // In Context B, dispatch a host-level event (empty JS stack -> triggers
+    // event_target_dispatch's post-listener microtask checkpoint). Before the
+    // fix, that checkpoint drained the isolate's default queue, executing A's
+    // MutationObserver/queueMicrotask inside B's turn with B's ACTIVE_WEBIDL_REALM
+    // and causing `TypeError: Illegal invocation` + cross-context console bleed.
+    rt_b.execute_script(
+        "<setup-b>",
+        r#"
+        window.__bErrors = [];
+        window.addEventListener('error', (e) => window.__bErrors.push(String(e.message || e)));
+        window.__bLog = [];
+        window.addEventListener('ping', () => {
+            queueMicrotask(() => window.__bLog.push('b-qm'));
+            window.__bLog.push('b-ev');
+        });
+        "#,
+    )
+    .expect("setup B");
+
+    // Host-level dispatchEvent (no JS frame on stack) in B.
+    rt_b.runtime.with_scope(|scope| {
+        let g = scope.get_current_context().global(scope);
+        let ev_ctor = g
+            .get(scope, v8::String::new(scope, "Event").unwrap().into())
+            .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+            .unwrap();
+        let ty = v8::String::new(scope, "ping").unwrap();
+        let ev = ev_ctor.new_instance(scope, &[ty.into()]).unwrap();
+        let disp = g
+            .get(
+                scope,
+                v8::String::new(scope, "dispatchEvent").unwrap().into(),
+            )
+            .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+            .unwrap();
+        let _ = disp.call(scope, g.into(), &[ev.into()]);
+    });
+
+    // B's own queueMicrotask drained cleanly inside B's host dispatch, with
+    // zero errors and zero execution of A's microtasks.
+    let b_state = rt_b
+        .evaluate("JSON.stringify({ log: window.__bLog, errs: window.__bErrors })")
+        .unwrap();
+    let bv: serde_json::Value = serde_json::from_str(b_state.as_str().unwrap()).unwrap();
+    assert_eq!(bv["log"], serde_json::json!(["b-ev", "b-qm"]));
+    assert_eq!(bv["errs"], serde_json::json!([]));
+
+    let a_before = rt_a.evaluate("JSON.stringify(window.__aLog)").unwrap();
+    assert_eq!(
+        a_before.as_str().unwrap(),
+        "[]",
+        "B's event dispatch must NEVER drain A's queued microtasks"
+    );
+
+    // Polling A drains A's own MutationObserver and queueMicrotask cleanly.
+    rt_a.runtime.poll().expect("poll A");
+    let a_after = rt_a.evaluate("JSON.stringify(window.__aLog)").unwrap();
+    let av: serde_json::Value = serde_json::from_str(a_after.as_str().unwrap()).unwrap();
+    let arr = av.as_array().unwrap();
+    assert!(
+        arr.iter()
+            .any(|v| v.as_str().unwrap_or("").starts_with("mo:"))
+            && arr.iter().any(|v| v == "qm:P"),
+        "A's MutationObserver and queueMicrotask must run on A's own poll: {av}"
+    );
+
+    // Enqueue more microtasks in A, drop A without polling, then dispatch in B:
+    // B must still see zero errors (no orphaned microtasks on default queue).
+    rt_a.execute_script(
+        "<before-drop>",
+        "queueMicrotask(() => { document.createElement('div'); }); \
+         document.body.appendChild(document.createElement('b'));",
+    )
+    .expect("enqueue A before drop");
+    drop(rt_a);
+
+    rt_b.runtime.poll().expect("poll B after A drop");
+    let b_after_drop = rt_b.evaluate("JSON.stringify(window.__bErrors)").unwrap();
+    assert_eq!(
+        b_after_drop.as_str().unwrap(),
+        "[]",
+        "dropping A with pending microtasks must not poison sibling B"
+    );
+}
+
+/// Regression for Bug B2: `Vm::poll` and `Vm::poll_event_loop` must drain
+/// isolate-wide V8 foreground tasks (async `WebAssembly.compile`,
+/// `FinalizationRegistry` cleanup, GC tasks) with NO sibling `ActiveRealmGuard`
+/// on TLS. Previously, polling Context B drained a foreground task belonging to
+/// Context A while B's `ACTIVE_WEBIDL_REALM` / `ACTIVE_OP_STATE` were active,
+/// causing A's `MessagePort.postMessage` (and DOM/timer ops) to read B's
+/// `DomWrapperTable.patch_slots` and enqueue A's callback into B's `_mtQueue`,
+/// which then threw `TypeError: Illegal invocation` inside B.
+#[test]
+fn shared_isolate_foreground_drain_does_not_poison_sibling_realm() {
+    let _scope = super::super::enter_shared_isolate_scope().expect("shared isolate scope");
+    let mut rt_a = super::super::JsRuntime::with_base_url("https://a.example/");
+    let mut rt_b = super::super::JsRuntime::with_base_url("https://b.example/");
+    rt_a.set_dom(diting_dom::parse_html(
+        "<!doctype html><html><body><div id='root-a'></div></body></html>",
+    ));
+    rt_b.set_dom(diting_dom::parse_html(
+        "<!doctype html><html><body><div id='root-b'></div></body></html>",
+    ));
+
+    // Arm B to record any uncaught errors or unexpected MessagePort/DOM traffic.
+    rt_b.execute_script(
+        "<setup-b>",
+        r#"
+        window.__bErrors = [];
+        window.addEventListener('error', (e) => window.__bErrors.push(String(e.message || e)));
+        window.addEventListener('unhandledrejection', (e) => {
+            window.__bErrors.push('rej:' + String(e.reason));
+        });
+        window.__bMsgs = [];
+        const bChan = new MessageChannel();
+        bChan.port1.onmessage = (e) => window.__bMsgs.push(e.data);
+        window.__bPort2 = bChan.port2;
+        "#,
+    )
+    .expect("setup B");
+
+    // In A, register a `FinalizationRegistry` whose cleanup callback posts onto
+    // A's MessageChannel, mutates A's DOM, and calls `URL.createObjectURL`.
+    // When GC collects the target object, V8 posts a `FinalizationRegistry`
+    // cleanup foreground task onto the shared isolate's foreground runner.
+    // Unlike Promise reactions (which queue onto A's Explicit MicrotaskQueue),
+    // V8 executes FinalizationRegistry cleanup JS *directly* inside
+    // `foreground::drain()`. Also kick off an async `WebAssembly.compile` to
+    // verify its foreground completion stays isolated to A.
+    rt_a.execute_script(
+        "<setup-a>",
+        r#"
+        window.__aErrors = [];
+        window.addEventListener('error', (e) => window.__aErrors.push(String(e.message || e)));
+        window.__aFgCallbackRan = false;
+        window.__aWasmThenRan = false;
+        window.__aMsgs = [];
+        window.__aBlobUrl = '';
+        const aChan = new MessageChannel();
+        aChan.port1.onmessage = (e) => window.__aMsgs.push(e.data);
+        window.__aFr = new FinalizationRegistry((held) => {
+            window.__aFgCallbackRan = held === 'fr-from-a';
+            aChan.port2.postMessage('fr-port-from-a');
+            const sec = document.createElement('section');
+            sec.id = 'from-fg-a';
+            document.body.appendChild(sec);
+            window.__aBlobUrl = URL.createObjectURL(new Blob(['fg-a'], { type: 'text/plain' }));
+        });
+        (() => {
+            let target = { tag: 'collect-me' };
+            window.__aFr.register(target, 'fr-from-a');
+            target = null;
+        })();
+        const minWasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+        WebAssembly.compile(minWasm).then((mod) => {
+            window.__aWasmThenRan = mod instanceof WebAssembly.Module;
+        });
+        "#,
+    )
+    .expect("setup A");
+
+    // Trigger full GC on the shared isolate so V8 enqueues A's
+    // FinalizationRegistry cleanup task onto the shared foreground queue.
+    rt_b.runtime.with_isolate(|iso| {
+        iso.low_memory_notification();
+    });
+
+    // Poll ONLY sibling B so B's `poll()` drains A's foreground task. Check A's
+    // flag via raw global lookup (no microtask checkpoint, no foreground drain
+    // on A) to prove B actually drained A's FinalizationRegistry callback.
+    let mut a_fg_ran_during_b_poll = false;
+    for _ in 0..20 {
+        rt_b.runtime.poll().expect("poll B");
+        let ran = rt_a.runtime.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            let k = v8::String::new(scope, "__aFgCallbackRan").unwrap();
+            g.get(scope, k.into()).is_some_and(|v| v.is_true())
+        });
+        if ran {
+            a_fg_ran_during_b_poll = true;
+            // Pump B again to ensure nothing leaked into B's _mtQueue.
+            rt_b.runtime.poll().expect("poll B extra");
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        rt_b.runtime.with_isolate(|iso| {
+            iso.low_memory_notification();
+        });
+    }
+    assert!(
+        a_fg_ran_during_b_poll,
+        "expected B's poll() to drain A's FinalizationRegistry foreground task"
+    );
+
+    // B must have ZERO errors (no `TypeError: Illegal invocation`), ZERO leaked
+    // DOM nodes from A, and its own MessageChannel must still work cleanly.
+    rt_b.execute_script("<b-ping>", "window.__bPort2.postMessage('ok-b');")
+        .expect("b ping");
+    rt_b.runtime.poll().expect("poll B own msg");
+    let b_state = rt_b
+        .evaluate(
+            r#"JSON.stringify({
+                errs: window.__bErrors,
+                msgs: window.__bMsgs,
+                leakedSec: !!document.getElementById('from-fg-a'),
+                ownRoot: !!document.getElementById('root-b'),
+            })"#,
+        )
+        .unwrap();
+    let bv: serde_json::Value = serde_json::from_str(b_state.as_str().unwrap()).unwrap();
+    assert_eq!(
+        bv,
+        serde_json::json!({
+            "errs": [],
+            "msgs": ["ok-b"],
+            "leakedSec": false,
+            "ownRoot": true,
+        }),
+        "sibling B must stay completely isolated when draining A's foreground task"
+    );
+
+    // Now poll A: A's own MessagePort macrotask (queued during B's foreground
+    // drain!) and Wasm compile `.then` must both deliver cleanly inside A with
+    // zero errors, and A's DOM mutation + blob URL must belong to A.
+    for _ in 0..40 {
+        rt_a.runtime.poll().expect("poll A");
+        let done = rt_a.runtime.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            let k = v8::String::new(scope, "__aWasmThenRan").unwrap();
+            g.get(scope, k.into()).is_some_and(|v| v.is_true())
+        });
+        if done {
+            rt_a.runtime.poll().expect("poll A final");
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let a_state = rt_a
+        .evaluate(
+            r#"JSON.stringify({
+                errs: window.__aErrors,
+                msgs: window.__aMsgs,
+                wasmRan: window.__aWasmThenRan,
+                hasSec: !!document.getElementById('from-fg-a'),
+                hasBlob: typeof window.__aBlobUrl === 'string' && window.__aBlobUrl.startsWith('blob:'),
+            })"#,
+        )
+        .unwrap();
+    let av: serde_json::Value = serde_json::from_str(a_state.as_str().unwrap()).unwrap();
+    assert_eq!(
+        av,
+        serde_json::json!({
+            "errs": [],
+            "msgs": ["fr-port-from-a"],
+            "wasmRan": true,
+            "hasSec": true,
+            "hasBlob": true,
+        }),
+        "context A must receive its own MessagePort delivery, Wasm resolve, and DOM mutations cleanly"
+    );
+}

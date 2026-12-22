@@ -1078,10 +1078,10 @@ pub type WorkerHostSlot = Arc<dyn WorkerHost>;
 // ============================================================================
 
 pub fn with_realm_bridge<R>(
-    scope: &v8::Isolate,
+    scope: &v8::PinScope<'_, '_>,
     f: impl FnOnce(&RealmBridgeState) -> R,
 ) -> Option<R> {
-    crate::webidl::with_op_state(scope, |cell| {
+    crate::webidl::with_op_state_from_scope(scope, |cell| {
         let st = cell.try_borrow().ok()?;
         let bridge = st.try_borrow::<RealmBridgeState>()?;
         Some(f(bridge))
@@ -1090,7 +1090,7 @@ pub fn with_realm_bridge<R>(
 }
 
 pub fn blob_registry_insert_for_context(
-    scope: &v8::Isolate,
+    scope: &v8::PinScope<'_, '_>,
     url: &str,
     bytes: impl Into<Arc<[u8]>>,
     mime: &str,
@@ -1110,7 +1110,7 @@ pub fn blob_registry_insert_for_context(
 }
 
 pub fn blob_registry_get_for_context(
-    scope: &v8::Isolate,
+    scope: &v8::PinScope<'_, '_>,
     url: &str,
     caller_origin: &str,
     caller_part: &str,
@@ -1125,7 +1125,7 @@ pub fn blob_registry_get_for_context(
 }
 
 pub fn blob_registry_remove_for_context(
-    scope: &v8::Isolate,
+    scope: &v8::PinScope<'_, '_>,
     url: &str,
     caller_origin: &str,
     caller_part: &str,
@@ -1139,23 +1139,23 @@ pub fn blob_registry_remove_for_context(
     .unwrap_or(false)
 }
 
-pub fn shared_opfs_of(scope: &v8::Isolate) -> Option<SharedOpfsStore> {
+pub fn shared_opfs_of(scope: &v8::PinScope<'_, '_>) -> Option<SharedOpfsStore> {
     with_realm_bridge(scope, |bridge| bridge.origin_ctx.opfs.clone())
 }
 
-pub fn worker_host_of(scope: &v8::Isolate) -> Option<WorkerHostSlot> {
-    crate::webidl::with_op_state(scope, |cell| {
+pub fn worker_host_of(scope: &v8::PinScope<'_, '_>) -> Option<WorkerHostSlot> {
+    crate::webidl::with_op_state_from_scope(scope, |cell| {
         let st = cell.try_borrow().ok()?;
         st.try_borrow::<WorkerHostSlot>().cloned()
     })
     .flatten()
 }
 
-pub fn realm_waker_of(scope: &v8::Isolate) -> Option<RealmWaker> {
+pub fn realm_waker_of(scope: &v8::PinScope<'_, '_>) -> Option<RealmWaker> {
     with_realm_bridge(scope, |bridge| bridge.current_waker()).flatten()
 }
 
-pub fn has_realm_bridge(scope: &v8::Isolate) -> bool {
+pub fn has_realm_bridge(scope: &v8::PinScope<'_, '_>) -> bool {
     with_realm_bridge(scope, |_| ()).is_some()
 }
 

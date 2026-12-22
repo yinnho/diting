@@ -392,7 +392,7 @@ pub(crate) fn enqueue_slotchange_i32s(
     if !armed {
         priv_set_bool(scope, global, b"diting#g:slotChangeArmed", true);
         if let Some(cb) = v8::Function::new(scope, flush_slotchange_cb) {
-            scope.enqueue_microtask(cb);
+            diting_runtime::vm::enqueue_current_microtask(scope, cb);
         }
     }
 }
@@ -425,7 +425,7 @@ pub(crate) fn enqueue_slotchange_nids(
     if !armed {
         priv_set_bool(scope, global, b"diting#g:slotChangeArmed", true);
         if let Some(cb) = v8::Function::new(scope, flush_slotchange_cb) {
-            scope.enqueue_microtask(cb);
+            diting_runtime::vm::enqueue_current_microtask(scope, cb);
         }
     }
 }

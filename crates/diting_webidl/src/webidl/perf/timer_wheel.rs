@@ -43,7 +43,7 @@ pub(crate) fn set_native_mt_pending(scope: &mut v8::PinScope<'_, '_>, pending: b
         }
     }
     if pending {
-        diting_runtime::wake_active_loop(scope);
+        diting_runtime::wake_current_loop(scope);
     }
 }
 
@@ -59,7 +59,7 @@ pub(crate) fn set_native_timer_deadline(scope: &mut v8::PinScope<'_, '_>, deadli
         }
     }
     if deadline_ms.is_finite() {
-        diting_runtime::wake_active_loop(scope);
+        diting_runtime::wake_current_loop(scope);
     }
 }
 

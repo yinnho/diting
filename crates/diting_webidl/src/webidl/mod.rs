@@ -109,3 +109,22 @@ pub fn with_op_state<R>(
     let slot = scope.get_slot::<OpStateSlot>().cloned()?;
     Some((f_opt.take().unwrap())(&slot))
 }
+
+/// Borrow the current context's [`OpState`] from an entered `PinScope`.
+///
+/// Checks fast TLS first (when inside `ActiveRealmGuard`), then falls back to
+/// `Context::get_slot::<RealmSlots>()` so callbacks invoked during isolate-wide
+/// foreground task drains still resolve their own context's `OpState`.
+pub fn with_op_state_from_scope<R>(
+    scope: &v8::PinScope<'_, '_>,
+    f: impl FnOnce(&Rc<RefCell<OpState>>) -> R,
+) -> Option<R> {
+    let mut f_opt = Some(f);
+    if let Some(res) =
+        diting_runtime::vm::with_op_state_from_scope(scope, |slot| (f_opt.take().unwrap())(slot))
+    {
+        return Some(res);
+    }
+    let slot = scope.get_slot::<OpStateSlot>().cloned()?;
+    Some((f_opt.take().unwrap())(&slot))
+}

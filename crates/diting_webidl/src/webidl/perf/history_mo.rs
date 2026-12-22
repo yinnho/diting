@@ -962,7 +962,7 @@ webidl_cb!(fn cb_mo_arm(scope, global, _) {
     if !armed {
         set_prop_bool(scope, global, "__moFlushArmed", true);
         if let Some(flush_fn) = prop_fn(scope, global, "__moFlush") {
-            scope.enqueue_microtask(flush_fn);
+            diting_runtime::vm::enqueue_current_microtask(scope, flush_fn);
         }
     }
 });

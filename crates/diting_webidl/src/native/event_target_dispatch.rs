@@ -686,7 +686,7 @@ fn invoke<'a>(
             && v8::StackTrace::current_stack_trace(scope, 1)
                 .is_none_or(|st| st.get_frame_count() == 0)
         {
-            scope.perform_microtask_checkpoint();
+            diting_runtime::vm::perform_current_microtask_checkpoint(scope);
         }
         if ev.truthy(scope, S_IMMEDIATE) {
             break;

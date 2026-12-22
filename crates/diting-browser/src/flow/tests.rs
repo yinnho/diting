@@ -1,6 +1,7 @@
 //! The flow module's tests, split from the module root (ARCHITECTURE.md
 //! P2 god-file ratchet).
 use super::resolve::{available_workflows, is_workflow_name};
+use super::subst::json_interpolate;
 use super::transcript::parse_whisper_segments;
 use super::*;
 
@@ -1331,4 +1332,67 @@ async fn round64_substitute_blocks_expansion_bomb_and_transcript_rejects_extra_p
             .unwrap_err();
         assert!(e.contains("protocol URI"), "{bad_proto} => {e}");
     }
+}
+
+#[tokio::test]
+async fn flow_http_step_plan_honors_dynamic_auto_proxy_and_idempotency() {
+    use diting::diting_net::hedge::HopPlan;
+    use diting::diting_net::wire::Method;
+
+    let pub_url = url::Url::parse("https://api.example.com/v1/items").unwrap();
+    let loopback_url = url::Url::parse("http://127.0.0.1:9999/local").unwrap();
+
+    // Unlearned public GET with an env proxy must enter hedge/failover rather
+    // than pinning single-leg direct (which broke blocked hosts like v2ex).
+    let get_plan = http_step::resolve_http_step_plan(
+        &pub_url,
+        &Method::GET,
+        false,
+        Some("http://127.0.0.1:8118"),
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            get_plan,
+            HopPlan::Hedge { .. } | HopPlan::FailoverOnly { .. }
+        ),
+        "expected hedge/failover for unlearned public GET, got {get_plan:?}"
+    );
+
+    // Loopback stays direct even when an env proxy is configured.
+    let local_plan = http_step::resolve_http_step_plan(
+        &loopback_url,
+        &Method::GET,
+        false,
+        Some("http://127.0.0.1:8118"),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(local_plan, HopPlan::Single { via_proxy: false });
+
+    // Non-idempotent POST never races concurrently unless explicit use_proxy.
+    let post_plan = http_step::resolve_http_step_plan(
+        &pub_url,
+        &Method::POST,
+        false,
+        Some("http://127.0.0.1:8118"),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(post_plan, HopPlan::Single { via_proxy: false });
+
+    let post_proxy_plan = http_step::resolve_http_step_plan(
+        &pub_url,
+        &Method::POST,
+        true,
+        Some("http://127.0.0.1:8118"),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(post_proxy_plan, HopPlan::Single { via_proxy: true });
 }

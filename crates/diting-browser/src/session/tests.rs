@@ -7129,3 +7129,69 @@ async fn http_session_eval_follows_async_navigation_without_split_brain() {
 
     let _ = mgr.close_and_wait(&sid).await;
 }
+
+/// Regression: `wait(predicate)` must succeed on strict-CSP pages that disallow
+/// `'unsafe-eval'` (e.g. x.com / youtube.com), rather than failing with
+/// `EvalError: Code generation from strings disallowed for this context`.
+#[tokio::test]
+async fn wait_predicate_succeeds_under_strict_csp_without_unsafe_eval() {
+    let mut mgr = SessionManager::new();
+    let sid = mgr.create(None, false, vec![], None, None, None, false, false, None);
+    mgr.send(&sid, |reply| SessionCommand::SetContent {
+        html: "<!doctype html><html><head>\
+               <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'none'\">\
+               </head><body><article id='a1'>hello</article></body></html>"
+            .to_string(),
+        reply,
+    })
+    .await
+    .unwrap();
+
+    // Verify page CSP genuinely blocks JS `eval()`.
+    let eval_blocked = mgr
+        .send(&sid, |reply| SessionCommand::Eval {
+            script: "(() => { try { (0, eval)('1+1'); return 'allowed'; } catch (e) { return e.name; } })()"
+                .to_string(),
+            timeout_ms: None,
+            reply,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        eval_blocked.as_str(),
+        Some("EvalError"),
+        "strict CSP must still block in-page JS eval()"
+    );
+
+    // Host `wait(predicate)` must bypass page CSP and match immediately.
+    let res_raw = mgr
+        .send(&sid, |reply| SessionCommand::Wait {
+            selector: None,
+            predicate: Some("document.querySelectorAll('article').length >= 1".to_string()),
+            timeout_ms: 2_000,
+            reply,
+        })
+        .await
+        .expect("wait(predicate) must work under strict CSP");
+    let res: serde_json::Value = serde_json::from_str(&res_raw).unwrap();
+    assert_eq!(res["matched"], true, "got: {res}");
+    assert_eq!(res["detail"], "true", "got: {res}");
+
+    // Syntax error in predicate must still surface cleanly in timeout error.
+    let err = mgr
+        .send(&sid, |reply| SessionCommand::Wait {
+            selector: None,
+            predicate: Some("1 + (".to_string()),
+            timeout_ms: 150,
+            reply,
+        })
+        .await
+        .unwrap_err();
+    let err_s = err.to_string();
+    assert!(
+        err_s.contains("last error:") && err_s.contains("SyntaxError"),
+        "syntax error must surface in last error: {err_s}"
+    );
+
+    let _ = mgr.close_and_wait(&sid).await;
+}
