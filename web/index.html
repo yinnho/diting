@@ -267,19 +267,19 @@ footer a { color: var(--accent); }
 
     <div class="bench-grid">
       <div class="bench-card">
-        <div class="k">Memory &amp; 1→N V8 Pooling (<code>v0.16.3</code>)</div>
-        <div class="v green">7.1 MB Cold</div>
-        <p><strong>11.8–11.9 MB RSS</strong> (12T, <strong>-78.0%</strong> PhysFP vs. v0.16.0). <strong>10 concurrent V8 sessions</strong> fit in <strong>67.5 MB</strong> (<code>K=4</code>) / <strong>56.2 MB</strong> (<code>K=8</code>, +3.74 MB/session); full 3,077-node GitHub SPA loads at <strong>84.9 MB</strong> and reclaims flat to <strong>22.8–25.0 MB</strong> across 4 SPAs.</p>
+        <div class="k">Memory &amp; 1→N V8 Pooling (<code>v0.18.2</code>)</div>
+        <div class="v green">7.3 MB Cold</div>
+        <p><strong>12.2 MB RSS</strong> (12T, <strong>-77.5%</strong> PhysFP vs. pre-pooling). <strong>10 concurrent V8 sessions</strong> fit in <strong>48.4 MB</strong> (<code>K=4</code>, +4.11 MB/session) / <strong>43.6 MB</strong> (<code>K=8</code>, +3.63 MB/session) and reclaim to <strong>10.6 MB</strong> post-close.</p>
       </div>
       <div class="bench-card">
         <div class="k">Upstream WPT Tier-A (47 Suites)</div>
         <div class="v">8,463 / 10,167</div>
-        <p><strong>83.24%</strong> cases (+207 vs. v0.16.0 · +338 vs. v0.18.0) &amp; <strong>99.08%</strong> subtests (1,455,395 / 1,468,962) on unmodified WPT <code>@ 006e026e82</code> (v0.18.1 / <code>ebf2d8cb</code>). <strong>8 suites at 100%</strong> (WebCryptoAPI 338/338, compression 38/38); 18-suite core <strong>867 / 870</strong> (99.66%, 100% Chrome 157 ceiling).</p>
+        <p><strong>83.24%</strong> cases (+338 vs. v0.18.0 · +4,001 vs. baseline) &amp; <strong>99.08%</strong> subtests (1,455,395 / 1,468,962) on unmodified WPT <code>@ 006e026e82</code> (v0.18.1 / <code>ebf2d8cb</code>). <strong>8 suites at 100%</strong> (WebCryptoAPI 338/338, compression 38/38); 18-suite core <strong>867 / 870</strong> (99.66%, 100% Chrome 157 ceiling).</p>
       </div>
       <div class="bench-card">
-        <div class="k">Agent 4-Metric E2E &amp; WebMCP</div>
-        <div class="v green">-92.0% Tokens</div>
-        <p>10/10 completion, 88.9 ms p50 (1.95x faster), 1,517 vs. 18,907 tokens (v0.15.0 suite). Citation Markdown folds inline URLs into <code>[text][1]</code>; native WebMCP cuts GPU procurement by -86.8% tokens.</p>
+        <div class="k">Agent 4-Metric E2E &amp; WebMCP (<code>v0.18.2</code>)</div>
+        <div class="v green">-91.8% Tokens</div>
+        <p><strong>10/10 completion</strong>, <strong>38.3 ms p50</strong>, <strong>12.3 MB cold / 82.5 MB peak RSS</strong>, <strong>1,545 tokens</strong> (vs. 18,907 CDP screenshot+DOM baseline). Citation Markdown folds inline URLs into <code>[text][1]</code>; native WebMCP cuts GPU procurement by -86.8% tokens.</p>
       </div>
       <div class="bench-card">
         <div class="k">Firecrawl v1/v2, MCP &amp; DOM Perf</div>
@@ -289,15 +289,15 @@ footer a { color: var(--accent); }
     </div>
 
     <div class="mem-table-wrap">
-      <div class="mem-table-caption">Memory Footprint (<code>v0.16.3</code>, macOS <code>vmmap</code> PhysFP / RSS, release binary, <code>DITING_EPHEMERAL=1</code>)</div>
+      <div class="mem-table-caption">Memory Footprint (<code>v0.18.2</code>, macOS <code>vmmap</code> PhysFP / RSS, release binary, <code>DITING_EPHEMERAL=1</code>)</div>
       <div class="table-scroll">
         <table class="tiers-table">
           <thead>
             <tr>
               <th>Scenario</th>
-              <th class="num">Before (v0.16.0)</th>
-              <th class="num">v0.16.3 (K=4 default)</th>
-              <th class="num">v0.16.3 (K=8 high-density)</th>
+              <th class="num">Before 1→N Pooling</th>
+              <th class="num">v0.18.2 (K=4 default)</th>
+              <th class="num">v0.18.2 (K=8 high-density)</th>
               <th class="num">Delta</th>
             </tr>
           </thead>
@@ -305,51 +305,37 @@ footer a { color: var(--accent); }
             <tr>
               <td class="tier-name">Cold start (0 sessions)</td>
               <td class="num">32.5 MB (58.3 MB RSS)</td>
-              <td class="num"><strong>7.2 MB</strong> (11.9 MB RSS, 12T)</td>
-              <td class="num"><strong>7.1 MB</strong> (11.8 MB RSS, 12T)</td>
-              <td class="num tier-now">-78.0% PhysFP</td>
-            </tr>
-            <tr>
-              <td class="tier-name">3 concurrent V8 sessions</td>
-              <td class="num">47.5 MB (20T, post-Batch 1)</td>
-              <td class="num"><strong>29.3 MB</strong> (18T)</td>
-              <td class="num"><strong>29.3 MB</strong> (18T)</td>
-              <td class="num tier-now">-38.3%</td>
-            </tr>
-            <tr>
-              <td class="tier-name">5 concurrent V8 sessions</td>
-              <td class="num">70.5 MB (22T, post-Batch 1)</td>
-              <td class="num"><strong>42.9 MB</strong> (19T)</td>
-              <td class="num"><strong>33.3 MB</strong> (18T)</td>
-              <td class="num tier-now">-39.1% / -52.8%</td>
+              <td class="num"><strong>7.3 MB</strong> (12.2 MB RSS, 12T)</td>
+              <td class="num"><strong>7.3 MB</strong> (12.2 MB RSS, 12T)</td>
+              <td class="num tier-now">-77.5% PhysFP</td>
             </tr>
             <tr>
               <td class="tier-name">10 concurrent V8 sessions</td>
               <td class="num">125.0 MB (164.1 MB RSS, 26T)</td>
-              <td class="num"><strong>67.5 MB</strong> (117.9 MB RSS, 20T)</td>
-              <td class="num"><strong>56.2 MB</strong> (104.6 MB RSS, 19T)</td>
-              <td class="num tier-now">-46.0% / -55.0%</td>
+              <td class="num"><strong>48.4 MB</strong> (77.1 MB RSS, 20T)</td>
+              <td class="num"><strong>43.6 MB</strong> (69.6 MB RSS, 19T)</td>
+              <td class="num tier-now">-61.3% / -65.1%</td>
             </tr>
             <tr>
               <td class="tier-name">Marginal cost per session (1 → 10)</td>
               <td class="num">+11.0 MB / session</td>
-              <td class="num"><strong>+5.00 MB / session</strong></td>
-              <td class="num"><strong>+3.74 MB / session</strong></td>
-              <td class="num tier-now">2.2× – 2.9× denser</td>
+              <td class="num"><strong>+4.11 MB / session</strong></td>
+              <td class="num"><strong>+3.63 MB / session</strong></td>
+              <td class="num tier-now">2.7× – 3.0× denser</td>
             </tr>
             <tr>
               <td class="tier-name">After closing all 10 sessions</td>
-              <td class="num">203.9 MB (v0.16.0)</td>
-              <td class="num"><strong>14.9 MB</strong> (16T)</td>
-              <td class="num"><strong>15.3 MB</strong> (16T)</td>
-              <td class="num tier-now">-92.7% / -92.5%</td>
+              <td class="num">203.9 MB</td>
+              <td class="num"><strong>10.6 MB</strong> (17T)</td>
+              <td class="num"><strong>10.6 MB</strong> (17T)</td>
+              <td class="num tier-now">-94.8%</td>
             </tr>
             <tr>
-              <td class="tier-name">Full Heavy GitHub SPA (3,077–3,186 nodes)</td>
-              <td class="num">~218 MB (201.2 MB pre-M1–M4)</td>
-              <td class="num"><strong>84.9 MB</strong> → <strong>23.7 MB</strong> closed (Peak 111.8 MB)</td>
-              <td class="num"><strong>90.3 MB</strong> → <strong>22.8 MB</strong> closed (Peak 116.3 MB)</td>
-              <td class="num tier-now">-61.1% live / -57.8% vs v0.16.2</td>
+              <td class="tier-name">Full Heavy GitHub SPA (3,077 nodes, live → closed)</td>
+              <td class="num">~218 MB</td>
+              <td class="num"><strong>84.9 MB</strong> → <strong>23.7 MB</strong> closed</td>
+              <td class="num"><strong>90.3 MB</strong> → <strong>22.8 MB</strong> closed</td>
+              <td class="num tier-now">-61.1% live / flat reclaim</td>
             </tr>
           </tbody>
         </table>
@@ -374,10 +360,10 @@ footer a { color: var(--accent); }
         <video src="/videos/diting-v0170-launch-en.mp4" poster="/charts/v0170-hero-en.png" controls muted playsinline style="width:100%; display:block;"></video>
       </div>
       <div class="chart-frame" style="background:#faf8f3;">
-        <img src="/charts/fig4-wpt-tier-a-evolution-en.png?v=0.18.1" alt="Diting v0.18.1 official upstream WPT Tier-A 47-suite progress from 43.97% to 83.24% (8,463 / 10,167 cases, 99.08% subtests, 8 suites at 100%, non-encoding 46 suites 80.89%)">
+        <img src="/charts/fig4-wpt-tier-a-evolution-en.png?v=0.18.2" alt="Diting v0.18.1 official upstream WPT Tier-A 47-suite progress from 43.97% to 83.24% (8,463 / 10,167 cases, 99.08% subtests, 8 suites at 100%, non-encoding 46 suites 80.89%)">
       </div>
       <div class="chart-frame" style="background:#f7f5ee;">
-        <img src="/charts/fig14-wpt-v0181-gains-en.png?v=0.18.1" alt="Zero Chromium: +338 more WPT tests passed in Diting v0.18.1 — top 12 suite breakthroughs from v0.18.0 (79.92%) to v0.18.1 (83.24%)">
+        <img src="/charts/fig14-wpt-v0181-gains-en.png?v=0.18.2" alt="Zero Chromium: +338 more WPT tests passed in Diting v0.18.1 — top 12 suite breakthroughs from v0.18.0 (79.92%) to v0.18.1 (83.24%)">
       </div>
     </div>
 
