@@ -38,6 +38,26 @@ pub fn computed_image_text(v: &str) -> String {
             return v.to_string();
         }
         let b = bytes[i];
+        // Skip quoted CSS strings verbatim so color names or `#hex` tokens
+        // inside string literals (e.g. `image-set("red.png" 1x)`) are never rewritten.
+        if b == b'"' || b == b'\'' {
+            let start = i;
+            let quote = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&v[start..i]);
+            continue;
+        }
         if b == b'#' {
             // Hex literal: 3/4/6/8 digits.
             let rest = &v[i + 1..];
@@ -324,4 +344,29 @@ fn find_balanced(v: &str, from: usize) -> Option<usize> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::computed_image_text;
+
+    #[test]
+    fn computed_image_text_preserves_quoted_strings_in_image_set() {
+        let out = computed_image_text(r#"image-set("red.png" 1x, 'blue,green.png' 2x)"#);
+        assert!(
+            out.contains(r#""red.png""#),
+            "quoted red filename must not be color-rewritten: {out}"
+        );
+        assert!(
+            out.contains("'blue,green.png'"),
+            "quoted filename with color word and comma must be preserved verbatim: {out}"
+        );
+        assert!(
+            !out.contains("rgb(255, 0, 0)"),
+            "named color inside quotes must not become rgb(): {out}"
+        );
+        // Unquoted gradient colors outside strings still canonicalize.
+        let grad = computed_image_text("linear-gradient(red,blue)");
+        assert_eq!(grad, "linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255))");
+    }
 }

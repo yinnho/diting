@@ -260,7 +260,7 @@ pub(super) fn rect_box_mapped(
 
 /// Layout simple HTML children inside an SVG `<foreignObject>` box so CSSOM
 /// `getBoundingClientRect` and `elementsFromPoint` see the hosted HTML subtree.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // SVG foreignObject layout forwards borrowed DOM, styles, fonts, and transforms
 pub(super) fn layout_foreign_object(
     tree: &DomTree,
     styles: &HashMap<NodeId, ComputedStyle>,
@@ -285,7 +285,7 @@ pub(super) fn layout_foreign_object(
             _ => None,
         }
     }
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)] // Recursive HTML walk inside foreignObject carrying transform and clip state
     fn walk_fo_html(
         tree: &DomTree,
         styles: &HashMap<NodeId, ComputedStyle>,
@@ -402,7 +402,7 @@ fn svg_font_family(
 }
 
 /// Measure a run with web font binding and map its local bbox through `m`.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // SVG text run measurement takes font metrics, spacing, and scale params
 fn measure_svg_run(
     fonts: &FontBook,
     fams: Option<&str>,
@@ -435,7 +435,7 @@ fn measure_svg_run(
 
 /// Layout and emit ops/boxes for an SVG `<text>` element including direct text
 /// runs, `<tspan>`, and `<textPath>` descendants.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // SVG text layout takes DOM, styles, font book, transform, and paint sink
 pub(super) fn layout_svg_text(
     tree: &DomTree,
     styles: &HashMap<NodeId, ComputedStyle>,

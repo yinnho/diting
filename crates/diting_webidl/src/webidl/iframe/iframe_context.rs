@@ -56,9 +56,7 @@ webidl_cb!(fn cb_child_named_get(scope, args, mut rv) -> Option<()> {
                         rv.set(el);
                         return None;
                     }
-                    if tc.has_caught() {
-                        tc.reset();
-                    }
+                    crate::webidl::core::v8_util::tc_reset_safe!(tc);
                 }
             }
         }
@@ -82,7 +80,7 @@ webidl_cb!(fn cb_child_named_has(scope, args, mut rv) -> Option<()> {
                     let found = call_method(tc, doc, "getElementById", &[prop])
                         .is_some_and(|v| !v.is_null_or_undefined());
                     if tc.has_caught() {
-                        tc.reset();
+                        crate::webidl::core::v8_util::tc_reset_safe!(tc);
                     } else if found {
                         rv.set_bool(true);
                         return None;
@@ -921,7 +919,7 @@ pub(crate) fn with_iframe_child_context<R>(
             tc, global, nid,
         ))?;
         if !prop_bool(tc, el, "isConnected") || tc.has_caught() {
-            tc.reset();
+            crate::webidl::core::v8_util::tc_reset_safe!(tc);
             return None;
         }
         el
@@ -942,7 +940,7 @@ pub(crate) fn with_iframe_child_context<R>(
                 crate::webidl::fetch::blob_form::get_prop(tc, el, "_iframeWin").and_then(as_obj)
             });
         if tc.has_caught() {
-            tc.reset();
+            crate::webidl::core::v8_util::tc_reset_safe!(tc);
             return None;
         }
         if !has_doc {
@@ -1044,8 +1042,8 @@ fn run_script_in_target_context<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     target_ctx: Local<'_, v8::Context>,
     code: &str,
-) -> Result<Option<Local<'s, v8::Value>>, Local<'s, v8::Value>> {
-    let outcome: Result<Option<v8::Global<v8::Value>>, v8::Global<v8::Value>> =
+) -> Result<Option<Local<'s, v8::Value>>, Option<Local<'s, v8::Value>>> {
+    let outcome: Result<Option<v8::Global<v8::Value>>, Option<v8::Global<v8::Value>>> =
         diting_runtime::vm::without_cdp_bridge_privileged(|| {
             v8::scope!(let hs, scope);
             let cscope = &mut v8::ContextScope::new(hs, target_ctx);
@@ -1054,31 +1052,33 @@ fn run_script_in_target_context<'s>(
             let src_s = v8_str(tc, code);
             let compiled = v8::Script::compile(tc, src_s, None);
             if tc.has_caught() {
-                if tc.has_terminated() {
-                    return Err(v8::Global::new(tc, undef));
+                if tc.has_terminated() || tc.is_execution_terminating() {
+                    return Err(None);
                 }
                 let ex = tc.exception().unwrap_or(undef);
                 tc.reset();
-                Err(v8::Global::new(tc, ex))
+                Err(Some(v8::Global::new(tc, ex)))
             } else if let Some(script) = compiled {
                 let res = script.run(tc);
                 if tc.has_caught() {
-                    if tc.has_terminated() {
-                        return Err(v8::Global::new(tc, undef));
+                    if tc.has_terminated() || tc.is_execution_terminating() {
+                        return Err(None);
                     }
                     let ex = tc.exception().unwrap_or(undef);
                     tc.reset();
-                    Err(v8::Global::new(tc, ex))
+                    Err(Some(v8::Global::new(tc, ex)))
                 } else {
                     Ok(res.map(|v| v8::Global::new(tc, v)))
                 }
+            } else if tc.has_terminated() || tc.is_execution_terminating() {
+                Err(None)
             } else {
-                Err(v8::Global::new(tc, undef))
+                Err(Some(v8::Global::new(tc, undef)))
             }
         });
     match outcome {
         Ok(opt_g) => Ok(opt_g.map(|g| Local::new(scope, g))),
-        Err(ex_g) => Err(Local::new(scope, ex_g)),
+        Err(ex_opt) => Err(ex_opt.map(|g| Local::new(scope, g))),
     }
 }
 
@@ -1089,7 +1089,7 @@ fn call_decl_in_target_context<'s>(
     decl: &str,
     this_arg: Local<'_, v8::Value>,
     args_val: Local<'_, v8::Value>,
-) -> Result<Option<Local<'s, v8::Value>>, Local<'s, v8::Value>> {
+) -> Result<Option<Local<'s, v8::Value>>, Option<Local<'s, v8::Value>>> {
     let mut fwd_globals: Vec<v8::Global<v8::Value>> = Vec::new();
     if let Some(arr_obj) = as_obj(args_val) {
         let len = prop_u32(scope, arr_obj, "length").unwrap_or(0).min(1024);
@@ -1105,7 +1105,7 @@ fn call_decl_in_target_context<'s>(
         this_arg.is_null_or_undefined() || this_arg.strict_equals(main_global.into());
     let this_g = (!use_ctx_global).then(|| v8::Global::new(scope, this_arg));
 
-    let outcome: Result<Option<v8::Global<v8::Value>>, v8::Global<v8::Value>> =
+    let outcome: Result<Option<v8::Global<v8::Value>>, Option<v8::Global<v8::Value>>> =
         diting_runtime::vm::without_cdp_bridge_privileged(|| {
             v8::scope!(let hs, scope);
             let cscope = &mut v8::ContextScope::new(hs, target_ctx);
@@ -1115,21 +1115,21 @@ fn call_decl_in_target_context<'s>(
             let src_s = v8_str(tc, &wrapped);
             let compiled = v8::Script::compile(tc, src_s, None);
             if tc.has_caught() {
-                if tc.has_terminated() {
-                    return Err(v8::Global::new(tc, undef));
+                if tc.has_terminated() || tc.is_execution_terminating() {
+                    return Err(None);
                 }
                 let ex = tc.exception().unwrap_or(undef);
                 tc.reset();
-                Err(v8::Global::new(tc, ex))
+                Err(Some(v8::Global::new(tc, ex)))
             } else if let Some(script) = compiled {
                 let fn_val = script.run(tc);
                 if tc.has_caught() {
-                    if tc.has_terminated() {
-                        return Err(v8::Global::new(tc, undef));
+                    if tc.has_terminated() || tc.is_execution_terminating() {
+                        return Err(None);
                     }
                     let ex = tc.exception().unwrap_or(undef);
                     tc.reset();
-                    Err(v8::Global::new(tc, ex))
+                    Err(Some(v8::Global::new(tc, ex)))
                 } else if let Some(func) = fn_val.and_then(as_fn) {
                     let recv: Local<v8::Value> = match this_g.as_ref() {
                         Some(g) => Local::new(tc, g),
@@ -1139,27 +1139,29 @@ fn call_decl_in_target_context<'s>(
                         fwd_globals.iter().map(|g| Local::new(tc, g)).collect();
                     let res = func.call(tc, recv, &call_args);
                     if tc.has_caught() {
-                        if tc.has_terminated() {
-                            return Err(v8::Global::new(tc, undef));
+                        if tc.has_terminated() || tc.is_execution_terminating() {
+                            return Err(None);
                         }
                         let ex = tc.exception().unwrap_or(undef);
                         tc.reset();
-                        Err(v8::Global::new(tc, ex))
+                        Err(Some(v8::Global::new(tc, ex)))
                     } else {
                         Ok(res.map(|v| v8::Global::new(tc, v)))
                     }
                 } else {
                     let msg = v8_str(tc, "Given expression does not evaluate to a function");
                     let err = v8::Exception::type_error(tc, msg);
-                    Err(v8::Global::new(tc, err))
+                    Err(Some(v8::Global::new(tc, err)))
                 }
+            } else if tc.has_terminated() || tc.is_execution_terminating() {
+                Err(None)
             } else {
-                Err(v8::Global::new(tc, undef))
+                Err(Some(v8::Global::new(tc, undef)))
             }
         });
     match outcome {
         Ok(opt_g) => Ok(opt_g.map(|g| Local::new(scope, g))),
-        Err(ex_g) => Err(Local::new(scope, ex_g)),
+        Err(ex_opt) => Err(ex_opt.map(|g| Local::new(scope, g))),
     }
 }
 
@@ -1182,9 +1184,10 @@ webidl_cb!(pub(crate) fn cb_cdp_eval_in_frame(scope, global, args, mut rv) {
     super::iframe_nav::restore_incumbent_window(scope, global, saved_inc);
     match res {
         Ok(val) => rv_opt(&mut rv, val),
-        Err(ex) => {
+        Err(Some(ex)) => {
             scope.throw_exception(ex);
         }
+        Err(None) => {}
     }
 });
 
@@ -1207,9 +1210,10 @@ webidl_cb!(pub(crate) fn cb_cdp_call_in_frame(scope, global, args, mut rv) {
     super::iframe_nav::restore_incumbent_window(scope, global, saved_inc);
     match res {
         Ok(val) => rv_opt(&mut rv, val),
-        Err(ex) => {
+        Err(Some(ex)) => {
             scope.throw_exception(ex);
         }
+        Err(None) => {}
     }
 });
 
@@ -1231,9 +1235,10 @@ webidl_cb!(pub(crate) fn cb_cdp_eval_isolated_world(scope, args, mut rv) {
     let code = args.get(3).to_rust_string_lossy(scope);
     match run_script_in_target_context(scope, ctx, &code) {
         Ok(val) => rv_opt(&mut rv, val),
-        Err(ex) => {
+        Err(Some(ex)) => {
             scope.throw_exception(ex);
         }
+        Err(None) => {}
     }
 });
 
@@ -1255,8 +1260,9 @@ webidl_cb!(pub(crate) fn cb_cdp_call_isolated_world(scope, global, args, mut rv)
     let decl = args.get(3).to_rust_string_lossy(scope);
     match call_decl_in_target_context(scope, global, ctx, &decl, args.get(4), args.get(5)) {
         Ok(val) => rv_opt(&mut rv, val),
-        Err(ex) => {
+        Err(Some(ex)) => {
             scope.throw_exception(ex);
         }
+        Err(None) => {}
     }
 });

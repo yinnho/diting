@@ -141,7 +141,7 @@ fn build_table_rows(
     taffy_tree: &mut TaffyTree<TextLeaf>,
     node_map: &mut HashMap<diting_taffy::tree::NodeId, NodeId>,
     flattened: &mut HashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
-    run_wrappers: &mut Vec<diting_taffy::tree::NodeId>,
+    run_wrappers: &mut std::collections::HashSet<diting_taffy::tree::NodeId>,
     meta: &mut TableBuildMeta,
     rows: &[RowSrc],
     col_authored: &mut Vec<Option<f32>>,
@@ -349,7 +349,7 @@ fn build_table_rows(
                                 }
                             }
                             for w in shells {
-                                run_wrappers.retain(|r| r != &w);
+                                run_wrappers.remove(&w);
                                 let _ = taffy_tree.remove(w);
                             }
                             // #158: the merged run inherits the members' most
@@ -369,7 +369,7 @@ fn build_table_rows(
                             }
                             match taffy_tree.new_with_children(run_wrapper_style(ws), &leaves) {
                                 Ok(wrapper) => {
-                                    run_wrappers.push(wrapper);
+                                    run_wrappers.insert(wrapper);
                                     Some(wrapper)
                                 }
                                 Err(_) => None,
@@ -758,7 +758,7 @@ pub(crate) fn build_table(
     taffy_tree: &mut TaffyTree<TextLeaf>,
     node_map: &mut HashMap<diting_taffy::tree::NodeId, NodeId>,
     flattened: &mut HashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
-    run_wrappers: &mut Vec<diting_taffy::tree::NodeId>,
+    run_wrappers: &mut std::collections::HashSet<diting_taffy::tree::NodeId>,
     meta: &mut TableBuildMeta,
 ) -> Option<diting_taffy::tree::NodeId> {
     let tag_of = |nid: NodeId| -> String {

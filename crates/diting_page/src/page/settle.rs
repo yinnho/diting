@@ -660,8 +660,11 @@ impl Page {
                 let rem_ms = cap
                     .saturating_duration_since(tokio::time::Instant::now())
                     .as_millis() as u64;
+                if rem_ms == 0 {
+                    return;
+                }
                 let prev_timeout = self.navigation_timeout_ms;
-                self.set_navigation_timeout(Some(rem_ms.max(500)));
+                self.set_navigation_timeout(Some(rem_ms));
                 let nav_res = self.process_pending_navigation().await;
                 self.set_navigation_timeout(prev_timeout);
                 if let Err(e) = nav_res {

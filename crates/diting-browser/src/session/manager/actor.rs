@@ -319,6 +319,7 @@ pub(crate) async fn run_session_actor_task(
                 // #276: cumulative quiet pump time (ms) — the idle-shrink clock.
                 let mut idle_ms: u64 = 0;
                 let mut shrunk_this_idle = false;
+                let mut rust_trimmed_this_idle = false;
                 let mut last_shrink_at: Option<std::time::Instant> = None;
                 let session_started_at = std::time::Instant::now();
                 let mut last_v8_active_ns: u64 = 0;
@@ -482,6 +483,7 @@ pub(crate) async fn run_session_actor_task(
                             if v8_ran {
                                 last_v8_active_ns = v8_now;
                                 shrunk_this_idle = false;
+                                rust_trimmed_this_idle = false;
                                 idle_ms = 0;
                                 #[cfg(feature = "screenshot")]
                                 {
@@ -600,17 +602,34 @@ pub(crate) async fn run_session_actor_task(
                                     session_started_at.elapsed(),
                                 );
                                 if trigger != IdleShrinkTrigger::None {
+                                    let mut ran_gc = true;
                                     if diting::env_knobs::realm_shrink() {
                                         let run_gc = !shared_worker
                                             || worker_ctx.try_claim_shared_shrink(
                                                 std::time::Duration::from_secs(10),
                                             );
-                                        actor.page.shrink_js_heap_with_gc(run_gc);
+                                        ran_gc = run_gc;
+                                        if run_gc
+                                            || !rust_trimmed_this_idle
+                                            || trigger != IdleShrinkTrigger::Quiet
+                                        {
+                                            actor.page.shrink_js_heap_with_gc(run_gc);
+                                            crate::release_mem::release_to_os();
+                                            if trigger == IdleShrinkTrigger::Quiet {
+                                                rust_trimmed_this_idle = true;
+                                            }
+                                        }
+                                    } else {
+                                        crate::release_mem::release_to_os();
                                     }
-                                    crate::release_mem::release_to_os();
-                                    last_shrink_at = Some(std::time::Instant::now());
+                                    if ran_gc {
+                                        last_shrink_at = Some(std::time::Instant::now());
+                                    }
                                     idle_ms = 0;
-                                    if trigger == IdleShrinkTrigger::Quiet {
+                                    // Only seal `shrunk_this_idle` once isolate GC actually
+                                    // ran; a sibling throttled on a shared worker retries on
+                                    // the next quiet window instead of permanently skipping GC.
+                                    if trigger == IdleShrinkTrigger::Quiet && ran_gc {
                                         shrunk_this_idle = true;
                                     }
                                     last_v8_active_ns = actor.page.inner.v8_active_ns();
@@ -897,6 +916,7 @@ pub(crate) async fn run_session_actor_task(
                         drain_budget = 1500;
                         idle_ms = 0;
                         shrunk_this_idle = false;
+                        rust_trimmed_this_idle = false;
                     }
                     last_v8_active_ns = actor.page.inner.v8_active_ns();
                     // 11f duty enforcement on the command path: sample busy window

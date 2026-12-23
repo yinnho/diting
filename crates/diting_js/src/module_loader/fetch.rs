@@ -60,7 +60,7 @@ pub(super) fn check_dynamic_module_security(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Async module fetch carries HTTP, CORS, CSP, SRI, and timing context
 pub(super) async fn fetch_module_code(
     url: &str,
     referrer: &str,
@@ -512,7 +512,7 @@ pub(super) async fn fetch_module_code(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // ResourceTiming record helper taking raw HTTP timing/header fields
 fn push_module_rt(
     sink: &std::sync::Arc<std::sync::Mutex<Vec<crate::ops::ResourceTimingRecord>>>,
     url: &str,
@@ -597,7 +597,7 @@ pub(super) struct WorkerFetchParams {
 /// every redirect hop (forwarding creator-doc or worker violations), honors
 /// `WorkerOptions.credentials`, `Referrer-Policy`, CORS tainting across
 /// cross-origin redirects, CORP, and redirect fragment preservation.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Worker module fetch carries HTTP, CSP, CORS, and redirect context
 pub(super) async fn fetch_worker_module_code(
     url: &str,
     proxy_url: Option<&str>,

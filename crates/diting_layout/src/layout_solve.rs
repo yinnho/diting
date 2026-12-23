@@ -72,7 +72,7 @@ pub fn layout_dom_with_paint(
 /// prefetch pass fills this from diting_net. `base_url` is the document URL
 /// relative srcs resolve against to reach the table's absolute keys (same
 /// join the fetchers used).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Public layout entrypoint passing borrowed DOM, styles, viewport, fonts, and caches
 pub fn layout_dom_with_paint_and_images(
     tree: &DomTree,
     styles: &HashMap<NodeId, ComputedStyle>,
@@ -165,7 +165,7 @@ pub(crate) fn expand_wrapped_leaves(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Recursive inline-wrapper expansion carrying borrowed Taffy/style tables
 fn expand_wrapped_leaves_depth(
     node: diting_taffy::tree::NodeId,
     taffy_tree: &TaffyTree<TextLeaf>,
@@ -371,7 +371,7 @@ fn compute_baseline_shifts(
     node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
     styles: &HashMap<NodeId, ComputedStyle>,
     taffy_tree: &TaffyTree<TextLeaf>,
-    run_wrappers: &[diting_taffy::tree::NodeId],
+    run_wrappers: &std::collections::HashSet<diting_taffy::tree::NodeId>,
     fonts: &FontBook,
 ) -> HashMap<diting_taffy::tree::NodeId, f32> {
     let mut shifts: HashMap<diting_taffy::tree::NodeId, f32> = HashMap::new();
@@ -389,8 +389,8 @@ fn compute_baseline_shifts(
         }
         d
     };
-    let mut ordered = run_wrappers.to_vec();
-    ordered.sort_by_key(|w| std::cmp::Reverse(depth(*w)));
+    let mut ordered: Vec<diting_taffy::tree::NodeId> = run_wrappers.iter().copied().collect();
+    ordered.sort_by_key(|w| (std::cmp::Reverse(depth(*w)), u64::from(*w)));
 
     for wrapper in ordered {
         let children = taffy_tree.children(wrapper).unwrap_or_default().to_vec();
@@ -517,7 +517,7 @@ fn atomic_vertical_align_raise(
 }
 
 /// Baseline of one run item below its border-box top.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Recursive baseline measurement carrying borrowed Taffy/DOM/style tables
 fn item_baseline(
     tree: &DomTree,
     node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
@@ -634,7 +634,7 @@ pub struct SolvedGeometry {
     pub(crate) images_dims_only: bool,
     pub(crate) static_pos: HashMap<NodeId, (f32, f32)>,
     pub(crate) baseline_shifts: HashMap<diting_taffy::tree::NodeId, f32>,
-    pub(crate) run_wrappers: Vec<diting_taffy::tree::NodeId>,
+    pub(crate) run_wrappers: std::collections::HashSet<diting_taffy::tree::NodeId>,
     pub(crate) collapsed_edges: HashMap<NodeId, [bool; 4]>,
     pub(crate) flattened: HashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
     /// The synthetic ICB the walk roots at; `None` marks an aborted solve
@@ -733,7 +733,7 @@ impl SolvedGeometry {
             images_dims_only: false,
             static_pos: HashMap::new(),
             baseline_shifts: HashMap::new(),
-            run_wrappers: Vec::new(),
+            run_wrappers: std::collections::HashSet::new(),
             collapsed_edges: HashMap::new(),
             flattened: HashMap::new(),
             icb_node: None,
@@ -777,7 +777,7 @@ pub fn layout_solve(
 /// [`layout_solve`] backed by a persistent [`PersistentImageCache`] and
 /// selectable [`ImageDecodeMode`] (`DimensionsOnly` for `GeometryOnly` layout
 /// solves, `FullRgba` for paint/screenshot runs).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Public cached layout solve API taking explicit borrowed inputs
 pub fn layout_solve_with_cache(
     tree: &DomTree,
     styles: &HashMap<NodeId, ComputedStyle>,
@@ -813,7 +813,7 @@ pub fn layout_solve_with_cache(
 /// orphan subtree's topmost element — the whole downstream build
 /// (build_element walk, layout_collect) runs from it, and the ICB is that
 /// subtree's own viewport.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Public subtree layout solve API taking explicit borrowed inputs
 pub fn layout_solve_rooted(
     tree: &DomTree,
     styles: &HashMap<NodeId, ComputedStyle>,
@@ -842,7 +842,7 @@ pub fn layout_solve_rooted(
 /// [`ImageDecodeMode`]. Even when `image_cache` is `None`, one local cache is
 /// shared across classic-scrollbar retry passes so images never re-decode
 /// within a single solve.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Public cached subtree layout solve API taking explicit borrowed inputs
 pub fn layout_solve_rooted_with_cache(
     tree: &DomTree,
     styles: &HashMap<NodeId, ComputedStyle>,
@@ -964,7 +964,7 @@ pub fn layout_solve_rooted_with_cache(
     solved
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Core layout solve pass passing borrowed DOM, styles, fonts, and caches
 fn solve_pass(
     tree: &DomTree,
     styles: &HashMap<NodeId, ComputedStyle>,
@@ -1084,7 +1084,8 @@ fn solve_pass(
     // post-layout baseline-alignment pass (blitz#750 family) — they can't be
     // re-identified structurally (inline-block boxes share the same taffy
     // style), so the builders log them as they create them.
-    let mut run_wrappers: Vec<diting_taffy::tree::NodeId> = Vec::new();
+    let mut run_wrappers: std::collections::HashSet<diting_taffy::tree::NodeId> =
+        std::collections::HashSet::new();
     // Table span bookkeeping (rowspan/colspan): build_table logs each spanned
     // table here; the post-layout fixup reads the placeholder geometry and
     // places the lifted absolute cells over their spanned band.

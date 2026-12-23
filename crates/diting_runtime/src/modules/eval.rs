@@ -87,9 +87,14 @@ pub(crate) fn oneshot<T>() -> (OneshotSender<T>, OneshotReceiver<T>) {
 
 impl<T> OneshotSender<T> {
     pub(crate) fn send(self, value: T) {
-        let mut inner = self.inner.borrow_mut();
-        inner.value = Some(value);
-        if let Some(waker) = inner.waker.take() {
+        let waker = {
+            let mut inner = self.inner.borrow_mut();
+            inner.value = Some(value);
+            inner.waker.take()
+        };
+        // Drop the RefCell guard BEFORE waking so a synchronous Waker that
+        // re-polls the receiver cannot trigger a RefCell borrow panic.
+        if let Some(waker) = waker {
             waker.wake();
         }
         // self drops at the end of this fn; Drop sees the value present and
@@ -100,12 +105,17 @@ impl<T> OneshotSender<T> {
 impl<T> Drop for OneshotSender<T> {
     fn drop(&mut self) {
         // Only a signal when nothing was sent (send() marks by value).
-        let mut inner = self.inner.borrow_mut();
-        if inner.value.is_none() {
-            inner.sender_dropped = true;
-            if let Some(waker) = inner.waker.take() {
-                waker.wake();
+        let waker = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.value.is_none() {
+                inner.sender_dropped = true;
+                inner.waker.take()
+            } else {
+                None
             }
+        };
+        if let Some(waker) = waker {
+            waker.wake();
         }
     }
 }
@@ -240,41 +250,45 @@ fn take_state(
 fn on_fulfilled(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments<'_>,
-    _rv: v8::ReturnValue,
+    rv: v8::ReturnValue,
 ) {
-    let Some((mut state, still_pending)) = take_state(scope, args.data()) else {
-        return;
-    };
-    if let Some(map) = module_map_from_scope(scope) {
-        map.pending_mod_evaluation.set(still_pending);
-        map.wake();
-    }
-    if let Some(sender) = state.sender.take() {
-        sender.send(Ok(()));
-    }
+    crate::op_reg::guard_v8_fn(scope, args, rv, |scope, args, _rv| {
+        let Some((mut state, still_pending)) = take_state(scope, args.data()) else {
+            return;
+        };
+        if let Some(map) = module_map_from_scope(scope) {
+            map.pending_mod_evaluation.set(still_pending);
+            map.wake();
+        }
+        if let Some(sender) = state.sender.take() {
+            sender.send(Ok(()));
+        }
+    });
 }
 
 fn on_rejected(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments<'_>,
-    _rv: v8::ReturnValue,
+    rv: v8::ReturnValue,
 ) {
-    let Some((mut state, still_pending)) = take_state(scope, args.data()) else {
-        return;
-    };
-    if let Some(map) = module_map_from_scope(scope) {
-        map.pending_mod_evaluation.set(still_pending);
-        map.wake();
-    }
-    let err = args.get(0);
-    // HTML §8.1.6.5 "run a module script": an uncaught exception from a
-    // `<script type="module">` is reported via "report an exception" on
-    // `window` (NOT as `unhandledrejection`), with the exact JS exception object.
-    report_module_uncaught_error(scope, err, &state.url);
-    let msg = value_to_message(scope, err);
-    if let Some(sender) = state.sender.take() {
-        sender.send(Err(ModuleEvalError::Threw(msg)));
-    }
+    crate::op_reg::guard_v8_fn(scope, args, rv, |scope, args, _rv| {
+        let Some((mut state, still_pending)) = take_state(scope, args.data()) else {
+            return;
+        };
+        if let Some(map) = module_map_from_scope(scope) {
+            map.pending_mod_evaluation.set(still_pending);
+            map.wake();
+        }
+        let err = args.get(0);
+        // HTML §8.1.6.5 "run a module script": an uncaught exception from a
+        // `<script type="module">` is reported via "report an exception" on
+        // `window` (NOT as `unhandledrejection`), with the exact JS exception object.
+        report_module_uncaught_error(scope, err, &state.url);
+        let msg = value_to_message(scope, err);
+        if let Some(sender) = state.sender.take() {
+            sender.send(Err(ModuleEvalError::Threw(msg)));
+        }
+    });
 }
 
 impl ModuleMap {
@@ -415,10 +429,10 @@ impl ModuleMap {
 /// A V8 value → its message string. `String(v)` coercion covers Error
 /// objects (message) and raw rejections alike.
 fn value_to_message(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> String {
-    let string = value
-        .to_string(scope)
-        .unwrap_or_else(|| v8::String::new(scope, "<unprintable exception>").unwrap());
-    string.to_rust_string_lossy(scope)
+    match value.to_string(scope) {
+        Some(string) => string.to_rust_string_lossy(scope),
+        None => "<unprintable exception>".to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -623,5 +637,47 @@ mod tests {
                 .unwrap(),
             "true"
         );
+    }
+
+    #[test]
+    fn oneshot_sender_drops_refcell_before_reentrant_waker() {
+        use std::sync::Arc;
+        use std::task::Wake;
+
+        thread_local! {
+            static REENTRANT_RX: RefCell<Option<OneshotReceiver<u32>>> = const { RefCell::new(None) };
+            static REENTRANT_GOT: RefCell<Option<Result<u32, Dropped>>> = const { RefCell::new(None) };
+        }
+        struct TlWaker;
+        impl Wake for TlWaker {
+            fn wake(self: Arc<Self>) {
+                REENTRANT_RX.with(|slot| {
+                    if let Some(mut rx) = slot.borrow_mut().take() {
+                        let mut cx = Context::from_waker(Waker::noop());
+                        if let Poll::Ready(res) = Pin::new(&mut rx).poll(&mut cx) {
+                            REENTRANT_GOT.with(|g| *g.borrow_mut() = Some(res));
+                        }
+                    }
+                });
+            }
+        }
+
+        // 1) send() path with synchronous re-entrant Waker
+        let (tx, mut rx) = oneshot::<u32>();
+        let waker = Waker::from(Arc::new(TlWaker));
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(Pin::new(&mut rx).poll(&mut cx), Poll::Pending));
+        REENTRANT_RX.with(|slot| *slot.borrow_mut() = Some(rx));
+        REENTRANT_GOT.with(|g| *g.borrow_mut() = None);
+        tx.send(42);
+        REENTRANT_GOT.with(|g| assert!(matches!(*g.borrow(), Some(Ok(42)))));
+
+        // 2) Drop path with synchronous re-entrant Waker
+        let (tx2, mut rx2) = oneshot::<u32>();
+        assert!(matches!(Pin::new(&mut rx2).poll(&mut cx), Poll::Pending));
+        REENTRANT_RX.with(|slot| *slot.borrow_mut() = Some(rx2));
+        REENTRANT_GOT.with(|g| *g.borrow_mut() = None);
+        drop(tx2);
+        REENTRANT_GOT.with(|g| assert!(matches!(*g.borrow(), Some(Err(Dropped)))));
     }
 }

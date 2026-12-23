@@ -21,12 +21,13 @@ crate::webidl::core::v8_util::ext_refs!(=>
 
 const STALL_MS: f64 = 5000.0;
 
-// Shared state slot layout (Array len 5):
+// Shared state slot layout (Array len 6):
 // 0: unused (MessagePort state migrated to PRIV_MP_REC)
 // 1: port_reg Set (live MessagePort instances)
 // 2: sweep_armed (Boolean)
 // 3: orig_recover (Function | Null)
 // 4: mint_tok Object (unforgeable internal constructor token)
+// 5: sweep_timer_id (Number | Null)
 
 fn mp_slot_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
     let k =
@@ -745,6 +746,15 @@ fn mp_port_sweep(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>
             let _ = reg.delete(scope, p.into());
         }
     }
+    if reg.size() == 0 && idx_bool(scope, st, 2) {
+        if let Some(tid) = st.get_index(scope, 5).filter(|v| !v.is_null_or_undefined()) {
+            let _ = call_global(scope, global, "clearInterval", &[tid]);
+        }
+        let fv = v8::Boolean::new(scope, false);
+        let nv = v8::null(scope);
+        st.set_index(scope, 2, fv.into());
+        st.set_index(scope, 5, nv.into());
+    }
 }
 
 webidl_cb!(fn cb_mp_ctor(scope, args, mut rv) {
@@ -1017,7 +1027,11 @@ fn new_port_pair_impl<'s>(
             let sv: Local<v8::Value> = v8::Integer::new(scope, slot).into();
             let sweep_fn = mk_fn(scope, cb_mp_interval_sweep, "", 0, sv);
             let ms = v8::Integer::new(scope, 5000);
-            let _ = call_global(scope, global, "setInterval", &[sweep_fn.into(), ms.into()]);
+            if let Some(tid) =
+                call_global(scope, global, "setInterval", &[sweep_fn.into(), ms.into()])
+            {
+                st.set_index(scope, 5, tid);
+            }
         }
     }
     let pair = v8::Array::new(scope, 2);
@@ -1116,7 +1130,7 @@ webidl_cb!(fn cb_mp_recover_wrap(scope, args, mut rv) {
 });
 
 pub fn install_message_port(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let state = v8::Array::new(scope, 5);
+    let state = v8::Array::new(scope, 6);
     let reg = v8::Set::new(scope);
     let fv = v8::Boolean::new(scope, false);
     let orig_rec = priv_get(scope, global, b"diting#g:mt_recover_termination")
@@ -1128,6 +1142,7 @@ pub fn install_message_port(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, 
     state.set_index(scope, 2, fv.into());
     state.set_index(scope, 3, orig_rec);
     state.set_index(scope, 4, mint.into());
+    state.set_index(scope, 5, v8::null(scope).into());
     let slot = alloc_patch_slot(scope, global, state.into());
     let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();
     let priv_k = mp_slot_priv_key(scope);

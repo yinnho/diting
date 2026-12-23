@@ -192,7 +192,77 @@ fn record_worker_script_telemetry(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct WorkerRedirectCsp {
+    csp: crate::security::CspPolicyList,
+    doc_url: Option<url::Url>,
+    doc_url_s: String,
+    doc_ref_s: String,
+    parent_wid: Option<String>,
+    parent_waker: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl WorkerRedirectCsp {
+    fn from_spec(spec: &WorkerSpawnSpec) -> Option<Self> {
+        if spec.creator_csp.is_empty() && spec.creator_csp_ro.is_empty() {
+            return None;
+        }
+        let mut csp = crate::security::CspPolicyList::default();
+        if !spec.creator_csp.is_empty() {
+            csp.add_header_value(&spec.creator_csp);
+        }
+        if !spec.creator_csp_ro.is_empty() {
+            csp.add_report_only_header_value(&spec.creator_csp_ro);
+        }
+        csp.set_reporting_headers(
+            spec.creator_reporting_endpoints.clone(),
+            spec.creator_report_to.clone(),
+        );
+        if csp.is_empty() {
+            return None;
+        }
+        Some(Self {
+            csp,
+            doc_url: url::Url::parse(&spec.parent_href).ok(),
+            doc_url_s: spec.parent_href.clone(),
+            doc_ref_s: spec.creator_referrer.clone(),
+            parent_wid: spec.parent_wid.clone(),
+            parent_waker: spec.parent_waker.clone(),
+        })
+    }
+
+    fn check_redirect_target(
+        &mut self,
+        sup: &JsWorkerSupervisor,
+        candidate_url: &str,
+    ) -> Result<(), String> {
+        let Ok(u) = url::Url::parse(candidate_url) else {
+            return Err("Blocked by Content-Security-Policy (worker-src)".to_string());
+        };
+        let ctx = crate::security::ViolationCtx::simple(
+            self.doc_url.as_ref(),
+            &self.doc_url_s,
+            &self.doc_ref_s,
+        );
+        let allowed = self.csp.check_url_and_record(ctx, "worker", &u, None, true);
+        let vs = self.csp.take_violations();
+        if !vs.is_empty() {
+            if let Some(ref pwid) = self.parent_wid {
+                sup.push_nested_csp_violations(pwid, vs);
+            } else {
+                sup.push_creator_csp_violations(vs);
+            }
+            if let Some(ref w) = self.parent_waker {
+                w();
+            }
+        }
+        if !allowed {
+            return Err("Blocked by Content-Security-Policy (worker-src)".to_string());
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // worker script fetch carries spec/telemetry/CSP plumbing
 pub(crate) async fn fetch_worker_http_script(
     sup: &JsWorkerSupervisor,
     env: &ParentEnvSnapshot,
@@ -207,6 +277,7 @@ pub(crate) async fn fetch_worker_http_script(
     worker_seq_base: u64,
     seq_counter: &AtomicU64,
     out_timing: Option<&mut Option<WorkerTopScriptTiming>>,
+    mut redirect_csp: Option<&mut WorkerRedirectCsp>,
 ) -> Result<ResolvedTopScript, String> {
     let parsed = url::Url::parse(req_url).map_err(|e| format!("Invalid worker URL: {e}"))?;
     validate_fetch_url(&parsed)?;
@@ -402,9 +473,26 @@ pub(crate) async fn fetch_worker_http_script(
             }
         }
         for hop in &resp.redirect_hops {
+            if let Some(rcsp) = redirect_csp.as_deref_mut() {
+                rcsp.check_redirect_target(sup, &hop.url)?;
+            }
             ensure_same_origin(same_origin_caller, &hop.url)?;
             if is_url_blocked(&hop.url, &env.blocked_urls) {
                 return Err("Blocked by URL blocklist".to_string());
+            }
+        }
+        let was_redirected = !resp.redirected_from.is_empty()
+            || !resp.redirect_hops.is_empty()
+            || resp.url.as_str() != target_url.as_str();
+        if was_redirected {
+            if let Some(rcsp) = redirect_csp.as_deref_mut() {
+                if !resp
+                    .redirect_hops
+                    .last()
+                    .is_some_and(|h| h.url == resp.url.as_str())
+                {
+                    rcsp.check_redirect_target(sup, resp.url.as_str())?;
+                }
             }
         }
         ensure_same_origin(same_origin_caller, resp.url.as_str())?;
@@ -498,6 +586,9 @@ pub(crate) async fn fetch_worker_http_script(
                     validate_fetch_url(&next_u)?;
                     if is_url_blocked(next_u.as_str(), &env.blocked_urls) {
                         return Err("Blocked by URL blocklist".to_string());
+                    }
+                    if let Some(rcsp) = redirect_csp.as_deref_mut() {
+                        rcsp.check_redirect_target(sup, next_u.as_str())?;
                     }
                     ensure_same_origin(same_origin_caller, next_u.as_str())?;
                     cur_url = next_u;
@@ -748,6 +839,7 @@ pub(crate) async fn resolve_top_level_worker_script_ex(
         } else {
             "same-origin"
         };
+        let mut redirect_csp = WorkerRedirectCsp::from_spec(spec);
         let resolved = fetch_worker_http_script(
             sup,
             env,
@@ -762,6 +854,7 @@ pub(crate) async fn resolve_top_level_worker_script_ex(
             worker_seq_base,
             seq_counter,
             out_timing,
+            redirect_csp.as_mut(),
         )
         .await?;
         return Ok(resolved);
@@ -821,6 +914,7 @@ pub(crate) fn build_sync_import_fetcher(
                                     worker_seq_base,
                                     &seq_cl,
                                     None,
+                                    None,
                                 ) => r.map(|r| (r.code, r.effective_url)),
                                 _ = cancel_rx => Err("importScripts cancelled".to_string()),
                             }
@@ -862,7 +956,7 @@ pub(crate) fn build_sync_import_fetcher(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_url_blocked, resolve_top_level_worker_script};
+    use super::{is_url_blocked, resolve_top_level_worker_script, WorkerRedirectCsp};
     use crate::worker_thread::{JsWorkerSupervisor, ParentEnvSnapshot};
     use diting_webidl::worker_bridge::{SharedOriginContext, WorkerNavigatorInit, WorkerSpawnSpec};
     use std::sync::atomic::AtomicU64;
@@ -933,5 +1027,60 @@ mod tests {
             .err()
             .expect("oversized blob worker script must be rejected");
         assert!(err.contains("exceeded fetch body limit"), "got: {err}");
+    }
+
+    #[test]
+    fn worker_redirect_csp_blocks_disallowed_redirect_and_records_violation() {
+        let sup = JsWorkerSupervisor::new(
+            SharedOriginContext::new(),
+            Arc::new(tokio::sync::Notify::new()),
+            None,
+        );
+        let spec = WorkerSpawnSpec {
+            wid: "w-t2c-redirect".to_string(),
+            script_url: "https://a.test/start.js".to_string(),
+            name: String::new(),
+            is_module: false,
+            credentials: "same-origin".to_string(),
+            caller_origin: "https://a.test".to_string(),
+            parent_href: "https://a.test/index.html".to_string(),
+            partition_key: String::new(),
+            parent_time_origin: 0.0,
+            parent_is_secure_context: true,
+            parent_coi: false,
+            is_shared: false,
+            extended_lifetime: false,
+            initial_connect_port: None,
+            shared_key: None,
+            shared_lifecycle: None,
+            csp_blocked: false,
+            creator_csp: "worker-src 'self'".to_string(),
+            creator_csp_ro: String::new(),
+            creator_reporting_endpoints: String::new(),
+            creator_report_to: String::new(),
+            creator_referrer: String::new(),
+            creator_referrer_policy: String::new(),
+            navigator: WorkerNavigatorInit::default(),
+            snapshotted_blob: None,
+            nesting_depth: 0,
+            parent_wid: None,
+            parent_waker: None,
+        };
+        let mut rcsp = WorkerRedirectCsp::from_spec(&spec).expect("creator CSP active");
+        assert!(
+            rcsp.check_redirect_target(&sup, "https://a.test/next.js")
+                .is_ok(),
+            "same-origin redirect allowed by worker-src 'self' must pass"
+        );
+        let err = rcsp
+            .check_redirect_target(&sup, "https://evil.test/next.js")
+            .expect_err("redirect violating worker-src 'self' must be blocked");
+        assert!(err.contains("Content-Security-Policy"), "got: {err}");
+        let violations = sup.drain_creator_csp_violations();
+        assert_eq!(
+            violations.len(),
+            1,
+            "blocked worker redirect must record a creator CSP violation"
+        );
     }
 }

@@ -642,17 +642,11 @@ async fn do_fetch_with_prefetch_inner(
         deadline_ms.saturating_sub(started.elapsed().as_millis() as u64),
     );
     let needs_rendered_html = req.tables || req.format == OutputFormat::Html;
-    if needs_rendered_html && !explicit_stage_settled && req.format == OutputFormat::Html {
+    if req.format == OutputFormat::Html && !explicit_stage_settled {
         let _ = page
             .wait_for_rendered_text(req.selector.as_deref(), content_budget)
             .await;
     }
-    let rendered_html = if needs_rendered_html {
-        page.export_rendered_dom(&diting::diting_dom::DomExportOptions::html_document())
-            .html
-    } else {
-        String::new()
-    };
     let rendered = match req.format {
         OutputFormat::Html => String::new(),
         OutputFormat::Markdown | OutputFormat::Citations => {
@@ -693,6 +687,14 @@ async fn do_fetch_with_prefetch_inner(
             }
             text
         }
+    };
+    // Export rendered HTML AFTER the SPA settle/wait above so `tables: true`
+    // sees JS-populated tables rather than the pre-settle shell.
+    let rendered_html = if needs_rendered_html {
+        page.export_rendered_dom(&diting::diting_dom::DomExportOptions::html_document())
+            .html
+    } else {
+        String::new()
     };
 
     // Cost knobs (#279) — the explicit opt-in for expensive work,

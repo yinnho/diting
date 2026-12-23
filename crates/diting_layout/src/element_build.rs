@@ -59,7 +59,7 @@ pub(crate) fn build_element(
     taffy_tree: &mut TaffyTree<TextLeaf>,
     node_map: &mut HashMap<diting_taffy::tree::NodeId, NodeId>,
     flattened: &mut HashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
-    run_wrappers: &mut Vec<diting_taffy::tree::NodeId>,
+    run_wrappers: &mut std::collections::HashSet<diting_taffy::tree::NodeId>,
     meta: &mut TableBuildMeta,
 ) -> Option<diting_taffy::tree::NodeId> {
     build_element_with_ctx(
@@ -87,7 +87,7 @@ fn build_element_with_ctx(
     taffy_tree: &mut TaffyTree<TextLeaf>,
     node_map: &mut HashMap<diting_taffy::tree::NodeId, NodeId>,
     flattened: &mut HashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
-    run_wrappers: &mut Vec<diting_taffy::tree::NodeId>,
+    run_wrappers: &mut std::collections::HashSet<diting_taffy::tree::NodeId>,
     meta: &mut TableBuildMeta,
     parent_ctx: Option<(NodeId, ResolvedTextCtx)>,
 ) -> Option<diting_taffy::tree::NodeId> {
@@ -222,7 +222,7 @@ pub(crate) fn flush_run_into(
     run: &mut Vec<RunSeg>,
     direct: &mut Vec<diting_taffy::tree::NodeId>,
     taffy_tree: &mut TaffyTree<TextLeaf>,
-    run_wrappers: &mut Vec<diting_taffy::tree::NodeId>,
+    run_wrappers: &mut std::collections::HashSet<diting_taffy::tree::NodeId>,
     clip: Option<NodeId>,
 ) {
     if run.is_empty() {
@@ -467,7 +467,7 @@ pub(crate) fn flush_run_into(
             }
         }
         if let Ok(wrapper) = taffy_tree.new_with_children(wstyle, &leaves) {
-            run_wrappers.push(wrapper);
+            run_wrappers.insert(wrapper);
             direct.push(wrapper);
         }
     }
@@ -487,22 +487,26 @@ fn disable_flex_shrink(taffy_tree: &mut TaffyTree<TextLeaf>, node: diting_taffy:
 /// collapsing percentage-width children (`width: 100%` `<input>` inside
 /// `<span>`) to 0 + padding/border instead of resolving against the enclosing
 /// block container (CSS 2.1 §10.1 / §10.2). Multi-item `nowrap` wrappers stay
-/// intact so unbreakable phrases cannot split across lines.
+/// intact so unbreakable phrases cannot split across lines, and multi-item
+/// wrapping wrappers stay intact inside a `nowrap` container so
+/// `<span style="white-space: normal">` retains its wrapping behavior.
 fn unwrap_inline_run_wrappers(
     taffy_tree: &mut TaffyTree<TextLeaf>,
-    run_wrappers: &mut Vec<diting_taffy::tree::NodeId>,
+    run_wrappers: &mut std::collections::HashSet<diting_taffy::tree::NodeId>,
     nodes: Vec<diting_taffy::tree::NodeId>,
+    enclosing_nowrap: bool,
 ) -> Vec<diting_taffy::tree::NodeId> {
     let mut out = Vec::with_capacity(nodes.len());
     for n in nodes {
         let should_unwrap = run_wrappers.contains(&n)
-            && (taffy_tree
-                .style(n)
-                .is_ok_and(|st| st.flex_wrap != diting_taffy::prelude::FlexWrap::NoWrap)
-                || taffy_tree.children(n).map_or(0, |c| c.len()) <= 1);
+            && (taffy_tree.children(n).map_or(0, |c| c.len()) <= 1
+                || (!enclosing_nowrap
+                    && taffy_tree
+                        .style(n)
+                        .is_ok_and(|st| st.flex_wrap != diting_taffy::prelude::FlexWrap::NoWrap)));
         if should_unwrap {
             let kids = taffy_tree.children(n).unwrap_or_default().to_vec();
-            run_wrappers.retain(|r| *r != n);
+            run_wrappers.remove(&n);
             let _ = taffy_tree.remove(n);
             out.extend(kids);
         } else {
@@ -524,7 +528,7 @@ pub(crate) fn build_flow_children(
     taffy_tree: &mut TaffyTree<TextLeaf>,
     node_map: &mut HashMap<diting_taffy::tree::NodeId, NodeId>,
     flattened: &mut HashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
-    run_wrappers: &mut Vec<diting_taffy::tree::NodeId>,
+    run_wrappers: &mut std::collections::HashSet<diting_taffy::tree::NodeId>,
     meta: &mut TableBuildMeta,
     child_ids: &[NodeId],
     owner: RunOwner<'_>,
@@ -901,8 +905,21 @@ pub(crate) fn build_flow_children(
                 } else {
                     node_map.remove(&sub);
                     let _ = taffy_tree.remove(sub);
-                    let sub_children =
-                        unwrap_inline_run_wrappers(taffy_tree, run_wrappers, sub_children);
+                    let enclosing_nowrap = match owner {
+                        RunOwner::Element { style, .. } => style
+                            .white_space
+                            .unwrap_or(WhiteSpace::Normal)
+                            .no_soft_wrap(),
+                        RunOwner::AnonymousColumn { container_ws, .. } => {
+                            container_ws.no_soft_wrap()
+                        }
+                    };
+                    let sub_children = unwrap_inline_run_wrappers(
+                        taffy_tree,
+                        run_wrappers,
+                        sub_children,
+                        enclosing_nowrap,
+                    );
                     if owner_id.is_none() {
                         run.push(RunSeg::Nodes(sub_children.clone()));
                         if !sub_children.is_empty() {
@@ -969,7 +986,7 @@ fn build_element_inner(
     taffy_tree: &mut TaffyTree<TextLeaf>,
     node_map: &mut HashMap<diting_taffy::tree::NodeId, NodeId>,
     flattened: &mut HashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
-    run_wrappers: &mut Vec<diting_taffy::tree::NodeId>,
+    run_wrappers: &mut std::collections::HashSet<diting_taffy::tree::NodeId>,
     meta: &mut TableBuildMeta,
     parent_ctx: Option<(NodeId, ResolvedTextCtx)>,
 ) -> Option<diting_taffy::tree::NodeId> {
@@ -1226,7 +1243,7 @@ pub(crate) fn build_normal_sibling(
     taffy_tree: &mut TaffyTree<TextLeaf>,
     node_map: &mut HashMap<diting_taffy::tree::NodeId, NodeId>,
     flattened: &mut HashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
-    run_wrappers: &mut Vec<diting_taffy::tree::NodeId>,
+    run_wrappers: &mut std::collections::HashSet<diting_taffy::tree::NodeId>,
     meta: &mut TableBuildMeta,
     atomic_container: bool,
     font_size: f32,
@@ -1262,7 +1279,7 @@ pub(crate) fn build_normal_sibling(
                     run_wrapper_style(ifc_white_space(tree, styles, child, false)),
                     &[leaf],
                 ) {
-                    run_wrappers.push(wrapper);
+                    run_wrappers.insert(wrapper);
                     direct.push(wrapper);
                 }
             }
@@ -1297,7 +1314,7 @@ pub(crate) fn build_normal_sibling(
                 run_wrapper_style(ifc_white_space(tree, styles, child, false)),
                 &[sub],
             ) {
-                run_wrappers.push(wrapper);
+                run_wrappers.insert(wrapper);
                 direct.push(wrapper);
             }
         }
@@ -1390,8 +1407,13 @@ pub(crate) fn build_normal_sibling(
                 // SlotMap key) — drop the stale node_map entry with it.
                 node_map.remove(&sub);
                 let _ = taffy_tree.remove(sub);
-                let sub_children =
-                    unwrap_inline_run_wrappers(taffy_tree, run_wrappers, sub_children);
+                let enclosing_nowrap = ifc_white_space(tree, styles, child, is_text).no_soft_wrap();
+                let sub_children = unwrap_inline_run_wrappers(
+                    taffy_tree,
+                    run_wrappers,
+                    sub_children,
+                    enclosing_nowrap,
+                );
                 leaves.extend(sub_children.clone());
                 // The element keeps its DOM identity boxless — the union
                 // pass after the collect walk rebuilds a rect from the kids.
@@ -1406,7 +1428,7 @@ pub(crate) fn build_normal_sibling(
                 pin_leaf_widths(taffy_tree, &leaves);
             }
             if let Ok(wrapper) = taffy_tree.new_with_children(run_wrapper_style(ws), &leaves) {
-                run_wrappers.push(wrapper);
+                run_wrappers.insert(wrapper);
                 direct.push(wrapper);
             }
         }

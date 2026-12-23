@@ -13,6 +13,7 @@ pub(crate) mod observable;
 pub(crate) mod observable_consumers;
 pub(crate) mod observable_from;
 pub(crate) mod observable_ops;
+pub(crate) mod popup_opener;
 pub(crate) mod prelude_bridge;
 pub(crate) mod registry;
 pub(crate) mod runtime_shims;

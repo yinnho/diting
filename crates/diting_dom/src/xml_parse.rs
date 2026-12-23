@@ -473,6 +473,13 @@ impl<'a> XmlParser<'a> {
                 self.parse_text();
             }
         }
+        if self.strict
+            && self.error.is_none()
+            && self.pos < self.bytes.len()
+            && self.node_count >= MAX_XML_NODES
+        {
+            self.fail("error on line 1: XML node limit exceeded");
+        }
     }
 
     fn parse_comment(&mut self) {
@@ -1377,5 +1384,23 @@ mod tests {
         assert!(len_attr.query_selector("a").unwrap().is_some());
 
         assert!(parse_xml_strict("<!DOCTYPE r [%pe;]><r/>").is_ok());
+    }
+
+    #[test]
+    fn strict_xml_rejects_node_limit_overflow_instead_of_truncating() {
+        let mut xml = String::with_capacity(MAX_XML_NODES * 4 + 16);
+        xml.push_str("<r>");
+        for _ in 0..=MAX_XML_NODES {
+            xml.push_str("<a/>");
+        }
+        xml.push_str("</r>");
+        let Err(err) = parse_xml_strict(&xml) else {
+            panic!("strict XML exceeding MAX_XML_NODES must fail");
+        };
+        assert!(
+            err.message.contains("node limit"),
+            "expected node limit diagnostic, got: {}",
+            err.message
+        );
     }
 }

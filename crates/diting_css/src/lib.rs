@@ -48,6 +48,7 @@ mod apply_visual;
 mod cascade;
 mod cascade_revert;
 mod computed;
+mod computed_hash;
 mod custom_props;
 pub mod font_face;
 mod font_shorthand;

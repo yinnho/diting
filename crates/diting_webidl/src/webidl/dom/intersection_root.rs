@@ -467,7 +467,7 @@ pub(crate) fn build_root_clip_context<'s>(
 /// CSS Overflow 3 §4.2: adjust an element's overflow clip box according to
 /// `overflow-clip-margin` (`content-box` / `padding-box` / `border-box` + optional
 /// non-negative `<length>` expansion on `overflow: clip` axes).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Overflow-clip-margin expansion takes V8 scope, element, rect bounds, and style flags
 pub(crate) fn apply_overflow_clip_margin(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,

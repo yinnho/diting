@@ -197,7 +197,7 @@ impl SharedLockManager {
         Self::default()
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)] // Web Locks request() mirrors W3C LockOptions fields directly
     pub fn request(
         &self,
         part_key: &str,

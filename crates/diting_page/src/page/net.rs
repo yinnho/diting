@@ -392,6 +392,9 @@ impl Page {
     /// Idle-shrink trim for page-side HTTP caches and non-CDP response bodies.
     pub(super) fn trim_network_memory_idle(&mut self) {
         self.http_client.trim_caches_idle();
+        // Drop any unconsumed raw binary document buffer (up to 32 MiB PDF/DOCX)
+        // once a page goes idle so interactive/CDP tabs do not pin it forever.
+        self.last_document_binary_body = None;
         if !self.fetch_parser_media {
             let limits = ResponseBodyLimits::for_page(false, false);
             self.evict_response_bodies(

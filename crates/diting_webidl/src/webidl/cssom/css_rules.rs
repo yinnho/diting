@@ -282,7 +282,7 @@ fn build_rule_rec<'s>(
     build_rule_rec_ns(scope, global, slot, item, parent, sheet, depth, None)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // CSSOM rule record builder taking V8 scope, sheet, rule metadata, and namespaces
 fn build_rule_rec_ns<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,

@@ -110,6 +110,9 @@ mod round3_wave_r_regressions;
 mod round3_wave_s_regressions;
 
 #[cfg(test)]
+mod round3_wave_t_regressions;
+
+#[cfg(test)]
 mod scripts;
 
 #[cfg(test)]

@@ -212,6 +212,7 @@ webidl_cb!(fn cb_popup_op(scope, global, args, mut rv) -> Option<()> {
             rv.set_double(now);
         }
         6 => {
+            const MAX_POPUP_PERF_MARKS: u32 = 4096;
             let marks = idx_arr(scope, pst, PST_MARKS)?;
             let name = args
                 .get(0)
@@ -223,6 +224,9 @@ webidl_cb!(fn cb_popup_op(scope, global, args, mut rv) -> Option<()> {
             set_prop_str(scope, entry, "entryType", "mark");
             set_prop_f64(scope, entry, "startTime", (date_now_ms() - origin).max(0.0));
             set_prop_f64(scope, entry, "duration", 0.0);
+            if marks.length() >= MAX_POPUP_PERF_MARKS {
+                let _ = call_method(scope, marks.into(), "shift", &[]);
+            }
             let idx = marks.length();
             marks.set_index(scope, idx, entry.into());
         }
@@ -466,7 +470,7 @@ pub(crate) fn is_cross_partition_blob_nav(
 /// Handle `iframe.contentWindow.open(url, target, features)` for local schemes
 /// (`about:blank`, `blob:`, `data:`), enforcing cross-partition `blob:` `noopener`
 /// and explicit `noopener` / `noreferrer` window features.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Local iframe popup creation carries V8 scope, URL, name, features, and opener metadata
 pub(crate) fn open_local_iframe_popup<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -536,7 +540,7 @@ pub(crate) fn open_local_iframe_popup<'s>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Auxiliary popup window creation carries V8 scope, URL, name, opener, and sandbox flags
 pub(crate) fn create_aux_popup_window_with_opener<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,

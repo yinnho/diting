@@ -15,13 +15,18 @@ pub(crate) fn is_in_script_tt_rewrite() -> bool {
     IN_SCRIPT_TT_REWRITE.with(Cell::get)
 }
 
+struct ScriptTtRewriteGuard(bool);
+
+impl Drop for ScriptTtRewriteGuard {
+    fn drop(&mut self) {
+        IN_SCRIPT_TT_REWRITE.with(|c| c.set(self.0));
+    }
+}
+
 fn with_script_tt_rewrite<R>(f: impl FnOnce() -> R) -> R {
-    IN_SCRIPT_TT_REWRITE.with(|c| {
-        let prev = c.replace(true);
-        let out = f();
-        c.set(prev);
-        out
-    })
+    let prev = IN_SCRIPT_TT_REWRITE.with(|c| c.replace(true));
+    let _guard = ScriptTtRewriteGuard(prev);
+    f()
 }
 use crate::dom_wrapper::{
     dom_brand_tag_id, dom_node_brand, DOM_BRAND_COMMENT, DOM_BRAND_ELEMENT, DOM_BRAND_FRAGMENT,
@@ -1391,6 +1396,9 @@ webidl_cb!(fn cb_tt_sw_register_wrap(scope, global, args, mut rv) -> Option<()> 
                 "ServiceWorkerContainer register",
             );
             if tc.has_caught() {
+                if tc.has_terminated() || tc.is_execution_terminating() {
+                    return None;
+                }
                 let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
                 tc.reset();
                 Err(ex)
@@ -1462,3 +1470,24 @@ webidl_cb!(fn cb_tt_sw_register_wrap(scope, global, args, mut rv) -> Option<()> 
         rv.set(v);
     }
 });
+
+#[cfg(test)]
+mod tests {
+    use super::{is_in_script_tt_rewrite, with_script_tt_rewrite};
+
+    #[test]
+    fn with_script_tt_rewrite_restores_flag_after_panic() {
+        assert!(!is_in_script_tt_rewrite());
+        let res = std::panic::catch_unwind(|| {
+            with_script_tt_rewrite(|| {
+                assert!(is_in_script_tt_rewrite());
+                panic!("simulated panic during script TT rewrite");
+            });
+        });
+        assert!(res.is_err());
+        assert!(
+            !is_in_script_tt_rewrite(),
+            "RAII guard must reset IN_SCRIPT_TT_REWRITE even when inner closure panics"
+        );
+    }
+}

@@ -63,6 +63,7 @@ mod page_side;
 mod params;
 mod pdf;
 mod popup;
+mod popup_spawn;
 mod popup_wire;
 mod push;
 mod resources;

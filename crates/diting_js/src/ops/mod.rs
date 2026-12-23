@@ -259,6 +259,7 @@ mod layout_host_impl;
 pub(crate) use layout_host_impl::JsLayoutStyleHost;
 mod dom_state;
 mod dom_style;
+mod dom_style_custom;
 mod dom_style_snap;
 mod fetch_ops;
 mod hit_test;

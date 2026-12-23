@@ -87,7 +87,9 @@ impl RemoteResourceState {
     }
 }
 
-pub(super) fn remote_resource_state(page: &mut crate::page::Page) -> Option<RemoteResourceState> {
+pub(super) async fn remote_resource_state(
+    page: &mut crate::page::Page,
+) -> Option<RemoteResourceState> {
     for attempt in 0..4 {
         let v = page.evaluate(REMOTE_RESOURCE_STATE_JS);
         let field =
@@ -99,7 +101,7 @@ pub(super) fn remote_resource_state(page: &mut crate::page::Page) -> Option<Remo
             });
         }
         if attempt < 3 {
-            std::thread::sleep(std::time::Duration::from_millis(150));
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         }
     }
     None
@@ -199,7 +201,7 @@ pub(super) async fn wait_for_load_or_deadline(
 ) {
     while std::time::Instant::now() < until {
         if page.evaluate("document.readyState === 'complete'") == serde_json::Value::Bool(true) {
-            match remote_resource_state(page) {
+            match remote_resource_state(page).await {
                 Some(state) if state.quiet() => return,
                 None => return,
                 Some(_) => {}
@@ -289,7 +291,9 @@ mod tests {
                         <link rel=\"stylesheet\" href=\"https://a.invalid/1.css\">\
                         </head><body>ok</body></html>";
             let _ = page.goto(&format!("data:text/html,{html}")).await;
-            let state = remote_resource_state(&mut page).expect("probe should answer");
+            let state = remote_resource_state(&mut page)
+                .await
+                .expect("probe should answer");
             assert_eq!(state.pending_scripts, 1);
             assert_eq!(state.pending_stylesheets, 1);
         });

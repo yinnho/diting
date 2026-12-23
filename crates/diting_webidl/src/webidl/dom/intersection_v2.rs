@@ -252,7 +252,7 @@ fn scan_first_line_rules(
     (bg, bgi, bsh, fs, lh)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // First-line paint rect probe takes V8 scope, target rect, and intersection state
 fn push_first_line_paint_rects(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,

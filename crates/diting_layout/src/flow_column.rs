@@ -30,7 +30,7 @@ pub(crate) fn build_flow_column(
     taffy_tree: &mut TaffyTree<TextLeaf>,
     node_map: &mut HashMap<diting_taffy::tree::NodeId, NodeId>,
     flattened: &mut HashMap<NodeId, Vec<diting_taffy::tree::NodeId>>,
-    run_wrappers: &mut Vec<diting_taffy::tree::NodeId>,
+    run_wrappers: &mut std::collections::HashSet<diting_taffy::tree::NodeId>,
     meta: &mut TableBuildMeta,
     font_size: f32,
     lh_elem: f32,

@@ -714,19 +714,7 @@ fn apply_stops(
                 }
             }
             if let Some(with_var) = style.raw_custom_with_var.as_deref().cloned() {
-                for (k, raw_v) in with_var {
-                    if let Some(sub) = substitute_vars(raw_v.trim(), &style.custom, 0) {
-                        let resolved = match crate::props::compute_registered(&k, &sub, &eff_fonts)
-                        {
-                            None => Some(sub),
-                            Some(Some(c)) => Some(c),
-                            Some(None) => None,
-                        };
-                        if let Some(rv) = resolved {
-                            style.custom.insert(k, rv);
-                        }
-                    }
-                }
+                recompute_dependent_custom_props(&with_var, style, &eff_fonts);
             }
         }
     }
@@ -859,4 +847,161 @@ fn apply_stops(
         }
     }
     custom_changed
+}
+
+fn extract_var_refs(raw: &str) -> Vec<&str> {
+    let bytes = raw.as_bytes();
+    let mut refs = Vec::new();
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        if bytes[i..i + 4].eq_ignore_ascii_case(b"var(")
+            && (i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'-'
+                    || bytes[i - 1] == b'_'))
+        {
+            let mut j = i + 4;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j + 2 <= bytes.len() && &bytes[j..j + 2] == b"--" {
+                let start = j;
+                while j < bytes.len()
+                    && !matches!(
+                        bytes[j],
+                        b',' | b')' | b' ' | b'\t' | b'\n' | b'\r' | b'\x0c'
+                    )
+                {
+                    j += 1;
+                }
+                if j > start + 2 {
+                    refs.push(&raw[start..j]);
+                }
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    refs
+}
+
+/// Recompute custom properties whose authored values reference `var(...)` in
+/// topological dependency order after animated custom properties update.
+/// Failed substitutions, invalid registered syntax (IACVT), and cyclic chains
+/// clear stale pre-animation values instead of preserving them.
+fn recompute_dependent_custom_props(
+    with_var: &[(String, String)],
+    style: &mut ComputedStyle,
+    eff_fonts: &FontCtx,
+) {
+    let n = with_var.len();
+    if n == 0 {
+        return;
+    }
+    let idx_by_name: std::collections::HashMap<&str, usize> = with_var
+        .iter()
+        .enumerate()
+        .map(|(i, (k, _))| (k.as_str(), i))
+        .collect();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut indeg: Vec<usize> = vec![0; n];
+    for (i, (_, raw_v)) in with_var.iter().enumerate() {
+        let mut seen = std::collections::HashSet::new();
+        for dep in extract_var_refs(raw_v) {
+            if let Some(&d_idx) = idx_by_name.get(dep) {
+                if seen.insert(d_idx) {
+                    adj[d_idx].push(i);
+                    indeg[i] += 1;
+                }
+            }
+        }
+    }
+    let mut queue: std::collections::VecDeque<usize> = (0..n).filter(|&i| indeg[i] == 0).collect();
+    let mut order = Vec::with_capacity(n);
+    while let Some(u) = queue.pop_front() {
+        order.push(u);
+        for &v in &adj[u] {
+            indeg[v] -= 1;
+            if indeg[v] == 0 {
+                queue.push_back(v);
+            }
+        }
+    }
+    let prop_ctx = crate::props_compute::PropComputeCtx {
+        color: style.color.unwrap_or(Color(0, 0, 0, 255)),
+        ..crate::props_compute::PropComputeCtx::from_fonts(eff_fonts)
+    };
+    let mut visited = vec![false; n];
+    for i in order {
+        visited[i] = true;
+        let (k, raw_v) = &with_var[i];
+        let resolved = substitute_vars(raw_v.trim(), &style.custom, 0).and_then(|sub| {
+            match crate::props::compute_registered_with_ctx(k, &sub, &prop_ctx) {
+                None => Some(sub),
+                Some(Some(c)) => Some(c),
+                Some(None) => None,
+            }
+        });
+        match resolved {
+            Some(rv) => {
+                style.custom.insert(k.clone(), rv);
+            }
+            None => {
+                style.custom.remove(k);
+            }
+        }
+    }
+    for (i, (k, _)) in with_var.iter().enumerate() {
+        if !visited[i] {
+            style.custom.remove(k);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::recompute_dependent_custom_props;
+    use crate::{ComputedStyle, FontCtx};
+
+    #[test]
+    fn recompute_dependent_custom_props_topo_order_and_clears_cycles_or_missing() {
+        let mut style = ComputedStyle::default();
+        // Simulated animated property updated to `20px`, plus stale values on
+        // dependent / cyclic / broken properties.
+        style.custom.insert("--anim".into(), "20px".into());
+        style.custom.insert("--b".into(), "stale-b".into());
+        style.custom.insert("--a".into(), "stale-a".into());
+        style.custom.insert("--cyc1".into(), "stale-cyc1".into());
+        style.custom.insert("--cyc2".into(), "stale-cyc2".into());
+        style
+            .custom
+            .insert("--broken".into(), "stale-broken".into());
+
+        // Listed in reverse dependency order (`--b` depends on `--a` which depends on `--anim`).
+        let with_var = vec![
+            ("--b".to_string(), "var(--a)".to_string()),
+            ("--a".to_string(), "var(--anim)".to_string()),
+            ("--cyc1".to_string(), "var(--cyc2)".to_string()),
+            ("--cyc2".to_string(), "var(--cyc1)".to_string()),
+            ("--broken".to_string(), "var(--does-not-exist)".to_string()),
+        ];
+
+        recompute_dependent_custom_props(&with_var, &mut style, &FontCtx::default());
+
+        assert_eq!(style.custom.get("--a").map(String::as_str), Some("20px"));
+        assert_eq!(
+            style.custom.get("--b").map(String::as_str),
+            Some("20px"),
+            "reverse-ordered dependent chain must resolve in topological order"
+        );
+        assert!(
+            !style.custom.contains_key("--cyc1") && !style.custom.contains_key("--cyc2"),
+            "cyclic custom properties must clear stale pre-animation values"
+        );
+        assert!(
+            !style.custom.contains_key("--broken"),
+            "failed var() substitution must clear stale pre-animation value"
+        );
+    }
 }

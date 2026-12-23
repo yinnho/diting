@@ -216,9 +216,18 @@ pub(crate) fn find_active_sw_entry_for_url<'s>(
         }
     }
     let g = scope.get_current_context().global(scope);
-    let entry =
-        super::service_worker::create_reg_and_sw_objects(scope, g, &sc, &su, &cd, true, None, None)
-            .ok()?;
+    let hdrs = super::service_worker_fetch::decode_sw_resp_headers(scope, tup);
+    let entry = super::service_worker::create_reg_and_sw_objects(
+        scope,
+        g,
+        &sc,
+        &su,
+        &cd,
+        true,
+        None,
+        hdrs.as_ref(),
+    )
+    .ok()?;
     let tv = v8::Boolean::new(scope, true);
     entry.set_index(scope, super::service_worker::RE_CLAIMED, tv.into());
     let _ = cache.set(scope, kv.into(), entry.into());
@@ -266,7 +275,47 @@ pub(crate) fn attach_iframe_sw_controller(
         }
     }
     if url.starts_with("http://") || url.starts_with("https://") {
-        let list = ensure_sw_iframe_clients(scope, global);
+        const SW_CLIENTS_COMPACT_THRESHOLD: u32 = 32;
+        const MAX_SW_IFRAME_CLIENTS: u32 = 256;
+        let mut list = ensure_sw_iframe_clients(scope, global);
+        if list.length() >= SW_CLIENTS_COMPACT_THRESHOLD {
+            let kept = v8::Array::new(scope, 0);
+            let mut kept_n = 0u32;
+            for i in 0..list.length() {
+                let Some(rec) = idx_arr(scope, list, i) else {
+                    continue;
+                };
+                let (Some(rec_el), Some(rec_win)) =
+                    (idx_obj(scope, rec, 1), idx_obj(scope, rec, 2))
+                else {
+                    continue;
+                };
+                if !crate::webidl::iframe::iframe_proxy::is_iframe_win_live(scope, rec_win)
+                    || !prop_obj(scope, rec_el, "_iframeWin")
+                        .is_some_and(|w| w.strict_equals(rec_win.into()))
+                {
+                    continue;
+                }
+                kept.set_index(scope, kept_n, rec.into());
+                kept_n += 1;
+            }
+            if kept_n >= MAX_SW_IFRAME_CLIENTS {
+                let drop_n = kept_n - (MAX_SW_IFRAME_CLIENTS - 1);
+                let trimmed = v8::Array::new(scope, 0);
+                let mut tn = 0u32;
+                for i in drop_n..kept_n {
+                    if let Some(rec) = kept.get_index(scope, i) {
+                        trimmed.set_index(scope, tn, rec);
+                        tn += 1;
+                    }
+                }
+                priv_set(scope, global, SW_CLIENTS_PRIV, trimmed.into());
+                list = trimmed;
+            } else {
+                priv_set(scope, global, SW_CLIENTS_PRIV, kept.into());
+                list = kept;
+            }
+        }
         let rec = v8::Array::new(scope, 5);
         rec.set_index(scope, 0, cid_v.into());
         rec.set_index(scope, 1, el.into());

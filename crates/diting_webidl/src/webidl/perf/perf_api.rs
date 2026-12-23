@@ -1359,9 +1359,7 @@ pub fn flush_pending_async_rt(scope: &mut v8::PinScope<'_, '_>) -> usize {
         let rec = super::perf_rt::build_rust_resource_rec(scope, r, to);
         v8::tc_scope!(let tc, scope);
         let _ = call_method(tc, perf, "_recordResource", &[rec.into()]);
-        if tc.has_caught() {
-            tc.reset();
-        }
+        crate::webidl::core::v8_util::tc_reset_safe!(tc);
     }
     count
 }

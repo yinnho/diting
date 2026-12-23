@@ -379,9 +379,10 @@ impl SessionManager {
     pub(crate) async fn flush_for_shutdown(&mut self) -> usize {
         use futures::stream::{FuturesUnordered, StreamExt as _};
 
-        // #65: with the store off every capture is a no-op write — counting
-        // them reported "25 sessions persisted" while nothing reached disk.
-        if !crate::store::is_enabled() {
+        // #65: with the store off or ephemeral (`:memory:` discarded at exit),
+        // every capture is a no-op write — skip spending per-session shutdown
+        // budgets flushing into memory that vanishes on process exit.
+        if !crate::store::is_enabled() || diting::env_knobs::ephemeral() {
             return 0;
         }
         self.evict_expired();

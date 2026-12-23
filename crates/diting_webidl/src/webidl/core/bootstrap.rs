@@ -23,7 +23,16 @@ use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::{alloc_patch_slot, make_native_fn, read_patch_slot};
 use crate::webidl::svg::svg_values::svg_throw_type;
 
+use super::popup_opener::{
+    cb_install_popup_opener, cb_popup_opener_ls_get, cb_popup_opener_noop, cb_popup_opener_postmsg,
+    cb_popup_opener_ss_get, cb_popup_opener_ss_len, cb_popup_opener_ss_method,
+    cb_seed_popup_session,
+};
+
 crate::webidl::core::v8_util::ext_refs!(=>
+    cb_install_popup_opener, cb_popup_opener_ls_get, cb_popup_opener_noop,
+    cb_popup_opener_postmsg, cb_popup_opener_ss_get, cb_popup_opener_ss_len,
+    cb_popup_opener_ss_method, cb_seed_popup_session,
     cb_scrollbar_hit, cb_iframe_host_geom, cb_is_scroll_container, cb_emit_cdp_event,
     cb_emit_cdp_event_cap, cb_mint_cdp_emitter, cb_emit_cdp_json_cap, cb_mint_cdp_json_emitter,
     cb_popup_wire_encode_cap, cb_popup_wire_decode_cap, cb_mint_popup_wire,
@@ -33,7 +42,7 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_window_has_instance, cb_report_error_or_reorder,
 );
 
-fn json_escape_str(s: &str) -> String {
+pub(super) fn json_escape_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
@@ -111,7 +120,11 @@ fn clone_json_safe<'s>(
     v8::null(scope).into()
 }
 
-fn emit_cdp_raw_str(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>, s: &str) {
+pub(super) fn emit_cdp_raw_str(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    s: &str,
+) {
     if !s.starts_with('\0') {
         return;
     }
@@ -1036,6 +1049,24 @@ pub fn install_bootstrap(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
     }
     if let Some(mb) = make_native_fn(scope, cb_mint_cdp_binding, "mintBinding", 2, None) {
         cdp_ns_set(scope, global, "mintBinding", mb.into());
+    }
+    if let Some(po) = make_native_fn(
+        scope,
+        cb_install_popup_opener,
+        "installPopupOpener",
+        2,
+        None,
+    ) {
+        cdp_ns_set(scope, global, "installPopupOpener", po.into());
+    }
+    if let Some(ps) = make_native_fn(
+        scope,
+        cb_seed_popup_session,
+        "seedPopupSessionStorage",
+        2,
+        None,
+    ) {
+        cdp_ns_set(scope, global, "seedPopupSessionStorage", ps.into());
     }
 
     // __def, __hideOwn, __accPrivs, __acc, __accRo, _domDeferred, __ditingReorderProto

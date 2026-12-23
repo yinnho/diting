@@ -818,9 +818,7 @@ fn read_eval_gate_state(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::
         .and_then(|ops| call_method(tc, ops, "op_csp_eval_gate_state", &[]))
         .and_then(|v| v.int32_value(tc))
         .unwrap_or(0);
-    if tc.has_caught() {
-        tc.reset();
-    }
+    crate::webidl::core::v8_util::tc_reset_safe!(tc);
     st
 }
 
@@ -919,7 +917,7 @@ fn sw_check_eval(
         })
         .is_some_and(|v| v.boolean_value(tc));
     if tc.has_caught() {
-        tc.reset();
+        crate::webidl::core::v8_util::tc_reset_safe!(tc);
         return false;
     }
     ok
@@ -948,9 +946,7 @@ fn sw_record_tt_sink(
             &[sk.into(), sv.into(), fv.into(), lv.into(), cv.into()],
         );
     }
-    if tc.has_caught() {
-        tc.reset();
-    }
+    crate::webidl::core::v8_util::tc_reset_safe!(tc);
 }
 
 fn evaluate_shared_worker_codegen<'s>(
@@ -990,7 +986,7 @@ fn evaluate_shared_worker_codegen<'s>(
             .and_then(|f| f.call(tc, sw_meta.into(), &[]))
             .and_then(|v| v.int32_value(tc));
         if tc.has_caught() {
-            tc.reset();
+            crate::webidl::core::v8_util::tc_reset_safe!(tc);
             return deny();
         }
         let Some(st) = st else {

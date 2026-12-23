@@ -45,6 +45,55 @@ pub(crate) struct SwRespHeaders {
     pub(crate) referrer_policy: String,
 }
 
+impl SwRespHeaders {
+    fn is_empty(&self) -> bool {
+        self.csp.is_empty()
+            && self.csp_ro.is_empty()
+            && self.reporting_endpoints.is_empty()
+            && self.report_to.is_empty()
+            && self.referrer_policy.is_empty()
+    }
+}
+
+pub(crate) fn decode_sw_resp_headers(
+    scope: &mut v8::PinScope<'_, '_>,
+    tup: Local<'_, v8::Array>,
+) -> Option<SwRespHeaders> {
+    let arr = idx_arr(scope, tup, 3)?;
+    let hdrs = SwRespHeaders {
+        csp: idx_str_lossy(scope, arr, 0).unwrap_or_default(),
+        csp_ro: idx_str_lossy(scope, arr, 1).unwrap_or_default(),
+        reporting_endpoints: idx_str_lossy(scope, arr, 2).unwrap_or_default(),
+        report_to: idx_str_lossy(scope, arr, 3).unwrap_or_default(),
+        referrer_policy: idx_str_lossy(scope, arr, 4).unwrap_or_default(),
+    };
+    (!hdrs.is_empty()).then_some(hdrs)
+}
+
+fn encode_sw_resp_headers_json<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    hdrs: Option<&SwRespHeaders>,
+) -> Local<'s, v8::String> {
+    let Some(h) = hdrs.filter(|h| !h.is_empty()) else {
+        return v8_str(scope, "");
+    };
+    let arr = v8::Array::new(scope, 5);
+    for (i, s) in [
+        h.csp.as_str(),
+        h.csp_ro.as_str(),
+        h.reporting_endpoints.as_str(),
+        h.report_to.as_str(),
+        h.referrer_policy.as_str(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sv = v8_str(scope, s);
+        arr.set_index(scope, i as u32, sv.into());
+    }
+    v8::json::stringify(scope, arr.into()).unwrap_or_else(|| v8_str(scope, ""))
+}
+
 fn read_resp_hdr(
     scope: &mut v8::PinScope<'_, '_>,
     headers: Local<'_, v8::Object>,
@@ -146,11 +195,12 @@ fn finish_sw_register<'s>(
             let sc_v = v8_str(scope, scope_str);
             let su_v = v8_str(scope, script_url);
             let cd_v = v8_str(scope, code);
+            let hdrs_v = encode_sw_resp_headers_json(scope, resp_hdrs);
             let _ = call_method(
                 scope,
                 ops,
                 "op_sw_store_reg",
-                &[sc_v.into(), su_v.into(), cd_v.into()],
+                &[sc_v.into(), su_v.into(), cd_v.into(), hdrs_v.into()],
             );
         }
     }
@@ -684,7 +734,7 @@ webidl_cb!(fn cb_sw_resp_to_op(scope, global, args, mut rv) -> Option<()> {
     rv.set(out.into());
 });
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // ServiceWorker op_fetch interception forwarding request URL, method, headers, and flags
 pub(crate) fn try_dispatch_sw_for_op_fetch<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -734,7 +784,7 @@ pub(crate) fn try_dispatch_sw_for_op_fetch<'s>(
     call_method(scope, sw_po, "then", &[cb.into()])
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // ServiceWorker FetchEvent dispatcher forwarding request metadata and client context
 pub(crate) fn try_dispatch_sw_fetch<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
@@ -761,7 +811,7 @@ pub(crate) fn try_dispatch_sw_fetch<'s>(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Extended ServiceWorker FetchEvent dispatcher with navigation/preload/redirect flags
 fn try_dispatch_sw_fetch_ex<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,

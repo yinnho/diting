@@ -145,7 +145,7 @@ pub(super) fn op_sw_state_flags(state: &OpState) -> i32 {
     bypass | has_regs
 }
 
-pub(super) struct SwRegList(Vec<(String, String, String)>);
+pub(super) struct SwRegList(Vec<(String, String, String, [String; 5])>);
 
 impl diting_runtime::op_glue::ToV8Object for SwRegList {
     fn to_v8_object<'a, 'i>(
@@ -153,18 +153,39 @@ impl diting_runtime::op_glue::ToV8Object for SwRegList {
         scope: &mut v8::PinScope<'a, 'i>,
     ) -> Result<v8::Local<'a, v8::Value>, diting_runtime::op_glue::EncodeError> {
         let out = v8::Array::new(scope, self.0.len() as i32);
-        for (i, (sc, su, cd)) in self.0.into_iter().enumerate() {
-            let tup = v8::Array::new(scope, 3);
+        for (i, (sc, su, cd, hdrs)) in self.0.into_iter().enumerate() {
+            let tup = v8::Array::new(scope, 4);
             let s0 = v8::String::new(scope, &sc).unwrap_or_else(|| v8::String::empty(scope));
             let s1 = v8::String::new(scope, &su).unwrap_or_else(|| v8::String::empty(scope));
             let s2 = v8::String::new(scope, &cd).unwrap_or_else(|| v8::String::empty(scope));
+            let h_arr = v8::Array::new(scope, 5);
+            for (hi, hv) in hdrs.into_iter().enumerate() {
+                let sv = v8::String::new(scope, &hv).unwrap_or_else(|| v8::String::empty(scope));
+                h_arr.set_index(scope, hi as u32, sv.into());
+            }
             tup.set_index(scope, 0, s0.into());
             tup.set_index(scope, 1, s1.into());
             tup.set_index(scope, 2, s2.into());
+            tup.set_index(scope, 3, h_arr.into());
             out.set_index(scope, i as u32, tup.into());
         }
         Ok(out.into())
     }
+}
+
+fn stored_sw_to_tuple(r: &StoredSwRegistration) -> (String, String, String, [String; 5]) {
+    (
+        r.scope_url.clone(),
+        r.script_url.clone(),
+        r.script_code.clone(),
+        [
+            r.resp_csp.clone(),
+            r.resp_csp_ro.clone(),
+            r.resp_reporting_endpoints.clone(),
+            r.resp_report_to.clone(),
+            r.resp_referrer_policy.clone(),
+        ],
+    )
 }
 
 #[diting_op]
@@ -174,18 +195,28 @@ pub(super) fn op_sw_list_regs(state: &OpState) -> SwRegList {
     let gs = gs.borrow();
     let doc_url = gs.document.url();
     let regs = gs.sw_registrations.borrow();
-    let tuples: Vec<(String, String, String)> = regs
+    let tuples = regs
         .iter()
         .filter(|r| sw_origin_matches_doc(&doc_url, &r.scope_url))
-        .map(|r| {
-            (
-                r.scope_url.clone(),
-                r.script_url.clone(),
-                r.script_code.clone(),
-            )
-        })
+        .map(stored_sw_to_tuple)
         .collect();
     SwRegList(tuples)
+}
+
+const MAX_SW_HEADER_BYTES: usize = 16 * 1024;
+
+fn parse_sw_resp_headers_json(raw: &str) -> [String; 5] {
+    if raw.is_empty() || raw.len() > MAX_SW_HEADER_BYTES * 6 {
+        return Default::default();
+    }
+    let mut parsed: [String; 5] = serde_json::from_str(raw).unwrap_or_default();
+    for s in &mut parsed {
+        if s.len() > MAX_SW_HEADER_BYTES {
+            let cut = s.floor_char_boundary(MAX_SW_HEADER_BYTES);
+            s.truncate(cut);
+        }
+    }
+    parsed
 }
 
 #[diting_op]
@@ -194,6 +225,7 @@ pub(super) fn op_sw_store_reg(
     #[string] scope_url: &str,
     #[string] script_url: &str,
     #[string] script_code: &str,
+    #[string] resp_headers_json: &str,
 ) {
     let gs = state.borrow::<SharedState>().clone();
     let gs = gs.borrow();
@@ -204,6 +236,8 @@ pub(super) fn op_sw_store_reg(
     {
         return;
     }
+    let [resp_csp, resp_csp_ro, resp_reporting_endpoints, resp_report_to, resp_referrer_policy] =
+        parse_sw_resp_headers_json(resp_headers_json);
     let mut regs = gs.sw_registrations.borrow_mut();
     let existing_len = regs
         .iter()
@@ -216,11 +250,21 @@ pub(super) fn op_sw_store_reg(
     if let Some(existing) = regs.iter_mut().find(|r| r.scope_url == scope_url) {
         existing.script_url = script_url.to_string();
         existing.script_code = script_code.to_string();
+        existing.resp_csp = resp_csp.clone();
+        existing.resp_csp_ro = resp_csp_ro.clone();
+        existing.resp_reporting_endpoints = resp_reporting_endpoints.clone();
+        existing.resp_report_to = resp_report_to.clone();
+        existing.resp_referrer_policy = resp_referrer_policy.clone();
     } else if regs.len() < MAX_SW_REGS {
         regs.push(super::state::StoredSwRegistration {
             scope_url: scope_url.to_string(),
             script_url: script_url.to_string(),
             script_code: script_code.to_string(),
+            resp_csp: resp_csp.clone(),
+            resp_csp_ro: resp_csp_ro.clone(),
+            resp_reporting_endpoints: resp_reporting_endpoints.clone(),
+            resp_report_to: resp_report_to.clone(),
+            resp_referrer_policy: resp_referrer_policy.clone(),
         });
     }
     if let Some(part) = gs.storage_partition.as_deref().filter(|s| !s.is_empty()) {
@@ -238,11 +282,21 @@ pub(super) fn op_sw_store_reg(
             if let Some(ex) = list.iter_mut().find(|r| r.scope_url == scope_url) {
                 ex.script_url = script_url.to_string();
                 ex.script_code = script_code.to_string();
+                ex.resp_csp = resp_csp;
+                ex.resp_csp_ro = resp_csp_ro;
+                ex.resp_reporting_endpoints = resp_reporting_endpoints;
+                ex.resp_report_to = resp_report_to;
+                ex.resp_referrer_policy = resp_referrer_policy;
             } else if list.len() < MAX_SW_REGS {
                 list.push(StoredSwRegistration {
                     scope_url: scope_url.to_string(),
                     script_url: script_url.to_string(),
                     script_code: script_code.to_string(),
+                    resp_csp,
+                    resp_csp_ro,
+                    resp_reporting_endpoints,
+                    resp_report_to,
+                    resp_referrer_policy,
                 });
             }
         }
@@ -310,10 +364,7 @@ pub(super) fn op_sw_lookup_for_url(state: &OpState, #[string] target_url: &str) 
             }
         }
     }
-    let tuples = best
-        .into_iter()
-        .map(|r| (r.scope_url, r.script_url, r.script_code))
-        .collect();
+    let tuples = best.iter().map(stored_sw_to_tuple).collect();
     SwRegList(tuples)
 }
 
@@ -333,6 +384,7 @@ mod tests {
                     scope_url: "https://example.test/".to_string(),
                     script_url: "https://example.test/sw.js".to_string(),
                     script_code: "self.x = 1;".to_string(),
+                    ..Default::default()
                 }],
             );
         }

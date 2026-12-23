@@ -266,9 +266,7 @@ webidl_cb!(fn cb_allows_inline_wrap(scope, global, args, mut rv) -> Option<()> {
             if matched.is_none() && kind_s == "style" {
                 matched = els.into_iter().find(|&el| !prop_bool(tc, el, flag));
             }
-            if tc.has_caught() {
-                tc.reset();
-            }
+            crate::webidl::core::v8_util::tc_reset_safe!(tc);
         }
     }
 
@@ -301,9 +299,7 @@ webidl_cb!(fn cb_allows_inline_wrap(scope, global, args, mut rv) -> Option<()> {
                 priv_set(tc, global, b"diting#g:nextSpvLoc", loc_v);
             }
         }
-        if tc.has_caught() {
-            tc.reset();
-        }
+        crate::webidl::core::v8_util::tc_reset_safe!(tc);
     }
     rv.set(ok_val);
 });
@@ -445,9 +441,7 @@ webidl_cb!(fn cb_set_attribute_wrap(scope, global, args, mut rv) -> Option<()> {
                         let _ = m.set(tc, val_v8.into(), fv.into());
                     }
                 }
-                if tc.has_caught() {
-                    tc.reset();
-                }
+                crate::webidl::core::v8_util::tc_reset_safe!(tc);
             }
         }
     }
@@ -462,9 +456,13 @@ webidl_cb!(fn cb_set_attribute_wrap(scope, global, args, mut rv) -> Option<()> {
         v8::tc_scope!(let tc, scope);
         let r = orig_sa.call(tc, this.into(), &fwd);
         if tc.has_caught() {
-            let e = tc.exception();
-            tc.reset();
-            (None, e)
+            if tc.has_terminated() || tc.is_execution_terminating() {
+                (None, None)
+            } else {
+                let e = tc.exception();
+                tc.reset();
+                (None, e)
+            }
         } else {
             (r, None)
         }
@@ -476,9 +474,7 @@ webidl_cb!(fn cb_set_attribute_wrap(scope, global, args, mut rv) -> Option<()> {
             v8::tc_scope!(let tc, scope);
             let (sk, emp) = (v8_str(tc, "style"), v8_str(tc, ""));
             let _ = orig_sa.call(tc, this.into(), &[sk.into(), emp.into()]);
-            if tc.has_caught() {
-                tc.reset();
-            }
+            crate::webidl::core::v8_util::tc_reset_safe!(tc);
         }
     }
 
@@ -572,9 +568,7 @@ fn check_style_attr_on_el(
             ok = res.boolean_value(tc);
         }
         flush_csp_for_el(tc, global, &[el.into()]);
-        if tc.has_caught() {
-            tc.reset();
-        }
+        crate::webidl::core::v8_util::tc_reset_safe!(tc);
     }
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     priv_set(scope, global, b"diting#g:nextSpvTarget", undef);
@@ -583,9 +577,7 @@ fn check_style_attr_on_el(
             v8::tc_scope!(let tc, scope);
             let (sk, emp) = (v8_str(tc, "style"), v8_str(tc, ""));
             let _ = orig_sa.call(tc, el.into(), &[sk.into(), emp.into()]);
-            if tc.has_caught() {
-                tc.reset();
-            }
+            crate::webidl::core::v8_util::tc_reset_safe!(tc);
         }
     }
 }
@@ -635,9 +627,7 @@ fn check_object_redirect_hops(
             allowed = false;
         }
         flush_csp_for_el(tc, global, &[el.into()]);
-        if tc.has_caught() {
-            tc.reset();
-        }
+        crate::webidl::core::v8_util::tc_reset_safe!(tc);
     }
     if !allowed {
         set_prop_bool(scope, el, "_ditingObjCspBlocked", true);
@@ -678,9 +668,7 @@ pub(crate) fn check_object_or_embed_fetch_response(
             set_prop_bool(tc, el, "_ditingObjCspBlocked", true);
         }
         flush_csp_for_el(tc, global, &[el.into()]);
-        if tc.has_caught() {
-            tc.reset();
-        }
+        crate::webidl::core::v8_util::tc_reset_safe!(tc);
     }
     if allowed {
         if let Some(p) = parsed {
@@ -730,9 +718,7 @@ fn check_object_or_embed_el(
         v8::tc_scope!(let tc, scope);
         let _ = op_check_el(tc, ops, "object-no-url", "", "");
         flush_csp_for_el(tc, global, &[el.into()]);
-        if tc.has_caught() {
-            tc.reset();
-        }
+        crate::webidl::core::v8_util::tc_reset_safe!(tc);
         return;
     }
     let abs_url = resolve_url_str(trimmed, &doc_base_or_loc_href(scope, global));
@@ -745,7 +731,7 @@ fn check_object_or_embed_el(
         let r = op_check_el(tc, ops, "object", &abs_url, "");
         flush_csp_for_el(tc, global, &[el.into()]);
         if tc.has_caught() {
-            tc.reset();
+            crate::webidl::core::v8_util::tc_reset_safe!(tc);
             true
         } else {
             r
@@ -855,9 +841,7 @@ webidl_cb!(fn cb_clone_node_wrap(scope, global, args, mut rv) -> Option<()> {
                 set_prop_bool(tc, cloned, "_ditingStyleAttrChecked", true);
             }
         }
-        if tc.has_caught() {
-            tc.reset();
-        }
+        crate::webidl::core::v8_util::tc_reset_safe!(tc);
     }
     rv.set(cloned_val);
 });
@@ -1004,9 +988,7 @@ fn sweep_parser_csp(
             check_object_or_embed_el(tc, global, ops, el);
         }
     }
-    if tc.has_caught() {
-        tc.reset();
-    }
+    crate::webidl::core::v8_util::tc_reset_safe!(tc);
 }
 
 webidl_cb!(fn cb_sweep_parser_csp(scope, global, args) {
@@ -1039,9 +1021,7 @@ fn wrap_obj_fn<'s>(
         set_prop_bool(scope, w.into(), flag, true);
         v8::tc_scope!(let tc, scope);
         set_prop(tc, target, name, w.into());
-        if tc.has_caught() {
-            tc.reset();
-        }
+        crate::webidl::core::v8_util::tc_reset_safe!(tc);
     }
 }
 
@@ -1461,14 +1441,10 @@ pub(super) fn send_iframe_net_report(
                             let _ = call_method(itc, p, "catch", &[noop.into()]);
                         }
                     }
-                    if itc.has_caught() {
-                        itc.reset();
-                    }
+                    crate::webidl::core::v8_util::tc_reset_safe!(itc);
                 }
             }
         }
     }
-    if tc.has_caught() {
-        tc.reset();
-    }
+    crate::webidl::core::v8_util::tc_reset_safe!(tc);
 }

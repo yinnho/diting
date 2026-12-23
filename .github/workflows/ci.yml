@@ -124,11 +124,13 @@ jobs:
         run: cargo clippy --workspace --all-targets --features stealth,screenshot -- -D warnings
       - name: Feature-combination compile gates
         # ARCHITECTURE.md R6: `--no-default-features` is the documented
-        # acquisition-only face. Compile the boundary combinations so the
-        # authoring option cannot become a silent always-on dependency.
+        # acquisition-only face, and default features (with `authoring` and
+        # without `screenshot`) must compile and pass unit tests cleanly too.
         run: |
+          cargo check --workspace --all-targets
           cargo check -p diting-browser --no-default-features
           cargo check -p diting-browser --no-default-features --features screenshot
+          cargo test --workspace --lib --no-run
 
   fmt:
     # #64: format gate over every house crate. Vendored trees keep upstream

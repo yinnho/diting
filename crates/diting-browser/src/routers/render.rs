@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
 
-use crate::{spawn_blocking, AppError};
+use crate::AppError;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct RenderMarkdownRequest {
@@ -211,7 +211,7 @@ pub(crate) async fn render_markdown_handler(
         (Err(e), _) | (_, Err(e)) => return Err(AppError::BadRequest(e)),
     };
     let motion = req.motion.unwrap_or(false);
-    let outcome = spawn_blocking(move || {
+    let outcome = tokio::task::spawn_blocking(move || {
         crate::authoring::docgen::render_with_quality(&req.markdown, theme, quality, motion)
     })
     .await

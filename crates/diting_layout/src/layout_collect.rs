@@ -416,7 +416,7 @@ pub fn layout_collect_with_images(
                 }
             }
         }
-        let wrapper_set: std::collections::HashSet<_> = run_wrappers.iter().copied().collect();
+        let wrapper_set = run_wrappers;
         let mut inserts: Vec<(usize, usize, Vec<PaintItem>)> = Vec::new();
         for (dom, kids) in flattened {
             // Paint-contributing decoration on a flattened inline (#21):
@@ -466,7 +466,7 @@ pub fn layout_collect_with_images(
                 expand_wrapped_leaves(
                     *k,
                     taffy_tree,
-                    &wrapper_set,
+                    wrapper_set,
                     &local_by_node,
                     fonts,
                     &mut pieces,

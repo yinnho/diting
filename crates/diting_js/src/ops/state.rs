@@ -92,11 +92,16 @@ pub(crate) type FrameReportMeta = std::cell::RefCell<HashMap<String, (String, St
 
 pub(crate) type RegisteredPropEntry = (String, String, bool, Option<String>);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct StoredSwRegistration {
     pub scope_url: String,
     pub script_url: String,
     pub script_code: String,
+    pub resp_csp: String,
+    pub resp_csp_ro: String,
+    pub resp_reporting_endpoints: String,
+    pub resp_report_to: String,
+    pub resp_referrer_policy: String,
 }
 
 /// Aborts a background tokio task when the last owning handle drops.

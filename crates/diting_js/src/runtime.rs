@@ -240,10 +240,12 @@ pub struct JsRuntime {
     /// exact signed deltas without underflowing V8's external-memory counter.
     external_memory_bytes: std::cell::Cell<u64>,
     /// Already-demanded CSS `background-image` absolute URLs for this realm.
+    #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
     pub(super) css_bg_seen: std::collections::HashSet<String>,
     /// Cached `(dom_epoch, layout_rev)` stamp of the last native style scan
     /// for screenshot CSS resource demand loading, preventing repeated scans
     /// across `screenshot.rs` + `capture_rgba()` and steady-state polls.
+    #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
     pub(super) css_demand_scan_stamp: Option<(u64, u64)>,
     /// Root (`<html>` / `<body>`) `background-image` URL from the last scan.
     pub(super) css_root_bg_url: Option<String>,
@@ -938,6 +940,7 @@ impl JsRuntime {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
     pub(crate) fn cs_cache_has_elem_nid(&mut self, nid: u32) -> bool {
         self.runtime
             .with_scope(|scope| diting_webidl::webidl::cs_cache_has_elem_nid(scope, nid))

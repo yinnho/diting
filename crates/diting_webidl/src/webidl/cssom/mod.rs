@@ -13,6 +13,7 @@ pub(crate) mod css_rules;
 pub(crate) mod css_rules_keyframes;
 pub(crate) mod css_rules_parse;
 pub(crate) mod css_rules_sheet;
+pub(crate) mod css_rules_sheet_install;
 pub(crate) mod css_state;
 pub(crate) mod cssom_sheets;
 pub(crate) mod font_presence;

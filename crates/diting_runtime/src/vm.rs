@@ -1096,13 +1096,23 @@ fn dispatch_rejections_in(
         };
         if let Some(handler) = handler {
             v8::scope_with_context!(cs, isolate, context);
-            let f = v8::Local::new(cs, &handler);
-            let recv: v8::Local<v8::Value> = v8::undefined(cs).into();
+            v8::tc_scope!(let tc, cs);
+            let f = v8::Local::new(tc, &handler);
+            let recv: v8::Local<v8::Value> = v8::undefined(tc).into();
             let args: [v8::Local<v8::Value>; 2] = [
-                v8::Local::<v8::Promise>::new(cs, &promise).into(),
-                v8::Local::new(cs, &reason),
+                v8::Local::<v8::Promise>::new(tc, &promise).into(),
+                v8::Local::new(tc, &reason),
             ];
-            let _ = f.call(cs, recv, &args);
+            let _ = f.call(tc, recv, &args);
+            if tc.has_caught() {
+                if tc.has_terminated() || tc.is_execution_terminating() {
+                    return Err(entry::tc_to_loop_error!(tc));
+                }
+                // Contain ordinary exceptions thrown by a `rejectionhandled`
+                // handler so remaining Phase 1 items and Phase 2
+                // `unhandledrejection` deliveries are never aborted.
+                tc.reset();
+            }
         }
     }
 

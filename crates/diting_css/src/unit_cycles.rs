@@ -316,7 +316,7 @@ const MAX_UNIT_CYCLE_STEPS: usize = 4096;
 /// Uses per-pass memoization plus depth and step caps so diamond `var()` DAGs
 /// run in `O(V + E)` rather than `O(2^N)` and deep linear chains cannot overflow
 /// the stack.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Recursive var()/unit cycle probe passing borrowed cascade tables
 fn raw_or_unregistered_tokens_use_units(
     raw_val: &str,
     units: &[&str],
@@ -390,7 +390,7 @@ fn raw_or_unregistered_tokens_use_units(
 /// Trace whether custom property `name` (declared on THIS element) depends on
 /// `font-size` or `line-height` via a typed registered custom property declared
 /// on THIS element. Records every custom property on a cycle chain into `cycle_out`.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Recursive custom-property cycle tracer carrying borrowed DFS state
 fn trace_prop_unit_cycle(
     name: &str,
     units: &[&str],

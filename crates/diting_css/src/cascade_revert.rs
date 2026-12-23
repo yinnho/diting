@@ -385,7 +385,7 @@ pub(crate) fn apply_author_decls_with_revert(
 /// Re-substitute all `var()`-bearing author declarations onto `style` after an
 /// animated or transitioned `--*` custom property updates `style.custom`.
 /// Skips properties listed in `skip_props` (directly animated by `@keyframes`).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Cascade pass takes borrowed style, parent, registry, and var maps directly
 pub fn reapply_var_decls(
     style: &mut ComputedStyle,
     rules: &[ParsedRule],

@@ -62,6 +62,11 @@ pub(crate) type BgFetchHandle = (
     Option<tokio::sync::oneshot::Sender<()>>,
 );
 
+static BG_KEEPALIVE_SEM: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::OnceLock::new();
+const MAX_BG_KEEPALIVE_FETCHES: usize = 64;
+const BG_KEEPALIVE_MAX_TIMEOUT_MS: u64 = 60_000;
+
 /// Eagerly spawn `fetch_url_walk` on the multi-thread background network
 /// runtime so HTTP/2, TLS, DNS, and response-body I/O never stall while a
 /// page's V8/layout worker thread is busy. Pass `cancel_on_drop = false` for
@@ -72,6 +77,24 @@ pub(crate) fn spawn_bg_fetch_walk(
     cancel_on_drop: bool,
 ) -> Result<BgFetchHandle, String> {
     let rt = shared_xhr_bg_runtime()?;
+    let keepalive_permit = if !cancel_on_drop {
+        let sem = std::sync::Arc::clone(BG_KEEPALIVE_SEM.get_or_init(|| {
+            std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_BG_KEEPALIVE_FETCHES))
+        }));
+        Some(
+            sem.try_acquire_owned()
+                .map_err(|_| "Too many concurrent keepalive fetches".to_string())?,
+        )
+    } else {
+        None
+    };
+    let effective_timeout_ms = if !cancel_on_drop {
+        Some(timeout_ms.map_or(BG_KEEPALIVE_MAX_TIMEOUT_MS, |ms| {
+            ms.min(BG_KEEPALIVE_MAX_TIMEOUT_MS)
+        }))
+    } else {
+        timeout_ms
+    };
     let (tx, rx) = tokio::sync::oneshot::channel::<TimedXhrWalkResult>();
     let (cancel_tx, cancel_rx) = if cancel_on_drop {
         let (ct, cr) = tokio::sync::oneshot::channel::<()>();
@@ -80,8 +103,9 @@ pub(crate) fn spawn_bg_fetch_walk(
         (None, None)
     };
     rt.spawn(async move {
+        let _keepalive_permit = keepalive_permit;
         let run_walk = async {
-            if let Some(ms) = timeout_ms {
+            if let Some(ms) = effective_timeout_ms {
                 let budget = std::time::Duration::from_millis(ms.max(1));
                 match tokio::time::timeout(budget, fetch_url_walk(&mut deps)).await {
                     Ok(r) => r,

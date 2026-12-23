@@ -3,6 +3,7 @@
 pub(crate) mod clone_helpers;
 pub(crate) mod clone_worker;
 pub(crate) mod service_worker;
+pub(crate) mod service_worker_boot;
 pub(crate) mod service_worker_clients;
 pub(crate) mod service_worker_fetch;
 pub(crate) mod worker_classic;

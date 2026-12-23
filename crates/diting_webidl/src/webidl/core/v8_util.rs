@@ -1377,3 +1377,14 @@ webidl_cb!(pub(crate) fn cb_priv_handler_set(scope, args) {
         arr.set_index(scope, idx, next);
     }
 });
+
+/// Reset a `v8::TryCatch` scope only when it caught an ordinary JS exception,
+/// never swallowing V8 Watchdog / `terminate_execution` termination.
+macro_rules! tc_reset_safe {
+    ($tc:expr) => {
+        if $tc.has_caught() && !$tc.has_terminated() && !$tc.is_execution_terminating() {
+            $tc.reset();
+        }
+    };
+}
+pub(crate) use tc_reset_safe;

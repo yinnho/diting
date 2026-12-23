@@ -9,6 +9,7 @@
 //! 7. `elementFromPoint`/`elementsFromPoint`, `:defined` invalidation, `:is()`/`:where()`,
 //!    `:host:has(...)`, and `__diting_flushCspViolations` cross-coder hook
 
+#[cfg(feature = "screenshot")]
 use super::common::setup_runtime;
 
 #[cfg(feature = "screenshot")]

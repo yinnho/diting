@@ -483,7 +483,7 @@ fn tao_allows_origin(tao: &str, origin: &str) -> bool {
 /// Build an expanded [`diting_js::ops::ResourceTimingRecord`] from a real
 /// subresource [`Response`] with full TAO, sizes, content-type/encoding,
 /// redirect timing, protocol, and Server-Timing metadata.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // ResourceTiming record builder mapping HTTP timing/size fields directly
 pub(super) fn build_rt_record(
     req_url: &str,
     initiator: &'static str,
@@ -600,7 +600,7 @@ pub(super) fn build_rt_record(
 
 /// Expand `@import` rules recursively while preserving CSS
 /// cascade source order.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Recursive @import expansion carrying URL, depth, CSP, and sheet cache state
 pub(super) fn expand_css_imports<'a>(
     css: &'a str,
     base_url: &'a Url,

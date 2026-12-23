@@ -355,7 +355,7 @@ fn serialize_non_special_path(has_host: bool, segs: &[String]) -> (String, Strin
     (href_path, pathname)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // WHATWG URL manual component serializer taking raw parsed URL parts
 fn build_components_manual_split(
     scheme: &str,
     username: &str,
@@ -425,7 +425,7 @@ fn build_components_manual_split(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // WHATWG URL manual builder forwarding parsed URL components directly
 fn build_components_manual(
     scheme: &str,
     username: &str,

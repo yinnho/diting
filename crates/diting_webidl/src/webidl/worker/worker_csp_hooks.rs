@@ -88,6 +88,19 @@ fn check_policy_and_emit(
     false
 }
 
+fn resolve_host_global_and_ops<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    ctx: Local<'_, v8::Array>,
+) -> Option<(Option<Local<'s, v8::Object>>, Local<'s, v8::Object>)> {
+    if let Some(ops) = prop_obj(scope, global, "_OPS") {
+        return Some((None, ops));
+    }
+    let host = idx_obj(scope, ctx, CTX_ET)?;
+    let ops = prop_obj(scope, host, "_OPS")?;
+    Some((Some(host), ops))
+}
+
 fn check_worker_csp_impl(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -96,9 +109,10 @@ fn check_worker_csp_impl(
     target_url: &str,
     reported_blocked_uri: Option<&str>,
 ) -> bool {
-    let Some(ops) = prop_obj(scope, global, "_OPS") else {
+    let Some((host_override, ops)) = resolve_host_global_and_ops(scope, global, ctx) else {
         return true;
     };
+    let global = host_override.unwrap_or(global);
     if prop_fn(scope, ops, "op_csp_check_policy").is_none() {
         return true;
     }
@@ -189,7 +203,7 @@ fn eval_flags_impl(
     global: Local<'_, v8::Object>,
     ctx: Local<'_, v8::Array>,
 ) -> i32 {
-    let Some(ops) = prop_obj(scope, global, "_OPS") else {
+    let Some((_, ops)) = resolve_host_global_and_ops(scope, global, ctx) else {
         return 0;
     };
     if prop_fn(scope, ops, "op_csp_check_policy").is_none() {
@@ -251,9 +265,10 @@ fn run_special_check_impl(
     ctx: Local<'_, v8::Array>,
     req: &SpecialCheck<'_>,
 ) -> bool {
-    let Some(ops) = prop_obj(scope, global, "_OPS") else {
+    let Some((host_override, ops)) = resolve_host_global_and_ops(scope, global, ctx) else {
         return true;
     };
+    let global = host_override.unwrap_or(global);
     if prop_fn(scope, ops, "op_csp_check_policy").is_none() {
         return true;
     }
@@ -1203,6 +1218,66 @@ webidl_cb!(fn cb_dw_fetch(scope, global, args, mut rv) -> Option<()> {
     let chained = attach_fetch_csp_chain(scope, prom, null_v, &req_url, &req_origin, &worker_origin);
     rv.set(chained);
 });
+
+/// Attach an internal `diting#swCspMeta` slot on an ephemeral blank popup
+/// global (`window.open("javascript:...", "_blank")`) so `eval`, `Function`,
+/// and WebAssembly inherit the creator's CSP and Trusted Types policies
+/// without polluting the parent's `swMetaByUrl` table.
+#[allow(clippy::too_many_arguments)] // mirrors the 5 creator CSP/reporting header fields + scope/global/target
+pub(crate) fn install_inherited_popup_csp_meta(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    target_global: Local<'_, v8::Object>,
+    csp: &str,
+    csp_ro: &str,
+    reporting_endpoints: &str,
+    report_to: &str,
+    doc_uri: &str,
+) {
+    let owner = v8::Object::new(scope);
+    let set_s = |s: &mut v8::PinScope<'_, '_>, k: &str, v: &str| {
+        if !v.is_empty() {
+            let vv = v8_str(s, v);
+            set_prop(s, owner, k, vv.into());
+        }
+    };
+    set_s(scope, "_respCsp", csp);
+    set_s(scope, "_respCspReportOnly", csp_ro);
+    set_s(scope, "_respReportingEndpoints", reporting_endpoints);
+    set_s(scope, "_respReportTo", report_to);
+    set_s(scope, "_url", doc_uri);
+
+    let ctx = v8::Array::new(scope, 3);
+    let _ = ctx.set_index(scope, CTX_SURF, target_global.into());
+    let _ = ctx.set_index(scope, CTX_OWNER, owner.into());
+    let _ = ctx.set_index(scope, CTX_ET, global.into());
+
+    let sw_meta = v8::Array::new(scope, 7);
+    let ef = mk_fn(scope, cb_sw_eval_flags, "evalFlags", 0, ctx.into());
+    let ce = mk_fn(scope, cb_sw_check_eval, "checkEval", 6, ctx.into());
+    let ct = mk_fn(scope, cb_sw_check_tt_sink, "checkTtSink", 5, ctx.into());
+    let cp = mk_fn(
+        scope,
+        cb_sw_check_policy_create,
+        "checkPolicyCreate",
+        5,
+        ctx.into(),
+    );
+    let _ = sw_meta.set_index(scope, 0, owner.into());
+    let _ = sw_meta.set_index(scope, 1, global.into());
+    let _ = sw_meta.set_index(scope, 2, target_global.into());
+    let _ = sw_meta.set_index(scope, 3, ef.into());
+    let _ = sw_meta.set_index(scope, 4, ce.into());
+    let _ = sw_meta.set_index(scope, 5, ct.into());
+    let _ = sw_meta.set_index(scope, 6, cp.into());
+
+    crate::webidl::core::v8_util::priv_set(
+        scope,
+        target_global,
+        b"diting#swCspMeta",
+        sw_meta.into(),
+    );
+}
 
 pub(crate) fn install_dw_timers_and_fetch_native(
     scope: &mut v8::PinScope<'_, '_>,

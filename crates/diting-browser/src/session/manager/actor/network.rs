@@ -41,7 +41,7 @@ fn without_fragment(url: &str) -> &str {
 impl SessionActor {
     /// Navigate with optional method, body, and initiating document URL,
     /// while keeping the command channel responsive to screenshot/url/close.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)] // Navigation options forwarded from SessionCmd enum fields
     pub(super) async fn on_navigate_opts(
         &mut self,
         url: String,
@@ -196,7 +196,7 @@ impl SessionActor {
     /// Navigate, then claim the request rows filed meanwhile: they come
     /// back with the answer, in order, and move the cursor so the idle
     /// pump does not push them a second time.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)] // CDP navigation options forwarded from SessionCmd enum fields
     pub(super) async fn on_navigate_cdp_opts(
         &mut self,
         url: String,

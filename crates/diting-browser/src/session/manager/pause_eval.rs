@@ -140,7 +140,7 @@ pub(crate) fn clear_worker_active_session(engine_session: &str) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Registers isolate handle with debugger/console/abort channel tuple
 pub(crate) fn register_isolate_handle_gen(
     engine_session: &str,
     actor_gen: u64,
@@ -187,7 +187,7 @@ pub(crate) fn register_isolate_handle(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Scoped RAII registration forwarding debugger/console/abort channels
 pub(crate) fn register_isolate_handle_scoped_gen(
     engine_session: &str,
     actor_gen: u64,
@@ -222,7 +222,7 @@ pub(crate) fn register_isolate_handle_scoped_gen(
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Convenience wrapper forwarding channel tuple to scoped registration
 pub(crate) fn register_isolate_handle_scoped(
     engine_session: &str,
     realm_id: i64,

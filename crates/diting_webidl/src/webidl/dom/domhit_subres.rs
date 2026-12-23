@@ -474,7 +474,7 @@ webidl_cb!(pub(super) fn cb_style_import_settled(scope, global, args) -> Option<
     }
 });
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Dynamic @import fetch queueing carries scope, global, owner, URL, and CSP flags
 fn queue_one_style_import(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -860,7 +860,7 @@ webidl_cb!(pub(super) fn cb_iframe_sheet_settled(scope, global, args) -> Option<
     }
 });
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Iframe stylesheet fetch queueing carries scope, global, frame, link, and CSP flags
 fn queue_iframe_sheet_fetch(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,

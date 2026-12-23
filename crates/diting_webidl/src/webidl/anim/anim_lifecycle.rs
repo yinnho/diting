@@ -453,7 +453,7 @@ webidl_cb!(fn cb_anim_end_timer(scope, args) -> Option<()> {
     dispatch_animation_event(scope, global, el, "animationend", &name, end_elapsed);
 });
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Animation timer arming forwards V8 scope, animation handle, and timing fields
 fn arm_anim_timers(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,

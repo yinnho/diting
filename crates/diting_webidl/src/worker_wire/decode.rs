@@ -53,7 +53,7 @@ pub(super) fn deserialize_wire_value_impl<'s>(
     Some((root_val, ports_arr))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Structured-clone wire decoder passing V8 scope, payload, and transferables
 pub(super) fn decode_payload<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -78,7 +78,7 @@ pub(super) fn decode_payload<'s>(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Recursive structured-clone value decoder carrying memo table and transfer maps
 fn decode_val<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -124,7 +124,7 @@ fn decode_val<'s>(
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Leaf structured-clone node decoder carrying V8 scope, global, and transfer maps
 fn decode_leaf_node<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -421,7 +421,7 @@ fn decode_leaf_node<'s>(
     Some(inst)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Recursive structured-clone node decoder carrying graph memo and depth state
 fn decode_node<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,

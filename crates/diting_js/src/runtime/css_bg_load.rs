@@ -14,6 +14,7 @@ use super::subresource_boot::{
 use super::JsRuntime;
 
 const MAX_BG_URLS: usize = 32;
+#[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
 const MAX_SUBRESOURCE_BG_URLS: usize = 64;
 const MAX_BG_BYTES: usize = 2 * 1024 * 1024;
 const MAX_BG_B64_BYTES: usize = 2_800_000;
@@ -21,6 +22,7 @@ const CSS_DEMAND_AWAIT_BUDGET_MS: u64 = 3_000;
 
 /// Extract HTTP(S) URLs from a CSS `background-image` computed value string
 /// matching `/url\(\s*(?:"([^"]+)"|'([^']+)'|([^)"'\s]+))\s*\)/gi`.
+#[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
 pub(crate) fn extract_css_bg_urls(bg: &str, base: Option<&url::Url>) -> Vec<String> {
     let mut out = Vec::new();
     if bg.is_empty() || bg == "none" {

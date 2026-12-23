@@ -168,13 +168,7 @@ pub async fn do_download(req: DownloadRequest) -> Result<DownloadResponse> {
         tokio::task::spawn_blocking(move || -> Result<_> {
             let root = download_dir()?;
             let dir = match sub_opt.as_deref() {
-                Some(sub) => {
-                    let dir = root.join(resolve_download_subdir(sub)?);
-                    std::fs::create_dir_all(&dir)
-                        .with_context(|| format!("create download subdir {}", dir.display()))?;
-                    verify_contained_dir(&root, &dir)?;
-                    dir
-                }
+                Some(sub) => create_contained_subdir(&root, &resolve_download_subdir(sub)?)?,
                 None => root,
             };
             let final_path = dir.join(&fname_for_fs);
@@ -446,17 +440,65 @@ fn ensure_http_scheme(url: &Url) -> Result<()> {
     }
 }
 
+/// Walk `rel_sub` component-by-component under `root`, rejecting any existing
+/// symlink or non-directory component BEFORE descending or creating children.
+/// Unlike `create_dir_all(&root.join(rel_sub))`, this can never follow a
+/// pre-existing symlink inside `root` to create directories outside `root`.
+fn create_contained_subdir(root: &Path, rel_sub: &Path) -> Result<PathBuf> {
+    let mut cur = root.to_path_buf();
+    for comp in rel_sub.components() {
+        let std::path::Component::Normal(seg) = comp else {
+            return Err(anyhow!(
+                "refusing non-normal path component in download subdir {}",
+                rel_sub.display()
+            ));
+        };
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(anyhow!(
+                        "refusing symlink or non-directory component in download path: {}",
+                        cur.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Err(create_err) = std::fs::create_dir(&cur) {
+                    if create_err.kind() == std::io::ErrorKind::AlreadyExists {
+                        let meta = std::fs::symlink_metadata(&cur)
+                            .with_context(|| format!("stat {}", cur.display()))?;
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(anyhow!(
+                                "refusing symlink or non-directory component in download path: {}",
+                                cur.display()
+                            ));
+                        }
+                    } else {
+                        return Err(create_err)
+                            .with_context(|| format!("create download subdir {}", cur.display()));
+                    }
+                }
+            }
+            Err(e) => return Err(anyhow!("stat {}: {e}", cur.display())),
+        }
+        verify_contained_dir(root, &cur)?;
+    }
+    Ok(cur)
+}
+
 fn download_dir() -> Result<PathBuf> {
-    let dir = diting::env_knobs::download_dir_override().unwrap_or_else(|| PathBuf::from("."));
+    let dir = diting::env_knobs::download_dir_override()
+        .unwrap_or_else(|| std::env::temp_dir().join("diting-downloads"));
     if !dir.exists() {
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("create download dir {}", dir.display()))?;
     }
     // DownloadResponse::path promises an ABSOLUTE path — an HTTP consumer's
-    // cwd is a different universe, so a relative value (the "." default, or
-    // a relative DITING_DOWNLOAD_DIR) is unreadable on the caller's side.
-    // Lexical absolutization, not canonicalize: symlinked temp dirs (macOS
-    // /var → /private/var) must not rewrite the operator's configured path.
+    // cwd is a different universe, so a relative DITING_DOWNLOAD_DIR is
+    // unreadable on the caller's side. Lexical absolutization, not canonicalize:
+    // symlinked temp dirs (macOS /var → /private/var) must not rewrite the
+    // operator's configured path.
     std::path::absolute(&dir).with_context(|| format!("absolutize download dir {}", dir.display()))
 }
 
@@ -737,17 +779,20 @@ mod tests {
         assert!(resolve_download_subdir("C:relative").is_err());
     }
 
-    /// The "." default (and any relative DITING_DOWNLOAD_DIR) used to leak a
-    /// CWD-relative path into DownloadResponse::path — the benchmark worker
-    /// in another cwd read `Path(payload["path"])` and got FileNotFoundError
-    /// on all three file-kind cases.
+    /// Without `DITING_DOWNLOAD_DIR`, downloads default to a dedicated temp
+    /// subdirectory (never arbitrary process cwd `.`), and relative env
+    /// overrides are lexically absolutized so `DownloadResponse::path` is
+    /// always absolute.
     #[test]
     fn download_dir_is_absolute_with_and_without_env() {
         let _g = DOWNLOAD_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::remove_var("DITING_DOWNLOAD_DIR");
         let d = download_dir().unwrap();
         assert!(d.is_absolute());
-        assert_eq!(d, std::env::current_dir().unwrap());
+        assert_eq!(
+            d,
+            std::path::absolute(std::env::temp_dir().join("diting-downloads")).unwrap()
+        );
 
         std::env::set_var("DITING_DOWNLOAD_DIR", "dl-rel-fixture");
         let d = download_dir().unwrap();
@@ -1110,6 +1155,14 @@ mod tests {
         assert!(
             verify_contained_dir(&root, &escape_sub).is_err(),
             "symlink subdir escaping root must be rejected"
+        );
+        assert!(
+            create_contained_subdir(&root, Path::new("escape/nested/created")).is_err(),
+            "segment-by-segment subdir creation must reject pre-existing symlink before mkdir"
+        );
+        assert!(
+            !outside.join("nested").exists(),
+            "must never create directories outside download root through a symlink"
         );
 
         let outside_file = outside.join("victim.txt");

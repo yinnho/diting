@@ -718,27 +718,49 @@ pub(super) fn hit_test_point_impl(gs: &JsState, dom: &DomTree, x: f32, y: f32) -
     }
     let epoch = dom.layout_epoch();
     ensure_layout_run(gs, dom, epoch);
+    let (sx, sy) = gs.scroll_offset;
+    let shifts = sticky_shifts(gs, dom);
     if !gs.layout_paint_ready.get() {
-        let has_svg = gs
+        // Only trigger the full paint/RGBA layout pass when the hit point
+        // actually intersects an SVG element's bounding box; an unrelated
+        // `<svg>` icon elsewhere on the page must not force full-page RGBA
+        // image decoding during `elementFromPoint`.
+        let hits_any_svg = gs
             .layout_cache
             .borrow()
             .as_ref()
             .filter(|(e, _)| *e == epoch)
-            .is_some_and(|(_, (rects, ..))| {
-                rects.keys().any(|id| {
-                    dom.with_node(*id, |n| {
-                        n.as_element()
-                            .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("svg"))
-                    })
-                    .unwrap_or(false)
+            .is_some_and(|(_, (rects, _, styles, ..))| {
+                rects.iter().any(|(&id, &[rx, ry, rw, rh])| {
+                    if rw <= 0.0 || rh <= 0.0 {
+                        return false;
+                    }
+                    let is_svg = dom
+                        .with_node(id, |n| {
+                            n.as_element().is_some_and(|e| {
+                                e.ns == diting_html5ever::ns!(svg)
+                                    || e.local.as_str().eq_ignore_ascii_case("svg")
+                            })
+                        })
+                        .unwrap_or(false);
+                    if !is_svg {
+                        return false;
+                    }
+                    let (eff_sx, eff_sy) = if is_in_viewport_fixed_subtree(dom, styles, id) {
+                        (0.0, 0.0)
+                    } else {
+                        (sx, sy)
+                    };
+                    let sh = shifts.get(&id).copied().unwrap_or([0.0, 0.0]);
+                    let left = rx + sh[0] - eff_sx;
+                    let top = ry + sh[1] - eff_sy;
+                    x >= left && x < left + rw && y >= top && y < top + rh
                 })
             });
-        if has_svg {
+        if hits_any_svg {
             super::layout_run::ensure_paint_layout_run(gs, dom, epoch);
         }
     }
-    let (sx, sy) = gs.scroll_offset;
-    let shifts = sticky_shifts(gs, dom);
     let doc_el = dom.children(dom.document()).into_iter().find(|id| {
         dom.with_node(*id, |n| n.as_element().is_some())
             .unwrap_or(false)
@@ -909,32 +931,70 @@ pub(super) fn hit_test_point_impl(gs: &JsState, dom: &DomTree, x: f32, y: f32) -
         }
         if is_svg_el && !pe_bbox {
             let mut rejected_stroke = false;
+            // Track accumulated ancestor `SetXf` affine brackets so SVG stroke
+            // hit-testing transforms the pointer into the `<svg>`'s local space.
+            let mut xf_stack: Vec<[f32; 6]> = vec![[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]];
             for item in items.iter() {
-                if let diting_layout::PaintItem::Svg { rect, render, .. } = item {
-                    if let Some((polys, sw)) = render.stroke_paths.get(&nid) {
-                        let (s, vbx, vby, ox, oy) = match render.view_box {
-                            Some((vx, vy, vw, vh)) if vw > 0.0 && vh > 0.0 => {
-                                let sc = (rect.width / vw).min(rect.height / vh);
-                                (
-                                    sc,
-                                    vx,
-                                    vy,
-                                    rect.x + (rect.width - vw * sc) / 2.0,
-                                    rect.y + (rect.height - vh * sc) / 2.0,
-                                )
-                            }
-                            _ => (render.user_scale, 0.0, 0.0, rect.x, rect.y),
-                        };
-                        if s > 0.0 {
-                            let ux = (gx - sh[0] - ox) / s + vbx;
-                            let uy = (gy - sh[1] - oy) / s + vby;
-                            let hw = (*sw * 0.5).max(1.0 / s);
-                            if !diting_layout::svg::point_near_polylines(polys, ux, uy, hw) {
-                                rejected_stroke = true;
-                            }
-                        }
-                        break;
+                match item {
+                    diting_layout::PaintItem::SetXf { xf } => {
+                        let [a1, b1, c1, d1, e1, f1] = *xf_stack.last().unwrap();
+                        let [a2, b2, c2, d2, e2, f2] = *xf;
+                        xf_stack.push([
+                            a1 * a2 + c1 * b2,
+                            b1 * a2 + d1 * b2,
+                            a1 * c2 + c1 * d2,
+                            b1 * c2 + d1 * d2,
+                            a1 * e2 + c1 * f2 + e1,
+                            b1 * e2 + d1 * f2 + f1,
+                        ]);
                     }
+                    diting_layout::PaintItem::SetXfCanvas => {
+                        xf_stack.push([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+                    }
+                    diting_layout::PaintItem::ClearXf => {
+                        if xf_stack.len() > 1 {
+                            xf_stack.pop();
+                        }
+                    }
+                    diting_layout::PaintItem::Svg { rect, render, .. } => {
+                        if let Some((polys, sw)) = render.stroke_paths.get(&nid) {
+                            let (s, vbx, vby, ox, oy) = match render.view_box {
+                                Some((vx, vy, vw, vh)) if vw > 0.0 && vh > 0.0 => {
+                                    let sc = (rect.width / vw).min(rect.height / vh);
+                                    (
+                                        sc,
+                                        vx,
+                                        vy,
+                                        rect.x + (rect.width - vw * sc) / 2.0,
+                                        rect.y + (rect.height - vh * sc) / 2.0,
+                                    )
+                                }
+                                _ => (render.user_scale, 0.0, 0.0, rect.x, rect.y),
+                            };
+                            if s > 0.0 {
+                                let gx0 = gx - sh[0];
+                                let gy0 = gy - sh[1];
+                                let [a, b, c, d, e, f] = *xf_stack.last().unwrap();
+                                let det = a * d - b * c;
+                                let (px, py) = if det.abs() > 1e-12 {
+                                    (
+                                        (d * (gx0 - e) - c * (gy0 - f)) / det,
+                                        (a * (gy0 - f) - b * (gx0 - e)) / det,
+                                    )
+                                } else {
+                                    (gx0, gy0)
+                                };
+                                let ux = (px - ox) / s + vbx;
+                                let uy = (py - oy) / s + vby;
+                                let hw = (*sw * 0.5).max(1.0 / s);
+                                if !diting_layout::svg::point_near_polylines(polys, ux, uy, hw) {
+                                    rejected_stroke = true;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    _ => {}
                 }
             }
             if rejected_stroke {
@@ -961,7 +1021,12 @@ pub(super) fn hit_test_point_impl(gs: &JsState, dom: &DomTree, x: f32, y: f32) -
         };
         let mut ranked: Vec<(i32, NodeId)> =
             cands.into_iter().map(|id| (rank_of(id), id)).collect();
-        ranked.sort_by(|(ra, a), (rb, b)| rb.cmp(ra).then_with(|| b.raw().cmp(&a.raw())));
+        // Tie-break equal paint-order ranks by actual DOM tree order rather
+        // than `NodeId::raw()` (nodes moved via `appendChild`/`insertBefore`
+        // keep their original creation id).
+        ranked.sort_by(|(ra, a), (rb, b)| {
+            rb.cmp(ra).then_with(|| compare_dom_tree_order(dom, *b, *a))
+        });
         ranked.into_iter().map(|(_, id)| id).collect()
     } else {
         cands
@@ -985,4 +1050,51 @@ pub(super) fn hit_test_point_impl(gs: &JsState, dom: &DomTree, x: f32, y: f32) -
         out_ids.push(resolved.raw() as i32);
     }
     Some(out_ids)
+}
+
+#[cfg(feature = "screenshot")]
+fn compare_dom_tree_order(dom: &DomTree, a: NodeId, b: NodeId) -> std::cmp::Ordering {
+    if a == b {
+        return std::cmp::Ordering::Equal;
+    }
+    let lineage = |start: NodeId| -> Vec<NodeId> {
+        let mut chain = Vec::with_capacity(16);
+        let mut cur = Some(start);
+        let mut steps = 0usize;
+        while let Some(id) = cur {
+            if steps >= 4096 {
+                break;
+            }
+            steps += 1;
+            chain.push(id);
+            cur = flat_parent(dom, id);
+        }
+        chain.reverse();
+        chain
+    };
+    let la = lineage(a);
+    let lb = lineage(b);
+    let common = la.iter().zip(lb.iter()).take_while(|(x, y)| x == y).count();
+    if common == la.len() {
+        // `a` is an ancestor of `b` -> `a` precedes `b` in tree order.
+        return std::cmp::Ordering::Less;
+    }
+    if common == lb.len() {
+        return std::cmp::Ordering::Greater;
+    }
+    if common > 0 {
+        let parent = la[common - 1];
+        let ca = la[common];
+        let cb = lb[common];
+        let mut kids = dom.children(parent);
+        if let Some(sr) = dom.shadow_root(parent) {
+            kids.extend(dom.children(sr));
+        }
+        let pa = kids.iter().position(|&k| k == ca);
+        let pb = kids.iter().position(|&k| k == cb);
+        if let (Some(ia), Some(ib)) = (pa, pb) {
+            return ia.cmp(&ib);
+        }
+    }
+    a.raw().cmp(&b.raw())
 }

@@ -741,7 +741,7 @@ pub(super) struct PreloadedModuleGraph {
 }
 
 impl PreloadedModuleGraph {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)] // Preload coordinator constructor wiring client, CSP, and timing handles
     pub(super) fn new(
         page_url: Option<Url>,
         import_map: Arc<diting_js::ImportMap>,
@@ -1222,7 +1222,7 @@ pub(super) type ClassicFetchEntry = (
 /// with `buffer_unordered(12)`, keeping every body that arrives before the
 /// deadline and applying `async_grace` once all blocking entries in the wave
 /// have settled.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Parallel classic script wave fetcher carrying client, CSP, SRI, and headers
 pub(super) async fn fetch_classic_script_wave(
     tasks: Vec<ClassicFetchTask>,
     transport: SubresourceTransport,

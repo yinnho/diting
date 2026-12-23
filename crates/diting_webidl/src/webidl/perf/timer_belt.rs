@@ -425,9 +425,13 @@ webidl_cb!(fn cb_tb_global_fn(scope, global, args, mut rv) -> Option<()> {
                 match body.call(tc, global.into(), &[]) {
                     Some(v) => Ok(Some(v)),
                     None => {
-                        let ex = tc.exception();
-                        tc.reset();
-                        Err(ex)
+                        if tc.has_terminated() || tc.is_execution_terminating() {
+                            Err(None)
+                        } else {
+                            let ex = tc.exception();
+                            tc.reset();
+                            Err(ex)
+                        }
                     }
                 }
             } else {

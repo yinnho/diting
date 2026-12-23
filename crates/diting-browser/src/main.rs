@@ -1271,15 +1271,6 @@ pub(crate) fn now_nanos() -> u128 {
         .as_nanos()
 }
 
-#[cfg(feature = "screenshot")]
-fn spawn_blocking<F, R>(f: F) -> tokio::task::JoinHandle<R>
-where
-    F: FnOnce() -> R + Send + 'static,
-    R: Send + 'static,
-{
-    tokio::task::spawn_blocking(f)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

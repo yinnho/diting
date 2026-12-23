@@ -684,7 +684,7 @@ fn make_lock_rel_fn<'s>(
     make_native_fn(scope, cb_locks_then, "", 1, Some(arr.into()))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Web Locks callback scheduler carrying V8 scope, lock metadata, and promise resolver
 fn schedule_lock_run(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -716,7 +716,7 @@ fn schedule_lock_run(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Web Locks callback invocation/release handler carrying lock and promise handles
 fn invoke_lock_cb_and_release(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,

@@ -915,7 +915,7 @@ pub(crate) fn spell_pseudo_dim(target: &diting_css::ComputedStyle, prop: &str) -
 /// returns `Some(resolved)` when `prop` is affected by resolved `min-*: auto`,
 /// used `margin: auto`, or boxless / non-replaced inline `width`/`height`.
 #[cfg(feature = "screenshot")]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Used-value resolver takes borrowed DOM, style, layout, and viewport context
 pub(crate) fn resolve_single_extra_prop(
     dom: &DomTree,
     rects: Option<&std::collections::HashMap<NodeId, [f32; 4]>>,

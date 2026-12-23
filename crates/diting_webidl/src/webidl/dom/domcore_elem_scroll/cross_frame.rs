@@ -117,7 +117,7 @@ pub(crate) fn is_same_origin_with_parent_iframe(
 
 /// Propagates `scrollIntoView({ container: "all" })` upward across same-origin
 /// iframe boundaries (CSSOM View §6.2 "scroll a target into view").
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // Cross-frame scrollIntoView propagation carrying rect, alignment, and behavior flags
 pub(super) fn propagate_scroll_into_view_to_parent<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,

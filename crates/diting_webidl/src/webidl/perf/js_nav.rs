@@ -135,7 +135,7 @@ fn eval_in_current_window(
         let compiled = v8::Script::compile(tc, src_s, None);
         let res = compiled.and_then(|sc| sc.run(tc));
         if tc.has_caught() {
-            tc.reset();
+            crate::webidl::core::v8_util::tc_reset_safe!(tc);
             None
         } else {
             res.filter(|v| v.is_string())
@@ -155,9 +155,7 @@ fn eval_in_current_window(
                 let hv = v8_str(tc, &html);
                 let _ = call_method(tc, doc, "write", &[hv.into()]);
                 let _ = call_method(tc, doc, "close", &[]);
-                if tc.has_caught() {
-                    tc.reset();
-                }
+                crate::webidl::core::v8_util::tc_reset_safe!(tc);
             });
         }
     }
@@ -174,12 +172,54 @@ fn eval_in_blank_popup(
     let pctx_g = v8::Global::new(scope, pctx);
     let global_g = v8::Global::new(scope, global);
     let console_g = get_prop(scope, global, "console").map(|v| v8::Global::new(scope, v));
-    let inherited_csp_g = ops_obj(scope, global)
+    let csp_ser = ops_obj(scope, global)
         .and_then(|ops| call_method(scope, ops, "op_csp_get_serialized", &[]))
-        .and_then(as_obj)
+        .and_then(as_obj);
+    let csp_str = csp_ser
         .and_then(|obj| get_prop(scope, obj, "csp"))
-        .filter(|v| v.is_string() && !v.to_rust_string_lossy(scope).is_empty())
-        .map(|v| v8::Global::new(scope, v));
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let csp_ro_str = csp_ser
+        .and_then(|obj| get_prop(scope, obj, "cspRo"))
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let rep_ep = csp_ser
+        .and_then(|obj| get_prop(scope, obj, "ep"))
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let rep_to = csp_ser
+        .and_then(|obj| get_prop(scope, obj, "rt"))
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let inherited_csp_g = (!csp_str.is_empty())
+        .then(|| v8_str(scope, &csp_str))
+        .map(|v| v8::Global::new(scope, Local::<v8::Value>::from(v)));
+    let creator_href = prop_obj(scope, global, "location")
+        .and_then(|l| get_prop(scope, l, "href"))
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| "about:blank".to_string());
+    if !csp_str.is_empty() || !csp_ro_str.is_empty() {
+        // Attach the creator's CSP & Trusted Types codegen gate via the
+        // non-scriptable `diting#swCspMeta` Private slot on the popup global
+        // BEFORE executing `javascript:` code so nested `eval`/`Function`/Wasm
+        // inside `window.open("javascript:...", "_blank")` cannot bypass CSP/TT.
+        let pg_outer = pctx.global(scope);
+        crate::webidl::worker::worker_csp_hooks::install_inherited_popup_csp_meta(
+            scope,
+            global,
+            pg_outer,
+            &csp_str,
+            &csp_ro_str,
+            &rep_ep,
+            &rep_to,
+            &creator_href,
+        );
+    }
 
     v8::scope!(let hs, scope);
     let pctx_l = Local::new(hs, pctx_g);
@@ -208,9 +248,7 @@ fn eval_in_blank_popup(
     if let Some(sc) = v8::Script::compile(tc, src_s, None) {
         let _ = sc.run(tc);
     }
-    if tc.has_caught() && !tc.has_terminated() {
-        tc.reset();
-    }
+    crate::webidl::core::v8_util::tc_reset_safe!(tc);
     // Clear `ContextAnnex` slots on the ephemeral popup context before it drops
     // so it cannot pin the parent `RealmSlots` until V8 GCs `pctx_l`.
     pctx_l.clear_all_slots();
@@ -246,7 +284,7 @@ fn eval_in_iframe(
             tc, global, cw, code, None,
         );
         if tc.has_caught() {
-            tc.reset();
+            crate::webidl::core::v8_util::tc_reset_safe!(tc);
             None
         } else {
             res.filter(|v| v.is_string())
@@ -267,9 +305,7 @@ fn eval_in_iframe(
                 let _ = call_method(tc, d, "write", &[hv.into()]);
                 let _ = call_method(tc, d, "close", &[]);
             });
-            if tc.has_caught() {
-                tc.reset();
-            }
+            crate::webidl::core::v8_util::tc_reset_safe!(tc);
             stamp_inherited_csp(tc, global, d);
         }
     }

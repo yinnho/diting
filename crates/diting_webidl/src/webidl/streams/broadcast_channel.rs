@@ -92,9 +92,7 @@ webidl_cb!(pub(crate) fn cb_bc_ctor(scope, args) -> Option<()> {
     if let Some(hook) = priv_get(scope, global, b"diting#g:onBroadcastOpen").and_then(as_fn) {
         v8::tc_scope!(let tc, scope);
         let _ = hook.call(tc, global.into(), &[this.into(), orig_v.into()]);
-        if tc.has_caught() {
-            tc.reset();
-        }
+        crate::webidl::core::v8_util::tc_reset_safe!(tc);
     }
 });
 
@@ -138,9 +136,7 @@ fn bc_fire_kind(
                 }
             }
         }
-        if tc.has_caught() {
-            tc.reset();
-        }
+        crate::webidl::core::v8_util::tc_reset_safe!(tc);
     }
     if let Some(saved) = saved_inc {
         crate::webidl::iframe::iframe_nav::restore_incumbent_window(scope, global, saved);
@@ -303,9 +299,7 @@ webidl_cb!(pub(crate) fn cb_bc_post_message(scope, args) {
         };
         v8::tc_scope!(let tc, scope);
         let _ = hook.call(tc, global.into(), &[sender_orig, name_v, cross_payload]);
-        if tc.has_caught() {
-            tc.reset();
-        }
+        crate::webidl::core::v8_util::tc_reset_safe!(tc);
     }
 });
 
@@ -336,9 +330,7 @@ webidl_cb!(pub(crate) fn cb_bc_close(scope, args) -> Option<()> {
     if let Some(hook) = priv_get(scope, global, b"diting#g:onBroadcastClose").and_then(as_fn) {
         v8::tc_scope!(let tc, scope);
         let _ = hook.call(tc, global.into(), &[this.into()]);
-        if tc.has_caught() {
-            tc.reset();
-        }
+        crate::webidl::core::v8_util::tc_reset_safe!(tc);
     }
 });
 

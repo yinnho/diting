@@ -3746,6 +3746,7 @@ fn computed_style_pseudo_element_face() {
     );
 }
 
+#[cfg(feature = "screenshot")]
 #[tokio::test(flavor = "current_thread")]
 async fn computed_style_custom_props_enumeration_cached_and_invalidated() {
     use std::fmt::Write;
@@ -3814,6 +3815,7 @@ async fn computed_style_custom_props_enumeration_cached_and_invalidated() {
     );
 }
 
+#[cfg(feature = "screenshot")]
 #[test]
 fn b3_computed_style_min_size_auto_margins_calc_and_ruby() {
     let mut rt = setup_runtime(
@@ -3966,6 +3968,7 @@ fn b3_cssom_all_shorthand_font_variant_and_custom_prop_escaping() {
     assert_eq!(v["ffComp"], "Twisty Tie, \"34J\", \"serif\", Veronica");
 }
 
+#[cfg(feature = "screenshot")]
 #[test]
 fn b3_namespace_live_stylesheets_template_adoption_and_realms() {
     let mut rt = setup_runtime(

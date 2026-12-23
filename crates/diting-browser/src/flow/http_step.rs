@@ -96,7 +96,6 @@ pub(super) async fn exec_http_step(a: &Value, vars: &Map<String, Value>) -> Resu
         req
     };
 
-    let body_deadline = tokio::time::Instant::now() + step_timeout;
     let mut resp = match hop_plan {
         HopPlan::Single { via_proxy } => {
             let rc = build_leg_client(
@@ -137,6 +136,9 @@ pub(super) async fn exec_http_step(a: &Value, vars: &Map<String, Value>) -> Resu
         }
     };
 
+    // Start the body-read deadline AFTER response headers arrive so a failover
+    // backup leg that connects after the primary timed out gets a full budget.
+    let body_deadline = tokio::time::Instant::now() + step_timeout;
     let status = resp.status().as_u16();
     // Multi-value headers fold with ", " (the same folding rule the CDP face
     // picked up for obscura#913); keys lowercase as HTTP/2 sends them.

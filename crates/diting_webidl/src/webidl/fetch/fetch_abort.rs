@@ -43,7 +43,7 @@ fn attach_response_abort_signal(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // ResourceTiming recording helper passing V8 scope, global, URL, and owner fields
 fn record_fetch_rt_with_owner(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
