@@ -49,7 +49,7 @@ curl -s -X POST http://127.0.0.1:8089/fetch -H 'content-type: application/json' 
 
 - **读页/省 Token 提取**：`POST /fetch {"url":...}`（支持 `format: "citations"` 编号引用省 Token、`chunks: true` 按标题 RAG 分块、`tables: true` HTML 表格直出 JSON、`exclude_selectors` 剔除干扰区域）；截图 `POST /screenshot`；21 引擎并发搜索 `POST /search {"q":...}`
 - **Firecrawl v1/v2 本地兼容**：`POST /v1/scrape`、`/v1/search`、`/v1/map`（及 `/v2/*` 别名），Firecrawl SDK 只改 `BASE_URL` 即可无缝切换
-- **内置 15 工具 MCP stdio 服务**：`diting mcp`（零 Node.js，直接接入 Claude Code / Cursor / Codex，含 `diting_map`）
+- **内置 16 工具 MCP stdio 服务**：`diting mcp`（零 Node.js，直接接入 Claude Code / Cursor / Codex，含 `diting_download`、`diting_map` 与 `disable_css`/`wait_ms`）
 - **交互浏览与 CDP**：`POST /session/create` → `snapshot/click/input/eval`，以及同端口 Playwright `connectOverCDP` 与原生 WebMCP
 - **服务端 flow**（`workflow/<name>/flow.json`，`POST /flow/run {"name":...}`）：0-Token 确定性重放
 - 境外站（v2ex/youtube 等）可带 `DITING_PROXY` 环境变量启动

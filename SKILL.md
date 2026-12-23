@@ -51,7 +51,7 @@ Start and verify:
 DITING_BIND=127.0.0.1:8089 diting &   # HTTP / CDP / Firecrawl v1/v2 / WebMCP on :8089
 diting doctor                         # verify local capabilities and health
 
-# Or launch the built-in 15-tool MCP JSON-RPC 2.0 stdio server directly (zero Node.js)
+# Or launch the built-in 16-tool MCP JSON-RPC 2.0 stdio server directly (zero Node.js)
 diting mcp
 ```
 
@@ -93,7 +93,7 @@ diting mcp
 | Image search (direct image URLs) | `BASE/search` | `categories:"images"`, results' `url` is `curl -o`-able |
 | Discover URLs on a site (sitemap + BFS) | `BASE/v1/map` (`BASE/v2/map`) | `url`, `limit`, `search`, `includeSubdomains` |
 | Firecrawl-compatible clients (v1/v2) | `BASE/v1/scrape`, `BASE/v1/search`, `BASE/v1/map` (and `/v2/*`) | `formats` (`markdown`/`citations`/`html`/`links`), `onlyMainContent`, `includeTags`, `excludeTags`, `waitFor`, `actions` |
-| Built-in MCP stdio server (15 tools) | `diting mcp` | Zero Node.js JSON-RPC 2.0 stdio server (`diting_fetch`, `diting_search`, `diting_map`, sessions, WebMCP, etc.) |
+| Built-in MCP stdio server (16 tools) | `diting mcp` | Zero Node.js JSON-RPC 2.0 stdio server (`diting_fetch`, `diting_download`, `diting_search`, `diting_map`, sessions, WebMCP, etc.) |
 | Run JS on a page (one-shot) | `BASE/eval` | `url`, `script`(async/Promise supported) |
 | Click one element, done | `BASE/click` | `url`, `selector` |
 | Screenshot as visual input | `BASE/screenshot` | `url`, `full_page`, `wait_secs`, `selector`(crop / element rects) |

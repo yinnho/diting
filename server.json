@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.yinnho/diting",
   "title": "Diting",
-  "description": "Zero-Chromium Rust + V8 web engine for AI agents: 15-tool MCP stdio, Firecrawl v1/v2 & WebMCP.",
+  "description": "Zero-Chromium Rust + V8 web engine for AI agents: 16-tool MCP stdio, Firecrawl v1/v2 & WebMCP.",
   "websiteUrl": "https://diting.aginx.net/",
   "repository": {
     "url": "https://github.com/yinnho/diting",

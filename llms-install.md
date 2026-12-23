@@ -1,6 +1,6 @@
 # llms-install.md — Installing Diting
 
-Diting is a local, self-hosted Rust + V8 web & information engine for AI agents: one binary exposing HTTP REST, drop-in Firecrawl v1/v2 (`/v1/scrape`, `/v1/search`, `/v1/map`, `/v2/*`), Playwright CDP, native WebMCP (enabled by default), and a built-in 15-tool MCP JSON-RPC 2.0 stdio server (`diting mcp`). Zero Chromium, zero Docker, zero Node.js.
+Diting is a local, self-hosted Rust + V8 web & information engine for AI agents: one binary exposing HTTP REST, drop-in Firecrawl v1/v2 (`/v1/scrape`, `/v1/search`, `/v1/map`, `/v2/*`), Playwright CDP, native WebMCP (enabled by default), and a built-in 16-tool MCP JSON-RPC 2.0 stdio server (`diting mcp`). Zero Chromium, zero Docker, zero Node.js.
 
 ## Option A — Homebrew (macOS & Linux — recommended)
 
@@ -27,7 +27,7 @@ DITING_BIND=127.0.0.1:8089 diting &
 curl -sS http://127.0.0.1:8089/health   # → {"status":"ok","engine":"diting","version":"0.18.4",...}
 ```
 
-## Or connect directly as an MCP stdio server (15 tools, zero Node.js)
+## Or connect directly as an MCP stdio server (16 tools, zero Node.js)
 
 ```json
 {
@@ -66,4 +66,4 @@ curl -sS -X POST http://127.0.0.1:8089/session/create \
 
 ## Surfaces
 
-`fetch` (markdown / citations / RAG chunks / tables / `exclude_selectors`), `search` (21 native engines), Firecrawl v1/v2 (`/v1/scrape`, `/v1/search`, `/v1/map`, `/v2/*`), `download`, `screenshot`, `eval`, `click`, `flow/run`, stateful sessions (`create`/`snapshot`/`click`/`input`/`scroll`/`eval`/`screenshot`/`export`/`close`), Playwright CDP on `:8089`, native WebMCP, and built-in 15-tool `diting mcp`. Full route guide: [SKILL.md](SKILL.md); inspect a running instance at `GET /doctor`.
+`fetch` (markdown / citations / RAG chunks / tables / `exclude_selectors` / `disable_css` / `wait_ms`), `search` (21 native engines), Firecrawl v1/v2 (`/v1/scrape`, `/v1/search`, `/v1/map`, `/v2/*`), `download` (`diting_download`), `screenshot`, `eval`, `click`, `flow/run`, stateful sessions (`create`/`snapshot`/`click`/`input`/`scroll`/`eval`/`screenshot`/`export`/`close`), Playwright CDP on `:8089`, native WebMCP, and built-in 16-tool `diting mcp`. Full route guide: [SKILL.md](SKILL.md); inspect a running instance at `GET /doctor`.

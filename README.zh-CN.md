@@ -26,12 +26,12 @@ brew install yinnho/tap/diting
 # 或五平台通用安装脚本：
 curl -fsSL https://diting.aginx.net/install.sh -o install.sh && sh install.sh
 DITING_BIND=127.0.0.1:8089 diting  # → HTTP、CDP、Firecrawl v1/v2 与原生 WebMCP 共用 :8089
-diting mcp                         # → 内置 MCP JSON-RPC 2.0 stdio 服务（15 工具，零 Node.js）
+diting mcp                         # → 内置 MCP JSON-RPC 2.0 stdio 服务（16 工具，零 Node.js）
 ```
 
 ![Diting v0.17.0 发布演示（由 Diting v0.17.0 /video 本地无 Chromium 渲染）：DOM1500 提速 6.56×、getComputedStyle 快 12.99×、3 真实 SPA CPU -53.5%、32 项内核旧债清零、按 Tokio Runtime 隔离 HTTP/2 池、7.1 MB 冷启动](https://diting.aginx.net/videos/v0170-release-demo.gif)
 
-*1080p 宣传主片：[中文版 (32s, 1080p)](https://diting.aginx.net/videos/diting-v0170-launch-zh.mp4) · [English (32s, 1080p)](https://diting.aginx.net/videos/diting-v0170-launch-en.mp4) · 47 套件交互式 WPT 看板（`v0.18.1` 实测 **83.24%** / `8,463 / 10,167`，**8 套件 100%**）：[diting.aginx.net/wpt.html](https://diting.aginx.net/wpt.html) · [SCORECARD.md](tools/diting-wpt-runner/SCORECARD.md) · [官网](https://diting.aginx.net/)*
+*1080p 宣传主片：[中文版 (32s, 1080p)](https://diting.aginx.net/videos/diting-v0170-launch-zh.mp4) · [English (32s, 1080p)](https://diting.aginx.net/videos/diting-v0170-launch-en.mp4) · 47 套件交互式 WPT 看板（`v0.18.4` 实测 **88.02%** / `8,949 / 10,167`，**9 套件 100%**、**29 套件 ≥ 90%**、**18m38s**）：[diting.aginx.net/wpt.html](https://diting.aginx.net/wpt.html) · [SCORECARD.md](tools/diting-wpt-runner/SCORECARD.md) · [官网](https://diting.aginx.net/)*
 
 ## 为什么 agent 需要自己的信息引擎
 
@@ -41,7 +41,7 @@ diting mcp                         # → 内置 MCP JSON-RPC 2.0 stdio 服务（
   <img src="web/charts/fig9-v0180-engine-comparison-zh.png" width="760" alt="主流 Agent 浏览器引擎实力对比：Diting v0.18、Crawl4AI、Lightpanda、Chrome/Playwright、Firecrawl 自托管、Browser Use 在低内存占用、页面加载速度、Token 省耗、网页兼容性、多标签并发密度、零依赖部署、内置 Agent 协议 7 项维度的横向对比。同任务实测对比 Chrome：冷启动 11.8 MB vs 820 MB RSS、LLM Token -92.0%、提取可用正文快 7.6 倍、Lexbench 99.9% / WPT 81.2% 且零 Chromium。">
 </p>
 
-- **Round 3 全仓安全、隔离与工程质量深度加固（Waves Q–T 全部 50/50 项清零）与 SVG `<img>` 光栅化（`v0.18.4`）**：一次性清零全部 11 项 P0 严重缺陷（`NodeList` 独占 V8 InternalField 计数、顶层/Worker `swCspMeta` 与 `BroadcastChannel` 彻底迁入 `v8::Private`、封堵 3 条跨域/沙箱 `<iframe>` 逃逸路径、加固 HTTP/1.1 宽松解析并删除 `unsafe HeaderValue`、为 `foreground::drain` 加 Watchdog 哨兵、修复 `Server-Timing`/`::first-letter` UTF-8 切片、封死 SVG `<use>`/深度与 CSS `unit_cycles`/`rewrite_host_has`/`light-dark()` 栈溢出与指数爆炸）；清零全部 24 项 P1（`fetch`/iframe/`<object>` 私有 CSP 槽、ESM 每跳 CORS/CSP、`DeferredDns` fail-closed SSRF 守卫、全局 `AtomicU64` 匿名源分区、`SharedWorker` 重连前 CSP 与并发去重、`IO`/`RO` 复用与防泄漏、`CSSStyleDeclaration.item()` 原型保护、流式 `O(N)` XHR 拼接与重复解析器单栈归一）；落地全部 15 项 P2（`diting_download` 逐段防符号链接、空白弹窗与持久化 SW 继承 CSP、Worker 重定向 `worker-src`、`flow http` 备路超时重置、`/fetch` `tables: true` 延后至 SPA settle、32 MiB `last_document_binary_body` 空闲释放、RAII `IN_SCRIPT_TT_REWRITE` 与 Watchdog `tc_reset_safe!`、SVG hit-test 树序决胜与矩阵逆变、`O(1)` 内联包装展开、10 个热点大文件拆至 1,252 行以内并下沉 CDP `popup_opener` 至原生 Rust、补齐默认特性 CI 矩阵）；并支持 SVG/`data:` `<img>` 直接光栅化与作者透明/无边框表单控件绘制
+- **官方 WPT Tier-A 冲破 `88.02%`（`+486` 题、提速 `19.7%`）、Round 3 全仓安全质量加固（Waves Q–T 50/50 清零）与 SVG `<img>` 光栅化（`v0.18.4`）**：47 套件官方上游 WPT 单次实测跃升至 **8,949 / 10,167（88.02%）**、子断言 **99.33%**（**9 套件 100%** 含 `url` 79/79、**29 套件 ≥ 90%**、**37 套件 ≥ 80%**），同时全量运行耗时从 `23m12s` 压至 **18m38s（-19.7%）**；一次性清零全部 11 项 P0 严重缺陷（`NodeList` 独占 V8 InternalField 计数、顶层/Worker `swCspMeta` 与 `BroadcastChannel` 彻底迁入 `v8::Private`、封堵 3 条跨域/沙箱 `<iframe>` 逃逸路径、加固 HTTP/1.1 宽松解析并删除 `unsafe HeaderValue`、为 `foreground::drain` 加 Watchdog 哨兵、修复 `Server-Timing`/`::first-letter` UTF-8 切片、封死 SVG `<use>`/深度与 CSS `unit_cycles`/`rewrite_host_has`/`light-dark()` 栈溢出与指数爆炸）；清零全部 24 项 P1（`fetch`/iframe/`<object>` 私有 CSP 槽、ESM 每跳 CORS/CSP、`DeferredDns` fail-closed SSRF 守卫、全局 `AtomicU64` 匿名源分区、`SharedWorker` 重连前 CSP 与并发去重、`IO`/`RO` 复用与防泄漏、`CSSStyleDeclaration.item()` 原型保护、流式 `O(N)` XHR 拼接与重复解析器单栈归一）；落地全部 15 项 P2（`diting_download` 逐段防符号链接、空白弹窗与持久化 SW 继承 CSP、Worker 重定向 `worker-src`、`flow http` 备路超时重置、`/fetch` `tables: true` 延后至 SPA settle、32 MiB `last_document_binary_body` 空闲释放、RAII `IN_SCRIPT_TT_REWRITE` 与 Watchdog `tc_reset_safe!`、SVG hit-test 树序决胜与矩阵逆变、`O(1)` 内联包装展开、10 个热点大文件拆至 1,252 行以内并下沉 CDP `popup_opener` 至原生 Rust、补齐默认特性 CI 矩阵）；并支持 SVG/`data:` `<img>` 直接光栅化与作者透明/无边框表单控件绘制
 - **大型 ES Module 图、CDN 跨域 `Origin` CORS、`disable_css`/`wait_ms` 与 iframe HTML 序列化增强（`v0.18.3`）**：将 ES Module 加载器并发上限由 `64` 提至 `1024`（配合 24 并发信号量限流），消除 Vite/Nuxt/Astro 大型路由分包 `Too many concurrent in-flight module fetches` 报错；为跨域 CDN 模块图及预加载补齐文档级 `initiator_override` 与动态 `<link rel="modulepreload">` 的规范 CORS 模式（`"cors"`/`"same-origin"`）；按导航总预算自适应缩放默认 `script_deadline_ms`（`6s–14s`），并让 `domcontentloaded`/`load` 严格兑现显式 `wait_ms`；为 `/fetch` 与 `diting_fetch` MCP 新增 `disable_css` 与 `wait_ms` 参数（跳过外部样式下载并立即派发 `load` 避免样式分包 Promise 挂死，532 题 LexBench Web Fetch v5.0.0 超时直降 67% `12 → 4`，文章与挑战页均耗时下降 37%–61%）；`format="html"` 下的 `FrameInlineMode::Srcdoc` 补齐 `srcdoc` 转义与嵌套安全降级正文，兼顾 HTML5 解析器与 DOM 文本遍历器
 - **多会话 `SharedIsolate` 彻底隔离、CSSOM 自定义属性百倍提速与 Flow 引擎稳定性修复（`v0.18.2`）**：按 DOM 变更纪元缓存 `getComputedStyle()` 自定义属性键列表（将拼多多等含 1,831 个 `:root` CSS 变量的商家页从 `O(N²)` 降至 `O(N)`，提速 104×–125×、根治登录白屏）；彻底修复 `SharedIsolate` 跨上下文泄漏——包括 7 处原生 WebIDL 微任务入队 / `EventTarget.dispatchEvent` 检查点，以及将 isolate 级 V8 `foreground::drain`（`FinalizationRegistry` / 异步 Wasm）移出兄弟 `ActiveRealmGuard` 并按当前 `v8::Context` 解析 `RealmSlots`/`OpState`（多商家并发共享单 Isolate `TypeError: Illegal invocation` 从 136/2s 清零）；`wait(predicate)` 改走宿主编译 IIFE 绕开页面严格 CSP `EvalError`（`x.com` / `youtube.com` 全通）；`op: "http"` 接入 `diting_net::hedge` 动态代理竞速与故障切换（与 `/fetch` 对齐）
 - **Phase 12 官方上游 WPT 兼容突破（`83.24%` / `8,463 / 10,167`）与短页面正文去噪（`v0.18.1`）**：47 套件官方上游 WPT 单次无剔除实测跃升至 **83.24%**（较 `v0.16.0` **+207**、较 `v0.18.0` **+338**、较基线 **+4,001**），子断言突破 **99.08%**（`1,455,395 / 1,468,962`），不含 `encoding` 的 46 套件首次突破 **80.89%**，**8 套件 100% 满分**（新增 `compression` 38/38、`fetch/data-urls` 5/5）、**16 套件 ≥ 90%**（`IndexedDB` 92.6%、`webmessaging` 92.3%、`cors` 92.0%、`xhr` 91.7%）、**29 套件 ≥ 80%**（`content-security-policy` 85.1% [+40]、`dom` 83.3% [+28]、`css/selectors` 83.2%、`workers` 89.8% [+10]、`domparsing` 60.8% [+15]、`cookies` 63.1% [+12]）；补齐严格 XML 片段解析（`innerHTML`/`createContextualFragment`）、跨 Realm `Proxy.revocable` / `EventTarget` / `NodeIterator` / `window.event` 语义、HTML §2.6.9 `nonce` 隐藏后的统一 `DomTree::effective_nonce` 校验，以及短页面主内容提取去噪（剥离 `<header><nav>`/`<footer>` 站点 chrome 同时保护 CTA 行与卡片链接）
@@ -125,13 +125,13 @@ Agent 的总成本 = 信息引擎效率 × 模型效率。这里是引擎那一�
 
 ## Web 平台兼容、多 Isolate 可抢占 Worker、WebMCP 与正文提取
 
-- **官方上游 `web-platform-tests` Tier-A 47 套件核心集（`@ 006e026e82`，10,167 条可执行 testharness 用例——聚焦核心 Web 平台能力的 47 套件子集，非完整数万文件上游 WPT；通过 [`tools/diting-wpt-runner/`](tools/diting-wpt-runner/) `--upstream-wpt` 原生发现直跑，完整 47 套件明细见 [`tools/diting-wpt-runner/SCORECARD.md`](tools/diting-wpt-runner/SCORECARD.md)）**：`v0.18.1`（`ebf2d8cb`）单次无剔除 23m12s 实测 **8,463 / 10,167 用例通过（83.24%）**、**1,455,395 / 1,468,962 子断言通过（99.08%）**（较 `v0.16.0` **+207 题**、较 `v0.18.0` **+338 题**、较 `v0.15.0` **+1,104 题**、较基线 **+4,001 题**；不含 `encoding` 的其余 46 套件首次突破 80%，达 **7,163 / 8,855 = 80.89%**、子断言 **303,754 / 317,177 = 95.77%**）——其中 **8 个套件 100% 满分**（`WebCryptoAPI` 338/338 · 70,992/70,992 子断言，含纯 Rust SHA-3/SHAKE/KMAC/ChaCha20-Poly1305/AES-OCB/Argon2/ML-KEM/ML-DSA、`user-timing` 59/59、`compression` 38/38、`html/webappapis/timers` 27/27、`urlpattern` 10/10、`fetch/data-urls` 5/5、`structured-clone` 3/3、`atob` 2/2）、**16 个套件 ≥ 90%**（`encoding` 99.1%、`eventsource` 98.1%、`domxpath` 96.5%、`IndexedDB` 92.6%、`subresource-integrity` 92.3%、`webmessaging` 92.3%、`cors` 92.0%、`xhr` 91.7%）、**29 个套件 ≥ 80%**（含 `workers` 89.8%、`streams` 89.8%、`trusted-types` 87.9%、`webmcp` 85.5%、`FileAPI` 85.3%、`content-security-policy` 85.1%、`webstorage` 84.2%、`fetch/api` 84.1%、`dom` 83.3%、`css/selectors` 83.2%、`selection` 80.8%、`html/semantics/scripting-1` 75.5%、`websockets` 75.2% 支持 RFC 8441 HTTP/2 Extended CONNECT、`html/semantics/forms` 71.3%、`cookies` 63.1%、`domparsing` 60.8%）。
+- **官方上游 `web-platform-tests` Tier-A 47 套件核心集（`@ 006e026e82`，10,167 条可执行 testharness 用例——聚焦核心 Web 平台能力的 47 套件子集，非完整数万文件上游 WPT；通过 [`tools/diting-wpt-runner/`](tools/diting-wpt-runner/) `--upstream-wpt` 原生发现直跑，完整 47 套件明细见 [`tools/diting-wpt-runner/SCORECARD.md`](tools/diting-wpt-runner/SCORECARD.md)）**：`v0.18.4`（`ef74b575`）单次无剔除 **18m38s**（`1,117.9s`，较 `v0.18.1` `23m12s` **提速 19.7%**）实测 **8,949 / 10,167 用例通过（88.02%）**、**1,459,500 / 1,469,277 子断言通过（99.33%）**（较 `v0.18.1` **+486 题**、较 `v0.18.0` **+824 题**、较 `v0.16.0` **+693 题**、较 `v0.15.0` **+1,590 题**、较基线 **+4,487 题**；不含 `encoding` 的其余 46 套件达 **7,646 / 8,855 = 86.35%**、子断言 **307,831 / 317,460 = 96.97%**）——其中 **9 个套件 100% 满分**（`WebCryptoAPI` 338/338 · 70,992/70,992 子断言，含纯 Rust SHA-3/SHAKE/KMAC/ChaCha20-Poly1305/AES-OCB/Argon2/ML-KEM/ML-DSA、`url` 79/79 [+23 新增满分]、`user-timing` 59/59、`compression` 38/38、`html/webappapis/timers` 27/27、`urlpattern` 10/10、`fetch/data-urls` 5/5、`structured-clone` 3/3、`atob` 2/2）、**29 个套件 ≥ 90%**（`workers` 99.6%、`webmessaging` 99.4%、`encoding` 99.3%、`trusted-types` 99.2%、`webstorage` 98.2%、`xhr` 98.2%、`eventsource` 98.1%、`resize-observer` 97.3%、`FileAPI` 97.2%、`domxpath` 96.5%、`IndexedDB` 93.7%、`css/css-properties-values-api` 93.5%、`fetch/api` 92.8%、`subresource-integrity` 92.3%、`css/cssom` 91.8%、`cookies` 90.8%、`css/css-variables` 90.8%、`streams` 90.5%、`resource-timing` 90.4%、`intersection-observer` 90.2%）、**37 个套件 ≥ 80%**（含 `content-security-policy` 89.9% [+46]、`css/selectors` 88.3% [+15]、`cors` 88.0%、`tabular-data` 87.5%、`css/cssom-view` 84.6% [+49]、`dom` 83.1%、`selection` 82.9%、`webmcp` 80.7%，以及 `html/semantics/scripting-1` 76.6%、`websockets` 75.5% 支持 RFC 8441 HTTP/2 Extended CONNECT、`html/semantics/forms` 71.5%）。
 
-  ![Diting 信息引擎在官方上游 WPT Tier-A 47 套件（@ 006e026e82，10,167 条可执行用例，非完整上游 WPT）上的实测演进：从 43.97%（4,462/10,147）跃升至 v0.18.1 的 83.24%（8,463/10,167，较基线 +4,001 / 较 v0.16.0 +207 / 较 v0.18.0 +338），子断言突破 99.08%（1,455,395/1,468,962），8 套件 100% 满分；非 encoding 46 套件首次突破 80.89%。仅展示 Diting 自身演进，不构成竞品排名。](web/charts/fig4-wpt-tier-a-evolution.png)
+  ![Diting 信息引擎在官方上游 WPT Tier-A 47 套件（@ 006e026e82，10,167 条可执行用例，非完整上游 WPT）上的实测演进：从 43.97%（4,462/10,147）跃升至 v0.18.4 的 88.02%（8,949/10,167，较基线 +4,487 / 较 v0.18.1 +486 / 较 v0.18.0 +824），子断言突破 99.33%（1,459,500/1,469,277），全量耗时压至 18m38s（-19.7%），9 套件 100% 满分、29 套件 >= 90%；非 encoding 46 套件达 86.35%。仅展示 Diting 自身演进，不构成竞品排名。](web/charts/fig4-wpt-tier-a-evolution.png)
 
-  ![零 Chromium，Diting v0.18.1 一举多过 338 道官方 WPT：v0.18.0（79.92%）至 v0.18.1（83.24%）涨幅最大的 12 个核心套件跃升对比（CSP +67、HTML 脚本 +50、DOM +47、Trusted Types +25、IndexedDB +20、DOMParsing +15、compression 100%）。](web/charts/fig14-wpt-v0181-gains-zh.png)
+  ![零 Chromium，Diting v0.18.4 较 v0.18.1 再多过 486 道官方 WPT：v0.18.1（83.24%）至 v0.18.4（88.02%）涨幅最大的 12 个核心套件跃升对比（cssom-view +49、CSP +46、resource-timing +44、cssom +43、intersection-observer +33、fetch/api +29、xhr +29、trusted-types +27、css-properties-values-api +25、url +23 满分 100%、workers +23 达 99.6%、css-variables +22）。](web/charts/fig14-wpt-v0184-gains-zh.png)
 
-  ![Diting v0.18.1（ebf2d8cb）官方上游 WPT 全量 47 套件完整成绩单（8 大 Web 平台能力域全景展示）：8,463 / 10,167（83.24%）、子断言 99.08%、8 套件 100% 满分。](web/charts/fig13-wpt-47-suites-scorecard-zh.png)
+  ![Diting v0.18.4（ef74b575）官方上游 WPT 全量 47 套件完整成绩单（8 大 Web 平台能力域全景展示）：8,949 / 10,167（88.02%）、子断言 99.33%、9 套件 100% 满分、29 套件 >= 90%、全量 18m38s。](web/charts/fig13-wpt-47-suites-scorecard-zh.png)
 - **官方上游 `web-platform-tests` 18 套件核心基线（`@ 645ac95d20`，`--upstream-wpt`）**：18 个核心套件实测 **867 / 870 用例通过（99.66%）**、**65,660 / 65,664 子断言通过（99.99%）**——**100% 追平真实 Chrome 157 在该上游版本上的 867 题理论上限**——其中 **17 / 18 个核心套件用例与子断言双 100% 满分**（`WebCryptoAPI` 183/183 · 53,727/53,727 子断言、`html/semantics/forms` 118/118 · 1,385/1,385、`dom` 80/80 · 6,994/6,994、`webmcp` 69/69 · 152/152、`fetch/api` 58/58 · 1,051/1,051、`FileAPI` 49/49 · 806/806、`url` 34/34 · 440/440、`xhr` 28/28 · 99/99、`html/webappapis/timers` 20/20 · 26/26、`webstorage` 18/18 · 130/130、`webmessaging` 12/12 · 30/30、`hr-time` 11/11 · 36/36、`html/semantics/scripting-1` 6/6、`css/css-properties-values-api` 4/4 · 45/45、`intersection-observer` 3/3 · 15/15、`content-security-policy` 1/1、`resource-timing` 1/1；`workers` 172/175 · 716/720，仅余 3 项在真实 Chrome 157 上同样失败）。
 - **多 Isolate 可抢占 Web Worker 引擎（`v0.15.0`）**：每次 `new Worker(...)` 按需惰性拉起独立 OS 线程 + 独立 V8 快照恢复 `v8::Isolate`（无 Worker 页面零额外线程与 Isolate 开销：`/health` 冷启动内核 RSS **23.38 MB**、`phys_footprint` **26.18 MB**），支持真正的 `<= 5 ms` 抢占式 `Worker.prototype.terminate()` 与事件队列原子丢弃（攻克 `Worker_terminate_event_queue.htm`）、跨线程 `MessageChannel` / `BroadcastChannel` / `ArrayBuffer` 零拷贝转移，以及多 Isolate CDP `Tracing` CPU Profiler 与 `Runtime.terminateExecution`。
 - **`moli-wpt-compat` 兼容夹具集（1,311 项：`upstream` 866 + `ported` 445）**：60s 档通过 **1,281 / 1,311（97.71%，子断言 139,123 / 139,200 · 99.94%）**，**34 个核心子套件 100% 满分**，相比 `v0.14.0` 零回归。
@@ -172,8 +172,28 @@ curl -X POST :8089/fetch -d '{"url":"https://example.com"}' | jq -r .content
 curl -X POST :8089/search -d '{"q":"rust 浏览器引擎"}' | jq '.results[:3]'
 curl -X POST :8089/session/create -d '{"url":"https://example.com"}'  # → session_id
 curl -X POST :8089/flow/run -d '{"steps":[{"op":"goto","url":"https://example.com"},{"op":"extract"}]}'  # 0 模型 Token 确定性重放
-node examples/webmcp-demo/mcp_server.mjs  # 将页面 WebMCP 工具桥接为标准 MCP JSON-RPC 2.0 stdio 服务
+diting mcp  # 内置 MCP JSON-RPC 2.0 stdio 服务（16 工具：抓取、下载、搜索、站点地图、有状态会话、原生 WebMCP、Flow，零 Node.js）
+node examples/webmcp-demo/mcp_server.mjs  # 可选：将页面动态 WebMCP 工具桥接为标准 MCP stdio 服务
 ```
+
+### MCP 客户端一键接入（Claude Desktop / Claude Code / Cursor / VS Code）
+
+无需 Node.js 封装或额外常驻 HTTP 守护进程，直接指向单二进制即可：
+
+```json
+{
+  "mcpServers": {
+    "diting": {
+      "command": "diting",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+内置 16 个工具（`tools/list`）：`diting_fetch`、`diting_download`、`diting_search`、`diting_map`、`diting_session_create`、`diting_session_navigate`、`diting_session_snapshot`、`diting_session_click`、`diting_session_input`、`diting_session_eval`、`diting_session_verdict`、`diting_session_close`、`diting_webmcp_list`、`diting_webmcp_call`、`diting_flow_run`、`diting_health`。
+
+[![yinnho/diting MCP server](https://glama.ai/mcp/servers/yinnho/diting/badges/score.svg)](https://glama.ai/mcp/servers/yinnho/diting)
 
 Playwright 走同一端口的 CDP。`/json/version` 报 `diting`；页面里的 UA 仍是 Chrome。
 

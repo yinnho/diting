@@ -4,10 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Diting v0.18.4 — Self-Hosted Firecrawl &amp; Playwright Alternative in One Rust + V8 Binary (Zero Chromium)</title>
-<meta name="description" content="Diting v0.18.4 is an open-source information engine built for AI agents: native V8 InternalField DOM &amp; zero-JSON WebIDL kernel, 7.1–7.2 MB cold physical footprint (11.8–11.9 MB RSS, -78.0%), 1-Isolate-to-N-Contexts pooling (+3.74–5.00 MB/session, 10 tabs in 56.2–67.5 MB), flat 22.8–25.0 MB SPA reclaim, per-runtime HTTP/2 pool isolation &amp; lossless session revival, 83.24% upstream WPT Tier-A (8 suites 100%, WebCryptoAPI 100%), drop-in Firecrawl v1/v2 API, citation Markdown &amp; RAG chunks, 15-tool built-in MCP stdio, native WebMCP, CDP/Playwright, and 21-engine search — one Rust + V8 binary, zero Chromium.">
+<meta name="description" content="Diting v0.18.4 is an open-source information engine built for AI agents: native V8 InternalField DOM &amp; zero-JSON WebIDL kernel, 7.1–7.2 MB cold physical footprint (11.8–11.9 MB RSS, -78.0%), 1-Isolate-to-N-Contexts pooling (+3.74–5.00 MB/session, 10 tabs in 56.2–67.5 MB), flat 22.8–25.0 MB SPA reclaim, per-runtime HTTP/2 pool isolation &amp; lossless session revival, 88.02% upstream WPT Tier-A (9 suites 100%, 29 &gt;=90%, WebCryptoAPI &amp; URL 100%, 18m38s), drop-in Firecrawl v1/v2 API, citation Markdown &amp; RAG chunks, 16-tool built-in MCP stdio, native WebMCP, CDP/Playwright, and 21-engine search — one Rust + V8 binary, zero Chromium.">
 <meta name="keywords" content="firecrawl alternative, playwright alternative, information engine for AI agents, agent browser, headless web engine, HTTP API, CDP, WebMCP, MCP server, html to markdown, web scraping, screenshot without Chromium, stealth TLS fingerprint, Rust V8, WPT">
 <meta property="og:title" content="Diting v0.18.4 — Self-Hosted Firecrawl &amp; Playwright Alternative for AI Agents">
-<meta property="og:description" content="One Rust + V8 binary, zero Chromium. 7.1–7.2 MB cold physical footprint (11.8–11.9 MB RSS, -78.0%), 10 concurrent V8 sessions in 56.2–67.5 MB (+3.74 MB/tab), 84.9 MB full GitHub SPA reclaiming to 22.8–25.0 MB across 4 SPAs, 83.24% across 47 upstream WPT Tier-A suites (8 suites 100%), Firecrawl v1/v2 API, 15-tool built-in MCP stdio, and native WebMCP.">
+<meta property="og:description" content="One Rust + V8 binary, zero Chromium. 7.1–7.2 MB cold physical footprint (11.8–11.9 MB RSS, -78.0%), 10 concurrent V8 sessions in 56.2–67.5 MB (+3.74 MB/tab), 84.9 MB full GitHub SPA reclaiming to 22.8–25.0 MB across 4 SPAs, 88.02% across 47 upstream WPT Tier-A suites (9 suites 100%, 29 >=90%, 18m38s), Firecrawl v1/v2 API, 16-tool built-in MCP stdio, and native WebMCP.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://diting.aginx.net/en.html">
 <link rel="canonical" href="https://diting.aginx.net/en.html">
@@ -28,7 +28,7 @@
   "softwareVersion": "0.18.4",
   "applicationCategory": "DeveloperApplication",
   "operatingSystem": "macOS, Linux, Windows",
-  "description": "Open-source information engine built for AI agents: 7.1–7.2 MB cold physical footprint (11.8–11.9 MB RSS), 1-Isolate-to-N-Contexts V8 pooling (+3.74–5.00 MB/session), live page extraction, multi-Isolate preemptible Workers, CPU screenshots, 21-engine meta-search, 0-token flows, Firecrawl v1/v2 API, 15-tool built-in MCP stdio, native WebMCP, and HTTP + CDP protocol faces in one Rust binary with zero Chromium.",
+  "description": "Open-source information engine built for AI agents: 7.1–7.2 MB cold physical footprint (11.8–11.9 MB RSS), 1-Isolate-to-N-Contexts V8 pooling (+3.74–5.00 MB/session), 88.02% upstream WPT Tier-A (9 suites 100%, 29 >=90%), live page extraction, multi-Isolate preemptible Workers, CPU screenshots, 21-engine meta-search, 0-token flows, Firecrawl v1/v2 API, 16-tool built-in MCP stdio, native WebMCP, and HTTP + CDP protocol faces in one Rust binary with zero Chromium.",
   "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
   "license": "https://www.apache.org/licenses/LICENSE-2.0",
   "url": "https://diting.aginx.net/"
@@ -237,9 +237,9 @@ footer a { color: var(--accent); }
 
 <header class="hero">
   <div class="container">
-    <span class="badge">v0.18.4 Released · 83.24% WPT Tier-A (8 Suites 100%) · Per-Iframe V8 Realms · Static x86_64 musl · 7.1 MB Cold Footprint · 15-Tool MCP</span>
+    <span class="badge">v0.18.4 Released · 88.02% WPT Tier-A (9 Suites 100%, 29 ≥90%) · 50/50 Audit Hardened · Static x86_64 musl · 7.1 MB Cold · 16-Tool MCP</span>
     <h1>The Information Engine for Agents.<br><span class="accent">See, read, find, act, remember.</span></h1>
-    <p class="sub">One local Rust + V8 binary with 7.1–7.2 MB cold physical footprint, 1-Isolate-to-N-Contexts pooling (+3.74–5.00 MB/session), drop-in Firecrawl v1/v2 API, citation Markdown &amp; RAG chunks, 15-tool built-in <code>diting mcp</code>, multi-Isolate Workers, 21-engine meta-search, native WebMCP, and CDP/Playwright — zero Chromium, zero Docker.</p>
+    <p class="sub">One local Rust + V8 binary with 7.1–7.2 MB cold physical footprint, 1-Isolate-to-N-Contexts pooling (+3.74–5.00 MB/session), drop-in Firecrawl v1/v2 API, citation Markdown &amp; RAG chunks, 16-tool built-in <code>diting mcp</code>, multi-Isolate Workers, 21-engine meta-search, native WebMCP, and CDP/Playwright — zero Chromium, zero Docker.</p>
     <p class="tagline">Engine-first, local/self-hosted, Apache-2.0 open source.</p>
 
     <div class="install-box">
@@ -248,13 +248,13 @@ footer a { color: var(--accent); }
         <code id="install-cmd">brew install yinnho/tap/diting &amp;&amp; DITING_BIND=127.0.0.1:8089 diting</code>
         <button class="copy-btn" onclick="copyInstall()" id="copy-btn">Copy</button>
       </div>
-      <div class="install-hint">Or <a href="https://diting.aginx.net/install.sh">install.sh</a> (5 platforms, incl. static x86_64 musl) · <code>diting mcp</code> (15 tools, zero Node.js) · <a href="https://github.com/yinnho/diting/releases/tag/v0.18.4">v0.18.4 releases</a> · <a href="/wpt.html">47-suite WPT scorecard</a></div>
+      <div class="install-hint">Or <a href="https://diting.aginx.net/install.sh">install.sh</a> (5 platforms, incl. static x86_64 musl) · <code>diting mcp</code> (16 tools, zero Node.js) · <a href="https://github.com/yinnho/diting/releases/tag/v0.18.4">v0.18.4 releases</a> · <a href="/wpt.html">47-suite WPT scorecard</a></div>
     </div>
 
     <div class="stats">
       <div><b>7.1 MB</b> cold footprint (11.8 MB RSS · -78.0%)</div>
       <div><b>+3.74 MB</b> per V8 session (10 tabs in 56.2 MB, K=8)</div>
-      <div><b>83.24%</b> 47-suite upstream WPT (8 suites 100%)</div>
+      <div><b>88.02%</b> 47-suite upstream WPT (9 suites 100% · 18m38s)</div>
       <div><b>-92.0%</b> agent context tokens · 0 Chromium</div>
     </div>
   </div>
@@ -272,9 +272,9 @@ footer a { color: var(--accent); }
         <p><strong>12.2 MB RSS</strong> (12T, <strong>-77.5%</strong> PhysFP vs. pre-pooling). <strong>10 concurrent V8 sessions</strong> fit in <strong>48.4 MB</strong> (<code>K=4</code>, +4.11 MB/session) / <strong>43.6 MB</strong> (<code>K=8</code>, +3.63 MB/session) and reclaim to <strong>10.6 MB</strong> post-close.</p>
       </div>
       <div class="bench-card">
-        <div class="k">Upstream WPT Tier-A (47 Suites)</div>
-        <div class="v">8,463 / 10,167</div>
-        <p><strong>83.24%</strong> cases (+338 vs. v0.18.0 · +4,001 vs. baseline) &amp; <strong>99.08%</strong> subtests (1,455,395 / 1,468,962) on unmodified WPT <code>@ 006e026e82</code> (v0.18.1 / <code>ebf2d8cb</code>). <strong>8 suites at 100%</strong> (WebCryptoAPI 338/338, compression 38/38); 18-suite core <strong>867 / 870</strong> (99.66%, 100% Chrome 157 ceiling).</p>
+        <div class="k">Upstream WPT Tier-A (47 Suites · <code>v0.18.4</code>)</div>
+        <div class="v">8,949 / 10,167</div>
+        <p><strong>88.02%</strong> cases (+486 vs. v0.18.1 · +4,487 vs. baseline) &amp; <strong>99.33%</strong> subtests (1,459,500 / 1,469,277) in <strong>18m38s (-19.7%)</strong> on unmodified WPT <code>@ 006e026e82</code> (<code>ef74b575</code>). <strong>9 suites at 100%</strong> (WebCryptoAPI 338/338, url 79/79), <strong>29 ≥90%</strong>; 18-suite core <strong>867 / 870</strong> (99.66%, 100% Chrome 157 ceiling).</p>
       </div>
       <div class="bench-card">
         <div class="k">Agent 4-Metric E2E &amp; WebMCP (<code>v0.18.2</code>)</div>
@@ -282,9 +282,9 @@ footer a { color: var(--accent); }
         <p><strong>10/10 completion</strong>, <strong>38.3 ms p50</strong>, <strong>12.3 MB cold / 82.5 MB peak RSS</strong>, <strong>1,545 tokens</strong> (vs. 18,907 CDP screenshot+DOM baseline). Citation Markdown folds inline URLs into <code>[text][1]</code>; native WebMCP cuts GPU procurement by -86.8% tokens.</p>
       </div>
       <div class="bench-card">
-        <div class="k">Firecrawl v1/v2, MCP &amp; DOM Perf</div>
-        <div class="v">15 MCP Tools</div>
-        <p>Built-in <code>diting mcp</code> stdio (zero Node.js), Firecrawl <code>/v1/scrape</code>, <code>/v1/search</code>, <code>/v1/map</code> (+ <code>/v2/*</code>), <strong>1.8× faster</strong> DOM leaf mutation cycle, 62/62 runnable CDP smoke groups, Playwright <code>new_context()</code> verified.</p>
+        <div class="k">Firecrawl v1/v2, MCP &amp; Audit Hardening</div>
+        <div class="v">16 MCP Tools</div>
+        <p>Built-in <code>diting mcp</code> stdio (zero Node.js, incl. <code>diting_download</code> &amp; <code>disable_css</code>/<code>wait_ms</code>), Firecrawl <code>/v1/scrape</code>, <code>/v1/search</code>, <code>/v1/map</code> (+ <code>/v2/*</code>), 50/50 Round 3 security/quality audit findings closed, 62/62 CDP smoke groups, Playwright <code>new_context()</code> verified.</p>
       </div>
     </div>
 
@@ -360,10 +360,10 @@ footer a { color: var(--accent); }
         <video src="/videos/diting-v0170-launch-en.mp4" poster="/charts/v0170-hero-en.png" controls muted playsinline style="width:100%; display:block;"></video>
       </div>
       <div class="chart-frame" style="background:#faf8f3;">
-        <img src="/charts/fig4-wpt-tier-a-evolution-en.png?v=0.18.2" alt="Diting v0.18.1 official upstream WPT Tier-A 47-suite progress from 43.97% to 83.24% (8,463 / 10,167 cases, 99.08% subtests, 8 suites at 100%, non-encoding 46 suites 80.89%)">
+        <img src="/charts/fig4-wpt-tier-a-evolution-en.png?v=0.18.4" alt="Diting v0.18.4 official upstream WPT Tier-A 47-suite progress from 43.97% to 88.02% (8,949 / 10,167 cases, 99.33% subtests, 9 suites at 100%, 29 suites >=90%, non-encoding 46 suites 86.35%, 18m38s)">
       </div>
       <div class="chart-frame" style="background:#f7f5ee;">
-        <img src="/charts/fig14-wpt-v0181-gains-en.png?v=0.18.2" alt="Zero Chromium: +338 more WPT tests passed in Diting v0.18.1 — top 12 suite breakthroughs from v0.18.0 (79.92%) to v0.18.1 (83.24%)">
+        <img src="/charts/fig14-wpt-v0184-gains-en.png?v=0.18.4" alt="Zero Chromium: +486 more WPT tests passed in Diting v0.18.4 — top 12 suite breakthroughs from v0.18.1 (83.24%) to v0.18.4 (88.02%)">
       </div>
     </div>
 
@@ -583,18 +583,18 @@ function copyInstall() {
   const tools = [
     {
       name: 'get_diting_summary',
-      description: 'Return Diting v0.18.4 verified benchmarks (native V8 InternalField DOM & zero-JSON WebIDL kernel, native Rust event-loop/timer kernel, per-runtime HTTP/2 pool isolation & lossless session revival, 7.1–7.2 MB cold PhysFP / 11.8–11.9 MB RSS, 1-Isolate-to-N-Contexts pooling at +3.74–5.00 MB/session, 10 tabs in 56.2–67.5 MB, 84.9 MB full GitHub SPA reclaiming flat to 22.8–25.0 MB across 4 SPAs, 3x–10x faster heavy SPA navigation with 0 watchdog hangs, pure-Rust MP4/WebM video metadata, 47-suite upstream WPT Tier-A 83.24%, 8 suites 100%, Firecrawl v1/v2, 15-tool MCP stdio, -92.0% agent context tokens) and links.',
+      description: 'Return Diting v0.18.4 verified benchmarks (native V8 InternalField DOM & zero-JSON WebIDL kernel, Round 3 50/50 audit remediation, 7.1–7.3 MB cold PhysFP / 11.8–12.2 MB RSS, 1-Isolate-to-N-Contexts pooling at +3.63–4.11 MB/session, 10 tabs in 43.6–48.4 MB reclaiming to 10.6 MB, 47-suite upstream WPT Tier-A 88.02% / 8,949 of 10,167 in 18m38s with 9 suites 100% and 29 >=90%, Firecrawl v1/v2, 16-tool MCP stdio, -92.0% agent context tokens) and links.',
       inputSchema: { type: 'object', properties: {} },
       execute: async () => ({
         version: 'v0.18.4',
         license: 'Apache-2.0',
         repo: 'https://github.com/yinnho/diting',
         scorecard: 'https://diting.aginx.net/wpt.html',
-        wpt_tier_a_47: '8463/10167 (83.24%), subtests 1455395/1468962 (99.08%), 8 suites 100% incl. WebCryptoAPI 338/338 [measured on v0.18.1 / ebf2d8cb]',
+        wpt_tier_a_47: '8949/10167 (88.02%), subtests 1459500/1469277 (99.33%), non-encoding 86.35%, 9 suites 100% incl. WebCryptoAPI 338/338 & url 79/79, 29 >=90%, 18m38s [measured on v0.18.4 / ef74b575]',
         agent_e2e_tokens: '1517 vs 18907 (-92.0%)',
         webmcp_demo_tokens: '470 vs 3551 (-86.8%)',
         firecrawl_compat: '/v1/scrape, /v1/search, /v1/map, /v2/*',
-        mcp_stdio: 'diting mcp (15 tools, zero Node.js)',
+        mcp_stdio: 'diting mcp (16 tools, zero Node.js)',
         cold_phys_footprint_mb: '7.2 (K=4) / 7.1 (K=8)',
         cold_rss_mb: '11.9 (K=4) / 11.8 (K=8)',
         ten_v8_sessions_phys_mb: '67.5 (K=4 default) / 56.2 (K=8 high-density)',
