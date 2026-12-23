@@ -98,15 +98,32 @@ pub fn decode_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     decode_svg_dimensions(bytes)
 }
 
-/// Fast header-only dimension read for `data:image/png;base64,…` URLs.
+/// Fast header-only dimension read for `data:image/*` URLs.
 ///
-/// Decodes only the first 24 bytes (PNG signature + IHDR chunk) via
+/// Decodes only the leading header prefix via
 /// `diting_dom::data_url::decode_data_url_prefix` instead of decoding the full
-/// image body.
+/// image body: 24 bytes for PNG, 32 bytes for GIF/WebP/BMP, and up to 8 KiB
+/// for JPEG/SVG.
 pub fn decode_data_url_dimensions(src: &str) -> Option<(u32, u32)> {
     let (meta, header) = diting_dom::data_url::decode_data_url_prefix(src, 24)?;
-    if meta.is_base64 && meta.mime.starts_with("image/png") {
+    let mime = meta.mime.split(';').next().unwrap_or("").trim();
+    if mime.eq_ignore_ascii_case("image/png") {
         return decode_png_dimensions(&header);
+    }
+    if mime.eq_ignore_ascii_case("image/gif")
+        || mime.eq_ignore_ascii_case("image/webp")
+        || mime.eq_ignore_ascii_case("image/bmp")
+        || mime.eq_ignore_ascii_case("image/x-ms-bmp")
+    {
+        let (_, head) = diting_dom::data_url::decode_data_url_prefix(src, 32)?;
+        return decode_image_dimensions(&head);
+    }
+    if mime.eq_ignore_ascii_case("image/jpeg")
+        || mime.eq_ignore_ascii_case("image/jpg")
+        || mime.eq_ignore_ascii_case("image/svg+xml")
+    {
+        let (_, head) = diting_dom::data_url::decode_data_url_prefix(src, 8192)?;
+        return decode_image_dimensions(&head);
     }
     None
 }

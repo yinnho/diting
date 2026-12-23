@@ -297,6 +297,7 @@ use text_deco::paint_text_decorations;
 mod canvas;
 #[cfg(test)]
 use band::MAX_SHADOW_BLUR;
+pub(crate) use canvas::canvas_fits_budget;
 pub use canvas::Canvas;
 #[cfg(test)]
 pub(crate) use geom::gradient_stop_color;

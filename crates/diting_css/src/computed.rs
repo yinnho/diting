@@ -122,6 +122,9 @@ pub struct ComputedStyle {
     pub svg_dashoffset: Option<f32>,
     pub background_color: Option<Color>,
     pub background_color_modern: Option<ModernColor>,
+    /// Bitmask tracking author CSS that overrides UA form-control chrome
+    /// (bit 0: `background`/`background-color`, bit 1: `border*`, bit 2: `appearance: none`).
+    pub ua_chrome_flags: u8,
     /// `box-shadow` layers (blitz#349 family, v1), non-inherited; first
     /// layer paints on top (CSS paint order). `None` = `none`.
     pub box_shadow: Option<Box<Vec<BoxShadow>>>,
@@ -829,6 +832,7 @@ impl ComputedStyle {
         self.svg_dashoffset = None;
         self.background_color = None;
         self.background_color_modern = None;
+        self.ua_chrome_flags = 0;
         self.border_color = None;
         self.border_color_modern = None;
         if let Some(bs) = self.border_sides.as_mut() {
@@ -921,6 +925,7 @@ impl ComputedStyle {
             svg_dashoffset: _,
             background_color: _,
             background_color_modern: _,
+            ua_chrome_flags: _,
             box_shadow: _,
             text_shadow: _,
             backdrop_blur: _,

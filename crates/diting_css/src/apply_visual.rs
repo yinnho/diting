@@ -754,6 +754,7 @@ pub(crate) fn apply_font_image(
             .map(|(c, m)| {
                 style.background_color = Some(c);
                 style.background_color_modern = m;
+                style.ua_chrome_flags |= 1;
             })
             .is_some(),
         // `background` shorthand: paren-aware token split, then classify —
@@ -805,7 +806,37 @@ pub(crate) fn apply_font_image(
                     style.background_position_y = Some(by);
                 }
             }
+            if applied {
+                style.ua_chrome_flags |= 1;
+            }
             applied
+        }
+        "appearance" | "-webkit-appearance" => {
+            let low = v.trim().to_ascii_lowercase();
+            if low == "none" {
+                style.ua_chrome_flags |= 4;
+                true
+            } else if matches!(
+                low.as_str(),
+                "auto"
+                    | "menulist"
+                    | "menulist-button"
+                    | "textfield"
+                    | "searchfield"
+                    | "button"
+                    | "checkbox"
+                    | "radio"
+                    | "textarea"
+                    | "listbox"
+                    | "meter"
+                    | "progress-bar"
+                    | "slider-horizontal"
+            ) {
+                style.ua_chrome_flags &= !4;
+                true
+            } else {
+                false
+            }
         }
         _ => return None,
     })

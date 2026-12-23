@@ -1419,6 +1419,64 @@ fn form_runs_resolve_layout_kind() {
     );
 }
 
+#[test]
+fn authored_transparent_borderless_or_appearance_none_inputs_suppress_ua_chrome() {
+    use crate::PaintItem;
+    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_dom::tree_sink::parse_html;
+
+    let html = r#"<html><body>
+        <input type="text" value="bare">
+        <input type="text" style="background: transparent" value="bg-trans">
+        <input type="text" style="background: none" value="bg-none">
+        <input type="text" style="background-color: rgba(0, 0, 0, 0)" value="bg-rgba0">
+        <input type="text" style="border: none" value="b-none">
+        <input type="text" style="border: 0" value="b-zero">
+        <input type="text" style="border: 1px solid #dcdee1" value="b-solid">
+        <input type="text" style="appearance: none" value="app-none">
+        <input type="text" style="-webkit-appearance: none" value="wapp-none">
+    </body></html>"#;
+    let tree = parse_html(html);
+    let rules = parse_stylesheet_for("", (1280.0, 800.0), CssMediaType::Screen);
+    let styles = crate::compute_styles(&tree, &rules, (1280.0, 720.0));
+    let (_, items, _, _, _, _) = crate::layout_dom_with_paint_order_and_images(
+        &tree,
+        &styles,
+        &crate::diting_fonts::font_book(),
+        1280.0,
+        800.0,
+        None,
+        None,
+    );
+    let fill_of = |want: &str| {
+        items.iter().find_map(|it| match it {
+            PaintItem::Replaced {
+                alt: Some((text, ..)),
+                fill_placeholder,
+                ..
+            } if text == want => Some(*fill_placeholder),
+            _ => None,
+        })
+    };
+    assert_eq!(fill_of("bare"), Some(true), "unstyled input keeps UA shell");
+    for label in [
+        "bg-trans",
+        "bg-none",
+        "bg-rgba0",
+        "b-none",
+        "b-zero",
+        "b-solid",
+        "app-none",
+        "wapp-none",
+    ] {
+        assert_eq!(
+            fill_of(label),
+            Some(false),
+            "{label} must suppress UA white/border shell"
+        );
+    }
+}
+
 /// `box-sizing` picks the edge an authored width/height/min/max measures to
 /// (the universal `* { box-sizing: border-box }` reset idiom). taffy sizes
 /// are border-box native, so the engine maps authored px over by padding +

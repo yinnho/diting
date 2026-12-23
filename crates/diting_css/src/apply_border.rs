@@ -108,7 +108,11 @@ pub(crate) fn apply_border_prop(
                     style.border_color_modern = color_modern;
                 }
             }
-            width.is_some() || line.is_some() || color.is_some()
+            let applied = width.is_some() || line.is_some() || color.is_some();
+            if applied {
+                style.ua_chrome_flags |= 2;
+            }
+            applied
         }
         "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width" => {
             let l = match v {
@@ -124,6 +128,7 @@ pub(crate) fn apply_border_prop(
                 "border-bottom-width" => style.border_width.bottom = Some(l),
                 _ => style.border_width.left = Some(l),
             }
+            style.ua_chrome_flags |= 2;
             true
         }
         "border-top-style" | "border-right-style" | "border-bottom-style" | "border-left-style" => {
@@ -144,6 +149,7 @@ pub(crate) fn apply_border_prop(
                     style.border_style = Some(bs);
                 }
             }
+            style.ua_chrome_flags |= 2;
             true
         }
         "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color" => {
@@ -164,7 +170,11 @@ pub(crate) fn apply_border_prop(
         "border-width" => {
             let sides = expand_sides(v, fonts);
             style.border_width = sides;
-            sides.top.is_some()
+            let applied = sides.top.is_some();
+            if applied {
+                style.ua_chrome_flags |= 2;
+            }
+            applied
         }
         "border-style" => {
             let toks = split_sides(v);
@@ -194,6 +204,7 @@ pub(crate) fn apply_border_prop(
                 style.border_style = s4.iter().copied().find_map(|x| x);
                 style.ensure_border_sides().styles = s4;
             }
+            style.ua_chrome_flags |= 2;
             true
         }
         "border-color" => {

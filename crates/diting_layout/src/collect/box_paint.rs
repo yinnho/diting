@@ -441,12 +441,6 @@ pub(super) fn paint_replaced(
         } else {
             form_control_run(tree, *dom_id, styles, fonts)
         };
-        // The gray box only when the author gave no visible
-        // background — an authored bg already reads as "box here".
-        let fill_placeholder = styles
-            .get(dom_id)
-            .and_then(|s| s.background_color)
-            .is_none_or(|c| c.3 == 0);
         // Checkable inputs resolve their widget here (dirty
         // mirror beats the parsed attribute — the JS getter's
         // precedence) so the paint executor stays tree-free.
@@ -590,6 +584,23 @@ pub(super) fn paint_replaced(
             && styles
                 .get(dom_id)
                 .is_some_and(|s| s.direction == Some(TextDirection::Rtl));
+        // Form controls drop their UA white-box + gray-border shell whenever
+        // the author explicitly styled `background` (including `transparent`/
+        // `none`), `border` (including `none`/`0`), or `appearance: none`.
+        // Non-form replaced placeholders (missing/unloaded media) still paint
+        // the gray fallback whenever there is no opaque authored background.
+        let fill_placeholder = if form.is_some() {
+            styles.get(dom_id).is_none_or(|s| {
+                s.ua_chrome_flags == 0
+                    && s.background_color.is_none_or(|c| c.3 == 0)
+                    && s.background_image.is_none()
+            })
+        } else {
+            styles
+                .get(dom_id)
+                .and_then(|s| s.background_color)
+                .is_none_or(|c| c.3 == 0)
+        };
         out.items.push(PaintItem::Replaced {
             rect: bg_rect,
             alt,

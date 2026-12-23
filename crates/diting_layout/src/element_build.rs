@@ -481,6 +481,37 @@ fn disable_flex_shrink(taffy_tree: &mut TaffyTree<TextLeaf>, node: diting_taffy:
     }
 }
 
+/// Unwrap nested anonymous inline run wrappers when flattening an inline
+/// element (`<span>`) into its enclosing run. Keeping a child wrapper nested
+/// inside an outer flex run makes the inner wrapper an `auto`-width flex item,
+/// collapsing percentage-width children (`width: 100%` `<input>` inside
+/// `<span>`) to 0 + padding/border instead of resolving against the enclosing
+/// block container (CSS 2.1 §10.1 / §10.2). Multi-item `nowrap` wrappers stay
+/// intact so unbreakable phrases cannot split across lines.
+fn unwrap_inline_run_wrappers(
+    taffy_tree: &mut TaffyTree<TextLeaf>,
+    run_wrappers: &mut Vec<diting_taffy::tree::NodeId>,
+    nodes: Vec<diting_taffy::tree::NodeId>,
+) -> Vec<diting_taffy::tree::NodeId> {
+    let mut out = Vec::with_capacity(nodes.len());
+    for n in nodes {
+        let should_unwrap = run_wrappers.contains(&n)
+            && (taffy_tree
+                .style(n)
+                .is_ok_and(|st| st.flex_wrap != diting_taffy::prelude::FlexWrap::NoWrap)
+                || taffy_tree.children(n).map_or(0, |c| c.len()) <= 1);
+        if should_unwrap {
+            let kids = taffy_tree.children(n).unwrap_or_default().to_vec();
+            run_wrappers.retain(|r| *r != n);
+            let _ = taffy_tree.remove(n);
+            out.extend(kids);
+        } else {
+            out.push(n);
+        }
+    }
+    out
+}
+
 /// The non-float child partition shared by `build_element_inner` and
 /// `flow_column::build_flow_column`: block-level children mount directly,
 /// inline content gathers into runs flushed as measured leaves.
@@ -870,6 +901,8 @@ pub(crate) fn build_flow_children(
                 } else {
                     node_map.remove(&sub);
                     let _ = taffy_tree.remove(sub);
+                    let sub_children =
+                        unwrap_inline_run_wrappers(taffy_tree, run_wrappers, sub_children);
                     if owner_id.is_none() {
                         run.push(RunSeg::Nodes(sub_children.clone()));
                         if !sub_children.is_empty() {
@@ -1353,11 +1386,13 @@ pub(crate) fn build_normal_sibling(
                         &mut sub_children,
                     );
                 }
-                leaves.extend(sub_children.clone());
                 // Flattening removes the sub's taffy node (invalidating its
                 // SlotMap key) — drop the stale node_map entry with it.
                 node_map.remove(&sub);
                 let _ = taffy_tree.remove(sub);
+                let sub_children =
+                    unwrap_inline_run_wrappers(taffy_tree, run_wrappers, sub_children);
+                leaves.extend(sub_children.clone());
                 // The element keeps its DOM identity boxless — the union
                 // pass after the collect walk rebuilds a rect from the kids.
                 if !sub_children.is_empty() {

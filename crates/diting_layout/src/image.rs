@@ -329,7 +329,7 @@ impl PersistentImageCache {
         self.rgba_decode_count
             .set(self.rgba_decode_count.get().saturating_add(1));
         let decoded = match net_arc {
-            None => decode_data_url_png(src),
+            None => decode_data_url(src),
             Some(bytes) => decode_bytes(bytes),
         }?;
         let arc = Arc::new(decoded);
@@ -564,8 +564,8 @@ fn decode_src_uncached(
     src: &str,
     network_bytes: Option<&HashMap<String, std::sync::Arc<Vec<u8>>>>,
 ) -> Option<DecodedImage> {
-    if let Some(rest) = src.strip_prefix("data:") {
-        return decode_data_url_png(&format!("data:{rest}"));
+    if src.starts_with("data:") {
+        return decode_data_url(src);
     }
     if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("file://") {
         // file:// bytes only reach the table when the net-layer gate
@@ -577,6 +577,19 @@ fn decode_src_uncached(
         }
     }
     None
+}
+
+/// Decode any supported `data:image/*` URL (PNG, JPEG, WebP, GIF, or SVG —
+/// base64 or percent-encoded) into a [`DecodedImage`].
+pub fn decode_data_url(src: &str) -> Option<DecodedImage> {
+    const MAX_DATA_URL_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+    let decoded =
+        diting_dom::data_url::decode_data_url_bounded(src, Some(MAX_DATA_URL_IMAGE_BYTES)).ok()?;
+    let mime = decoded.meta.mime.split(';').next().unwrap_or("").trim();
+    if mime.eq_ignore_ascii_case("image/svg+xml") {
+        return decode_svg_bytes(&decoded.bytes);
+    }
+    decode_bytes(&decoded.bytes)
 }
 
 /// Decode a `data:image/png;base64,…` URL into a [`DecodedImage`].
@@ -591,10 +604,10 @@ pub fn decode_data_url_png(src: &str) -> Option<DecodedImage> {
 }
 
 /// Decode fetched image bytes by magic-number sniffing (batch 6d) —
-/// content-type headers are untrusted/absent in practice. PNG, JPEG, WebP
-/// and GIF each land in their leaf codec ([`diting_png`], zune-jpeg,
-/// image-webp, `gif`), normalized to RGBA8 the way `image` 0.25.10's
-/// wrappers did at intake (#42 ④).
+/// content-type headers are untrusted/absent in practice. PNG, JPEG, WebP,
+/// GIF, and SVG each land in their leaf codec ([`diting_png`], zune-jpeg,
+/// image-webp, `gif`, or the built-in SVG compiler/painter), normalized to
+/// RGBA8.
 pub fn decode_bytes(bytes: &[u8]) -> Option<DecodedImage> {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
         decode_png(bytes)
@@ -605,7 +618,134 @@ pub fn decode_bytes(bytes: &[u8]) -> Option<DecodedImage> {
     } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
         decode_gif(bytes)
     } else {
-        None
+        decode_svg_bytes(bytes)
+    }
+}
+
+/// Rasterize an SVG document (from `<img src="…svg">` or `data:image/svg+xml`)
+/// into straight-alpha RGBA8 pixels using the engine's built-in SVG compiler
+/// and painter. Returns `None` for non-SVG inputs (e.g., HTML error pages).
+pub fn decode_svg_bytes(bytes: &[u8]) -> Option<DecodedImage> {
+    const MAX_SVG_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_SVG_RASTER_SIDE: u32 = 4096;
+    const MAX_SVG_RASTER_PIXELS: u64 = 16 * 1024 * 1024;
+
+    if bytes.is_empty() || bytes.len() > MAX_SVG_BYTES {
+        return None;
+    }
+    let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let first_non_ws = stripped
+        .iter()
+        .copied()
+        .find(|b| !b.is_ascii_whitespace())?;
+    if first_non_ws != b'<' {
+        return None;
+    }
+    // `decode_image_dimensions` validates the root opening `<svg>` tag (rejecting
+    // HTML documents, XML non-SVG files, and invalid dimensions).
+    let (w, h) = decode_image_dimensions(stripped)?;
+    let (mut rw, mut rh) = (w as f64, h as f64);
+    if rw > f64::from(MAX_SVG_RASTER_SIDE) || rh > f64::from(MAX_SVG_RASTER_SIDE) {
+        let scale = f64::from(MAX_SVG_RASTER_SIDE) / rw.max(rh);
+        rw *= scale;
+        rh *= scale;
+    }
+    if rw * rh > MAX_SVG_RASTER_PIXELS as f64 {
+        let scale = (MAX_SVG_RASTER_PIXELS as f64 / (rw * rh)).sqrt();
+        rw *= scale;
+        rh *= scale;
+    }
+    let rw = (rw.round() as usize).max(1);
+    let rh = (rh.round() as usize).max(1);
+    if !crate::paint::canvas_fits_budget(rw, rh) {
+        return None;
+    }
+    let svg_text = std::str::from_utf8(stripped).ok()?;
+    let tree = diting_dom::tree_sink::parse_html(svg_text);
+    let svg_id = find_first_svg(&tree, tree.document())?;
+    let mut css = String::new();
+    collect_svg_style_text(&tree, svg_id, &mut css);
+    let rules = if css.is_empty() {
+        Vec::new()
+    } else {
+        diting_css::parse_stylesheet_for(
+            &css,
+            (rw as f32, rh as f32),
+            diting_css::CssMediaType::Screen,
+        )
+    };
+    let styles = crate::compute_styles(&tree, &rules, (rw as f32, rh as f32));
+    let fonts = crate::diting_fonts::font_book();
+    let render = crate::svg::compile_svg_with_fonts(
+        &tree,
+        &styles,
+        &fonts,
+        svg_id,
+        1.0,
+        (rw as f32, rh as f32),
+        (rw as f32, rh as f32),
+    );
+    let mut canvas = crate::paint::Canvas::new_transparent(rw, rh);
+    crate::svg::paint_svg(
+        &render,
+        &crate::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: rw as f32,
+            height: rh as f32,
+        },
+        &fonts,
+        &mut canvas,
+        0.0,
+        0.0,
+        1.0,
+    );
+    Some(DecodedImage::new(rw as u32, rh as u32, canvas.data))
+}
+
+fn find_first_svg(
+    tree: &diting_dom::tree::DomTree,
+    id: diting_dom::tree::NodeId,
+) -> Option<diting_dom::tree::NodeId> {
+    let is_svg = tree
+        .with_node(id, |n| {
+            n.as_element()
+                .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("svg"))
+        })
+        .unwrap_or(false);
+    if is_svg {
+        return Some(id);
+    }
+    let mut cur = tree.with_node(id, |n| n.first_child).flatten();
+    while let Some(child) = cur {
+        if let Some(found) = find_first_svg(tree, child) {
+            return Some(found);
+        }
+        cur = tree.with_node(child, |n| n.next_sibling).flatten();
+    }
+    None
+}
+
+fn collect_svg_style_text(
+    tree: &diting_dom::tree::DomTree,
+    id: diting_dom::tree::NodeId,
+    out: &mut String,
+) {
+    let is_style = tree
+        .with_node(id, |n| {
+            n.as_element()
+                .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("style"))
+        })
+        .unwrap_or(false);
+    if is_style {
+        out.push_str(&tree.text_content(id));
+        out.push('\n');
+        return;
+    }
+    let mut cur = tree.with_node(id, |n| n.first_child).flatten();
+    while let Some(child) = cur {
+        collect_svg_style_text(tree, child, out);
+        cur = tree.with_node(child, |n| n.next_sibling).flatten();
     }
 }
 
@@ -1521,5 +1661,51 @@ mod tests {
         cache.clear();
         assert!(!cache.has_rgba());
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn decode_svg_bytes_and_data_urls_rasterize_pixels() {
+        let svg = r#"<svg width="250" height="38" viewBox="0 0 250 38" xmlns="http://www.w3.org/2000/svg"><style>.r { fill: #e11d48; }</style><rect class="r" x="0" y="0" width="250" height="38"/></svg>"#;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(svg.as_bytes());
+        let data_b64 = format!("data:image/svg+xml;base64,{b64}");
+
+        assert_eq!(decode_data_url_dimensions(&data_b64), Some((250, 38)));
+        let img = decode_data_url(&data_b64).expect("base64 svg data URL decodes");
+        assert_eq!((img.width, img.height), (250, 38));
+        assert!(img.has_pixels());
+        // Center pixel must carry the styled #e11d48 fill (225, 29, 72, 255).
+        let idx = (19 * 250 + 125) * 4;
+        assert_eq!(&img.rgba[idx..idx + 4], &[0xe1, 0x1d, 0x48, 0xff]);
+
+        // Percent-encoded UTF-8 SVG data URL.
+        let data_utf8 = "data:image/svg+xml;utf8,%3Csvg%20width%3D%2220%22%20height%3D%2210%22%20viewBox%3D%220%200%2020%2010%22%3E%3Crect%20width%3D%2220%22%20height%3D%2210%22%20fill%3D%22%2310b981%22/%3E%3C/svg%3E";
+        assert_eq!(decode_data_url_dimensions(data_utf8), Some((20, 10)));
+        let img_utf8 = decode_data_url(data_utf8).expect("percent-encoded svg decodes");
+        assert_eq!((img_utf8.width, img_utf8.height), (20, 10));
+        let mid = (5 * 20 + 10) * 4;
+        assert_eq!(&img_utf8.rgba[mid..mid + 4], &[0x10, 0xb9, 0x81, 0xff]);
+
+        // Network-fetched SVG bytes decode through `decode_bytes`.
+        let net_svg = decode_bytes(svg.as_bytes()).expect("raw svg bytes decode");
+        assert_eq!((net_svg.width, net_svg.height), (250, 38));
+        assert_eq!(&net_svg.rgba[idx..idx + 4], &[0xe1, 0x1d, 0x48, 0xff]);
+
+        // HTML error pages containing an inline <svg> must NOT decode as SVG images.
+        let html_404 =
+            b"<!DOCTYPE html><html><body><svg width=\"16\" height=\"16\"></svg></body></html>";
+        assert!(decode_bytes(html_404).is_none());
+
+        // Non-PNG raster data URLs (e.g. data:image/jpeg;base64,...) decode via `decode_data_url`.
+        let mut jpeg_bytes = Vec::new();
+        encode_jpeg_rgb(&mut jpeg_bytes, &[40u8, 120, 200, 40, 120, 200], 2, 1, 90)
+            .expect("jpeg encodes");
+        let data_jpg = format!(
+            "data:image/jpeg;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes)
+        );
+        assert_eq!(decode_data_url_dimensions(&data_jpg), Some((2, 1)));
+        let jpg_img = decode_data_url(&data_jpg).expect("jpeg data URL decodes");
+        assert_eq!((jpg_img.width, jpg_img.height), (2, 1));
+        assert!(jpg_img.has_pixels());
     }
 }

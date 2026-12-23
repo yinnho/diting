@@ -2577,6 +2577,30 @@ mod inline_block_interior_tests {
             );
         }
     }
+
+    #[test]
+    fn percent_width_input_inside_inline_span_resolves_against_block_cb() {
+        // Real-world wrapper shape (Douyin / ByteDance Account SDK `ace-input`):
+        // an inline-block `<input style="width: 100%">` inside an inline `<span>`
+        // inside a definite-width block `<div>` must resolve `100%` against the
+        // enclosing block container (CSS 2.1 §10.1), never collapsing to 0 +
+        // padding + border (22px).
+        let sheet = "body { margin: 0 } * { box-sizing: border-box } #row { width: 352px } .wrap { display: inline; position: relative } .inp { display: inline-block; width: 100%; padding: 8px 10px; border: 1px solid #dcdee1; height: 40px }";
+        let html = r#"<html><body><div id="row">
+            <span class="wrap"><input id="a" class="inp"></span>
+            <span class="wrap"><span class="wrap"><input id="b" class="inp" style="width: 50%"></span></span>
+        </div></body></html>"#;
+        let (_x, _y, wa, ha) = rect(html, sheet, "#a");
+        assert!(
+            (wa - 352.0).abs() <= 1.0 && (ha - 40.0).abs() <= 1.0,
+            "100% input inside inline span must fill 352x40 block CB; got {wa}x{ha}"
+        );
+        let (_x, _y, wb, _hb) = rect(html, sheet, "#b");
+        assert!(
+            (wb - 176.0).abs() <= 1.0,
+            "nested inline spans must still resolve 50% input against 352px block CB; got w={wb}"
+        );
+    }
 }
 
 mod block_in_inline_tests {
