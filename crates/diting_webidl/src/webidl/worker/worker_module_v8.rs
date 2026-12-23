@@ -844,11 +844,7 @@ fn ensure_module_graph_opts<'s>(
                     }
                     _ => {}
                 }
-                let ref_pack = if !ref_pol.is_empty() {
-                    format!("{ref_pol}\0{root_url}")
-                } else {
-                    "\0about:client".to_string()
-                };
+                let ref_pack = format!("{ref_pol}\0{root_url}");
                 let ck = v8_str(scope, doc_csp_kind);
                 let cr = v8_str(scope, &creds);
                 let og = v8_str(scope, &page_origin);
@@ -899,11 +895,11 @@ fn ensure_module_graph_opts<'s>(
         crate::webidl::core::v8_util::PRIV_FETCH_SKIP_DOC_CSP,
         true,
     );
+    let rfv = v8_str(scope, &root_url);
+    set_prop(scope, init, "referrer", rfv.into());
     if !ref_pol.is_empty() {
         let rpv = v8_str(scope, &ref_pol);
-        let rfv = v8_str(scope, &root_url);
         set_prop(scope, init, "referrerPolicy", rpv.into());
-        set_prop(scope, init, "referrer", rfv.into());
     }
     if is_dynamic && root_url.to_ascii_lowercase().starts_with("data:") {
         crate::webidl::core::v8_util::set_priv_bool(
@@ -1037,6 +1033,12 @@ pub(crate) fn populate_bare_worker_context(
         crate::webidl::core::v8_util::priv_get(scope, wself_raw, b"diting#wgs_performance");
     let csp_chk_priv =
         crate::webidl::core::v8_util::priv_get(scope, wself_raw, b"diting#g:checkWorkerCsp");
+    let part_key_priv =
+        crate::webidl::core::v8_util::priv_get(scope, wself_raw, b"diting:worker_part_key");
+    let wloc_state_priv = prop_obj(scope, wself_raw, "location")
+        .and_then(|o| crate::webidl::core::v8_util::priv_get_obj(scope, o, b"diting#wloc"));
+    let wnav_state_priv = prop_obj(scope, wself_raw, "navigator")
+        .and_then(|o| crate::webidl::core::v8_util::priv_get_obj(scope, o, b"diting#wnav"));
     let keys_args = v8::GetPropertyNamesArgsBuilder::new()
         .mode(v8::KeyCollectionMode::OwnOnly)
         .property_filter(v8::PropertyFilter::ALL_PROPERTIES)
@@ -1108,6 +1110,9 @@ pub(crate) fn populate_bare_worker_context(
         if let Some(chk) = csp_chk_priv {
             crate::webidl::core::v8_util::priv_set(wscope, wg, b"diting#g:checkWorkerCsp", chk);
         }
+        if let Some(pk) = part_key_priv {
+            crate::webidl::core::v8_util::priv_set(wscope, wg, b"diting:worker_part_key", pk);
+        }
         for (ks, val, dont_enum) in pairs {
             if dont_enum {
                 let k = v8_str(wscope, &ks);
@@ -1115,6 +1120,28 @@ pub(crate) fn populate_bare_worker_context(
                     wg.define_own_property(wscope, k.into(), val, v8::PropertyAttribute::DONT_ENUM);
             } else {
                 set_prop(wscope, wg, &ks, val);
+            }
+        }
+        if wloc_state_priv.is_some() || wnav_state_priv.is_some() {
+            if let (Some((wloc_c, wloc_p)), Some((wnav_c, wnav_p))) = (
+                super::worker_scope::build_worker_iface_ctor(wscope, "WorkerLocation", None, None),
+                super::worker_scope::build_worker_iface_ctor(wscope, "WorkerNavigator", None, None),
+            ) {
+                super::worker_classic::install_worker_nav_loc_protos(wscope, wnav_p, wloc_p);
+                set_prop(wscope, wg, "WorkerLocation", wloc_c.into());
+                set_prop(wscope, wg, "WorkerNavigator", wnav_c.into());
+                if let Some(st) = wloc_state_priv {
+                    let wloc = v8::Object::new(wscope);
+                    let _ = wloc.set_prototype(wscope, wloc_p.into());
+                    super::worker_classic::stamp_worker_priv_state(wscope, wloc, "diting#wloc", st);
+                    set_prop(wscope, wg, "location", wloc.into());
+                }
+                if let Some(st) = wnav_state_priv {
+                    let wnav = v8::Object::new(wscope);
+                    let _ = wnav.set_prototype(wscope, wnav_p.into());
+                    super::worker_classic::stamp_worker_priv_state(wscope, wnav, "diting#wnav", st);
+                    set_prop(wscope, wg, "navigator", wnav.into());
+                }
             }
         }
         for (hname, init_val) in on_handlers {
@@ -1326,11 +1353,9 @@ pub(crate) fn register_worker_classic_context<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     let reg = ensure_registry(scope);
     let main_ctx = scope.get_current_context();
-    let creds = get_prop(scope, owner, "_credentials")
-        .filter(|v| v.is_string())
-        .or_else(|| get_prop(scope, owner, "credentials").filter(|v| v.is_string()))
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_else(|| "same-origin".to_string());
+    // HTML §10.2.6.4: classic workers always use `"same-origin"` credentials
+    // for dynamic `import()` regardless of the SharedWorker `credentials` option.
+    let creds = "same-origin".to_string();
     let ref_pol = prop_str(scope, owner, "_respReferrerPolicy").unwrap_or_default();
 
     let realm_id = {

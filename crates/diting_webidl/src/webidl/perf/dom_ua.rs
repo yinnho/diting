@@ -502,17 +502,89 @@ webidl_cb!(fn cb_create_object_url(scope, global, args, mut rv) {
 
     let raw_bytes = extract_blob_raw_bytes(scope, blob_obj);
     let mime_rust = prop_str(scope, blob_obj, "type").unwrap_or_default();
-    crate::worker_bridge::blob_registry_insert_for_context(
+    let owner_id = current_blob_owner_id(scope, global);
+    crate::worker_bridge::blob_registry_insert_with_owner(
         scope,
         &id_rust,
         raw_bytes,
         &mime_rust,
         &caller_origin,
         &caller_part,
+        &owner_id,
     );
 
     rv.set(id.into());
 });
+
+fn current_blob_owner_id(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> String {
+    let wid_pk = crate::webidl::core::v8_util::priv_key(scope, "diting:worker_wid");
+    if global.has_private(scope, wid_pk) == Some(true) {
+        if let Some(wid) = global
+            .get_private(scope, wid_pk)
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+        {
+            if !wid.is_empty() {
+                return format!("worker:{wid}");
+            }
+        }
+    }
+    let inc = crate::webidl::iframe::iframe_win_native::current_realm_win(scope, global)
+        .or_else(|| crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global));
+    if let Some(w) = inc.filter(|w| !w.strict_equals(global.into())) {
+        let oid_pk = crate::webidl::core::v8_util::priv_key(scope, "diting:blob_owner_id");
+        if w.has_private(scope, oid_pk) == Some(true) {
+            if let Some(existing) = w
+                .get_private(scope, oid_pk)
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+            {
+                return existing;
+            }
+        }
+        static IFRAME_BLOB_OWNER_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let id = format!(
+            "iframe:{}",
+            IFRAME_BLOB_OWNER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let iv = v8_str(scope, &id);
+        let _ = w.set_private(scope, oid_pk, iv.into());
+        return id;
+    }
+    String::new()
+}
+
+pub(crate) fn revoke_blobs_for_window(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+) {
+    let oid_pk = crate::webidl::core::v8_util::priv_key(scope, "diting:blob_owner_id");
+    if win.has_private(scope, oid_pk) != Some(true) {
+        return;
+    }
+    let Some(oid) = win
+        .get_private(scope, oid_pk)
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let revoked = crate::worker_bridge::blob_registry_remove_by_owner(scope, &oid);
+    if !revoked.is_empty() {
+        if let Some(objs) = prop_obj(scope, global, "__blobObjs") {
+            for u in &revoked {
+                let uk = v8_str(scope, u);
+                let _ = objs.delete(scope, uk.into());
+            }
+        }
+    }
+}
 
 webidl_cb!(fn cb_revoke_object_url(scope, global, args) {
     let url = args.get(0);

@@ -663,7 +663,7 @@ async fn create_target(
     let context = optional_string(params, "browserContextId")?.unwrap_or(CONTEXT_ID);
     let background = optional_boolean(params, "background")?.unwrap_or(false);
     let for_tab = optional_boolean(params, "forTab")?.unwrap_or(false);
-    let (_page_slot_guard, context_jar, context_cache, context_proxy) = {
+    let (_page_slot_guard, context_jar, context_cache, context_origin_ctx, context_proxy) = {
         let mut hub = hub.lock().await;
         let Some(slot_guard) = hub.reserve_page_slot(MAX_CDP_PAGES) else {
             return Err(Failure::from("Maximum number of targets reached"));
@@ -675,10 +675,10 @@ async fn create_target(
                 "Failed to find browser context with id {context}"
             )));
         }
-        let (jar, cache, proxy) = hub
+        let (jar, cache, origin_ctx, proxy) = hub
             .contexts
             .ensure_resources(context, context == CONTEXT_ID);
-        (slot_guard, Some(jar), cache, proxy)
+        (slot_guard, Some(jar), cache, origin_ctx, proxy)
     };
     let requested_url = if url.is_empty() { "about:blank" } else { url };
     let storage_partition = if context == CONTEXT_ID {
@@ -693,6 +693,7 @@ async fn create_target(
             Some(requested_url),
             context_jar,
             Some(context_cache),
+            Some(context_origin_ctx),
             Some(storage_partition),
             context_proxy,
         )

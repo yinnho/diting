@@ -63,6 +63,7 @@ webidl_cb!(fn cb_xhr_event_handler(scope, args, mut rv) -> Option<()> {
     if is_setter {
         let v = args.get(0);
         let stored: Local<v8::Value> = if v.is_function() {
+            crate::native::event_target::stamp_incumbent_on_handler(scope, v);
             v
         } else {
             v8::null(scope).into()

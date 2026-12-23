@@ -1249,15 +1249,18 @@ webidl_cb!(fn cb_win_post_message(scope, args) {
         let tv = v8::Boolean::new(scope, true);
         st.set_index(scope, crate::native::event::S_TRUSTED, tv.into());
     }
-    if let Some(res) = v8::PromiseResolver::new(scope) {
-        let p = res.get_promise(scope);
-        let u = v8::undefined(scope);
-        res.resolve(scope, u.into());
-        if let Some(cb) = v8::Function::builder_raw(cb_win_post_message_fire)
-            .data(ev.into())
-            .constructor_behavior(v8::ConstructorBehavior::Throw)
-            .build(scope)
-        {
+    if let Some(cb) = v8::Function::builder_raw(cb_win_post_message_fire)
+        .data(ev.into())
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope)
+    {
+        let rmk = istr(scope, b"_runAsMacrotask");
+        if let Some(rm_fn) = global.get(scope, rmk.into()).and_then(as_fn) {
+            let _ = rm_fn.call(scope, global.into(), &[cb.into()]);
+        } else if let Some(res) = v8::PromiseResolver::new(scope) {
+            let p = res.get_promise(scope);
+            let u = v8::undefined(scope);
+            res.resolve(scope, u.into());
             let _ = p.then(scope, cb);
         }
     }

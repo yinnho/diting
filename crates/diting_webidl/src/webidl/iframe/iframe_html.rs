@@ -108,6 +108,24 @@ fn split_implicit_head_body(html: &str) -> Option<(String, String)> {
     Some((head_part, body_part))
 }
 
+fn find_next_body_or_frameset(html: &str, from: usize) -> Option<usize> {
+    let find_opt_open = |tag: &str| {
+        let mut p = from;
+        while let Some(idx) = find_tag_ci(html, tag, p) {
+            if is_tag_delim(html.as_bytes().get(idx + tag.len()).copied(), true) {
+                return Some(idx);
+            }
+            p = idx + tag.len();
+        }
+        None
+    };
+    match (find_opt_open("<body"), find_opt_open("<frameset")) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
+}
+
 pub(super) fn extract_head_inner(html: &str) -> Option<String> {
     let mut pos = 0;
     while let Some(s) = find_tag_ci(html, "<head", pos) {
@@ -118,30 +136,31 @@ pub(super) fn extract_head_inner(html: &str) -> Option<String> {
             || next.map(|c| c.is_ascii_whitespace()).unwrap_or(false)
         {
             let gt = html[after..].find('>')? + after;
-            let close = if let Some(c) = find_tag_ci(html, "</head>", gt + 1) {
-                c
+            let (close, had_close_tag) = if let Some(c) = find_tag_ci(html, "</head>", gt + 1) {
+                (c, true)
             } else {
-                // HTML5 §13.1.2.4: `</head>` end tag may be omitted when
-                // followed by `<body>` or `<frameset>` (e.g. `<head><script ...><body>`).
-                let find_opt_open = |tag: &str| {
-                    let mut p = gt + 1;
-                    while let Some(idx) = find_tag_ci(html, tag, p) {
-                        if is_tag_delim(html.as_bytes().get(idx + tag.len()).copied(), true) {
-                            return Some(idx);
-                        }
-                        p = idx + tag.len();
-                    }
-                    None
-                };
-                match (find_opt_open("<body"), find_opt_open("<frameset")) {
-                    (Some(a), Some(b)) => a.min(b),
-                    (Some(a), None) | (None, Some(a)) => a,
-                    (None, None) => return None,
-                }
+                let c = find_next_body_or_frameset(html, gt + 1)?;
+                (c, false)
             };
-            let inner = &html[gt + 1..close];
-            if !inner.trim().is_empty() {
-                return Some(inner.to_string());
+            let mut out = html[gt + 1..close].to_string();
+            // HTML5 §13.2.6.4.6 ("after head"): `<script>`, `<style>`, `<link>`,
+            // `<meta>`, `<base>`, `<title>`, `<noscript>`, `<template>` between
+            // `</head>` and `<body>` are appended to `<head>` rather than dropped.
+            if had_close_tag {
+                let after_close = close + 7;
+                if let Some(next_body) = find_next_body_or_frameset(html, after_close) {
+                    let between = &html[after_close..next_body];
+                    if !between.trim().is_empty() {
+                        if let Some((extra_head, _)) = split_implicit_head_body(between) {
+                            if !extra_head.trim().is_empty() {
+                                out.push_str(&extra_head);
+                            }
+                        }
+                    }
+                }
+            }
+            if !out.trim().is_empty() {
+                return Some(out);
             }
             return None;
         }
@@ -375,7 +394,20 @@ pub(super) fn extract_body_content(html: &str) -> String {
         if let Some(gt_rel) = html[bstart + 5..].find('>') {
             let inner = &html[bstart + 5 + gt_rel + 1..];
             let s = strip_tag_ci(inner, "body");
-            return strip_tag_ci(&s, "html");
+            let mut body = strip_tag_ci(&s, "html");
+            if let Some(hend) = find_tag_ci(html, "</head>", 0).filter(|&i| i + 7 < bstart) {
+                let between = &html[hend + 7..bstart];
+                if !between.trim().is_empty() {
+                    let flow = match split_implicit_head_body(between) {
+                        Some((_, rest)) => rest,
+                        None => between.trim_start().to_string(),
+                    };
+                    if !flow.is_empty() {
+                        body = format!("{flow}{body}");
+                    }
+                }
+            }
+            return body;
         }
         break;
     }

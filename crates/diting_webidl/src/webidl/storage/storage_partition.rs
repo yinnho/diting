@@ -177,6 +177,13 @@ pub(crate) fn win_storage_identity(
     win: Local<'_, v8::Object>,
 ) -> Option<(String, String)> {
     let frame_origin = resolve_win_origin(scope, win)?;
+    if !win.strict_equals(global.into()) {
+        if let Some(fe) = crate::webidl::iframe::iframe_nav::frame_el_of_win(scope, win) {
+            if crate::webidl::core::v8_util::prop_bool(scope, fe, "_isAuxPopup") {
+                return Some((frame_origin.clone(), frame_origin));
+            }
+        }
+    }
     let Some(top_origin) =
         resolve_win_origin(scope, global).or_else(|| storage_origin(scope, global))
     else {
@@ -392,7 +399,21 @@ pub(crate) fn storage_notify(
                             return;
                         };
                         let global = scope.get_current_context().global(scope);
+                        let saved_inc = if !win.strict_equals(global.into()) {
+                            Some(crate::webidl::iframe::iframe_nav::swap_incumbent_window(
+                                scope,
+                                global,
+                                win.into(),
+                            ))
+                        } else {
+                            None
+                        };
                         let _ = call_method(scope, et, "dispatchEvent", &[ev]);
+                        if let Some(prev) = saved_inc {
+                            crate::webidl::iframe::iframe_nav::restore_incumbent_window(
+                                scope, global, prev,
+                            );
+                        }
                         // Reflect iframe `<body onstorage="...">` onto iframe window if no JS `window.onstorage` ran,
                         // enforcing iframe sandbox `allow-scripts` + CSP `script-src-attr` inside the real child context.
                         if !win.strict_equals(global.into()) {

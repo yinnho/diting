@@ -819,10 +819,10 @@ webidl_cb!(fn cb_post_click_activation(scope, global, args, mut rv) {
             }
         }
     }
-    let link = if tag == "A" {
+    let link = if tag.eq_ignore_ascii_case("a") || tag.eq_ignore_ascii_case("area") {
         Some(el)
     } else {
-        let ak = v8_str(scope, "a[href]");
+        let ak = v8_str(scope, "a[href],area[href]");
         call_method(scope, el, "closest", &[ak.into()]).and_then(as_obj)
     };
     if let Some(a) = link {
@@ -969,6 +969,66 @@ webidl_cb!(fn cb_post_click_activation(scope, global, args, mut rv) {
                                 b"diting#g:loadIframeSrc",
                                 &[iframe_el.into(), res_v.into(), tr.into()],
                             );
+                        }
+                    } else if !target_trim.is_empty()
+                        && !target_trim.eq_ignore_ascii_case("_self")
+                        && !target_trim.eq_ignore_ascii_case("_top")
+                        && !target_trim.eq_ignore_ascii_case("_parent")
+                    {
+                        let rel_raw = elem_attr(scope, a, "rel").unwrap_or_default();
+                        let rel_tokens: Vec<String> = rel_raw
+                            .split_ascii_whitespace()
+                            .map(|t| t.to_ascii_lowercase())
+                            .collect();
+                        let has_noreferrer = rel_tokens.iter().any(|t| t == "noreferrer");
+                        let has_noopener = has_noreferrer
+                            || rel_tokens.iter().any(|t| t == "noopener")
+                            || (target_trim.eq_ignore_ascii_case("_blank")
+                                && !rel_tokens.iter().any(|t| t == "opener"));
+                        let mut feats = Vec::new();
+                        if has_noreferrer {
+                            feats.push("noreferrer");
+                        }
+                        if has_noopener {
+                            feats.push("noopener");
+                        }
+                        let feats_s = feats.join(",");
+                        let owner_win = prop_obj(scope, a, "ownerDocument")
+                            .and_then(|d| prop_obj(scope, d, "defaultView"));
+                        let resolved = {
+                            v8::tc_scope!(let tc, scope);
+                            let base = prop_obj(tc, a, "ownerDocument")
+                                .and_then(|d| {
+                                    get_prop(tc, d, "baseURI")
+                                        .filter(|v| v.is_string() && v.boolean_value(tc))
+                                        .or_else(|| {
+                                            get_prop(tc, d, "_url")
+                                                .filter(|v| v.is_string() && v.boolean_value(tc))
+                                        })
+                                })
+                                .unwrap_or_else(|| {
+                                    prop_obj(tc, global, "location")
+                                        .and_then(|l| get_prop(tc, l, "href"))
+                                        .unwrap_or_else(|| v8_str(tc, "about:blank").into())
+                                });
+                            let res = prop_fn(tc, global, "URL")
+                                .and_then(|c| c.new_instance(tc, &[hv.into(), base]))
+                                .and_then(|u| get_prop(tc, u, "href"))
+                                .map(|v| v.to_rust_string_lossy(tc));
+                            if tc.has_caught() {
+                                tc.reset();
+                                href.clone()
+                            } else {
+                                res.unwrap_or_else(|| href.clone())
+                            }
+                        };
+                        let uv = v8_str(scope, &resolved);
+                        let tv = v8_str(scope, target_trim);
+                        let fv = v8_str(scope, &feats_s);
+                        if let Some(ow) = owner_win.filter(|w| !w.strict_equals(global.into())) {
+                            let _ = call_method(scope, ow, "open", &[uv.into(), tv.into(), fv.into()]);
+                        } else {
+                            let _ = call_global(scope, global, "open", &[uv.into(), tv.into(), fv.into()]);
                         }
                     } else if priv_get_fn(scope, global, b"diting#g:locNav").is_some() {
                         let fl = v8::Boolean::new(scope, false);

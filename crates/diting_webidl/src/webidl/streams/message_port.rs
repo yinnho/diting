@@ -44,7 +44,7 @@ fn mp_slot_of(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -
 
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, as_set, idx_arr, idx_bool, idx_f64, idx_fn, idx_i32, idx_obj, idx_set,
-    idx_str_lossy, priv_get, priv_set, prop_f64, prop_fn, prop_i32, prop_obj,
+    idx_str_lossy, priv_get, priv_set, prop_bool, prop_f64, prop_fn, prop_i32, prop_obj,
     read_slot_arr as mp_state, set_prop_bool, set_prop_f64, set_prop_i32, set_prop_str, webidl_cb,
 };
 
@@ -113,7 +113,8 @@ pub(crate) fn mp_mint_fresh_port<'s>(
         } else {
             make_native_fn(scope, cb_mp_default_deliver, "", 1, None)?.into()
         };
-    let mp_ctor = prop_fn(scope, global, "MessagePort")?;
+    let mp_ctor =
+        crate::webidl::worker::clone_helpers::sc_intrinsic_fn(scope, global, "MessagePort")?;
     let port = mp_ctor.new_instance(scope, &[mint, deliver])?;
     if let Some(reg) = idx_set(scope, st, 1) {
         let _ = reg.add(scope, port.into());
@@ -416,9 +417,21 @@ webidl_cb!(fn cb_mp_arm_run(scope, global, args) -> Option<()> {
             }
         }
     }
+    let owner_win = rec.get_index(scope, 10).and_then(as_obj);
+    let owner_doc = rec.get_index(scope, 13).and_then(as_obj);
+    if !crate::webidl::iframe::iframe_origin::is_win_doc_fully_active(
+        scope, global, owner_win, owner_doc,
+    ) {
+        return None;
+    }
+    let is_err = prop_bool(scope, entry, "isError");
     let data = get_prop(scope, entry, "data").unwrap_or_else(|| v8::undefined(scope).into());
     let ports = get_prop(scope, entry, "ports").unwrap_or_else(|| v8::Array::new(scope, 0).into());
-    mp_fire(scope, global, port, rec, data, ports);
+    if is_err {
+        mp_fire_error(scope, global, port, rec);
+    } else {
+        mp_fire(scope, global, port, rec, data, ports);
+    }
 });
 
 fn mp_arm_entry(
@@ -446,6 +459,78 @@ fn mp_arm_entry(
         let undef: Local<v8::Value> = v8::undefined(scope).into();
         let _ = deliver.call(scope, undef, &[run_fn.into()]);
     }
+}
+
+fn mp_fire_error(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    port: Local<'_, v8::Object>,
+    rec: Local<'_, v8::Array>,
+) {
+    let inc_win = rec
+        .get_index(scope, 10)
+        .filter(|v| v.is_object() && !v.is_null() && !v.strict_equals(global.into()));
+    let saved_inc = inc_win
+        .map(|inc| crate::webidl::iframe::iframe_nav::swap_incumbent_window(scope, global, inc));
+    {
+        v8::tc_scope!(let tc, scope);
+        if let Some(me_ctor) = prop_fn(tc, global, "MessageEvent") {
+            let init = v8::Object::new(tc);
+            let nl = v8::null(tc);
+            set_prop(tc, init, "data", nl.into());
+            let ty = v8_str(tc, "messageerror");
+            if let Some(ev) = me_ctor.new_instance(tc, &[ty.into(), init.into()]) {
+                if let Some(st) = crate::native::event::state_of(tc, ev) {
+                    let t = v8::Boolean::new(tc, true);
+                    st.set_index(tc, crate::native::event::S_TRUSTED, t.into());
+                }
+                let _ = call_method(tc, port, "dispatchEvent", &[ev.into()]);
+            }
+        }
+        if tc.has_caught() {
+            tc.reset();
+        }
+    }
+    if let Some(saved) = saved_inc {
+        crate::webidl::iframe::iframe_nav::restore_incumbent_window(scope, global, saved);
+    }
+}
+
+pub(crate) fn mp_enqueue_error_on_port(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    port: Local<'_, v8::Object>,
+    rec: Local<'_, v8::Array>,
+) {
+    if idx_bool(scope, rec, 5) {
+        return;
+    }
+    let nl: Local<v8::Value> = v8::null(scope).into();
+    let empty_p: Local<v8::Value> = v8::Array::new(scope, 0).into();
+    if !idx_bool(scope, rec, 4) {
+        if let Some(q) = idx_arr(scope, rec, 6) {
+            let triple = v8::Array::new(scope, 3);
+            let tv = v8::Boolean::new(scope, true);
+            triple.set_index(scope, 0, nl);
+            triple.set_index(scope, 1, empty_p);
+            triple.set_index(scope, 2, tv.into());
+            let len = q.length();
+            q.set_index(scope, len, triple.into());
+        }
+        return;
+    }
+    let entry = v8::Object::new(scope);
+    let z = v8::Integer::new(scope, 0);
+    set_prop(scope, entry, "data", nl);
+    set_prop(scope, entry, "ports", empty_p);
+    set_prop_bool(scope, entry, "isError", true);
+    set_prop(scope, entry, "gen", z.into());
+    set_prop(scope, entry, "since", z.into());
+    if let Some(pend) = idx_arr(scope, rec, 7) {
+        let len = pend.length();
+        pend.set_index(scope, len, entry.into());
+    }
+    mp_arm_entry(scope, global, port, rec, entry);
 }
 
 fn mp_dispatch(
@@ -511,13 +596,20 @@ fn mp_start(
         for i in 0..q.length() {
             if let Some(item) = q.get_index(scope, i) {
                 if let Some(pair) = as_arr(item) {
-                    let d = pair
-                        .get_index(scope, 0)
-                        .unwrap_or_else(|| v8::undefined(scope).into());
-                    let p = pair
-                        .get_index(scope, 1)
-                        .unwrap_or_else(|| v8::Array::new(scope, 0).into());
-                    mp_dispatch(scope, global, port, rec, d, p);
+                    if pair
+                        .get_index(scope, 2)
+                        .is_some_and(|v| v.boolean_value(scope))
+                    {
+                        mp_enqueue_error_on_port(scope, global, port, rec);
+                    } else {
+                        let d = pair
+                            .get_index(scope, 0)
+                            .unwrap_or_else(|| v8::undefined(scope).into());
+                        let p = pair
+                            .get_index(scope, 1)
+                            .unwrap_or_else(|| v8::Array::new(scope, 0).into());
+                        mp_dispatch(scope, global, port, rec, d, p);
+                    }
                 } else {
                     let empty_p = v8::Array::new(scope, 0);
                     mp_dispatch(scope, global, port, rec, item, empty_p.into());
@@ -677,15 +769,21 @@ webidl_cb!(fn cb_mp_ctor(scope, args, mut rv) {
             .unwrap()
             .into()
     };
-    let rec = v8::Array::new(scope, 13);
+    let rec = v8::Array::new(scope, 14);
     let nv = v8::null(scope);
     let fv = v8::Boolean::new(scope, false);
     let q = v8::Array::new(scope, 0);
     let p = v8::Array::new(scope, 0);
     let z = v8::Number::new(scope, 0.0);
-    let inc = crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global)
+    let inc_win = crate::webidl::iframe::iframe_win_native::current_realm_win(scope, global)
+        .or_else(|| crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global));
+    let inc = inc_win
         .map(Into::into)
         .unwrap_or_else(|| v8::undefined(scope).into());
+    let inc_doc: Local<v8::Value> = inc_win
+        .and_then(|w| prop_obj(scope, w, "document"))
+        .map(Into::into)
+        .unwrap_or_else(|| v8::null(scope).into());
     rec.set_index(scope, 0, deliver);
     rec.set_index(scope, 1, nv.into());
     rec.set_index(scope, 2, nv.into());
@@ -699,6 +797,7 @@ webidl_cb!(fn cb_mp_ctor(scope, args, mut rv) {
     rec.set_index(scope, 10, inc);
     rec.set_index(scope, 11, fv.into());
     rec.set_index(scope, 12, nv.into());
+    rec.set_index(scope, 13, inc_doc);
     if st.is_some() {
         priv_set(scope, args.this(), PRIV_MP_REC, rec.into());
     }
@@ -735,9 +834,6 @@ webidl_cb!(fn cb_mp_on_set(scope, args) -> Option<()> {
     let stored: Local<v8::Value> = if val.is_object() {
         if val.is_function() {
             crate::native::event_target::stamp_incumbent_on_handler(scope, val);
-            if let Some(inc) = crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global) {
-                rec.set_index(scope, 10, inc.into());
-            }
         }
         val
     } else {
@@ -899,7 +995,8 @@ fn new_port_pair_impl<'s>(
 ) -> Option<Local<'s, v8::Array>> {
     let st = mp_state(scope, global, slot)?;
     let mint = st.get_index(scope, 4)?;
-    let mp_ctor = prop_fn(scope, global, "MessagePort")?;
+    let mp_ctor =
+        crate::webidl::worker::clone_helpers::sc_intrinsic_fn(scope, global, "MessagePort")?;
     let a = mp_ctor.new_instance(scope, &[mint, deliver])?;
     let b = mp_ctor.new_instance(scope, &[mint, deliver])?;
     if let (Some(ra), Some(rb)) = (

@@ -24,9 +24,9 @@ use diting_net::{CallbackRegistry, CookieJar, HttpClient};
 use diting_runtime::vm::{LoopError, Vm};
 use diting_webidl::webidl::worker_runtime::{
     close_dedicated_worker_scope_ports_and_children, dispatch_dedicated_worker_inbound_message,
-    dress_dedicated_worker_global_scope, eval_dedicated_classic_top_level,
-    flush_worker_csp_violations, poll_realm_worker_bridges, report_dedicated_worker_exception,
-    start_dedicated_worker_cdp_eval, WorkerGlobalInit,
+    dispatch_shared_worker_connect_port, dress_dedicated_worker_global_scope,
+    eval_dedicated_classic_top_level, flush_worker_csp_violations, poll_realm_worker_bridges,
+    report_dedicated_worker_exception, start_dedicated_worker_cdp_eval, WorkerGlobalInit,
 };
 use diting_webidl::worker_bridge::{
     RealmBridgeState, RealmWaker, SharedOriginContext, ThreadedWorkerControl, WorkerHost,
@@ -45,6 +45,11 @@ use crate::runtime::{
 };
 use crate::worker_fetch::{
     build_sync_import_fetcher, resolve_top_level_worker_script_ex, send_worker_top_script_timing,
+};
+use crate::worker_shared::{
+    apply_env_overrides, check_pending_cdp_evals, clone_standalone_supervisor_for_shared_worker,
+    compute_worker_coi, on_shared_worker_boot_result, on_shared_worker_exit,
+    poll_shared_worker_grace, PendingCdpEval,
 };
 use crate::worker_telemetry::{
     dec_active_profiled_workers, record_harvested_worker_profile, start_worker_v8_profiler,
@@ -136,33 +141,6 @@ pub(crate) struct ParentEnvSnapshot {
     pub navigator_lang: Option<String>,
     pub timezone: Option<String>,
     pub locale: Option<String>,
-}
-
-fn apply_env_overrides(
-    vm: &mut Vm,
-    navigator_lang: Option<&str>,
-    timezone: Option<&str>,
-    locale: Option<&str>,
-) {
-    vm.with_scope(|scope| {
-        let g = scope.get_current_context().global(scope);
-        for (key, val) in [
-            (&b"diting#g:lang"[..], navigator_lang),
-            (&b"diting#g:tz"[..], timezone),
-            (&b"diting#g:locale"[..], locale),
-        ] {
-            match val.filter(|s| !s.is_empty()) {
-                Some(s) => {
-                    if let Some(v) = v8::String::new(scope, s) {
-                        diting_webidl::global_priv_set(scope, g, key, v.into());
-                    }
-                }
-                None => {
-                    diting_webidl::global_priv_delete(scope, g, key);
-                }
-            }
-        }
-    });
 }
 
 struct ManagedWorkerEntry {
@@ -600,7 +578,14 @@ impl WorkerHost for JsWorkerSupervisorHandle {
             terminate_fn,
         });
 
-        let global_slot = {
+        let is_shared = spec.is_shared;
+        let global_slot = if is_shared {
+            GlobalWorkerSlotGuard::try_acquire().ok_or_else(|| {
+                format!(
+                    "Maximum global live dedicated workers ({MAX_GLOBAL_LIVE_WORKERS}) exceeded"
+                )
+            })?
+        } else {
             let mut g = self
                 .workers
                 .lock()
@@ -640,7 +625,11 @@ impl WorkerHost for JsWorkerSupervisorHandle {
             slot
         };
 
-        let sup_handle = Arc::new(self.clone());
+        let sup_handle = if is_shared {
+            clone_standalone_supervisor_for_shared_worker(self)
+        } else {
+            Arc::new(self.clone())
+        };
         let thread_ctrl = ctrl.clone();
         let thread_name = format!("diting-worker-{wid}");
         let join = match std::thread::Builder::new()
@@ -661,12 +650,19 @@ impl WorkerHost for JsWorkerSupervisorHandle {
             }) {
             Ok(j) => j,
             Err(e) => {
-                if let Ok(mut g) = self.workers.lock() {
-                    g.remove(&wid);
+                if !is_shared {
+                    if let Ok(mut g) = self.workers.lock() {
+                        g.remove(&wid);
+                    }
                 }
                 return Err(format!("Failed to spawn dedicated worker OS thread: {e}"));
             }
         };
+
+        if is_shared {
+            drop(join);
+            return Ok(ctrl);
+        }
 
         let mut registered = false;
         if let Ok(mut g) = self.workers.lock() {
@@ -685,41 +681,6 @@ impl WorkerHost for JsWorkerSupervisorHandle {
     }
 }
 
-type CdpEvalReply = Box<dyn FnOnce(Result<String, String>) + Send>;
-
-struct PendingCdpEval {
-    promise: v8::Global<v8::Promise>,
-    reply: Option<CdpEvalReply>,
-}
-
-fn check_pending_cdp_evals(vm: &mut Vm, pending: &mut Vec<PendingCdpEval>) {
-    if pending.is_empty() {
-        return;
-    }
-    vm.with_scope(|scope| {
-        pending.retain_mut(|item| {
-            let local_p = v8::Local::new(scope, &item.promise);
-            match local_p.state() {
-                v8::PromiseState::Pending => true,
-                v8::PromiseState::Fulfilled => {
-                    let s = local_p.result(scope).to_rust_string_lossy(scope);
-                    if let Some(reply) = item.reply.take() {
-                        reply(Ok(s));
-                    }
-                    false
-                }
-                v8::PromiseState::Rejected => {
-                    let s = local_p.result(scope).to_rust_string_lossy(scope);
-                    if let Some(reply) = item.reply.take() {
-                        reply(Err(s));
-                    }
-                    false
-                }
-            }
-        });
-    });
-}
-
 fn is_worker_turn_quiescent(vm: &mut Vm) -> bool {
     if vm.has_pending_module_evaluation() || vm.has_pending_dynamic_imports() {
         return false;
@@ -730,7 +691,7 @@ fn is_worker_turn_quiescent(vm: &mut Vm) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn run_dedicated_worker_thread(
     sup: Arc<JsWorkerSupervisorHandle>,
-    spec: WorkerSpawnSpec,
+    mut spec: WorkerSpawnSpec,
     ctrl: Arc<ThreadedWorkerControl>,
     cmd_rx: mpsc::Receiver<WorkerInboundCmd>,
     evt_tx: mpsc::SyncSender<WorkerOutboundEvent>,
@@ -799,6 +760,7 @@ fn run_dedicated_worker_thread(
             let top_script = match top_script_res {
                 Ok(s) => s,
                 Err(_) => {
+                    on_shared_worker_boot_result(&sup, &spec, false);
                     if !ctrl.terminated.load(Ordering::SeqCst) {
                         if let Some(timing) = top_timing.take() {
                             send_worker_top_script_timing(
@@ -822,18 +784,21 @@ fn run_dedicated_worker_thread(
             };
 
             if ctrl.terminated.load(Ordering::SeqCst) {
+                on_shared_worker_boot_result(&sup, &spec, false);
                 ctrl.worker_busy.store(false, Ordering::SeqCst);
                 sup.parent_notify.notify_one();
                 return;
             }
-            if let Some(timing) = top_script.timing.clone().or(top_timing) {
-                send_worker_top_script_timing(
-                    &ctrl,
-                    &evt_tx,
-                    &sup,
-                    spec.parent_waker.as_ref(),
-                    timing,
-                );
+            if !spec.is_shared {
+                if let Some(timing) = top_script.timing.clone().or(top_timing) {
+                    send_worker_top_script_timing(
+                        &ctrl,
+                        &evt_tx,
+                        &sup,
+                        spec.parent_waker.as_ref(),
+                        timing,
+                    );
+                }
             }
 
             let mut vm = {
@@ -844,6 +809,7 @@ fn run_dedicated_worker_thread(
                 match Vm::from_snapshot(snapshot_bytes()) {
                     Ok(v) => v,
                     Err(_) => {
+                        on_shared_worker_boot_result(&sup, &spec, false);
                         send_bootstrap_error(&ctrl, &evt_tx);
                         ctrl.worker_busy.store(false, Ordering::SeqCst);
                         sup.parent_notify.notify_one();
@@ -954,6 +920,7 @@ fn run_dedicated_worker_thread(
                     report_creator_violations,
                     credentials: spec.credentials.clone(),
                     referrer_policy: top_script.resp_referrer_policy.clone().unwrap_or_default(),
+                    creator_referrer_policy: spec.creator_referrer_policy.clone(),
                     worker_url: top_script.effective_url.clone(),
                     cookie_jar: env.cookie_jar.clone(),
                 });
@@ -1043,6 +1010,11 @@ fn run_dedicated_worker_thread(
                     &top_script.resp_report_to,
                     &spec,
                 );
+            let worker_coi = compute_worker_coi(
+                spec.parent_coi,
+                &effective_url,
+                top_script.resp_coep.as_deref(),
+            );
             runtime.with_scope(|scope| {
                 dress_dedicated_worker_global_scope(
                     scope,
@@ -1051,10 +1023,13 @@ fn run_dedicated_worker_thread(
                         effective_url: effective_url.clone(),
                         name: spec.name.clone(),
                         is_module: spec.is_module,
+                        is_shared: spec.is_shared,
+                        shared_key: spec.shared_key.clone(),
                         caller_origin: spec.caller_origin.clone(),
                         partition_key: spec.partition_key.clone(),
                         parent_time_origin: spec.parent_time_origin,
                         parent_is_secure_context: spec.parent_is_secure_context,
+                        cross_origin_isolated: worker_coi,
                         navigator: spec.navigator.clone(),
                         resp_csp,
                         resp_csp_report_only: resp_csp_ro,
@@ -1190,6 +1165,8 @@ fn run_dedicated_worker_thread(
             );
 
             if boot_failed {
+                on_shared_worker_boot_result(&sup, &spec, false);
+                on_shared_worker_exit(&sup, &spec);
                 if profiler_running {
                     if let Some(p_json) = stop_worker_v8_profiler(&mut runtime) {
                         record_harvested_worker_profile(p_json);
@@ -1206,14 +1183,31 @@ fn run_dedicated_worker_thread(
                 sup.parent_notify.notify_one();
                 return;
             }
+            on_shared_worker_boot_result(&sup, &spec, true);
+            if let Some(init_port) = spec.initial_connect_port.take() {
+                if !ctrl.terminated.load(Ordering::SeqCst) && !ctrl.closing.load(Ordering::SeqCst) {
+                    active_js.store(true, Ordering::SeqCst);
+                    runtime.with_scope(|scope| {
+                        dispatch_shared_worker_connect_port(scope, init_port);
+                    });
+                    active_js.store(false, Ordering::SeqCst);
+                    if cdp_terminated.swap(false, Ordering::SeqCst) {
+                        runtime.revive();
+                    }
+                }
+            }
 
             let mut pending_cdp_evals: Vec<PendingCdpEval> = Vec::new();
             let mut notified: Pin<Box<tokio::sync::futures::Notified<'_>>> =
                 Box::pin(worker_notify.notified());
             let mut worker_native_timer: crate::runtime::NativeTimerSlot = None;
+            let mut shared_grace_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
 
             std::future::poll_fn(|cx| loop {
                 if ctrl.terminated.load(Ordering::SeqCst) || ctrl.closing.load(Ordering::SeqCst) {
+                    return Poll::Ready(());
+                }
+                if spec.is_shared && poll_shared_worker_grace(&spec, &mut shared_grace_sleep, cx) {
                     return Poll::Ready(());
                 }
 
@@ -1237,6 +1231,26 @@ fn run_dedicated_worker_thread(
                     match cmd {
                         WorkerInboundCmd::Terminate => {
                             return Poll::Ready(());
+                        }
+                        WorkerInboundCmd::ConnectPort(ep) => {
+                            if ctrl.terminated.load(Ordering::SeqCst)
+                                || ctrl.closing.load(Ordering::SeqCst)
+                            {
+                                ep.send_close();
+                                return Poll::Ready(());
+                            }
+                            did_inbound = true;
+                            active_js.store(true, Ordering::SeqCst);
+                            runtime.with_scope(|scope| {
+                                dispatch_shared_worker_connect_port(scope, ep);
+                            });
+                            active_js.store(false, Ordering::SeqCst);
+                            if cdp_terminated.swap(false, Ordering::SeqCst) {
+                                runtime.revive();
+                            }
+                        }
+                        WorkerInboundCmd::ClientDisconnected => {
+                            did_inbound = true;
                         }
                         WorkerInboundCmd::PostMessage(payload) => {
                             if ctrl.terminated.load(Ordering::SeqCst)
@@ -1422,6 +1436,9 @@ fn run_dedicated_worker_thread(
             }
             runtime.revive();
             runtime.with_scope(close_dedicated_worker_scope_ports_and_children);
+            sup.origin_ctx()
+                .blobs
+                .remove_by_owner(&format!("worker:{}", spec.wid));
             if !ctrl.terminated.load(Ordering::SeqCst) && ctrl.closing.load(Ordering::SeqCst) {
                 sup.telemetry_meta
                     .push_cdp_worker_destroyed(&sup.telemetry, &spec.wid);
@@ -1439,6 +1456,7 @@ fn run_dedicated_worker_thread(
                 &mut state_rc.borrow_mut(),
             );
             drop(runtime);
+            on_shared_worker_exit(&sup, &spec);
             ctrl.worker_busy.store(false, Ordering::SeqCst);
             ctrl.pending_cmds.store(0, Ordering::SeqCst);
             sup.parent_notify.notify_one();

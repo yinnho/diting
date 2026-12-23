@@ -19,6 +19,7 @@
 
 mod decode;
 mod encode;
+mod extra;
 
 use std::sync::Arc;
 use v8::Local;
@@ -110,6 +111,10 @@ pub enum WireVal {
 #[derive(Clone)]
 pub enum WireNode {
     ArrayBuffer(Arc<[u8]>),
+    /// Cross-Isolate zero-copy `SharedArrayBuffer` backed by V8's thread-safe
+    /// `v8::SharedRef<v8::BackingStore>`. Requires `crossOriginIsolated` on
+    /// both sender and receiver realms.
+    SharedArrayBuffer(v8::SharedRef<v8::BackingStore>),
     /// Resizable `ArrayBuffer` encoded via V8 `ValueSerializer` to preserve
     /// `maxByteLength` across realms and threads.
     ResizableArrayBuffer(Arc<[u8]>),
@@ -163,6 +168,19 @@ pub enum WireNode {
     ImageBitmap {
         width: f64,
         height: f64,
+        rgba: Option<Arc<[u8]>>,
+    },
+    /// `WebAssembly.Module` — serializable for `BroadcastChannel`/`MessagePort`,
+    /// fails cross-agent-cluster deserialization (`messageerror` with `data: null`).
+    WasmModule,
+    /// `CryptoKey` — `[SecureContext]`-only; fails deserialization (`messageerror`)
+    /// when delivered to a non-secure context (`!isSecureContext`).
+    CryptoKey {
+        key_type: String,
+        extractable: bool,
+        algorithm_json: String,
+        usages: Vec<String>,
+        material: Arc<[u8]>,
     },
     OffscreenCanvas {
         width: f64,
@@ -217,6 +235,9 @@ pub enum WireNode {
         items: Vec<WireVal>,
     },
     TransferredPort(usize),
+    /// Cross-Isolate transferred `ReadableStream` backed by an internal
+    /// [`CrossThreadPortEndpoint`] in [`WirePayload::stream_ports`].
+    TransferredReadableStream(usize),
     /// In-realm opaque object reference (only produced by
     /// [`clone_in_realm_with_transfer_ports`] for same-realm `SharedArrayBuffer`,
     /// SAB-backed views, transferred `ReadableStream`, same-realm `MessagePort`,
@@ -228,18 +249,20 @@ pub struct WirePayload {
     pub nodes: Vec<WireNode>,
     pub root: WireVal,
     pub ports: Vec<Arc<CrossThreadPortEndpoint>>,
+    pub stream_ports: Vec<Arc<CrossThreadPortEndpoint>>,
 }
 
 impl WirePayload {
     /// Clone a port-free payload (e.g. for `BroadcastChannel` fan-out).
     pub fn try_clone_without_ports(&self) -> Option<Self> {
-        if !self.ports.is_empty() {
+        if !self.ports.is_empty() || !self.stream_ports.is_empty() {
             return None;
         }
         Some(Self {
             nodes: self.nodes.clone(),
             root: self.root.clone(),
             ports: Vec::new(),
+            stream_ports: Vec::new(),
         })
     }
 
@@ -254,12 +277,29 @@ impl WirePayload {
         }
         let mut total = val_bytes(&self.root)
             .saturating_add(self.nodes.len().saturating_mul(32))
-            .saturating_add(self.ports.len().saturating_mul(64));
+            .saturating_add(
+                self.ports
+                    .len()
+                    .saturating_add(self.stream_ports.len())
+                    .saturating_mul(64),
+            );
         for n in &self.nodes {
             let add = match n {
                 WireNode::ArrayBuffer(b)
                 | WireNode::ResizableArrayBuffer(b)
                 | WireNode::ImageData { data: b, .. } => b.len(),
+                WireNode::SharedArrayBuffer(bs) => bs.byte_length(),
+                WireNode::ImageBitmap { rgba, .. } => rgba.as_ref().map_or(0, |b| b.len()),
+                WireNode::WasmModule => 64,
+                WireNode::CryptoKey {
+                    key_type,
+                    algorithm_json,
+                    material,
+                    ..
+                } => key_type
+                    .len()
+                    .saturating_add(algorithm_json.len())
+                    .saturating_add(material.len()),
                 WireNode::ResizableView { v8_bytes, .. } => v8_bytes.len(),
                 WireNode::Blob { bytes, mime } => bytes.len().saturating_add(mime.len()),
                 WireNode::File {
@@ -554,6 +594,7 @@ mod tests {
                     nodes: deep_nodes,
                     root: WireVal::Node(0),
                     ports: Vec::new(),
+                    stream_ports: Vec::new(),
                 };
                 assert!(deserialize_wire_value(tc, global, crafted).is_none());
                 assert!(tc.has_caught());
@@ -587,6 +628,7 @@ mod tests {
                 nodes: vec![WireNode::BoxedBool(true); MAX_WIRE_NODES + 1],
                 root: WireVal::Node(0),
                 ports: Vec::new(),
+                stream_ports: Vec::new(),
             };
             assert!(deserialize_wire_value(scope, global, huge).is_none());
         });

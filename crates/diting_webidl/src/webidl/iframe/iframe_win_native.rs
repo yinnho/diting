@@ -267,17 +267,22 @@ fn wrap_iframe_fn_native_inner<'s>(
     Some(proxy.into())
 }
 
-// pack: [0] hostDomEx, [1] childDomExProto, [2] childDomExCtor
+// pack: [0] hostCtor, [1] childProto, [2] childCtor, [3] ifaceName
 webidl_cb!(fn cb_child_dom_ex_ctor(scope, global, args, mut rv) -> Option<()> {
     let pack = as_arr(args.data())?;
     let host_de = idx_fn(scope, pack, 0)?;
     let child_proto = pack.get_index(scope, 1)?;
     let self_ctor = pack.get_index(scope, 2)?;
+    let iface_name = pack
+        .get_index(scope, 3)
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| "DOMException".to_string());
     let nt = args.new_target();
     if nt.is_undefined() {
         let m = v8_str(
             scope,
-            "Failed to construct 'DOMException': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+            &format!("Failed to construct '{iface_name}': Please use the 'new' operator, this DOM object constructor cannot be called as a function."),
         );
         let te = v8::Exception::type_error(scope, m);
         scope.throw_exception(te);
@@ -306,6 +311,72 @@ webidl_cb!(fn cb_child_dom_ex_ctor(scope, global, args, mut rv) -> Option<()> {
     let _ = inst.set_prototype(scope, target_proto);
     rv.set(inst.into());
 });
+
+fn install_child_subproto_ctor(
+    scope: &mut v8::PinScope<'_, '_>,
+    host_global: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+    obj_ctor: Local<'_, v8::Object>,
+    iface_name: &str,
+    arity: i32,
+) {
+    let Some(host_ctor) = prop_fn(scope, host_global, iface_name) else {
+        return;
+    };
+    let host_ctor_obj: Local<v8::Object> = host_ctor.into();
+    let Some(host_proto) = get_prop(scope, host_ctor_obj, "prototype").and_then(as_obj) else {
+        return;
+    };
+    let Some(child_proto) =
+        call_method(scope, obj_ctor, "create", &[host_proto.into()]).and_then(as_obj)
+    else {
+        return;
+    };
+    let pack = v8::Array::new(scope, 4);
+    let _ = pack.set_index(scope, 0, host_ctor.into());
+    let _ = pack.set_index(scope, 1, child_proto.into());
+    let name_v = v8_str(scope, iface_name);
+    let _ = pack.set_index(scope, 3, name_v.into());
+    let child_ctor = mk_ctor(scope, cb_child_dom_ex_ctor, iface_name, arity, pack.into());
+    let _ = pack.set_index(scope, 2, child_ctor.into());
+    let tr = v8::Boolean::new(scope, true);
+    v8::tc_scope!(let tc, scope);
+    let ik = v8_str(tc, "_isChildRealmCtor");
+    let _ = child_ctor.define_own_property(
+        tc,
+        ik.into(),
+        tr.into(),
+        PropertyAttribute::READ_ONLY
+            | PropertyAttribute::DONT_ENUM
+            | PropertyAttribute::DONT_DELETE,
+    );
+    let ck = v8_str(tc, "constructor");
+    let _ = child_proto.define_own_property(
+        tc,
+        ck.into(),
+        child_ctor.into(),
+        PropertyAttribute::DONT_ENUM,
+    );
+    let pk = v8_str(tc, "prototype");
+    let _ = child_ctor.define_own_property(
+        tc,
+        pk.into(),
+        child_proto.into(),
+        PropertyAttribute::READ_ONLY
+            | PropertyAttribute::DONT_ENUM
+            | PropertyAttribute::DONT_DELETE,
+    );
+    let wk = v8_str(tc, iface_name);
+    let _ = win.define_own_property(
+        tc,
+        wk.into(),
+        child_ctor.into(),
+        PropertyAttribute::DONT_ENUM,
+    );
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
 
 pub(crate) fn install_iframe_globals_native(
     scope: &mut v8::PinScope<'_, '_>,
@@ -583,6 +654,14 @@ pub(crate) fn install_iframe_globals_native(
             tc.reset();
         }
     }
+
+    // 2c. Per-iframe `MessageEvent` and `Blob` constructors with distinct
+    // realm prototypes (`Object.create(hostProto)` + own `.constructor`) so
+    // `event.constructor === iframe.MessageEvent` and
+    // `event.data.constructor === iframe.Blob` hold while preserving cross-realm
+    // host brand checks.
+    install_child_subproto_ctor(scope, host_global, win, obj_ctor, "MessageEvent", 1);
+    install_child_subproto_ctor(scope, host_global, win, obj_ctor, "Blob", 0);
 
     // 3. Copy & wrap snapshot frame globals
     for i in 0..fg.length() {

@@ -26,6 +26,7 @@ use crate::webidl::svg::svg_values::svg_throw_type;
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_scrollbar_hit, cb_iframe_host_geom, cb_is_scroll_container, cb_emit_cdp_event,
     cb_emit_cdp_event_cap, cb_mint_cdp_emitter, cb_emit_cdp_json_cap, cb_mint_cdp_json_emitter,
+    cb_popup_wire_encode_cap, cb_popup_wire_decode_cap, cb_mint_popup_wire,
     cb_cdp_binding_call, cb_mint_cdp_binding,
     cb_fn_to_string, cb_mark_native, cb_mark_native_proto, cb_def_fn, cb_hide_own_fn, cb_acc_fn,
     cb_acc_get, cb_acc_set, cb_acc_ro_fn, cb_acc_ro_get, cb_dom_deferred_fn,
@@ -208,6 +209,92 @@ webidl_cb!(fn cb_mint_cdp_json_emitter(scope, mut rv) {
         return;
     }
     if let Some(f) = make_native_fn(scope, cb_emit_cdp_json_cap, "", 2, None) {
+        rv.set(f.into());
+    } else {
+        rv.set_undefined();
+    }
+});
+
+// Unexported structured-clone wire encoder/decoder capabilities minted via
+// `__diting_cdp.mintPopupWireEncode()` / `mintPopupWireDecode()` for cross-session
+// CDP popup/opener `postMessage` (supporting `MessagePort` transfer, `CryptoKey`
+// secure-context gating, `ImageBitmap`, `SharedArrayBuffer`, etc.).
+webidl_cb!(fn cb_popup_wire_encode_cap(scope, global, args, mut rv) -> Option<()> {
+    let tx_opt = (args.length() >= 2).then(|| args.get(1));
+    let payload = crate::worker_wire::serialize_wire_value(
+        scope,
+        global,
+        args.get(0),
+        tx_opt,
+        true,
+        &[],
+    )?;
+    let tok = crate::worker_bridge::with_realm_bridge(scope, |b| {
+        b.origin_ctx.popup_mailbox.put(payload)
+    })
+    .flatten()
+    .unwrap_or(0);
+    rv.set_double(tok as f64);
+});
+
+webidl_cb!(fn cb_popup_wire_decode_cap(scope, global, args, mut rv) {
+    let a0 = args.get(0);
+    if let Ok(ev_obj) = Local::<v8::Object>::try_from(a0) {
+        if let Some(st) = crate::native::event::state_of(scope, ev_obj) {
+            let tv = v8::Boolean::new(scope, true);
+            st.set_index(scope, crate::native::event::S_TRUSTED, tv.into());
+        }
+        rv.set(ev_obj.into());
+        return;
+    }
+    let tok = a0
+        .number_value(scope)
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .map(|n| n as u64)
+        .unwrap_or(0);
+    if tok == 0 {
+        rv.set_undefined();
+        return;
+    }
+    let payload_opt =
+        crate::worker_bridge::with_realm_bridge(scope, |b| b.origin_ctx.popup_mailbox.take(tok))
+            .flatten();
+    if args.length() >= 2 && args.get(1).boolean_value(scope) {
+        rv.set_undefined();
+        return;
+    }
+    let Some(payload) = payload_opt else {
+        rv.set_undefined();
+        return;
+    };
+    let out = v8::Object::new(scope);
+    match crate::worker_wire::deserialize_wire_value(scope, global, payload) {
+        Some((data, ports)) => {
+            let tv = v8::Boolean::new(scope, true);
+            set_prop(scope, out, "ok", tv.into());
+            set_prop(scope, out, "data", data);
+            set_prop(scope, out, "ports", ports.into());
+        }
+        None => {
+            let fv = v8::Boolean::new(scope, false);
+            set_prop(scope, out, "ok", fv.into());
+        }
+    }
+    rv.set(out.into());
+});
+
+webidl_cb!(fn cb_mint_popup_wire(scope, args, mut rv) {
+    if !diting_runtime::vm::is_cdp_bridge_privileged() {
+        svg_throw_type(scope, "Illegal invocation");
+        return;
+    }
+    let is_decode = args.data().int32_value(scope).unwrap_or(0) == 1;
+    let built = if is_decode {
+        make_native_fn(scope, cb_popup_wire_decode_cap, "", 2, None)
+    } else {
+        make_native_fn(scope, cb_popup_wire_encode_cap, "", 2, None)
+    };
+    if let Some(f) = built {
         rv.set(f.into());
     } else {
         rv.set_undefined();
@@ -926,6 +1013,26 @@ pub fn install_bootstrap(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
         None,
     ) {
         cdp_ns_set(scope, global, "mintEventJsonEmitter", mj.into());
+    }
+    let z_enc = v8::Integer::new(scope, 0);
+    if let Some(mw_enc) = make_native_fn(
+        scope,
+        cb_mint_popup_wire,
+        "mintPopupWireEncode",
+        0,
+        Some(z_enc.into()),
+    ) {
+        cdp_ns_set(scope, global, "mintPopupWireEncode", mw_enc.into());
+    }
+    let o_dec = v8::Integer::new(scope, 1);
+    if let Some(mw_dec) = make_native_fn(
+        scope,
+        cb_mint_popup_wire,
+        "mintPopupWireDecode",
+        0,
+        Some(o_dec.into()),
+    ) {
+        cdp_ns_set(scope, global, "mintPopupWireDecode", mw_dec.into());
     }
     if let Some(mb) = make_native_fn(scope, cb_mint_cdp_binding, "mintBinding", 2, None) {
         cdp_ns_set(scope, global, "mintBinding", mb.into());

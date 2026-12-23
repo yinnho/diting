@@ -233,6 +233,7 @@ fn wd_err(status: StatusCode, error: &str, message: &str) -> Response {
 async fn create_engine_tab(
     cookie_jar: Arc<diting::diting_net::CookieJar>,
     http_cache: Arc<diting::diting_net::HttpCache>,
+    origin_ctx: diting::SharedOriginContext,
     storage_partition: String,
 ) -> Result<String, String> {
     let engine = {
@@ -242,6 +243,7 @@ async fn create_engine_tab(
             Some("about:blank"),
             Some(cookie_jar),
             Some(http_cache),
+            Some(origin_ctx),
             Some(storage_partition),
             None,
         )
@@ -413,6 +415,7 @@ async fn new_session(State(hub): State<WdHub>, Json(_body): Json<Value>) -> Resp
     let engine = match create_engine_tab(
         pending_ctx.cookie_jar.clone(),
         pending_ctx.http_cache.clone(),
+        pending_ctx.origin_ctx.clone(),
         pending_ctx.storage_partition.clone(),
     )
     .await
@@ -741,7 +744,7 @@ async fn new_window(
 ) -> Response {
     reap_stale_wd_sessions(&hub).await;
     let kind = body.get("type").and_then(Value::as_str).unwrap_or("tab");
-    let (_quota_guard, cookie_jar, http_cache, storage_partition) = {
+    let (_quota_guard, cookie_jar, http_cache, origin_ctx, storage_partition) = {
         let guard = hub.lock().await;
         let Some(s) = guard.sessions.get(&sid) else {
             return wd_err(
@@ -775,13 +778,15 @@ async fn new_window(
             qg,
             ctx.cookie_jar.clone(),
             ctx.http_cache.clone(),
+            ctx.origin_ctx.clone(),
             ctx.storage_partition.clone(),
         )
     };
-    let engine = match create_engine_tab(cookie_jar, http_cache, storage_partition).await {
-        Ok(e) => e,
-        Err(msg) => return wd_err(StatusCode::INTERNAL_SERVER_ERROR, "unknown error", &msg),
-    };
+    let engine =
+        match create_engine_tab(cookie_jar, http_cache, origin_ctx, storage_partition).await {
+            Ok(e) => e,
+            Err(msg) => return wd_err(StatusCode::INTERNAL_SERVER_ERROR, "unknown error", &msg),
+        };
     let mut engine_guard = WdEngineCancelGuard(Some(engine));
     let handle = uuid::Uuid::new_v4().simple().to_string();
     let mut guard = hub.lock().await;

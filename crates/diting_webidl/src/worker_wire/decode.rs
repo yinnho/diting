@@ -28,7 +28,24 @@ pub(super) fn deserialize_wire_value_impl<'s>(
             ep.clone(),
         )?);
     }
-    let root_val = decode_payload(scope, global, &payload, &rx_ports, &[], MAX_WIRE_DEPTH)?;
+    let mut rx_stream_ports: Vec<Local<'s, v8::Object>> =
+        Vec::with_capacity(payload.stream_ports.len());
+    for ep in &payload.stream_ports {
+        rx_stream_ports.push(message_port::materialize_cross_thread_port(
+            scope,
+            global,
+            ep.clone(),
+        )?);
+    }
+    let root_val = decode_payload(
+        scope,
+        global,
+        &payload,
+        &rx_ports,
+        &rx_stream_ports,
+        &[],
+        MAX_WIRE_DEPTH,
+    )?;
     let ports_arr = v8::Array::new(scope, rx_ports.len() as i32);
     for (i, p) in rx_ports.iter().enumerate() {
         ports_arr.set_index(scope, i as u32, (*p).into());
@@ -36,11 +53,13 @@ pub(super) fn deserialize_wire_value_impl<'s>(
     Some((root_val, ports_arr))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn decode_payload<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     payload: &WirePayload,
     rx_ports: &[Local<'s, v8::Object>],
+    rx_stream_ports: &[Local<'s, v8::Object>],
     opaque: &[Local<'s, v8::Value>],
     max_depth: usize,
 ) -> Option<Local<'s, v8::Value>> {
@@ -51,6 +70,7 @@ pub(super) fn decode_payload<'s>(
         &payload.root,
         &payload.nodes,
         rx_ports,
+        rx_stream_ports,
         opaque,
         &mut built,
         0,
@@ -65,6 +85,7 @@ fn decode_val<'s>(
     val: &WireVal,
     nodes: &[WireNode],
     rx_ports: &[Local<'s, v8::Object>],
+    rx_stream_ports: &[Local<'s, v8::Object>],
     opaque: &[Local<'s, v8::Value>],
     built: &mut [Option<Local<'s, v8::Value>>],
     depth: usize,
@@ -88,7 +109,16 @@ fn decode_val<'s>(
         }
         WireVal::Str(units) => Some(make_wtf16(scope, units).into()),
         WireVal::Node(id) => decode_node(
-            scope, global, *id, nodes, rx_ports, opaque, built, depth, max_depth,
+            scope,
+            global,
+            *id,
+            nodes,
+            rx_ports,
+            rx_stream_ports,
+            opaque,
+            built,
+            depth,
+            max_depth,
         ),
     }
 }
@@ -102,6 +132,7 @@ fn decode_leaf_node<'s>(
     node: &WireNode,
     nodes: &[WireNode],
     rx_ports: &[Local<'s, v8::Object>],
+    rx_stream_ports: &[Local<'s, v8::Object>],
     opaque: &[Local<'s, v8::Value>],
     built: &mut [Option<Local<'s, v8::Value>>],
     depth: usize,
@@ -109,6 +140,12 @@ fn decode_leaf_node<'s>(
 ) -> Option<Local<'s, v8::Value>> {
     let inst: Local<v8::Value> = match node {
         WireNode::ArrayBuffer(bytes) => make_ab_from_bytes(scope, bytes).into(),
+        WireNode::SharedArrayBuffer(store) => {
+            if !crate::webidl::core::v8_util::prop_bool(scope, global, "crossOriginIsolated") {
+                return None;
+            }
+            v8::SharedArrayBuffer::with_backing_store(scope, store).into()
+        }
         WireNode::ResizableArrayBuffer(v8_bytes) => {
             let ctx = scope.get_current_context();
             let deser =
@@ -128,6 +165,7 @@ fn decode_leaf_node<'s>(
                 *buf_node,
                 nodes,
                 rx_ports,
+                rx_stream_ports,
                 opaque,
                 built,
                 depth + 1,
@@ -150,6 +188,7 @@ fn decode_leaf_node<'s>(
                 *buf_node,
                 nodes,
                 rx_ports,
+                rx_stream_ports,
                 opaque,
                 built,
                 depth + 1,
@@ -168,6 +207,7 @@ fn decode_leaf_node<'s>(
                 *buf_node,
                 nodes,
                 rx_ports,
+                rx_stream_ports,
                 opaque,
                 built,
                 depth + 1,
@@ -259,9 +299,31 @@ fn decode_leaf_node<'s>(
                 .new_instance(scope, &[u8c.into(), wv.into(), hv.into()])?
                 .into()
         }
-        WireNode::ImageBitmap { width, height } => {
-            mint_image_bitmap_dims(scope, global, *width, *height)?.into()
+        WireNode::ImageBitmap {
+            width,
+            height,
+            rgba,
+        } => {
+            let bmp = mint_image_bitmap_dims(scope, global, *width, *height)?;
+            super::extra::attach_image_bitmap_rgba(scope, bmp, rgba.as_ref());
+            bmp.into()
         }
+        WireNode::WasmModule => return None,
+        WireNode::CryptoKey {
+            key_type,
+            extractable,
+            algorithm_json,
+            usages,
+            material,
+        } => super::extra::decode_crypto_key(
+            scope,
+            global,
+            key_type,
+            *extractable,
+            algorithm_json,
+            usages,
+            material,
+        )?,
         WireNode::OffscreenCanvas { width, height } => {
             let wv = v8::Number::new(scope, *width);
             let hv = v8::Number::new(scope, *height);
@@ -348,6 +410,10 @@ fn decode_leaf_node<'s>(
             opfs::mint_opfs_handle_value(scope, global, origin, path, kind)?
         }
         WireNode::TransferredPort(port_idx) => (*rx_ports.get(*port_idx)?).into(),
+        WireNode::TransferredReadableStream(rs_idx) => {
+            let rx_p = *rx_stream_ports.get(*rs_idx)?;
+            super::extra::materialize_transferred_readable_stream(scope, global, rx_p)?.into()
+        }
         WireNode::InRealmOpaque(slot_idx) => *opaque.get(*slot_idx)?,
         _ => return None,
     };
@@ -362,6 +428,7 @@ fn decode_node<'s>(
     id: NodeId,
     nodes: &[WireNode],
     rx_ports: &[Local<'s, v8::Object>],
+    rx_stream_ports: &[Local<'s, v8::Object>],
     opaque: &[Local<'s, v8::Value>],
     built: &mut [Option<Local<'s, v8::Value>>],
     depth: usize,
@@ -385,6 +452,7 @@ fn decode_node<'s>(
                     item_wire,
                     nodes,
                     rx_ports,
+                    rx_stream_ports,
                     opaque,
                     built,
                     depth + 1,
@@ -429,6 +497,7 @@ fn decode_node<'s>(
                     c_wire,
                     nodes,
                     rx_ports,
+                    rx_stream_ports,
                     opaque,
                     built,
                     depth + 1,
@@ -458,6 +527,7 @@ fn decode_node<'s>(
                     k_wire,
                     nodes,
                     rx_ports,
+                    rx_stream_ports,
                     opaque,
                     built,
                     depth + 1,
@@ -469,6 +539,7 @@ fn decode_node<'s>(
                     v_wire,
                     nodes,
                     rx_ports,
+                    rx_stream_ports,
                     opaque,
                     built,
                     depth + 1,
@@ -497,6 +568,7 @@ fn decode_node<'s>(
                     v_wire,
                     nodes,
                     rx_ports,
+                    rx_stream_ports,
                     opaque,
                     built,
                     depth + 1,
@@ -517,6 +589,7 @@ fn decode_node<'s>(
                     k_wire,
                     nodes,
                     rx_ports,
+                    rx_stream_ports,
                     opaque,
                     built,
                     depth + 1,
@@ -528,6 +601,7 @@ fn decode_node<'s>(
                     v_wire,
                     nodes,
                     rx_ports,
+                    rx_stream_ports,
                     opaque,
                     built,
                     depth + 1,
@@ -548,6 +622,7 @@ fn decode_node<'s>(
                     item_wire,
                     nodes,
                     rx_ports,
+                    rx_stream_ports,
                     opaque,
                     built,
                     depth + 1,
@@ -558,7 +633,17 @@ fn decode_node<'s>(
             Some(sv)
         }
         other => decode_leaf_node(
-            scope, global, id, other, nodes, rx_ports, opaque, built, depth, max_depth,
+            scope,
+            global,
+            id,
+            other,
+            nodes,
+            rx_ports,
+            rx_stream_ports,
+            opaque,
+            built,
+            depth,
+            max_depth,
         ),
     }
 }

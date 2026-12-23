@@ -62,6 +62,7 @@ pub(crate) async fn run_session_actor_task(
         account,
         cookie_jar,
         http_cache,
+        origin_ctx,
         storage_partition,
         proxy_url,
         nav_shared,
@@ -117,12 +118,17 @@ pub(crate) async fn run_session_actor_task(
                         )
                     }
                     None => (
-                        if proxy_url.is_some() || cookie_jar.is_some() || http_cache.is_some() {
+                        if proxy_url.is_some()
+                            || cookie_jar.is_some()
+                            || http_cache.is_some()
+                            || origin_ctx.is_some()
+                        {
                             crate::server::build_browser_for_context(
                                 use_proxy,
                                 proxy_url.as_deref(),
                                 cookie_jar,
                                 http_cache,
+                                origin_ctx,
                             )
                             .expect("failed to build session browser")
                         } else {

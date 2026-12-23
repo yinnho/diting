@@ -26,22 +26,56 @@ try {
 var _send = (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.mintEventJsonEmitter === 'function')
   ? globalThis.__diting_cdp.mintEventJsonEmitter()
   : function() {};
+var _wireEnc = (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.mintPopupWireEncode === 'function')
+  ? globalThis.__diting_cdp.mintPopupWireEncode()
+  : null;
+var _wireDec = (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.mintPopupWireDecode === 'function')
+  ? globalThis.__diting_cdp.mintPopupWireDecode()
+  : null;
 var _seq = 0;
 var _popups = Object.create(null);
 var _namedPopups = Object.create(null);
-if (globalThis.__diting_cdp) globalThis.__diting_cdp.popups = _popups;
-globalThis.__diting_deliverPopupMsg = function(payloadJson, senderOrigin, targetOrigin, fromOpener, popupId) {
+if (globalThis.__diting_cdp) {
+  globalThis.__diting_cdp.popups = _popups;
+  globalThis.__diting_cdp.namedPopups = _namedPopups;
+}
+globalThis.__diting_deliverPopupMsg = function(payloadJson, senderOrigin, targetOrigin, fromOpener, popupId, wireToken) {
   try {
     var tgt = (targetOrigin === undefined || targetOrigin === null) ? '*' : String(targetOrigin);
-    if (tgt !== '*' && tgt !== '' && tgt !== '/' && tgt !== location.origin) return;
+    var originOk = (tgt === '*' || tgt === '' || (tgt === '/' ? (senderOrigin && senderOrigin === location.origin) : (tgt === location.origin)));
+    if (!originOk) {
+      if (wireToken && _wireDec) { try { _wireDec(wireToken, true); } catch (e) {} }
+      return;
+    }
+    var src = fromOpener ? (window.opener || null) : ((popupId && _popups[popupId]) || null);
+    if (wireToken && _wireDec) {
+      var decoded = _wireDec(wireToken, false);
+      if (decoded && decoded.ok === false) {
+        var merr = new MessageEvent('messageerror', { data: null, origin: senderOrigin || '', source: src });
+        _wireDec(merr);
+        window.dispatchEvent(merr);
+        return;
+      }
+      if (decoded && decoded.ok === true) {
+        var mev = new MessageEvent('message', {
+          data: decoded.data,
+          origin: senderOrigin || '',
+          source: src,
+          ports: decoded.ports || []
+        });
+        _wireDec(mev);
+        window.dispatchEvent(mev);
+        return;
+      }
+    }
     var data = null;
     try { data = JSON.parse(payloadJson); } catch (e) { data = payloadJson; }
-    var src = fromOpener ? (window.opener || null) : ((popupId && _popups[popupId]) || null);
     var ev = new MessageEvent('message', {
       data: data,
       origin: senderOrigin || '',
       source: src
     });
+    if (_wireDec) _wireDec(ev);
     window.dispatchEvent(ev);
   } catch (e) {}
 };
@@ -78,7 +112,9 @@ window.open = function open(url, target, features) {
   if (tgt && tgt !== '_blank' && tgt !== '_parent' && tgt !== '_top') {
     var existing = _namedPopups[tgt];
     if (existing && !existing.closed) {
-      existing.location.href = resolved;
+      if (url !== undefined && url !== null && String(url) !== '') {
+        existing.location.href = resolved;
+      }
       return existing;
     }
   }
@@ -146,20 +182,52 @@ window.open = function open(url, target, features) {
     },
     focus: function() {},
     blur: function() {},
-    postMessage: function(msg, targetOrigin) {
-      var t = (targetOrigin === undefined || targetOrigin === null) ? '*' : String(targetOrigin);
+    postMessage: function(msg, targetOrigin, transfer) {
+      var t = '*';
+      var tx = transfer;
+      if (typeof targetOrigin === 'object' && targetOrigin !== null) {
+        t = (targetOrigin.targetOrigin === undefined || targetOrigin.targetOrigin === null) ? '/' : String(targetOrigin.targetOrigin);
+        tx = targetOrigin.transfer;
+      } else if (targetOrigin !== undefined && targetOrigin !== null) {
+        t = String(targetOrigin);
+      }
+      var wireToken = 0;
       var payload = 'null';
-      try { payload = JSON.stringify(msg); } catch (e) {}
-      _send('__diting_popup_postmsg', { popupId: pid, payload: payload, targetOrigin: t });
+      if (_wireEnc) {
+        wireToken = _wireEnc(msg, tx);
+      } else {
+        try { payload = JSON.stringify(msg); } catch (e) {}
+      }
+      _send('__diting_popup_postmsg', { popupId: pid, payload: payload, targetOrigin: t, wireToken: wireToken });
     }
   };
   var feat = (features === undefined || features === null) ? '' : String(features).toLowerCase();
-  var noopener = /(?:^|[,\s])(?:noopener|noreferrer)(?:$|[,\s=])/.test(feat);
+  var noopener = false;
+  if (feat) {
+    var fparts = feat.split(/[,\s]+/);
+    for (var fi = 0; fi < fparts.length; fi++) {
+      var fp = fparts[fi];
+      if (!fp) continue;
+      var eq = fp.indexOf('=');
+      var fk = eq >= 0 ? fp.slice(0, eq).trim() : fp.trim();
+      var fv = eq >= 0 ? fp.slice(eq + 1).trim() : '';
+      if (fk === 'noopener' || fk === 'noreferrer') {
+        if (eq < 0 || fv === '' || fv === 'yes' || fv === 'true') {
+          noopener = true;
+        } else if (fv === 'no' || fv === 'false' || fv === '0') {
+          noopener = false;
+        } else {
+          var fnum = parseInt(fv, 10);
+          noopener = !isNaN(fnum) && fnum !== 0;
+        }
+      }
+    }
+  }
   var openerOrigin = '';
   var sessionSnapshot = [];
   try {
     openerOrigin = String(location.origin || '');
-    if (typeof sessionStorage !== 'undefined' && sessionStorage) {
+    if (!noopener && typeof sessionStorage !== 'undefined' && sessionStorage) {
       for (var si = 0; si < sessionStorage.length; si++) {
         var sk = sessionStorage.key(si);
         if (sk !== null) {
@@ -170,7 +238,18 @@ window.open = function open(url, target, features) {
     }
   } catch (e) {}
   _popups[pid] = handle;
-  try { Object.defineProperty(handle, '__ditingPopupId', { value: pid, configurable: true }); } catch (e) {}
+  try {
+    Object.defineProperty(handle, '__ditingPopupId', { value: pid, configurable: true });
+    Object.defineProperty(handle, '__ditingReplacePopupHandle', {
+      value: function(realWin) {
+        _popups[pid] = realWin;
+        if (handle.name && _namedPopups[handle.name] === handle) {
+          _namedPopups[handle.name] = realWin;
+        }
+      },
+      configurable: true
+    });
+  } catch (e) {}
   if (handle.name) _namedPopups[handle.name] = handle;
   var featRaw = (features === undefined || features === null) ? '' : String(features);
   _send('Page.windowOpen', {
@@ -225,17 +304,40 @@ globalThis.__diting_openFormPostPopup = function(url, target, postMethod, postBo
     },
     focus: function() {},
     blur: function() {},
-    postMessage: function(msg, targetOrigin) {
-      var t = (targetOrigin === undefined || targetOrigin === null) ? '*' : String(targetOrigin);
+    postMessage: function(msg, targetOrigin, transfer) {
+      var t = '*';
+      var tx = transfer;
+      if (typeof targetOrigin === 'object' && targetOrigin !== null) {
+        t = (targetOrigin.targetOrigin === undefined || targetOrigin.targetOrigin === null) ? '/' : String(targetOrigin.targetOrigin);
+        tx = targetOrigin.transfer;
+      } else if (targetOrigin !== undefined && targetOrigin !== null) {
+        t = String(targetOrigin);
+      }
+      var wireToken = 0;
       var payload = 'null';
-      try { payload = JSON.stringify(msg); } catch (e) {}
-      _send('__diting_popup_postmsg', { popupId: pid, payload: payload, targetOrigin: t });
+      if (_wireEnc) {
+        wireToken = _wireEnc(msg, tx);
+      } else {
+        try { payload = JSON.stringify(msg); } catch (e) {}
+      }
+      _send('__diting_popup_postmsg', { popupId: pid, payload: payload, targetOrigin: t, wireToken: wireToken });
     }
   };
   var openerOrigin = '';
   try { openerOrigin = String(location.origin || ''); } catch (e) {}
   _popups[pid] = handle;
-  try { Object.defineProperty(handle, '__ditingPopupId', { value: pid, configurable: true }); } catch (e) {}
+  try {
+    Object.defineProperty(handle, '__ditingPopupId', { value: pid, configurable: true });
+    Object.defineProperty(handle, '__ditingReplacePopupHandle', {
+      value: function(realWin) {
+        _popups[pid] = realWin;
+        if (handle.name && _namedPopups[handle.name] === handle) {
+          _namedPopups[handle.name] = realWin;
+        }
+      },
+      configurable: true
+    });
+  } catch (e) {}
   if (handle.name) _namedPopups[handle.name] = handle;
   _send('__diting_window_open', {
     popupId: pid,
@@ -815,6 +917,7 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
             if popup_id.is_empty() || payload.len() > MAX_BROADCAST_PAYLOAD_BYTES {
                 return true;
             }
+            let wire_token = super::popup_wire::extract_wire_token(params);
             let target_origin = params
                 .get("targetOrigin")
                 .and_then(Value::as_str)
@@ -836,6 +939,7 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
                         payload,
                         sender_origin,
                         target_origin,
+                        wire_token,
                     )
                     .await;
                 }),
@@ -851,6 +955,7 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
             if payload.len() > MAX_BROADCAST_PAYLOAD_BYTES {
                 return true;
             }
+            let wire_token = super::popup_wire::extract_wire_token(params);
             let target_origin = params
                 .get("targetOrigin")
                 .and_then(Value::as_str)
@@ -877,16 +982,13 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
                 enqueue_postmsg_fifo(
                     format!("to_opener:{opener_id}"),
                     Box::pin(async move {
-                        let p_lit =
-                            serde_json::to_string(&payload).unwrap_or_else(|_| "\"null\"".into());
-                        let o_lit =
-                            serde_json::to_string(&sender_origin).unwrap_or_else(|_| "\"\"".into());
-                        let t_lit = serde_json::to_string(&target_origin)
-                            .unwrap_or_else(|_| "\"*\"".into());
-                        let id_lit =
-                            serde_json::to_string(&popup_id).unwrap_or_else(|_| "\"\"".into());
-                        let js = format!(
-                            "if (typeof globalThis.__diting_deliverPopupMsg === 'function') globalThis.__diting_deliverPopupMsg({p_lit}, {o_lit}, {t_lit}, false, {id_lit});"
+                        let js = super::popup_wire::build_deliver_popup_msg_js(
+                            &payload,
+                            &sender_origin,
+                            &target_origin,
+                            false,
+                            &popup_id,
+                            wire_token,
                         );
                         let _ = send_command(&opener_eng, |reply| SessionCommand::Eval {
                             script: js,
@@ -924,6 +1026,7 @@ async fn open_popup_target(
         base_ctx,
         context_jar,
         context_cache,
+        context_origin_ctx,
         context_proxy,
         inherit_ignore_cert,
     )) = ({
@@ -941,7 +1044,7 @@ async fn open_popup_target(
             )?;
             let b = guard.next_page_ctx_base + 1;
             guard.next_page_ctx_base += 1000;
-            let (jar, cache, proxy) = guard
+            let (jar, cache, origin_ctx, proxy) = guard
                 .contexts
                 .ensure_resources(&ctx, ctx == super::CONTEXT_ID);
             Some((
@@ -951,6 +1054,7 @@ async fn open_popup_target(
                 b,
                 Some(jar),
                 cache,
+                origin_ctx,
                 proxy,
                 hub_ignore_cert || opener_ignore_cert,
             ))
@@ -972,6 +1076,7 @@ async fn open_popup_target(
             Some("about:blank"),
             context_jar,
             Some(context_cache),
+            Some(context_origin_ctx),
             Some(storage_partition),
             context_proxy,
         )
@@ -994,38 +1099,78 @@ async fn open_popup_target(
         .await;
     }
     if !noopener {
-        let opener_src = "(function(){\
+        let opener_orig_lit =
+            serde_json::to_string(&opener_origin).unwrap_or_else(|_| "\"\"".into());
+        let opener_ss_lit =
+            serde_json::to_string(&session_snapshot).unwrap_or_else(|_| "[]".into());
+        let opener_src = format!(
+            "(function(){{\
             var _send = (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.mintEventJsonEmitter === 'function')\
                 ? globalThis.__diting_cdp.mintEventJsonEmitter()\
-                : function() {};\
-            var _op = {\
+                : function() {{}};\
+            var _wireEnc = (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.mintPopupWireEncode === 'function')\
+                ? globalThis.__diting_cdp.mintPopupWireEncode()\
+                : null;\
+            var _opOrig = {opener_orig_lit};\
+            var _opSsMap = new Map({opener_ss_lit});\
+            var _opSs = {{\
+                get length() {{ return _opSsMap.size; }},\
+                key: function(i) {{ var ks = Array.from(_opSsMap.keys()); return (i >= 0 && i < ks.length) ? ks[i] : null; }},\
+                getItem: function(k) {{ k = String(k); return _opSsMap.has(k) ? _opSsMap.get(k) : null; }},\
+                setItem: function(k, v) {{ _opSsMap.set(String(k), String(v)); }},\
+                removeItem: function(k) {{ _opSsMap.delete(String(k)); }},\
+                clear: function() {{ _opSsMap.clear(); }}\
+            }};\
+            var _op = {{\
                 closed: false,\
                 opener: null,\
-                postMessage: function(msg, targetOrigin) {\
-                    var t = (targetOrigin === undefined || targetOrigin === null) ? '*' : String(targetOrigin);\
+                origin: _opOrig,\
+                get localStorage() {{\
+                    if (_opOrig && location.origin === _opOrig) return window.localStorage;\
+                    throw new DOMException('Blocked a frame from accessing a cross-origin frame.', 'SecurityError');\
+                }},\
+                get sessionStorage() {{\
+                    if (_opOrig && location.origin === _opOrig) return _opSs;\
+                    throw new DOMException('Blocked a frame from accessing a cross-origin frame.', 'SecurityError');\
+                }},\
+                postMessage: function(msg, targetOrigin, transfer) {{\
+                    var t = '*';\
+                    var tx = transfer;\
+                    if (typeof targetOrigin === 'object' && targetOrigin !== null) {{\
+                        t = (targetOrigin.targetOrigin === undefined || targetOrigin.targetOrigin === null) ? '/' : String(targetOrigin.targetOrigin);\
+                        tx = targetOrigin.transfer;\
+                    }} else if (targetOrigin !== undefined && targetOrigin !== null) {{\
+                        t = String(targetOrigin);\
+                    }}\
+                    var wireToken = 0;\
                     var payload = 'null';\
-                    try { payload = JSON.stringify(msg); } catch (e) {}\
-                    _send('__diting_opener_postmsg', { payload: payload, targetOrigin: t });\
-                },\
-                focus: function() {},\
-                blur: function() {}\
-            };\
+                    if (_wireEnc) {{\
+                        wireToken = _wireEnc(msg, tx);\
+                    }} else {{\
+                        try {{ payload = JSON.stringify(msg); }} catch (e) {{}}\
+                    }}\
+                    _send('__diting_opener_postmsg', {{ payload: payload, targetOrigin: t, wireToken: wireToken }});\
+                }},\
+                focus: function() {{}},\
+                blur: function() {{}}\
+            }};\
             _op.top = _op; _op.self = _op; _op.window = _op; _op.parent = _op;\
-            try {\
-                Object.defineProperty(window, 'opener', { value: _op, writable: true, configurable: true, enumerable: true });\
-            } catch (e) { window.opener = _op; }\
-        })();";
+            try {{\
+                Object.defineProperty(window, 'opener', {{ value: _op, writable: true, configurable: true, enumerable: true }});\
+            }} catch (e) {{ window.opener = _op; }}\
+        }})();"
+        );
         let _ = send_command(&engine, |reply| SessionCommand::Page {
             op: crate::session::PageOp::AddInitScript {
                 identifier: "__diting_popup_opener".to_string(),
-                source: opener_src.to_string(),
+                source: opener_src,
                 run_immediately: true,
             },
             reply,
         })
         .await;
     }
-    if !opener_origin.is_empty() && !session_snapshot.is_empty() {
+    if !noopener && !opener_origin.is_empty() && !session_snapshot.is_empty() {
         let orig_lit = serde_json::to_string(&opener_origin).unwrap_or_else(|_| "\"\"".into());
         let entries_lit = serde_json::to_string(&session_snapshot).unwrap_or_else(|_| "[]".into());
         let pfx_lit = serde_json::to_string(CDP_EVENT_PREFIX).unwrap_or_else(|_| "\"\"".into());
@@ -1301,6 +1446,7 @@ async fn deliver_popup_postmessage(
     payload: String,
     sender_origin: String,
     target_origin: String,
+    wire_token: u64,
 ) {
     let Some(child_tid) = wait_popup_target(&hub, &opener_target_id, &popup_id).await else {
         return;
@@ -1314,12 +1460,13 @@ async fn deliver_popup_postmessage(
     let Some(child_eng) = child_eng else {
         return;
     };
-    let p_lit = serde_json::to_string(&payload).unwrap_or_else(|_| "\"null\"".into());
-    let o_lit = serde_json::to_string(&sender_origin).unwrap_or_else(|_| "\"\"".into());
-    let t_lit = serde_json::to_string(&target_origin).unwrap_or_else(|_| "\"*\"".into());
-    let id_lit = serde_json::to_string(&popup_id).unwrap_or_else(|_| "\"\"".into());
-    let js = format!(
-        "if (typeof globalThis.__diting_deliverPopupMsg === 'function') globalThis.__diting_deliverPopupMsg({p_lit}, {o_lit}, {t_lit}, true, {id_lit});"
+    let js = super::popup_wire::build_deliver_popup_msg_js(
+        &payload,
+        &sender_origin,
+        &target_origin,
+        true,
+        &popup_id,
+        wire_token,
     );
     let _ = send_command(&child_eng, |reply| SessionCommand::Eval {
         script: js,

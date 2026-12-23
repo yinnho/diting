@@ -144,6 +144,7 @@ pub fn build_browser_for_context(
     proxy_override: Option<&str>,
     jar: Option<std::sync::Arc<CookieJar>>,
     http_cache: Option<std::sync::Arc<diting::diting_net::HttpCache>>,
+    origin_ctx: Option<diting::SharedOriginContext>,
 ) -> Result<Browser> {
     let stealth = diting::env_knobs::stealth_enabled();
     let mut builder = Browser::builder().stealth(stealth);
@@ -152,6 +153,9 @@ pub fn build_browser_for_context(
     }
     if let Some(cache) = http_cache {
         builder = builder.shared_http_cache(cache);
+    }
+    if let Some(octx) = origin_ctx {
+        builder = builder.shared_origin_ctx(octx);
     }
     if let Some(proxy) = proxy_override.filter(|s| !s.trim().is_empty()) {
         builder = builder.proxy(proxy);

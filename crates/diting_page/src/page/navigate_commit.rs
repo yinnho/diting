@@ -1208,10 +1208,7 @@ impl Page {
         }
         if cross_origin_isolated {
             if let Some(js) = self.js.as_mut() {
-                let _ = js.execute_script(
-                    "<coi>",
-                    "Object.defineProperty(globalThis,'crossOriginIsolated',{get:function crossOriginIsolated(){if(this!==undefined&&this!==null&&this!==globalThis&&!(this instanceof Window))throw new TypeError('Illegal invocation');return true;},set:undefined,enumerable:true,configurable:true});",
-                );
+                js.enable_cross_origin_isolated();
             }
         }
         if sandboxed_origin {

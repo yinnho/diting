@@ -125,7 +125,10 @@ webidl_cb!(fn cb_navigator_ctor(scope, args) {
 
 webidl_cb!(fn cb_nav_proto_get(scope, global, args, mut rv) -> Option<()> {
     let nav = get_prop(scope, global, "navigator").unwrap_or_else(|| v8::undefined(scope).into());
-    if !args.this().same_value(nav) {
+    let this = args.this();
+    let is_iframe_nav = priv_get(scope, this, b"diting:is_iframe_nav")
+        .is_some_and(|v| v.boolean_value(scope));
+    if !this.same_value(nav) && !is_iframe_nav {
         throw_type_error(scope, "Illegal invocation");
         return None;
     }

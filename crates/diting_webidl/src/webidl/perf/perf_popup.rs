@@ -165,6 +165,9 @@ fn start_popup_load_if_needed(
 // 13: load done callback -> fire onload + schedule loadEventEnd
 // 14: Promise.resolve().then -> stamp timing.loadEventEnd
 // 15: h.onload setter
+// 16: window.stop()
+// 17: same-origin CDP popup close() wrapper -> also close aux iwin (fires pagehide + releases locks/SharedWorkers)
+// 18: same-origin CDP popup addEventListener wrapper -> forward to aux iwin (preserving load)
 webidl_cb!(fn cb_popup_op(scope, global, args, mut rv) -> Option<()> {
     let cfg = as_arr(args.data())?;
     let pst = idx_arr(scope, cfg, 0)?;
@@ -366,6 +369,41 @@ webidl_cb!(fn cb_popup_op(scope, global, args, mut rv) -> Option<()> {
                 );
             }
         }
+        17 => {
+            if let Some(orig_close) = idx_obj(scope, pst, PST_HANDLE)
+                .and_then(|h| crate::webidl::core::v8_util::priv_get_fn(scope, h, b"diting#origPopupClose"))
+            {
+                let _ = orig_close.call(scope, args.this().into(), &[]);
+            }
+            if let Some(iwin) = idx_obj(scope, pst, PST_AUX_EL)
+                .and_then(|el| prop_obj(scope, el, "_iframeWin"))
+                .filter(|w| !prop_bool(scope, *w, "closed"))
+            {
+                let _ = call_method(scope, iwin, "close", &[]);
+            }
+        }
+        18 => {
+            let ty = args.get(0).to_rust_string_lossy(scope);
+            if ty == "load" {
+                if let Some(orig_add) = idx_obj(scope, pst, PST_HANDLE)
+                    .and_then(|h| crate::webidl::core::v8_util::priv_get_fn(scope, h, b"diting#origPopupAddEv"))
+                {
+                    let _ = orig_add.call(scope, args.this().into(), &[args.get(0), args.get(1)]);
+                }
+            }
+            if let Some(iwin) = idx_obj(scope, pst, PST_AUX_EL)
+                .and_then(|el| prop_obj(scope, el, "_iframeWin"))
+            {
+                let et = crate::webidl::iframe::iframe_proxy::event_target_for_iframe_win(
+                    scope, global, iwin,
+                );
+                let mut fwd = Vec::with_capacity(args.length() as usize);
+                for i in 0..args.length() {
+                    fwd.push(args.get(i));
+                }
+                let _ = call_method(scope, et, "addEventListener", &fwd);
+            }
+        }
         _ => {}
     }
 });
@@ -384,14 +422,154 @@ pub(crate) fn create_aux_popup_window<'s>(
     stop_opt: Option<Local<'_, v8::Function>>,
     cdp_handle_opt: Option<Local<'_, v8::Object>>,
 ) -> Option<(Local<'s, v8::Object>, Local<'s, v8::Object>)> {
+    create_aux_popup_window_with_opener(
+        scope,
+        global,
+        None,
+        name,
+        opener_enabled,
+        perf_opt,
+        stop_opt,
+        cdp_handle_opt,
+    )
+}
+
+/// FileAPI §8 / Blob URL Partitioning: true when `url` is a `blob:` URL owned
+/// by a different storage partition than `opener_win_opt`. Top-level navigation
+/// (`window.open` / `<a target="_blank">`) still succeeds, but MUST enforce
+/// `noopener` (`window.open` returns `null`, opened document's `window.opener`
+/// is `null`).
+pub(crate) fn is_cross_partition_blob_nav(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    opener_win_opt: Option<Local<'_, v8::Object>>,
+    url: &str,
+) -> bool {
+    if !url
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"blob:"))
+    {
+        return false;
+    }
+    let Some(entry) = crate::worker_bridge::blob_registry_get_any_partition(scope, url) else {
+        return false;
+    };
+    let (co, cp) = crate::webidl::worker::worker_core::context_partition_key_for_win(
+        scope,
+        global,
+        opener_win_opt,
+    );
+    !crate::worker_bridge::blob_access_allowed(&entry.origin, &entry.partition_key, &co, &cp)
+}
+
+/// Handle `iframe.contentWindow.open(url, target, features)` for local schemes
+/// (`about:blank`, `blob:`, `data:`), enforcing cross-partition `blob:` `noopener`
+/// and explicit `noopener` / `noreferrer` window features.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_local_iframe_popup<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    opener: Local<'_, v8::Object>,
+    trimmed: &str,
+    target: &str,
+    features: &str,
+    base_url: &str,
+) -> Option<Local<'s, v8::Value>> {
+    let xp_blob = is_cross_partition_blob_nav(scope, global, Some(opener), trimmed);
+    let feat_noopener = features
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .any(|tok| {
+            let mut parts = tok.splitn(2, '=');
+            let k = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+            if k != "noopener" && k != "noreferrer" {
+                return false;
+            }
+            match parts.next() {
+                None => true,
+                Some(v) => {
+                    let vl = v.trim().to_ascii_lowercase();
+                    vl.is_empty()
+                        || vl == "yes"
+                        || vl == "true"
+                        || vl.parse::<i32>().is_ok_and(|n| n != 0)
+                }
+            }
+        });
+    let noopener = xp_blob || feat_noopener;
+    let (aux_el, aux_proxy) = create_aux_popup_window_with_opener(
+        scope,
+        global,
+        Some(opener),
+        target,
+        !noopener,
+        None,
+        None,
+        None,
+    )?;
+    if let Some(idoc) = prop_obj(scope, aux_el, "_iframeDoc") {
+        if !base_url.is_empty() && base_url != "about:blank" {
+            let bv = v8_str(scope, base_url);
+            crate::webidl::html::htmlelem_core::def_own_hidden(
+                scope,
+                idoc,
+                "_fallbackBaseUrl",
+                bv.into(),
+            );
+        }
+    }
+    if !noopener {
+        if let Some(iwin) = prop_obj(scope, aux_el, "_iframeWin") {
+            set_prop(scope, iwin, "opener", opener.into());
+        }
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.starts_with("blob:") || low.starts_with("data:") {
+        crate::webidl::html::htmlelem_iframe::load_iframe_src_impl(
+            scope, global, aux_el, trimmed, true,
+        );
+    }
+    if noopener {
+        Some(v8::null(scope).into())
+    } else {
+        Some(aux_proxy.into())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_aux_popup_window_with_opener<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    opener_win_opt: Option<Local<'_, v8::Object>>,
+    name: &str,
+    opener_enabled: bool,
+    perf_opt: Option<Local<'_, v8::Object>>,
+    stop_opt: Option<Local<'_, v8::Function>>,
+    cdp_handle_opt: Option<Local<'_, v8::Object>>,
+) -> Option<(Local<'s, v8::Object>, Local<'s, v8::Object>)> {
     let doc = prop_obj(scope, global, "document")?;
     let tag = v8_str(scope, "iframe");
     let aux_el = call_method(scope, doc, "createElement", &[tag.into()]).and_then(as_obj)?;
+    let opener_win = opener_win_opt.unwrap_or(global);
+    static AUX_SESS_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let sess_id = AUX_SESS_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let sess_v = v8_str(scope, &sess_id.to_string());
     let tv = v8::Boolean::new(scope, true);
     crate::webidl::html::htmlelem_core::def_own_hidden(scope, aux_el, "_isAuxPopup", tv.into());
-    crate::webidl::html::htmlelem_core::def_own_hidden(scope, aux_el, "_parentWin", global.into());
+    crate::webidl::html::htmlelem_core::def_own_hidden(
+        scope,
+        aux_el,
+        "_auxSessionId",
+        sess_v.into(),
+    );
+    crate::webidl::html::htmlelem_core::def_own_hidden(
+        scope,
+        aux_el,
+        "_parentWin",
+        opener_win.into(),
+    );
     let opener_v: Local<v8::Value> = if opener_enabled {
-        global.into()
+        opener_win.into()
     } else {
         v8::null(scope).into()
     };
@@ -445,6 +623,34 @@ pub(crate) fn create_aux_popup_window<'s>(
         set_prop(scope, iwin, "window", aux_proxy.into());
         set_prop_bool(scope, iwin, "__ditingAuxPopup", true);
         set_prop_bool(scope, iwin, "__ditingTimingAttached", true);
+        if opener_enabled {
+            // HTML §11.2.2: clone opener's current sessionStorage once on initial creation.
+            v8::tc_scope!(let tc, scope);
+            if let (Some(src_ss), Some(dst_ss)) = (
+                prop_obj(tc, opener_win, "sessionStorage"),
+                prop_obj(tc, iwin, "sessionStorage"),
+            ) {
+                let len = get_prop(tc, src_ss, "length")
+                    .and_then(|v| v.uint32_value(tc))
+                    .unwrap_or(0)
+                    .min(4096);
+                for i in 0..len {
+                    let iv = v8::Integer::new_from_unsigned(tc, i);
+                    if let Some(kv) =
+                        call_method(tc, src_ss, "key", &[iv.into()]).filter(|v| v.is_string())
+                    {
+                        if let Some(vv) =
+                            call_method(tc, src_ss, "getItem", &[kv]).filter(|v| v.is_string())
+                        {
+                            let _ = call_method(tc, dst_ss, "setItem", &[kv, vv]);
+                        }
+                    }
+                }
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+        }
     }
     Some((aux_el, aux_proxy))
 }
@@ -458,6 +664,36 @@ webidl_cb!(fn cb_popup_open_wrap(scope, global, args, mut rv) -> Option<()> {
     }
     let h_val = orig_open.call(scope, args.this().into(), &call_args)?;
     rv.set(h_val);
+    if h_val.is_null() {
+        // When `noopener` caused `window.open(blobUrl|dataUrl, ..., 'noopener')`
+        // (or `<a href="blob:..." target="_blank">.click()`) to return `null`,
+        // still open and navigate the local auxiliary browsing context.
+        let raw_u = call_args
+            .first()
+            .filter(|v| !v.is_null_or_undefined())
+            .and_then(|v| v.to_string(scope))
+            .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        let trimmed = raw_u.trim();
+        let low = trimmed.to_ascii_lowercase();
+        if low.starts_with("blob:") || low.starts_with("data:") {
+            let tgt = call_args
+                .get(1)
+                .filter(|v| !v.is_null_or_undefined())
+                .and_then(|v| v.to_string(scope))
+                .map(|s| s.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let nm = if tgt == "_blank" { "" } else { tgt.as_str() };
+            if let Some((aux_el, _)) =
+                create_aux_popup_window(scope, global, nm, false, None, None, None)
+            {
+                crate::webidl::html::htmlelem_iframe::load_iframe_src_impl(
+                    scope, global, aux_el, trimmed, true,
+                );
+            }
+        }
+        return None;
+    }
     let h = as_obj(h_val)?;
     if h.strict_equals(global.into())
         || prop_bool(scope, h, "__ditingTimingAttached")
@@ -521,27 +757,19 @@ webidl_cb!(fn cb_popup_open_wrap(scope, global, args, mut rv) -> Option<()> {
         .unwrap_or_default();
 
     if is_local_scheme {
+        let cross_part_blob = is_cross_partition_blob_nav(scope, global, None, &initial_href);
         if let Some((aux_el, aux_proxy)) = create_aux_popup_window(
             scope,
             global,
             &popup_name,
-            true,
+            !cross_part_blob,
             Some(perf),
             stop_fn,
             Some(h),
         ) {
             pst.set_index(scope, PST_AUX_EL, aux_el.into());
             pst.set_index(scope, PST_HANDLE, aux_proxy.into());
-            if let Some(pid) = get_prop(scope, h, "__ditingPopupId")
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-            {
-                if let Some(popups_map) = prop_obj(scope, global, "__diting_cdp")
-                    .and_then(|c| prop_obj(scope, c, "popups"))
-                {
-                    set_prop(scope, popups_map, &pid, aux_proxy.into());
-                }
-            }
+            let _ = call_method(scope, h, "__ditingReplacePopupHandle", &[aux_proxy.into()]);
             if low_href.starts_with("blob:") || low_href.starts_with("data:") {
                 crate::webidl::html::htmlelem_iframe::load_iframe_src_impl(
                     scope,
@@ -551,7 +779,11 @@ webidl_cb!(fn cb_popup_open_wrap(scope, global, args, mut rv) -> Option<()> {
                     true,
                 );
             }
-            rv.set(aux_proxy.into());
+            if cross_part_blob {
+                rv.set_null();
+            } else {
+                rv.set(aux_proxy.into());
+            }
             return None;
         }
     }
@@ -600,6 +832,43 @@ webidl_cb!(fn cb_popup_open_wrap(scope, global, args, mut rv) -> Option<()> {
                     if let Some(mfn) = prop_fn(tc, iwin, mname) {
                         if let Some(bound) = call_method(tc, mfn.into(), "bind", &[iwin.into()]) {
                             set_prop(tc, h, mname, bound);
+                        }
+                    }
+                }
+                for cname in ["SharedWorker", "Worker", "BroadcastChannel", "MessageChannel"] {
+                    if let Some(cval) = get_prop(tc, iwin, cname) {
+                        set_prop(tc, h, cname, cval);
+                    }
+                }
+                if let Some(orig_close) = prop_fn(tc, h, "close") {
+                    crate::webidl::core::v8_util::priv_set(
+                        tc,
+                        h,
+                        b"diting#origPopupClose",
+                        orig_close.into(),
+                    );
+                    if let Some(w_close) = mk_popup_cb(tc, pst, 17, "close", 0) {
+                        set_prop(tc, h, "close", w_close.into());
+                    }
+                }
+                if let Some(orig_add) = prop_fn(tc, h, "addEventListener") {
+                    crate::webidl::core::v8_util::priv_set(
+                        tc,
+                        h,
+                        b"diting#origPopupAddEv",
+                        orig_add.into(),
+                    );
+                    if let Some(w_add) = mk_popup_cb(tc, pst, 18, "addEventListener", 2) {
+                        set_prop(tc, h, "addEventListener", w_add.into());
+                    }
+                }
+                let et = crate::webidl::iframe::iframe_proxy::event_target_for_iframe_win(
+                    tc, global, iwin,
+                );
+                for evm in ["removeEventListener", "dispatchEvent"] {
+                    if let Some(efn) = prop_fn(tc, et, evm) {
+                        if let Some(bound) = call_method(tc, efn.into(), "bind", &[et.into()]) {
+                            set_prop(tc, h, evm, bound);
                         }
                     }
                 }

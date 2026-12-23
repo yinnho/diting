@@ -526,10 +526,23 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
         6 => {
             // drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh)
             let img = as_obj(args.get(0))?;
-            let src_ctx = prop_obj(scope, img, "_ctx")?;
-            let src_st = c2d_state(scope, global, src_ctx)?;
-            let src_w = prop_i32(scope, src_st, "w").unwrap_or(0);
-            let src_h = prop_i32(scope, src_st, "h").unwrap_or(0);
+            let ib_rgba_opt = crate::webidl::core::v8_util::priv_get(scope, img, b"diting#ib_rgba")
+                .filter(|v| v.is_uint8_array());
+            let (src_w, src_h, src_copy): (i32, i32, Vec<u8>) = if let Some(rgba_v) = ib_rgba_opt {
+                let sw = prop_i32(scope, img, "width").unwrap_or(0);
+                let sh = prop_i32(scope, img, "height").unwrap_or(0);
+                let bytes = crate::webidl::fetch::fetch_helpers::read_bytes_from_val(scope, rgba_v);
+                (sw, sh, bytes)
+            } else {
+                let src_ctx = prop_obj(scope, img, "_ctx")?;
+                let src_st = c2d_state(scope, global, src_ctx)?;
+                let sw = prop_i32(scope, src_st, "w").unwrap_or(0);
+                let sh = prop_i32(scope, src_st, "h").unwrap_or(0);
+                let src_ab = get_prop(scope, src_st, "ab")
+                    .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
+                let copy: Vec<u8> = src_ab.get_backing_store().iter().map(Cell::get).collect();
+                (sw, sh, copy)
+            };
             let (sx, sy, sw, sh, dx, dy, dw, dh) = if args.length() < 9 {
                 let dx = args.get(1).number_value(scope)?;
                 let dy = args.get(2).number_value(scope)?;
@@ -585,18 +598,11 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             let fx = sw / cap_dw;
             let fy = sh / cap_dh;
             let ga = prop_f64(scope, this, "globalAlpha").unwrap_or(1.0);
-            let (Some(dst_ab), Some(src_ab)) = (
-                get_prop(scope, st, "ab").and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok()),
-                get_prop(scope, src_st, "ab")
-                    .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok()),
-            ) else {
-                return None;
-            };
+            let dst_ab = get_prop(scope, st, "ab")
+                .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
             let clip_ab = get_prop(scope, st, "clip")
                 .and_then(|v| Local::<v8::ArrayBufferView>::try_from(v).ok())
                 .and_then(|vw| vw.buffer(scope));
-            // Copy src buffer first if self-drawing (`dst_ab === src_ab`)
-            let src_copy: Vec<u8> = src_ab.get_backing_store().iter().map(Cell::get).collect();
             let dst = dst_ab.get_backing_store();
             let cstore = clip_ab.as_ref().map(|c| c.get_backing_store());
             let dw_lim = (cap_dw.ceil() as i64).clamp(0, i64::MAX);

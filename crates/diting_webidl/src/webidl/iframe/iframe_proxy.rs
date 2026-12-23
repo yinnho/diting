@@ -562,7 +562,10 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
                     if let Some(t) = cur_win {
                         if let Some(v) = t.get(scope, prop) {
                             let inc = super::iframe_nav::active_incumbent_window(scope, global);
-                            if v.strict_equals(global.into()) {
+                            let top_px = top_xo_window_proxy(scope, global);
+                            let is_top_val = v.strict_equals(global.into())
+                                || top_px.is_some_and(|tp| v.strict_equals(tp));
+                            if is_top_val {
                                 let caller_same_with_top = inc.is_none_or(|iw| {
                                     super::iframe_nav::frame_el_of_win(scope, iw).is_some_and(|fe| {
                                         super::iframe_nav::is_same_origin_with_host(
@@ -575,11 +578,13 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
                                         Some(global),
                                     )
                                 });
-                                if !caller_same_with_top {
-                                    if let Some(tp) = top_xo_window_proxy(scope, global) {
-                                        rv.set(tp);
-                                        return None;
-                                    }
+                                if caller_same_with_top {
+                                    rv.set(global.into());
+                                    return None;
+                                }
+                                if let Some(tp) = top_px {
+                                    rv.set(tp);
+                                    return None;
                                 }
                             } else if let Some(vo) = as_obj(v).filter(|o| !o.is_proxy()) {
                                 let target_el = super::iframe_nav::frame_el_of_win(scope, vo);

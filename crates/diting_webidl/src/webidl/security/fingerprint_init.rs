@@ -1234,12 +1234,17 @@ pub fn run_diting_init(
         set_prop(scope, mem, "usedJSHeapSize", used.into());
     }
 
-    // 4. V8 re-exposes SharedArrayBuffer on snapshot restore; delete cheaply per realm.
+    // 4. V8 re-exposes SharedArrayBuffer on snapshot restore; stash its original
+    // constructor privately (so cross-origin-isolated realms can restore it) and
+    // delete cheaply per realm.
     let sab_k = v8_str(scope, "SharedArrayBuffer");
     if global
         .has_own_property(scope, sab_k.into())
         .unwrap_or(false)
     {
+        if let Some(sab_v) = global.get(scope, sab_k.into()).filter(|v| v.is_function()) {
+            priv_set(scope, global, b"diting#g:origSAB", sab_v);
+        }
         v8::tc_scope!(let tc, scope);
         global.delete(tc, sab_k.into());
     }

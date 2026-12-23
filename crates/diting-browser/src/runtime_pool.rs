@@ -72,6 +72,7 @@ pub(crate) struct SessionLaunch {
     pub(crate) account: Option<(String, String)>,
     pub(crate) cookie_jar: Option<Arc<diting::diting_net::CookieJar>>,
     pub(crate) http_cache: Option<Arc<diting::diting_net::HttpCache>>,
+    pub(crate) origin_ctx: Option<diting::SharedOriginContext>,
     pub(crate) storage_partition: Option<String>,
     pub(crate) proxy_url: Option<String>,
     pub(crate) nav_shared: Arc<NavFrameShared>,

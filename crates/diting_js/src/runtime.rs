@@ -474,6 +474,30 @@ impl JsRuntime {
         }
     }
 
+    /// Mark the main realm cross-origin-isolated (`COOP: same-origin` +
+    /// `COEP: require-corp|credentialless` in a secure context): sets
+    /// `globalThis.crossOriginIsolated = true` and restores the stashed
+    /// `SharedArrayBuffer` constructor onto `globalThis`.
+    pub fn enable_cross_origin_isolated(&mut self) {
+        let _ = self.execute_script(
+            "<coi>",
+            "Object.defineProperty(globalThis,'crossOriginIsolated',{get:function crossOriginIsolated(){if(this!==undefined&&this!==null&&this!==globalThis&&!(this instanceof Window))throw new TypeError('Illegal invocation');return true;},set:undefined,enumerable:true,configurable:true});",
+        );
+        self.runtime.with_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            if let Some(sab) = diting_webidl::global_priv_get(scope, global, b"diting#g:origSAB") {
+                if let Some(k) = v8::String::new(scope, "SharedArrayBuffer") {
+                    let _ = global.define_own_property(
+                        scope,
+                        k.into(),
+                        sab,
+                        v8::PropertyAttribute::DONT_ENUM,
+                    );
+                }
+            }
+        });
+    }
+
     pub fn new() -> Self {
         Self::with_base_url("about:blank")
     }
@@ -485,10 +509,24 @@ impl JsRuntime {
     /// Construct a runtime whose ES-module loader routes dynamic imports
     /// through `proxy_url` (#139).
     pub fn with_base_url_and_proxy(base_url: &str, proxy_url: Option<String>) -> Self {
+        Self::with_base_url_proxy_and_origin_ctx(
+            base_url,
+            proxy_url,
+            diting_webidl::worker_bridge::SharedOriginContext::new(),
+        )
+    }
+
+    /// Construct a runtime bound to a BrowserContext-scoped [`SharedOriginContext`]
+    /// so sibling pages, popups, and workers share `SharedBlobRegistry`,
+    /// `SharedBroadcastBus`, `SharedOpfsStore`, Web Locks, and `SharedWorker` state.
+    pub fn with_base_url_proxy_and_origin_ctx(
+        base_url: &str,
+        proxy_url: Option<String>,
+        origin_ctx: diting_webidl::worker_bridge::SharedOriginContext,
+    ) -> Self {
         let state = Rc::new(RefCell::new(JsState::new()));
         let state_clone = state.clone();
         let import_map = state.borrow().import_map.clone();
-        let origin_ctx = diting_webidl::worker_bridge::SharedOriginContext::new();
         let bridge_waker_notify = std::sync::Arc::new(tokio::sync::Notify::new());
         let worker_supervisor = crate::worker_thread::JsWorkerSupervisor::new_shared(
             origin_ctx.clone(),

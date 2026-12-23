@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use diting_js::SharedOriginContext;
 use diting_net::{CookieJar, HttpCache, HttpClient};
 
 pub struct BrowserContext {
@@ -9,6 +10,7 @@ pub struct BrowserContext {
     pub id: String,
     pub cookie_jar: Arc<CookieJar>,
     pub http_client: Arc<HttpClient>,
+    pub origin_ctx: SharedOriginContext,
     pub user_agent: String,
     pub proxy_url: Option<String>,
     /// Persona flags: stealth gates tracker-blocking at HttpClient
@@ -77,6 +79,7 @@ impl BrowserContext {
             tls_fingerprint,
             None,
             None,
+            None,
         )
     }
 
@@ -106,6 +109,7 @@ impl BrowserContext {
             tls_fingerprint,
             Some(cookie_jar),
             None,
+            None,
         )
     }
 
@@ -123,6 +127,7 @@ impl BrowserContext {
         tls_fingerprint: Option<String>,
         cookie_jar: Option<Arc<CookieJar>>,
         http_cache: Option<Arc<HttpCache>>,
+        origin_ctx: Option<SharedOriginContext>,
     ) -> Self {
         Self::_new_with_jar(
             id,
@@ -134,6 +139,7 @@ impl BrowserContext {
             tls_fingerprint,
             cookie_jar,
             http_cache,
+            origin_ctx,
         )
     }
 
@@ -148,6 +154,7 @@ impl BrowserContext {
         tls_fingerprint: Option<String>,
         cookie_jar: Option<Arc<CookieJar>>,
         http_cache: Option<Arc<HttpCache>>,
+        origin_ctx: Option<SharedOriginContext>,
     ) -> Self {
         let cookie_jar = cookie_jar.unwrap_or_else(|| Arc::new(CookieJar::new()));
 
@@ -221,6 +228,7 @@ impl BrowserContext {
             id,
             cookie_jar,
             http_client,
+            origin_ctx: origin_ctx.unwrap_or_default(),
             user_agent: resolved_ua,
             proxy_url,
             stealth,

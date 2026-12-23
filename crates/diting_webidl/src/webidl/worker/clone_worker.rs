@@ -114,6 +114,24 @@ fn sw_make_scope<'s>(
     )
     .and_then(as_obj)?;
     let wid_s = prop_str(scope, inst, "wid").unwrap_or_default();
+    if url_v
+        .to_rust_string_lossy(scope)
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("data:")
+    {
+        let part_arr = v8::Array::new(scope, 2);
+        let ov = v8_str(scope, "null");
+        let pv = v8_str(scope, &format!("opaque:sw:{wid_s}"));
+        part_arr.set_index(scope, 0, ov.into());
+        part_arr.set_index(scope, 1, pv.into());
+        crate::webidl::core::v8_util::priv_set(
+            scope,
+            wscope,
+            b"diting:worker_part_key",
+            part_arr.into(),
+        );
+    }
     super::worker_net::attach_worker_network_wrappers(scope, global, wscope, &wid_s, Some(shim));
     let null_v = v8::null(scope);
     set_prop(scope, wscope, "onconnect", null_v.into());
@@ -501,6 +519,12 @@ webidl_cb!(fn cb_sw_ctor(scope, args) -> Option<()> {
     crate::webidl::dom::dom_shims_core::install_hidden_val(scope, this, "_name", nm_v.into());
     let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
 
+    if super::worker_isolate_shared::try_construct_threaded_shared_worker(
+        scope, global, this, &abs_url, &opts,
+    ) {
+        return None;
+    }
+
     let (_, part_key) = context_partition_key(scope, global);
     let key = format!("{part_key}\0{abs_url}\0{}", opts.name);
     let key_v = v8_str(scope, &key);
@@ -521,13 +545,18 @@ webidl_cb!(fn cb_sw_ctor(scope, args) -> Option<()> {
     }
 
     let inst = if let Some(existing) = map.get(scope, key_v.into()).and_then(as_obj) {
-        // HTML §10.2.6.4 step 11.4: option mismatch (type or credentials) fires an
-        // async error event on the new SharedWorker handle without connecting.
+        // HTML §10.2.6.4 step 11.4: option mismatch (type, credentials, or
+        // extendedLifetime) fires an async error event on the new SharedWorker
+        // handle without connecting.
         let ex_type =
             prop_str_lossy(scope, existing, "workerType").unwrap_or_else(|| "classic".to_string());
         let ex_creds = prop_str_lossy(scope, existing, "credentials")
             .unwrap_or_else(|| "same-origin".to_string());
-        if ex_type != opts.worker_type || ex_creds != opts.credentials {
+        let ex_ext_lt = prop_bool(scope, existing, "extendedLifetime");
+        if ex_type != opts.worker_type
+            || ex_creds != opts.credentials
+            || ex_ext_lt != opts.extended_lifetime
+        {
             schedule_async_error_on(scope, global, this);
             return None;
         }
@@ -569,6 +598,7 @@ webidl_cb!(fn cb_sw_ctor(scope, args) -> Option<()> {
         set_prop(scope, inst, "workerName", nm_v.into());
         set_prop(scope, inst, "workerType", ty_v.into());
         set_prop(scope, inst, "credentials", cr_v.into());
+        set_prop_bool(scope, inst, "extendedLifetime", opts.extended_lifetime);
         let _ = map.set(scope, key_v.into(), inst.into());
 
         let src_opts = v8::Object::new(scope);

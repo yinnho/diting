@@ -37,6 +37,7 @@ pub(crate) struct WorkerModuleConfig {
         std::sync::Arc<dyn Fn(Vec<crate::security::QueuedCspViolation>) + Send + Sync>,
     pub credentials: String,
     pub referrer_policy: String,
+    pub creator_referrer_policy: String,
     pub worker_url: String,
     pub cookie_jar: Option<std::sync::Arc<diting_net::CookieJar>>,
 }
@@ -1107,11 +1108,7 @@ impl ModuleLoader for DitingModuleLoader {
                                         credentials: creds,
                                         initiator_origin: worker_orig,
                                         referrer_policy: wcfg.referrer_policy.clone(),
-                                        referrer_init: if !wcfg.referrer_policy.is_empty() {
-                                            wcfg.worker_url.clone()
-                                        } else {
-                                            "about:client".to_string()
-                                        },
+                                        referrer_init: wcfg.worker_url.clone(),
                                         cookie_jar: wcfg.cookie_jar.clone(),
                                     },
                                 )
@@ -1167,12 +1164,12 @@ impl ModuleLoader for DitingModuleLoader {
                                 report_violations: report_cb,
                                 credentials: creds,
                                 initiator_origin: init_origin,
-                                referrer_policy: wcfg.referrer_policy.clone(),
-                                referrer_init: if !wcfg.referrer_policy.is_empty() {
-                                    wcfg.worker_url.clone()
+                                referrer_policy: if !wcfg.creator_referrer_policy.is_empty() {
+                                    wcfg.creator_referrer_policy.clone()
                                 } else {
-                                    "about:client".to_string()
+                                    wcfg.referrer_policy.clone()
                                 },
+                                referrer_init: wcfg.worker_url.clone(),
                                 cookie_jar: wcfg.cookie_jar.clone(),
                             },
                         )

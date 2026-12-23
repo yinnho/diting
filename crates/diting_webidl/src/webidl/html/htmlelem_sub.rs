@@ -692,3 +692,71 @@ pub(crate) fn install_iframe_screen(
     let sk = v8_str(scope, "screen");
     let _ = iwin.set(scope, sk.into(), scr.into());
 }
+
+pub(crate) fn wrap_text_plain_as_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 64);
+    out.push_str("<!DOCTYPE html><html><head></head><body><pre>");
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out.push_str("</pre></body></html>");
+    out
+}
+
+pub(crate) fn is_plain_text_ct(ct_lc: &str) -> bool {
+    ct_lc.split(';').next().unwrap_or("").trim() == "text/plain"
+}
+
+pub(crate) fn decode_iframe_bytes_with_charset(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    raw_bytes: &[u8],
+    content_type: &str,
+) -> (String, Option<String>) {
+    let ct_lc = content_type.to_ascii_lowercase();
+    if ct_lc.contains("charset=") {
+        let b64 = crate::webidl::fetch::fetch_helpers::encode_base64(raw_bytes);
+        let decoded_obj = prop_obj(scope, global, "_OPS")
+            .and_then(|ops| {
+                let bv = v8_str(scope, &b64);
+                let ctv = v8_str(scope, content_type);
+                let pev = v8_str(scope, "");
+                call_method(
+                    scope,
+                    ops,
+                    "op_decode_iframe_doc",
+                    &[bv.into(), ctv.into(), pev.into()],
+                )
+            })
+            .and_then(|v| crate::webidl::core::v8_util::as_obj_or_parse_json(scope, v));
+        if let Some(dobj) = decoded_obj {
+            let txt = crate::webidl::core::v8_util::prop_str_lossy(scope, dobj, "text")
+                .unwrap_or_default();
+            let cs = get_prop(scope, dobj, "charset")
+                .filter(|v| v.is_string() && v.boolean_value(scope))
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_else(|| "UTF-8".to_string());
+            let pl = prop_bool(scope, dobj, "plain");
+            return (
+                if pl {
+                    wrap_text_plain_as_html(&txt)
+                } else {
+                    txt
+                },
+                Some(cs),
+            );
+        }
+    }
+    let raw = String::from_utf8_lossy(raw_bytes).into_owned();
+    let html = if is_plain_text_ct(&ct_lc) {
+        wrap_text_plain_as_html(&raw)
+    } else {
+        raw
+    };
+    (html, None)
+}

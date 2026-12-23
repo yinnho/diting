@@ -4,20 +4,20 @@ use std::sync::Arc;
 use v8::{Local, ValueDeserializerHelper, ValueSerializerHelper};
 
 use super::decode::decode_payload;
+use super::extra::{parse_transfer_list, read_image_bitmap_rgba};
 use super::{
     copy_ab_bytes, get_ctor, get_ctor_obj, read_wtf16, throw_range_err, NodeId,
     ScDeserializerDelegate, ScSabSerializerDelegate, ScSerializerDelegate, TypedArrayKind,
     WireNode, WirePayload, WireVal, MAX_IN_REALM_DEPTH, MAX_WIRE_BYTES, MAX_WIRE_DEPTH,
     MAX_WIRE_NODES,
 };
-use crate::webidl::core::convert::{throw_dom_exception, throw_type_error};
-use crate::webidl::core::v8_util::{as_fn, as_obj, priv_get_obj, prop_bool, prop_f64, prop_u32};
+use crate::webidl::core::convert::throw_dom_exception;
+use crate::webidl::core::v8_util::{as_fn, priv_get_obj, prop_bool, prop_f64, prop_u32};
 use crate::webidl::fetch::blob_form::{call_method, get_prop, v8_str};
 use crate::webidl::storage::opfs;
 use crate::webidl::streams::message_port;
 use crate::webidl::worker::clone_helpers::{
     neuter_image_bitmap, neuter_offscreen_canvas, transfer_readable_stream, PRIV_IB_DETACHED,
-    PRIV_OC_DETACHED,
 };
 use crate::webidl::worker::worker_net;
 
@@ -26,225 +26,6 @@ enum EncodeMode {
     CrossIsolate,
     InRealm,
     Storage,
-}
-
-#[derive(Default)]
-struct ParsedTransfers<'s> {
-    abs: Vec<Local<'s, v8::ArrayBuffer>>,
-    ports: Vec<Local<'s, v8::Object>>,
-    image_bitmaps: Vec<Local<'s, v8::Object>>,
-    offscreen_canvases: Vec<Local<'s, v8::Object>>,
-    readable_streams: Vec<Local<'s, v8::Object>>,
-}
-
-fn parse_transfer_list<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    raw_opt: Option<Local<'s, v8::Value>>,
-    allow_seq: bool,
-    allow_in_realm_streams: bool,
-    forbid_ports: &[Local<'_, v8::Object>],
-    api: &str,
-) -> Option<ParsedTransfers<'s>> {
-    let Some(raw) = raw_opt.filter(|v| !v.is_null_or_undefined()) else {
-        return Some(ParsedTransfers::default());
-    };
-    let Ok(obj) = Local::<v8::Object>::try_from(raw) else {
-        throw_type_error(
-            scope,
-            &format!("Failed to execute '{api}': Second argument is not an object."),
-        );
-        return None;
-    };
-    let iter_sym = v8::Symbol::get_iterator(scope);
-    let seq_val: Local<v8::Value> = if allow_seq
-        && obj
-            .get(scope, iter_sym.into())
-            .is_some_and(|m| m.is_function())
-    {
-        obj.into()
-    } else {
-        let tk = v8_str(scope, "transfer");
-        let tv = obj.get(scope, tk.into())?;
-        if tv.is_undefined() || (allow_seq && tv.is_null()) {
-            return Some(ParsedTransfers::default());
-        }
-        tv
-    };
-    let Ok(seq_obj) = Local::<v8::Object>::try_from(seq_val) else {
-        throw_type_error(
-            scope,
-            &format!("Failed to execute '{api}': transfer list is not iterable."),
-        );
-        return None;
-    };
-    let Some(iter_fn) = seq_obj
-        .get(scope, iter_sym.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    else {
-        throw_type_error(
-            scope,
-            &format!("Failed to execute '{api}': transfer list is not iterable."),
-        );
-        return None;
-    };
-    let iter_obj = iter_fn
-        .call(scope, seq_obj.into(), &[])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let mp_ctor = get_ctor(scope, global, "MessagePort");
-    let ib_ctor = get_ctor(scope, global, "ImageBitmap");
-    let oc_ctor = get_ctor(scope, global, "OffscreenCanvas");
-    let rs_ctor = allow_in_realm_streams
-        .then(|| get_ctor(scope, global, "ReadableStream"))
-        .flatten();
-    let seen_tx = v8::Set::new(scope);
-    let mut tx = ParsedTransfers::default();
-    const MAX_TRANSFER_LIST: usize = 4096;
-    let mut count = 0usize;
-    loop {
-        if (count & 0xff) == 0 && scope.is_execution_terminating() {
-            return None;
-        }
-        let step = call_method(scope, iter_obj, "next", &[])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-        if get_prop(scope, step, "done").is_some_and(|v| v.boolean_value(scope)) {
-            break;
-        }
-        count += 1;
-        if count > MAX_TRANSFER_LIST {
-            throw_range_err(
-                scope,
-                &format!("Failed to execute '{api}': Transfer list exceeds maximum length."),
-            );
-            return None;
-        }
-        let item = get_prop(scope, step, "value")?;
-        if !item.is_object() || item.is_null() {
-            throw_type_error(
-                scope,
-                &format!("Failed to execute '{api}': Transfer list item is not an object."),
-            );
-            return None;
-        }
-        if seen_tx.has(scope, item).unwrap_or(false) {
-            throw_dom_exception(
-                scope,
-                &format!(
-                    "Failed to execute '{api}': Transfer list contains duplicate transferable."
-                ),
-                "DataCloneError",
-            );
-            return None;
-        }
-        let _ = seen_tx.add(scope, item);
-        if !item.is_shared_array_buffer() {
-            if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(item) {
-                if ab.was_detached() {
-                    throw_dom_exception(
-                        scope,
-                        &format!(
-                            "Failed to execute '{api}': ArrayBuffer in transfer list is already detached."
-                        ),
-                        "DataCloneError",
-                    );
-                    return None;
-                }
-                tx.abs.push(ab);
-                continue;
-            }
-        }
-        if let Some(mpc) = mp_ctor {
-            if item.instance_of(scope, mpc.into()).unwrap_or(false) {
-                if let Ok(po) = Local::<v8::Object>::try_from(item) {
-                    if forbid_ports.iter().any(|fp| fp.strict_equals(item)) {
-                        throw_dom_exception(
-                            scope,
-                            "Failed to execute 'postMessage' on 'MessagePort': Port at index cannot be transferred.",
-                            "DataCloneError",
-                        );
-                        return None;
-                    }
-                    if message_port::is_port_neutered(scope, global, po) {
-                        throw_dom_exception(
-                            scope,
-                            &format!(
-                                "Failed to execute '{api}': MessagePort in transfer list is already detached."
-                            ),
-                            "DataCloneError",
-                        );
-                        return None;
-                    }
-                    tx.ports.push(po);
-                    continue;
-                }
-            }
-        }
-        if let Some(ibc) = ib_ctor {
-            if item.instance_of(scope, ibc.into()).unwrap_or(false) {
-                if let Some(ibo) = as_obj(item) {
-                    if crate::webidl::core::v8_util::get_priv_bool(scope, ibo, PRIV_IB_DETACHED) {
-                        throw_dom_exception(
-                            scope,
-                            &format!(
-                                "Failed to execute '{api}': ImageBitmap in transfer list is already detached."
-                            ),
-                            "DataCloneError",
-                        );
-                        return None;
-                    }
-                    tx.image_bitmaps.push(ibo);
-                    continue;
-                }
-            }
-        }
-        if let Some(occ) = oc_ctor {
-            if item.instance_of(scope, occ.into()).unwrap_or(false) {
-                if let Some(oco) = as_obj(item) {
-                    let has_ctx =
-                        get_prop(scope, oco, "_ctx").is_some_and(|v| !v.is_null_or_undefined());
-                    if crate::webidl::core::v8_util::get_priv_bool(scope, oco, PRIV_OC_DETACHED)
-                        || has_ctx
-                    {
-                        throw_dom_exception(
-                            scope,
-                            &format!(
-                                "Failed to execute '{api}': OffscreenCanvas in transfer list cannot be transferred."
-                            ),
-                            "DataCloneError",
-                        );
-                        return None;
-                    }
-                    tx.offscreen_canvases.push(oco);
-                    continue;
-                }
-            }
-        }
-        if let Some(rsc) = rs_ctor {
-            if item.instance_of(scope, rsc.into()).unwrap_or(false) {
-                if let Some(rso) = as_obj(item) {
-                    if prop_bool(scope, rso, "locked") {
-                        throw_dom_exception(
-                            scope,
-                            &format!(
-                                "Failed to execute '{api}': ReadableStream in transfer list is locked."
-                            ),
-                            "DataCloneError",
-                        );
-                        return None;
-                    }
-                    tx.readable_streams.push(rso);
-                    continue;
-                }
-            }
-        }
-        throw_dom_exception(
-            scope,
-            &format!("Failed to execute '{api}': Value in transfer list is not transferable."),
-            "DataCloneError",
-        );
-        return None;
-    }
-    Some(tx)
 }
 
 fn is_ab_resizable(scope: &mut v8::PinScope<'_, '_>, ab: Local<'_, v8::ArrayBuffer>) -> bool {
@@ -544,70 +325,73 @@ impl<'s> WireEncoder<'s> {
                     return Ok(Some(WireVal::Node(id)));
                 }
                 EncodeMode::CrossIsolate => {
-                    throw_dom_exception(
-                        scope,
-                        "Failed to execute 'postMessage': value could not be cloned.",
-                        "DataCloneError",
-                    );
-                    return Err(());
+                    let node =
+                        super::extra::encode_cross_isolate_sab(scope, global, sab, self.api)?;
+                    let id = self.alloc_and_mark(scope, seen, val, node).ok_or(())?;
+                    return Ok(Some(WireVal::Node(id)));
                 }
             }
         }
 
         // ArrayBufferView (DataView / TypedArray)
         if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(val) {
-            if let Some(ab) = view.buffer(scope) {
-                let resizable = self.mode != EncodeMode::Storage && is_ab_resizable(scope, ab);
-                if resizable {
-                    if ab.was_detached() {
-                        throw_dom_exception(
-                            scope,
-                            &format!(
-                                "Failed to execute '{}': An ArrayBuffer is detached and could not be cloned.",
-                                self.api
-                            ),
-                            "DataCloneError",
-                        );
-                        return Err(());
+            let is_sab_backed =
+                get_prop(scope, obj, "buffer").is_some_and(|b| b.is_shared_array_buffer());
+            if !is_sab_backed {
+                if let Some(ab) = view.buffer(scope) {
+                    let resizable = self.mode != EncodeMode::Storage && is_ab_resizable(scope, ab);
+                    if resizable {
+                        if ab.was_detached() {
+                            throw_dom_exception(
+                                scope,
+                                &format!(
+                                    "Failed to execute '{}': An ArrayBuffer is detached and could not be cloned.",
+                                    self.api
+                                ),
+                                "DataCloneError",
+                            );
+                            return Err(());
+                        }
+                        let ctx = scope.get_current_context();
+                        let ser = v8::ValueSerializer::new(scope, Box::new(ScSerializerDelegate));
+                        ser.write_header();
+                        ser.transfer_array_buffer(0, ab);
+                        ser.write_value(ctx, val).ok_or(())?;
+                        let v8_bytes: Arc<[u8]> = ser.release().into();
+                        let buf_node = self.encode_ab(scope, ab, seen).ok_or(())?;
+                        let id = self
+                            .alloc_and_mark(
+                                scope,
+                                seen,
+                                val,
+                                WireNode::ResizableView { buf_node, v8_bytes },
+                            )
+                            .ok_or(())?;
+                        return Ok(Some(WireVal::Node(id)));
                     }
-                    let ctx = scope.get_current_context();
-                    let ser = v8::ValueSerializer::new(scope, Box::new(ScSerializerDelegate));
-                    ser.write_header();
-                    ser.transfer_array_buffer(0, ab);
-                    ser.write_value(ctx, val).ok_or(())?;
-                    let v8_bytes: Arc<[u8]> = ser.release().into();
+                    let off = view.byte_offset();
+                    let blen = view.byte_length();
                     let buf_node = self.encode_ab(scope, ab, seen).ok_or(())?;
-                    let id = self
-                        .alloc_and_mark(
-                            scope,
-                            seen,
-                            val,
-                            WireNode::ResizableView { buf_node, v8_bytes },
-                        )
-                        .ok_or(())?;
+                    let node = if val.is_data_view() {
+                        WireNode::DataView {
+                            buf_node,
+                            byte_offset: off,
+                            byte_len: blen,
+                        }
+                    } else {
+                        let kind =
+                            Self::detect_typed_array_kind(val).unwrap_or(TypedArrayKind::Uint8);
+                        let bpe = kind.bytes_per_element();
+                        WireNode::TypedArray {
+                            kind,
+                            buf_node,
+                            byte_offset: off,
+                            elem_len: blen / bpe,
+                        }
+                    };
+                    let id = self.alloc_and_mark(scope, seen, val, node).ok_or(())?;
                     return Ok(Some(WireVal::Node(id)));
                 }
-                let off = view.byte_offset();
-                let blen = view.byte_length();
-                let buf_node = self.encode_ab(scope, ab, seen).ok_or(())?;
-                let node = if val.is_data_view() {
-                    WireNode::DataView {
-                        buf_node,
-                        byte_offset: off,
-                        byte_len: blen,
-                    }
-                } else {
-                    let kind = Self::detect_typed_array_kind(val).unwrap_or(TypedArrayKind::Uint8);
-                    let bpe = kind.bytes_per_element();
-                    WireNode::TypedArray {
-                        kind,
-                        buf_node,
-                        byte_offset: off,
-                        elem_len: blen / bpe,
-                    }
-                };
-                let id = self.alloc_and_mark(scope, seen, val, node).ok_or(())?;
-                return Ok(Some(WireVal::Node(id)));
             }
 
             // SharedArrayBuffer-backed view
@@ -634,6 +418,26 @@ impl<'s> WireEncoder<'s> {
                     deser.transfer_shared_array_buffer(0, sab);
                     let copy = deser.read_value(ctx).ok_or(())?;
                     let id = self.push_opaque(scope, seen, val, copy).ok_or(())?;
+                    return Ok(Some(WireVal::Node(id)));
+                }
+            } else if self.mode == EncodeMode::CrossIsolate {
+                if let Some((sab, is_dv, kind, off, blen)) =
+                    super::extra::extract_cross_isolate_sab_view(
+                        scope, global, val, obj, view, self.api,
+                    )?
+                {
+                    let sab_val: Local<v8::Value> = sab.into();
+                    let buf_node = if seen.has(scope, sab_val).unwrap_or(false) {
+                        seen.get(scope, sab_val)
+                            .and_then(|v| v.uint32_value(scope))
+                            .ok_or(())? as usize
+                    } else {
+                        let sab_node = WireNode::SharedArrayBuffer(sab.get_backing_store());
+                        self.alloc_and_mark(scope, seen, sab_val, sab_node)
+                            .ok_or(())?
+                    };
+                    let node = super::extra::make_view_wire_node(is_dv, kind, buf_node, off, blen);
+                    let id = self.alloc_and_mark(scope, seen, val, node).ok_or(())?;
                     return Ok(Some(WireVal::Node(id)));
                 }
             } else if self.mode == EncodeMode::Storage {
@@ -782,8 +586,18 @@ impl<'s> WireEncoder<'s> {
             }
             let width = prop_f64(scope, obj, "width").unwrap_or(0.0);
             let height = prop_f64(scope, obj, "height").unwrap_or(0.0);
+            let rgba = super::extra::read_image_bitmap_rgba(scope, obj);
             let id = self
-                .alloc_and_mark(scope, seen, val, WireNode::ImageBitmap { width, height })
+                .alloc_and_mark(
+                    scope,
+                    seen,
+                    val,
+                    WireNode::ImageBitmap {
+                        width,
+                        height,
+                        rgba,
+                    },
+                )
                 .ok_or(())?;
             return Ok(Some(WireVal::Node(id)));
         }
@@ -975,6 +789,24 @@ impl<'s> WireEncoder<'s> {
                 "DataCloneError",
             );
             return Err(());
+        }
+
+        // CrossIsolate WebAssembly.Module & CryptoKey
+        if self.mode == EncodeMode::CrossIsolate {
+            if let Some(extra_node) =
+                super::extra::try_encode_wasm_or_cryptokey(scope, global, val, obj)
+            {
+                let id = self
+                    .alloc_and_mark(scope, seen, val, extra_node)
+                    .ok_or(())?;
+                return Ok(Some(WireVal::Node(id)));
+            }
+        }
+
+        // In-realm WebAssembly.Module (cloneable within the same agent cluster)
+        if self.mode == EncodeMode::InRealm && val.is_wasm_module_object() {
+            let id = self.push_opaque(scope, seen, val, val).ok_or(())?;
+            return Ok(Some(WireVal::Node(id)));
         }
 
         // In-realm custom clone hooks (e.g. CryptoKey)
@@ -1280,7 +1112,7 @@ pub(super) fn serialize_wire_value_impl<'s>(
         global,
         transfer_or_opts,
         allow_seq,
-        false,
+        true,
         forbid_ports,
         "postMessage",
     )?;
@@ -1293,14 +1125,25 @@ pub(super) fn serialize_wire_value_impl<'s>(
         let pv: Local<v8::Value> = (*port_obj).into();
         let _ = seen.set(scope, pv, id_v.into());
     }
+    for (rs_idx, rs_obj) in tx.readable_streams.iter().enumerate() {
+        let node_id = enc.alloc_placeholder(scope, WireNode::TransferredReadableStream(rs_idx))?;
+        let id_v = v8::Integer::new_from_unsigned(scope, node_id as u32);
+        let rv: Local<v8::Value> = (*rs_obj).into();
+        let _ = seen.set(scope, rv, id_v.into());
+    }
     for ib in &tx.image_bitmaps {
         let width = prop_f64(scope, *ib, "width").unwrap_or(0.0);
         let height = prop_f64(scope, *ib, "height").unwrap_or(0.0);
+        let rgba = read_image_bitmap_rgba(scope, *ib);
         enc.alloc_and_mark(
             scope,
             seen,
             (*ib).into(),
-            WireNode::ImageBitmap { width, height },
+            WireNode::ImageBitmap {
+                width,
+                height,
+                rgba,
+            },
         )?;
     }
     for oc in &tx.offscreen_canvases {
@@ -1327,6 +1170,11 @@ pub(super) fn serialize_wire_value_impl<'s>(
         }
     }
 
+    let stream_ports = super::extra::bridge_readable_streams_for_cross_thread_transfer(
+        scope,
+        global,
+        &tx.readable_streams,
+    )?;
     let bridged_ports =
         message_port::bridge_ports_for_cross_thread_transfer(scope, global, &tx.ports)?;
 
@@ -1344,6 +1192,7 @@ pub(super) fn serialize_wire_value_impl<'s>(
         nodes: enc.nodes,
         root,
         ports: bridged_ports,
+        stream_ports,
     })
 }
 
@@ -1376,11 +1225,16 @@ pub(super) fn clone_in_realm_impl<'s>(
     for ib in &tx.image_bitmaps {
         let width = prop_f64(scope, *ib, "width").unwrap_or(0.0);
         let height = prop_f64(scope, *ib, "height").unwrap_or(0.0);
+        let rgba = read_image_bitmap_rgba(scope, *ib);
         enc.alloc_and_mark(
             scope,
             seen,
             (*ib).into(),
-            WireNode::ImageBitmap { width, height },
+            WireNode::ImageBitmap {
+                width,
+                height,
+                rgba,
+            },
         )?;
     }
     for oc in &tx.offscreen_canvases {
@@ -1426,11 +1280,13 @@ pub(super) fn clone_in_realm_impl<'s>(
         nodes: enc.nodes,
         root,
         ports: Vec::new(),
+        stream_ports: Vec::new(),
     };
     let cloned = decode_payload(
         scope,
         global,
         &payload,
+        &[],
         &[],
         &enc.opaque,
         MAX_IN_REALM_DEPTH,
@@ -1467,5 +1323,6 @@ pub(super) fn serialize_for_storage_impl<'s>(
         nodes: enc.nodes,
         root,
         ports: Vec::new(),
+        stream_ports: Vec::new(),
     }
 }

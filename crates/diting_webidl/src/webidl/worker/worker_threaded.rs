@@ -59,7 +59,7 @@ fn ensure_threaded_workers_map<'s>(
     m
 }
 
-fn schedule_macrotask(
+pub(crate) fn schedule_macrotask(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     cb: Local<'_, v8::Function>,
@@ -95,11 +95,14 @@ webidl_cb!(fn cb_async_bootstrap_err(scope, args) -> Option<()> {
     fire_worker_bootstrap_error(scope, global, worker);
 });
 
-fn snapshot_navigator_init(
+pub(crate) fn snapshot_navigator_init(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> WorkerNavigatorInit {
-    let mut out = WorkerNavigatorInit::default();
+    let mut out = WorkerNavigatorInit {
+        fp_seed: get_prop(scope, global, "_fpSeed").and_then(|v| v.int32_value(scope)),
+        ..Default::default()
+    };
     let Some(nav) = prop_obj(scope, global, "navigator") else {
         return out;
     };
@@ -176,6 +179,7 @@ pub(crate) fn snapshot_local_blob_fallback(
         mime,
         origin: crate::worker_bridge::extract_blob_url_origin(key),
         partition_key: String::new(),
+        owner_id: String::new(),
     })
 }
 
@@ -343,6 +347,24 @@ pub(crate) fn try_construct_threaded_worker(
         )
     };
 
+    let creator_referrer_policy = crate::realm_state::realm_from_scope(scope)
+        .map(|r| r.document.borrow().referrer_policy())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            prop_obj(scope, global, "document")
+                .and_then(|doc| {
+                    let sel = v8_str(scope, "meta[name=\"referrer\" i]");
+                    call_method(scope, doc, "querySelector", &[sel.into()]).and_then(as_obj)
+                })
+                .and_then(|meta| {
+                    let ck = v8_str(scope, "content");
+                    call_method(scope, meta, "getAttribute", &[ck.into()])
+                        .filter(|v| v.is_string())
+                        .map(|v| v.to_rust_string_lossy(scope).trim().to_string())
+                })
+                .unwrap_or_default()
+        });
+
     let wid_pk = priv_key(scope, "diting:worker_wid");
     let parent_wid = if cur_depth > 0 && global.has_private(scope, wid_pk) == Some(true) {
         global
@@ -364,12 +386,19 @@ pub(crate) fn try_construct_threaded_worker(
         parent_href,
         parent_time_origin,
         parent_is_secure_context,
+        parent_coi: prop_bool(scope, global, "crossOriginIsolated"),
+        is_shared: false,
+        extended_lifetime: false,
+        initial_connect_port: None,
+        shared_key: None,
+        shared_lifecycle: None,
         csp_blocked: false,
         creator_csp,
         creator_csp_ro,
         creator_reporting_endpoints,
         creator_report_to,
         creator_referrer,
+        creator_referrer_policy,
         navigator: snapshot_navigator_init(scope, global),
         snapshotted_blob,
         nesting_depth: cur_depth + 1,
@@ -431,6 +460,16 @@ pub(crate) fn try_threaded_worker_terminate(
     set_prop(scope, worker, "_closing", tv.into());
     if let Some(ctrl) = with_realm_bridge(scope, |b| b.take_child_worker(&wid)).flatten() {
         ctrl.terminate_now();
+    }
+    let revoked =
+        crate::worker_bridge::blob_registry_remove_by_owner(scope, &format!("worker:{wid}"));
+    if !revoked.is_empty() {
+        if let Some(objs) = prop_obj(scope, global, "__blobObjs") {
+            for u in &revoked {
+                let uk = v8_str(scope, u);
+                let _ = objs.delete(scope, uk.into());
+            }
+        }
     }
     if let Some(map) = priv_get_map(scope, global, b"diting#g:threadedWorkers") {
         let wv = v8_str(scope, &wid);
@@ -574,6 +613,8 @@ pub fn poll_realm_worker_bridges(scope: &mut v8::PinScope<'_, '_>) -> usize {
     let global = scope.get_current_context().global(scope);
     let mut total = super::worker_port_bc::poll_remote_ports(scope, global);
     total += super::worker_port_bc::poll_remote_broadcasts(scope, global);
+    total += crate::webidl::perf::navigator_subs::poll_realm_lock_grants(scope, global);
+    total += super::worker_isolate_shared::poll_shared_worker_client_watches(scope, global);
 
     let children = with_realm_bridge(scope, |b| b.snapshot_child_workers()).unwrap_or_default();
     if children.is_empty() {

@@ -144,6 +144,14 @@ pub fn install_form_state(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
     let Some(proto) = fl_ctor.get(scope, pk.into()).and_then(as_obj) else {
         return;
     };
+    let _ = fl_ctor.define_own_property(
+        scope,
+        pk.into(),
+        proto.into(),
+        PropertyAttribute::READ_ONLY
+            | PropertyAttribute::DONT_ENUM
+            | PropertyAttribute::DONT_DELETE,
+    );
     def_getter(scope, proto, "length", cb_filelist_len);
     if let Some(item_f) = make_native_fn(scope, cb_filelist_item, "item", 1, None) {
         let ik = istr(scope, b"item");

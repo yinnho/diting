@@ -814,6 +814,7 @@ webidl_cb!(fn cb_ib_close(scope, args) {
         crate::webidl::worker::clone_helpers::PRIV_IB_DETACHED,
         true,
     );
+    crate::webidl::core::v8_util::priv_delete(scope, this, b"diting#ib_rgba");
     if let Some(slot) =
         Some(crate::webidl::core::runtime_shims::ensure_lift_slot(scope, this))
     {
@@ -852,6 +853,42 @@ fn ib_mint_bitmap<'s>(
         set_prop(scope, slot, "height", hv.into());
     }
     Some(bmp)
+}
+
+fn copy_canvas_rgba_to_bitmap(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    src_obj: Local<'_, v8::Object>,
+    bmp: Local<'_, v8::Object>,
+) {
+    if let Some(existing) =
+        crate::webidl::core::v8_util::priv_get(scope, src_obj, b"diting#ib_rgba")
+            .filter(|v| v.is_uint8_array())
+    {
+        let bytes = crate::webidl::fetch::fetch_helpers::read_bytes_from_val(scope, existing);
+        let u8a = crate::webidl::fetch::fetch_helpers::vec_to_u8_array(scope, &bytes);
+        crate::webidl::core::v8_util::priv_set(scope, bmp, b"diting#ib_rgba", u8a.into());
+        return;
+    }
+    let Some(src_ctx) = prop_obj(scope, src_obj, "_ctx") else {
+        return;
+    };
+    let Some(src_st) = crate::webidl::canvas::canvas2d_raster::c2d_state(scope, global, src_ctx)
+    else {
+        return;
+    };
+    let Some(src_ab) =
+        get_prop(scope, src_st, "ab").and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
+    else {
+        return;
+    };
+    let bytes: Vec<u8> = src_ab
+        .get_backing_store()
+        .iter()
+        .map(std::cell::Cell::get)
+        .collect();
+    let u8a = crate::webidl::fetch::fetch_helpers::vec_to_u8_array(scope, &bytes);
+    crate::webidl::core::v8_util::priv_set(scope, bmp, b"diting#ib_rgba", u8a.into());
 }
 
 fn ib_resolve_dims(
@@ -978,7 +1015,17 @@ webidl_cb!(fn cb_create_image_bitmap(scope, args, mut rv) {
         if get_prop(scope, src_obj, "getContext").is_some_and(|v| v.is_function()) {
             let w = prop_f64(scope, src_obj, "width").unwrap_or(0.0);
             let h = prop_f64(scope, src_obj, "height").unwrap_or(0.0);
-            ib_resolve_dims(scope, global, resolver, w, h);
+            if let Some(bmp) = ib_mint_bitmap(scope, global, w, h) {
+                copy_canvas_rgba_to_bitmap(scope, global, src_obj, bmp);
+                let _ = resolver.resolve(scope, bmp.into());
+            } else {
+                ib_reject_with(
+                    scope,
+                    resolver,
+                    "InvalidStateError",
+                    "The source image could not be decoded",
+                );
+            }
             rv.set(promise.into());
             return;
         }
@@ -987,7 +1034,17 @@ webidl_cb!(fn cb_create_image_bitmap(scope, args, mut rv) {
         {
             let w = prop_f64(scope, src_obj, "width").unwrap_or(0.0);
             let h = prop_f64(scope, src_obj, "height").unwrap_or(0.0);
-            ib_resolve_dims(scope, global, resolver, w, h);
+            if let Some(bmp) = ib_mint_bitmap(scope, global, w, h) {
+                copy_canvas_rgba_to_bitmap(scope, global, src_obj, bmp);
+                let _ = resolver.resolve(scope, bmp.into());
+            } else {
+                ib_reject_with(
+                    scope,
+                    resolver,
+                    "InvalidStateError",
+                    "The source image could not be decoded",
+                );
+            }
             rv.set(promise.into());
             return;
         }
@@ -996,7 +1053,23 @@ webidl_cb!(fn cb_create_image_bitmap(scope, args, mut rv) {
         {
             let w = prop_f64(scope, src_obj, "width").unwrap_or(0.0);
             let h = prop_f64(scope, src_obj, "height").unwrap_or(0.0);
-            ib_resolve_dims(scope, global, resolver, w, h);
+            if let Some(bmp) = ib_mint_bitmap(scope, global, w, h) {
+                if let Some(data_v) = get_prop(scope, src_obj, "data") {
+                    let bytes = crate::webidl::fetch::fetch_helpers::read_bytes_from_val(scope, data_v);
+                    if !bytes.is_empty() {
+                        let u8a = crate::webidl::fetch::fetch_helpers::vec_to_u8_array(scope, &bytes);
+                        crate::webidl::core::v8_util::priv_set(scope, bmp, b"diting#ib_rgba", u8a.into());
+                    }
+                }
+                let _ = resolver.resolve(scope, bmp.into());
+            } else {
+                ib_reject_with(
+                    scope,
+                    resolver,
+                    "InvalidStateError",
+                    "The source image could not be decoded",
+                );
+            }
             rv.set(promise.into());
             return;
         }

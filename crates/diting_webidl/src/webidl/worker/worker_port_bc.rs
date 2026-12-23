@@ -53,7 +53,7 @@ fn ensure_remote_ports_map<'s>(
     m
 }
 
-fn attach_endpoint_to_port(
+pub(crate) fn attach_endpoint_to_port(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     port: Local<'_, v8::Object>,
@@ -257,6 +257,10 @@ pub(crate) fn materialize_cross_thread_port<'s>(
                 data,
                 ports_arr.into(),
             );
+        } else {
+            crate::webidl::streams::message_port::mp_enqueue_error_on_port(
+                scope, global, port, rec,
+            );
         }
     }
     Some(port)
@@ -340,6 +344,10 @@ pub fn poll_remote_ports(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
                         data,
                         ports_arr.into(),
                     );
+                } else {
+                    crate::webidl::streams::message_port::mp_enqueue_error_on_port(
+                        scope, global, port, rec,
+                    );
                 }
             }
             CrossThreadPortPacket::Close => {
@@ -422,6 +430,13 @@ pub fn poll_remote_broadcasts(
                 &pkt.bucket_key,
                 &pkt.sender_origin,
                 val,
+            );
+        } else {
+            crate::webidl::streams::broadcast_channel::deliver_remote_broadcast_error_to_realm(
+                scope,
+                global,
+                &pkt.bucket_key,
+                &pkt.sender_origin,
             );
         }
     }

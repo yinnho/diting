@@ -1032,6 +1032,26 @@ pub(crate) fn encode_form_bytes(s: &str, charset: &str) -> Vec<u8> {
             }
             out
         }
+        "ISO-2022-JP" => {
+            let mut out = Vec::with_capacity(s.len());
+            let mut encoder = encoding_rs::ISO_2022_JP.new_encoder();
+            let mut input = s;
+            let mut buf = [0u8; 256];
+            loop {
+                let (result, read, written) =
+                    encoder.encode_from_utf8_without_replacement(input, &mut buf, true);
+                out.extend_from_slice(&buf[..written]);
+                input = &input[read..];
+                match result {
+                    encoding_rs::EncoderResult::InputEmpty => break,
+                    encoding_rs::EncoderResult::OutputFull => continue,
+                    encoding_rs::EncoderResult::Unmappable(ch) => {
+                        out.extend_from_slice(format!("&#{};", ch as u32).as_bytes());
+                    }
+                }
+            }
+            out
+        }
         _ => s.as_bytes().to_vec(),
     }
 }

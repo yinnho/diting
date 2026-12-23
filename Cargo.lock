@@ -1075,6 +1075,7 @@ dependencies = [
  "diting_ops",
  "diting_runtime",
  "diting_urlpattern",
+ "encoding_rs",
  "getrandom 0.4.4",
  "regex",
  "serde_json",

@@ -52,8 +52,11 @@ pub(crate) fn apply_local_xhr(
                     }
                 }
                 if bytes_opt.is_none() {
+                    let inc_win = prop_obj(tc, bag, "incumbentWin");
                     let (caller_origin, caller_part) =
-                        crate::webidl::worker::worker_core::context_partition_key(tc, global);
+                        crate::webidl::worker::worker_core::context_partition_key_for_win(
+                            tc, global, inc_win,
+                        );
                     if let Some(entry) = crate::worker_bridge::blob_registry_get_for_context(
                         tc,
                         url,
@@ -297,7 +300,15 @@ webidl_cb!(pub(crate) fn cb_xhr_local_apply(scope, args) -> Option<()> {
     if cur_seq != expected_seq || prop_bool(scope, bag, "aborted") {
         return None;
     }
+    let assoc_win = prop_obj(scope, bag, "assocWin")
+        .filter(|w| !w.strict_equals(global.into()));
+    let saved_inc = assoc_win.map(|aw| {
+        crate::webidl::iframe::iframe_nav::swap_incumbent_window(scope, global, aw.into())
+    });
     apply_local_xhr(scope, global, xhr, bag, &url, t0);
+    if let Some(prev) = saved_inc {
+        crate::webidl::iframe::iframe_nav::restore_incumbent_window(scope, global, prev);
+    }
 });
 
 pub(crate) fn send_sync_xhr(

@@ -21,6 +21,7 @@ url = "2"
 regex = "1"
 base64 = "0.23"
 getrandom = "0.4"
+encoding_rs = "0.8"
 
 # Mirror `diting_runtime`'s V8 pointer-compression target cfg so the workspace
 # compiles a single unified `librusty_v8` archive.

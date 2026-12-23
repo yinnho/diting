@@ -38,7 +38,13 @@ webidl_cb!(pub(crate) fn cb_bc_ctor(scope, args) -> Option<()> {
     let bucket_key = format!("{part_s}\0{name_rust}");
     let bucket_v = v8::String::new(scope, &bucket_key).unwrap();
     let orig_v = v8::String::new(scope, &origin_s).unwrap();
-    let inc_v: Local<v8::Value> = crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global)
+    let inc_win = crate::webidl::iframe::iframe_win_native::current_realm_win(scope, global)
+        .or_else(|| crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global));
+    let inc_v: Local<v8::Value> = inc_win
+        .map(Into::into)
+        .unwrap_or_else(|| v8::null(scope).into());
+    let inc_doc_v: Local<v8::Value> = inc_win
+        .and_then(|w| crate::webidl::core::v8_util::prop_obj(scope, w, "document"))
         .map(Into::into)
         .unwrap_or_else(|| v8::null(scope).into());
 
@@ -46,6 +52,7 @@ webidl_cb!(pub(crate) fn cb_bc_ctor(scope, args) -> Option<()> {
     call_def_hidden(scope, global, this, "_partKey", bucket_v.into());
     call_def_hidden(scope, global, this, "_origin", orig_v.into());
     call_def_hidden(scope, global, this, "_incWin", inc_v);
+    call_def_hidden(scope, global, this, "_incDoc", inc_doc_v);
     let nv = v8::null(scope);
     let fv = v8::Boolean::new(scope, false);
     let k0 = istr(scope, b"onmessage");
@@ -76,10 +83,11 @@ webidl_cb!(pub(crate) fn cb_bc_ctor(scope, args) -> Option<()> {
     }
 });
 
-fn bc_fire(
+fn bc_fire_kind(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
     ch: Local<v8::Object>,
+    ev_type: &str,
     data: Local<v8::Value>,
     origin: Option<Local<v8::Value>>,
 ) {
@@ -107,7 +115,7 @@ fn bc_fire(
             if let Some(ov) = origin.filter(|v| v.is_string()) {
                 set_istr(tc, init, b"origin", ov);
             }
-            let mt = istr(tc, b"message");
+            let mt = v8::String::new(tc, ev_type).unwrap();
             if let Some(ev) = mc.new_instance(tc, &[mt.into(), init.into()]) {
                 if let Some(st) = crate::native::event::state_of(tc, ev) {
                     let tv = v8::Boolean::new(tc, true);
@@ -123,6 +131,16 @@ fn bc_fire(
     if let Some(saved) = saved_inc {
         crate::webidl::iframe::iframe_nav::restore_incumbent_window(scope, global, saved);
     }
+}
+
+fn bc_fire(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<v8::Object>,
+    ch: Local<v8::Object>,
+    data: Local<v8::Value>,
+    origin: Option<Local<v8::Value>>,
+) {
+    bc_fire_kind(scope, global, ch, "message", data, origin);
 }
 
 webidl_cb!(pub(crate) fn cb_bc_fire(scope, global, args) {
@@ -147,7 +165,24 @@ webidl_cb!(pub(crate) fn cb_bc_deliver(scope, args) -> Option<()> {
         .unwrap_or_else(|| v8::undefined(scope).into());
     let orig = pair.get_index(scope, 2);
     let global = scope.get_current_context().global(scope);
-    bc_fire(scope, global, ch, msg, orig);
+    let iwk = istr(scope, b"_incWin");
+    let idk = istr(scope, b"_incDoc");
+    let owner_win = ch.get(scope, iwk.into()).and_then(as_obj);
+    let owner_doc = ch.get(scope, idk.into()).and_then(as_obj);
+    if !crate::webidl::iframe::iframe_origin::is_win_doc_fully_active(
+        scope, global, owner_win, owner_doc,
+    ) {
+        return None;
+    }
+    let is_err = pair
+        .get_index(scope, 3)
+        .is_some_and(|v| v.boolean_value(scope));
+    if is_err {
+        let nl: Local<v8::Value> = v8::null(scope).into();
+        bc_fire_kind(scope, global, ch, "messageerror", nl, orig);
+    } else {
+        bc_fire(scope, global, ch, msg, orig);
+    }
 });
 
 webidl_cb!(pub(crate) fn cb_bc_post_message(scope, args) {
@@ -175,6 +210,15 @@ webidl_cb!(pub(crate) fn cb_bc_post_message(scope, args) {
         return;
     }
     let global = scope.get_current_context().global(scope);
+    let iwk = istr(scope, b"_incWin");
+    let idk = istr(scope, b"_incDoc");
+    let owner_win = this.get(scope, iwk.into()).and_then(as_obj);
+    let owner_doc = this.get(scope, idk.into()).and_then(as_obj);
+    if !crate::webidl::iframe::iframe_origin::is_win_doc_fully_active(
+        scope, global, owner_win, owner_doc,
+    ) {
+        return;
+    }
     let cl_k = istr(scope, b"_closing");
     if global
         .get(scope, cl_k.into())
@@ -304,6 +348,56 @@ webidl_cb!(pub(crate) fn cb_bc_close(scope, args) -> Option<()> {
         }
     }
 });
+
+pub(crate) fn deliver_remote_broadcast_error_to_realm<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    bucket_key: &str,
+    sender_origin: &str,
+) {
+    let Some(reg) = priv_get_map(scope, global, b"diting#s:bc_reg") else {
+        return;
+    };
+    let bucket_v = v8::String::new(scope, bucket_key).unwrap();
+    let Some(set) = reg.get(scope, bucket_v.into()).and_then(as_set) else {
+        return;
+    };
+    let rmk = istr(scope, b"_runAsMacrotask");
+    let run_mt = global.get(scope, rmk.into()).and_then(as_fn);
+    let ck = istr(scope, b"_closed");
+    let sender_orig_v: Local<v8::Value> = v8::String::new(scope, sender_origin).unwrap().into();
+    let nl: Local<v8::Value> = v8::null(scope).into();
+    let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+    let arr = set.as_array(scope);
+    for i in 0..arr.length() {
+        let Some(ch) = idx_obj(scope, arr, i) else {
+            continue;
+        };
+        if ch
+            .get(scope, ck.into())
+            .map(|v| v.boolean_value(scope))
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        if let Some(rm) = run_mt {
+            let quad = v8::Array::new(scope, 4);
+            quad.set_index(scope, 0, ch.into());
+            quad.set_index(scope, 1, nl);
+            quad.set_index(scope, 2, sender_orig_v);
+            quad.set_index(scope, 3, tv);
+            if let Some(cb) = v8::Function::builder_raw(cb_bc_deliver)
+                .data(quad.into())
+                .constructor_behavior(v8::ConstructorBehavior::Throw)
+                .build(scope)
+            {
+                let _ = rm.call(scope, global.into(), &[cb.into()]);
+            }
+        } else {
+            bc_fire_kind(scope, global, ch, "messageerror", nl, Some(sender_orig_v));
+        }
+    }
+}
 
 pub(crate) fn deliver_remote_broadcast_to_realm<'s>(
     scope: &mut v8::PinScope<'s, '_>,

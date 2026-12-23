@@ -141,8 +141,13 @@ webidl_cb!(pub(crate) fn cb_fetch_step(scope, args, mut rv) -> Option<()> {
                     let nv: Local<v8::Value> = v8::null(scope).into();
                     let _ =
                         call_global(scope, global, "__recordFetchTiming", &[t0, uv, init_v, nv]);
-                    let msg = v8_str(scope, "Failed to fetch: Subresource Integrity check failed");
-                    let err = v8::Exception::type_error(scope, msg);
+                    let call_win = idx_obj(scope, ctx, 10);
+                    let err = super::fetch_impl::realm_type_error(
+                        scope,
+                        global,
+                        call_win,
+                        "Failed to fetch: Subresource Integrity check failed",
+                    );
                     let _ = rej_f.call(scope, undef, &[err]);
                     return None;
                 }
@@ -231,8 +236,13 @@ webidl_cb!(pub(crate) fn cb_fetch_step(scope, args, mut rv) -> Option<()> {
                 let nv: Local<v8::Value> = v8::null(scope).into();
                 let iu = ctx.get_index(scope, 9).filter(|v| v.is_string());
                 record_fetch_rt_with_owner(scope, global, t0, uv, init_v, nv, None, iu);
-                let msg = v8_str(scope, "Failed to fetch");
-                let err = v8::Exception::type_error(scope, msg);
+                let call_win = idx_obj(scope, ctx, 10);
+                let err = super::fetch_impl::realm_type_error(
+                    scope,
+                    global,
+                    call_win,
+                    "Failed to fetch",
+                );
                 let _ = rej_f.call(scope, undef, &[err]);
                 return None;
             };
@@ -248,8 +258,13 @@ webidl_cb!(pub(crate) fn cb_fetch_step(scope, args, mut rv) -> Option<()> {
                     let nv: Local<v8::Value> = v8::null(scope).into();
                     let _ =
                         call_global(scope, global, "__recordFetchTiming", &[t0, uv, init_v, nv]);
-                    let msg = v8_str(scope, "Failed to fetch: Subresource Integrity check failed");
-                    let err = v8::Exception::type_error(scope, msg);
+                    let call_win = idx_obj(scope, ctx, 10);
+                    let err = super::fetch_impl::realm_type_error(
+                        scope,
+                        global,
+                        call_win,
+                        "Failed to fetch: Subresource Integrity check failed",
+                    );
                     let _ = rej_f.call(scope, undef, &[err]);
                     return None;
                 }

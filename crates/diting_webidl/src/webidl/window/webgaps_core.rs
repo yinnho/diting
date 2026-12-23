@@ -363,11 +363,16 @@ webidl_cb!(fn cb_blob_stream_start(scope, args, mut rv) -> Option<()> {
 });
 
 webidl_cb!(fn cb_blob_stream(scope, args, mut rv) -> Option<()> {
+    let this = args.this();
+    if !crate::webidl::fetch::blob_form::is_blob_instance(scope, this) {
+        crate::webidl::core::convert::throw_type_error(scope, "Illegal invocation");
+        return None;
+    }
     let kind = args.data().int32_value(scope).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
     let rs_ctor = prop_fn(scope, global, "ReadableStream")?;
     let cfg = v8::Array::new(scope, 2);
-    cfg.set_index(scope, 0, args.this().into());
+    cfg.set_index(scope, 0, this.into());
     let kv = v8::Integer::new(scope, kind);
     cfg.set_index(scope, 1, kv.into());
     if let Some(start_fn) =

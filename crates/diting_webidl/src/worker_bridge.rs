@@ -14,7 +14,7 @@
 //! - [`WorkerHost`]: trait implemented in `diting_js` and stored in `OpState`
 //!   so `new Worker(...)` lazily spawns a real OS thread + independent `Vm`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 
@@ -54,6 +54,7 @@ pub struct SharedBlobEntry {
     pub mime: String,
     pub origin: String,
     pub partition_key: String,
+    pub owner_id: String,
 }
 
 impl SharedBlobEntry {
@@ -122,6 +123,18 @@ impl SharedBlobRegistry {
         origin: String,
         partition_key: String,
     ) -> bool {
+        self.insert_with_owner(url, bytes, mime, origin, partition_key, String::new())
+    }
+
+    pub fn insert_with_owner(
+        &self,
+        url: String,
+        bytes: impl Into<Arc<[u8]>>,
+        mime: String,
+        origin: String,
+        partition_key: String,
+        owner_id: String,
+    ) -> bool {
         if url.len() > MAX_BLOB_META_BYTES
             || mime.len() > MAX_BLOB_META_BYTES
             || origin.len() > MAX_BLOB_META_BYTES
@@ -169,9 +182,35 @@ impl SharedBlobRegistry {
                 mime,
                 origin,
                 partition_key,
+                owner_id,
             },
         );
         true
+    }
+
+    pub fn remove_by_owner(&self, owner_id: &str) -> Vec<String> {
+        if owner_id.is_empty() {
+            return Vec::new();
+        }
+        let Ok(mut g) = self.inner.write() else {
+            return Vec::new();
+        };
+        let to_remove: Vec<String> = g
+            .entries
+            .iter()
+            .filter(|(_, e)| e.owner_id == owner_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &to_remove {
+            if let Some(removed) = g.entries.remove(k) {
+                g.total_bytes = g.total_bytes.saturating_sub(removed.footprint(k.len()));
+            }
+        }
+        if !to_remove.is_empty() {
+            let inner = &mut *g;
+            inner.fifo.retain(|k| inner.entries.contains_key(k));
+        }
+        to_remove
     }
 
     pub fn get(&self, url: &str) -> Option<SharedBlobEntry> {
@@ -742,6 +781,9 @@ pub struct SharedOriginContext {
     pub blobs: SharedBlobRegistry,
     pub opfs: SharedOpfsStore,
     pub broadcast: SharedBroadcastBus,
+    pub locks: crate::lock_manager::SharedLockManager,
+    pub shared_workers: crate::shared_worker_registry::SharedWorkerRegistry,
+    pub popup_mailbox: crate::shared_worker_registry::SharedPopupMailbox,
 }
 
 impl Default for SharedOriginContext {
@@ -756,6 +798,9 @@ impl SharedOriginContext {
             blobs: SharedBlobRegistry::new(),
             opfs: SharedOpfsStore::new(),
             broadcast: SharedBroadcastBus::new(),
+            locks: crate::lock_manager::SharedLockManager::new(),
+            shared_workers: crate::shared_worker_registry::SharedWorkerRegistry::new(),
+            popup_mailbox: crate::shared_worker_registry::SharedPopupMailbox::new(),
         }
     }
 }
@@ -763,11 +808,15 @@ impl SharedOriginContext {
 /// Per-Isolate bridge state stored in `OpState` so WebIDL callbacks can wake
 /// the owning event loop and poll cross-thread channels.
 pub struct RealmBridgeState {
+    pub client_id: String,
     pub origin_ctx: SharedOriginContext,
     pub broadcast_ep: Arc<RealmBroadcastEndpoint>,
+    pub lock_ep: Arc<crate::lock_manager::RealmLockEndpoint>,
     pub waker: Arc<Mutex<Option<RealmWaker>>>,
-    pub remote_ports: Mutex<HashMap<u64, Arc<CrossThreadPortEndpoint>>>,
+    pub remote_ports: Mutex<BTreeMap<u64, Arc<CrossThreadPortEndpoint>>>,
     pub child_workers: Mutex<HashMap<String, Arc<ThreadedWorkerControl>>>,
+    pub sw_watches:
+        Mutex<HashMap<u64, Arc<crate::shared_worker_registry::SharedWorkerClientWatch>>>,
 }
 
 static NEXT_PORT_BRIDGE_ID: AtomicU64 = AtomicU64::new(1);
@@ -776,12 +825,17 @@ impl RealmBridgeState {
     pub fn new(origin_ctx: SharedOriginContext) -> Self {
         let broadcast_ep = origin_ctx.broadcast.attach_realm();
         let waker = broadcast_ep.waker.clone();
+        let client_id = format!("realm-{}", broadcast_ep.realm_id);
+        let lock_ep = Arc::new(crate::lock_manager::RealmLockEndpoint::new(waker.clone()));
         Self {
+            client_id,
             origin_ctx,
             broadcast_ep,
+            lock_ep,
             waker,
-            remote_ports: Mutex::new(HashMap::new()),
+            remote_ports: Mutex::new(BTreeMap::new()),
             child_workers: Mutex::new(HashMap::new()),
+            sw_watches: Mutex::new(HashMap::new()),
         }
     }
 
@@ -861,15 +915,56 @@ impl RealmBridgeState {
         }
     }
 
+    pub fn register_sw_watch(
+        &self,
+        watch: Arc<crate::shared_worker_registry::SharedWorkerClientWatch>,
+    ) {
+        if let Ok(mut g) = self.sw_watches.lock() {
+            g.insert(watch.handle_id, watch);
+        }
+    }
+
+    pub fn snapshot_sw_watches(
+        &self,
+    ) -> Vec<Arc<crate::shared_worker_registry::SharedWorkerClientWatch>> {
+        self.sw_watches
+            .lock()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn remove_sw_watch(&self, handle_id: u64) {
+        if let Ok(mut g) = self.sw_watches.lock() {
+            g.remove(&handle_id);
+        }
+    }
+
     pub fn close_all_remote_ports(&self) {
+        self.origin_ctx
+            .locks
+            .release_all_for_client(&self.client_id);
+        self.origin_ctx
+            .shared_workers
+            .disconnect_realm(&self.client_id);
         let ports: Vec<Arc<CrossThreadPortEndpoint>> = match self.remote_ports.lock() {
-            Ok(mut g) => g.drain().map(|(_, ep)| ep).collect(),
+            Ok(mut g) => std::mem::take(&mut *g).into_values().collect(),
             Err(_) => Vec::new(),
         };
         for ep in ports {
             ep.bind_realm_waker(None);
             ep.send_close();
         }
+    }
+}
+
+impl Drop for RealmBridgeState {
+    fn drop(&mut self) {
+        self.origin_ctx
+            .locks
+            .release_all_for_client(&self.client_id);
+        self.origin_ctx
+            .shared_workers
+            .disconnect_realm(&self.client_id);
     }
 }
 
@@ -883,6 +978,7 @@ pub struct WorkerNavigatorInit {
     pub language: String,
     pub languages: Vec<String>,
     pub on_line: bool,
+    pub fp_seed: Option<i32>,
 }
 
 impl Default for WorkerNavigatorInit {
@@ -896,6 +992,7 @@ impl Default for WorkerNavigatorInit {
             language: "en-US".to_string(),
             languages: vec!["en-US".to_string(), "en".to_string()],
             on_line: true,
+            fp_seed: None,
         }
     }
 }
@@ -912,12 +1009,19 @@ pub struct WorkerSpawnSpec {
     pub parent_href: String,
     pub parent_time_origin: f64,
     pub parent_is_secure_context: bool,
+    pub parent_coi: bool,
+    pub is_shared: bool,
+    pub extended_lifetime: bool,
+    pub initial_connect_port: Option<Arc<CrossThreadPortEndpoint>>,
+    pub shared_key: Option<String>,
+    pub shared_lifecycle: Option<Arc<crate::shared_worker_registry::SharedWorkerLifecycle>>,
     pub csp_blocked: bool,
     pub creator_csp: String,
     pub creator_csp_ro: String,
     pub creator_reporting_endpoints: String,
     pub creator_report_to: String,
     pub creator_referrer: String,
+    pub creator_referrer_policy: String,
     pub navigator: WorkerNavigatorInit,
     pub snapshotted_blob: Option<SharedBlobEntry>,
     pub nesting_depth: u32,
@@ -927,6 +1031,8 @@ pub struct WorkerSpawnSpec {
 
 pub enum WorkerInboundCmd {
     PostMessage(WirePayload),
+    ConnectPort(Arc<CrossThreadPortEndpoint>),
+    ClientDisconnected,
     CdpEval {
         expr: String,
         is_call: bool,
@@ -950,6 +1056,8 @@ impl WorkerInboundCmd {
     pub fn approx_bytes(&self) -> usize {
         match self {
             WorkerInboundCmd::PostMessage(p) => p.approx_bytes(),
+            WorkerInboundCmd::ConnectPort(_) => 128,
+            WorkerInboundCmd::ClientDisconnected => 64,
             WorkerInboundCmd::CdpEval {
                 expr, args_json, ..
             } => expr.len().saturating_add(args_json.len()).max(64),
@@ -1128,16 +1236,43 @@ pub fn blob_registry_insert_for_context(
     origin: &str,
     partition_key: &str,
 ) -> bool {
+    blob_registry_insert_with_owner(scope, url, bytes, mime, origin, partition_key, "")
+}
+
+pub fn blob_registry_insert_with_owner(
+    scope: &v8::PinScope<'_, '_>,
+    url: &str,
+    bytes: impl Into<Arc<[u8]>>,
+    mime: &str,
+    origin: &str,
+    partition_key: &str,
+    owner_id: &str,
+) -> bool {
     with_realm_bridge(scope, |bridge| {
-        bridge.origin_ctx.blobs.insert_with_partition(
+        bridge.origin_ctx.blobs.insert_with_owner(
             url.to_string(),
             bytes,
             mime.to_string(),
             origin.to_string(),
             partition_key.to_string(),
+            owner_id.to_string(),
         )
     })
     .unwrap_or(false)
+}
+
+pub fn blob_registry_get_any_partition(
+    scope: &v8::PinScope<'_, '_>,
+    url: &str,
+) -> Option<SharedBlobEntry> {
+    with_realm_bridge(scope, |bridge| bridge.origin_ctx.blobs.get(url)).flatten()
+}
+
+pub fn blob_registry_remove_by_owner(scope: &v8::PinScope<'_, '_>, owner_id: &str) -> Vec<String> {
+    with_realm_bridge(scope, |bridge| {
+        bridge.origin_ctx.blobs.remove_by_owner(owner_id)
+    })
+    .unwrap_or_default()
 }
 
 pub fn blob_registry_get_for_context(
@@ -1201,6 +1336,7 @@ mod tests {
             nodes: vec![WireNode::ArrayBuffer(buf)],
             root: WireVal::Node(0),
             ports: Vec::new(),
+            stream_ports: Vec::new(),
         }
     }
 
@@ -1342,6 +1478,7 @@ mod tests {
                 nodes: Vec::new(),
                 root: WireVal::Number(1.0),
                 ports: Vec::new(),
+                stream_ports: Vec::new(),
             }) {
                 accepted += 1;
             }

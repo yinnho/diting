@@ -385,7 +385,6 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
     // the parent realm.
     if same_origin_with_top {
         for k in [
-            "navigator",
             "screen",
             "devicePixelRatio",
             "crypto",
@@ -396,6 +395,9 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
                 set_prop(scope, this, k, v);
             }
         }
+        crate::webidl::perf::navigator_subs::install_iframe_navigator_with_locks(
+            scope, global, this,
+        );
         if let Some(perf) = crate::webidl::perf::perf_api::create_iframe_performance(scope, global)
             .map(Into::into)
             .or_else(|| get_prop(scope, global, "performance"))
@@ -1038,7 +1040,9 @@ webidl_cb!(fn cb_iframe_win_method(scope, global, args, mut rv) {
                     if let Some(cb) =
                         make_native_fn(scope, cb_post_msg_microtask, "", 0, Some(task_cfg.into()))
                     {
-                        if let Some(res_p) = v8::PromiseResolver::new(scope) {
+                        if get_prop(scope, global, "_runAsMacrotask").is_some_and(|v| v.is_function()) {
+                            let _ = call_global(scope, global, "_runAsMacrotask", &[cb.into()]);
+                        } else if let Some(res_p) = v8::PromiseResolver::new(scope) {
                             let p = res_p.get_promise(scope);
                             let u = v8::undefined(scope);
                             let _ = res_p.resolve(scope, u.into());
@@ -1128,6 +1132,7 @@ webidl_cb!(fn cb_iframe_win_method(scope, global, args, mut rv) {
             set_prop_bool(scope, this, "closed", true);
             if let Some(cdp_h) = super::iframe_nav::frame_el_of_win(scope, this)
                 .and_then(|fe| prop_obj(scope, fe, "_cdpPopupHandle"))
+                .filter(|h| !prop_bool(scope, *h, "closed"))
             {
                 v8::tc_scope!(let tc, scope);
                 let _ = call_method(tc, cdp_h, "close", &[]);
@@ -1136,6 +1141,8 @@ webidl_cb!(fn cb_iframe_win_method(scope, global, args, mut rv) {
                 }
             }
             crate::webidl::fetch::xhr_helpers::terminate_window_xhrs(scope, global, this);
+            crate::webidl::perf::dom_ua::revoke_blobs_for_window(scope, global, this);
+            crate::webidl::perf::navigator_subs::release_locks_for_window(scope, global, this);
             crate::webidl::streams::websocket::close_iframe_owned_websockets(scope, this);
             super::iframe_context::dispose_for_win_safe(scope, this);
         }
@@ -1208,6 +1215,14 @@ webidl_cb!(fn cb_iframe_win_method(scope, global, args, mut rv) {
             } else {
                 String::new()
             };
+            let features = if args.length() >= 3 && !args.get(2).is_null_or_undefined() {
+                args.get(2)
+                    .to_string(scope)
+                    .map(|s| s.to_rust_string_lossy(scope))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             let base_url = super::iframe_nav::window_base_url(scope, global, Some(this));
             let trimmed = raw_url.trim();
             let low = trimmed.to_ascii_lowercase();
@@ -1216,31 +1231,10 @@ webidl_cb!(fn cb_iframe_win_method(scope, global, args, mut rv) {
                 || low.starts_with("blob:")
                 || low.starts_with("data:");
             if is_local {
-                if let Some((aux_el, aux_proxy)) =
-                    crate::webidl::perf::perf_popup::create_aux_popup_window(
-                        scope, global, &target, true, None, None, None,
-                    )
-                {
-                    if let Some(idoc) = prop_obj(scope, aux_el, "_iframeDoc") {
-                        if !base_url.is_empty() && base_url != "about:blank" {
-                            let bv = v8_str(scope, &base_url);
-                            crate::webidl::html::htmlelem_core::def_own_hidden(
-                                scope,
-                                idoc,
-                                "_fallbackBaseUrl",
-                                bv.into(),
-                            );
-                        }
-                    }
-                    if let Some(iwin) = prop_obj(scope, aux_el, "_iframeWin") {
-                        set_prop(scope, iwin, "opener", this.into());
-                    }
-                    if low.starts_with("blob:") || low.starts_with("data:") {
-                        crate::webidl::html::htmlelem_iframe::load_iframe_src_impl(
-                            scope, global, aux_el, trimmed, true,
-                        );
-                    }
-                    rv.set(aux_proxy.into());
+                if let Some(res) = crate::webidl::perf::perf_popup::open_local_iframe_popup(
+                    scope, global, this, trimmed, &target, &features, &base_url,
+                ) {
+                    rv.set(res);
                     return;
                 }
             }

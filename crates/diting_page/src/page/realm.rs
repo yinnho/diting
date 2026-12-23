@@ -97,7 +97,11 @@ impl Page {
             .proxy_url
             .clone()
             .or_else(|| self.context.proxy_url.clone());
-        let mut rt = JsRuntime::with_base_url_and_proxy(&self.url_string(), effective_proxy);
+        let mut rt = JsRuntime::with_base_url_proxy_and_origin_ctx(
+            &self.url_string(),
+            effective_proxy,
+            self.context.origin_ctx.clone(),
+        );
         let construct_us = t_construct.elapsed().as_micros();
         let t_replay = std::time::Instant::now();
         // Commit the in-flight document onto this realm. Navigation staged

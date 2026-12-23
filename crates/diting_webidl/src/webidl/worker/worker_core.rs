@@ -48,6 +48,7 @@ pub(crate) struct ParsedWorkerOptions {
     pub(crate) name: String,
     pub(crate) worker_type: String,
     pub(crate) credentials: String,
+    pub(crate) extended_lifetime: bool,
 }
 
 pub(crate) fn parse_worker_options(
@@ -61,6 +62,7 @@ pub(crate) fn parse_worker_options(
             name: String::new(),
             worker_type: "classic".to_string(),
             credentials: "same-origin".to_string(),
+            extended_lifetime: false,
         });
     };
     if raw.is_null() {
@@ -68,6 +70,7 @@ pub(crate) fn parse_worker_options(
             name: String::new(),
             worker_type: "classic".to_string(),
             credentials: "same-origin".to_string(),
+            extended_lifetime: false,
         });
     }
     if allow_string_name && !raw.is_object() {
@@ -76,6 +79,7 @@ pub(crate) fn parse_worker_options(
             name: nm,
             worker_type: "classic".to_string(),
             credentials: "same-origin".to_string(),
+            extended_lifetime: false,
         });
     }
     let Some(obj) = as_obj(raw) else {
@@ -125,16 +129,27 @@ pub(crate) fn parse_worker_options(
         }
         cs
     };
+    let elv = get_prop(scope, obj, "extendedLifetime")?;
+    let extended_lifetime = !elv.is_undefined() && elv.boolean_value(scope);
     Some(ParsedWorkerOptions {
         name,
         worker_type,
         credentials,
+        extended_lifetime,
     })
 }
 
 pub(crate) fn context_partition_key(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
+) -> (String, String) {
+    context_partition_key_for_win(scope, global, None)
+}
+
+pub(crate) fn context_partition_key_for_win(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    explicit_win: Option<Local<'_, v8::Object>>,
 ) -> (String, String) {
     let wp_pk = v8::String::new_from_one_byte(
         scope,
@@ -143,14 +158,47 @@ pub(crate) fn context_partition_key(
     )
     .unwrap();
     let wp_priv = v8::Private::for_api(scope, Some(wp_pk));
-    if global.has_private(scope, wp_priv) == Some(true) {
-        if let Some(arr) = global.get_private(scope, wp_priv).and_then(as_arr) {
-            if let (Some(o), Some(p)) = (arr.get_index(scope, 0), arr.get_index(scope, 1)) {
-                return (o.to_rust_string_lossy(scope), p.to_rust_string_lossy(scope));
+    if explicit_win.is_none() {
+        let read_wp = |sc: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>| {
+            if obj.has_private(sc, wp_priv) == Some(true) {
+                if let Some(arr) = obj.get_private(sc, wp_priv).and_then(as_arr) {
+                    if let (Some(o), Some(p)) = (arr.get_index(sc, 0), arr.get_index(sc, 1)) {
+                        return Some((o.to_rust_string_lossy(sc), p.to_rust_string_lossy(sc)));
+                    }
+                }
+            }
+            None
+        };
+        if let Some(pair) = read_wp(scope, global) {
+            return pair;
+        }
+        if let Some(ws) = prop_obj(scope, global, "__ditingWinSlot")
+            .and_then(|s| prop_obj(scope, s, "self"))
+            .filter(|o| !o.strict_equals(global.into()))
+        {
+            if let Some(pair) = read_wp(scope, ws) {
+                return pair;
+            }
+        }
+        let sw_pk = v8::String::new_from_one_byte(
+            scope,
+            b"diting:active_sw_inst",
+            v8::NewStringType::Internalized,
+        )
+        .unwrap();
+        let sw_priv = v8::Private::for_api(scope, Some(sw_pk));
+        if let Some(sw_inst) = global.get_private(scope, sw_priv).and_then(as_obj) {
+            for k in ["scope", "wself"] {
+                if let Some(ws) = prop_obj(scope, sw_inst, k) {
+                    if let Some(pair) = read_wp(scope, ws) {
+                        return pair;
+                    }
+                }
             }
         }
     }
-    let inc = crate::webidl::iframe::iframe_win_native::current_realm_win(scope, global)
+    let inc = explicit_win
+        .or_else(|| crate::webidl::iframe::iframe_win_native::current_realm_win(scope, global))
         .or_else(|| crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global));
     let win = inc.unwrap_or(global);
     if crate::webidl::storage::storage_partition::check_win_storage_access(scope, win).is_err() {

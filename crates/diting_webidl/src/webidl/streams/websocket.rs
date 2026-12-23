@@ -390,13 +390,51 @@ webidl_cb!(fn cb_ws_pump_step(scope, global, args) -> Option<()> {
             set_prop(scope, fp, "response", fr.into());
             ws_cdp(scope, global, "Network.webSocketFrameReceived", fp);
 
+            let ws_win = crate::webidl::core::v8_util::priv_get_obj(
+                scope,
+                ws,
+                crate::webidl::iframe::iframe_win_native::PRIV_FN_REALM_WIN,
+            )
+            .filter(|w| !w.strict_equals(global.into()));
             let data = if is_bin {
                 let bytes = call_global(scope, global, "_base64ToUint8Array", &[raw_data])
                     .unwrap_or(raw_data);
                 let bt = idx_str_lossy(scope, rec, 3).unwrap_or_else(|| "blob".to_string());
                 if bt == "arraybuffer" {
-                    call_global(scope, global, "_arrayBufferFromBytes", &[bytes]).unwrap_or(bytes)
-                } else if let Some(bctor) = prop_fn(scope, global, "Blob") {
+                    if let Some(ww) = ws_win {
+                        let raw_vec = crate::webidl::fetch::fetch_helpers::read_bytes_from_val(
+                            scope, bytes,
+                        );
+                        if let Some(child_ctx) =
+                            crate::webidl::iframe::iframe_context::ensure_child_context_for_win(
+                                scope, global, ww,
+                            )
+                        {
+                            let ab_g = {
+                                v8::scope!(let hs, scope);
+                                let cscope = &mut v8::ContextScope::new(hs, child_ctx);
+                                let ab = v8::ArrayBuffer::new(cscope, raw_vec.len());
+                                if !raw_vec.is_empty() {
+                                    let store = ab.get_backing_store();
+                                    for (i, &b) in raw_vec.iter().enumerate() {
+                                        store[i].set(b);
+                                    }
+                                }
+                                v8::Global::new(cscope, ab)
+                            };
+                            Local::new(scope, &ab_g).into()
+                        } else {
+                            call_global(scope, global, "_arrayBufferFromBytes", &[bytes])
+                                .unwrap_or(bytes)
+                        }
+                    } else {
+                        call_global(scope, global, "_arrayBufferFromBytes", &[bytes])
+                            .unwrap_or(bytes)
+                    }
+                } else if let Some(bctor) = ws_win
+                    .and_then(|ww| prop_fn(scope, ww, "Blob"))
+                    .or_else(|| prop_fn(scope, global, "Blob"))
+                {
                     let arr = v8::Array::new(scope, 1);
                     arr.set_index(scope, 0, bytes);
                     bctor
@@ -409,7 +447,10 @@ webidl_cb!(fn cb_ws_pump_step(scope, global, args) -> Option<()> {
             } else {
                 raw_data
             };
-            if let Some(me_ctor) = prop_fn(scope, global, "MessageEvent") {
+            if let Some(me_ctor) = ws_win
+                .and_then(|ww| prop_fn(scope, ww, "MessageEvent"))
+                .or_else(|| prop_fn(scope, global, "MessageEvent"))
+            {
                 let init = v8::Object::new(scope);
                 set_prop(scope, init, "data", data);
                 if let (Some(url_v), Some(url_ctor)) =
@@ -659,7 +700,8 @@ webidl_cb!(fn cb_ws_ctor(scope, args, mut rv) -> Option<()> {
     let url_str_v = url_arg.to_string(scope)?;
     let url_s = url_str_v.to_rust_string_lossy(scope);
     let url_ctor = prop_fn(scope, global, "URL")?;
-    let iwin = crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global);
+    let iwin = crate::webidl::iframe::iframe_win_native::current_realm_win(scope, global)
+        .or_else(|| crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global));
     let base_s = crate::webidl::iframe::iframe_nav::window_base_url(scope, global, iwin);
     let base: Local<v8::Value> = if base_s.contains("://") {
         v8_str(scope, &base_s).into()

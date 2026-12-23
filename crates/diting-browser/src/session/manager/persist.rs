@@ -348,6 +348,7 @@ impl SessionManager {
             None,
             None,
             None,
+            None,
         ) {
             return (false, false);
         }
@@ -723,6 +724,7 @@ impl SessionManager {
             // jar (two tabs, one profile). An anonymous source stays None.
             // Cloned: the name is echoed into the response below.
             account.clone(),
+            None,
             None,
             None,
             None,

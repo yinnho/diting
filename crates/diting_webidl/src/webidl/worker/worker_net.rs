@@ -152,6 +152,15 @@ fn ensure_file_reader_sync_ctor<'s>(
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     let ctor = mk_ctor(scope, cb_frs_ctor, "FileReaderSync", 0, undef);
     if let Some(proto) = get_prop(scope, ctor.into(), "prototype").and_then(as_obj) {
+        let pk = v8_str(scope, "prototype");
+        let _ = ctor.define_own_property(
+            scope,
+            pk.into(),
+            proto.into(),
+            PropertyAttribute::READ_ONLY
+                | PropertyAttribute::DONT_ENUM
+                | PropertyAttribute::DONT_DELETE,
+        );
         let m_ab = mk_fn(
             scope,
             cb_frs_read_as_array_buffer,
@@ -175,8 +184,7 @@ fn ensure_file_reader_sync_ctor<'s>(
             ("readAsDataURL", m_du),
         ] {
             let k = v8_str(scope, name);
-            let _ =
-                proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
+            let _ = proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::NONE);
         }
         let tag_sym = v8::Symbol::get_to_string_tag(scope);
         let tag_v = v8_str(scope, "FileReaderSync");
@@ -325,8 +333,11 @@ pub(crate) fn attach_worker_extra_surface(
     kind: &str,
     resolved_origin: &str,
 ) {
-    let frs = ensure_file_reader_sync_ctor(scope, global);
-    set_prop(scope, surf, "FileReaderSync", frs.into());
+    if kind != "service" {
+        let frs = ensure_file_reader_sync_ctor(scope, global);
+        let k = v8_str(scope, "FileReaderSync");
+        let _ = surf.define_own_property(scope, k.into(), frs.into(), PropertyAttribute::DONT_ENUM);
+    }
 
     if kind == "dedicated" {
         let st = v8::Array::new(scope, 4);

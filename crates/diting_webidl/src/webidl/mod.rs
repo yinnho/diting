@@ -79,6 +79,7 @@ pub use window::extras_api::{
 };
 pub use worker::worker_csp::clear_inherited_local_worker_csp;
 pub mod worker_runtime {
+    pub use super::worker::worker_isolate_shared::dispatch_shared_worker_connect_port;
     pub use super::worker::worker_threaded::{
         close_dedicated_worker_scope_ports_and_children, dispatch_dedicated_worker_inbound_message,
         dress_dedicated_worker_global_scope, eval_dedicated_classic_top_level,

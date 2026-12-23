@@ -14,6 +14,9 @@ use v8::{FunctionCallbackArguments, Local, ReturnValue};
 
 use super::htmlelem_core::{cb_resolved_src_get, def_own_hidden, html_interface_impl};
 use super::htmlelem_form_iframe::resolve_url_against;
+use super::htmlelem_sub::{
+    decode_iframe_bytes_with_charset, is_plain_text_ct, wrap_text_plain_as_html,
+};
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 use crate::webidl::svg::svg_values::{
     check_svg_iface, el_get_attr, el_has_attr, el_rm_attr, svg_dacc,
@@ -110,17 +113,35 @@ pub(crate) fn build_iframe_doc_win_ct(
     };
     let hv = v8_str(scope, html);
     let uv = v8_str(scope, url);
+    let old_is_init_blank = prop_obj(scope, el, "_iframeDoc")
+        .and_then(|d| prop_str(scope, d, "_url"))
+        .is_some_and(|u| u == "about:blank");
+    let url_low = url.trim_start().to_ascii_lowercase();
+    let preserve_init_handlers =
+        old_is_init_blank && (url_low.starts_with("blob:") || url_low.starts_with("data:"));
+    let mut saved_handlers: Vec<(&'static str, Local<v8::Value>)> = Vec::new();
     if let Some(old_doc) = prop_obj(scope, el, "_iframeDoc") {
         crate::webidl::dom::webmcp_api::on_iframe_doc_unload(scope, global, old_doc, false);
     }
     if let Some(old_win) = prop_obj(scope, el, "_iframeWin") {
+        if preserve_init_handlers {
+            for k in ["onload", "onscroll"] {
+                if let Some(v) = get_prop(scope, old_win, k).filter(|v| v.is_function()) {
+                    saved_handlers.push((k, v));
+                }
+            }
+        }
+        crate::webidl::perf::dom_ua::revoke_blobs_for_window(scope, global, old_win);
+        crate::webidl::perf::navigator_subs::release_locks_for_window(scope, global, old_win);
         crate::webidl::streams::websocket::close_iframe_owned_websockets(scope, old_win);
         crate::webidl::iframe::iframe_context::dispose_for_win_safe(scope, old_win);
         let nl = v8::null(scope);
         def_own_hidden(scope, el, "_iframeWin", nl.into());
     }
-    if let Some(proxy) = prop_obj(scope, el, "_iframeWinProxy") {
-        crate::webidl::iframe::iframe_proxy::clear_window_proxy_listeners(scope, proxy);
+    if !preserve_init_handlers {
+        if let Some(proxy) = prop_obj(scope, el, "_iframeWinProxy") {
+            crate::webidl::iframe::iframe_proxy::clear_window_proxy_listeners(scope, proxy);
+        }
     }
     let idoc = if ct_essence.is_empty() {
         doc_ctor.new_instance(scope, &[hv.into(), uv.into(), el.into()])
@@ -136,6 +157,9 @@ pub(crate) fn build_iframe_doc_win_ct(
     };
     def_own_hidden(scope, el, "_iframeDoc", idoc.into());
     def_own_hidden(scope, el, "_iframeWin", iwin.into());
+    for (k, v) in saved_handlers {
+        set_prop(scope, iwin, k, v);
+    }
     if prop_bool(scope, el, "_isAuxPopup") {
         let opener_v = get_prop(scope, el, "_auxOpener")
             .filter(|v| !v.is_undefined())
@@ -268,25 +292,6 @@ fn iframe_ancestor_origins<'s>(
         arr.set_index(scope, idx as u32, ov.into());
     }
     arr
-}
-
-fn wrap_text_plain_as_html(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 64);
-    out.push_str("<!DOCTYPE html><html><head></head><body><pre>");
-    for ch in raw.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(ch),
-        }
-    }
-    out.push_str("</pre></body></html>");
-    out
-}
-
-fn is_plain_text_ct(ct_lc: &str) -> bool {
-    ct_lc.split(';').next().unwrap_or("").trim() == "text/plain"
 }
 
 fn has_non_fetch_iframe_scheme(url: &str) -> bool {
@@ -495,42 +500,8 @@ pub(crate) fn load_iframe_request_impl(
                         .filter(|p| !p.trim().eq_ignore_ascii_case("base64"))
                         .collect::<Vec<_>>()
                         .join(";");
-                    let (html, doc_charset) = if meta_ct.to_ascii_lowercase().contains("charset=") {
-                        let b64 = crate::webidl::fetch::fetch_helpers::encode_base64(&raw_bytes);
-                        let decoded_obj = prop_obj(scope, global, "_OPS")
-                            .and_then(|ops| {
-                                let bv = v8_str(scope, &b64);
-                                let ctv = v8_str(scope, &meta_ct);
-                                let pev = v8_str(scope, "");
-                                call_method(
-                                    scope,
-                                    ops,
-                                    "op_decode_iframe_doc",
-                                    &[bv.into(), ctv.into(), pev.into()],
-                                )
-                            })
-                            .and_then(|v| {
-                                crate::webidl::core::v8_util::as_obj_or_parse_json(scope, v)
-                            });
-                        if let Some(dobj) = decoded_obj {
-                            let txt = prop_str_lossy(scope, dobj, "text").unwrap_or_default();
-                            let cs = get_prop(scope, dobj, "charset")
-                                .filter(|v| v.is_string() && v.boolean_value(scope))
-                                .map(|v| v.to_rust_string_lossy(scope))
-                                .unwrap_or_else(|| "UTF-8".to_string());
-                            let pl = prop_bool(scope, dobj, "plain");
-                            let body_html = if pl {
-                                wrap_text_plain_as_html(&txt)
-                            } else {
-                                txt
-                            };
-                            (body_html, Some(cs))
-                        } else {
-                            (String::from_utf8_lossy(&raw_bytes).into_owned(), None)
-                        }
-                    } else {
-                        (String::from_utf8_lossy(&raw_bytes).into_owned(), None)
-                    };
+                    let (html, doc_charset) =
+                        decode_iframe_bytes_with_charset(scope, global, &raw_bytes, &meta_ct);
                     Some((html, doc_charset))
                 }
                 Err(_) => None,
@@ -659,24 +630,29 @@ pub(crate) fn load_iframe_request_impl(
         let (caller_origin, caller_part) =
             crate::webidl::worker::worker_core::context_partition_key(scope, global);
         let base_no_frag = trimmed_url.split_once('#').map_or(trimmed_url, |(b, _)| b);
-        let snap_html: Option<String> = if let Some(entry) =
-            crate::worker_bridge::blob_registry_get_for_context(
-                scope,
-                trimmed_url,
-                &caller_origin,
-                &caller_part,
-            ) {
-            let ct_lc = entry.mime.to_ascii_lowercase();
-            let raw = String::from_utf8_lossy(&entry.bytes).into_owned();
-            let html = if is_plain_text_ct(&ct_lc) {
-                wrap_text_plain_as_html(&raw)
-            } else {
-                raw
-            };
+        let mut snap_charset: Option<String> = None;
+        let is_aux_popup = prop_bool(scope, el, "_isAuxPopup");
+        let blob_entry = crate::worker_bridge::blob_registry_get_for_context(
+            scope,
+            trimmed_url,
+            &caller_origin,
+            &caller_part,
+        )
+        .or_else(|| {
+            is_aux_popup
+                .then(|| crate::worker_bridge::blob_registry_get_any_partition(scope, trimmed_url))
+                .flatten()
+        });
+        let snap_html: Option<String> = if let Some(entry) = blob_entry {
+            let (html, cs_opt) =
+                decode_iframe_bytes_with_charset(scope, global, &entry.bytes, &entry.mime);
+            snap_charset = cs_opt;
             let bu = v8_str(scope, base_no_frag);
             let bh = v8_str(scope, &html);
+            let bp = v8_str(scope, &caller_part);
             def_own_hidden(scope, el, "_blobIframeSnapUrl", bu.into());
             def_own_hidden(scope, el, "_blobIframeSnapHtml", bh.into());
+            def_own_hidden(scope, el, "_blobCreatorPart", bp.into());
             Some(html)
         } else if force {
             let cached_u = prop_str(scope, el, "_blobIframeSnapUrl");
@@ -688,7 +664,7 @@ pub(crate) fn load_iframe_request_impl(
         } else {
             None
         };
-        let pack = v8::Array::new(scope, 4);
+        let pack = v8::Array::new(scope, 5);
         pack.set_index(scope, 0, el.into());
         let sv = v8::Number::new(scope, seq);
         pack.set_index(scope, 1, sv.into());
@@ -699,6 +675,11 @@ pub(crate) fn load_iframe_request_impl(
             None => v8::null(scope).into(),
         };
         pack.set_index(scope, 3, hv);
+        let cv: Local<v8::Value> = match snap_charset {
+            Some(c) => v8_str(scope, &c).into(),
+            None => v8::null(scope).into(),
+        };
+        pack.set_index(scope, 4, cv);
         if let Some(cb) = v8::Function::builder(
             |sc: &mut v8::PinScope<'_, '_>,
              args: FunctionCallbackArguments<'_>,
@@ -728,6 +709,20 @@ pub(crate) fn load_iframe_request_impl(
                     if let Some(hv) = html_v.filter(|v| v.is_string()) {
                         let html = hv.to_rust_string_lossy(sc);
                         build_iframe_doc_win(sc, global, el, &html, &fin_url, false);
+                        if let Some(cs_v) = arr.get_index(sc, 4).filter(|v| v.is_string()) {
+                            if let Some(idoc) = prop_obj(sc, el, "_iframeDoc") {
+                                crate::webidl::iframe::iframe_doc::def_own_val(
+                                    sc,
+                                    global,
+                                    idoc,
+                                    "characterSet",
+                                    cs_v,
+                                );
+                                crate::webidl::iframe::iframe_doc::def_own_val(
+                                    sc, global, idoc, "charset", cs_v,
+                                );
+                            }
+                        }
                         let pwin = get_prop(sc, el, "_parentWin")
                             .unwrap_or_else(|| v8::undefined(sc).into());
                         let _ = call_global(sc, global, "_registerIframe", &[el.into(), pwin]);

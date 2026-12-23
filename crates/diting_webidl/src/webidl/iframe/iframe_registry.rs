@@ -575,6 +575,8 @@ webidl_cb!(fn cb_prune_removed_frames(scope, args) -> Option<()> {
                 crate::webidl::dom::webmcp_api::on_iframe_doc_unload(scope, global, old_doc, true);
             }
             if let Some(old_win) = prop_obj(scope, f, "_iframeWin") {
+                crate::webidl::perf::dom_ua::revoke_blobs_for_window(scope, global, old_win);
+                crate::webidl::perf::navigator_subs::release_locks_for_window(scope, global, old_win);
                 crate::webidl::streams::websocket::close_iframe_owned_websockets(scope, old_win);
                 super::iframe_context::dispose_for_win_safe(scope, old_win);
             }
@@ -596,6 +598,13 @@ webidl_cb!(fn cb_prune_removed_frames(scope, args) -> Option<()> {
         }
     }
 });
+
+pub(crate) fn top_frames_array<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Array>> {
+    crate::webidl::core::v8_util::priv_get_arr(scope, global, b"diting#g:topFrames")
+}
 
 pub(crate) fn has_registered_frames_in_state(
     scope: &mut v8::PinScope<'_, '_>,
@@ -645,6 +654,7 @@ pub fn install_iframe_registry(scope: &mut v8::PinScope<'_, '_>, global: Local<'
     state.set_index(scope, 0, top_reg.into());
     state.set_index(scope, 1, frame_regs.into());
     state.set_index(scope, 2, by_id.into());
+    priv_set(scope, global, b"diting#g:topFrames", top_reg.into());
     crate::webidl::dom::domcore_node::cache_ir_state(scope, global, state);
     if let Some(ops) = crate::webidl::core::v8_util::ops_obj(scope, global) {
         state.set_index(scope, 3, ops.into());

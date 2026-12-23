@@ -45,10 +45,13 @@ pub struct WorkerGlobalInit {
     pub effective_url: String,
     pub name: String,
     pub is_module: bool,
+    pub is_shared: bool,
+    pub shared_key: Option<String>,
     pub caller_origin: String,
     pub partition_key: String,
     pub parent_time_origin: f64,
     pub parent_is_secure_context: bool,
+    pub cross_origin_isolated: bool,
     pub navigator: WorkerNavigatorInit,
     pub resp_csp: Option<String>,
     pub resp_csp_report_only: Option<String>,
@@ -65,7 +68,7 @@ pub struct WorkerGlobalInit {
     pub sync_import_fetcher: SyncImportFetcher,
 }
 
-fn define_hidden_overwrite(
+pub(crate) fn define_hidden_overwrite(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     name: &str,
@@ -78,6 +81,8 @@ fn define_hidden_overwrite(
 /// Stored in the Worker Isolate's `OpState` so `self.postMessage`, `self.close`,
 /// `importScripts`, and uncaught error handlers reach the parent thread cleanly.
 pub struct WorkerSelfBridge {
+    pub wid: String,
+    pub shared_key: Option<String>,
     pub effective_url: String,
     pub worker_origin: String,
     pub is_module: bool,
@@ -122,7 +127,7 @@ impl WorkerSelfBridge {
     }
 }
 
-fn with_worker_self_bridge<R>(
+pub(crate) fn with_worker_self_bridge<R>(
     scope: &v8::PinScope<'_, '_>,
     f: impl FnOnce(&WorkerSelfBridge) -> R,
 ) -> Option<R> {
@@ -188,7 +193,7 @@ fn compute_worker_origin_and_location<'s>(
     (resolved_origin, wloc_state)
 }
 
-webidl_cb!(fn cb_dwgs_on_get(scope, args, mut rv) {
+webidl_cb!(pub(crate) fn cb_dwgs_on_get(scope, args, mut rv) {
     let kind = args.data().int32_value(scope).unwrap_or(0);
     let key_name = match kind {
         1 => "diting#dwgs_onmsgerr",
@@ -204,7 +209,7 @@ webidl_cb!(fn cb_dwgs_on_get(scope, args, mut rv) {
     rv.set(val);
 });
 
-webidl_cb!(fn cb_dwgs_on_set(scope, args) {
+webidl_cb!(pub(crate) fn cb_dwgs_on_set(scope, args) {
     let kind = args.data().int32_value(scope).unwrap_or(0);
     let (key_name, ev_type) = match kind {
         1 => ("diting#dwgs_onmsgerr", Some("messageerror")),
@@ -401,7 +406,7 @@ fn throw_worker_dom_exception_at_callsite(
     scope.throw_exception(exc);
 }
 
-webidl_cb!(fn cb_threaded_import_scripts(scope, args) -> Option<()> {
+webidl_cb!(pub(crate) fn cb_threaded_import_scripts(scope, args) -> Option<()> {
     let meta = with_worker_self_bridge(scope, |b| {
         (
             b.is_module,
@@ -784,6 +789,8 @@ pub fn dress_dedicated_worker_global_scope(
     let _ = crate::webidl::with_op_state_from_scope(scope, |cell| {
         if let Ok(mut st) = cell.try_borrow_mut() {
             st.put(WorkerSelfBridge {
+                wid: init.wid.clone(),
+                shared_key: init.shared_key.clone(),
                 effective_url: init.effective_url.clone(),
                 worker_origin: resolved_origin.clone(),
                 is_module: init.is_module,
@@ -800,15 +807,20 @@ pub fn dress_dedicated_worker_global_scope(
 
     let ifaces = ensure_worker_ifaces(scope, global);
     if let Some(bag) = ifaces {
-        if let Some(dwgs_p) = get_prop(scope, bag, "_dwgsProto") {
+        let proto_key = if init.is_shared {
+            "_swgsProto"
+        } else {
+            "_dwgsProto"
+        };
+        if let Some(wgs_p) = get_prop(scope, bag, proto_key) {
             let tag_sym: Local<v8::Value> = v8::Symbol::get_to_string_tag(scope).into();
             if let Some(real_global) = global.get_prototype(scope).and_then(as_obj) {
                 let _ = real_global.delete(scope, tag_sym);
-                let _ = real_global.set_prototype(scope, dwgs_p);
+                let _ = real_global.set_prototype(scope, wgs_p);
             }
             let _ = global.delete(scope, tag_sym);
             if let Some(obj_ctor) = prop_obj(scope, global, "Object") {
-                let _ = call_method(scope, obj_ctor, "setPrototypeOf", &[global.into(), dwgs_p]);
+                let _ = call_method(scope, obj_ctor, "setPrototypeOf", &[global.into(), wgs_p]);
             }
         }
     }
@@ -927,58 +939,68 @@ pub fn dress_dedicated_worker_global_scope(
     }
 
     if let Some(bag) = ifaces {
-        for ctor_name in [
-            "WorkerGlobalScope",
-            "DedicatedWorkerGlobalScope",
-            "WorkerLocation",
-            "WorkerNavigator",
-        ] {
-            if let Some(c) = get_prop(scope, bag, ctor_name) {
-                let k = v8_str(scope, ctor_name);
-                let _ =
-                    global.define_own_property(scope, k.into(), c, PropertyAttribute::DONT_ENUM);
-            }
-        }
-        if let Some(dwgs_p) = prop_obj(scope, bag, "_dwgsProto") {
-            for (nm, kind) in [("onmessage", 0i32), ("onmessageerror", 1), ("onerror", 2)] {
-                let dv = v8::Integer::new(scope, kind);
-                if let (Some(gf), Some(sf)) = (
-                    make_native_fn(
+        if init.is_shared {
+            super::worker_isolate_shared::install_shared_worker_scope_surface(scope, global, bag);
+        } else {
+            for ctor_name in [
+                "WorkerGlobalScope",
+                "DedicatedWorkerGlobalScope",
+                "WorkerLocation",
+                "WorkerNavigator",
+            ] {
+                if let Some(c) = get_prop(scope, bag, ctor_name) {
+                    let k = v8_str(scope, ctor_name);
+                    let _ = global.define_own_property(
                         scope,
-                        cb_dwgs_on_get,
-                        &format!("get {nm}"),
-                        0,
-                        Some(dv.into()),
-                    ),
-                    make_native_fn(
-                        scope,
-                        cb_dwgs_on_set,
-                        &format!("set {nm}"),
-                        1,
-                        Some(dv.into()),
-                    ),
-                ) {
-                    let mut desc = v8::PropertyDescriptor::new_from_get_set(gf.into(), sf.into());
-                    desc.set_enumerable(true);
-                    desc.set_configurable(true);
-                    let k = v8_str(scope, nm);
-                    let _ = dwgs_p.define_property(scope, k.into(), &desc);
+                        k.into(),
+                        c,
+                        PropertyAttribute::DONT_ENUM,
+                    );
                 }
             }
-            if let Some(pm_fn) = make_native_fn(scope, cb_dwgs_post_message, "postMessage", 1, None)
-            {
-                set_prop(scope, dwgs_p, "postMessage", pm_fn.into());
-            }
-            if let Some(cl_fn) = make_native_fn(scope, cb_dwgs_close, "close", 0, None) {
-                set_prop(scope, dwgs_p, "close", cl_fn.into());
-            }
-        }
-        if let Some(wgs_c) = prop_obj(scope, bag, "WorkerGlobalScope") {
-            if let Some(wgs_p) = prop_obj(scope, wgs_c, "prototype") {
-                if let Some(imp_fn) =
-                    make_native_fn(scope, cb_threaded_import_scripts, "importScripts", 0, None)
+            if let Some(dwgs_p) = prop_obj(scope, bag, "_dwgsProto") {
+                for (nm, kind) in [("onmessage", 0i32), ("onmessageerror", 1), ("onerror", 2)] {
+                    let dv = v8::Integer::new(scope, kind);
+                    if let (Some(gf), Some(sf)) = (
+                        make_native_fn(
+                            scope,
+                            cb_dwgs_on_get,
+                            &format!("get {nm}"),
+                            0,
+                            Some(dv.into()),
+                        ),
+                        make_native_fn(
+                            scope,
+                            cb_dwgs_on_set,
+                            &format!("set {nm}"),
+                            1,
+                            Some(dv.into()),
+                        ),
+                    ) {
+                        let mut desc =
+                            v8::PropertyDescriptor::new_from_get_set(gf.into(), sf.into());
+                        desc.set_enumerable(true);
+                        desc.set_configurable(true);
+                        let k = v8_str(scope, nm);
+                        let _ = dwgs_p.define_property(scope, k.into(), &desc);
+                    }
+                }
+                if let Some(pm_fn) =
+                    make_native_fn(scope, cb_dwgs_post_message, "postMessage", 1, None)
                 {
-                    set_prop(scope, wgs_p, "importScripts", imp_fn.into());
+                    set_prop(scope, dwgs_p, "postMessage", pm_fn.into());
+                }
+                if let Some(cl_fn) = make_native_fn(scope, cb_dwgs_close, "close", 0, None) {
+                    set_prop(scope, dwgs_p, "close", cl_fn.into());
+                }
+            }
+            if let Some(wgs_c) = prop_obj(scope, bag, "WorkerGlobalScope") {
+                if let Some(wgs_p) = prop_obj(scope, wgs_c, "prototype") {
+                    if let Some(imp_fn) =
+                        make_native_fn(scope, cb_threaded_import_scripts, "importScripts", 0, None)
+                    {
+                        set_prop(scope, wgs_p, "importScripts", imp_fn.into());
+                    }
                 }
             }
         }
@@ -1001,6 +1023,33 @@ pub fn dress_dedicated_worker_global_scope(
         "isSecureContext",
         init.parent_is_secure_context,
     );
+    {
+        let coi_k = v8_str(scope, "crossOriginIsolated");
+        let _ = global.delete(scope, coi_k.into());
+        let coi_v = v8::Boolean::new(scope, init.cross_origin_isolated);
+        let _ = global.define_own_property(
+            scope,
+            coi_k.into(),
+            coi_v.into(),
+            PropertyAttribute::READ_ONLY,
+        );
+    }
+    if init.cross_origin_isolated {
+        if let Some(sab) =
+            crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:origSAB")
+                .filter(|v| v.is_function())
+        {
+            let sab_k = v8_str(scope, "SharedArrayBuffer");
+            let _ =
+                global.define_own_property(scope, sab_k.into(), sab, PropertyAttribute::DONT_ENUM);
+        }
+    }
+    if let Some(seed) = init.navigator.fp_seed {
+        let sv = v8::Integer::new(scope, seed);
+        set_prop(scope, global, "_fpSeed", sv.into());
+        let nl = v8::null(scope);
+        set_prop(scope, global, "_fpCache", nl.into());
+    }
     let url_v = v8_str(scope, &init.effective_url);
     define_hidden_overwrite(scope, global, "_url", url_v.into());
 
@@ -1124,7 +1173,17 @@ pub fn dress_dedicated_worker_global_scope(
     }
     install_worker_csp_checker(scope, global, global, global, None);
     attach_worker_network_wrappers(scope, global, global, &init.wid, Some(global));
-    attach_worker_extra_surface(scope, global, global, "dedicated", &resolved_origin);
+    attach_worker_extra_surface(
+        scope,
+        global,
+        global,
+        if init.is_shared {
+            "shared"
+        } else {
+            "dedicated"
+        },
+        &resolved_origin,
+    );
     super::worker_csp::install_worker_csp_and_timers(
         scope,
         global,

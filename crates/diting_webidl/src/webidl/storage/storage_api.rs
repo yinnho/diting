@@ -65,7 +65,22 @@ fn storage_backing_parts<'s>(
     ) {
         let map_idx = if persistent { 2 } else { 3 };
         if let Some(areas_map) = idx_map(scope, ctx, map_idx) {
-            let sk_v = v8::String::new(scope, &skey).unwrap();
+            let eff_skey = if !persistent && !owner_win.strict_equals(global.into()) {
+                if let Some(aux_id) =
+                    crate::webidl::iframe::iframe_nav::frame_el_of_win(scope, owner_win)
+                        .and_then(|fe| {
+                            crate::webidl::core::v8_util::prop_str(scope, fe, "_auxSessionId")
+                        })
+                        .filter(|s| !s.is_empty())
+                {
+                    format!("{skey}\0aux:{aux_id}")
+                } else {
+                    skey
+                }
+            } else {
+                skey
+            };
+            let sk_v = v8::String::new(scope, &eff_skey).unwrap();
             if let Some(existing) = areas_map
                 .get(scope, sk_v.into())
                 .filter(|v| !v.is_undefined())

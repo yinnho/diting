@@ -626,9 +626,39 @@ webidl_cb!(fn cb_sp_async_step(scope, args) -> Option<()> {
                 {
                     let _ = call_method(scope, ops, "op_dyn_script_fetch_begin", &[]);
                 }
-                let tctx = v8::Array::new(scope, 2);
+                let snap_bytes: Local<v8::Value> = if full_url.starts_with("blob:")
+                    || full_url.starts_with("filesystem:")
+                {
+                    let (co, cp) =
+                        crate::webidl::worker::worker_core::context_partition_key(scope, global);
+                    if let Some(entry) = crate::worker_bridge::blob_registry_get_for_context(
+                        scope, &full_url, &co, &cp,
+                    ) {
+                        let ab = v8::ArrayBuffer::new(scope, entry.bytes.len());
+                        if !entry.bytes.is_empty() {
+                            let store = ab.get_backing_store();
+                            for (i, &b) in entry.bytes.iter().enumerate() {
+                                store[i].set(b);
+                            }
+                        }
+                        v8::Uint8Array::new(scope, ab, 0, entry.bytes.len())
+                            .map(Local::<v8::Value>::from)
+                            .unwrap_or_else(|| v8::null(scope).into())
+                    } else {
+                        prop_obj(scope, global, "__blobObjs")
+                            .and_then(|m| get_prop(scope, m, &full_url))
+                            .and_then(as_obj)
+                            .and_then(|b| get_prop(scope, b, "_bytes"))
+                            .filter(|v| v.is_uint8_array())
+                            .unwrap_or_else(|| v8::null(scope).into())
+                    }
+                } else {
+                    v8::null(scope).into()
+                };
+                let tctx = v8::Array::new(scope, 3);
                 tctx.set_index(scope, 0, v8::Integer::new(scope, 7).into());
                 tctx.set_index(scope, 1, fctx.into());
+                tctx.set_index(scope, 2, snap_bytes);
                 let cb = mk_fn(scope, cb_sp_async_step, "", 0, tctx.into());
                 let z = v8::Integer::new(scope, 0);
                 let _ = call_global(scope, global, "setTimeout", &[cb.into(), z.into()]);
@@ -686,11 +716,16 @@ webidl_cb!(fn cb_sp_async_step(scope, args) -> Option<()> {
                 return None;
             }
             if full_url.starts_with("blob:") || full_url.starts_with("filesystem:") {
-                let bytes_val = prop_obj(scope, global, "__blobObjs")
-                    .and_then(|m| get_prop(scope, m, &full_url))
-                    .and_then(as_obj)
-                    .and_then(|b| get_prop(scope, b, "_bytes"))
-                    .filter(|v| v.is_uint8_array());
+                let bytes_val = ctx
+                    .get_index(scope, 2)
+                    .filter(|v| v.is_uint8_array())
+                    .or_else(|| {
+                        prop_obj(scope, global, "__blobObjs")
+                            .and_then(|m| get_prop(scope, m, &full_url))
+                            .and_then(as_obj)
+                            .and_then(|b| get_prop(scope, b, "_bytes"))
+                            .filter(|v| v.is_uint8_array())
+                    });
                 let Some(bv) = bytes_val else {
                     let em = v8_str(scope, &format!("Failed to fetch script: {full_url}"));
                     let err = v8::Exception::type_error(scope, em);

@@ -541,6 +541,34 @@ webidl_cb!(fn cb_hist_go(scope, global, args) -> Option<()> {
     let idx = prop_i32(scope, hst, "idx").unwrap_or(0);
     let next = (idx + n).clamp(0, (len - 1).max(0));
     if next == idx {
+        // HTML §7.4.3 joint session history: when top-level history cannot satisfy
+        // delta `n`, delegate to a child browsing context that has matching entries.
+        if let Some(frames) = crate::webidl::iframe::iframe_registry::top_frames_array(scope, global) {
+            for i in (0..frames.length()).rev() {
+                let Some(fe) = idx_obj(scope, frames, i) else {
+                    continue;
+                };
+                let Some(cw) = prop_obj(scope, fe, "_iframeWin") else {
+                    continue;
+                };
+                let Some(ch) = prop_obj(scope, cw, "history") else {
+                    continue;
+                };
+                let Some(fh) = crate::webidl::iframe::iframe_nav::frame_hist_state(scope, ch)
+                else {
+                    continue;
+                };
+                let c_len = prop_arr(scope, fh, "stack").map(|s| s.length() as i32).unwrap_or(0);
+                let c_idx = prop_i32(scope, fh, "idx").unwrap_or(0);
+                let c_tgt = c_idx + n;
+                if c_tgt >= 0 && c_tgt < c_len && c_tgt != c_idx {
+                    crate::webidl::iframe::iframe_nav::exec_frame_hist_method(
+                        scope, global, ch, fh, 4, &args,
+                    );
+                    return None;
+                }
+            }
+        }
         return None;
     }
     let is_cross = idx_obj(scope, stack, next as u32)

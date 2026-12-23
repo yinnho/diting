@@ -730,7 +730,7 @@ pub(crate) fn run_iframe_close_scripts(
             .is_some_and(|v| v.boolean_value(scope));
         if has_src || is_mod {
             has_async_scripts = true;
-            continue;
+            break;
         }
         set_prop_bool(scope, s, "_ditingIframeScriptStarted", true);
         stamp_script_prep_doc(scope, global, s, Some(doc));

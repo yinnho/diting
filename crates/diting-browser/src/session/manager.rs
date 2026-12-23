@@ -707,6 +707,7 @@ impl SessionManager {
             None,
             None,
             None,
+            None,
         );
         session_id
     }
@@ -724,6 +725,7 @@ impl SessionManager {
         start_url: Option<&str>,
         cookie_jar: Option<std::sync::Arc<diting::diting_net::CookieJar>>,
         http_cache: Option<std::sync::Arc<diting::diting_net::HttpCache>>,
+        origin_ctx: Option<diting::SharedOriginContext>,
         storage_partition: Option<String>,
         proxy_url: Option<String>,
     ) -> String {
@@ -742,6 +744,7 @@ impl SessionManager {
             None,
             cookie_jar,
             http_cache,
+            origin_ctx,
             storage_partition,
             proxy_url,
         );
@@ -766,6 +769,7 @@ impl SessionManager {
         account: Option<(String, String)>,
         cookie_jar: Option<std::sync::Arc<diting::diting_net::CookieJar>>,
         http_cache: Option<std::sync::Arc<diting::diting_net::HttpCache>>,
+        origin_ctx: Option<diting::SharedOriginContext>,
         storage_partition: Option<String>,
         proxy_url: Option<String>,
     ) -> bool {
@@ -836,6 +840,7 @@ impl SessionManager {
             account: account.clone(),
             cookie_jar,
             http_cache,
+            origin_ctx,
             storage_partition,
             proxy_url,
             nav_shared: std::sync::Arc::clone(&nav_shared),

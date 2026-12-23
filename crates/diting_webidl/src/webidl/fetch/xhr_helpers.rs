@@ -1257,6 +1257,9 @@ pub(crate) fn xhr_open_impl(
         let nl = v8::null(scope);
         set_prop(scope, bag, "basicAuth", nl.into());
     }
+    if let Some(inc) = crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global) {
+        set_prop(scope, bag, "incumbentWin", inc.into());
+    }
     // FileAPI §8.3: snapshot blob: URL entry at open() time so revoking
     // the URL between open() and send() still resolves the opened Blob.
     let null_snap: Local<v8::Value> = v8::null(scope).into();
@@ -1265,7 +1268,10 @@ pub(crate) fn xhr_open_impl(
         .get(..5)
         .is_some_and(|p| p.eq_ignore_ascii_case("blob:"))
     {
-        let (co, cp) = crate::webidl::worker::worker_core::context_partition_key(scope, global);
+        let inc_win = prop_obj(scope, bag, "incumbentWin");
+        let (co, cp) = crate::webidl::worker::worker_core::context_partition_key_for_win(
+            scope, global, inc_win,
+        );
         if let Some(entry) =
             crate::worker_bridge::blob_registry_get_for_context(scope, &enc_url, &co, &cp)
         {
@@ -1293,9 +1299,6 @@ pub(crate) fn xhr_open_impl(
     set_prop(scope, bag, "aborted", f.into());
     set_prop(scope, bag, "sent", f.into());
     set_prop(scope, bag, "stopPending", f.into());
-    if let Some(inc) = crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global) {
-        set_prop(scope, bag, "incumbentWin", inc.into());
-    }
     xhr_unregister_stop_hook(scope, global, bag);
     xhr_clear_response_fields(scope, global, this, bag);
     if prev_rs != 1 {

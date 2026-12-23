@@ -148,17 +148,27 @@ pub(crate) fn is_same_origin_frame(
         has_ds(sc, inc) || has_ds(sc, tw)
     };
     let target_win = prop_obj(scope, el, "_iframeWin");
+    if inc.is_some_and(|iw| target_win.is_some_and(|tw| iw.strict_equals(tw.into()))) {
+        return true;
+    }
     if inherits_parent_origin {
-        let inherited_origin = parent_frame_el(scope, el)
-            .and_then(|pfe| prop_obj(scope, pfe, "_iframeWin"))
+        let parent_win = if prop_bool(scope, el, "_isAuxPopup") {
+            prop_obj(scope, el, "_parentWin")
+        } else {
+            parent_frame_el(scope, el)
+                .and_then(|pfe| prop_obj(scope, pfe, "_iframeWin"))
+                .or_else(|| prop_obj(scope, el, "_parentWin"))
+        };
+        let inherited_origin = parent_win
             .map(|pw| window_origin(scope, global, Some(pw), ""))
             .unwrap_or_else(|| host_origin.clone());
         if caller_origin == "null" {
             return inherited_origin == "null"
                 && (caller_is_host_realm
                     || inc.is_some_and(|w| {
-                        prop_obj(scope, w, "frameElement")
-                            .is_some_and(|fe| !is_sandboxed_opaque(scope, fe))
+                        parent_win.is_some_and(|pw| w.strict_equals(pw.into()))
+                            || prop_obj(scope, w, "frameElement")
+                                .is_some_and(|fe| !is_sandboxed_opaque(scope, fe))
                     }));
         }
         if !caller_origin.is_empty()
@@ -168,6 +178,21 @@ pub(crate) fn is_same_origin_frame(
             return true;
         }
         return is_same_origin_domain_windows(scope, global, inc, target_win);
+    }
+    if frame_url
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"blob:"))
+    {
+        if let Some(blob_part) = prop_str(scope, el, "_blobCreatorPart").filter(|s| !s.is_empty()) {
+            let (_, caller_part) =
+                crate::webidl::worker::worker_core::context_partition_key_for_win(
+                    scope, global, inc,
+                );
+            if caller_part == blob_part {
+                return true;
+            }
+        }
     }
     if caller_origin.is_empty() || caller_origin == "null" {
         return false;
@@ -233,4 +258,65 @@ pub(crate) fn compute_iframe_coi(
         let mut toks = part.split_ascii_whitespace();
         toks.next() == Some("cross-origin-isolated") && toks.any(|t| t == "'none'")
     })
+}
+
+/// HTML §7.3.1.1: returns true iff the browsing context associated with
+/// `(owner_win, owner_doc)` is still fully active (attached to the document
+/// tree, not closed, and still hosting `owner_doc` if captured at creation time).
+pub(crate) fn is_win_doc_fully_active(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    owner_win: Option<Local<'_, v8::Object>>,
+    owner_doc: Option<Local<'_, v8::Object>>,
+) -> bool {
+    let Some(raw_win) = owner_win else {
+        return !prop_bool(scope, global, "_closing");
+    };
+    let ow = super::iframe_context::unwrap_iframe_win(scope, Local::new(scope, raw_win));
+    if ow.strict_equals(global.into()) {
+        return !prop_bool(scope, global, "_closing");
+    }
+    if prop_bool(scope, ow, "closed") {
+        return false;
+    }
+    let Some(fe) = frame_el_of_win(scope, ow) else {
+        return true;
+    };
+    let is_aux = prop_bool(scope, fe, "_isAuxPopup");
+    if !is_aux {
+        if !prop_bool(scope, fe, "_iframeRegistered") {
+            return false;
+        }
+        let parent_is_top =
+            prop_obj(scope, fe, "_parentWin").is_none_or(|pw| pw.strict_equals(global.into()));
+        if parent_is_top && !prop_bool(scope, fe, "isConnected") {
+            return false;
+        }
+    }
+    if let Some(od) = owner_doc {
+        let cur_doc = prop_obj(scope, fe, "_iframeDoc");
+        if !cur_doc.is_some_and(|d| d.strict_equals(od.into())) {
+            return false;
+        }
+    }
+    let mut cur_fe = fe;
+    for _ in 0..16 {
+        let Some(pw) = prop_obj(scope, cur_fe, "_parentWin") else {
+            break;
+        };
+        if pw.strict_equals(global.into()) {
+            break;
+        }
+        if prop_bool(scope, pw, "closed") {
+            return false;
+        }
+        let Some(pfe) = frame_el_of_win(scope, pw) else {
+            break;
+        };
+        if !prop_bool(scope, pfe, "_isAuxPopup") && !prop_bool(scope, pfe, "_iframeRegistered") {
+            return false;
+        }
+        cur_fe = pfe;
+    }
+    true
 }

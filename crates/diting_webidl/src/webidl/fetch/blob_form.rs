@@ -77,6 +77,14 @@ fn with_blob_mut<R>(
     arena.get_mut(h).map(f)
 }
 
+#[inline]
+pub(crate) fn is_blob_instance(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+) -> bool {
+    blob_handle(scope, obj).is_some()
+}
+
 /// Fast Rust read of a `Blob`/`File`'s bytes directly from `NativeArena<BlobState>`
 /// without allocating a V8 `Uint8Array` (falls back to `_bytes` property if needed).
 pub(crate) fn blob_bytes_copy(
@@ -890,6 +898,15 @@ pub fn install_blob_file(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
             let blob_proto = get_prop(scope, blob_ctor.into(), "prototype")
                 .and_then(as_obj)
                 .unwrap();
+            let pk = istr(scope, b"prototype");
+            let _ = blob_ctor.define_own_property(
+                scope,
+                pk.into(),
+                blob_proto.into(),
+                v8::PropertyAttribute::READ_ONLY
+                    | v8::PropertyAttribute::DONT_ENUM
+                    | v8::PropertyAttribute::DONT_DELETE,
+            );
             define_to_string_tag_getter(scope, global, blob_proto, "Blob");
             def_named_accessor(scope, blob_proto, "size", Some(cb_blob_size_get), None);
             def_named_accessor(scope, blob_proto, "type", Some(cb_blob_type_get), None);
@@ -930,6 +947,15 @@ pub fn install_blob_file(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
             let file_proto = get_prop(scope, file_ctor.into(), "prototype")
                 .and_then(as_obj)
                 .unwrap();
+            let pk = istr(scope, b"prototype");
+            let _ = file_ctor.define_own_property(
+                scope,
+                pk.into(),
+                file_proto.into(),
+                v8::PropertyAttribute::READ_ONLY
+                    | v8::PropertyAttribute::DONT_ENUM
+                    | v8::PropertyAttribute::DONT_DELETE,
+            );
             if let Some(blob_ctor_v) = get_prop(scope, global, "Blob") {
                 if let Some(blob_ctor_obj) = as_obj(blob_ctor_v) {
                     let _ = file_ctor.set_prototype(scope, blob_ctor_v);

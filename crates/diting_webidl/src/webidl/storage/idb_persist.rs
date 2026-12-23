@@ -234,7 +234,7 @@ fn wire_node_to_tuple<'s>(
             arr_def(scope, n, 3, bs.into());
             n.into()
         }
-        WireNode::ImageBitmap { width, height } => {
+        WireNode::ImageBitmap { width, height, .. } => {
             let n = v8::Array::new(scope, 3);
             let tv = v8_str(scope, "ib");
             let wv = v8::Number::new(scope, *width);
@@ -561,6 +561,7 @@ fn tuple_to_wire_node(
         "ib" => WireNode::ImageBitmap {
             width: idx_f64(scope, node, 1).unwrap_or(0.0),
             height: idx_f64(scope, node, 2).unwrap_or(0.0),
+            rgba: None,
         },
         "dr" => WireNode::DomRect {
             readonly: idx_bool(scope, node, 1),
@@ -775,6 +776,7 @@ pub(crate) fn idb_deserialize_value<'s>(
             nodes,
             root,
             ports: Vec::new(),
+            stream_ports: Vec::new(),
         },
     )
 }

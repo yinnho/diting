@@ -110,4 +110,7 @@ pub struct BrowserConfig {
     /// Caller-owned context HTTP cache shared across pages in the same CDP
     /// browser context.
     pub shared_http_cache: Option<Arc<HttpCache>>,
+    /// Caller-owned origin context (blobs, broadcast bus, OPFS, Web Locks,
+    /// SharedWorkers) shared across pages and popups in the same BrowserContext.
+    pub shared_origin_ctx: Option<diting::SharedOriginContext>,
 }

@@ -1116,12 +1116,21 @@ async fn op_csp_fetch_url_body(
     let Ok(mut current_url) = Url::parse(&url) else {
         return fail_reply(false, 0, "Invalid URL", &url);
     };
-    let (doc_url_str, doc_referrer, http_client, proxy_url, cookie_jar, blocked_urls) = {
+    let (
+        doc_url_str,
+        doc_referrer,
+        doc_ref_policy,
+        http_client,
+        proxy_url,
+        cookie_jar,
+        blocked_urls,
+    ) = {
         let st = state.borrow();
         let shared = st.borrow::<SharedState>().clone();
         let gs = shared.borrow();
         let doc_u = gs.document.url();
         let doc_r = gs.document.referrer();
+        let doc_rp = super::referrer::resolve_document_referrer_policy(&st);
         let hc = gs.http_client.clone();
         let proxy = hc.as_ref().and_then(|c| c.proxy_url().map(str::to_string));
         let jar = gs.cookie_jar.clone();
@@ -1142,7 +1151,7 @@ async fn op_csp_fetch_url_body(
                 );
             }
         }
-        (doc_u, doc_r, hc, proxy, jar, blocked)
+        (doc_u, doc_r, doc_rp, hc, proxy, jar, blocked)
     };
     let doc_url = Url::parse(&doc_url_str).ok();
     let page_origin = if !origin.is_empty() {
@@ -1160,7 +1169,12 @@ async fn op_csp_fetch_url_body(
         _ => FetchCredentials::SameOrigin,
     };
     let mut ref_segs = referrer_pack.split('\0');
-    let ref_policy = ref_segs.next().unwrap_or("").to_string();
+    let raw_ref_policy = ref_segs.next().unwrap_or("");
+    let ref_policy = if raw_ref_policy.is_empty() {
+        doc_ref_policy
+    } else {
+        raw_ref_policy.to_string()
+    };
     let ref_init = ref_segs.next().unwrap_or("about:client").to_string();
 
     let mut effective_origin = page_origin.clone();

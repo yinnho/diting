@@ -29,11 +29,73 @@ use v8::{Local, Name, PropertyAttribute};
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_probe_inflight_fetches, cb_arm_fetch_probe, cb_fr_ctor, cb_fr_read_as,
-    cb_fr_read_tick, cb_fr_abort, cb_fr_fire, cb_ro_ctor, cb_ro_fire_for, cb_ro_observe,
+    cb_fr_read_tick, cb_fr_abort, cb_fr_fire, cb_fr_ro_get, cb_fr_on_get, cb_fr_on_set,
+    cb_ro_ctor, cb_ro_fire_for, cb_ro_observe,
     cb_ro_unobserve, cb_ro_disconnect, cb_bc_ctor,
     cb_bc_post_message, cb_bc_deliver, cb_bc_fire, cb_bc_close, cb_roe_illegal_ctor, cb_roe_get,
     cb_ros_illegal_ctor, cb_ro_mo_cb,
 );
+
+const PRIV_FR_BRAND: &[u8] = b"diting#fr_brand";
+
+#[inline]
+fn check_fr_brand(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>) -> bool {
+    if priv_get(scope, this, PRIV_FR_BRAND).is_some() {
+        true
+    } else {
+        throw_type_error(scope, "Illegal invocation");
+        false
+    }
+}
+
+webidl_cb!(fn cb_fr_ro_get(scope, args, mut rv) {
+    let this = args.this();
+    if !check_fr_brand(scope, this) {
+        return;
+    }
+    let priv_k = args.data();
+    if let Some(v) = this.get(scope, priv_k) {
+        rv.set(v);
+    }
+});
+
+webidl_cb!(fn cb_fr_on_get(scope, args, mut rv) {
+    let this = args.this();
+    if !check_fr_brand(scope, this) {
+        return;
+    }
+    let priv_k = args.data();
+    if let Some(slot_o) = super::v8_util::priv_get_obj(
+        scope,
+        this,
+        super::runtime_shims::PRIV_LIFT_SLOT,
+    ) {
+        if let Some(v) = slot_o.get(scope, priv_k) {
+            rv.set(v);
+        }
+    }
+});
+
+webidl_cb!(fn cb_fr_on_set(scope, args) {
+    let this = args.this();
+    if !check_fr_brand(scope, this) {
+        return;
+    }
+    let priv_k = args.data();
+    let val = args.get(0);
+    let ks = priv_k.to_rust_string_lossy(scope);
+    let ev_name = ks.strip_prefix("_on").filter(|n| !n.is_empty());
+    let stored: Local<v8::Value> = if ev_name.is_some() && !val.is_object() {
+        v8::null(scope).into()
+    } else {
+        val
+    };
+    let slot_o = super::runtime_shims::ensure_lift_slot(scope, this);
+    let _ = slot_o.set(scope, priv_k, stored);
+    if let Some(ev_name) = ev_name {
+        crate::native::event_target::sync_on_handler_listener(scope, this, ev_name, stored);
+    }
+});
 
 pub(crate) fn call_hide_own(
     scope: &mut v8::PinScope<'_, '_>,
@@ -464,6 +526,7 @@ webidl_cb!(fn cb_fr_ctor(scope, global, args, mut rv) -> Option<()> {
     let nt = args.new_target();
     let inst_v = reflect_construct(scope, global, "EventTarget", &[], nt)?;
     let inst = as_obj(inst_v)?;
+    super::v8_util::set_priv_bool(scope, inst, "diting#fr_brand", true);
     let nv = v8::null(scope);
     let z = v8::Integer::new(scope, 0);
     call_def_hidden(scope, global, inst, "_result", nv.into());
@@ -823,6 +886,9 @@ webidl_cb!(fn cb_fr_read_tick(scope, args) -> Option<()> {
 // kind: 0=text, 1=binary, 2=dataurl, 3=arraybuffer
 webidl_cb!(fn cb_fr_read_as(scope, args) -> Option<()> {
     let this = args.this();
+    if !check_fr_brand(scope, this) {
+        return None;
+    }
     let global = scope.get_current_context().global(scope);
     let kind = args.data().int32_value(scope).unwrap_or(0);
     let meth = match kind {
@@ -889,6 +955,9 @@ webidl_cb!(fn cb_fr_read_as(scope, args) -> Option<()> {
 
 webidl_cb!(fn cb_fr_abort(scope, args) {
     let this = args.this();
+    if !check_fr_brand(scope, this) {
+        return;
+    }
     let rsk = istr(scope, b"readyState");
     let rs = this
         .get(scope, rsk.into())
@@ -937,6 +1006,14 @@ pub fn install_filereader(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
     let Some(proto) = ctor.get(scope, pk.into()).and_then(as_obj) else {
         return;
     };
+    let _ = ctor.define_own_property(
+        scope,
+        pk.into(),
+        proto.into(),
+        PropertyAttribute::READ_ONLY
+            | PropertyAttribute::DONT_ENUM
+            | PropertyAttribute::DONT_DELETE,
+    );
     if let (Some(et_ctor), Some(et_proto)) = (
         {
             let ek = istr(scope, b"EventTarget");
@@ -980,25 +1057,53 @@ pub fn install_filereader(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
         proto.set(scope, k.into(), v.into());
     }
     global.set(scope, fk.into(), ctor.into());
-    call_acc_helper(
-        scope,
-        global,
-        "__accRo",
-        ctor,
-        &["result", "error", "readyState"],
-    );
-    call_acc_helper(
-        scope,
-        global,
-        "__acc",
-        ctor,
-        &[
-            "onloadstart",
-            "onprogress",
-            "onload",
-            "onabort",
-            "onerror",
-            "onloadend",
-        ],
-    );
+    let privs_set = super::v8_util::priv_get_set(scope, global, b"diting#g:accPrivs");
+    for name in ["result", "error", "readyState"] {
+        let priv_s = v8::String::new(scope, &format!("_{name}")).unwrap();
+        if let Some(ps) = privs_set {
+            let _ = ps.add(scope, priv_s.into());
+        }
+        if let Some(gf) = make_native_fn(
+            scope,
+            cb_fr_ro_get,
+            &format!("get {name}"),
+            0,
+            Some(priv_s.into()),
+        ) {
+            let k: Local<Name> = v8::String::new(scope, name).unwrap().into();
+            define_accessor(scope, proto, k, Some(gf), None);
+        }
+    }
+    for name in [
+        "onloadstart",
+        "onprogress",
+        "onload",
+        "onabort",
+        "onerror",
+        "onloadend",
+    ] {
+        let priv_s = v8::String::new(scope, &format!("_{name}")).unwrap();
+        if let Some(ps) = privs_set {
+            let _ = ps.add(scope, priv_s.into());
+        }
+        if let (Some(gf), Some(sf)) = (
+            make_native_fn(
+                scope,
+                cb_fr_on_get,
+                &format!("get {name}"),
+                0,
+                Some(priv_s.into()),
+            ),
+            make_native_fn(
+                scope,
+                cb_fr_on_set,
+                &format!("set {name}"),
+                1,
+                Some(priv_s.into()),
+            ),
+        ) {
+            let k: Local<Name> = v8::String::new(scope, name).unwrap().into();
+            define_accessor(scope, proto, k, Some(gf), Some(sf));
+        }
+    }
 }

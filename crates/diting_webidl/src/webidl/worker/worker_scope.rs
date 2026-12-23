@@ -9,7 +9,7 @@ pub(crate) use super::worker_import_scripts::{
 };
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
-    priv_get_obj, priv_set, prop_f64, prop_fn, prop_obj, set_prop_str, webidl_cb,
+    as_obj, priv_get_obj, priv_set, prop_f64, prop_fn, prop_obj, set_prop_str, webidl_cb,
 };
 use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::make_native_fn;
@@ -63,7 +63,7 @@ const SURFACE_COPIES_EXTRA: &[&str] = &[
     "ServiceWorkerContainer", "ServiceWorkerRegistration",
 ];
 
-fn build_worker_iface_ctor<'s>(
+pub(crate) fn build_worker_iface_ctor<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     name: &str,
     parent_ctor: Option<Local<'s, v8::Object>>,
@@ -243,6 +243,33 @@ pub(crate) fn build_worker_surface<'s>(
             }
         }
     }
+    if kind == "service" {
+        if let Some(orig_url) = prop_obj(scope, global, "URL") {
+            let ctor_fn = v8::Function::builder_raw(cb_sw_url_ctor)
+                .data(orig_url.into())
+                .length(1)
+                .build(scope);
+            if let Some(sw_url) = ctor_fn {
+                let name_s = v8_str(scope, "URL");
+                sw_url.set_name(name_s);
+                if let Some(up) = get_prop(scope, orig_url, "prototype") {
+                    set_prop(scope, sw_url.into(), "prototype", up);
+                }
+                for st_m in ["canParse", "parse"] {
+                    if let Some(mf) = get_prop(scope, orig_url, st_m) {
+                        set_prop(scope, sw_url.into(), st_m, mf);
+                    }
+                }
+                let uk = v8_str(scope, "URL");
+                let _ = surf.define_own_property(
+                    scope,
+                    uk.into(),
+                    sw_url.into(),
+                    v8::PropertyAttribute::DONT_ENUM,
+                );
+            }
+        }
+    }
     // Give each worker scope its own isolated TrustedTypePolicyFactory instance
     // so `trustedTypes.defaultPolicy` does not collide with Window's.
     if let Some(tt_proto) = prop_obj(scope, global, "TrustedTypePolicyFactory")
@@ -386,6 +413,10 @@ pub(crate) fn build_worker_surface<'s>(
             "languages",
             "deviceMemory",
             "userAgentData",
+            "storage",
+            "locks",
+            "permissions",
+            "connection",
         ] {
             if let Some(v) = get_prop(scope, gnav, k) {
                 set_prop(scope, wnav_state, k, v);
@@ -438,6 +469,22 @@ pub(crate) fn build_worker_surface<'s>(
     super::worker_net::attach_worker_extra_surface(scope, global, surf, kind, &resolved_origin);
     surf
 }
+
+webidl_cb!(fn cb_sw_url_ctor(scope, global, args, mut rv) -> Option<()> {
+    let orig = as_obj(args.data())?;
+    let reflect = prop_obj(scope, global, "Reflect")?;
+    let arr = v8::Array::new(scope, args.length());
+    for i in 0..args.length() {
+        arr.set_index(scope, i as u32, args.get(i));
+    }
+    let res = crate::webidl::fetch::blob_form::call_method(
+        scope,
+        reflect,
+        "construct",
+        &[orig.into(), arr.into()],
+    )?;
+    rv.set(res);
+});
 
 webidl_cb!(pub(crate) fn cb_surface_fn(scope, args, mut rv) {
     let kind = args.data().int32_value(scope).unwrap_or(0);

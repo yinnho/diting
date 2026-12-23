@@ -7,9 +7,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use diting::diting_net::{CookieJar, HttpCache};
+use diting::SharedOriginContext;
 
-/// One isolated browser context owning its cookie jar, HTTP cache, optional
-/// proxy override, storage partition prefixes, owner tag, and activity clock.
+/// One isolated browser context owning its cookie jar, HTTP cache, shared
+/// origin context (blobs/broadcast/OPFS/locks/SharedWorkers), optional proxy
+/// override, storage partition prefixes, owner tag, and activity clock.
 #[derive(Clone)]
 pub(crate) struct IsolatedContext {
     pub id: String,
@@ -17,6 +19,7 @@ pub(crate) struct IsolatedContext {
     pub owner: Option<u64>,
     pub cookie_jar: Arc<CookieJar>,
     pub http_cache: Arc<HttpCache>,
+    pub origin_ctx: SharedOriginContext,
     pub proxy: Option<String>,
     pub storage_partition: String,
     pub clear_prefixes: Vec<String>,
@@ -56,6 +59,7 @@ impl BrowserContextRegistry {
             owner,
             cookie_jar: Arc::new(CookieJar::new()),
             http_cache: Arc::new(HttpCache::new()),
+            origin_ctx: SharedOriginContext::new(),
             proxy,
             storage_partition,
             clear_prefixes,
@@ -83,13 +87,18 @@ impl BrowserContextRegistry {
         self.entries.get(&id).expect("just inserted")
     }
 
-    /// Return `(cookie_jar, http_cache, proxy)` for `id`, lazily creating a
-    /// default-context entry when `is_default` is true and absent.
+    /// Return `(cookie_jar, http_cache, origin_ctx, proxy)` for `id`, lazily
+    /// creating a default-context entry when `is_default` is true and absent.
     pub(crate) fn ensure_resources(
         &mut self,
         id: &str,
         is_default: bool,
-    ) -> (Arc<CookieJar>, Arc<HttpCache>, Option<String>) {
+    ) -> (
+        Arc<CookieJar>,
+        Arc<HttpCache>,
+        SharedOriginContext,
+        Option<String>,
+    ) {
         let entry = self
             .entries
             .entry(id.to_string())
@@ -99,6 +108,7 @@ impl BrowserContextRegistry {
                 owner: None,
                 cookie_jar: Arc::new(CookieJar::new()),
                 http_cache: Arc::new(HttpCache::new()),
+                origin_ctx: SharedOriginContext::new(),
                 proxy: None,
                 storage_partition: String::new(),
                 clear_prefixes: Vec::new(),
@@ -107,6 +117,7 @@ impl BrowserContextRegistry {
         (
             entry.cookie_jar.clone(),
             entry.http_cache.clone(),
+            entry.origin_ctx.clone(),
             entry.proxy.clone(),
         )
     }

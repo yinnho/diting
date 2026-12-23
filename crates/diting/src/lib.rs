@@ -18,7 +18,9 @@ pub use diting_env::{
     atomic_fs, chrome_target, env_knobs, http_date, locale, mime, proxy_rules, route_table, routing,
 };
 pub use diting_js;
-pub use diting_js::{whatwg_url_origin, whatwg_url_origin_str, SharedIsolateScope};
+pub use diting_js::{
+    whatwg_url_origin, whatwg_url_origin_str, SharedIsolateScope, SharedOriginContext,
+};
 #[cfg(feature = "screenshot")]
 pub use diting_layout;
 pub use diting_net;

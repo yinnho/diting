@@ -83,13 +83,43 @@ fn lookup_shared_worker_url(
     None
 }
 
+pub(crate) fn realm_type_error<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    win_opt: Option<Local<'_, v8::Object>>,
+    msg: &str,
+) -> Local<'s, v8::Value> {
+    if let Some(win) = win_opt.filter(|w| !w.strict_equals(global.into())) {
+        let child_ctx =
+            crate::webidl::iframe::iframe_context::existing_child_context_for_win(scope, win)
+                .or_else(|| {
+                    crate::webidl::iframe::iframe_context::ensure_child_context_for_win(
+                        scope, global, win,
+                    )
+                });
+        if let Some(ctx) = child_ctx {
+            let err_g = {
+                v8::scope!(let hs, scope);
+                let cscope = &mut v8::ContextScope::new(hs, ctx);
+                let m = v8_str(cscope, msg);
+                let err = v8::Exception::type_error(cscope, m);
+                v8::Global::new(cscope, err)
+            };
+            return Local::new(scope, &err_g);
+        }
+    }
+    let m = v8_str(scope, msg);
+    v8::Exception::type_error(scope, m)
+}
+
 fn p_reject_type_err<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     msg: &str,
 ) -> Option<Local<'s, v8::Value>> {
-    let m = v8_str(scope, msg);
-    let err = v8::Exception::type_error(scope, m);
+    let win_opt = crate::webidl::iframe::iframe_win_native::current_realm_win(scope, global)
+        .or_else(|| crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global));
+    let err = realm_type_error(scope, global, win_opt, msg);
     p_reject(scope, global, err)
 }
 
@@ -748,8 +778,9 @@ fn reject_type_err(
     rv: &mut ReturnValue<'_, v8::Value>,
     msg: &str,
 ) {
-    let m = v8_str(scope, msg);
-    let err = v8::Exception::type_error(scope, m);
+    let win_opt = crate::webidl::iframe::iframe_win_native::current_realm_win(scope, global)
+        .or_else(|| crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global));
+    let err = realm_type_error(scope, global, win_opt, msg);
     if let Some(p) = p_reject(scope, global, err) {
         rv.set(p);
     }
@@ -1091,15 +1122,32 @@ webidl_cb!(fn cb_fetch_entry(scope, args, mut rv) -> Option<()> {
         let snapped_blob = req_obj
             .and_then(|r| get_prop(scope, r, "_blobSnap"))
             .filter(|v| v.is_object());
-        let (caller_origin, caller_part) = crate::webidl::worker::worker_core::context_partition_key(scope, global);
-        let blob = if let Some(sb) = snapped_blob {
-            sb
-        } else if let Some(entry) = crate::worker_bridge::blob_registry_get_for_context(
+        let (caller_origin, caller_part) =
+            crate::webidl::worker::worker_core::context_partition_key(scope, global);
+        let self_href = crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global)
+            .and_then(|w| prop_obj(scope, w, "location"))
+            .or_else(|| prop_obj(scope, global, "location"))
+            .and_then(|l| crate::webidl::core::v8_util::prop_str(scope, l, "href"))
+            .unwrap_or_default();
+        let is_self_blob_fetch = {
+            let u_base = url.split('#').next().unwrap_or(&url);
+            let s_base = self_href.split('#').next().unwrap_or(&self_href);
+            !s_base.is_empty() && u_base == s_base
+        };
+        let blob_entry = crate::worker_bridge::blob_registry_get_for_context(
             scope,
             &url,
             &caller_origin,
             &caller_part,
-        ) {
+        )
+        .or_else(|| {
+            is_self_blob_fetch
+                .then(|| crate::worker_bridge::blob_registry_get_any_partition(scope, &url))
+                .flatten()
+        });
+        let blob = if let Some(sb) = snapped_blob {
+            sb
+        } else if let Some(entry) = blob_entry {
             let b_obj = v8::Object::new(scope);
             let ab = v8::ArrayBuffer::new(scope, entry.bytes.len());
             if !entry.bytes.is_empty() {
@@ -1124,7 +1172,7 @@ webidl_cb!(fn cb_fetch_entry(scope, args, mut rv) -> Option<()> {
         let pctor = prop_fn(scope, global, "Promise")?;
         let exec = mk_fn(scope, cb_fetch_promise_exec, "", 2, box_res.into());
         let p = pctor.new_instance(scope, &[exec.into()])?;
-        let task_ctx = v8::Array::new(scope, 10);
+        let task_ctx = v8::Array::new(scope, 11);
         let k1 = v8::Integer::new(scope, 1);
         let uv = v8_str(scope, &url);
         let t0v = v8::Number::new(scope, rt_t0);
@@ -1146,6 +1194,11 @@ webidl_cb!(fn cb_fetch_entry(scope, args, mut rv) -> Option<()> {
             task_ctx.set_index(scope, 8, sig_v);
         }
         task_ctx.set_index(scope, 9, captured_init_url_v);
+        if let Some(cw) = crate::webidl::iframe::iframe_win_native::current_realm_win(scope, global)
+            .or_else(|| crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global))
+        {
+            task_ctx.set_index(scope, 10, cw.into());
+        }
         let task_fn = mk_fn(scope, cb_fetch_step, "", 0, task_ctx.into());
         let z = v8::Integer::new(scope, 0);
         let _ = call_global(

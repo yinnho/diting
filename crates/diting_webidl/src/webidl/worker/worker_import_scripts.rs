@@ -15,14 +15,15 @@ use v8::Local;
 
 pub(crate) fn make_import_scripts_fn<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    _global: Local<'s, v8::Object>,
+    global: Local<'s, v8::Object>,
     slot: i32,
     import_shim: Local<'s, v8::Value>,
 ) -> Local<'s, v8::Function> {
-    let pair = v8::Array::new(scope, 2);
+    let pair = v8::Array::new(scope, 3);
     let sv = v8::Integer::new(scope, slot);
     pair.set_index(scope, 0, sv.into());
     pair.set_index(scope, 1, import_shim);
+    pair.set_index(scope, 2, global.into());
     make_native_fn(
         scope,
         cb_import_scripts_call,
@@ -259,13 +260,14 @@ webidl_cb!(pub(crate) fn cb_import_scripts_call(scope, args) {
         );
         return;
     }
-    let global = scope.get_current_context().global(scope);
+    let cur_global = scope.get_current_context().global(scope);
     let Some(pair) = as_arr(args.data()) else {
         return;
     };
     let Some(shim) = idx_obj(scope, pair, 1) else {
         return;
     };
+    let global = idx_obj(scope, pair, 2).unwrap_or(cur_global);
 
     // HTML §10.2.5.1 step 2-4: stringify & parse ALL URLs upfront before fetching or executing any.
     let argc = args.length();

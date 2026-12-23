@@ -18,7 +18,10 @@ pub struct Browser {
 
 impl Browser {
     pub fn build(config: BrowserConfig) -> Result<Self, Error> {
-        let context = if config.shared_cookie_jar.is_some() || config.shared_http_cache.is_some() {
+        let context = if config.shared_cookie_jar.is_some()
+            || config.shared_http_cache.is_some()
+            || config.shared_origin_ctx.is_some()
+        {
             BrowserContext::with_shared_network_state(
                 "api".to_string(),
                 config.proxy,
@@ -29,6 +32,7 @@ impl Browser {
                 config.tls_fingerprint.clone(),
                 config.shared_cookie_jar.clone(),
                 config.shared_http_cache.clone(),
+                config.shared_origin_ctx.clone(),
             )
         } else {
             BrowserContext::with_storage_and_network(
@@ -108,6 +112,11 @@ impl BrowserBuilder {
     /// Share a BrowserContext-scoped HTTP cache across sibling targets.
     pub fn shared_http_cache(mut self, cache: Arc<HttpCache>) -> Self {
         self.config.shared_http_cache = Some(cache);
+        self
+    }
+    /// Share a BrowserContext-scoped origin context across sibling pages/popups.
+    pub fn shared_origin_ctx(mut self, origin_ctx: diting::SharedOriginContext) -> Self {
+        self.config.shared_origin_ctx = Some(origin_ctx);
         self
     }
     pub fn build(self) -> Result<Browser, Error> {

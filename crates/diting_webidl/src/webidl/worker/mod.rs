@@ -11,6 +11,7 @@ pub(crate) mod worker_csp;
 pub(crate) mod worker_csp_hooks;
 pub(crate) mod worker_import_scripts;
 pub(crate) mod worker_isolate;
+pub(crate) mod worker_isolate_shared;
 pub(crate) mod worker_loader;
 pub(crate) mod worker_module_eval;
 pub(crate) mod worker_module_v8;

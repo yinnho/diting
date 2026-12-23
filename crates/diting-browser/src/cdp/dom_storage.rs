@@ -2,9 +2,55 @@
 //! (`localStorage` fans out to same-origin pages in the same browser context;
 //! `sessionStorage` stays target-local).
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
 use serde_json::{json, Value};
+use tokio::sync::mpsc;
 
 use super::{security_origin, to_sessions, Hub, Out};
+
+static PEER_STORAGE_QUEUES: OnceLock<Mutex<HashMap<String, mpsc::UnboundedSender<String>>>> =
+    OnceLock::new();
+
+/// Enqueue a `StorageEvent` dispatch script on `engine_session` so consecutive
+/// cross-page `localStorage` mutations execute strictly in FIFO order instead of
+/// racing across concurrent `tokio::spawn` tasks.
+fn enqueue_peer_storage_eval(engine_session: String, js: String) {
+    let map = PEER_STORAGE_QUEUES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(tx) = guard.get(&engine_session) {
+        if tx.send(js.clone()).is_ok() {
+            return;
+        }
+    }
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let _ = tx.send(js);
+    guard.insert(engine_session.clone(), tx);
+    drop(guard);
+    tokio::spawn(async move {
+        while let Some(script) = rx.recv().await {
+            let res = crate::session::send_command(&engine_session, |reply| {
+                crate::session::SessionCommand::Eval {
+                    script,
+                    timeout_ms: Some(1500),
+                    reply,
+                }
+            })
+            .await;
+            if res.is_err() {
+                break;
+            }
+        }
+        let mut guard = PEER_STORAGE_QUEUES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.get(&engine_session).is_some_and(|tx| tx.is_closed()) {
+            guard.remove(&engine_session);
+        }
+    });
+}
 
 pub(super) fn handle_storage_mutation(
     hub: &Hub,
@@ -102,6 +148,34 @@ pub(super) fn handle_storage_mutation(
             method,
             || payload.clone(),
         );
+    }
+
+    // HTML §11.2.1: dispatch DOM `storage` event to other same-origin pages in
+    // the same BrowserContext when `localStorage` changes.
+    if origin != "://" {
+        let peer_engines: Vec<String> = hub
+            .pages
+            .values()
+            .filter(|p| {
+                p.target_id != target
+                    && p.owner == owner
+                    && p.context == context
+                    && security_origin(&p.url) == origin
+            })
+            .map(|p| p.engine_session.clone())
+            .collect();
+        if !peer_engines.is_empty() && tokio::runtime::Handle::try_current().is_ok() {
+            let k_lit = serde_json::to_string(&key).unwrap_or_else(|_| "null".into());
+            let o_lit = serde_json::to_string(&old_val).unwrap_or_else(|_| "null".into());
+            let n_lit = serde_json::to_string(&new_val).unwrap_or_else(|_| "null".into());
+            let u_lit = serde_json::to_string(&page_url).unwrap_or_else(|_| "\"\"".into());
+            let js = format!(
+                "(function(){{try{{window.dispatchEvent(new StorageEvent('storage',{{key:{k_lit},oldValue:{o_lit},newValue:{n_lit},url:{u_lit},storageArea:window.localStorage}}));}}catch(_){{}}}})();"
+            );
+            for eng in peer_engines {
+                enqueue_peer_storage_eval(eng, js.clone());
+            }
+        }
     }
 }
 

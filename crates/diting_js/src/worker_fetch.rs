@@ -48,6 +48,7 @@ pub(crate) struct ResolvedTopScript {
     pub resp_reporting_endpoints: Option<String>,
     pub resp_report_to: Option<String>,
     pub resp_referrer_policy: Option<String>,
+    pub resp_coep: Option<String>,
     pub timing: Option<WorkerTopScriptTiming>,
 }
 
@@ -198,6 +199,7 @@ pub(crate) async fn fetch_worker_http_script(
     wid: &str,
     req_url: &str,
     referrer: &str,
+    referrer_policy: &str,
     require_js_mime_strict: bool,
     credentials: &str,
     same_origin_caller: Option<&str>,
@@ -318,6 +320,7 @@ pub(crate) async fn fetch_worker_http_script(
                                 ),
                                 resp_report_to: header_ci(&hdr_map, "report-to"),
                                 resp_referrer_policy: header_ci(&hdr_map, "referrer-policy"),
+                                resp_coep: header_ci(&hdr_map, "cross-origin-embedder-policy"),
                                 timing: None,
                             });
                         }
@@ -349,6 +352,15 @@ pub(crate) async fn fetch_worker_http_script(
         .map(|d| d.as_secs_f64() * 1000.0)
         .unwrap_or(0.0);
     let started_mono = std::time::Instant::now();
+    let eff_referrer = if referrer.is_empty() {
+        String::new()
+    } else if let Ok(ref_u) = url::Url::parse(referrer) {
+        crate::ops::fetch_referer(referrer_policy, "about:client", &ref_u, &target_url)
+    } else if referrer_policy.eq_ignore_ascii_case("no-referrer") {
+        String::new()
+    } else {
+        referrer.to_string()
+    };
     let send_cookies = credentials != "omit";
     let (status, raw_final_url, hdr_map, body_bytes, from_cache, next_hop_proto) = if let Some(hc) =
         env.http_client.as_ref().filter(|_| send_cookies)
@@ -364,7 +376,7 @@ pub(crate) async fn fetch_worker_http_script(
                 &target_url,
                 env.callbacks.as_deref(),
                 res_type,
-                (!referrer.is_empty()).then_some(referrer),
+                (!eff_referrer.is_empty()).then_some(eff_referrer.as_str()),
             )
             .await
             .map_err(|e| {
@@ -429,6 +441,13 @@ pub(crate) async fn fetch_worker_http_script(
             let mut req_builder = client
                 .get(cur_url.as_str())
                 .header("Accept", "application/javascript, text/javascript, */*");
+            let hop_ref = parsed_ref
+                .as_ref()
+                .map(|du| crate::ops::fetch_referer(referrer_policy, "about:client", du, &cur_url))
+                .unwrap_or_default();
+            if !hop_ref.is_empty() {
+                req_builder = req_builder.header("Referer", hop_ref);
+            }
             let hop_cross_site = parsed_ref
                 .as_ref()
                 .map(|init| !diting_net::site::is_same_site(init, &cur_url))
@@ -607,6 +626,7 @@ pub(crate) async fn fetch_worker_http_script(
         resp_reporting_endpoints: header_ci(&hdr_map, "reporting-endpoints"),
         resp_report_to: header_ci(&hdr_map, "report-to"),
         resp_referrer_policy: header_ci(&hdr_map, "referrer-policy"),
+        resp_coep: header_ci(&hdr_map, "cross-origin-embedder-policy"),
         timing: Some(timing),
     })
 }
@@ -682,6 +702,7 @@ pub(crate) async fn resolve_top_level_worker_script_ex(
             resp_reporting_endpoints: None,
             resp_report_to: None,
             resp_referrer_policy: None,
+            resp_coep: None,
             timing: None,
         });
     }
@@ -717,6 +738,7 @@ pub(crate) async fn resolve_top_level_worker_script_ex(
             resp_reporting_endpoints: None,
             resp_report_to: None,
             resp_referrer_policy: None,
+            resp_coep: None,
             timing: None,
         });
     }
@@ -732,6 +754,7 @@ pub(crate) async fn resolve_top_level_worker_script_ex(
             &spec.wid,
             &spec.script_url,
             &spec.parent_href,
+            &spec.creator_referrer_policy,
             spec.is_module,
             eff_creds,
             Some(spec.caller_origin.as_str()),
@@ -790,6 +813,7 @@ pub(crate) fn build_sync_import_fetcher(
                                     &wid_owned,
                                     &url_owned,
                                     &origin_owned,
+                                    "",
                                     false,
                                     "same-origin",
                                     None,
@@ -871,6 +895,7 @@ mod tests {
             mime: "text/javascript".to_string(),
             origin: "https://a.test".to_string(),
             partition_key: String::new(),
+            owner_id: String::new(),
         };
         let spec = WorkerSpawnSpec {
             wid: "w-r65-blob".to_string(),
@@ -883,12 +908,19 @@ mod tests {
             partition_key: String::new(),
             parent_time_origin: 0.0,
             parent_is_secure_context: true,
+            parent_coi: false,
+            is_shared: false,
+            extended_lifetime: false,
+            initial_connect_port: None,
+            shared_key: None,
+            shared_lifecycle: None,
             csp_blocked: false,
             creator_csp: String::new(),
             creator_csp_ro: String::new(),
             creator_reporting_endpoints: String::new(),
             creator_report_to: String::new(),
             creator_referrer: String::new(),
+            creator_referrer_policy: String::new(),
             navigator: WorkerNavigatorInit::default(),
             snapshotted_blob: Some(big_blob),
             nesting_depth: 0,

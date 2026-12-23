@@ -657,3 +657,226 @@ async fn dedicated_worker_deep_recursion_throws_range_error_without_sigsegv() {
         .unwrap();
     assert_eq!(out.value.unwrap(), serde_json::json!("RangeError"));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn track_a4_cross_isolate_readable_stream_and_sab_coi_transfer() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.set_url("https://track-a4.test/");
+    rt.enable_cross_origin_isolated();
+    let out = rt
+        .evaluate_remote(
+            r#"(async () => {
+                // 1. ReadableStream chunk streaming + subclass prototype flattening across DedicatedWorker
+                const rsWorkerSrc = `
+                    onmessage = async (ev) => {
+                        if (ev.data.kind === 'read') {
+                            const r = ev.data.stream.getReader();
+                            const chunks = [];
+                            while (true) {
+                                const { done, value } = await r.read();
+                                if (done) break;
+                                chunks.push(value);
+                            }
+                            postMessage({ kind: 'read', chunks, portsLen: ev.ports.length });
+                        } else if (ev.data.kind === 'echo') {
+                            postMessage({ kind: 'echo', stream: ev.data.stream }, [ev.data.stream]);
+                        } else if (ev.data.kind === 'sab') {
+                            const view = new Int32Array(ev.data.sab);
+                            Atomics.store(view, 0, 99);
+                            postMessage({ kind: 'sab', coi: self.crossOriginIsolated });
+                        }
+                    };
+                `;
+                const wUrl = URL.createObjectURL(new Blob([rsWorkerSrc], { type: 'application/javascript' }));
+                const w = new Worker(wUrl);
+
+                const stream = new ReadableStream({
+                    start(ctrl) {
+                        ctrl.enqueue('alpha');
+                        ctrl.enqueue('beta');
+                        ctrl.close();
+                    }
+                });
+                const readRes = await new Promise((resolve, reject) => {
+                    w.onerror = (e) => reject(new Error(e.message));
+                    w.onmessage = (e) => e.data.kind === 'read' && resolve(e.data);
+                    w.postMessage({ kind: 'read', stream }, [stream]);
+                });
+
+                class SubStream extends ReadableStream {}
+                const sub = new SubStream();
+                const echoBack = await new Promise((resolve, reject) => {
+                    w.onerror = (e) => reject(new Error(e.message));
+                    w.onmessage = (e) => e.data.kind === 'echo' && resolve(e.data.stream);
+                    w.postMessage({ kind: 'echo', stream: sub }, [sub]);
+                });
+                const protoMatches = Object.getPrototypeOf(echoBack) === ReadableStream.prototype;
+
+                // 2. SharedArrayBuffer zero-copy mutation across Isolates under COI
+                const sab = new SharedArrayBuffer(16);
+                const mainView = new Int32Array(sab);
+                Atomics.store(mainView, 0, 7);
+                const sabRes = await new Promise((resolve, reject) => {
+                    w.onerror = (e) => reject(new Error(e.message));
+                    w.onmessage = (e) => e.data.kind === 'sab' && resolve(e.data);
+                    w.postMessage({ kind: 'sab', sab });
+                });
+                const observedSab = Atomics.load(mainView, 0);
+
+                w.terminate();
+                URL.revokeObjectURL(wUrl);
+                return {
+                    chunks: readRes.chunks,
+                    portsLen: readRes.portsLen,
+                    protoMatches,
+                    workerCoi: sabRes.coi,
+                    observedSab,
+                };
+            })()"#,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.value.unwrap(),
+        serde_json::json!({
+            "chunks": ["alpha", "beta"],
+            "portsLen": 0,
+            "protoMatches": true,
+            "workerCoi": true,
+            "observedSab": 99,
+        })
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn track_a4_threaded_shared_worker_nested_child_and_iframe_lock_release() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.set_url("https://shared-a4.test/");
+    let out = rt
+        .evaluate_remote(
+            r#"(async () => {
+                const childSrc = "let n = 0; onmessage = () => postMessage(++n);";
+                const childUrl = URL.createObjectURL(new Blob([childSrc], { type: 'application/javascript' }));
+                const swSrc = `
+                    let child;
+                    onconnect = (ev) => {
+                        const port = ev.ports[0];
+                        port.onmessage = () => {
+                            child ??= new Worker(${JSON.stringify(childUrl)});
+                            child.onmessage = (ce) => port.postMessage(ce.data);
+                            child.postMessage(null);
+                        };
+                    };
+                `;
+                const swUrl = URL.createObjectURL(new Blob([swSrc], { type: 'application/javascript' }));
+                const sw1 = new SharedWorker(swUrl, 'shared-counter');
+                const sw2 = new SharedWorker(swUrl, 'shared-counter');
+                const ask = (sw) => new Promise((resolve) => {
+                    sw.port.onmessage = (e) => resolve(e.data);
+                    sw.port.postMessage('inc');
+                });
+                const c1 = await ask(sw1);
+                const c2 = await ask(sw2);
+                sw1.port.close();
+                sw2.port.close();
+
+                // Per-iframe navigator.locks ownership releases automatically when iframe is removed
+                const frame = document.createElement('iframe');
+                document.body.appendChild(frame);
+                await new Promise((resolve) => {
+                    frame.contentWindow.navigator.locks.request('iframe-owned', () => {
+                        resolve();
+                        return new Promise(() => {});
+                    });
+                });
+                const heldBeforeRemove = await navigator.locks.request('iframe-owned', { ifAvailable: true }, (l) => l === null);
+                frame.remove();
+                const acquiredAfterRemove = await navigator.locks.request('iframe-owned', { ifAvailable: true }, (l) => l !== null);
+
+                URL.revokeObjectURL(swUrl);
+                URL.revokeObjectURL(childUrl);
+                return { c1, c2, heldBeforeRemove, acquiredAfterRemove };
+            })()"#,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.value.unwrap(),
+        serde_json::json!({
+            "c1": 1,
+            "c2": 2,
+            "heldBeforeRemove": true,
+            "acquiredAfterRemove": true,
+        })
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn track_a4_iframe_after_head_script_imagebitmap_and_postmessage_macrotask() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.set_url("https://msg-a4.test/");
+    let out = rt
+        .evaluate_remote(
+            r#"(async () => {
+                // 1. window.postMessage runs as a macrotask (after microtasks)
+                const order = [];
+                const msgDone = new Promise((resolve) => {
+                    window.addEventListener('message', (e) => {
+                        if (e.data === 'mt-check') {
+                            order.push('message');
+                            resolve();
+                        }
+                    });
+                });
+                window.postMessage('mt-check', '*');
+                Promise.resolve().then(() => order.push('microtask'));
+                await msgDone;
+
+                // 2. HTML5 after-head <script> between </head> and <body> + ImageBitmap RGBA transfer
+                const c = document.createElement('canvas');
+                c.width = c.height = 2;
+                const ctx = c.getContext('2d');
+                ctx.fillStyle = 'gray';
+                ctx.fillRect(0, 0, 2, 2);
+                const ib = await createImageBitmap(c);
+
+                const frame = document.createElement('iframe');
+                frame.srcdoc = '<!doctype html><html><head><title>t</title></head>' +
+                    '<script>addEventListener("message", (e) => {' +
+                    'const dc = document.createElement("canvas"); dc.width = e.data.image.width; dc.height = e.data.image.height;' +
+                    'const dx = dc.getContext("2d"); dx.drawImage(e.data.image, 0, 0);' +
+                    'const px = Array.from(dx.getImageData(0, 0, 1, 1).data);' +
+                    'e.source.postMessage({ tag: "img", px }, "*");' +
+                    '});<' + '/script><body></body></html>';
+                document.body.appendChild(frame);
+                await new Promise((resolve) => { frame.onload = resolve; });
+                const px = await new Promise((resolve) => {
+                    window.addEventListener('message', function h(e) {
+                        if (e.data && e.data.tag === 'img') {
+                            window.removeEventListener('message', h);
+                            resolve(e.data.px);
+                        }
+                    });
+                    frame.contentWindow.postMessage({ image: ib }, '*', [ib]);
+                });
+                frame.remove();
+                return { order, px, neuteredWidth: ib.width };
+            })()"#,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.value.unwrap(),
+        serde_json::json!({
+            "order": ["microtask", "message"],
+            "px": [128, 128, 128, 255],
+            "neuteredWidth": 0,
+        })
+    );
+}
