@@ -384,8 +384,12 @@ impl RuleDeps {
                 | PseudoClass::Indeterminate
                 | PseudoClass::Link
                 | PseudoClass::Visited
-                | PseudoClass::Root
-                | PseudoClass::Open => self.wild = true,
+                | PseudoClass::Root => self.wild = true,
+                PseudoClass::Open => {
+                    self.wild = true;
+                    self.state = true;
+                    attrs.push("open".into());
+                }
                 PseudoClass::InRange | PseudoClass::OutOfRange => {
                     self.wild = true;
                     attrs.push("min".into());

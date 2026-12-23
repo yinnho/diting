@@ -4,7 +4,7 @@
 use super::cssom_used::side_css;
 #[cfg(feature = "screenshot")]
 pub(crate) use super::cssom_used::{
-    apply_resolved_extras, cb_inline_for, cb_pad_box, compute_resolved_extras,
+    apply_resolved_extras_for_pseudo, cb_inline_for, cb_pad_box, compute_resolved_extras,
     compute_style_only_extras, content_block_for, used_geometry, PlacedBox, ResolvedExtras,
 };
 
@@ -530,13 +530,12 @@ fn computed_box(
             }
             .into(),
         ),
-        // Same declared-keyword convention: `text` or the CSS initial's
-        // border-box. The -webkit- alias reads through here too.
         "background-clip" => Some(
-            if s.background_clip_text {
-                "text"
-            } else {
-                "border-box"
+            match s.background_clip {
+                Some(BackgroundClip::PaddingBox) => "padding-box",
+                Some(BackgroundClip::ContentBox) => "content-box",
+                Some(BackgroundClip::Text) => "text",
+                Some(BackgroundClip::BorderBox) | None => "border-box",
             }
             .into(),
         ),
@@ -832,35 +831,35 @@ fn computed_color_spacing(
         // Chrome answers 0px whenever the style is none/hidden — the width
         // keyword stays declared but the used border is gone (`border: none`
         // on a webtop iframe must not shrink its document's viewport).
-        "border-top-width" => Some(if s.border_style.is_some() {
+        "border-top-width" => Some(if s.border_style_side(0).is_some() {
             side_css(&s.border_width.top)
         } else {
             "0px".into()
         }),
-        "border-right-width" => Some(if s.border_style.is_some() {
+        "border-right-width" => Some(if s.border_style_side(1).is_some() {
             side_css(&s.border_width.right)
         } else {
             "0px".into()
         }),
-        "border-bottom-width" => Some(if s.border_style.is_some() {
+        "border-bottom-width" => Some(if s.border_style_side(2).is_some() {
             side_css(&s.border_width.bottom)
         } else {
             "0px".into()
         }),
-        "border-left-width" => Some(if s.border_style.is_some() {
+        "border-left-width" => Some(if s.border_style_side(3).is_some() {
             side_css(&s.border_width.left)
         } else {
             "0px".into()
         }),
-        // #207: the style/color longhands were absent, so the JS mask served
-        // "" where Chrome answers the keyword / resolved color. Style is the
-        // declared keyword (uniform across sides — per-side styles are a later
-        // batch) with `none` for the initial; color is currentcolor resolved
-        // Chrome-style (declared border color, else the element's color, else
-        // black).
         "border-top-style" | "border-right-style" | "border-bottom-style" | "border-left-style" => {
+            let side = match prop {
+                "border-top-style" => 0,
+                "border-right-style" => 1,
+                "border-bottom-style" => 2,
+                _ => 3,
+            };
             Some(
-                match s.border_style {
+                match s.border_style_side(side) {
                     Some(BorderStyle::Solid) => "solid",
                     Some(BorderStyle::Dashed) => "dashed",
                     Some(BorderStyle::Dotted) => "dotted",
@@ -871,12 +870,16 @@ fn computed_color_spacing(
             )
         }
         "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color" => {
-            // #17: the declared spelling wins (border-modern, else the
-            // element's own color-modern when border falls back to
-            // currentcolor), else the legacy rgb() chain.
-            Some(match s.border_color_modern.or(s.color_modern) {
+            let side = match prop {
+                "border-top-color" => 0,
+                "border-right-color" => 1,
+                "border-bottom-color" => 2,
+                _ => 3,
+            };
+            let (bc, bcm) = s.border_color_side(side);
+            Some(match bcm.or(s.color_modern) {
                 Some(m) => m.to_css(),
-                None => match s.border_color.or(s.color) {
+                None => match bc.or(s.color) {
                     Some(c) => color(&c),
                     None => "rgb(0, 0, 0)".into(),
                 },
@@ -1284,7 +1287,13 @@ fn computed_transform_motion(
         "animation-name" => Some(
             s.animation
                 .as_ref()
-                .map(|a| a.name.clone())
+                .map(|a| {
+                    if a.name.is_empty() {
+                        "none".into()
+                    } else {
+                        a.name.clone()
+                    }
+                })
                 .unwrap_or_else(|| "none".into()),
         ),
         "animation-duration" => Some(format!(
@@ -1302,8 +1311,14 @@ fn computed_transform_motion(
                 .unwrap_or(Easing::CubicBezier(0.25, 0.1, 0.25, 1.0)),
         )),
         "animation-fill-mode" => Some(
-            match s.animation.as_ref().map(|a| a.fill_forwards) {
-                Some(true) => "forwards",
+            match s
+                .animation
+                .as_ref()
+                .map(|a| (a.fill_forwards, a.fill_backwards))
+            {
+                Some((true, true)) => "both",
+                Some((true, false)) => "forwards",
+                Some((false, true)) => "backwards",
                 _ => "none",
             }
             .into(),
@@ -1313,8 +1328,22 @@ fn computed_transform_motion(
             Some(v) => format_number(v),
             None => "1".into(),
         }),
-        "animation-direction" => Some("normal".into()),
-        "animation-play-state" => Some("running".into()),
+        "animation-direction" => Some(
+            match s.animation.as_ref().map(|a| a.direction) {
+                Some(1) => "reverse",
+                Some(2) => "alternate",
+                Some(3) => "alternate-reverse",
+                _ => "normal",
+            }
+            .into(),
+        ),
+        "animation-play-state" => Some(
+            match s.animation.as_ref().map(|a| a.paused) {
+                Some(true) => "paused",
+                _ => "running",
+            }
+            .into(),
+        ),
         "animation-timeline" => Some(
             s.animation_timeline
                 .as_deref()

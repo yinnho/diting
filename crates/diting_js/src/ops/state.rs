@@ -63,12 +63,15 @@ pub(crate) type ParsedSheets = std::sync::Arc<(
     diting_css::props::RegistrySnapshot,
 )>;
 
-/// Arc-shared parsed shadow-root stylesheet pair (rules, keyframes) cached per
-/// unique shadow sheet text + media/viewport key so multi-shadow-root pages
+/// Arc-shared parsed shadow-root stylesheet tuple `(rules, keyframes, @property snapshot)`
+/// cached per unique shadow sheet text + media/viewport key so multi-shadow-root pages
 /// do not re-parse identical component stylesheets on every cascade.
 #[cfg(feature = "screenshot")]
-pub(crate) type ParsedShadowSheet =
-    std::sync::Arc<(Vec<diting_css::ParsedRule>, diting_css::KeyframesMap)>;
+pub(crate) type ParsedShadowSheet = std::sync::Arc<(
+    Vec<diting_css::ParsedRule>,
+    diting_css::KeyframesMap,
+    diting_css::props::RegistrySnapshot,
+)>;
 
 /// One pre-filtered stylesheet rule carrying only non-`--*` declarations that
 /// mention `var(`, `background-attachment`, or `perspective-origin`:
@@ -430,6 +433,11 @@ pub struct JsState {
     #[cfg(feature = "screenshot")]
     pub(super) shadow_sheet_parse_cache:
         std::cell::RefCell<std::collections::HashMap<u64, ParsedShadowSheet>>,
+    /// Merged light + shadow `@property` registry snapshot for the most recent
+    /// cascade when shadow stylesheets declare `@property` rules.
+    #[cfg(feature = "screenshot")]
+    pub(super) effective_props_snap:
+        std::cell::RefCell<Option<diting_css::props::RegistrySnapshot>>,
     /// Real per-request timings backing
     /// `performance.getEntriesByType('resource')` (#126). Populated by the
     /// navigation pipeline (stylesheet + script fetches); the JS fetch/XHR
@@ -475,6 +483,12 @@ pub struct JsState {
     /// `anim_lifecycle` while active `@keyframes` animations are running.
     #[cfg(feature = "screenshot")]
     pub(crate) live_css_time: std::cell::Cell<Option<f64>>,
+    /// Sparse live WAAPI / `CSSTransition` `--*` custom-property overrides
+    /// injected into the single Rust cascade pass so `var()` and inheritance
+    /// resolve identically for animated and static custom properties.
+    #[cfg(feature = "screenshot")]
+    pub(crate) anim_custom_overrides:
+        std::cell::RefCell<Option<std::sync::Arc<diting_layout::AnimCustomOverrides>>>,
     /// Max (delay + duration) over every element's computed `animation`,
     /// recomputed each layout run. The video pump uses it as the timeline
     /// extent for CSS-animated pages (no `__timelines` needed).
@@ -868,6 +882,7 @@ impl JsState {
         self.release_layout_run_quiet();
         self.last_layout_solve_at.set(None);
         *self.sheet_parse_cache.borrow_mut() = None;
+        *self.effective_props_snap.borrow_mut() = None;
         *self.var_rules_cache.borrow_mut() = None;
         self.web_fonts.borrow_mut().clear_parse_caches();
         self.image_decode_cache.clear();
@@ -1029,6 +1044,8 @@ impl JsState {
             #[cfg(feature = "screenshot")]
             live_css_time: std::cell::Cell::new(None),
             #[cfg(feature = "screenshot")]
+            anim_custom_overrides: std::cell::RefCell::new(None),
+            #[cfg(feature = "screenshot")]
             css_extent: std::cell::Cell::new(0.0),
             #[cfg(feature = "screenshot")]
             css_transitions: std::cell::RefCell::new(Vec::new()),
@@ -1066,6 +1083,8 @@ impl JsState {
             var_rules_cache: std::cell::RefCell::new(None),
             #[cfg(feature = "screenshot")]
             shadow_sheet_parse_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
+            #[cfg(feature = "screenshot")]
+            effective_props_snap: std::cell::RefCell::new(None),
             resource_timings: Rc::new(std::cell::RefCell::new(Vec::new())),
             pending_async_rt: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             codecs: std::cell::RefCell::new(super::compression::CodecRegistry::default()),

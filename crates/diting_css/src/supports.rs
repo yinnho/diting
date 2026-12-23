@@ -134,7 +134,45 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
     if has_unescaped_bang(value) {
         return false;
     }
+    let is_known_prop =
+        SUPPORTED.contains(&name_l.as_str()) || CHROME_EXTRA_PROPS.contains(&name_l.as_str());
+    if !is_known_prop {
+        return false;
+    }
+    if value.to_ascii_lowercase().contains("var(") {
+        return crate::vars::is_valid_var_syntax(value);
+    }
     if CHROME_EXTRA_PROPS.contains(&name_l.as_str()) && !SUPPORTED.contains(&name_l.as_str()) {
+        if name_l == "border-spacing" {
+            let fctx = crate::FontCtx::default();
+            let toks = crate::props_compute::split_top_ws(value.trim());
+            return (1..=2).contains(&toks.len())
+                && toks
+                    .iter()
+                    .all(|t| crate::props_compute::eval_typed_dim(t, "<length>", &fctx).is_some());
+        }
+        if name_l == "text-indent" {
+            let fctx = crate::FontCtx::default();
+            let toks = crate::props_compute::split_top_ws(value.trim());
+            let mut has_lp = false;
+            let mut has_hanging = false;
+            let mut has_each_line = false;
+            for t in toks {
+                if t.eq_ignore_ascii_case("hanging") && !has_hanging {
+                    has_hanging = true;
+                } else if t.eq_ignore_ascii_case("each-line") && !has_each_line {
+                    has_each_line = true;
+                } else if !has_lp
+                    && crate::props_compute::eval_typed_dim(t, "<length-percentage>", &fctx)
+                        .is_some()
+                {
+                    has_lp = true;
+                } else {
+                    return false;
+                }
+            }
+            return has_lp;
+        }
         // Parsed-and-ignored properties: true for any sane value (never
         // `subgrid`, whose layout this engine does not do — #20 verified:
         // Chrome aligns subgridded cols to the parent's resolved tracks
@@ -143,9 +181,6 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
         return !value.is_empty()
             && !value.eq_ignore_ascii_case("subgrid")
             && !value.contains("subgrid");
-    }
-    if !SUPPORTED.contains(&name_l.as_str()) {
-        return false;
     }
     let name = name_l.as_str();
     // Unitless nonzero lengths are invalid everywhere (upstream 2c12b5a) —

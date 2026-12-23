@@ -47,7 +47,129 @@ fn is_css_wide_keyword(v: &str) -> bool {
     )
 }
 
-fn normalize_unmodeled_var_value(prop: &str, raw: &str) -> Option<String> {
+fn fmt_po_px(v: f64) -> String {
+    let v = if v.abs() < 1e-6 { 0.0 } else { v };
+    let r = v.round();
+    if (v - r).abs() < 1e-4 {
+        format!("{}px", r as i64)
+    } else {
+        let s = format!("{v:.4}");
+        let s = s.trim_end_matches('0').trim_end_matches('.');
+        format!("{s}px")
+    }
+}
+
+fn split_top_ws(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start: Option<usize> = None;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => {
+                depth += 1;
+                if start.is_none() {
+                    start = Some(i);
+                }
+            }
+            ')' => depth = (depth - 1).max(0),
+            c if depth == 0 && c.is_whitespace() => {
+                if let Some(st) = start.take() {
+                    out.push(&s[st..i]);
+                }
+            }
+            _ => {
+                if start.is_none() {
+                    start = Some(i);
+                }
+            }
+        }
+    }
+    if let Some(st) = start {
+        out.push(&s[st..]);
+    }
+    out
+}
+
+fn resolve_perspective_origin(
+    raw: &str,
+    origin_box: Option<(f32, f32)>,
+    fonts: &diting_css::FontCtx,
+) -> Option<String> {
+    let toks = split_top_ws(raw.trim());
+    let is_h = |t: &str| t.eq_ignore_ascii_case("left") || t.eq_ignore_ascii_case("right");
+    let is_v = |t: &str| t.eq_ignore_ascii_case("top") || t.eq_ignore_ascii_case("bottom");
+    let is_c = |t: &str| t.eq_ignore_ascii_case("center");
+    let is_kw = |t: &str| is_h(t) || is_v(t) || is_c(t);
+
+    let (x_tok, y_tok): (&str, &str) = match toks.as_slice() {
+        [a] => {
+            if is_v(a) {
+                ("center", *a)
+            } else {
+                (*a, "center")
+            }
+        }
+        [a, b] => {
+            if (is_h(a) && is_h(b)) || (is_v(a) && is_v(b)) {
+                return None;
+            }
+            if is_v(a) || is_h(b) {
+                if is_kw(a) && is_kw(b) {
+                    (*b, *a)
+                } else {
+                    return None;
+                }
+            } else {
+                (*a, *b)
+            }
+        }
+        _ => return None,
+    };
+    let parse_axis = |tok: &str, horiz: bool| -> Option<(f64, f64)> {
+        if tok.eq_ignore_ascii_case("center") {
+            Some((0.0, 50.0))
+        } else if (horiz && tok.eq_ignore_ascii_case("left"))
+            || (!horiz && tok.eq_ignore_ascii_case("top"))
+        {
+            Some((0.0, 0.0))
+        } else if (horiz && tok.eq_ignore_ascii_case("right"))
+            || (!horiz && tok.eq_ignore_ascii_case("bottom"))
+        {
+            Some((0.0, 100.0))
+        } else {
+            diting_css::eval_typed_dim(tok, "<length-percentage>", fonts)
+        }
+    };
+    let (x_px, x_pct) = parse_axis(x_tok, true)?;
+    let (y_px, y_pct) = parse_axis(y_tok, false)?;
+    if let Some((w, h)) = origin_box {
+        let x = x_px + (x_pct / 100.0) * f64::from(w);
+        let y = y_px + (y_pct / 100.0) * f64::from(h);
+        Some(format!("{} {}", fmt_po_px(x), fmt_po_px(y)))
+    } else {
+        let fmt_comp = |px: f64, pct: f64| -> String {
+            if pct.abs() < 1e-9 {
+                fmt_po_px(px)
+            } else if px.abs() < 1e-9 {
+                format!("{pct}%")
+            } else {
+                format!("calc({pct}% + {})", fmt_po_px(px))
+            }
+        };
+        Some(format!(
+            "{} {}",
+            fmt_comp(x_px, x_pct),
+            fmt_comp(y_px, y_pct)
+        ))
+    }
+}
+
+fn normalize_unmodeled_var_value(
+    prop: &str,
+    raw: &str,
+    origin_box: Option<(f32, f32)>,
+    fonts: &diting_css::FontCtx,
+) -> Option<String> {
     let v = raw.trim();
     if v.is_empty() || is_css_wide_keyword(v) {
         return None;
@@ -80,7 +202,7 @@ fn normalize_unmodeled_var_value(prop: &str, raw: &str) -> Option<String> {
             };
             ok.then(|| toks.join(" "))
         }
-        "perspective-origin" => Some(v.to_string()),
+        "perspective-origin" => resolve_perspective_origin(v, origin_box, fonts),
         _ => {
             if diting_css::supports_declaration(prop, v) {
                 Some(v.to_string())
@@ -89,143 +211,6 @@ fn normalize_unmodeled_var_value(prop: &str, raw: &str) -> Option<String> {
             }
         }
     }
-}
-
-fn is_valid_custom_name(name: &str) -> bool {
-    name.len() > 2
-        && name.starts_with("--")
-        && !name.bytes().any(|b| {
-            b.is_ascii_whitespace()
-                || matches!(
-                    b,
-                    b'{' | b'}' | b'[' | b']' | b'(' | b')' | b';' | b',' | b':' | b'!'
-                )
-        })
-}
-
-fn substitute_vars_unmodeled(
-    value: &str,
-    custom: &diting_css::CustomProps,
-    depth: usize,
-) -> Option<String> {
-    if depth > 12 {
-        return None;
-    }
-    if !contains_var_ci(value) {
-        return Some(value.to_string());
-    }
-    let mut out = String::with_capacity(value.len());
-    let mut rest = value;
-    loop {
-        let Some(start) = rest
-            .as_bytes()
-            .windows(4)
-            .position(|w| w.eq_ignore_ascii_case(b"var("))
-        else {
-            out.push_str(rest);
-            break;
-        };
-        let bytes = rest.as_bytes();
-        let mut stack = vec![b'('];
-        let mut quote: Option<u8> = None;
-        let mut comma_idx: Option<usize> = None;
-        let mut i = start + 4;
-        let mut end = None;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if let Some(q) = quote {
-                if b == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if b == q {
-                    quote = None;
-                }
-                i += 1;
-                continue;
-            }
-            match b {
-                b'"' | b'\'' => {
-                    if comma_idx.is_none() && stack.len() == 1 {
-                        return None;
-                    }
-                    quote = Some(b);
-                }
-                b'(' | b'[' | b'{' => {
-                    if comma_idx.is_none() && stack.len() == 1 {
-                        return None;
-                    }
-                    stack.push(b);
-                }
-                b')' => {
-                    if stack.last() != Some(&b'(') {
-                        return None;
-                    }
-                    stack.pop();
-                    if stack.is_empty() {
-                        end = Some(i);
-                        break;
-                    }
-                }
-                b']' => {
-                    if stack.last() != Some(&b'[') {
-                        return None;
-                    }
-                    stack.pop();
-                }
-                b'}' => {
-                    if stack.last() != Some(&b'{') {
-                        return None;
-                    }
-                    stack.pop();
-                }
-                b',' if stack.len() == 1 && comma_idx.is_none() => comma_idx = Some(i),
-                b';' | b'!' if stack.len() == 1 => return None,
-                _ => {}
-            }
-            i += 1;
-        }
-        let (inner_end, next_off) = match end {
-            Some(p) => (p, p + 1),
-            None => {
-                if stack.iter().any(|&d| d == b'[' || d == b'{') {
-                    return None;
-                }
-                (bytes.len(), bytes.len())
-            }
-        };
-        let (name_raw, fb_raw) = match comma_idx {
-            Some(ci) => (&rest[start + 4..ci], Some(&rest[ci + 1..inner_end])),
-            None => (&rest[start + 4..inner_end], None),
-        };
-        let name = name_raw.trim();
-        if !is_valid_custom_name(name) {
-            return None;
-        }
-        let repl = match custom
-            .get(name)
-            .and_then(|v| substitute_vars_unmodeled(v, custom, depth + 1))
-        {
-            Some(r) => r,
-            None => {
-                let f = fb_raw?;
-                let ft = f.trim();
-                let f_eff = if ft.is_empty() && !f.is_empty() {
-                    " "
-                } else {
-                    ft
-                };
-                substitute_vars_unmodeled(f_eff, custom, depth + 1)?
-            }
-        };
-        out.push_str(&rest[..start]);
-        out.push_str(&repl);
-        if out.len() > 64 * 1024 {
-            return None;
-        }
-        rest = &rest[next_off..];
-    }
-    Some(out)
 }
 
 /// Properties that `computed_style_snapshot_json` ALWAYS emits for
@@ -365,6 +350,12 @@ pub(super) fn is_always_emitted_prop(prop: &str) -> bool {
             | "top"
             | "right"
             | "bottom"
+            | "width"
+            | "height"
+            | "min-width"
+            | "max-width"
+            | "min-height"
+            | "max-height"
     )
 }
 
@@ -505,6 +496,9 @@ pub(super) fn populate_unmodeled_var_props(
     custom: &diting_css::CustomProps,
     is_iframe_node: bool,
     emitted_cond: u16,
+    origin_box: Option<(f32, f32)>,
+    own_font_size: f32,
+    viewport: (f32, f32),
     out: &mut Vec<(String, String)>,
 ) {
     let mut normal_unmodeled: HashMap<Cow<'_, str>, Cow<'_, str>> = HashMap::new();
@@ -592,6 +586,12 @@ pub(super) fn populate_unmodeled_var_props(
     let mut merged_custom: Option<diting_css::CustomProps> = None;
     let mut props_guard: Option<diting_css::props::PropsScopeGuard> = None;
     let mut checked_missing = false;
+    let fonts = diting_css::FontCtx {
+        own: own_font_size,
+        root: 16.0,
+        viewport_w: viewport.0,
+        viewport_h: viewport.1,
+    };
     for (prop, raw_val) in normal_unmodeled {
         let resolved: Cow<'_, str> = if contains_var_ci(&raw_val) {
             if !checked_missing {
@@ -607,14 +607,14 @@ pub(super) fn populate_unmodeled_var_props(
                 }
             }
             let custom_ref = merged_custom.as_ref().unwrap_or(custom);
-            match substitute_vars_unmodeled(&raw_val, custom_ref, 0) {
+            match diting_css::substitute_vars(&raw_val, custom_ref, 0) {
                 Some(sub) => Cow::Owned(sub),
                 None => continue, // IACVT -> fall back to initial/inherited default
             }
         } else {
             raw_val
         };
-        if let Some(norm) = normalize_unmodeled_var_value(&prop, &resolved) {
+        if let Some(norm) = normalize_unmodeled_var_value(&prop, &resolved, origin_box, &fonts) {
             out.push((prop.into_owned(), norm));
         }
     }

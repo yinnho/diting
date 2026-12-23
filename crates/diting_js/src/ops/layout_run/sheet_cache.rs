@@ -46,6 +46,7 @@ pub(in crate::ops) enum CssPiece<'a> {
     Sheet {
         body: Cow<'a, str>,
         media: Option<String>,
+        base_url: Option<String>,
     },
     Raw(&'a str),
 }
@@ -65,6 +66,13 @@ impl CssPiece<'_> {
             CssPiece::Raw(_) => None,
         }
     }
+
+    fn base_url(&self) -> Option<&str> {
+        match self {
+            CssPiece::Sheet { base_url, .. } => base_url.as_deref(),
+            CssPiece::Raw(_) => None,
+        }
+    }
 }
 
 #[cfg(feature = "screenshot")]
@@ -73,12 +81,17 @@ pub(in crate::ops) fn push_sheet<'a>(
     css_bytes: &mut usize,
     body: Cow<'a, str>,
     media: Option<String>,
+    base_url: Option<String>,
 ) {
     *css_bytes += body.len() + 1;
     if let Some(ref mq) = media {
         *css_bytes += mq.len() + 12;
     }
-    pieces.push(CssPiece::Sheet { body, media });
+    pieces.push(CssPiece::Sheet {
+        body,
+        media,
+        base_url,
+    });
 }
 
 /// Collect light-tree `<style>` and `<link>` elements in exact document
@@ -152,13 +165,16 @@ pub(in crate::ops) fn env_signature(gs: &JsState) -> String {
 pub(in crate::ops) fn light_css_cache_key(
     css_content_hash: u64,
     css_bytes: usize,
-    reg_props_snap: &[RegisteredPropEntry],
+    _reg_props_snap: &[RegisteredPropEntry],
     env_sig: &str,
 ) -> u64 {
+    // Parsed light stylesheets only depend on stylesheet bytes and media/env
+    // conditions; `CSS.registerProperty` entries are always overlaid on top of
+    // parsed `@property` snapshots via `sync_js_entries` / `PropsScopeGuard`
+    // while `css_key` still hashes `reg_props_snap` for style/layout caching.
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     css_content_hash.hash(&mut hasher);
     css_bytes.hash(&mut hasher);
-    reg_props_snap.hash(&mut hasher);
     env_sig.hash(&mut hasher);
     hasher.finish()
 }
@@ -189,7 +205,7 @@ pub(in crate::ops) fn collect_light_sheets<'a>(
             None
         });
         if let Some(Some(css)) = pi_css {
-            push_sheet(&mut pieces, &mut css_bytes, Cow::Owned(css), None);
+            push_sheet(&mut pieces, &mut css_bytes, Cow::Owned(css), None, None);
         }
     }
     if !els.is_empty() {
@@ -237,7 +253,7 @@ pub(in crate::ops) fn collect_light_sheets<'a>(
                     match edited {
                         Some(ed) => {
                             el.raw().hash(&mut font_meta_h);
-                            push_sheet(&mut pieces, &mut css_bytes, Cow::Borrowed(ed), media);
+                            push_sheet(&mut pieces, &mut css_bytes, Cow::Borrowed(ed), media, None);
                         }
                         None => {
                             let imp_expanded = ext_map.get(&format!("\u{0}style_imp:{}", el.raw()));
@@ -255,12 +271,14 @@ pub(in crate::ops) fn collect_light_sheets<'a>(
                                         &mut css_bytes,
                                         Cow::Borrowed(exp.as_str()),
                                         media,
+                                        None,
                                     ),
                                     None => push_sheet(
                                         &mut pieces,
                                         &mut css_bytes,
                                         Cow::Owned(raw_css),
                                         media,
+                                        None,
                                     ),
                                 }
                             } else {
@@ -301,7 +319,22 @@ pub(in crate::ops) fn collect_light_sheets<'a>(
                         .and_then(|v| v.strip_prefix('\u{2}'))
                     {
                         font_hint_exact = false;
-                        push_sheet(&mut pieces, &mut css_bytes, Cow::Borrowed(edited), media);
+                        let link_base = href.as_deref().filter(|h| !h.is_empty()).and_then(|h| {
+                            let base = doc_base
+                                .get_or_insert_with(|| {
+                                    let doc_url = gs.document.url();
+                                    sheet_base_url(dom, &doc_url)
+                                })
+                                .as_ref();
+                            base.and_then(|b| b.join(h).ok()).map(|u| u.to_string())
+                        });
+                        push_sheet(
+                            &mut pieces,
+                            &mut css_bytes,
+                            Cow::Borrowed(edited),
+                            media,
+                            link_base,
+                        );
                         continue;
                     }
                     let Some(href) = href.filter(|h| !h.is_empty()) else {
@@ -326,6 +359,7 @@ pub(in crate::ops) fn collect_light_sheets<'a>(
                             &mut css_bytes,
                             Cow::Borrowed(body.as_str()),
                             media,
+                            Some(abs),
                         );
                     }
                 }
@@ -353,7 +387,15 @@ pub(in crate::ops) fn hash_css_pieces(pieces: &[CssPiece<'_>], css_bytes: usize)
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for piece in pieces {
         match piece {
-            CssPiece::Sheet { body, media } => {
+            CssPiece::Sheet {
+                body,
+                media,
+                base_url,
+            } => {
+                if let Some(ref b) = base_url {
+                    h.write_u8(0xfe);
+                    h.write(b.as_bytes());
+                }
                 if let Some(mq) = media {
                     h.write(b"@media ");
                     h.write(mq.as_bytes());
@@ -540,7 +582,12 @@ struct PieceCacheKey {
 }
 
 #[cfg(feature = "screenshot")]
-fn hash_piece_key(body: &str, media: Option<&str>, env_hash: u64) -> PieceCacheKey {
+fn hash_piece_key(
+    body: &str,
+    media: Option<&str>,
+    base_url: Option<&str>,
+    env_hash: u64,
+) -> PieceCacheKey {
     let mut h1 = std::collections::hash_map::DefaultHasher::new();
     let mut h2 = super::Fnv1aHasher::default();
     if let Some(mq) = media {
@@ -550,6 +597,17 @@ fn hash_piece_key(body: &str, media: Option<&str>, env_hash: u64) -> PieceCacheK
         h2.write(&[1]);
         h2.write(mq.as_bytes());
         h2.write(&[0xff]);
+    } else {
+        0u8.hash(&mut h1);
+        h2.write(&[0]);
+    }
+    if let Some(bu) = base_url {
+        1u8.hash(&mut h1);
+        h1.write(bu.as_bytes());
+        h1.write_u8(0xfe);
+        h2.write(&[1]);
+        h2.write(bu.as_bytes());
+        h2.write(&[0xfe]);
     } else {
         0u8.hash(&mut h1);
         h2.write(&[0]);
@@ -650,6 +708,7 @@ thread_local! {
 fn parse_single_piece(
     body: &str,
     media: Option<&str>,
+    base_url: Option<&str>,
     scan: PieceScan,
     viewport: (f32, f32),
     media_type: diting_css::CssMediaType,
@@ -680,9 +739,19 @@ fn parse_single_piece(
         wrapped.push_str(" {\n");
         wrapped.push_str(body);
         wrapped.push_str("\n}\n");
-        diting_css::parse_stylesheet_full(&wrapped, viewport, media_type, media_overrides)
+        diting_css::parse_stylesheet_pieces(
+            &[(wrapped.as_str(), base_url)],
+            viewport,
+            media_type,
+            media_overrides,
+        )
     } else {
-        diting_css::parse_stylesheet_full(body, viewport, media_type, media_overrides)
+        diting_css::parse_stylesheet_pieces(
+            &[(body, base_url)],
+            viewport,
+            media_type,
+            media_overrides,
+        )
     };
     let snap = if scan.has_property {
         diting_css::props::registry_snapshot()
@@ -695,33 +764,41 @@ fn parse_single_piece(
 #[cfg(feature = "screenshot")]
 fn parse_concatenated(
     pieces: &[CssPiece<'_>],
-    css_bytes: usize,
+    _css_bytes: usize,
     viewport: (f32, f32),
     media_type: diting_css::CssMediaType,
     media_overrides: &diting_css::MediaOverrides,
     reg_props_snap: &[RegisteredPropEntry],
 ) -> ParsedSheets {
-    let mut css = String::with_capacity(css_bytes);
+    let mut owned_texts: Vec<(String, Option<&str>)> = Vec::with_capacity(pieces.len());
     for piece in pieces {
         match piece {
-            CssPiece::Sheet { body, media } => {
+            CssPiece::Sheet {
+                body,
+                media,
+                base_url,
+            } => {
                 if let Some(mq) = media {
-                    css.push_str("@media ");
-                    css.push_str(mq);
-                    css.push_str(" {\n");
-                    css.push_str(body);
-                    css.push_str("\n}\n");
+                    let mut w = String::with_capacity(body.len() + mq.len() + 12);
+                    w.push_str("@media ");
+                    w.push_str(mq);
+                    w.push_str(" {\n");
+                    w.push_str(body);
+                    w.push_str("\n}\n");
+                    owned_texts.push((w, base_url.as_deref()));
                 } else {
-                    css.push_str(body);
-                    css.push('\n');
+                    owned_texts.push((body.to_string(), base_url.as_deref()));
                 }
             }
-            CssPiece::Raw(s) => css.push_str(s),
+            CssPiece::Raw(s) => owned_texts.push(((*s).to_string(), None)),
         }
     }
+    let piece_refs: Vec<(&str, Option<&str>)> =
+        owned_texts.iter().map(|(s, b)| (s.as_str(), *b)).collect();
     diting_css::props::restore_snapshot(&diting_css::props::RegistrySnapshot::default());
     diting_css::props::sync_js_entries(reg_props_snap);
-    let (r, kf, c) = diting_css::parse_stylesheet_full(&css, viewport, media_type, media_overrides);
+    let (r, kf, c) =
+        diting_css::parse_stylesheet_pieces(&piece_refs, viewport, media_type, media_overrides);
     let snap = diting_css::props::registry_snapshot();
     Arc::new((r, kf, c, snap))
 }
@@ -776,8 +853,9 @@ pub(in crate::ops) fn parse_css_pieces(
     for piece in pieces {
         let body = piece.body();
         let media = piece.media();
+        let base_url = piece.base_url();
         if body.len() >= MIN_CACHEABLE_BYTES {
-            let key = hash_piece_key(body, media, env_hash);
+            let key = hash_piece_key(body, media, base_url, env_hash);
             if let Some(hit) = PIECE_CACHE.with(|c| c.borrow_mut().get(&key)) {
                 if !hit.scan.clean_end {
                     return parse_concatenated(
@@ -878,6 +956,7 @@ pub(in crate::ops) fn parse_css_pieces(
                 let (rules, keyframes, containers, props_snap) = parse_single_piece(
                     piece.body(),
                     piece.media(),
+                    piece.base_url(),
                     scan,
                     viewport,
                     media_type,
@@ -1023,14 +1102,18 @@ pub(in crate::ops) fn collect_shadow_groups(
     )
 }
 
-/// Collect CSS text for an iframe subtree (`<style>` elements in document order,
-/// honoring CSSOM edits `\0style:{nid}`, plus iframe-adopted stylesheets
+/// Collect CSS text for an iframe subtree (`<style>` and `<link rel="stylesheet">`
+/// elements in document order, honoring CSSOM edits `\0style:{nid}`, fetched
+/// external sheets in `ext_map`, and iframe-adopted stylesheets
 /// `\0adopted_iframe:{root_nid}`).
 pub(in crate::ops) fn collect_iframe_css(
     dom: &DomTree,
     root: NodeId,
     ext_map: &HashMap<String, String>,
 ) -> String {
+    let iframe_base = ext_map
+        .get(&format!("\u{0}iframe_base:{}", root.raw()))
+        .and_then(|b| url::Url::parse(b).ok());
     let mut css = String::new();
     let mut stack = dom.children(root);
     stack.reverse();
@@ -1038,23 +1121,54 @@ pub(in crate::ops) fn collect_iframe_css(
         let mut kids = dom.children(cur);
         kids.reverse();
         stack.extend(kids);
-        let is_style = dom
-            .with_node(cur, |n| {
-                n.as_element()
-                    .map(|e| *e.local.to_ascii_lowercase() == *"style")
-            })
-            .flatten()
-            .unwrap_or(false);
-        if is_style {
-            if let Some(ed) = ext_map
-                .get(&format!("\u{0}style:{}", cur.raw()))
-                .and_then(|v| v.strip_prefix('\u{2}'))
-            {
-                css.push_str(ed);
+        let tag_info = dom.with_node(cur, |n| {
+            let e = n.as_element()?;
+            let tag = e.local.to_ascii_lowercase();
+            if &*tag == "style" {
+                Some((true, None, false, false))
+            } else if &*tag == "link" {
+                let rel = n.get_attribute("rel").unwrap_or("").to_ascii_lowercase();
+                let is_sheet = rel.split_ascii_whitespace().any(|t| t == "stylesheet")
+                    && !rel.split_ascii_whitespace().any(|t| t == "alternate");
+                let disabled = n.get_attribute("disabled").is_some();
+                let href = n.get_attribute("href").map(str::to_string);
+                Some((false, href, is_sheet, disabled))
             } else {
-                css.push_str(&dom.text_content(cur));
+                None
             }
-            css.push('\n');
+        });
+        match tag_info.flatten() {
+            Some((true, _, _, _)) => {
+                if let Some(ed) = ext_map
+                    .get(&format!("\u{0}style:{}", cur.raw()))
+                    .and_then(|v| v.strip_prefix('\u{2}'))
+                {
+                    css.push_str(ed);
+                } else {
+                    css.push_str(&dom.text_content(cur));
+                }
+                css.push('\n');
+            }
+            Some((false, Some(href), true, false)) => {
+                let trimmed = href.trim();
+                if !trimmed.is_empty() {
+                    let abs = iframe_base
+                        .as_ref()
+                        .and_then(|b| b.join(trimmed).ok())
+                        .map(|u| u.to_string())
+                        .or_else(|| {
+                            (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+                                .then(|| trimmed.to_string())
+                        });
+                    if let Some(abs_url) = abs {
+                        if let Some(sheet_css) = ext_map.get(&abs_url) {
+                            css.push_str(sheet_css);
+                            css.push('\n');
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
     if let Some(adopted) = ext_map.get(&format!("\u{0}adopted_iframe:{}", root.raw())) {

@@ -4,8 +4,28 @@
 //! names the color and length probes a shorthand token is tested against.
 
 use crate::color::parse_color;
-use crate::geom::{parse_css_length, resolve_len, FontCtx, Length};
+use crate::color_modern::ModernColor;
+use crate::geom::{parse_css_length, resolve_len, Color, FontCtx, Length};
 use crate::len_parse::{css_len, split_sides};
+
+/// `background-clip` keyword (CSS Backgrounds 3). `None` = initial `border-box`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundClip {
+    BorderBox,
+    PaddingBox,
+    ContentBox,
+    Text,
+}
+
+/// Optional per-side border style and color overrides (`[top, right, bottom, left]`).
+/// Allocated lazily on `ComputedStyle` only when individual border sides diverge
+/// from the uniform `border_style` / `border_color` slots.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BorderSides {
+    pub styles: [Option<BorderStyle>; 4],
+    pub colors: [Option<Color>; 4],
+    pub colors_modern: [Option<ModernColor>; 4],
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PositionMode {

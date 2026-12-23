@@ -568,6 +568,24 @@ webidl_cb!(fn cb_raf_frame(scope, _args) -> Option<()> {
             }
         }
     }
+    // HTML §6.6.3 "Update the rendering" focus fixup: after this frame's rAF
+    // callbacks finish, cascade-check the focused node so a `display: none`
+    // transition clears focus before the next frame without breaking same-frame rAFs.
+    if let Some(focused_nid) =
+        crate::dom_direct::with_dom_tree_ref(scope, |h| h.0.focused_node()).flatten()
+    {
+        let _ = crate::layout_host::with_layout_host(scope, |h| {
+            h.computed_style_prop(focused_nid.index() as i32, "display")
+        });
+        if crate::dom_direct::with_dom_tree_ref(scope, |h| h.0.focused_node())
+            .flatten()
+            .is_none()
+        {
+            let nv: Local<v8::Value> = v8::null(scope).into();
+            super::v8_util::priv_set(scope, global, b"diting#g:focused", nv);
+            super::v8_util::priv_set(scope, global, b"diting#g:tiFocused", nv);
+        }
+    }
     // W3C Resize Observer §4.2 ("Update the rendering"): deliver resize
     // observations right after requestAnimationFrame callbacks, followed by
     // W3C Intersection Observer §3.2 ("Update intersection observations steps").

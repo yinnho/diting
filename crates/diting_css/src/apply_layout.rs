@@ -18,8 +18,8 @@ use crate::shadow_parse::{
 };
 use crate::sheet::ContainerType;
 use crate::style_kw::{
-    BoxSizing, ClearSide, FloatSide, ObjectFit, ObjectPositionPart, Overflow, PositionMode,
-    TextOverflow, WhiteSpace, WritingMode,
+    BackgroundClip, BoxSizing, ClearSide, FloatSide, ObjectFit, ObjectPositionPart, Overflow,
+    PositionMode, TextOverflow, WhiteSpace, WritingMode,
 };
 use crate::transform::{
     parse_transform_3d_mat4, parse_transform_origin, parse_transform_with_fonts,
@@ -622,6 +622,16 @@ pub(crate) fn apply_logical_motion(
             style.animation = parse_animation_shorthand(v).map(Box::new);
             style.animation.is_some()
         }
+        "animation-name"
+        | "animation-duration"
+        | "animation-delay"
+        | "animation-timing-function"
+        | "animation-iteration-count"
+        | "animation-fill-mode"
+        | "animation-direction"
+        | "animation-play-state" => {
+            crate::animation::apply_animation_longhand(style, name, v, fonts)
+        }
         "transition" => {
             // Same storage-only contract as `animation`: the cascade
             // records the spec; trigger detection lives in the JS face
@@ -1122,11 +1132,13 @@ pub(crate) fn apply_position(
             true
         }
         "background-clip" | "-webkit-background-clip" => {
-            style.background_clip_text = match v {
-                "text" => true,
-                "border-box" | "padding-box" | "content-box" => false,
+            style.background_clip = Some(match v {
+                "text" => BackgroundClip::Text,
+                "border-box" => BackgroundClip::BorderBox,
+                "padding-box" => BackgroundClip::PaddingBox,
+                "content-box" => BackgroundClip::ContentBox,
                 _ => return Some(false),
-            };
+            });
             true
         }
         // box-decoration-break (#218): v1 consumed only by the inline

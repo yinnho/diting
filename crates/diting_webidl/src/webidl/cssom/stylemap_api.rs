@@ -4,9 +4,8 @@
 //! All snapshot-time callbacks pass ONLY Smi indices into `.data(...)` (never
 //! heap JS objects), keeping V8 152 snapshot serialization safe.
 
-use crate::webidl::core::convert::{fail, illegal_invocation as illegal};
+use crate::webidl::core::convert::{fail, illegal_invocation as illegal, throw_type_error};
 use crate::webidl::core::v8_helpers::{def_fn_ne, rv_opt};
-use crate::webidl::core::v8_util::priv_get_arr;
 use crate::webidl::core::value_families::{
     build_iface, build_sub_iface, define_method_on, seal_iface,
 };
@@ -14,6 +13,9 @@ use crate::webidl::finalize::finalize_core::{obj_helpers, ObjHelpers};
 use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn};
 use v8::{Local, Name, PropertyAttribute};
 
+use super::stylemap_reify::{
+    array_to_iterator, is_style_value_instance, is_unparsed_value_instance, reify_prop_values,
+};
 use crate::webidl::core::v8_util::set_prop_str as set_str;
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -39,170 +41,19 @@ use crate::webidl::core::v8_util::{
 
 use crate::webidl::core::v8_util::object_create;
 
-fn is_color_prop(prop: &str) -> bool {
-    matches!(
-        prop,
-        "color"
-            | "background-color"
-            | "fill"
-            | "stroke"
-            | "flood-color"
-            | "lighting-color"
-            | "stop-color"
-            | "caret-color"
-            | "accent-color"
-            | "outline-color"
-            | "column-rule-color"
-            | "text-decoration-color"
-            | "text-emphasis-color"
-            | "text-fill-color"
-            | "text-stroke-color"
-    ) || prop.ends_with("-color")
-}
-
-fn parse_css_unit_val(s: &str) -> Option<(f64, &'static str)> {
-    let s = s.trim();
-    if s.is_empty() {
-        return None;
-    }
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-        i += 1;
-    }
-    let mut has_digit = false;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        has_digit = true;
-        i += 1;
-    }
-    if i < bytes.len() && bytes[i] == b'.' {
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            has_digit = true;
-            i += 1;
-        }
-    }
-    if !has_digit {
-        return None;
-    }
-    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
-        let save = i;
-        i += 1;
-        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-            i += 1;
-        }
-        let exp_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == exp_start {
-            i = save;
-        }
-    }
-    let num: f64 = s[..i].parse().ok()?;
-    if !num.is_finite() {
-        return None;
-    }
-    let rest = &s[i..];
-    if rest.is_empty() {
-        return Some((num, "number"));
-    }
-    if rest == "%" {
-        return Some((num, "percent"));
-    }
-    let unit = match rest.to_ascii_lowercase().as_str() {
-        "px" => "px",
-        "em" => "em",
-        "rem" => "rem",
-        "vh" => "vh",
-        "vw" => "vw",
-        "vmin" => "vmin",
-        "vmax" => "vmax",
-        "cm" => "cm",
-        "mm" => "mm",
-        "in" => "in",
-        "pt" => "pt",
-        "pc" => "pc",
-        "q" => "q",
-        "ch" => "ch",
-        "ex" => "ex",
-        "deg" => "deg",
-        "rad" => "rad",
-        "grad" => "grad",
-        "turn" => "turn",
-        "s" => "s",
-        "ms" => "ms",
-        "hz" => "hz",
-        "khz" => "khz",
-        "dpi" => "dpi",
-        "dpcm" => "dpcm",
-        "dppx" => "dppx",
-        "fr" => "fr",
-        _ => return None,
-    };
-    Some((num, unit))
-}
-
-fn is_css_keyword(s: &str) -> bool {
-    let s = s.trim();
-    if s.is_empty() || s.starts_with("--") {
-        return false;
-    }
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !(first.is_ascii_alphabetic() || first == '-' || first == '_') {
-        return false;
-    }
-    chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-}
-
-fn mk_typed_val<'s>(
+fn reify_to_v8_array<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    sctx: Local<v8::Array>,
-    prop: Option<&str>,
-    s: Local<v8::Value>,
+    global: Local<'_, v8::Object>,
+    prop: &str,
+    v: Local<'_, v8::Value>,
     is_computed: bool,
-) -> Option<Local<'s, v8::Value>> {
-    if is_computed {
-        let raw = s.to_rust_string_lossy(scope);
-        let trimmed = raw.trim();
-        let prop_lc = prop.map(str::to_ascii_lowercase).unwrap_or_default();
-        if !trimmed.is_empty() && !is_color_prop(&prop_lc) {
-            let global = scope.get_current_context().global(scope);
-            if let Some((num, unit)) = parse_css_unit_val(trimmed) {
-                let uk = istr(scope, b"CSSUnitValue");
-                if let Some(ctor) = global.get(scope, uk.into()).and_then(as_fn) {
-                    let nv = v8::Number::new(scope, num);
-                    let uv = v8::String::new(scope, unit).unwrap();
-                    v8::tc_scope!(let tc, scope);
-                    if let Some(inst) = ctor.new_instance(tc, &[nv.into(), uv.into()]) {
-                        if !tc.has_caught() {
-                            return Some(inst.into());
-                        }
-                        tc.reset();
-                    }
-                }
-            } else if is_css_keyword(trimmed) {
-                let kk = istr(scope, b"CSSKeywordValue");
-                if let Some(ctor) = global.get(scope, kk.into()).and_then(as_fn) {
-                    let sv = v8::String::new(scope, trimmed).unwrap();
-                    v8::tc_scope!(let tc, scope);
-                    if let Some(inst) = ctor.new_instance(tc, &[sv.into()]) {
-                        if !tc.has_caught() {
-                            return Some(inst.into());
-                        }
-                        tc.reset();
-                    }
-                }
-            }
-        }
+) -> Local<'s, v8::Array> {
+    let vals = reify_prop_values(scope, global, prop, v, is_computed);
+    let arr = v8::Array::new(scope, vals.len() as i32);
+    for (idx, item) in vals.into_iter().enumerate() {
+        arr.set_index(scope, idx as u32, item);
     }
-    let proto = ctx_obj(scope, sctx, 0)?;
-    let obj = object_create(scope, proto)?;
-    priv_set(scope, obj, b"diting#css_val", s);
-    Some(obj.into())
+    arr
 }
 
 fn fill_computed_map(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, map: Local<v8::Map>) {
@@ -277,19 +128,80 @@ fn get_inst_data<'s>(
 
 fn norm_key<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    map: Local<v8::Map>,
+    _map: Local<v8::Map>,
     k: Local<v8::Value>,
 ) -> Option<Local<'s, v8::String>> {
     let s = k.to_string(scope)?;
-    if map.has(scope, s.into()) == Some(true) {
+    let raw = s.to_rust_string_lossy(scope);
+    if raw.starts_with("--") {
         return Some(s);
     }
-    let lower = s.to_rust_string_lossy(scope).to_lowercase();
+    let lower = raw.to_ascii_lowercase();
     v8::String::new(scope, &lower)
+}
+
+fn read_style_attr(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>) -> String {
+    let gk = istr(scope, b"getAttribute");
+    el.get(scope, gk.into())
+        .and_then(as_fn)
+        .and_then(|f| {
+            let ak = istr(scope, b"style");
+            f.call(scope, el.into(), &[ak.into()])
+        })
+        .and_then(|v| {
+            if v.is_null_or_undefined() {
+                None
+            } else {
+                Some(v.to_rust_string_lossy(scope))
+            }
+        })
+        .unwrap_or_default()
+}
+
+fn sync_attr_map(
+    scope: &mut v8::PinScope<'_, '_>,
+    this: Local<v8::Object>,
+    el: Option<Local<v8::Object>>,
+    map: Local<v8::Map>,
+) {
+    let Some(el) = el else {
+        return;
+    };
+    let cur = read_style_attr(scope, el);
+    let last = priv_get(scope, this, b"diting#sm_last_attr")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope));
+    if last.as_deref() == Some(cur.as_str()) {
+        return;
+    }
+    map.clear();
+    for part in super::css_rules_parse::split_css_decls(&cur) {
+        let Some(idx) = part.find(':') else {
+            continue;
+        };
+        let k = part[..idx].trim();
+        let v = part[idx + 1..].trim();
+        if !k.is_empty() {
+            let key_str = if k.starts_with("--") {
+                k.to_string()
+            } else {
+                k.to_ascii_lowercase()
+            };
+            if let (Some(ks), Some(vs)) =
+                (v8::String::new(scope, &key_str), v8::String::new(scope, v))
+            {
+                let _ = map.set(scope, ks.into(), vs.into());
+            }
+        }
+    }
+    if let Some(sv) = v8::String::new(scope, &cur) {
+        priv_set(scope, this, b"diting#sm_last_attr", sv.into());
+    }
 }
 
 fn write_attr(
     scope: &mut v8::PinScope<'_, '_>,
+    this: Local<v8::Object>,
     el: Option<Local<v8::Object>>,
     map: Local<v8::Map>,
 ) {
@@ -307,9 +219,10 @@ fn write_attr(
         i += 2;
     }
     let joined = parts.join(" ");
-    let sk = istr(scope, b"setAttribute");
-    if let Some(f) = el.get(scope, sk.into()).and_then(as_fn) {
-        if let Some(a1) = v8::String::new(scope, &joined) {
+    if let Some(a1) = v8::String::new(scope, &joined) {
+        priv_set(scope, this, b"diting#sm_last_attr", a1.into());
+        let sk = istr(scope, b"setAttribute");
+        if let Some(f) = el.get(scope, sk.into()).and_then(as_fn) {
             let a0 = istr(scope, b"style");
             let _ = f.call(scope, el.into(), &[a0.into(), a1.into()]);
         }
@@ -325,10 +238,14 @@ fn parse_decls<'s>(scope: &mut v8::PinScope<'s, '_>, text: &str) -> Local<'s, v8
         let k = part[..idx].trim();
         let v = part[idx + 1..].trim();
         if !k.is_empty() {
-            if let (Some(ks), Some(vs)) = (
-                v8::String::new(scope, &k.to_lowercase()),
-                v8::String::new(scope, v),
-            ) {
+            let key_str = if k.starts_with("--") {
+                k.to_string()
+            } else {
+                k.to_ascii_lowercase()
+            };
+            if let (Some(ks), Some(vs)) =
+                (v8::String::new(scope, &key_str), v8::String::new(scope, v))
+            {
                 let _ = map.set(scope, ks.into(), vs.into());
             }
         }
@@ -344,22 +261,7 @@ pub(crate) fn stylemap_for_element<'s>(
     if let Some(m) = priv_get(scope, el, b"diting#sm_attr") {
         return Some(m);
     }
-    let gk = istr(scope, b"getAttribute");
-    let style_text = el
-        .get(scope, gk.into())
-        .and_then(as_fn)
-        .and_then(|f| {
-            let ak = istr(scope, b"style");
-            f.call(scope, el.into(), &[ak.into()])
-        })
-        .and_then(|v| {
-            if v.is_null_or_undefined() {
-                None
-            } else {
-                Some(v.to_rust_string_lossy(scope))
-            }
-        })
-        .unwrap_or_default();
+    let style_text = read_style_attr(scope, el);
     let map = parse_decls(scope, &style_text);
     let mp_proto = ctx_obj(scope, sctx, 2)?;
     let m = object_create(scope, mp_proto)?;
@@ -369,6 +271,9 @@ pub(crate) fn stylemap_for_element<'s>(
     slot.set(scope, ek.into(), el.into());
     slot.set(scope, mk.into(), map.into());
     priv_set(scope, m, b"diting#sm_data", slot.into());
+    if let Some(sv) = v8::String::new(scope, &style_text) {
+        priv_set(scope, m, b"diting#sm_last_attr", sv.into());
+    }
     priv_set(scope, el, b"diting#sm_attr", m.into());
     Some(m.into())
 }
@@ -381,8 +286,9 @@ pub(crate) fn stylemap_computed_for<'s>(
     if let Some(m) = priv_get(scope, el, b"diting#sm_comp") {
         return Some(m);
     }
+    // Leave `map` empty on creation; `get`/`getAll`/`has` query single
+    // computed properties directly without enumerating all ~300 CSS properties.
     let map = v8::Map::new(scope);
-    fill_computed_map(scope, el, map);
     let ro_proto = ctx_obj(scope, sctx, 1)?;
     let m = object_create(scope, ro_proto)?;
     let slot = v8::Object::new(scope);
@@ -409,86 +315,88 @@ webidl_cb!(fn cb_css_val_to_string(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_ro_size(scope, args, mut rv) -> Option<()> {
-    let (el, map, is_computed) = get_inst_data(scope, args.this().into())?;
+    let this = args.this();
+    let (el, map, is_computed) = get_inst_data(scope, this.into())?;
     if is_computed {
         if let Some(el_obj) = el {
             fill_computed_map(scope, el_obj, map);
         }
+    } else {
+        sync_attr_map(scope, this, el, map);
     }
-    rv
-        .set(v8::Integer::new_from_unsigned(scope, map.size() as u32).into());
+    rv.set(v8::Integer::new_from_unsigned(scope, map.size() as u32).into());
 });
 
 const PRIV_SCTX: &[u8] = b"diting#s:sctx";
 
-fn get_sctx<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<Local<'s, v8::Array>> {
-    let global = scope.get_current_context().global(scope);
-    priv_get_arr(scope, global, PRIV_SCTX)
-}
-
-webidl_cb!(fn cb_ro_get(scope, args, mut rv) -> Option<()> {
-    let sctx = get_sctx(scope)?;
-    let (el, map, is_computed) = get_inst_data(scope, args.this().into())?;
+webidl_cb!(fn cb_ro_get(scope, global, args, mut rv) -> Option<()> {
+    let this = args.this();
+    let (el, map, is_computed) = get_inst_data(scope, this.into())?;
+    if !is_computed {
+        sync_attr_map(scope, this, el, map);
+    }
     let k = norm_key(scope, map, args.get(0))?;
     let k_str = k.to_rust_string_lossy(scope);
     let val = if is_computed {
         el.and_then(|el_obj| get_computed_prop(scope, el_obj, k))
-            .or_else(|| map.get(scope, k.into()).filter(|v| !v.is_undefined()))
     } else {
         map.get(scope, k.into()).filter(|v| !v.is_undefined())
     };
     let out = match val {
-        Some(v) => mk_typed_val(scope, sctx, Some(&k_str), v, is_computed)
+        Some(v) => reify_prop_values(scope, global, &k_str, v, is_computed)
+            .into_iter()
+            .next()
             .unwrap_or_else(|| v8::null(scope).into()),
         None => v8::null(scope).into(),
     };
     rv.set(out);
 });
 
-webidl_cb!(fn cb_ro_get_all(scope, args, mut rv) -> Option<()> {
-    let sctx = get_sctx(scope)?;
-    let (el, map, is_computed) = get_inst_data(scope, args.this().into())?;
+webidl_cb!(fn cb_ro_get_all(scope, global, args, mut rv) -> Option<()> {
+    let this = args.this();
+    let (el, map, is_computed) = get_inst_data(scope, this.into())?;
+    if !is_computed {
+        sync_attr_map(scope, this, el, map);
+    }
     let k = norm_key(scope, map, args.get(0))?;
     let k_str = k.to_rust_string_lossy(scope);
     let val = if is_computed {
         el.and_then(|el_obj| get_computed_prop(scope, el_obj, k))
-            .or_else(|| map.get(scope, k.into()).filter(|v| !v.is_undefined()))
     } else {
         map.get(scope, k.into()).filter(|v| !v.is_undefined())
     };
     let out: Local<v8::Value> = match val {
-        Some(v) => {
-            let arr = v8::Array::new(scope, 1);
-            if let Some(mv) = mk_typed_val(scope, sctx, Some(&k_str), v, is_computed) {
-                arr.set_index(scope, 0, mv);
-            }
-            arr.into()
-        }
-        None => v8::null(scope).into(),
+        Some(v) => reify_to_v8_array(scope, global, &k_str, v, is_computed).into(),
+        None => v8::Array::new(scope, 0).into(),
     };
     rv.set(out);
 });
 
 webidl_cb!(fn cb_ro_has(scope, args, mut rv) -> Option<()> {
-    let (el, map, is_computed) = get_inst_data(scope, args.this().into())?;
+    let this = args.this();
+    let (el, map, is_computed) = get_inst_data(scope, this.into())?;
+    if !is_computed {
+        sync_attr_map(scope, this, el, map);
+    }
     let k = norm_key(scope, map, args.get(0))?;
     let hit = if is_computed {
         el.and_then(|el_obj| get_computed_prop(scope, el_obj, k))
             .is_some()
-            || map.has(scope, k.into()) == Some(true)
     } else {
         map.has(scope, k.into()) == Some(true)
     };
     rv.set_bool(hit);
 });
 
-webidl_cb!(fn cb_ro_entries(scope, args, mut rv) -> Option<()> {
-    let sctx = get_sctx(scope)?;
-    let (el, map, is_computed) = get_inst_data(scope, args.this().into())?;
+webidl_cb!(fn cb_ro_entries(scope, global, args, mut rv) -> Option<()> {
+    let this = args.this();
+    let (el, map, is_computed) = get_inst_data(scope, this.into())?;
     if is_computed {
         if let Some(el_obj) = el {
             fill_computed_map(scope, el_obj, map);
         }
+    } else {
+        sync_attr_map(scope, this, el, map);
     }
     let flat = map.as_array(scope);
     let pairs = flat.length() / 2;
@@ -503,21 +411,22 @@ webidl_cb!(fn cb_ro_entries(scope, args, mut rv) -> Option<()> {
         let ks = k.to_rust_string_lossy(scope);
         let pair = v8::Array::new(scope, 2);
         pair.set_index(scope, 0, k);
-        if let Some(mv) = mk_typed_val(scope, sctx, Some(&ks), v, is_computed) {
-            pair.set_index(scope, 1, mv);
-        }
+        let vals_arr = reify_to_v8_array(scope, global, &ks, v, is_computed);
+        pair.set_index(scope, 1, vals_arr.into());
         out.set_index(scope, i, pair.into());
     }
-    rv.set(out.into());
+    rv.set(array_to_iterator(scope, out));
 });
 
-webidl_cb!(fn cb_ro_for_each(scope, args) -> Option<()> {
-    let sctx = get_sctx(scope)?;
-    let (el, map, is_computed) = get_inst_data(scope, args.this().into())?;
+webidl_cb!(fn cb_ro_for_each(scope, global, args) -> Option<()> {
+    let this = args.this();
+    let (el, map, is_computed) = get_inst_data(scope, this.into())?;
     if is_computed {
         if let Some(el_obj) = el {
             fill_computed_map(scope, el_obj, map);
         }
+    } else {
+        sync_attr_map(scope, this, el, map);
     }
     let Some(cb) = as_fn(args.get(0)) else {
         fail(scope, "callback is not a function", None);
@@ -534,18 +443,20 @@ webidl_cb!(fn cb_ro_for_each(scope, args) -> Option<()> {
             continue;
         };
         let ks = k.to_rust_string_lossy(scope);
-        let mv = mk_typed_val(scope, sctx, Some(&ks), v, is_computed)?;
-        let sz: Local<v8::Value> = v8::Integer::new_from_unsigned(scope, map.size() as u32).into();
-        cb.call(scope, this_arg, &[mv, k, sz])?;
+        let vals_arr = reify_to_v8_array(scope, global, &ks, v, is_computed);
+        cb.call(scope, this_arg, &[vals_arr.into(), k, this.into()])?;
     }
 });
 
 webidl_cb!(fn cb_ro_keys(scope, args, mut rv) -> Option<()> {
-    let (el, map, is_computed) = get_inst_data(scope, args.this().into())?;
+    let this = args.this();
+    let (el, map, is_computed) = get_inst_data(scope, this.into())?;
     if is_computed {
         if let Some(el_obj) = el {
             fill_computed_map(scope, el_obj, map);
         }
+    } else {
+        sync_attr_map(scope, this, el, map);
     }
     let flat = map.as_array(scope);
     let pairs = flat.length() / 2;
@@ -555,16 +466,18 @@ webidl_cb!(fn cb_ro_keys(scope, args, mut rv) -> Option<()> {
             out.set_index(scope, i, k);
         }
     }
-    rv.set(out.into());
+    rv.set(array_to_iterator(scope, out));
 });
 
-webidl_cb!(fn cb_ro_values(scope, args, mut rv) -> Option<()> {
-    let sctx = get_sctx(scope)?;
-    let (el, map, is_computed) = get_inst_data(scope, args.this().into())?;
+webidl_cb!(fn cb_ro_values(scope, global, args, mut rv) -> Option<()> {
+    let this = args.this();
+    let (el, map, is_computed) = get_inst_data(scope, this.into())?;
     if is_computed {
         if let Some(el_obj) = el {
             fill_computed_map(scope, el_obj, map);
         }
+    } else {
+        sync_attr_map(scope, this, el, map);
     }
     let flat = map.as_array(scope);
     let pairs = flat.length() / 2;
@@ -575,33 +488,68 @@ webidl_cb!(fn cb_ro_values(scope, args, mut rv) -> Option<()> {
         };
         let ks = k.to_rust_string_lossy(scope);
         if let Some(v) = flat.get_index(scope, i * 2 + 1) {
-            if let Some(mv) = mk_typed_val(scope, sctx, Some(&ks), v, is_computed) {
-                out.set_index(scope, i, mv);
-            }
+            let vals_arr = reify_to_v8_array(scope, global, &ks, v, is_computed);
+            out.set_index(scope, i, vals_arr.into());
         }
     }
-    rv.set(out.into());
+    rv.set(array_to_iterator(scope, out));
 });
 
 // op: 0=append, 1=clear, 2=delete, 3=set
-webidl_cb!(fn cb_mp_mutate(scope, args, mut rv) -> Option<()> {
+webidl_cb!(fn cb_mp_mutate(scope, global, args, mut rv) -> Option<()> {
     let op = args.data().int32_value(scope).unwrap_or(0);
-    let (el, map, _is_computed) = get_inst_data(scope, args.this().into())?;
+    let this = args.this();
+    let (el, map, _is_computed) = get_inst_data(scope, this.into())?;
+    sync_attr_map(scope, this, el, map);
     match op {
         0 | 3 => {
             let k = norm_key(scope, map, args.get(0))?;
+            let k_str = k.to_rust_string_lossy(scope);
+            if k_str.starts_with("--") {
+                if op == 0 {
+                    throw_type_error(
+                        scope,
+                        "Failed to execute 'append' on 'StylePropertyMap': Custom properties do not support append().",
+                    );
+                    return None;
+                }
+                if args.length() < 2 {
+                    throw_type_error(
+                        scope,
+                        "Failed to execute 'set' on 'StylePropertyMap': 2 arguments required.",
+                    );
+                    return None;
+                }
+                if args.length() > 2 {
+                    throw_type_error(
+                        scope,
+                        "Failed to execute 'set' on 'StylePropertyMap': Custom properties do not accept multiple values.",
+                    );
+                    return None;
+                }
+                let val_arg = args.get(1);
+                if is_style_value_instance(scope, global, val_arg)
+                    && !is_unparsed_value_instance(scope, global, val_arg)
+                {
+                    throw_type_error(
+                        scope,
+                        "Failed to execute 'set' on 'StylePropertyMap': Only CSSUnparsedValue or string may be set on a custom property.",
+                    );
+                    return None;
+                }
+            }
             let v = args.get(1).to_string(scope)?;
             let _ = map.set(scope, k.into(), v.into());
-            write_attr(scope, el, map);
+            write_attr(scope, this, el, map);
         }
         1 => {
             map.clear();
-            write_attr(scope, el, map);
+            write_attr(scope, this, el, map);
         }
         2 => {
             let k = norm_key(scope, map, args.get(0))?;
             let hit = map.delete(scope, k.into()) == Some(true);
-            write_attr(scope, el, map);
+            write_attr(scope, this, el, map);
             rv.set_bool(hit);
         }
         _ => {}

@@ -239,6 +239,7 @@ struct Entry {
     matched: Box<[(u32, u32)]>,
     parent_version: u64,
     root_fs: u32,
+    focus_visible: bool,
     last_seen: u32,
     cacheable: bool,
     raw: ComputedStyle,
@@ -276,6 +277,7 @@ pub(crate) struct ElemKey<'a> {
     /// `None` when the parent face is not memo-tracked (slot inheritance).
     pub(crate) parent_version: Option<u64>,
     pub(crate) root_fs: f32,
+    pub(crate) focus_visible: bool,
 }
 
 impl MemoRun {
@@ -379,6 +381,7 @@ impl MemoRun {
         let same = e.cacheable
             && e.parent_version == pv
             && e.root_fs == k.root_fs.to_bits()
+            && e.focus_visible == k.focus_visible
             && &*e.tag == k.tag
             && matched_eq(&e.matched, k.matched)
             && tree
@@ -454,6 +457,7 @@ impl MemoRun {
                         matched: pack_matched(k.matched),
                         parent_version: k.parent_version.unwrap_or(UNTRACKED_PARENT),
                         root_fs: k.root_fs.to_bits(),
+                        focus_visible: k.focus_visible,
                         last_seen: self.run_gen,
                         cacheable,
                         raw,

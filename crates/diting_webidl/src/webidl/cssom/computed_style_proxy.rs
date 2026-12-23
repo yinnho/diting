@@ -37,7 +37,7 @@ fn custom_props_array<'s>(
         return None;
     }
     if let Some(snapshot) = idx_obj(scope, ctx, 3) {
-        let now = crate::webidl::core::bootstrap::current_mutation_epoch(scope, global);
+        let now = super::computed_style::current_snapshot_epoch(scope, global);
         let cur_ep = get_prop(scope, snapshot, "epoch")
             .and_then(|v| v.number_value(scope))
             .unwrap_or(-1.0);

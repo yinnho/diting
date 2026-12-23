@@ -331,12 +331,9 @@ pub(super) fn is_placeholder_shown(el: &DomElement<'_>) -> bool {
             let Some(e) = n.as_element() else {
                 return Kind::None;
             };
-            let Some(ph) = n.get_attribute("placeholder") else {
+            let Some(_ph) = n.get_attribute("placeholder") else {
                 return Kind::None;
             };
-            if ph.is_empty() {
-                return Kind::None;
-            }
             let local = e.local.to_ascii_lowercase();
             if local.as_str() == "textarea" {
                 return Kind::Textarea {
@@ -344,9 +341,6 @@ pub(super) fn is_placeholder_shown(el: &DomElement<'_>) -> bool {
                 };
             }
             if local.as_str() == "input" {
-                if ph.chars().all(|c| c == '\r' || c == '\n') {
-                    return Kind::None;
-                }
                 let t = n
                     .get_attribute("type")
                     .map(|s| s.to_ascii_lowercase())
@@ -722,70 +716,225 @@ pub(super) fn matches_host_has(tree: &DomTree, host_id: NodeId, rel_selector: &s
     false
 }
 
-/// Rewrite `:host:has(S)` / `:host(A):has(S)` into a featureless-safe form
-/// preserving exact Selectors 4 specificity (`spec(:host) + spec(A) + spec(S)`).
+/// Build a combinator-free compound specificity carrier matching any element
+/// (`*`) with exact `(ids, classes, types)` specificity equal to `spec`.
+fn host_has_spec_carrier(has_arg: &str) -> String {
+    let Ok(list) = parse_selector(has_arg) else {
+        return String::new();
+    };
+    let max_spec = list
+        .slice()
+        .iter()
+        .map(|s| s.specificity())
+        .max()
+        .unwrap_or(0);
+    let ids = ((max_spec >> 20) & 0x3ff).min(16) as usize;
+    let classes = ((max_spec >> 10) & 0x3ff).min(32) as usize;
+    let types = (max_spec & 0x3ff).min(32) as usize;
+    let mut out = String::new();
+    for _ in 0..ids {
+        out.push_str(":is(*, #_)");
+    }
+    for _ in 0..classes {
+        out.push_str(":is(*, ._)");
+    }
+    for _ in 0..types {
+        out.push_str(":is(*, a)");
+    }
+    out
+}
+
+/// Rewrite `:host`/`:host(...)`/`:host-context(...)` combined with one or more
+/// `:has(...)` (in any order, including inside `:not()`/`:is()`/`:where()`) into
+/// a featureless-safe form preserving exact Selectors 4 specificity without
+/// placing combinators inside `:host(...)`.
 pub(super) fn rewrite_host_has_selector(sel: &str) -> Option<String> {
     let lower = sel.to_ascii_lowercase();
     if !lower.contains(":host") || !lower.contains(":has(") {
         return None;
     }
     let mut changed = false;
-    let mut rewritten_parts = Vec::new();
+    let out = rewrite_host_has_list(sel, &mut changed);
+    changed.then_some(out)
+}
+
+fn rewrite_host_has_list(sel: &str, changed: &mut bool) -> String {
+    let mut parts = Vec::new();
     for raw_part in split_top_level_commas(sel) {
-        let part = raw_part.trim();
-        let plower = part.to_ascii_lowercase();
-        if let Some(host_pos) = plower.find(":host") {
-            let after_host = host_pos + 5;
-            let (host_arg, after_host_compound) = if part[after_host..].starts_with('(') {
-                if let Some(close) = find_matching_paren(&part[after_host + 1..]) {
-                    (
-                        Some(&part[after_host + 1..after_host + 1 + close]),
-                        after_host + 1 + close + 1,
-                    )
-                } else {
-                    rewritten_parts.push(part.to_string());
-                    continue;
+        let trimmed = raw_part.trim();
+        parts.push(rewrite_host_has_complex(trimmed, changed));
+    }
+    parts.join(", ")
+}
+
+fn rewrite_host_has_complex(sel: &str, changed: &mut bool) -> String {
+    // Split into alternating compound segments and combinator/whitespace spans
+    // at top-level (depth 0, outside quotes).
+    let bytes = sel.as_bytes();
+    let mut out = String::with_capacity(sel.len() + 32);
+    let mut i = 0usize;
+    let mut comp_start = 0usize;
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = (depth - 1).max(0),
+            b'>' | b'+' | b'~' | b' ' | b'\t' | b'\n' | b'\r' if depth == 0 => {
+                if comp_start < i {
+                    out.push_str(&rewrite_host_has_compound(&sel[comp_start..i], changed));
                 }
-            } else {
-                (None, after_host)
-            };
-            let rest = &part[after_host_compound..];
-            let rest_lower = rest.to_ascii_lowercase();
-            if rest_lower.starts_with(":has(") {
-                if let Some(close) = find_matching_paren(&rest[5..]) {
-                    let has_arg = rest[5..5 + close].trim();
-                    let trailing = &rest[5 + close + 1..];
-                    let mut escaped = String::with_capacity(has_arg.len() + 2);
-                    let _ = diting_cssparser::serialize_string(has_arg, &mut escaped);
-                    let spec_items: Vec<&str> = split_top_level_commas(has_arg)
-                        .into_iter()
-                        .map(|s| s.trim().trim_start_matches(['>', '+', '~']).trim())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    let spec_carrier = if spec_items.is_empty() {
-                        String::new()
+                let sep_start = i;
+                while i < bytes.len()
+                    && matches!(bytes[i], b'>' | b'+' | b'~' | b' ' | b'\t' | b'\n' | b'\r')
+                {
+                    i += 1;
+                }
+                out.push_str(&sel[sep_start..i]);
+                comp_start = i;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if comp_start < bytes.len() {
+        out.push_str(&rewrite_host_has_compound(&sel[comp_start..], changed));
+    }
+    out
+}
+
+fn rewrite_host_has_compound(comp: &str, changed: &mut bool) -> String {
+    // Tokenize simple selectors in a single compound, recursively rewriting
+    // `:not(...)`, `:is(...)`, `:where(...)` arguments along the way.
+    let mut simples: Vec<String> = Vec::new();
+    let bytes = comp.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let start = i;
+        if bytes[i] == b':' {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b':' {
+                i += 1;
+            }
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
+            {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'(' {
+                if let Some(close) = find_matching_paren(&comp[i + 1..]) {
+                    let head = &comp[start..i];
+                    let inner = &comp[i + 1..i + 1 + close];
+                    let hlow = head.to_ascii_lowercase();
+                    if matches!(hlow.as_str(), ":not" | ":is" | ":where")
+                        && inner.to_ascii_lowercase().contains(":host")
+                        && inner.to_ascii_lowercase().contains(":has(")
+                    {
+                        let rw = rewrite_host_has_list(inner, changed);
+                        simples.push(format!("{head}({rw})"));
                     } else {
-                        format!(":is(*, {})", spec_items.join(", "))
-                    };
-                    let inner = format!(
-                        "{}:where(:__diting-host-has({escaped})){spec_carrier}",
-                        host_arg.unwrap_or("")
-                    );
-                    let mut rebuilt = String::new();
-                    rebuilt.push_str(&part[..host_pos]);
-                    rebuilt.push_str(":host(");
-                    rebuilt.push_str(&inner);
-                    rebuilt.push(')');
-                    rebuilt.push_str(trailing);
-                    rewritten_parts.push(rebuilt);
-                    changed = true;
+                        simples.push(comp[start..i + 1 + close + 1].to_string());
+                    }
+                    i = i + 1 + close + 1;
                     continue;
                 }
             }
+            simples.push(comp[start..i].to_string());
+            continue;
         }
-        rewritten_parts.push(part.to_string());
+        if bytes[i] == b'[' {
+            let mut d = 1i32;
+            let mut q: Option<u8> = None;
+            i += 1;
+            while i < bytes.len() && d > 0 {
+                let b = bytes[i];
+                if let Some(qq) = q {
+                    if b == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if b == qq {
+                        q = None;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    q = Some(b);
+                } else if b == b'[' {
+                    d += 1;
+                } else if b == b']' {
+                    d -= 1;
+                }
+                i += 1;
+            }
+            simples.push(comp[start..i].to_string());
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i] != b':' && bytes[i] != b'[' {
+            i += 1;
+        }
+        simples.push(comp[start..i].to_string());
     }
-    changed.then(|| rewritten_parts.join(", "))
+
+    let has_host = simples.iter().any(|s| {
+        let l = s.to_ascii_lowercase();
+        l == ":host" || l.starts_with(":host(") || l.starts_with(":host-context(")
+    });
+    let has_has = simples
+        .iter()
+        .any(|s| s.to_ascii_lowercase().starts_with(":has(") && s.ends_with(')'));
+    if !has_host || !has_has {
+        return simples.concat();
+    }
+
+    let mut host_has_clauses = String::new();
+    let mut kept: Vec<String> = Vec::with_capacity(simples.len());
+    for s in simples {
+        let l = s.to_ascii_lowercase();
+        if l.starts_with(":has(") && s.ends_with(')') {
+            let has_arg = s[5..s.len() - 1].trim();
+            let mut escaped = String::with_capacity(has_arg.len() + 2);
+            let _ = diting_cssparser::serialize_string(has_arg, &mut escaped);
+            let spec_carrier = host_has_spec_carrier(has_arg);
+            host_has_clauses.push_str(&format!(
+                ":where(:__diting-host-has({escaped})){spec_carrier}"
+            ));
+            *changed = true;
+        } else {
+            kept.push(s);
+        }
+    }
+
+    // Attach the extracted host-has clauses onto the first `:host` or `:host(...)`,
+    // or pair with `:host-context(...)` via `:where(:host(...))` if no `:host` exists.
+    if let Some(pos) = kept.iter().position(|s| {
+        let l = s.to_ascii_lowercase();
+        l == ":host" || (l.starts_with(":host(") && s.ends_with(')'))
+    }) {
+        let cur = &kept[pos];
+        let inner = if cur.eq_ignore_ascii_case(":host") {
+            host_has_clauses
+        } else {
+            format!("{}{}", &cur[6..cur.len() - 1], host_has_clauses)
+        };
+        kept[pos] = format!(":host({inner})");
+    } else {
+        kept.push(format!(":where(:host({host_has_clauses}))"));
+    }
+    kept.concat()
 }
 
 /// Known CSS pseudo-element tails stripped when validating/serializing a

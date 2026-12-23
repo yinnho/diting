@@ -429,6 +429,23 @@ impl DomTree {
         self.inner.borrow().open_popovers.contains(&id)
     }
 
+    pub fn is_picker_open(&self, id: NodeId) -> bool {
+        self.inner.borrow().open_picker == Some(id)
+    }
+
+    pub fn set_open_picker(&self, id: Option<NodeId>) {
+        {
+            let mut inner = self.inner.borrow_mut();
+            if inner.open_picker == id {
+                return;
+            }
+            inner.open_picker = id;
+            inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
+            inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+        }
+        self.note_state_change();
+    }
+
     pub fn is_tool_active(&self, id: NodeId, submit: bool) -> bool {
         let inner = self.inner.borrow();
         if submit {

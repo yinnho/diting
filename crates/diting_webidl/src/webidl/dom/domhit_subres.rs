@@ -961,6 +961,14 @@ pub(crate) fn boot_iframe_stylesheets(
         return false;
     };
     let base = crate::webidl::iframe::iframe_scripts::iframe_doc_base_url(scope, global, doc);
+    if !base.is_empty() {
+        if let Some((rnid, _)) = crate::dom_wrapper::dom_node_nid_and_brand(scope, root) {
+            if rnid >= 0 {
+                let bk = format!("\u{0}iframe_base:{rnid}");
+                crate::document::ext_sheet_put(scope, &bk, &base);
+            }
+        }
+    }
     let sel = v8_str(scope, "link[href]");
     let Some(list) = call_method(scope, root, "querySelectorAll", &[sel.into()]).and_then(as_obj)
     else {

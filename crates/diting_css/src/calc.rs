@@ -831,6 +831,24 @@ pub(crate) fn parse_extra_unit(v: &str) -> Option<CssLength> {
             return Some(mk(n));
         }
     }
+    // Line-height and additional font-relative units (`rlh` before `lh`, `rex`/`rch` before `ex`/`ch`).
+    for (unit, mk) in [
+        (
+            "rlh",
+            (|n: f32| CssLength::Rem(n * 1.2)) as fn(f32) -> CssLength,
+        ),
+        ("lh", |n: f32| CssLength::Em(n * 1.2)),
+        ("rex", |n: f32| CssLength::Rem(n * 0.5)),
+        ("rch", |n: f32| CssLength::Rem(n * 0.5)),
+        ("rcap", CssLength::Rem),
+        ("ric", CssLength::Rem),
+        ("cap", CssLength::Em),
+        ("ic", CssLength::Em),
+    ] {
+        if let Some(n) = l.strip_suffix(unit).and_then(|n| n.css_f32()) {
+            return Some(mk(n));
+        }
+    }
     // Absolute units after the viewport ones: "vmin" ends in "in".
     for (unit, px) in [
         ("cm", 96.0 / 2.54),

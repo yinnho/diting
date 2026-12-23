@@ -1330,9 +1330,12 @@ async fn test_nth_child_of_selector_and_register_property() {
                   return r.join('\\n'); })()",
             )
             .unwrap();
+    // CSS Properties & Values 1 (2025): `inherits` defaults to `true` and
+    // `initialValue` is optional for any syntax (defaulting to guaranteed-invalid),
+    // matching WPT `css/css-properties-values-api/register-property.html`.
     assert_eq!(
         v,
-        "3\n3\n1,4\n4\n1\nTypeError\nSyntaxError\nok\nInvalidModificationError\nSyntaxError\nSyntaxError\nSyntaxError\nSyntaxError\nok\n10px|\"\""
+        "3\n3\n1,4\n4\n1\nok\nSyntaxError\nok\nInvalidModificationError\nok\nSyntaxError\nSyntaxError\nSyntaxError\nok\n10px|\"\""
     );
 }
 

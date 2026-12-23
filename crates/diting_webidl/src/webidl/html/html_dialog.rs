@@ -485,7 +485,7 @@ fn is_flat_tree_descendant(
     false
 }
 
-fn shadow_root_delegates<'s>(
+pub(crate) fn shadow_root_delegates<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     el: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
@@ -515,7 +515,7 @@ fn push_children_rev<'s>(
     }
 }
 
-fn resolve_focus_delegate<'s>(
+pub(crate) fn resolve_focus_delegate<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     root: Local<'_, v8::Object>,
@@ -590,7 +590,10 @@ fn apply_focus_fixup_if_invalid(scope: &mut v8::PinScope<'_, '_>, global: Local<
     }
 }
 
-fn elem_focusability(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> (bool, bool) {
+pub(crate) fn elem_focusability(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> (bool, bool) {
     // Returns (is_focusable, is_sequentially_focusable).
     if el_has_attr(scope, el, "disabled") {
         return (false, false);
@@ -608,11 +611,16 @@ fn elem_focusability(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>
         }
     }
     let native_focusable = match ln.as_str() {
-        "button" | "input" | "select" | "textarea" | "iframe" => true,
+        "button" | "input" | "select" | "textarea" | "iframe" | "summary" | "embed" | "object" => {
+            true
+        }
         "a" | "area" => el_has_attr(scope, el, "href"),
-        "summary" => true,
-        _ => el_get_attr(scope, el, "contenteditable")
-            .is_some_and(|v| !v.eq_ignore_ascii_case("false")),
+        "audio" | "video" => el_has_attr(scope, el, "controls"),
+        _ => {
+            el_get_attr(scope, el, "contenteditable")
+                .is_some_and(|v| !v.eq_ignore_ascii_case("false"))
+                || prop_bool(scope, el, "isContentEditable")
+        }
     };
     (native_focusable, native_focusable)
 }

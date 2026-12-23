@@ -852,197 +852,9 @@ pub(crate) fn extract_bg_shorthand_position(raw: &str) -> Option<(String, String
 }
 
 /// Pure-Rust parse-time `var(...)` syntax validation (CSS Variables 1/2 + CSS Values 5).
+/// Delegates directly to `diting_css::is_valid_var_syntax` (single canonical stack).
 pub(crate) fn is_valid_var_syntax(value: &str) -> bool {
-    fn find_var_ci(s: &str) -> Option<usize> {
-        let bytes = s.as_bytes();
-        let mut quote: Option<u8> = None;
-        let mut i = 0;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if let Some(q) = quote {
-                if b == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if b == q {
-                    quote = None;
-                }
-                i += 1;
-                continue;
-            }
-            if b == b'"' || b == b'\'' {
-                quote = Some(b);
-            } else if i + 4 <= bytes.len() && bytes[i..i + 4].eq_ignore_ascii_case(b"var(") {
-                let prev_ident = i > 0
-                    && (bytes[i - 1].is_ascii_alphanumeric()
-                        || bytes[i - 1] == b'-'
-                        || bytes[i - 1] == b'_'
-                        || bytes[i - 1] >= 0x80);
-                if !prev_ident {
-                    return Some(i);
-                }
-            }
-            i += 1;
-        }
-        None
-    }
-    fn unwrap_braced(raw: &str) -> Result<&str, ()> {
-        let t = raw.trim();
-        let b = t.as_bytes();
-        let (mut dp, mut db, mut dc) = (0usize, 0usize, 0usize);
-        let mut quote: Option<u8> = None;
-        let mut top_brace: Option<(usize, usize)> = None;
-        let mut i = 0;
-        while i < b.len() {
-            let c = b[i];
-            if let Some(q) = quote {
-                if c == b'\\' && i + 1 < b.len() {
-                    i += 2;
-                    continue;
-                }
-                if c == q {
-                    quote = None;
-                }
-                i += 1;
-                continue;
-            }
-            if c == b'\\' && i + 1 < b.len() {
-                i += 2;
-                continue;
-            }
-            match c {
-                b'"' | b'\'' => quote = Some(c),
-                b'(' => dp += 1,
-                b')' => dp = dp.saturating_sub(1),
-                b'[' => db += 1,
-                b']' => db = db.saturating_sub(1),
-                b'{' => {
-                    if dp == 0 && db == 0 && dc == 0 {
-                        if top_brace.is_some() {
-                            return Err(());
-                        }
-                        top_brace = Some((i, usize::MAX));
-                    }
-                    dc += 1;
-                }
-                b'}' => {
-                    if dc == 0 {
-                        return Err(());
-                    }
-                    dc -= 1;
-                    if dp == 0 && db == 0 && dc == 0 {
-                        if let Some((_, ref mut end)) = top_brace {
-                            *end = i;
-                        }
-                    }
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        if let Some((s, e)) = top_brace {
-            if s == 0 && e + 1 == b.len() {
-                Ok(&t[1..e])
-            } else {
-                Err(())
-            }
-        } else {
-            Ok(raw)
-        }
-    }
-    fn check(s: &str, depth: usize) -> bool {
-        if depth > 16 {
-            return false;
-        }
-        let mut rest = s;
-        while let Some(start) = find_var_ci(rest) {
-            let bytes = rest.as_bytes();
-            let mut stack = vec![b'('];
-            let mut quote: Option<u8> = None;
-            let mut comma_idx = None;
-            let mut end = None;
-            let mut i = start + 4;
-            while i < bytes.len() {
-                let b = bytes[i];
-                if let Some(q) = quote {
-                    if b == b'\\' && i + 1 < bytes.len() {
-                        i += 2;
-                        continue;
-                    }
-                    if b == q {
-                        quote = None;
-                    }
-                    i += 1;
-                    continue;
-                }
-                if b == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                match b {
-                    b'"' | b'\'' => quote = Some(b),
-                    b'(' | b'[' | b'{' => stack.push(b),
-                    b')' => {
-                        if stack.last() != Some(&b'(') {
-                            return false;
-                        }
-                        stack.pop();
-                        if stack.is_empty() {
-                            end = Some(i);
-                            break;
-                        }
-                    }
-                    b']' => {
-                        if stack.last() != Some(&b'[') {
-                            return false;
-                        }
-                        stack.pop();
-                    }
-                    b'}' => {
-                        if stack.last() != Some(&b'{') {
-                            return false;
-                        }
-                        stack.pop();
-                    }
-                    b',' if stack.len() == 1 && comma_idx.is_none() => comma_idx = Some(i),
-                    b';' | b'!' if stack.len() == 1 => return false,
-                    _ => {}
-                }
-                i += 1;
-            }
-            let (inner_end, next_off) = match end {
-                Some(p) => (p, p + 1),
-                None => {
-                    if stack.iter().any(|&d| d == b'[' || d == b'{') {
-                        return false;
-                    }
-                    (bytes.len(), bytes.len())
-                }
-            };
-            let (name_raw, fb_raw) = match comma_idx {
-                Some(ci) => (&rest[start + 4..ci], Some(&rest[ci + 1..inner_end])),
-                None => (&rest[start + 4..inner_end], None),
-            };
-            let Ok(unwrapped) = unwrap_braced(name_raw) else {
-                return false;
-            };
-            let name_trim = unwrapped.trim();
-            if name_trim.is_empty() {
-                return false;
-            }
-            if find_var_ci(name_trim).is_some() && !check(name_trim, depth + 1) {
-                return false;
-            }
-            if let Some(fb) = fb_raw {
-                if find_var_ci(fb).is_some() && !check(fb, depth + 1) {
-                    return false;
-                }
-            }
-            rest = &rest[next_off..];
-        }
-        true
-    }
-    check(value, 0)
+    diting_css::is_valid_var_syntax(value)
 }
 
 fn fmt_color_num(x: f64) -> String {
@@ -1405,6 +1217,28 @@ pub(crate) fn serialize_at_property_rule_v8(
     d: Local<'_, v8::Object>,
 ) -> String {
     let prelude = prop_str_lossy(scope, d, "prelude").unwrap_or_default();
+    if let Some(syn) = get_prop(scope, d, "propSyntax")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+    {
+        let inh = get_prop(scope, d, "propInherits")
+            .map(|v| v.boolean_value(scope))
+            .unwrap_or(true);
+        let init = get_prop(scope, d, "propInitial")
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        let ser_name = serialize_css_ident(prelude.trim());
+        let ser_syn = serialize_css_string_inner(&syn);
+        let init_t = init.trim();
+        return if init_t.is_empty() {
+            format!("@property {ser_name} {{ syntax: \"{ser_syn}\"; inherits: {inh}; }}")
+        } else {
+            format!(
+                "@property {ser_name} {{ syntax: \"{ser_syn}\"; inherits: {inh}; initial-value: {init_t}; }}"
+            )
+        };
+    }
     let st_o = prop_obj(scope, d, "style");
     let gp = |scope: &mut v8::PinScope<'_, '_>, k: &str| -> String {
         st_o.and_then(|st| {
@@ -1420,4 +1254,205 @@ pub(crate) fn serialize_at_property_rule_v8(
         gp(scope, "initial-value"),
     );
     format_at_property_rule(&prelude, &s, &inh, &init)
+}
+
+/// Split a CSS declaration block on top-level `;` while preserving `/* ... */`
+/// comments intact (still skipping `;` inside comments and quotes).
+pub(crate) fn split_css_decls_preserving_comments(input: &str) -> Vec<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0usize;
+    let mut depth = 0u32;
+    let mut quote = 0u8;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == b'\\' && i + 1 < bytes.len() {
+                let ch = input[i + 1..].chars().next().unwrap();
+                cur.push('\\');
+                cur.push(ch);
+                i += 1 + ch.len_utf8();
+                continue;
+            }
+            if b == quote {
+                quote = 0;
+            }
+            let ch = input[i..].chars().next().unwrap();
+            cur.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            let ch = input[i + 1..].chars().next().unwrap();
+            cur.push('\\');
+            cur.push(ch);
+            i += 1 + ch.len_utf8();
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            if let Some(rel) = input[i + 2..].find("*/") {
+                let end = i + 2 + rel + 2;
+                cur.push_str(&input[i..end]);
+                i = end;
+            } else {
+                cur.push_str(&input[i..]);
+                break;
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = b;
+            cur.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'(' || b == b'[' || b == b'{' {
+            depth += 1;
+            cur.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b')' || b == b']' || b == b'}' {
+            let prev = depth;
+            depth = depth.saturating_sub(1);
+            cur.push(b as char);
+            i += 1;
+            if b == b'}' && prev == 1 && cur.trim_start().starts_with('@') {
+                out.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        if b == b';' && depth == 0 {
+            out.push(std::mem::take(&mut cur));
+            i += 1;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        cur.push(ch);
+        i += ch.len_utf8();
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Find the first top-level `:` outside `/* ... */` comments and quotes.
+pub(crate) fn find_decl_colon_skip_comments(decl: &str) -> Option<usize> {
+    let bytes = decl.as_bytes();
+    let mut i = 0usize;
+    let mut quote = 0u8;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == quote {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            if let Some(rel) = decl[i + 2..].find("*/") {
+                i += 2 + rel + 2;
+                continue;
+            }
+            return None;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = b;
+        } else if b == b':' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Strip leading/trailing whitespace and `/* ... */` comments while keeping
+/// internal comments/whitespace verbatim (`var()` serialization).
+pub(crate) fn trim_outer_comments_and_ws(s: &str) -> &str {
+    let mut cur = s.trim();
+    while let Some(rest) = cur.strip_prefix("/*") {
+        let Some(end) = rest.find("*/") else {
+            return "";
+        };
+        cur = rest[end + 2..].trim_start();
+    }
+    loop {
+        let t = cur.trim_end();
+        if let Some(before_end) = t.strip_suffix("*/") {
+            if let Some(open) = before_end.rfind("/*") {
+                let prefix = &before_end[..open];
+                let mut q = 0u8;
+                let mut esc = false;
+                for &b in prefix.as_bytes() {
+                    if esc {
+                        esc = false;
+                    } else if q != 0 {
+                        if b == b'\\' {
+                            esc = true;
+                        } else if b == q {
+                            q = 0;
+                        }
+                    } else if b == b'"' || b == b'\'' {
+                        q = b;
+                    }
+                }
+                if q == 0 {
+                    cur = prefix.trim_end();
+                    continue;
+                }
+            }
+        }
+        return t;
+    }
+}
+
+/// Strip all `/* ... */` comments outside quoted strings.
+pub(crate) fn strip_css_comments_all(s: &str) -> String {
+    if !s.contains("/*") {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    let mut quote = 0u8;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == b'\\' && i + 1 < bytes.len() {
+                let ch = s[i + 1..].chars().next().unwrap();
+                out.push('\\');
+                out.push(ch);
+                i += 1 + ch.len_utf8();
+                continue;
+            }
+            if b == quote {
+                quote = 0;
+            }
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            if let Some(rel) = s[i + 2..].find("*/") {
+                i += 2 + rel + 2;
+                continue;
+            }
+            break;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = b;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }

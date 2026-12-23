@@ -284,6 +284,9 @@ pub struct DomDetachedXmlResult {
     pub dt: Option<[String; 3]>,
 }
 
+/// Per-node animated custom property overrides `(nid, Vec<(prop_name, Option<value>)>)`.
+pub type AnimCustomOverrides = Vec<(i32, Vec<(String, Option<String>)>)>;
+
 /// Typed `NavigationActivation` payload passed from the host navigation commit
 /// to the new realm without JSON serialization.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -373,6 +376,9 @@ pub trait LayoutStyleHost {
     fn css_zoom(&self, nid: i32) -> f64;
     fn anim_candidate_selectors(&self) -> Option<(String, String)>;
     fn set_live_css_time(&self, _t: Option<f64>) {}
+    fn set_anim_custom_overrides(&self, _overrides: AnimCustomOverrides) -> bool {
+        false
+    }
     #[allow(clippy::too_many_arguments)]
     fn add_css_transition(
         &self,

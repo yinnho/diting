@@ -26,6 +26,9 @@ pub struct ParsedRule {
     pub declarations: String,
     /// `@layer` the rule was written in (0 = unlayered); see `layers`.
     pub layer: u32,
+    /// Absolute URL of the declaring stylesheet (when known), used for
+    /// resolving relative `<url>` / `<image>` custom properties and images.
+    pub base_url: Option<Arc<str>>,
     parsed: Arc<ParsedDeclBlock>,
 }
 
@@ -37,13 +40,16 @@ impl ParsedRule {
             selector,
             declarations,
             layer,
+            base_url: None,
             parsed,
         }
     }
 
     /// Clone this rule with a replacement declaration block (re-parsing once).
     pub fn with_declarations(&self, declarations: String) -> Self {
-        Self::new(self.selector.clone(), declarations, self.layer)
+        let mut r = Self::new(self.selector.clone(), declarations, self.layer);
+        r.base_url = self.base_url.clone();
+        r
     }
 
     /// Pre-parsed declarations in source order.
@@ -277,6 +283,59 @@ pub fn parse_stylesheet_full(
     (rules, keyframes, containers)
 }
 
+/// Multi-stylesheet variant of [`parse_stylesheet_full`] that preserves
+/// cross-sheet `@layer` and `@property` ordering while stamping each piece's
+/// declaring `base_url` onto its emitted [`ParsedRule`]s.
+pub fn parse_stylesheet_pieces(
+    pieces: &[(&str, Option<&str>)],
+    viewport: (f32, f32),
+    media_type: CssMediaType,
+    overrides: &MediaOverrides,
+) -> (Vec<ParsedRule>, KeyframesMap, Vec<ContainerRule>) {
+    let mut all_rules = Vec::new();
+    let mut all_kf = KeyframesMap::new();
+    let mut all_containers = Vec::new();
+    props::reset_for_parse();
+    layers::reset();
+    for &(css, base_url) in pieces {
+        if css.trim().is_empty() {
+            continue;
+        }
+        let base_arc: Option<Arc<str>> = base_url.filter(|s| !s.is_empty()).map(Arc::from);
+        let c_start = all_containers.len();
+        let (mut rules, kf) = parse_stylesheet_with_containers(
+            css,
+            viewport,
+            media_type,
+            overrides,
+            &mut all_containers,
+            true,
+            0,
+        );
+        if let Some(ref b) = base_arc {
+            for r in &mut rules {
+                r.base_url = Some(b.clone());
+            }
+            for c in &mut all_containers[c_start..] {
+                for r in &mut c.rules {
+                    r.base_url = Some(b.clone());
+                }
+            }
+        }
+        all_rules.extend(rules);
+        all_kf.extend(kf);
+    }
+    for r in &mut all_rules {
+        r.layer = layers::finalize_rank(r.layer);
+    }
+    for c in &mut all_containers {
+        for r in &mut c.rules {
+            r.layer = layers::finalize_rank(r.layer);
+        }
+    }
+    (all_rules, all_kf, all_containers)
+}
+
 /// `@media`-style nesting consumes one native stack frame per level here; a
 /// hostile sheet with thousands of nested group rules would otherwise blow
 /// the v8-page thread stack (the globo.com 2026-11-23 crash was the sibling
@@ -300,6 +359,7 @@ fn parse_stylesheet_with_containers(
     let mut current_selector = String::new();
     let mut current_decls = String::new();
     let mut block_depth = 0usize;
+    let mut delim_stack: Vec<u8> = Vec::new();
     let mut in_comment = false;
     let mut in_quote: Option<char> = None;
     let mut chars = css.chars().peekable();
@@ -309,6 +369,18 @@ fn parse_stylesheet_with_containers(
             if c == '*' && chars.peek() == Some(&'/') {
                 chars.next();
                 in_comment = false;
+                // CSS Syntax 3 §4.3.2: comments act as token separators, so
+                // stripping `/*...*/` inside selector text must not glue
+                // adjacent tokens (e.g. `[foo=bar/**/i]` -> `[foo=bar i]`).
+                if block_depth == 0
+                    && current_selector
+                        .chars()
+                        .last()
+                        .is_some_and(|p| !p.is_ascii_whitespace())
+                    && chars.peek().is_some_and(|n| !n.is_ascii_whitespace())
+                {
+                    current_selector.push(' ');
+                }
             }
             continue;
         }
@@ -360,12 +432,33 @@ fn parse_stylesheet_with_containers(
                 current_decls.push(c);
             }
             block_depth += 1;
+            delim_stack.push(b'{');
+        } else if block_depth > 0 && (c == '(' || c == '[') {
+            delim_stack.push(c as u8);
+            current_decls.push(c);
+        } else if block_depth > 0 && c == ')' {
+            if delim_stack.last() == Some(&b'(') {
+                delim_stack.pop();
+            }
+            current_decls.push(c);
+        } else if block_depth > 0 && c == ']' {
+            if delim_stack.last() == Some(&b'[') {
+                delim_stack.pop();
+            }
+            current_decls.push(c);
         } else if c == '}' && block_depth == 0 {
             // Stray top-level close brace: error-recover and keep parsing.
             current_selector.clear();
+        } else if c == '}' && delim_stack.last() != Some(&b'{') {
+            // CSS Syntax 3 §5.4.8: an unmatched `}` inside `(...)` or `[...]`
+            // (e.g. `--test: (});`) is a component token, NOT the closer of the
+            // enclosing `{...}` rule block.
+            current_decls.push(c);
         } else if c == '}' {
+            delim_stack.pop();
             block_depth -= 1;
             if block_depth == 0 {
+                delim_stack.clear();
                 let sel = current_selector.trim();
                 let decls = current_decls.trim();
                 if let Some(at) = sel.strip_prefix('@') {
@@ -391,7 +484,7 @@ fn parse_stylesheet_with_containers(
                     // declaration text, which is their real meaning.
                     (allow_flatten
                         && depth < MAX_PARSE_DEPTH
-                        && crate::has_unquoted_unescaped_char(decls, '{'))
+                        && crate::has_top_level_unquoted_brace(decls))
                     .then(|| nesting::flatten(sel, decls))
                     .flatten()
                 {
@@ -451,6 +544,23 @@ fn parse_stylesheet_with_containers(
             current_decls.push(c);
         } else {
             current_selector.push(c);
+        }
+    }
+    // CSS Syntax 3 §5.4.8: EOF implicitly closes any open style rule block.
+    if block_depth > 0 {
+        let sel = current_selector.trim();
+        let decls = current_decls.trim();
+        if !sel.is_empty() && !sel.starts_with('@') && !decls.is_empty() {
+            let encoded_sel = if depth == 0 && (ns_default.is_some() || !ns_prefixes.is_empty()) {
+                diting_dom::selector::encode_ns_selector(sel, ns_default.as_deref(), &ns_prefixes)
+            } else {
+                sel.to_string()
+            };
+            rules.push(ParsedRule::new(
+                encoded_sel,
+                decls.to_string(),
+                layers::current(),
+            ));
         }
     }
     (rules, keyframes)

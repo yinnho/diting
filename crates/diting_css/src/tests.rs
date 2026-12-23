@@ -3944,15 +3944,18 @@ fn background_clip_parses_text_and_box_keywords() {
     // same field.
     let mut s = ComputedStyle::default();
     assert!(apply_declarations(&mut s, "-webkit-background-clip: text"));
-    assert!(s.background_clip_text);
-    // Box keywords are accepted and modeled as the initial box fill.
+    assert!(s.is_background_clip_text());
     let mut s = ComputedStyle::default();
     assert!(apply_declarations(&mut s, "background-clip: border-box"));
-    assert!(!s.background_clip_text);
-    assert!(!ComputedStyle::default().background_clip_text);
+    assert_eq!(s.background_clip, Some(BackgroundClip::BorderBox));
+    assert!(!s.is_background_clip_text());
+    assert!(!ComputedStyle::default().is_background_clip_text());
+    let mut s = ComputedStyle::default();
+    assert!(apply_declarations(&mut s, "background-clip: padding-box"));
+    assert_eq!(s.background_clip, Some(BackgroundClip::PaddingBox));
     let mut s = ComputedStyle::default();
     assert!(!apply_declarations(&mut s, "background-clip: no-box"));
-    assert!(!s.background_clip_text);
+    assert!(!s.is_background_clip_text());
 }
 
 // ---- CSS animation: shorthand, keyframes, sampler ----
@@ -6520,7 +6523,7 @@ fn extreme_css_values_and_list_caps_stay_bounded() {
 
     // 4. Unclosed nested color-fn strings in computed_image_text stay linear-time (no O(N^2)).
     let unclosed = "rgb(".repeat(4000);
-    let rewritten = crate::color_modern::computed_image_text(&unclosed);
+    let rewritten = crate::computed_image_text(&unclosed);
     assert_eq!(rewritten, unclosed);
 
     // 5. Extreme numeric values clamp cleanly to LayoutUnit bounds (no Inf / NaN).
@@ -6657,4 +6660,82 @@ fn parsed_rule_flags_avoid_var_false_positives_and_match_raw_apply() {
     assert!(baked.has_custom_prop_decl());
     assert!(!baked.has_var_ref());
     assert_eq!(baked.parsed_decls().len(), 2);
+}
+
+#[test]
+fn b4_at_property_calc_relative_color_cycles_borders_and_gradients() {
+    // 1. `@property` 2025 defaults + block-preserving `initial-value: foo(){}` + dimensional calc.
+    let css = r#"
+        @property --blk { syntax: "*"; inherits: false; initial-value: foo(){}; }
+        @property --dim { syntax: "<length>"; inherits: false; initial-value: calc(5px * 3px / 6px); }
+        @property --col { syntax: "<color>"; inherits: false; initial-value: rgb(0, 0, 0); }
+        #t {
+            --col: color(from lime srgb g g g);
+            --a: var(--b, fa);
+            --b: var(--c, fb);
+            --c: var(--d, fc) var(--a, fc2);
+            --d: var(--b, fd);
+            --x: var(--a, fx);
+            border: 2px solid rgb(1, 2, 3);
+            border-left: 4px dashed rgb(10, 20, 30);
+            background-clip: content-box;
+            background-image: linear-gradient(to bottom, red, blue);
+        }
+    "#;
+    let rules = parse_stylesheet(css);
+    let tree = diting_dom::parse_html(r#"<div id="t">x</div>"#);
+    let node = tree.get_element_by_id("t").unwrap();
+    let matched: Vec<(&ParsedRule, u32)> = rules
+        .iter()
+        .filter_map(|r| {
+            tree.compile_rule_selector(&r.selector)
+                .map(|c| (r, c.specificity()))
+        })
+        .collect();
+    let cs = cascade_element(
+        "div",
+        &tree,
+        node,
+        &matched,
+        None,
+        None,
+        DEFAULT_ROOT_FONT_SIZE,
+        DEFAULT_VIEWPORT,
+    );
+    let fonts = FontCtx::default();
+    assert_eq!(
+        crate::props::initial_with_fonts("--blk", &fonts).as_deref(),
+        Some("foo(){}")
+    );
+    assert_eq!(
+        crate::props::initial_with_fonts("--dim", &fonts).as_deref(),
+        Some("2.5px")
+    );
+    assert_eq!(
+        cs.custom.get("--col").map(String::as_str),
+        Some("color(srgb 1 1 1)")
+    );
+    // Overlapping cycles (--a/--b/--c/--d) are all guaranteed-invalid; feeder --x uses fallback.
+    assert_eq!(cs.custom.get("--a"), None);
+    assert_eq!(cs.custom.get("--b"), None);
+    assert_eq!(cs.custom.get("--c"), None);
+    assert_eq!(cs.custom.get("--d"), None);
+    assert_eq!(cs.custom.get("--x").map(String::as_str), Some("fx"));
+    // Per-side border storage keeps top/right/bottom untouched when border-left overrides.
+    assert_eq!(cs.border_style_side(0), Some(BorderStyle::Solid));
+    assert_eq!(cs.border_style_side(3), Some(BorderStyle::Dashed));
+    assert_eq!(cs.border_color_side(0).0, Some(Color(1, 2, 3, 255)));
+    assert_eq!(cs.border_color_side(3).0, Some(Color(10, 20, 30, 255)));
+    assert_eq!(cs.border_width.left, Some(Length::Px(4.0)));
+    assert_eq!(cs.border_width.top, Some(Length::Px(2.0)));
+    // 4-variant background-clip + gradient default elision (`to bottom` elided).
+    assert_eq!(cs.background_clip, Some(BackgroundClip::ContentBox));
+    assert_eq!(
+        crate::computed_image_text("linear-gradient(to bottom, red, blue)"),
+        "linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255))"
+    );
+    assert_eq!(
+        crate::computed_image_text("radial-gradient(ellipse farthest-corner, red, blue)"),
+        "radial-gradient(rgb(255, 0, 0), rgb(0, 0, 255))"
+    );
 }

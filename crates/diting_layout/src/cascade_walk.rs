@@ -294,6 +294,7 @@ pub(crate) struct CascadeWalkCtx<'a> {
     pub(crate) gated: Option<(usize, &'a HashMap<usize, Vec<usize>>)>,
     pub(crate) viewport: (f32, f32),
     pub(crate) styles_trace: bool,
+    pub(crate) anim_custom: Option<&'a crate::cascade::AnimCustomOverrides>,
 }
 
 #[inline(never)]
@@ -338,8 +339,10 @@ fn cascade_enter(
         matched: matched_idx,
         parent_version,
         root_fs,
+        focus_visible: ctx.tree.is_focus_visible(nid),
     };
     let t_c = ctx.styles_trace.then(std::time::Instant::now);
+    let mut inline_cached: Option<Option<String>> = None;
     let (mut cs, fresh) = match memo.as_ref().and_then(|m| m.lookup(ctx.tree, &key)) {
         Some(remembered) => (Box::new(remembered), None),
         None => {
@@ -358,6 +361,7 @@ fn cascade_enter(
                 root_fs,
                 ctx.viewport,
             );
+            inline_cached = Some(inline);
             match memo {
                 Some(_) => (Box::new(raw.clone()), Some(raw)),
                 None => (Box::new(raw), None),
@@ -367,6 +371,23 @@ fn cascade_enter(
     if let Some(t_c) = t_c {
         T_CASCADE.with(|c| c.set(c.get() + t_c.elapsed().as_nanos() as u64));
     }
+    let mut anim_custom_changed = false;
+    let mut direct_kf_props: Vec<&str> = Vec::new();
+    if let Some(entries) = ctx.anim_custom.and_then(|m| m.get(&nid)) {
+        if !entries.is_empty() {
+            for (k, v) in entries {
+                match v {
+                    Some(val) => {
+                        cs.custom.insert(k.clone(), val.clone());
+                    }
+                    None => {
+                        cs.custom.remove(k);
+                    }
+                }
+            }
+            anim_custom_changed = true;
+        }
+    }
     if cs.animation.is_some() {
         let anim_fonts = diting_css::FontCtx {
             own: cs.font_size.unwrap_or(root_fs),
@@ -374,12 +395,64 @@ fn cascade_enter(
             viewport_w: ctx.viewport.0,
             viewport_h: ctx.viewport.1,
         };
-        diting_css::sample_css_animation_with_ctx(
+        if let Some(kf) = cs
+            .animation
+            .as_ref()
+            .and_then(|a| ctx.keyframes.get(&a.name))
+        {
+            for st in &kf.stops {
+                for (k, _) in &st.decls {
+                    if !k.starts_with("--") && !direct_kf_props.contains(&k.as_str()) {
+                        direct_kf_props.push(k.as_str());
+                    }
+                }
+            }
+        }
+        if diting_css::sample_css_animation_with_ctx(
             &mut cs,
             ctx.keyframes,
             ctx.css_time,
             parent,
             &anim_fonts,
+        ) {
+            anim_custom_changed = true;
+        }
+    }
+    if anim_custom_changed {
+        let anim_fonts = diting_css::FontCtx {
+            own: cs.font_size.unwrap_or(root_fs),
+            root: root_fs,
+            viewport_w: ctx.viewport.0,
+            viewport_h: ctx.viewport.1,
+        };
+        if let Some(with_var) = cs.raw_custom_with_var.as_deref().cloned() {
+            for (k, raw_v) in with_var {
+                if let Some(sub) = diting_css::substitute_vars(raw_v.trim(), &cs.custom, 0) {
+                    let resolved =
+                        match diting_css::props::compute_registered(&k, &sub, &anim_fonts) {
+                            None => Some(sub),
+                            Some(Some(c)) => Some(c),
+                            Some(None) => None,
+                        };
+                    if let Some(rv) = resolved {
+                        cs.custom.insert(k, rv);
+                    }
+                }
+            }
+        }
+        let inline_owned = inline_cached.unwrap_or_else(|| {
+            ctx.tree
+                .with_node(nid, |n| n.get_attribute("style").map(|s| s.to_string()))
+                .flatten()
+        });
+        diting_css::reapply_var_decls(
+            &mut cs,
+            ctx.rules,
+            matched_idx,
+            inline_owned.as_deref(),
+            &anim_fonts,
+            parent,
+            &direct_kf_props,
         );
     }
     let my_version = memo.as_mut().map(|m| m.record(ctx.tree, &key, fresh, &cs));

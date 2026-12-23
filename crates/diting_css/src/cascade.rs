@@ -4,12 +4,17 @@
 //! names the declaration applier, the UA defaults, and the length resolver.
 
 use crate::apply_decl::{scheme_dark_of, Importance};
+pub use crate::cascade_revert::reapply_var_decls;
+use crate::cascade_revert::{
+    apply_author_decls_with_revert, last_font_size_decl_imp, parse_font_size_with_math,
+    resolve_font_size_with_revert,
+};
 use crate::computed::ComputedStyle;
 use crate::geom::{
     resolve_len, Color, CssLength, FontCtx, Length, LineHeightSpec, DEFAULT_ROOT_FONT_SIZE,
 };
 use crate::layers;
-use crate::len_parse::{font_size_px, parse_font_size_len, CssF32};
+use crate::len_parse::{font_size_px, CssF32};
 use crate::parsed_decl::{
     contains_revert_ci, parse_declaration_block, CssWideKeyword, ParsedDeclBlock,
 };
@@ -35,12 +40,13 @@ pub const SHADOW_ENCAPSULATED_SPEC_BIT: u32 = 1 << 31;
 
 /// One candidate: a compiled rule's pre-parsed declarations plus cascade rank.
 #[derive(Clone, Copy)]
-struct CascadeCandidate<'a> {
-    block: &'a ParsedDeclBlock,
-    specificity: u32,
-    source_order: usize,
-    layer_rank: u32,
-    encap_rank: i8,
+pub(crate) struct CascadeCandidate<'a> {
+    pub(crate) block: &'a ParsedDeclBlock,
+    pub(crate) base_url: Option<&'a str>,
+    pub(crate) specificity: u32,
+    pub(crate) source_order: usize,
+    pub(crate) layer_rank: u32,
+    pub(crate) encap_rank: i8,
 }
 
 // Intentionally stack-inline for the 95%+ case (<=8 matched rules) to avoid
@@ -189,6 +195,7 @@ pub fn cascade_element(
     let candidates = CandidateBuf::from_iter(matched_rules.iter().enumerate().map(
         |(order, (rule, spec))| CascadeCandidate {
             block: rule.decl_block(),
+            base_url: rule.base_url.as_deref(),
             specificity: *spec & !SHADOW_ENCAPSULATED_SPEC_BIT,
             source_order: order,
             layer_rank: layers::baked_rank(rule.layer),
@@ -230,6 +237,7 @@ pub fn cascade_element_indexed(
             let rule = &rules[ri];
             CascadeCandidate {
                 block: rule.decl_block(),
+                base_url: rule.base_url.as_deref(),
                 specificity: spec & !SHADOW_ENCAPSULATED_SPEC_BIT,
                 source_order: order,
                 layer_rank: layers::baked_rank(rule.layer),
@@ -559,13 +567,36 @@ fn cascade_element_with_candidates(
         Vec::new()
     };
 
+    let doc_base = crate::unit_cycles::current_doc_base_url();
+    let raw_custom = crate::unit_cycles::collect_cascaded_custom(
+        candidates,
+        &important_order,
+        inline_block.as_ref(),
+        doc_base.as_ref(),
+    );
+    let fs_win = crate::unit_cycles::winning_prop_decl(
+        candidates,
+        &important_order,
+        inline_block.as_ref(),
+        "font-size",
+    );
+    let lh_win = crate::unit_cycles::winning_prop_decl(
+        candidates,
+        &important_order,
+        inline_block.as_ref(),
+        "line-height",
+    );
+    let unit_cycles = crate::unit_cycles::detect_unit_cycles(
+        parent.is_none(),
+        fs_win,
+        lh_win,
+        &raw_custom,
+        &style.custom,
+    );
+
     // Font-size pre-pass: CSS computes font-size before every other
     // property (regardless of declaration order within a block), because
-    // em lengths elsewhere resolve against it. Walk the same winning order
-    // (sorted candidates, then inline) and keep the last parseable
-    // declaration, then fold em/% against the PARENT size and rem against
-    // the root size. The UA heading size (h1 2em …) is the lowest-priority
-    // candidate — author declarations win over it.
+    // em lengths elsewhere resolve against it.
     let parent_fs = parent
         .and_then(|p| p.font_size)
         .unwrap_or(DEFAULT_ROOT_FONT_SIZE);
@@ -579,10 +610,58 @@ fn cascade_element_with_candidates(
     let mut fs_inherit = false;
     let has_revert_any = candidates.iter().any(|c| c.block.has_revert())
         || inline_block.as_ref().is_some_and(|b| b.has_revert());
-    if !has_revert_any {
+    if unit_cycles.font_size_cyclic {
+        // CSS Properties & Values 1 §4.3: font-size in a unit cycle is IACVT -> unset (inherit).
+        fs_decl = None;
+        fs_inherit = true;
+    } else if fs_win.is_some_and(|d| d.has_var) {
+        let mut pre_style = ComputedStyle {
+            custom: style.custom.clone(),
+            ..ComputedStyle::default()
+        };
+        if !raw_custom.is_empty() {
+            let pre_ctx = crate::props_compute::PropComputeCtx {
+                fonts: &parent_fonts,
+                line_height_px: None,
+                root_line_height_px: None,
+                color: parent.and_then(|p| p.color).unwrap_or(Color(0, 0, 0, 255)),
+                dark_scheme: scheme_dark_of(&style),
+                base_url: doc_base.as_deref(),
+            };
+            super::vars::resolve_custom_properties_layered(
+                &mut pre_style,
+                &raw_custom,
+                &pre_ctx,
+                &unit_cycles.cyclic_custom_props,
+                parent,
+            );
+        }
+        let d = fs_win.unwrap();
+        match super::vars::substitute_vars(&d.value, &pre_style.custom, 0) {
+            Some(sub) => {
+                let st = sub.trim();
+                if let Some(kw) = CssWideKeyword::from_trimmed(st) {
+                    match kw {
+                        CssWideKeyword::Initial => {
+                            fs_decl = Some(CssLength::Px(DEFAULT_ROOT_FONT_SIZE));
+                        }
+                        _ => fs_inherit = true,
+                    }
+                } else if let Some(len) = parse_font_size_with_math(st, &parent_fonts) {
+                    fs_decl = Some(len);
+                } else {
+                    // IACVT -> unset (inherit).
+                    fs_inherit = true;
+                }
+            }
+            None => {
+                fs_inherit = true;
+            }
+        }
+    } else if !has_revert_any {
         for candidate in candidates {
             if candidate.block.has_font_size() {
-                let (d, inherit) = last_font_size_decl(candidate.block, &parent_fonts);
+                let (d, inherit) = last_font_size_decl_imp(candidate.block, &parent_fonts, false);
                 if d.is_some() || inherit {
                     fs_decl = d;
                     fs_inherit = inherit;
@@ -591,7 +670,25 @@ fn cascade_element_with_candidates(
         }
         if let Some(ref inline) = inline_block {
             if inline.has_font_size() {
-                let (d, inherit) = last_font_size_decl(inline, &parent_fonts);
+                let (d, inherit) = last_font_size_decl_imp(inline, &parent_fonts, false);
+                if d.is_some() || inherit {
+                    fs_decl = d;
+                    fs_inherit = inherit;
+                }
+            }
+        }
+        for candidate in &important_order {
+            if candidate.block.has_font_size() {
+                let (d, inherit) = last_font_size_decl_imp(candidate.block, &parent_fonts, true);
+                if d.is_some() || inherit {
+                    fs_decl = d;
+                    fs_inherit = inherit;
+                }
+            }
+        }
+        if let Some(ref inline) = inline_block {
+            if inline.has_font_size() {
+                let (d, inherit) = last_font_size_decl_imp(inline, &parent_fonts, true);
                 if d.is_some() || inherit {
                     fs_decl = d;
                     fs_inherit = inherit;
@@ -716,14 +813,42 @@ fn cascade_element_with_candidates(
         style.direction =
             Some(first_strong_direction(tree, node_id, tag).unwrap_or(TextDirection::Ltr));
     }
-    // Custom property cascade pass first (CSS Properties & Values 1):
-    // cascade raw token streams across normal + !important passes (preserving
-    // empty-whitespace `--x: ;` values and layer-aware `revert`/`revert-layer`),
-    // then resolve var() dependencies, syntax validation, and computed-value
-    // normalization before normal properties read style.custom.
-    let raw_custom = collect_cascaded_custom(candidates, &important_order, inline_block.as_ref());
+    // Custom property resolution pass (CSS Properties & Values 1):
+    // uses the element's resolved font-size, pre-computed line-height (`lh`),
+    // pre-computed color (`currentcolor`), color-scheme (`light-dark()`), and
+    // per-sheet declaring base URL (`<url>`/`<image>`), with unit-cycle members
+    // invalidated cleanly.
     if !raw_custom.is_empty() {
-        super::vars::resolve_custom_properties_layered(&mut style, &raw_custom, &fonts, parent);
+        let color_win = crate::unit_cycles::winning_prop_decl(
+            candidates,
+            &important_order,
+            inline_block.as_ref(),
+            "color",
+        );
+        let dark_scheme = scheme_dark_of(&style);
+        let el_color = crate::unit_cycles::precompute_color(color_win, parent, dark_scheme);
+        let lh_px = crate::unit_cycles::precompute_line_height_px(
+            lh_win,
+            unit_cycles.line_height_cyclic,
+            parent,
+            &fonts,
+            None,
+        );
+        let prop_ctx = crate::props_compute::PropComputeCtx {
+            fonts: &fonts,
+            line_height_px: lh_px,
+            root_line_height_px: None,
+            color: el_color,
+            dark_scheme,
+            base_url: doc_base.as_deref(),
+        };
+        super::vars::resolve_custom_properties_layered(
+            &mut style,
+            &raw_custom,
+            &prop_ctx,
+            &unit_cycles.cyclic_custom_props,
+            parent,
+        );
     }
 
     // Resolve `writing-mode` and `direction` before author box declarations so
@@ -797,50 +922,81 @@ fn cascade_element_with_candidates(
     } else {
         for candidate in candidates {
             if candidate.block.has_normal_decl() {
-                super::apply_decl::apply_parsed_decls_no_custom(
-                    &mut style,
-                    candidate.block,
-                    &fonts,
-                    Importance::Normal,
-                    parent,
-                );
+                crate::unit_cycles::with_rule_base_url(candidate.base_url, || {
+                    super::apply_decl::apply_parsed_decls_no_custom(
+                        &mut style,
+                        candidate.block,
+                        &fonts,
+                        Importance::Normal,
+                        parent,
+                    );
+                });
             }
         }
         // Inline style (same font context: inline em resolves against the
         // element's own font-size too).
         if let Some(ref inline) = inline_block {
             if inline.has_normal_decl() {
-                super::apply_decl::apply_parsed_decls_no_custom(
-                    &mut style,
-                    inline,
-                    &fonts,
-                    Importance::Normal,
-                    parent,
-                );
+                crate::unit_cycles::with_rule_base_url(None, || {
+                    super::apply_decl::apply_parsed_decls_no_custom(
+                        &mut style,
+                        inline,
+                        &fonts,
+                        Importance::Normal,
+                        parent,
+                    );
+                });
             }
         }
         for candidate in &important_order {
             if candidate.block.has_important_decl() {
-                super::apply_decl::apply_parsed_decls_no_custom(
-                    &mut style,
-                    candidate.block,
-                    &fonts,
-                    Importance::Important,
-                    parent,
-                );
+                crate::unit_cycles::with_rule_base_url(candidate.base_url, || {
+                    super::apply_decl::apply_parsed_decls_no_custom(
+                        &mut style,
+                        candidate.block,
+                        &fonts,
+                        Importance::Important,
+                        parent,
+                    );
+                });
             }
         }
         if let Some(ref inline) = inline_block {
             if inline.has_important_decl() {
-                super::apply_decl::apply_parsed_decls_no_custom(
-                    &mut style,
-                    inline,
-                    &fonts,
-                    Importance::Important,
-                    parent,
-                );
+                crate::unit_cycles::with_rule_base_url(None, || {
+                    super::apply_decl::apply_parsed_decls_no_custom(
+                        &mut style,
+                        inline,
+                        &fonts,
+                        Importance::Important,
+                        parent,
+                    );
+                });
             }
         }
+    }
+    if unit_cycles.font_size_cyclic {
+        style.font_size = Some(parent_fs);
+    } else if fs_win.is_some() && !needs_revert_pass {
+        // Keep the parent-resolved pre-pass `font-size` whenever no `font` or
+        // `all` shorthand participated in the author pass, so an earlier
+        // `font-size: 11px` never clobbers a later winning `10em`/`2lh`/`calc()`.
+        let has_fs_shorthand = candidates.iter().any(|c| {
+            c.block
+                .decls()
+                .iter()
+                .any(|d| d.name == "font" || d.name == "all")
+        }) || inline_block.as_ref().is_some_and(|b| {
+            b.decls()
+                .iter()
+                .any(|d| d.name == "font" || d.name == "all")
+        });
+        if !has_fs_shorthand {
+            style.font_size = Some(own_fs);
+        }
+    }
+    if unit_cycles.line_height_cyclic {
+        style.line_height = parent.and_then(|p| p.line_height);
     }
     // CSS Position 4 §2.1 (Top Layer): `position: static` and `position: relative`
     // compute to `absolute` on top-layer elements (e.g. `dialog:modal`).
@@ -885,7 +1041,7 @@ fn cascade_element_with_candidates(
         let with_var: Vec<(String, String)> = raw_custom
             .into_iter()
             .filter_map(|(k, mut stack)| {
-                let (_, v) = stack.pop()?;
+                let (_, v, _) = stack.pop()?;
                 v.as_bytes()
                     .windows(4)
                     .any(|w| w.eq_ignore_ascii_case(b"var("))
@@ -899,487 +1055,4 @@ fn cascade_element_with_candidates(
     style
 }
 
-/// The winning font-size declaration in one declaration block (last
-/// parseable wins, matching apply order). Caller folds candidate+inline in
-/// order to find the overall winner.
-/// Last font-size declaration wins. Returns `(length, inherit)` — the
-/// keyword `inherit` is not a CssLength, so it rides its own flag: an
-/// author's explicit inherit must beat the UA default the blitz#940 rows
-/// install for form controls.
-fn parse_font_size_with_math(raw: &str, parent_fonts: &FontCtx) -> Option<CssLength> {
-    if let Some(d) = parse_font_size_len(raw) {
-        return Some(d);
-    }
-    let t = raw.trim();
-    if let Some(crate::geom::Length::Px(px)) =
-        crate::calc::eval_math_call_with(t, parent_fonts, Some(parent_fonts.own))
-    {
-        if px.is_finite() && px >= 0.0 {
-            return Some(CssLength::Px(px));
-        }
-    }
-    None
-}
-
-fn last_font_size_decl(
-    block: &ParsedDeclBlock,
-    parent_fonts: &FontCtx,
-) -> (Option<CssLength>, bool) {
-    let mut found = None;
-    let mut inherit = false;
-    for decl in block.decls() {
-        if decl.name == "font-size" {
-            if let Some(d) = parse_font_size_with_math(&decl.value, parent_fonts) {
-                found = Some(d);
-                inherit = false;
-            } else if decl.css_wide == Some(CssWideKeyword::Inherit) {
-                found = None;
-                inherit = true;
-            }
-        }
-    }
-    (found, inherit)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct LayerKey {
-    important: bool,
-    encap: i8,
-    layer: u32,
-    inline: bool,
-}
-
-fn layer_key_id(lk: LayerKey) -> u64 {
-    ((lk.important as u64) << 48)
-        | (((lk.encap as u8) as u64) << 40)
-        | ((lk.inline as u64) << 32)
-        | (lk.layer as u64)
-}
-
-fn collect_cascaded_custom(
-    candidates: &[CascadeCandidate<'_>],
-    important_order: &[&CascadeCandidate<'_>],
-    inline_block: Option<&ParsedDeclBlock>,
-) -> std::collections::HashMap<String, Vec<(u64, String)>> {
-    if !candidates.iter().any(|c| c.block.has_custom_prop_decl())
-        && !inline_block.is_some_and(|b| b.has_custom_prop_decl())
-    {
-        return std::collections::HashMap::new();
-    }
-    let mut seq: Vec<(LayerKey, String, String)> = Vec::new();
-    let mut push_block = |lk: LayerKey, block: &ParsedDeclBlock, want_imp: bool| {
-        if want_imp {
-            if !block.has_custom_important() {
-                return;
-            }
-        } else if !block.has_custom_normal() {
-            return;
-        }
-        for decl in block.decls() {
-            if decl.is_custom && decl.important == want_imp {
-                seq.push((lk, decl.name.clone(), decl.value.clone()));
-            }
-        }
-    };
-    for c in candidates {
-        let lk = LayerKey {
-            important: false,
-            encap: c.encap_rank,
-            layer: c.layer_rank,
-            inline: false,
-        };
-        push_block(lk, c.block, false);
-    }
-    if let Some(inline) = inline_block {
-        let lk = LayerKey {
-            important: false,
-            encap: 0,
-            layer: u32::MAX,
-            inline: true,
-        };
-        push_block(lk, inline, false);
-    }
-    for c in important_order {
-        let lk = LayerKey {
-            important: true,
-            encap: c.encap_rank,
-            layer: c.layer_rank,
-            inline: false,
-        };
-        push_block(lk, c.block, true);
-    }
-    if let Some(inline) = inline_block {
-        let lk = LayerKey {
-            important: true,
-            encap: 0,
-            layer: u32::MAX,
-            inline: true,
-        };
-        push_block(lk, inline, true);
-    }
-
-    let mut killed = vec![false; seq.len()];
-    for i in 0..seq.len() {
-        let kw = seq[i].2.trim();
-        if kw.eq_ignore_ascii_case("revert") {
-            let name = seq[i].1.as_str();
-            for j in 0..i {
-                if seq[j].1 == name {
-                    killed[j] = true;
-                }
-            }
-            // Keep seq[i] as `"unset"` so custom prop reverts to inherited/initial.
-        } else if kw.eq_ignore_ascii_case("revert-layer") {
-            let lk = seq[i].0;
-            let name = seq[i].1.as_str();
-            let mut found_earlier = false;
-            for j in 0..i {
-                if seq[j].1 == name {
-                    if seq[j].0 == lk {
-                        killed[j] = true;
-                    } else if !killed[j] {
-                        found_earlier = true;
-                    }
-                }
-            }
-            if found_earlier {
-                killed[i] = true;
-            }
-        }
-    }
-    let mut out: std::collections::HashMap<String, Vec<(u64, String)>> =
-        std::collections::HashMap::new();
-    for (i, (lk, name, val)) in seq.into_iter().enumerate() {
-        if !killed[i] {
-            let lid = layer_key_id(lk);
-            let stack = out.entry(name).or_default();
-            if let Some(last) = stack.last_mut() {
-                if last.0 == lid {
-                    last.1 = val;
-                    continue;
-                }
-            }
-            stack.push((lid, val));
-        }
-    }
-    out
-}
-
-fn resolve_font_size_with_revert<'a>(
-    candidates: &[CascadeCandidate<'a>],
-    important_order: &[&CascadeCandidate<'a>],
-    inline_block: Option<&'a ParsedDeclBlock>,
-    parent_fonts: &FontCtx,
-) -> (Option<CssLength>, bool) {
-    let mut entries: Vec<(LayerKey, &'a str)> = Vec::new();
-    let mut push = |lk: LayerKey, block: &'a ParsedDeclBlock, want_imp: bool| {
-        if !block.has_font_size_or_all() {
-            return;
-        }
-        for decl in block.decls() {
-            if decl.important != want_imp {
-                continue;
-            }
-            if decl.name == "font-size" || decl.name == "all" {
-                entries.push((lk, decl.value.as_str()));
-            }
-        }
-    };
-    for c in candidates {
-        push(
-            LayerKey {
-                important: false,
-                encap: c.encap_rank,
-                layer: c.layer_rank,
-                inline: false,
-            },
-            c.block,
-            false,
-        );
-    }
-    if let Some(inline) = inline_block {
-        push(
-            LayerKey {
-                important: false,
-                encap: 0,
-                layer: u32::MAX,
-                inline: true,
-            },
-            inline,
-            false,
-        );
-    }
-    for c in important_order {
-        push(
-            LayerKey {
-                important: true,
-                encap: c.encap_rank,
-                layer: c.layer_rank,
-                inline: false,
-            },
-            c.block,
-            true,
-        );
-    }
-    if let Some(inline) = inline_block {
-        push(
-            LayerKey {
-                important: true,
-                encap: 0,
-                layer: u32::MAX,
-                inline: true,
-            },
-            inline,
-            true,
-        );
-    }
-    let mut killed = vec![false; entries.len()];
-    for i in 0..entries.len() {
-        let kw = entries[i].1.trim();
-        if kw.eq_ignore_ascii_case("revert") {
-            killed[i] = true;
-            for item in killed.iter_mut().take(i) {
-                *item = true;
-            }
-        } else if kw.eq_ignore_ascii_case("revert-layer") {
-            killed[i] = true;
-            let lk = entries[i].0;
-            for j in 0..i {
-                if entries[j].0 == lk {
-                    killed[j] = true;
-                }
-            }
-        }
-    }
-    let mut found = None;
-    let mut inherit = false;
-    for (i, (_, v)) in entries.into_iter().enumerate() {
-        if killed[i] {
-            continue;
-        }
-        let vt = v.trim();
-        if let Some(d) = parse_font_size_with_math(vt, parent_fonts) {
-            found = Some(d);
-            inherit = false;
-        } else if vt.eq_ignore_ascii_case("inherit") || vt.eq_ignore_ascii_case("unset") {
-            found = None;
-            inherit = true;
-        } else if vt.eq_ignore_ascii_case("initial") {
-            found = Some(CssLength::Px(DEFAULT_ROOT_FONT_SIZE));
-            inherit = false;
-        }
-    }
-    (found, inherit)
-}
-
-/// Whether a revert targeting `target` cancels an earlier declaration `earlier`.
-fn revert_cancels_prop(earlier: &str, target: &str) -> bool {
-    if earlier == target || target == "all" {
-        return true;
-    }
-    match target {
-        "margin" => matches!(
-            earlier,
-            "margin-top" | "margin-right" | "margin-bottom" | "margin-left"
-        ),
-        "padding" => matches!(
-            earlier,
-            "padding-top" | "padding-right" | "padding-bottom" | "padding-left"
-        ),
-        "inset" => matches!(earlier, "top" | "right" | "bottom" | "left"),
-        "overflow" => matches!(earlier, "overflow-x" | "overflow-y"),
-        "gap" => matches!(earlier, "row-gap" | "column-gap"),
-        "flex" => matches!(earlier, "flex-grow" | "flex-shrink" | "flex-basis"),
-        "border" => earlier.starts_with("border-"),
-        "background" => earlier.starts_with("background-"),
-        "font" => earlier.starts_with("font-") || earlier == "line-height",
-        "outline" => earlier.starts_with("outline-"),
-        _ => false,
-    }
-}
-
-/// Expand basic box/two-axis shorthands during the revert pass so a longhand
-/// `revert` / `revert-layer` (e.g. `margin: 10px; margin-top: revert-layer`)
-/// only cancels that single longhand side.
-fn push_expanded_decl(
-    out: &mut Vec<(LayerKey, String, String)>,
-    lk: LayerKey,
-    name: String,
-    val: String,
-) {
-    let t = val.trim();
-    if matches!(name.as_str(), "margin" | "padding" | "inset")
-        && !matches!(
-            t.to_ascii_lowercase().as_str(),
-            "initial" | "inherit" | "unset" | "revert" | "revert-layer"
-        )
-    {
-        let parts: Vec<&str> = t.split_whitespace().collect();
-        if (1..=4).contains(&parts.len()) {
-            let (s0, s1, s2, s3) = match parts.len() {
-                1 => (parts[0], parts[0], parts[0], parts[0]),
-                2 => (parts[0], parts[1], parts[0], parts[1]),
-                3 => (parts[0], parts[1], parts[2], parts[1]),
-                _ => (parts[0], parts[1], parts[2], parts[3]),
-            };
-            let keys = match name.as_str() {
-                "margin" => ["margin-top", "margin-right", "margin-bottom", "margin-left"],
-                "padding" => [
-                    "padding-top",
-                    "padding-right",
-                    "padding-bottom",
-                    "padding-left",
-                ],
-                _ => ["top", "right", "bottom", "left"],
-            };
-            for (k, v) in keys.into_iter().zip([s0, s1, s2, s3]) {
-                out.push((lk, k.to_string(), v.to_string()));
-            }
-            return;
-        }
-    }
-    if name == "overflow"
-        && !matches!(
-            t.to_ascii_lowercase().as_str(),
-            "initial" | "inherit" | "unset" | "revert" | "revert-layer"
-        )
-    {
-        let parts: Vec<&str> = t.split_whitespace().collect();
-        if (1..=2).contains(&parts.len()) {
-            let x = parts[0];
-            let y = parts.get(1).copied().unwrap_or(x);
-            out.push((lk, "overflow-x".to_string(), x.to_string()));
-            out.push((lk, "overflow-y".to_string(), y.to_string()));
-            return;
-        }
-    }
-    if name == "gap"
-        && !matches!(
-            t.to_ascii_lowercase().as_str(),
-            "initial" | "inherit" | "unset" | "revert" | "revert-layer"
-        )
-    {
-        let parts: Vec<&str> = t.split_whitespace().collect();
-        if (1..=2).contains(&parts.len()) {
-            let r = parts[0];
-            let c = parts.get(1).copied().unwrap_or(r);
-            out.push((lk, "row-gap".to_string(), r.to_string()));
-            out.push((lk, "column-gap".to_string(), c.to_string()));
-            return;
-        }
-    }
-    out.push((lk, name, val));
-}
-
-fn apply_author_decls_with_revert(
-    style: &mut ComputedStyle,
-    candidates: &[CascadeCandidate<'_>],
-    important_order: &[&CascadeCandidate<'_>],
-    inline_block: Option<&ParsedDeclBlock>,
-    fonts: &FontCtx,
-    parent: Option<&ComputedStyle>,
-) {
-    let mut seq: Vec<(LayerKey, String, String)> = Vec::new();
-    let custom_snapshot = style.custom.clone();
-    let mut push_block = |lk: LayerKey, block: &ParsedDeclBlock, want_imp: bool| {
-        if want_imp {
-            if !block.has_important_decl() {
-                return;
-            }
-        } else if !block.has_normal_decl() {
-            return;
-        }
-        for decl in block.decls() {
-            if decl.is_custom || decl.important != want_imp {
-                continue;
-            }
-            let resolved = if decl.has_var {
-                match super::vars::substitute_vars(&decl.value, &custom_snapshot, 0) {
-                    Some(sub) => sub,
-                    None => "unset".to_string(),
-                }
-            } else {
-                decl.value.clone()
-            };
-            push_expanded_decl(&mut seq, lk, decl.name.clone(), resolved);
-        }
-    };
-    for c in candidates {
-        push_block(
-            LayerKey {
-                important: false,
-                encap: c.encap_rank,
-                layer: c.layer_rank,
-                inline: false,
-            },
-            c.block,
-            false,
-        );
-    }
-    if let Some(inline) = inline_block {
-        push_block(
-            LayerKey {
-                important: false,
-                encap: 0,
-                layer: u32::MAX,
-                inline: true,
-            },
-            inline,
-            false,
-        );
-    }
-    for c in important_order {
-        push_block(
-            LayerKey {
-                important: true,
-                encap: c.encap_rank,
-                layer: c.layer_rank,
-                inline: false,
-            },
-            c.block,
-            true,
-        );
-    }
-    if let Some(inline) = inline_block {
-        push_block(
-            LayerKey {
-                important: true,
-                encap: 0,
-                layer: u32::MAX,
-                inline: true,
-            },
-            inline,
-            true,
-        );
-    }
-
-    let mut killed = vec![false; seq.len()];
-    for i in 0..seq.len() {
-        let kw = seq[i].2.trim();
-        if kw.eq_ignore_ascii_case("revert") {
-            killed[i] = true;
-            let target = seq[i].1.as_str();
-            for j in 0..i {
-                if revert_cancels_prop(&seq[j].1, target) {
-                    killed[j] = true;
-                }
-            }
-        } else if kw.eq_ignore_ascii_case("revert-layer") {
-            killed[i] = true;
-            let lk = seq[i].0;
-            let target = seq[i].1.as_str();
-            for j in 0..i {
-                if seq[j].0 == lk && revert_cancels_prop(&seq[j].1, target) {
-                    killed[j] = true;
-                }
-            }
-        }
-    }
-
-    for (i, (_, name, val)) in seq.into_iter().enumerate() {
-        if killed[i] {
-            continue;
-        }
-        super::apply_decl::apply_resolved_normal_decl(style, &name, &val, fonts, parent);
-    }
-}
+// Revert/font-size pre-pass and `reapply_var_decls` live in `cascade_revert.rs`.

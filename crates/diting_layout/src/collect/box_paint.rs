@@ -72,7 +72,8 @@ pub(super) fn paint_box_surface(
         .and_then(|s| s.background_image.as_deref())
         .and_then(diting_css::parse_linear_gradient)
     {
-        if let Some(tg_slot) = text_gradient.filter(|_| st.is_some_and(|s| s.background_clip_text))
+        if let Some(tg_slot) =
+            text_gradient.filter(|_| st.is_some_and(|s| s.is_background_clip_text()))
         {
             *tg_slot = Some((
                 TextGradient {

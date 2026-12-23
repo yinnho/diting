@@ -804,6 +804,27 @@ pub(crate) fn compute_resolved_extras(
 /// Apply resolved `min-width/min-height: auto`, used `auto` margins, and
 /// computed `width`/`height` for boxless or non-replaced inline elements.
 #[cfg(feature = "screenshot")]
+pub(crate) fn apply_resolved_extras_for_pseudo(
+    out: &mut Vec<(String, String)>,
+    target: &diting_css::ComputedStyle,
+    tag: Option<&str>,
+    extras: &ResolvedExtras,
+    inv_z: f32,
+    pseudo_kind: u8,
+) {
+    if pseudo_kind == 0 {
+        apply_resolved_extras(out, target, tag, extras, inv_z);
+    } else if matches!(pseudo_kind, 1 | 2) {
+        if let Some(w) = spell_pseudo_dim(target, "width") {
+            out.push(("width".to_string(), w));
+        }
+        if let Some(h) = spell_pseudo_dim(target, "height") {
+            out.push(("height".to_string(), h));
+        }
+    }
+}
+
+#[cfg(feature = "screenshot")]
 pub(crate) fn apply_resolved_extras(
     out: &mut Vec<(String, String)>,
     target: &diting_css::ComputedStyle,
@@ -868,6 +889,28 @@ pub(crate) fn apply_resolved_extras(
     }
 }
 
+#[cfg(feature = "screenshot")]
+pub(crate) fn spell_pseudo_dim(target: &diting_css::ComputedStyle, prop: &str) -> Option<String> {
+    use diting_css::Length;
+    let (l, expr) = match prop {
+        "width" => (&target.width, &target.width_expr),
+        "height" => (&target.height, &None),
+        _ => return None,
+    };
+    if let Some(e) = expr.as_deref() {
+        return Some(e.to_string());
+    }
+    Some(match l {
+        None | Some(Length::Auto) => "auto".to_string(),
+        Some(Length::Px(v)) => px_spell(*v),
+        Some(Length::Percent(p)) => format!("{}%", format_number(*p)),
+        Some(Length::Calc { percent, px }) => format_calc_pct_px(*percent, *px),
+        Some(Length::MinContent) => "min-content".to_string(),
+        Some(Length::MaxContent) => "max-content".to_string(),
+        Some(Length::FitContent) => "fit-content".to_string(),
+    })
+}
+
 /// Single-property fast-path counterpart to `apply_resolved_extras`:
 /// returns `Some(resolved)` when `prop` is affected by resolved `min-*: auto`,
 /// used `margin: auto`, or boxless / non-replaced inline `width`/`height`.
@@ -889,6 +932,9 @@ pub(crate) fn resolve_single_extra_prop(
 ) -> Option<String> {
     use diting_css::{Display, Length, PositionMode};
     if pseudo_kind != 0 {
+        if matches!(pseudo_kind, 1 | 2) {
+            return spell_pseudo_dim(target, prop);
+        }
         return None;
     }
     let extras = match (rects, styles, local_geom) {

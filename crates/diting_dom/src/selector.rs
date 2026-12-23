@@ -730,7 +730,18 @@ impl<'a> DomElement<'a> {
             if id == self.node_id {
                 return true;
             }
-            cur = self.tree.with_node(id, |n| n.parent).flatten();
+            // HTML / Selectors 4: top-layer elements (modal `<dialog>` and
+            // open popovers) isolate `:hover` / `:active` / `:focus-within`
+            // from their DOM ancestors, while shadow-tree descendants climb
+            // across the shadow boundary to their shadow host.
+            if self.tree.is_modal_dialog(id) || self.tree.is_popover_open(id) {
+                break;
+            }
+            cur = self
+                .tree
+                .with_node(id, |n| n.parent)
+                .flatten()
+                .or_else(|| self.tree.shadow_host(id));
         }
         false
     }
@@ -1158,6 +1169,7 @@ impl<'a> Element for DomElement<'a> {
                             && n.get_attribute("open").is_some())
                             || (n.get_attribute("popover").is_some()
                                 && self.tree.is_popover_open(self.node_id))
+                            || self.tree.is_picker_open(self.node_id)
                     })
                 })
                 .unwrap_or(false),

@@ -1270,9 +1270,13 @@ fn run_show_picker(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, is_s
         }
     }
 
-    // 5. Consume transient user activation without focusing the element.
+    // 5. Consume transient user activation without focusing the element, and
+    // mark picker open for `:open` pseudo-class matching.
     if let Some(ua) = ua_obj {
         set_prop_bool(scope, ua, "_isActive", false);
+    }
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) {
+        crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| d.set_open_picker(nid));
     }
 }
 

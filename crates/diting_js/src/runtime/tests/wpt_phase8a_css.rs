@@ -73,8 +73,9 @@ fn phase8a_cluster1_focus_visible_active_and_modal_dialog() {
                 inp.focus();
                 out.inputVisibleAfterPointer = inp.matches(':focus-visible');
 
-                // display:none clears focus & :focus-visible
+                // display:none clears focus & :focus-visible during rendering/style update (HTML §6.6.3)
                 inp.style.display = 'none';
+                getComputedStyle(inp).display;
                 out.hiddenClearsFocusVisible = !inp.matches(':focus-visible');
                 inp.style.display = '';
 
@@ -136,11 +137,10 @@ fn phase8a_cluster2_css_variables_revert_and_computed_fallback() {
                 perspective-origin: var(--po);
                 color: var(--a);
             }
-            #eof { --eof: var(--att }
             h1 { display: inline; display: revert; }
             @layer base { #lay { color: rgb(10, 20, 30); } }
             @layer theme { #lay { color: rgb(40, 50, 60); color: revert-layer; } }
-        </style></head><body>
+        </style><style>#eof { --eof: var(--att</style></head><body>
             <div id="parent">
                 <div id="child" style="--inline-cyc: var(--inline-cyc); border-color: var(--inline-cyc);"></div>
                 <div id="eof"></div>

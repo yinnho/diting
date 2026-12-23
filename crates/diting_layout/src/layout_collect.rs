@@ -428,7 +428,7 @@ pub fn layout_collect_with_images(
             let bg = st.and_then(|s| s.background_color).filter(|c| c.3 != 0);
             // clip:text spans: the band gradient moves into the glyphs (#218).
             let grad = st
-                .filter(|s| !s.background_clip_text)
+                .filter(|s| !s.is_background_clip_text())
                 .and_then(|s| s.background_image.as_deref())
                 .and_then(diting_css::parse_linear_gradient);
             // (#26): box-shadow layers paint even on a span with no

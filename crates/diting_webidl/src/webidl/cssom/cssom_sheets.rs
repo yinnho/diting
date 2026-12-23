@@ -983,12 +983,22 @@ webidl_cb!(fn cb_dispatch_event_state_hook(scope, global, args, mut rv) -> Optio
             match etype.as_ref() {
                 "input" | "change" | "blur" | "focusout" | "submit" => {
                     super::css_state::on_dispatch_event_pre(scope, global, this, &etype);
+                    if etype == "blur" {
+                        crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
+                            d.set_open_picker(-1)
+                        });
+                    }
                 }
                 "reset" => {
                     is_reset = true;
                 }
                 "keydown" => {
                     let key = prop_str(scope, ev_obj, "key").unwrap_or_default();
+                    if key == "Escape" {
+                        crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
+                            d.set_open_picker(-1)
+                        });
+                    }
                     let pure_mod = matches!(
                         key.as_str(),
                         "Shift"
@@ -1006,6 +1016,23 @@ webidl_cb!(fn cb_dispatch_event_state_hook(scope, global, args, mut rv) -> Optio
                         });
                     }
                 }
+                "pointerover" | "mouseover" | "pointermove" | "mousemove" => {
+                    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, this) {
+                        crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
+                            d.set_hovered_node(nid)
+                        });
+                    }
+                }
+                "pointerout" | "mouseout" => {
+                    let rel = get_prop(scope, ev_obj, "relatedTarget")
+                        .filter(|v| v.is_object() && !v.is_null())
+                        .and_then(as_obj)
+                        .and_then(|o| crate::dom_wrapper::dom_node_nid(scope, o));
+                    let next_nid = rel.unwrap_or(-1);
+                    crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
+                        d.set_hovered_node(next_nid)
+                    });
+                }
                 "pointerdown" | "mousedown" => {
                     crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
                         d.set_focus_visible(-1, true, false, 0)
@@ -1020,6 +1047,31 @@ webidl_cb!(fn cb_dispatch_event_state_hook(scope, global, args, mut rv) -> Optio
                     crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
                         d.set_active_node(-1)
                     });
+                }
+                "click" => {
+                    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, this) {
+                        if prop_str(scope, this, "localName").as_deref() == Some("select") {
+                            let mk = v8_str(scope, "multiple");
+                            let is_mult = call_method(scope, this, "hasAttribute", &[mk.into()])
+                                .is_some_and(|v| v.boolean_value(scope));
+                            let sk = v8_str(scope, "size");
+                            let size_gt1 = call_method(scope, this, "getAttribute", &[sk.into()])
+                                .filter(|v| v.is_string())
+                                .and_then(|v| v.to_rust_string_lossy(scope).trim().parse::<i32>().ok())
+                                .is_some_and(|n| n > 1);
+                            if !is_mult && !size_gt1 {
+                                let was_open =
+                                    crate::dom_direct::with_dom_tree_ref(scope, |d| {
+                                        d.is_picker_open(nid)
+                                    })
+                                    .unwrap_or(false);
+                                let next = if was_open { -1 } else { nid };
+                                crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
+                                    d.set_open_picker(next)
+                                });
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }

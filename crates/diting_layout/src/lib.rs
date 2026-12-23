@@ -87,7 +87,8 @@ mod text_run;
 pub use cascade::{
     compute_styles, compute_styles_gated, compute_styles_shadow_scoped,
     compute_styles_shadow_scoped_cached, compute_styles_timed, compute_styles_timed_within,
-    container_plan, container_rules_have_candidates, ContainerPlan,
+    container_plan, container_rules_have_candidates, with_anim_custom_overrides,
+    AnimCustomOverrides, ContainerPlan,
 };
 pub use composed::{
     shadow_scoped_style_groups, shadow_scoped_style_roots, shadow_scoped_style_roots_with_edits,

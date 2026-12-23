@@ -939,47 +939,73 @@ fn parse_calc_rust<'s>(
 }
 
 webidl_cb!(fn cb_parse_static(scope, args, mut rv) {
-    let is_style_value = args.data().int32_value(scope).unwrap_or(0) == 1;
+    let mode = args.data().int32_value(scope).unwrap_or(0);
     let global = scope.get_current_context().global(scope);
-    if is_style_value {
+    if mode == 1 || mode == 2 {
+        let is_all = mode == 2;
+        let mname = if is_all { "parseAll" } else { "parse" };
         if args.length() < 2 {
             throw_type_error(
                 scope,
                 &format!(
-                    "Failed to execute 'parse' on 'CSSStyleValue': 2 arguments required, but only {} present.",
+                    "Failed to execute '{mname}' on 'CSSStyleValue': 2 arguments required, but only {} present.",
                     args.length()
                 ),
             );
             return;
         }
+        let prop_raw = args.get(0).to_rust_string_lossy(scope);
         let s = args.get(1).to_rust_string_lossy(scope);
+        let finish = |sc: &mut v8::PinScope<'_, '_>, val: Option<Local<v8::Value>>, rv: &mut v8::ReturnValue<v8::Value>| {
+            if is_all {
+                let arr = v8::Array::new(sc, if val.is_some() { 1 } else { 0 });
+                if let Some(v) = val {
+                    arr.set_index(sc, 0, v);
+                }
+                rv.set(arr.into());
+            } else {
+                rv_opt(rv, val);
+            }
+        };
+        if prop_raw.starts_with("--") {
+            let uv = super::stylemap_reify::mk_style_value(scope, global, "CSSUnparsedValue", &s);
+            finish(scope, uv, &mut rv);
+            return;
+        }
         let st = s.trim();
         let low = st.to_ascii_lowercase();
         if matches!(
             low.as_str(),
             "initial" | "inherit" | "unset" | "revert" | "revert-layer"
         ) {
-            if let Some(kw_c) = prop_fn(scope, global, "CSSKeywordValue") {
+            let kw = prop_fn(scope, global, "CSSKeywordValue").and_then(|kw_c| {
                 let sv = v8_str(scope, st);
-                rv_opt(&mut rv, kw_c.new_instance(scope, &[sv.into()]));
-            }
+                kw_c.new_instance(scope, &[sv.into()]).map(Into::into)
+            });
+            finish(scope, kw, &mut rv);
+            return;
+        }
+        let prop_lc = prop_raw.to_ascii_lowercase();
+        if prop_lc == "transform" {
+            let tv = super::stylemap_reify::mk_style_value(scope, global, "CSSTransformValue", st);
+            finish(scope, tv, &mut rv);
+            return;
+        }
+        if matches!(
+            prop_lc.as_str(),
+            "background-image" | "mask-image" | "list-style-image" | "border-image-source"
+        ) {
+            let iv = super::stylemap_reify::mk_style_value(scope, global, "CSSImageValue", st);
+            finish(scope, iv, &mut rv);
             return;
         }
         if let Some((v, u)) = parse_term_rust(st) {
-            rv_opt(&mut rv, new_uv(scope, global, v, &u));
+            let uv = new_uv(scope, global, v, &u);
+            finish(scope, uv, &mut rv);
             return;
         }
-        if let (Some(oc), Some(p)) = (
-            prop_obj(scope, global, "Object"),
-            prop_obj(scope, global, "CSSStyleValue").and_then(|c| get_prop(scope, c, "prototype")),
-        ) {
-            if let Some(o) = call_method(scope, oc, "create", &[p]).and_then(as_obj) {
-                let rec = v8::Object::new(scope);
-                set_prop_str(scope, rec, "src", st);
-                priv_set(scope, o, PRIV_TOM_STATE, rec.into());
-                rv.set(o.into());
-            }
-        }
+        let sv = super::stylemap_reify::mk_style_value(scope, global, "CSSStyleValue", st);
+        finish(scope, sv, &mut rv);
         return;
     }
 
@@ -1183,6 +1209,8 @@ pub fn install_typedom_math(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, 
     // Static parse methods
     let p_cnv = mk_fn(scope, cb_parse_static, "parse", 1, d0);
     let p_sv = mk_fn(scope, cb_parse_static, "parse", 2, d1);
+    let p_sv_all = mk_fn(scope, cb_parse_static, "parseAll", 2, d2);
     set_prop(scope, cnv, "parse", p_cnv.into());
     set_prop(scope, csssv, "parse", p_sv.into());
+    set_prop(scope, csssv, "parseAll", p_sv_all.into());
 }

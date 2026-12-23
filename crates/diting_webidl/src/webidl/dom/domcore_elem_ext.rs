@@ -164,9 +164,23 @@ webidl_cb!(fn cb_el_click(scope, args) {
 webidl_cb!(fn cb_el_focus(scope, args) {
     let this = args.this();
     let global = scope.get_current_context().global(scope);
+    if !prop_bool(scope, this, "isConnected") {
+        return;
+    }
     if call_global(scope, global, "_isFormControlDisabled", &[this.into()])
         .is_some_and(|v| v.boolean_value(scope))
     {
+        return;
+    }
+    // HTML §6.6.3 / Shadow DOM `delegatesFocus`: focusing a shadow host with
+    // `delegatesFocus: true` delegates focus to the first focusable descendant
+    // in its shadow tree instead of focusing the host itself.
+    if let Some(sr) = crate::webidl::html::html_dialog::shadow_root_delegates(scope, this) {
+        if let Some(target) =
+            crate::webidl::html::html_dialog::resolve_focus_delegate(scope, global, sr, 0)
+        {
+            let _ = call_method(scope, target, "focus", &[args.get(0)]);
+        }
         return;
     }
     // HTML §4.10.4: focusing a non-focusable <label> forwards focus to its labeled control.
@@ -194,6 +208,12 @@ webidl_cb!(fn cb_el_focus(scope, args) {
             return;
         }
     }
+    // HTML §6.6.3: calling `.focus()` on a non-focusable element (e.g. `<body>`
+    // or a plain `<div>` without `tabindex` / `contenteditable`) is a no-op and
+    // must NOT blur the currently focused element.
+    if !crate::webidl::html::html_dialog::elem_focusability(scope, this).0 {
+        return;
+    }
     let opt_arg = args.get(0);
     let explicit_fv = if opt_arg.is_object() && !opt_arg.is_null() {
         as_obj(opt_arg)
@@ -220,6 +240,14 @@ webidl_cb!(fn cb_el_focus(scope, args) {
         crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:focused").filter(|v| v.boolean_value(scope));
     if let Some(prev) = prev_focused {
         let _ = call_global(scope, global, "_fireBlurFamily", &[prev, this.into()]);
+        // HTML §6.6.3: if a `blur`/`focusout` handler moved focus elsewhere or
+        // disconnected `this`, abort committing focus to `this`.
+        if !prop_bool(scope, this, "isConnected")
+            || crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:focused")
+                .is_some_and(|v| v.is_object() && !v.is_null())
+        {
+            return;
+        }
     }
     crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:focused", this.into());
     crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:clickTarget", this.into());

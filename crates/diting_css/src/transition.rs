@@ -21,16 +21,35 @@ pub struct AnimationSpec {
     /// Seconds; 0 means the animation snaps (only end states ever visible).
     pub duration: f32,
     /// Seconds before the animation starts; before it the element shows its
-    /// underlying cascade value (fill-mode none semantics).
+    /// underlying cascade value (unless `fill_backwards` is true).
     pub delay: f32,
     pub easing: Easing,
     pub fill_forwards: bool,
+    pub fill_backwards: bool,
     /// Iteration count; `f32::INFINITY` for `infinite`. Non-integer counts
     /// are legal (the active duration ends mid-iteration). The sampler loops
     /// per-iteration (easing restarts each cycle) and the after-phase fill
     /// holds the fractional-final-iteration state.
     pub iterations: f32,
     pub paused: bool,
+    /// `0` = normal, `1` = reverse, `2` = alternate, `3` = alternate-reverse.
+    pub direction: u8,
+}
+
+impl Default for AnimationSpec {
+    fn default() -> Self {
+        Self {
+            name: "none".to_string(),
+            duration: 0.0,
+            delay: 0.0,
+            easing: Easing::CubicBezier(0.25, 0.1, 0.25, 1.0),
+            fill_forwards: false,
+            fill_backwards: false,
+            iterations: 1.0,
+            paused: false,
+            direction: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

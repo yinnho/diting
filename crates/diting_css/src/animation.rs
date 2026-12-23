@@ -108,8 +108,10 @@ pub(crate) fn parse_keyframes_body(inner: &str) -> Option<Keyframes> {
 pub(crate) fn parse_animation_shorthand(v: &str) -> Option<AnimationSpec> {
     let mut timed = TimedShorthand::default();
     let mut fill_forwards = false;
+    let mut fill_backwards = false;
     let mut iterations = 1.0f32;
     let mut paused = false;
+    let mut direction = 0u8;
     let mut name: Option<String> = None;
     for tok in TimedShorthand::first_entry_tokens(v) {
         let low = tok.to_ascii_lowercase();
@@ -117,11 +119,20 @@ pub(crate) fn parse_animation_shorthand(v: &str) -> Option<AnimationSpec> {
             continue;
         }
         match low.as_str() {
-            "forwards" | "both" => fill_forwards = true,
+            "forwards" => fill_forwards = true,
+            "backwards" => fill_backwards = true,
+            "both" => {
+                fill_forwards = true;
+                fill_backwards = true;
+            }
             "infinite" => iterations = f32::INFINITY,
             "paused" => paused = true,
             "running" => paused = false,
-            "backwards" | "none" | "alternate" | "reverse" | "alternate-reverse" => {}
+            "normal" => direction = 0,
+            "reverse" => direction = 1,
+            "alternate" => direction = 2,
+            "alternate-reverse" => direction = 3,
+            "none" => {}
             _ => {
                 if tok.contains('(') {
                     // Unsupported functional timing function invalidates the shorthand.
@@ -158,7 +169,142 @@ pub(crate) fn parse_animation_shorthand(v: &str) -> Option<AnimationSpec> {
         delay,
         easing,
         fill_forwards,
+        fill_backwards,
         iterations,
         paused,
+        direction,
     })
+}
+
+/// Apply one CSS Animations 1 `animation-*` longhand onto `style.animation`
+/// (first comma entry, supporting CSS Values 4 `calc()` for time/number).
+pub(crate) fn apply_animation_longhand(
+    style: &mut crate::ComputedStyle,
+    name: &str,
+    v: &str,
+    fonts: &crate::FontCtx,
+) -> bool {
+    let first = crate::split_top_level_commas(v)
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let tok = first.trim();
+    if tok.is_empty() {
+        return false;
+    }
+    match name {
+        "animation-name" => {
+            if tok.eq_ignore_ascii_case("none") {
+                if let Some(a) = style.animation.as_deref_mut() {
+                    a.name = "none".to_string();
+                }
+                return true;
+            }
+            let unquoted = if (tok.starts_with('"') && tok.ends_with('"') && tok.len() >= 2)
+                || (tok.starts_with('\'') && tok.ends_with('\'') && tok.len() >= 2)
+            {
+                &tok[1..tok.len() - 1]
+            } else {
+                tok
+            };
+            if unquoted.is_empty() {
+                return false;
+            }
+            let spec = style
+                .animation
+                .get_or_insert_with(|| Box::new(AnimationSpec::default()));
+            spec.name = unquoted.to_string();
+            true
+        }
+        "animation-duration" | "animation-delay" => {
+            let secs = if tok.eq_ignore_ascii_case("auto") && name == "animation-duration" {
+                Some(0.0)
+            } else {
+                crate::props_compute::eval_typed_dim(tok, "<time>", fonts).map(|(s, _)| s as f32)
+            };
+            let Some(s) =
+                secs.filter(|s| s.is_finite() && (name == "animation-delay" || *s >= 0.0))
+            else {
+                return false;
+            };
+            let spec = style
+                .animation
+                .get_or_insert_with(|| Box::new(AnimationSpec::default()));
+            if name == "animation-duration" {
+                spec.duration = s;
+            } else {
+                spec.delay = s;
+            }
+            true
+        }
+        "animation-timing-function" => {
+            let Some(e) = crate::transition::parse_easing_token(tok) else {
+                return false;
+            };
+            let spec = style
+                .animation
+                .get_or_insert_with(|| Box::new(AnimationSpec::default()));
+            spec.easing = e;
+            true
+        }
+        "animation-iteration-count" => {
+            let count = if tok.eq_ignore_ascii_case("infinite") {
+                Some(f32::INFINITY)
+            } else {
+                crate::props_compute::eval_typed_dim(tok, "<number>", fonts)
+                    .map(|(n, _)| n as f32)
+                    .filter(|n| n.is_finite() && *n >= 0.0)
+            };
+            let Some(c) = count else {
+                return false;
+            };
+            let spec = style
+                .animation
+                .get_or_insert_with(|| Box::new(AnimationSpec::default()));
+            spec.iterations = c;
+            true
+        }
+        "animation-fill-mode" => {
+            let (fwd, bwd) = match tok.to_ascii_lowercase().as_str() {
+                "none" => (false, false),
+                "forwards" => (true, false),
+                "backwards" => (false, true),
+                "both" => (true, true),
+                _ => return false,
+            };
+            let spec = style
+                .animation
+                .get_or_insert_with(|| Box::new(AnimationSpec::default()));
+            spec.fill_forwards = fwd;
+            spec.fill_backwards = bwd;
+            true
+        }
+        "animation-direction" => {
+            let dir = match tok.to_ascii_lowercase().as_str() {
+                "normal" => 0,
+                "reverse" => 1,
+                "alternate" => 2,
+                "alternate-reverse" => 3,
+                _ => return false,
+            };
+            let spec = style
+                .animation
+                .get_or_insert_with(|| Box::new(AnimationSpec::default()));
+            spec.direction = dir;
+            true
+        }
+        "animation-play-state" => {
+            let paused = match tok.to_ascii_lowercase().as_str() {
+                "running" => false,
+                "paused" => true,
+                _ => return false,
+            };
+            let spec = style
+                .animation
+                .get_or_insert_with(|| Box::new(AnimationSpec::default()));
+            spec.paused = paused;
+            true
+        }
+        _ => false,
+    }
 }

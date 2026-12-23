@@ -752,7 +752,7 @@ fn eval_expr(s: &str, pct_scale: f32, vars: &[(&str, f32)]) -> Option<f32> {
     };
     let v = p.expr()?;
     p.ws();
-    (p.i == p.b.len() && v.is_finite()).then_some(v)
+    (p.i == p.b.len()).then_some(if v.is_nan() { 0.0 } else { v })
 }
 
 fn alpha_tok(tok: Option<&String>, vars: &[(&str, f32)]) -> Option<f32> {
@@ -869,7 +869,15 @@ fn parse_function(name: &str, args: &str, ld: bool, depth: usize) -> Option<Col>
     }
     match name {
         "color" => {
-            let space = match toks.first()?.to_ascii_lowercase().as_str() {
+            let (origin, space_idx) =
+                if toks.first().is_some_and(|t| t.eq_ignore_ascii_case("from")) {
+                    let base_tok = toks.get(1)?;
+                    let base = parse_col_depth(base_tok, ld, depth + 1)?;
+                    (Some(base), 2usize)
+                } else {
+                    (None, 0usize)
+                };
+            let space = match toks.get(space_idx)?.to_ascii_lowercase().as_str() {
                 "srgb" => Space::Srgb,
                 "srgb-linear" => Space::SrgbLinear,
                 "display-p3" => Space::DisplayP3,
@@ -880,7 +888,20 @@ fn parse_function(name: &str, args: &str, ld: bool, depth: usize) -> Option<Col>
                 "xyz-d50" => Space::XyzD50,
                 _ => return None,
             };
-            let rest = &toks[1..];
+            let mut vars: Vec<(&str, f32)> = Vec::new();
+            if let Some(base) = origin {
+                let ch = from_srgb(space, to_srgb(&base));
+                let names = if matches!(space, Space::XyzD65 | Space::XyzD50) {
+                    ["x", "y", "z"]
+                } else {
+                    ["r", "g", "b"]
+                };
+                for (i, n) in names.iter().enumerate() {
+                    vars.push((n, if ch[i].is_nan() { 0.0 } else { ch[i] }));
+                }
+                vars.push(("alpha", base.a));
+            }
+            let rest = &toks[space_idx + 1..];
             let slash = rest.iter().position(|t| t == "/");
             let (chs, al) = match slash {
                 Some(i) => {
@@ -895,14 +916,14 @@ fn parse_function(name: &str, args: &str, ld: bool, depth: usize) -> Option<Col>
                 return None;
             }
             let c = [
-                channel(&chs[0], 1.0, false, &[])?,
-                channel(&chs[1], 1.0, false, &[])?,
-                channel(&chs[2], 1.0, false, &[])?,
+                channel(&chs[0], 1.0, false, &vars)?,
+                channel(&chs[1], 1.0, false, &vars)?,
+                channel(&chs[2], 1.0, false, &vars)?,
             ];
             Some(Col {
                 space,
                 c,
-                a: alpha_tok(al, &[])?,
+                a: alpha_tok(al, &vars)?,
             })
         }
         "light-dark" => {
@@ -1273,218 +1294,20 @@ fn parse_with_scheme_depth(
     Some((to_color(&col), modern))
 }
 
-/// Rewrite an authored image value (gradients, #17) into Chrome's computed
-/// spelling: every stop colour — bare keyword, hex, or colour function —
-/// re-serializes (legacy → rgb()/rgba(), modern → its own space), while
-/// positions/angles/functions pass through verbatim. `var()` is already
-/// substituted by the time the cascade stores the string.
-pub fn computed_image_text(v: &str) -> String {
-    const MAX_COMPUTED_IMAGE_BYTES: usize = 256 * 1024;
-    const FNS: &[&str] = &[
-        "rgb",
-        "rgba",
-        "hsl",
-        "hsla",
-        "hwb",
-        "lab",
-        "lch",
-        "oklab",
-        "oklch",
-        "color",
-        "color-mix",
-    ];
-    let bytes = v.as_bytes();
-    let mut out = String::with_capacity(v.len().min(MAX_COMPUTED_IMAGE_BYTES) + 16);
-    let mut i = 0;
-    while i < bytes.len() {
-        if out.len() > MAX_COMPUTED_IMAGE_BYTES {
-            return v.to_string();
-        }
-        let b = bytes[i];
-        if b == b'#' {
-            // Hex literal: 3/4/6/8 digits.
-            let rest = &v[i + 1..];
-            let digits: usize = rest
-                .chars()
-                .take_while(|c| c.is_ascii_hexdigit())
-                .map(|c| c.len_utf8())
-                .sum();
-            if matches!(digits, 3 | 4 | 6 | 8) {
-                let hex = &rest[..digits];
-                if let Some(c) = super::color::parse_hex_color(&format!("#{hex}")) {
-                    out.push_str(&super::color::rgb_css(&c));
-                    i += 1 + digits;
-                    continue;
-                }
-            }
-            out.push(b as char);
-            i += 1;
-            continue;
-        }
-        if b.is_ascii_alphabetic() {
-            // Maximal identifier run; a colour function gets balanced-paren
-            // parsing, a bare named colour an exact-token match.
-            let start = i;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
-            {
-                i += 1;
-            }
-            let word = &v[start..i];
-            let lower = word.to_ascii_lowercase();
-            // Skip `url(...)` payloads verbatim so data-URI blobs are never scanned
-            // for color keywords or amplified.
-            if lower == "url" && bytes.get(i) == Some(&b'(') {
-                let url_start = start;
-                i += 1;
-                let mut uq: Option<u8> = None;
-                while i < bytes.len() {
-                    let c = bytes[i];
-                    if let Some(q) = uq {
-                        if c == b'\\' {
-                            i += 2;
-                            continue;
-                        }
-                        if c == q {
-                            uq = None;
-                        }
-                    } else if c == b'"' || c == b'\'' {
-                        uq = Some(c);
-                    } else if c == b')' {
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-                let end = i.min(bytes.len());
-                out.push_str(&v[url_start..end]);
-                continue;
-            }
-            if FNS.contains(&lower.as_str()) && v[i..].trim_start().starts_with('(') {
-                if let Some(close) = find_balanced(v, i) {
-                    let expr = &v[start..=close];
-                    if let Some(col) = parse_col(expr, false) {
-                        if is_modern(expr) {
-                            let m = ModernColor {
-                                space: col.space,
-                                c: col.c,
-                                a: col.a,
-                            };
-                            out.push_str(&m.to_css());
-                        } else {
-                            out.push_str(&super::color::rgb_css(&to_color(&col)));
-                        }
-                        i = close + 1;
-                        continue;
-                    }
-                }
-            } else if lower == "transparent" {
-                out.push_str("rgba(0, 0, 0, 0)");
-                continue;
-            } else if let Some((_, rgb)) = NAMED.iter().find(|(n, _)| *n == lower) {
-                let c = |sh: u32| ((rgb >> sh) & 0xff) as u8;
-                out.push_str(&super::color::rgb_css(&Color(c(16), c(8), c(0), 255)));
-                continue;
-            }
-            out.push_str(word);
-            continue;
-        }
-        // Non-ASCII (UTF-8 content) passes byte-wise.
-        let ch = v[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    normalize_commas(&out)
+pub(super) fn lookup_named_rgb(lower: &str) -> Option<u32> {
+    NAMED.iter().find(|(n, _)| *n == lower).map(|(_, rgb)| *rgb)
 }
 
-/// Chrome spells gradient/layer separators as ", " whatever the author
-/// wrote (`conic-gradient(red,blue)` → `…, rgb(0, 0, 255))`). Commas two
-/// or more parens deep (url("a,b.png") payloads) keep verbatim.
-fn normalize_commas(v: &str) -> String {
-    // `","` at paren depth ≤ 1 → `", "`, swallowing whatever whitespace
-    // already follows the comma (authored ", " must not double up).
-    // Commas inside quotes or a url(...) token never split — a quoted url
-    // payload's commas are part of the URL, not a separator.
-    let mut out = String::with_capacity(v.len() + 4);
-    let mut depth = 0i32;
-    let mut chars = v.chars().peekable();
-    while let Some(c) = chars.next() {
-        if (c == 'u' || c == 'U') && depth == 0 && rest_is_url_paren(&mut chars) {
-            out.push(c);
-            for c2 in chars.by_ref() {
-                out.push(c2);
-                if c2 == ')' {
-                    break;
-                }
-            }
-            continue;
-        }
-        match c {
-            '"' | '\'' => {
-                let quote = c;
-                out.push(c);
-                while let Some(c2) = chars.next() {
-                    out.push(c2);
-                    if c2 == quote {
-                        break;
-                    }
-                    if c2 == '\\' {
-                        if let Some(esc) = chars.next() {
-                            out.push(esc);
-                        }
-                    }
-                }
-            }
-            '(' => {
-                depth += 1;
-                out.push(c);
-            }
-            ')' => {
-                depth -= 1;
-                out.push(c);
-            }
-            ',' if depth <= 1 => {
-                out.push_str(", ");
-                while matches!(chars.peek(), Some(' ') | Some('\t') | Some('\n')) {
-                    chars.next();
-                }
-            }
-            _ => out.push(c),
-        }
+pub(super) fn serialize_color_fn_expr(expr: &str) -> Option<String> {
+    let col = parse_col(expr, false)?;
+    if is_modern(expr) {
+        let m = ModernColor {
+            space: col.space,
+            c: col.c,
+            a: col.a,
+        };
+        Some(m.to_css())
+    } else {
+        Some(super::color::rgb_css(&to_color(&col)))
     }
-    out
-}
-
-/// Whether the chars immediately ahead are `rl(` (so the `u` we just emitted
-/// opens a `url(` token); consumes them into the url run when true.
-fn rest_is_url_paren(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bool {
-    let mut probe = chars.clone();
-    matches!((probe.next(), probe.next()), (Some('r'), Some('l'))) && probe.next() == Some('(')
-}
-
-/// Index just past the `)` closing the paren that opens at/after `from`.
-fn find_balanced(v: &str, from: usize) -> Option<usize> {
-    const MAX_COLOR_EXPR_BYTES: usize = 4096;
-    let mut depth = 0usize;
-    for (j, c) in v[from..].char_indices() {
-        if j > MAX_COLOR_EXPR_BYTES {
-            return None;
-        }
-        match c {
-            '(' => {
-                depth += 1;
-                if depth > MAX_COLOR_DEPTH {
-                    return None;
-                }
-            }
-            ')' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(from + j);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
 }

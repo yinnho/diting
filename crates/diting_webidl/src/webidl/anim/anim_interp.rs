@@ -24,10 +24,14 @@ use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_pr
 use crate::webidl::finalize::finalize_core::obj_helpers;
 use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn};
 
-const PRIV_TRANS_BEFORE: &[u8] = b"diting#trans_before";
+pub(super) const PRIV_TRANS_BEFORE: &[u8] = b"diting#trans_before";
 const PRIV_TRANS_ACTIVE: &[u8] = b"diting#trans_active";
 
-crate::webidl::core::v8_util::ext_refs!(cb_css_trans_prop_get, cb_css_trans_ev_microtask);
+crate::webidl::core::v8_util::ext_refs!(
+    cb_css_trans_prop_get,
+    cb_css_trans_ev_microtask,
+    cb_clear_trans_turn
+);
 
 const TRANS_WATCHED: [&str; 4] = ["opacity", "color", "background-color", "transform"];
 
@@ -35,7 +39,7 @@ const TRANS_WATCHED: [&str; 4] = ["opacity", "color", "background-color", "trans
 // Private storage helpers on global
 // ============================================================================
 
-fn get_actx<'s>(
+pub(super) fn get_actx<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
@@ -45,7 +49,7 @@ fn get_actx<'s>(
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
 }
 
-fn get_or_init_set<'s>(
+pub(super) fn get_or_init_set<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     key_name: &str,
@@ -62,14 +66,18 @@ fn get_or_init_set<'s>(
     Some(s)
 }
 
-fn is_in_flush(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> bool {
+pub(super) fn is_in_flush(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> bool {
     let k = priv_key(scope, "diting:anim_in_flush");
     global
         .get_private(scope, k)
         .is_some_and(|v| v.boolean_value(scope))
 }
 
-fn set_in_flush(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>, val: bool) {
+pub(super) fn set_in_flush(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    val: bool,
+) {
     let k = priv_key(scope, "diting:anim_in_flush");
     let bv = v8::Boolean::new(scope, val);
     let _ = global.set_private(scope, k, bv.into());
@@ -94,6 +102,13 @@ webidl_cb!(fn cb_css_trans_prop_get(scope, args, mut rv) {
         return;
     };
     rv.set(v8_str(scope, &tp).into());
+});
+
+webidl_cb!(fn cb_clear_trans_turn(scope, args) -> Option<()> {
+    let Ok(slot) = Local::<v8::Object>::try_from(args.data()) else {
+        return None;
+    };
+    set_prop_bool(scope, slot, "createdInTurn", false);
 });
 
 webidl_cb!(fn cb_css_trans_ev_microtask(scope, args) -> Option<()> {
@@ -233,7 +248,7 @@ fn lookup_reg_meta(
     })
 }
 
-fn list_registered_props(
+pub(super) fn list_registered_props(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> Vec<String> {
@@ -365,21 +380,74 @@ fn resolve_css_wide_kf(
     raw.to_string()
 }
 
+fn read_el_font_ctx(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> diting_css::FontCtx {
+    let mut ctx = diting_css::FontCtx::default();
+    let parse_px = |s: &str| -> Option<f32> {
+        let s = s.trim();
+        let num = s.strip_suffix("px")?;
+        num.trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+    };
+    if let Some(nid) = el_nid(scope, el) {
+        if let Some(fs) = crate::layout_host::with_layout_host(scope, |h| {
+            h.computed_style_prop(nid, "font-size|style_only")
+        })
+        .and_then(|s| parse_px(&s))
+        {
+            ctx.own = fs;
+        }
+    }
+    if let Some(root_nid) = get_prop(scope, global, "document")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|d| get_prop(scope, d, "documentElement"))
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|r| el_nid(scope, r))
+    {
+        if let Some(rfs) = crate::layout_host::with_layout_host(scope, |h| {
+            h.computed_style_prop(root_nid, "font-size|style_only")
+        })
+        .and_then(|s| parse_px(&s))
+        {
+            ctx.root = rfs;
+        }
+    }
+    if let Some(vw) = get_prop(scope, global, "innerWidth")
+        .and_then(|v| v.number_value(scope))
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        ctx.viewport_w = vw as f32;
+    }
+    if let Some(vh) = get_prop(scope, global, "innerHeight")
+        .and_then(|v| v.number_value(scope))
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        ctx.viewport_h = vh as f32;
+    }
+    ctx
+}
+
 fn parse_standard_or_custom(
     prop: &str,
     syntax_opt: Option<&str>,
     raw: &str,
     cur_color: Option<[f64; 4]>,
+    fonts: &diting_css::FontCtx,
 ) -> Option<AnimVal> {
     if let Some(syn) = syntax_opt {
-        return parse_for_syntax(syn, raw, cur_color);
+        return parse_for_syntax(syn, raw, cur_color, fonts);
     }
     if prop.starts_with("--") {
         return Some(AnimVal::Discrete(raw.trim().to_string()));
     }
     let t = raw.trim();
     if prop == "opacity" {
-        return split_num_unit(t).and_then(|(n, u)| u.is_empty().then_some(AnimVal::Number(n)));
+        return diting_css::eval_typed_dim(t, "<number>", fonts).map(|(n, _)| AnimVal::Number(n));
     }
     if prop == "color" || prop.ends_with("-color") {
         return parse_color_rgba(t, cur_color).map(AnimVal::Color);
@@ -388,9 +456,9 @@ fn parse_standard_or_custom(
         if t.eq_ignore_ascii_case("none") {
             return Some(AnimVal::TransformList(Vec::new()));
         }
-        return parse_atom_for_type("transform-list", t, cur_color);
+        return parse_atom_for_type("transform-list", t, cur_color, fonts);
     }
-    if let Some(px) = parse_length_px(t) {
+    if let Some(px) = parse_length_px(t, fonts) {
         return Some(AnimVal::Length(px));
     }
     if let Some((n, "")) = split_num_unit(t) {
@@ -399,13 +467,26 @@ fn parse_standard_or_custom(
     Some(AnimVal::Discrete(t.to_string()))
 }
 
-fn sample_waapi_prop(
+pub(super) fn sample_waapi_prop(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
     pseudo: Option<&str>,
     prop: &str,
     underlying: &str,
+) -> Option<String> {
+    let mut visiting = vec![prop.to_string()];
+    sample_waapi_prop_inner(scope, global, el, pseudo, prop, underlying, &mut visiting)
+}
+
+pub(super) fn sample_waapi_prop_inner(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    pseudo: Option<&str>,
+    prop: &str,
+    underlying: &str,
+    visiting: &mut Vec<String>,
 ) -> Option<String> {
     let actx = get_actx(scope, global)?;
     let live = actx
@@ -552,7 +633,8 @@ fn sample_waapi_prop(
             get_prop(scope, a, "isCssTransition").is_some_and(|v| v.boolean_value(scope));
         let cur_time = if is_trans
             && get_f(scope, a, "hold").is_none()
-            && get_f(scope, a, "createdWall").is_some_and(|cw| (pnow(scope) - cw).abs() < 16.0)
+            && (get_prop(scope, a, "createdInTurn").is_some_and(|v| v.boolean_value(scope))
+                || get_f(scope, a, "createdWall").is_some_and(|cw| (pnow(scope) - cw).abs() < 16.0))
         {
             Some(0.0)
         } else {
@@ -580,10 +662,22 @@ fn sample_waapi_prop(
         };
 
         // Parse keyframes against current registration; drop invalid keyframes for typed custom props.
+        let fonts = read_el_font_ctx(scope, global, el);
         let mut parsed_kfs: Vec<(f64, AnimVal, String, String)> = Vec::new();
         for (off, raw_v, eas, kfc) in raw_kfs {
-            let resolved_str = resolve_css_wide_kf(scope, global, el, prop, &raw_v, reg.as_ref());
-            let Some(av) = parse_standard_or_custom(prop, syn_ref, &resolved_str, cc) else {
+            let resolved_wide = resolve_css_wide_kf(scope, global, el, prop, &raw_v, reg.as_ref());
+            let Some(resolved_str) = super::anim_custom_sync::resolve_waapi_kf_vars(
+                scope,
+                global,
+                el,
+                pseudo,
+                &resolved_wide,
+                visiting,
+            ) else {
+                continue;
+            };
+            let Some(av) = parse_standard_or_custom(prop, syn_ref, &resolved_str, cc, &fonts)
+            else {
                 continue;
             };
             let eff_c = if kfc == "auto" { eff_comp.clone() } else { kfc };
@@ -592,7 +686,7 @@ fn sample_waapi_prop(
         if parsed_kfs.is_empty() {
             continue;
         }
-        let underlying_av = parse_standard_or_custom(prop, syn_ref, &cur_str, cc)
+        let underlying_av = parse_standard_or_custom(prop, syn_ref, &cur_str, cc, &fonts)
             .unwrap_or_else(|| AnimVal::Discrete(cur_str.clone()));
 
         // Insert neutral 0% / 100% keyframes if omitted.
@@ -640,10 +734,27 @@ fn sample_waapi_prop(
             })
             .collect();
 
-        let result_val = if prog <= composed_kfs[0].0 {
+        let result_val = if composed_kfs.len() == 1 {
             composed_kfs[0].1.clone()
-        } else if prog >= composed_kfs[composed_kfs.len() - 1].0 {
-            composed_kfs[composed_kfs.len() - 1].1.clone()
+        } else if prog < composed_kfs[0].0 {
+            let (o0, ref v0, ref e0) = composed_kfs[0];
+            let (o1, ref v1, _) = composed_kfs[1];
+            if (o1 - o0).abs() < 1e-12 {
+                v0.clone()
+            } else {
+                let local = ease(e0, (prog - o0) / (o1 - o0));
+                anim_lerp(v0, v1, local)
+            }
+        } else if prog > composed_kfs[composed_kfs.len() - 1].0 {
+            let n = composed_kfs.len();
+            let (o0, ref v0, ref e0) = composed_kfs[n - 2];
+            let (o1, ref v1, _) = composed_kfs[n - 1];
+            if (o1 - o0).abs() < 1e-12 {
+                v1.clone()
+            } else {
+                let local = ease(e0, (prog - o0) / (o1 - o0));
+                anim_lerp(v0, v1, local)
+            }
         } else {
             let mut res = composed_kfs[composed_kfs.len() - 1].1.clone();
             for j in 0..composed_kfs.len() - 1 {
@@ -683,7 +794,7 @@ fn css_seconds(raw: &str) -> f64 {
     0.0
 }
 
-fn el_nid(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> Option<i32> {
+pub(super) fn el_nid(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> Option<i32> {
     crate::dom_wrapper::dom_node_nid(scope, el).filter(|&n| n >= 0)
 }
 
@@ -818,6 +929,10 @@ fn create_css_transition<'s>(
     set_null(scope, a, "hold");
     let wall = pnow(scope);
     set_opt_f(scope, a, "createdWall", Some(wall));
+    set_prop_bool(scope, a, "createdInTurn", true);
+    if let Some(cb) = make_native_fn(scope, cb_clear_trans_turn, "", 0, Some(a.into())) {
+        let _ = call_global(scope, global, "queueMicrotask", &[cb.into()]);
+    }
     anim_changed(scope, actx, a);
 
     // Queue transitionrun / transitionstart / transitionend events.
@@ -1094,20 +1209,50 @@ fn flush_transitions_for_el(
                 }
             }
 
+            let reg = lookup_reg_meta(scope, global, &prop);
+            let syn_ref = reg.as_ref().map(|r| r.syntax.as_str());
+            let cur_syn_s = syn_ref.unwrap_or("");
+            let syns_obj = match get_prop(scope, before_rec, "syns")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                Some(o) => o,
+                None => {
+                    let o = v8::Object::new(scope);
+                    set_prop(scope, before_rec, "syns", o.into());
+                    o
+                }
+            };
+            let had_syn = syns_obj.has_own_property(scope, pk.into()).unwrap_or(false);
+            let prev_syn_s = if had_syn {
+                syns_obj
+                    .get(scope, pk.into())
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let cur_syn_js = v8_str(scope, cur_syn_s);
+            let _ = syns_obj.set(scope, pk.into(), cur_syn_js.into());
+            // CSS Properties & Values 1: registering or re-registering a custom
+            // property must not trigger a CSS transition.
+            if prop.starts_with("--") && had_syn && prev_syn_s != cur_syn_s {
+                let av_js = v8_str(scope, &after_v);
+                let _ = vals_obj.set(scope, pk.into(), av_js.into());
+                continue;
+            }
             if before_v == after_v {
                 continue;
             }
 
             // Determine if transition should start (smoothly interpolable or allow-discrete).
-            let reg = lookup_reg_meta(scope, global, &prop);
-            let syn_ref = reg.as_ref().map(|r| r.syntax.as_str());
             let is_custom = prop.starts_with("--");
             let can_start = if is_custom {
                 match syn_ref {
                     None | Some("*") => allow_disc && !before_v.is_empty() && !after_v.is_empty(),
                     Some(syn) => {
-                        let pa = parse_for_syntax(syn, &before_v, cc);
-                        let pb = parse_for_syntax(syn, &after_v, cc);
+                        let fonts = read_el_font_ctx(scope, global, el);
+                        let pa = parse_for_syntax(syn, &before_v, cc, &fonts);
+                        let pb = parse_for_syntax(syn, &after_v, cc, &fonts);
                         match (pa, pb) {
                             (Some(va), Some(vb)) => {
                                 if can_smooth_lerp(&va, &vb) {
@@ -1181,7 +1326,7 @@ pub(crate) fn flush_pending_transitions(
     }
 }
 
-fn seed_before_prop(
+pub(crate) fn seed_before_prop(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
@@ -1216,6 +1361,26 @@ fn seed_before_prop(
         let pk = v8_str(scope, prop);
         let vv = v8_str(scope, val);
         let _ = vals.set(scope, pk.into(), vv.into());
+    }
+    if prop.starts_with("--") {
+        let syns = match get_prop(scope, rec, "syns")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            Some(o) => o,
+            None => {
+                let o = v8::Object::new(scope);
+                set_prop(scope, rec, "syns", o.into());
+                o
+            }
+        };
+        let pk = v8_str(scope, prop);
+        if !syns.has_own_property(scope, pk.into()).unwrap_or(false) {
+            let syn_s = lookup_reg_meta(scope, global, prop)
+                .map(|r| r.syntax)
+                .unwrap_or_default();
+            let sv = v8_str(scope, &syn_s);
+            let _ = syns.set(scope, pk.into(), sv.into());
+        }
     }
 }
 

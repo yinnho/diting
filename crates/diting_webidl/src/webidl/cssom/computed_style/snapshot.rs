@@ -73,6 +73,14 @@ pub(super) fn el_nid_and_arg2(
     Some((nid_i as u32, arg2))
 }
 
+pub(crate) fn current_snapshot_epoch(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> f64 {
+    current_mutation_epoch(scope, global)
+        + crate::webidl::anim::anim_custom_sync::current_anim_override_epoch(scope, global)
+}
+
 pub(super) fn try_fast_prop_lookup(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -82,7 +90,7 @@ pub(super) fn try_fast_prop_lookup(
     kebab: &str,
     need_layout: bool,
 ) -> FastPropOutcome {
-    let now = current_mutation_epoch(scope, global);
+    let now = current_snapshot_epoch(scope, global);
     let cur_ep = get_prop(scope, snapshot, "epoch")
         .and_then(|v| v.number_value(scope))
         .unwrap_or(-1.0);
@@ -219,7 +227,7 @@ pub(super) fn refresh_rendered(
     snapshot: Local<'_, v8::Object>,
     need_layout: bool,
 ) {
-    let now = current_mutation_epoch(scope, global);
+    let now = current_snapshot_epoch(scope, global);
     let cur_ep = get_prop(scope, snapshot, "epoch")
         .and_then(|v| v.number_value(scope))
         .unwrap_or(-1.0);

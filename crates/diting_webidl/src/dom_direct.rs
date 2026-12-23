@@ -1089,6 +1089,40 @@ impl<'a> DirectDom<'a> {
         Some(conn)
     }
 
+    pub(crate) fn set_hovered_node(self, nid: i32) -> Option<bool> {
+        let target = if nid >= 0 {
+            let id = NodeId::new(nid as u32);
+            if !self.0.has_node(id) {
+                return None;
+            }
+            Some(id)
+        } else {
+            None
+        };
+        let conn = target.is_none_or(|id| self.0.is_connected(id));
+        self.0.set_hovered_node(target);
+        Some(conn)
+    }
+
+    pub(crate) fn is_picker_open(self, nid: i32) -> bool {
+        nid >= 0 && self.0.is_picker_open(NodeId::new(nid as u32))
+    }
+
+    pub(crate) fn set_open_picker(self, nid: i32) -> Option<bool> {
+        let target = if nid >= 0 {
+            let id = NodeId::new(nid as u32);
+            if !self.0.has_node(id) {
+                return None;
+            }
+            Some(id)
+        } else {
+            None
+        };
+        let conn = target.is_none_or(|id| self.0.is_connected(id));
+        self.0.set_open_picker(target);
+        Some(conn)
+    }
+
     pub(crate) fn set_user_interacted(self, nid: i32, interacted: bool) -> Option<bool> {
         if nid < 0 {
             return None;

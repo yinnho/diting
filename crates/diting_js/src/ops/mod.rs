@@ -47,6 +47,8 @@ mod fetch_stream;
 pub(crate) mod fetch_types;
 mod fetch_walk;
 mod fetch_walk_finalize;
+#[cfg(feature = "screenshot")]
+mod first_pseudo;
 mod fonts;
 mod props;
 mod security_types;

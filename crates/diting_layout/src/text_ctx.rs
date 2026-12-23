@@ -105,7 +105,7 @@ impl ResolvedTextCtx {
         };
         if let Some(d) = s.text_decoration_line {
             decorations = decorations.union(d);
-            if s.background_clip_text {
+            if s.is_background_clip_text() {
                 decorations.pierce = true;
             }
         }
@@ -233,7 +233,7 @@ fn resolve_upward(
             if !prop_stopped {
                 if let Some(d) = s.text_decoration_line {
                     decorations = decorations.union(d);
-                    if s.background_clip_text {
+                    if s.is_background_clip_text() {
                         decorations.pierce = true;
                     }
                 }

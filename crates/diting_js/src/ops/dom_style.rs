@@ -24,18 +24,20 @@ use super::JsState;
 
 #[cfg(feature = "screenshot")]
 pub(super) fn border_sides_px(style: &diting_css::ComputedStyle) -> [f32; 4] {
-    if style.border_style.is_none() {
-        return [0.0; 4];
-    }
-    let side = |l: Option<diting_css::Length>| match l {
-        Some(diting_css::Length::Px(v)) => v.max(0.0),
-        _ => 0.0,
+    let side = |idx: usize, l: Option<diting_css::Length>| {
+        if style.border_style_side(idx).is_none() {
+            return 0.0;
+        }
+        match l {
+            Some(diting_css::Length::Px(v)) => v.max(0.0),
+            _ => 0.0,
+        }
     };
     [
-        side(style.border_width.top),
-        side(style.border_width.right),
-        side(style.border_width.bottom),
-        side(style.border_width.left),
+        side(0, style.border_width.top),
+        side(1, style.border_width.right),
+        side(2, style.border_width.bottom),
+        side(3, style.border_width.left),
     ]
 }
 
@@ -1273,6 +1275,29 @@ fn custom_font_ctx(
 }
 
 #[cfg(feature = "screenshot")]
+pub(super) fn lookup_registered_initial(
+    gs: &JsState,
+    prop: &str,
+    fctx: &diting_css::FontCtx,
+) -> String {
+    {
+        let reg_guard = gs.registered_props.borrow();
+        if let Some((_, syn, inh, init)) = reg_guard.iter().rfind(|e| e.0 == prop) {
+            return diting_css::props::initial_for_js_entry(syn, *inh, init.as_deref(), fctx)
+                .unwrap_or_default();
+        }
+    }
+    let eff_guard = gs.effective_props_snap.borrow();
+    let sheet_guard = gs.sheet_parse_cache.borrow();
+    let sheet_snap = eff_guard
+        .as_ref()
+        .or_else(|| sheet_guard.as_ref().map(|(_, p)| &p.3));
+    sheet_snap
+        .and_then(|snap| snap.initial_with_fonts(prop, fctx))
+        .unwrap_or_default()
+}
+
+#[cfg(feature = "screenshot")]
 pub(super) fn dom_custom_prop_for_impl(
     gs: &JsState,
     dom: &DomTree,
@@ -1306,11 +1331,7 @@ pub(super) fn dom_custom_prop_for_impl(
             return String::new();
         }
         let fctx = custom_font_ctx(s, fs, vp);
-        let sheet_guard = gs.sheet_parse_cache.borrow();
-        let sheet_snap = sheet_guard.as_ref().map(|(_, p)| &p.3);
-        let reg_guard = gs.registered_props.borrow();
-        let _guard = diting_css::props::PropsScopeGuard::enter(sheet_snap, &reg_guard);
-        diting_css::props::initial_with_fonts(prop, &fctx).unwrap_or_default()
+        lookup_registered_initial(gs, prop, &fctx)
     })
     .unwrap_or_default()
 }
@@ -1349,8 +1370,11 @@ pub(super) fn dom_custom_props_all_for_impl(
         }
         if !is_iframe {
             let fctx = custom_font_ctx(s, fs, vp);
+            let eff_guard = gs.effective_props_snap.borrow();
             let sheet_guard = gs.sheet_parse_cache.borrow();
-            let sheet_snap = sheet_guard.as_ref().map(|(_, p)| &p.3);
+            let sheet_snap = eff_guard
+                .as_ref()
+                .or_else(|| sheet_guard.as_ref().map(|(_, p)| &p.3));
             let reg_guard = gs.registered_props.borrow();
             let _guard = diting_css::props::PropsScopeGuard::enter(sheet_snap, &reg_guard);
             let empty_custom;
@@ -1382,10 +1406,12 @@ fn session_props_snapshot(
             let epoch = dom.layout_epoch();
             super::layout_run::ensure_styles_needed(gs, dom, epoch, None);
         }
-        gs.sheet_parse_cache
-            .borrow()
-            .as_ref()
-            .map(|(_, parsed)| parsed.3.clone())
+        gs.effective_props_snap.borrow().clone().or_else(|| {
+            gs.sheet_parse_cache
+                .borrow()
+                .as_ref()
+                .map(|(_, p)| p.3.clone())
+        })
     };
     #[cfg(not(feature = "screenshot"))]
     let sheet_snap: Option<diting_css::props::RegistrySnapshot> = None;
@@ -1397,10 +1423,33 @@ pub(super) fn registered_prop_info_impl(
     gs: &JsState,
     name: &str,
 ) -> Option<(String, bool, String)> {
-    let (sheet_snap, reg_props) = session_props_snapshot(gs);
-    let _guard = diting_css::props::PropsScopeGuard::enter(sheet_snap.as_ref(), &reg_props);
-    diting_css::props::registered_info(name)
-        .map(|(syntax, inherits, initial)| (syntax, inherits, initial.unwrap_or_default()))
+    // `CSS.registerProperty` always takes precedence over `@property`, so an
+    // exact hit in `registered_props` resolves in O(1) without touching TLS
+    // registries or triggering a full cascade pass.
+    {
+        let reg_guard = gs.registered_props.borrow();
+        if let Some((_, syn, inh, init)) = reg_guard.iter().rfind(|e| e.0 == name) {
+            return diting_css::props::registered_info_for_js_entry(syn, *inh, init.as_deref())
+                .map(|(s, i, iv)| (s, i, iv.unwrap_or_default()));
+        }
+    }
+    #[cfg(feature = "screenshot")]
+    {
+        if let Some(dom) = gs.dom.as_ref() {
+            let epoch = dom.layout_epoch();
+            super::layout_run::ensure_styles_needed(gs, dom, epoch, None);
+        }
+        let eff = gs.effective_props_snap.borrow();
+        let sheet = gs.sheet_parse_cache.borrow();
+        let snap = eff.as_ref().or_else(|| sheet.as_ref().map(|(_, p)| &p.3));
+        snap.and_then(|s| s.registered_info(name))
+            .map(|(s, i, iv)| (s, i, iv.unwrap_or_default()))
+    }
+    #[cfg(not(feature = "screenshot"))]
+    {
+        let _ = name;
+        None
+    }
 }
 
 pub(super) fn registered_prop_names_impl(gs: &JsState) -> Vec<String> {

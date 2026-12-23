@@ -506,7 +506,7 @@ pub(crate) fn decoration_context(
             if let Some(d) = s.text_decoration_line {
                 out = out.union(d);
                 // #218: clip:text on the DECLARER pierces the strokes.
-                if s.background_clip_text {
+                if s.is_background_clip_text() {
                     out.pierce = true;
                 }
             }
@@ -532,7 +532,7 @@ pub(crate) fn decoration_context(
 /// element, so clip:text on it pierces the strokes (#218).
 pub(crate) fn own_decorations(p: &ComputedStyle) -> TextDecorations {
     let mut d = p.text_decoration_line.unwrap_or_default();
-    if p.background_clip_text {
+    if p.is_background_clip_text() {
         d.pierce = true;
     }
     d

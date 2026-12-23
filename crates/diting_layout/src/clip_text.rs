@@ -41,7 +41,7 @@ fn inline_spec(
             if s.display != Some(CssDisplay::Inline) {
                 return None;
             }
-            if s.background_clip_text {
+            if s.is_background_clip_text() {
                 if let Some(g) = s
                     .background_image
                     .as_deref()

@@ -160,6 +160,10 @@ impl CssDeclState {
 
     /// Clear pending-substitution (`var(...)`) shorthands that own `key`, returning
     /// `false` if an `!important` owning shorthand blocks a non-important write.
+    /// Per CSS Variables 1 / CSSOM §6.7.2, when a longhand overwrites one slot of
+    /// a `var()`-bearing shorthand (e.g. `margin: var(--prop); margin-top: 10px`),
+    /// the remaining sibling longhands stay in declaration order as empty
+    /// pending-substitution values (`margin-right: ; margin-bottom: ; margin-left: ;`).
     fn clear_owning_var_shorthands(
         &mut self,
         key: &str,
@@ -174,6 +178,16 @@ impl CssDeclState {
                 }
                 if contains_var_ci(&self.entries[idx].1) {
                     self.entries.remove(idx);
+                    if let Some(lhs) = shorthand_longhands(sh) {
+                        let mut insert_at = idx;
+                        for &lh in lhs {
+                            if lh != key && !self.entries.iter().any(|e| e.0 == lh) {
+                                self.entries
+                                    .insert(insert_at, (lh.to_string(), String::new(), sh_imp));
+                                insert_at += 1;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -357,14 +371,15 @@ impl CssDeclState {
         if text.is_empty() {
             return;
         }
-        for decl in super::css_rules_parse::split_css_decls(text) {
-            let Some(colon) = decl.find(':') else {
+        for decl in helpers::split_css_decls_preserving_comments(text) {
+            let Some(colon) = helpers::find_decl_colon_skip_comments(&decl) else {
                 continue;
             };
             if colon == 0 {
                 continue;
             }
-            let raw_k = decl[..colon].trim();
+            let raw_k_clean = helpers::strip_css_comments_all(&decl[..colon]);
+            let raw_k = raw_k_clean.trim();
             let is_custom_raw = raw_k.starts_with("--");
             if raw_k.contains('{')
                 || raw_k.contains('}')
@@ -374,7 +389,7 @@ impl CssDeclState {
             {
                 continue;
             }
-            let raw_after_colon = &decl[colon + 1..];
+            let raw_after_colon_orig = &decl[colon + 1..];
             let k_str = normalize_css_prop_name(raw_k, true);
             if k_str.is_empty()
                 || !helpers::is_known_css_property(&k_str, rule_kind)
@@ -382,6 +397,14 @@ impl CssDeclState {
             {
                 continue;
             }
+            let raw_after_owned;
+            let raw_after_colon: &str =
+                if k_str.starts_with("--") || contains_var_ci(raw_after_colon_orig) {
+                    helpers::trim_outer_comments_and_ws(raw_after_colon_orig)
+                } else {
+                    raw_after_owned = helpers::strip_css_comments_all(raw_after_colon_orig);
+                    raw_after_owned.as_str()
+                };
             let (raw_v, is_important) = if k_str.starts_with("--") {
                 let (stripped, imp) = split_css_important(raw_after_colon);
                 if stripped.is_empty() {
@@ -876,48 +899,18 @@ fn css_decl_push(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) 
         }
         return;
     };
-    let Some((text, is_display_none)) = with_decl_state(scope, raw, |st| {
-        let text = serialize_css_props(&st.entries);
-        let disp_none = st
-            .get("display")
-            .is_some_and(|v| v.eq_ignore_ascii_case("none"));
-        (text, disp_none)
-    }) else {
+    let Some(text) = with_decl_state(scope, raw, |st| serialize_css_props(&st.entries)) else {
         return;
     };
-    let global = scope.get_current_context().global(scope);
     let tv = v8_str(scope, &text);
     let pk_last = decl_priv(scope, PRIV_DECL_LAST);
     let _ = raw.set_private(scope, pk_last, tv.into());
     let sk = v8_str(scope, "style");
     // CSSOM §6.7.2: updating the style attribute ALWAYS writes `setAttribute("style", text)`
     // (including `""`), never removing the attribute.
+    // HTML §6.6.3 focus fixup for `display: none` is deferred to the rendering
+    // update (`layout_run.rs` + `cb_raf_frame`) rather than running synchronously here.
     let _ = call_method(scope, owner, "setAttribute", &[sk.into(), tv.into()]);
-    // HTML §6.6.3: setting `display: none` on the focused element or an ancestor clears focus.
-    if is_display_none {
-        if let Some(doc) = prop_obj(scope, global, "document") {
-            if let Some(ae) =
-                get_prop(scope, doc, "activeElement").filter(|v| v.is_object() && !v.is_null())
-            {
-                let hidden_focus = ae.strict_equals(owner.into())
-                    || call_method(scope, owner, "contains", &[ae])
-                        .is_some_and(|v| v.boolean_value(scope));
-                if hidden_focus {
-                    crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
-                        d.set_focus_visible(-1, false, false, -1)
-                    });
-                    let sf = v8_str(scope, "set_focus");
-                    let emp = v8_str(scope, "");
-                    let _ = call_global(
-                        scope,
-                        global,
-                        "_domCmd",
-                        &[sf.into(), emp.into(), emp.into()],
-                    );
-                }
-            }
-        }
-    }
 }
 
 // ============================================================================
@@ -1132,14 +1125,27 @@ fn set_property_core(
             if !super::css_dom::css_decl_accepted_rust(&k_str, &final_str) {
                 return false;
             }
+            let mut move_on_redeclare = false;
             if contains_var_ci(&final_str) {
                 if let Some(lhs) = shorthand_longhands(&k_str) {
                     for &lh in lhs {
                         st.remove(lh);
                     }
+                    move_on_redeclare = true;
+                } else if matches!(
+                    k_str.as_str(),
+                    "border"
+                        | "border-top"
+                        | "border-right"
+                        | "border-bottom"
+                        | "border-left"
+                        | "background"
+                        | "font"
+                ) {
+                    move_on_redeclare = true;
                 }
             }
-            st.set_one_slot(&k_str, &final_str, is_important, false, false)
+            st.set_one_slot(&k_str, &final_str, is_important, false, move_on_redeclare)
         })
         .unwrap_or(false)
     };

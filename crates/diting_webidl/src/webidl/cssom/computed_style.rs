@@ -8,11 +8,11 @@ mod snapshot;
 use std::collections::HashSet;
 use v8::Local;
 
-pub(crate) use self::snapshot::refresh_rendered_for_ctx;
 use self::snapshot::{
     call_custom_op, perspective_origin_local_wh, refresh_rendered, try_fast_prop_lookup,
     FastPropOutcome,
 };
+pub(crate) use self::snapshot::{current_snapshot_epoch, refresh_rendered_for_ctx};
 use super::computed_style_norm::{
     cb_cs_px_set, cb_cs_readonly_throw, columns_string, css_animation_shorthand, css_collapse4,
     css_computed_color, css_computed_keyword, css_expand4, css_pair, css_transition_shorthand,
@@ -356,13 +356,31 @@ pub(crate) fn lookup_prop(
     if is_empty_computed_style(scope, ctx) {
         return String::new();
     }
-    let base = lookup_prop_base(scope, global, ctx, raw_prop);
     let el = ctx
         .get_index(scope, 0)
         .unwrap_or_else(|| v8::undefined(scope).into());
     let pseudo_opt = idx_str(scope, ctx, 2);
+    let kebab = prop_to_kebab(raw_prop);
+    let already_sampled = if pseudo_opt.is_none() {
+        crate::webidl::anim::anim_custom_sync::sync_live_custom_anim_overrides(
+            scope,
+            global,
+            as_obj(el),
+            &kebab,
+        )
+    } else {
+        false
+    };
+    let base = lookup_prop_base(scope, global, ctx, raw_prop);
+    if already_sampled {
+        if let Some(el_obj) = as_obj(el) {
+            crate::webidl::anim::anim_interp::seed_before_prop(
+                scope, global, el_obj, &kebab, &base,
+            );
+        }
+        return base;
+    }
     if let Some(snapshot) = idx_obj(scope, ctx, 3) {
-        let kebab = prop_to_kebab(raw_prop);
         if let Some(anim_v) = crate::webidl::anim::anim_interp::flush_and_sample(
             scope,
             global,

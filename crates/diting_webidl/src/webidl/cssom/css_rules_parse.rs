@@ -283,6 +283,8 @@ pub(crate) fn has_named_ns_prefix(s: &str) -> bool {
     let bytes = s.as_bytes();
     let mut i = 0usize;
     let mut quote: u8 = 0;
+    let mut in_bracket = false;
+    let mut seen_eq = false;
     while i < bytes.len() {
         let b = bytes[i];
         if quote != 0 {
@@ -298,7 +300,16 @@ pub(crate) fn has_named_ns_prefix(s: &str) -> bool {
         }
         if b == b'"' || b == b'\'' {
             quote = b;
+        } else if b == b'[' {
+            in_bracket = true;
+            seen_eq = false;
+        } else if b == b']' {
+            in_bracket = false;
+            seen_eq = false;
+        } else if in_bracket && b == b'=' {
+            seen_eq = true;
         } else if b == b'|'
+            && !seen_eq
             && i > 0
             && bytes.get(i + 1) != Some(&b'=')
             && (bytes[i - 1].is_ascii_alphanumeric()

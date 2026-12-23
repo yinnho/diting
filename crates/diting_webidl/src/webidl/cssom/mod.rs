@@ -22,4 +22,5 @@ pub(crate) mod fontfaceset_api;
 pub(crate) mod geometry_utils;
 pub(crate) mod media_queries;
 pub(crate) mod stylemap_api;
+pub(crate) mod stylemap_reify;
 pub(crate) mod typedom_math;

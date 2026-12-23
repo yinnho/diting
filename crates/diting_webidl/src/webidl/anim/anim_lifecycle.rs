@@ -19,8 +19,8 @@ use super::anim_transition::{
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, idx_arr, idx_bool, idx_f64, idx_i32, idx_map, idx_obj, idx_set, idx_str_lossy,
     priv_get, priv_get_arr, priv_get_obj, priv_get_val, priv_install_fn, priv_set, priv_set_val,
-    prop_bool, prop_f64, prop_fn, prop_i32, prop_obj, prop_str_lossy, set_prop_f64, set_prop_i32,
-    set_prop_str, webidl_cb,
+    prop_bool, prop_f64, prop_fn, prop_i32, prop_obj, prop_str_lossy, set_prop_bool, set_prop_f64,
+    set_prop_i32, set_prop_str, webidl_cb,
 };
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::{
@@ -232,6 +232,7 @@ struct AnimFacts {
     infinite: bool,
     iterations: f64,
     display_none: bool,
+    paused: bool,
 }
 
 fn anim_facts_of(
@@ -246,6 +247,7 @@ fn anim_facts_of(
         infinite: false,
         iterations: 1.0,
         display_none: false,
+        paused: false,
     };
     v8::tc_scope!(let tc, scope);
     let Some(cs) = call_global(tc, global, "getComputedStyle", &[el.into()]).and_then(as_obj)
@@ -288,6 +290,11 @@ fn anim_facts_of(
         let n = js_parse_float(iter_t);
         facts.iterations = if n.is_nan() { 0.0 } else { n };
     }
+    let ps_raw = read_prop(tc, "animation-play-state");
+    facts.paused = ps_raw
+        .split(',')
+        .next()
+        .is_some_and(|p| p.trim().eq_ignore_ascii_case("paused"));
     facts
 }
 
@@ -439,8 +446,70 @@ webidl_cb!(fn cb_anim_end_timer(scope, args) -> Option<()> {
         dispatch_animation_event(scope, global, el, "animationcancel", &name, start_elapsed);
         return None;
     }
+    // Advance live_css_time past the animation's end so `getComputedStyle`
+    // inside `animationend` listeners observes the exact post-animation state
+    // (`fill-mode: forwards`/`both` holds `100%`, `none`/`backwards` reverts).
+    let _ = crate::layout_host::with_layout_host(scope, |h| {
+        h.set_live_css_time(Some(end_elapsed + 0.001));
+    });
+    crate::webidl::core::bootstrap::bump_mutation_epoch(scope, global);
     dispatch_animation_event(scope, global, el, "animationend", &name, end_elapsed);
 });
+
+#[allow(clippy::too_many_arguments)]
+fn arm_anim_timers(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    state: Local<'_, v8::Array>,
+    el: Local<'_, v8::Object>,
+    entry: Local<'_, v8::Object>,
+    name: &str,
+    facts: &AnimFacts,
+    start_elapsed: f64,
+    elapsed_already: f64,
+) {
+    let k = prop_f64(scope, entry, "nextIter").unwrap_or(1.0);
+    if (facts.infinite || k < facts.iterations) && facts.duration > 0.0 {
+        let wait_ms =
+            ((facts.delay.max(0.0) + facts.duration * k - elapsed_already).max(0.0)) * 1000.0;
+        arm_iteration_timer(
+            scope,
+            global,
+            state,
+            el,
+            entry,
+            &IterSpec {
+                name,
+                delay: facts.delay,
+                duration: facts.duration,
+                infinite: facts.infinite,
+                iterations: facts.iterations,
+                k,
+                wait_ms,
+            },
+        );
+    }
+    if !facts.infinite {
+        let end_elapsed = facts.delay.max(0.0) + facts.duration * facts.iterations;
+        let rem_ms = ((end_elapsed - elapsed_already).max(0.0)) * 1000.0;
+        let cfg = v8::Array::new(scope, 6);
+        cfg.set_index(scope, 0, state.into());
+        cfg.set_index(scope, 1, el.into());
+        cfg.set_index(scope, 2, entry.into());
+        let nv2 = v8_str(scope, name);
+        cfg.set_index(scope, 3, nv2.into());
+        let sev2 = v8::Number::new(scope, start_elapsed);
+        cfg.set_index(scope, 4, sev2.into());
+        let eev = v8::Number::new(scope, end_elapsed);
+        cfg.set_index(scope, 5, eev.into());
+        if let Some(cb) = make_native_fn(scope, cb_anim_end_timer, "", 0, Some(cfg.into())) {
+            let av = v8::Number::new(scope, rem_ms);
+            if let Some(tid) = call_global(scope, global, "setTimeout", &[cb.into(), av.into()]) {
+                set_prop(scope, entry, "endTimer", tid);
+            }
+        }
+    }
+}
 
 fn start_animation(
     scope: &mut v8::PinScope<'_, '_>,
@@ -459,6 +528,7 @@ fn start_animation(
     set_prop_f64(scope, entry, "startWall", start_wall);
     set_prop_f64(scope, entry, "delay", facts.delay);
     set_prop_f64(scope, entry, "nextIter", 1.0);
+    set_prop_bool(scope, entry, "paused", facts.paused);
     let null_v: Local<v8::Value> = v8::null(scope).into();
     set_prop(scope, entry, "endTimer", null_v);
     set_prop(scope, entry, "iterTimer", null_v);
@@ -472,45 +542,22 @@ fn start_animation(
         h.set_live_css_time(Some(start_elapsed.max(0.0)));
     });
     crate::webidl::core::bootstrap::bump_mutation_epoch(scope, global);
-    crate::webidl::core::runtime_shims::ensure_raf_scheduled(scope, global);
+    if !facts.paused {
+        crate::webidl::core::runtime_shims::ensure_raf_scheduled(scope, global);
+    }
     dispatch_animation_event(scope, global, el, "animationstart", name, start_elapsed);
-    if (facts.infinite || facts.iterations > 1.0) && facts.duration > 0.0 {
-        arm_iteration_timer(
+    if !facts.paused {
+        arm_anim_timers(
             scope,
             global,
             state,
             el,
             entry,
-            &IterSpec {
-                name,
-                delay: facts.delay,
-                duration: facts.duration,
-                infinite: facts.infinite,
-                iterations: facts.iterations,
-                k: 1.0,
-                wait_ms: (facts.delay.max(0.0) + facts.duration) * 1000.0,
-            },
+            name,
+            facts,
+            start_elapsed,
+            0.0,
         );
-    }
-    if !facts.infinite {
-        let end_elapsed = facts.delay.max(0.0) + facts.duration * facts.iterations;
-        let active_ms = end_elapsed * 1000.0;
-        let cfg = v8::Array::new(scope, 6);
-        cfg.set_index(scope, 0, state.into());
-        cfg.set_index(scope, 1, el.into());
-        cfg.set_index(scope, 2, entry.into());
-        let nv2 = v8_str(scope, name);
-        cfg.set_index(scope, 3, nv2.into());
-        let sev2 = v8::Number::new(scope, start_elapsed);
-        cfg.set_index(scope, 4, sev2.into());
-        let eev = v8::Number::new(scope, end_elapsed);
-        cfg.set_index(scope, 5, eev.into());
-        if let Some(cb) = make_native_fn(scope, cb_anim_end_timer, "", 0, Some(cfg.into())) {
-            let av = v8::Number::new(scope, active_ms);
-            if let Some(tid) = call_global(scope, global, "setTimeout", &[cb.into(), av.into()]) {
-                set_prop(scope, entry, "endTimer", tid);
-            }
-        }
     }
 }
 
@@ -573,8 +620,44 @@ fn animation_check_one(
         if facts.display_none || existing_name.as_deref() != facts.name.as_deref() {
             cancel_animation(scope, global, state, nid, ex);
         } else if let Some(ref name) = facts.name {
+            let prev_paused = prop_bool(scope, ex, "paused");
             let prev_delay = prop_f64(scope, ex, "delay").unwrap_or(facts.delay);
-            if (prev_delay - facts.delay).abs() > 1e-6 {
+            if prev_paused != facts.paused {
+                set_prop_bool(scope, ex, "paused", facts.paused);
+                let null_v: Local<v8::Value> = v8::null(scope).into();
+                if let Some(et) =
+                    get_prop(scope, ex, "endTimer").filter(|v| !v.is_null_or_undefined())
+                {
+                    let _ = call_global(scope, global, "clearTimeout", &[et]);
+                    set_prop(scope, ex, "endTimer", null_v);
+                }
+                if let Some(it) =
+                    get_prop(scope, ex, "iterTimer").filter(|v| !v.is_null_or_undefined())
+                {
+                    let _ = call_global(scope, global, "clearTimeout", &[it]);
+                    set_prop(scope, ex, "iterTimer", null_v);
+                }
+                let now_w = date_now(scope, global);
+                if facts.paused {
+                    let sw = prop_f64(scope, ex, "startWall").unwrap_or(now_w);
+                    let se = prop_f64(scope, ex, "startElapsed").unwrap_or(0.0);
+                    set_prop_f64(
+                        scope,
+                        ex,
+                        "startElapsed",
+                        se + ((now_w - sw) / 1000.0).max(0.0),
+                    );
+                } else {
+                    set_prop_f64(scope, ex, "startWall", now_w);
+                    let se = prop_f64(scope, ex, "startElapsed").unwrap_or(0.0);
+                    let _ = crate::layout_host::with_layout_host(scope, |h| {
+                        h.set_live_css_time(Some(se.max(0.0)));
+                    });
+                    crate::webidl::core::bootstrap::bump_mutation_epoch(scope, global);
+                    crate::webidl::core::runtime_shims::ensure_raf_scheduled(scope, global);
+                    arm_anim_timers(scope, global, state, el, ex, name, &facts, se, se);
+                }
+            } else if !facts.paused && (prev_delay - facts.delay).abs() > 1e-6 {
                 set_prop_f64(scope, ex, "delay", facts.delay);
                 let null_v: Local<v8::Value> = v8::null(scope).into();
                 if let Some(et) =
@@ -1073,6 +1156,9 @@ pub(crate) fn sync_live_css_animations_on_frame(
         let Some(entry) = idx_obj(scope, flat, i * 2 + 1) else {
             continue;
         };
+        if prop_bool(scope, entry, "paused") {
+            continue;
+        }
         let sw = prop_f64(scope, entry, "startWall").unwrap_or(now_wall);
         let se = prop_f64(scope, entry, "startElapsed").unwrap_or(0.0);
         let el_t = ((now_wall - sw) / 1000.0 + se).max(0.0);
@@ -1084,7 +1170,6 @@ pub(crate) fn sync_live_css_animations_on_frame(
         crate::webidl::dom::intersection_api::schedule_intersection_recheck(scope, global);
         true
     } else {
-        let _ = crate::layout_host::with_layout_host(scope, |h| h.set_live_css_time(None));
         false
     }
 }

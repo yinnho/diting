@@ -115,7 +115,10 @@ pub(super) fn serialize_css_props(entries: &[(String, String, bool)]) -> String 
     let mut box_emitted: [bool; 13] = [false; 13];
     for (bi, &sh) in BOX_SHORTHANDS.iter().enumerate() {
         if let Some(lhs) = shorthand_longhands(sh) {
-            if lhs.iter().all(|lh| map.contains_key(lh)) {
+            if lhs
+                .iter()
+                .all(|lh| map.get(lh).is_some_and(|(v, _)| !v.is_empty()))
+            {
                 let (v0, p0) = map[lhs[0]];
                 let prios_ok = lhs[1..].iter().all(|lh| map[lh].1 == p0);
                 let any_wide = lhs.iter().any(|lh| is_css_wide_keyword(map[lh].0));

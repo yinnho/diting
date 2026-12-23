@@ -4079,3 +4079,114 @@ fn b3_namespace_live_stylesheets_template_adoption_and_realms() {
     assert_eq!(v["detachedCtorOk"], true);
     assert_eq!(v["univPseudoSel"], "::before");
 }
+
+#[cfg(feature = "screenshot")]
+#[test]
+fn b4_selectors_custom_props_vars_and_typedom() {
+    let mut rt = setup_runtime(
+        r#"<!doctype html><html><head><style>
+            @property --at-len { syntax: "<length>"; inherits: false; initial-value: 12px; }
+            @property --at-col { syntax: "<color>"; inherits: true; initial-value: rgb(1, 2, 3); }
+            @keyframes kf-cur { from { --at-col: currentcolor; } to { --at-col: rgb(255, 0, 0); } }
+            #t {
+                color: rgb(0, 128, 0);
+                --fl-col: rgb(7, 8, 9);
+                --bg-clip: content-box;
+                --b-left: 5px dashed rgb(20, 30, 40);
+                border: 2px solid rgb(1, 2, 3);
+                border-left: var(--b-left);
+                background-clip: var(--bg-clip);
+                background-image: linear-gradient(to bottom, red, blue);
+                animation: kf-cur 10s linear -5s paused;
+            }
+            #t::first-letter { color: var(--fl-col); }
+            #t::first-line { background-color: var(--fl-col); }
+        </style></head><body>
+            <div id="t">Hello world</div>
+            <div id="c"></div>
+        </body></html>"#,
+    );
+    let out = rt
+        .evaluate(
+            r#"(() => {
+                const t = document.getElementById('t');
+                const c = document.getElementById('c');
+                const cs = getComputedStyle(t);
+
+                // 1. Per-side borders, background-clip, gradient defaults, ::first-letter/::first-line var()
+                const borderSides = [
+                    cs.borderTopStyle, cs.borderLeftStyle,
+                    cs.borderTopColor, cs.borderLeftColor,
+                    cs.borderTopWidth, cs.borderLeftWidth,
+                ];
+                const bgClip = cs.backgroundClip;
+                const bgImg = cs.backgroundImage;
+                const flColor = getComputedStyle(t, '::first-letter').color;
+                const flineBg = getComputedStyle(t, '::first-line').backgroundColor;
+
+                // 2. @keyframes currentcolor custom property interpolation at 50% (rgb(0,128,0) -> rgb(255,0,0))
+                const kfCol = cs.getPropertyValue('--at-col');
+
+                // 3. cssText pending-substitution + comment preservation in var() declarations
+                c.style.cssText = 'margin: var(--m); margin-top: 4px;';
+                const pendCssText = c.style.cssText;
+                c.style.cssText = 'color: /*a*/ var(--x) /*b*/;';
+                const commentCssText = c.style.getPropertyValue('color');
+
+                // 4. Typed OM live reification, CSSStyleValue.parseAll, iterator pairs, custom prop validation
+                CSS.registerProperty({ name: '--lp', syntax: '<length-percentage>', inherits: false, initialValue: '10px' });
+                t.style.setProperty('--lp', 'calc(10% + 20px)');
+                const lpComp = t.computedStyleMap().get('--lp');
+                const atComp = t.computedStyleMap().get('--at-len');
+                const parsedAll = CSSStyleValue.parseAll('--at-len', '10px');
+                t.attributeStyleMap.set('--custom-a', 'foo');
+                const iterEntry = Array.from(t.attributeStyleMap).find(e => e[0] === '--custom-a');
+                let appendErr = 'none';
+                try { t.attributeStyleMap.append('--custom-a', 'bar'); } catch (e) { appendErr = e.name; }
+                let setUnitErr = 'none';
+                try { t.attributeStyleMap.set('--custom-a', CSS.px(5)); } catch (e) { setUnitErr = e.name; }
+
+                return JSON.stringify({
+                    borderSides, bgClip, bgImg, flColor, flineBg, kfCol,
+                    pendCssText, commentCssText,
+                    lpIsMath: lpComp instanceof CSSMathSum,
+                    atIsUnit: atComp instanceof CSSUnitValue && atComp.value === 12 && atComp.unit === 'px',
+                    parseAllUnparsed: parsedAll.length === 1 && parsedAll[0] instanceof CSSUnparsedValue,
+                    iterOk: !!iterEntry && iterEntry[1].length === 1 && iterEntry[1][0] instanceof CSSUnparsedValue && iterEntry[1][0].toString() === 'foo',
+                    appendErr, setUnitErr,
+                });
+            })()"#,
+        )
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(out.as_str().unwrap()).unwrap();
+    assert_eq!(
+        v["borderSides"],
+        serde_json::json!([
+            "solid",
+            "dashed",
+            "rgb(1, 2, 3)",
+            "rgb(20, 30, 40)",
+            "2px",
+            "5px"
+        ])
+    );
+    assert_eq!(v["bgClip"], "content-box");
+    assert_eq!(
+        v["bgImg"],
+        "linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255))"
+    );
+    assert_eq!(v["flColor"], "rgb(7, 8, 9)");
+    assert_eq!(v["flineBg"], "rgb(7, 8, 9)");
+    assert_eq!(v["kfCol"], "rgb(128, 64, 0)");
+    assert_eq!(
+        v["pendCssText"],
+        "margin-right: ; margin-bottom: ; margin-left: ; margin-top: 4px;"
+    );
+    assert_eq!(v["commentCssText"], "var(--x)");
+    assert_eq!(v["lpIsMath"], true);
+    assert_eq!(v["atIsUnit"], true);
+    assert_eq!(v["parseAllUnparsed"], true);
+    assert_eq!(v["iterOk"], true);
+    assert_eq!(v["appendErr"], "TypeError");
+    assert_eq!(v["setUnitErr"], "TypeError");
+}

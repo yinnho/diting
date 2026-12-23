@@ -107,7 +107,8 @@ fn phase9a_selectors_supports_focus_visible_user_valid_dir_lang_modal() {
 
                 const phEmpty = document.getElementById('phEmpty');
                 const phNonEmpty = document.getElementById('phNonEmpty');
-                out.phEmptyNotShown = !phEmpty.matches(':placeholder-shown');
+                // HTML §4.15.3 / WPT placeholder-shown.html: empty `placeholder=""` matches when value is empty.
+                out.phEmptyShown = phEmpty.matches(':placeholder-shown');
                 out.phNonEmptyShown = phNonEmpty.matches(':placeholder-shown');
 
                 const dlg = document.getElementById('dlg');
@@ -150,7 +151,7 @@ fn phase9a_selectors_supports_focus_visible_user_valid_dir_lang_modal() {
     assert_eq!(v["bdiRtlMatch"], true);
     assert_eq!(v["langValid"], true);
     assert_eq!(v["langTooLongSubtag"], false);
-    assert_eq!(v["phEmptyNotShown"], true);
+    assert_eq!(v["phEmptyShown"], true);
     assert_eq!(v["phNonEmptyShown"], true);
     assert_eq!(v["dlgModalBefore"], true);
     assert_eq!(v["dlgModalAfterRemove"], false);

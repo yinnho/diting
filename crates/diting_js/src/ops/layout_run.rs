@@ -274,77 +274,116 @@ pub(super) fn layout_run_all(
     };
     let t_parse = t0.elapsed();
 
+    let doc_base_str: Option<String> = {
+        let doc_url = gs.document.url();
+        sheet_base_url(dom, &doc_url)
+            .map(|u| u.to_string())
+            .or_else(|| (!doc_url.is_empty()).then_some(doc_url))
+    };
     let mut shadow_ranges: Vec<(usize, usize, Vec<NodeId>)> = Vec::new();
-    let mut styles_map = if shadow_groups.is_empty() {
-        if let Some(pre) = precomputed_styles {
-            pre
-        } else {
-            let parsed_ref = lease.parsed.as_ref().expect("lease holds parsed sheets");
-            diting_layout::compute_styles_timed(
-                dom,
-                &parsed_ref.0,
-                &parsed_ref.1,
-                gs.effective_css_time(),
-                &gs.css_transitions.borrow(),
-                (viewport_width, viewport_height),
-                Some(css_key),
-            )
-        }
-    } else {
-        shadow_ranges.reserve(shadow_groups.len());
-        let inner = std::sync::Arc::make_mut(lease.parsed.as_mut().expect("lease holds sheets"));
-        for (sheet_text, roots) in &shadow_groups {
-            let skey = {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                sheet_text.hash(&mut h);
-                env_sig.hash(&mut h);
-                h.finish()
-            };
-            let parsed_shadow = {
-                let hit = gs.shadow_sheet_parse_cache.borrow().get(&skey).cloned();
-                match hit {
-                    Some(cached) => cached,
-                    None => {
-                        let (s_rules, s_kf, _) = diting_css::parse_stylesheet_full(
-                            sheet_text,
-                            (viewport_width, viewport_height),
-                            gs.media_type,
-                            &gs.media_overrides,
-                        );
-                        let arc = std::sync::Arc::new((s_rules, s_kf));
-                        let mut cache = gs.shadow_sheet_parse_cache.borrow_mut();
-                        if cache.len() >= 256 {
-                            cache.clear();
+    let anim_custom_ov = gs.anim_custom_overrides.borrow().clone();
+    let mut styles_map = diting_css::with_doc_base_url(doc_base_str.as_deref(), || {
+        diting_layout::with_anim_custom_overrides(anim_custom_ov.clone(), || {
+            if shadow_groups.is_empty() {
+                *gs.effective_props_snap.borrow_mut() = None;
+                if let Some(pre) = precomputed_styles {
+                    pre
+                } else {
+                    let parsed_ref = lease.parsed.as_ref().expect("lease holds parsed sheets");
+                    diting_layout::compute_styles_timed(
+                        dom,
+                        &parsed_ref.0,
+                        &parsed_ref.1,
+                        gs.effective_css_time(),
+                        &gs.css_transitions.borrow(),
+                        (viewport_width, viewport_height),
+                        Some(css_key),
+                    )
+                }
+            } else {
+                shadow_ranges.reserve(shadow_groups.len());
+                let reg_props_snap = gs.registered_props.borrow().clone();
+                let mut shadow_prop_snaps: Vec<diting_css::props::RegistrySnapshot> = Vec::new();
+                let inner =
+                    std::sync::Arc::make_mut(lease.parsed.as_mut().expect("lease holds sheets"));
+                for (sheet_text, roots) in &shadow_groups {
+                    let skey = {
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        sheet_text.hash(&mut h);
+                        env_sig.hash(&mut h);
+                        h.finish()
+                    };
+                    let parsed_shadow = {
+                        let hit = gs.shadow_sheet_parse_cache.borrow().get(&skey).cloned();
+                        match hit {
+                            Some(cached) => cached,
+                            None => {
+                                // Parse shadow sheet inside an isolated props scope so
+                                // document `@property` rules are never wiped.
+                                let (s_rules, s_kf, s_snap) =
+                                    diting_css::props::with_session_props(None, &[], || {
+                                        let (r, kf, _) = diting_css::parse_stylesheet_full(
+                                            sheet_text,
+                                            (viewport_width, viewport_height),
+                                            gs.media_type,
+                                            &gs.media_overrides,
+                                        );
+                                        (r, kf, diting_css::props::registry_snapshot())
+                                    });
+                                let arc = std::sync::Arc::new((s_rules, s_kf, s_snap));
+                                let mut cache = gs.shadow_sheet_parse_cache.borrow_mut();
+                                if cache.len() >= 256 {
+                                    cache.clear();
+                                }
+                                cache.insert(skey, arc.clone());
+                                arc
+                            }
                         }
-                        cache.insert(skey, arc.clone());
-                        arc
+                    };
+                    if parsed_shadow.2 != diting_css::props::RegistrySnapshot::default() {
+                        shadow_prop_snaps.push(parsed_shadow.2.clone());
+                    }
+                    let start = inner.0.len();
+                    inner.0.extend(parsed_shadow.0.iter().cloned());
+                    let end = inner.0.len();
+                    if start < end {
+                        shadow_ranges.push((start, end, roots.clone()));
+                    }
+                    for (k, v) in parsed_shadow.1.iter() {
+                        let prev = inner.1.insert(k.clone(), v.clone());
+                        lease.kf_undo.push((k.clone(), prev));
                     }
                 }
-            };
-            let start = inner.0.len();
-            inner.0.extend(parsed_shadow.0.iter().cloned());
-            let end = inner.0.len();
-            if start < end {
-                shadow_ranges.push((start, end, roots.clone()));
+                // CSS Properties & Values 1 §2.1: `@property` rules in shadow trees
+                // register globally in tree order (overridden by `CSS.registerProperty`).
+                let merged_snap = if !shadow_prop_snaps.is_empty() {
+                    let refs: Vec<&diting_css::props::RegistrySnapshot> =
+                        shadow_prop_snaps.iter().collect();
+                    let m = diting_css::props::merge_snapshots(&inner.3, &refs);
+                    diting_css::props::restore_snapshot(&m);
+                    diting_css::props::sync_js_entries(&reg_props_snap);
+                    *gs.effective_props_snap.borrow_mut() = Some(m.clone());
+                    Some(m)
+                } else {
+                    *gs.effective_props_snap.borrow_mut() = None;
+                    None
+                };
+                let _ = merged_snap;
+                diting_layout::compute_styles_shadow_scoped_cached(
+                    dom,
+                    &inner.0,
+                    &inner.1,
+                    gs.effective_css_time(),
+                    &gs.css_transitions.borrow(),
+                    &shadow_ranges,
+                    None,
+                    (viewport_width, viewport_height),
+                    Some(css_key),
+                )
             }
-            for (k, v) in parsed_shadow.1.iter() {
-                let prev = inner.1.insert(k.clone(), v.clone());
-                lease.kf_undo.push((k.clone(), prev));
-            }
-        }
-        diting_layout::compute_styles_shadow_scoped_cached(
-            dom,
-            &inner.0,
-            &inner.1,
-            gs.effective_css_time(),
-            &gs.css_transitions.borrow(),
-            &shadow_ranges,
-            None,
-            (viewport_width, viewport_height),
-            Some(css_key),
-        )
-    };
+        })
+    });
     let mut cached_ident = None;
     if solve {
         let pass1 = layout_identity(&styles_map);
@@ -421,29 +460,33 @@ pub(super) fn layout_run_all(
             drop(std::mem::take(&mut styles_map));
             let inner = std::sync::Arc::make_mut(lease.parsed.as_mut().expect("lease"));
             inner.0.extend(plan.extra_rules);
-            styles_map = if shadow_ranges.is_empty() {
-                diting_layout::compute_styles_gated(
-                    dom,
-                    &inner.0,
-                    &inner.1,
-                    gs.effective_css_time(),
-                    &gs.css_transitions.borrow(),
-                    pre_container_len,
-                    &plan.gates,
-                    (viewport_width, viewport_height),
-                )
-            } else {
-                diting_layout::compute_styles_shadow_scoped(
-                    dom,
-                    &inner.0,
-                    &inner.1,
-                    gs.effective_css_time(),
-                    &gs.css_transitions.borrow(),
-                    &shadow_ranges,
-                    Some((pre_container_len, &plan.gates)),
-                    (viewport_width, viewport_height),
-                )
-            };
+            styles_map = diting_css::with_doc_base_url(doc_base_str.as_deref(), || {
+                diting_layout::with_anim_custom_overrides(anim_custom_ov, || {
+                    if shadow_ranges.is_empty() {
+                        diting_layout::compute_styles_gated(
+                            dom,
+                            &inner.0,
+                            &inner.1,
+                            gs.effective_css_time(),
+                            &gs.css_transitions.borrow(),
+                            pre_container_len,
+                            &plan.gates,
+                            (viewport_width, viewport_height),
+                        )
+                    } else {
+                        diting_layout::compute_styles_shadow_scoped(
+                            dom,
+                            &inner.0,
+                            &inner.1,
+                            gs.effective_css_time(),
+                            &gs.css_transitions.borrow(),
+                            &shadow_ranges,
+                            Some((pre_container_len, &plan.gates)),
+                            (viewport_width, viewport_height),
+                        )
+                    }
+                })
+            });
             *gs.attr_selector_names.borrow_mut() =
                 Some(diting_css::collect_selector_attr_names(&inner.0));
             cached_ident = None;

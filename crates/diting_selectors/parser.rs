@@ -1686,12 +1686,15 @@ impl AnPlusB {
     #[inline]
     pub fn matches_index(&self, i: i32) -> bool {
         // Is there a non-negative integer n such that An+B=i?
-        match i.checked_sub(self.1) {
-            None => false,
-            Some(an) => match an.checked_div(self.0) {
-                Some(n) => n >= 0 && self.0 * n == an,
-                None /* a == 0 */ => an == 0,
-            },
+        // Compute in i64 so large negative B (e.g. -2147483647/-2147483648)
+        // never overflows `i - B` before divisibility check.
+        let an = (i as i64) - (self.1 as i64);
+        let a = self.0 as i64;
+        if a == 0 {
+            an == 0
+        } else {
+            let n = an / a;
+            n >= 0 && a * n == an
         }
     }
 }

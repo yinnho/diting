@@ -88,7 +88,7 @@ pub(crate) fn op_register_property(
     if let Some(shared) = shared {
         let gs = shared.borrow();
         {
-            const MAX_REGISTERED_PROPS: usize = 512;
+            const MAX_REGISTERED_PROPS: usize = 4096;
             let mut list = gs.registered_props.borrow_mut();
             if let Some(entry) = list.iter_mut().find(|e| e.0 == name) {
                 entry.1 = syntax.to_string();
@@ -100,7 +100,10 @@ pub(crate) fn op_register_property(
         }
         #[cfg(feature = "screenshot")]
         {
-            *gs.sheet_parse_cache.borrow_mut() = None;
+            // Keep `sheet_parse_cache` intact: `sync_js_entries` /
+            // `PropsScopeGuard` always overlays `registered_props` on top of
+            // parsed `@property` snapshots, so stylesheet parsing need not
+            // re-run on every `CSS.registerProperty` call.
             *gs.var_rules_cache.borrow_mut() = None;
             gs.drop_layout();
         }

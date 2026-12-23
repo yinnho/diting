@@ -7,8 +7,101 @@
 //! false-positives on every rule referencing `var(--token)`) with exact
 //! precomputed flags.
 
-use crate::has_unquoted_unescaped_char;
 use crate::vars::{is_valid_custom_prop_name, strip_css_comments};
+
+/// True when `s` contains an unquoted, unescaped `{` outside `()` / `[]`
+/// (indicating a nested rule block rather than a braced `var(...)` argument).
+fn has_top_level_open_brace(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if let Some(q) = quote {
+            if c == b'\\' && i + 1 < b.len() {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'\\' && i + 1 < b.len() {
+            i += 2;
+            continue;
+        }
+        match c {
+            b'"' | b'\'' => quote = Some(c),
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' if paren == 0 && bracket == 0 => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// CSS Syntax 3 `<declaration-value>` balance check for `--*` custom properties:
+/// rejects unmatched `)`, `]`, `}`, mismatched delimiter nesting like `(])`,
+/// unclosed quoted strings containing newline (bad-string), and top-level `;`.
+fn has_balanced_custom_value(s: &str) -> bool {
+    let clean = strip_css_comments(s);
+    let b = clean.as_bytes();
+    let mut stack: Vec<u8> = Vec::new();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if let Some(q) = quote {
+            if c == b'\\' && i + 1 < b.len() {
+                i += 2;
+                continue;
+            }
+            if c == b'\n' || c == b'\r' || c == b'\x0c' {
+                return false;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'\\' && i + 1 < b.len() {
+            i += 2;
+            continue;
+        }
+        match c {
+            b'"' | b'\'' => quote = Some(c),
+            b'(' | b'[' | b'{' => stack.push(c),
+            b')' => {
+                if stack.pop() != Some(b'(') {
+                    return false;
+                }
+            }
+            b']' => {
+                if stack.pop() != Some(b'[') {
+                    return false;
+                }
+            }
+            b'}' => {
+                if stack.pop() != Some(b'{') {
+                    return false;
+                }
+            }
+            b';' if stack.is_empty() => return false,
+            _ => {}
+        }
+        i += 1;
+    }
+    true
+}
 
 /// CSS-wide keyword detected at declaration parse time (avoids per-element
 /// `to_ascii_lowercase()` allocations in the apply hot loop).
@@ -272,6 +365,9 @@ pub fn parse_declaration_block(css: &str) -> ParsedDeclBlock {
                 return;
             }
             let (stripped, important) = strip_important_slice(raw_val);
+            if !has_balanced_custom_value(stripped) {
+                return;
+            }
             // CSS Variables 1 (w3c/csswg-drafts#9847): empty `--x:;` and
             // whitespace-only `--x: ;` both produce a valid `" "` custom value.
             let trimmed = stripped.trim();
@@ -304,9 +400,10 @@ pub fn parse_declaration_block(css: &str) -> ParsedDeclBlock {
         }
 
         // Standard property: drop nested-rule chunks (`&:hover { ... }`) whose
-        // value contains an unquoted, unescaped `{`, while keeping quoted
-        // strings like `content: "{ }"`.
-        if has_unquoted_unescaped_char(raw_val, '{') {
+        // value contains a top-level unquoted, unescaped `{` (outside `()`),
+        // while keeping quoted strings (`content: "{ }"`) and CSS Values 5
+        // braced arguments inside `var({--x})` / `var(--m, {rgb(1, 2, 3)})`.
+        if has_top_level_open_brace(raw_val) {
             return;
         }
         let name_lower = name.to_ascii_lowercase();

@@ -266,7 +266,7 @@ css_wide_longhands! {
     "mask-image" => mask_image, false;
     "clip-path" => clip_path, false;
     "clip" => clip, false;
-    "background-clip" => background_clip_text, false;
+    "background-clip" => background_clip, false;
     "box-decoration-break" => box_decoration_clone, false;
     "box-shadow" => box_shadow, false;
     "backdrop-filter" => backdrop_blur, false;
@@ -461,13 +461,123 @@ fn css_wide_expand(name: &str) -> Option<&'static [&'static str]> {
 /// is what Chrome does for `inherit` on the root), otherwise the fresh
 /// default. Returns false when no covered longhand matched, so unknown
 /// properties keep reporting unapplied.
-fn apply_css_wide_keyword(
+pub(crate) fn apply_css_wide_keyword(
     style: &mut ComputedStyle,
     name: &str,
     keyword: &str,
     parent: Option<&ComputedStyle>,
 ) -> bool {
     let initial_src = ComputedStyle::default();
+    let is_inherit = keyword.eq_ignore_ascii_case("inherit");
+    let is_initial = keyword.eq_ignore_ascii_case("initial");
+    // Transition longhands share the boxed `TransitionSpec` slot, so handle
+    // CSS-wide keywords per longhand field without clobbering sibling fields.
+    if matches!(
+        name,
+        "transition-property"
+            | "transition-duration"
+            | "transition-delay"
+            | "transition-timing-function"
+            | "transition-behavior"
+    ) {
+        let src_t = if is_inherit {
+            parent.and_then(|p| p.transition.as_deref())
+        } else {
+            None
+        };
+        let default_spec = || {
+            Box::new(crate::TransitionSpec {
+                property: None,
+                duration: 0.0,
+                delay: 0.0,
+                easing: crate::Easing::CubicBezier(0.25, 0.1, 0.25, 1.0),
+                behavior_allow_discrete: false,
+            })
+        };
+        if is_inherit {
+            if let Some(pt) = src_t {
+                let dst = style.transition.get_or_insert_with(default_spec);
+                match name {
+                    "transition-property" => dst.property = pt.property.clone(),
+                    "transition-duration" => dst.duration = pt.duration,
+                    "transition-delay" => dst.delay = pt.delay,
+                    "transition-timing-function" => dst.easing = pt.easing,
+                    "transition-behavior" => {
+                        dst.behavior_allow_discrete = pt.behavior_allow_discrete
+                    }
+                    _ => {}
+                }
+            }
+        } else if let Some(dst) = style.transition.as_deref_mut() {
+            match name {
+                "transition-property" => dst.property = None,
+                "transition-duration" => dst.duration = 0.0,
+                "transition-delay" => dst.delay = 0.0,
+                "transition-timing-function" => {
+                    dst.easing = crate::Easing::CubicBezier(0.25, 0.1, 0.25, 1.0);
+                }
+                "transition-behavior" => dst.behavior_allow_discrete = false,
+                _ => {}
+            }
+        }
+        return true;
+    }
+    if matches!(
+        name,
+        "animation-name"
+            | "animation-duration"
+            | "animation-delay"
+            | "animation-timing-function"
+            | "animation-iteration-count"
+            | "animation-fill-mode"
+            | "animation-direction"
+            | "animation-play-state"
+    ) {
+        let src_a = if is_inherit {
+            parent.and_then(|p| p.animation.as_deref())
+        } else {
+            None
+        };
+        if is_inherit {
+            if let Some(pa) = src_a {
+                let dst = style
+                    .animation
+                    .get_or_insert_with(|| Box::new(crate::AnimationSpec::default()));
+                match name {
+                    "animation-name" => dst.name = pa.name.clone(),
+                    "animation-duration" => dst.duration = pa.duration,
+                    "animation-delay" => dst.delay = pa.delay,
+                    "animation-timing-function" => dst.easing = pa.easing,
+                    "animation-iteration-count" => dst.iterations = pa.iterations,
+                    "animation-fill-mode" => {
+                        dst.fill_forwards = pa.fill_forwards;
+                        dst.fill_backwards = pa.fill_backwards;
+                    }
+                    "animation-direction" => dst.direction = pa.direction,
+                    "animation-play-state" => dst.paused = pa.paused,
+                    _ => {}
+                }
+            }
+        } else if let Some(dst) = style.animation.as_deref_mut() {
+            let def = crate::AnimationSpec::default();
+            match name {
+                "animation-name" => dst.name = def.name,
+                "animation-duration" => dst.duration = def.duration,
+                "animation-delay" => dst.delay = def.delay,
+                "animation-timing-function" => dst.easing = def.easing,
+                "animation-iteration-count" => dst.iterations = def.iterations,
+                "animation-fill-mode" => {
+                    dst.fill_forwards = def.fill_forwards;
+                    dst.fill_backwards = def.fill_backwards;
+                }
+                "animation-direction" => dst.direction = def.direction,
+                "animation-play-state" => dst.paused = def.paused,
+                _ => {}
+            }
+        }
+        return true;
+    }
+    let _ = is_initial;
     let mut applied = false;
     let single = [name];
     let expanded: &[&str] = css_wide_expand(name).unwrap_or(&single);
@@ -603,7 +713,9 @@ fn apply_parsed_decls_inner(
         if decl.has_var {
             match substitute_vars(&decl.value, &style.custom, 0) {
                 Some(v) => {
-                    if apply_resolved_normal_decl(style, &decl.name, &v, fonts, parent) {
+                    if apply_resolved_normal_decl(style, &decl.name, &v, fonts, parent)
+                        || apply_css_wide_keyword(style, &decl.name, "unset", parent)
+                    {
                         applied = true;
                     }
                 }

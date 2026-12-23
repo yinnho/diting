@@ -135,7 +135,7 @@ async fn knife88_css_unit_family() {
             [
                 "rp:empty",
                 "TypeError",
-                "Failed to execute 'registerProperty' on 'CSS': Failed to read the 'inherits' property from 'PropertyDefinition': Required member is undefined."
+                "Failed to execute 'registerProperty' on 'CSS': Failed to read the 'name' property from 'PropertyDefinition': Required member is undefined."
             ],
             ["rp:ok", "ok", "undef"],
             [

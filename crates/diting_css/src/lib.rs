@@ -6,12 +6,13 @@
 
 mod color;
 mod color_modern;
+mod image_text;
 pub use color::{
     canonicalize_specified_color, is_system_color_keyword, parse_color, parse_linear_gradient,
     rgb_css, LinearGradient,
 };
-pub use color_modern::computed_image_text;
 pub use color_modern::ModernColor;
+pub use image_text::computed_image_text;
 mod content;
 pub use content::{
     format_counter_value, parse_content_value, parse_counter_modifiers, parse_quotes, ContentValue,
@@ -27,20 +28,25 @@ pub use layers::clear_thread_layer_table;
 mod nesting;
 pub mod props;
 mod props_compute;
+pub mod props_syntax;
 mod scope;
 mod scrollbar;
 mod supports;
+mod unit_cycles;
 mod vars;
 #[cfg(test)]
 use calc::eval_calc_with;
 pub use calc::{eval_math_call, eval_width_expr};
-pub use vars::is_valid_var_syntax;
+pub use props_compute::{eval_typed_dim, PropComputeCtx};
+pub use vars::{is_valid_var_syntax, substitute_vars};
 mod anim_sample;
+mod apply_border;
 mod apply_decl;
 mod apply_flex_grid;
 mod apply_layout;
 mod apply_visual;
 mod cascade;
+mod cascade_revert;
 mod computed;
 mod custom_props;
 pub mod font_face;
@@ -65,7 +71,8 @@ pub use apply_decl::{apply_declarations, apply_declarations_with, scale_computed
 #[cfg(test)]
 use apply_decl::{apply_one, css_wide_copy_field};
 pub use cascade::{
-    cascade_element, cascade_element_indexed, rule_layer_ranks, SHADOW_ENCAPSULATED_SPEC_BIT,
+    cascade_element, cascade_element_indexed, reapply_var_decls, rule_layer_ranks,
+    SHADOW_ENCAPSULATED_SPEC_BIT,
 };
 pub use computed::{ComputedStyle, CounterOps};
 pub use custom_props::{CustomProps, CustomPropsIter, CustomPropsValues};
@@ -103,18 +110,19 @@ pub use scrollbar::{
 };
 pub use sheet::{
     collect_selector_attr_names, parse_stylesheet_for, parse_stylesheet_full,
-    parse_stylesheet_timed, parse_stylesheet_timed_with, ContainerAxis, ContainerCmp,
-    ContainerCondition, ContainerFeature, ContainerRule, ContainerType, ParsedRule,
+    parse_stylesheet_pieces, parse_stylesheet_timed, parse_stylesheet_timed_with, ContainerAxis,
+    ContainerCmp, ContainerCondition, ContainerFeature, ContainerRule, ContainerType, ParsedRule,
 };
 pub use style_kw::{
     align_content_css, align_mode_css, append_origin_z, column_count_css, column_width_css,
     deco_line_css, deco_style_css, deco_thick_css, justify_mode_css, outline_px_css,
-    outline_style_css, overflow_name, AlignContentMode, AlignMode, BorderCollapse, BorderStyle,
-    BoxSizing, ClearSide, ColumnSpan, ContentVisibility, DecoStyle, DecoThick, Display,
-    FlexDirection, FlexWrapMode, FloatSide, FontStyle, FontVariantEmoji, FontVariantPosition,
-    GridTrack, JustifyMode, ListStyleType, MathNode, ObjectFit, ObjectPositionPart, OutlineStyle,
-    Overflow, OverflowWrap, PositionMode, TableLayout, TextDecorations, TextOverflow, TrackSize,
-    VerticalAlign, Visibility, WebkitBoxKind, WhiteSpace, WhiteSpaceCollapse, WritingMode,
+    outline_style_css, overflow_name, AlignContentMode, AlignMode, BackgroundClip, BorderCollapse,
+    BorderSides, BorderStyle, BoxSizing, ClearSide, ColumnSpan, ContentVisibility, DecoStyle,
+    DecoThick, Display, FlexDirection, FlexWrapMode, FloatSide, FontStyle, FontVariantEmoji,
+    FontVariantPosition, GridTrack, JustifyMode, ListStyleType, MathNode, ObjectFit,
+    ObjectPositionPart, OutlineStyle, Overflow, OverflowWrap, PositionMode, TableLayout,
+    TextDecorations, TextOverflow, TrackSize, VerticalAlign, Visibility, WebkitBoxKind, WhiteSpace,
+    WhiteSpaceCollapse, WritingMode,
 };
 pub use supports::supports_declaration;
 pub use supports_cond::supports_condition_applies;
@@ -130,9 +138,11 @@ pub use ua::{
     ua_border, ua_display, ua_font_family, ua_font_size, ua_font_weight, ua_list_style, ua_margin,
     ua_padding, ua_text_align, ua_text_decoration, ua_white_space, wants_monospace,
 };
+pub use unit_cycles::with_doc_base_url;
 
-fn has_unquoted_unescaped_char(s: &str, needle: char) -> bool {
+fn has_top_level_unquoted_brace(s: &str) -> bool {
     let mut in_quote: Option<char> = None;
+    let mut paren = 0i32;
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
         if c == '\\' {
@@ -147,7 +157,9 @@ fn has_unquoted_unescaped_char(s: &str, needle: char) -> bool {
         }
         match c {
             '\'' | '"' => in_quote = Some(c),
-            x if x == needle => return true,
+            '(' => paren += 1,
+            ')' => paren = (paren - 1).max(0),
+            '{' if paren == 0 => return true,
             _ => {}
         }
     }
@@ -237,10 +249,10 @@ pub fn split_declarations(css: &str) -> Vec<(String, String)> {
                 return None;
             }
             // Nested-rule chunks (`&:hover { ... }`) split into a bogus
-            // (selector, body) pair whose value contains an unquoted `{` —
-            // drop them rather than treating the selector as a property name,
-            // while preserving quoted strings like `content: "{ }"`.
-            if has_unquoted_unescaped_char(value, '{') {
+            // (selector, body) pair whose value contains a top-level `{` —
+            // drop them for standard properties while preserving custom
+            // properties (`--a: { ... }`) and `{...}` inside `var(...)`.
+            if !name.starts_with("--") && has_top_level_unquoted_brace(value) {
                 return None;
             }
             // Custom property names are case-SENSITIVE (--Main ≠ --main);

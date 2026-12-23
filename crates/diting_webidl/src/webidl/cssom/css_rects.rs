@@ -5,8 +5,6 @@
 //! - `client_rects.js`
 
 use crate::webidl::core::v8_util::{priv_call, priv_get_fn, priv_get_map, priv_set};
-use regex::Regex;
-use std::sync::OnceLock;
 use v8::{self, Local};
 
 use crate::webidl::core::convert::{throw_dom_exception, throw_type_error};
@@ -25,197 +23,8 @@ use crate::webidl::core::v8_util::{
 };
 
 // ============================================================================
-// 1. css_register.js
+// 1. css_register.js (backed by single-stack `diting_css::props_syntax`)
 // ============================================================================
-
-struct CssSyntaxMatchers {
-    number: Regex,
-    integer: Regex,
-    percentage: Regex,
-    length: Regex,
-    length_percentage: Regex,
-    angle: Regex,
-    time: Regex,
-    resolution: Regex,
-    color: Regex,
-    image: Regex,
-    url: Regex,
-    transform_fn: Regex,
-    transform_list: Regex,
-    rel_unit: Regex,
-    css_wide: Regex,
-    calc_re: Regex,
-    var_re: Regex,
-    syntax_tag: Regex,
-}
-
-fn syntax_matchers() -> &'static CssSyntaxMatchers {
-    static CELL: OnceLock<CssSyntaxMatchers> = OnceLock::new();
-    CELL.get_or_init(|| {
-        let num = r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?";
-        CssSyntaxMatchers {
-            number: Regex::new(&format!("^(?i){num}$")).unwrap(),
-            integer: Regex::new(r"^[+-]?\d+$").unwrap(),
-            percentage: Regex::new(&format!("^(?i){num}%$")).unwrap(),
-            length: Regex::new(&format!(
-                "^(?i)(?:{num}(?:px|cm|mm|q|in|pt|pc|vw|vh|vi|vb|vmin|vmax|svw|svh|svi|svb|svmin|svmax|lvw|lvh|lvi|lvb|lvmin|lvmax|dvw|dvh|dvi|dvb|dvmin|dvmax)|0)$"
-            ))
-            .unwrap(),
-            length_percentage: Regex::new(&format!(
-                "^(?i)(?:{num}(?:px|cm|mm|q|in|pt|pc|vw|vh|vi|vb|vmin|vmax|svw|svh|svi|svb|svmin|svmax|lvw|lvh|lvi|lvb|lvmin|lvmax|dvw|dvh|dvi|dvb|dvmin|dvmax|%)|0)$"
-            ))
-            .unwrap(),
-            angle: Regex::new(&format!("^(?i)(?:{num}(?:deg|grad|rad|turn)|0)$")).unwrap(),
-            time: Regex::new(&format!("^(?i){num}(?:s|ms)$")).unwrap(),
-            resolution: Regex::new(&format!("^(?i){num}(?:dpi|dpcm|dppx|x)$")).unwrap(),
-            color: Regex::new(
-                r"^(?i)(?:#[0-9a-f]{3,8}|[a-z]+|(?:rgb|hsl|hwb|lab|lch|oklab|oklch|color|contrast-color|color-mix|light-dark)a?\(.*\))$",
-            )
-            .unwrap(),
-            image: Regex::new(
-                r"^(?i)(?:url|image-set|(?:repeating-)?(?:linear|radial|conic)-gradient)\(.*\)$",
-            )
-            .unwrap(),
-            url: Regex::new(r"^(?i)url\(.*\)$").unwrap(),
-            transform_fn: Regex::new(r"^(?i)[a-z0-9]+\(.*\)$").unwrap(),
-            transform_list: Regex::new(r"^(?i)(?:[a-z0-9]+\(.*\)\s*)+$").unwrap(),
-            rel_unit: Regex::new(
-                r"(?i)(?:^|[\d.])(?:em|rem|ex|rex|cap|rcap|ch|rch|ic|ric|lh|rlh|cqw|cqh|cqi|cqb|cqmin|cqmax)(?:$|[^a-z0-9_-])",
-            )
-            .unwrap(),
-            css_wide: Regex::new(r"^(?i)(?:initial|inherit|unset|revert|revert-layer)$").unwrap(),
-            calc_re: Regex::new(r"^(?i)calc\(.*\)$").unwrap(),
-            var_re: Regex::new(r"(?i)var\(").unwrap(),
-            syntax_tag: Regex::new(r"^<([a-z-]+)>([+#]?)$").unwrap(),
-        }
-    })
-}
-
-fn is_custom_ident(s: &str) -> bool {
-    if s.starts_with("--") {
-        return s.chars().all(|c| {
-            c == '_'
-                || c == '-'
-                || c.is_ascii_alphanumeric()
-                || ('\u{0080}'..='\u{FFFD}').contains(&c)
-        });
-    }
-    let mut chars = s.chars().peekable();
-    if chars.peek() == Some(&'-') {
-        chars.next();
-    }
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    let ok_first =
-        first == '_' || first.is_ascii_alphabetic() || ('\u{0080}'..='\u{FFFD}').contains(&first);
-    if !ok_first {
-        return false;
-    }
-    chars.all(|c| {
-        c == '_' || c == '-' || c.is_ascii_alphanumeric() || ('\u{0080}'..='\u{FFFD}').contains(&c)
-    })
-}
-
-fn type_test(ty: &str, val: &str) -> bool {
-    let m = syntax_matchers();
-    match ty {
-        "number" => m.number.is_match(val),
-        "integer" => m.integer.is_match(val),
-        "percentage" => m.percentage.is_match(val),
-        "length" => m.length.is_match(val),
-        "length-percentage" => m.length_percentage.is_match(val),
-        "angle" => m.angle.is_match(val),
-        "time" => m.time.is_match(val),
-        "resolution" => m.resolution.is_match(val),
-        "color" => m.color.is_match(val),
-        "custom-ident" => is_custom_ident(val),
-        "image" => m.image.is_match(val),
-        "url" => m.url.is_match(val),
-        "transform-function" => m.transform_fn.is_match(val),
-        "transform-list" => m.transform_list.is_match(val),
-        _ => false,
-    }
-}
-
-#[rustfmt::skip]
-fn is_known_type(ty: &str) -> bool {
-    matches!(
-        ty,
-        "number" | "integer" | "percentage" | "length" | "length-percentage" | "angle" | "time"
-        | "resolution" | "color" | "custom-ident" | "image" | "url" | "transform-function"
-        | "transform-list"
-    )
-}
-
-enum SyntaxAlt<'a> {
-    Type { ty: &'a str, mult: &'a str },
-    Literal(&'a str),
-}
-
-enum ParsedSyntax<'a> {
-    Universal,
-    Alts(Vec<SyntaxAlt<'a>>),
-}
-
-fn parse_syntax(s: &str) -> Option<ParsedSyntax<'_>> {
-    let trimmed = s.trim();
-    if trimmed == "*" {
-        return Some(ParsedSyntax::Universal);
-    }
-    if trimmed.is_empty() {
-        return None;
-    }
-    let m = syntax_matchers();
-    let mut alts = Vec::new();
-    for part in trimmed.split('|') {
-        let p = part.trim();
-        if let Some(cap) = m.syntax_tag.captures(p) {
-            let ty = cap.get(1)?.as_str();
-            let mult = cap.get(2)?.as_str();
-            if !is_known_type(ty) {
-                return None;
-            }
-            if !mult.is_empty() && ty == "transform-list" {
-                return None;
-            }
-            alts.push(SyntaxAlt::Type { ty, mult });
-        } else if is_custom_ident(p) && !m.css_wide.is_match(p) {
-            alts.push(SyntaxAlt::Literal(p));
-        } else {
-            return None;
-        }
-    }
-    Some(ParsedSyntax::Alts(alts))
-}
-
-use crate::webidl::anim::anim_val::{
-    split_top_commas as split_top_level_commas, split_top_ws as split_top_level_ws,
-};
-
-fn matches_syntax(alts: &[SyntaxAlt<'_>], value: &str) -> bool {
-    let m = syntax_matchers();
-    alts.iter().any(|a| match a {
-        SyntaxAlt::Literal(lit) => value == *lit,
-        SyntaxAlt::Type { ty, mult } => {
-            if mult.is_empty() {
-                type_test(ty, value) || m.calc_re.is_match(value)
-            } else if *mult == "#" {
-                let items = split_top_level_commas(value);
-                !items.is_empty()
-                    && items
-                        .iter()
-                        .all(|it| type_test(ty, it) || m.calc_re.is_match(it))
-            } else {
-                let items = split_top_level_ws(value);
-                !items.is_empty()
-                    && items
-                        .iter()
-                        .all(|it| type_test(ty, it) || m.calc_re.is_match(it))
-            }
-        }
-    })
-}
 
 webidl_cb!(fn cb_custom_prop_initial(scope, global, args, mut rv) {
     if let Some(map) = priv_get_map(scope, global, b"diting:css_reg_map") {
@@ -248,15 +57,13 @@ webidl_cb!(fn cb_css_register_property(scope, global, args) -> Option<()> {
         return None;
     }
     let def = as_obj(def_v)?;
+    // CSS Properties & Values 1 (2025): `inherits` is optional and defaults to `true`.
     let inherits_v = get_prop(scope, def, "inherits")?;
-    if inherits_v.is_undefined() {
-        throw_type_error(
-            scope,
-            "Failed to execute 'registerProperty' on 'CSS': Failed to read the 'inherits' property from 'PropertyDefinition': Required member is undefined.",
-        );
-        return None;
-    }
-    let inherits = inherits_v.boolean_value(scope);
+    let inherits = if inherits_v.is_undefined() {
+        true
+    } else {
+        inherits_v.boolean_value(scope)
+    };
     let name_v = get_prop(scope, def, "name")?;
     if name_v.is_undefined() {
         throw_type_error(
@@ -276,8 +83,7 @@ webidl_cb!(fn cb_css_register_property(scope, global, args) -> Option<()> {
         ss.to_rust_string_lossy(scope)
     };
 
-    let m = syntax_matchers();
-    if !name.starts_with("--") || name.len() <= 2 {
+    if !diting_css::props_syntax::is_valid_js_custom_property_name(&name) {
         throw_dom_exception(
             scope,
             "Failed to execute 'registerProperty' on 'CSS': Custom property names must start with '--'.",
@@ -297,55 +103,29 @@ webidl_cb!(fn cb_css_register_property(scope, global, args) -> Option<()> {
         return None;
     }
 
-    let Some(parsed) = parse_syntax(&syntax) else {
+    if diting_css::props_syntax::parse_syntax(&syntax).is_none() {
         throw_dom_exception(
             scope,
             "Failed to execute 'registerProperty' on 'CSS': The syntax provided is not a valid custom property syntax.",
             "SyntaxError",
         );
         return None;
-    };
+    }
 
+    // CSS Properties & Values 1 (2025): `initialValue` is optional for ANY syntax;
+    // when omitted, the initial value is guaranteed-invalid.
     let init_v = get_prop(scope, def, "initialValue")?;
-    let init_opt = if init_v.is_undefined() {
-        None
+    let initial = if init_v.is_undefined() {
+        String::new()
     } else {
         let is = init_v.to_string(scope)?;
-        Some(is.to_rust_string_lossy(scope).trim().to_string())
-    };
-
-    let initial = match parsed {
-        ParsedSyntax::Universal => init_opt.unwrap_or_default(),
-        ParsedSyntax::Alts(alts) => {
-            let Some(iv) = init_opt else {
-                throw_dom_exception(
-                    scope,
-                    "Failed to execute 'registerProperty' on 'CSS': An initialValue must be provided if the syntax is not '*'.",
-                    "SyntaxError",
-                );
-                return None;
-            };
-            if m.css_wide.is_match(&iv) || m.var_re.is_match(&iv) || !matches_syntax(&alts, &iv) {
-                throw_dom_exception(
-                    scope,
-                    "Failed to execute 'registerProperty' on 'CSS': The initial value provided does not parse for the given syntax.",
-                    "SyntaxError",
-                );
-                return None;
-            }
-            let has_length = alts
-                .iter()
-                .any(|a| matches!(a, SyntaxAlt::Type { ty: "length", .. }));
-            if m.rel_unit.is_match(&iv) || (iv.ends_with('%') && has_length) {
-                throw_dom_exception(
-                    scope,
-                    "Failed to execute 'registerProperty' on 'CSS': The initial value provided is not computationally independent.",
-                    "SyntaxError",
-                );
-                return None;
-            }
-            iv
+        let iv = is.to_rust_string_lossy(scope);
+        if let Err(reason) = diting_css::props_syntax::validate_initial_value(&syntax, &iv) {
+            let msg = format!("Failed to execute 'registerProperty' on 'CSS': {reason}");
+            throw_dom_exception(scope, &msg, "SyntaxError");
+            return None;
         }
+        iv.trim().to_string()
     };
 
     let entry = v8::Object::new(scope);

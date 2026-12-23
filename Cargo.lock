@@ -785,6 +785,7 @@ name = "diting_css"
 version = "0.18.2"
 dependencies = [
  "diting_dom",
+ "url",
 ]
 
 [[package]]

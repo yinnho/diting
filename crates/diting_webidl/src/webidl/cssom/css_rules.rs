@@ -605,14 +605,42 @@ fn build_rule_rec_ns<'s>(
         return mk_rule(scope, global, slot, "CSSFontFeatureValuesRule", data);
     }
 
+    if name == "property" {
+        let parsed = diting_css::props_syntax::parse_at_property_rule(&rest, &item.body)?;
+        let data = v8::Object::new(scope);
+        let kv = v8_str(scope, "property");
+        let pv = v8_str(scope, &parsed.name);
+        let sv = v8_str(scope, &parsed.syntax);
+        let iv = v8::Boolean::new(scope, parsed.inherits);
+        let init_v: Local<v8::Value> = match &parsed.initial_value {
+            Some(v) => v8_str(scope, v).into(),
+            None => v8::null(scope).into(),
+        };
+        set_prop(scope, data, "kind", kv.into());
+        set_prop(scope, data, "prelude", pv.into());
+        set_prop(scope, data, "propSyntax", sv.into());
+        set_prop(scope, data, "propInherits", iv.into());
+        set_prop(scope, data, "propInitial", init_v);
+        set_prop(scope, data, "parent", parent);
+        set_prop(scope, data, "sheet", sheet);
+        let r = mk_rule(scope, global, slot, "CSSPropertyRule", data)?;
+        let ser_syn = diting_css::props_syntax::serialize_css_string(&parsed.syntax);
+        let decl_str = match &parsed.initial_value {
+            Some(init) => format!(
+                "syntax: {ser_syn}; inherits: {}; initial-value: {init}",
+                parsed.inherits
+            ),
+            None => format!("syntax: {ser_syn}; inherits: {}", parsed.inherits),
+        };
+        if let Some(st) = make_decl_kind(scope, global, &decl_str, r, "property") {
+            set_prop(scope, data, "style", st.into());
+        }
+        return Some(r);
+    }
+
     if matches!(
         name.as_str(),
-        "font-face"
-            | "property"
-            | "counter-style"
-            | "position-try"
-            | "font-palette-values"
-            | "view-transition"
+        "font-face" | "counter-style" | "position-try" | "font-palette-values" | "view-transition"
     ) {
         let cls = match name.as_str() {
             "font-face" => "CSSFontFaceRule",
@@ -1312,33 +1340,24 @@ webidl_cb!(pub(crate) fn cb_rule_get(scope, args, mut rv) {
         21 => {
             rv_opt(&mut rv, get_prop(scope, d, "prefix"));
         }
-        23..=25 => {
-            let prop_name = match op {
-                23 => "syntax",
-                24 => "inherits",
-                _ => "initial-value",
-            };
-            let val = prop_obj(scope, d, "style")
-                .and_then(|st| {
-                    let pk = v8_str(scope, prop_name);
-                    call_method(scope, st, "getPropertyValue", &[pk.into()])
-                })
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            match op {
-                23 => {
-                    let out = super::css_decl::helpers::extract_property_syntax(&val);
-                    rv.set(v8_str(scope, &out).into());
-                }
-                24 => rv
-                    .set(v8::Boolean::new(scope, !val.trim().eq_ignore_ascii_case("false")).into()),
-                _ => {
-                    if val.is_empty() {
-                        rv.set_null();
-                    } else {
-                        rv.set(v8_str(scope, &val).into());
-                    }
-                }
+        23 => {
+            if let Some(sv) = get_prop(scope, d, "propSyntax").filter(|v| v.is_string()) {
+                rv.set(sv);
+            } else {
+                rv.set(v8_str(scope, "*").into());
+            }
+        }
+        24 => {
+            let inh = get_prop(scope, d, "propInherits")
+                .map(|v| v.boolean_value(scope))
+                .unwrap_or(true);
+            rv.set(v8::Boolean::new(scope, inh).into());
+        }
+        25 => {
+            if let Some(iv) = get_prop(scope, d, "propInitial") {
+                rv.set(iv);
+            } else {
+                rv.set_null();
             }
         }
         _ => {}

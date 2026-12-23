@@ -221,6 +221,18 @@ fn unwrap_braced_arg(raw: &str) -> Result<(&str, bool), ()> {
     }
 }
 
+/// Unwrap a CSS Values 5 `{...}`-wrapped fallback argument ONLY when the
+/// argument starts with a `{}` block. Non-leading `{}` blocks (e.g.,
+/// `var(--missing, [a] {b})`) remain valid `<declaration-value>` tokens per
+/// CSS Variables 1.
+fn unwrap_braced_fallback(raw: &str) -> Result<(&str, bool), ()> {
+    if raw.trim_start().starts_with('{') {
+        unwrap_braced_arg(raw)
+    } else {
+        Ok((raw, false))
+    }
+}
+
 /// Parse one `var(...)` call starting at `start` (pointing at `v` of `var(`).
 /// Returns `(raw_name_arg, optional_raw_fallback, next_byte_offset_after_call)`.
 ///
@@ -342,7 +354,10 @@ pub fn is_valid_var_syntax(value: &str) -> bool {
                 return false;
             }
             if let Some(fb) = fallback {
-                if find_var_ci(fb).is_some() && !check(fb, depth + 1) {
+                let Ok((unwrapped_fb, _)) = unwrap_braced_fallback(fb) else {
+                    return false;
+                };
+                if find_var_ci(unwrapped_fb).is_some() && !check(unwrapped_fb, depth + 1) {
                     return false;
                 }
             }
@@ -358,8 +373,9 @@ pub fn is_valid_var_syntax(value: &str) -> bool {
 /// non-empty tokens (`var(--missing, red)` -> `"red"`), preserving balanced
 /// blocks (`[a] {b}`, `{a: 1}`) verbatim per CSS Variables 1 `<declaration-value>`.
 fn normalize_fallback(fb: &str) -> Option<&str> {
-    let trimmed = fb.trim();
-    if trimmed.is_empty() && !fb.is_empty() {
+    let (unwrapped, _) = unwrap_braced_fallback(fb).ok()?;
+    let trimmed = unwrapped.trim();
+    if trimmed.is_empty() && !unwrapped.is_empty() {
         Some(" ")
     } else {
         Some(trimmed)
@@ -634,14 +650,38 @@ enum RState {
 }
 
 struct ResolveCtx<'a> {
-    raw_custom: &'a HashMap<String, Vec<(u64, String)>>,
+    raw_custom: &'a crate::unit_cycles::RawCustomMap,
     base_custom: &'a CustomProps,
-    fonts: &'a super::FontCtx,
+    prop_ctx: &'a super::props_compute::PropComputeCtx<'a>,
+    forced_cyclic: &'a HashSet<String>,
     parent: Option<&'a super::ComputedStyle>,
     memo: HashMap<String, RState>,
     visiting: Vec<String>,
     cycle_members: HashSet<String>,
+    active_edges: HashMap<String, Vec<String>>,
     steps_left: usize,
+}
+
+fn can_reach(edges: &HashMap<String, Vec<String>>, from: &str, target: &str) -> bool {
+    if from == target {
+        return true;
+    }
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut stack: Vec<&str> = vec![from];
+    visited.insert(from);
+    while let Some(cur) = stack.pop() {
+        if let Some(nbrs) = edges.get(cur) {
+            for n in nbrs {
+                if n == target {
+                    return true;
+                }
+                if visited.insert(n.as_str()) {
+                    stack.push(n.as_str());
+                }
+            }
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -665,7 +705,7 @@ fn substitute_vars_resolving(
     let clean = strip_css_comments(value);
     let value = clean.as_ref();
     if find_var_ci(value).is_none() {
-        return substitute_ident_fns(value, Some(ctx.fonts));
+        return substitute_ident_fns(value, Some(ctx.prop_ctx.fonts));
     }
     let mut out = String::with_capacity(value.len());
     let mut rest = value;
@@ -698,10 +738,21 @@ fn substitute_vars_resolving(
             return None;
         };
         let usable_dep = if let Some(ref name) = resolved_name {
+            let nbrs = ctx.active_edges.entry(owner.to_string()).or_default();
+            if !nbrs.iter().any(|x| x == name) {
+                nbrs.push(name.clone());
+            }
             let (dep_val, dep_chain, dep_trunc, dep_cycle) =
                 resolve_one_custom(name, ctx, custom_depth + 1);
             if dep_cycle {
                 *hit_cycle = true;
+                // Overlapping secondary cycles (e.g. `c->d->b->c` finished
+                // before `c->a->b`): `name` may already be `Done { in_cycle }`
+                // while still having a live path back to `owner` (and any
+                // active ancestor on `ctx.visiting`).
+                if !ctx.cycle_members.contains(owner) && can_reach(&ctx.active_edges, name, owner) {
+                    ctx.cycle_members.insert(owner.to_string());
+                }
             }
             let eff_dep_chain = dep_chain.saturating_add(1);
             if dep_trunc || eff_dep_chain > MAX_CUSTOM_CHAIN_DEPTH {
@@ -764,7 +815,7 @@ fn substitute_vars_resolving(
     if failed || ctx.cycle_members.contains(owner) || out.len() > MAX_SUBSTITUTED_LEN {
         return None;
     }
-    substitute_ident_fns(&out, Some(ctx.fonts))
+    substitute_ident_fns(&out, Some(ctx.prop_ctx.fonts))
 }
 
 fn resolve_one_custom(
@@ -803,15 +854,40 @@ fn resolve_one_custom(
                 let out = match value {
                     Some(v) if v.is_empty() => None,
                     Some(v) => Some(v.clone()),
-                    None => super::props::lookup_with_fonts(&CustomProps::new(), name, ctx.fonts),
+                    None => super::props::lookup_with_fonts(
+                        &CustomProps::new(),
+                        name,
+                        ctx.prop_ctx.fonts,
+                    ),
                 };
                 return (out, *chain_depth, false, *in_cycle);
             }
         }
     }
+    if ctx.forced_cyclic.contains(name) {
+        let val = if super::props::is_universal_registered(name) {
+            Some(String::new())
+        } else {
+            None
+        };
+        let var_out = match &val {
+            Some(v) if v.is_empty() => None,
+            Some(v) => Some(v.clone()),
+            None => super::props::lookup_with_fonts(&CustomProps::new(), name, ctx.prop_ctx.fonts),
+        };
+        ctx.memo.insert(
+            name.to_string(),
+            RState::Done {
+                value: val,
+                chain_depth: 0,
+                in_cycle: true,
+            },
+        );
+        return (var_out, 0, false, true);
+    }
     let Some(entries) = ctx.raw_custom.get(name).filter(|e| !e.is_empty()) else {
         return (
-            super::props::lookup_with_fonts(ctx.base_custom, name, ctx.fonts),
+            super::props::lookup_with_fonts(ctx.base_custom, name, ctx.prop_ctx.fonts),
             0,
             false,
             false,
@@ -824,7 +900,7 @@ fn resolve_one_custom(
     ctx.memo.insert(name.to_string(), RState::Visiting);
     ctx.visiting.push(name.to_string());
 
-    let is_registered_typed = super::props::compute_registered(name, "", ctx.fonts).is_some();
+    let is_registered_typed = super::props::is_registered_typed(name);
     let is_universal = super::props::is_universal_registered(name);
     let parent = ctx.parent;
     let unset_val = || -> Option<String> {
@@ -848,7 +924,11 @@ fn resolve_one_custom(
     let mut cur_idx = entries.len() - 1;
 
     let stored = loop {
-        let (cur_layer, ref raw) = entries[cur_idx];
+        let (cur_layer, ref raw, ref entry_base) = entries[cur_idx];
+        let entry_ctx = super::props_compute::PropComputeCtx {
+            base_url: entry_base.as_deref().or(ctx.prop_ctx.base_url),
+            ..*ctx.prop_ctx
+        };
         let stripped = strip_css_comments(raw);
         let raw_clean = stripped.as_ref();
         let trimmed = raw_clean.trim();
@@ -866,7 +946,7 @@ fn resolve_one_custom(
         if kw == "revert-layer" {
             if let Some(prev) = entries[..cur_idx]
                 .iter()
-                .rposition(|(l, _)| *l != cur_layer)
+                .rposition(|(l, _, _)| *l != cur_layer)
             {
                 cur_idx = prev;
                 continue;
@@ -877,7 +957,7 @@ fn resolve_one_custom(
             // CSS Variables 1: `--x: ;` (or `--x:;`) is a valid empty custom
             // property computing to `" "`, NOT guaranteed-invalid.
             if !raw_clean.is_empty() {
-                break match super::props::compute_registered(name, " ", ctx.fonts) {
+                break match super::props::compute_registered_with_ctx(name, " ", &entry_ctx) {
                     None => Some(" ".to_string()),
                     Some(Some(computed)) => Some(computed),
                     Some(None) => unset_val(),
@@ -926,14 +1006,14 @@ fn resolve_one_custom(
                 if sub_kw == "revert-layer" {
                     if let Some(prev) = entries[..cur_idx]
                         .iter()
-                        .rposition(|(l, _)| *l != cur_layer)
+                        .rposition(|(l, _, _)| *l != cur_layer)
                     {
                         cur_idx = prev;
                         continue;
                     }
                     break unset_val();
                 }
-                break match super::props::compute_registered(name, &sub, ctx.fonts) {
+                break match super::props::compute_registered_with_ctx(name, &sub, &entry_ctx) {
                     None => Some(sub),
                     Some(Some(computed)) => Some(computed),
                     Some(None) => unset_val(),
@@ -953,7 +1033,7 @@ fn resolve_one_custom(
     let var_out = match &stored {
         Some(v) if v.is_empty() => None,
         Some(v) => Some(v.clone()),
-        None => super::props::lookup_with_fonts(&CustomProps::new(), name, ctx.fonts),
+        None => super::props::lookup_with_fonts(&CustomProps::new(), name, ctx.prop_ctx.fonts),
     };
     ctx.memo.insert(
         name.to_string(),
@@ -969,11 +1049,13 @@ fn resolve_one_custom(
 /// Resolve all winning custom-property declarations on an element (handling
 /// `var()` dependencies, cycle detection, registered syntax validation,
 /// computed-value normalization, layer-aware `revert-layer` after `var()`,
-/// and guaranteed-invalid semantics).
+/// unit-cycle invalidation, per-sheet URL base resolution, and
+/// guaranteed-invalid semantics).
 pub(crate) fn resolve_custom_properties_layered(
     style: &mut super::ComputedStyle,
-    raw_custom: &HashMap<String, Vec<(u64, String)>>,
-    fonts: &super::FontCtx,
+    raw_custom: &crate::unit_cycles::RawCustomMap,
+    prop_ctx: &super::props_compute::PropComputeCtx<'_>,
+    forced_cyclic: &HashSet<String>,
     parent: Option<&super::ComputedStyle>,
 ) {
     if raw_custom.is_empty() {
@@ -983,11 +1065,13 @@ pub(crate) fn resolve_custom_properties_layered(
     let mut ctx = ResolveCtx {
         raw_custom,
         base_custom: &base_custom,
-        fonts,
+        prop_ctx,
+        forced_cyclic,
         parent,
         memo: HashMap::with_capacity(raw_custom.len()),
         visiting: Vec::new(),
         cycle_members: HashSet::new(),
+        active_edges: HashMap::with_capacity(raw_custom.len()),
         steps_left: MAX_CUSTOM_RESOLVE_STEPS,
     };
     for name in raw_custom.keys() {
@@ -1022,11 +1106,16 @@ pub(crate) fn resolve_custom_properties(
     fonts: &super::FontCtx,
     parent: Option<&super::ComputedStyle>,
 ) {
-    let layered: HashMap<String, Vec<(u64, String)>> = raw_custom
+    let layered: crate::unit_cycles::RawCustomMap = raw_custom
         .iter()
-        .map(|(k, v)| (k.clone(), vec![(0, v.clone())]))
+        .map(|(k, v)| (k.clone(), vec![(0, v.clone(), None)]))
         .collect();
-    resolve_custom_properties_layered(style, &layered, fonts, parent);
+    let prop_ctx = super::props_compute::PropComputeCtx {
+        color: style.color.unwrap_or(super::Color(0, 0, 0, 255)),
+        ..super::props_compute::PropComputeCtx::from_fonts(fonts)
+    };
+    let empty_cycles = HashSet::new();
+    resolve_custom_properties_layered(style, &layered, &prop_ctx, &empty_cycles, parent);
 }
 
 #[cfg(test)]
@@ -1069,10 +1158,13 @@ mod tests {
         assert!(substitute_vars("var(--, blue)", &custom, 0).is_none());
         assert!(substitute_vars("var(--a {}, blue)", &custom, 0).is_none());
         assert!(substitute_vars("var(--a [], blue)", &custom, 0).is_none());
+        // CSS Values 5: `{...}`-wrapped fallback unwraps its outer braces
+        // (`var-fallback-braces.html`), while non-leading braces pass through.
         assert_eq!(
             substitute_vars("var(--missing, {a: 1})", &custom, 0).as_deref(),
-            Some("{a: 1}")
+            Some("a: 1")
         );
+        assert!(substitute_vars("var(--missing, {a} b)", &custom, 0).is_none());
         assert_eq!(
             substitute_vars("var(--missing, [a] {b})", &custom, 0).as_deref(),
             Some("[a] {b}")

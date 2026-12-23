@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 diting_dom = { path = "../diting_dom" }
+url = "2"
 
 [lints]
 workspace = true

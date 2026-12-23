@@ -23,8 +23,8 @@ pub(crate) enum AnimVal {
 
 #[derive(Clone, Debug)]
 pub(crate) struct TfFunc {
-    name: String,
-    args: Vec<TfArg>,
+    pub(super) name: String,
+    pub(super) args: Vec<TfArg>,
 }
 
 #[derive(Clone, Debug)]
@@ -148,86 +148,24 @@ pub(crate) fn split_top_ws(s: &str) -> Vec<&str> {
     out
 }
 
-pub(crate) fn parse_length_px(s: &str) -> Option<f64> {
-    let (n, u) = split_num_unit(s)?;
-    match u.to_ascii_lowercase().as_str() {
-        "px" => Some(n),
-        "in" => Some(n * 96.0),
-        "cm" => Some(n * (96.0 / 2.54)),
-        "mm" => Some(n * (96.0 / 25.4)),
-        "q" => Some(n * (96.0 / 101.6)),
-        "pt" => Some(n * (96.0 / 72.0)),
-        "pc" => Some(n * 16.0),
-        "" if n == 0.0 => Some(0.0),
-        _ => None,
-    }
+pub(crate) fn parse_length_px(s: &str, fonts: &diting_css::FontCtx) -> Option<f64> {
+    diting_css::eval_typed_dim(s, "<length>", fonts).map(|(px, _)| px)
 }
 
-fn parse_angle_deg(s: &str) -> Option<f64> {
-    let (n, u) = split_num_unit(s)?;
-    match u.to_ascii_lowercase().as_str() {
-        "deg" => Some(n),
-        "grad" => Some(n * 0.9),
-        "rad" => Some(n * (180.0 / PI)),
-        "turn" => Some(n * 360.0),
-        "" if n == 0.0 => Some(0.0),
-        _ => None,
-    }
+fn parse_angle_deg(s: &str, fonts: &diting_css::FontCtx) -> Option<f64> {
+    diting_css::eval_typed_dim(s, "<angle>", fonts).map(|(deg, _)| deg)
 }
 
-fn parse_time_s(s: &str) -> Option<f64> {
-    let (n, u) = split_num_unit(s)?;
-    match u.to_ascii_lowercase().as_str() {
-        "s" => Some(n),
-        "ms" => Some(n / 1000.0),
-        _ => None,
-    }
+fn parse_time_s(s: &str, fonts: &diting_css::FontCtx) -> Option<f64> {
+    diting_css::eval_typed_dim(s, "<time>", fonts).map(|(sec, _)| sec)
 }
 
-fn parse_res_dppx(s: &str) -> Option<f64> {
-    let (n, u) = split_num_unit(s)?;
-    match u.to_ascii_lowercase().as_str() {
-        "dppx" | "x" => Some(n),
-        "dpi" => Some(n / 96.0),
-        "dpcm" => Some(n * (2.54 / 96.0)),
-        _ => None,
-    }
+fn parse_res_dppx(s: &str, fonts: &diting_css::FontCtx) -> Option<f64> {
+    diting_css::eval_typed_dim(s, "<resolution>", fonts).map(|(dppx, _)| dppx)
 }
 
-fn parse_lp(s: &str) -> Option<(f64, f64)> {
-    let t = s.trim();
-    if let Some(px) = parse_length_px(t) {
-        return Some((0.0, px));
-    }
-    if let Some((n, "%")) = split_num_unit(t) {
-        return Some((n, 0.0));
-    }
-    let low = t.to_ascii_lowercase();
-    if low.starts_with("calc(") && t.ends_with(')') {
-        let inner = &t[5..t.len() - 1];
-        let mut pct = 0.0;
-        let mut px = 0.0;
-        let mut sign = 1.0;
-        let mut any = false;
-        for tok in inner.split_whitespace() {
-            if tok == "+" {
-                sign = 1.0;
-            } else if tok == "-" {
-                sign = -1.0;
-            } else if let Some((n, "%")) = split_num_unit(tok) {
-                pct += sign * n;
-                any = true;
-            } else {
-                let l = parse_length_px(tok)?;
-                px += sign * l;
-                any = true;
-            }
-        }
-        if any {
-            return Some((pct, px));
-        }
-    }
-    None
+fn parse_lp(s: &str, fonts: &diting_css::FontCtx) -> Option<(f64, f64)> {
+    diting_css::eval_typed_dim(s, "<length-percentage>", fonts).map(|(px, pct)| (pct, px))
 }
 
 pub(crate) fn parse_color_rgba(s: &str, cur_color: Option<[f64; 4]>) -> Option<[f64; 4]> {
@@ -266,7 +204,7 @@ pub(crate) fn parse_color_rgba(s: &str, cur_color: Option<[f64; 4]>) -> Option<[
     ])
 }
 
-fn parse_tf_fn(s: &str) -> Option<TfFunc> {
+fn parse_tf_fn(s: &str, fonts: &diting_css::FontCtx) -> Option<TfFunc> {
     let t = s.trim();
     if !t.ends_with(')') {
         return None;
@@ -295,31 +233,42 @@ fn parse_tf_fn(s: &str) -> Option<TfFunc> {
     let inner = &t[open + 1..t.len() - 1];
     let parts = split_top_commas(inner);
     let mut args = Vec::with_capacity(parts.len());
-    for p in parts {
+    let low_name = name.to_ascii_lowercase();
+    for (idx, p) in parts.into_iter().enumerate() {
         let p = p.trim();
         if p.is_empty() {
             return None;
         }
         let arg = if let Some((n, "")) = split_num_unit(p) {
-            if n == 0.0 && name.to_ascii_lowercase().starts_with("translate") {
+            if n == 0.0 && (low_name.starts_with("translate") || low_name == "perspective") {
                 TfArg::Px(0.0)
             } else if n == 0.0
-                && (name.eq_ignore_ascii_case("rotate")
-                    || name.to_ascii_lowercase().starts_with("skew"))
+                && (low_name == "rotate"
+                    || low_name == "rotatex"
+                    || low_name == "rotatey"
+                    || low_name == "rotatez"
+                    || (low_name == "rotate3d" && idx == 3)
+                    || low_name.starts_with("skew"))
             {
                 TfArg::Deg(0.0)
             } else {
                 TfArg::Num(n)
             }
-        } else if let Some(px) = parse_length_px(p) {
+        } else if let Some(px) = parse_length_px(p, fonts) {
             TfArg::Px(px)
         } else if let Some((pc, "%")) = split_num_unit(p) {
             TfArg::Pct(pc)
-        } else if let Some((pc, px)) = parse_lp(p) {
-            TfArg::PxPct(pc, px)
-        } else {
-            let d = parse_angle_deg(p)?;
+        } else if let Some((pc, px)) = parse_lp(p, fonts) {
+            if px == 0.0 {
+                TfArg::Pct(pc)
+            } else {
+                TfArg::PxPct(pc, px)
+            }
+        } else if let Some(d) = parse_angle_deg(p, fonts) {
             TfArg::Deg(d)
+        } else {
+            let (n, _) = diting_css::eval_typed_dim(p, "<number>", fonts)?;
+            TfArg::Num(n)
         };
         args.push(arg);
     }
@@ -333,37 +282,35 @@ pub(crate) fn parse_atom_for_type(
     ty: &str,
     v: &str,
     cur_color: Option<[f64; 4]>,
+    fonts: &diting_css::FontCtx,
 ) -> Option<AnimVal> {
     let v = v.trim();
     if v.is_empty() {
         return None;
     }
     match ty {
-        "length" => parse_length_px(v).map(AnimVal::Length),
-        "angle" => parse_angle_deg(v).map(AnimVal::Angle),
-        "time" => parse_time_s(v).map(AnimVal::Time),
-        "resolution" => parse_res_dppx(v).map(AnimVal::Resolution),
-        "percentage" => {
-            split_num_unit(v).and_then(|(n, u)| (u == "%").then_some(AnimVal::Percentage(n)))
+        "length" => parse_length_px(v, fonts).map(AnimVal::Length),
+        "angle" => parse_angle_deg(v, fonts).map(AnimVal::Angle),
+        "time" => parse_time_s(v, fonts).map(AnimVal::Time),
+        "resolution" => parse_res_dppx(v, fonts).map(AnimVal::Resolution),
+        "percentage" => diting_css::eval_typed_dim(v, "<percentage>", fonts)
+            .map(|(_, pct)| AnimVal::Percentage(pct)),
+        "number" => {
+            diting_css::eval_typed_dim(v, "<number>", fonts).map(|(n, _)| AnimVal::Number(n))
         }
-        "number" => split_num_unit(v).and_then(|(n, u)| u.is_empty().then_some(AnimVal::Number(n))),
         "integer" => {
-            let (n, u) = split_num_unit(v)?;
-            if u.is_empty() && !v.contains(['.', 'e', 'E']) {
-                Some(AnimVal::Integer(n))
-            } else {
-                None
-            }
+            diting_css::eval_typed_dim(v, "<integer>", fonts).map(|(n, _)| AnimVal::Integer(n))
         }
-        "length-percentage" => parse_lp(v).map(|(p, l)| AnimVal::LengthPct(p, l)),
+        "length-percentage" => parse_lp(v, fonts).map(|(p, l)| AnimVal::LengthPct(p, l)),
         "color" => parse_color_rgba(v, cur_color).map(AnimVal::Color),
-        "transform-function" => parse_tf_fn(v).map(AnimVal::TransformFn),
+        "transform-function" => parse_tf_fn(v, fonts).map(AnimVal::TransformFn),
         "transform-list" => {
             let items = split_top_ws(v);
             if items.is_empty() {
                 return None;
             }
-            let fns: Option<Vec<TfFunc>> = items.into_iter().map(parse_tf_fn).collect();
+            let fns: Option<Vec<TfFunc>> =
+                items.into_iter().map(|it| parse_tf_fn(it, fonts)).collect();
             fns.map(AnimVal::TransformList)
         }
         "custom-ident" => {
@@ -402,6 +349,7 @@ pub(crate) fn parse_for_syntax(
     syntax: &str,
     raw: &str,
     cur_color: Option<[f64; 4]>,
+    fonts: &diting_css::FontCtx,
 ) -> Option<AnimVal> {
     let v = raw.trim();
     if syntax.trim() == "*" {
@@ -414,7 +362,7 @@ pub(crate) fn parse_for_syntax(
         let p = part.trim();
         if let Some(body) = p.strip_prefix('<') {
             if let Some(ty) = body.strip_suffix('>') {
-                if let Some(val) = parse_atom_for_type(ty, v, cur_color) {
+                if let Some(val) = parse_atom_for_type(ty, v, cur_color, fonts) {
                     return Some(val);
                 }
             } else if let Some(ty) = body.strip_suffix(">#") {
@@ -422,7 +370,7 @@ pub(crate) fn parse_for_syntax(
                 if !items.is_empty() {
                     let parsed: Option<Vec<AnimVal>> = items
                         .into_iter()
-                        .map(|it| parse_atom_for_type(ty, it, cur_color))
+                        .map(|it| parse_atom_for_type(ty, it, cur_color, fonts))
                         .collect();
                     if let Some(list) = parsed {
                         return Some(AnimVal::CommaList(list));
@@ -433,7 +381,7 @@ pub(crate) fn parse_for_syntax(
                 if !items.is_empty() {
                     let parsed: Option<Vec<AnimVal>> = items
                         .into_iter()
-                        .map(|it| parse_atom_for_type(ty, it, cur_color))
+                        .map(|it| parse_atom_for_type(ty, it, cur_color, fonts))
                         .collect();
                     if let Some(list) = parsed {
                         return Some(AnimVal::SpaceList(list));
@@ -453,7 +401,10 @@ pub(crate) fn parse_for_syntax(
 
 fn tf_identity_like(f: &TfFunc) -> TfFunc {
     let low = f.name.to_ascii_lowercase();
-    let is_scale = low == "scale" || low == "scalex" || low == "scaley" || low == "scalez";
+    let is_scale = matches!(
+        low.as_str(),
+        "scale" | "scalex" | "scaley" | "scalez" | "scale3d"
+    );
     let args = f
         .args
         .iter()
@@ -650,9 +601,12 @@ fn tf_fn_lerp(a: &TfFunc, b: &TfFunc, p: f64) -> Option<TfFunc> {
             });
         }
     }
-    let ma = tf_fn_to_mat2d(a)?;
-    let mb = tf_fn_to_mat2d(b)?;
-    Some(lerp_mat2d(ma, mb, p))
+    if let (Some(ma), Some(mb)) = (tf_fn_to_mat2d(a), tf_fn_to_mat2d(b)) {
+        return Some(lerp_mat2d(ma, mb, p));
+    }
+    let ma = super::anim_mat3d::tf_fn_to_mat4(a)?;
+    let mb = super::anim_mat3d::tf_fn_to_mat4(b)?;
+    super::anim_mat3d::lerp_mat4(ma, mb, p)
 }
 
 fn tf_fn_compose(base: &TfFunc, over: &TfFunc, accumulate: bool) -> Option<TfFunc> {
@@ -660,7 +614,10 @@ fn tf_fn_compose(base: &TfFunc, over: &TfFunc, accumulate: bool) -> Option<TfFun
         return None;
     }
     let low = base.name.to_ascii_lowercase();
-    let is_scale = low == "scale" || low == "scalex" || low == "scaley" || low == "scalez";
+    let is_scale = matches!(
+        low.as_str(),
+        "scale" | "scalex" | "scaley" | "scalez" | "scale3d"
+    );
     let args: Option<Vec<TfArg>> = base
         .args
         .iter()
@@ -674,6 +631,9 @@ fn tf_fn_compose(base: &TfFunc, over: &TfFunc, accumulate: bool) -> Option<TfFun
 }
 
 fn tf_list_lerp(a: &[TfFunc], b: &[TfFunc], p: f64) -> Option<Vec<TfFunc>> {
+    if (p == 0.0 && a.is_empty()) || (p == 1.0 && b.is_empty()) {
+        return Some(Vec::new());
+    }
     let min_len = a.len().min(b.len());
     let prefix_ok = (0..min_len)
         .all(|i| a[i].name.eq_ignore_ascii_case(&b[i].name) && a[i].args.len() == b[i].args.len());
@@ -696,9 +656,12 @@ fn tf_list_lerp(a: &[TfFunc], b: &[TfFunc], p: f64) -> Option<Vec<TfFunc>> {
             return Some(out);
         }
     }
-    let ma = list_to_mat2d(a)?;
-    let mb = list_to_mat2d(b)?;
-    Some(vec![lerp_mat2d(ma, mb, p)])
+    if let (Some(ma), Some(mb)) = (list_to_mat2d(a), list_to_mat2d(b)) {
+        return Some(vec![lerp_mat2d(ma, mb, p)]);
+    }
+    let ma = super::anim_mat3d::list_to_mat4(a)?;
+    let mb = super::anim_mat3d::list_to_mat4(b)?;
+    Some(vec![super::anim_mat3d::lerp_mat4(ma, mb, p)?])
 }
 
 // ============================================================================
@@ -717,13 +680,10 @@ pub(crate) fn anim_compose(base: &AnimVal, over: &AnimVal, is_add: bool) -> Anim
         (AnimVal::LengthPct(p1, l1), AnimVal::LengthPct(p2, l2)) => {
             AnimVal::LengthPct(p1 + p2, l1 + l2)
         }
-        (AnimVal::Color(a), AnimVal::Color(b)) => AnimVal::Color([
-            (a[0] + b[0]).clamp(0.0, 255.0),
-            (a[1] + b[1]).clamp(0.0, 255.0),
-            (a[2] + b[2]).clamp(0.0, 255.0),
-            (a[3] + b[3]).clamp(0.0, 1.0),
-        ]),
-        (AnimVal::TransformFn(a), AnimVal::TransformFn(b)) => tf_fn_compose(a, b, !is_add)
+        (AnimVal::Color(a), AnimVal::Color(b)) => {
+            AnimVal::Color([a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]])
+        }
+        (AnimVal::TransformFn(a), AnimVal::TransformFn(b)) => tf_fn_compose(a, b, true)
             .map(AnimVal::TransformFn)
             .unwrap_or_else(|| over.clone()),
         (AnimVal::TransformList(a), AnimVal::TransformList(b)) => {
@@ -930,6 +890,22 @@ pub(crate) fn format_anim_val(v: &AnimVal) -> String {
 /// `<transform-list>` / `<transform-function>`) keep function syntax.
 pub(crate) fn format_computed_anim_val(prop: &str, v: &AnimVal) -> String {
     if prop == "transform" {
+        let fmt_mat4 = |m: super::anim_mat3d::Mat4| -> String {
+            if super::anim_mat3d::is_mat4_2d(&m) {
+                format!(
+                    "matrix({}, {}, {}, {}, {}, {})",
+                    fmt_num(m[0]),
+                    fmt_num(m[1]),
+                    fmt_num(m[4]),
+                    fmt_num(m[5]),
+                    fmt_num(m[12]),
+                    fmt_num(m[13]),
+                )
+            } else {
+                let parts: Vec<String> = m.iter().map(|&v| fmt_num(v)).collect();
+                format!("matrix3d({})", parts.join(", "))
+            }
+        };
         match v {
             AnimVal::TransformList(list) if list.is_empty() => return "none".to_string(),
             AnimVal::TransformList(list) => {
@@ -944,6 +920,9 @@ pub(crate) fn format_computed_anim_val(prop: &str, v: &AnimVal) -> String {
                         fmt_num(ty),
                     );
                 }
+                if let Some(m4) = super::anim_mat3d::list_to_mat4(list) {
+                    return fmt_mat4(m4);
+                }
             }
             AnimVal::TransformFn(f) => {
                 if let Some([a, b, c, d, tx, ty]) = tf_fn_to_mat2d(f) {
@@ -956,6 +935,9 @@ pub(crate) fn format_computed_anim_val(prop: &str, v: &AnimVal) -> String {
                         fmt_num(tx),
                         fmt_num(ty),
                     );
+                }
+                if let Some(m4) = super::anim_mat3d::tf_fn_to_mat4(f) {
+                    return fmt_mat4(m4);
                 }
             }
             _ => {}

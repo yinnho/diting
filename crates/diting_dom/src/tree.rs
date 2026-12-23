@@ -352,6 +352,9 @@ pub(crate) struct DomTreeInner {
     /// Elements currently in the popover `showing` state (`showPopover()`),
     /// matching `:popover-open` and exempt from the `[popover]` UA `display: none`.
     pub(crate) open_popovers: HashSet<NodeId>,
+    /// Currently open picker element (`<select>` / `<input>` via `showPicker()` or click)
+    /// matching `:open`.
+    pub(crate) open_picker: Option<NodeId>,
     /// Text nodes created as XML `<![CDATA[...]]>` sections (`nodeType === 4`),
     /// preserved across cloning/import and emitted verbatim by `serialize_xml`.
     pub(crate) cdata_nodes: HashSet<NodeId>,
@@ -505,6 +508,7 @@ impl DomTree {
                 css_target: String::new(),
                 selection: None,
                 open_popovers: HashSet::new(),
+                open_picker: None,
                 cdata_nodes: HashSet::new(),
                 tool_forms: HashSet::new(),
                 tool_submits: HashSet::new(),

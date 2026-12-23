@@ -2289,7 +2289,9 @@ mod tree_tests {
                         .flatten()
                 })
                 .collect();
-            assert_eq!(ph_hits, vec!["inp_empty", "ta_empty"]);
+            // HTML §4.15.3 / Selectors 4 §14.3.7: any empty input/textarea with a
+            // `placeholder` attribute (including `placeholder=""`) matches `:placeholder-shown`.
+            assert_eq!(ph_hits, vec!["inp_empty", "inp_emptyph", "ta_empty"]);
 
             // Sibling combinator using :placeholder-shown
             let sib = tree

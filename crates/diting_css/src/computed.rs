@@ -13,12 +13,12 @@ use crate::custom_props::CustomProps;
 use crate::geom::{Color, Length, LineHeightSpec, Sides, SvgPaint, Transform2D};
 use crate::sheet::ContainerType;
 use crate::style_kw::{
-    AlignContentMode, AlignMode, BorderCollapse, BorderStyle, BoxSizing, ClearSide, ColumnSpan,
-    DecoStyle, DecoThick, Display, FlexDirection, FlexWrapMode, FloatSide, FontStyle,
-    FontVariantEmoji, FontVariantPosition, GridTrack, JustifyMode, ListStyleType, MathNode,
-    ObjectFit, ObjectPositionPart, OutlineStyle, Overflow, OverflowWrap, PositionMode, TableLayout,
-    TextDecorations, TextOverflow, TrackSize, VerticalAlign, WebkitBoxKind, WhiteSpace,
-    WhiteSpaceCollapse, WritingMode,
+    AlignContentMode, AlignMode, BackgroundClip, BorderCollapse, BorderSides, BorderStyle,
+    BoxSizing, ClearSide, ColumnSpan, DecoStyle, DecoThick, Display, FlexDirection, FlexWrapMode,
+    FloatSide, FontStyle, FontVariantEmoji, FontVariantPosition, GridTrack, JustifyMode,
+    ListStyleType, MathNode, ObjectFit, ObjectPositionPart, OutlineStyle, Overflow, OverflowWrap,
+    PositionMode, TableLayout, TextDecorations, TextOverflow, TrackSize, VerticalAlign,
+    WebkitBoxKind, WhiteSpace, WhiteSpaceCollapse, WritingMode,
 };
 use crate::text_align::{TextAlign, TextAlignLast, TextDirection, TextTransform};
 use crate::transition::{add_len, mul_len, AnimationSpec, TransitionSpec};
@@ -158,6 +158,7 @@ pub struct ComputedStyle {
     pub border_color: Option<Color>,
     pub border_color_modern: Option<ModernColor>,
     pub border_style: Option<BorderStyle>,
+    pub border_sides: Option<Box<BorderSides>>,
     /// Authored box size (non-inherited): px (em/rem resolved) or %.
     /// Interpretation (content-box vs border-box edges) is `box_sizing`'s
     /// call — the layout layer does the edge mapping at taffy hand-off.
@@ -171,12 +172,8 @@ pub struct ComputedStyle {
     /// `box-sizing` (non-inherited; the `*` reset idiom sets it per element).
     /// `None` = the CSS initial `content-box`.
     pub box_sizing: Option<BoxSizing>,
-    /// `background-clip: text` (non-inherited; real pages almost always ship
-    /// the `-webkit-background-clip` alias, both land here). The background
-    /// paints only inside the foreground glyphs — with a gradient this is the
-    /// gradient-text idiom. `false` (the initial box fill) covers every box
-    /// keyword; our background layers paint the border box regardless.
-    pub background_clip_text: bool,
+    /// `background-clip` (non-inherited; `None` = initial `border-box`).
+    pub background_clip: Option<BackgroundClip>,
     /// `box-decoration-break: clone` (non-inherited, initial `slice`).
     /// V1 consumer: the inline background-clip: text fill, where clone
     /// restarts the gradient at every wrapped line (each line fragment is
@@ -782,6 +779,42 @@ impl ComputedStyle {
     /// not move boxes (transforms are applied at collect). A field left
     /// intact is compared — a new layout input cannot hide inside this
     /// strip. Paint fields forgotten here only cost an extra solve.
+    #[inline]
+    pub fn is_background_clip_text(&self) -> bool {
+        self.background_clip == Some(BackgroundClip::Text)
+    }
+
+    #[inline]
+    pub fn border_style_side(&self, side: usize) -> Option<BorderStyle> {
+        match self.border_sides.as_ref() {
+            Some(bs) => bs.styles[side],
+            None => self.border_style,
+        }
+    }
+
+    #[inline]
+    pub fn border_color_side(&self, side: usize) -> (Option<Color>, Option<ModernColor>) {
+        match self.border_sides.as_ref() {
+            Some(bs) => (bs.colors[side], bs.colors_modern[side]),
+            None => (self.border_color, self.border_color_modern),
+        }
+    }
+
+    pub fn ensure_border_sides(&mut self) -> &mut BorderSides {
+        let (st, col, cm) = (
+            self.border_style,
+            self.border_color,
+            self.border_color_modern,
+        );
+        self.border_sides.get_or_insert_with(|| {
+            Box::new(BorderSides {
+                styles: [st; 4],
+                colors: [col; 4],
+                colors_modern: [cm; 4],
+            })
+        })
+    }
+
     pub fn strip_paint_for_solve_eq(&mut self) {
         self.scrollbar_color = None;
         self.used_scrollbar = None;
@@ -798,11 +831,18 @@ impl ComputedStyle {
         self.background_color_modern = None;
         self.border_color = None;
         self.border_color_modern = None;
+        if let Some(bs) = self.border_sides.as_mut() {
+            bs.colors = [None; 4];
+            bs.colors_modern = [None; 4];
+            if bs.styles.iter().all(|&st| st == self.border_style) {
+                self.border_sides = None;
+            }
+        }
         self.box_shadow = None;
         self.text_shadow = None;
         self.backdrop_blur = None;
         self.mix_blend_mode = None;
-        self.background_clip_text = false;
+        self.background_clip = None;
         self.box_decoration_clone = false;
         self.opacity = None;
         self.transform = None;
@@ -893,13 +933,14 @@ impl ComputedStyle {
             border_color: _,
             border_color_modern: _,
             border_style,
+            border_sides,
             width,
             width_expr,
             min_width_expr,
             max_width_expr,
             height,
             box_sizing,
-            background_clip_text: _,
+            background_clip: _,
             box_decoration_clone: _,
             font_size,
             font_weight,
@@ -1056,6 +1097,10 @@ impl ComputedStyle {
         hash_sides(*padding, h);
         hash_sides(*border_width, h);
         hash_opt_disc(border_style, h);
+        border_sides
+            .as_ref()
+            .map(|b| b.styles.map(|s| s.map(|v| std::mem::discriminant(&v))))
+            .hash(h);
         hash_opt_length(*width, h);
         width_expr.hash(h);
         min_width_expr.hash(h);

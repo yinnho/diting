@@ -109,6 +109,8 @@ fn parse_pseudo_vp_and_mode(arg2: &str) -> (u8, Option<&str>, bool) {
         "" => 0u8,
         "::before" | ":before" => 1,
         "::after" | ":after" => 2,
+        "::first-letter" | ":first-letter" => 4,
+        "::first-line" | ":first-line" => 5,
         _ => 3,
     };
     (pseudo_kind, vp_override, style_only)
@@ -227,8 +229,11 @@ fn enter_session_props(gs: &JsState, is_iframe_node: bool) -> diting_css::props:
     if is_iframe_node {
         return diting_css::props::PropsScopeGuard::enter(None, &[]);
     }
+    let eff = gs.effective_props_snap.borrow();
     let sheet_guard = gs.sheet_parse_cache.borrow();
-    let sheet_snap = sheet_guard.as_ref().map(|(_, p)| &p.3);
+    let sheet_snap = eff
+        .as_ref()
+        .or_else(|| sheet_guard.as_ref().map(|(_, p)| &p.3));
     let reg_guard = gs.registered_props.borrow();
     diting_css::props::PropsScopeGuard::enter(sheet_snap, &reg_guard)
 }
@@ -251,8 +256,7 @@ fn custom_prop_lookup_parts(
             return String::new();
         }
         let fctx = font_ctx_for(s, font_size, vp);
-        let _guard = enter_session_props(gs, false);
-        diting_css::props::initial_with_fonts(prop, &fctx).unwrap_or_default()
+        super::dom_style::lookup_registered_initial(gs, prop, &fctx)
     })
     .unwrap_or_default()
 }
@@ -446,8 +450,12 @@ fn ensure_computed_style_caches(
 
 #[cfg(feature = "screenshot")]
 fn select_target_style<'a>(
+    gs: &JsState,
+    dom: &DomTree,
+    nid: NodeId,
     s: &'a diting_css::ComputedStyle,
     pseudo_kind: u8,
+    viewport: (f32, f32),
 ) -> (Cow<'a, diting_css::ComputedStyle>, f32, bool, f32) {
     let z = if s.zoom_accum.is_finite() && s.zoom_accum > 0.0 {
         s.zoom_accum
@@ -466,6 +474,14 @@ fn select_target_style<'a>(
             Some(ps) => Cow::Borrowed(ps),
             None => Cow::Owned(diting_css::ComputedStyle::default()),
         },
+        4 | 5 => Cow::Owned(super::first_pseudo::resolve_first_pseudo_style(
+            gs,
+            dom,
+            nid,
+            s,
+            pseudo_kind,
+            viewport,
+        )),
         _ => Cow::Owned(diting_css::ComputedStyle::default()),
     };
     if has_zoom {
@@ -488,7 +504,7 @@ fn collect_computed_style_entries(
     viewport: (f32, f32),
     inputs: LayoutInputs,
 ) -> Vec<(String, String)> {
-    let (target, z, has_zoom, inv_z) = select_target_style(s, pseudo_kind);
+    let (target, z, has_zoom, inv_z) = select_target_style(gs, dom, nid, s, pseudo_kind, viewport);
     let tag = if pseudo_kind == 0 { cssom_tag } else { None };
     let cb_uz = inputs.cb.map(|v| v * inv_z);
     let cb_block_uz = inputs.cb_block.map(|v| v * inv_z);
@@ -564,11 +580,16 @@ fn collect_computed_style_entries(
         }
     }
 
-    if pseudo_kind == 0 {
-        cssom_value::apply_resolved_extras(&mut out, &target, tag, &inputs.extras, inv_z);
-        if has_zoom {
-            out.push(("_zoom_accum".to_string(), z.to_string()));
-        }
+    cssom_value::apply_resolved_extras_for_pseudo(
+        &mut out,
+        &target,
+        tag,
+        &inputs.extras,
+        inv_z,
+        pseudo_kind,
+    );
+    if pseudo_kind == 0 && has_zoom {
+        out.push(("_zoom_accum".to_string(), z.to_string()));
     }
 
     if pseudo_kind == 0 {
@@ -631,6 +652,9 @@ fn collect_computed_style_entries(
             &target.custom,
             is_iframe_node,
             emitted_cond,
+            origin_box_uz,
+            target.font_size.unwrap_or(16.0),
+            viewport,
             &mut out,
         );
     }
@@ -790,6 +814,8 @@ fn parse_prop_arg2(arg2: &str) -> (&str, u8, Option<&str>, bool) {
             pseudo_kind = match p.to_ascii_lowercase().as_str() {
                 "::before" | ":before" => 1,
                 "::after" | ":after" => 2,
+                "::first-letter" | ":first-letter" => 4,
+                "::first-line" | ":first-line" => 5,
                 _ => 3,
             };
         }
@@ -819,7 +845,7 @@ fn resolve_single_prop_from_style(
     style_map: Option<&HashMap<NodeId, diting_css::ComputedStyle>>,
 ) -> String {
     use diting_css::PositionMode;
-    let (target, z, has_zoom, inv_z) = select_target_style(s, pseudo_kind);
+    let (target, z, has_zoom, inv_z) = select_target_style(gs, dom, nid, s, pseudo_kind, vp);
     if prop == "_zoom_accum" {
         return if pseudo_kind == 0 && has_zoom {
             z.to_string()
@@ -1542,7 +1568,7 @@ mod tests {
         assert_eq!(snap["background-color"], "rgb(12, 34, 56)");
         assert_eq!(snap["background-attachment"], "fixed");
         assert_eq!(snap["background-repeat"], "no-repeat");
-        assert_eq!(snap["perspective-origin"], "25% 75%");
+        assert_eq!(snap["perspective-origin"], "316px 0px");
 
         // Verify always-emitted padding-top rules were stripped out of var_rules_cache.
         let rules = cached_unmodeled_var_rules(&gs).expect("var rules cached");

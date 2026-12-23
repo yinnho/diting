@@ -548,6 +548,47 @@ impl LayoutStyleHost for JsLayoutStyleHost {
         }
     }
 
+    fn set_anim_custom_overrides(
+        &self,
+        overrides: diting_webidl::layout_host::AnimCustomOverrides,
+    ) -> bool {
+        #[cfg(feature = "screenshot")]
+        {
+            let next: Option<std::sync::Arc<diting_layout::AnimCustomOverrides>> = if overrides
+                .is_empty()
+            {
+                None
+            } else {
+                let mut map = diting_layout::AnimCustomOverrides::with_capacity(overrides.len());
+                for (nid, vals) in overrides {
+                    if nid >= 0 && !vals.is_empty() {
+                        map.insert(diting_dom::NodeId::new(nid as u32), vals);
+                    }
+                }
+                (!map.is_empty()).then(|| std::sync::Arc::new(map))
+            };
+            let gs = self.shared.borrow();
+            let changed = {
+                let mut cur = gs.anim_custom_overrides.borrow_mut();
+                if *cur == next {
+                    false
+                } else {
+                    *cur = next;
+                    true
+                }
+            };
+            if changed {
+                gs.drop_paint_only();
+            }
+            changed
+        }
+        #[cfg(not(feature = "screenshot"))]
+        {
+            let _ = overrides;
+            false
+        }
+    }
+
     fn document_base_url(&self) -> String {
         let gs = self.shared.borrow();
         match &gs.dom {

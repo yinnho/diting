@@ -6,25 +6,24 @@
 use crate::apply_decl::scheme_dark_of;
 use crate::calc;
 use crate::color::{self, parse_color};
-use crate::color_modern::ModernColor;
 use crate::computed::ComputedStyle;
 use crate::font_shorthand::{
     parse_font_shorthand, parse_font_stretch_val, parse_font_style_val, parse_font_weight,
 };
 use crate::geom::{
     clamp_finite_px, parse_css_length, parse_line_height, resolve_len, Color, CssLength, FontCtx,
-    Length, LineHeightRaw, LineHeightSpec, Sides, SvgPaint,
+    Length, LineHeightRaw, LineHeightSpec, SvgPaint,
 };
 use crate::len_parse::{
     css_box_offset, css_len, css_len_sizing, expand_sides, parse_font_size_len, set_side,
     sides_no_auto, split_sides, CssF32,
 };
 use crate::style_kw::{
-    border_style_kw, parse_outline_offset_kw, parse_outline_shorthand, parse_outline_style_kw,
+    parse_outline_offset_kw, parse_outline_shorthand, parse_outline_style_kw,
     parse_outline_width_kw, parse_text_decoration, parse_text_decoration_shorthand, BorderCollapse,
-    BorderStyle, BorderStyleKw, DecoStyle, DecoThick, Display, FontVariantEmoji,
-    FontVariantPosition, OutlineStyleParse, OutlineWidthParse, OverflowWrap, TableLayout,
-    VerticalAlign, WebkitBoxKind, WhiteSpaceCollapse, WritingMode,
+    DecoStyle, DecoThick, Display, FontVariantEmoji, FontVariantPosition, OutlineStyleParse,
+    OutlineWidthParse, OverflowWrap, TableLayout, VerticalAlign, WebkitBoxKind, WhiteSpaceCollapse,
+    WritingMode,
 };
 use crate::text_align::{TextAlign, TextAlignLast, TextDirection, TextTransform};
 use crate::ua::parse_list_style_type;
@@ -655,7 +654,9 @@ pub(crate) fn apply_font_image(
             if !valid_image_list(v) {
                 return Some(false);
             }
-            style.background_image = Some(v.into());
+            let base = crate::unit_cycles::effective_base_url();
+            let resolved = crate::props_compute::resolve_urls_in_image_list(v, base.as_deref());
+            style.background_image = Some(resolved.into_owned().into());
             true
         }
         // Same raw passthrough as background-image; the CSSOM arm runs the
@@ -673,7 +674,9 @@ pub(crate) fn apply_font_image(
                 || lower.contains("cross-fade(")
                 || lower.contains("element(")
             {
-                style.mask_image = Some(v.into());
+                let base = crate::unit_cycles::effective_base_url();
+                let resolved = crate::props_compute::resolve_urls_in_image_list(v, base.as_deref());
+                style.mask_image = Some(resolved.into_owned().into());
                 true
             } else {
                 false
@@ -853,114 +856,7 @@ pub(crate) fn apply_box_model(
             set_side(&mut style.padding, name, len(v));
             true
         }
-        "border" | "border-top" | "border-right" | "border-bottom" | "border-left" => {
-            // <border-width> || <border-style> || <color>, any order. Parse
-            // everything first and only then apply: an unparseable token
-            // drops the WHOLE declaration (CSS invalid-declaration recovery),
-            // with no partial side effects.
-            let mut width: Option<Length> = None;
-            let mut line: Option<Option<BorderStyle>> = None; // Some(None) = explicit none
-            let mut color: Option<Color> = None;
-            let mut color_modern: Option<ModernColor> = None;
-            for tok in split_sides(v) {
-                let w = len(tok).or(match tok {
-                    "thin" => Some(Length::Px(1.0)),
-                    "medium" => Some(Length::Px(3.0)),
-                    "thick" => Some(Length::Px(5.0)),
-                    _ => None,
-                });
-                if let Some(l) = w {
-                    width = Some(l);
-                    continue;
-                }
-                match border_style_kw(tok) {
-                    BorderStyleKw::Line(bs) => line = Some(Some(bs)),
-                    BorderStyleKw::NoBorder => line = Some(None),
-                    BorderStyleKw::NotAStyle => {
-                        match color::parse_color_with_scheme(tok, scheme_dark_of(style)) {
-                            Some((c, m)) => {
-                                color = Some(c);
-                                color_modern = m;
-                            }
-                            None => return Some(false),
-                        }
-                    }
-                }
-            }
-            if let Some(l) = width {
-                match name {
-                    "border" => {
-                        style.border_width = Sides {
-                            top: Some(l),
-                            right: Some(l),
-                            bottom: Some(l),
-                            left: Some(l),
-                        };
-                    }
-                    "border-top" => style.border_width.top = Some(l),
-                    "border-right" => style.border_width.right = Some(l),
-                    "border-bottom" => style.border_width.bottom = Some(l),
-                    "border-left" => style.border_width.left = Some(l),
-                    _ => unreachable!(),
-                }
-            }
-            match line {
-                Some(Some(bs)) => style.border_style = Some(bs),
-                Some(None) => style.border_style = None,
-                None => {}
-            }
-            if let Some(c) = color {
-                style.border_color = Some(c);
-                style.border_color_modern = color_modern;
-            }
-            width.is_some() || line.is_some() || color.is_some()
-        }
-        // Per-side width longhands: `border: 1px solid; border-top-width: 0`
-        // must leave the other three sides intact (Chrome shows a three-sided
-        // outline there — blitz#837's repro shape). The property used to be
-        // unknown here, so the side kept the shorthand's width.
-        "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width" => {
-            let l = match v {
-                "thin" => Some(Length::Px(1.0)),
-                "medium" => Some(Length::Px(3.0)),
-                "thick" => Some(Length::Px(5.0)),
-                _ => len(v),
-            };
-            let Some(l) = l else { return Some(false) };
-            match name {
-                "border-top-width" => style.border_width.top = Some(l),
-                "border-right-width" => style.border_width.right = Some(l),
-                "border-bottom-width" => style.border_width.bottom = Some(l),
-                _ => style.border_width.left = Some(l),
-            }
-            true
-        }
-        "border-width" => {
-            let sides = expand_sides(v, fonts);
-            style.border_width = sides;
-            sides.top.is_some()
-        }
-        "border-style" => {
-            // Uniform keyword only (per-side style lists are later batches).
-            match border_style_kw(v) {
-                BorderStyleKw::Line(bs) => {
-                    style.border_style = Some(bs);
-                    true
-                }
-                BorderStyleKw::NoBorder => {
-                    style.border_style = None;
-                    true
-                }
-                BorderStyleKw::NotAStyle => false,
-            }
-        }
-        "border-color" => color::parse_color_with_scheme(v, scheme_dark_of(style))
-            .map(|(c, m)| {
-                style.border_color = Some(c);
-                style.border_color_modern = m;
-            })
-            .is_some(),
-        _ => return None,
+        _ => return crate::apply_border::apply_border_prop(style, name, v, fonts),
     })
 }
 
@@ -995,17 +891,19 @@ pub(crate) fn apply_text_sizing(
     let len_sizing = |val: &str| css_len_sizing(val, fonts);
     Some(match name {
         "font-size" => {
-            // Resolved by the cascade's font-size pre-pass (em/% need the
-            // PARENT font-size); here only px/keywords can apply directly.
-            // em/rem/% handled by the pre-pass, not this arm.
-            parse_font_size_len(v)
-                .map(|l| {
-                    if let CssLength::Px(px) = l {
-                        let fallback = style.font_size.unwrap_or(16.0);
-                        style.font_size = Some(sanitize_font_size(px, fallback))
-                    }
-                })
-                .is_some()
+            // Resolved by the cascade's font-size pre-pass (em/%/lh/calc need
+            // the PARENT font-size); here accept all valid font-size forms so
+            // `var()`-substituted math/em values are never misclassified as
+            // IACVT, while updating `style.font_size` for standalone px applies.
+            if let Some(l) = parse_font_size_len(v) {
+                if let CssLength::Px(px) = l {
+                    let fallback = style.font_size.unwrap_or(16.0);
+                    style.font_size = Some(sanitize_font_size(px, fallback));
+                }
+                true
+            } else {
+                crate::calc::eval_math_call(v, fonts).is_some()
+            }
         }
         "width" => {
             // `auto` is a LEGAL value (None IS the auto slot) — dropping it

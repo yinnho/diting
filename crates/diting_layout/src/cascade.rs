@@ -4,9 +4,41 @@
 //! module names the neighbors it calls. It does not see the hub's private
 //! namespace.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use diting_dom::tree::{DomTree, NodeId};
+
+/// Sparse per-node animated custom-property overrides (WAAPI / CSSTransition)
+/// injected into the single Rust cascade pass so `var()` and inheritance resolve
+/// identically for animated and static custom properties.
+pub type AnimCustomOverrides = HashMap<NodeId, Vec<(String, Option<String>)>>;
+
+thread_local! {
+    static ANIM_CUSTOM_OVERRIDES: RefCell<Option<Arc<AnimCustomOverrides>>> = const { RefCell::new(None) };
+}
+
+struct AnimCustomGuard(Option<Arc<AnimCustomOverrides>>);
+impl Drop for AnimCustomGuard {
+    fn drop(&mut self) {
+        ANIM_CUSTOM_OVERRIDES.with(|cell| {
+            *cell.borrow_mut() = self.0.take();
+        });
+    }
+}
+
+/// Scope live WAAPI / `CSSTransition` `--*` custom-property overrides across
+/// a `compute_styles*` call without mutating its signature.
+pub fn with_anim_custom_overrides<R>(
+    overrides: Option<Arc<AnimCustomOverrides>>,
+    f: impl FnOnce() -> R,
+) -> R {
+    let next = overrides.filter(|m| !m.is_empty());
+    let prev = ANIM_CUSTOM_OVERRIDES.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), next));
+    let _guard = AnimCustomGuard(prev);
+    f()
+}
 
 use crate::cascade_walk::{
     build_cascade_buckets, read_styles_trace_counters, reset_styles_trace_counters, visit,
@@ -323,16 +355,20 @@ fn compute_styles_impl(
     );
     let t_buckets = t_styles.map(|t| t.elapsed()).unwrap_or_default();
 
-    let use_memo = match (
-        within_root,
-        !shadow_ranges.is_empty() || gated.is_some(),
-        css_key,
-    ) {
-        (Some(_), _, _) => false,
-        (None, true, _) => true,
-        (None, false, Some(_)) => true,
-        (None, false, None) => false,
-    } && std::env::var("DITING_STYLE_MEMO").as_deref() != Ok("0");
+    let anim_custom_arc = ANIM_CUSTOM_OVERRIDES.with(|cell| cell.borrow().clone());
+    let anim_custom = anim_custom_arc.as_deref();
+    let use_memo = anim_custom.is_none()
+        && match (
+            within_root,
+            !shadow_ranges.is_empty() || gated.is_some(),
+            css_key,
+        ) {
+            (Some(_), _, _) => false,
+            (None, true, _) => true,
+            (None, false, Some(_)) => true,
+            (None, false, None) => false,
+        }
+        && std::env::var("DITING_STYLE_MEMO").as_deref() != Ok("0");
     let memo_css_key = if gated.is_some() { None } else { css_key };
     let walk_ctx = CascadeWalkCtx {
         tree,
@@ -347,6 +383,7 @@ fn compute_styles_impl(
         gated,
         viewport,
         styles_trace,
+        anim_custom,
     };
     let mut memo =
         use_memo.then(|| style_memo::MemoRun::begin(tree, rules, viewport, memo_css_key));

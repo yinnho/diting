@@ -12,69 +12,93 @@ use crate::vars::substitute_vars;
 use crate::{KeyframeStop, Keyframes, KeyframesMap};
 
 pub fn sample_css_animation(style: &mut ComputedStyle, keyframes: &KeyframesMap, t: Option<f64>) {
-    sample_css_animation_with_ctx(style, keyframes, t, None, &FontCtx::default());
+    let _ = sample_css_animation_with_ctx(style, keyframes, t, None, &FontCtx::default());
 }
 
+/// Sample declarative `@keyframes` onto `style`. Returns `true` if any `--*`
+/// custom property was modified (signalling the caller to re-substitute
+/// `var()`-bearing author declarations on this element).
 pub fn sample_css_animation_with_ctx(
     style: &mut ComputedStyle,
     keyframes: &KeyframesMap,
     t: Option<f64>,
     parent: Option<&ComputedStyle>,
     fonts: &FontCtx,
-) {
+) -> bool {
     let Some(anim) = style.animation.clone() else {
-        return;
+        return false;
     };
+    if anim.name.is_empty() || anim.name.eq_ignore_ascii_case("none") {
+        return false;
+    }
     let Some(kf) = keyframes.get(&anim.name) else {
-        return;
+        return false;
     };
-    let eff_t = match t {
-        Some(v) => Some(v),
-        None if anim.delay < 0.0 || anim.paused => Some(0.0),
-        None => None,
+    let eff_t = if anim.paused {
+        Some(0.0)
+    } else {
+        match t {
+            Some(v) => Some(v),
+            None if anim.delay < 0.0 => Some(0.0),
+            None => None,
+        }
+    };
+    let apply_dir = |iter_p: f32, iter_idx: u32| -> f32 {
+        let rev = match anim.direction {
+            1 => true,
+            2 => iter_idx % 2 == 1,
+            3 => iter_idx.is_multiple_of(2),
+            _ => false,
+        };
+        if rev {
+            1.0 - iter_p
+        } else {
+            iter_p
+        }
     };
     let progress = match eff_t {
-        None => 1.0,
+        None => apply_dir(1.0, 0),
         Some(t) => {
             if !t.is_finite() || !anim.delay.is_finite() || !anim.duration.is_finite() {
-                return;
+                return false;
             }
             let elapsed = t as f32 - anim.delay;
-            // Strict: t == delay is the first instant of the active phase
-            // (progress 0, from-stop applies), not the pre-delay hold.
-            if !elapsed.is_finite() || elapsed < 0.0 {
-                return;
+            if !elapsed.is_finite() {
+                return false;
             }
-            // Active duration spans iteration-count cycles (CSS Animations 1).
-            // `infinite` multiplies out to +inf, so the animation never ends;
-            // a zero count never enters the active phase at all.
-            let active = anim.duration * anim.iterations;
-            if anim.duration <= 0.0 || elapsed >= active {
-                if !anim.fill_forwards {
-                    return;
+            if elapsed < 0.0 {
+                if !anim.fill_backwards {
+                    return false;
                 }
-                // After-phase fill holds the final iteration's state (Web
-                // Animations after-phase iteration progress): the fractional
-                // part of the count, or the 100% keyframe when it lands on a
-                // whole/infinite iteration (a zero count holds the 0% one).
-                if anim.iterations == 0.0 {
-                    0.0
-                } else if !anim.iterations.is_finite() || anim.iterations.fract() == 0.0 {
-                    1.0
-                } else {
-                    anim.iterations.fract()
-                }
+                anim.easing.map(apply_dir(0.0, 0))
             } else {
-                // Easing transforms progress within each iteration, so it
-                // restarts every cycle.
-                anim.easing.map((elapsed / anim.duration) % 1.0)
+                let active = anim.duration * anim.iterations;
+                if anim.duration <= 0.0 || elapsed >= active {
+                    if !anim.fill_forwards {
+                        return false;
+                    }
+                    let (raw_p, idx) = if anim.iterations == 0.0 {
+                        (0.0, 0)
+                    } else if !anim.iterations.is_finite() {
+                        (1.0, 0)
+                    } else if anim.iterations.fract() == 0.0 {
+                        (1.0, (anim.iterations as u32).saturating_sub(1))
+                    } else {
+                        (anim.iterations.fract(), anim.iterations.floor() as u32)
+                    };
+                    anim.easing.map(apply_dir(raw_p, idx))
+                } else {
+                    let iter_idx = (elapsed / anim.duration).floor() as u32;
+                    let raw_p = (elapsed / anim.duration) % 1.0;
+                    anim.easing.map(apply_dir(raw_p, iter_idx))
+                }
             }
         }
     };
     if !progress.is_finite() {
-        return;
+        return false;
     }
-    apply_stops(style, kf, progress.clamp(0.0, 1.0), parent, fonts);
+    apply_stops(style, kf, progress, parent, fonts)
 }
 
 fn lerp(a: f32, b: f32, l: f32) -> f32 {
@@ -305,47 +329,48 @@ fn interp_typed_atom(
     b: &str,
     p: f64,
     cur_color: Option<Color>,
+    fonts: &FontCtx,
 ) -> Option<String> {
     match ty {
         "length" => {
-            let x = parse_dim_pair(a, "px")?;
-            let y = parse_dim_pair(b, "px")?;
+            let (x, _) = crate::props_compute::eval_typed_dim(a, "<length>", fonts)?;
+            let (y, _) = crate::props_compute::eval_typed_dim(b, "<length>", fonts)?;
             Some(format!("{}px", fmt_kf_num(x + (y - x) * p)))
         }
         "angle" => {
-            let x = parse_dim_pair(a, "deg")?;
-            let y = parse_dim_pair(b, "deg")?;
+            let (x, _) = crate::props_compute::eval_typed_dim(a, "<angle>", fonts)?;
+            let (y, _) = crate::props_compute::eval_typed_dim(b, "<angle>", fonts)?;
             Some(format!("{}deg", fmt_kf_num(x + (y - x) * p)))
         }
         "time" => {
-            let x = parse_dim_pair(a, "s")?;
-            let y = parse_dim_pair(b, "s")?;
+            let (x, _) = crate::props_compute::eval_typed_dim(a, "<time>", fonts)?;
+            let (y, _) = crate::props_compute::eval_typed_dim(b, "<time>", fonts)?;
             Some(format!("{}s", fmt_kf_num(x + (y - x) * p)))
         }
         "resolution" => {
-            let x = parse_dim_pair(a, "dppx")?;
-            let y = parse_dim_pair(b, "dppx")?;
+            let (x, _) = crate::props_compute::eval_typed_dim(a, "<resolution>", fonts)?;
+            let (y, _) = crate::props_compute::eval_typed_dim(b, "<resolution>", fonts)?;
             Some(format!("{}dppx", fmt_kf_num(x + (y - x) * p)))
         }
         "percentage" => {
-            let x = parse_dim_pair(a, "%")?;
-            let y = parse_dim_pair(b, "%")?;
+            let (_, x) = crate::props_compute::eval_typed_dim(a, "<percentage>", fonts)?;
+            let (_, y) = crate::props_compute::eval_typed_dim(b, "<percentage>", fonts)?;
             Some(format!("{}%", fmt_kf_num(x + (y - x) * p)))
         }
         "number" => {
-            let x = parse_dim_pair(a, "")?;
-            let y = parse_dim_pair(b, "")?;
+            let (x, _) = crate::props_compute::eval_typed_dim(a, "<number>", fonts)?;
+            let (y, _) = crate::props_compute::eval_typed_dim(b, "<number>", fonts)?;
             Some(fmt_kf_num(x + (y - x) * p))
         }
         "integer" => {
-            let x = parse_dim_pair(a, "")?;
-            let y = parse_dim_pair(b, "")?;
+            let (x, _) = crate::props_compute::eval_typed_dim(a, "<integer>", fonts)?;
+            let (y, _) = crate::props_compute::eval_typed_dim(b, "<integer>", fonts)?;
             let v = (x + (y - x) * p + 0.5).floor() as i64;
             Some(format!("{v}"))
         }
         "length-percentage" => {
-            let (p0, l0) = parse_lp(a)?;
-            let (p1, l1) = parse_lp(b)?;
+            let (l0, p0) = crate::props_compute::eval_typed_dim(a, "<length-percentage>", fonts)?;
+            let (l1, p1) = crate::props_compute::eval_typed_dim(b, "<length-percentage>", fonts)?;
             let pm = p0 + (p1 - p0) * p;
             let lm = l0 + (l1 - l0) * p;
             if pm.abs() < 1e-9 {
@@ -367,12 +392,13 @@ fn interp_custom_registered(
     b: &str,
     p: f64,
     cur_color: Option<Color>,
+    fonts: &FontCtx,
 ) -> String {
     for part in syntax.split('|') {
         let part = part.trim();
         if let Some(body) = part.strip_prefix('<') {
             if let Some(ty) = body.strip_suffix('>') {
-                if let Some(res) = interp_typed_atom(ty, a, b, p, cur_color) {
+                if let Some(res) = interp_typed_atom(ty, a, b, p, cur_color, fonts) {
                     return res;
                 }
             } else if let Some(ty) = body.strip_suffix(">#") {
@@ -382,7 +408,9 @@ fn interp_custom_registered(
                     let items: Option<Vec<String>> = la
                         .iter()
                         .zip(lb.iter())
-                        .map(|(x, y)| interp_typed_atom(ty, x.trim(), y.trim(), p, cur_color))
+                        .map(|(x, y)| {
+                            interp_typed_atom(ty, x.trim(), y.trim(), p, cur_color, fonts)
+                        })
                         .collect();
                     if let Some(v) = items {
                         return v.join(", ");
@@ -395,7 +423,7 @@ fn interp_custom_registered(
                     let items: Option<Vec<String>> = la
                         .iter()
                         .zip(lb.iter())
-                        .map(|(x, y)| interp_typed_atom(ty, x, y, p, cur_color))
+                        .map(|(x, y)| interp_typed_atom(ty, x, y, p, cur_color, fonts))
                         .collect();
                     if let Some(v) = items {
                         return v.join(" ");
@@ -411,83 +439,329 @@ fn interp_custom_registered(
     }
 }
 
+#[derive(Clone, Debug)]
+enum KfCustomVal {
+    /// Property omitted on this stop: fall back to underlying value.
+    Absent,
+    /// Property explicitly set to a resolved value.
+    Value(String),
+    /// Property explicitly resolved to guaranteed-invalid (e.g. `initial` on
+    /// an unregistered or `*`-without-initial-value property).
+    GuaranteedInvalid,
+}
+
 fn resolve_kf_custom_val(
     prop: &str,
     raw: &str,
     style: &ComputedStyle,
     parent: Option<&ComputedStyle>,
     fonts: &FontCtx,
-) -> Option<String> {
+) -> KfCustomVal {
     let trimmed = raw.trim();
     let low = trimmed.to_ascii_lowercase();
     if low == "initial" {
-        return crate::props::lookup_with_fonts(&CustomProps::new(), prop, fonts);
+        return match crate::props::lookup_with_fonts(&CustomProps::new(), prop, fonts) {
+            Some(v) => KfCustomVal::Value(v),
+            None => KfCustomVal::GuaranteedInvalid,
+        };
     }
     if low == "inherit" {
-        return parent
+        return match parent
             .and_then(|p| crate::props::lookup_with_fonts(&p.custom, prop, fonts))
-            .or_else(|| crate::props::lookup_with_fonts(&CustomProps::new(), prop, fonts));
+            .or_else(|| crate::props::lookup_with_fonts(&CustomProps::new(), prop, fonts))
+        {
+            Some(v) => KfCustomVal::Value(v),
+            None => KfCustomVal::GuaranteedInvalid,
+        };
     }
     if matches!(low.as_str(), "unset" | "revert" | "revert-layer") {
-        if crate::props::is_non_inherited(prop) {
-            return crate::props::lookup_with_fonts(&CustomProps::new(), prop, fonts);
-        }
-        return parent
-            .and_then(|p| crate::props::lookup_with_fonts(&p.custom, prop, fonts))
-            .or_else(|| crate::props::lookup_with_fonts(&CustomProps::new(), prop, fonts));
+        let v = if crate::props::is_non_inherited(prop) {
+            crate::props::lookup_with_fonts(&CustomProps::new(), prop, fonts)
+        } else {
+            parent
+                .and_then(|p| crate::props::lookup_with_fonts(&p.custom, prop, fonts))
+                .or_else(|| crate::props::lookup_with_fonts(&CustomProps::new(), prop, fonts))
+        };
+        return match v {
+            Some(val) => KfCustomVal::Value(val),
+            None => KfCustomVal::GuaranteedInvalid,
+        };
     }
-    let sub = substitute_vars(trimmed, &style.custom, 0)?;
-    match crate::props::compute_registered(prop, &sub, fonts) {
-        None => Some(sub),
-        Some(Some(computed)) => Some(computed),
-        Some(None) => None,
+    let Some(sub) = substitute_vars(trimmed, &style.custom, 0) else {
+        return KfCustomVal::GuaranteedInvalid;
+    };
+    let prop_ctx = crate::props_compute::PropComputeCtx {
+        color: style.color.unwrap_or(Color(0, 0, 0, 255)),
+        ..crate::props_compute::PropComputeCtx::from_fonts(fonts)
+    };
+    match crate::props::compute_registered_with_ctx(prop, &sub, &prop_ctx) {
+        None => KfCustomVal::Value(sub),
+        Some(Some(computed)) => KfCustomVal::Value(computed),
+        Some(None) => KfCustomVal::GuaranteedInvalid,
     }
 }
 
 /// Apply the keyframe bracket around `p` to the animated properties,
 /// with the element's underlying cascade values as the fallback for stops
-/// that omit them (CSS missing-keyframe semantics).
+/// that omit them (CSS missing-keyframe semantics, including implicit neutral
+/// `0%` and `100%` stops when omitted from `@keyframes`).
 fn apply_stops(
     style: &mut ComputedStyle,
     kf: &Keyframes,
     p: f32,
     parent: Option<&ComputedStyle>,
     fonts: &FontCtx,
-) {
+) -> bool {
     let stops = &kf.stops;
     if stops.is_empty() {
-        return;
+        return false;
     }
-    let mut i0 = 0;
-    for (i, s) in stops.iter().enumerate() {
-        if s.offset <= p {
-            i0 = i;
-        } else {
-            break;
-        }
-    }
-    let (local, s1) = match stops.get(i0 + 1) {
-        Some(next) => {
-            let span = next.offset - stops[i0].offset;
-            let local = if span <= 0.0 {
-                1.0
-            } else {
-                ((p - stops[i0].offset) / span).clamp(0.0, 1.0)
-            };
-            (local, next)
-        }
-        None => (1.0, &stops[i0]),
+    let empty_stop = KeyframeStop {
+        offset: 0.0,
+        decls: Vec::new(),
     };
-    let s0 = &stops[i0];
+    let (s0, s1, local): (&KeyframeStop, &KeyframeStop, f32) = if p < 0.0 {
+        if stops[0].offset > 0.0 {
+            let span = stops[0].offset;
+            (&empty_stop, &stops[0], p / span)
+        } else if stops.len() >= 2 && stops[1].offset > stops[0].offset {
+            let span = stops[1].offset - stops[0].offset;
+            (&stops[0], &stops[1], (p - stops[0].offset) / span)
+        } else {
+            (&stops[0], &stops[0], 0.0)
+        }
+    } else if p > 1.0 {
+        let last = stops.last().unwrap();
+        if last.offset < 1.0 {
+            let span = 1.0 - last.offset;
+            (last, &empty_stop, (p - last.offset) / span)
+        } else if stops.len() >= 2 {
+            let prev = &stops[stops.len() - 2];
+            let span = last.offset - prev.offset;
+            if span > 0.0 {
+                (prev, last, (p - prev.offset) / span)
+            } else {
+                (last, last, 1.0)
+            }
+        } else {
+            (last, last, 1.0)
+        }
+    } else if p < stops[0].offset {
+        let span = stops[0].offset;
+        let loc = if span <= 0.0 {
+            1.0
+        } else {
+            (p / span).clamp(0.0, 1.0)
+        };
+        (&empty_stop, &stops[0], loc)
+    } else if let Some(last) = stops.last().filter(|last| p > last.offset) {
+        let span = 1.0 - last.offset;
+        let loc = if span <= 0.0 {
+            1.0
+        } else {
+            ((p - last.offset) / span).clamp(0.0, 1.0)
+        };
+        (last, &empty_stop, loc)
+    } else {
+        let mut i0 = 0;
+        for (i, s) in stops.iter().enumerate() {
+            if s.offset <= p {
+                i0 = i;
+            } else {
+                break;
+            }
+        }
+        match stops.get(i0 + 1) {
+            Some(next) => {
+                let span = next.offset - stops[i0].offset;
+                let loc = if span <= 0.0 {
+                    1.0
+                } else {
+                    ((p - stops[i0].offset) / span).clamp(0.0, 1.0)
+                };
+                (&stops[i0], next, loc)
+            }
+            None => (&stops[i0], &stops[i0], 1.0),
+        }
+    };
+
+    // Sample `font-size` first so relative `em` units in `width` and `--*`
+    // registered `<length>` keyframes resolve against the interpolated font size.
+    let mut eff_fonts = *fonts;
+    if stops
+        .iter()
+        .any(|st| st.decls.iter().any(|(k, _)| k == "font-size"))
+    {
+        let base_fs = style.font_size.unwrap_or(eff_fonts.own);
+        let stop_fs = |stop: &KeyframeStop| -> Option<f32> {
+            let (_, raw) = stop.decls.iter().rev().find(|(k, _)| k == "font-size")?;
+            let sub = substitute_vars(raw, &style.custom, 0).unwrap_or_else(|| raw.clone());
+            crate::props_compute::eval_typed_dim(&sub, "<length>", fonts).map(|(px, _)| px as f32)
+        };
+        let f0 = stop_fs(s0).unwrap_or(base_fs);
+        let f1 = stop_fs(s1).unwrap_or(base_fs);
+        let fs = lerp(f0, f1, local).max(0.0);
+        style.font_size = Some(fs);
+        eff_fonts.own = fs;
+    }
+
+    // Build per-stop custom property maps FIRST so intra-keyframe `--a` -> `--b: var(--a)`
+    // and `--endColor: green; color: var(--endColor)` resolve against that stop's own
+    // custom declarations before standard keyframe properties are sampled.
+    let resolve_stop_customs = |stop: &KeyframeStop, base_style: &ComputedStyle| -> CustomProps {
+        let mut raw_map: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for (k, v) in &stop.decls {
+            if k.starts_with("--") {
+                raw_map.insert(k.clone(), v.clone());
+            }
+        }
+        if raw_map.is_empty() {
+            return base_style.custom.clone();
+        }
+        let mut tmp = ComputedStyle {
+            custom: base_style.custom.clone(),
+            color: base_style.color,
+            ..ComputedStyle::default()
+        };
+        crate::vars::resolve_custom_properties(&mut tmp, &raw_map, &eff_fonts, parent);
+        tmp.custom
+    };
+    let s0_custom = resolve_stop_customs(s0, style);
+    let s1_custom = resolve_stop_customs(s1, style);
+
+    let mut custom_names: Vec<&str> = Vec::new();
+    for st in stops {
+        for (k, _) in &st.decls {
+            if k.starts_with("--") && !custom_names.contains(&k.as_str()) {
+                custom_names.push(k.as_str());
+            }
+        }
+    }
+    let mut custom_changed = false;
+    if !custom_names.is_empty() {
+        let mut updates: Vec<(String, Option<String>)> = Vec::new();
+        for name in custom_names {
+            let base = crate::props::lookup_with_fonts(&style.custom, name, &eff_fonts);
+            let eval_stop = |stop: &KeyframeStop, sc: &CustomProps| -> KfCustomVal {
+                match stop.decls.iter().rev().find(|(k, _)| k == name) {
+                    Some((_, v)) => {
+                        let tmp_s = ComputedStyle {
+                            custom: sc.clone(),
+                            color: style.color,
+                            ..ComputedStyle::default()
+                        };
+                        resolve_kf_custom_val(name, v, &tmp_s, parent, &eff_fonts)
+                    }
+                    None => KfCustomVal::Absent,
+                }
+            };
+            let resolve_end = |kv: KfCustomVal| -> Option<String> {
+                match kv {
+                    KfCustomVal::Value(v) => Some(v),
+                    KfCustomVal::Absent => base.clone(),
+                    KfCustomVal::GuaranteedInvalid => None,
+                }
+            };
+            let r0 = resolve_end(eval_stop(s0, &s0_custom));
+            let r1 = resolve_end(eval_stop(s1, &s1_custom));
+            let val: Option<String> = match (r0, r1) {
+                (Some(a), Some(b)) => {
+                    let interp = if let Some((syntax, _, _)) = crate::props::registered_info(name) {
+                        if syntax == "*" {
+                            if local < 0.5 {
+                                a
+                            } else {
+                                b
+                            }
+                        } else {
+                            interp_custom_registered(
+                                &syntax,
+                                &a,
+                                &b,
+                                local as f64,
+                                style.color,
+                                &eff_fonts,
+                            )
+                        }
+                    } else if local < 0.5 {
+                        a
+                    } else {
+                        b
+                    };
+                    Some(interp)
+                }
+                (a, b) => {
+                    if local < 0.5 {
+                        a
+                    } else {
+                        b
+                    }
+                }
+            };
+            updates.push((name.to_string(), val));
+        }
+        if !updates.is_empty() {
+            custom_changed = true;
+            for (k, v) in updates {
+                match v {
+                    Some(val) => {
+                        style.custom.insert(k, val);
+                    }
+                    None => {
+                        style.custom.remove(&k);
+                    }
+                }
+            }
+            if let Some(with_var) = style.raw_custom_with_var.as_deref().cloned() {
+                for (k, raw_v) in with_var {
+                    if let Some(sub) = substitute_vars(raw_v.trim(), &style.custom, 0) {
+                        let resolved = match crate::props::compute_registered(&k, &sub, &eff_fonts)
+                        {
+                            None => Some(sub),
+                            Some(Some(c)) => Some(c),
+                            Some(None) => None,
+                        };
+                        if let Some(rv) = resolved {
+                            style.custom.insert(k, rv);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if stops
+        .iter()
+        .any(|st| st.decls.iter().any(|(k, _)| k == "width"))
+    {
+        let base_w = match style.width {
+            Some(Length::Px(px)) => Some(px),
+            _ => None,
+        };
+        let stop_w = |stop: &KeyframeStop, sc: &CustomProps| -> Option<f32> {
+            let (_, raw) = stop.decls.iter().rev().find(|(k, _)| k == "width")?;
+            let sub = substitute_vars(raw, sc, 0).unwrap_or_else(|| raw.clone());
+            crate::props_compute::eval_typed_dim(&sub, "<length>", &eff_fonts)
+                .map(|(px, _)| px as f32)
+        };
+        if let (Some(w0), Some(w1)) = (
+            stop_w(s0, &s0_custom).or(base_w),
+            stop_w(s1, &s1_custom).or(base_w),
+        ) {
+            style.width = Some(Length::Px(lerp(w0, w1, local).max(0.0)));
+            style.width_expr = None;
+        }
+    }
 
     let base_opacity = style.opacity.unwrap_or(1.0);
-    let v0 = stop_num(s0, "opacity", &style.custom).unwrap_or(base_opacity);
-    let v1 = stop_num(s1, "opacity", &style.custom).unwrap_or(base_opacity);
+    let v0 = stop_num(s0, "opacity", &s0_custom).unwrap_or(base_opacity);
+    let v1 = stop_num(s1, "opacity", &s1_custom).unwrap_or(base_opacity);
     style.opacity = Some(lerp(v0, v1, local).clamp(0.0, 1.0));
 
     let base_dash = style.svg_dashoffset.unwrap_or(0.0);
-    let d0 = stop_num(s0, "stroke-dashoffset", &style.custom).unwrap_or(base_dash);
-    let d1 = stop_num(s1, "stroke-dashoffset", &style.custom).unwrap_or(base_dash);
+    let d0 = stop_num(s0, "stroke-dashoffset", &s0_custom).unwrap_or(base_dash);
+    let d1 = stop_num(s1, "stroke-dashoffset", &s1_custom).unwrap_or(base_dash);
     style.svg_dashoffset = Some(lerp(d0, d1, local));
 
     let underlying = style.transform;
@@ -496,8 +770,8 @@ fn apply_stops(
         StopTransform::Identity => None,
         StopTransform::T(t) => Some(t),
     };
-    let t0 = resolve(stop_transform(s0, &style.custom));
-    let t1 = resolve(stop_transform(s1, &style.custom));
+    let t0 = resolve(stop_transform(s0, &s0_custom));
+    let t1 = resolve(stop_transform(s1, &s1_custom));
     style.transform = lerp_transform(t0, t1, local);
 
     // Sample `color` and `background-color` when any stop animates them.
@@ -519,8 +793,8 @@ fn apply_stops(
         .any(|st| st.decls.iter().any(|(k, _)| k == "color"))
     {
         let base = style.color.unwrap_or(Color(0, 0, 0, 255));
-        let c0 = stop_color(s0, "color", &style.custom).unwrap_or(base);
-        let c1 = stop_color(s1, "color", &style.custom).unwrap_or(base);
+        let c0 = stop_color(s0, "color", &s0_custom).unwrap_or(base);
+        let c1 = stop_color(s1, "color", &s1_custom).unwrap_or(base);
         style.color = Some(lerp_color(c0, c1, local));
         style.color_modern = None;
     }
@@ -529,8 +803,8 @@ fn apply_stops(
         .any(|st| st.decls.iter().any(|(k, _)| k == "background-color"))
     {
         let base = style.background_color.unwrap_or(Color(0, 0, 0, 0));
-        let c0 = stop_color(s0, "background-color", &style.custom).unwrap_or(base);
-        let c1 = stop_color(s1, "background-color", &style.custom).unwrap_or(base);
+        let c0 = stop_color(s0, "background-color", &s0_custom).unwrap_or(base);
+        let c1 = stop_color(s1, "background-color", &s1_custom).unwrap_or(base);
         style.background_color = Some(lerp_color(c0, c1, local));
         style.background_color_modern = None;
     }
@@ -539,14 +813,14 @@ fn apply_stops(
         .iter()
         .any(|st| st.decls.iter().any(|(k, _)| k == "clip-path"))
     {
-        let stop_raw = |stop: &KeyframeStop| -> Option<String> {
+        let stop_raw = |stop: &KeyframeStop, sc: &CustomProps| -> Option<String> {
             let (_, raw) = stop.decls.iter().rev().find(|(k, _)| k == "clip-path")?;
-            let sub = substitute_vars(raw, &style.custom, 0).unwrap_or_else(|| raw.clone());
+            let sub = substitute_vars(raw, sc, 0).unwrap_or_else(|| raw.clone());
             Some(sub.trim().to_string())
         };
         let base_cp = style.clip_path.clone().unwrap_or_else(|| "none".into());
-        let a = stop_raw(s0).unwrap_or_else(|| base_cp.clone());
-        let b = stop_raw(s1).unwrap_or(base_cp);
+        let a = stop_raw(s0, &s0_custom).unwrap_or_else(|| base_cp.clone());
+        let b = stop_raw(s1, &s1_custom).unwrap_or(base_cp);
         let interp = interp_clip_path(&a, &b, local as f64);
         style.clip_path = if interp.eq_ignore_ascii_case("none") {
             None
@@ -555,72 +829,34 @@ fn apply_stops(
         };
     }
 
-    // Sample `--*` custom properties declared across keyframe stops.
-    let mut custom_names: Vec<&str> = Vec::new();
-    for st in stops {
-        for (k, _) in &st.decls {
-            if k.starts_with("--") && !custom_names.contains(&k.as_str()) {
-                custom_names.push(k.as_str());
-            }
+    // Apply any other standard or shorthand declarations inside keyframes
+    // (e.g. `border: 1px solid var(--endColor)`, `margin-left`, etc.) using
+    // discrete stop selection (and smooth `border_color` lerp when both stops
+    // declare borders).
+    let (active_stop, active_custom) = if local < 0.5 {
+        (s0, &s0_custom)
+    } else {
+        (s1, &s1_custom)
+    };
+    for (k, raw) in &active_stop.decls {
+        if k.starts_with("--")
+            || matches!(
+                k.as_str(),
+                "font-size"
+                    | "width"
+                    | "opacity"
+                    | "stroke-dashoffset"
+                    | "transform"
+                    | "color"
+                    | "background-color"
+                    | "clip-path"
+            )
+        {
+            continue;
+        }
+        if let Some(sub) = substitute_vars(raw, active_custom, 0) {
+            crate::apply_decl::apply_resolved_normal_decl(style, k, &sub, &eff_fonts, parent);
         }
     }
-    if !custom_names.is_empty() {
-        let mut updates: Vec<(String, String)> = Vec::new();
-        for name in custom_names {
-            let base = crate::props::lookup_with_fonts(&style.custom, name, fonts);
-            let raw0 = s0
-                .decls
-                .iter()
-                .rev()
-                .find(|(k, _)| k == name)
-                .map(|(_, v)| v.as_str());
-            let raw1 = s1
-                .decls
-                .iter()
-                .rev()
-                .find(|(k, _)| k == name)
-                .map(|(_, v)| v.as_str());
-            let r0 = raw0
-                .and_then(|v| resolve_kf_custom_val(name, v, style, parent, fonts))
-                .or_else(|| base.clone());
-            let r1 = raw1
-                .and_then(|v| resolve_kf_custom_val(name, v, style, parent, fonts))
-                .or_else(|| base.clone());
-            if let (Some(a), Some(b)) = (r0, r1) {
-                let val = if let Some((syntax, _, _)) = crate::props::registered_info(name) {
-                    if syntax == "*" {
-                        if local < 0.5 {
-                            a
-                        } else {
-                            b
-                        }
-                    } else {
-                        interp_custom_registered(&syntax, &a, &b, local as f64, style.color)
-                    }
-                } else if local < 0.5 {
-                    a
-                } else {
-                    b
-                };
-                updates.push((name.to_string(), val));
-            }
-        }
-        if !updates.is_empty() {
-            style.custom.extend(updates);
-            if let Some(with_var) = style.raw_custom_with_var.as_deref().cloned() {
-                for (k, raw_v) in with_var {
-                    if let Some(sub) = substitute_vars(raw_v.trim(), &style.custom, 0) {
-                        let resolved = match crate::props::compute_registered(&k, &sub, fonts) {
-                            None => Some(sub),
-                            Some(Some(c)) => Some(c),
-                            Some(None) => None,
-                        };
-                        if let Some(rv) = resolved {
-                            style.custom.insert(k, rv);
-                        }
-                    }
-                }
-            }
-        }
-    }
+    custom_changed
 }

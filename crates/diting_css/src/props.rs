@@ -17,13 +17,14 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use crate::props_compute::PropComputeCtx;
+#[cfg(test)]
+use crate::props_syntax::is_css_wide;
+use crate::props_syntax::{
+    contains_unit_in, parse_at_property_rule, parse_syntax, validate_initial_value, Alt,
+    VIEWPORT_LEN,
+};
 use crate::CustomProps;
-
-#[derive(Clone, Debug, PartialEq)]
-pub(super) enum Alt {
-    Literal(String),
-    Typed { ty: String, mult: char },
-}
 
 #[derive(Clone, Debug, PartialEq)]
 struct RegProp {
@@ -42,9 +43,12 @@ struct Registry {
     non_inherit: Vec<String>,
 }
 
+type BuildCacheMap = HashMap<(String, bool, Option<String>), Option<RegProp>>;
+
 thread_local! {
     static ACTIVE: RefCell<Registry> = RefCell::new(Registry::default());
     static JS: RefCell<HashMap<String, RegProp>> = RefCell::new(HashMap::new());
+    static BUILD_CACHE: RefCell<BuildCacheMap> = RefCell::new(HashMap::new());
 }
 
 fn rebuild(r: &mut Registry) {
@@ -54,35 +58,6 @@ fn rebuild(r: &mut Registry) {
         .filter(|(_, p)| !p.inherits)
         .map(|(n, _)| n.clone())
         .collect();
-}
-
-pub(super) fn is_css_wide(v: &str) -> bool {
-    matches!(
-        v.trim().to_ascii_lowercase().as_str(),
-        "initial" | "inherit" | "unset" | "revert" | "revert-layer"
-    )
-}
-
-pub(super) fn is_ident(s: &str) -> bool {
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    let first_ok = first.is_alphabetic() || first == '_' || first as u32 >= 0x80 || first == '-';
-    if !first_ok {
-        return false;
-    }
-    if first == '-'
-        && !s.starts_with("--")
-        && !s
-            .chars()
-            .nth(1)
-            .is_some_and(|c| c.is_alphabetic() || c == '_' || c as u32 >= 0x80)
-    {
-        return false;
-    }
-    s.chars()
-        .all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c as u32 >= 0x80)
 }
 
 /// Split `1.5e3px` into (number, unit). `None` when it does not start with
@@ -130,222 +105,17 @@ pub(super) fn split_num(s: &str) -> Option<(&str, &str)> {
     Some((&s[..i], &s[i..]))
 }
 
-const ABS_LEN: &[&str] = &["px", "cm", "mm", "q", "in", "pt", "pc"];
-const FONT_CONTAINER_LEN: &[&str] = &[
-    "em", "rem", "ex", "rex", "cap", "rcap", "ch", "rch", "ic", "ric", "lh", "rlh", "cqw", "cqh",
-    "cqi", "cqb", "cqmin", "cqmax",
-];
-const VIEWPORT_LEN: &[&str] = &[
-    "vw", "vh", "vi", "vb", "vmin", "vmax", "svw", "svh", "svi", "svb", "svmin", "svmax", "lvw",
-    "lvh", "lvi", "lvb", "lvmin", "lvmax", "dvw", "dvh", "dvi", "dvb", "dvmin", "dvmax",
-];
-
-fn is_math_fn(v: &str) -> bool {
-    let l = v.to_ascii_lowercase();
-    (l.starts_with("calc(")
-        || l.starts_with("min(")
-        || l.starts_with("max(")
-        || l.starts_with("clamp("))
-        && l.ends_with(')')
-}
-
-fn type_matches(ty: &str, v: &str) -> bool {
-    let v = v.trim();
-    if v.is_empty() {
-        return false;
-    }
-    match ty {
-        "number" => is_math_fn(v) || matches!(split_num(v), Some((_, u)) if u.is_empty()),
-        "integer" => {
-            is_math_fn(v)
-                || matches!(split_num(v), Some((n, u)) if u.is_empty() && !n.contains(['.', 'e', 'E']))
-        }
-        "percentage" => is_math_fn(v) || matches!(split_num(v), Some((_, "%"))),
-        "length" | "length-percentage" => {
-            if is_math_fn(v) {
-                return true;
-            }
-            match split_num(v) {
-                Some((n, u)) => {
-                    let ul = u.to_ascii_lowercase();
-                    ABS_LEN.contains(&ul.as_str())
-                        || FONT_CONTAINER_LEN.contains(&ul.as_str())
-                        || VIEWPORT_LEN.contains(&ul.as_str())
-                        || (u.is_empty()
-                            && n.trim_start_matches(['+', '-'])
-                                .chars()
-                                .all(|c| c == '0' || c == '.'))
-                        || (ty == "length-percentage" && u == "%")
-                }
-                None => false,
-            }
-        }
-        "angle" => {
-            is_math_fn(v)
-                || matches!(split_num(v), Some((n, u)) if ["deg", "grad", "rad", "turn"].contains(&u.to_ascii_lowercase().as_str())
-                    || (u.is_empty() && n.trim_start_matches(['+', '-']).chars().all(|c| c == '0' || c == '.')))
-        }
-        "time" => {
-            is_math_fn(v)
-                || matches!(split_num(v), Some((_, u)) if ["s", "ms"].contains(&u.to_ascii_lowercase().as_str()))
-        }
-        "resolution" => {
-            is_math_fn(v)
-                || matches!(split_num(v), Some((_, u)) if ["dpi", "dpcm", "dppx", "x"].contains(&u.to_ascii_lowercase().as_str()))
-        }
-        "color" => {
-            super::parse_color(v).is_some()
-                || v.eq_ignore_ascii_case("currentcolor")
-                || v.eq_ignore_ascii_case("transparent")
-                || (v.ends_with(')') && {
-                    let l = v.to_ascii_lowercase();
-                    l.starts_with("contrast-color(")
-                        || l.starts_with("color-mix(")
-                        || l.starts_with("light-dark(")
-                })
-        }
-        "custom-ident" => is_ident(v) && !is_css_wide(v),
-        "url" => v.to_ascii_lowercase().starts_with("url(") && v.ends_with(')'),
-        "image" => {
-            let l = v.to_ascii_lowercase();
-            v.ends_with(')')
-                && (l.starts_with("url(")
-                    || l.starts_with("image-set(")
-                    || l.contains("-gradient(")
-                    || l.starts_with("cross-fade("))
-        }
-        "transform-function" => {
-            v.ends_with(')') && v.find('(').is_some_and(|i| i > 0 && is_ident(&v[..i]))
-        }
-        "transform-list" => {
-            // A run of transform functions: every top-level token is `name(...)`.
-            let mut depth = 0i32;
-            let mut ok = true;
-            let mut last_close = true;
-            for c in v.chars() {
-                match c {
-                    '(' => depth += 1,
-                    ')' => {
-                        depth -= 1;
-                        if depth < 0 {
-                            ok = false;
-                        }
-                        last_close = depth == 0;
-                    }
-                    c if depth == 0 && !c.is_whitespace() => last_close = false,
-                    _ => {}
-                }
-            }
-            ok && depth == 0 && last_close && v.contains('(')
-        }
-        _ => false,
-    }
-}
-
-const TYPES: &[&str] = &[
-    "length",
-    "number",
-    "percentage",
-    "length-percentage",
-    "color",
-    "image",
-    "url",
-    "integer",
-    "angle",
-    "time",
-    "resolution",
-    "transform-function",
-    "transform-list",
-    "custom-ident",
-];
-
-/// `Some(None)` = universal `*`; `Some(Some(alts))` = a data-type grammar;
-/// `None` = not a valid syntax string.
-fn parse_syntax(s: &str) -> Option<Option<Vec<Alt>>> {
-    let s = s.trim();
-    if s == "*" {
-        return Some(None);
-    }
-    if s.is_empty() {
-        return None;
-    }
-    let mut alts = Vec::new();
-    for part in s.split('|') {
-        let p = part.trim();
-        if let Some(body) = p.strip_prefix('<') {
-            let (ty, mult) = match body.strip_suffix(">+") {
-                Some(t) => (t, '+'),
-                None => match body.strip_suffix(">#") {
-                    Some(t) => (t, '#'),
-                    None => (body.strip_suffix('>')?, ' '),
-                },
-            };
-            if !TYPES.contains(&ty) || (mult != ' ' && ty == "transform-list") {
-                return None;
-            }
-            alts.push(Alt::Typed {
-                ty: ty.to_string(),
-                mult,
-            });
-        } else if is_ident(p) && !is_css_wide(p) {
-            alts.push(Alt::Literal(p.to_string()));
-        } else {
-            return None;
-        }
-    }
-    Some(Some(alts))
-}
-
-fn alts_match(alts: &[Alt], value: &str) -> bool {
-    alts.iter().any(|a| match a {
-        Alt::Literal(l) => value == l,
-        Alt::Typed { ty, mult: ' ' } => type_matches(ty, value),
-        Alt::Typed { ty, mult: '+' } => {
-            let items = super::props_compute::split_top_ws(value);
-            !items.is_empty() && items.iter().all(|i| type_matches(ty, i))
-        }
-        Alt::Typed { ty, .. } => {
-            let items = super::split_top_level_commas(value);
-            !items.is_empty() && items.iter().all(|i| type_matches(ty, i.trim()))
-        }
-    })
-}
-
-fn contains_unit_in(v: &str, units: &[&str]) -> bool {
-    v.split(|c: char| c.is_whitespace() || matches!(c, ',' | '(' | ')' | '+' | '*' | '/'))
-        .any(|tok| {
-            split_num(tok).is_some_and(|(_, u)| units.contains(&u.to_ascii_lowercase().as_str()))
-        })
-}
-
-/// An initial value must parse for the syntax and be computationally
-/// independent (no font-relative / container-relative lengths, no `var()`).
-/// Viewport units (`vw`, `vh`, `vi`, `vb`, `sv*`, `lv*`, `dv*`) ARE
-/// computationally independent per CSS Properties & Values 1.
-fn initial_ok(alts: &[Alt], v: &str) -> bool {
-    if is_css_wide(v) || v.to_ascii_lowercase().contains("var(") || !alts_match(alts, v) {
-        return false;
-    }
-    !contains_unit_in(v, FONT_CONTAINER_LEN)
-}
-
 fn build(syntax: &str, inherits: bool, initial: Option<&str>) -> Option<RegProp> {
     let alts = parse_syntax(syntax)?;
     let raw_initial = initial.map(|s| s.trim().to_string());
-    let mut computed_initial = raw_initial.clone();
+    let mut computed_initial = None;
     let mut has_vp_unit = false;
-    if let Some(a) = &alts {
-        if let Some(iv) = raw_initial.as_deref() {
-            if !initial_ok(a, iv) {
-                return None;
-            }
+    if let Some(iv) = raw_initial.as_deref() {
+        let validated = validate_initial_value(syntax, iv).ok()?;
+        if alts.is_some() {
             has_vp_unit = contains_unit_in(iv, VIEWPORT_LEN);
-            if let Some(norm) =
-                super::props_compute::compute_registered_value(a, iv, &super::FontCtx::default())
-            {
-                computed_initial = Some(norm);
-            }
         }
+        computed_initial = Some(validated);
     }
     Some(RegProp {
         alts,
@@ -355,6 +125,22 @@ fn build(syntax: &str, inherits: bool, initial: Option<&str>) -> Option<RegProp>
         raw_initial,
         has_vp_unit,
     })
+}
+
+fn build_cached(syntax: &str, inherits: bool, initial: Option<&str>) -> Option<RegProp> {
+    let key = (syntax.to_string(), inherits, initial.map(str::to_string));
+    if let Some(hit) = BUILD_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let val = build(syntax, inherits, initial);
+    BUILD_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.insert(key, val.clone());
+    });
+    val
 }
 
 fn insert(name: &str, p: RegProp) {
@@ -370,6 +156,52 @@ fn insert(name: &str, p: RegProp) {
 /// it: two equal snapshots cascade identically.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RegistrySnapshot(Vec<(String, RegProp)>);
+
+impl RegistrySnapshot {
+    /// O(log N) lookup of `(raw_syntax, inherits, initial)` for a single
+    /// `@property`-registered name without modifying thread-local state.
+    pub fn registered_info(&self, name: &str) -> Option<(String, bool, Option<String>)> {
+        let idx = self
+            .0
+            .binary_search_by(|(k, _)| k.as_str().cmp(name))
+            .ok()?;
+        let p = &self.0[idx].1;
+        Some((p.raw_syntax.clone(), p.inherits, p.initial.clone()))
+    }
+
+    /// O(log N) lookup of a single `@property` initial value resolved against
+    /// `fonts`, without modifying thread-local state.
+    pub fn initial_with_fonts(&self, name: &str, fonts: &super::FontCtx) -> Option<String> {
+        let idx = self
+            .0
+            .binary_search_by(|(k, _)| k.as_str().cmp(name))
+            .ok()?;
+        resolve_initial(&self.0[idx].1, fonts)
+    }
+}
+
+/// Fast single-entry `(raw_syntax, inherits, initial)` lookup for a
+/// `CSS.registerProperty` entry without installing the full registry.
+pub fn registered_info_for_js_entry(
+    syntax: &str,
+    inherits: bool,
+    initial: Option<&str>,
+) -> Option<(String, bool, Option<String>)> {
+    let p = build_cached(syntax, inherits, initial)?;
+    Some((p.raw_syntax, p.inherits, p.initial))
+}
+
+/// Fast single-entry initial-value lookup for a `CSS.registerProperty` entry
+/// resolved against `fonts`, without installing the full registry.
+pub fn initial_for_js_entry(
+    syntax: &str,
+    inherits: bool,
+    initial: Option<&str>,
+    fonts: &super::FontCtx,
+) -> Option<String> {
+    let p = build_cached(syntax, inherits, initial)?;
+    resolve_initial(&p, fonts)
+}
 
 pub fn registry_snapshot() -> RegistrySnapshot {
     ACTIVE.with(|r| {
@@ -392,13 +224,27 @@ pub fn restore_snapshot(snap: &RegistrySnapshot) {
     });
 }
 
+/// Merge `extras` (e.g. shadow-tree `@property` snapshots) on top of `base`
+/// (light-document `@property` snapshot) in tree order.
+pub fn merge_snapshots(base: &RegistrySnapshot, extras: &[&RegistrySnapshot]) -> RegistrySnapshot {
+    let mut map: HashMap<String, RegProp> = base.0.iter().cloned().collect();
+    for extra in extras {
+        for (k, p) in &extra.0 {
+            map.insert(k.clone(), p.clone());
+        }
+    }
+    let mut v: Vec<(String, RegProp)> = map.into_iter().collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    RegistrySnapshot(v)
+}
+
 /// Synchronize the per-document `CSS.registerProperty` table before parsing
 /// stylesheets or restoring a cached `@property` snapshot, isolating runtimes
 /// that share a thread.
 pub fn sync_js_entries(entries: &[(String, String, bool, Option<String>)]) {
     let mut map = HashMap::with_capacity(entries.len());
     for (name, syntax, inherits, initial) in entries {
-        if let Some(p) = build(syntax, *inherits, initial.as_deref()) {
+        if let Some(p) = build_cached(syntax, *inherits, initial.as_deref()) {
             map.insert(name.clone(), p);
         }
     }
@@ -429,41 +275,18 @@ pub(crate) fn reset_for_parse() {
 /// syntax (defaulting to guaranteed-invalid). `CSS.registerProperty` always
 /// takes precedence over `@property`.
 pub(crate) fn define_from_rule(prelude: &str, inner: &str) {
-    let name = prelude.trim();
-    if !name.starts_with("--") || name.len() < 3 {
+    let Some(parsed) = parse_at_property_rule(prelude, inner) else {
+        return;
+    };
+    if JS.with(|j| j.borrow().contains_key(&parsed.name)) {
         return;
     }
-    if JS.with(|j| j.borrow().contains_key(name)) {
-        return;
-    }
-    let mut syntax = "*".to_string();
-    let mut inherits = true;
-    let mut initial = None;
-    for (k, v) in super::split_declarations(inner) {
-        let v = v.trim();
-        match k.as_str() {
-            "syntax" => {
-                if let Some(unq) = v
-                    .strip_prefix('"')
-                    .and_then(|s| s.strip_suffix('"'))
-                    .or_else(|| v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-                {
-                    if parse_syntax(unq).is_some() {
-                        syntax = unq.to_string();
-                    }
-                }
-            }
-            "inherits" => match v.to_ascii_lowercase().as_str() {
-                "true" => inherits = true,
-                "false" => inherits = false,
-                _ => {}
-            },
-            "initial-value" => initial = Some(v.to_string()),
-            _ => {}
-        }
-    }
-    if let Some(p) = build(&syntax, inherits, initial.as_deref()) {
-        insert(name, p);
+    if let Some(p) = build(
+        &parsed.syntax,
+        parsed.inherits,
+        parsed.initial_value.as_deref(),
+    ) {
+        insert(&parsed.name, p);
     }
 }
 
@@ -495,9 +318,19 @@ pub(crate) fn value_acceptable(name: &str, value: &str) -> bool {
             return true;
         };
         is_css_wide(value)
-            || value.to_ascii_lowercase().contains("var(")
-            || alts_match(alts, value.trim())
+            || crate::props_syntax::contains_var_fn(value)
+            || super::props_compute::compute_registered_value(
+                alts,
+                value,
+                &PropComputeCtx::default(),
+            )
+            .is_some()
     })
+}
+
+/// True when `name` is registered with a non-universal (`!= "*"`) syntax.
+pub(crate) fn is_registered_typed(name: &str) -> bool {
+    ACTIVE.with(|r| r.borrow().map.get(name).is_some_and(|p| p.alts.is_some()))
 }
 
 /// True when `name` is registered with `inherits: false`.
@@ -511,28 +344,41 @@ pub(crate) fn is_universal_registered(name: &str) -> bool {
 }
 
 /// Validate and normalize a substituted custom property value against a
-/// registered non-`*` syntax.
-/// - `None`: property is unregistered or universal `*` (keep raw value).
-/// - `Some(Some(computed))`: matches registered syntax, normalized to computed form.
-/// - `Some(None)`: fails registered syntax (IACVT → behaves as `unset`).
-pub(crate) fn compute_registered(
+/// registered non-`*` syntax using full `PropComputeCtx` (line height, color,
+/// color-scheme, and declaring-sheet base URL).
+pub fn compute_registered_with_ctx(
     name: &str,
     value: &str,
-    fonts: &super::FontCtx,
+    ctx: &PropComputeCtx<'_>,
 ) -> Option<Option<String>> {
     ACTIVE.with(|r| {
         let r = r.borrow();
         let alts = r.map.get(name)?.alts.as_ref()?;
         Some(super::props_compute::compute_registered_value(
-            alts, value, fonts,
+            alts, value, ctx,
         ))
     })
+}
+
+/// Validate and normalize a substituted custom property value against a
+/// registered non-`*` syntax.
+/// - `None`: property is unregistered or universal `*` (keep raw value).
+/// - `Some(Some(computed))`: matches registered syntax, normalized to computed form.
+/// - `Some(None)`: fails registered syntax (IACVT → behaves as `unset`).
+pub fn compute_registered(
+    name: &str,
+    value: &str,
+    fonts: &super::FontCtx,
+) -> Option<Option<String>> {
+    let ctx = PropComputeCtx::from_fonts(fonts);
+    compute_registered_with_ctx(name, value, &ctx)
 }
 
 fn resolve_initial(p: &RegProp, fonts: &super::FontCtx) -> Option<String> {
     if p.has_vp_unit {
         if let (Some(alts), Some(raw)) = (&p.alts, &p.raw_initial) {
-            if let Some(norm) = super::props_compute::compute_registered_value(alts, raw, fonts) {
+            let ctx = PropComputeCtx::from_fonts(fonts);
+            if let Some(norm) = super::props_compute::compute_registered_value(alts, raw, &ctx) {
                 return Some(norm);
             }
         }
@@ -626,7 +472,7 @@ impl PropsScopeGuard {
     ) -> Self {
         let mut js_map = HashMap::with_capacity(js_entries.len());
         for (name, syntax, inherits, initial) in js_entries {
-            if let Some(p) = build(syntax, *inherits, initial.as_deref()) {
+            if let Some(p) = build_cached(syntax, *inherits, initial.as_deref()) {
                 js_map.insert(name.clone(), p);
             }
         }

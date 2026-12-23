@@ -505,6 +505,9 @@ impl DomTree {
                     inner.backend_to_node.remove(&bid);
                 }
                 inner.open_popovers.remove(&id);
+                if inner.open_picker == Some(id) {
+                    inner.open_picker = None;
+                }
                 inner.cdata_nodes.remove(&id);
                 inner.tool_forms.remove(&id);
                 inner.tool_submits.remove(&id);
