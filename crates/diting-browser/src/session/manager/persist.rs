@@ -596,6 +596,8 @@ impl SessionManager {
                     ttl.unwrap_or(SESSION_TIMEOUT.as_secs()).clamp(60, 3600),
                 ),
                 last_active: std::time::Instant::now(),
+                account: None,
+                use_proxy: false,
             },
         );
         tracing::info!(
@@ -603,6 +605,98 @@ impl SessionManager {
             "dormant shell registered from snapshot (no page JS until a working command)"
         );
         true
+    }
+
+    /// Evict a zombie session while keeping an in-memory dormant recovery shell
+    /// for authenticated account sessions (which intentionally do not write
+    /// per-session SQLite snapshots) so the next working command revives the
+    /// same `session_id` on a fresh dedicated worker instead of silently
+    /// disappearing with 404.
+    pub(super) fn evict_zombie_and_preserve_account(&mut self, session_id: &str) -> bool {
+        let Some(s) = self.sessions.get(session_id) else {
+            return false;
+        };
+        if !diting::diting_js::runtime::is_zombie_realm(s.thread, s.nav_frame.realm_id()) {
+            return false;
+        }
+        let account_shell = s.account.as_ref().map(|(owner, name)| DormantSession {
+            url: Some(s.nav_frame.live_url()).filter(|u| !u.is_empty()),
+            keepalive: s.keepalive,
+            persistent: true,
+            timeout: s.timeout,
+            last_active: std::time::Instant::now(),
+            account: Some((owner.clone(), name.clone())),
+            use_proxy: s.use_proxy,
+        });
+        crate::runtime_pool::quarantine_session_for_dedicated_worker(session_id);
+        if account_shell.is_some() {
+            tracing::warn!(
+                "session {session_id}: zombie realm (terminate swallowed) — dropped (account recovery shell kept)"
+            );
+        } else {
+            tracing::warn!("session {session_id}: zombie realm (terminate swallowed) — dropped");
+        }
+        self.close_inner(session_id, false);
+        if let Some(shell) = account_shell {
+            self.dormant.insert(session_id.to_string(), shell);
+        }
+        true
+    }
+
+    /// Post-`ThreadDied` cleanup after `await_reply_for_realm` gave up: drops
+    /// culprit realms immediately (keeping an account recovery shell when
+    /// authenticated), and for persistent innocent siblings stuck behind a
+    /// wedged sibling past `SIBLING_ZOMBIE_GRACE` drops their stale handle
+    /// (preserving the snapshot) so the next request auto-revives on a healthy
+    /// worker.
+    pub(super) fn evict_after_thread_died_inner(&mut self, session_id: &str) -> bool {
+        if self.evict_zombie_and_preserve_account(session_id) {
+            return true;
+        }
+        let persistent_collateral = self.sessions.get(session_id).is_some_and(|s| {
+            s.persistent && diting::diting_js::runtime::is_zombie_thread(s.thread)
+        });
+        if persistent_collateral {
+            tracing::warn!(
+                "session {session_id}: sibling wedged shared worker past grace — detaching persistent handle for clean revive"
+            );
+            self.close_inner(session_id, false);
+            return true;
+        }
+        false
+    }
+
+    /// Promote an account-backed dormant recovery shell onto a fresh dedicated
+    /// worker using the account store's live cookie jar and storage partition.
+    pub(super) fn revive_dormant_account(&mut self, session_id: &str) -> bool {
+        let is_account = self
+            .dormant
+            .get(session_id)
+            .is_some_and(|d| d.account.is_some());
+        if !is_account {
+            return false;
+        }
+        let Some(d) = self.dormant.remove(session_id) else {
+            return false;
+        };
+        self.spawn_session(
+            session_id,
+            d.url.as_deref(),
+            d.use_proxy,
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(d.timeout.as_secs()),
+            None,
+            d.keepalive,
+            d.persistent,
+            d.account,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
     }
 }
 

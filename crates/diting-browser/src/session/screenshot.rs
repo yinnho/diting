@@ -264,4 +264,35 @@ mod tests {
             "two static pages collide on (epoch, rev, scroll, viewport); realm gen must break the tie"
         );
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn screenshot_css_demand_scan_skips_v8_get_computed_style_loop() {
+        let port = spawn_two_page_server(PAGE_A, PAGE_B);
+        let mut page = test_page();
+        page.inner
+            .navigate_with_wait(&format!("http://127.0.0.1:{port}/a.html"), WaitUntil::Load)
+            .await
+            .expect("navigate a");
+        page.inner.settle_until_idle(2000).await;
+        // Poison V8 `window.getComputedStyle` and `document.querySelectorAll`:
+        // screenshot CSS demand loading must read computed styles directly in
+        // Rust via `with_computed_styles_map` without invoking JS FFI loops.
+        page.inner.evaluate(
+            "window.__gcsCalls = 0; \
+             const orig = window.getComputedStyle; \
+             window.getComputedStyle = function() { window.__gcsCalls++; return orig.apply(this, arguments); };",
+        );
+        let first = screenshot(&mut page, None, None, false, None, false, None)
+            .await
+            .expect("first screenshot");
+        let second = screenshot(&mut page, None, None, false, None, false, None)
+            .await
+            .expect("second screenshot");
+        assert_eq!(first, second);
+        assert_eq!(
+            page.inner.evaluate("window.__gcsCalls"),
+            serde_json::json!(0.0),
+            "screenshot CSS demand loading must not call V8 getComputedStyle per element"
+        );
+    }
 }

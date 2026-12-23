@@ -7,7 +7,6 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use v8::Local;
 
-use super::remote_eval::DEFAULT_AWAIT_BUDGET_MS;
 use super::remote_inspect::attach_thenable_native;
 use super::subresource_boot::{
     as_obj_or_parse_json, call_method, get_fn, get_obj, get_prop, get_str_opt, s_val, set_prop,
@@ -15,8 +14,10 @@ use super::subresource_boot::{
 use super::JsRuntime;
 
 const MAX_BG_URLS: usize = 32;
+const MAX_SUBRESOURCE_BG_URLS: usize = 64;
 const MAX_BG_BYTES: usize = 2 * 1024 * 1024;
 const MAX_BG_B64_BYTES: usize = 2_800_000;
+const CSS_DEMAND_AWAIT_BUDGET_MS: u64 = 3_000;
 
 /// Extract HTTP(S) URLs from a CSS `background-image` computed value string
 /// matching `/url\(\s*(?:"([^"]+)"|'([^']+)'|([^)"'\s]+))\s*\)/gi`.
@@ -449,104 +450,122 @@ impl JsRuntime {
     /// CDP `Fetch.enable`, `Network.setExtraHTTPHeaders`, `Network.setBlockedURLs`,
     /// offline mode, and `Network.getResponseBody`), returning decoded
     /// `(url, bytes)` pairs and the root element's background URL if present.
+    /// Scan computed styles ONCE per `(dom_epoch, layout_rev)` directly in Rust
+    /// via `ensure_styles_needed` instead of invoking V8 `querySelectorAll("*")`
+    /// and `window.getComputedStyle(el)` across every element four times per
+    /// screenshot. Populates `css_root_bg_url`, `css_used_families`, and the
+    /// unseen background-image queues (`css_pending_sw_bg_urls` /
+    /// `css_pending_subresource_bg_urls`).
+    #[cfg(feature = "screenshot")]
+    fn scan_demanded_css_once(&mut self) {
+        let cur_stamp = self.with_state(|gs| {
+            gs.dom
+                .as_ref()
+                .map(|dom| (dom.layout_epoch(), gs.observe_layout_rev()))
+        });
+        if cur_stamp.is_some() && cur_stamp == self.css_demand_scan_stamp {
+            return;
+        }
+        let scanned = self.with_state(|gs| {
+            crate::ops::with_computed_styles_map(gs, |dom, styles, base, stamp| {
+                let mut root_bg_url: Option<String> = None;
+                for sel in ["html", "body"] {
+                    if root_bg_url.is_some() {
+                        break;
+                    }
+                    if let Some(nid) = dom.query_selector(sel).ok().flatten() {
+                        if let Some(bg) =
+                            styles.get(&nid).and_then(|s| s.background_image.as_deref())
+                        {
+                            root_bg_url = extract_css_bg_urls(bg, base.as_ref()).into_iter().next();
+                        }
+                    }
+                }
+                let mut nids: Vec<diting_dom::NodeId> = styles.keys().copied().collect();
+                nids.sort_unstable_by_key(|n| n.raw());
+                let mut used_families: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                let mut discovered_bg: Vec<String> = Vec::new();
+                for nid in nids {
+                    let Some(st) = styles.get(&nid) else {
+                        continue;
+                    };
+                    if let Some(ff) = st.font_family.as_deref() {
+                        for part in ff.split(',') {
+                            let name = part
+                                .trim()
+                                .trim_matches(|c| c == '\'' || c == '"')
+                                .to_ascii_lowercase();
+                            if !name.is_empty() {
+                                used_families.insert(name);
+                            }
+                        }
+                    }
+                    if let Some(bg) = st.background_image.as_deref() {
+                        if discovered_bg.len() < MAX_BG_URLS + MAX_SUBRESOURCE_BG_URLS {
+                            for abs in extract_css_bg_urls(bg, base.as_ref()) {
+                                discovered_bg.push(abs);
+                                if discovered_bg.len() >= MAX_BG_URLS + MAX_SUBRESOURCE_BG_URLS {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                (stamp, root_bg_url, used_families, discovered_bg)
+            })
+        });
+
+        let Some((stamp, root_bg_url, used_families, discovered_bg)) = scanned else {
+            return;
+        };
+        const MAX_CSS_BG_SEEN: usize = 4096;
+        self.css_demand_scan_stamp = Some(stamp);
+        self.css_root_bg_url = root_bg_url;
+        self.css_used_families = used_families;
+        for abs in discovered_bg {
+            if self.css_bg_seen.contains(&abs) || self.css_bg_seen.len() >= MAX_CSS_BG_SEEN {
+                continue;
+            }
+            self.css_bg_seen.insert(abs.clone());
+            if self.css_pending_sw_bg_urls.len() < MAX_BG_URLS {
+                self.css_pending_sw_bg_urls.push(abs);
+            } else if self.css_pending_subresource_bg_urls.len() < MAX_SUBRESOURCE_BG_URLS {
+                self.css_pending_subresource_bg_urls.push(abs);
+            }
+        }
+    }
+
+    #[cfg(not(feature = "screenshot"))]
+    fn scan_demanded_css_once(&mut self) {}
+
+    /// Demand paint-triggered CSS `background-image: url(...)` resources
+    /// through the page's JS realm natively (so Service Worker `FetchEvent`,
+    /// CDP `Fetch.enable`, extra headers, blocked URLs, offline mode, and
+    /// `Network.getResponseBody` all apply), returning decoded `(url, bytes)`
+    /// pairs and the root element's background URL if present.
     pub async fn demand_css_bg_images(&mut self) -> (Vec<(String, Vec<u8>)>, Option<String>) {
         self.recover_heap_limit();
-        // Sync pass: inspect computed styles to collect rootBgUrl and new bgUrls.
-        let (root_bg_url, bg_urls, origin) = self.runtime.with_scope(|scope| {
+        self.scan_demanded_css_once();
+        let root_bg_url = self.css_root_bg_url.clone();
+        let bg_urls = std::mem::take(&mut self.css_pending_sw_bg_urls);
+        if bg_urls.is_empty() {
+            return (Vec::new(), root_bg_url);
+        }
+
+        let origin = self.runtime.with_scope(|scope| {
             v8::tc_scope!(let tc, scope);
             let global = tc.get_current_context().global(tc);
-            let Some(doc) = get_obj(tc, global, "document") else {
-                return (None, Vec::new(), String::new());
-            };
             let loc = get_obj(tc, global, "location");
-            let base_str = get_str_opt(tc, doc, "baseURI")
-                .filter(|s| !s.is_empty())
-                .or_else(|| loc.and_then(|l| get_str_opt(tc, l, "href")))
-                .unwrap_or_else(|| "about:blank".to_string());
-            let base = url::Url::parse(&base_str).ok();
             let origin = loc
                 .and_then(|l| get_str_opt(tc, l, "origin"))
                 .filter(|o| !o.is_empty() && o != "null")
                 .unwrap_or_default();
-            let Some(gcs) = get_fn(tc, global, "getComputedStyle") else {
-                return (None, Vec::new(), origin);
-            };
-
-            let mut root_bg_url: Option<String> = None;
-            for key in ["documentElement", "body"] {
-                if root_bg_url.is_some() {
-                    break;
-                }
-                if let Some(el) = get_obj(tc, doc, key) {
-                    if let Some(cs) = gcs
-                        .call(tc, global.into(), &[el.into()])
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        if let Some(bg) = get_str_opt(tc, cs, "backgroundImage") {
-                            root_bg_url =
-                                extract_css_bg_urls(&bg, base.as_ref()).into_iter().next();
-                        }
-                    }
-                    if tc.has_caught() {
-                        tc.reset();
-                    }
-                }
-            }
-
-            let mut bg_urls: Vec<String> = Vec::new();
-            let star_v = s_val(tc, "*");
-            if let Some(els) = call_method(tc, doc, "querySelectorAll", &[star_v.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let len = get_prop(tc, els, "length")
-                    .and_then(|v| v.uint32_value(tc))
-                    .unwrap_or(0);
-                for i in 0..len {
-                    if bg_urls.len() >= MAX_BG_URLS {
-                        break;
-                    }
-                    let Some(el) = els
-                        .get_index(tc, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    else {
-                        continue;
-                    };
-                    let cs_opt = gcs
-                        .call(tc, global.into(), &[el.into()])
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-                    if tc.has_caught() {
-                        tc.reset();
-                        continue;
-                    }
-                    let Some(cs) = cs_opt else {
-                        continue;
-                    };
-                    if let Some(bg) = get_str_opt(tc, cs, "backgroundImage") {
-                        const MAX_CSS_BG_SEEN: usize = 4096;
-                        for abs in extract_css_bg_urls(&bg, base.as_ref()) {
-                            if bg_urls.len() >= MAX_BG_URLS {
-                                break;
-                            }
-                            if self.css_bg_seen.contains(&abs)
-                                || self.css_bg_seen.len() >= MAX_CSS_BG_SEEN
-                            {
-                                continue;
-                            }
-                            self.css_bg_seen.insert(abs.clone());
-                            bg_urls.push(abs);
-                        }
-                    }
-                }
-            }
             if tc.has_caught() {
                 tc.reset();
             }
-            (root_bg_url, bg_urls, origin)
+            origin
         });
-
-        if bg_urls.is_empty() {
-            return (Vec::new(), root_bg_url);
-        }
 
         // Kick off native Promise.all for each bg URL through SW + op_fetch_url.
         let started: Option<(v8::Global<v8::Array>, v8::Global<v8::Array>)> =
@@ -629,7 +648,7 @@ impl JsRuntime {
                             != 0
                     })
                 },
-                DEFAULT_AWAIT_BUDGET_MS,
+                CSS_DEMAND_AWAIT_BUDGET_MS,
             )
             .await;
 
@@ -673,125 +692,64 @@ impl JsRuntime {
         (decoded, root_bg_url)
     }
 
-    /// Scan live computed styles for used `font-family` names and unseen CSS
-    /// `background-image: url(...)` URLs, load matching unloaded `document.fonts`
-    /// faces natively via V8 APIs, and return the newly discovered background URLs.
+    /// Load any unloaded `document.fonts` faces matching families observed by
+    /// the cached native style scan and return any overflow CSS background URLs
+    /// for the subresource transport pass.
     pub async fn probe_and_load_demanded_fonts_and_bg_urls(&mut self) -> Vec<String> {
         self.recover_heap_limit();
-        let (bg_urls, pending_box) = self.runtime.with_scope(|scope| {
+        self.scan_demanded_css_once();
+        let bg_urls = std::mem::take(&mut self.css_pending_subresource_bg_urls);
+        if self.css_used_families.is_empty() {
+            return bg_urls;
+        }
+        let used_families = &self.css_used_families;
+        let pending_box = self.runtime.with_scope(|scope| {
             v8::tc_scope!(let tc, scope);
             let global = tc.get_current_context().global(tc);
-            let Some(doc) = get_obj(tc, global, "document") else {
-                return (Vec::new(), None);
-            };
-            let loc = get_obj(tc, global, "location");
-            let base_str = get_str_opt(tc, doc, "baseURI")
-                .filter(|s| !s.is_empty())
-                .or_else(|| loc.and_then(|l| get_str_opt(tc, l, "href")))
-                .unwrap_or_else(|| "about:blank".to_string());
-            let base = url::Url::parse(&base_str).ok();
-            let gcs = get_fn(tc, global, "getComputedStyle");
-
-            let mut used_families: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
-            let mut bg_urls: Vec<String> = Vec::new();
-            let star_v = s_val(tc, "*");
-            if let (Some(gcs), Some(els)) = (
-                gcs,
-                call_method(tc, doc, "querySelectorAll", &[star_v.into()])
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-            ) {
-                let len = get_prop(tc, els, "length")
-                    .and_then(|v| v.uint32_value(tc))
-                    .unwrap_or(0);
-                for i in 0..len {
-                    let Some(el) = els
-                        .get_index(tc, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    else {
-                        continue;
-                    };
-                    let cs_opt = gcs
-                        .call(tc, global.into(), &[el.into()])
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-                    if tc.has_caught() {
-                        tc.reset();
-                        continue;
-                    }
-                    let Some(cs) = cs_opt else {
-                        continue;
-                    };
-                    if let Some(ff) = get_str_opt(tc, cs, "fontFamily") {
-                        for part in ff.split(',') {
-                            let name = part
-                                .trim()
-                                .trim_matches(|c| c == '\'' || c == '"')
-                                .to_ascii_lowercase();
-                            if !name.is_empty() {
-                                used_families.insert(name);
-                            }
-                        }
-                    }
-                    if let Some(bg) = get_str_opt(tc, cs, "backgroundImage") {
-                        const MAX_CSS_BG_SEEN: usize = 4096;
-                        for abs in extract_css_bg_urls(&bg, base.as_ref()) {
-                            if self.css_bg_seen.contains(&abs)
-                                || self.css_bg_seen.len() >= MAX_CSS_BG_SEEN
-                            {
-                                continue;
-                            }
-                            self.css_bg_seen.insert(abs.clone());
-                            bg_urls.push(abs);
-                        }
-                    }
-                }
-            }
-
+            let doc = get_obj(tc, global, "document")?;
             let mut pending_box: Option<v8::Global<v8::Array>> = None;
-            if !used_families.is_empty() {
-                if let (Some(fonts), Some(arr_ctor), Some(promise_ctor)) = (
-                    get_obj(tc, doc, "fonts"),
-                    get_obj(tc, global, "Array"),
-                    get_obj(tc, global, "Promise"),
-                ) {
-                    if let Some(face_arr) = call_method(tc, arr_ctor, "from", &[fonts.into()])
-                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                    {
-                        let loads = v8::Array::new(tc, 0);
-                        let mut load_count = 0u32;
-                        for i in 0..face_arr.length() {
-                            let Some(face) = face_arr
-                                .get_index(tc, i)
-                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                            else {
-                                continue;
-                            };
-                            let status = get_str_opt(tc, face, "status").unwrap_or_default();
-                            if status != "unloaded" {
-                                continue;
+            if let (Some(fonts), Some(arr_ctor), Some(promise_ctor)) = (
+                get_obj(tc, doc, "fonts"),
+                get_obj(tc, global, "Array"),
+                get_obj(tc, global, "Promise"),
+            ) {
+                if let Some(face_arr) = call_method(tc, arr_ctor, "from", &[fonts.into()])
+                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                {
+                    let loads = v8::Array::new(tc, 0);
+                    let mut load_count = 0u32;
+                    for i in 0..face_arr.length() {
+                        let Some(face) = face_arr
+                            .get_index(tc, i)
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        else {
+                            continue;
+                        };
+                        let status = get_str_opt(tc, face, "status").unwrap_or_default();
+                        if status != "unloaded" {
+                            continue;
+                        }
+                        let fam = get_str_opt(tc, face, "family")
+                            .unwrap_or_default()
+                            .trim()
+                            .trim_matches(|c| c == '\'' || c == '"')
+                            .to_ascii_lowercase();
+                        if !fam.is_empty() && used_families.contains(&fam) {
+                            if let Some(p) = call_method(tc, face, "load", &[]) {
+                                loads.set_index(tc, load_count, p);
+                                load_count += 1;
                             }
-                            let fam = get_str_opt(tc, face, "family")
-                                .unwrap_or_default()
-                                .trim()
-                                .trim_matches(|c| c == '\'' || c == '"')
-                                .to_ascii_lowercase();
-                            if !fam.is_empty() && used_families.contains(&fam) {
-                                if let Some(p) = call_method(tc, face, "load", &[]) {
-                                    loads.set_index(tc, load_count, p);
-                                    load_count += 1;
-                                }
-                                if tc.has_caught() {
-                                    tc.reset();
-                                }
+                            if tc.has_caught() {
+                                tc.reset();
                             }
                         }
-                        if load_count > 0 {
-                            if let Some(all_p) =
-                                call_method(tc, promise_ctor, "allSettled", &[loads.into()])
-                            {
-                                if let Ok(Some(box_arr)) = attach_thenable_native(tc, all_p) {
-                                    pending_box = Some(box_arr);
-                                }
+                    }
+                    if load_count > 0 {
+                        if let Some(all_p) =
+                            call_method(tc, promise_ctor, "allSettled", &[loads.into()])
+                        {
+                            if let Ok(Some(box_arr)) = attach_thenable_native(tc, all_p) {
+                                pending_box = Some(box_arr);
                             }
                         }
                     }
@@ -800,7 +758,7 @@ impl JsRuntime {
             if tc.has_caught() {
                 tc.reset();
             }
-            (bg_urls, pending_box)
+            pending_box
         });
 
         if let Some(box_arr) = pending_box {
@@ -815,7 +773,7 @@ impl JsRuntime {
                                 != 0
                         })
                     },
-                    DEFAULT_AWAIT_BUDGET_MS,
+                    CSS_DEMAND_AWAIT_BUDGET_MS,
                 )
                 .await;
         }

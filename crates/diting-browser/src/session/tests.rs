@@ -7195,3 +7195,167 @@ async fn wait_predicate_succeeds_under_strict_csp_without_unsafe_eval() {
 
     let _ = mgr.close_and_wait(&sid).await;
 }
+
+#[tokio::test]
+async fn account_sessions_use_dedicated_workers_and_survive_zombie_eviction() {
+    let _net = crate::server::test_util::net_env_guard();
+    let (port, _hits) = crate::server::test_util::recording_server(&[(
+        "GET /shop",
+        "<!doctype html><html><body>shop-ok</body></html>",
+    )]);
+    let url = format!("http://127.0.0.1:{port}/shop");
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let store_a = format!("ded_a_{}", &suffix[..8]);
+    let store_b = format!("ded_b_{}", &suffix[..8]);
+
+    let mut mgr = SessionManager::new();
+    let sid_a = mgr.create(
+        Some(&url),
+        false,
+        vec![],
+        None,
+        None,
+        None,
+        true,
+        false,
+        Some(("rest".to_string(), store_a.clone())),
+    );
+    let sid_b = mgr.create(
+        Some(&url),
+        false,
+        vec![],
+        None,
+        None,
+        None,
+        true,
+        false,
+        Some(("rest".to_string(), store_b.clone())),
+    );
+
+    let tid_a = mgr.sessions.get(&sid_a).expect("sid_a live").thread;
+    let tid_b = mgr.sessions.get(&sid_b).expect("sid_b live").thread;
+    assert_ne!(
+        tid_a, tid_b,
+        "authenticated account sessions must run on dedicated 1:1 workers so sibling stores never block each other"
+    );
+
+    mgr.send(&sid_a, |reply| SessionCommand::Eval {
+        script: "localStorage.setItem('store_tag', 'tmall_a'); true".to_string(),
+        timeout_ms: None,
+        reply,
+    })
+    .await
+    .unwrap();
+
+    // Simulate a zombie realm verdict on sid_a: evict_if_zombie must drop the
+    // wedged worker while keeping an account recovery shell in `dormant` so
+    // `sid_a` does not silently disappear with 404.
+    let realm_a = mgr.sessions.get(&sid_a).unwrap().nav_frame.realm_id();
+    diting::diting_js::runtime::set_zombie_realm_for_test(tid_a, realm_a, true);
+    let evicted = mgr.evict_if_zombie(&sid_a);
+    diting::diting_js::runtime::set_zombie_realm_for_test(tid_a, realm_a, false);
+    assert!(evicted, "zombie realm must be evicted");
+    assert!(
+        !mgr.sessions.contains_key(&sid_a) && mgr.dormant.contains_key(&sid_a),
+        "account session must move to a dormant recovery shell rather than vanishing"
+    );
+
+    // Next working command transparently revives sid_a on a fresh dedicated
+    // worker with the account's persisted localStorage intact.
+    let tag = mgr
+        .send(&sid_a, |reply| SessionCommand::Eval {
+            script: "localStorage.getItem('store_tag')".to_string(),
+            timeout_ms: None,
+            reply,
+        })
+        .await
+        .expect("working command must revive account recovery shell");
+    assert_eq!(tag, serde_json::json!("tmall_a"));
+    let revived_tid = mgr.sessions.get(&sid_a).unwrap().thread;
+    assert_ne!(
+        revived_tid, tid_b,
+        "revived account session must remain isolated from sibling store_b"
+    );
+
+    let _ = mgr.close_and_wait(&sid_a).await;
+    let _ = mgr.close_and_wait(&sid_b).await;
+    let _ = crate::account::delete("rest", &store_a);
+    let _ = crate::account::delete("rest", &store_b);
+}
+
+#[tokio::test]
+async fn ordinary_fetch_progresses_on_bg_runtime_while_v8_thread_spins() {
+    let _net = crate::server::test_util::net_env_guard();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for _ in 0..4 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (status, body) = if req.contains("GET /csrf ") {
+                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                    ("200 OK", "{\"csrf\":\"tok-bg-1\"}")
+                } else {
+                    (
+                        "200 OK",
+                        "<!doctype html><html><body>bg-fetch</body></html>",
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut mgr = SessionManager::new();
+    let url = format!("http://127.0.0.1:{port}/");
+    let sid = mgr.create(
+        Some(&url),
+        false,
+        vec![],
+        None,
+        None,
+        None,
+        false,
+        false,
+        None,
+    );
+    // Start an ordinary fetch() (no xhr.timeout, no keepalive), then block the
+    // V8 thread synchronously for 250ms. Because network I/O runs on bg-net-rt,
+    // the 80ms server response finishes DURING the busy spin, so total elapsed
+    // time after the spin returns is well under 150ms (would be > 80ms after
+    // spin if transport only started polling when V8 yielded).
+    let res = mgr
+        .send(&sid, |reply| SessionCommand::Eval {
+            script: format!(
+                "(async () => {{ \
+                   const p = fetch('http://127.0.0.1:{port}/csrf').then(r => r.text()); \
+                   const end = Date.now() + 250; while (Date.now() < end) {{}} \
+                   const t0 = Date.now(); \
+                   const body = await p; \
+                   return {{ body, waitAfterSpinMs: Date.now() - t0 }}; \
+                 }})()"
+            ),
+            timeout_ms: Some(5_000),
+            reply,
+        })
+        .await
+        .expect("bg fetch eval");
+    assert_eq!(res["body"], serde_json::json!("{\"csrf\":\"tok-bg-1\"}"));
+    assert!(
+        res["waitAfterSpinMs"].as_u64().unwrap_or(999) < 80,
+        "fetch must finish on bg-net-rt during the 250ms V8 spin, got: {res}"
+    );
+
+    let _ = mgr.close_and_wait(&sid).await;
+    server.abort();
+}

@@ -5,12 +5,15 @@
 //! HTTP I/O and timeout deadlines progress even while the page/worker V8 thread
 //! is blocked in a synchronous JS long task (WHATWG XHR §4.6.3).
 
+#[cfg(feature = "screenshot")]
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::super::fetch_intercept::run_sync_walk_with_intercept;
 use super::super::fetch_types::{FetchOpPayload, FetchOpResponse};
 use super::super::fetch_walk::{fetch_url_walk, FetchFailure, FetchWalkDeps, FetchWalkOutcome};
+use super::super::state::SharedState;
 use super::{
     push_fetch_settlement, record_failed_fetch, record_fetch_network_event, rekey_js_network_row,
     replay_fetch_failures, FetchSettlement,
@@ -23,12 +26,12 @@ pub(crate) fn shared_xhr_bg_runtime() -> Result<&'static tokio::runtime::Runtime
     SYNC_XHR_RUNTIME
         .get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
+                .worker_threads(4)
                 .max_blocking_threads(16)
-                .thread_name("sync-xhr-rt")
+                .thread_name("bg-net-rt")
                 .enable_all()
                 .build()
-                .map_err(|e| format!("sync XHR transport runtime: {e}"))
+                .map_err(|e| format!("background fetch transport runtime: {e}"))
         })
         .as_ref()
         .map_err(Clone::clone)
@@ -54,48 +57,94 @@ pub(crate) type TimedXhrWalkResult = (
     FetchWalkDeps,
 );
 
-/// Eagerly spawn `fetch_url_walk` on the background XHR runtime with an optional
-/// wall-clock transport timeout (`Some(ms)` for `xhr.timeout > 0`, `None` for
-/// `keepalive: true` fetches that must outlive worker/popup/iframe teardown).
+pub(crate) type BgFetchHandle = (
+    tokio::sync::oneshot::Receiver<TimedXhrWalkResult>,
+    Option<tokio::sync::oneshot::Sender<()>>,
+);
+
+/// Eagerly spawn `fetch_url_walk` on the multi-thread background network
+/// runtime so HTTP/2, TLS, DNS, and response-body I/O never stall while a
+/// page's V8/layout worker thread is busy. Pass `cancel_on_drop = false` for
+/// `keepalive: true` fetches that must outlive worker/popup/iframe teardown.
 pub(crate) fn spawn_bg_fetch_walk(
     mut deps: FetchWalkDeps,
     timeout_ms: Option<u64>,
-) -> Result<tokio::sync::oneshot::Receiver<TimedXhrWalkResult>, String> {
+    cancel_on_drop: bool,
+) -> Result<BgFetchHandle, String> {
     let rt = shared_xhr_bg_runtime()?;
     let (tx, rx) = tokio::sync::oneshot::channel::<TimedXhrWalkResult>();
+    let (cancel_tx, cancel_rx) = if cancel_on_drop {
+        let (ct, cr) = tokio::sync::oneshot::channel::<()>();
+        (Some(ct), Some(cr))
+    } else {
+        (None, None)
+    };
     rt.spawn(async move {
-        let res = if let Some(ms) = timeout_ms {
-            let budget = std::time::Duration::from_millis(ms.max(1));
-            match tokio::time::timeout(budget, fetch_url_walk(&mut deps)).await {
-                Ok(r) => r,
-                Err(_) => Err(deno_error::JsErrorBox::generic(format!(
-                    "XHR_TIMEOUT: request timed out after {ms}ms"
-                ))),
+        let run_walk = async {
+            if let Some(ms) = timeout_ms {
+                let budget = std::time::Duration::from_millis(ms.max(1));
+                match tokio::time::timeout(budget, fetch_url_walk(&mut deps)).await {
+                    Ok(r) => r,
+                    Err(_) => Err(deno_error::JsErrorBox::generic(format!(
+                        "XHR_TIMEOUT: request timed out after {ms}ms"
+                    ))),
+                }
+            } else {
+                fetch_url_walk(&mut deps).await
             }
-        } else {
-            fetch_url_walk(&mut deps).await
+        };
+        let res = match cancel_rx {
+            Some(cr) => tokio::select! {
+                r = run_walk => r,
+                _ = cr => Err(deno_error::JsErrorBox::generic("fetch cancelled")),
+            },
+            None => run_walk.await,
         };
         let _ = tx.send((res, deps));
     });
-    Ok(rx)
+    Ok((rx, cancel_tx))
 }
 
-/// Complete an eagerly-spawned transport-timed XHR walk on the V8 thread.
+fn record_bg_csp_violation(state: &Rc<RefCell<OpState>>, deps: &FetchWalkDeps) {
+    if let (Some(blocked_s), Some(kind)) =
+        (deps.csp_blocked_url.as_deref(), deps.csp_kind.as_deref())
+    {
+        if let Ok(target_u) = url::Url::parse(blocked_s) {
+            let shared = state.borrow().borrow::<SharedState>().clone();
+            let gs = shared.borrow();
+            let doc_url_s = gs.document.url();
+            let doc_ref_s = gs.document.referrer();
+            let doc_u = url::Url::parse(&doc_url_s).ok();
+            let ctx = crate::security::ViolationCtx::simple(doc_u.as_ref(), &doc_url_s, &doc_ref_s);
+            let _ = gs.csp.borrow_mut().check_url_and_record(
+                ctx,
+                kind,
+                &target_u,
+                deps.csp_nonce.as_deref(),
+                true,
+            );
+        }
+    }
+}
+
+/// Complete an eagerly-spawned background-runtime fetch walk on the V8 thread.
 pub(crate) async fn finish_timed_xhr_walk(
     state: Rc<RefCell<OpState>>,
-    spawned: Result<tokio::sync::oneshot::Receiver<TimedXhrWalkResult>, String>,
+    spawned: Result<BgFetchHandle, String>,
     settle_key: String,
     worker_wid: Option<String>,
     intercept_row_id: Option<String>,
     rt_sec_fetch_dest: Option<&'static str>,
+    is_image_dest: bool,
 ) -> Result<FetchOpPayload, deno_error::JsErrorBox> {
-    let rx = spawned.map_err(deno_error::JsErrorBox::generic)?;
+    let (rx, _cancel_guard) = spawned.map_err(deno_error::JsErrorBox::generic)?;
     let (walk_res, mut deps) = rx.await.map_err(|_| {
         deno_error::JsErrorBox::generic("XHR_TIMEOUT: background transport cancelled")
     })?;
     let mut outcome = match walk_res {
         Ok(o) => o,
         Err(e) => {
+            record_bg_csp_violation(&state, &deps);
             replay_fetch_failures(
                 &state.borrow(),
                 &deps.failures,
@@ -106,6 +155,7 @@ pub(crate) async fn finish_timed_xhr_walk(
             return Err(e);
         }
     };
+    record_bg_csp_violation(&state, &deps);
     replay_fetch_failures(
         &state.borrow(),
         &deps.failures,
@@ -131,6 +181,26 @@ pub(crate) async fn finish_timed_xhr_walk(
         if let Some(pre) = &intercept_row_id {
             rekey_js_network_row(&state.borrow(), &request_id, pre);
         }
+        #[cfg(feature = "screenshot")]
+        if is_image_dest && outcome.resp.status == 200 {
+            if let Some(b64) = outcome.resp.body_base64.as_deref() {
+                if !b64.is_empty() && b64.len() <= 3 * 1024 * 1024 {
+                    if let Ok(bytes) = BASE64.decode(b64.as_bytes()) {
+                        if !bytes.is_empty() && bytes.len() <= 2 * 1024 * 1024 {
+                            let shared = state.borrow().borrow::<SharedState>().clone();
+                            let mut gs = shared.borrow_mut();
+                            super::super::storage::store_image_bytes(
+                                &mut gs,
+                                ev.url.clone(),
+                                bytes,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(feature = "screenshot"))]
+        let _ = is_image_dest;
     }
     if !settle_key.is_empty() {
         push_fetch_settlement(

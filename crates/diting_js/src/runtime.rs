@@ -241,6 +241,18 @@ pub struct JsRuntime {
     external_memory_bytes: std::cell::Cell<u64>,
     /// Already-demanded CSS `background-image` absolute URLs for this realm.
     pub(super) css_bg_seen: std::collections::HashSet<String>,
+    /// Cached `(dom_epoch, layout_rev)` stamp of the last native style scan
+    /// for screenshot CSS resource demand loading, preventing repeated scans
+    /// across `screenshot.rs` + `capture_rgba()` and steady-state polls.
+    pub(super) css_demand_scan_stamp: Option<(u64, u64)>,
+    /// Root (`<html>` / `<body>`) `background-image` URL from the last scan.
+    pub(super) css_root_bg_url: Option<String>,
+    /// Normalized `font-family` names observed in the last scan.
+    pub(super) css_used_families: std::collections::HashSet<String>,
+    /// Newly discovered unseen bg URLs queued for the JS/SW `fetch` pass.
+    pub(super) css_pending_sw_bg_urls: Vec<String>,
+    /// Overflow unseen bg URLs queued for the subresource transport pass.
+    pub(super) css_pending_subresource_bg_urls: Vec<String>,
 }
 
 /// #332 leak-degrade: terminate and bounded-join Dedicated Worker threads up to
@@ -751,6 +763,11 @@ impl JsRuntime {
             module_loader,
             external_memory_bytes: std::cell::Cell::new(0),
             css_bg_seen: std::collections::HashSet::new(),
+            css_demand_scan_stamp: None,
+            css_root_bg_url: None,
+            css_used_families: std::collections::HashSet::new(),
+            css_pending_sw_bg_urls: Vec::new(),
+            css_pending_subresource_bg_urls: Vec::new(),
         }
     }
 

@@ -677,11 +677,19 @@ pub(crate) fn op_fetch_url_body(
     let mut base_custom_headers = custom_headers.clone();
     base_custom_headers.retain(|k, _| !is_internal_diting_header(k));
 
-    // Eager background-runtime path: launch `fetch_url_walk` on the dedicated
-    // multi-thread runtime synchronously for `xhr.timeout > 0` (so main-thread
-    // busy loops cannot cause false timeouts) and `keepalive: true` (so the
-    // request outlives `worker.close()`, `popup.close()`, and `iframe.remove()`).
-    if (xhr_timeout_ms.is_some() || is_keepalive) && intercept_tx.is_none() {
+    // Eager multi-thread background-runtime path: offload all non-intercepted
+    // fetches/XHRs (except speculative GET script preloads that can hit the
+    // page-local `document_script_preloads` table) onto `bg-net-rt` so heavy
+    // V8 turns, layout solves, or screenshots on the session worker never
+    // starve in-flight API requests or cause spurious CSRF/XHR timeouts.
+    let can_hit_script_preload = preload_dest.as_deref() == Some("script")
+        && xhr_timeout_ms.is_none()
+        && !is_keepalive
+        && method.eq_ignore_ascii_case("GET")
+        && body_bytes.is_empty()
+        && base_custom_headers.is_empty()
+        && redirect_mode == "follow";
+    if intercept_tx.is_none() && !can_hit_script_preload {
         let intercept_row_id = worker_wid.as_deref().map(|wid| {
             let row_id = mint_fetch_row_id(&state.borrow());
             super::fetch_stream::announce_worker_request(
@@ -701,6 +709,8 @@ pub(crate) fn op_fetch_url_body(
             let policy = shared.borrow().csp.borrow().clone();
             policy
         });
+        let bg_allow_stream = xhr_timeout_ms.is_none() && !is_keepalive && allow_stream;
+        let bg_force_stream = xhr_timeout_ms.is_none() && !is_keepalive && force_stream;
         let bg_deps = FetchWalkDeps {
             url,
             method,
@@ -713,7 +723,7 @@ pub(crate) fn op_fetch_url_body(
             cookie_jar,
             in_flight,
             in_flight_list,
-            http_client: http_client.map(|c| std::sync::Arc::new(c.clone_fresh_pool())),
+            http_client: http_client.map(|c| std::sync::Arc::new(c.clone_for_other_runtime())),
             proxy_url,
             document_url,
             referrer_policy,
@@ -721,8 +731,8 @@ pub(crate) fn op_fetch_url_body(
             callbacks,
             failures: Vec::new(),
             started_unix,
-            allow_stream: false,
-            force_stream: false,
+            allow_stream: bg_allow_stream,
+            force_stream: bg_force_stream,
             has_explicit_signal,
             cache_mode,
             live_stream: None,
@@ -748,7 +758,7 @@ pub(crate) fn op_fetch_url_body(
             site_chain: site_chain.clone(),
             initiator_url: initiator_url.clone(),
         };
-        let spawned = fetch_ops_xhr_bg::spawn_bg_fetch_walk(bg_deps, xhr_timeout_ms);
+        let spawned = fetch_ops_xhr_bg::spawn_bg_fetch_walk(bg_deps, xhr_timeout_ms, !is_keepalive);
         return Box::pin(fetch_ops_xhr_bg::finish_timed_xhr_walk(
             state,
             spawned,
@@ -756,6 +766,7 @@ pub(crate) fn op_fetch_url_body(
             worker_wid,
             intercept_row_id,
             rt_sec_fetch_dest,
+            is_image_dest,
         ));
     }
 

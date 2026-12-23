@@ -511,6 +511,11 @@ pub(crate) struct DormantSession {
     pub(super) persistent: bool,
     pub(super) timeout: Duration,
     pub(super) last_active: Instant,
+    /// Present when this shell preserves an authenticated account window (e.g.
+    /// after a zombie-worker eviction) so the next working command revives it
+    /// on a fresh dedicated worker directly from the account store.
+    pub(super) account: Option<(String, String)>,
+    pub(super) use_proxy: bool,
 }
 
 impl DormantSession {

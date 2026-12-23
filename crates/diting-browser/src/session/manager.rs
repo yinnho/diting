@@ -371,6 +371,18 @@ async fn prepare_send_global(
                      a working command (navigate/eval/click/...) revives it",
                     session_id
                 )))
+            } else if d.account.is_some() && mgr.revive_dormant_account(session_id) {
+                match mgr.sessions.get(session_id) {
+                    Some(s) => PrepareGlobalStep::Ready((
+                        s.cmd_tx.clone(),
+                        s.thread,
+                        std::sync::Arc::clone(&s.nav_frame),
+                    )),
+                    None => PrepareGlobalStep::Err(SessionError::NotFound(format!(
+                        "session not found: {}",
+                        session_id
+                    ))),
+                }
             } else {
                 PrepareGlobalStep::NeedRevive(mgr.snapshots.clone())
             }
@@ -847,9 +859,14 @@ impl SessionManager {
             close_requested: std::sync::Arc::clone(&close_requested),
             cmd_rx,
         };
-        // Isolate CDP context tabs onto dedicated 1:1 V8 isolates so V8
-        // Debugger.pause / breakpoints can never freeze co-located REST tabs.
-        let dedicated = cdp_context || pool::is_session_quarantined(session_id);
+        // Isolate CDP contexts, authenticated account sessions, and persistent
+        // interactive sessions onto dedicated 1:1 V8 isolates so a heavy page
+        // (layout, screenshot, Wasm, GC, or a watchdog stall) never starves or
+        // wedges sibling tabs on a shared worker thread.
+        let dedicated = cdp_context
+            || account.is_some()
+            || persistent
+            || pool::is_session_quarantined(session_id);
         let thread = match pool::spawn_session(launch, dedicated) {
             Ok(tid) => tid,
             Err(err) => {
@@ -1053,14 +1070,14 @@ impl SessionManager {
                     session_id
                 )));
             }
-            // Promote: the snapshot is still on disk (registering a shell
-            // never consumes it). A stale/absent one drops the shell.
-            self.dormant.remove(session_id);
-            if !self.revive_session(session_id) {
-                return Err(SessionError::NotFound(format!(
-                    "session not found: {}",
-                    session_id
-                )));
+            if !self.revive_dormant_account(session_id) {
+                self.dormant.remove(session_id);
+                if !self.revive_session(session_id) {
+                    return Err(SessionError::NotFound(format!(
+                        "session not found: {}",
+                        session_id
+                    )));
+                }
             }
         }
         if let Some(session) = self.sessions.get_mut(session_id) {
@@ -1226,36 +1243,11 @@ impl SessionManager {
     /// summarily dropped here. Keeps the persistent snapshot so the next
     /// working command revives cleanly on a fresh worker.
     pub(super) fn evict_if_zombie(&mut self, session_id: &str) -> bool {
-        let zombie = self.sessions.get(session_id).is_some_and(|s| {
-            diting::diting_js::runtime::is_zombie_realm(s.thread, s.nav_frame.realm_id())
-        });
-        if zombie {
-            tracing::warn!("session {session_id}: zombie realm (terminate swallowed) — dropped");
-            self.close_inner(session_id, false);
-        }
-        zombie
+        self.evict_zombie_and_preserve_account(session_id)
     }
 
-    /// Post-`ThreadDied` cleanup after `await_reply_for_realm` gave up: drops
-    /// culprit realms immediately, and for persistent innocent siblings stuck
-    /// behind a wedged sibling past [`SIBLING_ZOMBIE_GRACE`] drops their stale
-    /// handle (preserving the snapshot) so the next request auto-revives on a
-    /// healthy worker.
     fn evict_after_thread_died(&mut self, session_id: &str) -> bool {
-        if self.evict_if_zombie(session_id) {
-            return true;
-        }
-        let persistent_collateral = self.sessions.get(session_id).is_some_and(|s| {
-            s.persistent && diting::diting_js::runtime::is_zombie_thread(s.thread)
-        });
-        if persistent_collateral {
-            tracing::warn!(
-                "session {session_id}: sibling wedged shared worker past grace — detaching persistent handle for clean revive"
-            );
-            self.close_inner(session_id, false);
-            return true;
-        }
-        false
+        self.evict_after_thread_died_inner(session_id)
     }
 
     fn close_inner_with_wait_inner(

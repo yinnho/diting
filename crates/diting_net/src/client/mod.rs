@@ -489,6 +489,17 @@ impl HttpClient {
         }
     }
 
+    /// Build a sibling `HttpClient` for a separate long-lived Tokio runtime
+    /// (e.g. the shared multi-thread background fetch runtime): resets the
+    /// per-instance `OnceCell` slots so it never borrows an HTTP/2 driver from
+    /// the caller's `current_thread` runtime, while keeping `fresh_pool: false`
+    /// so it reuses warm TLS/H2 pools keyed by the target runtime's own ID.
+    pub fn clone_for_other_runtime(&self) -> Self {
+        let mut client = self.clone_fresh_pool();
+        client.fresh_pool = false;
+        client
+    }
+
     pub fn set_deny_attachment_body(&self, deny: bool) {
         self.deny_attachment_body
             .store(deny, std::sync::atomic::Ordering::Release);

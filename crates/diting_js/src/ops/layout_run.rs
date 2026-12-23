@@ -805,6 +805,38 @@ pub(crate) fn ensure_layout_run(gs: &JsState, dom: &DomTree, epoch: u64) {
     ensure_layout_run_needed(gs, dom, epoch, None);
 }
 
+/// Run (or reuse) the style cascade for the live DOM and pass the computed
+/// styles map, resolved document base URL, and `(dom_epoch, layout_rev)` stamp
+/// directly to `f` in Rust — avoiding V8 `querySelectorAll("*")` +
+/// `getComputedStyle(el)` FFI round-trips on large pages.
+#[cfg(feature = "screenshot")]
+pub(crate) fn with_computed_styles_map<R>(
+    gs: &JsState,
+    f: impl FnOnce(&DomTree, &HashMap<NodeId, diting_css::ComputedStyle>, Option<Url>, (u64, u64)) -> R,
+) -> Option<R> {
+    let dom = gs.dom.as_ref()?;
+    let epoch = dom.layout_epoch();
+    let rev = gs.observe_layout_rev();
+    let base = sheet_base_url(dom, &gs.document.url());
+    ensure_styles_needed(gs, dom, epoch, None);
+    let real_layout = gs.layout_policy.uses_real_layout();
+    if real_layout {
+        let lc = gs.layout_cache.borrow();
+        if let Some((e, run)) = lc.as_ref() {
+            if *e == epoch {
+                return Some(f(dom, &run.2, base, (epoch, rev)));
+            }
+        }
+    }
+    let sc = gs.style_cache.borrow();
+    if let Some((e, styles)) = sc.as_ref() {
+        if *e == epoch {
+            return Some(f(dom, styles, base, (epoch, rev)));
+        }
+    }
+    None
+}
+
 #[cfg(feature = "screenshot")]
 pub(crate) fn ensure_styles_needed(
     gs: &JsState,

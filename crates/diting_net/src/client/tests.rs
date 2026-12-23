@@ -1356,6 +1356,15 @@ fn clone_fresh_pool_marks_fresh_pool_for_sync_runtime_isolation() {
         "clone_fresh_pool must opt out of process-global shared pools so sync XHR / importScripts cannot deadlock on a parked runtime's H2 pool"
     );
     assert_eq!(sibling.proxy_url.as_deref(), Some("http://127.0.0.1:8118"));
+
+    let bg = client.clone_for_other_runtime();
+    assert!(
+        !bg.fresh_pool,
+        "clone_for_other_runtime must keep fresh_pool=false so background runtime reuses its own runtime-keyed H2/TLS pools"
+    );
+    assert!(Arc::ptr_eq(&bg.cookie_jar, &client.cookie_jar));
+    assert!(Arc::ptr_eq(&bg.http_cache, &client.http_cache));
+    assert_eq!(bg.proxy_url.as_deref(), Some("http://127.0.0.1:8118"));
 }
 
 #[tokio::test]

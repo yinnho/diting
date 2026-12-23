@@ -1151,13 +1151,19 @@ impl Page {
     #[cfg(feature = "screenshot")]
     async fn fetch_css_background_images(&mut self, urls: Vec<String>) {
         const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
-        const MAX_CSS_BG_IMAGES: usize = 128;
+        const MAX_CSS_BG_IMAGES: usize = 64;
         const MAX_CONCURRENT_BG_FETCHES: usize = 16;
         let per_request_timeout = if self.intercept_tx.is_some() {
             std::time::Duration::from_secs(15)
         } else {
             std::time::Duration::from_secs(3)
         };
+        let total_budget = if self.intercept_tx.is_some() {
+            std::time::Duration::from_secs(15)
+        } else {
+            std::time::Duration::from_secs(6)
+        };
+        let deadline = tokio::time::Instant::now() + total_budget;
         let base = self.url_string();
         let transport = self.subresource_transport();
         let mut eligible = Vec::with_capacity(urls.len().min(MAX_CSS_BG_IMAGES));
@@ -1189,16 +1195,22 @@ impl Page {
             let base = base.clone();
             let sem = sem.clone();
             async move {
-                let _permit = sem.acquire_owned().await.ok();
-                let outcome = tokio::time::timeout(
-                    per_request_timeout,
+                let Ok(_permit) = tokio::time::timeout_at(deadline, sem.acquire_owned()).await
+                else {
+                    return (u, Err(()));
+                };
+                let req_deadline =
+                    (tokio::time::Instant::now() + per_request_timeout).min(deadline);
+                let outcome = tokio::time::timeout_at(
+                    req_deadline,
                     transport.fetch_script_with_intercept(
                         &parsed,
                         diting_net::ResourceType::Image,
                         Some(base.as_str()),
                     ),
                 )
-                .await;
+                .await
+                .map_err(|_| ());
                 (u, outcome)
             }
         });
