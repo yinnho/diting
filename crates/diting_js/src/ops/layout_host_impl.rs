@@ -532,7 +532,7 @@ impl LayoutStyleHost for JsLayoutStyleHost {
         }
     }
 
-    fn set_live_css_time(&self, t: Option<f64>) {
+    fn set_live_css_time(&self, t: Option<f64>) -> bool {
         #[cfg(feature = "screenshot")]
         {
             let valid = t.filter(|v| v.is_finite() && *v >= 0.0);
@@ -540,11 +540,14 @@ impl LayoutStyleHost for JsLayoutStyleHost {
             if gs.live_css_time.get() != valid {
                 gs.live_css_time.set(valid);
                 gs.drop_paint_only();
+                return true;
             }
+            false
         }
         #[cfg(not(feature = "screenshot"))]
         {
             let _ = t;
+            false
         }
     }
 

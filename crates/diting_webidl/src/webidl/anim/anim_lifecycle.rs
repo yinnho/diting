@@ -449,10 +449,7 @@ webidl_cb!(fn cb_anim_end_timer(scope, args) -> Option<()> {
     // Advance live_css_time past the animation's end so `getComputedStyle`
     // inside `animationend` listeners observes the exact post-animation state
     // (`fill-mode: forwards`/`both` holds `100%`, `none`/`backwards` reverts).
-    let _ = crate::layout_host::with_layout_host(scope, |h| {
-        h.set_live_css_time(Some(end_elapsed + 0.001));
-    });
-    crate::webidl::core::bootstrap::bump_mutation_epoch(scope, global);
+    set_live_css_time_and_bump(scope, global, Some(end_elapsed + 0.001));
     dispatch_animation_event(scope, global, el, "animationend", &name, end_elapsed);
 });
 
@@ -532,17 +529,18 @@ fn start_animation(
     let null_v: Local<v8::Value> = v8::null(scope).into();
     set_prop(scope, entry, "endTimer", null_v);
     set_prop(scope, entry, "iterTimer", null_v);
+    let mut first_tracked = true;
     if let (Some(tracked), Some(nid)) = (
         st_map(scope, state, ST_ANIM_TRACKED),
         crate::dom_wrapper::dom_node_nid_opt(scope, el),
     ) {
         let _ = tracked.set(scope, nid, entry.into());
+        first_tracked = tracked.size() <= 1;
     }
-    let _ = crate::layout_host::with_layout_host(scope, |h| {
-        h.set_live_css_time(Some(start_elapsed.max(0.0)));
-    });
-    crate::webidl::core::bootstrap::bump_mutation_epoch(scope, global);
-    if !facts.paused {
+    if first_tracked || start_elapsed > 0.0 {
+        set_live_css_time_and_bump(scope, global, Some(start_elapsed.max(0.0)));
+    }
+    if !facts.paused && has_frame_observers(scope, global) {
         crate::webidl::core::runtime_shims::ensure_raf_scheduled(scope, global);
     }
     dispatch_animation_event(scope, global, el, "animationstart", name, start_elapsed);
@@ -650,11 +648,10 @@ fn animation_check_one(
                 } else {
                     set_prop_f64(scope, ex, "startWall", now_w);
                     let se = prop_f64(scope, ex, "startElapsed").unwrap_or(0.0);
-                    let _ = crate::layout_host::with_layout_host(scope, |h| {
-                        h.set_live_css_time(Some(se.max(0.0)));
-                    });
-                    crate::webidl::core::bootstrap::bump_mutation_epoch(scope, global);
-                    crate::webidl::core::runtime_shims::ensure_raf_scheduled(scope, global);
+                    set_live_css_time_and_bump(scope, global, Some(se.max(0.0)));
+                    if has_frame_observers(scope, global) {
+                        crate::webidl::core::runtime_shims::ensure_raf_scheduled(scope, global);
+                    }
                     arm_anim_timers(scope, global, state, el, ex, name, &facts, se, se);
                 }
             } else if !facts.paused && (prev_delay - facts.delay).abs() > 1e-6 {
@@ -1131,6 +1128,28 @@ pub fn install_animation_lifecycle(
     );
 }
 
+fn has_frame_observers(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> bool {
+    crate::webidl::dom::intersection_api::has_active_observers(scope, global)
+        || crate::webidl::dom::resize_observer::has_active_observers(scope, global)
+}
+
+/// Update the live CSS animation clock on the layout host and bump the
+/// animation snapshot epoch ONLY when the clock value actually changed.
+/// Using `anim_override_epoch` instead of `mutation_epoch` invalidates
+/// `getComputedStyle` snapshots without resetting the DOM-mutation animation
+/// flood cap (`ANIM_EPOCH_CAP`) or forcing 600× selector/cascade invalidations.
+fn set_live_css_time_and_bump(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    t: Option<f64>,
+) {
+    let changed =
+        crate::layout_host::with_layout_host(scope, |h| h.set_live_css_time(t)).unwrap_or(false);
+    if changed {
+        super::anim_custom_sync::bump_anim_override_epoch(scope, global);
+    }
+}
+
 /// Advance the live CSS `@keyframes` clock on each rendering frame while any
 /// tracked CSS animation is running, returning `true` if another animation
 /// frame should be scheduled.
@@ -1145,7 +1164,7 @@ pub(crate) fn sync_live_css_animations_on_frame(
         return false;
     };
     if tracked.size() == 0 {
-        let _ = crate::layout_host::with_layout_host(scope, |h| h.set_live_css_time(None));
+        set_live_css_time_and_bump(scope, global, None);
         return false;
     }
     let now_wall = date_now(scope, global);
@@ -1165,10 +1184,12 @@ pub(crate) fn sync_live_css_animations_on_frame(
         best_elapsed = Some(best_elapsed.map_or(el_t, |cur| cur.max(el_t)));
     }
     if let Some(t) = best_elapsed {
-        let _ = crate::layout_host::with_layout_host(scope, |h| h.set_live_css_time(Some(t)));
-        crate::webidl::core::bootstrap::bump_mutation_epoch(scope, global);
-        crate::webidl::dom::intersection_api::schedule_intersection_recheck(scope, global);
-        true
+        set_live_css_time_and_bump(scope, global, Some(t));
+        if has_frame_observers(scope, global) {
+            crate::webidl::dom::intersection_api::schedule_intersection_recheck(scope, global);
+            return true;
+        }
+        false
     } else {
         false
     }

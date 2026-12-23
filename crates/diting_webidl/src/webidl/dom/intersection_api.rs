@@ -675,6 +675,16 @@ webidl_cb!(fn cb_io_disconnect(scope, args) {
     }
 });
 
+/// Fast check for whether this realm currently has any live `IntersectionObserver`.
+pub(crate) fn has_active_observers(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> bool {
+    priv_get_arr(scope, global, b"diting#g:io_ctx")
+        .and_then(|ctx| idx_arr(scope, ctx, 0))
+        .is_some_and(|live| live.length() > 0)
+}
+
 /// W3C Intersection Observer §3.2 ("Update intersection observations steps"):
 /// runs inside the HTML "Update the rendering" step (`cb_raf_frame`) strictly
 /// AFTER `ResizeObserver` notifications so observer ordering matches spec.

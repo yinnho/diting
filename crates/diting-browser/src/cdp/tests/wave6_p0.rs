@@ -1104,6 +1104,11 @@ async fn p0_8_page_get_app_manifest_lifecycle_and_cache() {
         .await;
     client.events.clear();
 
+    // Track A3 eagerly fetches `<link rel="manifest">` during page load
+    // (WPT `resource-timing/initiator-type/link.html`); measure CDP
+    // `Page.getAppManifest` fetches relative to post-navigation baseline.
+    let base_hits = valid_hits.load(Ordering::SeqCst);
+
     // 1. First fetch emits Manifest Network lifecycle and parses full fields.
     let (res, evs) = client
         .with_events("Page.getAppManifest", json!({}), Some(&session))
@@ -1135,7 +1140,7 @@ async fn p0_8_page_get_app_manifest_lifecycle_and_cache() {
         json!("rgba(17,34,51,0.5019607843137255)")
     );
     assert_eq!(res["manifest"]["themeColor"], json!("rgba(255,0,0,1)"));
-    assert_eq!(valid_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(valid_hits.load(Ordering::SeqCst), base_hits + 1);
 
     let req_ev = evs
         .iter()
@@ -1165,7 +1170,7 @@ async fn p0_8_page_get_app_manifest_lifecycle_and_cache() {
         )
         .await;
     assert_eq!(matched["manifest"]["id"], json!(expected_id));
-    assert_eq!(valid_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(valid_hits.load(Ordering::SeqCst), base_hits + 1);
 
     let err_msg = client
         .refusal(
@@ -1178,7 +1183,7 @@ async fn p0_8_page_get_app_manifest_lifecycle_and_cache() {
         err_msg.contains("does not match the input"),
         "expected mismatch error, got: {err_msg}"
     );
-    assert_eq!(valid_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(valid_hits.load(Ordering::SeqCst), base_hits + 1);
 
     // 3. Transient href change invalidates cache; crossorigin change preserves cache.
     client
@@ -1190,7 +1195,7 @@ async fn p0_8_page_get_app_manifest_lifecycle_and_cache() {
     let (_, evs2) = client
         .with_events("Page.getAppManifest", json!({}), Some(&session))
         .await;
-    assert_eq!(valid_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(valid_hits.load(Ordering::SeqCst), base_hits + 2);
     assert!(evs2.iter().any(|e| {
         e["method"] == "Network.requestWillBeSent" && e["params"]["type"] == "Manifest"
     }));
@@ -1206,7 +1211,7 @@ async fn p0_8_page_get_app_manifest_lifecycle_and_cache() {
         .await;
     assert_eq!(
         valid_hits.load(Ordering::SeqCst),
-        2,
+        base_hits + 2,
         "crossorigin change must preserve manifest cache"
     );
 

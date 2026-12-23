@@ -2542,8 +2542,10 @@ async fn test_computed_width_height_and_percent_box_model() {
                   return [cs('a'), cs('c'), cs('e'), cs('f'), cs('h'), bw('p'), bw('q'), bw('m')].join('|'); })()",
             )
             .unwrap();
+    // CSSOM §4.2.1: `#f` (`display:none; width:70px`) has no layout box, so
+    // resolved `width` returns computed `"70px"` while unset `height` is `"auto"`.
     assert_eq!(
         v,
-        "100px 30px|100px 30px|100px 20px|auto auto|590px 20px|316|300|320"
+        "100px 30px|100px 30px|100px 20px|70px auto|590px 20px|316|300|320"
     );
 }

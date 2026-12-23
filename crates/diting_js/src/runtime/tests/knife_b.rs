@@ -1174,7 +1174,11 @@ async fn knife72_svg_parent_chain() {
         "TypeError:Failed to construct 'CSSStyleDeclaration': Illegal constructor"
     );
     assert_eq!(o["cssGlobal"], "undefined");
-    assert_eq!(o["ruleChain"], "CSSStyleRule>CSSRule>Object");
+    // CSS Nesting 1 / Chrome 112+: CSSStyleRule inherits from CSSGroupingRule.
+    assert_eq!(
+        o["ruleChain"],
+        "CSSStyleRule>CSSGroupingRule>CSSRule>Object"
+    );
     assert_eq!(
         o["styleSer"],
         serde_json::json!([

@@ -817,13 +817,6 @@ impl JsState {
         self.layout_rev.set(self.layout_rev.get().wrapping_add(1));
     }
 
-    /// The paint-only invalidation (#395): a transform/opacity style write
-    /// changes pixels but not geometry — the taffy solve provably ignores
-    /// both (`to_taffy_style` maps only geometry families), so the solve
-    /// cache survives and only the collected half re-runs. `layout_rev`
-    /// still moves: the pixels DID change, and damage-signature consumers
-    /// key on it.
-    #[cfg(feature = "screenshot")]
     /// Effective CSS animation clock: explicit `set_css_time` wins over the
     /// live wall-clock animation driver.
     #[cfg(feature = "screenshot")]
@@ -831,6 +824,13 @@ impl JsState {
         self.css_time.or_else(|| self.live_css_time.get())
     }
 
+    /// The paint-only invalidation (#395): a transform/opacity style write
+    /// changes pixels but not geometry — the taffy solve provably ignores
+    /// both (`to_taffy_style` maps only geometry families), so the solve
+    /// cache survives and only the collected half re-runs. `layout_rev`
+    /// still moves: the pixels DID change, and damage-signature consumers
+    /// key on it.
+    #[cfg(feature = "screenshot")]
     pub(crate) fn drop_paint_only(&self) {
         self.invalidate_layout_caches_for_burst();
         self.layout_rev.set(self.layout_rev.get().wrapping_add(1));

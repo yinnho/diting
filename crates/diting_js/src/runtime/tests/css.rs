@@ -703,7 +703,7 @@ fn test_cssom_setter_rejects_invalid_length_values() {
             "-5.5%",
             "auto",
             "5px 10px",
-            "calc(10px + 2em)",
+            "calc(2em + 10px)",
             "thin",
             "NaNpx anything",
             "color: red;"

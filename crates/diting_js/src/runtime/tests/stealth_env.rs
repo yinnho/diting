@@ -1310,7 +1310,17 @@ async fn own_enumerable_keys_match_chrome_truth() {
     // `imgd`: Wave 7F moved `ImageData.prototype.data` to a WebIDL prototype
     // getter to match WHATWG HTML / WPT `imagedata-idlharness` (Chrome 157
     // still exposes `data` as an own enumerable key).
-    const SKIP: &[&str] = &["gl", "htmlColl", "selfWin", "globalThis", "ls", "imgd"];
+    // `cssRule`: CSS Nesting 1 / Chrome 112+ inserts `CSSGroupingRule` between
+    // `CSSStyleRule` and `CSSRule` (Track B3 WPT `css/cssom` parity).
+    const SKIP: &[&str] = &[
+        "gl",
+        "htmlColl",
+        "selfWin",
+        "globalThis",
+        "ls",
+        "imgd",
+        "cssRule",
+    ];
     let mut bad = Vec::new();
     for (k, want) in truth.as_object().unwrap() {
         if k.starts_with('#') || SKIP.contains(&k.as_str()) {

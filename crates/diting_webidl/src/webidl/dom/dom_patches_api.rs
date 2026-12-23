@@ -27,19 +27,17 @@ crate::webidl::core::v8_util::ext_refs!(=>
 webidl_cb!(fn cb_reflect_url_get(scope, global, args, mut rv) {
     let attr = args.data().to_rust_string_lossy(scope);
     let ak = v8::String::new(scope, &attr).unwrap();
-    let raw = crate::webidl::fetch::blob_form::call_method(
+    let Some(raw) = crate::webidl::fetch::blob_form::call_method(
         scope,
         args.this(),
         "getAttribute",
         &[ak.into()],
     )
     .filter(|v| v.is_string())
-    .map(|v| v.to_rust_string_lossy(scope))
-    .unwrap_or_default();
-    if raw.is_empty() {
+    .map(|v| v.to_rust_string_lossy(scope)) else {
         rv.set(v8::String::empty(scope).into());
         return;
-    }
+    };
     let base = crate::webidl::fetch::blob_form::get_prop(scope, args.this(), "baseURI")
         .filter(|v| v.is_string() && v.boolean_value(scope))
         .or_else(|| {

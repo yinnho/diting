@@ -1297,10 +1297,10 @@ async fn video_loads_metadata_from_worker_shared_blob_registry() {
                         w.onmessage = (e) => resolve(e.data);
                         w.onerror = (e) => reject(new Error(e.message || 'worker error'));
                     }});
-                    w.terminate();
                     const v = document.createElement('video');
                     v.src = blobUrl;
                     await new Promise(r => v.addEventListener('loadedmetadata', r, {{ once: true }}));
+                    w.terminate();
                     return {{
                         w: v.videoWidth, h: v.videoHeight, d: v.duration,
                         rs: v.readyState, sEnd: v.seekable.end(0),

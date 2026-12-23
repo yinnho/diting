@@ -531,6 +531,7 @@ webidl_cb!(fn cb_raf_frame(scope, _args) -> Option<()> {
         })
         .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
     rctx.set_index(scope, 5, ts);
+    rctx.set_index(scope, 6, v8::Boolean::new(scope, true).into());
     let pending = idx_map(scope, rctx, 2)?;
     let flat = pending.as_array(scope);
     let count = flat.length() / 2;
@@ -594,6 +595,7 @@ webidl_cb!(fn cb_raf_frame(scope, _args) -> Option<()> {
     if keep_css_anim_ticking {
         ensure_raf_scheduled(scope, global);
     }
+    rctx.set_index(scope, 6, v8::Boolean::new(scope, false).into());
     if let Some(clear_fn) = idx_fn(scope, rctx, 4) {
         diting_runtime::vm::enqueue_current_microtask(scope, clear_fn);
     } else {
@@ -648,19 +650,27 @@ pub(crate) fn ensure_raf_scheduled(
             .and_then(|v| v.number_value(scope))
             .filter(|n| n.is_finite())
             .unwrap_or(-1.0);
+        let in_frame = rctx
+            .get_index(scope, 6)
+            .is_some_and(|v| v.boolean_value(scope));
         let delay_ms = if last_ms >= 0.0 {
             let now_ms =
                 crate::webidl::dom::intersection_api::observer_cache::perf_now_ms(scope, global);
             if now_ms >= last_ms + f64::from(RAF_FRAME_MS) {
-                // Overdue vsync deadline (main thread spent >= 1 frame rendering):
-                // dispatch on the immediate macrotask turn ahead of later timers.
-                let mk = istr(scope, b"_runAsMacrotask");
-                if let Some(mt) = global.get(scope, mk.into()).and_then(as_fn) {
-                    rctx.set_index(scope, 1, v8::Integer::new(scope, -1).into());
-                    let _ = mt.call(scope, global.into(), &[frame_fn]);
-                    return;
+                if !in_frame {
+                    // Overdue vsync deadline outside an active frame: dispatch on
+                    // the immediate macrotask turn ahead of later timers.
+                    let mk = istr(scope, b"_runAsMacrotask");
+                    if let Some(mt) = global.get(scope, mk.into()).and_then(as_fn) {
+                        rctx.set_index(scope, 1, v8::Integer::new(scope, -1).into());
+                        let _ = mt.call(scope, global.into(), &[frame_fn]);
+                        return;
+                    }
                 }
-                0
+                // Never spin onto `_runAsMacrotask` from inside an executing frame
+                // when the frame itself ran longer than RAF_FRAME_MS; yield via
+                // setTimeout so pending timers and animation sweeps are not starved.
+                RAF_FRAME_MS
             } else {
                 (last_ms + f64::from(RAF_FRAME_MS) - now_ms)
                     .clamp(1.0, f64::from(RAF_FRAME_MS))
@@ -689,13 +699,14 @@ webidl_cb!(fn cb_caf(scope, args) -> Option<()> {
 });
 
 pub fn install_raf(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let rctx = v8::Array::new(scope, 6);
+    let rctx = v8::Array::new(scope, 7);
     let zv: Local<v8::Value> = v8::Integer::new(scope, 0).into();
     let pending = v8::Map::new(scope);
     rctx.set_index(scope, 0, zv);
     rctx.set_index(scope, 1, zv);
     rctx.set_index(scope, 2, pending.into());
     rctx.set_index(scope, 5, v8::Number::new(scope, -1.0).into());
+    rctx.set_index(scope, 6, v8::Boolean::new(scope, false).into());
     priv_set(scope, global, b"diting#s:raf_ctx", rctx.into());
     if let Some(frame_fn) = make_native_fn(scope, cb_raf_frame, "", 0, None) {
         rctx.set_index(scope, 3, frame_fn.into());

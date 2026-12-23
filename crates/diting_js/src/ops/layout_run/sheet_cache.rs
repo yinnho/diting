@@ -1074,6 +1074,7 @@ pub(in crate::ops) fn parse_css_pieces(
 /// Collect shadow-tree scoped stylesheets, honoring both `adoptedStyleSheets`
 /// (`\0adopted_shadow:{host_nid}`) and CSSOM edits to `<style>` elements
 /// (`\0style:{style_nid}`).
+#[cfg(feature = "screenshot")]
 pub(in crate::ops) fn collect_shadow_groups(
     dom: &DomTree,
     ext_map: &HashMap<String, String>,
@@ -1106,6 +1107,7 @@ pub(in crate::ops) fn collect_shadow_groups(
 /// elements in document order, honoring CSSOM edits `\0style:{nid}`, fetched
 /// external sheets in `ext_map`, and iframe-adopted stylesheets
 /// `\0adopted_iframe:{root_nid}`).
+#[cfg(feature = "screenshot")]
 pub(in crate::ops) fn collect_iframe_css(
     dom: &DomTree,
     root: NodeId,
@@ -1181,6 +1183,7 @@ pub(in crate::ops) fn collect_iframe_css(
 }
 
 /// Strict W3C `xml-stylesheet` `PseudoAtts` parser for `data:text/css,...` PIs.
+#[cfg(feature = "screenshot")]
 fn extract_valid_xml_stylesheet_data_css(raw: &str) -> Option<String> {
     let b = raw.as_bytes();
     let mut i = 0usize;

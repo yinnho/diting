@@ -1394,31 +1394,6 @@ pub(super) fn dom_custom_props_all_for_impl(
     .unwrap_or_default()
 }
 
-fn session_props_snapshot(
-    gs: &JsState,
-) -> (
-    Option<diting_css::props::RegistrySnapshot>,
-    Vec<super::state::RegisteredPropEntry>,
-) {
-    #[cfg(feature = "screenshot")]
-    let sheet_snap = {
-        if let Some(dom) = gs.dom.as_ref() {
-            let epoch = dom.layout_epoch();
-            super::layout_run::ensure_styles_needed(gs, dom, epoch, None);
-        }
-        gs.effective_props_snap.borrow().clone().or_else(|| {
-            gs.sheet_parse_cache
-                .borrow()
-                .as_ref()
-                .map(|(_, p)| p.3.clone())
-        })
-    };
-    #[cfg(not(feature = "screenshot"))]
-    let sheet_snap: Option<diting_css::props::RegistrySnapshot> = None;
-    let reg_props = gs.registered_props.borrow().clone();
-    (sheet_snap, reg_props)
-}
-
 pub(super) fn registered_prop_info_impl(
     gs: &JsState,
     name: &str,
@@ -1453,9 +1428,32 @@ pub(super) fn registered_prop_info_impl(
 }
 
 pub(super) fn registered_prop_names_impl(gs: &JsState) -> Vec<String> {
-    let (sheet_snap, reg_props) = session_props_snapshot(gs);
-    let _guard = diting_css::props::PropsScopeGuard::enter(sheet_snap.as_ref(), &reg_props);
-    diting_css::props::registered_prop_names()
+    let mut out = Vec::new();
+    {
+        let reg_guard = gs.registered_props.borrow();
+        for (name, _, _, _) in reg_guard.iter() {
+            if !out.iter().any(|s: &String| s == name) {
+                out.push(name.clone());
+            }
+        }
+    }
+    #[cfg(feature = "screenshot")]
+    {
+        if let Some(dom) = gs.dom.as_ref() {
+            let epoch = dom.layout_epoch();
+            super::layout_run::ensure_styles_needed(gs, dom, epoch, None);
+        }
+        let eff = gs.effective_props_snap.borrow();
+        let sheet = gs.sheet_parse_cache.borrow();
+        if let Some(snap) = eff.as_ref().or_else(|| sheet.as_ref().map(|(_, p)| &p.3)) {
+            for name in snap.names() {
+                if !out.iter().any(|s| s == name) {
+                    out.push(name.to_string());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Compact layout/scroll/viewport stamp for internal IO/RO recheck gating.

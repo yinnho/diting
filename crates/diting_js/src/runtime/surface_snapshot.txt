@@ -1363,7 +1363,7 @@ P CSSPositionTryDescriptors :: align-self,alignSelf,block-size,blockSize,bottom,
 P CSSPositionTryRule :: constructor,name,style
 P CSSPositionValue :: constructor,x,y
 P CSSPropertyRule :: constructor,inherits,initialValue,name,syntax
-P CSSPseudoElement :: constructor,element,parent,pseudo,type
+P CSSPseudoElement :: constructor,convertPointFromNode,convertQuadFromNode,convertRectFromNode,element,getBoxQuads,parent,pseudo,type
 P CSSRotate :: angle,constructor,x,y,z
 S CSSRule :: CHARSET_RULE,COUNTER_STYLE_RULE,FONT_FACE_RULE,FONT_FEATURE_VALUES_RULE,IMPORT_RULE,KEYFRAMES_RULE,KEYFRAME_RULE,MARGIN_RULE,MEDIA_RULE,NAMESPACE_RULE,PAGE_RULE,STYLE_RULE,SUPPORTS_RULE
 P CSSRule :: CHARSET_RULE,COUNTER_STYLE_RULE,FONT_FACE_RULE,FONT_FEATURE_VALUES_RULE,IMPORT_RULE,KEYFRAMES_RULE,KEYFRAME_RULE,MARGIN_RULE,MEDIA_RULE,NAMESPACE_RULE,PAGE_RULE,STYLE_RULE,SUPPORTS_RULE,constructor,cssText,parentRule,parentStyleSheet,type

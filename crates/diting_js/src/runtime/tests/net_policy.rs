@@ -1079,8 +1079,7 @@ async fn send_beacon_body_type_to_content_type_map() {
     );
 }
 
-/// An unresolvable URL fails synchronously with false — the caller gets to
-/// fall back to XHR, exactly like a real browser (no queued, no network).
+/// Beacon §3.1 step 2: an unresolvable URL throws a synchronous `TypeError`.
 #[tokio::test(flavor = "current_thread")]
 async fn send_beacon_invalid_url_returns_false() {
     let mut rt = setup_runtime("<html><body></body></html>");
@@ -1088,7 +1087,11 @@ async fn send_beacon_invalid_url_returns_false() {
     let result = rt
         .call_function_on_remote(
             r#"() => {
-                    return "bad:" + navigator.sendBeacon("http://[bad", "x");
+                    try {
+                        return "ok:" + navigator.sendBeacon("http://[bad", "x");
+                    } catch (e) {
+                        return "err:" + (e && e.name);
+                    }
                 }"#,
             None,
             &[],
@@ -1104,8 +1107,8 @@ async fn send_beacon_invalid_url_returns_false() {
         .unwrap_or_default()
         .to_string();
     assert_eq!(
-        msg, "bad:false",
-        "an unresolvable URL must fail synchronously with false"
+        msg, "err:TypeError",
+        "an unresolvable URL must throw synchronous TypeError per Beacon §3.1"
     );
 }
 

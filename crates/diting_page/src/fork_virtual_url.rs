@@ -32,6 +32,18 @@ impl Page {
     ///
     /// Returns whether the URL changed.
     pub fn sync_virtual_url(&mut self) -> bool {
+        self.sync_virtual_url_inner(None)
+    }
+
+    /// Adopt same-document `history.pushState`/`replaceState` entries recorded
+    /// before a pending document navigation to `pending_url`, without letting
+    /// `location.href = pending_url`'s optimistic `__virtualUrl` overwrite
+    /// `self.url` before the outgoing referrer is computed.
+    pub(crate) fn sync_virtual_url_for_pending(&mut self, pending_url: &str) -> bool {
+        self.sync_virtual_url_inner(Some(pending_url))
+    }
+
+    fn sync_virtual_url_inner(&mut self, exclude_pending: Option<&str>) -> bool {
         let prev_doc_url = self.url_string();
         let Some(js) = self.js.as_mut() else {
             return false;
@@ -39,7 +51,22 @@ impl Page {
         let Some(snap) = js.virtual_url_and_history() else {
             return false;
         };
-        let Ok(parsed) = Url::parse(&snap.url) else {
+        let mut effective_url = snap.url.clone();
+        if let Some(pending) = exclude_pending {
+            if effective_url == pending {
+                // `location.href = pending` wrote `__virtualUrl` optimistically;
+                // use the active JS history entry (e.g. a prior `pushState` URL)
+                // or retain `prev_doc_url` so the referrer reflects the departing
+                // document rather than the destination.
+                let from_hist = snap
+                    .history
+                    .as_ref()
+                    .and_then(|(arr, idx)| arr.get(*idx).and_then(|o| o.clone()))
+                    .filter(|u| prev_doc_url == pending || u != pending);
+                effective_url = from_hist.unwrap_or_else(|| prev_doc_url.clone());
+            }
+        }
+        let Ok(parsed) = Url::parse(&effective_url) else {
             return false;
         };
         if let Some(current) = self.url.as_ref() {

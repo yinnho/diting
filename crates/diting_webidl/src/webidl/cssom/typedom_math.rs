@@ -207,7 +207,7 @@ fn negate_val<'s>(
     mint_math(scope, global, "CSSMathNegate", &[x], false, None)
 }
 
-const MAX_MATH_DEPTH: usize = 128;
+const MAX_MATH_DEPTH: usize = 64;
 
 fn ser_val(
     scope: &mut v8::PinScope<'_, '_>,

@@ -169,6 +169,12 @@ impl RegistrySnapshot {
         Some((p.raw_syntax.clone(), p.inherits, p.initial.clone()))
     }
 
+    /// Iterate registered `@property` names in sorted order without touching
+    /// thread-local state.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|(k, _)| k.as_str())
+    }
+
     /// O(log N) lookup of a single `@property` initial value resolved against
     /// `fonts`, without modifying thread-local state.
     pub fn initial_with_fonts(&self, name: &str, fonts: &super::FontCtx) -> Option<String> {

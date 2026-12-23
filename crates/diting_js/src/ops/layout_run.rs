@@ -1638,14 +1638,19 @@ mod tests {
             Some(diting_css::Color(40, 50, 60, 255))
         );
 
-        // Verify exact equivalence against concatenated parse_stylesheet_full.
-        let combined = format!("{ext_a}\n{ext_b}\n.dyn {{ color: rgb(40, 50, 60); }}\n");
-        let (expected_rules, expected_kf, expected_containers) = diting_css::parse_stylesheet_full(
-            &combined,
-            gs.viewport,
-            gs.media_type,
-            &gs.media_overrides,
-        );
+        // Verify exact equivalence against multi-sheet `parse_stylesheet_pieces`
+        // (preserving per-sheet `base_url` stamping for CSS `<url>` resolution).
+        let (expected_rules, expected_kf, expected_containers) =
+            diting_css::parse_stylesheet_pieces(
+                &[
+                    (ext_a.as_str(), Some("https://example.test/a.css")),
+                    (ext_b.as_str(), Some("https://example.test/b.css")),
+                    (".dyn { color: rgb(40, 50, 60); }", None),
+                ],
+                gs.viewport,
+                gs.media_type,
+                &gs.media_overrides,
+            );
         {
             let guard = gs.sheet_parse_cache.borrow();
             let (_, parsed) = guard.as_ref().expect("sheet_parse_cache populated");

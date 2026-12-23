@@ -1262,7 +1262,7 @@ pub fn install_htmlmedia_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
                     Some(gslot),
                 );
                 let orig_s = d.get(scope, sk.into()).and_then(as_fn);
-                let new_s = if tag >= 3 {
+                let new_s = if tag == 3 || tag == 4 {
                     let sp = v8::Array::new(scope, 2);
                     sp.set_index(scope, 0, tv);
                     let sv: Local<v8::Value> = orig_s

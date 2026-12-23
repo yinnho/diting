@@ -1568,7 +1568,9 @@ mod tests {
         assert_eq!(snap["background-color"], "rgb(12, 34, 56)");
         assert_eq!(snap["background-attachment"], "fixed");
         assert_eq!(snap["background-repeat"], "no-repeat");
-        assert_eq!(snap["perspective-origin"], "316px 0px");
+        // JsState::new() viewport is 1920x1000 (body width 1904 -> 25% = 476px);
+        // `#target::before` contributes one 23.168px line box -> 75% = 17.376px.
+        assert_eq!(snap["perspective-origin"], "476px 17.376px");
 
         // Verify always-emitted padding-top rules were stripped out of var_rules_cache.
         let rules = cached_unmodeled_var_rules(&gs).expect("var rules cached");

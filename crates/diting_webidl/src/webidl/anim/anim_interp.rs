@@ -1306,6 +1306,17 @@ pub(crate) fn flush_pending_transitions(
         flush_transitions_for_el(scope, global, el, None);
         return;
     }
+    let now_ep = crate::webidl::core::bootstrap::current_mutation_epoch(scope, global);
+    let fl_k = priv_key(scope, "diting:trans_flushed_epoch");
+    let last_fl = global
+        .get_private(scope, fl_k)
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(-1.0);
+    if last_fl == now_ep {
+        return;
+    }
+    let nv = v8::Number::new(scope, now_ep);
+    let _ = global.set_private(scope, fl_k, nv.into());
     let Some(seeded) = get_or_init_set(scope, global, "diting:trans_seeded_els") else {
         return;
     };

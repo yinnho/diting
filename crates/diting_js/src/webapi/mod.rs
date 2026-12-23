@@ -203,7 +203,13 @@ mod tests {
                         continue;
                     }}
                     const plural = minArgs === 1 ? '' : 's';
-                    const recv = iface === 'Window' ? globalThis : iface === 'Location' ? location : {{}};
+                    const recv = iface === 'Window'
+                        ? globalThis
+                        : iface === 'Location'
+                            ? location
+                            : iface === 'FileReader'
+                                ? new FileReader()
+                                : {{}};
                     for (let argc = 0; argc < minArgs; argc++) {{
                         const want = "Failed to execute '" + method + "' on '" + iface + "': " + minArgs + " argument" + plural + " required, but only " + argc + " present.";
                         const callArgs = new Array(argc);

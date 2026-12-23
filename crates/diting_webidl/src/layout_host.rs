@@ -375,7 +375,9 @@ pub trait LayoutStyleHost {
     fn registered_prop_query(&self, name: Option<&str>) -> RegisteredPropReply;
     fn css_zoom(&self, nid: i32) -> f64;
     fn anim_candidate_selectors(&self) -> Option<(String, String)>;
-    fn set_live_css_time(&self, _t: Option<f64>) {}
+    fn set_live_css_time(&self, _t: Option<f64>) -> bool {
+        false
+    }
     fn set_anim_custom_overrides(&self, _overrides: AnimCustomOverrides) -> bool {
         false
     }

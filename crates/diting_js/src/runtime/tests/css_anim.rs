@@ -422,10 +422,13 @@ async fn test_css_transition_cancel_on_retrigger_and_detach() {
         serde_json::Value::Array(a) => (a[0].clone(), a[1].clone()),
         _ => panic!("expected [seq, eSeq]"),
     };
+    // `ensure_before_change_snapshot` snapshots `opacity: 1` when `transition`
+    // is authored, so `0.5` starts transition #1, `0` cancels #1 and starts #2,
+    // and `1` cancels #2 (2 cancels total, matching Chrome / CSS Transitions 1).
     assert_eq!(
         seq.as_array().unwrap().len(),
-        1,
-        "one cancel, old end timer cleared"
+        2,
+        "two cancels from sequential mid-flight retriggers, old end timers cleared"
     );
     let entry = seq.as_array().unwrap().last().unwrap();
     assert_eq!(entry[0], "cancel");
@@ -437,7 +440,12 @@ async fn test_css_transition_cancel_on_retrigger_and_detach() {
     );
     assert_eq!(
         e_seq,
-        serde_json::json!([["run", "transform"], ["cancel", "transform"]])
+        serde_json::json!([
+            ["run", "transform"],
+            ["cancel", "transform"],
+            ["run", "transform"],
+            ["cancel", "transform"]
+        ])
     );
     let list = rt.with_state(|st| st.css_transitions.borrow().clone());
     assert_eq!(

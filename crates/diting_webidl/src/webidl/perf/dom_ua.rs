@@ -752,6 +752,15 @@ webidl_cb!(fn cb_fs_get_file(scope, args) {
 });
 
 webidl_cb!(fn cb_webkit_request_fs(scope, global, args) {
+    if !crate::webidl::finalize::finalize_ladders::check_min_args(
+        scope,
+        args.length(),
+        3,
+        "Window",
+        "webkitRequestFileSystem",
+    ) {
+        return;
+    }
     let kind = args.get(0).int32_value(scope).unwrap_or(0);
     let bucket = if kind == 1 { "persistent" } else { "temporary" };
     let (origin, _) = blob_caller_context(scope, global);

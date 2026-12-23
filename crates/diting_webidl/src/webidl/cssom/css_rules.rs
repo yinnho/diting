@@ -233,7 +233,7 @@ pub(super) fn mk_rule<'s>(
     Some(r)
 }
 
-const MAX_CSS_RULE_DEPTH: usize = 128;
+const MAX_CSS_RULE_DEPTH: usize = 64;
 
 fn is_in_style_ctx(
     scope: &mut v8::PinScope<'_, '_>,

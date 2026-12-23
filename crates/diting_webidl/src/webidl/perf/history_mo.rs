@@ -173,7 +173,13 @@ fn hist_ensure_seed(
     let mut out_idx = 0u32;
     let null_v: Local<v8::Value> = v8::null(scope).into();
     let undef_v: Local<v8::Value> = v8::undefined(scope).into();
-    let seed_cur = hist_current_url(scope, global);
+    // Seed the document's initial history entry with the committed document URL
+    // rather than `__virtualUrl` so an optimistic `location.href = '/next'`
+    // before `history` was first accessed never overwrites slot `p` with the
+    // pending destination URL.
+    let seed_cur = crate::document::document_url(scope)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| hist_current_url(scope, global));
     let seed_url_v: Local<v8::Value> = if seed_cur.is_empty() {
         undef_v
     } else {

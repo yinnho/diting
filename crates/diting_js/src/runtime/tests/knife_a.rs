@@ -2584,7 +2584,8 @@ fn element_pseudo_returns_cached_css_pseudo_element() {
             "missing": "TypeError: Failed to execute 'pseudo' on 'Element': 1 argument required, but only 0 present.",
             "illegal": "TypeError: Illegal invocation",
             "ctor": "TypeError: Failed to construct 'CSSPseudoElement': Illegal constructor",
-            "order": "type,element,parent,pseudo,constructor",
+            // CSSOM View GeometryUtils mixin installed on CSSPseudoElement.prototype.
+            "order": "getBoxQuads,convertQuadFromNode,convertRectFromNode,convertPointFromNode,type,element,parent,pseudo,constructor",
         })
     );
 }

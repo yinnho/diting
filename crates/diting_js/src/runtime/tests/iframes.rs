@@ -442,7 +442,12 @@ fn test_iframe_document_viewport_is_independent() {
         serde_json::json!(300),
         "iframe html spans the 300x150 default box"
     );
-    assert_eq!(v["rootH"], serde_json::json!(150));
+    // Standard mode: `<html>` height wraps its content rather than stretching
+    // to the 150px viewport height (CSSOM View / WPT cssom-view).
+    assert!(
+        v["rootH"].as_f64().unwrap_or(0.0) > 0.0 && v["rootH"].as_f64().unwrap_or(999.0) < 150.0,
+        "iframe html height tracks its content in standard mode: {v}"
+    );
     assert_eq!(
         v["bodyW"],
         serde_json::json!(284),

@@ -119,7 +119,10 @@ pub(crate) fn current_anim_override_epoch(
         .unwrap_or(0.0)
 }
 
-fn bump_anim_override_epoch(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+pub(crate) fn bump_anim_override_epoch(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) {
     let k = priv_key(scope, "diting:anim_ov_epoch");
     let cur = current_anim_override_epoch(scope, global);
     let next = v8::Number::new(scope, cur + 1.0);

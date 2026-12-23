@@ -273,6 +273,16 @@ webidl_cb!(pub(crate) fn cb_ro_mo_cb(scope, args) {
     crate::webidl::core::runtime_shims::ensure_raf_scheduled(scope, global);
 });
 
+/// Fast check for whether this realm currently has any live `ResizeObserver`.
+pub(crate) fn has_active_observers(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> bool {
+    ro_ctx(scope, global)
+        .and_then(|ctx| idx_arr(scope, ctx, 4))
+        .is_some_and(|live| live.length() > 0)
+}
+
 /// W3C Resize Observer §4.2 ("Update the rendering" step):
 /// Runs directly after `requestAnimationFrame` callbacks in `cb_raf_frame`,
 /// iterating depth-limited observation broadcasts until no active observations

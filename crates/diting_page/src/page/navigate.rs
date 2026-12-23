@@ -193,9 +193,9 @@ impl Page {
                 return Ok(false);
             }
             // Adopt any same-document `history.pushState`/`replaceState` entries
-            // performed before this navigation so a subsequent `history.back()`
-            // returns to the pushed URL rather than skipping it.
-            let _ = self.sync_virtual_url();
+            // performed before this navigation without letting `location.href`
+            // overwrite `self.url` with the destination before referrer capture.
+            let _ = self.sync_virtual_url_for_pending(&url);
             // A navigation the page asked for itself is document-initiated:
             // the first hop carries a referrer per
             // strict-origin-when-cross-origin, unlike direct automation
@@ -440,8 +440,8 @@ impl Page {
                 continue;
             }
             let mut next_hop = self.take_pending_navigation_with_mode();
-            if next_hop.is_some() {
-                let _ = self.sync_virtual_url();
+            if let Some((ref target_url, _, _)) = next_hop {
+                let _ = self.sync_virtual_url_for_pending(target_url);
             }
             if next_hop.is_none() && wait_until != crate::lifecycle::WaitUntil::DomContentLoaded {
                 if let Some((delay_secs, meta_target)) = self.pending_meta_refresh_redirect() {

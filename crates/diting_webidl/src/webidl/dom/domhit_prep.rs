@@ -620,6 +620,7 @@ fn prepare_stylesheet_link(
     global: Local<'_, v8::Object>,
     link_val: Local<'_, v8::Value>,
     initial_parse: bool,
+    from_attr_mutation: bool,
 ) {
     let Some(link) = as_obj(link_val) else {
         return;
@@ -647,7 +648,12 @@ fn prepare_stylesheet_link(
             .unwrap_or_default()
     };
     let is_prefetch = !initial_parse && rel_attr.split_ascii_whitespace().any(|t| t == "prefetch");
-    let is_manifest = !initial_parse && rel_attr.split_ascii_whitespace().any(|t| t == "manifest");
+    // HTML §4.6.6.7 / W3C Web App Manifest §8: mutating `href`/`rel` on an
+    // existing `<link rel="manifest">` invalidates the manifest cache rather
+    // than firing duplicate synchronous fetches per intermediate `setAttribute`.
+    let is_manifest = !initial_parse
+        && !from_attr_mutation
+        && rel_attr.split_ascii_whitespace().any(|t| t == "manifest");
     if kind != "sheet"
         && kind != "preload"
         && kind != "modulepreload"
@@ -1106,7 +1112,7 @@ fn prepare_stylesheet_links_in(
         if initial_parse {
             set_prop(scope, link, "_ditingLinkPending", fl.into());
         }
-        prepare_stylesheet_link(scope, global, link.into(), initial_parse);
+        prepare_stylesheet_link(scope, global, link.into(), initial_parse, false);
     }
 }
 
@@ -1339,7 +1345,7 @@ webidl_cb!(fn cb_prepare_inserted_stylesheet_links_in(scope, global, args) {
 });
 
 webidl_cb!(fn cb_prepare_inserted_stylesheet_link(scope, global, args) {
-    prepare_stylesheet_link(scope, global, args.get(0), false);
+    prepare_stylesheet_link(scope, global, args.get(0), false, true);
 });
 
 webidl_cb!(fn cb_prepare_initial_stylesheets(scope, global, _) -> Option<()> {
