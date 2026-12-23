@@ -171,7 +171,7 @@ diting mcp  # built-in MCP JSON-RPC 2.0 stdio server (16 tools: fetch, download,
 node examples/webmcp-demo/mcp_server.mjs  # optional CDP-to-MCP dynamic page-tool bridge
 ```
 
-### MCP client config (Claude Desktop / Claude Code / Cursor / VS Code)
+### MCP client config (Claude Desktop / Claude Code / Cursor / VS Code / OpenCode)
 
 No Node.js wrapper or separate HTTP daemon required — point any MCP client straight at the single binary:
 
@@ -181,6 +181,21 @@ No Node.js wrapper or separate HTTP daemon required — point any MCP client str
     "diting": {
       "command": "diting",
       "args": ["mcp"]
+    }
+  }
+}
+```
+
+For **[OpenCode](https://opencode.ai)** (`opencode.json` / `opencode.jsonc`):
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "diting": {
+      "type": "local",
+      "command": ["diting", "mcp"],
+      "enabled": true
     }
   }
 }

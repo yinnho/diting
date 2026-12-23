@@ -176,7 +176,7 @@ diting mcp  # 内置 MCP JSON-RPC 2.0 stdio 服务（16 工具：抓取、下载
 node examples/webmcp-demo/mcp_server.mjs  # 可选：将页面动态 WebMCP 工具桥接为标准 MCP stdio 服务
 ```
 
-### MCP 客户端一键接入（Claude Desktop / Claude Code / Cursor / VS Code）
+### MCP 客户端一键接入（Claude Desktop / Claude Code / Cursor / VS Code / OpenCode）
 
 无需 Node.js 封装或额外常驻 HTTP 守护进程，直接指向单二进制即可：
 
@@ -186,6 +186,21 @@ node examples/webmcp-demo/mcp_server.mjs  # 可选：将页面动态 WebMCP 工�
     "diting": {
       "command": "diting",
       "args": ["mcp"]
+    }
+  }
+}
+```
+
+**[OpenCode](https://opencode.ai)** 配置（`opencode.json` / `opencode.jsonc`）：
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "diting": {
+      "type": "local",
+      "command": ["diting", "mcp"],
+      "enabled": true
     }
   }
 }
