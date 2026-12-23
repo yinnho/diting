@@ -78,6 +78,9 @@ pub struct WebidlRealmState {
     /// child iframe context (`is_xo_or_sb`). When `> 0`, V8 codegen/Wasm
     /// callbacks deny attempts to compile code inside the parent/main realm.
     pub(crate) xo_child_depth: Cell<u32>,
+    /// True when the embedding page opted into `disable_css` (skip external
+    /// `<link rel="stylesheet">` and `<style>@import</style>` / CSS URL fetches).
+    pub(crate) disable_css: Cell<bool>,
 }
 
 impl Default for WebidlRealmState {
@@ -122,6 +125,7 @@ impl WebidlRealmState {
             codec_weaks: Rc::new(RefCell::new(std::collections::HashMap::new())),
             dead_codec_ids: Rc::new(RefCell::new(Vec::new())),
             xo_child_depth: Cell::new(0),
+            disable_css: Cell::new(false),
         }
     }
 
@@ -404,6 +408,21 @@ pub fn set_document_ref(vm: &Vm, doc: Rc<Document>) {
             st.set_document(doc);
         }
     }
+}
+
+/// Toggle `disable_css` on an already-attached `vm`.
+pub fn set_disable_css_ref(vm: &Vm, disabled: bool) {
+    if let Some(att) = vm.realm_attachment() {
+        if let Some(st) = downcast_rc(att) {
+            st.disable_css.set(disabled);
+        }
+    }
+}
+
+/// True when the active realm has opted into skipping external CSS subresources.
+#[inline]
+pub(crate) fn is_css_disabled(scope: &v8::PinScope<'_, '_>) -> bool {
+    realm_from_scope(scope).is_some_and(|r| r.disable_css.get())
 }
 
 /// True when the active realm is currently executing inside a cross-origin or

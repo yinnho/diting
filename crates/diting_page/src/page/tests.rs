@@ -7558,3 +7558,98 @@ async fn pipelined_css_imports_overlap_slow_sibling_and_preserve_cascade_order()
         "cascade order across fast.css -> slow.css -> inline @import must be preserved: {cs}"
     );
 }
+
+#[test]
+fn default_script_deadline_scales_adaptively_with_nav_budget() {
+    use super::scripts::default_script_deadline_ms;
+    assert_eq!(default_script_deadline_ms(5_000), 6_000);
+    assert_eq!(default_script_deadline_ms(15_000), 6_000);
+    assert_eq!(default_script_deadline_ms(30_000), 12_000);
+    assert_eq!(default_script_deadline_ms(42_000), 14_000);
+    assert_eq!(default_script_deadline_ms(90_000), 14_000);
+}
+
+#[tokio::test]
+async fn disable_css_skips_parser_and_dynamic_stylesheets_and_dcl_honors_explicit_wait() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let css_hits = Arc::new(AtomicUsize::new(0));
+    let css_hits_srv = css_hits.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let hits = css_hits_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if path.ends_with(".css") {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                }
+                let (ct, body) = match path {
+                    "/index.html" => (
+                        "text/html",
+                        r#"<!doctype html><html><head>
+                            <link rel="stylesheet" href="/parser.css">
+                            <style>@import url('/imported.css');</style>
+                        </head><body>
+                            <div id="out">init</div>
+                            <script>
+                                const l = document.createElement('link');
+                                l.rel = 'stylesheet';
+                                l.href = '/dynamic.css';
+                                l.onload = () => { document.getElementById('out').dataset.sheet = 'loaded'; };
+                                document.head.appendChild(l);
+                                setTimeout(() => { document.getElementById('out').textContent = 'delayed-ok'; }, 180);
+                            </script>
+                        </body></html>"#,
+                    ),
+                    _ => ("text/css", "body { color: red; }"),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut page = test_page();
+    page.set_disable_css(true);
+    page.navigate_with_wait(
+        &format!("http://127.0.0.1:{port}/index.html"),
+        crate::lifecycle::WaitUntil::DomContentLoaded,
+    )
+    .await
+    .unwrap();
+    page.settle_for_wait_until(
+        crate::lifecycle::WaitUntil::DomContentLoaded,
+        Some(400),
+        2_000,
+    )
+    .await;
+
+    assert_eq!(
+        css_hits.load(Ordering::SeqCst),
+        0,
+        "disable_css must skip parser, @import, and dynamic stylesheet fetches"
+    );
+    let result = page.evaluate(
+        "document.getElementById('out').textContent + '|' + document.getElementById('out').dataset.sheet",
+    );
+    assert_eq!(
+        result.as_str(),
+        Some("delayed-ok|loaded"),
+        "dynamic stylesheet must still fire load and DCL wait_ms must settle delayed timers: {result}"
+    );
+    server.abort();
+}

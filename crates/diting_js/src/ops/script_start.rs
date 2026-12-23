@@ -390,8 +390,14 @@ pub(super) fn op_sheet_prepare(state: &OpState, nid: u32) -> SheetPrepVerdict {
         claims.insert(node_id, href.to_string());
     }
     let as_dest = get("as").to_ascii_lowercase();
+    let effective_kind =
+        if state.disable_css && (kind == "sheet" || (kind == "preload" && as_dest == "style")) {
+            "sheet_disabled"
+        } else {
+            kind
+        };
     SheetPrepVerdict {
-        kind: kind.to_string(),
+        kind: effective_kind.to_string(),
         href: Some(href.to_string()),
         as_dest: Some(as_dest),
         nonce: Some(get("nonce").to_string()),

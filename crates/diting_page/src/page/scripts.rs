@@ -26,6 +26,16 @@ fn rem_before_deadline(nav_deadline: tokio::time::Instant, reserve_ms: u64) -> u
         .saturating_sub(reserve_ms)
 }
 
+/// Adaptive soft script-fetch deadline when `DITING_SCRIPT_DEADLINE_MS` is unset:
+/// preserves the 6s default on standard 15s navigations while giving 30-45s
+/// callers up to 14s so 40+ script SPAs do not starve on slow networks.
+pub(super) fn default_script_deadline_ms(initial_nav_rem_ms: u64) -> u64 {
+    initial_nav_rem_ms
+        .saturating_mul(2)
+        .saturating_div(5)
+        .clamp(6_000, 14_000)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScriptKind {
     Classic,
@@ -684,11 +694,11 @@ impl Page {
         // fetch phase (#79), while sharing `nav_deadline` (Moli `FetchDeadline`
         // invariant) so a trickling script fetch never runs into outer future
         // cancellation before arrived scripts, `DOMContentLoaded`, and `load` fire.
+        let initial_nav_rem_ms = rem_before_deadline(nav_deadline, 0);
         let script_deadline_ms: u64 = std::env::var("DITING_SCRIPT_DEADLINE_MS")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(6_000);
-        let initial_nav_rem_ms = rem_before_deadline(nav_deadline, 0);
+            .unwrap_or_else(|| default_script_deadline_ms(initial_nav_rem_ms));
         let exec_tail_reserve_ms = (initial_nav_rem_ms / 2).clamp(600, 4_500);
         let fetch_cap_ms = rem_before_deadline(nav_deadline, exec_tail_reserve_ms);
         let now_start = tokio::time::Instant::now();

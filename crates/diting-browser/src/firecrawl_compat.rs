@@ -425,6 +425,7 @@ async fn scrape_with_fetch(
         format: format.clone(),
         selector: eff_selector,
         wait_secs,
+        wait_ms: None,
         wait_until: None,
         timeout_ms: deadline.map(|(_, ms)| ms),
         use_proxy: false,
@@ -448,6 +449,7 @@ async fn scrape_with_fetch(
         tables: false,
         full_document: !req.only_main_content,
         viewport: None,
+        disable_css: false,
     };
 
     match under_deadline(deadline, smart_fetch(fetch_req)).await {

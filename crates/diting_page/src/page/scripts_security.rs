@@ -541,7 +541,13 @@ pub(super) async fn fetch_module_sources_wave(
             }
             let result = match Url::parse(&url) {
                 Ok(spec) => match transport
-                    .fetch(&spec, resource_type, referrer.as_deref(), false)
+                    .fetch_with_initiator(
+                        &spec,
+                        resource_type,
+                        referrer.as_deref(),
+                        doc_url_task.as_ref().map(Url::as_str),
+                        false,
+                    )
                     .await
                 {
                     Ok(resp) if (200..=299).contains(&resp.status) => {

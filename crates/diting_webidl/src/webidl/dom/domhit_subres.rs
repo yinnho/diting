@@ -268,6 +268,9 @@ pub(super) fn fetch_style_css_urls(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) {
+    if crate::realm_state::is_css_disabled(scope) {
+        return;
+    }
     let css = get_prop(scope, el, "textContent")
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
@@ -575,6 +578,9 @@ pub(super) fn start_dynamic_style_imports(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> bool {
+    if crate::realm_state::is_css_disabled(scope) {
+        return false;
+    }
     let css = get_prop(scope, el, "textContent")
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(scope))
@@ -1129,6 +1135,9 @@ pub(crate) fn boot_doc_css_resources(
     doc: Local<'_, v8::Object>,
     on_done: Option<Local<'_, v8::Function>>,
 ) -> bool {
+    if crate::realm_state::is_css_disabled(scope) {
+        return false;
+    }
     let doc_nid: u32 = if let Some(root) = prop_obj(scope, doc, "_root") {
         crate::dom_wrapper::dom_node_nid(scope, root)
             .and_then(|n| u32::try_from(n).ok())

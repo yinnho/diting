@@ -323,6 +323,9 @@ pub struct JsState {
     /// (the op tests) start at `OnDemand`, which is today's solve-on-read.
     /// A `Page` overwrites this in `init_js`; its own default is `Mock`.
     pub(super) layout_policy: crate::LayoutPolicy,
+    /// Skip external `<link rel="stylesheet">` / `<style>@import</style>`
+    /// fetches when caller opted into `disable_css` (headless DOM/text fetch).
+    pub(super) disable_css: bool,
     /// Cascaded styles for a `Mock` page, keyed by tree epoch. Kept off
     /// `layout_cache`: a fresh layout cache with a missing rect means the
     /// element has no box, and `Mock` must answer "no layout" instead.
@@ -744,6 +747,10 @@ impl JsState {
         self.drop_layout();
     }
 
+    pub(crate) fn set_disable_css(&mut self, disabled: bool) {
+        self.disable_css = disabled;
+    }
+
     pub(crate) fn set_scrollbars_hidden(&self, hidden: bool) {
         let prev = self.scrollbars_hidden.replace(hidden);
         #[cfg(feature = "screenshot")]
@@ -1009,6 +1016,7 @@ impl JsState {
             next_fetch_stream_id: std::cell::Cell::new(1),
             scrollbars_hidden: std::cell::Cell::new(false),
             layout_policy: crate::LayoutPolicy::OnDemand,
+            disable_css: false,
             #[cfg(feature = "screenshot")]
             style_cache: std::cell::RefCell::new(None),
             #[cfg(feature = "screenshot")]
@@ -1175,6 +1183,7 @@ mod tests {
         );
         let mut gs = JsState {
             layout_policy: crate::LayoutPolicy::OnDemand,
+            disable_css: false,
             ..Default::default()
         };
         let b = dom.query_selector("#b").unwrap().unwrap();

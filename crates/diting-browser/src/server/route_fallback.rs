@@ -163,6 +163,9 @@ pub(super) async fn proxy_retry_pair(
             .inner
             .set_layout_policy(diting::diting_browser::LayoutPolicy::OnDemand);
     }
+    if req.disable_css {
+        page2.inner.set_disable_css(true);
+    }
     if let Some(vp) = req.viewport {
         let (w, h) = vp.clamped_f32();
         page2.set_viewport_override(w, h, false, None);

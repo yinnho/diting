@@ -147,6 +147,11 @@ impl JsRuntime {
         self.state.borrow_mut().set_layout_policy(policy);
     }
 
+    pub fn set_disable_css(&self, disabled: bool) {
+        self.state.borrow_mut().set_disable_css(disabled);
+        diting_webidl::set_disable_css_ref(&self.runtime, disabled);
+    }
+
     pub fn set_scrollbars_hidden(&self, hidden: bool) {
         self.state.borrow().set_scrollbars_hidden(hidden);
     }

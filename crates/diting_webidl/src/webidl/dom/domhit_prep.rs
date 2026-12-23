@@ -640,6 +640,12 @@ fn prepare_stylesheet_link(
         .filter(|v| v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_else(|| "inert".to_string());
+    if kind == "sheet_disabled" {
+        let load_gen = bump_link_load_gen(scope, link);
+        set_prop_bool(scope, link, "_ditingLinkPending", false);
+        schedule_link_event(scope, global, link, "load", Some(load_gen));
+        return;
+    }
     let rel_attr = {
         let rk = v8_str(scope, "rel");
         call_method(scope, link, "getAttribute", &[rk.into()])
@@ -857,7 +863,9 @@ fn prepare_stylesheet_link(
         String::new()
     };
     let (mode_str, cred_str) = if !has_co {
-        if cache_as_script {
+        if is_modulepreload {
+            ("cors", "same-origin")
+        } else if cache_as_script {
             ("no-cors", "include")
         } else {
             ("no-cors", "same-origin")

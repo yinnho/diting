@@ -929,10 +929,11 @@ fn spawn_transitive_module_deps(
                     let t_fetch = std::time::Instant::now();
                     let resp = tokio::time::timeout(
                         tokio::time::Duration::from_millis(inner_bg.budget_ms),
-                        inner_bg.transport.fetch(
+                        inner_bg.transport.fetch_with_initiator(
                             &resolved,
                             ResourceType::ModuleScript,
                             Some(&ref_bg),
+                            inner_bg.page_url.as_ref().map(Url::as_str),
                             false,
                         ),
                     )

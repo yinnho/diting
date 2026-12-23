@@ -245,68 +245,72 @@ impl Page {
     ) -> CommitPrefetchHandles {
         type StylesheetLinkSpec = (String, Option<String>, Option<String>, Option<String>, bool);
         let (media_vp, media_type, media_overrides) = self.media_eval_environment();
-        let stylesheet_links: Vec<StylesheetLinkSpec> = dom
-            .query_selector_all("link")
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|&nid| {
-                let node = dom.get_node(nid)?;
-                let rel = node.get_attribute("rel")?;
-                let mut has_stylesheet = false;
-                let mut has_alternate = false;
-                for tok in rel.split_ascii_whitespace() {
-                    if tok.eq_ignore_ascii_case("stylesheet") {
-                        has_stylesheet = true;
-                    } else if tok.eq_ignore_ascii_case("alternate") {
-                        has_alternate = true;
+        let stylesheet_links: Vec<StylesheetLinkSpec> = if self.disable_css {
+            Vec::new()
+        } else {
+            dom.query_selector_all("link")
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|&nid| {
+                    let node = dom.get_node(nid)?;
+                    let rel = node.get_attribute("rel")?;
+                    let mut has_stylesheet = false;
+                    let mut has_alternate = false;
+                    for tok in rel.split_ascii_whitespace() {
+                        if tok.eq_ignore_ascii_case("stylesheet") {
+                            has_stylesheet = true;
+                        } else if tok.eq_ignore_ascii_case("alternate") {
+                            has_alternate = true;
+                        }
                     }
-                }
-                if !has_stylesheet || has_alternate || node.get_attribute("disabled").is_some() {
-                    return None;
-                }
-                let media_matches = match node.get_attribute("media") {
-                    Some(media) => {
-                        let trimmed = media.trim();
-                        trimmed.is_empty()
-                            || diting_js::media_query_applies_with(
-                                trimmed,
-                                media_vp,
-                                media_type,
-                                &media_overrides,
-                            )
+                    if !has_stylesheet || has_alternate || node.get_attribute("disabled").is_some()
+                    {
+                        return None;
                     }
-                    None => true,
-                };
-                if !media_matches {
-                    return None;
-                }
-                let mut in_head = false;
-                let mut cur = node.parent;
-                while let Some(pid) = cur {
-                    if let Some(p) = dom.get_node(pid) {
-                        if p.as_element()
-                            .is_some_and(|n| str::eq_ignore_ascii_case(&n.local, "head"))
-                        {
-                            in_head = true;
+                    let media_matches = match node.get_attribute("media") {
+                        Some(media) => {
+                            let trimmed = media.trim();
+                            trimmed.is_empty()
+                                || diting_js::media_query_applies_with(
+                                    trimmed,
+                                    media_vp,
+                                    media_type,
+                                    &media_overrides,
+                                )
+                        }
+                        None => true,
+                    };
+                    if !media_matches {
+                        return None;
+                    }
+                    let mut in_head = false;
+                    let mut cur = node.parent;
+                    while let Some(pid) = cur {
+                        if let Some(p) = dom.get_node(pid) {
+                            if p.as_element()
+                                .is_some_and(|n| str::eq_ignore_ascii_case(&n.local, "head"))
+                            {
+                                in_head = true;
+                                break;
+                            }
+                            cur = p.parent;
+                        } else {
                             break;
                         }
-                        cur = p.parent;
-                    } else {
-                        break;
                     }
-                }
-                // HTML §4.11.6: a document only allows adding render-blocking
-                // elements while it has no `<body>` element, so `<link>` inside
-                // `<body>` (even with `blocking="render"`) is `"non-blocking"`.
-                Some((
-                    node.get_attribute("href")?.to_string(),
-                    dom.effective_nonce(nid),
-                    node.get_attribute("integrity").map(str::to_string),
-                    node.get_attribute("crossorigin").map(str::to_string),
-                    in_head,
-                ))
-            })
-            .collect();
+                    // HTML §4.11.6: a document only allows adding render-blocking
+                    // elements while it has no `<body>` element, so `<link>` inside
+                    // `<body>` (even with `blocking="render"`) is `"non-blocking"`.
+                    Some((
+                        node.get_attribute("href")?.to_string(),
+                        dom.effective_nonce(nid),
+                        node.get_attribute("integrity").map(str::to_string),
+                        node.get_attribute("crossorigin").map(str::to_string),
+                        in_head,
+                    ))
+                })
+                .collect()
+        };
 
         let sheet_base = stylesheet_base(&response.url, dom);
         let mut css_fetch_urls: Vec<(String, diting_net::ResourceType)> = Vec::new();
@@ -389,55 +393,58 @@ impl Page {
         let subresource_sem =
             std::sync::Arc::new(tokio::sync::Semaphore::new(SUBRESOURCE_FETCH_CONCURRENCY));
         let is_quirks_doc = dom.is_quirks();
-        let inline_style_imports: Vec<(u32, String, bool)> = dom
-            .query_selector_all("style")
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|nid| {
-                let nonce = dom.effective_nonce(nid);
-                let raw = dom.text_content(nid);
-                if !doc_csp.is_empty() && !doc_csp.allows_inline_style(&raw, nonce.as_deref()) {
-                    return None;
-                }
-                if !raw
-                    .as_bytes()
-                    .windows(7)
-                    .any(|w| w.eq_ignore_ascii_case(b"@import"))
-                {
-                    return None;
-                }
-                let node = dom.get_node(nid)?;
-                let media_matches = match node.get_attribute("media") {
-                    Some(media) => {
-                        let trimmed = media.trim();
-                        trimmed.is_empty()
-                            || diting_js::media_query_applies_with(
-                                trimmed,
-                                media_vp,
-                                media_type,
-                                &media_overrides,
-                            )
+        let inline_style_imports: Vec<(u32, String, bool)> = if self.disable_css {
+            Vec::new()
+        } else {
+            dom.query_selector_all("style")
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|nid| {
+                    let nonce = dom.effective_nonce(nid);
+                    let raw = dom.text_content(nid);
+                    if !doc_csp.is_empty() && !doc_csp.allows_inline_style(&raw, nonce.as_deref()) {
+                        return None;
                     }
-                    None => true,
-                };
-                let mut in_head = false;
-                let mut cur = node.parent;
-                while let Some(pid) = cur {
-                    if let Some(p) = dom.get_node(pid) {
-                        if p.as_element()
-                            .is_some_and(|n| str::eq_ignore_ascii_case(&n.local, "head"))
-                        {
-                            in_head = true;
+                    if !raw
+                        .as_bytes()
+                        .windows(7)
+                        .any(|w| w.eq_ignore_ascii_case(b"@import"))
+                    {
+                        return None;
+                    }
+                    let node = dom.get_node(nid)?;
+                    let media_matches = match node.get_attribute("media") {
+                        Some(media) => {
+                            let trimmed = media.trim();
+                            trimmed.is_empty()
+                                || diting_js::media_query_applies_with(
+                                    trimmed,
+                                    media_vp,
+                                    media_type,
+                                    &media_overrides,
+                                )
+                        }
+                        None => true,
+                    };
+                    let mut in_head = false;
+                    let mut cur = node.parent;
+                    while let Some(pid) = cur {
+                        if let Some(p) = dom.get_node(pid) {
+                            if p.as_element()
+                                .is_some_and(|n| str::eq_ignore_ascii_case(&n.local, "head"))
+                            {
+                                in_head = true;
+                                break;
+                            }
+                            cur = p.parent;
+                        } else {
                             break;
                         }
-                        cur = p.parent;
-                    } else {
-                        break;
                     }
-                }
-                Some((nid.raw(), raw, in_head && media_matches))
-            })
-            .collect();
+                    Some((nid.raw(), raw, in_head && media_matches))
+                })
+                .collect()
+        };
 
         let imported_css_log: super::load::ImportedCssLog =
             std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));

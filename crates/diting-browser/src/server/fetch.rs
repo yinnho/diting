@@ -266,6 +266,9 @@ async fn navigate_with_recovery(
         page.inner
             .set_layout_policy(diting::diting_browser::LayoutPolicy::OnDemand);
     }
+    if req.disable_css {
+        page.inner.set_disable_css(true);
+    }
     if let Some(vp) = req.viewport {
         let (w, h) = vp.clamped_f32();
         page.set_viewport_override(w, h, false, None);
@@ -620,7 +623,10 @@ async fn do_fetch_with_prefetch_inner(
         .wait_until
         .unwrap_or(FetchWaitUntil::Done)
         .into_engine_wait_until();
-    let explicit_wait_ms = req.wait_secs.map(user_wait_ms);
+    let explicit_wait_ms = req
+        .wait_ms
+        .map(|ms| ms.min(MAX_USER_WAIT_MS))
+        .or_else(|| req.wait_secs.map(user_wait_ms));
     page.settle_for_wait_until(wait_until, explicit_wait_ms, tail_budget)
         .await;
 

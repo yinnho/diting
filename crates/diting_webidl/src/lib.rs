@@ -29,8 +29,8 @@ pub use document::{
 };
 pub use dom_core::DomCore;
 pub use realm_state::{
-    attach_realm_state, set_document_ref, set_dom_core, set_dom_core_ref, set_dom_tree,
-    set_dom_tree_ref, set_layout_host, set_realm_shared, WebidlRealmState,
+    attach_realm_state, set_disable_css_ref, set_document_ref, set_dom_core, set_dom_core_ref,
+    set_dom_tree, set_dom_tree_ref, set_layout_host, set_realm_shared, WebidlRealmState,
 };
 pub use vm_bridge::{SettleStateSnapshot, VmWebidlExt};
 pub use webidl::core::v8_util::{ops_obj, PRIV_OPS};

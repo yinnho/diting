@@ -230,7 +230,6 @@ impl DomTree {
                                             frame_depth + 1,
                                             &mut visited_docs,
                                         );
-                                        visited_docs.remove(&emb.doc_node);
                                         inlined_frames += child_res.inlined_frames;
                                         let mut hit_cap =
                                             push_str_capped("<", &mut buf, opts.max_bytes)
@@ -292,7 +291,7 @@ impl DomTree {
                                                 " srcdoc=\"",
                                                 &mut buf,
                                                 opts.max_bytes,
-                                            ) || escape_attr_capped(
+                                            ) || escape_srcdoc_capped(
                                                 &child_res.html,
                                                 &mut buf,
                                                 opts.max_bytes,
@@ -306,25 +305,59 @@ impl DomTree {
                                                 opts.max_bytes,
                                             );
                                         }
+                                        let mut fallback_truncated = false;
                                         if !hit_cap {
-                                            hit_cap = if is_void_element(tag) {
-                                                push_str_capped("\">", &mut buf, opts.max_bytes)
+                                            if is_void_element(tag) {
+                                                hit_cap = push_str_capped(
+                                                    "\">",
+                                                    &mut buf,
+                                                    opts.max_bytes,
+                                                );
                                             } else {
-                                                push_str_capped("\"></", &mut buf, opts.max_bytes)
-                                                    || push_str_capped(
+                                                hit_cap = push_str_capped(
+                                                    "\">",
+                                                    &mut buf,
+                                                    opts.max_bytes,
+                                                );
+                                                if !hit_cap {
+                                                    let fb_rem =
+                                                        opts.max_bytes.saturating_sub(buf.len());
+                                                    let mut fb_opts = opts.clone();
+                                                    fb_opts.frame_inline_mode =
+                                                        FrameInlineMode::Div;
+                                                    fb_opts.max_bytes = fb_rem;
+                                                    let fb_res = self.export_subdocument(
+                                                        emb.doc_node,
+                                                        &fb_opts,
+                                                        frames,
+                                                        frame_depth + 1,
+                                                        &mut visited_docs,
+                                                    );
+                                                    fallback_truncated = fb_res.truncated;
+                                                    hit_cap = push_iframe_fallback_capped(
+                                                        &fb_res.html,
+                                                        &mut buf,
+                                                        opts.max_bytes,
+                                                    ) || push_str_capped(
+                                                        "</",
+                                                        &mut buf,
+                                                        opts.max_bytes,
+                                                    ) || push_str_capped(
                                                         tag,
                                                         &mut buf,
                                                         opts.max_bytes,
-                                                    )
-                                                    || push_str_capped(
+                                                    ) || push_str_capped(
                                                         ">",
                                                         &mut buf,
                                                         opts.max_bytes,
-                                                    )
-                                            };
+                                                    );
+                                                }
+                                            }
                                         }
+                                        visited_docs.remove(&emb.doc_node);
                                         if hit_cap
                                             || child_res.truncated
+                                            || fallback_truncated
                                             || buf.len() >= opts.max_bytes
                                         {
                                             truncated = true;
@@ -568,6 +601,58 @@ fn escape_attr_capped(s: &str, buf: &mut String, max_bytes: usize) -> bool {
     false
 }
 
+/// Attribute escaping for `iframe[srcdoc]` that also escapes `<` and `>` as
+/// `&lt;` / `&gt;` so HTML tokenizers and attribute scanners never misread
+/// embedded tags inside `srcdoc="..."`.
+fn escape_srcdoc_capped(s: &str, buf: &mut String, max_bytes: usize) -> bool {
+    for c in s.chars() {
+        let piece_len = match c {
+            '&' => 5,
+            '<' | '>' => 4,
+            '"' | '\u{00A0}' => 6,
+            _ => c.len_utf8(),
+        };
+        if buf.len().saturating_add(piece_len) > max_bytes {
+            return true;
+        }
+        match c {
+            '&' => buf.push_str("&amp;"),
+            '<' => buf.push_str("&lt;"),
+            '>' => buf.push_str("&gt;"),
+            '"' => buf.push_str("&quot;"),
+            '\u{00A0}' => buf.push_str("&nbsp;"),
+            _ => buf.push(c),
+        }
+    }
+    false
+}
+
+/// Append fallback HTML inside `<iframe ...>...</iframe>`, neutralizing any
+/// literal `</iframe` sequence (e.g. inside an inline `<script>`) so the outer
+/// `</iframe>` element cannot be closed prematurely.
+fn push_iframe_fallback_capped(s: &str, buf: &mut String, max_bytes: usize) -> bool {
+    let bytes = s.as_bytes();
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i + 8 <= bytes.len() {
+        if bytes[i] == b'<'
+            && bytes[i + 1] == b'/'
+            && bytes[i + 2..i + 8].eq_ignore_ascii_case(b"iframe")
+        {
+            if push_str_capped(&s[last..i], buf, max_bytes)
+                || push_str_capped("&lt;/", buf, max_bytes)
+            {
+                return true;
+            }
+            last = i + 2;
+            i += 8;
+        } else {
+            i += 1;
+        }
+    }
+    push_str_capped(&s[last..], buf, max_bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -679,9 +764,79 @@ mod tests {
         assert!(
             html_res
                 .html
-                .contains(r#"<iframe id="f" srcdoc="<p>Inside Iframe</p>" data-frame-url="https://example.com/frame/index.html"></iframe>"#),
+                .contains(r#"<iframe id="f" srcdoc="&lt;p&gt;Inside Iframe&lt;/p&gt;" data-frame-url="https://example.com/frame/index.html"><p>Inside Iframe</p></iframe>"#),
             "got: {}",
             html_res.html
+        );
+    }
+
+    #[test]
+    fn srcdoc_mode_flattens_nested_iframe_fallback_without_premature_close() {
+        use diting_html5ever::{ns, LocalName, QualName};
+        let tree =
+            parse_html(r#"<!doctype html><html><body><iframe id="outer"></iframe></body></html>"#);
+        let outer_if = tree.get_element_by_id("outer").unwrap();
+
+        let level1_doc = tree.new_node(NodeData::Document);
+        let inner_if = tree.new_node(NodeData::Element {
+            name: QualName::new(None, ns!(html), LocalName::from("iframe")),
+            attrs: vec![],
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+            live_value: None,
+            live_checked: None,
+            live_indeterminate: false,
+        });
+        tree.append_child(level1_doc, inner_if);
+
+        let level2_doc = tree.new_node(NodeData::Document);
+        let p = tree.new_node(NodeData::Element {
+            name: QualName::new(None, ns!(html), LocalName::from("p")),
+            attrs: vec![],
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+            live_value: None,
+            live_checked: None,
+            live_indeterminate: false,
+        });
+        let t = tree.new_node(NodeData::Text {
+            contents: "Deep Leaf".to_string(),
+        });
+        tree.append_child(p, t);
+        tree.append_child(level2_doc, p);
+
+        let mut map = HashMap::new();
+        map.insert(
+            outer_if,
+            EmbeddedDoc {
+                doc_node: level1_doc,
+                base_url: "https://example.com/l1.html".to_string(),
+            },
+        );
+        map.insert(
+            inner_if,
+            EmbeddedDoc {
+                doc_node: level2_doc,
+                base_url: "https://example.com/dir/l2.html".to_string(),
+            },
+        );
+        let provider = MapFrames(map);
+        let res = tree.export_html(
+            tree.document(),
+            &DomExportOptions::html_document(),
+            Some(&provider),
+        );
+        assert_eq!(
+            res.html.matches("</iframe>").count(),
+            1,
+            "got: {}",
+            res.html
+        );
+        assert!(
+            res.html.contains(r#"data-frame-url="https://example.com/l1.html""#)
+                && res.html.contains(r#"<div data-diting-frame-url="https://example.com/dir/l2.html"><p>Deep Leaf</p></div></iframe>"#),
+            "nested fallback must flatten inner iframe as div: {}",
+            res.html
         );
     }
 

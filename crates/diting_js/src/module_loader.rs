@@ -58,9 +58,10 @@ pub struct PreloadedModuleHandle {
     pub _abort_guard: Option<std::sync::Arc<crate::ops::AbortOnDrop>>,
 }
 
-const MAX_CACHED_MODULES: usize = 512;
+const MAX_CACHED_MODULES: usize = 1024;
 const MAX_CACHED_MODULE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_INFLIGHT_MODULES: usize = 64;
+const MAX_INFLIGHT_MODULES: usize = 1024;
+const MAX_CONCURRENT_MODULE_FETCHES: usize = 24;
 const MAX_INFLIGHT_WAITERS_PER_URL: usize = 256;
 
 type ModuleCacheKey = (String, RequestedModuleType);
@@ -180,6 +181,10 @@ pub struct DitingModuleLoader {
     referrer_policy: RefCell<String>,
     pending_async_rt:
         RefCell<Option<std::sync::Arc<std::sync::Mutex<Vec<crate::ops::ResourceTimingRecord>>>>>,
+    /// Bounds active wire module fetches without rejecting large ES module
+    /// graphs (Vite/Nuxt/Astro route chunks often import 80-200+ modules in
+    /// one wave while sharing a single HTTP/2 connection).
+    fetch_sem: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 impl DitingModuleLoader {
@@ -220,6 +225,9 @@ impl DitingModuleLoader {
             worker_cfg: RefCell::new(None),
             referrer_policy: RefCell::new(String::new()),
             pending_async_rt: RefCell::new(None),
+            fetch_sem: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_MODULE_FETCHES,
+            )),
         }
     }
 
@@ -1029,6 +1037,7 @@ impl ModuleLoader for DitingModuleLoader {
         let cache_rc = self.cache.clone();
         let worker_csp_rc = self.csp.borrow().clone();
         let doc_ref_policy = self.referrer_policy.borrow().clone();
+        let fetch_sem = self.fetch_sem.clone();
         let guard = InflightGuard {
             cache: cache_rc.clone(),
             key: cache_key,
@@ -1047,6 +1056,7 @@ impl ModuleLoader for DitingModuleLoader {
             let result = match preloaded_ok {
                 Some(entry) => Ok(entry),
                 None => {
+                    let _fetch_permit = fetch_sem.acquire_owned().await.ok();
                     if let Some(wcfg) = worker_cfg {
                         let creds = match wcfg.credentials.as_str() {
                             "omit" => crate::ops::FetchCredentials::Omit,
@@ -1492,7 +1502,7 @@ mod tests {
 
     #[test]
     fn cached_module_flushed_on_clear_ready_releases_bytes_and_enforces_tighter_caps() {
-        assert_eq!(MAX_CACHED_MODULES, 512);
+        assert_eq!(MAX_CACHED_MODULES, 1024);
         assert_eq!(MAX_CACHED_MODULE_BYTES, 16 * 1024 * 1024);
 
         let loader = DitingModuleLoader::new("https://example.com/page/");
@@ -1536,5 +1546,120 @@ mod tests {
         );
         assert!(cache.ready.is_empty());
         assert_eq!(cache.ready_bytes, 0);
+    }
+
+    #[test]
+    fn large_module_graph_over_64_concurrent_loads_and_cdn_origin_header_succeed() {
+        let _env_guard = crate::PRIVATE_NET_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_priv = std::env::var_os("DITING_ALLOW_PRIVATE_NETWORK");
+        std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+        struct RestoreEnv(Option<std::ffi::OsString>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", v),
+                    None => std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK"),
+                }
+            }
+        }
+        let _restore = RestoreEnv(prev_priv);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let origin = req.lines().find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("origin").then(|| v.trim().to_string())
+                        });
+                        // Mimic real CDN CORS behavior: only echo ACAO when the
+                        // client actually sent an Origin header.
+                        let acao_line = match origin {
+                            Some(o) => format!("Access-Control-Allow-Origin: {o}\r\n"),
+                            None => String::new(),
+                        };
+                        let body = format!("export const id = '{path}';");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\n{acao_line}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let mut client = diting_net::HttpClient::new();
+            client.allow_private_network = true;
+            let client = std::sync::Arc::new(client);
+
+            // 1. Cross-origin CDN parent module importing a sibling CDN chunk
+            //    must still send the document's `Origin` header (not omit it
+            //    because Referer == target origin).
+            let cdn_loader = DitingModuleLoader::new("https://app.example/docs/table");
+            cdn_loader.set_http_client(client.clone());
+            let parent_ref = format!("http://127.0.0.1:{port}/assets/entry.js");
+            let child_spec =
+                ModuleSpecifier::parse(&format!("http://127.0.0.1:{port}/assets/chunk.js"))
+                    .unwrap();
+            let fut = match cdn_loader.load_with_type(
+                &child_spec,
+                Some(parent_ref.as_str()),
+                RequestedModuleType::JavaScript,
+            ) {
+                ModuleLoadResponse::Async(f) => f,
+                ModuleLoadResponse::Sync(r) => panic!("expected async load, got sync: {r:?}"),
+            };
+            let src = fut
+                .await
+                .expect("CDN sibling import must carry document Origin and pass CORS");
+            assert!(src.code.contains("/assets/chunk.js"), "got: {}", src.code);
+
+            // 2. Launching 80 concurrent module loads in one wave (> old 64 cap)
+            //    must queue behind the fetch semaphore without failing.
+            let same_origin_base = format!("http://127.0.0.1:{port}/page");
+            let loader = DitingModuleLoader::new(&same_origin_base);
+            loader.set_http_client(client);
+            let mut futs = Vec::with_capacity(80);
+            for i in 0..80 {
+                let spec =
+                    ModuleSpecifier::parse(&format!("http://127.0.0.1:{port}/chunk-{i}.js"))
+                        .unwrap();
+                match loader.load_with_type(
+                    &spec,
+                    Some(&same_origin_base),
+                    RequestedModuleType::JavaScript,
+                ) {
+                    ModuleLoadResponse::Async(f) => futs.push(f),
+                    ModuleLoadResponse::Sync(Err(e)) => {
+                        panic!("chunk {i} failed synchronously under 80-module wave: {e}")
+                    }
+                    ModuleLoadResponse::Sync(Ok(_)) => {}
+                }
+            }
+            for (i, f) in futs.into_iter().enumerate() {
+                let loaded = f
+                    .await
+                    .unwrap_or_else(|e| panic!("chunk {i} failed in 80-module wave: {e}"));
+                assert!(loaded.code.contains(&format!("/chunk-{i}.js")));
+            }
+            server.abort();
+        });
     }
 }

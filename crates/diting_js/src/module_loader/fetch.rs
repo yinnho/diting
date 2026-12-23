@@ -137,18 +137,29 @@ pub(super) async fn fetch_module_code(
     };
 
     if let Some(hc) = http_client {
-        let extra_hdrs = module_accept.map(|v| {
-            let mut m = HashMap::new();
-            m.insert("accept".to_string(), v.to_string());
-            m
-        });
+        let mut hdrs: HashMap<String, String> = HashMap::new();
+        if let Some(v) = module_accept {
+            hdrs.insert("accept".to_string(), v.to_string());
+        }
+        // Per Fetch §4.5, CORS `Origin` and `Sec-Fetch-Site` come from the
+        // document's origin (`initiator_origin`), not from `Referer` (which
+        // may be a CDN parent module URL on the same host as the target chunk,
+        // or omitted by `Referrer-Policy: no-referrer`).
+        let initiator_url = (!initiator_origin.is_empty())
+            .then(|| doc_url.as_ref().map(|u| u.as_str()))
+            .flatten();
+        if initiator_origin == "null" && initiator_url.is_none() {
+            hdrs.insert("origin".to_string(), "null".to_string());
+        }
+        let extra_hdrs = (!hdrs.is_empty()).then_some(hdrs);
         let resp = hc
-            .fetch_with_headers(
+            .fetch_with_headers_and_initiator(
                 &specifier,
                 extra_hdrs.as_ref(),
                 None,
                 diting_net::ResourceType::ModuleScript,
                 eff_referer.as_deref(),
+                initiator_url,
             )
             .await
             .map_err(|e| format!("Failed to fetch module {}: {}", url, e))?;

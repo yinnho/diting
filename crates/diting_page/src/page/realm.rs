@@ -150,6 +150,9 @@ impl Page {
         self.document = doc.clone();
         rt.attach_document(doc);
         rt.adopt_layout_policy(self.layout_policy);
+        if self.disable_css {
+            rt.set_disable_css(true);
+        }
         rt.set_scrollbars_hidden(self.committed_scrollbars_hidden);
         if let Some(ms) = self.pump_task_watchdog_ms {
             rt.set_pump_task_watchdog_ms(ms);

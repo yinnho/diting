@@ -696,10 +696,36 @@ impl HttpClient {
         resource_type: ResourceType,
         referrer: Option<&str>,
     ) -> Result<Response, NetError> {
+        self.fetch_with_headers_and_initiator(
+            url,
+            override_headers,
+            callbacks,
+            resource_type,
+            referrer,
+            None,
+        )
+        .await
+    }
+
+    /// Like [`fetch_with_headers`], with an explicit `initiator` URL distinct
+    /// from the HTTP `Referer` header (e.g. cross-origin ES module graphs
+    /// imported from a CDN module where `Referer` is the parent module URL
+    /// while CORS `Origin` / `Sec-Fetch-Site` belong to the document origin,
+    /// or `Referrer-Policy: no-referrer` where `Referer` is omitted).
+    pub async fn fetch_with_headers_and_initiator(
+        &self,
+        url: &Url,
+        override_headers: Option<&HashMap<String, String>>,
+        callbacks: Option<&CallbackRegistry>,
+        resource_type: ResourceType,
+        referrer: Option<&str>,
+        initiator: Option<&str>,
+    ) -> Result<Response, NetError> {
         let mut spec = transport::FetchPipelineSpec::standard(Method::GET, url, resource_type);
         spec.request_headers = override_headers;
         spec.callbacks = callbacks;
         spec.referrer = referrer;
+        spec.initiator_override = initiator;
         self.execute_fetch_pipeline(spec).await.map(|(r, _, _)| r)
     }
 

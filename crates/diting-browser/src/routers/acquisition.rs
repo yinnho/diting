@@ -22,6 +22,10 @@ pub struct FetchRequest {
     pub selector: Option<String>,
     #[serde(default)]
     pub wait_secs: Option<u64>,
+    /// Optional explicit post-readiness settle wait in milliseconds (clamped
+    /// to 60s). Takes precedence over `wait_secs` when supplied.
+    #[serde(default)]
+    pub wait_ms: Option<u64>,
     /// Explicit page readiness condition (`domcontentloaded`, `load`,
     /// `networkidle`, `domstable`, `done`). Overrides the default `wait_secs`
     /// heuristic when supplied.
@@ -122,6 +126,11 @@ pub struct FetchRequest {
     /// Forces `render_tier=browser`.
     #[serde(default)]
     pub viewport: Option<FetchViewport>,
+    /// Skip external `<link rel="stylesheet">` and `<style>@import</style>`
+    /// fetches during browser-tier navigation (default false). Useful for
+    /// fast DOM/HTML/Markdown extraction when computed CSS is not needed.
+    #[serde(default)]
+    pub disable_css: bool,
 }
 
 /// Viewport dimensions for stateless `/fetch` browser renders.
@@ -147,6 +156,7 @@ impl Default for FetchRequest {
             format: OutputFormat::Markdown,
             selector: None,
             wait_secs: None,
+            wait_ms: None,
             wait_until: None,
             timeout_ms: None,
             use_proxy: false,
@@ -167,6 +177,7 @@ impl Default for FetchRequest {
             tables: false,
             full_document: false,
             viewport: None,
+            disable_css: false,
         }
     }
 }
@@ -567,6 +578,9 @@ pub(crate) async fn fetch_handler(
     if let Some(w) = req.wait_secs.as_mut() {
         *w = (*w).min(120);
     }
+    if let Some(w_ms) = req.wait_ms.as_mut() {
+        *w_ms = (*w_ms).min(60_000);
+    }
     if let Some(t) = req.timeout_ms.as_mut() {
         *t = (*t).min(300_000);
     }
@@ -614,7 +628,7 @@ pub(crate) async fn fetch_handler(
 fn fetch_cache_key(req: &FetchRequest) -> String {
     use sha2::{Digest as _, Sha256};
     let raw = format!(
-        "{}|{:?}|{:?}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{}|{}|{:?}|{:?}|{:?}|{}|{:?}|{}|{:?}|{}|{}|{:?}",
+        "{}|{:?}|{:?}|{}|{:?}|{}|{}|{:?}|{}|{:?}|{:?}|{}|{:?}|{}|{}|{:?}|{:?}|{:?}|{}|{:?}|{}|{:?}|{}|{}|{:?}|{}",
         req.url,
         req.format,
         req.selector,
@@ -622,6 +636,7 @@ fn fetch_cache_key(req: &FetchRequest) -> String {
         req.cookies,
         req.max_chars,
         req.wait_secs.unwrap_or(0),
+        req.wait_ms,
         req.auto_bypass_challenge,
         req.render_tier,
         req.tls_fingerprint,
@@ -639,6 +654,7 @@ fn fetch_cache_key(req: &FetchRequest) -> String {
         req.tables,
         req.full_document,
         req.viewport,
+        req.disable_css,
     );
     let digest = Sha256::digest(raw.as_bytes());
     let mut hex = String::with_capacity(64);
@@ -912,6 +928,7 @@ mod tests {
             format: OutputFormat::Markdown,
             selector: None,
             wait_secs: None,
+            wait_ms: None,
             wait_until: None,
             timeout_ms: None,
             use_proxy: false,

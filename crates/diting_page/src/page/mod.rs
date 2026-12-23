@@ -230,6 +230,9 @@ pub struct Page {
     /// Box-tree posture. `Mock` until a face that paints or hits real
     /// geometry opts into `OnDemand`. Replayed onto each new realm.
     layout_policy: LayoutPolicy,
+    /// When true, skip external `<link rel="stylesheet">` and `<style>@import</style>`
+    /// network fetches (replayed onto each new realm).
+    pub(super) disable_css: bool,
     /// Process-level `--hide-scrollbars` posture captured when the page opened.
     pub(super) default_scrollbars_hidden: bool,
     /// Pending CDP `Emulation.setScrollbarsHidden` override, applied on the
@@ -555,6 +558,7 @@ impl Page {
             suspended_console: Vec::new(),
             viewport_override: None,
             layout_policy: LayoutPolicy::Mock,
+            disable_css: false,
             default_scrollbars_hidden,
             emulated_scrollbars_hidden: false,
             committed_scrollbars_hidden: default_scrollbars_hidden,
@@ -689,6 +693,18 @@ impl Page {
         self.layout_policy = policy;
         if let Some(js) = &self.js {
             js.set_layout_policy(policy);
+        }
+    }
+
+    pub fn disable_css(&self) -> bool {
+        self.disable_css
+    }
+
+    /// Skip external stylesheet fetches on this page (and any future realm).
+    pub fn set_disable_css(&mut self, disabled: bool) {
+        self.disable_css = disabled;
+        if let Some(js) = &self.js {
+            js.set_disable_css(disabled);
         }
     }
 

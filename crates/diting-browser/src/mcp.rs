@@ -550,6 +550,8 @@ fn tool_definitions() -> Value {
                     "tables": { "type": "boolean", "description": "Also extract HTML <table> elements as structured JSON ('tables' array)." },
                     "render_tier": { "type": "string", "enum": ["auto", "http", "browser"], "description": "auto (default) upgrades from HTTP to V8 only if JS rendering is needed." },
                     "wait_until": { "type": "string", "enum": ["domcontentloaded", "load", "networkidle", "domstable", "done"], "description": "Explicit page readiness condition." },
+                    "wait_secs": { "type": "integer", "description": "Optional explicit post-readiness settle wait in seconds (clamped to 60s)." },
+                    "wait_ms": { "type": "integer", "description": "Optional explicit post-readiness settle wait in milliseconds (clamped to 60000ms; overrides wait_secs)." },
                     "timeout_ms": { "type": "integer", "description": "Overall deadline budget in milliseconds." },
                     "max_chars": { "type": "integer", "description": "Maximum characters returned (default 50000; 0 = unlimited)." },
                     "full_document": { "type": "boolean", "description": "Skip main-content landmark pruning and convert the full document (default false)." },
@@ -557,6 +559,7 @@ fn tool_definitions() -> Value {
                     "auto_bypass_challenge": { "type": "boolean", "description": "Automatically wait out in-page JS/WAF interstitials when detected (default true)." },
                     "use_proxy": { "type": "boolean", "description": "Route traffic through DITING_PROXY if configured (default false)." },
                     "layout": { "type": "boolean", "description": "Force a layout pass and include page geometry in 'layout' (default false)." },
+                    "disable_css": { "type": "boolean", "description": "Skip external stylesheet network fetches during browser-tier navigation (default false)." },
                     "viewport": {
                         "type": "object",
                         "description": "Optional browser viewport override ({width, height} in CSS px) for IntersectionObserver / virtualized lists.",

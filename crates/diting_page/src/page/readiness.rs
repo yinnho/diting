@@ -468,14 +468,28 @@ impl Page {
     ) {
         match wait_until {
             WaitUntil::DomContentLoaded => {
+                let started = Instant::now();
                 let mut hops = 0usize;
                 self.drain_pending_readiness_navigations(&mut hops, Some(tail_budget_ms))
                     .await;
+                if let Some(wait_ms) = explicit_wait_ms.filter(|&ms| ms > 0) {
+                    let rem = tail_budget_ms.saturating_sub(started.elapsed().as_millis() as u64);
+                    let wait = wait_ms.min(rem);
+                    if wait > 0 {
+                        self.settle(wait).await;
+                        let rem_after =
+                            tail_budget_ms.saturating_sub(started.elapsed().as_millis() as u64);
+                        self.drain_pending_readiness_navigations(&mut hops, Some(rem_after))
+                            .await;
+                    }
+                }
             }
             WaitUntil::Load => {
-                self.settle(200.min(tail_budget_ms)).await;
+                let started = Instant::now();
+                let wait = explicit_wait_ms.unwrap_or(200).max(200).min(tail_budget_ms);
+                self.settle(wait).await;
                 let mut hops = 0usize;
-                let rem = tail_budget_ms.saturating_sub(200);
+                let rem = tail_budget_ms.saturating_sub(started.elapsed().as_millis() as u64);
                 self.drain_pending_readiness_navigations(&mut hops, Some(rem))
                     .await;
             }
