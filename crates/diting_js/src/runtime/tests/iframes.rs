@@ -572,9 +572,16 @@ async fn test_iframe_with_src_attribute_loads_on_insertion() {
             // a framework DOM writer.
             f.setAttribute('src', 'http://127.0.0.1:{port}/frame.html');
             let loaded = 'no';
-            f.addEventListener('load', () => {{ loaded = 'yes'; }}, {{ once: true }});
+            const loadDone = new Promise(resolve => {{
+                const t = setTimeout(() => resolve('timeout'), 3000);
+                f.addEventListener('load', () => {{
+                    loaded = 'yes';
+                    clearTimeout(t);
+                    resolve('loaded');
+                }}, {{ once: true }});
+            }});
             document.body.appendChild(f);
-            await new Promise(r => setTimeout(r, 100));
+            await loadDone;
             const doc = f.contentDocument;
             return {{
                 loaded,

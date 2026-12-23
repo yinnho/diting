@@ -1066,6 +1066,7 @@ pub(crate) fn op_fetch_url_body(
                 ev.status,
                 request_id,
             );
+            #[cfg(feature = "screenshot")]
             if is_image_dest && outcome.resp.status == 200 {
                 if let Some(b64) = outcome.resp.body_base64.as_deref() {
                     if !b64.is_empty() && b64.len() <= 3 * 1024 * 1024 {
@@ -1079,6 +1080,8 @@ pub(crate) fn op_fetch_url_body(
                     }
                 }
             }
+            #[cfg(not(feature = "screenshot"))]
+            let _ = is_image_dest;
         }
         if !settle_key.is_empty() {
             push_fetch_settlement(
