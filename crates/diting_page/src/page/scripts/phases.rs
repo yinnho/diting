@@ -25,7 +25,7 @@ pub(super) enum PlannedMod {
 }
 
 type ModuleSourceMap = HashMap<String, Result<PrefetchedModule, String>>;
-type ModuleNetworkUrl = (String, diting_net::ResourceType, bool);
+type ModuleNetworkUrl = (String, diting_net::ResourceType, bool, Option<String>);
 
 pub(super) struct PreparedModuleGraphs {
     pub(super) module_sources: ModuleSourceMap,
@@ -67,18 +67,23 @@ impl Page {
         // `script_deadline` up to `mod_fetch_backstop`, while speculative
         // `<link rel="modulepreload">` hints and cross-site async modules use
         // `ASYNC_ONLY_GRACE` once entry modules settle.
-        let mut network_urls: Vec<(String, diting_net::ResourceType, bool)> = Vec::new();
+        let mut network_urls: Vec<ModuleNetworkUrl> = Vec::new();
         let mut seen_urls: HashMap<String, usize> = HashMap::new();
-        let mut push_mod_url =
-            |full_url: String, rt: diting_net::ResourceType, is_blocking: bool| {
-                if let Some(&idx) = seen_urls.get(&full_url) {
-                    network_urls[idx].2 |= is_blocking;
-                } else {
-                    let idx = network_urls.len();
-                    seen_urls.insert(full_url.clone(), idx);
-                    network_urls.push((full_url, rt, is_blocking));
+        let mut push_mod_url = |full_url: String,
+                                rt: diting_net::ResourceType,
+                                is_blocking: bool,
+                                nonce: Option<String>| {
+            if let Some(&idx) = seen_urls.get(&full_url) {
+                network_urls[idx].2 |= is_blocking;
+                if network_urls[idx].3.is_none() && nonce.is_some() {
+                    network_urls[idx].3 = nonce;
                 }
-            };
+            } else {
+                let idx = network_urls.len();
+                seen_urls.insert(full_url.clone(), idx);
+                network_urls.push((full_url, rt, is_blocking, nonce));
+            }
+        };
         for script in module_scripts {
             let Some(src) = script.src.as_deref() else {
                 continue;
@@ -142,7 +147,7 @@ impl Page {
                             .is_some_and(|u| diting_net::is_same_site(doc_url, &u))
                     })
                 };
-                push_mod_url(full_url, mod_rt, is_blocking);
+                push_mod_url(full_url, mod_rt, is_blocking, script.nonce.clone());
             } else {
                 module_sources.insert(
                     full_url.clone(),
@@ -195,7 +200,7 @@ impl Page {
                     && !self.url_blocked(&full_url)
                     && csp_ok
                 {
-                    push_mod_url(full_url, rt, false);
+                    push_mod_url(full_url, rt, false, nonce);
                 }
             }
             let doc_base_url = Url::parse(&doc_base).ok();
@@ -221,7 +226,7 @@ impl Page {
                         .is_some_and(|u| js.csp_allows_external_script(&u, None))
                 });
                 if !self.url_blocked(&full_url) && csp_ok {
-                    push_mod_url(full_url, rt, true);
+                    push_mod_url(full_url, rt, true, None);
                 }
             }
         }
@@ -252,13 +257,14 @@ impl Page {
             .unwrap_or(nav_deadline);
         let mod_fetch_backstop = fetch_backstop.max(mod_script_deadline).min(mod_nav_cap);
         let mut mod_tasks = Vec::with_capacity(network_urls.len());
-        for (url, resource_type, blocking) in network_urls {
+        for (url, resource_type, blocking, nonce) in network_urls {
             let preloaded = self.preloaded_scripts.remove(&(url.clone(), resource_type));
             mod_tasks.push(ModuleFetchTask {
                 url,
                 resource_type,
                 preloaded,
                 blocking,
+                nonce,
             });
         }
         // Preserve any remaining `<link rel="modulepreload">` entries (e.g.
@@ -273,11 +279,18 @@ impl Page {
                     (rt == diting_net::ResourceType::ModuleScript).then_some((url, handle))
                 })
                 .collect();
+        let doc_csp = std::sync::Arc::new(
+            self.js
+                .as_ref()
+                .map(|j| j.csp_snapshot())
+                .unwrap_or_default(),
+        );
         let (fetched_mod_res, wave_inflight_handoff) = fetch_module_sources_wave(
             mod_tasks,
             self.subresource_transport(),
             self.url.clone(),
             referrer,
+            std::sync::Arc::clone(&doc_csp),
             mod_script_deadline,
             mod_fetch_backstop,
             ASYNC_ONLY_GRACE,
@@ -435,8 +448,15 @@ impl Page {
                             && super::super::scripts_security::subresource_passes_corp_and_sri(
                                 &resp_arc,
                                 self.url.as_ref(),
+                                Some("anonymous"),
                                 None,
-                                None,
+                            )
+                            .is_ok()
+                            && super::super::scripts_security::resp_passes_module_csp(
+                                &resp_arc,
+                                self.url.as_ref(),
+                                &doc_csp,
+                                "",
                             )
                             .is_ok()
                             && diting_js::module_loader::is_javascript_mime_essence(&content_type)
@@ -458,6 +478,7 @@ impl Page {
                         let handle = preloaded.into_module_preload_handle(
                             url.clone(),
                             self.url.clone(),
+                            std::sync::Arc::clone(&doc_csp),
                             Some(std::sync::Arc::clone(&async_rt_sink)),
                         );
                         combined_inflight.entry(url).or_insert(handle);

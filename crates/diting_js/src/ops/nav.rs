@@ -51,8 +51,63 @@ const MAX_SW_SCRIPT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SW_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SW_PARTITIONS: usize = 256;
 
-static SHARED_SW_REGS: LazyLock<Mutex<HashMap<String, Vec<StoredSwRegistration>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+struct SwPartitionCache {
+    entries: HashMap<String, Vec<StoredSwRegistration>>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl SwPartitionCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn touch(&mut self, part: &str) {
+        if let Some(pos) = self.order.iter().position(|k| k == part) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(part.to_string());
+    }
+
+    fn ensure_capacity_for(&mut self, part: &str) {
+        if self.entries.contains_key(part) {
+            self.touch(part);
+            return;
+        }
+        while self.entries.len() >= MAX_SW_PARTITIONS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(part.to_string());
+    }
+
+    fn remove_partition(&mut self, part: &str) {
+        self.entries.remove(part);
+        if let Some(pos) = self.order.iter().position(|k| k == part) {
+            self.order.remove(pos);
+        }
+    }
+}
+
+static SHARED_SW_REGS: LazyLock<Mutex<SwPartitionCache>> =
+    LazyLock::new(|| Mutex::new(SwPartitionCache::new()));
+
+/// Remove any cached ServiceWorker registrations for `partition` (e.g. on
+/// account deletion or ephemeral session cleanup).
+pub fn clear_sw_partition(partition: &str) {
+    if partition.is_empty() {
+        return;
+    }
+    let mut cache = SHARED_SW_REGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.remove_partition(partition);
+}
 
 fn sw_scope_matches_url(scope_url: &str, target_url: &str) -> bool {
     let (Ok(su), Ok(tu)) = (url::Url::parse(scope_url), url::Url::parse(target_url)) else {
@@ -169,26 +224,26 @@ pub(super) fn op_sw_store_reg(
         });
     }
     if let Some(part) = gs.storage_partition.as_deref().filter(|s| !s.is_empty()) {
-        if let Ok(mut map) = SHARED_SW_REGS.lock() {
-            if map.contains_key(part) || map.len() < MAX_SW_PARTITIONS {
-                let list = map.entry(part.to_string()).or_default();
-                let ex_len = list
-                    .iter()
-                    .find(|r| r.scope_url == scope_url)
-                    .map_or(0, |r| r.script_code.len());
-                let tot: usize = list.iter().map(|r| r.script_code.len()).sum();
-                if tot.saturating_sub(ex_len) + script_code.len() <= MAX_SW_TOTAL_BYTES {
-                    if let Some(ex) = list.iter_mut().find(|r| r.scope_url == scope_url) {
-                        ex.script_url = script_url.to_string();
-                        ex.script_code = script_code.to_string();
-                    } else if list.len() < MAX_SW_REGS {
-                        list.push(StoredSwRegistration {
-                            scope_url: scope_url.to_string(),
-                            script_url: script_url.to_string(),
-                            script_code: script_code.to_string(),
-                        });
-                    }
-                }
+        let mut cache = SHARED_SW_REGS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.ensure_capacity_for(part);
+        let list = cache.entries.entry(part.to_string()).or_default();
+        let ex_len = list
+            .iter()
+            .find(|r| r.scope_url == scope_url)
+            .map_or(0, |r| r.script_code.len());
+        let tot: usize = list.iter().map(|r| r.script_code.len()).sum();
+        if tot.saturating_sub(ex_len) + script_code.len() <= MAX_SW_TOTAL_BYTES {
+            if let Some(ex) = list.iter_mut().find(|r| r.scope_url == scope_url) {
+                ex.script_url = script_url.to_string();
+                ex.script_code = script_code.to_string();
+            } else if list.len() < MAX_SW_REGS {
+                list.push(StoredSwRegistration {
+                    scope_url: scope_url.to_string(),
+                    script_url: script_url.to_string(),
+                    script_code: script_code.to_string(),
+                });
             }
         }
     }
@@ -207,12 +262,19 @@ pub(super) fn op_sw_remove_reg(state: &OpState, #[string] scope_url: &str) -> bo
     regs.retain(|r| r.scope_url != scope_url);
     let mut removed = regs.len() < before;
     if let Some(part) = gs.storage_partition.as_deref().filter(|s| !s.is_empty()) {
-        if let Ok(mut map) = SHARED_SW_REGS.lock() {
-            if let Some(list) = map.get_mut(part) {
-                let b2 = list.len();
-                list.retain(|r| r.scope_url != scope_url);
-                removed |= list.len() < b2;
-            }
+        let mut cache = SHARED_SW_REGS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let empty_after = if let Some(list) = cache.entries.get_mut(part) {
+            let b2 = list.len();
+            list.retain(|r| r.scope_url != scope_url);
+            removed |= list.len() < b2;
+            list.is_empty()
+        } else {
+            false
+        };
+        if empty_after {
+            cache.remove_partition(part);
         }
     }
     removed
@@ -235,7 +297,7 @@ pub(super) fn op_sw_lookup_for_url(state: &OpState, #[string] target_url: &str) 
     }
     if let Some(part) = gs.storage_partition.as_deref().filter(|s| !s.is_empty()) {
         if let Ok(map) = SHARED_SW_REGS.lock() {
-            if let Some(list) = map.get(part) {
+            if let Some(list) = map.entries.get(part) {
                 for r in list {
                     if sw_scope_matches_url(&r.scope_url, target_url)
                         && best
@@ -253,4 +315,35 @@ pub(super) fn op_sw_lookup_for_url(state: &OpState, #[string] target_url: &str) 
         .map(|r| (r.scope_url, r.script_url, r.script_code))
         .collect();
     SwRegList(tuples)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave_r_p1_14_sw_partition_cache_evicts_lru_and_removes_partition() {
+        let mut cache = SwPartitionCache::new();
+        for i in 0..(MAX_SW_PARTITIONS + 4) {
+            let key = format!("part_{i}");
+            cache.ensure_capacity_for(&key);
+            cache.entries.insert(
+                key,
+                vec![StoredSwRegistration {
+                    scope_url: "https://example.test/".to_string(),
+                    script_url: "https://example.test/sw.js".to_string(),
+                    script_code: "self.x = 1;".to_string(),
+                }],
+            );
+        }
+        assert_eq!(cache.entries.len(), MAX_SW_PARTITIONS);
+        assert!(
+            !cache.entries.contains_key("part_0"),
+            "oldest partition must be LRU-evicted past MAX_SW_PARTITIONS"
+        );
+        let last = format!("part_{}", MAX_SW_PARTITIONS + 3);
+        assert!(cache.entries.contains_key(&last));
+        cache.remove_partition(&last);
+        assert!(!cache.entries.contains_key(&last));
+    }
 }

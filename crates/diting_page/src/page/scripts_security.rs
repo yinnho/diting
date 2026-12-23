@@ -432,6 +432,36 @@ pub(super) fn subresource_passes_corp_and_sri(
     Ok(())
 }
 
+/// Validate that an ES module response and every redirect hop satisfy the
+/// document's active `script-src` / `default-src` CSP policy.
+pub(super) fn resp_passes_module_csp(
+    resp: &diting_net::Response,
+    doc_url: Option<&Url>,
+    csp: &diting_js::security::CspPolicyList,
+    nonce: &str,
+) -> Result<(), String> {
+    if csp.is_empty() {
+        return Ok(());
+    }
+    let nonce_opt = (!nonce.is_empty()).then_some(nonce);
+    for hop_u in &resp.redirected_from {
+        if !csp.allows_url_kind("script", doc_url, hop_u, nonce_opt) {
+            return Err(format!("CSP blocked module redirect hop {}", hop_u));
+        }
+    }
+    for hop in &resp.redirect_hops {
+        if let Ok(hu) = Url::parse(&hop.url) {
+            if !csp.allows_url_kind("script", doc_url, &hu, nonce_opt) {
+                return Err(format!("CSP blocked module redirect hop {}", hop.url));
+            }
+        }
+    }
+    if !csp.allows_url_kind("script", doc_url, &resp.url, nonce_opt) {
+        return Err(format!("CSP blocked module final URL {}", resp.url));
+    }
+    Ok(())
+}
+
 pub(super) struct PrefetchedModule {
     pub(super) code: String,
     pub(super) raw_bytes: Vec<u8>,
@@ -444,6 +474,7 @@ pub(super) struct ModuleFetchTask {
     pub(super) resource_type: diting_net::ResourceType,
     pub(super) preloaded: Option<super::preload::PreloadedScript>,
     pub(super) blocking: bool,
+    pub(super) nonce: Option<String>,
 }
 
 /// Download external ES module scripts and preload hints together with the
@@ -464,6 +495,7 @@ pub(super) async fn fetch_module_sources_wave(
     transport: super::load::SubresourceTransport,
     doc_url: Option<Url>,
     referrer: Option<String>,
+    csp: std::sync::Arc<diting_js::security::CspPolicyList>,
     script_deadline: tokio::time::Instant,
     fetch_backstop: tokio::time::Instant,
     async_grace: tokio::time::Duration,
@@ -501,9 +533,11 @@ pub(super) async fn fetch_module_sources_wave(
         let transport = transport.clone();
         let doc_url_task = doc_url.clone();
         let referrer = referrer.clone();
+        let csp_task = Arc::clone(&csp);
         let url = task.url;
         let resource_type = task.resource_type;
         let preloaded = task.preloaded;
+        let nonce = task.nonce;
         let fut = async move {
             if let Some(handle) = preloaded {
                 match handle.finish().await {
@@ -514,8 +548,15 @@ pub(super) async fn fetch_module_sources_wave(
                         } else if let Err(reason) = subresource_passes_corp_and_sri(
                             &resp,
                             doc_url_task.as_ref(),
+                            Some("anonymous"),
                             None,
-                            None,
+                        ) {
+                            Err(format!("Blocked module {url} ({reason})"))
+                        } else if let Err(reason) = resp_passes_module_csp(
+                            &resp,
+                            doc_url_task.as_ref(),
+                            &csp_task,
+                            nonce.as_deref().unwrap_or(""),
                         ) {
                             Err(format!("Blocked module {url} ({reason})"))
                         } else {
@@ -554,8 +595,15 @@ pub(super) async fn fetch_module_sources_wave(
                         if let Err(reason) = subresource_passes_corp_and_sri(
                             &resp,
                             doc_url_task.as_ref(),
+                            Some("anonymous"),
                             None,
-                            None,
+                        ) {
+                            Err(format!("Blocked module {url} ({reason})"))
+                        } else if let Err(reason) = resp_passes_module_csp(
+                            &resp,
+                            doc_url_task.as_ref(),
+                            &csp_task,
+                            nonce.as_deref().unwrap_or(""),
                         ) {
                             Err(format!("Blocked module {url} ({reason})"))
                         } else {
@@ -637,7 +685,7 @@ pub(super) async fn fetch_module_sources_wave(
             if !settled[k] && !out.contains_key(&url) && started[k].load(Ordering::Relaxed) {
                 inflight_handoff.insert(
                     url.clone(),
-                    handle.into_module_preload_handle(url, doc_url.clone(), None),
+                    handle.into_module_preload_handle(url, doc_url.clone(), csp.clone(), None),
                 );
             }
         }

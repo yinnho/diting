@@ -32,14 +32,20 @@ use super::super::state::SessionError;
 
 static PAUSE_EVAL_CALL_ID: AtomicI32 = AtomicI32::new(1_000_000_000);
 static PAUSE_OID_SEQ: AtomicU64 = AtomicU64::new(1_000_000);
+static NEXT_ACTOR_GEN: AtomicU64 = AtomicU64::new(1);
 
-type PauseEntry = (InspectorHandle, Arc<AtomicBool>);
+pub(crate) fn next_actor_gen() -> u64 {
+    NEXT_ACTOR_GEN.fetch_add(1, Ordering::Relaxed)
+}
+
+type PauseEntry = (InspectorHandle, Arc<AtomicBool>, u64);
 static PAUSE_HANDLES: LazyLock<RwLock<HashMap<String, PauseEntry>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
 type WorkerActiveSession = Arc<Mutex<Option<String>>>;
 
 struct IsolateInterruptEntry {
+    actor_gen: u64,
     realm_id: i64,
     isolate_handle: IsolateHandle,
     active_js: Arc<AtomicBool>,
@@ -51,7 +57,7 @@ struct IsolateInterruptEntry {
 static ISOLATE_INTERRUPTS: LazyLock<RwLock<HashMap<String, IsolateInterruptEntry>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
-static WORKER_ACTIVE_SESSIONS: LazyLock<RwLock<HashMap<String, WorkerActiveSession>>> =
+static WORKER_ACTIVE_SESSIONS: LazyLock<RwLock<HashMap<String, (u64, WorkerActiveSession)>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
 const PAUSED_LAYOUT_METRICS: &str = "(function(){\
@@ -87,40 +93,71 @@ pub(crate) fn notify_enqueued() {
     });
 }
 
-pub(crate) fn register_worker_active_session(
+pub(crate) fn register_worker_active_session_gen(
     engine_session: &str,
+    actor_gen: u64,
     active_session: WorkerActiveSession,
 ) {
     if let Ok(mut map) = WORKER_ACTIVE_SESSIONS.write() {
-        map.insert(engine_session.to_string(), Arc::clone(&active_session));
+        map.insert(
+            engine_session.to_string(),
+            (actor_gen, Arc::clone(&active_session)),
+        );
     }
     if let Ok(mut map) = ISOLATE_INTERRUPTS.write() {
         if let Some(entry) = map.get_mut(engine_session) {
-            entry.worker_active_session = Some(active_session);
+            if entry.actor_gen == actor_gen || entry.actor_gen == 0 {
+                entry.actor_gen = actor_gen;
+                entry.worker_active_session = Some(active_session);
+            }
         }
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn register_worker_active_session(
+    engine_session: &str,
+    active_session: WorkerActiveSession,
+) {
+    register_worker_active_session_gen(engine_session, 0, active_session);
+}
+
+pub(crate) fn clear_worker_active_session_if_gen(engine_session: &str, actor_gen: u64) {
+    if let Ok(mut map) = WORKER_ACTIVE_SESSIONS.write() {
+        if map
+            .get(engine_session)
+            .is_some_and(|(g, _)| *g == actor_gen)
+        {
+            map.remove(engine_session);
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn clear_worker_active_session(engine_session: &str) {
     if let Ok(mut map) = WORKER_ACTIVE_SESSIONS.write() {
         map.remove(engine_session);
     }
 }
 
-pub(crate) fn register_isolate_handle(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn register_isolate_handle_gen(
     engine_session: &str,
+    actor_gen: u64,
     realm_id: i64,
     isolate_handle: IsolateHandle,
     active_js: Arc<AtomicBool>,
     cdp_terminated: Arc<AtomicBool>,
     inspector: Option<InspectorInterruptHandle>,
 ) {
-    let worker_active_session = WORKER_ACTIVE_SESSIONS
-        .read()
-        .ok()
-        .and_then(|map| map.get(engine_session).cloned());
-    register_isolate_handle_scoped(
+    let worker_active_session = WORKER_ACTIVE_SESSIONS.read().ok().and_then(|map| {
+        map.get(engine_session)
+            .filter(|(g, _)| actor_gen == 0 || *g == actor_gen || *g == 0)
+            .map(|(_, w)| w.clone())
+    });
+    register_isolate_handle_scoped_gen(
         engine_session,
+        actor_gen,
         realm_id,
         isolate_handle,
         active_js,
@@ -130,9 +167,30 @@ pub(crate) fn register_isolate_handle(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn register_isolate_handle_scoped(
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn register_isolate_handle(
     engine_session: &str,
+    realm_id: i64,
+    isolate_handle: IsolateHandle,
+    active_js: Arc<AtomicBool>,
+    cdp_terminated: Arc<AtomicBool>,
+    inspector: Option<InspectorInterruptHandle>,
+) {
+    register_isolate_handle_gen(
+        engine_session,
+        0,
+        realm_id,
+        isolate_handle,
+        active_js,
+        cdp_terminated,
+        inspector,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn register_isolate_handle_scoped_gen(
+    engine_session: &str,
+    actor_gen: u64,
     realm_id: i64,
     isolate_handle: IsolateHandle,
     active_js: Arc<AtomicBool>,
@@ -143,12 +201,15 @@ pub(crate) fn register_isolate_handle_scoped(
     if let Ok(mut map) = ISOLATE_INTERRUPTS.write() {
         let existing = map.get(engine_session);
         let preserved_inspector = existing
-            .filter(|e| e.realm_id == realm_id)
+            .filter(|e| e.realm_id == realm_id && (actor_gen == 0 || e.actor_gen == actor_gen))
             .and_then(|e| e.inspector.clone());
-        let preserved_worker = existing.and_then(|e| e.worker_active_session.clone());
+        let preserved_worker = existing
+            .filter(|e| actor_gen == 0 || e.actor_gen == actor_gen)
+            .and_then(|e| e.worker_active_session.clone());
         map.insert(
             engine_session.to_string(),
             IsolateInterruptEntry {
+                actor_gen,
                 realm_id,
                 isolate_handle,
                 active_js,
@@ -160,13 +221,50 @@ pub(crate) fn register_isolate_handle_scoped(
     }
 }
 
-pub(crate) fn attach_inspector_interrupt_handle(
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn register_isolate_handle_scoped(
     engine_session: &str,
+    realm_id: i64,
+    isolate_handle: IsolateHandle,
+    active_js: Arc<AtomicBool>,
+    cdp_terminated: Arc<AtomicBool>,
+    inspector: Option<InspectorInterruptHandle>,
+    worker_active_session: Option<WorkerActiveSession>,
+) {
+    register_isolate_handle_scoped_gen(
+        engine_session,
+        0,
+        realm_id,
+        isolate_handle,
+        active_js,
+        cdp_terminated,
+        inspector,
+        worker_active_session,
+    );
+}
+
+pub(crate) fn attach_inspector_interrupt_handle_gen(
+    engine_session: &str,
+    actor_gen: u64,
     inspector: InspectorInterruptHandle,
 ) {
     if let Ok(mut map) = ISOLATE_INTERRUPTS.write() {
         if let Some(entry) = map.get_mut(engine_session) {
-            entry.inspector = Some(inspector);
+            if entry.actor_gen == actor_gen || entry.actor_gen == 0 {
+                entry.inspector = Some(inspector);
+            }
+        }
+    }
+}
+
+pub(crate) fn clear_isolate_handle_if_gen(engine_session: &str, actor_gen: u64) {
+    if let Ok(mut map) = ISOLATE_INTERRUPTS.write() {
+        if map
+            .get(engine_session)
+            .is_some_and(|e| e.actor_gen == actor_gen)
+        {
+            map.remove(engine_session);
         }
     }
 }
@@ -174,6 +272,13 @@ pub(crate) fn attach_inspector_interrupt_handle(
 pub(crate) fn clear_isolate_handle(engine_session: &str) {
     if let Ok(mut map) = ISOLATE_INTERRUPTS.write() {
         map.remove(engine_session);
+    }
+}
+
+pub(crate) fn clear_session_worker_handles_if_gen(engine_session: &str, actor_gen: u64) {
+    let prefix = format!("{engine_session}#worker:");
+    if let Ok(mut map) = ISOLATE_INTERRUPTS.write() {
+        map.retain(|k, v| !(k.starts_with(&prefix) && v.actor_gen == actor_gen));
     }
 }
 
@@ -217,7 +322,7 @@ pub(crate) fn terminate_execution(engine_session: &str) -> bool {
         .ok()
         .and_then(|map| {
             map.get(engine_session)
-                .map(|((_, p), _)| p.load(Ordering::SeqCst))
+                .map(|((_, p), _, _)| p.load(Ordering::SeqCst))
         })
         .unwrap_or(false);
     let entry = ISOLATE_INTERRUPTS.read().ok().and_then(|map| {
@@ -238,7 +343,7 @@ pub(crate) fn terminate_execution(engine_session: &str) -> bool {
             WORKER_ACTIVE_SESSIONS
                 .read()
                 .ok()
-                .and_then(|m| m.get(engine_session).cloned())
+                .and_then(|m| m.get(engine_session).map(|(_, w)| w.clone()))
         });
     // Hold the worker's `active_session_id` mutex across the active-turn check
     // AND `handle.terminate_execution()` so `ActiveSessionGuard::drop` cannot
@@ -270,7 +375,7 @@ pub(crate) fn terminate_execution(engine_session: &str) -> bool {
     };
     drop(_worker_turn_guard);
     if let Ok(map) = PAUSE_HANDLES.read() {
-        if let Some(((tx, paused), _)) = map.get(engine_session) {
+        if let Some(((tx, paused), _, _)) = map.get(engine_session) {
             if paused.load(Ordering::SeqCst) {
                 let call_id = PAUSE_EVAL_CALL_ID.fetch_add(1, Ordering::Relaxed);
                 let (reply_tx, _reply_rx) = std::sync::mpsc::channel();
@@ -309,17 +414,22 @@ pub(crate) fn take_queued_interrupt(
 }
 
 pub(crate) fn register_pause_handle(engine_session: &str, handle: InspectorHandle) {
+    let cur_gen = WORKER_ACTIVE_SESSIONS
+        .read()
+        .ok()
+        .and_then(|m| m.get(engine_session).map(|(g, _)| *g))
+        .unwrap_or(0);
     if let Ok(mut map) = PAUSE_HANDLES.write() {
         map.insert(
             engine_session.to_string(),
-            (handle, Arc::new(AtomicBool::new(false))),
+            (handle, Arc::new(AtomicBool::new(false)), cur_gen),
         );
     }
 }
 
 pub(crate) fn set_normal_paused(engine_session: &str, active: bool) {
     if let Ok(map) = PAUSE_HANDLES.read() {
-        if let Some((_, normal)) = map.get(engine_session) {
+        if let Some((_, normal, _)) = map.get(engine_session) {
             normal.store(active, Ordering::SeqCst);
         }
     }
@@ -329,28 +439,42 @@ pub(crate) fn is_normal_paused(engine_session: &str) -> bool {
     active_pause_tx(engine_session).is_some()
 }
 
+pub(crate) fn clear_pause_handle_if_gen(engine_session: &str, actor_gen: u64) {
+    clear_pause_handle_inner(engine_session, Some(actor_gen));
+}
+
 pub(crate) fn clear_pause_handle(engine_session: &str) {
+    clear_pause_handle_inner(engine_session, None);
+}
+
+fn clear_pause_handle_inner(engine_session: &str, only_gen: Option<u64>) {
     let worker_active = ISOLATE_INTERRUPTS
         .write()
         .ok()
         .and_then(|mut map| {
-            map.get_mut(engine_session).map(|entry| {
+            map.get_mut(engine_session).and_then(|entry| {
+                if only_gen.is_some_and(|g| entry.actor_gen != g) {
+                    return None;
+                }
                 entry.inspector = None;
-                entry.worker_active_session.clone()
+                Some(entry.worker_active_session.clone())
             })
         })
         .flatten()
         .or_else(|| {
-            WORKER_ACTIVE_SESSIONS
-                .read()
-                .ok()
-                .and_then(|m| m.get(engine_session).cloned())
+            WORKER_ACTIVE_SESSIONS.read().ok().and_then(|m| {
+                m.get(engine_session)
+                    .filter(|(g, _)| only_gen.is_none_or(|want| *g == want))
+                    .map(|(_, w)| w.clone())
+            })
         });
-    let removed = PAUSE_HANDLES
-        .write()
-        .ok()
-        .and_then(|mut map| map.remove(engine_session));
-    if let Some(((tx, paused), normal)) = removed {
+    let removed = PAUSE_HANDLES.write().ok().and_then(|mut map| {
+        if only_gen.is_some_and(|want| map.get(engine_session).is_none_or(|(_, _, g)| *g != want)) {
+            return None;
+        }
+        map.remove(engine_session)
+    });
+    if let Some(((tx, paused), normal, _)) = removed {
         normal.store(false, Ordering::SeqCst);
         if paused.load(Ordering::SeqCst)
             && is_active_on_worker(engine_session, worker_active.as_ref())
@@ -373,7 +497,7 @@ fn active_pause_tx(
     i64,
 )> {
     let guard = PAUSE_HANDLES.read().ok()?;
-    let ((tx, paused), normal) = guard.get(engine_session)?;
+    let ((tx, paused), normal, _) = guard.get(engine_session)?;
     if paused.load(Ordering::SeqCst) && normal.load(Ordering::SeqCst) {
         let realm_id = ISOLATE_INTERRUPTS
             .read()
@@ -921,6 +1045,55 @@ mod tests {
                 clear_worker_active_session("test_pause_eval_s_a");
                 clear_isolate_handle("test_pause_eval_inherit");
                 clear_worker_active_session("test_pause_eval_inherit");
+            })
+            .expect("spawn test thread");
+        handle.join().expect("test thread panicked");
+    }
+
+    #[test]
+    fn wave_r_p1_8_stale_actor_gen_drop_does_not_clear_newer_actor_handles() {
+        let handle = std::thread::Builder::new()
+            .name("test-pause-eval-gen".to_string())
+            .stack_size(crate::server::v8_stack_size())
+            .spawn(|| {
+                let mut js = diting::diting_js::runtime::JsRuntime::new();
+                let (iso_handle, active_js, cdp_terminated) = js.isolate_interrupt_state();
+                let sid = "test_wave_r_gen_sid";
+                let g1 = next_actor_gen();
+                let g2 = next_actor_gen();
+                assert!(g2 > g1);
+
+                register_isolate_handle_gen(
+                    sid,
+                    g1,
+                    1,
+                    iso_handle.clone(),
+                    active_js.clone(),
+                    cdp_terminated.clone(),
+                    None,
+                );
+                register_isolate_handle_gen(
+                    sid,
+                    g2,
+                    2,
+                    iso_handle,
+                    active_js.clone(),
+                    cdp_terminated,
+                    None,
+                );
+
+                // Stale actor `g1` exiting later must NOT remove `g2`'s registration!
+                clear_isolate_handle_if_gen(sid, g1);
+                active_js.store(true, Ordering::SeqCst);
+                assert!(
+                    is_active_js(sid),
+                    "stale actor_gen drop must not erase newer actor_gen's isolate handle"
+                );
+
+                // Matching `g2` cleanup removes it cleanly.
+                clear_isolate_handle_if_gen(sid, g2);
+                assert!(!is_active_js(sid));
+                active_js.store(false, Ordering::SeqCst);
             })
             .expect("spawn test thread");
         handle.join().expect("test thread panicked");

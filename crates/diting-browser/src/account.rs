@@ -334,8 +334,11 @@ pub fn delete(owner: &str, name: &str) -> bool {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     live.entries.remove(&key);
     drop(live);
-    let prefix = format!("{}::", storage_partition_for(owner, name));
+    let part = storage_partition_for(owner, name);
+    let prefix = format!("{part}::");
     diting::diting_js::ops::clear_storage_partition(&prefix);
+    diting::diting_js::ops::clear_sw_partition(&part);
+    crate::session::evict_dormant_for_account_best_effort(owner, name);
     crate::store::delete_account(owner, name)
 }
 

@@ -712,35 +712,52 @@ pub(crate) fn exec_script_in_child<'s>(
     let child_ctx = ensure_child_context_for_win(scope, top_global, win)?;
     let is_xo = is_win_xo_or_sb(scope, win);
     let saved_inc = super::iframe_nav::swap_incumbent_window(scope, top_global, win.into());
-    let res = {
+    let (res, caught_exc, terminated) = {
         let _xo_guard = crate::realm_state::enter_xo_child_guard(scope, is_xo);
         let cscope = &mut v8::ContextScope::new(scope, child_ctx);
-        let src = v8::String::new(cscope, code_str)?;
-        let script = if !origin_str.is_empty() {
-            let name = v8_str(cscope, &origin_str);
-            let origin = v8::ScriptOrigin::new(
-                cscope,
-                name.into(),
-                0,
-                0,
-                false,
-                -1,
-                None,
-                false,
-                false,
-                false,
-                None,
-            );
-            v8::Script::compile(cscope, src, Some(&origin))?
+        v8::tc_scope!(let tc, cscope);
+        let r = (|| {
+            let src = v8::String::new(tc, code_str)?;
+            let script = if !origin_str.is_empty() {
+                let name = v8_str(tc, &origin_str);
+                let origin = v8::ScriptOrigin::new(
+                    tc,
+                    name.into(),
+                    0,
+                    0,
+                    false,
+                    -1,
+                    None,
+                    false,
+                    false,
+                    false,
+                    None,
+                );
+                v8::Script::compile(tc, src, Some(&origin))?
+            } else {
+                v8::Script::compile(tc, src, None)?
+            };
+            if is_xo {
+                crate::realm_state::record_xo_child_script_id(tc, script.script_id());
+            }
+            script.run(tc)
+        })();
+        let term = tc.has_terminated() || tc.is_execution_terminating();
+        let ex = if !term && tc.has_caught() {
+            let e = tc.exception();
+            tc.reset();
+            e
         } else {
-            v8::Script::compile(cscope, src, None)?
+            None
         };
-        if is_xo {
-            crate::realm_state::record_xo_child_script_id(cscope, script.script_id());
-        }
-        script.run(cscope)
+        (r, ex, term)
     };
-    super::iframe_nav::restore_incumbent_window(scope, top_global, saved_inc);
+    if !terminated {
+        super::iframe_nav::restore_incumbent_window(scope, top_global, saved_inc);
+        if let Some(ex) = caught_exc {
+            scope.throw_exception(ex);
+        }
+    }
     res
 }
 
@@ -758,14 +775,29 @@ pub(crate) fn eval_in_child<'s>(
     let child_ctx = ensure_child_context_for_win(scope, top_global, win)?;
     let is_xo = is_win_xo_or_sb(scope, win);
     let saved_inc = super::iframe_nav::swap_incumbent_window(scope, top_global, win.into());
-    let res = {
+    let (res, caught_exc, terminated) = {
         let _xo_guard = crate::realm_state::enter_xo_child_guard(scope, is_xo);
         let cscope = &mut v8::ContextScope::new(scope, child_ctx);
-        let child_proxy = child_ctx.global(cscope);
-        prop_fn(cscope, child_proxy, "eval")
-            .and_then(|ef| ef.call(cscope, child_proxy.into(), &[code]))
+        v8::tc_scope!(let tc, cscope);
+        let child_proxy = child_ctx.global(tc);
+        let r = prop_fn(tc, child_proxy, "eval")
+            .and_then(|ef| ef.call(tc, child_proxy.into(), &[code]));
+        let term = tc.has_terminated() || tc.is_execution_terminating();
+        let ex = if !term && tc.has_caught() {
+            let e = tc.exception();
+            tc.reset();
+            e
+        } else {
+            None
+        };
+        (r, ex, term)
     };
-    super::iframe_nav::restore_incumbent_window(scope, top_global, saved_inc);
+    if !terminated {
+        super::iframe_nav::restore_incumbent_window(scope, top_global, saved_inc);
+        if let Some(ex) = caught_exc {
+            scope.throw_exception(ex);
+        }
+    }
     res
 }
 
@@ -783,15 +815,30 @@ pub(crate) fn construct_function_in_child<'s>(
     let child_ctx = ensure_child_context_for_win(scope, top_global, win)?;
     let is_xo = is_win_xo_or_sb(scope, win);
     let saved_inc = super::iframe_nav::swap_incumbent_window(scope, top_global, win.into());
-    let res = {
+    let (res, caught_exc, terminated) = {
         let _xo_guard = crate::realm_state::enter_xo_child_guard(scope, is_xo);
         let cscope = &mut v8::ContextScope::new(scope, child_ctx);
-        let child_proxy = child_ctx.global(cscope);
-        prop_fn(cscope, child_proxy, "Function")
-            .and_then(|fc| fc.new_instance(cscope, fn_args))
-            .map(Local::<v8::Value>::from)
+        v8::tc_scope!(let tc, cscope);
+        let child_proxy = child_ctx.global(tc);
+        let r = prop_fn(tc, child_proxy, "Function")
+            .and_then(|fc| fc.new_instance(tc, fn_args))
+            .map(Local::<v8::Value>::from);
+        let term = tc.has_terminated() || tc.is_execution_terminating();
+        let ex = if !term && tc.has_caught() {
+            let e = tc.exception();
+            tc.reset();
+            e
+        } else {
+            None
+        };
+        (r, ex, term)
     };
-    super::iframe_nav::restore_incumbent_window(scope, top_global, saved_inc);
+    if !terminated {
+        super::iframe_nav::restore_incumbent_window(scope, top_global, saved_inc);
+        if let Some(ex) = caught_exc {
+            scope.throw_exception(ex);
+        }
+    }
     res
 }
 

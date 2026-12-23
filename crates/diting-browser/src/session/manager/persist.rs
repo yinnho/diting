@@ -218,7 +218,7 @@ impl SessionManager {
         let owner_s = owner.to_string();
         let name_s = name.to_string();
         let res = tokio::task::spawn_blocking(move || {
-            crate::store::mutate_account(&owner_s, &name_s, |rec| {
+            crate::store::mutate_account_if_exists(&owner_s, &name_s, |rec| {
                 if rec.get("verify").is_some_and(|v| v.is_object()) {
                     record["verify"] = rec["verify"].clone();
                 }
@@ -230,7 +230,7 @@ impl SessionManager {
         })
         .await;
         match res {
-            Ok(Ok(())) => {}
+            Ok(Ok(_)) => {}
             Ok(Err(e)) => tracing::debug!("account save failed for {name}: {e}"),
             Err(e) => tracing::debug!("account save task failed for {name}: {e}"),
         }
@@ -441,15 +441,17 @@ impl SessionManager {
                 match account {
                     Some((owner, name)) => {
                         let _ = tokio::task::spawn_blocking(move || {
-                            if let Err(e) = crate::store::mutate_account(&owner, &name, |rec| {
-                                if rec.get("verify").is_some_and(|v| v.is_object()) {
-                                    state["verify"] = rec["verify"].clone();
-                                }
-                                if rec.get("persona").is_some_and(|v| v.is_object()) {
-                                    state["persona"] = rec["persona"].clone();
-                                }
-                                *rec = state;
-                            }) {
+                            if let Err(e) =
+                                crate::store::mutate_account_if_exists(&owner, &name, |rec| {
+                                    if rec.get("verify").is_some_and(|v| v.is_object()) {
+                                        state["verify"] = rec["verify"].clone();
+                                    }
+                                    if rec.get("persona").is_some_and(|v| v.is_object()) {
+                                        state["persona"] = rec["persona"].clone();
+                                    }
+                                    *rec = state;
+                                })
+                            {
                                 tracing::debug!("account shutdown save failed for {name}: {e}");
                             }
                         })
@@ -598,6 +600,7 @@ impl SessionManager {
                 last_active: std::time::Instant::now(),
                 account: None,
                 use_proxy: false,
+                zombie_revives: 0,
             },
         );
         tracing::info!(
@@ -612,6 +615,56 @@ impl SessionManager {
     /// per-session SQLite snapshots) so the next working command revives the
     /// same `session_id` on a fresh dedicated worker instead of silently
     /// disappearing with 404.
+    ///
+    /// Lands the recovery shell on `about:blank` (`url: None`) and caps
+    /// consecutive zombie revivals at `MAX_ZOMBIE_ACCOUNT_REVIVES` so a
+    /// poisoned URL cannot trigger an unbounded 32 MiB OS-thread / V8-isolate
+    /// leak loop.
+    /// Snapshot a live account-backed session's metadata into a dormant recovery
+    /// shell so persistent/zombie evictions never 404 even though account
+    /// sessions omit per-session SQLite snapshots.
+    ///
+    /// When `bump_zombie` is true:
+    /// - Caps consecutive zombie revivals at `MAX_ZOMBIE_ACCOUNT_REVIVES` (3).
+    /// - On the 1st zombie (`zombie_revives == 0`), preserves `live_url` for
+    ///   non-navigation revives while `Navigate`/`SetContent` (`skip_start_url`)
+    ///   still bypasses it completely.
+    /// - On repeated consecutive zombies (`zombie_revives >= 1`), drops `url`
+    ///   to `None` (`about:blank`, keeping cookie jar + storage partition) so a
+    ///   poisoned URL can never trigger an unbounded thread/isolate leak loop.
+    pub(super) fn build_account_shell_from_live(
+        &self,
+        session_id: &str,
+        bump_zombie: bool,
+    ) -> Option<DormantSession> {
+        const MAX_ZOMBIE_ACCOUNT_REVIVES: u8 = 3;
+        let s = self.sessions.get(session_id)?;
+        let (owner, name) = s.account.as_ref()?;
+        if bump_zombie && s.zombie_revives >= MAX_ZOMBIE_ACCOUNT_REVIVES {
+            return None;
+        }
+        let url = if bump_zombie && s.zombie_revives >= 1 {
+            None
+        } else {
+            let live = s.nav_frame.live_url();
+            (!live.is_empty() && live != "about:blank").then_some(live)
+        };
+        Some(DormantSession {
+            url,
+            keepalive: s.keepalive,
+            persistent: s.persistent,
+            timeout: s.timeout,
+            last_active: std::time::Instant::now(),
+            account: Some((owner.clone(), name.clone())),
+            use_proxy: s.use_proxy,
+            zombie_revives: if bump_zombie {
+                s.zombie_revives.saturating_add(1)
+            } else {
+                s.zombie_revives
+            },
+        })
+    }
+
     pub(super) fn evict_zombie_and_preserve_account(&mut self, session_id: &str) -> bool {
         let Some(s) = self.sessions.get(session_id) else {
             return false;
@@ -619,15 +672,7 @@ impl SessionManager {
         if !diting::diting_js::runtime::is_zombie_realm(s.thread, s.nav_frame.realm_id()) {
             return false;
         }
-        let account_shell = s.account.as_ref().map(|(owner, name)| DormantSession {
-            url: Some(s.nav_frame.live_url()).filter(|u| !u.is_empty()),
-            keepalive: s.keepalive,
-            persistent: true,
-            timeout: s.timeout,
-            last_active: std::time::Instant::now(),
-            account: Some((owner.clone(), name.clone())),
-            use_proxy: s.use_proxy,
-        });
+        let account_shell = self.build_account_shell_from_live(session_id, true);
         crate::runtime_pool::quarantine_session_for_dedicated_worker(session_id);
         if account_shell.is_some() {
             tracing::warn!(
@@ -638,17 +683,31 @@ impl SessionManager {
         }
         self.close_inner(session_id, false);
         if let Some(shell) = account_shell {
-            self.dormant.insert(session_id.to_string(), shell);
+            self.insert_dormant_bounded(session_id.to_string(), shell);
         }
         true
+    }
+
+    pub(super) fn insert_dormant_bounded(&mut self, session_id: String, shell: DormantSession) {
+        if !self.dormant.contains_key(&session_id) && self.dormant.len() >= MAX_DORMANT_SESSIONS {
+            if let Some(oldest_id) = self
+                .dormant
+                .iter()
+                .min_by_key(|(_, d)| d.last_active)
+                .map(|(id, _)| id.clone())
+            {
+                self.dormant.remove(&oldest_id);
+            }
+        }
+        self.dormant.insert(session_id, shell);
     }
 
     /// Post-`ThreadDied` cleanup after `await_reply_for_realm` gave up: drops
     /// culprit realms immediately (keeping an account recovery shell when
     /// authenticated), and for persistent innocent siblings stuck behind a
     /// wedged sibling past `SIBLING_ZOMBIE_GRACE` drops their stale handle
-    /// (preserving the snapshot) so the next request auto-revives on a healthy
-    /// worker.
+    /// (preserving the snapshot or account shell) so the next request
+    /// auto-revives on a healthy worker.
     pub(super) fn evict_after_thread_died_inner(&mut self, session_id: &str) -> bool {
         if self.evict_zombie_and_preserve_account(session_id) {
             return true;
@@ -660,7 +719,11 @@ impl SessionManager {
             tracing::warn!(
                 "session {session_id}: sibling wedged shared worker past grace — detaching persistent handle for clean revive"
             );
+            let account_shell = self.build_account_shell_from_live(session_id, false);
             self.close_inner(session_id, false);
+            if let Some(shell) = account_shell {
+                self.insert_dormant_bounded(session_id.to_string(), shell);
+            }
             return true;
         }
         false
@@ -668,20 +731,31 @@ impl SessionManager {
 
     /// Promote an account-backed dormant recovery shell onto a fresh dedicated
     /// worker using the account store's live cookie jar and storage partition.
-    pub(super) fn revive_dormant_account(&mut self, session_id: &str) -> bool {
-        let is_account = self
-            .dormant
-            .get(session_id)
-            .is_some_and(|d| d.account.is_some());
-        if !is_account {
+    pub(super) fn revive_dormant_account(
+        &mut self,
+        session_id: &str,
+        skip_start_url: bool,
+    ) -> bool {
+        let Some((owner, name)) = self.dormant.get(session_id).and_then(|d| d.account.clone())
+        else {
+            return false;
+        };
+        // Never revive a recovery shell after the underlying account was deleted.
+        if crate::store::load_account(&owner, &name).is_none() {
+            self.dormant.remove(session_id);
             return false;
         }
         let Some(d) = self.dormant.remove(session_id) else {
             return false;
         };
-        self.spawn_session(
+        let start_url = if skip_start_url {
+            None
+        } else {
+            d.url.as_deref()
+        };
+        let ok = self.spawn_session(
             session_id,
-            d.url.as_deref(),
+            start_url,
             d.use_proxy,
             Vec::new(),
             Vec::new(),
@@ -690,13 +764,36 @@ impl SessionManager {
             None,
             d.keepalive,
             d.persistent,
-            d.account,
+            d.account.clone(),
             None,
             None,
             None,
             None,
             None,
-        )
+        );
+        if ok {
+            if let Some(s) = self.sessions.get_mut(session_id) {
+                s.zombie_revives = if skip_start_url { 0 } else { d.zombie_revives };
+            }
+            true
+        } else {
+            // Preserve the dormant shell on transient worker-spawn failure.
+            self.insert_dormant_bounded(session_id.to_string(), d);
+            false
+        }
+    }
+}
+
+/// Best-effort synchronous cleanup invoked from `account::delete` to drop any
+/// in-memory dormant recovery shells referencing the deleted account.
+pub(crate) fn evict_dormant_for_account_best_effort(owner: &str, name: &str) {
+    let norm = crate::store::norm_owner(owner);
+    if let Ok(mut mgr) = super::SESSIONS.try_lock() {
+        mgr.dormant.retain(|_, d| {
+            !d.account
+                .as_ref()
+                .is_some_and(|(o, n)| crate::store::norm_owner(o) == norm && n == name)
+        });
     }
 }
 
@@ -1219,5 +1316,41 @@ mod restore_mode_tests {
         };
         let huge_state = build_login_state_value(&huge_cookies, false, true, 480, Some(true));
         assert!(bound_login_state_value("s_huge_cookie", huge_state).is_none());
+    }
+
+    #[test]
+    fn wave_r_p1_9_10_dormant_account_shell_bounded_and_visible_in_list() {
+        let mut mgr = SessionManager {
+            sessions: HashMap::new(),
+            snapshots: super::super::super::state::SnapshotStore::Memory(std::sync::Arc::new(
+                std::sync::Mutex::new(HashMap::new()),
+            )),
+            dormant: HashMap::new(),
+        };
+        for i in 0..(MAX_DORMANT_SESSIONS + 5) {
+            mgr.insert_dormant_bounded(
+                format!("s_d_{i}"),
+                DormantSession {
+                    url: None,
+                    keepalive: false,
+                    persistent: false,
+                    timeout: Duration::from_secs(300),
+                    last_active: std::time::Instant::now(),
+                    account: Some(("owner1".to_string(), format!("acct_{i}"))),
+                    use_proxy: false,
+                    zombie_revives: 1,
+                },
+            );
+        }
+        assert_eq!(
+            mgr.dormant.len(),
+            MAX_DORMANT_SESSIONS,
+            "insert_dormant_bounded must enforce MAX_DORMANT_SESSIONS"
+        );
+        let listed = mgr.list();
+        assert!(
+            listed.iter().any(|e| e.dormant && e.account.is_some()),
+            "SessionManager::list must report dormant account name instead of hardcoding None"
+        );
     }
 }

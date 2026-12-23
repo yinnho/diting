@@ -209,6 +209,8 @@ pub(super) async fn fetch_module_code(
             }
             prev_origin = hop_orig;
         }
+        let mut hop_eff_origin = initiator_origin.clone();
+        let mut hop_prev_origin = specifier.origin().ascii_serialization();
         for hop in &resp.redirect_hops {
             if is_module_url_blocked(&hop.url, blocked_urls) {
                 return Err(format!(
@@ -223,6 +225,32 @@ pub(super) async fn fetch_module_code(
                         hop.url
                     ));
                 }
+                let hu_orig = hu.origin().ascii_serialization();
+                // Fetch §4.4 / HTML §8.1.5.2: `hop.headers` are the 3xx response
+                // headers returned by `hop_prev_origin` (which redirected to
+                // `hop.url`). Whenever that responding hop was cross-origin to
+                // `hop_eff_origin`, its 3xx response must pass CORS ACAO validation.
+                if !hop_eff_origin.is_empty() && hop_prev_origin != hop_eff_origin {
+                    let acao = hop
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("access-control-allow-origin"))
+                        .map(|(_, v)| v.trim())
+                        .unwrap_or("");
+                    if acao != "*" && acao != hop_eff_origin {
+                        return Err(format!(
+                            "Failed to fetch module {}: redirect hop from {} to {} blocked by CORS policy",
+                            url, hop_prev_origin, hop.url
+                        ));
+                    }
+                }
+                if !hop_eff_origin.is_empty()
+                    && hu_orig != hop_prev_origin
+                    && hop_eff_origin != hop_prev_origin
+                {
+                    hop_eff_origin = "null".to_string();
+                }
+                hop_prev_origin = hu_orig;
             }
         }
         if is_module_url_blocked(resp.url.as_str(), blocked_urls) {

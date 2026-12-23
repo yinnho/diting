@@ -123,21 +123,33 @@ pub(super) fn parse_storage_seed(
 
 pub(super) struct WorkerActiveSessionReg {
     session_id: String,
+    actor_gen: u64,
 }
 
 impl WorkerActiveSessionReg {
     pub(super) fn register(
         session_id: String,
+        actor_gen: u64,
         active_slot: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     ) -> Self {
-        super::super::pause_eval::register_worker_active_session(&session_id, active_slot);
-        Self { session_id }
+        super::super::pause_eval::register_worker_active_session_gen(
+            &session_id,
+            actor_gen,
+            active_slot,
+        );
+        Self {
+            session_id,
+            actor_gen,
+        }
     }
 }
 
 impl Drop for WorkerActiveSessionReg {
     fn drop(&mut self) {
-        super::super::pause_eval::clear_worker_active_session(&self.session_id);
+        super::super::pause_eval::clear_worker_active_session_if_gen(
+            &self.session_id,
+            self.actor_gen,
+        );
     }
 }
 

@@ -596,6 +596,7 @@ impl PreloadedScript {
         mut self,
         url: String,
         doc_url: Option<Url>,
+        csp: Arc<diting_js::security::CspPolicyList>,
         rt_sink: Option<Arc<std::sync::Mutex<Vec<diting_js::ops::ResourceTimingRecord>>>>,
     ) -> diting_js::module_loader::PreloadedModuleHandle {
         let (tx, rx) = tokio::sync::watch::channel(None);
@@ -635,10 +636,17 @@ impl PreloadedScript {
                         super::scripts_security::subresource_passes_corp_and_sri(
                             &resp_arc,
                             doc_url.as_ref(),
-                            None,
+                            Some("anonymous"),
                             None,
                         )
                     {
+                        Err(format!("Blocked module {url} ({reason})"))
+                    } else if let Err(reason) = super::scripts_security::resp_passes_module_csp(
+                        &resp_arc,
+                        doc_url.as_ref(),
+                        &csp,
+                        "",
+                    ) {
                         Err(format!("Blocked module {url} ({reason})"))
                     } else {
                         let content_type = resp_arc.content_type().unwrap_or("").to_string();
@@ -707,6 +715,7 @@ struct SeenTransitiveBudget {
 struct PreloadedModuleGraphInner {
     page_url: Option<Url>,
     import_map: Arc<diting_js::ImportMap>,
+    csp: Arc<diting_js::security::CspPolicyList>,
     blocked_patterns: Arc<Vec<String>>,
     transport: SubresourceTransport,
     budget_ms: u64,
@@ -732,9 +741,11 @@ pub(super) struct PreloadedModuleGraph {
 }
 
 impl PreloadedModuleGraph {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         page_url: Option<Url>,
         import_map: Arc<diting_js::ImportMap>,
+        csp: Arc<diting_js::security::CspPolicyList>,
         blocked_patterns: Vec<String>,
         transport: SubresourceTransport,
         budget_ms: u64,
@@ -746,6 +757,7 @@ impl PreloadedModuleGraph {
             inner: Arc::new(PreloadedModuleGraphInner {
                 page_url,
                 import_map,
+                csp,
                 blocked_patterns: Arc::new(blocked_patterns),
                 transport,
                 budget_ms,
@@ -884,6 +896,10 @@ fn spawn_transitive_module_deps(
                 .blocked_patterns
                 .iter()
                 .any(|p| diting_net::url_pattern_matches(p, &full_url))
+            || (!inner.csp.is_empty()
+                && !inner
+                    .csp
+                    .allows_url_kind("script", inner.page_url.as_ref(), &resolved, None))
         {
             continue;
         }
@@ -973,8 +989,16 @@ fn spawn_transitive_module_deps(
                     if let Err(reason) = super::scripts_security::subresource_passes_corp_and_sri(
                         &resp,
                         inner_bg.page_url.as_ref(),
+                        Some("anonymous"),
                         None,
-                        None,
+                    ) {
+                        return Err(format!("Blocked module {full_url} ({reason})"));
+                    }
+                    if let Err(reason) = super::scripts_security::resp_passes_module_csp(
+                        &resp,
+                        inner_bg.page_url.as_ref(),
+                        &inner_bg.csp,
+                        "",
                     ) {
                         return Err(format!("Blocked module {full_url} ({reason})"));
                     }
@@ -1570,6 +1594,7 @@ mod tests {
             let graph = PreloadedModuleGraph::new(
                 Some(page_url.clone()),
                 import_map,
+                Arc::new(diting_js::security::CspPolicyList::default()),
                 Vec::new(),
                 transport.clone(),
                 5_000,
@@ -1741,6 +1766,7 @@ mod tests {
             let graph = PreloadedModuleGraph::new(
                 Some(page_url.clone()),
                 Arc::new(diting_js::ImportMap::default()),
+                Arc::new(diting_js::security::CspPolicyList::default()),
                 Vec::new(),
                 transport.clone(),
                 5_000,
@@ -1846,7 +1872,12 @@ mod tests {
             let preloaded = map
                 .remove(&(victim_url.clone(), ResourceType::ModuleScript))
                 .unwrap();
-            let mut handle = preloaded.into_module_preload_handle(victim_url, Some(doc_url), None);
+            let mut handle = preloaded.into_module_preload_handle(
+                victim_url,
+                Some(doc_url),
+                Arc::new(diting_js::security::CspPolicyList::default()),
+                None,
+            );
             let res = handle
                 .rx
                 .wait_for(|v| v.is_some())
@@ -1860,5 +1891,46 @@ mod tests {
             );
             server.abort();
         });
+    }
+
+    #[test]
+    fn wave_r_p1_2_resp_passes_module_csp_rejects_blocked_hop_and_final_url() {
+        let doc_url = Url::parse("https://app.test/index.html").unwrap();
+        let mut csp = diting_js::security::CspPolicyList::default();
+        csp.add_header_value("script-src https://app.test");
+
+        let mut resp = diting_net::Response {
+            url: Url::parse("https://evil.test/m.js").unwrap(),
+            status: 200,
+            headers: HashMap::new(),
+            body: Vec::new(),
+            from_cache: false,
+            redirected_from: vec![Url::parse("https://app.test/redir.js").unwrap()],
+            redirect_hops: vec![diting_net::RedirectHop {
+                url: "https://evil.test/m.js".to_string(),
+                status: 302,
+                ..Default::default()
+            }],
+            request_headers: HashMap::new(),
+            via_proxy: false,
+        };
+        assert!(
+            super::super::scripts_security::resp_passes_module_csp(&resp, Some(&doc_url), &csp, "")
+                .is_err(),
+            "redirect to disallowed final origin must be rejected by module CSP"
+        );
+
+        // Even if the final URL bounces back to https://app.test, an intermediate
+        // redirect hop to https://evil.test must still be rejected by CSP.
+        resp.url = Url::parse("https://app.test/final.js").unwrap();
+        resp.redirected_from = vec![
+            Url::parse("https://app.test/start.js").unwrap(),
+            Url::parse("https://evil.test/bounce.js").unwrap(),
+        ];
+        assert!(
+            super::super::scripts_security::resp_passes_module_csp(&resp, Some(&doc_url), &csp, "")
+                .is_err(),
+            "disallowed intermediate redirect hop must be rejected by module CSP"
+        );
     }
 }

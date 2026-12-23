@@ -649,9 +649,18 @@ impl Page {
             .any(|(_, rt)| *rt == diting_net::ResourceType::ModuleScript);
         let module_graph = if has_module_preloads && transport.callbacks.intercept_tx().is_none() {
             let import_map = super::preload::extract_document_import_map(dom, Some(&sheet_base));
+            let doc_csp = if self.bypass_csp {
+                std::sync::Arc::new(diting_js::security::CspPolicyList::default())
+            } else {
+                std::sync::Arc::new(super::scripts_security::extract_document_csp(
+                    &response.headers,
+                    dom,
+                ))
+            };
             Some(super::preload::PreloadedModuleGraph::new(
                 Some(response.url.clone()),
                 import_map,
+                doc_csp,
                 self.blocked_urls.clone(),
                 transport.clone(),
                 30_000,

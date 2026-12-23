@@ -391,11 +391,15 @@ impl SessionActor {
             let realm_id = js.realm_id();
             self.nav_shared.set_realm_id(js.vm_realm_id());
             if self.last_registered_realm != Some(realm_id) {
-                super::super::pause_eval::clear_session_worker_handles(&self.session_id);
+                super::super::pause_eval::clear_session_worker_handles_if_gen(
+                    &self.session_id,
+                    self.actor_gen,
+                );
                 let (handle, active_js, cdp_terminated) = js.isolate_interrupt_state();
                 let inspector = js.inspector_interrupt_handle();
-                super::super::pause_eval::register_isolate_handle(
+                super::super::pause_eval::register_isolate_handle_gen(
                     &self.session_id,
+                    self.actor_gen,
                     realm_id,
                     handle,
                     active_js,
@@ -403,16 +407,17 @@ impl SessionActor {
                     inspector,
                 );
                 let sid = self.session_id.clone();
+                let agen = self.actor_gen;
                 js.set_worker_isolate_hook(Some(std::sync::Arc::new(move |wid, state| {
                     let key = format!("{sid}#worker:{wid}");
                     match state {
                         Some((wh, wactive, wcdp)) => {
-                            super::super::pause_eval::register_isolate_handle(
-                                &key, 1, wh, wactive, wcdp, None,
+                            super::super::pause_eval::register_isolate_handle_gen(
+                                &key, agen, 1, wh, wactive, wcdp, None,
                             );
                         }
                         None => {
-                            super::super::pause_eval::clear_isolate_handle(&key);
+                            super::super::pause_eval::clear_isolate_handle_if_gen(&key, agen);
                         }
                     }
                 })));
@@ -436,8 +441,9 @@ impl SessionActor {
                 .as_ref()
                 .and_then(|j| j.inspector_interrupt_handle())
             {
-                super::super::pause_eval::attach_inspector_interrupt_handle(
+                super::super::pause_eval::attach_inspector_interrupt_handle_gen(
                     &self.session_id,
+                    self.actor_gen,
                     inspector,
                 );
             }

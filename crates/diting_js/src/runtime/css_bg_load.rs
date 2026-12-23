@@ -585,7 +585,7 @@ impl JsRuntime {
                         let tv = v8::Boolean::new(tc, true);
                         let mv = s_val(tc, "no-cors");
                         let cv = s_val(tc, "same-origin");
-                        set_prop(tc, init, "__diting_sw_only", tv.into());
+                        diting_webidl::global_priv_set(tc, init, b"diting#fetchSwOnly", tv.into());
                         set_prop(tc, init, "mode", mv.into());
                         set_prop(tc, init, "credentials", cv.into());
                         let sw_p = ff

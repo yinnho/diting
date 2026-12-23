@@ -489,6 +489,9 @@ pub(super) struct BrowserSession {
     /// Per-session async mutex serializing unlocked snapshot captures and writes
     /// so concurrent commands cannot overwrite newer state with older snapshots.
     pub(super) persist_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// Number of consecutive zombie-worker evictions/revivals this account
+    /// session has experienced (caps infinite thread-leak loops on poisoned URLs).
+    pub(super) zombie_revives: u8,
 }
 
 impl BrowserSession {
@@ -516,6 +519,7 @@ pub(crate) struct DormantSession {
     /// on a fresh dedicated worker directly from the account store.
     pub(super) account: Option<(String, String)>,
     pub(super) use_proxy: bool,
+    pub(super) zombie_revives: u8,
 }
 
 impl DormantSession {

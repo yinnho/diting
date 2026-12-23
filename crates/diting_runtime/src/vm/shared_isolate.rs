@@ -869,12 +869,14 @@ impl SharedIsolate {
             isolate,
             inspector,
             active_js,
+            active_realm_gate,
             ..
         } = self;
         let iso = isolate.as_mut().expect("SharedIsolate has been disposed");
         let _enter = IsolateEnterGuard::new(iso);
-        let bridge =
-            inspector.get_or_insert_with(|| InspectorBridge::create(iso, active_js.clone()));
+        let bridge = inspector.get_or_insert_with(|| {
+            InspectorBridge::create(iso, active_js.clone(), active_realm_gate.clone())
+        });
         bridge.register_context(iso, context, context_group_id);
         bridge
     }
@@ -908,8 +910,9 @@ impl SharedIsolate {
             *active_contexts > 1,
         );
         let _cped = TurnExitCpedGuard::new(iso, context, !_realm.was_nested());
-        let bridge =
-            inspector.get_or_insert_with(|| InspectorBridge::create(iso, active_js.clone()));
+        let bridge = inspector.get_or_insert_with(|| {
+            InspectorBridge::create(iso, active_js.clone(), active_realm_gate.clone())
+        });
         bridge.register_context(iso, context, context_group_id);
         let res = bridge.dispatch_for_group(context_group_id, call_id, message);
         bridge.drain_interrupt_queue();

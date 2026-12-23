@@ -347,6 +347,16 @@ pub(crate) fn try_construct_threaded_shared_worker(
     let slot = crate::webidl::core::runtime_shims::ensure_lift_slot(scope, this);
     set_prop(scope, slot, "port", page_port.into());
 
+    // Enforce `worker-src` / `child-src` / `default-src` CSP BEFORE checking
+    // `shared_workers.lookup_live(&key)` so a document with `worker-src 'none'`
+    // cannot attach to an already-running SharedWorker from a sibling tab.
+    let csp_allowed = check_doc_worker_csp(scope, global, abs_url)
+        && check_worker_csp_rust(scope, global, "worker", abs_url);
+    if !csp_allowed {
+        schedule_sw_error(scope, global, this);
+        return true;
+    }
+
     // HTML §10.2.6.4 step 11: check for an existing matching SharedWorker
     // BEFORE fetching the script (so `extendedLifetime` Blob URL SharedWorkers
     // reconnect even after the creator popup revoked the blob URL on unload).
@@ -377,14 +387,6 @@ pub(crate) fn try_construct_threaded_shared_worker(
         {
             schedule_sw_error(scope, global, this);
         }
-        return true;
-    }
-
-    // No live SharedWorker matched — validate CSP, origin, and script source.
-    let csp_allowed = check_doc_worker_csp(scope, global, abs_url)
-        && check_worker_csp_rust(scope, global, "worker", abs_url);
-    if !csp_allowed {
-        schedule_sw_error(scope, global, this);
         return true;
     }
 
@@ -465,7 +467,7 @@ pub(crate) fn try_construct_threaded_shared_worker(
         .unwrap_or(0.0);
     let parent_is_secure_context = get_prop(scope, global, "isSecureContext")
         .map(|v| v.boolean_value(scope))
-        .unwrap_or(true);
+        .unwrap_or(false);
     let parent_coi = prop_bool(scope, global, "crossOriginIsolated");
 
     let is_local_scheme = lower.starts_with("blob:")
@@ -521,12 +523,12 @@ pub(crate) fn try_construct_threaded_shared_worker(
         snapshotted_blob,
         nesting_depth: 1,
         parent_wid: None,
-        parent_waker: waker,
+        parent_waker: waker.clone(),
     };
 
     match host.spawn_worker(spec) {
         Ok(ctrl) => {
-            if !shared_workers.insert(SharedWorkerEntry {
+            match shared_workers.insert_or_get_existing(SharedWorkerEntry {
                 key,
                 wid: wid_s,
                 worker_type: opts.worker_type.clone(),
@@ -535,8 +537,46 @@ pub(crate) fn try_construct_threaded_shared_worker(
                 ctrl: ctrl.clone(),
                 lifecycle: lifecycle.clone(),
             }) {
-                ctrl.terminate_now();
-                lifecycle.mark_bootstrap_failed();
+                crate::shared_worker_registry::SharedWorkerInsertOutcome::Inserted => {}
+                crate::shared_worker_registry::SharedWorkerInsertOutcome::Existing(winner) => {
+                    // A concurrent tab won the race to spawn this SharedWorker key:
+                    // terminate our duplicate worker cleanly and attach our port to the winner.
+                    ctrl.terminate_now();
+                    lifecycle.mark_bootstrap_failed();
+                    if winner.worker_type != opts.worker_type
+                        || winner.credentials != opts.credentials
+                        || winner.extended_lifetime != opts.extended_lifetime
+                    {
+                        schedule_sw_error(scope, global, this);
+                        return true;
+                    }
+                    let wid_v = v8_str(scope, &winner.wid);
+                    crate::webidl::dom::dom_shims_core::install_hidden_val(
+                        scope,
+                        this,
+                        "__diting_wid",
+                        wid_v.into(),
+                    );
+                    let (client_ep2, worker_ep2) = CrossThreadPortEndpoint::new_entangled_pair();
+                    let _ = super::worker_port_bc::attach_endpoint_to_port(
+                        scope, global, page_port, client_ep2,
+                    );
+                    winner
+                        .lifecycle
+                        .add_owner(&owner_id, &realm_id, waker.clone());
+                    register_client_watch(scope, global, this, winner.lifecycle.clone());
+                    if !winner
+                        .ctrl
+                        .send_cmd(WorkerInboundCmd::ConnectPort(worker_ep2))
+                    {
+                        schedule_sw_error(scope, global, this);
+                    }
+                }
+                crate::shared_worker_registry::SharedWorkerInsertOutcome::CapacityFull => {
+                    ctrl.terminate_now();
+                    lifecycle.mark_bootstrap_failed();
+                    schedule_sw_error(scope, global, this);
+                }
             }
         }
         Err(_) => {

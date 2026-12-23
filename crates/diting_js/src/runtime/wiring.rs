@@ -742,6 +742,13 @@ impl JsRuntime {
         });
     }
 
+    /// Snapshot the document's active CSP policy list for background module
+    /// preloaders (`diting_page`) so preloaded modules enforce the exact same
+    /// per-hop CSP as live module fetches.
+    pub fn csp_snapshot(&self) -> crate::security::CspPolicyList {
+        self.state.borrow().csp.borrow().clone()
+    }
+
     /// True when the document has any enforced or report-only CSP policy.
     pub fn has_csp(&self) -> bool {
         let gs = self.state.borrow();

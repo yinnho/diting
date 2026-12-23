@@ -183,6 +183,10 @@ pub enum LockRequestDecision {
     Queued(u64),
 }
 
+const MAX_LOCK_PARTITIONS: usize = 1024;
+const MAX_LOCKS_PER_PARTITION: usize = 1024;
+const MAX_LOCK_NAME_BYTES: usize = 4096;
+
 #[derive(Clone, Default)]
 pub struct SharedLockManager {
     inner: Arc<Mutex<HashMap<String, PartitionLocks>>>,
@@ -204,8 +208,17 @@ impl SharedLockManager {
         steal: bool,
         endpoint: Arc<RealmLockEndpoint>,
     ) -> LockRequestDecision {
+        if name.len() > MAX_LOCK_NAME_BYTES {
+            return LockRequestDecision::NotAvailable;
+        }
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !map.contains_key(part_key) && map.len() >= MAX_LOCK_PARTITIONS {
+            return LockRequestDecision::NotAvailable;
+        }
         let part = map.entry(part_key.to_string()).or_default();
+        if part.held.len().saturating_add(part.pending.len()) >= MAX_LOCKS_PER_PARTITION {
+            return LockRequestDecision::NotAvailable;
+        }
         if steal {
             // W3C Web Locks §5.3: release any currently held locks with the same
             // name and grant immediately at the head of the queue.
@@ -293,6 +306,8 @@ impl SharedLockManager {
         if client_id.is_empty() {
             return;
         }
+        let child_prefix = format!("{client_id}:");
+        let matches_client = |cid: &str| cid == client_id || cid.starts_with(&child_prefix);
         let mut all_wakes = Vec::new();
         {
             let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -300,8 +315,8 @@ impl SharedLockManager {
             for (pk, part) in map.iter_mut() {
                 let before_h = part.held.len();
                 let before_p = part.pending.len();
-                part.held.retain(|h| h.client_id != client_id);
-                part.pending.retain(|p| p.client_id != client_id);
+                part.held.retain(|h| !matches_client(&h.client_id));
+                part.pending.retain(|p| !matches_client(&p.client_id));
                 if part.held.len() != before_h || part.pending.len() != before_p {
                     all_wakes.extend(part.process_queue(pk));
                 }
@@ -342,5 +357,70 @@ impl SharedLockManager {
             })
             .collect();
         (held, pending)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave_r_p1_13_release_all_for_client_matches_child_win_prefix_and_enforces_caps() {
+        let mgr = SharedLockManager::new();
+        let ep1 = Arc::new(RealmLockEndpoint::new(Arc::new(Mutex::new(None))));
+        let ep2 = Arc::new(RealmLockEndpoint::new(Arc::new(Mutex::new(None))));
+
+        // Child iframe holds exclusive lock with client_id "realm_1:win:42".
+        let d1 = mgr.request(
+            "https://app.test",
+            "realm_1:win:42",
+            "res",
+            LockMode::Exclusive,
+            false,
+            false,
+            ep1,
+        );
+        assert!(matches!(d1, LockRequestDecision::Granted(_)));
+
+        // Second tab queues behind the iframe's lock.
+        let d2 = mgr.request(
+            "https://app.test",
+            "realm_2",
+            "res",
+            LockMode::Exclusive,
+            false,
+            false,
+            ep2.clone(),
+        );
+        assert!(matches!(d2, LockRequestDecision::Queued(_)));
+
+        // Tearing down parent realm "realm_1" must release "realm_1:win:42" and wake "realm_2"!
+        mgr.release_all_for_client("realm_1");
+        let grants: Vec<_> = ep2.granted.lock().unwrap().drain(..).collect();
+        assert_eq!(
+            grants.len(),
+            1,
+            "releasing parent realm must wake queued waiter held by child iframe"
+        );
+        let (held, pending) = mgr.query("https://app.test");
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].client_id, "realm_2");
+        assert!(pending.is_empty());
+
+        // Oversized lock name must be rejected cleanly without growing Rust heap.
+        let huge = "a".repeat(MAX_LOCK_NAME_BYTES + 1);
+        let d_huge = mgr.request(
+            "https://app.test",
+            "realm_2",
+            &huge,
+            LockMode::Exclusive,
+            false,
+            false,
+            ep2,
+        );
+        assert!(
+            matches!(d_huge, LockRequestDecision::NotAvailable),
+            "lock name exceeding MAX_LOCK_NAME_BYTES must be rejected"
+        );
     }
 }

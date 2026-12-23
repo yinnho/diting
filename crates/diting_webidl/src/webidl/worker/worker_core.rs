@@ -209,29 +209,24 @@ pub(crate) fn context_partition_key_for_win(
         )
         .unwrap();
         let priv_k = v8::Private::for_api(scope, Some(pk));
-        let id = if win.has_private(scope, priv_k) == Some(true) {
+        let part = if win.has_private(scope, priv_k) == Some(true) {
             win.get_private(scope, priv_k)
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(1)
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
         } else {
-            let seq_pk = v8::String::new_from_one_byte(
-                scope,
-                b"diting:opaque_ctx_seq",
-                v8::NewStringType::Internalized,
-            )
-            .unwrap();
-            let seq_priv = v8::Private::for_api(scope, Some(seq_pk));
-            let seq = global
-                .get_private(scope, seq_priv)
-                .and_then(|v| v.int32_value(scope))
-                .unwrap_or(0)
-                + 1;
-            let sv = v8::Integer::new(scope, seq);
-            let _ = global.set_private(scope, seq_priv, sv.into());
-            let _ = win.set_private(scope, priv_k, sv.into());
-            seq
-        };
-        return ("null".to_string(), format!("opaque:{id}"));
+            None
+        }
+        .unwrap_or_else(|| {
+            static NEXT_OPAQUE_CTX_ID: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
+            let id = NEXT_OPAQUE_CTX_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let label = format!("opaque:{id}");
+            if let Some(sv) = v8::String::new(scope, &label) {
+                let _ = win.set_private(scope, priv_k, sv.into());
+            }
+            label
+        });
+        return ("null".to_string(), part);
     }
     if let Some((orig, skey)) =
         crate::webidl::storage::storage_partition::win_storage_identity(scope, global, win)

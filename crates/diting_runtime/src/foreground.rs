@@ -275,12 +275,18 @@ pub(crate) fn remove_waker(entry: &ForegroundEntry, context_id: i32) {
 /// with the isolate entered — foreground tasks touch V8 (they resolve
 /// promises, run microtask-hungry callbacks). Returns how many ran.
 pub(crate) fn drain(entry: &ForegroundEntry) -> usize {
-    let tasks = std::mem::take(&mut *entry.tasks.lock().unwrap_or_else(PoisonError::into_inner));
-    let now = Instant::now();
-    let (due, later): (Vec<_>, Vec<_>) = tasks
-        .into_iter()
-        .partition(|qt| qt.due.is_none_or(|d| d <= now));
-    *entry.tasks.lock().unwrap_or_else(PoisonError::into_inner) = later;
+    // Partition under the mutex so tasks pushed concurrently from Wasm
+    // compilation or background GC threads are never overwritten by `later`.
+    let due = {
+        let mut guard = entry.tasks.lock().unwrap_or_else(PoisonError::into_inner);
+        let tasks = std::mem::take(&mut *guard);
+        let now = Instant::now();
+        let (due, later): (Vec<_>, Vec<_>) = tasks
+            .into_iter()
+            .partition(|qt| qt.due.is_none_or(|d| d <= now));
+        *guard = later;
+        due
+    };
     let count = due.len();
     for qt in due {
         qt.task.run();

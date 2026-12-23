@@ -425,7 +425,7 @@ pub(crate) fn build_worker_surface<'s>(
     }
     let parent_sec = get_prop(scope, global, "isSecureContext")
         .map(|v| v.boolean_value(scope))
-        .unwrap_or(true);
+        .unwrap_or(false);
     let f_v = v8::Boolean::new(scope, false);
     let t_v = v8::Boolean::new(scope, true);
     set_prop(scope, wnav_state, "webdriver", f_v.into());

@@ -14,6 +14,7 @@ pub(crate) use layout_run::clear_thread_sheet_piece_cache;
 pub use layout_run::text_ink_extent;
 #[cfg(feature = "screenshot")]
 pub(crate) use layout_run::{export_computed_styles_map, with_computed_styles_map};
+pub use nav::clear_sw_partition;
 pub(crate) use state::{fetch_body_byte_limit, RetainedNetworkBody};
 pub use state::{
     AbortOnDrop, DialogPause, DocumentPreloadOutcome, DocumentScriptPreload, InterceptResolution,

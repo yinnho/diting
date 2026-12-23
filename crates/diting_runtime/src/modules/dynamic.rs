@@ -326,6 +326,7 @@ impl ModuleMap {
         _resolver: v8::Global<v8::PromiseResolver>,
     ) -> Result<(), ModuleEvalError> {
         let Some(handle) = self.get_handle(id) else {
+            self.dynamic_import_map.borrow_mut().remove(&load_id);
             return Ok(());
         };
         let module = v8::Local::new(scope, handle);
@@ -338,6 +339,7 @@ impl ModuleMap {
             module.get_status(),
             v8::ModuleStatus::Instantiated | v8::ModuleStatus::Evaluated
         ) {
+            self.dynamic_import_map.borrow_mut().remove(&load_id);
             return Ok(());
         }
 
@@ -368,12 +370,18 @@ impl ModuleMap {
                     promise: v8::Global::new(tc, promise),
                 });
         } else if tc.has_terminated() || tc.is_execution_terminating() {
+            self.dynamic_import_map.borrow_mut().remove(&load_id);
             return Err(ModuleEvalError::Terminated);
         } else {
-            // Sync failure outside the TLA promise: the module is Errored
-            // and V8's own import machinery rejects the user promise with
-            // the module's exception — nothing to do here (upstream's
-            // assert arm).
+            // Sync failure outside the TLA promise: reject and drop our map
+            // entry so `has_pending_dynamic_imports()` never stays pinned true.
+            let exc = tc.exception().unwrap_or_else(|| {
+                let msg = v8::String::new(tc, "Dynamic module evaluation failed")
+                    .unwrap_or_else(|| v8::String::empty(tc));
+                v8::Exception::error(tc, msg)
+            });
+            tc.reset();
+            self.dynamic_import_reject(tc, load_id, exc);
         }
         Ok(())
     }

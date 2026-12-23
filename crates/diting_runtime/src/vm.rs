@@ -454,11 +454,12 @@ impl Vm {
     /// Thread-safe handle for IO-lane V8 Inspector interrupts & termination.
     pub fn inspector_interrupt_handle(&self) -> Option<crate::inspector::InspectorInterruptHandle> {
         let group_id = self.context_group_id;
+        let realm_id = self.realm_slots.realm_id;
         self.shared
             .borrow()
             .inspector
             .as_ref()
-            .map(|b| b.interrupt_handle(group_id))
+            .map(|b| b.interrupt_handle(group_id, realm_id))
     }
 
     /// Expose isolate handle + active-JS / CDP-terminated flags even before

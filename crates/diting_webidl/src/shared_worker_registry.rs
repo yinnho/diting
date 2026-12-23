@@ -167,13 +167,22 @@ pub struct SharedWorkerRegistry {
     inner: Arc<Mutex<SharedWorkerRegistryInner>>,
 }
 
+pub enum SharedWorkerInsertOutcome {
+    Inserted,
+    Existing(SharedWorkerEntry),
+    CapacityFull,
+}
+
 impl SharedWorkerRegistry {
     pub fn new() -> Self {
         Self::default()
     }
 
     pub fn lookup_live(&self, key: &str) -> Option<SharedWorkerEntry> {
-        let mut g = self.inner.lock().ok()?;
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = g.entries.get(key)?;
         if entry.ctrl.terminated.load(Ordering::SeqCst)
             || entry.ctrl.closing.load(Ordering::SeqCst)
@@ -185,35 +194,55 @@ impl SharedWorkerRegistry {
         Some(entry.clone())
     }
 
-    pub fn insert(&self, entry: SharedWorkerEntry) -> bool {
-        let Ok(mut g) = self.inner.lock() else {
-            return false;
-        };
+    /// Atomically insert `entry` if no live `SharedWorker` is already registered
+    /// for `entry.key`. When two tabs race to create the same `SharedWorker`,
+    /// returns `Existing(winner)` so the loser can terminate its duplicate thread
+    /// and connect its port to `winner` without leaking OS threads or splitting state.
+    pub fn insert_or_get_existing(&self, entry: SharedWorkerEntry) -> SharedWorkerInsertOutcome {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.entries.retain(|_, e| {
             !e.ctrl.terminated.load(Ordering::SeqCst)
                 && !e.ctrl.closing.load(Ordering::SeqCst)
                 && !e.lifecycle.bootstrap_failed.load(Ordering::SeqCst)
         });
-        if g.entries.len() >= MAX_SHARED_WORKERS_PER_CONTEXT && !g.entries.contains_key(&entry.key)
-        {
-            return false;
+        if let Some(existing) = g.entries.get(&entry.key) {
+            return SharedWorkerInsertOutcome::Existing(existing.clone());
+        }
+        if g.entries.len() >= MAX_SHARED_WORKERS_PER_CONTEXT {
+            return SharedWorkerInsertOutcome::CapacityFull;
         }
         g.entries.insert(entry.key.clone(), entry);
-        true
+        SharedWorkerInsertOutcome::Inserted
+    }
+
+    pub fn insert(&self, entry: SharedWorkerEntry) -> bool {
+        matches!(
+            self.insert_or_get_existing(entry),
+            SharedWorkerInsertOutcome::Inserted
+        )
     }
 
     pub fn remove_if_wid(&self, key: &str, wid: &str) {
-        if let Ok(mut g) = self.inner.lock() {
-            if g.entries.get(key).is_some_and(|e| e.wid == wid) {
-                g.entries.remove(key);
-            }
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.entries.get(key).is_some_and(|e| e.wid == wid) {
+            g.entries.remove(key);
         }
     }
 
     pub fn disconnect_owner(&self, owner_id: &str) {
         let mut to_terminate = Vec::new();
         let mut to_notify = Vec::new();
-        if let Ok(mut g) = self.inner.lock() {
+        {
+            let mut g = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut drop_keys = Vec::new();
             for (k, e) in &g.entries {
                 if e.lifecycle.remove_owner(owner_id) {
@@ -240,7 +269,11 @@ impl SharedWorkerRegistry {
     pub fn disconnect_realm(&self, realm_id: &str) {
         let mut to_terminate = Vec::new();
         let mut to_notify = Vec::new();
-        if let Ok(mut g) = self.inner.lock() {
+        {
+            let mut g = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut drop_keys = Vec::new();
             for (k, e) in &g.entries {
                 if e.lifecycle.remove_realm(realm_id) {
@@ -265,9 +298,12 @@ impl SharedWorkerRegistry {
     }
 
     pub fn terminate_all(&self) {
-        let ctrls: Vec<Arc<ThreadedWorkerControl>> = match self.inner.lock() {
-            Ok(mut g) => g.entries.drain().map(|(_, e)| e.ctrl).collect(),
-            Err(_) => Vec::new(),
+        let ctrls: Vec<Arc<ThreadedWorkerControl>> = {
+            let mut g = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.entries.drain().map(|(_, e)| e.ctrl).collect()
         };
         for ctrl in ctrls {
             ctrl.terminate_now();
@@ -354,5 +390,73 @@ impl SharedPopupMailbox {
         let mut g = self.inner.lock().ok()?;
         g.order.remove(&token);
         g.items.remove(&token).map(|(p, _)| p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicUsize;
+
+    fn make_entry(key: &str, wid: &str) -> (SharedWorkerEntry, Arc<AtomicBool>) {
+        let (cmd_tx, _cmd_rx) = std::sync::mpsc::sync_channel(4);
+        let (_evt_tx, evt_rx) = std::sync::mpsc::channel();
+        let killed = Arc::new(AtomicBool::new(false));
+        let killed_c = killed.clone();
+        let ctrl = Arc::new(ThreadedWorkerControl {
+            wid: wid.to_string(),
+            terminated: Arc::new(AtomicBool::new(false)),
+            closing: Arc::new(AtomicBool::new(false)),
+            worker_busy: Arc::new(AtomicBool::new(false)),
+            pending_cmds: Arc::new(AtomicUsize::new(0)),
+            pending_out_events: Arc::new(AtomicUsize::new(0)),
+            inbound_bytes: Arc::new(AtomicUsize::new(0)),
+            outbound_bytes: Arc::new(AtomicUsize::new(0)),
+            cmd_tx,
+            evt_rx: Mutex::new(evt_rx),
+            parent_staging: Mutex::new(VecDeque::new()),
+            worker_waker: Arc::new(|| {}),
+            terminate_fn: Arc::new(move || {
+                killed_c.store(true, Ordering::SeqCst);
+            }),
+        });
+        let entry = SharedWorkerEntry {
+            key: key.to_string(),
+            wid: wid.to_string(),
+            worker_type: "classic".to_string(),
+            credentials: "same-origin".to_string(),
+            extended_lifetime: false,
+            ctrl,
+            lifecycle: Arc::new(SharedWorkerLifecycle::new(false)),
+        };
+        (entry, killed)
+    }
+
+    #[test]
+    fn wave_r_p1_12_insert_or_get_existing_dedups_and_recovers_poisoned_mutex() {
+        let reg = SharedWorkerRegistry::new();
+        let (e1, k1) = make_entry("k1", "w1");
+        let (e2, _k2) = make_entry("k1", "w2");
+        assert!(matches!(
+            reg.insert_or_get_existing(e1),
+            SharedWorkerInsertOutcome::Inserted
+        ));
+        match reg.insert_or_get_existing(e2) {
+            SharedWorkerInsertOutcome::Existing(winner) => assert_eq!(winner.wid, "w1"),
+            _ => panic!("concurrent insert for same key must return Existing(winner)"),
+        }
+        // Poison the registry mutex and confirm `terminate_all` still terminates w1!
+        let reg_clone = reg.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = reg_clone.inner.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        reg.terminate_all();
+        assert!(
+            k1.load(Ordering::SeqCst),
+            "terminate_all must recover from poisoned Mutex and kill live worker"
+        );
     }
 }

@@ -32,8 +32,10 @@ pub(crate) use actor::run_session_actor_task;
 pub(crate) use actor::to_cdp_cookie;
 pub(crate) mod pause_eval;
 mod persist;
+mod wait;
 use crate::runtime_pool as pool;
 pub(crate) use persist::clone_session_unlocked;
+pub(crate) use wait::wait_cooperative;
 
 #[cfg(test)]
 pub(crate) use persist::RESTORE_SESSIONS_ENV_LOCK;
@@ -188,123 +190,6 @@ pub(super) async fn evict_zombie(session_id: &str, err: &SessionError) {
     }
 }
 
-/// Maximum per-slice duration for cooperative waits. One 120ms slice runs a
-/// predicate check, pumps the page event loop once (150ms), and returns to the
-/// actor's `mpsc::recv()` loop so concurrent `/session/:id/qr`, `/screenshot`,
-/// and `/live` commands are serviced within ~160ms instead of queueing behind
-/// a 120-180s blocking `wait`.
-const COOPERATIVE_WAIT_SLICE_MS: u64 = 120;
-
-enum WaitSliceStep {
-    Matched(String),
-    Continue(Option<String>),
-    Fail(SessionError),
-}
-
-struct WaitSliceSpec<'a> {
-    started: Instant,
-    deadline: Instant,
-    timeout_ms: u64,
-    selector: Option<&'a str>,
-    predicate: Option<&'a str>,
-}
-
-fn eval_wait_slice_result(
-    res: Result<String, SessionError>,
-    slice_ms: u64,
-    spec: &WaitSliceSpec<'_>,
-    last_error: Option<String>,
-) -> WaitSliceStep {
-    match res {
-        Ok(text) => {
-            let elapsed = spec.started.elapsed().as_millis() as u64;
-            if let Ok(mut v) = serde_json::from_str::<Value>(&text) {
-                if let Some(obj) = v.as_object_mut() {
-                    obj.insert("elapsed_ms".into(), serde_json::json!(elapsed));
-                    return WaitSliceStep::Matched(v.to_string());
-                }
-            }
-            WaitSliceStep::Matched(text)
-        }
-        Err(SessionError::Command(msg)) => {
-            let slice_prefix = format!("timeout after {slice_ms}ms waiting for ");
-            if !msg.starts_with(&slice_prefix) {
-                return WaitSliceStep::Fail(SessionError::Command(msg));
-            }
-            let updated_err = if let Some(pos) = msg.rfind(" (last error: ") {
-                let tail = &msg[pos + " (last error: ".len()..];
-                Some(tail.strip_suffix(')').unwrap_or(tail).to_string())
-            } else {
-                last_error
-            };
-            if Instant::now() >= spec.deadline {
-                let what = spec
-                    .selector
-                    .map(|s| format!("selector \"{s}\""))
-                    .unwrap_or_else(|| format!("predicate \"{}\"", spec.predicate.unwrap_or("")));
-                let mut out = format!("timeout after {}ms waiting for {what}", spec.timeout_ms);
-                if let Some(e) = updated_err {
-                    out.push_str(&format!(" (last error: {e})"));
-                }
-                return WaitSliceStep::Fail(SessionError::Command(out));
-            }
-            WaitSliceStep::Continue(updated_err)
-        }
-        Err(other) => WaitSliceStep::Fail(other),
-    }
-}
-
-/// Run `SessionCommand::Wait` in short cooperative slices up to `timeout_ms`
-/// (clamped to `1..=300_000`) via [`send_command`], yielding the session actor
-/// queue between slices so concurrent `/qr`, `/screenshot`, and `/live`
-/// requests are never starved.
-pub(crate) async fn wait_cooperative(
-    session_id: &str,
-    selector: Option<String>,
-    predicate: Option<String>,
-    timeout_ms: u64,
-) -> Result<String, SessionError> {
-    if selector.is_some() == predicate.is_some() {
-        return Err(SessionError::Command(
-            "wait takes exactly one of `selector` or `predicate`".to_string(),
-        ));
-    }
-    let timeout_ms = timeout_ms.clamp(1, 300_000);
-    let started = Instant::now();
-    let deadline = started + Duration::from_millis(timeout_ms);
-    let spec = WaitSliceSpec {
-        started,
-        deadline,
-        timeout_ms,
-        selector: selector.as_deref(),
-        predicate: predicate.as_deref(),
-    };
-    let mut last_error: Option<String> = None;
-    loop {
-        let remaining_ms = deadline
-            .saturating_duration_since(Instant::now())
-            .as_millis() as u64;
-        let slice_ms = remaining_ms.clamp(1, COOPERATIVE_WAIT_SLICE_MS);
-        let sel = selector.clone();
-        let pred = predicate.clone();
-        let res = send_command(session_id, |reply| SessionCommand::Wait {
-            selector: sel,
-            predicate: pred,
-            timeout_ms: slice_ms,
-            reply,
-        })
-        .await;
-        match eval_wait_slice_result(res, slice_ms, &spec, last_error.take()) {
-            WaitSliceStep::Matched(text) => return Ok(text),
-            WaitSliceStep::Continue(err) => {
-                last_error = err;
-                tokio::time::sleep(Duration::from_millis(15)).await;
-            }
-            WaitSliceStep::Fail(e) => return Err(e),
-        }
-    }
-}
-
 /// Send one command through the global [`SESSIONS`] manager without holding
 /// its lock while the reply is in flight (#193). HTTP handlers and MCP tools
 /// used to lock SESSIONS across the whole `mgr.send(...).await`, so one long
@@ -342,9 +227,12 @@ enum PrepareGlobalStep {
     Err(SessionError),
 }
 
+pub(crate) use persist::evict_dormant_for_account_best_effort;
+
 async fn prepare_send_global(
     session_id: &str,
     renew: bool,
+    skip_start_url: bool,
 ) -> Result<
     (
         mpsc::Sender<SessionCommand>,
@@ -371,35 +259,68 @@ async fn prepare_send_global(
                      a working command (navigate/eval/click/...) revives it",
                     session_id
                 )))
-            } else if d.account.is_some() && mgr.revive_dormant_account(session_id) {
-                match mgr.sessions.get(session_id) {
-                    Some(s) => PrepareGlobalStep::Ready((
-                        s.cmd_tx.clone(),
-                        s.thread,
-                        std::sync::Arc::clone(&s.nav_frame),
-                    )),
-                    None => PrepareGlobalStep::Err(SessionError::NotFound(format!(
+            } else if d.account.is_some() {
+                if mgr.revive_dormant_account(session_id, skip_start_url) {
+                    match mgr.sessions.get(session_id) {
+                        Some(s) => PrepareGlobalStep::Ready((
+                            s.cmd_tx.clone(),
+                            s.thread,
+                            std::sync::Arc::clone(&s.nav_frame),
+                        )),
+                        None => PrepareGlobalStep::Err(SessionError::NotFound(format!(
+                            "session not found: {}",
+                            session_id
+                        ))),
+                    }
+                } else {
+                    PrepareGlobalStep::Err(SessionError::NotFound(format!(
                         "session not found: {}",
                         session_id
-                    ))),
+                    )))
                 }
             } else {
                 PrepareGlobalStep::NeedRevive(mgr.snapshots.clone())
             }
         } else if let Some(session) = mgr.sessions.get_mut(session_id) {
-            if session.cmd_tx.is_closed() {
+            if session.cmd_tx.is_closed() || session.is_expired() {
+                let was_dead = session.cmd_tx.is_closed();
                 let revive = session.persistent;
+                let acct_shell = revive
+                    .then(|| mgr.build_account_shell_from_live(session_id, false))
+                    .flatten();
                 let snapshots = mgr.snapshots.clone();
                 let _ = mgr.close_inner_with_wait_inner(session_id, !revive, false);
                 if !revive {
-                    PrepareGlobalStep::ErrWithDelete(
-                        snapshots,
-                        SessionError::ThreadDied("session thread died".to_string()),
-                    )
+                    let err = if was_dead {
+                        SessionError::ThreadDied("session thread died".to_string())
+                    } else {
+                        SessionError::Expired(format!("session expired: {}", session_id))
+                    };
+                    PrepareGlobalStep::ErrWithDelete(snapshots, err)
+                } else if let Some(shell) = acct_shell {
+                    mgr.insert_dormant_bounded(session_id.to_string(), shell);
+                    if mgr.revive_dormant_account(session_id, skip_start_url) {
+                        match mgr.sessions.get(session_id) {
+                            Some(s) => PrepareGlobalStep::Ready((
+                                s.cmd_tx.clone(),
+                                s.thread,
+                                std::sync::Arc::clone(&s.nav_frame),
+                            )),
+                            None => PrepareGlobalStep::Err(SessionError::NotFound(format!(
+                                "session not found: {}",
+                                session_id
+                            ))),
+                        }
+                    } else {
+                        PrepareGlobalStep::Err(SessionError::NotFound(format!(
+                            "session not found: {}",
+                            session_id
+                        )))
+                    }
                 } else {
                     PrepareGlobalStep::NeedRevive(snapshots)
                 }
-            } else if !session.is_expired() {
+            } else {
                 if renew {
                     session.last_active = Instant::now();
                 }
@@ -408,18 +329,6 @@ async fn prepare_send_global(
                     session.thread,
                     std::sync::Arc::clone(&session.nav_frame),
                 ))
-            } else {
-                let revive = session.persistent;
-                let snapshots = mgr.snapshots.clone();
-                let _ = mgr.close_inner_with_wait_inner(session_id, !revive, false);
-                if !revive {
-                    PrepareGlobalStep::ErrWithDelete(
-                        snapshots,
-                        SessionError::Expired(format!("session expired: {}", session_id)),
-                    )
-                } else {
-                    PrepareGlobalStep::NeedRevive(snapshots)
-                }
             }
         } else {
             PrepareGlobalStep::NeedRevive(mgr.snapshots.clone())
@@ -515,9 +424,13 @@ where
     E: Into<SessionError> + Send + 'static,
     F: FnOnce(oneshot::Sender<Result<T, E>>) -> SessionCommand,
 {
-    let (cmd_tx, thread, nav_frame) = prepare_send_global(session_id, true).await?;
     let (reply_tx, mut reply_rx) = oneshot::channel();
     let cmd = make_cmd(reply_tx);
+    let skip_start_url = matches!(
+        cmd,
+        SessionCommand::Navigate { .. } | SessionCommand::SetContent { .. }
+    );
+    let (cmd_tx, thread, nav_frame) = prepare_send_global(session_id, true, skip_start_url).await?;
     let should_persist = cmd.should_persist_after_success();
     match pause_eval::try_handle_paused(session_id, cmd) {
         None => {
@@ -594,7 +507,7 @@ where
     E: Into<SessionError> + Send + 'static,
     F: FnOnce(oneshot::Sender<Result<T, E>>) -> SessionCommand,
 {
-    let (cmd_tx, thread, nav_frame) = prepare_send_global(session_id, false).await?;
+    let (cmd_tx, thread, nav_frame) = prepare_send_global(session_id, false, false).await?;
     let (reply_tx, mut reply_rx) = oneshot::channel();
     let cmd = make_cmd(reply_tx);
     match pause_eval::try_handle_paused(session_id, cmd) {
@@ -812,7 +725,13 @@ impl SessionManager {
                 else {
                     break;
                 };
+                let acct_shell = victim_persistent
+                    .then(|| self.build_account_shell_from_live(&victim, false))
+                    .flatten();
                 self.close_inner(&victim, !victim_persistent);
+                if let Some(shell) = acct_shell {
+                    self.insert_dormant_bounded(victim, shell);
+                }
             }
         }
         let timeout = Duration::from_secs(
@@ -897,6 +816,7 @@ impl SessionManager {
                     false,
                 )),
                 persist_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+                zombie_revives: 0,
             },
         );
         // Fire-and-forget viewport pin: it queues ahead of anything the
@@ -1070,7 +990,14 @@ impl SessionManager {
                     session_id
                 )));
             }
-            if !self.revive_dormant_account(session_id) {
+            if d.account.is_some() {
+                if !self.revive_dormant_account(session_id, false) {
+                    return Err(SessionError::NotFound(format!(
+                        "session not found: {}",
+                        session_id
+                    )));
+                }
+            } else {
                 self.dormant.remove(session_id);
                 if !self.revive_session(session_id) {
                     return Err(SessionError::NotFound(format!(
@@ -1081,13 +1008,37 @@ impl SessionManager {
             }
         }
         if let Some(session) = self.sessions.get_mut(session_id) {
-            if session.cmd_tx.is_closed() {
+            if session.cmd_tx.is_closed() || session.is_expired() {
+                let was_dead = session.cmd_tx.is_closed();
                 let revive = session.persistent;
+                let acct_shell = revive
+                    .then(|| self.build_account_shell_from_live(session_id, false))
+                    .flatten();
                 self.close_inner(session_id, !revive);
                 if !revive {
-                    return Err(SessionError::ThreadDied("session thread died".to_string()));
+                    return Err(if was_dead {
+                        SessionError::ThreadDied("session thread died".to_string())
+                    } else {
+                        SessionError::Expired(format!("session expired: {}", session_id))
+                    });
                 }
-            } else if !session.is_expired() {
+                if let Some(shell) = acct_shell {
+                    self.insert_dormant_bounded(session_id.to_string(), shell);
+                    if self.revive_dormant_account(session_id, false) {
+                        if let Some(s) = self.sessions.get(session_id) {
+                            return Ok((
+                                s.cmd_tx.clone(),
+                                s.thread,
+                                std::sync::Arc::clone(&s.nav_frame),
+                            ));
+                        }
+                    }
+                    return Err(SessionError::NotFound(format!(
+                        "session not found: {}",
+                        session_id
+                    )));
+                }
+            } else {
                 if renew {
                     session.last_active = Instant::now();
                 }
@@ -1096,17 +1047,6 @@ impl SessionManager {
                     session.thread,
                     std::sync::Arc::clone(&session.nav_frame),
                 ));
-            } else {
-                // Idle-expired on access — same policy as send(): a persistent
-                // session falls through to revival, anything else is Expired.
-                let revive = session.persistent;
-                self.close_inner(session_id, !revive);
-                if !revive {
-                    return Err(SessionError::Expired(format!(
-                        "session expired: {}",
-                        session_id
-                    )));
-                }
             }
         }
         if self.revive_session(session_id) {
@@ -1122,57 +1062,6 @@ impl SessionManager {
             "session not found: {}",
             session_id
         )))
-    }
-
-    /// Same cooperative wait contract as [`wait_cooperative`], targeting this
-    /// local [`SessionManager`] instance (used by in-process flow tests).
-    pub(crate) async fn wait_cooperative(
-        &mut self,
-        session_id: &str,
-        selector: Option<String>,
-        predicate: Option<String>,
-        timeout_ms: u64,
-    ) -> Result<String, SessionError> {
-        if selector.is_some() == predicate.is_some() {
-            return Err(SessionError::Command(
-                "wait takes exactly one of `selector` or `predicate`".to_string(),
-            ));
-        }
-        let timeout_ms = timeout_ms.clamp(1, 300_000);
-        let started = Instant::now();
-        let deadline = started + Duration::from_millis(timeout_ms);
-        let spec = WaitSliceSpec {
-            started,
-            deadline,
-            timeout_ms,
-            selector: selector.as_deref(),
-            predicate: predicate.as_deref(),
-        };
-        let mut last_error: Option<String> = None;
-        loop {
-            let remaining_ms = deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis() as u64;
-            let slice_ms = remaining_ms.clamp(1, COOPERATIVE_WAIT_SLICE_MS);
-            let sel = selector.clone();
-            let pred = predicate.clone();
-            let res = self
-                .send(session_id, |reply| SessionCommand::Wait {
-                    selector: sel,
-                    predicate: pred,
-                    timeout_ms: slice_ms,
-                    reply,
-                })
-                .await;
-            match eval_wait_slice_result(res, slice_ms, &spec, last_error.take()) {
-                WaitSliceStep::Matched(text) => return Ok(text),
-                WaitSliceStep::Continue(err) => {
-                    last_error = err;
-                    tokio::time::sleep(Duration::from_millis(15)).await;
-                }
-                WaitSliceStep::Fail(e) => return Err(e),
-            }
-        }
     }
 
     /// Channel round-trip against a live session — no expiry check, no
@@ -1373,8 +1262,14 @@ impl SessionManager {
         let mut to_delete = Vec::new();
         for (id, persistent) in expired {
             let drop_snap = !persistent;
+            let acct_shell = persistent
+                .then(|| self.build_account_shell_from_live(&id, false))
+                .flatten();
             if let Some(rx) = self.close_inner_with_wait_inner(&id, drop_snap, run_sqlite_inline) {
                 waits.push(rx);
+            }
+            if let Some(shell) = acct_shell {
+                self.insert_dormant_bounded(id.clone(), shell);
             }
             if drop_snap && !run_sqlite_inline {
                 to_delete.push(id);
@@ -1382,11 +1277,13 @@ impl SessionManager {
         }
         // Dormant shells idle out with the same policy as live ones — a
         // persistent shell keeps its snapshot (revive-on-touch), a
-        // non-persistent one takes its #88 bridge with it.
+        // non-persistent one takes its #88 bridge with it. Persistent account
+        // shells stay in-memory (bounded by MAX_DORMANT_SESSIONS) because
+        // account sessions omit per-session SQLite snapshots.
         let expired_dormant: Vec<(String, bool)> = self
             .dormant
             .iter()
-            .filter(|(_, d)| d.is_expired())
+            .filter(|(_, d)| d.is_expired() && !(d.persistent && d.account.is_some()))
             .map(|(id, d)| (id.clone(), d.persistent))
             .collect();
         for (id, persistent) in expired_dormant {
@@ -1494,7 +1391,7 @@ impl SessionManager {
                 Some(d.timeout.saturating_sub(d.last_active.elapsed()).as_secs())
             },
             keepalive: d.keepalive,
-            account: None,
+            account: d.account.as_ref().map(|(_, name)| name.clone()),
             persistent: d.persistent,
             url: d.url.clone(),
             dormant: true,
@@ -1538,6 +1435,7 @@ mod evict_idle_tests {
             cdp_context: false,
             drop_snapshot_on_close: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             persist_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            zombie_revives: 0,
         };
         (session, cmd_rx)
     }

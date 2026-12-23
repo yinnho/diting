@@ -585,10 +585,15 @@ impl HttpClient {
         };
         let allow_priv = self.effective_allow_private_network();
         if self.proxy_url.is_some() {
-            if let ssrf::AutoProxyVet::Blocked(msg) =
-                ssrf::pre_vet_auto_proxy_host(&u, allow_priv).await
-            {
-                return Err(NetError::Network(msg));
+            match ssrf::pre_vet_auto_proxy_host(&u, allow_priv).await {
+                ssrf::AutoProxyVet::Allowed => {}
+                ssrf::AutoProxyVet::Blocked(msg) => return Err(NetError::Network(msg)),
+                ssrf::AutoProxyVet::DeferredDns => {
+                    return Err(NetError::Network(format!(
+                        "SSRF guard: DNS pre-vet timed out for proxied host {}",
+                        u.host_str().unwrap_or("")
+                    )));
+                }
             }
             return Ok(self.get_client_for(&u).await.0.clone());
         }
@@ -952,5 +957,29 @@ mod memory_cache_tests {
             header_value_from_latin1("bad\x7fdel").is_none(),
             "DEL byte 0x7F must be rejected safely"
         );
+    }
+
+    #[test]
+    fn wave_r_p1_3_explicit_proxy_fails_closed_on_deferred_dns() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut client = HttpClient::new();
+            client.allow_private_network = false;
+            client.proxy_url = Some("http://127.0.0.1:8888".to_string());
+            // RFC 2606 `.invalid` fails local DNS resolution -> AutoProxyVet::DeferredDns.
+            let err = client
+                .request_client_vetted("https://nonexistent-wave-r-test.invalid/secret")
+                .await
+                .err()
+                .expect("explicit proxy must fail closed on DeferredDns");
+            let msg = format!("{err:?}");
+            assert!(
+                msg.contains("SSRF guard"),
+                "expected SSRF guard fail-closed error, got: {msg}"
+            );
+        });
     }
 }

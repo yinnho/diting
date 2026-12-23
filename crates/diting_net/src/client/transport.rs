@@ -269,10 +269,15 @@ impl HttpClient {
         if self.ignore_cert_errors() {
             let via_proxy = self.proxy_url.is_some();
             if via_proxy {
-                if let ssrf::AutoProxyVet::Blocked(msg) =
-                    ssrf::pre_vet_auto_proxy_host(url, allow_priv).await
-                {
-                    return Err(NetError::Network(msg));
+                match ssrf::pre_vet_auto_proxy_host(url, allow_priv).await {
+                    ssrf::AutoProxyVet::Allowed => {}
+                    ssrf::AutoProxyVet::Blocked(msg) => return Err(NetError::Network(msg)),
+                    ssrf::AutoProxyVet::DeferredDns => {
+                        return Err(NetError::Network(format!(
+                            "SSRF guard: DNS pre-vet timed out for proxied host {}",
+                            url.host_str().unwrap_or("")
+                        )));
+                    }
                 }
             }
             let insecure = self.get_insecure_client_arc().await;
@@ -286,10 +291,15 @@ impl HttpClient {
         }
 
         if let Some(ref proxy) = self.proxy_url {
-            if let ssrf::AutoProxyVet::Blocked(msg) =
-                ssrf::pre_vet_auto_proxy_host(url, allow_priv).await
-            {
-                return Err(NetError::Network(msg));
+            match ssrf::pre_vet_auto_proxy_host(url, allow_priv).await {
+                ssrf::AutoProxyVet::Allowed => {}
+                ssrf::AutoProxyVet::Blocked(msg) => return Err(NetError::Network(msg)),
+                ssrf::AutoProxyVet::DeferredDns => {
+                    return Err(NetError::Network(format!(
+                        "SSRF guard: DNS pre-vet timed out for proxied host {}",
+                        url.host_str().unwrap_or("")
+                    )));
+                }
             }
             let c = self
                 .resolve_fresh_or_pooled_proxy(proxy, profile, false)

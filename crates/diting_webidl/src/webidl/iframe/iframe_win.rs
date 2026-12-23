@@ -781,51 +781,53 @@ webidl_cb!(fn cb_post_msg_microtask(scope, global, args, mut rv) -> Option<()> {
     }
     let is_xo = super::iframe_context::is_win_xo_or_sb(scope, target_win);
     let saved = super::iframe_nav::swap_incumbent_window(scope, global, target_win.into());
-    {
-        let _xo_guard = crate::realm_state::enter_xo_child_guard(scope, is_xo);
+    let (caught, term) = {
+        v8::tc_scope!(let tc, scope);
+        let _xo_guard = crate::realm_state::enter_xo_child_guard(tc, is_xo);
         match tag {
             0 => {
-                if let Some(ev) = cfg.get_index(scope, 2) {
+                if let Some(ev) = cfg.get_index(tc, 2) {
                     let et =
-                        super::iframe_proxy::event_target_for_iframe_win(scope, global, target_win);
-                    let _ = call_method(scope, et, "dispatchEvent", &[ev]);
+                        super::iframe_proxy::event_target_for_iframe_win(tc, global, target_win);
+                    let _ = call_method(tc, et, "dispatchEvent", &[ev]);
                 }
             }
             1 => {
-                if let Some(cb) = idx_fn(scope, cfg, 2) {
+                if let Some(cb) = idx_fn(tc, cfg, 2) {
                     let argc = args.length().max(0) as usize;
                     let mut call_args = Vec::with_capacity(argc);
                     for i in 0..argc {
                         call_args.push(args.get(i as i32));
                     }
-                    let recv =
-                        super::iframe_context::existing_child_global_for_win(scope, target_win)
-                            .unwrap_or(target_win);
-                    rv_opt(&mut rv, cb.call(scope, recv.into(), &call_args));
+                    let recv = super::iframe_context::existing_child_global_for_win(tc, target_win)
+                        .unwrap_or(target_win);
+                    rv_opt(&mut rv, cb.call(tc, recv.into(), &call_args));
                 }
             }
             2 => {
-                if let Some(code_v) = cfg.get_index(scope, 2) {
+                if let Some(code_v) = cfg.get_index(tc, 2) {
                     let code_s = code_v
-                        .to_string(scope)
-                        .map(|s| s.to_rust_string_lossy(scope))
+                        .to_string(tc)
+                        .map(|s| s.to_rust_string_lossy(tc))
                         .unwrap_or_default();
                     rv_opt(
                         &mut rv,
                         super::iframe_proxy::exec_script_in_iframe_window(
-                            scope,
-                            global,
-                            target_win,
-                            &code_s,
-                            None,
+                            tc, global, target_win, &code_s, None,
                         ),
                     );
                 }
             }
             _ => {}
         }
+        let t = tc.has_terminated() || tc.is_execution_terminating();
+        let ex = (!t && tc.has_caught()).then(|| { let e = tc.exception(); tc.reset(); e }).flatten();
+        (ex, t)
+    };
+    if !term {
+        super::iframe_nav::restore_incumbent_window(scope, global, saved);
+        if let Some(ex) = caught { scope.throw_exception(ex); }
     }
-    super::iframe_nav::restore_incumbent_window(scope, global, saved);
 });
 
 fn wrap_iframe_timer_cb<'s>(

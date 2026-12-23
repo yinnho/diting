@@ -77,9 +77,13 @@ pub(crate) async fn run_session_actor_task(
         close_requested,
         mut cmd_rx,
     } = launch;
+    let actor_gen = super::pause_eval::next_actor_gen();
     let active_slot = std::sync::Arc::clone(worker_ctx.active_session_id());
-    let _active_reg =
-        WorkerActiveSessionReg::register(session_id.clone(), std::sync::Arc::clone(&active_slot));
+    let _active_reg = WorkerActiveSessionReg::register(
+        session_id.clone(),
+        actor_gen,
+        std::sync::Arc::clone(&active_slot),
+    );
     let active_sid = session_id.clone();
 
     with_active_session(active_slot, active_sid, async move {
@@ -342,6 +346,7 @@ pub(crate) async fn run_session_actor_task(
                     std::collections::VecDeque::new();
                 let mut actor = SessionActor {
                     session_id,
+                    actor_gen,
                     account,
                     nav_shared,
                     page,
@@ -381,7 +386,10 @@ pub(crate) async fn run_session_actor_task(
                         }
                         actor.page.inner.set_preload_scripts(Vec::new());
                         actor.pending_replay.clear();
-                        super::pause_eval::clear_session_worker_handles(&actor.session_id);
+                        super::pause_eval::clear_session_worker_handles_if_gen(
+                            &actor.session_id,
+                            actor.actor_gen,
+                        );
                         break;
                     }
                     // hosted-incident 10-14: a realm the heap guard has
@@ -947,14 +955,15 @@ struct SessionActor {
     next_await_id: u64,
     cache_disabled: bool,
     last_registered_realm: Option<i64>,
+    actor_gen: u64,
     close_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Drop for SessionActor {
     fn drop(&mut self) {
-        super::pause_eval::clear_pause_handle(&self.session_id);
-        super::pause_eval::clear_isolate_handle(&self.session_id);
-        super::pause_eval::clear_session_worker_handles(&self.session_id);
+        super::pause_eval::clear_pause_handle_if_gen(&self.session_id, self.actor_gen);
+        super::pause_eval::clear_isolate_handle_if_gen(&self.session_id, self.actor_gen);
+        super::pause_eval::clear_session_worker_handles_if_gen(&self.session_id, self.actor_gen);
     }
 }
 
