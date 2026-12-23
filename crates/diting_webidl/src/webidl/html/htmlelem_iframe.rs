@@ -984,6 +984,18 @@ webidl_cb!(pub(crate) fn cb_iframe_fetch_ok(scope, global, args) -> Option<()> {
         .and_then(|v| v.to_string(scope))
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_else(|| full_url.clone());
+    let nav_initiator = crate::webidl::iframe::iframe_runner::navigable_initiator_of_el(scope, el);
+    if matches!(nav_initiator, "object" | "embed")
+        && (200..=399).contains(&status)
+        && !crate::webidl::security::csp_report::check_object_or_embed_fetch_response(
+            scope, global, el, &full_url, parsed,
+        )
+    {
+        finish_empty_iframe_load(scope, global, el, "data:text/html,");
+        let tr_blk = v8::Boolean::new(scope, true);
+        def_own_hidden(scope, el, "_iframeBlocked", tr_blk.into());
+        return None;
+    }
     let (ct, cd_hdr, csp_hdr, xfo_hdr) =
         crate::webidl::iframe::iframe_runner::extract_iframe_resp_headers(scope, parsed);
     match crate::webidl::iframe::iframe_runner::handle_iframe_fetch_rt_and_disposition(

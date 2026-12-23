@@ -625,10 +625,11 @@ impl WorkerHost for JsWorkerSupervisorHandle {
             slot
         };
 
+        let creator_csp_sup = Arc::new(self.clone());
         let sup_handle = if is_shared {
             clone_standalone_supervisor_for_shared_worker(self)
         } else {
-            Arc::new(self.clone())
+            Arc::clone(&creator_csp_sup)
         };
         let thread_ctrl = ctrl.clone();
         let thread_name = format!("diting-worker-{wid}");
@@ -639,6 +640,7 @@ impl WorkerHost for JsWorkerSupervisorHandle {
                 let _global_slot = global_slot;
                 run_dedicated_worker_thread(
                     sup_handle,
+                    creator_csp_sup,
                     spec,
                     thread_ctrl,
                     cmd_rx,
@@ -691,6 +693,7 @@ fn is_worker_turn_quiescent(vm: &mut Vm) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn run_dedicated_worker_thread(
     sup: Arc<JsWorkerSupervisorHandle>,
+    creator_csp_sup: Arc<JsWorkerSupervisorHandle>,
     mut spec: WorkerSpawnSpec,
     ctrl: Arc<ThreadedWorkerControl>,
     cmd_rx: mpsc::Receiver<WorkerInboundCmd>,
@@ -885,7 +888,7 @@ fn run_dedicated_worker_thread(
                     spec.creator_reporting_endpoints.clone(),
                     spec.creator_report_to.clone(),
                 );
-                let sup_for_csp = sup.clone();
+                let sup_for_csp = creator_csp_sup.clone();
                 let parent_wid_for_csp = spec.parent_wid.clone();
                 let direct_waker_for_csp = spec.parent_waker.clone();
                 let report_creator_violations: Arc<

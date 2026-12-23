@@ -25,8 +25,8 @@ use crate::webidl::worker::worker_core::call_method;
 pub use extra::parse_reporting_endpoints;
 pub(crate) use extra::{
     append_iframe_meta_csp, check_iframe_script_attr_csp, check_iframe_subresource_csp,
-    check_iframe_timer_csp, consume_prechecked_img_csp, init_iframe_csp_for_el,
-    is_same_doc_fragment_nav as is_same_doc_fragment_nav_pub,
+    check_iframe_timer_csp, check_object_or_embed_fetch_response, consume_prechecked_img_csp,
+    init_iframe_csp_for_el, is_same_doc_fragment_nav as is_same_doc_fragment_nav_pub,
 };
 use v8::{Local, Name, PropertyAttribute};
 

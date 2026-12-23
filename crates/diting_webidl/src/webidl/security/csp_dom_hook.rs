@@ -590,16 +590,14 @@ fn check_style_attr_on_el(
     }
 }
 
-webidl_cb!(fn cb_obj_redirect_then(scope, global, args) -> Option<()> {
-    let parsed = crate::webidl::core::v8_util::as_obj_or_parse_json(scope, args.get(0))?;
-    let cfg = as_arr(args.data())?;
-    let (Some(ops), Some(el)) = (idx_obj(scope, cfg, 0), idx_obj(scope, cfg, 1)) else {
-        return None;
-    };
-    let abs_url = cfg
-        .get_index(scope, 2)
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+fn check_object_redirect_hops(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    ops: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    abs_url: &str,
+    parsed: Local<'_, v8::Object>,
+) -> bool {
     let orig_tag = format!("__orig_url__{abs_url}");
     let mut hops: Vec<String> = Vec::new();
     if let Some(chain) = get_prop(scope, parsed, "redirect_chain").and_then(as_arr) {
@@ -608,7 +606,7 @@ webidl_cb!(fn cb_obj_redirect_then(scope, global, args) -> Option<()> {
                 .get_index(scope, i)
                 .filter(|v| v.is_string())
                 .map(|v| v.to_rust_string_lossy(scope))
-                .filter(|s| !s.is_empty() && s != &abs_url)
+                .filter(|s| !s.is_empty() && s != abs_url)
             {
                 if !hops.contains(&s) {
                     hops.push(s);
@@ -630,14 +628,83 @@ webidl_cb!(fn cb_obj_redirect_then(scope, global, args) -> Option<()> {
     {
         hops.push(fin);
     }
+    let mut allowed = true;
     for hop in hops {
         v8::tc_scope!(let tc, scope);
-        let _ = op_check_el(tc, ops, "object:redirect", &hop, &orig_tag);
+        if !op_check_el(tc, ops, "object:redirect", &hop, &orig_tag) {
+            allowed = false;
+        }
         flush_csp_for_el(tc, global, &[el.into()]);
         if tc.has_caught() {
             tc.reset();
         }
     }
+    if !allowed {
+        set_prop_bool(scope, el, "_ditingObjCspBlocked", true);
+    }
+    allowed
+}
+
+/// Enforce document `object-src` on `<object>` / `<embed>` initial URL and
+/// redirect hops for a completed navigable fetch response, deduplicating
+/// violation dispatch with `check_object_or_embed_el`. Returns `false` if
+/// blocked by an enforced policy so callers refuse to commit the response.
+pub(crate) fn check_object_or_embed_fetch_response(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    abs_url: &str,
+    parsed: Option<Local<'_, v8::Object>>,
+) -> bool {
+    let Some(ops) = prop_obj(scope, global, "_OPS") else {
+        return true;
+    };
+    if !has_doc_csp(scope, ops) || is_foreign_owner_doc(scope, global, el) {
+        return true;
+    }
+    if prop_bool(scope, el, "_ditingObjCspBlocked") {
+        return false;
+    }
+    if prop_bool(scope, el, "_ditingObjCspRedirectChecked") {
+        return true;
+    }
+    let already_init_checked = prop_bool(scope, el, "_ditingObjCspChecked");
+    set_prop_bool(scope, el, "_ditingObjCspRedirectChecked", true);
+    let mut allowed = true;
+    if !already_init_checked && is_http_url(abs_url) {
+        v8::tc_scope!(let tc, scope);
+        if !op_check_el(tc, ops, "object", abs_url, "") {
+            allowed = false;
+            set_prop_bool(tc, el, "_ditingObjCspBlocked", true);
+        }
+        flush_csp_for_el(tc, global, &[el.into()]);
+        if tc.has_caught() {
+            tc.reset();
+        }
+    }
+    if allowed {
+        if let Some(p) = parsed {
+            allowed = check_object_redirect_hops(scope, global, ops, el, abs_url, p);
+        }
+    }
+    allowed
+}
+
+webidl_cb!(fn cb_obj_redirect_then(scope, global, args) -> Option<()> {
+    let parsed = crate::webidl::core::v8_util::as_obj_or_parse_json(scope, args.get(0))?;
+    let cfg = as_arr(args.data())?;
+    let (Some(ops), Some(el)) = (idx_obj(scope, cfg, 0), idx_obj(scope, cfg, 1)) else {
+        return None;
+    };
+    if prop_bool(scope, el, "_ditingObjCspRedirectChecked") {
+        return None;
+    }
+    set_prop_bool(scope, el, "_ditingObjCspRedirectChecked", true);
+    let abs_url = cfg
+        .get_index(scope, 2)
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let _ = check_object_redirect_hops(scope, global, ops, el, &abs_url, parsed);
 });
 
 fn check_object_or_embed_el(
@@ -685,6 +752,7 @@ fn check_object_or_embed_el(
         }
     };
     if !ok {
+        set_prop_bool(scope, el, "_ditingObjCspBlocked", true);
         return;
     }
     let Some(orig_op) = priv_get_fn(scope, global, b"diting#g:origOpFetch") else {

@@ -11,6 +11,7 @@ mod fetch_hook;
 #[path = "csp_iframe.rs"]
 mod iframe_csp;
 
+pub(crate) use dom_hook::check_object_or_embed_fetch_response;
 pub use fetch_hook::parse_reporting_endpoints;
 pub(crate) use fetch_hook::{
     check_iframe_script_attr_csp, ensure_ops_fetch_hooked, record_inserted_subresource_meta,
