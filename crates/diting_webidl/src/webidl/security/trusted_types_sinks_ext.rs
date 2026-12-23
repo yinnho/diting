@@ -1274,7 +1274,9 @@ webidl_cb!(fn cb_tt_create_policy_wrap(scope, args, mut rv) -> Option<()> {
     let this = args.this();
     let global = scope.get_current_context().global(scope);
     let fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
-    let Some(sw_meta) = prop_obj(scope, this, "__diting_swCspMeta") else {
+    let Some(sw_meta) =
+        crate::webidl::core::v8_util::priv_get(scope, this, b"diting#swCspMeta").and_then(as_arr)
+    else {
         if let Some(iframe_csp) = prop_obj(scope, this, "__diting_iframeCsp") {
             if args.length() < 1 {
                 if let Some(res) = orig.call(scope, this.into(), &fwd) {
@@ -1348,13 +1350,17 @@ webidl_cb!(fn cb_tt_create_policy_wrap(scope, args, mut rv) -> Option<()> {
     let fv = v8_str(scope, &file);
     let lv = v8::Integer::new_from_unsigned(scope, line);
     let cv = v8::Integer::new_from_unsigned(scope, col);
-    let allowed = call_method(
-        scope,
-        sw_meta,
-        "checkPolicyCreate",
-        &[name_s.into(), dv.into(), fv.into(), lv.into(), cv.into()],
-    )
-    .is_none_or(|v| v.boolean_value(scope));
+    let allowed = sw_meta
+        .get_index(scope, 6)
+        .and_then(as_fn)
+        .and_then(|f| {
+            f.call(
+                scope,
+                sw_meta.into(),
+                &[name_s.into(), dv.into(), fv.into(), lv.into(), cv.into()],
+            )
+        })
+        .is_some_and(|v| v.boolean_value(scope));
     if !allowed {
         crate::webidl::core::convert::throw_type_error_in_caller_realm(
             scope,

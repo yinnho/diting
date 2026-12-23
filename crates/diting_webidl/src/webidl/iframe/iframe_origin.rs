@@ -55,13 +55,24 @@ fn is_same_origin_with_host_depth(
     if is_sandboxed_opaque(scope, el) {
         return false;
     }
-    let frame_url = prop_obj(scope, el, "_iframeDoc")
+    let committed_doc_url = prop_obj(scope, el, "_iframeDoc")
         .and_then(|d| get_prop(scope, d, "_url"))
         .filter(|v| v.boolean_value(scope))
-        .or_else(|| get_prop(scope, el, "src").filter(|v| v.boolean_value(scope)))
-        .map(|v| v.to_rust_string_lossy(scope))
+        .map(|v| v.to_rust_string_lossy(scope));
+    let has_committed_doc = committed_doc_url.is_some();
+    let frame_url = committed_doc_url
+        .or_else(|| {
+            get_prop(scope, el, "src")
+                .filter(|v| v.boolean_value(scope))
+                .map(|v| v.to_rust_string_lossy(scope))
+        })
         .unwrap_or_default();
-    if el_attr_native(scope, el, "srcdoc").is_some() || url_inherits_parent_origin(&frame_url) {
+    let inherits_parent_origin = if has_committed_doc {
+        url_inherits_parent_origin(&frame_url)
+    } else {
+        el_attr_native(scope, el, "srcdoc").is_some() || url_inherits_parent_origin(&frame_url)
+    };
+    if inherits_parent_origin {
         if depth < 16 {
             if let Some(pfe) = parent_frame_el(scope, el) {
                 if !pfe.strict_equals(el.into()) {
@@ -132,14 +143,23 @@ pub(crate) fn is_same_origin_frame(
     let caller_origin = window_origin(scope, global, inc, "");
     let host_origin = page_origin(scope, global, "");
     let caller_is_host_realm = inc.is_none_or(|w| w.strict_equals(global.into()));
-    let frame_url = prop_obj(scope, el, "_iframeDoc")
+    let committed_doc_url = prop_obj(scope, el, "_iframeDoc")
         .and_then(|d| get_prop(scope, d, "_url"))
         .filter(|v| v.boolean_value(scope))
-        .or_else(|| get_prop(scope, el, "src").filter(|v| v.boolean_value(scope)))
-        .map(|v| v.to_rust_string_lossy(scope))
+        .map(|v| v.to_rust_string_lossy(scope));
+    let has_committed_doc = committed_doc_url.is_some();
+    let frame_url = committed_doc_url
+        .or_else(|| {
+            get_prop(scope, el, "src")
+                .filter(|v| v.boolean_value(scope))
+                .map(|v| v.to_rust_string_lossy(scope))
+        })
         .unwrap_or_default();
-    let inherits_parent_origin =
-        el_attr_native(scope, el, "srcdoc").is_some() || url_inherits_parent_origin(&frame_url);
+    let inherits_parent_origin = if has_committed_doc {
+        url_inherits_parent_origin(&frame_url)
+    } else {
+        el_attr_native(scope, el, "srcdoc").is_some() || url_inherits_parent_origin(&frame_url)
+    };
     let either_domain_set = |sc: &mut v8::PinScope<'_, '_>, tw: Option<Local<'_, v8::Object>>| {
         let has_ds = |sc2: &mut v8::PinScope<'_, '_>, w: Option<Local<'_, v8::Object>>| {
             let wo = w.unwrap_or(global);

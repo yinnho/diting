@@ -814,107 +814,15 @@ pub(super) fn op_csp_doc_report_only_check(
     }
 }
 
-fn parse_server_timing_entries(raw: &str) -> Vec<ServerTimingEntry> {
-    let mut entries: Vec<ServerTimingEntry> = Vec::new();
-    let bytes = raw.as_bytes();
-    let mut i = 0usize;
-    let len = bytes.len();
-    let skip_ws = |idx: &mut usize| {
-        while *idx < len && matches!(bytes[*idx], b' ' | b'\t') {
-            *idx += 1;
-        }
-    };
-    while i < len {
-        skip_ws(&mut i);
-        if i >= len {
-            break;
-        }
-        if bytes[i] == b',' {
-            i += 1;
-            continue;
-        }
-        let name_start = i;
-        while i < len && !matches!(bytes[i], b';' | b',' | b' ' | b'\t') {
-            i += 1;
-        }
-        let name = raw[name_start..i].trim();
-        let mut duration: f64 = 0.0;
-        let mut description = String::new();
-        let mut seen_dur = false;
-        let mut seen_desc = false;
-        while i < len {
-            skip_ws(&mut i);
-            if i >= len || bytes[i] == b',' {
-                if i < len && bytes[i] == b',' {
-                    i += 1;
-                }
-                break;
-            }
-            if bytes[i] != b';' {
-                while i < len && bytes[i] != b',' && bytes[i] != b';' {
-                    i += 1;
-                }
-                continue;
-            }
-            i += 1; // skip ';'
-            skip_ws(&mut i);
-            let pk_start = i;
-            while i < len && !matches!(bytes[i], b'=' | b';' | b',' | b' ' | b'\t') {
-                i += 1;
-            }
-            let pk = raw[pk_start..i].trim();
-            skip_ws(&mut i);
-            if i >= len || bytes[i] != b'=' {
-                continue;
-            }
-            i += 1; // skip '='
-            skip_ws(&mut i);
-            let pval = if i < len && bytes[i] == b'"' {
-                i += 1;
-                let mut out = String::new();
-                while i < len {
-                    let b = bytes[i];
-                    if b == b'\\' && i + 1 < len {
-                        out.push(bytes[i + 1] as char);
-                        i += 2;
-                    } else if b == b'"' {
-                        i += 1;
-                        break;
-                    } else {
-                        let ch = raw[i..].chars().next().unwrap();
-                        out.push(ch);
-                        i += ch.len_utf8();
-                    }
-                }
-                out
-            } else {
-                let vs = i;
-                while i < len && !matches!(bytes[i], b';' | b',') {
-                    i += 1;
-                }
-                raw[vs..i].trim().to_string()
-            };
-            if pk.eq_ignore_ascii_case("dur") && !seen_dur {
-                seen_dur = true;
-                if let Ok(d) = pval.parse::<f64>() {
-                    if d.is_finite() {
-                        duration = d;
-                    }
-                }
-            } else if pk.eq_ignore_ascii_case("desc") && !seen_desc {
-                seen_desc = true;
-                description = pval;
-            }
-        }
-        if !name.is_empty() {
-            entries.push(ServerTimingEntry {
-                name: name.to_string(),
-                duration,
-                description,
-            });
-        }
-    }
-    entries
+pub(crate) fn parse_server_timing_entries(raw: &str) -> Vec<ServerTimingEntry> {
+    diting_webidl::parse_server_timing_header(raw)
+        .into_iter()
+        .map(|(name, duration, description)| ServerTimingEntry {
+            name,
+            duration,
+            description,
+        })
+        .collect()
 }
 
 /// Deliver `frame-ancestors` CSP reports asynchronously WITHOUT parent cookies

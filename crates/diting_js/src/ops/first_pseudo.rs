@@ -22,12 +22,28 @@ fn strip_first_pseudo(sel: &str, pseudo_kind: u8) -> Option<&str> {
         _ => return None,
     };
     for &suf in suffixes {
-        if t.len() >= suf.len() && t[t.len() - suf.len()..].eq_ignore_ascii_case(suf) {
+        if t.len() >= suf.len()
+            && t.as_bytes()[t.len() - suf.len()..].eq_ignore_ascii_case(suf.as_bytes())
+        {
             let base = t[..t.len() - suf.len()].trim();
             return Some(if base.is_empty() { "*" } else { base });
         }
     }
     None
+}
+
+#[cfg(all(test, feature = "screenshot"))]
+mod tests {
+    use super::strip_first_pseudo;
+
+    #[test]
+    fn strip_first_pseudo_handles_multibyte_utf8_selectors_without_panicking() {
+        assert_eq!(strip_first_pseudo(".a中中中中中", 4), None);
+        assert_eq!(strip_first_pseudo(".a中中中中中", 5), None);
+        assert_eq!(strip_first_pseudo(".标题::first-letter", 4), Some(".标题"));
+        assert_eq!(strip_first_pseudo(" .段落:FIRST-LINE ", 5), Some(".段落"));
+        assert_eq!(strip_first_pseudo("::first-letter", 4), Some("*"));
+    }
 }
 
 /// Cascade `::first-letter` (`pseudo_kind == 4`) or `::first-line`

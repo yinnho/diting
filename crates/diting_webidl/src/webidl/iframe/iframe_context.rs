@@ -110,6 +110,15 @@ pub(crate) fn is_win_xo_or_sb(
     priv_get(scope, win, PRIV_IFRAME_IS_XO_OR_SB).is_some_and(|v| v.boolean_value(scope))
 }
 
+/// True when `global` is the global object of a cross-origin or opaque-sandboxed
+/// child iframe `v8::Context`.
+pub(crate) fn is_global_xo_or_sb(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> bool {
+    priv_get(scope, global, PRIV_IFRAME_IS_XO_OR_SB).is_some_and(|v| v.boolean_value(scope))
+}
+
 /// Window and EventTarget methods installed as thin child-context-bound
 /// forwarders on `child_proto` (between `inner_global` and `win`) so bare
 /// global calls — in sloppy scripts, `"use strict"` scripts, and ES modules —
@@ -237,10 +246,18 @@ pub(super) fn ctx_id_of_win(
 
 webidl_cb!(fn cb_child_method_forward(scope, args, mut rv) -> Option<()> {
     let orig = as_fn(args.data())?;
+    let cur_global = scope.get_current_context().global(scope);
+    let from_xo = is_global_xo_or_sb(scope, cur_global) || is_global_xo_or_sb(scope, args.this());
     let argc = args.length().max(0) as usize;
     let mut fwd = Vec::with_capacity(argc);
     for i in 0..argc {
-        fwd.push(args.get(i as i32));
+        let a = args.get(i as i32);
+        if from_xo {
+            if let Some(f) = as_fn(a) {
+                crate::realm_state::record_xo_child_script_id(scope, f.script_id());
+            }
+        }
+        fwd.push(a);
     }
     rv_opt(&mut rv, orig.call(scope, args.this().into(), &fwd));
 });
@@ -718,6 +735,9 @@ pub(crate) fn exec_script_in_child<'s>(
         } else {
             v8::Script::compile(cscope, src, None)?
         };
+        if is_xo {
+            crate::realm_state::record_xo_child_script_id(cscope, script.script_id());
+        }
         script.run(cscope)
     };
     super::iframe_nav::restore_incumbent_window(scope, top_global, saved_inc);

@@ -163,7 +163,7 @@ pub(crate) fn tao_header_allows(tao_header: &str, page_origin: &str) -> bool {
 }
 
 /// Parse a `Server-Timing` HTTP header value per W3C Server Timing §3.
-pub(crate) fn parse_server_timing_header(header: &str) -> Vec<(String, f64, String)> {
+pub fn parse_server_timing_header(header: &str) -> Vec<(String, f64, String)> {
     let bytes = header.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -219,14 +219,14 @@ pub(crate) fn parse_server_timing_header(header: &str) -> Vec<(String, f64, Stri
                     i += 1;
                     while i < len {
                         if bytes[i] == b'\\' && i + 1 < len {
-                            i += 2;
+                            i += 1 + header[i + 1..].chars().next().map_or(1, char::len_utf8);
                             continue;
                         }
                         if bytes[i] == b'"' {
                             i += 1;
                             break;
                         }
-                        i += 1;
+                        i += header[i..].chars().next().map_or(1, char::len_utf8);
                     }
                 } else {
                     i += 1;
@@ -254,8 +254,12 @@ pub(crate) fn parse_server_timing_header(header: &str) -> Vec<(String, f64, Stri
                     i += 1;
                     while i < len {
                         if bytes[i] == b'\\' && i + 1 < len {
-                            pval.push(bytes[i + 1] as char);
-                            i += 2;
+                            if let Some(ch) = header[i + 1..].chars().next() {
+                                pval.push(ch);
+                                i += 1 + ch.len_utf8();
+                            } else {
+                                i += 1;
+                            }
                             continue;
                         }
                         if bytes[i] == b'"' {

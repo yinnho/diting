@@ -896,6 +896,48 @@ webidl_cb!(pub(crate) fn cb_el_set_attr_ns(scope, args) -> Option<()> {
         let _ = call_global(scope, global, "_scheduleAnimationCheck", &[this.into()]);
         let _ = call_global(scope, global, "_scheduleTransitionCheck", &[this.into()]);
     }
+    if norm_ns.is_none() && (local_lower == "src" || local_lower == "srcdoc") {
+        let is_frame_el = get_prop(scope, this, "tagName")
+            .and_then(|v| v.to_string(scope))
+            .is_some_and(|s| {
+                let tag = s.to_rust_string_lossy(scope);
+                tag.eq_ignore_ascii_case("IFRAME") || tag.eq_ignore_ascii_case("FRAME")
+            });
+        let is_live_frame = is_frame_el
+            && (get_prop(scope, this, "isConnected").is_some_and(|v| v.boolean_value(scope))
+                || super::domcore_scan::in_iframe_doc_root(scope, this.into()));
+        if is_live_frame {
+            if local_lower == "src" {
+                let vs = v_s.to_rust_string_lossy(scope);
+                if !vs.is_empty() && vs != "about:blank" {
+                    let _ = priv_call(
+                        scope,
+                        global,
+                        b"diting#g:loadIframeSrc",
+                        &[this.into(), v_s.into()],
+                    );
+                }
+            } else if get_prop(scope, this, "tagName")
+                .and_then(|v| v.to_string(scope))
+                .is_some_and(|s| s.to_rust_string_lossy(scope).eq_ignore_ascii_case("IFRAME"))
+            {
+                let nl = v8::null(scope);
+                crate::webidl::html::htmlelem_core::def_own_hidden(
+                    scope,
+                    this,
+                    "_iframeLoadUrl",
+                    nl.into(),
+                );
+                let sd = v8_str(scope, "about:srcdoc");
+                let _ = priv_call(
+                    scope,
+                    global,
+                    b"diting#g:loadIframeSrc",
+                    &[this.into(), sd.into()],
+                );
+            }
+        }
+    }
     let is_script_attr = (local_lower == "href"
         && (norm_ns.is_none() || norm_ns.as_deref() == Some("http://www.w3.org/1999/xlink")))
         || (local_lower == "src" && norm_ns.is_none());

@@ -78,6 +78,11 @@ pub struct WebidlRealmState {
     /// child iframe context (`is_xo_or_sb`). When `> 0`, V8 codegen/Wasm
     /// callbacks deny attempts to compile code inside the parent/main realm.
     pub(crate) xo_child_depth: Cell<u32>,
+    /// V8 `script_id`s compiled inside cross-origin or opaque-sandboxed child
+    /// iframes so async microtasks, timers, and event listeners originating
+    /// from an isolated child cannot invoke parent-realm `Function`/`eval`/Wasm
+    /// after `exec_script_in_child` returns.
+    pub(crate) xo_child_script_ids: RefCell<std::collections::HashSet<i32>>,
     /// True when the embedding page opted into `disable_css` (skip external
     /// `<link rel="stylesheet">` and `<style>@import</style>` / CSS URL fetches).
     pub(crate) disable_css: Cell<bool>,
@@ -125,6 +130,7 @@ impl WebidlRealmState {
             codec_weaks: Rc::new(RefCell::new(std::collections::HashMap::new())),
             dead_codec_ids: Rc::new(RefCell::new(Vec::new())),
             xo_child_depth: Cell::new(0),
+            xo_child_script_ids: RefCell::new(std::collections::HashSet::new()),
             disable_css: Cell::new(false),
         }
     }
@@ -170,6 +176,7 @@ impl WebidlRealmState {
         self.codec_weaks.borrow_mut().clear();
         self.dead_codec_ids.borrow_mut().clear();
         self.cs_cache.borrow_mut().clear();
+        self.xo_child_script_ids.borrow_mut().clear();
         self.native_mt_pending.set(false);
         self.native_timer_deadline_ms.set(f64::INFINITY);
         self.dom_tree.borrow_mut().take();
@@ -430,6 +437,36 @@ pub(crate) fn is_css_disabled(scope: &v8::PinScope<'_, '_>) -> bool {
 #[inline]
 pub(crate) fn is_in_xo_child(scope: &v8::PinScope<'_, '_>) -> bool {
     realm_from_scope(scope).is_some_and(|r| r.xo_child_depth.get() > 0)
+}
+
+const MAX_XO_CHILD_SCRIPT_IDS: usize = 16_384;
+
+/// Record a V8 `script_id` compiled in a cross-origin or opaque-sandboxed child
+/// iframe so async callbacks (`Promise.then`, timers, event listeners) from that
+/// script are recognized as untrusted child callers even after synchronous
+/// `exec_script_in_child` returns.
+pub(crate) fn record_xo_child_script_id(scope: &v8::PinScope<'_, '_>, script_id: i32) {
+    if script_id <= 0 {
+        return;
+    }
+    if let Some(r) = ensure_realm_from_scope(scope) {
+        let mut set = r.xo_child_script_ids.borrow_mut();
+        if set.len() < MAX_XO_CHILD_SCRIPT_IDS {
+            set.insert(script_id);
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn has_xo_child_script_ids(scope: &v8::PinScope<'_, '_>) -> bool {
+    realm_from_scope(scope).is_some_and(|r| !r.xo_child_script_ids.borrow().is_empty())
+}
+
+#[inline]
+pub(crate) fn is_xo_child_script_id(scope: &v8::PinScope<'_, '_>, script_id: i32) -> bool {
+    script_id > 0
+        && realm_from_scope(scope)
+            .is_some_and(|r| r.xo_child_script_ids.borrow().contains(&script_id))
 }
 
 /// RAII scope guard incrementing `xo_child_depth` while `is_xo` is true so

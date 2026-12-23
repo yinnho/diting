@@ -21,7 +21,7 @@ use crate::webidl::dom::resize_observer::{
 use crate::webidl::finalize::finalize_window::make_native_fn;
 pub use crate::webidl::streams::broadcast_channel::install_broadcastchannel;
 use crate::webidl::streams::broadcast_channel::{
-    cb_bc_close, cb_bc_ctor, cb_bc_deliver, cb_bc_fire, cb_bc_post_message,
+    cb_bc_close, cb_bc_ctor, cb_bc_deliver, cb_bc_fire, cb_bc_get_name, cb_bc_post_message,
 };
 use crate::webidl::window::tail_chrome157::make_ctor;
 use crate::webidl::window::tail_dom_canvas::{alloc_patch_slot, define_accessor, proto_of};
@@ -32,7 +32,7 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_fr_read_tick, cb_fr_abort, cb_fr_fire, cb_fr_ro_get, cb_fr_on_get, cb_fr_on_set,
     cb_ro_ctor, cb_ro_fire_for, cb_ro_observe,
     cb_ro_unobserve, cb_ro_disconnect, cb_bc_ctor,
-    cb_bc_post_message, cb_bc_deliver, cb_bc_fire, cb_bc_close, cb_roe_illegal_ctor, cb_roe_get,
+    cb_bc_post_message, cb_bc_deliver, cb_bc_fire, cb_bc_close, cb_bc_get_name, cb_roe_illegal_ctor, cb_roe_get,
     cb_ros_illegal_ctor, cb_ro_mo_cb,
 );
 

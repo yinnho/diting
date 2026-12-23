@@ -34,6 +34,7 @@ pub use realm_state::{
 };
 pub use vm_bridge::{SettleStateSnapshot, VmWebidlExt};
 pub use webidl::core::v8_util::{ops_obj, PRIV_OPS};
+pub use webidl::perf::perf_rt::parse_server_timing_header;
 pub use webidl::security::parse_reporting_endpoints;
 
 /// Read a hidden `v8::Private` internal slot on `global` (invisible to JS,

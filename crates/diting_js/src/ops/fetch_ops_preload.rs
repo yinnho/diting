@@ -760,23 +760,10 @@ pub(crate) fn attach_hop_headers_to_req(
         };
         orig_map.insert(wire_k.to_string());
         if let Ok(hname) = diting_net::wire::header::HeaderName::from_bytes(k.as_bytes()) {
-            let iso: Vec<u8> = v
-                .chars()
-                .map(|c| if (c as u32) <= 0xFF { c as u8 } else { b'?' })
-                .collect();
-            if let Ok(hval) = diting_net::wire::header::HeaderValue::from_bytes(&iso) {
+            if let Some(hval) = diting_net::client::header_value_from_latin1(v) {
                 req = req.header(hname, hval);
-                continue;
             }
-            if !iso.iter().any(|&b| b == 0 || b == b'\r' || b == b'\n') {
-                // SAFETY: Fetch allows 0x00-free, CR/LF-free byte sequences (including
-                // non-ASCII / 0x01-0x1F control bytes) in HTTP header values.
-                let hval = unsafe {
-                    diting_net::wire::header::HeaderValue::from_maybe_shared_unchecked(iso)
-                };
-                req = req.header(hname, hval);
-                continue;
-            }
+            continue;
         }
         req = req.header(k.as_str(), v.as_str());
     }

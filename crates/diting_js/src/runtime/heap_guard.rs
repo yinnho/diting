@@ -131,6 +131,7 @@ fn rearm_heap_limit_guard(
     isolate_handle: IsolateHandle,
     state: std::sync::Arc<HeapLimitState>,
 ) {
+    let (realm_gate, _) = runtime.active_realm_gate();
     runtime.with_isolate(|isolate| {
         // SAFETY: `raw_isolate` points to this `OwnedIsolate` and is only
         // dereferenced inside `near_heap_limit_thunk`, which V8 invokes
@@ -188,7 +189,11 @@ fn rearm_heap_limit_guard(
                 true
             })
             .unwrap_or(false);
-            if credited {
+            let in_fg_drain = !credited
+                && realm_gate
+                    .try_lock()
+                    .is_ok_and(|g| *g == diting_runtime::vm::FOREGROUND_DRAIN_REALM_ID);
+            if credited || in_fg_drain {
                 state
                     .tripped_credited_to_realm
                     .store(true, std::sync::atomic::Ordering::SeqCst);

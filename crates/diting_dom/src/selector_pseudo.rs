@@ -744,30 +744,52 @@ fn host_has_spec_carrier(has_arg: &str) -> String {
     out
 }
 
+const MAX_HOST_HAS_REWRITE_DEPTH: usize = 64;
+
 /// Rewrite `:host`/`:host(...)`/`:host-context(...)` combined with one or more
 /// `:has(...)` (in any order, including inside `:not()`/`:is()`/`:where()`) into
 /// a featureless-safe form preserving exact Selectors 4 specificity without
 /// placing combinators inside `:host(...)`.
 pub(super) fn rewrite_host_has_selector(sel: &str) -> Option<String> {
-    let lower = sel.to_ascii_lowercase();
+    // Peel any encoded `@namespace` header (`\x01...\x01`) so comma/combinator
+    // splitting never corrupts the header and only rewrites the selector body.
+    let (ns_prefix, body) = if let Some(rest) = sel.strip_prefix('\x01') {
+        if let Some(end) = rest.find('\x01') {
+            (&sel[..end + 2], &sel[end + 2..])
+        } else {
+            ("", sel)
+        }
+    } else {
+        ("", sel)
+    };
+    let lower = body.to_ascii_lowercase();
     if !lower.contains(":host") || !lower.contains(":has(") {
         return None;
     }
     let mut changed = false;
-    let out = rewrite_host_has_list(sel, &mut changed);
-    changed.then_some(out)
+    let out = rewrite_host_has_list(body, &mut changed, 0);
+    changed.then(|| {
+        if ns_prefix.is_empty() {
+            out
+        } else {
+            format!("{ns_prefix}{out}")
+        }
+    })
 }
 
-fn rewrite_host_has_list(sel: &str, changed: &mut bool) -> String {
+fn rewrite_host_has_list(sel: &str, changed: &mut bool, depth: usize) -> String {
+    if depth >= MAX_HOST_HAS_REWRITE_DEPTH {
+        return sel.to_string();
+    }
     let mut parts = Vec::new();
     for raw_part in split_top_level_commas(sel) {
         let trimmed = raw_part.trim();
-        parts.push(rewrite_host_has_complex(trimmed, changed));
+        parts.push(rewrite_host_has_complex(trimmed, changed, depth));
     }
     parts.join(", ")
 }
 
-fn rewrite_host_has_complex(sel: &str, changed: &mut bool) -> String {
+fn rewrite_host_has_complex(sel: &str, changed: &mut bool, rec_depth: usize) -> String {
     // Split into alternating compound segments and combinator/whitespace spans
     // at top-level (depth 0, outside quotes).
     let bytes = sel.as_bytes();
@@ -780,7 +802,7 @@ fn rewrite_host_has_complex(sel: &str, changed: &mut bool) -> String {
         let b = bytes[i];
         if let Some(q) = quote {
             if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
+                i += 1 + sel[i + 1..].chars().next().map_or(1, char::len_utf8);
                 continue;
             }
             if b == q {
@@ -795,7 +817,11 @@ fn rewrite_host_has_complex(sel: &str, changed: &mut bool) -> String {
             b')' | b']' => depth = (depth - 1).max(0),
             b'>' | b'+' | b'~' | b' ' | b'\t' | b'\n' | b'\r' if depth == 0 => {
                 if comp_start < i {
-                    out.push_str(&rewrite_host_has_compound(&sel[comp_start..i], changed));
+                    out.push_str(&rewrite_host_has_compound(
+                        &sel[comp_start..i],
+                        changed,
+                        rec_depth,
+                    ));
                 }
                 let sep_start = i;
                 while i < bytes.len()
@@ -812,12 +838,16 @@ fn rewrite_host_has_complex(sel: &str, changed: &mut bool) -> String {
         i += 1;
     }
     if comp_start < bytes.len() {
-        out.push_str(&rewrite_host_has_compound(&sel[comp_start..], changed));
+        out.push_str(&rewrite_host_has_compound(
+            &sel[comp_start..],
+            changed,
+            rec_depth,
+        ));
     }
     out
 }
 
-fn rewrite_host_has_compound(comp: &str, changed: &mut bool) -> String {
+fn rewrite_host_has_compound(comp: &str, changed: &mut bool, rec_depth: usize) -> String {
     // Tokenize simple selectors in a single compound, recursively rewriting
     // `:not(...)`, `:is(...)`, `:where(...)` arguments along the way.
     let mut simples: Vec<String> = Vec::new();
@@ -840,11 +870,12 @@ fn rewrite_host_has_compound(comp: &str, changed: &mut bool) -> String {
                     let head = &comp[start..i];
                     let inner = &comp[i + 1..i + 1 + close];
                     let hlow = head.to_ascii_lowercase();
-                    if matches!(hlow.as_str(), ":not" | ":is" | ":where")
+                    if rec_depth + 1 < MAX_HOST_HAS_REWRITE_DEPTH
+                        && matches!(hlow.as_str(), ":not" | ":is" | ":where")
                         && inner.to_ascii_lowercase().contains(":host")
                         && inner.to_ascii_lowercase().contains(":has(")
                     {
-                        let rw = rewrite_host_has_list(inner, changed);
+                        let rw = rewrite_host_has_list(inner, changed, rec_depth + 1);
                         simples.push(format!("{head}({rw})"));
                     } else {
                         simples.push(comp[start..i + 1 + close + 1].to_string());
@@ -864,7 +895,7 @@ fn rewrite_host_has_compound(comp: &str, changed: &mut bool) -> String {
                 let b = bytes[i];
                 if let Some(qq) = q {
                     if b == b'\\' && i + 1 < bytes.len() {
-                        i += 2;
+                        i += 1 + comp[i + 1..].chars().next().map_or(1, char::len_utf8);
                         continue;
                     }
                     if b == qq {
@@ -1432,4 +1463,36 @@ pub(super) fn is_in_range(el: &DomElement<'_>) -> bool {
 
 pub(super) fn is_out_of_range(el: &DomElement<'_>) -> bool {
     eval_input_range_state(el) == Some(false)
+}
+
+#[cfg(test)]
+mod host_has_security_tests {
+    use super::rewrite_host_has_selector;
+
+    #[test]
+    fn rewrite_host_has_preserves_namespace_header_and_caps_nesting_depth() {
+        let encoded = crate::selector::encode_ns_selector(
+            ":host:has(.a)",
+            Some("http://www.w3.org/1999/xhtml"),
+            &[],
+        );
+        let rewritten = rewrite_host_has_selector(&encoded).expect("should rewrite");
+        let (ns, body) = crate::selector::decode_ns_selector(&rewritten);
+        assert!(
+            ns.is_some(),
+            "namespace header must stay intact: {rewritten}"
+        );
+        assert!(body.contains(":__diting-host-has("), "body={body}");
+
+        // 500-deep nested `:is(...)` must not overflow the stack.
+        let mut deep = String::new();
+        for _ in 0..500 {
+            deep.push_str(":is(");
+        }
+        deep.push_str(":host:has(.x)");
+        for _ in 0..500 {
+            deep.push(')');
+        }
+        let _ = rewrite_host_has_selector(&deep);
+    }
 }

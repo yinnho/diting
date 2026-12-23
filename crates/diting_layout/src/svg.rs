@@ -215,6 +215,7 @@ pub fn compile_svg_with_fonts(
             .is_some_and(|w| w >= 600),
         opacity: 1.0,
     };
+    let mut budget = WalkBudget::new();
     walk(
         tree,
         styles,
@@ -227,6 +228,7 @@ pub fn compile_svg_with_fonts(
         &mut out.node_boxes,
         &mut out.node_local,
         &mut out.stroke_paths,
+        &mut budget,
         0,
     );
     out
@@ -321,6 +323,22 @@ fn rgba(p: SvgPaint, cs_color: Option<Color>) -> [u8; 4] {
 }
 
 const MAX_SVG_DEPTH: usize = 64;
+const MAX_SVG_VISITS: usize = 65_536;
+const MAX_SVG_OPS: usize = 65_536;
+
+struct WalkBudget {
+    remaining_visits: usize,
+    active_use_targets: Vec<NodeId>,
+}
+
+impl WalkBudget {
+    fn new() -> Self {
+        Self {
+            remaining_visits: MAX_SVG_VISITS,
+            active_use_targets: Vec::new(),
+        }
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn walk(
@@ -335,11 +353,13 @@ fn walk(
     node_boxes: &mut Vec<(NodeId, [f32; 4])>,
     node_local: &mut HashMap<NodeId, ([f32; 4], [f32; 6])>,
     stroke_paths: &mut SvgStrokePaths,
+    budget: &mut WalkBudget,
     depth: usize,
 ) -> Option<[f32; 4]> {
-    if depth >= MAX_SVG_DEPTH {
+    if depth >= MAX_SVG_DEPTH || budget.remaining_visits == 0 || ops.len() >= MAX_SVG_OPS {
         return None;
     }
+    budget.remaining_visits -= 1;
     let cs = styles.get(&id);
     if cs.and_then(|s| s.display) == Some(Display::None) {
         return None;
@@ -730,6 +750,11 @@ fn walk(
         "use" => geom::href_fragment_id(tree, id)
             .and_then(|fid| geom::find_element_by_id(tree, &fid))
             .and_then(|target| {
+                // Reject self-references and cyclic `<use>` chains before
+                // recursing so SVG `<use>` bombs cannot explode exponentially.
+                if target == id || budget.active_use_targets.contains(&target) {
+                    return None;
+                }
                 let ux = len_x("x").unwrap_or(0.0);
                 let uy = len_y("y").unwrap_or(0.0);
                 let mut uctx = next.clone();
@@ -739,7 +764,8 @@ fn walk(
                 let mut scratch_boxes = Vec::new();
                 let mut scratch_local = HashMap::new();
                 let mut scratch_strokes = HashMap::new();
-                walk(
+                budget.active_use_targets.push(target);
+                let res = walk(
                     tree,
                     styles,
                     fonts,
@@ -751,8 +777,11 @@ fn walk(
                     &mut scratch_boxes,
                     &mut scratch_local,
                     &mut scratch_strokes,
+                    budget,
                     depth + 1,
-                )
+                );
+                budget.active_use_targets.pop();
+                res
             }),
         "text" => {
             let user_fs = attr_fs.or(unzoomed_cs_fs).unwrap_or(ctx.font_size);
@@ -764,6 +793,9 @@ fn walk(
         _ => {
             let mut acc: Option<[f32; 4]> = None;
             for child in tree.children(id) {
+                if budget.remaining_visits == 0 || ops.len() >= MAX_SVG_OPS {
+                    break;
+                }
                 if let Some(cb) = walk(
                     tree,
                     styles,
@@ -776,6 +808,7 @@ fn walk(
                     node_boxes,
                     node_local,
                     stroke_paths,
+                    budget,
                     depth + 1,
                 ) {
                     acc = Some(geom::union_bbox(acc, cb));
@@ -2019,5 +2052,49 @@ mod tests {
             0.0,
             f32::NAN,
         );
+    }
+
+    #[test]
+    fn svg_use_cycle_and_exponential_bomb_and_deep_svg_img_stay_bounded() {
+        // 1. Direct `<use>` self-cycle must terminate cleanly.
+        let self_cycle = compile_of(
+            r##"<svg viewBox="0 0 100 100"><g id="u"><use href="#u"/><rect width="10" height="10"/></g><use href="#u"/></svg>"##,
+        );
+        assert!(self_cycle.ops.len() <= MAX_SVG_OPS);
+
+        // 2. 25-level binary-tree `<use>` DAG bomb (2^25 expansions without budget)
+        // must finish quickly and stay within `MAX_SVG_OPS`.
+        let mut bomb = String::from(
+            r##"<svg viewBox="0 0 100 100"><defs><rect id="g0" width="1" height="1"/>"##,
+        );
+        for i in 1..=25 {
+            bomb.push_str(&format!(
+                r##"<g id="g{i}"><use href="#g{p}"/><use href="#g{p}"/></g>"##,
+                p = i - 1
+            ));
+        }
+        bomb.push_str(r##"</defs><use href="#g25"/></svg>"##);
+        let started = std::time::Instant::now();
+        let compiled = compile_of(&bomb);
+        assert!(compiled.ops.len() <= MAX_SVG_OPS);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "SVG <use> bomb took too long: {:?}",
+            started.elapsed()
+        );
+
+        // 3. 3,000 nested `<g>` tags in `<img>` SVG bytes must not overflow stack.
+        let mut deep =
+            String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">"#);
+        for _ in 0..3_000 {
+            deep.push_str("<g>");
+        }
+        deep.push_str(r#"<rect width="10" height="10" fill="red"/>"#);
+        for _ in 0..3_000 {
+            deep.push_str("</g>");
+        }
+        deep.push_str("</svg>");
+        let img = crate::image::decode_svg_bytes(deep.as_bytes());
+        assert!(img.is_some());
     }
 }

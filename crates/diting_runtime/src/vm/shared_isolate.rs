@@ -321,6 +321,43 @@ pub(crate) fn realm_slots_from_scope(scope: &v8::PinScope<'_, '_>) -> Option<Rc<
         .or_else(|| active_realm_slots(scope))
 }
 
+/// Sentinel stored in `SharedIsolate::active_realm_gate` while draining
+/// isolate-wide V8 foreground tasks (async Wasm compile, FinalizationRegistry
+/// cleanup, GC tasks) outside any single realm. Watchdogs and CDP termination
+/// treat this sentinel as terminable so a hostile `FinalizationRegistry`
+/// callback cannot permanently wedge a shared isolate worker thread.
+pub const FOREGROUND_DRAIN_REALM_ID: u64 = u64::MAX;
+
+struct ForegroundDrainRealmGuard {
+    active_realm_gate: Arc<Mutex<u64>>,
+    prev_realm_id: u64,
+}
+
+impl ForegroundDrainRealmGuard {
+    fn enter(active_realm_gate: &Arc<Mutex<u64>>) -> Self {
+        let prev_realm_id = {
+            let mut g = active_realm_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::replace(&mut *g, FOREGROUND_DRAIN_REALM_ID)
+        };
+        Self {
+            active_realm_gate: Arc::clone(active_realm_gate),
+            prev_realm_id,
+        }
+    }
+}
+
+impl Drop for ForegroundDrainRealmGuard {
+    fn drop(&mut self) {
+        let mut g = self
+            .active_realm_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *g = self.prev_realm_id;
+    }
+}
+
 /// RAII guard pushing a `Vm`'s [`RealmSlots`] into the isolate's
 /// [`ActiveRealmSlot`] (and cross-thread `active_realm_gate`) and restoring the
 /// previous value on drop (supporting nested enters cleanly).
@@ -698,6 +735,33 @@ impl SharedIsolate {
             .expect("SharedIsolate has been disposed");
         let _enter = IsolateEnterGuard::new(iso);
         f(iso)
+    }
+
+    /// Drain isolate-wide V8 foreground tasks (async Wasm compile,
+    /// FinalizationRegistry cleanup, GC tasks) with ONLY the isolate entered
+    /// (no sibling `ActiveRealmGuard` on TLS), while setting
+    /// `FOREGROUND_DRAIN_REALM_ID` and `ActiveJsGuard` so watchdogs and CDP
+    /// `terminate_execution` can break out of hostile `FinalizationRegistry`
+    /// infinite loops, and clearing any residual termination before returning.
+    pub(super) fn drain_foreground_guarded(
+        &mut self,
+        fg_entry: &Arc<crate::foreground::ForegroundEntry>,
+        active_js: &std::sync::atomic::AtomicBool,
+    ) -> usize {
+        let SharedIsolate {
+            isolate,
+            active_realm_gate,
+            ..
+        } = self;
+        let iso = isolate.as_mut().expect("SharedIsolate has been disposed");
+        let _enter = IsolateEnterGuard::new(iso);
+        let _active = super::ActiveJsGuard::new(active_js);
+        let _fg_gate = ForegroundDrainRealmGuard::enter(active_realm_gate);
+        let ran = crate::foreground::drain(fg_entry);
+        if iso.is_execution_terminating() {
+            iso.cancel_terminate_execution();
+        }
+        ran
     }
 
     /// Raw isolate access under both enter/exit and `ActiveRealmGuard`

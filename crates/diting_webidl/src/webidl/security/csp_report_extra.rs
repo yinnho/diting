@@ -449,8 +449,7 @@ fn detect_and_stamp_iframe_blocked(
         return false;
     }
     let tv = v8::Boolean::new(scope, true);
-    let k = v8_str(scope, "_iframeBlocked");
-    let _ = el.define_own_property(scope, k.into(), tv.into(), PropertyAttribute::DONT_ENUM);
+    crate::webidl::html::htmlelem_core::def_own_hidden(scope, el, "_iframeBlocked", tv.into());
     true
 }
 

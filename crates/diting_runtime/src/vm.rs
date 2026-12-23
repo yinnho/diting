@@ -60,7 +60,7 @@ use entry::{
 pub use shared_isolate::{
     active_op_state_fast, get_or_init_realm_attachment, inherit_realm_slots, isolate_identity,
     realm_attachment_from_context, realm_attachment_from_scope, with_op_state,
-    with_op_state_from_scope, RealmAttachment, SharedIsolate,
+    with_op_state_from_scope, RealmAttachment, SharedIsolate, FOREGROUND_DRAIN_REALM_ID,
 };
 pub(crate) use shared_isolate::{
     active_realm_slots, realm_slots_from_scope, ActiveRealmGuard, ActiveRealmSlot, RealmSlots,
@@ -947,6 +947,7 @@ impl Vm {
                 queue,
                 realm_slots,
                 shared,
+                active_js,
                 context_group_id,
                 ..
             } = self;
@@ -954,13 +955,7 @@ impl Vm {
             let sfn = settle_fn.as_ref().expect("Vm settle_fn is alive");
             let context_group_id = *context_group_id;
             let mut shared_guard = shared.borrow_mut();
-            // Drain isolate-wide V8 foreground tasks (async Wasm compile,
-            // FinalizationRegistry cleanup, GC tasks) with ONLY the isolate
-            // entered and NO sibling `ActiveRealmGuard` pushed onto TLS.
-            // Otherwise a task that enters sibling Context A runs A's JS while
-            // Context B's `ACTIVE_WEBIDL_REALM` / `ACTIVE_OP_STATE` are active,
-            // routing A's macrotasks/patch-slots/console into B.
-            let ran_fg = shared_guard.with_isolate(|_iso| crate::foreground::drain(&fg_entry));
+            let ran_fg = shared_guard.drain_foreground_guarded(&fg_entry, active_js);
             if ran_fg > 0 && shared_guard.active_contexts() > 1 {
                 crate::foreground::wake_other_wakers(&fg_entry, context_group_id);
             }
@@ -1012,6 +1007,7 @@ impl Vm {
                 queue,
                 realm_slots,
                 shared,
+                active_js,
                 context_group_id,
                 ..
             } = self;
@@ -1019,13 +1015,7 @@ impl Vm {
             let sfn = settle_fn.as_ref().expect("Vm settle_fn is alive");
             let context_group_id = *context_group_id;
             let mut shared_guard = shared.borrow_mut();
-            // Drain isolate-wide V8 foreground tasks (async Wasm compile,
-            // FinalizationRegistry cleanup, GC tasks) with ONLY the isolate
-            // entered and NO sibling `ActiveRealmGuard` pushed onto TLS.
-            // Otherwise a task that enters sibling Context A runs A's JS while
-            // Context B's `ACTIVE_WEBIDL_REALM` / `ACTIVE_OP_STATE` are active,
-            // routing A's macrotasks/patch-slots/console into B.
-            let ran_fg = shared_guard.with_isolate(|_iso| crate::foreground::drain(&fg_entry));
+            let ran_fg = shared_guard.drain_foreground_guarded(&fg_entry, active_js);
             if ran_fg > 0 && shared_guard.active_contexts() > 1 {
                 crate::foreground::wake_other_wakers(&fg_entry, context_group_id);
             }

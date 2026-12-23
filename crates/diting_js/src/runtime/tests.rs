@@ -101,6 +101,9 @@ mod performance;
 mod remote_object;
 
 #[cfg(test)]
+mod round3_wave_q_regressions;
+
+#[cfg(test)]
 mod scripts;
 
 #[cfg(test)]

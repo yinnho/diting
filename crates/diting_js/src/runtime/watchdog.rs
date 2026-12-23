@@ -246,11 +246,14 @@ fn try_terminate_if_owner_active(entry: &ArmedEntry, initial: bool) -> bool {
             let current = gate
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if *current != *my_realm_id {
+            if *current != *my_realm_id && *current != diting_runtime::vm::FOREGROUND_DRAIN_REALM_ID
+            {
                 return false;
             }
-            if let Some(stale) = entry.stale.as_ref() {
-                stale.store(true, std::sync::atomic::Ordering::SeqCst);
+            if *current == *my_realm_id {
+                if let Some(stale) = entry.stale.as_ref() {
+                    stale.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
             }
             entry.handle.terminate_execution();
             true

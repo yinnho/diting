@@ -40,12 +40,12 @@ fn pack_nl_aligned(kind: i32, fast_owner_nid: Option<i32>) -> usize {
 /// Read the packed NodeList tag/owner-nid metadata stored in internal field 1.
 #[inline(always)]
 fn read_nl_packed_field(obj: Local<'_, v8::Object>) -> Option<usize> {
-    if obj.internal_field_count() != 4 {
+    if obj.internal_field_count() != crate::dom_wrapper::NL_PACKED_FIELD_COUNT {
         return None;
     }
-    // SAFETY: Internal-field count is verified to be 4, and all 4-field live
-    // NodeList wrappers store an even-aligned packed integer in slot 1 using
-    // `DOM_PTR_TAG` (never dereferenced as a pointer).
+    // SAFETY: Internal-field count is verified to match the exclusive
+    // `NL_PACKED_FIELD_COUNT` (7) reserved solely for live NodeList wrappers,
+    // which store an even-aligned packed integer in slot 1 via `DOM_PTR_TAG`.
     let packed = unsafe { obj.get_aligned_pointer_from_internal_field(1, DOM_PTR_TAG) } as usize;
     ((packed >> 45) == NL_PACKED_MAGIC).then_some(packed)
 }
@@ -630,7 +630,7 @@ fn get_or_build_live_nl_template<'s>(
         .and_then(as_obj)?;
     let tmpl = v8::FunctionTemplate::builder(nl_native_alloc_cb).build(scope);
     let inst = tmpl.instance_template(scope);
-    inst.set_internal_field_count(4);
+    inst.set_internal_field_count(crate::dom_wrapper::NL_PACKED_FIELD_COUNT);
     let cfg = v8::IndexedPropertyHandlerConfiguration::new()
         .getter(nl_idx_getter)
         .setter(nl_idx_setter)

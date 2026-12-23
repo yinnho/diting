@@ -703,49 +703,76 @@ pub fn decode_svg_bytes(bytes: &[u8]) -> Option<DecodedImage> {
     Some(DecodedImage::new(rw as u32, rh as u32, canvas.data))
 }
 
+const MAX_SVG_DOM_DEPTH: usize = 256;
+const MAX_SVG_DOM_NODES: usize = 50_000;
+const MAX_SVG_STYLE_BYTES: usize = 1_048_576;
+
 fn find_first_svg(
     tree: &diting_dom::tree::DomTree,
-    id: diting_dom::tree::NodeId,
+    root: diting_dom::tree::NodeId,
 ) -> Option<diting_dom::tree::NodeId> {
-    let is_svg = tree
-        .with_node(id, |n| {
-            n.as_element()
-                .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("svg"))
-        })
-        .unwrap_or(false);
-    if is_svg {
-        return Some(id);
-    }
-    let mut cur = tree.with_node(id, |n| n.first_child).flatten();
-    while let Some(child) = cur {
-        if let Some(found) = find_first_svg(tree, child) {
-            return Some(found);
+    let mut stack: Vec<(diting_dom::tree::NodeId, usize)> = vec![(root, 0)];
+    let mut visited = 0usize;
+    while let Some((id, depth)) = stack.pop() {
+        if visited >= MAX_SVG_DOM_NODES {
+            break;
         }
-        cur = tree.with_node(child, |n| n.next_sibling).flatten();
+        visited += 1;
+        let is_svg = tree
+            .with_node(id, |n| {
+                n.as_element()
+                    .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("svg"))
+            })
+            .unwrap_or(false);
+        if is_svg {
+            return Some(id);
+        }
+        if depth >= MAX_SVG_DOM_DEPTH {
+            continue;
+        }
+        let mut child = tree.with_node(id, |n| n.last_child).flatten();
+        while let Some(c) = child {
+            stack.push((c, depth + 1));
+            child = tree.with_node(c, |n| n.prev_sibling).flatten();
+        }
     }
     None
 }
 
 fn collect_svg_style_text(
     tree: &diting_dom::tree::DomTree,
-    id: diting_dom::tree::NodeId,
+    root: diting_dom::tree::NodeId,
     out: &mut String,
 ) {
-    let is_style = tree
-        .with_node(id, |n| {
-            n.as_element()
-                .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("style"))
-        })
-        .unwrap_or(false);
-    if is_style {
-        out.push_str(&tree.text_content(id));
-        out.push('\n');
-        return;
-    }
-    let mut cur = tree.with_node(id, |n| n.first_child).flatten();
-    while let Some(child) = cur {
-        collect_svg_style_text(tree, child, out);
-        cur = tree.with_node(child, |n| n.next_sibling).flatten();
+    let mut stack: Vec<(diting_dom::tree::NodeId, usize)> = vec![(root, 0)];
+    let mut visited = 0usize;
+    while let Some((id, depth)) = stack.pop() {
+        if visited >= MAX_SVG_DOM_NODES || out.len() >= MAX_SVG_STYLE_BYTES {
+            break;
+        }
+        visited += 1;
+        let is_style = tree
+            .with_node(id, |n| {
+                n.as_element()
+                    .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("style"))
+            })
+            .unwrap_or(false);
+        if is_style {
+            let txt = tree.text_content(id);
+            if out.len().saturating_add(txt.len()) <= MAX_SVG_STYLE_BYTES {
+                out.push_str(&txt);
+                out.push('\n');
+            }
+            continue;
+        }
+        if depth >= MAX_SVG_DOM_DEPTH {
+            continue;
+        }
+        let mut child = tree.with_node(id, |n| n.last_child).flatten();
+        while let Some(c) = child {
+            stack.push((c, depth + 1));
+            child = tree.with_node(c, |n| n.prev_sibling).flatten();
+        }
     }
 }
 

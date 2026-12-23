@@ -841,10 +841,10 @@ fn strip_function_ctor_sample_prefix(src: &str) -> &str {
 fn find_active_shared_worker_meta<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
+) -> Option<Local<'s, v8::Array>> {
     if let Some(meta) = prop_obj(scope, global, "self")
-        .and_then(|s| get_prop(scope, s, "__diting_swCspMeta"))
-        .and_then(as_obj)
+        .and_then(|s| crate::webidl::core::v8_util::priv_get(scope, s, b"diting#swCspMeta"))
+        .and_then(crate::webidl::core::v8_util::as_arr)
     {
         return Some(meta);
     }
@@ -866,7 +866,10 @@ fn find_active_shared_worker_meta<'s>(
             continue;
         }
         let sk = v8_str(scope, &script);
-        if let Some(meta) = map.get(scope, sk.into()).and_then(as_obj) {
+        if let Some(meta) = map
+            .get(scope, sk.into())
+            .and_then(crate::webidl::core::v8_util::as_arr)
+        {
             return Some(meta);
         }
         if !script.starts_with('<') {
@@ -878,7 +881,7 @@ fn find_active_shared_worker_meta<'s>(
 
 fn sw_check_eval(
     scope: &mut v8::PinScope<'_, '_>,
-    sw_meta: Local<'_, v8::Object>,
+    sw_meta: Local<'_, v8::Array>,
     is_wasm: bool,
     is_trusted_script: bool,
     sample: &str,
@@ -891,29 +894,35 @@ fn sw_check_eval(
     let fv = v8_str(tc, &file);
     let lv = v8::Integer::new_from_unsigned(tc, line);
     let cv = v8::Integer::new_from_unsigned(tc, col);
-    let ok = call_method(
-        tc,
-        sw_meta,
-        "checkEval",
-        &[
-            wv.into(),
-            tv.into(),
-            sv.into(),
-            fv.into(),
-            lv.into(),
-            cv.into(),
-        ],
-    )
-    .is_none_or(|v| v.boolean_value(tc));
+    // Fail closed if the internal `checkEval` callback slot is missing or throws.
+    let ok = sw_meta
+        .get_index(tc, 4)
+        .and_then(crate::webidl::core::v8_util::as_fn)
+        .and_then(|f| {
+            f.call(
+                tc,
+                sw_meta.into(),
+                &[
+                    wv.into(),
+                    tv.into(),
+                    sv.into(),
+                    fv.into(),
+                    lv.into(),
+                    cv.into(),
+                ],
+            )
+        })
+        .is_some_and(|v| v.boolean_value(tc));
     if tc.has_caught() {
         tc.reset();
+        return false;
     }
     ok
 }
 
 fn sw_record_tt_sink(
     scope: &mut v8::PinScope<'_, '_>,
-    sw_meta: Local<'_, v8::Object>,
+    sw_meta: Local<'_, v8::Array>,
     sink_name: &str,
     sample: &str,
 ) {
@@ -924,12 +933,16 @@ fn sw_record_tt_sink(
     let fv = v8_str(tc, &file);
     let lv = v8::Integer::new_from_unsigned(tc, line);
     let cv = v8::Integer::new_from_unsigned(tc, col);
-    let _ = call_method(
-        tc,
-        sw_meta,
-        "checkTtSink",
-        &[sk.into(), sv.into(), fv.into(), lv.into(), cv.into()],
-    );
+    if let Some(f) = sw_meta
+        .get_index(tc, 5)
+        .and_then(crate::webidl::core::v8_util::as_fn)
+    {
+        let _ = f.call(
+            tc,
+            sw_meta.into(),
+            &[sk.into(), sv.into(), fv.into(), lv.into(), cv.into()],
+        );
+    }
     if tc.has_caught() {
         tc.reset();
     }
@@ -937,7 +950,7 @@ fn sw_record_tt_sink(
 
 fn evaluate_shared_worker_codegen<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    sw_meta: Local<'_, v8::Object>,
+    sw_meta: Local<'_, v8::Array>,
     source: Local<'s, v8::Value>,
     is_code_like: bool,
 ) -> v8::ModifyCodeGenerationFromStringsResult<'s> {
@@ -966,12 +979,18 @@ fn evaluate_shared_worker_codegen<'s>(
     }
     let gate_state = {
         v8::tc_scope!(let tc, scope);
-        let st = call_method(tc, sw_meta, "evalFlags", &[])
-            .and_then(|v| v.int32_value(tc))
-            .unwrap_or(0);
+        let st = sw_meta
+            .get_index(tc, 3)
+            .and_then(crate::webidl::core::v8_util::as_fn)
+            .and_then(|f| f.call(tc, sw_meta.into(), &[]))
+            .and_then(|v| v.int32_value(tc));
         if tc.has_caught() {
             tc.reset();
+            return deny();
         }
+        let Some(st) = st else {
+            return deny();
+        };
         st
     };
     if gate_state == 0 {
@@ -996,7 +1015,9 @@ fn evaluate_shared_worker_codegen<'s>(
     };
     let mut is_trusted_script = all_trusted;
     if (tt_enforced || tt_ro) && !all_trusted {
-        let sw_tt = prop_obj(scope, sw_meta, "surf")
+        let sw_tt = sw_meta
+            .get_index(scope, 2)
+            .and_then(as_obj)
             .and_then(|s| get_prop(scope, s, "trustedTypes"))
             .and_then(as_obj);
         let dp_res = match sw_tt {
@@ -1216,9 +1237,10 @@ pub(crate) fn evaluate_codegen_from_strings<'s>(
         }
         top_global
     } else {
-        if crate::realm_state::is_in_xo_child(scope) {
+        if is_caller_in_xo_child(scope, cur_global) {
             // Cross-origin / opaque-sandboxed child iframe reached a parent-realm
-            // `Function`/`eval` constructor: deny codegen inside the parent realm.
+            // `Function`/`eval` constructor (synchronously or via microtask/timer/
+            // event callback): deny codegen inside the parent realm.
             return deny();
         }
         if let Some(sw_meta) = find_active_shared_worker_meta(scope, cur_global) {
@@ -1344,7 +1366,7 @@ pub(crate) fn evaluate_wasm_codegen(
             }
             return true;
         }
-    } else if crate::realm_state::is_in_xo_child(scope) {
+    } else if is_caller_in_xo_child(scope, cur_global) {
         return false;
     }
     if let Some(sw_meta) = find_active_shared_worker_meta(scope, global) {
@@ -1356,4 +1378,42 @@ pub(crate) fn evaluate_wasm_codegen(
     }
     let sample = source.to_rust_string_lossy(scope);
     super::csp_report::check_eval_csp(scope, global, true, false, &sample)
+}
+
+/// True when the active JS execution originated from a cross-origin or
+/// opaque-sandboxed child iframe — either synchronously (`xo_child_depth`),
+/// inside a child microtask (`entered_or_microtask_context`), under a child
+/// incumbent window, or with any XO child script frame on the JS call stack.
+fn is_caller_in_xo_child(
+    scope: &mut v8::PinScope<'_, '_>,
+    cur_global: Local<'_, v8::Object>,
+) -> bool {
+    if crate::realm_state::is_in_xo_child(scope) {
+        return true;
+    }
+    let entered_global = scope.get_entered_or_microtask_context().global(scope);
+    if crate::webidl::iframe::iframe_context::is_global_xo_or_sb(scope, entered_global) {
+        return true;
+    }
+    if let Some(inc) = crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, cur_global)
+    {
+        if crate::webidl::iframe::iframe_context::is_win_xo_or_sb(scope, inc) {
+            return true;
+        }
+    }
+    if crate::realm_state::has_xo_child_script_ids(scope) {
+        if let Some(trace) = v8::StackTrace::current_stack_trace(scope, 32) {
+            let count = trace.get_frame_count().min(32);
+            for i in 0..count {
+                if let Some(frame) = trace.get_frame(scope, i) {
+                    if let Ok(sid) = i32::try_from(frame.get_script_id()) {
+                        if crate::realm_state::is_xo_child_script_id(scope, sid) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }

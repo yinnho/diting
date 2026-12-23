@@ -828,24 +828,26 @@ impl HttpClient {
     }
 }
 
+/// Safely construct an `http::HeaderValue` from a WHATWG Fetch Latin-1 string
+/// without violating `HeaderValue`'s byte-validity invariants (rejects CTL/DEL
+/// bytes rather than using `from_maybe_shared_unchecked`).
+pub fn header_value_from_latin1(v: &str) -> Option<HeaderValue> {
+    if let Ok(val) = HeaderValue::from_str(v) {
+        return Some(val);
+    }
+    let iso: Vec<u8> = v
+        .chars()
+        .map(|c| if (c as u32) <= 0xFF { c as u8 } else { b'?' })
+        .collect();
+    HeaderValue::from_bytes(&iso).ok()
+}
+
 pub(super) fn insert_header_map_overrides(headers: &mut HeaderMap, ov: &HashMap<String, String>) {
     for (k, v) in ov {
         let Ok(name) = HeaderName::from_bytes(k.as_bytes()) else {
             continue;
         };
-        if let Ok(val) = HeaderValue::from_str(v) {
-            headers.insert(name, val);
-            continue;
-        }
-        let iso: Vec<u8> = v
-            .chars()
-            .map(|c| if (c as u32) <= 0xFF { c as u8 } else { b'?' })
-            .collect();
-        if let Ok(val) = HeaderValue::from_bytes(&iso) {
-            headers.insert(name, val);
-        } else if !iso.iter().any(|&b| b == 0 || b == b'\r' || b == b'\n') {
-            // SAFETY: CR/LF/NUL-free Latin-1 header values allowed by WHATWG Fetch.
-            let val = unsafe { HeaderValue::from_maybe_shared_unchecked(iso) };
+        if let Some(val) = header_value_from_latin1(v) {
             headers.insert(name, val);
         }
     }
@@ -934,6 +936,21 @@ mod memory_cache_tests {
         assert!(
             !Arc::ptr_eq(&client.http_cache, &client.memory_cache),
             "set_shared_http_cache must leave a dedicated page-local memory_cache"
+        );
+    }
+
+    #[test]
+    fn header_value_from_latin1_rejects_ctl_bytes_and_accepts_obs_text() {
+        assert!(header_value_from_latin1("plain-ascii").is_some());
+        let latin1 = header_value_from_latin1("caf\u{00e9}").expect("Latin-1 obs-text valid");
+        assert_eq!(latin1.as_bytes(), b"caf\xe9");
+        assert!(
+            header_value_from_latin1("bad\x01ctl").is_none(),
+            "CTL byte 0x01 must be rejected safely"
+        );
+        assert!(
+            header_value_from_latin1("bad\x7fdel").is_none(),
+            "DEL byte 0x7F must be rejected safely"
         );
     }
 }

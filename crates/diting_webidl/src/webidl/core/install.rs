@@ -273,17 +273,20 @@ pub fn install_segment(
             }
         }
         let field_count = usize::from(it.internal_fields.max(1));
-        debug_assert_ne!(
-            field_count,
-            crate::dom_wrapper::DOM_PACKED_FIELD_COUNT,
-            "non-DOM WebIDL interface '{}' must not collide with DOM_PACKED_FIELD_COUNT (3)",
-            it.name
-        );
-        let safe_field_count = if field_count == crate::dom_wrapper::DOM_PACKED_FIELD_COUNT {
-            field_count + 1
-        } else {
-            field_count
+        let is_reserved_packed = |n: usize| {
+            n == crate::dom_wrapper::DOM_PACKED_FIELD_COUNT
+                || n == crate::dom_wrapper::NL_PACKED_FIELD_COUNT
         };
+        debug_assert!(
+            !is_reserved_packed(field_count),
+            "non-DOM WebIDL interface '{}' must not collide with reserved packed internal-field count ({})",
+            it.name,
+            field_count
+        );
+        let mut safe_field_count = field_count;
+        while is_reserved_packed(safe_field_count) {
+            safe_field_count += 1;
+        }
         t.instance_template(scope)
             .set_internal_field_count(safe_field_count);
         t.read_only_prototype();

@@ -57,8 +57,14 @@ pub const DOM_BRAND_MAGIC_MASK: i32 = 0x3F00_0000;
 /// Unique internal-field count reserved exclusively for native 48-bit packed
 /// DOM wrappers created by private Rust `ObjectTemplate`s / `cb_dom_alloc`.
 /// No other object in the runtime uses count 3 (`2` = WebIDL/legacy DOM ctors,
-/// `4` = native `NodeList`, `5` = `DOMQuad`/`DOMRect`, `18` = `DOMMatrix`).
+/// `4` = `DOMException`, `5` = `DOMQuad`/`DOMRect`/`DOMPoint`/`QuotaExceededError`,
+/// `7` = native live `NodeList`, `18` = `DOMMatrix`).
 pub(crate) const DOM_PACKED_FIELD_COUNT: usize = 3;
+/// Exclusive internal-field count reserved for native live `NodeList` wrappers
+/// (`live_collections.rs`), which store an aligned-pointer packed integer in
+/// slot 1 using `DOM_PTR_TAG`. Must stay disjoint from `DOM_PACKED_FIELD_COUNT`
+/// and every other native/WebIDL interface's `internal_fields`.
+pub(crate) const NL_PACKED_FIELD_COUNT: usize = 7;
 /// External-pointer tag (`0 <= tag <= V8_EMBEDDER_DATA_TAG_COUNT - 1`) for
 /// `set_aligned_pointer_in_internal_field` / `get_aligned_pointer_from_internal_field`.
 pub(crate) const DOM_PTR_TAG: u16 = 0;

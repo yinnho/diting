@@ -284,10 +284,13 @@ webidl_cb!(fn cb_tt_js_url_wrap(scope, global, args, mut rv) -> Option<()> {
                 sk.into(),
                 arg0,
             );
-            let k = v8_str(scope, "_iframeBlocked");
             let tv = v8::Boolean::new(scope, true);
-            let _ =
-                this.define_own_property(scope, k.into(), tv.into(), PropertyAttribute::DONT_ENUM);
+            crate::webidl::html::htmlelem_core::def_own_hidden(
+                scope,
+                this,
+                "_iframeBlocked",
+                tv.into(),
+            );
             return None;
         }
     }

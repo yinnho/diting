@@ -306,24 +306,51 @@ pub(crate) fn extract_var_refs(raw: &str) -> Vec<String> {
     out
 }
 
+const MAX_UNIT_CYCLE_DEPTH: usize = 128;
+const MAX_UNIT_CYCLE_STEPS: usize = 4096;
+
 /// True when `raw_val` (on a typed registered property declared on THIS element)
 /// directly uses a unit in `units`, OR pulls tokens from an unregistered / `*`
 /// custom property (local or inherited) that contain a unit in `units`.
+///
+/// Uses per-pass memoization plus depth and step caps so diamond `var()` DAGs
+/// run in `O(V + E)` rather than `O(2^N)` and deep linear chains cannot overflow
+/// the stack.
+#[allow(clippy::too_many_arguments)]
 fn raw_or_unregistered_tokens_use_units(
     raw_val: &str,
     units: &[&str],
     raw_custom: &RawCustomMap,
     parent_custom: &CustomProps,
     visiting: &mut Vec<String>,
+    memo: &mut HashMap<String, bool>,
+    depth: usize,
+    steps: &mut usize,
+    saw_cycle: &mut bool,
 ) -> bool {
+    if depth >= MAX_UNIT_CYCLE_DEPTH || *steps >= MAX_UNIT_CYCLE_STEPS {
+        return false;
+    }
+    *steps += 1;
     if contains_unit_in(raw_val, units) {
         return true;
     }
     for dep in extract_var_refs(raw_val) {
+        if *steps >= MAX_UNIT_CYCLE_STEPS {
+            return false;
+        }
         if visiting.iter().any(|v| v == &dep) {
+            *saw_cycle = true;
+            continue;
+        }
+        if let Some(&cached) = memo.get(&dep) {
+            if cached {
+                return true;
+            }
             continue;
         }
         visiting.push(dep.clone());
+        let mut dep_saw_cycle = false;
         let hit = if let Some(entries) = raw_custom.get(&dep).filter(|e| !e.is_empty()) {
             let dep_raw = &entries[entries.len() - 1].1;
             raw_or_unregistered_tokens_use_units(
@@ -332,6 +359,10 @@ fn raw_or_unregistered_tokens_use_units(
                 raw_custom,
                 parent_custom,
                 visiting,
+                memo,
+                depth + 1,
+                steps,
+                &mut dep_saw_cycle,
             )
         } else if !props::is_registered_typed(&dep) {
             // Inherited unregistered or `*` custom property substitutes raw tokens
@@ -343,6 +374,12 @@ fn raw_or_unregistered_tokens_use_units(
             false
         };
         visiting.pop();
+        if dep_saw_cycle {
+            *saw_cycle = true;
+        }
+        if hit || !dep_saw_cycle {
+            memo.insert(dep, hit);
+        }
         if hit {
             return true;
         }
@@ -353,17 +390,34 @@ fn raw_or_unregistered_tokens_use_units(
 /// Trace whether custom property `name` (declared on THIS element) depends on
 /// `font-size` or `line-height` via a typed registered custom property declared
 /// on THIS element. Records every custom property on a cycle chain into `cycle_out`.
+#[allow(clippy::too_many_arguments)]
 fn trace_prop_unit_cycle(
     name: &str,
     units: &[&str],
     raw_custom: &RawCustomMap,
     parent_custom: &CustomProps,
     visiting: &mut Vec<String>,
+    cycle_memo: &mut HashMap<String, bool>,
+    token_memo: &mut HashMap<String, bool>,
     cycle_out: &mut HashSet<String>,
+    depth: usize,
+    steps: &mut usize,
+    saw_cycle: &mut bool,
 ) -> bool {
-    if visiting.iter().any(|v| v == name) {
+    if depth >= MAX_UNIT_CYCLE_DEPTH || *steps >= MAX_UNIT_CYCLE_STEPS {
         return false;
     }
+    if visiting.iter().any(|v| v == name) {
+        *saw_cycle = true;
+        return false;
+    }
+    if let Some(&cached) = cycle_memo.get(name) {
+        if cached {
+            cycle_out.insert(name.to_string());
+        }
+        return cached;
+    }
+    *steps += 1;
     let Some(entries) = raw_custom.get(name).filter(|e| !e.is_empty()) else {
         // Inherited properties were already computed on an ancestor — never cyclic with self.
         return false;
@@ -371,29 +425,61 @@ fn trace_prop_unit_cycle(
     let raw = &entries[entries.len() - 1].1;
     let kw = raw.trim().to_ascii_lowercase();
     if matches!(kw.as_str(), "initial" | "inherit" | "unset" | "revert") {
+        cycle_memo.insert(name.to_string(), false);
         return false;
     }
     visiting.push(name.to_string());
     let mut is_cyclic = false;
-    if props::is_registered_typed(name)
-        && raw_or_unregistered_tokens_use_units(
+    let mut local_saw_cycle = false;
+    if props::is_registered_typed(name) {
+        let mut tok_cycle = false;
+        if raw_or_unregistered_tokens_use_units(
             raw,
             units,
             raw_custom,
             parent_custom,
             &mut Vec::new(),
-        )
-    {
-        is_cyclic = true;
-    }
-    for dep in extract_var_refs(raw) {
-        if trace_prop_unit_cycle(&dep, units, raw_custom, parent_custom, visiting, cycle_out) {
+            token_memo,
+            0,
+            steps,
+            &mut tok_cycle,
+        ) {
             is_cyclic = true;
         }
     }
+    for dep in extract_var_refs(raw) {
+        if *steps >= MAX_UNIT_CYCLE_STEPS {
+            break;
+        }
+        let mut dep_saw_cycle = false;
+        if trace_prop_unit_cycle(
+            &dep,
+            units,
+            raw_custom,
+            parent_custom,
+            visiting,
+            cycle_memo,
+            token_memo,
+            cycle_out,
+            depth + 1,
+            steps,
+            &mut dep_saw_cycle,
+        ) {
+            is_cyclic = true;
+        }
+        if dep_saw_cycle {
+            local_saw_cycle = true;
+        }
+    }
     visiting.pop();
+    if local_saw_cycle {
+        *saw_cycle = true;
+    }
     if is_cyclic {
         cycle_out.insert(name.to_string());
+    }
+    if is_cyclic || !local_saw_cycle {
+        cycle_memo.insert(name.to_string(), is_cyclic);
     }
     is_cyclic
 }
@@ -418,15 +504,24 @@ pub(crate) fn detect_unit_cycles(
             } else {
                 FONT_UNITS_NON_ROOT
             };
+            let mut cycle_memo = HashMap::new();
+            let mut token_memo = HashMap::new();
+            let mut steps = 0usize;
             for dep in extract_var_refs(&d.value) {
                 let mut visiting = Vec::new();
+                let mut saw_cycle = false;
                 if trace_prop_unit_cycle(
                     &dep,
                     units,
                     raw_custom,
                     parent_custom,
                     &mut visiting,
+                    &mut cycle_memo,
+                    &mut token_memo,
                     &mut res.cyclic_custom_props,
+                    0,
+                    &mut steps,
+                    &mut saw_cycle,
                 ) {
                     res.font_size_cyclic = true;
                 }
@@ -440,15 +535,24 @@ pub(crate) fn detect_unit_cycles(
             } else {
                 LH_UNITS_NON_ROOT
             };
+            let mut cycle_memo = HashMap::new();
+            let mut token_memo = HashMap::new();
+            let mut steps = 0usize;
             for dep in extract_var_refs(&d.value) {
                 let mut visiting = Vec::new();
+                let mut saw_cycle = false;
                 if trace_prop_unit_cycle(
                     &dep,
                     units,
                     raw_custom,
                     parent_custom,
                     &mut visiting,
+                    &mut cycle_memo,
+                    &mut token_memo,
                     &mut res.cyclic_custom_props,
+                    0,
+                    &mut steps,
+                    &mut saw_cycle,
                 ) {
                     res.line_height_cyclic = true;
                 }
@@ -544,4 +648,54 @@ pub(crate) fn precompute_color(
         .map(|(c, _)| c)
         .or_else(|| crate::parse_color(t))
         .unwrap_or(parent_c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decl(name: &str, value: &str) -> ParsedDecl {
+        ParsedDecl {
+            name: name.to_string(),
+            value: value.to_string(),
+            important: false,
+            is_custom: name.starts_with("--"),
+            has_var: value.contains("var("),
+            has_revert: false,
+            css_wide: None,
+        }
+    }
+
+    #[test]
+    fn detect_unit_cycles_handles_diamond_dag_and_deep_chain_without_explosion() {
+        // 30-level diamond DAG would take 2^30 calls without memoization.
+        let mut raw_custom: RawCustomMap = HashMap::new();
+        for i in 0..30 {
+            let name = format!("--d{i}");
+            let next = format!("--d{}", i + 1);
+            raw_custom.insert(name, vec![(0, format!("var({next}) var({next})"), None)]);
+        }
+        raw_custom.insert("--d30".to_string(), vec![(0, "10px".to_string(), None)]);
+        let fs = decl("font-size", "var(--d0)");
+        let started = std::time::Instant::now();
+        let res = detect_unit_cycles(false, Some(&fs), None, &raw_custom, &CustomProps::new());
+        assert!(!res.font_size_cyclic);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(200),
+            "diamond DAG took too long: {:?}",
+            started.elapsed()
+        );
+
+        // 2,000-level linear chain must not overflow the stack.
+        let mut chain: RawCustomMap = HashMap::new();
+        for i in 0..2000 {
+            chain.insert(
+                format!("--c{i}"),
+                vec![(0, format!("var(--c{})", i + 1), None)],
+            );
+        }
+        chain.insert("--c2000".to_string(), vec![(0, "10px".to_string(), None)]);
+        let fs_chain = decl("font-size", "var(--c0)");
+        let _ = detect_unit_cycles(false, Some(&fs_chain), None, &chain, &CustomProps::new());
+    }
 }

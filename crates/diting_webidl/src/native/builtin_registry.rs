@@ -536,17 +536,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_non_dom_interface_collides_with_dom_packed_field_count() {
+    fn no_non_dom_interface_collides_with_reserved_packed_field_counts() {
+        assert_ne!(
+            crate::dom_wrapper::DOM_PACKED_FIELD_COUNT,
+            crate::dom_wrapper::NL_PACKED_FIELD_COUNT,
+            "DOM_PACKED_FIELD_COUNT and NL_PACKED_FIELD_COUNT must be distinct"
+        );
+        assert_ne!(
+            crate::native::matrix_conv::NFIELDS,
+            crate::dom_wrapper::DOM_PACKED_FIELD_COUNT
+        );
+        assert_ne!(
+            crate::native::matrix_conv::NFIELDS,
+            crate::dom_wrapper::NL_PACKED_FIELD_COUNT
+        );
         for iface in IFACES
             .iter()
             .chain(crate::webapi::tables_gen::REGISTRY.ifaces.iter())
         {
+            let count = usize::from(iface.internal_fields.max(1));
             assert_ne!(
-                usize::from(iface.internal_fields.max(1)),
+                count,
                 crate::dom_wrapper::DOM_PACKED_FIELD_COUNT,
                 "interface '{}' must not use DOM_PACKED_FIELD_COUNT ({})",
                 iface.name,
                 crate::dom_wrapper::DOM_PACKED_FIELD_COUNT
+            );
+            assert_ne!(
+                count,
+                crate::dom_wrapper::NL_PACKED_FIELD_COUNT,
+                "interface '{}' must not use NL_PACKED_FIELD_COUNT ({})",
+                iface.name,
+                crate::dom_wrapper::NL_PACKED_FIELD_COUNT
             );
         }
     }

@@ -221,19 +221,6 @@ where
             }
             let n = ready!(self.poll_read_from_io(cx)).map_err(Error::new_io)?;
             if n == 0 {
-                if parse_ctx.req_method.is_some() && self.read_buf.ends_with(b"\n") {
-                    self.read_buf.extend_from_slice(b"\r\n");
-                    if let Ok(Some(mut msg)) =
-                        super::role::parse_headers::<S>(&mut self.read_buf, None, parse_ctx)
-                    {
-                        msg.keep_alive = false;
-                        self.partial_len = None;
-                        if let Some(ts) = self.first_head_byte_at.take() {
-                            msg.head.extensions.insert(crate::ext::ResponseFirstByte(ts));
-                        }
-                        return Poll::Ready(Ok(msg));
-                    }
-                }
                 trace!("parse eof");
                 self.first_head_byte_at = None;
                 return Poll::Ready(Err(Error::new_incomplete()));

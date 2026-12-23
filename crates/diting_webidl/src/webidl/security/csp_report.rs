@@ -1145,9 +1145,12 @@ webidl_cb!(fn cb_csp_load_iframe_src(scope, global, args) -> Option<()> {
     if !frame_allowed {
         if let Some(el) = as_obj(el_val) {
             let tv = v8::Boolean::new(scope, true);
-            let k = v8_str(scope, "_iframeBlocked");
-            let _ =
-                el.define_own_property(scope, k.into(), tv.into(), PropertyAttribute::DONT_ENUM);
+            crate::webidl::html::htmlelem_core::def_own_hidden(
+                scope,
+                el,
+                "_iframeBlocked",
+                tv.into(),
+            );
             if let Some(cb) = mk_runtime_fn(scope, cb_iframe_blocked_load, el.into(), 0) {
                 let _ = call_global(scope, global, "queueMicrotask", &[cb.into()]);
             }

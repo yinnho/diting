@@ -527,9 +527,9 @@ function _applyXmlViewer() {
 }
 _applyXmlViewer();
 try {
-  var _bcs = new Set();
+  var _bcs = new Map();
   if (globalThis.__diting_cdp) {
-    globalThis.__diting_cdp.onBroadcastOpen = function(ch) { if (ch) _bcs.add(ch); };
+    globalThis.__diting_cdp.onBroadcastOpen = function(ch, orig) { if (ch) _bcs.set(ch, String(orig || '')); };
     globalThis.__diting_cdp.onBroadcastClose = function(ch) { if (ch) _bcs.delete(ch); };
     globalThis.__diting_cdp.onBroadcastPost = function(origin, name, data) {
       try {
@@ -546,9 +546,9 @@ try {
     value: function(origin, name, payloadJson) {
       var data;
       try { data = JSON.parse(payloadJson); } catch (_) { return; }
-      _bcs.forEach(function(ch) {
-        if (!ch || ch._closed || ch.name !== name) return;
-        var chOrig = String(ch._origin || (location && location.origin) || '');
+      _bcs.forEach(function(savedOrig, ch) {
+        if (!ch || ch.name !== name) return;
+        var chOrig = String(savedOrig || (location && location.origin) || '');
         if (origin && chOrig && chOrig !== origin) return;
         try {
           ch.dispatchEvent(new MessageEvent('message', { data: data, origin: origin }));

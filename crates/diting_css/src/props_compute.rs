@@ -1194,39 +1194,8 @@ fn compute_typed(ty: &str, v: &str, ctx: &PropComputeCtx<'_>) -> Option<String> 
         }
         "url" => normalize_url_token(v, ctx.base_url),
         "image" => {
-            if let Some(u) = normalize_url_token(v, ctx.base_url) {
-                return Some(u);
-            }
-            let l = v.to_ascii_lowercase();
-            if let Some(inner) = l
-                .strip_prefix("light-dark(")
-                .and_then(|_| v.ends_with(')').then(|| &v[11..v.len() - 1]))
-            {
-                let parts = super::split_top_level_commas(inner);
-                if parts.len() == 2 {
-                    let a = trim_css_ws(&parts[0]);
-                    let b = trim_css_ws(&parts[1]);
-                    let a_val = if a.eq_ignore_ascii_case("none") {
-                        Some("none".to_string())
-                    } else {
-                        compute_typed("image", a, ctx)
-                    };
-                    let b_val = if b.eq_ignore_ascii_case("none") {
-                        Some("none".to_string())
-                    } else {
-                        compute_typed("image", b, ctx)
-                    };
-                    if let (Some(av), Some(bv)) = (a_val, b_val) {
-                        return Some(if ctx.dark_scheme { bv } else { av });
-                    }
-                }
-                return None;
-            }
-            (v.ends_with(')')
-                && (l.starts_with("image-set(")
-                    || l.contains("-gradient(")
-                    || l.starts_with("cross-fade(")))
-            .then(|| resolve_urls_in_image_list(v, ctx.base_url).into_owned())
+            let mut budget = 64usize;
+            compute_typed_image(v, ctx, 0, &mut budget)
         }
         "transform-function" => normalize_transform_fn(v, ctx),
         "transform-list" => {
@@ -1356,4 +1325,88 @@ pub(crate) fn compute_registered_value(
         }
     }
     None
+}
+
+const MAX_LIGHT_DARK_DEPTH: u8 = 16;
+
+fn compute_typed_image(
+    v: &str,
+    ctx: &PropComputeCtx<'_>,
+    depth: u8,
+    budget: &mut usize,
+) -> Option<String> {
+    if *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    if let Some(u) = normalize_url_token(v, ctx.base_url) {
+        return Some(u);
+    }
+    let l = v.to_ascii_lowercase();
+    if let Some(inner) = l
+        .strip_prefix("light-dark(")
+        .and_then(|_| v.ends_with(')').then(|| &v[11..v.len() - 1]))
+    {
+        if depth >= MAX_LIGHT_DARK_DEPTH {
+            return None;
+        }
+        let parts = super::split_top_level_commas(inner);
+        if parts.len() == 2 {
+            let a = trim_css_ws(&parts[0]);
+            let b = trim_css_ws(&parts[1]);
+            let a_val = if a.eq_ignore_ascii_case("none") {
+                Some("none".to_string())
+            } else {
+                compute_typed_image(a, ctx, depth + 1, budget)
+            };
+            let b_val = if b.eq_ignore_ascii_case("none") {
+                Some("none".to_string())
+            } else {
+                compute_typed_image(b, ctx, depth + 1, budget)
+            };
+            if let (Some(av), Some(bv)) = (a_val, b_val) {
+                return Some(if ctx.dark_scheme { bv } else { av });
+            }
+        }
+        return None;
+    }
+    (v.ends_with(')')
+        && (l.starts_with("image-set(")
+            || l.contains("-gradient(")
+            || l.starts_with("cross-fade(")))
+    .then(|| resolve_urls_in_image_list(v, ctx.base_url).into_owned())
+}
+
+#[cfg(test)]
+mod light_dark_security_tests {
+    use super::*;
+
+    #[test]
+    fn compute_typed_image_light_dark_caps_depth_and_binary_tree_budget() {
+        let ctx = PropComputeCtx {
+            dark_scheme: true,
+            ..PropComputeCtx::default()
+        };
+        assert_eq!(
+            compute_typed(
+                "image",
+                "light-dark(url(a.png), light-dark(url(b.png), url(c.png)))",
+                &ctx
+            ),
+            Some("url(\"c.png\")".to_string())
+        );
+
+        // Build a 20-level binary tree of `light-dark(...)` (~2^20 nodes without budget).
+        let mut expr = "none".to_string();
+        for _ in 0..20 {
+            expr = format!("light-dark({expr}, {expr})");
+            if expr.len() > 32_768 {
+                break;
+            }
+        }
+        let started = std::time::Instant::now();
+        let res = compute_typed("image", &expr, &ctx);
+        assert!(res.is_none(), "deep/wide light-dark tree must hit cap");
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+    }
 }

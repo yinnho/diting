@@ -124,6 +124,7 @@ impl Http1Transaction for Client {
                     None => smallvec_inline![MaybeUninit::uninit(); DEFAULT_MAX_HEADERS],
                 };
 
+            let mut used_lenient = false;
             let (len, status, reason, version, headers_len) = {
                 let mut headers: SmallVec<
                     [MaybeUninit<httparse::Header<'_>>; DEFAULT_MAX_HEADERS],
@@ -175,7 +176,10 @@ impl Http1Transaction for Client {
                         | httparse::Error::HeaderName
                         | httparse::Error::NewLine),
                     ) => match parse_response_lenient(bytes, &mut headers_indices) {
-                        LenientParse::Complete(parsed) => parsed,
+                        LenientParse::Complete(parsed) => {
+                            used_lenient = true;
+                            parsed
+                        }
                         LenientParse::Partial => return Ok(None),
                         LenientParse::Invalid => return Err(e.into()),
                     },
@@ -204,7 +208,12 @@ impl Http1Transaction for Client {
                 #[allow(unsafe_code)]
                 let header = unsafe { header.assume_init_ref() };
                 let name = header_name!(&slice[header.name.0..header.name.1]);
-                let value = header_value!(slice.slice(header.value.0..header.value.1));
+                let value = if used_lenient {
+                    HeaderValue::from_maybe_shared(slice.slice(header.value.0..header.value.1))
+                        .map_err(|_| Parse::from(httparse::Error::HeaderValue))?
+                } else {
+                    header_value!(slice.slice(header.value.0..header.value.1))
+                };
 
                 if let header::CONNECTION = name {
                     // keep_alive was previously set to default for Version
@@ -218,6 +227,11 @@ impl Http1Transaction for Client {
                 }
 
                 headers.append(name, value);
+            }
+            if used_lenient {
+                // Never return a connection that emitted malformed HTTP/1.1 headers
+                // to the keep-alive pool.
+                keep_alive = false;
             }
 
             let mut extensions = http::Extensions::default();
@@ -707,6 +721,12 @@ fn parse_response_lenient(
     } else {
         return LenientParse::Invalid;
     };
+    if !reason_bytes
+        .iter()
+        .all(|&b| b == b'\t' || (b >= 0x20 && b != 0x7F))
+    {
+        return LenientParse::Invalid;
+    }
     let reason = if status
         .canonical_reason()
         .is_some_and(|canon| canon.as_bytes() == reason_bytes)
@@ -718,6 +738,7 @@ fn parse_response_lenient(
 
     let mut pos = first_lf + 1;
     let mut count = 0usize;
+    let mut last_line_was_header = false;
     while pos < total_len {
         let Some(rel_lf) = bytes[pos..total_len].iter().position(|&b| b == b'\n') else {
             return LenientParse::Invalid;
@@ -731,17 +752,19 @@ fn parse_response_lenient(
             break;
         }
         // RFC 9112 §5.2 obs-fold continuation line (`SP` / `HTAB` prefix) extends
-        // the preceding header value; `Client::obs_fold_line` unfolds it in-place.
-        // Colonless non-whitespace lines after bare LF (e.g. `Set-Cookie: test=13\nZYX`)
-        // are ignored rather than concatenated onto the preceding header value.
+        // the immediately preceding valid header value; `Client::obs_fold_line`
+        // unfolds it in-place. Never extend across a skipped/malformed line.
         let colon_opt = bytes[pos..line_end].iter().position(|&b| b == b':');
         let is_valid_hdr_start = colon_opt
             .is_some_and(|c| c > 0 && HeaderName::from_bytes(&bytes[pos..pos + c]).is_ok());
         if matches!(bytes[pos], b' ' | b'\t') {
-            if count == 0 {
+            if count == 0 || !last_line_was_header {
                 return LenientParse::Invalid;
             }
-            if bytes[pos..line_end].contains(&0) {
+            if !bytes[pos..line_end]
+                .iter()
+                .all(|&b| b == b'\t' || (b >= 0x20 && b != 0x7F))
+            {
                 return LenientParse::Invalid;
             }
             // SAFETY: `count - 1` was written on an earlier iteration.
@@ -752,6 +775,19 @@ fn parse_response_lenient(
             continue;
         }
         if !is_valid_hdr_start {
+            // Reject malformed framing headers rather than silently dropping them
+            // (which could cause response-boundary desynchronization).
+            if let Some(colon) = colon_opt {
+                let raw_name = &bytes[pos..pos + colon];
+                let trimmed = raw_name.trim_ascii();
+                if trimmed.eq_ignore_ascii_case(b"content-length")
+                    || trimmed.eq_ignore_ascii_case(b"transfer-encoding")
+                    || trimmed.eq_ignore_ascii_case(b"connection")
+                {
+                    return LenientParse::Invalid;
+                }
+            }
+            last_line_was_header = false;
             pos = pos + rel_lf + 1;
             continue;
         }
@@ -771,9 +807,9 @@ fn parse_response_lenient(
         while val_end > val_start && matches!(bytes[val_end - 1], b' ' | b'\t') {
             val_end -= 1;
         }
-        if bytes[val_start..val_end]
+        if !bytes[val_start..val_end]
             .iter()
-            .any(|&b| b == 0 || b == b'\n')
+            .all(|&b| b == b'\t' || (b >= 0x20 && b != 0x7F))
         {
             return LenientParse::Invalid;
         }
@@ -785,6 +821,7 @@ fn parse_response_lenient(
             value: (val_start, val_end),
         });
         count += 1;
+        last_line_was_header = true;
         pos = pos + rel_lf + 1;
     }
     LenientParse::Complete((total_len, status, reason, version, count))
@@ -843,4 +880,70 @@ impl fmt::Write for FastWrite<'_> {
 #[inline]
 fn extend(dst: &mut Vec<u8>, data: &[u8]) {
     dst.extend_from_slice(data);
+}
+
+#[cfg(test)]
+mod lenient_security_tests {
+    use super::*;
+    use bytes::BytesMut;
+
+    fn parse_client_resp(
+        raw: &[u8],
+    ) -> std::result::Result<Option<ParsedMessage<http::StatusCode>>, Parse> {
+        let mut buf = BytesMut::from(raw);
+        let cfg = httparse::ParserConfig::default();
+        let mut cached = None;
+        let mut method = Some(http::Method::GET);
+        let mut on_info = None;
+        let ctx = ParseContext {
+            cached_headers: &mut cached,
+            req_method: &mut method,
+            h1_parser_config: &cfg,
+            h1_max_headers: None,
+            h09_responses: false,
+            on_informational: &mut on_info,
+        };
+        Client::parse(&mut buf, ctx)
+    }
+
+    #[test]
+    fn lenient_rejects_obs_fold_across_skipped_malformed_line() {
+        let raw = b"HTTP/1.1 200 OK\nX-Foo: a\nBAD\x00LINE\n smuggled\n\n";
+        assert!(
+            parse_client_resp(raw).is_err(),
+            "obs-fold across skipped malformed line must be rejected"
+        );
+    }
+
+    #[test]
+    fn lenient_rejects_ctl_bytes_in_header_value_and_reason() {
+        let ctl_val = b"HTTP/1.1 200 OK\nX-Foo: a\x01b\n\n";
+        assert!(parse_client_resp(ctl_val).is_err());
+
+        let ctl_reason = b"HTTP/1.1 200 O\x07K\nX-Foo: a\n\n";
+        assert!(parse_client_resp(ctl_reason).is_err());
+    }
+
+    #[test]
+    fn lenient_rejects_malformed_framing_headers() {
+        let bad_cl = b"HTTP/1.1 200 OK\nContent-Length : 5\nX-Foo: a\n\n";
+        assert!(parse_client_resp(bad_cl).is_err());
+
+        let bad_te = b"HTTP/1.1 200 OK\nTransfer-Encoding : chunked\nX-Foo: a\n\n";
+        assert!(parse_client_resp(bad_te).is_err());
+    }
+
+    #[test]
+    fn lenient_forces_keep_alive_false_even_with_connection_keep_alive() {
+        // Colonless line forces httparse::Error::HeaderName -> lenient fallback.
+        let raw = b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nGARBAGE\r\nX-Ok: 1\r\n\r\n";
+        let msg = parse_client_resp(raw)
+            .expect("response parses leniently")
+            .expect("complete message");
+        assert!(
+            !msg.keep_alive,
+            "leniently parsed HTTP/1.1 response must disable keep_alive"
+        );
+        assert_eq!(msg.head.headers.get("x-ok").unwrap(), "1");
+    }
 }

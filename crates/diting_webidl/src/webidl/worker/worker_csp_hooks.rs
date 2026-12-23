@@ -14,7 +14,7 @@ use crate::webidl::core::v8_util::{
 };
 use crate::webidl::dom::dom_wrap_sel::{def_acc_data, mk_ctor, mk_fn};
 use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
-use v8::{Local, PropertyAttribute};
+use v8::Local;
 
 fn get_doc_uri(scope: &mut v8::PinScope<'_, '_>, ctx: Local<'_, v8::Array>) -> String {
     if let Some(href) = idx_obj(scope, ctx, CTX_SURF)
@@ -1020,10 +1020,14 @@ pub(crate) fn install_worker_csp_checker_native(
 
     let checker = mk_fn(scope, cb_check_worker_csp, "checkWorkerCsp", 3, ctx.into());
     if let Some(et) = et_opt {
-        let sw_meta = v8::Object::new(scope);
-        set_prop(scope, sw_meta, "owner", owner.into());
-        set_prop(scope, sw_meta, "et", et.into());
-        set_prop(scope, sw_meta, "surf", surf.into());
+        // Store worker CSP/TT metadata in a non-scriptable `v8::Array` attached
+        // solely via `v8::Private` slots (`diting#swCspMeta`) and the private
+        // `diting#g:swMetaByUrl` Map — never as a public property on `self` or
+        // `trustedTypes` — so page or worker scripts cannot forge or tamper with
+        // CSP/Trusted Types gates.
+        // Slot layout: [0]=owner, [1]=et, [2]=surf, [3]=evalFlags,
+        //              [4]=checkEval, [5]=checkTtSink, [6]=checkPolicyCreate.
+        let sw_meta = v8::Array::new(scope, 7);
         let ef = mk_fn(scope, cb_sw_eval_flags, "evalFlags", 0, ctx.into());
         let ce = mk_fn(scope, cb_sw_check_eval, "checkEval", 6, ctx.into());
         let ct = mk_fn(scope, cb_sw_check_tt_sink, "checkTtSink", 5, ctx.into());
@@ -1034,28 +1038,20 @@ pub(crate) fn install_worker_csp_checker_native(
             5,
             ctx.into(),
         );
-        set_prop(scope, sw_meta, "evalFlags", ef.into());
-        set_prop(scope, sw_meta, "checkEval", ce.into());
-        set_prop(scope, sw_meta, "checkTtSink", ct.into());
-        set_prop(scope, sw_meta, "checkPolicyCreate", cp.into());
+        let _ = sw_meta.set_index(scope, 0, owner.into());
+        let _ = sw_meta.set_index(scope, 1, et.into());
+        let _ = sw_meta.set_index(scope, 2, surf.into());
+        let _ = sw_meta.set_index(scope, 3, ef.into());
+        let _ = sw_meta.set_index(scope, 4, ce.into());
+        let _ = sw_meta.set_index(scope, 5, ct.into());
+        let _ = sw_meta.set_index(scope, 6, cp.into());
 
-        let meta_k = v8_str(scope, "__diting_swCspMeta");
-        let _ = surf.define_own_property(
-            scope,
-            meta_k.into(),
-            sw_meta.into(),
-            PropertyAttribute::DONT_ENUM | PropertyAttribute::READ_ONLY,
-        );
+        crate::webidl::core::v8_util::priv_set(scope, surf, b"diting#swCspMeta", sw_meta.into());
         if let Some(tt) = prop_obj(scope, surf, "trustedTypes") {
-            let _ = tt.define_own_property(
-                scope,
-                meta_k.into(),
-                sw_meta.into(),
-                PropertyAttribute::DONT_ENUM | PropertyAttribute::READ_ONLY,
-            );
+            crate::webidl::core::v8_util::priv_set(scope, tt, b"diting#swCspMeta", sw_meta.into());
         }
         let doc_u = get_doc_uri(scope, ctx);
-        register_sw_url(scope, global, sw_meta, &doc_u);
+        register_sw_url(scope, global, sw_meta.into(), &doc_u);
 
         if let Some(orig_fetch) = prop_fn(scope, surf, "fetch") {
             let pack = v8::Array::new(scope, 2);
