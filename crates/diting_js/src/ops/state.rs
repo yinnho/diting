@@ -541,8 +541,10 @@ pub struct JsState {
     #[cfg(feature = "screenshot")]
     pub(crate) image_order: std::cell::RefCell<std::collections::VecDeque<String>>,
     /// Persistent decoded image dimensions & RGBA8 pixel cache (32 MiB cap)
-    /// reused across layout solves on the same page, cleared on navigation and
-    /// Tier 2 `release_layout_quiet`.
+    /// reused across layout solves on the same page. Tier 1
+    /// `release_layout_run_quiet` drops decoded RGBA8 pixel buffers while
+    /// keeping lightweight dimensions warm; navigation and Tier 2
+    /// `release_layout_quiet` clear both.
     #[cfg(feature = "screenshot")]
     pub(crate) image_decode_cache: diting_layout::PersistentImageCache,
     /// Canvas playback bitmaps (#210), keyed by the canvas element's nid.
@@ -846,13 +848,14 @@ impl JsState {
     }
 
     /// #278 Tier 1 on-demand layout release: drop heavy per-run geometry,
-    /// paint, computed-style, and XPath caches WITHOUT moving `layout_rev`,
-    /// while keeping CSS parse (`sheet_parse_cache`, `var_rules_cache`,
-    /// `shadow_sheet_parse_cache`) and selector-match/style-memo caches on
-    /// `DomTree` warm. Prevents 1s background timers that read layout/style
-    /// from thrashing full CSS re-parses and selector-index rebuilds every
-    /// tick, while reclaiming the heavy per-run maps immediately after
-    /// commands.
+    /// paint, computed-style, decoded RGBA8 image pixels, and XPath caches
+    /// WITHOUT moving `layout_rev`, while keeping CSS parse (`sheet_parse_cache`,
+    /// `var_rules_cache`, `shadow_sheet_parse_cache`), lightweight image
+    /// dimensions (`image_decode_cache` dims), and selector-match/style-memo
+    /// caches on `DomTree` warm. Prevents 1s background timers that read
+    /// layout/style from thrashing full CSS re-parses and selector-index
+    /// rebuilds every tick, while reclaiming per-run maps and up to 32 MiB of
+    /// decoded pixel buffers immediately after commands/screenshots.
     #[cfg(feature = "screenshot")]
     pub fn release_layout_run_quiet(&self) {
         *self.layout_cache.borrow_mut() = None;
@@ -868,6 +871,7 @@ impl JsState {
         *self.iframe_layout_cache.borrow_mut() = None;
         *self.sticky_shift_cache.borrow_mut() = None;
         *self.xpath_snapshot_cache.borrow_mut() = None;
+        self.image_decode_cache.clear_rgba();
     }
 
     /// #278 Tier 2 (full) on-demand layout release: clear all per-run caches
@@ -897,9 +901,9 @@ impl JsState {
         super::layout_run::clear_thread_sheet_piece_cache();
     }
 
-    /// Whether any Tier 1 per-run layout, geometry, style, or XPath cache
-    /// currently holds heap data that [`Self::release_layout_run_quiet`] can
-    /// reclaim.
+    /// Whether any Tier 1 per-run layout, geometry, style, decoded RGBA8 image,
+    /// or XPath cache currently holds heap data that
+    /// [`Self::release_layout_run_quiet`] can reclaim.
     #[cfg(feature = "screenshot")]
     pub fn has_layout_run_caches(&self) -> bool {
         self.layout_cache.borrow().is_some()
@@ -908,6 +912,7 @@ impl JsState {
             || self.iframe_layout_cache.borrow().is_some()
             || self.sticky_shift_cache.borrow().is_some()
             || self.xpath_snapshot_cache.borrow().is_some()
+            || self.image_decode_cache.has_rgba()
     }
 
     /// Whether any Tier 2 stylesheet-parse cache currently holds heap data

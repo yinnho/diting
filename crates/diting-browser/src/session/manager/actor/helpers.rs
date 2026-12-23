@@ -140,3 +140,123 @@ impl Drop for WorkerActiveSessionReg {
         super::super::pause_eval::clear_worker_active_session(&self.session_id);
     }
 }
+
+/// Quiet-period idle shrink threshold (ms of uninterrupted V8 silence).
+pub(super) const QUIET_SHRINK_IDLE_MS: u64 = 1000;
+/// Time without working commands before a noisy page (whose `<1s` timers or
+/// heartbeats keep resetting `idle_ms`) triggers a backstop heap/cache shrink.
+pub(super) const NOISY_SHRINK_IDLE_CMD_SECS: u64 = 15;
+/// Cooldown between noisy-idle backstop shrinks so timer-heavy tabs reclaim
+/// V8/Rust heap periodically without burning CPU on repeated GCs.
+pub(super) const NOISY_SHRINK_COOLDOWN_SECS: u64 = 30;
+/// Minimum pause after a working command before the long-interval polled
+/// backstop may fire (never interrupts back-to-back RPC bursts).
+pub(super) const ACTIVE_NOISY_SHRINK_CMD_GAP_SECS: u64 = 3;
+/// Maximum interval between shrinks on a noisy page that is also polled by
+/// an agent every ~10–20s.
+pub(super) const ACTIVE_NOISY_SHRINK_COOLDOWN_SECS: u64 = 60;
+
+#[cfg(feature = "screenshot")]
+pub(super) const TIER1_QUIET_IDLE_MS: u64 = 200;
+#[cfg(feature = "screenshot")]
+pub(super) const TIER1_NOISY_BACKSTOP_MS: u64 = 1000;
+#[cfg(feature = "screenshot")]
+pub(super) const TIER1_LONG_ASYNC_BACKSTOP_SECS: u64 = 5;
+#[cfg(feature = "screenshot")]
+pub(super) const TIER2_QUIET_WAIT_SECS: u64 = 5;
+#[cfg(feature = "screenshot")]
+pub(super) const TIER2_LONG_ASYNC_WAIT_SECS: u64 = 30;
+#[cfg(feature = "screenshot")]
+pub(super) const TIER2_LONG_ASYNC_RECENT_SOLVE_SECS: u64 = 15;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum IdleShrinkTrigger {
+    None,
+    /// Tab had >= 1s of uninterrupted V8 silence: shrink and enter `deep_idle`.
+    Quiet,
+    /// Tab has active timers/heartbeats resetting `idle_ms`: reclaim on a low-frequency
+    /// cooldown without marking the tab `deep_idle`.
+    NoisyBackstop,
+}
+
+/// Decide whether an idle pump tick should run `shrink_js_heap_with_gc` + `release_to_os`.
+///
+/// Requires `drain_budget == 0 && !shrunk_this_idle`:
+/// - `Quiet`: >= 1000ms with zero V8 execution (existing #276 fast path).
+/// - `NoisyBackstop`: breaks starvation when periodic `<1s` timers reset `idle_ms` —
+///   either after 15s with no working commands (30s cooldown), or after 60s since the
+///   previous shrink (or session start) during any >= 3s gap between commands.
+pub(super) fn classify_idle_shrink(
+    drain_budget: u64,
+    shrunk_this_idle: bool,
+    idle_ms: u64,
+    cmd_idle: std::time::Duration,
+    last_shrink_elapsed: Option<std::time::Duration>,
+    session_elapsed: std::time::Duration,
+) -> IdleShrinkTrigger {
+    if drain_budget != 0 || shrunk_this_idle {
+        return IdleShrinkTrigger::None;
+    }
+    if idle_ms >= QUIET_SHRINK_IDLE_MS {
+        return IdleShrinkTrigger::Quiet;
+    }
+    if cmd_idle >= std::time::Duration::from_secs(NOISY_SHRINK_IDLE_CMD_SECS)
+        && last_shrink_elapsed
+            .is_none_or(|d| d >= std::time::Duration::from_secs(NOISY_SHRINK_COOLDOWN_SECS))
+    {
+        return IdleShrinkTrigger::NoisyBackstop;
+    }
+    let since_last_or_start = last_shrink_elapsed.unwrap_or(session_elapsed);
+    if cmd_idle >= std::time::Duration::from_secs(ACTIVE_NOISY_SHRINK_CMD_GAP_SECS)
+        && since_last_or_start >= std::time::Duration::from_secs(ACTIVE_NOISY_SHRINK_COOLDOWN_SECS)
+    {
+        return IdleShrinkTrigger::NoisyBackstop;
+    }
+    IdleShrinkTrigger::None
+}
+
+/// Tier 1 layout-run & decoded-RGBA release decision:
+/// - Quiet (`!async_busy`): 200ms quiet + 200ms since last command/screenshot.
+/// - Noisy timer backstop (`!async_busy`): 1s since cache seen + 1s since last command/screenshot.
+/// - Long-polling async backstop (`async_busy`): 5s since cache seen + 5s since last
+///   command/screenshot, so a hanging long-poll XHR/SSE never pins layout trees and up to
+///   32 MiB of decoded RGBA8 pixels indefinitely.
+#[cfg(feature = "screenshot")]
+pub(super) fn should_release_layout_run(
+    async_busy: bool,
+    layout_idle_ms: u64,
+    release_idle: std::time::Duration,
+    cache_seen_elapsed: std::time::Duration,
+) -> bool {
+    let quiet_ready = !async_busy
+        && layout_idle_ms >= TIER1_QUIET_IDLE_MS
+        && release_idle >= std::time::Duration::from_millis(TIER1_QUIET_IDLE_MS);
+    let noisy_backstop = !async_busy
+        && release_idle >= std::time::Duration::from_millis(TIER1_NOISY_BACKSTOP_MS)
+        && cache_seen_elapsed >= std::time::Duration::from_millis(TIER1_NOISY_BACKSTOP_MS);
+    let long_async_backstop = async_busy
+        && release_idle >= std::time::Duration::from_secs(TIER1_LONG_ASYNC_BACKSTOP_SECS)
+        && cache_seen_elapsed >= std::time::Duration::from_secs(TIER1_LONG_ASYNC_BACKSTOP_SECS);
+    quiet_ready || noisy_backstop || long_async_backstop
+}
+
+/// Tier 2 parsed-stylesheet / DomTree / image-dims release decision:
+/// - Quiet (`!async_busy`): 5s parse-idle, 5s since last command, no solve within 5s.
+/// - Long-polling async backstop (`async_busy`): 30s parse-idle, 30s since last command,
+///   and no solve within 15s.
+#[cfg(feature = "screenshot")]
+pub(super) fn should_release_layout_parse(
+    async_busy: bool,
+    parse_idle_elapsed: std::time::Duration,
+    cmd_idle: std::time::Duration,
+    had_recent_solve_5s: bool,
+    had_recent_solve_15s: bool,
+) -> bool {
+    if !async_busy {
+        let wait = std::time::Duration::from_secs(TIER2_QUIET_WAIT_SECS);
+        parse_idle_elapsed >= wait && cmd_idle >= wait && !had_recent_solve_5s
+    } else {
+        let wait = std::time::Duration::from_secs(TIER2_LONG_ASYNC_WAIT_SECS);
+        parse_idle_elapsed >= wait && cmd_idle >= wait && !had_recent_solve_15s
+    }
+}

@@ -1770,6 +1770,67 @@ mod tests {
     }
 
     #[test]
+    fn tier1_release_drops_rgba_pixels_while_keeping_dims_warm_and_rev_quiet() {
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = diting_png::Encoder::new(&mut png_bytes, 24, 12);
+            enc.set_color(diting_png::ColorType::Rgba);
+            enc.set_depth(diting_png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            let mut pixels = Vec::with_capacity(24 * 12 * 4);
+            for _ in 0..(24 * 12) {
+                pixels.extend_from_slice(&[10, 120, 220, 255]);
+            }
+            writer.write_image_data(&pixels).unwrap();
+        }
+        let dom = diting_dom::parse_html(
+            "<html><body><img id='pic' src='https://img.test/hero.png'></body></html>",
+        );
+        let gs = JsState {
+            layout_policy: crate::LayoutPolicy::OnDemand,
+            ..Default::default()
+        };
+        gs.document.set_url("https://img.test/");
+        gs.image_bytes.borrow_mut().insert(
+            "https://img.test/hero.png".to_string(),
+            std::sync::Arc::new(png_bytes),
+        );
+        let pic = dom.get_element_by_id("pic").unwrap();
+        let epoch = dom.layout_epoch();
+
+        ensure_paint_layout_run(&gs, &dom, epoch);
+        assert!(gs.image_decode_cache.has_rgba());
+        assert_eq!(gs.image_decode_cache.rgba_cached_bytes(), 24 * 12 * 4);
+        assert!(gs.has_layout_run_caches());
+        let rev_before = gs.layout_rev.get();
+
+        // Tier 1 drops decoded RGBA8 pixels and per-run layout caches without
+        // bumping layout_rev or discarding lightweight dims / parsed sheets.
+        gs.release_layout_run_quiet();
+        assert_eq!(gs.layout_rev.get(), rev_before);
+        assert!(!gs.image_decode_cache.has_rgba());
+        assert_eq!(gs.image_decode_cache.rgba_cached_bytes(), 0);
+        assert!(!gs.has_layout_run_caches());
+        assert!(gs.has_layout_parse_caches());
+        assert!(!gs.image_decode_cache.is_empty());
+
+        // Subsequent GeometryOnly layout reuses dims without re-decoding RGBA8.
+        ensure_layout_run(&gs, &dom, epoch);
+        assert_eq!(gs.image_decode_cache.rgba_cached_bytes(), 0);
+        {
+            let guard = gs.layout_cache.borrow();
+            let (_, run) = guard.as_ref().expect("layout_cache");
+            let r = run.0.get(&pic).copied().expect("img rect");
+            assert!((r[2] - 24.0).abs() < 0.5 && (r[3] - 12.0).abs() < 0.5);
+        }
+
+        // Tier 2 reclaims remaining dims and stylesheet parse caches.
+        gs.release_layout_quiet();
+        assert!(gs.image_decode_cache.is_empty());
+        assert!(!gs.has_layout_caches());
+    }
+
+    #[test]
     fn paint_only_pseudo_state_flip_reuses_solved_geometry_without_taffy_resolve() {
         let dom = diting_dom::parse_html(
             "<html><head><style>\

@@ -139,19 +139,10 @@ impl PersistentImageCache {
         Self::default()
     }
 
-    /// Clear all cached dimensions and RGBA8 pixel buffers (called on
-    /// navigation reset / Tier 2 `release_layout_quiet`).
-    pub fn clear(&self) {
-        {
-            let mut d = self.dims.borrow_mut();
-            d.clear();
-            d.shrink_to_fit();
-        }
-        {
-            let mut o = self.dims_order.borrow_mut();
-            o.clear();
-            o.shrink_to_fit();
-        }
+    /// Drop cached RGBA8 pixel buffers while preserving lightweight `(width, height)`
+    /// dimension entries (called by Tier 1 `release_layout_run_quiet` so geometry-only
+    /// layout timers stay warm without retaining up to 32 MiB of decoded pixels).
+    pub fn clear_rgba(&self) {
         {
             let mut r = self.rgba.borrow_mut();
             r.clear();
@@ -165,8 +156,28 @@ impl PersistentImageCache {
         self.rgba_bytes.set(0);
     }
 
+    /// Clear all cached dimensions and RGBA8 pixel buffers (called on
+    /// navigation reset / Tier 2 `release_layout_quiet`).
+    pub fn clear(&self) {
+        {
+            let mut d = self.dims.borrow_mut();
+            d.clear();
+            d.shrink_to_fit();
+        }
+        {
+            let mut o = self.dims_order.borrow_mut();
+            o.clear();
+            o.shrink_to_fit();
+        }
+        self.clear_rgba();
+    }
+
     pub fn is_empty(&self) -> bool {
         self.dims.borrow().is_empty() && self.rgba.borrow().is_empty()
+    }
+
+    pub fn has_rgba(&self) -> bool {
+        !self.rgba.borrow().is_empty()
     }
 
     pub fn rgba_cached_bytes(&self) -> usize {
@@ -1464,5 +1475,51 @@ mod tests {
         cache.clear();
         assert!(cache.is_empty());
         assert_eq!(cache.rgba_cached_bytes(), 0);
+    }
+
+    #[test]
+    fn persistent_image_cache_clear_rgba_preserves_dims_for_geometry_layouts() {
+        let (png_bytes, _) = two_by_one_png();
+        let mut table: HashMap<String, Arc<Vec<u8>>> = HashMap::new();
+        let url = "https://example.test/banner.png".to_string();
+        table.insert(url.clone(), Arc::new(png_bytes));
+
+        let cache = PersistentImageCache::new();
+        let img = cache
+            .resolve_rgba(&url, Some(&table))
+            .expect("rgba decodes");
+        assert_eq!((img.width, img.height), (2, 1));
+        assert!(cache.has_rgba());
+        assert_eq!(cache.rgba_cached_bytes(), 8);
+        assert_eq!(cache.dims_decode_count(), 0);
+
+        // Tier 1 drops raw RGBA8 buffers while keeping lightweight dims warm.
+        cache.clear_rgba();
+        assert!(!cache.has_rgba());
+        assert_eq!(cache.rgba_cached_bytes(), 0);
+        assert!(
+            !cache.is_empty(),
+            "dims entry must remain for Tier 2 tracking and GeometryOnly reuse"
+        );
+        assert_eq!(cache.resolve_dimensions(&url, Some(&table)), Some((2, 1)));
+        assert_eq!(
+            cache.dims_decode_count(),
+            0,
+            "GeometryOnly after clear_rgba must hit cached dims without header re-decode"
+        );
+        assert_eq!(cache.rgba_cached_bytes(), 0);
+
+        // Subsequent paint cleanly re-decodes from the still-cached compressed bytes.
+        let img2 = cache
+            .resolve_rgba(&url, Some(&table))
+            .expect("rgba re-decodes cleanly");
+        assert_eq!((img2.width, img2.height), (2, 1));
+        assert!(cache.has_rgba());
+        assert_eq!(cache.rgba_decode_count(), 2);
+
+        // Tier 2 clears both dims and RGBA8 buffers.
+        cache.clear();
+        assert!(!cache.has_rgba());
+        assert!(cache.is_empty());
     }
 }

@@ -36,10 +36,18 @@ use super::super::snapshot::extract_snapshot;
 use super::super::state::{drain_console_publish, publish_network, NavFrameShared};
 use crate::runtime_pool::{with_active_session, SessionLaunch, WorkerTaskContext};
 
-use helpers::{parse_storage_seed, trim_recorder, truncate_recorded_html, WorkerActiveSessionReg};
+use helpers::{
+    classify_idle_shrink, parse_storage_seed, trim_recorder, truncate_recorded_html,
+    IdleShrinkTrigger, WorkerActiveSessionReg,
+};
 #[cfg(test)]
 use helpers::{
     recorded_action_bytes, MAX_RECORDED_SET_CONTENT_BYTES, MAX_RECORDER_BYTES, MAX_RECORDER_ENTRIES,
+};
+#[cfg(feature = "screenshot")]
+use helpers::{
+    should_release_layout_parse, should_release_layout_run, TIER2_LONG_ASYNC_RECENT_SOLVE_SECS,
+    TIER2_QUIET_WAIT_SECS,
 };
 
 /// Evict the cached default-path viewport PNG after this many idle seconds
@@ -307,6 +315,8 @@ pub(crate) async fn run_session_actor_task(
                 // #276: cumulative quiet pump time (ms) — the idle-shrink clock.
                 let mut idle_ms: u64 = 0;
                 let mut shrunk_this_idle = false;
+                let mut last_shrink_at: Option<std::time::Instant> = None;
+                let session_started_at = std::time::Instant::now();
                 let mut last_v8_active_ns: u64 = 0;
                 // #278: defer on-demand layout release until the session has been
                 // idle for >= 200ms (checked continuously via `has_layout_caches()`
@@ -498,10 +508,14 @@ pub(crate) async fn run_session_actor_task(
                             } else {
                                 drain_budget = drain_budget.saturating_sub(elapsed_ms.max(slice_ms));
                             }
+                            let cmd_idle = last_command_at.elapsed();
                             // #278 two-tier idle layout release: Tier 1 (200ms quiet / 1s
-                            // backstop) drops heavy per-run layout/geometry/style maps while
-                            // keeping CSS parse & DomTree match/style-memo caches warm across
-                            // active ~1s timers; Tier 2 (5s deep quiet) releases the rest.
+                            // noisy backstop / 5s long-poll backstop) drops heavy per-run
+                            // layout/geometry/style maps AND decoded RGBA8 pixel buffers
+                            // while keeping CSS parse, image dimensions, and DomTree
+                            // match/style-memo caches warm across active ~1s timers;
+                            // Tier 2 (5s deep quiet / 30s long-poll backstop) releases
+                            // the rest.
                             #[cfg(feature = "screenshot")]
                             {
                                 let async_busy = actor.page.inner.has_pending_async_work();
@@ -511,18 +525,18 @@ pub(crate) async fn run_session_actor_task(
                                     layout_idle_ms = 0;
                                 }
                                 if diting::env_knobs::layout_release() {
-                                    let cmd_idle = last_command_at.elapsed();
+                                    let release_idle = last_screenshot_at
+                                        .map_or(cmd_idle, |t| cmd_idle.min(t.elapsed()));
                                     if actor.page.inner.has_layout_run_caches() {
                                         layout_parse_idle_since = None;
                                         let seen_at = *layout_cache_seen_at
                                             .get_or_insert_with(std::time::Instant::now);
-                                        let quiet_ready = layout_idle_ms >= 200
-                                            && cmd_idle >= std::time::Duration::from_millis(200);
-                                        let noisy_backstop = cmd_idle
-                                            >= std::time::Duration::from_millis(1000)
-                                            && seen_at.elapsed()
-                                                >= std::time::Duration::from_millis(1000);
-                                        if !async_busy && (quiet_ready || noisy_backstop) {
+                                        if should_release_layout_run(
+                                            async_busy,
+                                            layout_idle_ms,
+                                            release_idle,
+                                            seen_at.elapsed(),
+                                        ) {
                                             actor.page.inner.release_layout_run();
                                             crate::release_mem::release_to_os();
                                             layout_cache_seen_at = None;
@@ -530,15 +544,24 @@ pub(crate) async fn run_session_actor_task(
                                         }
                                     } else {
                                         layout_cache_seen_at = None;
-                                        let tier2_wait = std::time::Duration::from_secs(5);
                                         if actor.page.inner.has_layout_parse_caches() {
                                             let idle_since = *layout_parse_idle_since
                                                 .get_or_insert_with(std::time::Instant::now);
-                                            if !async_busy
-                                                && idle_since.elapsed() >= tier2_wait
-                                                && cmd_idle >= tier2_wait
-                                                && !actor.page.inner.has_recent_layout_solve(tier2_wait)
-                                            {
+                                            let had_recent_5s = actor.page.inner.has_recent_layout_solve(
+                                                std::time::Duration::from_secs(TIER2_QUIET_WAIT_SECS),
+                                            );
+                                            let had_recent_15s = actor.page.inner.has_recent_layout_solve(
+                                                std::time::Duration::from_secs(
+                                                    TIER2_LONG_ASYNC_RECENT_SOLVE_SECS,
+                                                ),
+                                            );
+                                            if should_release_layout_parse(
+                                                async_busy,
+                                                idle_since.elapsed(),
+                                                cmd_idle,
+                                                had_recent_5s,
+                                                had_recent_15s,
+                                            ) {
                                                 actor.page.inner.release_layout();
                                                 crate::release_mem::release_to_os();
                                                 layout_parse_idle_since = None;
@@ -550,13 +573,25 @@ pub(crate) async fn run_session_actor_task(
                                 }
                             }
                             // #276 idle shrink: run once per quiet period (~1s
-                            // parked) rather than repeating full V8 GC every 1s
-                            // forever on quiescent tabs. On a shared worker,
+                            // parked) rather than repeating full V8 GC forever
+                            // on quiescent tabs, plus a low-frequency noisy-page
+                            // backstop so `<1s` heartbeat timers cannot starve
+                            // V8 GC and Rust cache trimming. On a shared worker,
                             // trim per-realm Rust caches immediately while
                             // throttling isolate-wide STW GC across siblings.
                             if drain_budget == 0 && !shrunk_this_idle {
-                                idle_ms = idle_ms.saturating_add(elapsed_ms);
-                                if idle_ms >= 1000 {
+                                if !v8_ran {
+                                    idle_ms = idle_ms.saturating_add(elapsed_ms);
+                                }
+                                let trigger = classify_idle_shrink(
+                                    drain_budget,
+                                    shrunk_this_idle,
+                                    idle_ms,
+                                    cmd_idle,
+                                    last_shrink_at.map(|t| t.elapsed()),
+                                    session_started_at.elapsed(),
+                                );
+                                if trigger != IdleShrinkTrigger::None {
                                     if diting::env_knobs::realm_shrink() {
                                         let run_gc = !shared_worker
                                             || worker_ctx.try_claim_shared_shrink(
@@ -565,7 +600,11 @@ pub(crate) async fn run_session_actor_task(
                                         actor.page.shrink_js_heap_with_gc(run_gc);
                                     }
                                     crate::release_mem::release_to_os();
-                                    shrunk_this_idle = true;
+                                    last_shrink_at = Some(std::time::Instant::now());
+                                    idle_ms = 0;
+                                    if trigger == IdleShrinkTrigger::Quiet {
+                                        shrunk_this_idle = true;
+                                    }
                                     last_v8_active_ns = actor.page.inner.v8_active_ns();
                                 }
                             }
@@ -607,7 +646,10 @@ pub(crate) async fn run_session_actor_task(
                     // commands arm the #66 probe and lift background timer throttling.
                     let passive_read = cmd.is_passive_read();
                     #[cfg(feature = "screenshot")]
-                    let is_screenshot = matches!(cmd, SessionCommand::Screenshot { .. });
+                    let is_screenshot = matches!(
+                        cmd,
+                        SessionCommand::Screenshot { .. } | SessionCommand::CaptureRgba { .. }
+                    );
                     if passive_read {
                         actor.page.clear_host_wait();
                     } else {
@@ -832,6 +874,8 @@ pub(crate) async fn run_session_actor_task(
                         #[cfg(feature = "screenshot")]
                         if is_screenshot {
                             last_screenshot_at = Some(std::time::Instant::now());
+                            layout_idle_ms = 0;
+                            layout_cache_seen_at = None;
                         }
                     } else {
                         // #278 on-demand layout: reset idle clocks only for working commands.
@@ -1375,5 +1419,230 @@ mod tests {
         let trimmed = truncate_recorded_html(huge);
         assert!(trimmed.contains("<!-- truncated ("));
         assert!(trimmed.len() <= MAX_RECORDED_SET_CONTENT_BYTES + 64);
+    }
+
+    #[test]
+    fn classify_idle_shrink_covers_quiet_noisy_and_polled_backstops() {
+        use std::time::Duration;
+
+        // Drain still active or already shrunk during this quiet stretch -> never fire.
+        assert_eq!(
+            classify_idle_shrink(
+                200,
+                false,
+                2000,
+                Duration::from_secs(60),
+                None,
+                Duration::from_secs(120),
+            ),
+            IdleShrinkTrigger::None
+        );
+        assert_eq!(
+            classify_idle_shrink(
+                0,
+                true,
+                2000,
+                Duration::from_secs(60),
+                None,
+                Duration::from_secs(120),
+            ),
+            IdleShrinkTrigger::None
+        );
+
+        // Quiet path fires as soon as uninterrupted V8 silence reaches 1000ms.
+        assert_eq!(
+            classify_idle_shrink(
+                0,
+                false,
+                1000,
+                Duration::from_secs(2),
+                Some(Duration::from_secs(2)),
+                Duration::from_secs(10),
+            ),
+            IdleShrinkTrigger::Quiet
+        );
+
+        // Noisy tab (idle_ms kept at 0 by <1s heartbeat timers): stays off before 15s,
+        // fires first backstop at 15s, respects 30s cooldown, then re-fires at >=30s.
+        assert_eq!(
+            classify_idle_shrink(
+                0,
+                false,
+                0,
+                Duration::from_secs(14),
+                None,
+                Duration::from_secs(14),
+            ),
+            IdleShrinkTrigger::None
+        );
+        assert_eq!(
+            classify_idle_shrink(
+                0,
+                false,
+                0,
+                Duration::from_secs(15),
+                None,
+                Duration::from_secs(15),
+            ),
+            IdleShrinkTrigger::NoisyBackstop
+        );
+        assert_eq!(
+            classify_idle_shrink(
+                0,
+                false,
+                0,
+                Duration::from_secs(20),
+                Some(Duration::from_secs(29)),
+                Duration::from_secs(50),
+            ),
+            IdleShrinkTrigger::None
+        );
+        assert_eq!(
+            classify_idle_shrink(
+                0,
+                false,
+                0,
+                Duration::from_secs(20),
+                Some(Duration::from_secs(30)),
+                Duration::from_secs(50),
+            ),
+            IdleShrinkTrigger::NoisyBackstop
+        );
+
+        // Continuously polled noisy tab (agent polls every 10s so cmd_idle < 15s):
+        // waits for 60s since session start / previous shrink AND a >=3s command gap.
+        assert_eq!(
+            classify_idle_shrink(
+                0,
+                false,
+                0,
+                Duration::from_secs(2),
+                None,
+                Duration::from_secs(65),
+            ),
+            IdleShrinkTrigger::None
+        );
+        assert_eq!(
+            classify_idle_shrink(
+                0,
+                false,
+                0,
+                Duration::from_secs(3),
+                None,
+                Duration::from_secs(59),
+            ),
+            IdleShrinkTrigger::None
+        );
+        assert_eq!(
+            classify_idle_shrink(
+                0,
+                false,
+                0,
+                Duration::from_secs(3),
+                None,
+                Duration::from_secs(60),
+            ),
+            IdleShrinkTrigger::NoisyBackstop
+        );
+        assert_eq!(
+            classify_idle_shrink(
+                0,
+                false,
+                0,
+                Duration::from_secs(4),
+                Some(Duration::from_secs(59)),
+                Duration::from_secs(125),
+            ),
+            IdleShrinkTrigger::None
+        );
+        assert_eq!(
+            classify_idle_shrink(
+                0,
+                false,
+                0,
+                Duration::from_secs(4),
+                Some(Duration::from_secs(60)),
+                Duration::from_secs(125),
+            ),
+            IdleShrinkTrigger::NoisyBackstop
+        );
+    }
+
+    #[cfg(feature = "screenshot")]
+    #[test]
+    fn layout_release_policies_break_long_poll_async_starvation() {
+        use std::time::Duration;
+
+        // Tier 1 normal quiet (200ms) and noisy backstop (1s).
+        assert!(!should_release_layout_run(
+            false,
+            199,
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+        ));
+        assert!(should_release_layout_run(
+            false,
+            200,
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+        ));
+        assert!(should_release_layout_run(
+            false,
+            0,
+            Duration::from_millis(1000),
+            Duration::from_millis(1000),
+        ));
+
+        // Tier 1 with hanging long-poll request (`async_busy == true`):
+        // stays warm through short bursts (<5s), then drops layout + RGBA at 5s.
+        assert!(!should_release_layout_run(
+            true,
+            0,
+            Duration::from_secs(4),
+            Duration::from_secs(4),
+        ));
+        assert!(should_release_layout_run(
+            true,
+            0,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        ));
+
+        // Tier 2 normal vs long-poll async backstop.
+        assert!(should_release_layout_parse(
+            false,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            false,
+            false,
+        ));
+        assert!(!should_release_layout_parse(
+            false,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            true,
+            true,
+        ));
+        assert!(!should_release_layout_parse(
+            true,
+            Duration::from_secs(29),
+            Duration::from_secs(29),
+            false,
+            false,
+        ));
+        assert!(!should_release_layout_parse(
+            true,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            false,
+            true,
+        ));
+        assert!(should_release_layout_parse(
+            true,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            false,
+            false,
+        ));
     }
 }
