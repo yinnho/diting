@@ -6,7 +6,8 @@
 use crate::webidl::core::v8_helpers::{priv_set_fn, rv_opt};
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, idx_bool, idx_f64, idx_obj, idx_str_lossy, priv_call, priv_get, priv_set,
-    prop_arr, prop_bool, prop_fn, prop_i32, prop_obj, prop_set, prop_to_str, prop_u32, webidl_cb,
+    prop_arr, prop_bool, prop_fn, prop_i32, prop_obj, prop_set, prop_to_str, prop_u32,
+    set_prop_i32, set_prop_str, webidl_cb,
 };
 use v8::{Local, Name, PropertyDescriptor};
 
@@ -21,6 +22,167 @@ use crate::webidl::svg::svg_values::{
 };
 
 pub(crate) const PRIV_IMG_STATE: &[u8] = b"diting#img_state";
+const PRIV_DOC_AVAIL_IMAGES: &[u8] = b"diting#doc_avail_imgs";
+const PRIV_IMG_BARRIER_CB: &[u8] = b"diting#img_barrier_cb";
+
+fn img_owner_doc<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    img: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    crate::webidl::core::v8_util::owner_doc_get(scope, img.into())
+        .and_then(as_obj)
+        .or_else(|| prop_obj(scope, img, "ownerDocument"))
+        .or_else(|| prop_obj(scope, global, "document"))
+}
+
+fn doc_avail_images_map<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    doc: Local<'_, v8::Object>,
+) -> Local<'s, v8::Map> {
+    if let Some(m) =
+        priv_get(scope, doc, PRIV_DOC_AVAIL_IMAGES).and_then(|v| Local::<v8::Map>::try_from(v).ok())
+    {
+        return m;
+    }
+    let m = v8::Map::new(scope);
+    priv_set(scope, doc, PRIV_DOC_AVAIL_IMAGES, m.into());
+    m
+}
+
+pub(crate) fn record_doc_avail_image(
+    scope: &mut v8::PinScope<'_, '_>,
+    doc: Local<'_, v8::Object>,
+    resolved_url: &str,
+    cors_key: &str,
+    dims: Option<(f64, f64)>,
+) {
+    if resolved_url.is_empty() {
+        return;
+    }
+    let map = doc_avail_images_map(scope, doc);
+    let key = v8_str(scope, &format!("{cors_key}\0{resolved_url}"));
+    let val: Local<v8::Value> = if let Some((w, h)) = dims {
+        let arr = v8::Array::new(scope, 2);
+        arr.set_index(scope, 0, v8::Number::new(scope, w).into());
+        arr.set_index(scope, 1, v8::Number::new(scope, h).into());
+        arr.into()
+    } else {
+        v8::Boolean::new(scope, true).into()
+    };
+    let _ = map.set(scope, key.into(), val);
+}
+
+fn lookup_doc_avail_image(
+    scope: &mut v8::PinScope<'_, '_>,
+    doc: Local<'_, v8::Object>,
+    resolved_url: &str,
+    cors_key: &str,
+) -> Option<Option<(f64, f64)>> {
+    let map = priv_get(scope, doc, PRIV_DOC_AVAIL_IMAGES)
+        .and_then(|v| Local::<v8::Map>::try_from(v).ok())?;
+    let key = v8_str(scope, &format!("{cors_key}\0{resolved_url}"));
+    let val = map.get(scope, key.into())?;
+    if val.is_undefined() {
+        return None;
+    }
+    if let Some(arr) = as_arr(val) {
+        let w = idx_f64(scope, arr, 0).unwrap_or(0.0);
+        let h = idx_f64(scope, arr, 1).unwrap_or(0.0);
+        return Some(Some((w, h)));
+    }
+    Some(None)
+}
+
+fn response_has_no_store(scope: &mut v8::PinScope<'_, '_>, parsed: Local<'_, v8::Object>) -> bool {
+    let Some(hdrs) = prop_obj(scope, parsed, "headers") else {
+        return false;
+    };
+    let Some(names) = hdrs.get_own_property_names(scope, Default::default()) else {
+        return false;
+    };
+    for i in 0..names.length() {
+        let Some(k) = names.get_index(scope, i) else {
+            continue;
+        };
+        if k.to_rust_string_lossy(scope)
+            .eq_ignore_ascii_case("cache-control")
+        {
+            if let Some(v) = hdrs.get(scope, k).filter(|v| v.is_string()) {
+                if v.to_rust_string_lossy(scope)
+                    .to_ascii_lowercase()
+                    .contains("no-store")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn notify_img_barrier(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    img: Local<'_, v8::Object>,
+) {
+    if let Some(cb_v) = priv_get(scope, img, PRIV_IMG_BARRIER_CB) {
+        if let Ok(cb) = Local::<v8::Function>::try_from(cb_v) {
+            let undef: Local<v8::Value> = v8::undefined(scope).into();
+            priv_set(scope, img, PRIV_IMG_BARRIER_CB, undef);
+            v8::tc_scope!(let tc, scope);
+            let _ = cb.call(tc, global.into(), &[]);
+        }
+    }
+}
+
+pub(crate) fn set_img_barrier_cb(
+    scope: &mut v8::PinScope<'_, '_>,
+    img: Local<'_, v8::Object>,
+    cb: Local<'_, v8::Function>,
+) {
+    priv_set(scope, img, PRIV_IMG_BARRIER_CB, cb.into());
+}
+
+fn inc_doc_inflight_img(scope: &mut v8::PinScope<'_, '_>, doc: Local<'_, v8::Object>) {
+    if prop_obj(scope, doc, "_iframeEl").is_none() {
+        return;
+    }
+    let cur = prop_i32(scope, doc, "_ditingInflightImgs").unwrap_or(0);
+    set_prop_i32(scope, doc, "_ditingInflightImgs", cur + 1);
+}
+
+fn dec_doc_inflight_img(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+) {
+    if prop_obj(scope, doc, "_iframeEl").is_none() {
+        return;
+    }
+    let next = (prop_i32(scope, doc, "_ditingInflightImgs").unwrap_or(1) - 1).max(0);
+    set_prop_i32(scope, doc, "_ditingInflightImgs", next);
+    if next == 0 {
+        if let Some(cb) = prop_fn(scope, doc, "_ditingImgDoneCb") {
+            let undef: Local<v8::Value> = v8::undefined(scope).into();
+            set_prop(scope, doc, "_ditingImgDoneCb", undef);
+            v8::tc_scope!(let tc, scope);
+            let _ = cb.call(tc, global.into(), &[]);
+        }
+    }
+}
+
+pub(crate) fn wait_doc_inflight_imgs(
+    scope: &mut v8::PinScope<'_, '_>,
+    doc: Local<'_, v8::Object>,
+    cb: Local<'_, v8::Function>,
+) -> bool {
+    if prop_i32(scope, doc, "_ditingInflightImgs").unwrap_or(0) <= 0 {
+        return false;
+    }
+    set_prop(scope, doc, "_ditingImgDoneCb", cb.into());
+    true
+}
 
 webidl_cb!(pub(crate) fn cb_img_state_lookup(scope, args, mut rv) {
     rv_opt(&mut rv, as_obj(args.get(0)).and_then(|o| priv_get(scope, o, PRIV_IMG_STATE)));
@@ -43,7 +205,7 @@ fn dims_from_b64(
     Some((dw, dh))
 }
 
-fn img_owner_iframe_doc<'s>(
+pub(super) fn img_owner_iframe_doc<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     img: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
@@ -99,6 +261,7 @@ fn img_succeed(
     set_num(scope, st, "naturalWidth", nw);
     set_num(scope, st, "naturalHeight", nh);
     dispatch_img_ev_in_realm(scope, global, img, "load");
+    notify_img_barrier(scope, global, img);
 }
 
 fn img_fail(
@@ -109,6 +272,7 @@ fn img_fail(
 ) {
     set_bool(scope, st, "complete", false);
     dispatch_img_ev_in_realm(scope, global, img, "error");
+    notify_img_barrier(scope, global, img);
 }
 
 fn check_img_load_csp(
@@ -177,31 +341,108 @@ webidl_cb!(pub(crate) fn cb_img_timer_data_blob(scope, args) -> Option<()> {
     img_succeed(scope, global, img, st, dims);
 });
 
-// ctx = [img, st, fullUrl, pageOrigin, start_t, isCors, seq, connectedAtReq]
+// ctx = [0: img, 1: st, 2: rawSrcOrFullUrl, 3: pageOrigin, 4: start_t, 5: isCors,
+//        6: seq, 7: connectedAtReq, 8: targetPerf, 9: pageHref, 10: ownerDoc, 11: corsKey]
 webidl_cb!(pub(crate) fn cb_img_fetch_start(scope, args, mut rv) -> Option<()> {
     let ctx = as_arr(args.data())?;
     let img = idx_obj(scope, ctx, 0)?;
     let st = idx_obj(scope, ctx, 1)?;
-    let full_url = ctx.get_index(scope, 2)?;
-    let page_origin = ctx.get_index(scope, 3)?;
-    let connected_at_req = idx_bool(scope, ctx, 7);
+    let req_seq = idx_f64(scope, ctx, 6).unwrap_or(0.0);
+    let cur_seq = get_num(scope, st, "_seq").unwrap_or(0.0);
+    if req_seq != 0.0 && cur_seq != req_seq {
+        rv.set(v8_str(scope, "__diting_csp_blocked").into());
+        return None;
+    }
     let global = scope.get_current_context().global(scope);
-    let full_url_s = full_url
-        .to_string(scope)
-        .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or_default();
+    let raw_src = super::htmlelem_img_srcset::pick_img_source_url_dom(scope, global, img)
+        .filter(|s| !s.is_empty())
+        .or_else(|| idx_str_lossy(scope, ctx, 2).filter(|s| !s.is_empty()))?;
+    // HTML §4.8.4.3.5: resolve `src` and snapshot the initiating document AFTER
+    // awaiting a stable state (this microtask), so synchronous reparenting
+    // before the microtask adopts the fetch into the destination document while
+    // reparenting after the fetch starts preserves the initiating document.
+    let owner_doc = img_owner_doc(scope, global, img);
+    let full_url_s = if let Some(od) = img_owner_iframe_doc(scope, img) {
+        let base = crate::webidl::iframe::iframe_scripts::iframe_doc_base_url(scope, global, od);
+        let trimmed = raw_src.trim();
+        url::Url::parse(trimmed)
+            .ok()
+            .or_else(|| {
+                url::Url::parse(&base)
+                    .ok()
+                    .and_then(|b| b.join(trimmed).ok())
+            })
+            .map(|u| u.to_string())
+            .unwrap_or(raw_src)
+    } else {
+        let src_v = v8_str(scope, &raw_src);
+        call_global(scope, global, "_resolveUrl", &[src_v.into()])
+            .and_then(|v| v.to_string(scope))
+            .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or(raw_src)
+    };
+    let full_url: Local<v8::Value> = v8_str(scope, &full_url_s).into();
+    ctx.set_index(scope, 2, full_url);
+
+    let (target_perf, mut page_origin_s, page_href_s) =
+        crate::webidl::perf::perf_rt::owner_rt_context(scope, global, img);
+    if page_origin_s.is_empty() {
+        page_origin_s = idx_str_lossy(scope, ctx, 3).unwrap_or_default();
+    }
+    let page_origin: Local<v8::Value> = v8_str(scope, &page_origin_s).into();
+    ctx.set_index(scope, 3, page_origin);
+    if let Some(tp) = target_perf {
+        let start_t = call_method(scope, tp, "now", &[])
+            .and_then(|v| v.number_value(scope))
+            .unwrap_or(0.0);
+        ctx.set_index(scope, 4, v8::Number::new(scope, start_t).into());
+        ctx.set_index(scope, 8, tp.into());
+    }
+    let ph_v = v8_str(scope, &page_href_s);
+    ctx.set_index(scope, 9, ph_v.into());
+    if let Some(od) = owner_doc {
+        ctx.set_index(scope, 10, od.into());
+    }
+    set_prop_str(scope, st, "currentSrc", &full_url_s);
+
+    let co_attr = el_get_attr(scope, img, "crossorigin");
+    let (mode_str, cred_str, cors_key) = match co_attr.as_deref() {
+        Some(v) if v.trim().eq_ignore_ascii_case("use-credentials") => {
+            ("cors", "include", "use-credentials")
+        }
+        Some(_) => ("cors", "same-origin", "anonymous"),
+        None => ("no-cors", "include", "no-cors"),
+    };
+    ctx.set_index(scope, 5, v8::Boolean::new(scope, co_attr.is_some()).into());
+    let ck_v = v8_str(scope, cors_key);
+    ctx.set_index(scope, 11, ck_v.into());
+
+    let connected_at_req = idx_bool(scope, ctx, 7) || prop_bool(scope, img, "isConnected");
     let is_iframe_img = img_owner_iframe_doc(scope, img).is_some();
     if !check_img_load_csp(scope, global, img, &full_url_s, connected_at_req) {
         img_fail(scope, global, img, st);
         rv.set(v8_str(scope, "__diting_csp_blocked").into());
         return None;
     }
-    let co_attr = el_get_attr(scope, img, "crossorigin");
-    let (mode_str, cred_str) = match co_attr.as_deref() {
-        Some(v) if v.trim().eq_ignore_ascii_case("use-credentials") => ("cors", "include"),
-        Some(_) => ("cors", "same-origin"),
-        None => ("no-cors", "include"),
-    };
+
+    // HTML §4.8.4.3.5 step 8: consult the initiating Document's list of
+    // available images before starting a new fetch (reusing an available image
+    // resolves immediately without creating a duplicate Resource Timing entry).
+    if let Some(od) = owner_doc {
+        if let Some(cached_dims) = lookup_doc_avail_image(scope, od, &full_url_s, cors_key) {
+            img_succeed(scope, global, img, st, cached_dims);
+            rv.set(v8_str(scope, "__diting_csp_blocked").into());
+            return None;
+        }
+    }
+
+    if let Some(od) = owner_doc {
+        if prop_obj(scope, od, "_iframeEl").is_some() {
+            ctx.set_index(scope, 12, v8::Boolean::new(scope, true).into());
+            inc_doc_inflight_img(scope, od);
+        }
+    }
+
     if let Some((sw_entry, cid)) =
         crate::webidl::worker::service_worker_fetch::sw_entry_for_element_or_incumbent(
             scope,
@@ -271,10 +512,16 @@ webidl_cb!(pub(crate) fn cb_img_fetch_ok(scope, args) -> Option<()> {
     }
     let req_seq = idx_f64(scope, ctx, 6).unwrap_or(0.0);
     let cur_seq = get_num(scope, st, "_seq").unwrap_or(0.0);
+    let global = scope.get_current_context().global(scope);
+    let tracked_doc = idx_bool(scope, ctx, 12)
+        .then(|| idx_obj(scope, ctx, 10))
+        .flatten();
     if req_seq != 0.0 && cur_seq != req_seq {
+        if let Some(od) = tracked_doc {
+            dec_doc_inflight_img(scope, global, od);
+        }
         return None;
     }
-    let global = scope.get_current_context().global(scope);
     let mut ok = false;
     let mut body_b64 = String::new();
     let parsed_obj = crate::webidl::core::v8_util::as_obj_or_parse_json(scope, args.get(0));
@@ -309,19 +556,43 @@ webidl_cb!(pub(crate) fn cb_img_fetch_ok(scope, args) -> Option<()> {
         let parsed_v: Local<v8::Value> = parsed_obj
             .map(|p| p.into())
             .unwrap_or_else(|| v8::null(scope).into());
+        let opts = v8::Object::new(scope);
+        let target_perf = idx_obj(scope, ctx, 8);
+        let page_origin = idx_str_lossy(scope, ctx, 3).unwrap_or_default();
+        let page_href = idx_str_lossy(scope, ctx, 9).unwrap_or_default();
+        crate::webidl::perf::perf_rt::apply_owner_rt_opts(
+            scope,
+            opts,
+            target_perf,
+            &page_origin,
+            &page_href,
+        );
         v8::tc_scope!(let tc, scope);
         let _ = call_global(
             tc,
             global,
             "__recordFetchTiming",
-            &[stv.into(), full_url_v, init_v.into(), parsed_v],
+            &[stv.into(), full_url_v, init_v.into(), parsed_v, opts.into()],
         );
     }
     if ok {
         let dims = dims_from_b64(scope, global, &body_b64);
+        if let (Some(od), Some(full_url_s), Some(parsed)) = (
+            idx_obj(scope, ctx, 10),
+            idx_str_lossy(scope, ctx, 2),
+            parsed_obj,
+        ) {
+            if !response_has_no_store(scope, parsed) {
+                let cors_key = idx_str_lossy(scope, ctx, 11).unwrap_or_else(|| "no-cors".to_string());
+                record_doc_avail_image(scope, od, &full_url_s, &cors_key, dims);
+            }
+        }
         img_succeed(scope, global, img, st, dims);
     } else {
         img_fail(scope, global, img, st);
+    }
+    if let Some(od) = tracked_doc {
+        dec_doc_inflight_img(scope, global, od);
     }
 });
 
@@ -331,6 +602,11 @@ webidl_cb!(pub(crate) fn cb_img_fetch_err(scope, args) -> Option<()> {
     let st = idx_obj(scope, ctx, 1)?;
     let global = scope.get_current_context().global(scope);
     img_fail(scope, global, img, st);
+    if idx_bool(scope, ctx, 12) {
+        if let Some(od) = idx_obj(scope, ctx, 10) {
+            dec_doc_inflight_img(scope, global, od);
+        }
+    }
 });
 
 // data = [img, st]
@@ -344,11 +620,14 @@ webidl_cb!(pub(crate) fn cb_img_st_load(scope, args) {
     let Some(st) = idx_obj(scope, pair, 1) else {
         return;
     };
-    let Some(src) = el_get_attr(scope, img, "src").filter(|s| !s.is_empty()) else {
+    let global = scope.get_current_context().global(scope);
+    let Some(src) =
+        super::htmlelem_img_srcset::pick_img_source_url_dom(scope, global, img)
+            .filter(|s| !s.is_empty())
+    else {
         return;
     };
     set_bool(scope, st, "complete", false);
-    let global = scope.get_current_context().global(scope);
     let full_url = if let Some(od) = img_owner_iframe_doc(scope, img) {
         let base = crate::webidl::iframe::iframe_scripts::iframe_doc_base_url(scope, global, od);
         let trimmed = src.trim();
@@ -409,7 +688,7 @@ webidl_cb!(pub(crate) fn cb_img_st_load(scope, args) {
     set_num(scope, st, "_seq", next_seq);
     let is_cors = el_get_attr(scope, img, "crossorigin").is_some();
 
-    let ctx = v8::Array::new(scope, 8);
+    let ctx = v8::Array::new(scope, 13);
     ctx.set_index(scope, 0, img.into());
     ctx.set_index(scope, 1, st.into());
     let fuv = v8_str(scope, &full_url);
@@ -453,7 +732,7 @@ webidl_cb!(pub(crate) fn cb_img_st_load(scope, args) {
     }
 });
 
-fn attach_img_state_impl<'s>(
+pub(super) fn attach_img_state_impl<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     _global: Local<'_, v8::Object>,
     img: Local<'_, v8::Object>,

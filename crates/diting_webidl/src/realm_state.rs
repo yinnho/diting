@@ -40,6 +40,8 @@ pub struct WebidlRealmState {
     pub(crate) document: RefCell<Rc<Document>>,
     pub(crate) current_script: RefCell<Rc<RefCell<u32>>>,
     pub(crate) resource_timings: RefCell<Rc<RefCell<Vec<ResourceTimingRecord>>>>,
+    pub(crate) pending_async_rt:
+        RefCell<std::sync::Arc<std::sync::Mutex<Vec<ResourceTimingRecord>>>>,
     pub(crate) script_ctx: RefCell<Rc<RefCell<ScriptCtxRegistry>>>,
     pub(crate) has_css_transitions: RefCell<Rc<Cell<bool>>>,
     pub(crate) dom_wrappers: Rc<RefCell<DomWrapperTable>>,
@@ -94,6 +96,7 @@ impl WebidlRealmState {
             document: RefCell::new(shared.document),
             current_script: RefCell::new(shared.current_script),
             resource_timings: RefCell::new(shared.resource_timings),
+            pending_async_rt: RefCell::new(shared.pending_async_rt),
             script_ctx: RefCell::new(shared.script_ctx),
             has_css_transitions: RefCell::new(shared.has_css_transitions),
             dom_wrappers: Rc::new(RefCell::new(DomWrapperTable::new())),
@@ -142,6 +145,7 @@ impl WebidlRealmState {
         *self.document.borrow_mut() = h.document;
         *self.current_script.borrow_mut() = h.current_script;
         *self.resource_timings.borrow_mut() = h.resource_timings;
+        *self.pending_async_rt.borrow_mut() = h.pending_async_rt;
         *self.script_ctx.borrow_mut() = h.script_ctx;
         *self.has_css_transitions.borrow_mut() = h.has_css_transitions;
     }

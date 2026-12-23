@@ -43,6 +43,42 @@ fn attach_response_abort_signal(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn record_fetch_rt_with_owner(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    t0: Local<'_, v8::Value>,
+    uv: Local<'_, v8::Value>,
+    init_v: Local<'_, v8::Value>,
+    parsed_v: Local<'_, v8::Value>,
+    inc_win: Option<Local<'_, v8::Object>>,
+    init_url: Option<Local<'_, v8::Value>>,
+) {
+    if inc_win.is_none() && init_url.is_none() {
+        let _ = call_global(
+            scope,
+            global,
+            "__recordFetchTiming",
+            &[t0, uv, init_v, parsed_v],
+        );
+        return;
+    }
+    let opts = v8::Object::new(scope);
+    if let Some(iu) = init_url {
+        set_prop(scope, opts, "initiatorUrl", iu);
+    }
+    if let Some(iw) = inc_win {
+        let (tp, po, ph) = crate::webidl::perf::perf_rt::owner_rt_context(scope, global, iw);
+        crate::webidl::perf::perf_rt::apply_owner_rt_opts(scope, opts, tp, &po, &ph);
+    }
+    let _ = call_global(
+        scope,
+        global,
+        "__recordFetchTiming",
+        &[t0, uv, init_v, parsed_v, opts.into()],
+    );
+}
+
 webidl_cb!(pub(crate) fn cb_fetch_promise_exec(scope, args) {
     if let Some(b) = as_arr(args.data()) {
         b.set_index(scope, 0, args.get(0));
@@ -193,19 +229,8 @@ webidl_cb!(pub(crate) fn cb_fetch_step(scope, args, mut rv) -> Option<()> {
                     );
                 }
                 let nv: Local<v8::Value> = v8::null(scope).into();
-                if let Some(iu) = ctx.get_index(scope, 5).filter(|v| v.is_string()) {
-                    let opt = v8::Object::new(scope);
-                    set_prop(scope, opt, "initiatorUrl", iu);
-                    let _ = call_global(
-                        scope,
-                        global,
-                        "__recordFetchTiming",
-                        &[t0, uv, init_v, nv, opt.into()],
-                    );
-                } else {
-                    let _ =
-                        call_global(scope, global, "__recordFetchTiming", &[t0, uv, init_v, nv]);
-                }
+                let iu = ctx.get_index(scope, 9).filter(|v| v.is_string());
+                record_fetch_rt_with_owner(scope, global, t0, uv, init_v, nv, None, iu);
                 let msg = v8_str(scope, "Failed to fetch");
                 let err = v8::Exception::type_error(scope, msg);
                 let _ = rej_f.call(scope, undef, &[err]);
@@ -339,15 +364,20 @@ webidl_cb!(pub(crate) fn cb_fetch_step(scope, args, mut rv) -> Option<()> {
             if let Some(iu) = ctx.get_index(scope, 11).filter(|v| v.is_string()) {
                 set_prop(scope, parsed, "initiatorUrl", iu);
             }
+            let inc_win = ctx.get_index(scope, 12).and_then(as_obj);
             let is_blocked =
                 prop_bool(scope, parsed, "blocked") || prop_bool(scope, parsed, "corsBlocked");
             let has_stream_id = get_prop(scope, parsed, "streamId").is_some_and(|v| v.is_number());
             if is_blocked || !has_stream_id {
-                let _ = call_global(
+                record_fetch_rt_with_owner(
                     scope,
                     global,
-                    "__recordFetchTiming",
-                    &[t0, uv, init_v, parsed.into()],
+                    t0,
+                    uv,
+                    init_v,
+                    parsed.into(),
+                    inc_win,
+                    None,
                 );
             }
             if is_blocked {
@@ -396,11 +426,15 @@ webidl_cb!(pub(crate) fn cb_fetch_step(scope, args, mut rv) -> Option<()> {
                 || is_null_filtered
             {
                 if let Some(sid) = get_prop(scope, parsed, "streamId").filter(|v| v.is_number()) {
-                    let _ = call_global(
+                    record_fetch_rt_with_owner(
                         scope,
                         global,
-                        "__recordFetchTiming",
-                        &[t0, uv, init_v, parsed.into()],
+                        t0,
+                        uv,
+                        init_v,
+                        parsed.into(),
+                        inc_win,
+                        None,
                     );
                     // For opaque/null-filtered streaming fetches (e.g. `no-cors` with
                     // AbortSignal), hook signal abort onto `__DITING_STREAM_ABORT` so
@@ -437,6 +471,9 @@ webidl_cb!(pub(crate) fn cb_fetch_step(scope, args, mut rv) -> Option<()> {
                 set_prop(scope, rt_meta, "url", uv);
                 set_prop(scope, rt_meta, "init", init_v);
                 set_prop(scope, rt_meta, "parsed", parsed.into());
+                if let Some(iw) = inc_win {
+                    set_prop(scope, rt_meta, "incWin", iw.into());
+                }
                 make_streaming_fetch_body(scope, global, ops_v, sid, sig, Some(rt_meta.into()))
             } else if let Some(dec_err) =
                 get_prop(scope, parsed, "bodyDecodeError").filter(|v| v.is_string())
@@ -540,19 +577,9 @@ webidl_cb!(pub(crate) fn cb_fetch_step(scope, args, mut rv) -> Option<()> {
                 let sf = v8_str(scope, "fthrow");
                 let _ = call_global(scope, global, "_fetchStage", &[sf.into(), fk]);
                 let nv: Local<v8::Value> = v8::null(scope).into();
-                if let Some(iu) = ctx.get_index(scope, 5).filter(|v| v.is_string()) {
-                    let opt = v8::Object::new(scope);
-                    set_prop(scope, opt, "initiatorUrl", iu);
-                    let _ = call_global(
-                        scope,
-                        global,
-                        "__recordFetchTiming",
-                        &[t0, uv, init_v, nv, opt.into()],
-                    );
-                } else {
-                    let _ =
-                        call_global(scope, global, "__recordFetchTiming", &[t0, uv, init_v, nv]);
-                }
+                let iu = ctx.get_index(scope, 5).filter(|v| v.is_string());
+                let inc_win = ctx.get_index(scope, 6).and_then(as_obj);
+                record_fetch_rt_with_owner(scope, global, t0, uv, init_v, nv, inc_win, iu);
             }
             scope.throw_exception(args.get(0));
         }

@@ -5,6 +5,7 @@
 //! a worker thread where Rc/RefCell state cannot follow.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::cors::{
     combined_cors_header_value, cors_preflight, cors_response_allows,
@@ -17,7 +18,7 @@ use super::fetch_intercept::{
 };
 use super::fetch_ops::fetch_ops_preload::{
     attach_hop_headers_to_req, check_manual_redirect_gate, populate_browser_hop_headers,
-    tao_hop_allows, InFlightEntryGuard,
+    tao_hop_allows_ex, InFlightEntryGuard,
 };
 use super::fetch_walk_finalize::{finalize_fetch_walk_response, TerminalWalkState};
 use super::referrer::last_valid_referrer_token;
@@ -282,7 +283,9 @@ pub(crate) async fn fetch_url_walk(
     let mut revalidate_entry: Option<FetchCacheEntry>;
 
     let mut final_cookie_fp: Option<u64>;
+    let mut live_first_interim_at: Option<std::time::Instant>;
     let response = loop {
+        live_first_interim_at = None;
         let current_is_cross_origin = request_origin(&current_url)
             .map(|o| o != page_origin)
             .unwrap_or(false);
@@ -567,10 +570,15 @@ pub(crate) async fn fetch_url_walk(
                     return Err(deno_error::JsErrorBox::generic(e.to_string()));
                 }
                 None => {
+                    let live_interim_slot: Arc<std::sync::Mutex<Option<std::time::Instant>>> =
+                        Arc::new(std::sync::Mutex::new(None));
                     let build_retry_req =
                         |retry_client: &diting_net::wire::Client,
                          force_close: bool,
                          extra_auth: Option<&str>| {
+                            if let Ok(mut g) = live_interim_slot.lock() {
+                                *g = None;
+                            }
                             let mut r = retry_client
                                 .request(current_method.clone(), &current_url)
                                 .gzip(false)
@@ -596,7 +604,12 @@ pub(crate) async fn fetch_url_walk(
                             } else if matches!(current_method.as_str(), "POST" | "PUT") {
                                 r = r.body(Vec::new());
                             }
-                            r
+                            let slot_cl = Arc::clone(&live_interim_slot);
+                            r.on_informational(move |_status| {
+                                if let Ok(mut g) = slot_cl.lock() {
+                                    g.get_or_insert_with(std::time::Instant::now);
+                                }
+                            })
                         };
                     let fresh_retry_client = || {
                         let http_client = http_client.clone();
@@ -612,6 +625,14 @@ pub(crate) async fn fetch_url_walk(
                                 None => fallback,
                             }
                         }
+                    };
+                    let req = {
+                        let slot_cl = Arc::clone(&live_interim_slot);
+                        req.on_informational(move |_status| {
+                            if let Ok(mut g) = slot_cl.lock() {
+                                g.get_or_insert_with(std::time::Instant::now);
+                            }
+                        })
                     };
                     let mut resp_res = req.send().await;
                     if let Err(ref e) = resp_res {
@@ -691,6 +712,7 @@ pub(crate) async fn fetch_url_walk(
                         }
                     };
                     drop(_in_flight);
+                    live_first_interim_at = live_interim_slot.lock().ok().and_then(|g| *g);
                     if credentials_allowed {
                         if let Some(ref jar) = cookie_jar {
                             if let Ok(parsed_url) = url::Url::parse(&current_url) {
@@ -971,12 +993,14 @@ pub(crate) async fn fetch_url_walk(
             redirect_start_ms = 0.0;
         }
         redirect_end_ms = walk_start.elapsed().as_secs_f64() * 1000.0;
-        let tao_origin = if tainted_origin {
-            "null"
-        } else {
-            page_origin.as_str()
-        };
-        if tao_passed && !tao_hop_allows(&current_url, &hop_resp_headers, tao_origin) {
+        if tao_passed
+            && !tao_hop_allows_ex(
+                &current_url,
+                &hop_resp_headers,
+                &page_origin,
+                tainted_origin,
+            )
+        {
             tao_passed = false;
         }
         // Fetch §4.4 step 13: apply the redirect response's Referrer-Policy
@@ -1194,6 +1218,7 @@ pub(crate) async fn fetch_url_walk(
             redirect_start_ms,
             redirect_end_ms,
             walk_start,
+            live_first_interim_at,
             initial_post_data,
             callbacks,
         },

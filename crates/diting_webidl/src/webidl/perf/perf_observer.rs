@@ -19,12 +19,14 @@ use crate::webidl::media::audio_nodes::def_acc_on;
 const PRIV_POEL_ENTRIES: &[u8] = b"diting#poel_entries";
 const PRIV_PO_REC: &[u8] = b"diting#po_rec";
 const PRIV_PST_BAG: &[u8] = b"diting#pst_bag";
+const PRIV_CHILD_PO_SUPPORTED: &[u8] = b"diting#child_po_supported";
 use crate::webidl::core::value_families::{build_iface, seal_iface};
 use v8::{Local, PropertyAttribute};
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_pst_ctor, cb_pst_acc, cb_ec_ctor, cb_ec_member, cb_poel_ctor, cb_poel_method,
-    cb_po_ctor_method, cb_po_kick, cb_po_supported_types,
+    cb_po_ctor_method, cb_po_kick, cb_po_supported_types, cb_child_po_ctor,
+    cb_child_po_supported_types,
 );
 
 fn mint_poel<'s>(
@@ -66,6 +68,16 @@ pub(crate) fn po_emit(
     st: Local<'_, v8::Array>,
     entry: Local<'_, v8::Object>,
 ) {
+    po_emit_for(scope, global, st, entry, None);
+}
+
+pub(crate) fn po_emit_for(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    st: Local<'_, v8::Array>,
+    entry: Local<'_, v8::Object>,
+    source_perf: Option<Local<'_, v8::Object>>,
+) {
     let Some(live) = idx_arr(scope, st, ST_PO_LIVE) else {
         return;
     };
@@ -76,6 +88,12 @@ pub(crate) fn po_emit(
     let Some(etype) = get_prop(scope, entry, "entryType") else {
         return;
     };
+    let top_perf = prop_obj(scope, global, "performance");
+    let src_is_top = match (source_perf, top_perf) {
+        (None, _) => true,
+        (Some(sp), Some(tp)) => sp.strict_equals(tp.into()),
+        (Some(_), None) => false,
+    };
     let mut any = false;
     for i in 0..len {
         let Some(obs) = live.get_index(scope, i) else {
@@ -84,6 +102,16 @@ pub(crate) fn po_emit(
         let Some(rec) = priv_get_val_obj(scope, obs, PRIV_PO_REC) else {
             continue;
         };
+        if let Some(obs_perf) = prop_obj(scope, rec, "targetPerf") {
+            let matches = source_perf.is_some_and(|sp| sp.strict_equals(obs_perf.into()))
+                || (source_perf.is_none()
+                    && top_perf.is_some_and(|tp| tp.strict_equals(obs_perf.into())));
+            if !matches {
+                continue;
+            }
+        } else if !src_is_top {
+            continue;
+        }
         let Some(types) = prop_set(scope, rec, "types") else {
             continue;
         };
@@ -369,6 +397,135 @@ webidl_cb!(fn cb_po_supported_types(scope, global, args, mut rv) {
     rv.set(arr.into());
 });
 
+webidl_cb!(fn cb_child_po_supported_types(scope, global, args, mut rv) {
+    if let Some(holder) = as_obj(args.data()) {
+        if let Some(cached) = priv_get(scope, holder, PRIV_CHILD_PO_SUPPORTED)
+            .filter(|v| v.is_array())
+        {
+            rv.set(cached);
+            return;
+        }
+        let arr = v8::Array::new(scope, SUPPORTED_ENTRY_TYPES.len() as i32);
+        for (i, &t) in SUPPORTED_ENTRY_TYPES.iter().enumerate() {
+            let s = v8_str(scope, t);
+            arr.set_index(scope, i as u32, s.into());
+        }
+        if let Some(oc) = prop_obj(scope, global, "Object") {
+            let _ = call_method(scope, oc, "freeze", &[arr.into()]);
+        }
+        priv_set(scope, holder, PRIV_CHILD_PO_SUPPORTED, arr.into());
+        rv.set(arr.into());
+        return;
+    }
+    let arr = v8::Array::new(scope, SUPPORTED_ENTRY_TYPES.len() as i32);
+    for (i, &t) in SUPPORTED_ENTRY_TYPES.iter().enumerate() {
+        let s = v8_str(scope, t);
+        arr.set_index(scope, i as u32, s.into());
+    }
+    rv.set(arr.into());
+});
+
+webidl_cb!(fn cb_child_po_ctor(scope, global, args, mut rv) -> Option<()> {
+    if !args.is_construct_call() {
+        throw_type_err(
+            scope,
+            "Failed to construct 'PerformanceObserver': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+        );
+        return None;
+    }
+    let (parent_po, child_proxy) = if let Some(pair) = as_arr(args.data()) {
+        (
+            pair.get_index(scope, 0)
+                .and_then(crate::webidl::core::v8_util::as_fn)?,
+            idx_obj(scope, pair, 1),
+        )
+    } else {
+        (crate::webidl::core::v8_util::as_fn(args.data())?, None)
+    };
+    let reflect = prop_obj(scope, global, "Reflect")?;
+    let fwd = v8::Array::new(scope, args.length());
+    for i in 0..args.length() {
+        fwd.set_index(scope, i as u32, args.get(i));
+    }
+    if let Some(res) = call_method(
+        scope,
+        reflect,
+        "construct",
+        &[parent_po.into(), fwd.into(), parent_po.into()],
+    ) {
+        if let (Some(cp), Some(obs_o)) = (child_proxy, as_obj(res)) {
+            if let (Some(rec), Some(cperf)) = (
+                priv_get_obj(scope, obs_o, PRIV_PO_REC),
+                prop_obj(scope, cp, "performance"),
+            ) {
+                let eff_perf = priv_get_obj(scope, cperf, b"diting#rawPerf").unwrap_or(cperf);
+                set_prop(scope, rec, "targetPerf", eff_perf.into());
+            }
+        }
+        rv.set(res);
+    }
+});
+
+/// Install a child-realm `PerformanceObserver` on `child_proxy` (called while
+/// `scope` is entered into the child iframe's `v8::Context`) so
+/// `otherWindow.PerformanceObserver.supportedEntryTypes` returns a frozen
+/// `[SameObject]` Array from `otherWindow`'s realm.
+pub(crate) fn install_child_perf_observer(
+    scope: &mut v8::PinScope<'_, '_>,
+    top_global: Local<'_, v8::Object>,
+    child_proxy: Local<'_, v8::Object>,
+) {
+    let Some(parent_po) = prop_fn(scope, top_global, "PerformanceObserver") else {
+        return;
+    };
+    let pair = v8::Array::new(scope, 2);
+    pair.set_index(scope, 0, parent_po.into());
+    pair.set_index(scope, 1, child_proxy.into());
+    let tmpl = v8::FunctionTemplate::builder_raw(cb_child_po_ctor)
+        .data(pair.into())
+        .length(1)
+        .build(scope);
+    let Some(ctor) = tmpl.get_function(scope) else {
+        return;
+    };
+    let name_v = v8_str(scope, "PerformanceObserver");
+    ctor.set_name(name_v);
+    if let Some(proto) = get_prop(scope, parent_po.into(), "prototype") {
+        let pk = v8_str(scope, "prototype");
+        let _ = ctor.define_own_property(
+            scope,
+            pk.into(),
+            proto,
+            PropertyAttribute::READ_ONLY
+                | PropertyAttribute::DONT_ENUM
+                | PropertyAttribute::DONT_DELETE,
+        );
+    }
+    let holder = v8::Object::new(scope);
+    if let Some(sg) = make_native_fn(
+        scope,
+        cb_child_po_supported_types,
+        "get supportedEntryTypes",
+        0,
+        Some(holder.into()),
+    ) {
+        def_acc_on(
+            scope,
+            child_proxy,
+            ctor.into(),
+            "supportedEntryTypes",
+            sg,
+            None,
+        );
+    }
+    let _ = child_proxy.define_own_property(
+        scope,
+        name_v.into(),
+        ctor.into(),
+        PropertyAttribute::DONT_ENUM,
+    );
+}
+
 webidl_cb!(fn cb_po_ctor_method(scope, global, args, mut rv) -> Option<()> {
     let (st, op) = read_op_st(scope, global, args.data())?;
     let this = args.this();
@@ -529,7 +686,9 @@ webidl_cb!(fn cb_po_ctor_method(scope, global, args, mut rv) -> Option<()> {
             }
             if has_t && prop_bool(scope, opts, "buffered") {
                 if let Some(ref want_t) = single_type {
-                    if let Some(perf) = prop_obj(scope, global, "performance") {
+                    let target_perf = prop_obj(scope, rec, "targetPerf")
+                        .or_else(|| prop_obj(scope, global, "performance"));
+                    if let Some(perf) = target_perf {
                         let wt_v = v8_str(scope, want_t);
                         if let Some(existing) =
                             call_method(scope, perf, "getEntriesByType", &[wt_v.into()])

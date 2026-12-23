@@ -1,7 +1,7 @@
 //! Child browsing context (`iframe.contentWindow.navigation`) implementation.
 
 use crate::webidl::core::v8_helpers::rv_opt;
-use crate::webidl::core::v8_util::{priv_call, priv_get_i32, priv_set_i32};
+use crate::webidl::core::v8_util::{priv_call, priv_get_i32, priv_set_i32, set_prop_bool};
 use v8::{self, Local};
 
 use crate::webidl::core::convert::{throw_dom_exception, throw_type_error};
@@ -580,6 +580,7 @@ webidl_cb!(fn cb_fnav_method(scope, global, args, mut rv) -> Option<()> {
                 let hc_cb = mk_fn(scope, cb_fnav_async, "", 0, hc_ctx.into());
                 fnav_schedule_macrotask(scope, global, hc_cb);
             } else if let Some(iframe_el) = idx_obj(scope, st, 7) {
+                set_prop_bool(scope, iframe_el, "_ditingSuppressNextRt", true);
                 let uv = v8_str(scope, &u_href);
                 let tr = v8::Boolean::new(scope, true);
                 let _ = priv_call(
@@ -692,6 +693,7 @@ webidl_cb!(fn cb_fnav_method(scope, global, args, mut rv) -> Option<()> {
         6 => {
             let (res_obj, _, _) = fnav_new_result(scope, global)?;
             if let Some(iframe_el) = idx_obj(scope, st, 7) {
+                set_prop_bool(scope, iframe_el, "_ditingSuppressNextRt", true);
                 let cur_url = prop_str_lossy(scope, win, "_url").unwrap_or_default();
                 let uv = v8_str(scope, &cur_url);
                 let tr = v8::Boolean::new(scope, true);

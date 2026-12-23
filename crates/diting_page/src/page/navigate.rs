@@ -192,6 +192,10 @@ impl Page {
                 tracing::warn!("blocked cross-scheme pending navigation to file://: {url}");
                 return Ok(false);
             }
+            // Adopt any same-document `history.pushState`/`replaceState` entries
+            // performed before this navigation so a subsequent `history.back()`
+            // returns to the pushed URL rather than skipping it.
+            let _ = self.sync_virtual_url();
             // A navigation the page asked for itself is document-initiated:
             // the first hop carries a referrer per
             // strict-origin-when-cross-origin, unlike direct automation
@@ -415,7 +419,30 @@ impl Page {
                 return Ok(());
             }
             visited_client_urls.insert(self.url_string());
+            let blank_offset = usize::from(
+                self.history.first().map(String::as_str) == Some("about:blank")
+                    && self.url_string() != "about:blank",
+            );
+            let history_jump = self
+                .take_pending_history_jump()
+                .filter(|&t| t >= 0)
+                .map(|t| t as usize + blank_offset)
+                .filter(|&t| t != self.history_index && t < self.history.len());
+            if let Some(t) = history_jump {
+                let target_url = self.history[t].clone();
+                self.history_index = t;
+                current_url = target_url;
+                current_method = "GET_TRAVERSE".to_string();
+                current_body.clear();
+                if chain + 1 == chain_limit {
+                    return Err(PageError::TooManyClientNavigations(chain_limit));
+                }
+                continue;
+            }
             let mut next_hop = self.take_pending_navigation_with_mode();
+            if next_hop.is_some() {
+                let _ = self.sync_virtual_url();
+            }
             if next_hop.is_none() && wait_until != crate::lifecycle::WaitUntil::DomContentLoaded {
                 if let Some((delay_secs, meta_target)) = self.pending_meta_refresh_redirect() {
                     if !visited_client_urls.contains(&meta_target) {

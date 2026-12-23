@@ -167,6 +167,18 @@ impl LayoutStyleHost for JsLayoutStyleHost {
         })
     }
 
+    fn font_used_families(&self, doc_nid: u32) -> Vec<String> {
+        self.with_dom_or(Vec::new(), |gs, dom| {
+            super::fonts::collect_used_font_families(gs, dom, doc_nid)
+        })
+    }
+
+    fn css_demand_resources(&self, doc_nid: u32) -> Vec<(String, bool, bool)> {
+        self.with_dom_or(Vec::new(), |gs, dom| {
+            super::fonts::collect_css_demand_resources(gs, dom, doc_nid)
+        })
+    }
+
     fn paint_order(&self) -> Vec<i32> {
         #[cfg(feature = "screenshot")]
         {

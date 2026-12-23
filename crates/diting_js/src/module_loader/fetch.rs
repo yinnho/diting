@@ -72,7 +72,14 @@ pub(super) async fn fetch_module_code(
     blocked_urls: &[String],
     csp: &crate::security::CspPolicyList,
     nonce: Option<&str>,
+    rt_sink: Option<&std::sync::Arc<std::sync::Mutex<Vec<crate::ops::ResourceTimingRecord>>>>,
+    render_blocking: bool,
 ) -> Result<CachedModuleEntry, String> {
+    let start_epoch_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0);
+    let started = std::time::Instant::now();
     let specifier =
         ModuleSpecifier::parse(url).map_err(|e| format!("Invalid module URL {}: {}", url, e))?;
     if let Err(reason) = crate::ops::validate_fetch_url(&specifier) {
@@ -146,6 +153,28 @@ pub(super) async fn fetch_module_code(
             .await
             .map_err(|e| format!("Failed to fetch module {}: {}", url, e))?;
         if !(200..300).contains(&resp.status) {
+            if let Some(sink) = rt_sink {
+                let mut hdr_map = HashMap::with_capacity(resp.headers.len());
+                for (k, v) in &resp.headers {
+                    hdr_map.insert(k.to_ascii_lowercase(), v.clone());
+                }
+                let ct = resp.content_type().unwrap_or("");
+                push_module_rt(
+                    sink,
+                    url,
+                    resp.status,
+                    start_epoch_ms,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    &hdr_map,
+                    &resp.body,
+                    ct,
+                    "http/1.1",
+                    resp.from_cache,
+                    &initiator_origin,
+                    resp.url.as_str(),
+                    render_blocking,
+                );
+            }
             return Err(format!("Module {} returned HTTP {}", url, resp.status));
         }
         let mut eff_origin = initiator_origin.clone();
@@ -221,6 +250,23 @@ pub(super) async fn fetch_module_code(
             ));
         }
         let content_type = resp.content_type().unwrap_or("").to_string();
+        if let Some(sink) = rt_sink {
+            push_module_rt(
+                sink,
+                url,
+                resp.status,
+                start_epoch_ms,
+                started.elapsed().as_secs_f64() * 1000.0,
+                &hdr_map,
+                &resp.body,
+                &content_type,
+                "http/1.1",
+                resp.from_cache,
+                &initiator_origin,
+                resp.url.as_str(),
+                render_blocking,
+            );
+        }
         let code = diting_runtime::modules::decode_utf8_bom_only(&resp.body);
         return Ok(CachedModuleEntry {
             code,
@@ -236,7 +282,7 @@ pub(super) async fn fetch_module_code(
     );
 
     let mut cur_url = specifier;
-    let mut effective_origin = initiator_origin;
+    let mut effective_origin = initiator_origin.clone();
     let mut hop = 0usize;
     let (mut resp, final_spec) = loop {
         let client = crate::ops::select_vetted_fallback_client(&cur_url, proxy_url).await?;
@@ -315,6 +361,33 @@ pub(super) async fn fetch_module_code(
     };
 
     if !resp.status().is_success() {
+        if let Some(sink) = rt_sink {
+            let mut hdr_map = HashMap::new();
+            for (k, v) in resp.headers().iter() {
+                if let Ok(vs) = v.to_str() {
+                    hdr_map.insert(k.as_str().to_ascii_lowercase(), vs.to_string());
+                }
+            }
+            let ct = hdr_map
+                .get("content-type")
+                .map(String::as_str)
+                .unwrap_or("");
+            push_module_rt(
+                sink,
+                url,
+                resp.status().as_u16(),
+                start_epoch_ms,
+                started.elapsed().as_secs_f64() * 1000.0,
+                &hdr_map,
+                &[],
+                ct,
+                "http/1.1",
+                false,
+                &initiator_origin,
+                final_spec.as_str(),
+                render_blocking,
+            );
+        }
         return Err(format!("Module {} returned HTTP {}", url, resp.status()));
     }
     if let Err(layers) = diting_net::validate_content_encoding_layers(resp.headers()) {
@@ -375,12 +448,95 @@ pub(super) async fn fetch_module_code(
             ));
         }
     }
+    if let Some(sink) = rt_sink {
+        push_module_rt(
+            sink,
+            url,
+            resp.status().as_u16(),
+            start_epoch_ms,
+            started.elapsed().as_secs_f64() * 1000.0,
+            &hdr_map,
+            &code_bytes,
+            &content_type,
+            "http/1.1",
+            false,
+            &initiator_origin,
+            &final_url,
+            render_blocking,
+        );
+    }
     let code = diting_runtime::modules::decode_utf8_bom_only(&code_bytes);
     Ok(CachedModuleEntry {
         code,
         final_url,
         content_type,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_module_rt(
+    sink: &std::sync::Arc<std::sync::Mutex<Vec<crate::ops::ResourceTimingRecord>>>,
+    url: &str,
+    status: u16,
+    start_epoch_ms: f64,
+    duration_ms: f64,
+    hdr_map: &HashMap<String, String>,
+    body: &[u8],
+    content_type: &str,
+    next_hop_protocol: &str,
+    from_cache: bool,
+    initiator_origin: &str,
+    final_url: &str,
+    render_blocking: bool,
+) {
+    let ce = hdr_map.get("content-encoding").cloned().unwrap_or_default();
+    let encoded_size = if !ce.is_empty() {
+        hdr_map
+            .get("content-length")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(body.len())
+    } else {
+        body.len()
+    };
+    let same_origin = url::Url::parse(url)
+        .ok()
+        .is_some_and(|u| u.origin().ascii_serialization() == initiator_origin)
+        && url::Url::parse(final_url)
+            .ok()
+            .is_some_and(|u| u.origin().ascii_serialization() == initiator_origin);
+    let tao = crate::ops::tao_header_allows(
+        hdr_map.get("timing-allow-origin").map(String::as_str),
+        initiator_origin,
+    );
+    let st_hdr = hdr_map.get("server-timing").cloned().unwrap_or_default();
+    let rec = crate::ops::ResourceTimingRecord {
+        name: url.to_string(),
+        initiator: "script",
+        start_epoch_ms,
+        duration_ms,
+        status,
+        body_size: body.len(),
+        render_blocking,
+        content_type: content_type.to_string(),
+        content_encoding: ce,
+        next_hop_protocol: if next_hop_protocol.is_empty() {
+            "http/1.1".to_string()
+        } else {
+            next_hop_protocol.to_string()
+        },
+        from_cache,
+        tao_passed: same_origin || tao,
+        encoded_body_size: Some(encoded_size),
+        redirect_start_ms: 0.0,
+        redirect_end_ms: 0.0,
+        server_timing: st_hdr,
+        is_opaque_no_cors: false,
+    };
+    if let Ok(mut q) = sink.lock() {
+        if q.len() < 2048 {
+            q.push(rec);
+        }
+    }
 }
 
 pub(super) struct WorkerFetchParams {

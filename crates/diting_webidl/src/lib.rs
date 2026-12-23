@@ -95,6 +95,24 @@ pub fn patch_slots_len(scope: &mut v8::PinScope<'_, '_>, global: v8::Local<'_, v
     webidl::finalize::finalize_window::patch_slots_len(scope, global)
 }
 
+/// Drain pending async ResourceTiming records (ES module dependencies,
+/// `<link rel="modulepreload">`) into the realm's `performance` buffer.
+#[inline]
+pub fn flush_pending_async_rt(scope: &mut v8::PinScope<'_, '_>) -> usize {
+    webidl::perf::perf_api::flush_pending_async_rt(scope)
+}
+
+/// Prepare a parser-present or dynamically updated `<object>` / `<embed>` element
+/// as a nested browsing context or subresource load.
+#[inline]
+pub fn maybe_prepare_object_or_embed(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: v8::Local<'_, v8::Object>,
+    el: v8::Local<'_, v8::Value>,
+) {
+    webidl::dom::domhit_subres::maybe_prepare_object_or_embed(scope, global, el);
+}
+
 /// Wrap a DOM element node ID into its V8 `Object` wrapper directly in Rust
 /// without going through `globalThis._wrapEl`.
 #[inline]
@@ -187,6 +205,53 @@ fn try_init_child_import_meta(
 ) -> bool {
     webidl::worker::worker_module_v8::try_init_worker_import_meta(scope, context, module, meta)
         || webidl::iframe::iframe_module::try_init_iframe_import_meta(scope, context, module, meta)
+}
+
+pub fn record_main_doc_avail_image(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: v8::Local<'_, v8::Object>,
+    resolved_url: &str,
+    cors_key: &str,
+    dims: Option<(f64, f64)>,
+) {
+    let dk = v8::String::new(scope, "document").unwrap();
+    if let Some(doc) = global
+        .get(scope, dk.into())
+        .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+    {
+        webidl::html::htmlelem_img_win::record_doc_avail_image(
+            scope,
+            doc,
+            resolved_url,
+            cors_key,
+            dims,
+        );
+    }
+}
+
+pub fn pick_img_source_url(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: v8::Local<'_, v8::Object>,
+    img: v8::Local<'_, v8::Object>,
+) -> Option<String> {
+    webidl::html::htmlelem_img_srcset::pick_img_source_url_dom(scope, global, img)
+}
+
+pub fn set_img_current_src(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: v8::Local<'_, v8::Object>,
+    img: v8::Local<'_, v8::Object>,
+    resolved_url: &str,
+) {
+    webidl::html::htmlelem_img_srcset::set_img_current_src(scope, global, img, resolved_url);
+}
+
+pub fn boot_doc_css_resources(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: v8::Local<'_, v8::Object>,
+    doc: v8::Local<'_, v8::Object>,
+) {
+    let _ = webidl::dom::domhit_subres::boot_doc_css_resources(scope, global, doc, None);
 }
 
 pub fn init_runtime() {

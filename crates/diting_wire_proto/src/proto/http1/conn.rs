@@ -539,6 +539,7 @@ where
                 debug_assert!(head.headers.is_empty());
                 self.state.cached_headers = Some(head.headers);
                 self.state.on_informational = head.extensions.remove::<OnInformational>();
+                self.io.clear_first_head_byte_at();
 
                 Some(encoder)
             }

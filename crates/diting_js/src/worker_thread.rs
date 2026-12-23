@@ -43,7 +43,9 @@ use crate::runtime::{
     install_worker_heap_guard, snapshot_bytes, SerializedDropRuntime, StaleTerminationFlag,
     ISOLATE_CONSTRUCT_LOCK,
 };
-use crate::worker_fetch::{build_sync_import_fetcher, resolve_top_level_worker_script};
+use crate::worker_fetch::{
+    build_sync_import_fetcher, resolve_top_level_worker_script_ex, send_worker_top_script_timing,
+};
 use crate::worker_telemetry::{
     dec_active_profiled_workers, record_harvested_worker_profile, start_worker_v8_profiler,
     stop_worker_v8_profiler, WorkerTelemetryInner, WorkerTelemetrySink, ACTIVE_PROFILED_WORKERS,
@@ -170,7 +172,7 @@ struct ManagedWorkerEntry {
 
 pub(crate) struct JsWorkerSupervisor {
     origin_ctx: SharedOriginContext,
-    parent_notify: Arc<tokio::sync::Notify>,
+    pub(crate) parent_notify: Arc<tokio::sync::Notify>,
     env: Arc<RwLock<ParentEnvSnapshot>>,
     telemetry_meta: WorkerTelemetrySink,
     telemetry: Mutex<WorkerTelemetryInner>,
@@ -770,13 +772,15 @@ fn run_dedicated_worker_thread(
         &rt,
         Box::pin(async move {
             let env = sup.snapshot_env();
+            let mut top_timing = None;
             let top_script_opt = tokio::select! {
-                res = resolve_top_level_worker_script(
+                res = resolve_top_level_worker_script_ex(
                     &sup,
                     &env,
                     &spec,
                     worker_seq_base,
                     &local_net_seq,
+                    Some(&mut top_timing),
                 ) => Some(res),
                 _ = async {
                     loop {
@@ -795,11 +799,20 @@ fn run_dedicated_worker_thread(
             let top_script = match top_script_res {
                 Ok(s) => s,
                 Err(_) => {
-                    if !ctrl.terminated.load(Ordering::SeqCst)
-                        && send_bootstrap_error(&ctrl, &evt_tx)
-                    {
-                        if let Some(ref w) = spec.parent_waker {
-                            w();
+                    if !ctrl.terminated.load(Ordering::SeqCst) {
+                        if let Some(timing) = top_timing.take() {
+                            send_worker_top_script_timing(
+                                &ctrl,
+                                &evt_tx,
+                                &sup,
+                                spec.parent_waker.as_ref(),
+                                timing,
+                            );
+                        }
+                        if send_bootstrap_error(&ctrl, &evt_tx) {
+                            if let Some(ref w) = spec.parent_waker {
+                                w();
+                            }
                         }
                     }
                     ctrl.worker_busy.store(false, Ordering::SeqCst);
@@ -812,6 +825,15 @@ fn run_dedicated_worker_thread(
                 ctrl.worker_busy.store(false, Ordering::SeqCst);
                 sup.parent_notify.notify_one();
                 return;
+            }
+            if let Some(timing) = top_script.timing.clone().or(top_timing) {
+                send_worker_top_script_timing(
+                    &ctrl,
+                    &evt_tx,
+                    &sup,
+                    spec.parent_waker.as_ref(),
+                    timing,
+                );
             }
 
             let mut vm = {

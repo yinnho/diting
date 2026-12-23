@@ -111,11 +111,22 @@ pub(crate) fn apply_local_xhr(
     let init_v = v8_str(scope, "xmlhttprequest");
     let Some(bytes) = bytes_opt else {
         let null_v: Local<v8::Value> = v8::null(scope).into();
+        let err_extra = v8::Object::new(scope);
+        if let Some(inc) = get_prop(scope, bag, "incumbentWin").and_then(as_obj) {
+            let (tp, po, ph) = crate::webidl::perf::perf_rt::owner_rt_context(scope, global, inc);
+            crate::webidl::perf::perf_rt::apply_owner_rt_opts(scope, err_extra, tp, &po, &ph);
+        }
         let _ = call_global(
             scope,
             global,
             "__recordFetchTiming",
-            &[t0v.into(), url_v.into(), init_v.into(), null_v],
+            &[
+                t0v.into(),
+                url_v.into(),
+                init_v.into(),
+                null_v,
+                err_extra.into(),
+            ],
         );
         set_prop_bool(scope, bag, "sent", false);
         super::xhr_helpers::xhr_clear_response_fields(scope, global, xhr, bag);
@@ -214,6 +225,10 @@ pub(crate) fn apply_local_xhr(
     set_prop(scope, extra, "transferSize", z.into());
     if let Some(iurl) = get_prop(scope, bag, "_initiatorUrl").filter(|v| v.is_string()) {
         set_prop(scope, extra, "initiatorUrl", iurl);
+    }
+    if let Some(inc) = get_prop(scope, bag, "incumbentWin").and_then(as_obj) {
+        let (tp, po, ph) = crate::webidl::perf::perf_rt::owner_rt_context(scope, global, inc);
+        crate::webidl::perf::perf_rt::apply_owner_rt_opts(scope, extra, tp, &po, &ph);
     }
     let _ = call_global(
         scope,
@@ -490,6 +505,10 @@ pub(crate) fn send_sync_xhr(
             let sync_extra = v8::Object::new(tc);
             if let Some(iurl) = get_prop(tc, bag, "_initiatorUrl").filter(|v| v.is_string()) {
                 set_prop(tc, sync_extra, "initiatorUrl", iurl);
+            }
+            if let Some(inc) = get_prop(tc, bag, "incumbentWin").and_then(as_obj) {
+                let (tp, po, ph) = crate::webidl::perf::perf_rt::owner_rt_context(tc, global, inc);
+                crate::webidl::perf::perf_rt::apply_owner_rt_opts(tc, sync_extra, tp, &po, &ph);
             }
             let _ = call_global(
                 tc,

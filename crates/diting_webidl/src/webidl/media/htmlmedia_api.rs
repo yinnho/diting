@@ -760,24 +760,52 @@ fn is_broken_dim(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, dim_at
         == Some(0.0)
 }
 
-// img state get tags: 0=complete, 1=naturalWidth, 2=naturalHeight, 3=width, 4=height
+// img state get tags: 0=complete, 1=naturalWidth, 2=naturalHeight, 3=width, 4=height, 5=currentSrc
 webidl_cb!(fn cb_img_state_get(scope, args, mut rv) -> Option<()> {
     let pair = read_patch_slot(scope, args.data()).and_then(as_arr)?;
     let tag = idx_i32(scope, pair, 0).unwrap_or(-1);
     let orig_get = idx_fn(scope, pair, 1)?;
     let el = args.this();
-match tag {
-        0..=2 => {
+    match tag {
+        0..=2 | 5 => {
             if let Some(q) = img_state_get_rec(scope, el) {
                 let k = match tag {
                     0 => "complete",
                     1 => "naturalWidth",
-                    _ => "naturalHeight",
+                    2 => "naturalHeight",
+                    _ => "currentSrc",
                 };
                 let ks = v8::String::new(scope, k).unwrap();
                 if let Some(v) = q.get(scope, ks.into()) {
-                    rv.set(v);
-                    return None;
+                    if !v.is_undefined() {
+                        rv.set(v);
+                        return None;
+                    }
+                }
+            } else if tag == 0 {
+                let gak = istr(scope, b"getAttribute");
+                if let Some(gf) = el.get(scope, gak.into()).and_then(as_fn) {
+                    let lk = istr(scope, b"loading");
+                    let is_lazy = gf
+                        .call(scope, el.into(), &[lk.into()])
+                        .filter(|v| v.is_string())
+                        .is_some_and(|v| v.to_rust_string_lossy(scope).trim().eq_ignore_ascii_case("lazy"));
+                    if is_lazy {
+                        let sk = istr(scope, b"src");
+                        let ssk = istr(scope, b"srcset");
+                        let has_src = gf
+                            .call(scope, el.into(), &[sk.into()])
+                            .filter(|v| v.is_string())
+                            .is_some_and(|v| !v.to_rust_string_lossy(scope).trim().is_empty())
+                            || gf
+                                .call(scope, el.into(), &[ssk.into()])
+                                .filter(|v| v.is_string())
+                                .is_some_and(|v| !v.to_rust_string_lossy(scope).trim().is_empty());
+                        if has_src {
+                            rv.set_bool(false);
+                            return None;
+                        }
+                    }
                 }
             }
             rv_opt(&mut rv, orig_get.call(scope, el.into(), &[]));
@@ -1209,6 +1237,7 @@ pub fn install_htmlmedia_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         ("naturalHeight", 2),
         ("width", 3),
         ("height", 4),
+        ("currentSrc", 5),
     ] {
         if let Some(d) = get_own_desc(scope, &h, img, name) {
             if let Some(orig_g) = d.get(scope, gk.into()).and_then(as_fn) {

@@ -177,6 +177,8 @@ pub struct DitingModuleLoader {
     script_ctx: RefCell<Rc<RefCell<diting_webidl::ScriptCtxRegistry>>>,
     worker_cfg: RefCell<Option<WorkerModuleConfig>>,
     referrer_policy: RefCell<String>,
+    pending_async_rt:
+        RefCell<Option<std::sync::Arc<std::sync::Mutex<Vec<crate::ops::ResourceTimingRecord>>>>>,
 }
 
 impl DitingModuleLoader {
@@ -216,7 +218,15 @@ impl DitingModuleLoader {
             ))),
             worker_cfg: RefCell::new(None),
             referrer_policy: RefCell::new(String::new()),
+            pending_async_rt: RefCell::new(None),
         }
+    }
+
+    pub(crate) fn set_pending_async_rt(
+        &self,
+        sink: std::sync::Arc<std::sync::Mutex<Vec<crate::ops::ResourceTimingRecord>>>,
+    ) {
+        *self.pending_async_rt.borrow_mut() = Some(sink);
     }
 
     pub(crate) fn set_referrer_policy(&self, policy: &str) {
@@ -992,6 +1002,16 @@ impl ModuleLoader for DitingModuleLoader {
         // plain Option<String> rather than borrowing &self across an `await`.
         let proxy_url = self.proxy_url.clone();
         let http_client = self.http_client.borrow().clone();
+        let is_render_blocking = self
+            .script_ctx
+            .borrow()
+            .borrow_mut()
+            .take_render_blocking_url(&url);
+        let pending_rt_sink = if maybe_referrer.is_some() {
+            self.pending_async_rt.borrow().clone()
+        } else {
+            None
+        };
         let doc_base = eff_base;
         let http_referrer = maybe_referrer
             .map(|r| r.split("#inline-module-").next().unwrap_or(r))
@@ -1169,6 +1189,8 @@ impl ModuleLoader for DitingModuleLoader {
                             &blocked_urls,
                             &csp_snapshot,
                             active_nonce.as_deref(),
+                            pending_rt_sink.as_ref(),
+                            is_render_blocking,
                         )
                         .await
                     }

@@ -307,8 +307,11 @@ pub(crate) fn spawn_live_fetch_stream(
     cache_meta: Option<StreamCacheMeta>,
 ) -> LiveFetchStream {
     let (aborted, mut abort_rx) = tokio::sync::watch::channel(false);
+    let (net_done, _) = tokio::sync::watch::channel::<Option<usize>>(None);
+    let net_done_tx = net_done.clone();
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamChunkEvent>(32);
     tokio::spawn(async move {
+        let mut net_total: usize = 0;
         loop {
             let next = tokio::select! {
                 biased;
@@ -320,6 +323,7 @@ pub(crate) fn spawn_live_fetch_stream(
                     if chunk.is_empty() {
                         continue;
                     }
+                    net_total = net_total.saturating_add(chunk.len());
                     let send_ok = tokio::select! {
                         biased;
                         _ = abort_rx.wait_for(|v| *v) => false,
@@ -330,10 +334,12 @@ pub(crate) fn spawn_live_fetch_stream(
                     }
                 }
                 Ok(None) => {
+                    let _ = net_done_tx.send(Some(net_total));
                     let _ = tx.send(StreamChunkEvent::Done).await;
                     break;
                 }
                 Err(e) => {
+                    let _ = net_done_tx.send(Some(net_total));
                     let _ = tx
                         .send(StreamChunkEvent::Error(
                             e.to_string(),
@@ -348,6 +354,7 @@ pub(crate) fn spawn_live_fetch_stream(
     LiveFetchStream {
         channel: tokio::sync::Mutex::new(Some(StreamChannelState { rx, peeked: None })),
         aborted,
+        net_done,
         recorded: std::sync::atomic::AtomicBool::new(false),
         bytes: tokio::sync::Mutex::new(Vec::new()),
         received_bytes: std::sync::atomic::AtomicUsize::new(0),
@@ -450,6 +457,45 @@ pub(crate) async fn handle_stream_op(
             let _ = guard.take();
         }
         return Ok(aborted_reply());
+    }
+
+    if method == "__DITING_STREAM_WAIT_DONE" {
+        let stream_opt = {
+            let op_state = state.borrow();
+            let shared = op_state.borrow::<SharedState>();
+            let gs = shared.borrow();
+            let out = gs.fetch_streams.borrow().get(&sid).cloned();
+            out
+        };
+        let Some(stream) = stream_opt else {
+            return Ok(done_reply());
+        };
+        let mut done_rx = stream.net_done.subscribe();
+        let mut abort_rx = stream.aborted.subscribe();
+        if let Some(total) = *done_rx.borrow() {
+            return Ok(FetchStreamReply {
+                done: Some(true),
+                total_bytes: Some(total),
+                ..FetchStreamReply::default()
+            });
+        }
+        if *abort_rx.borrow() {
+            return Ok(aborted_reply());
+        }
+        tokio::select! {
+            biased;
+            _ = abort_rx.wait_for(|v| *v) => {
+                return Ok(aborted_reply());
+            }
+            res = done_rx.wait_for(|v| v.is_some()) => {
+                let total = res.ok().and_then(|g| *g);
+                return Ok(FetchStreamReply {
+                    done: Some(true),
+                    total_bytes: total,
+                    ..FetchStreamReply::default()
+                });
+            }
+        }
     }
 
     // __DITING_STREAM_READ

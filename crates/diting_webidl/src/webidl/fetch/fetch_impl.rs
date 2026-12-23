@@ -496,7 +496,13 @@ pub(crate) fn continue_network_fetch<'s>(
 
     let inc_win = crate::webidl::iframe::iframe_win_native::current_realm_win(scope, global)
         .or_else(|| crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global));
-    let page_origin = crate::webidl::iframe::iframe_nav::window_origin(scope, global, inc_win, "");
+    let page_origin = crate::webidl::core::v8_util::get_priv_val(scope, init, "diting:sw_origin")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            crate::webidl::iframe::iframe_nav::window_origin(scope, global, inc_win, "")
+        });
     if let Some(iw) = inc_win {
         let sc = crate::webidl::iframe::iframe_proxy::collect_ancestor_chain_urls(
             scope,
@@ -691,7 +697,7 @@ pub(crate) fn continue_network_fetch<'s>(
                 });
                 v8_str(scope, &s).into()
             });
-    let res_ctx = v8::Array::new(scope, 12);
+    let res_ctx = v8::Array::new(scope, 13);
     let k4 = v8::Integer::new(scope, 4);
     let t0_v = v8::Number::new(scope, rt_t0);
     let init_v = v8_str(scope, rt_init);
@@ -711,9 +717,10 @@ pub(crate) fn continue_network_fetch<'s>(
     res_ctx.set_index(scope, 9, ops.into());
     res_ctx.set_index(scope, 10, is_head_v.into());
     res_ctx.set_index(scope, 11, init_url_v);
+    res_ctx.set_index(scope, 12, inc_val);
     let on_res = mk_fn(scope, cb_fetch_step, "", 1, res_ctx.into());
 
-    let thr_ctx = v8::Array::new(scope, 6);
+    let thr_ctx = v8::Array::new(scope, 7);
     let k5 = v8::Integer::new(scope, 5);
     thr_ctx.set_index(scope, 0, k5.into());
     thr_ctx.set_index(scope, 1, fk_v.into());
@@ -721,6 +728,7 @@ pub(crate) fn continue_network_fetch<'s>(
     thr_ctx.set_index(scope, 3, uv.into());
     thr_ctx.set_index(scope, 4, init_v.into());
     thr_ctx.set_index(scope, 5, init_url_v);
+    thr_ctx.set_index(scope, 6, inc_val);
     let on_thr = mk_fn(scope, cb_fetch_step, "", 1, thr_ctx.into());
 
     if let (Ok(pr), Ok(f1), Ok(f2)) = (
@@ -808,10 +816,16 @@ webidl_cb!(fn cb_fetch_entry(scope, args, mut rv) -> Option<()> {
     let captured_init_url =
         sw_init_url.unwrap_or_else(|| crate::webidl::perf::perf_rt::capture_initiator_url(scope, global));
     let captured_init_url_v: Local<v8::Value> = v8_str(scope, &captured_init_url).into();
-    let rt_init = get_prop(scope, global, "_initiatorHint")
-        .filter(|v| v.boolean_value(scope))
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_else(|| "fetch".to_string());
+    let skip_sw_rt = orig_init
+        .is_some_and(|io| crate::webidl::core::v8_util::get_priv_bool(scope, io, "diting:skip_rt"));
+    let rt_init = if skip_sw_rt {
+        "__skip__".to_string()
+    } else {
+        get_prop(scope, global, "_initiatorHint")
+            .filter(|v| v.boolean_value(scope))
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_else(|| "fetch".to_string())
+    };
     let nv_hint = v8::null(scope);
     set_prop(scope, global, "_initiatorHint", nv_hint.into());
 
@@ -970,9 +984,13 @@ webidl_cb!(fn cb_fetch_entry(scope, args, mut rv) -> Option<()> {
         .unwrap_or(0.0);
 
     // CSP3 `connect-src` enforcement for `fetch()` and async `XMLHttpRequest`
-    // (worker-originated requests enforce the worker's own response CSP instead).
-    let skip_doc_csp =
-        crate::webidl::core::v8_util::get_priv_bool(scope, init, crate::webidl::core::v8_util::PRIV_FETCH_SKIP_DOC_CSP);
+    // (worker-originated requests enforce the worker's own response CSP instead,
+    // and internal SW-only subresource probes carry their own element CSP).
+    let skip_doc_csp = crate::webidl::core::v8_util::get_priv_bool(
+        scope,
+        init,
+        crate::webidl::core::v8_util::PRIV_FETCH_SKIP_DOC_CSP,
+    ) || prop_bool(scope, init, "__diting_sw_only");
     if !skip_doc_csp {
         if let Some(ops) = fetch_ops(scope, global, slot) {
             crate::webidl::worker::worker_csp::report_doc_csp_report_only(scope, global, ops, "connect", &url);

@@ -21,7 +21,54 @@ use v8::{Local, Name, PropertyAttribute};
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_ce_capture, cb_ce_attr_invoke, cb_nodelevel_get, cb_nodelevel_set, cb_nodelevel_method,
+    cb_reflect_url_get, cb_reflect_url_set,
 );
+
+webidl_cb!(fn cb_reflect_url_get(scope, global, args, mut rv) {
+    let attr = args.data().to_rust_string_lossy(scope);
+    let ak = v8::String::new(scope, &attr).unwrap();
+    let raw = crate::webidl::fetch::blob_form::call_method(
+        scope,
+        args.this(),
+        "getAttribute",
+        &[ak.into()],
+    )
+    .filter(|v| v.is_string())
+    .map(|v| v.to_rust_string_lossy(scope))
+    .unwrap_or_default();
+    if raw.is_empty() {
+        rv.set(v8::String::empty(scope).into());
+        return;
+    }
+    let base = crate::webidl::fetch::blob_form::get_prop(scope, args.this(), "baseURI")
+        .filter(|v| v.is_string() && v.boolean_value(scope))
+        .or_else(|| {
+            crate::webidl::core::v8_util::prop_obj(scope, global, "document")
+                .and_then(|d| crate::webidl::fetch::blob_form::get_prop(scope, d, "baseURI"))
+                .filter(|v| v.is_string() && v.boolean_value(scope))
+        })
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let resolved = url::Url::parse(raw.trim())
+        .ok()
+        .or_else(|| url::Url::parse(&base).ok().and_then(|b| b.join(raw.trim()).ok()))
+        .map(|u| u.to_string())
+        .unwrap_or(raw);
+    rv.set(v8::String::new(scope, &resolved).unwrap().into());
+});
+
+webidl_cb!(fn cb_reflect_url_set(scope, args) {
+    let attr = args.data().to_rust_string_lossy(scope);
+    let ak = v8::String::new(scope, &attr).unwrap();
+    let val = args.get(0).to_rust_string_lossy(scope);
+    let vv = v8::String::new(scope, &val).unwrap();
+    let _ = crate::webidl::fetch::blob_form::call_method(
+        scope,
+        args.this(),
+        "setAttribute",
+        &[ak.into(), vv.into()],
+    );
+});
 
 // ---------------------------------------------------------------------------
 // 1. Custom-element attribute reactions (ce_attr)
@@ -441,6 +488,41 @@ pub fn install_dom_patches_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
                 "search", "hash", "origin",
             ],
         );
+    }
+    if let Some((_, obj_proto)) = get_proto(scope, global, "HTMLObjectElement") {
+        let obj_tag: Local<v8::Value> = v8::String::new(scope, "HTMLObjectElement").unwrap().into();
+        crate::webidl::svg::svg_values::svg_dacc(
+            scope,
+            obj_proto,
+            "contentDocument",
+            crate::webidl::html::htmlelem_iframe::cb_iframe_content_doc_get,
+            None,
+            Some(obj_tag),
+        );
+        crate::webidl::svg::svg_values::svg_dacc(
+            scope,
+            obj_proto,
+            "contentWindow",
+            crate::webidl::html::htmlelem_iframe::cb_iframe_content_win_get,
+            None,
+            Some(obj_tag),
+        );
+    }
+    for (iface, attr) in [("HTMLEmbedElement", "src"), ("HTMLObjectElement", "data")] {
+        if let Some((_, proto)) = get_proto(scope, global, iface) {
+            let av = v8::String::new(scope, attr).unwrap();
+            let gname = format!("get {attr}");
+            let sname = format!("set {attr}");
+            if let (Some(gf), Some(sf)) = (
+                make_native_fn(scope, cb_reflect_url_get, &gname, 0, Some(av.into())),
+                make_native_fn(scope, cb_reflect_url_set, &sname, 1, Some(av.into())),
+            ) {
+                let mut desc = v8::PropertyDescriptor::new_from_get_set(gf.into(), sf.into());
+                desc.set_enumerable(true);
+                desc.set_configurable(true);
+                let _ = proto.define_property(scope, av.into(), &desc);
+            }
+        }
     }
 
     // 4. cssnames

@@ -13,6 +13,7 @@ use super::perf_entries::{
 };
 use super::perf_observer::{parse_measure_args, po_emit, sort_entries_by_start};
 use crate::webidl::core::v8_helpers::rv_opt;
+use crate::webidl::core::v8_util::prop_str;
 use crate::webidl::core::value_families::{build_sub_iface, is_instance_of_global, seal_iface};
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::make_native_fn;
@@ -179,13 +180,128 @@ pub(crate) fn elem_is_blocking_render(
     el: Local<'_, v8::Object>,
 ) -> bool {
     let bk = v8_str(scope, "blocking");
-    call_method(scope, el, "getAttribute", &[bk.into()])
+    let explicit = call_method(scope, el, "getAttribute", &[bk.into()])
         .filter(|v| v.is_string())
         .is_some_and(|v| {
             v.to_rust_string_lossy(scope)
                 .split_ascii_whitespace()
                 .any(|t| t.eq_ignore_ascii_case("render"))
-        })
+        });
+    if explicit {
+        return true;
+    }
+    if !prop_bool(scope, el, "_ditingParserInserted") {
+        return false;
+    }
+    let tag = prop_str(scope, el, "tagName").unwrap_or_default();
+    let is_link = tag.eq_ignore_ascii_case("LINK");
+    if !(is_link || tag.eq_ignore_ascii_case("STYLE")) {
+        return false;
+    }
+    // HTML §4.2.4 / §4.2.6: parser-inserted `<link rel="stylesheet">` in `<head>`
+    // and parser-inserted `<style>` elements (including via `document.write()`)
+    // are implicitly potentially render-blocking when their media matches.
+    if is_link {
+        let in_head = prop_obj(scope, el, "parentNode")
+            .and_then(|p| prop_str(scope, p, "tagName"))
+            .is_some_and(|t| t.eq_ignore_ascii_case("HEAD"));
+        if !in_head {
+            return false;
+        }
+    }
+    let mk = v8_str(scope, "media");
+    let media_ok = call_method(scope, el, "getAttribute", &[mk.into()])
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope).trim().to_ascii_lowercase())
+        .is_none_or(|m| m.is_empty() || m == "all" || m == "screen");
+    if !media_ok {
+        return false;
+    }
+    if tag.eq_ignore_ascii_case("LINK") {
+        let rk = v8_str(scope, "rel");
+        let rel = call_method(scope, el, "getAttribute", &[rk.into()])
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
+            .unwrap_or_default();
+        let has_ss = rel.split_ascii_whitespace().any(|t| t == "stylesheet");
+        let has_alt = rel.split_ascii_whitespace().any(|t| t == "alternate");
+        return has_ss && !has_alt;
+    }
+    true
+}
+
+/// HTML §4.12.1.1 / W3C Preload: true when a parser-discovered `<link rel="preload" as="script">`
+/// URL is immediately consumed by a render-blocking parser `<script>` in the document.
+pub(crate) fn script_preload_has_blocking_consumer(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    abs_url: &str,
+) -> bool {
+    let Some(doc) = prop_obj(scope, global, "document") else {
+        return false;
+    };
+    let sel = v8_str(scope, "script[src]");
+    let Some(list) = call_method(scope, doc, "querySelectorAll", &[sel.into()]).and_then(as_obj)
+    else {
+        return false;
+    };
+    let base = get_prop(scope, doc, "baseURI")
+        .filter(|v| v.is_string() && v.boolean_value(scope))
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let base_u = url::Url::parse(&base).ok();
+    let len = crate::webidl::core::v8_util::prop_u32(scope, list, "length").unwrap_or(0);
+    for i in 0..len.min(256) {
+        let Some(sc) = list.get_index(scope, i).and_then(as_obj) else {
+            continue;
+        };
+        let sk = v8_str(scope, "src");
+        let Some(raw) = call_method(scope, sc, "getAttribute", &[sk.into()])
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+        else {
+            continue;
+        };
+        let resolved = url::Url::parse(raw.trim())
+            .ok()
+            .or_else(|| base_u.as_ref().and_then(|b| b.join(raw.trim()).ok()))
+            .map(|u| u.to_string())
+            .unwrap_or(raw);
+        if resolved != abs_url {
+            continue;
+        }
+        if elem_is_blocking_render(scope, sc) {
+            return true;
+        }
+        let in_head = prop_obj(scope, sc, "parentNode")
+            .and_then(|p| prop_str(scope, p, "tagName"))
+            .is_some_and(|t| t.eq_ignore_ascii_case("HEAD"));
+        if !in_head {
+            continue;
+        }
+        let has_async = {
+            let k = v8_str(scope, "async");
+            call_method(scope, sc, "hasAttribute", &[k.into()])
+                .is_some_and(|v| v.boolean_value(scope))
+        };
+        let has_defer = {
+            let k = v8_str(scope, "defer");
+            call_method(scope, sc, "hasAttribute", &[k.into()])
+                .is_some_and(|v| v.boolean_value(scope))
+        };
+        let ty = {
+            let k = v8_str(scope, "type");
+            call_method(scope, sc, "getAttribute", &[k.into()])
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope).trim().to_ascii_lowercase())
+                .unwrap_or_default()
+        };
+        let is_module = ty == "module";
+        if !has_async && !has_defer && !is_module {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn bump_render_blockers(
@@ -315,6 +431,9 @@ fn resources_all<'s>(
     this: Local<'_, v8::Object>,
     ps: Local<'_, v8::Object>,
 ) -> Vec<(f64, Local<'s, v8::Object>)> {
+    if prop_obj(scope, global, "performance").is_some_and(|gp| this.strict_equals(gp.into())) {
+        let _ = flush_pending_async_rt(scope);
+    }
     let mut items: Vec<(f64, Local<'s, v8::Object>)> = Vec::new();
     if let Some(res) = prop_arr(scope, ps, "_resources") {
         for i in 0..res.length() {
@@ -324,9 +443,11 @@ fn resources_all<'s>(
             }
         }
     }
-    for e in rust_resources(scope, global, st, this) {
-        let t = prop_f64(scope, e, "startTime").unwrap_or(0.0);
-        items.push((t, e));
+    if prop_obj(scope, global, "performance").is_some_and(|gp| this.strict_equals(gp.into())) {
+        for e in rust_resources(scope, global, st, this) {
+            let t = prop_f64(scope, e, "startTime").unwrap_or(0.0);
+            items.push((t, e));
+        }
     }
     items.sort_by(|a, b| a.0.total_cmp(&b.0));
     items
@@ -755,7 +876,10 @@ webidl_cb!(fn cb_perf_method(scope, global, args, mut rv) -> Option<()> {
             // clearResourceTimings()
             let empty = v8::Array::new(scope, 0);
             set_prop(scope, ps, "_resources", empty.into());
-            crate::document::clear_resource_timings(scope);
+            if prop_obj(scope, global, "performance").is_some_and(|gp| this.strict_equals(gp.into()))
+            {
+                crate::document::clear_resource_timings(scope);
+            }
         }
         10 => {
             // _recordResource(o)
@@ -768,7 +892,7 @@ webidl_cb!(fn cb_perf_method(scope, global, args, mut rv) -> Option<()> {
                 set_prop_str(scope, o, "initiatorUrl", &iu);
             }
             let re = mint_resource(scope, global, st, o)?;
-            po_emit(scope, global, st, re);
+            super::perf_observer::po_emit_for(scope, global, st, re, Some(this));
             let cap = prop_u32(scope, ps, "_resourceCap").unwrap_or(250);
             let (Some(res), Some(sec)) = (
                 prop_arr(scope, ps, "_resources"),
@@ -977,12 +1101,74 @@ pub(crate) fn create_iframe_performance<'s>(
         set_prop(scope, ps, "_timeOrigin", to_v.into());
         set_prop(scope, ps, "_noise", zero.into());
         if let Some(timing) = prop_obj(scope, ps, "_timing") {
-            set_prop(scope, timing, "navigationStart", to_v.into());
-            set_prop(scope, timing, "loadEventStart", to_v.into());
-            set_prop(scope, timing, "loadEventEnd", to_v.into());
+            let timing_store = crate::webidl::core::runtime_shims::ensure_lift_slot(scope, timing);
+            set_prop(scope, timing_store, "navigationStart", to_v.into());
+            set_prop(scope, timing_store, "domInteractive", zero.into());
+            set_prop(
+                scope,
+                timing_store,
+                "domContentLoadedEventStart",
+                zero.into(),
+            );
+            set_prop(scope, timing_store, "domContentLoadedEventEnd", zero.into());
+            set_prop(scope, timing_store, "domComplete", zero.into());
+            set_prop(scope, timing_store, "loadEventStart", zero.into());
+            set_prop(scope, timing_store, "loadEventEnd", zero.into());
         }
     }
     Some(perf)
+}
+
+pub(crate) fn stamp_perf_lifecycle_timing(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    perf: Local<'_, v8::Object>,
+    phase: &str,
+) {
+    let Some(ps) = perf_slot(scope, global, perf) else {
+        return;
+    };
+    let Some(timing) = prop_obj(scope, ps, "_timing") else {
+        return;
+    };
+    let timing_store = crate::webidl::core::runtime_shims::ensure_lift_slot(scope, timing);
+    let nav0 = prop_f64(scope, timing_store, "navigationStart")
+        .filter(|&n| n > 0.0 && n.is_finite())
+        .or_else(|| prop_f64(scope, ps, "_timeOrigin").filter(|&n| n > 0.0 && n.is_finite()))
+        .unwrap_or_else(clock_ms_now);
+    let now = clock_ms_now().max(nav0 + 0.5);
+    let nv: Local<v8::Value> = v8::Number::new(scope, now).into();
+    match phase {
+        "interactive" => {
+            set_prop(scope, timing_store, "domInteractive", nv);
+            set_prop(scope, timing_store, "domContentLoadedEventStart", nv);
+        }
+        "dcl-end" => {
+            let dcl_start = prop_f64(scope, timing_store, "domContentLoadedEventStart")
+                .filter(|&n| n > 0.0)
+                .unwrap_or(now);
+            let ev: Local<v8::Value> = v8::Number::new(scope, now.max(dcl_start)).into();
+            set_prop(scope, timing_store, "domContentLoadedEventEnd", ev);
+        }
+        "complete" => {
+            let dcl_end = prop_f64(scope, timing_store, "domContentLoadedEventEnd")
+                .filter(|&n| n > 0.0)
+                .unwrap_or(now);
+            let cv: Local<v8::Value> = v8::Number::new(scope, now.max(dcl_end)).into();
+            set_prop(scope, timing_store, "domComplete", cv);
+            set_prop(scope, timing_store, "loadEventStart", cv);
+        }
+        "load-end" => {
+            let load_start = prop_f64(scope, timing_store, "loadEventStart")
+                .filter(|&n| n > 0.0)
+                .unwrap_or(now);
+            let ev: Local<v8::Value> = v8::Number::new(scope, now.max(load_start)).into();
+            set_prop(scope, timing_store, "loadEventEnd", ev);
+        }
+        _ => {}
+    }
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
+    set_prop(scope, ps, "_navEntry", undef);
 }
 
 pub(crate) fn take_lifecycle_flag(
@@ -1058,6 +1244,7 @@ pub(crate) fn stamp_page_lifecycle_timing(
             let end = now.max(dcl_start);
             let ev: Local<v8::Value> = v8::Number::new(scope, end).into();
             set_prop(scope, timing_store, "domContentLoadedEventEnd", ev);
+            emit_paint_timings_once(scope, global, perf, ps);
         }
         "complete" => {
             let dcl_end = prop_f64(scope, timing_store, "domContentLoadedEventEnd")
@@ -1076,6 +1263,7 @@ pub(crate) fn stamp_page_lifecycle_timing(
             let end = now.max(load_start);
             let ev: Local<v8::Value> = v8::Number::new(scope, end).into();
             set_prop(scope, timing_store, "loadEventEnd", ev);
+            emit_paint_timings_once(scope, global, perf, ps);
             let pk = priv_sym(scope, "diting:perf_slot");
             if let Some(st) = global
                 .get_private(scope, pk)
@@ -1087,6 +1275,33 @@ pub(crate) fn stamp_page_lifecycle_timing(
             }
         }
         _ => {}
+    }
+}
+
+fn emit_paint_timings_once(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    perf: Local<'_, v8::Object>,
+    ps: Local<'_, v8::Object>,
+) {
+    if prop_bool(scope, ps, "_paintEmitted") {
+        return;
+    }
+    let pk = priv_sym(scope, "diting:perf_slot");
+    let Some(st) = global
+        .get_private(scope, pk)
+        .and_then(|sl| read_st(scope, global, sl))
+    else {
+        return;
+    };
+    let paints = paint_timings(scope, global, st, perf, ps);
+    if paints.length() > 0 {
+        set_prop_bool(scope, ps, "_paintEmitted", true);
+        for i in 0..paints.length() {
+            if let Some(pe) = idx_obj(scope, paints, i) {
+                po_emit(scope, global, st, pe);
+            }
+        }
     }
 }
 
@@ -1123,6 +1338,33 @@ webidl_cb!(fn cb_ready_state_set(scope, global, args) {
         _ => {}
     }
 });
+
+/// Drain asynchronous Rust-side `ResourceTimingRecord`s (ES module dependency
+/// fetches, completed `<link rel="modulepreload">` hints) into the top-level
+/// `performance` timeline and emit them to live `PerformanceObserver`s.
+pub fn flush_pending_async_rt(scope: &mut v8::PinScope<'_, '_>) -> usize {
+    let recs = crate::document::take_pending_async_rt(scope);
+    if recs.is_empty() {
+        return 0;
+    }
+    let global = scope.get_current_context().global(scope);
+    let Some(perf) = prop_obj(scope, global, "performance") else {
+        return 0;
+    };
+    let to = prop_f64(scope, perf, "timeOrigin")
+        .filter(|n| !n.is_nan())
+        .unwrap_or(0.0);
+    let count = recs.len();
+    for r in &recs {
+        let rec = super::perf_rt::build_rust_resource_rec(scope, r, to);
+        v8::tc_scope!(let tc, scope);
+        let _ = call_method(tc, perf, "_recordResource", &[rec.into()]);
+        if tc.has_caught() {
+            tc.reset();
+        }
+    }
+    count
+}
 
 webidl_cb!(fn cb_popups_get(scope, global, _, mut rv) {
     if !diting_runtime::vm::is_cdp_bridge_privileged() {

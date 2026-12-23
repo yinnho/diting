@@ -368,7 +368,7 @@ fn frame_loc_field(
     }
 }
 
-fn frame_loc_navigate(
+pub(crate) fn frame_loc_navigate(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     win: Local<'_, v8::Object>,
@@ -380,7 +380,7 @@ fn frame_loc_navigate(
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
     let base = if wurl.contains("://") {
-        wurl
+        wurl.clone()
     } else {
         call_global(scope, global, "_docBase", &[])
             .map(|v| v.to_rust_string_lossy(scope))
@@ -403,6 +403,43 @@ fn frame_loc_navigate(
         scope.throw_exception(err);
         return;
     };
+    // HTML §7.4.2.2: same-document fragment navigation updates location.href /
+    // hash synchronously without triggering a full navigable fetch or reload.
+    let is_reload = iframe_el.is_some_and(|el| prop_bool(scope, el, "_ditingNavIsReload"));
+    if !is_reload && next.contains('#') {
+        let cur_no_frag = wurl.split('#').next().unwrap_or(&wurl);
+        let next_no_frag = next.split('#').next().unwrap_or(&next);
+        if !cur_no_frag.is_empty() && cur_no_frag == next_no_frag {
+            let old_url = wurl;
+            hist_sync_url(scope, win, &next);
+            if old_url != next {
+                if let Some(idoc) = prop_obj(scope, win, "document") {
+                    crate::webidl::window::window_shims::loc_scroll_to_fragment_on(
+                        scope, global, idoc, &next, true,
+                    );
+                }
+                if let Some(hc_ctor) = prop_fn(scope, global, "HashChangeEvent") {
+                    let win_et =
+                        super::iframe_proxy::event_target_for_iframe_win(scope, global, win);
+                    let saved_inc = swap_incumbent_window(scope, global, win.into());
+                    {
+                        v8::tc_scope!(let tc, scope);
+                        let ty = v8_str(tc, "hashchange");
+                        let init = v8::Object::new(tc);
+                        let ou = v8_str(tc, &old_url);
+                        let nu = v8_str(tc, &next);
+                        set_prop(tc, init, "oldURL", ou.into());
+                        set_prop(tc, init, "newURL", nu.into());
+                        if let Some(ev) = hc_ctor.new_instance(tc, &[ty.into(), init.into()]) {
+                            let _ = call_method(tc, win_et, "dispatchEvent", &[ev.into()]);
+                        }
+                    }
+                    restore_incumbent_window(scope, global, saved_inc);
+                }
+            }
+            return;
+        }
+    }
     // HTML §7.4.2.2: fire cancelable `beforeunload` on the iframe window before
     // navigating to a different document (e.g. `iframe.contentWindow.location.href = ...`).
     if let Some(ev_ctor) =
@@ -436,15 +473,9 @@ fn frame_loc_navigate(
     let has_loader = priv_get_fn(scope, global, b"diting#g:loadIframeSrc").is_some();
     if let Some(el) = iframe_el {
         if has_loader {
-            {
-                v8::tc_scope!(let tc, scope);
-                let sk = v8_str(tc, "src");
-                let nv = v8_str(tc, &next);
-                let _ = call_method(tc, el, "setAttribute", &[sk.into(), nv.into()]);
-                if tc.has_caught() {
-                    tc.reset();
-                }
-            }
+            // Resource Timing §4.5: child-initiated self-navigations must NOT
+            // mutate the container's `src` attribute nor emit a parent RT entry.
+            set_prop_bool(scope, el, "_ditingSuppressNextRt", true);
             let nv = v8_str(scope, &next);
             let tr = v8::Boolean::new(scope, true);
             let _ = priv_call(
@@ -1036,6 +1067,7 @@ webidl_cb!(fn cb_frame_hist_method(scope, global, args) -> Option<()> {
             let _ = call_global(scope, global, "_registerIframe", &[fe.into(), pwin]);
             let _ = call_global(scope, global, "_runSrcdocScripts", &[fe.into(), seq_v.into()]);
         } else {
+            set_prop_bool(scope, fe, "_ditingSuppressNextRt", true);
             crate::webidl::html::htmlelem_iframe::load_iframe_src_impl(
                 scope,
                 global,
@@ -1342,6 +1374,14 @@ pub(crate) fn is_same_origin_frame(
         .unwrap_or_default();
     let inherits_parent_origin =
         el_attr_native(scope, el, "srcdoc").is_some() || url_inherits_parent_origin(&frame_url);
+    let either_domain_set = |sc: &mut v8::PinScope<'_, '_>, tw: Option<Local<'_, v8::Object>>| {
+        let has_ds = |sc2: &mut v8::PinScope<'_, '_>, w: Option<Local<'_, v8::Object>>| {
+            let wo = w.unwrap_or(global);
+            prop_obj(sc2, wo, "document").is_some_and(|d| prop_bool(sc2, d, "_domainSet"))
+        };
+        has_ds(sc, inc) || has_ds(sc, tw)
+    };
+    let target_win = prop_obj(scope, el, "_iframeWin");
     if inherits_parent_origin {
         if caller_origin == "null" {
             return host_origin == "null"
@@ -1351,10 +1391,12 @@ pub(crate) fn is_same_origin_frame(
                             .is_some_and(|fe| !is_sandboxed_opaque(scope, fe))
                     }));
         }
-        if !caller_origin.is_empty() && caller_origin == host_origin {
+        if !caller_origin.is_empty()
+            && caller_origin == host_origin
+            && !either_domain_set(scope, target_win)
+        {
             return true;
         }
-        let target_win = prop_obj(scope, el, "_iframeWin");
         return is_same_origin_domain_windows(scope, global, inc, target_win);
     }
     if caller_origin.is_empty() || caller_origin == "null" {
@@ -1363,10 +1405,9 @@ pub(crate) fn is_same_origin_frame(
     let Some(fo) = parse_origin_rust(&frame_url) else {
         return false;
     };
-    if fo != "null" && caller_origin == fo {
+    if fo != "null" && caller_origin == fo && !either_domain_set(scope, target_win) {
         return true;
     }
-    let target_win = prop_obj(scope, el, "_iframeWin");
     is_same_origin_domain_windows(scope, global, inc, target_win)
 }
 

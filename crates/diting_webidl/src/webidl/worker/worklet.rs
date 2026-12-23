@@ -505,12 +505,16 @@ fn ensure_worklet_module<'s>(
         return reject_abort(scope, global, "Failed to initiate worklet fetch.");
     };
 
-    let fbox = v8::Array::new(scope, 3);
+    let start_t = prop_obj(scope, global, "performance")
+        .and_then(|p| call_method(scope, p, "now", &[]))
+        .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
+    let fbox = v8::Array::new(scope, 4);
     let jn = v8::Number::new(scope, job_id as f64);
     let mtv = v8::Integer::new(scope, mod_type.to_code());
     fbox.set_index(scope, 0, jn.into());
     fbox.set_index(scope, 1, uv.into());
     fbox.set_index(scope, 2, mtv.into());
+    fbox.set_index(scope, 3, start_t);
     let f_ok = mk_step_fn(scope, cb_worklet_step, "", 1, 1, fbox.into());
     let f_err = mk_step_fn(scope, cb_worklet_step, "", 1, 2, fbox.into());
     let p = call_method(scope, fp, "then", &[f_ok.into(), f_err.into()])?;
@@ -998,6 +1002,23 @@ webidl_cb!(fn cb_worklet_step(scope, global, args, mut rv) -> Option<()> {
             };
             let ok = prop_bool(scope, res, "ok");
             let csp_blocked = prop_bool(scope, res, "cspBlocked");
+            if !csp_blocked && !req_url.is_empty() && !req_url.starts_with("data:") {
+                let t0 = fbox
+                    .get_index(scope, 3)
+                    .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
+                let uv = v8_str(scope, &req_url);
+                let iv = v8_str(scope, "other");
+                v8::tc_scope!(let tc, scope);
+                let _ = crate::webidl::fetch::blob_form::call_global(
+                    tc,
+                    global,
+                    "__recordFetchTiming",
+                    &[t0, uv.into(), iv.into(), res.into()],
+                );
+                if tc.has_caught() {
+                    tc.reset();
+                }
+            }
             if !ok || csp_blocked {
                 let err_msg = prop_str_lossy(scope, res, "error")
                     .filter(|s| !s.is_empty())

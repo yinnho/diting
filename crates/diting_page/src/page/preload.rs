@@ -596,6 +596,7 @@ impl PreloadedScript {
         mut self,
         url: String,
         doc_url: Option<Url>,
+        rt_sink: Option<Arc<std::sync::Mutex<Vec<diting_js::ops::ResourceTimingRecord>>>>,
     ) -> diting_js::module_loader::PreloadedModuleHandle {
         let (tx, rx) = tokio::sync::watch::channel(None);
         let orig_guard = self.abort_guard;
@@ -606,7 +607,28 @@ impl PreloadedScript {
                 Err(_) => None,
             };
             let mapped = match outcome {
-                Some(diting_js::ops::DocumentPreloadOutcome::Ok(resp_arc, _)) => {
+                Some(diting_js::ops::DocumentPreloadOutcome::Ok(resp_arc, dur_ms)) => {
+                    if let Some(sink) = rt_sink.as_ref() {
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs_f64() * 1000.0)
+                            .unwrap_or(0.0);
+                        let rec = super::load::build_rt_record(
+                            &url,
+                            "other",
+                            &resp_arc,
+                            (now_ms - dur_ms).max(0.0),
+                            dur_ms,
+                            false,
+                            doc_url.as_ref(),
+                            true,
+                        );
+                        if let Ok(mut q) = sink.lock() {
+                            if q.len() < 2048 {
+                                q.push(rec);
+                            }
+                        }
+                    }
                     if !(200..=299).contains(&resp_arc.status) {
                         Err(format!("Module {url} returned HTTP {}", resp_arc.status))
                     } else if let Err(reason) =
@@ -674,6 +696,7 @@ pub(super) struct PreloadedModuleEntry {
     pub(super) final_url: String,
     pub(super) content_type: String,
     pub(super) code: String,
+    pub(super) rt_record: Option<diting_js::ops::ResourceTimingRecord>,
 }
 
 struct SeenTransitiveBudget {
@@ -691,6 +714,9 @@ struct PreloadedModuleGraphInner {
     seen: std::sync::Mutex<SeenTransitiveBudget>,
     completed: std::sync::Mutex<HashMap<String, PreloadedModuleEntry>>,
     inflight: std::sync::Mutex<HashMap<String, diting_js::module_loader::PreloadedModuleHandle>>,
+    failed_rt: std::sync::Mutex<Vec<diting_js::ops::ResourceTimingRecord>>,
+    rt_sink:
+        std::sync::Mutex<Option<Arc<std::sync::Mutex<Vec<diting_js::ops::ResourceTimingRecord>>>>>,
     stop_spawning: std::sync::atomic::AtomicBool,
     aborted: std::sync::atomic::AtomicBool,
 }
@@ -730,6 +756,8 @@ impl PreloadedModuleGraph {
                 }),
                 completed: std::sync::Mutex::new(HashMap::new()),
                 inflight: std::sync::Mutex::new(HashMap::new()),
+                failed_rt: std::sync::Mutex::new(Vec::new()),
+                rt_sink: std::sync::Mutex::new(None),
                 stop_spawning: std::sync::atomic::AtomicBool::new(false),
                 aborted: std::sync::atomic::AtomicBool::new(false),
             }),
@@ -740,13 +768,38 @@ impl PreloadedModuleGraph {
     /// Hand off completed modules AND still-in-flight preload handles without
     /// aborting active HTTP/2 streams. Stops spawning new depth+1 fetches so
     /// `preload_module_graphs` owns graph expansion from this point on.
+    #[cfg(test)]
     pub(super) fn into_handoff(
+        self,
+    ) -> (
+        HashMap<String, PreloadedModuleEntry>,
+        HashMap<String, diting_js::module_loader::PreloadedModuleHandle>,
+    ) {
+        self.into_handoff_with_rt(None)
+    }
+
+    pub(super) fn into_handoff_with_rt(
         mut self,
+        rt_sink: Option<Arc<std::sync::Mutex<Vec<diting_js::ops::ResourceTimingRecord>>>>,
     ) -> (
         HashMap<String, PreloadedModuleEntry>,
         HashMap<String, diting_js::module_loader::PreloadedModuleHandle>,
     ) {
         self.handed_off = true;
+        if let Some(ref sink) = rt_sink {
+            if let Ok(mut f) = self.inner.failed_rt.lock() {
+                if let Ok(mut q) = sink.lock() {
+                    for r in f.drain(..) {
+                        if q.len() < 2048 {
+                            q.push(r);
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(mut slot) = self.inner.rt_sink.lock() {
+            *slot = rt_sink;
+        }
         // Acquire `completed` before flipping `stop_spawning` so any task that
         // finishes pre-handoff is guaranteed to be visible in `completed` below
         // and pruned from `inflight` (avoiding duplicate module source copies).
@@ -869,6 +922,11 @@ fn spawn_transitive_module_deps(
                     if inner_bg.aborted.load(std::sync::atomic::Ordering::Acquire) {
                         return Err("preloaded module graph aborted".to_string());
                     }
+                    let start_epoch_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs_f64() * 1000.0)
+                        .unwrap_or(0.0);
+                    let t_fetch = std::time::Instant::now();
                     let resp = tokio::time::timeout(
                         tokio::time::Duration::from_millis(inner_bg.budget_ms),
                         inner_bg.transport.fetch(
@@ -881,10 +939,34 @@ fn spawn_transitive_module_deps(
                     .await
                     .map_err(|_| format!("preload timed out for {full_url}"))?
                     .map_err(|e| format!("preload failed for {full_url}: {e}"))?;
+                    let dur_ms = t_fetch.elapsed().as_secs_f64() * 1000.0;
+                    let rt_rec = super::load::build_rt_record(
+                        &full_url,
+                        "script",
+                        &resp,
+                        start_epoch_ms,
+                        dur_ms,
+                        false,
+                        inner_bg.page_url.as_ref(),
+                        true,
+                    );
                     if inner_bg.aborted.load(std::sync::atomic::Ordering::Acquire) {
                         return Err("preloaded module graph aborted".to_string());
                     }
                     if !(200..=299).contains(&resp.status) {
+                        if let Ok(slot) = inner_bg.rt_sink.lock() {
+                            if let Some(sink) = slot.as_ref() {
+                                if let Ok(mut q) = sink.lock() {
+                                    if q.len() < 2048 {
+                                        q.push(rt_rec);
+                                    }
+                                }
+                            } else if let Ok(mut f) = inner_bg.failed_rt.lock() {
+                                if f.len() < 512 {
+                                    f.push(rt_rec);
+                                }
+                            }
+                        }
                         return Err(format!("Module {full_url} returned HTTP {}", resp.status));
                     }
                     if let Err(reason) = super::scripts_security::subresource_passes_corp_and_sri(
@@ -922,6 +1004,7 @@ fn spawn_transitive_module_deps(
                                     final_url: final_url.clone(),
                                     content_type: content_type.clone(),
                                     code: code.clone(),
+                                    rt_record: None,
                                 });
                         }
                         done.insert(
@@ -930,10 +1013,20 @@ fn spawn_transitive_module_deps(
                                 final_url,
                                 content_type,
                                 code,
+                                rt_record: Some(rt_rec),
                             },
                         );
                         Ok(None)
                     } else {
+                        if let Ok(slot) = inner_bg.rt_sink.lock() {
+                            if let Some(sink) = slot.as_ref() {
+                                if let Ok(mut q) = sink.lock() {
+                                    if q.len() < 2048 {
+                                        q.push(rt_rec);
+                                    }
+                                }
+                            }
+                        }
                         // Post-handoff (or aborted): `completed` was already
                         // drained, so move `code` straight into the watch
                         // channel with zero clone.
@@ -1752,7 +1845,7 @@ mod tests {
             let preloaded = map
                 .remove(&(victim_url.clone(), ResourceType::ModuleScript))
                 .unwrap();
-            let mut handle = preloaded.into_module_preload_handle(victim_url, Some(doc_url));
+            let mut handle = preloaded.into_module_preload_handle(victim_url, Some(doc_url), None);
             let res = handle
                 .rx
                 .wait_for(|v| v.is_some())

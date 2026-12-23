@@ -1145,6 +1145,16 @@ fn set_property_core(
     };
     if changed {
         css_decl_push(scope, raw);
+        if k_str == "width" || k_str == "height" {
+            if let Some(owner) = decl_owner_obj(scope, raw) {
+                if get_prop(scope, owner, "_iframeDoc").is_some_and(|v| v.is_object()) {
+                    let global = scope.get_current_context().global(scope);
+                    crate::webidl::html::htmlelem_img_srcset::on_iframe_viewport_resized(
+                        scope, global, owner,
+                    );
+                }
+            }
+        }
     }
 }
 

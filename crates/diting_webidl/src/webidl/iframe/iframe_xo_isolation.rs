@@ -838,6 +838,7 @@ pub(super) fn install_isolated_child_globals(
     if let Some(raw_perf) =
         prop_obj(cscope, win, "performance").or_else(|| prop_obj(cscope, top_global, "performance"))
     {
+        crate::webidl::core::v8_util::priv_set(cscope, perf, b"diting#rawPerf", raw_perf.into());
         for m in [
             "getEntries",
             "getEntriesByType",

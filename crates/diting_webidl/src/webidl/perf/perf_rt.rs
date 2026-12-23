@@ -15,7 +15,80 @@ use crate::webidl::finalize::finalize_window::make_native_fn;
 
 crate::webidl::core::v8_util::ext_refs!(cb_record_fetch_timing_ex);
 
-/// Minimize a MIME `Content-Type` header to its lowercased essence (`type/subtype`).
+/// Resolve `(targetPerf, pageOrigin, pageHref)` for a DOM node, Document, or
+/// Window so subresource Resource Timing entries attribute to the initiating
+/// browsing context rather than always leaking into the top-level window.
+pub(crate) fn owner_rt_context<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    node_or_doc_or_win: Local<'_, v8::Object>,
+) -> (Option<Local<'s, v8::Object>>, String, String) {
+    let win = if get_prop(scope, node_or_doc_or_win, "document")
+        .is_some_and(|v| v.is_object() && !v.is_null())
+        && get_prop(scope, node_or_doc_or_win, "performance")
+            .is_some_and(|v| v.is_object() && !v.is_null())
+    {
+        Local::new(scope, node_or_doc_or_win)
+    } else {
+        let doc = if prop_u32(scope, node_or_doc_or_win, "nodeType") == Some(9) {
+            Some(Local::new(scope, node_or_doc_or_win))
+        } else {
+            crate::webidl::core::v8_util::owner_doc_get(scope, node_or_doc_or_win.into())
+                .and_then(as_obj)
+                .or_else(|| prop_obj(scope, node_or_doc_or_win, "ownerDocument"))
+        };
+        doc.and_then(|d| {
+            prop_obj(scope, d, "defaultView").or_else(|| {
+                prop_obj(scope, d, "_iframeEl").and_then(|el| prop_obj(scope, el, "_iframeWin"))
+            })
+        })
+        .unwrap_or_else(|| Local::new(scope, global))
+    };
+    let target_perf = prop_obj(scope, win, "performance");
+    let loc = prop_obj(scope, win, "location");
+    let mut page_href = loc
+        .and_then(|l| get_prop(scope, l, "href"))
+        .filter(|v| v.boolean_value(scope))
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    if page_href.is_empty() || page_href == "about:srcdoc" || page_href == "about:blank" {
+        if let Some(base) = prop_obj(scope, win, "document")
+            .and_then(|d| get_prop(scope, d, "baseURI"))
+            .filter(|v| v.is_string() && v.boolean_value(scope))
+            .map(|v| v.to_rust_string_lossy(scope))
+            .filter(|s| s.contains("://"))
+        {
+            page_href = base;
+        }
+    }
+    let page_origin = loc
+        .and_then(|l| get_prop(scope, l, "origin"))
+        .filter(|v| v.boolean_value(scope))
+        .map(|v| v.to_rust_string_lossy(scope))
+        .filter(|s| !s.is_empty() && s != "undefined")
+        .unwrap_or_default();
+    (target_perf, page_origin, page_href)
+}
+
+pub(crate) fn apply_owner_rt_opts(
+    scope: &mut v8::PinScope<'_, '_>,
+    opts: Local<'_, v8::Object>,
+    target_perf: Option<Local<'_, v8::Object>>,
+    page_origin: &str,
+    page_href: &str,
+) {
+    if let Some(tp) = target_perf {
+        set_prop(scope, opts, "targetPerf", tp.into());
+    }
+    if !page_origin.is_empty() {
+        set_prop_str(scope, opts, "pageOrigin", page_origin);
+    }
+    if !page_href.is_empty() {
+        set_prop_str(scope, opts, "pageHref", page_href);
+    }
+}
+
+/// Minimize a supported MIME type per WHATWG MIME Sniffing §4.6.
 pub(crate) fn minimize_content_type(raw: &str) -> String {
     let essence = raw
         .split(';')
@@ -38,7 +111,40 @@ pub(crate) fn minimize_content_type(raw: &str) -> String {
     {
         return String::new();
     }
-    format!("{}/{}", ty.to_ascii_lowercase(), sub.to_ascii_lowercase())
+    let ty_l = ty.to_ascii_lowercase();
+    let sub_l = sub.to_ascii_lowercase();
+    let lowered = format!("{ty_l}/{sub_l}");
+    if matches!(
+        lowered.as_str(),
+        "application/ecmascript"
+            | "application/javascript"
+            | "application/x-ecmascript"
+            | "application/x-javascript"
+            | "text/ecmascript"
+            | "text/javascript"
+            | "text/javascript1.0"
+            | "text/javascript1.1"
+            | "text/javascript1.2"
+            | "text/javascript1.3"
+            | "text/javascript1.4"
+            | "text/javascript1.5"
+            | "text/jscript"
+            | "text/livescript"
+            | "text/x-ecmascript"
+            | "text/x-javascript"
+    ) {
+        return "text/javascript".to_string();
+    }
+    if lowered == "application/json" || lowered == "text/json" || sub_l.ends_with("+json") {
+        return "application/json".to_string();
+    }
+    if lowered == "image/svg+xml" {
+        return lowered;
+    }
+    if lowered == "text/xml" || lowered == "application/xml" || sub_l.ends_with("+xml") {
+        return "text/xml".to_string();
+    }
+    lowered
 }
 
 /// Check W3C Resource Timing `Timing-Allow-Origin` header against `page_origin`.
@@ -492,7 +598,11 @@ webidl_cb!(
     /// Core implementation for `globalThis.__diting_recordFetchTimingEx` and
     /// `globalThis.__recordFetchTiming`.
     fn cb_record_fetch_timing_ex(scope, global, args) {
-        let Some(perf) = prop_obj(scope, global, "performance") else {
+        let opts = as_obj(args.get(4));
+        let Some(perf) = opts
+            .and_then(|op| prop_obj(scope, op, "targetPerf"))
+            .or_else(|| prop_obj(scope, global, "performance"))
+        else {
             return;
         };
         if !get_prop(scope, perf, "_recordResource").is_some_and(|v| v.is_function()) {
@@ -519,7 +629,6 @@ webidl_cb!(
             return;
         }
         let parsed = as_obj(args.get(3));
-        let opts = as_obj(args.get(4));
         let now = call_method(scope, perf, "now", &[])
             .and_then(|v| v.number_value(scope))
             .filter(|n| n.is_finite())
@@ -527,7 +636,15 @@ webidl_cb!(
         let end_t = now.max(t0);
         let dur = (end_t - t0).max(0.0);
 
-        let (page_origin, page_href) = page_origin_and_href(scope, global);
+        let (mut page_origin, mut page_href) = page_origin_and_href(scope, global);
+        if let Some(op) = opts {
+            if let Some(po) = prop_str(scope, op, "pageOrigin").filter(|s| !s.is_empty()) {
+                page_origin = po;
+            }
+            if let Some(ph) = prop_str(scope, op, "pageHref").filter(|s| !s.is_empty()) {
+                page_href = ph;
+            }
+        }
         let (scheme, url_origin) = extract_scheme_and_origin(scope, global, &url_s, &page_href);
         let is_data_or_blob = matches!(scheme.as_str(), "data" | "blob");
 
@@ -796,6 +913,7 @@ webidl_cb!(
         if !tao_passed {
             set_prop(scope, o, "fetchStart", stv.into());
             for k in [
+                "workerStart",
                 "redirectStart",
                 "redirectEnd",
                 "domainLookupStart",
@@ -848,9 +966,21 @@ webidl_cb!(
             } else {
                 (0.0, 0.0, t0)
             };
+            let ws = parsed
+                .and_then(|p| get_prop(scope, p, "workerStart"))
+                .and_then(|v| v.number_value(scope))
+                .filter(|n| n.is_finite() && *n > 0.0)
+                .map(|n| n.clamp(t0.max(0.001), end_t.max(t0.max(0.001))))
+                .unwrap_or(0.0);
+            let fetch_start = if ws > 0.0 {
+                fetch_start.max(ws)
+            } else {
+                fetch_start
+            };
             let rs_v = v8::Number::new(scope, redir_start);
             let re_v = v8::Number::new(scope, redir_end);
             let fs_v = v8::Number::new(scope, fetch_start);
+            set_prop_f64(scope, o, "workerStart", ws);
             set_prop(scope, o, "redirectStart", rs_v.into());
             set_prop(scope, o, "redirectEnd", re_v.into());
             set_prop(scope, o, "fetchStart", fs_v.into());
@@ -858,31 +988,71 @@ webidl_cb!(
             set_prop(scope, o, "domainLookupEnd", fs_v.into());
             set_prop(scope, o, "connectStart", fs_v.into());
             set_prop(scope, o, "connectEnd", fs_v.into());
-            let sec_start = if scheme == "https" { fetch_start } else { 0.0 };
+            let final_scheme = parsed
+                .and_then(|p| {
+                    get_prop(scope, p, "final_url")
+                        .filter(|v| v.is_string() && v.boolean_value(scope))
+                        .or_else(|| {
+                            get_prop(scope, p, "url")
+                                .filter(|v| v.is_string() && v.boolean_value(scope))
+                        })
+                })
+                .map(|v| v.to_rust_string_lossy(scope))
+                .and_then(|u| u.split_once(':').map(|(s, _)| s.to_ascii_lowercase()))
+                .unwrap_or_else(|| scheme.clone());
+            let sec_start = if final_scheme == "https" {
+                fetch_start
+            } else {
+                0.0
+            };
             set_prop_f64(scope, o, "secureConnectionStart", sec_start);
             set_prop(scope, o, "requestStart", fs_v.into());
-            let resp_start = parsed
-                .and_then(|p| get_prop(scope, p, "responseStartMs"))
+            let first_interim = parsed
+                .and_then(|p| get_prop(scope, p, "firstInterimResponseStartMs"))
                 .and_then(|v| v.number_value(scope))
                 .filter(|n| n.is_finite() && *n > 0.0)
                 .map(|off| (t0 + off).clamp(fetch_start, end_t))
                 .or_else(|| {
                     parsed
-                        .and_then(|p| get_prop(scope, p, "responseStart"))
+                        .and_then(|p| get_prop(scope, p, "firstInterimResponseStart"))
                         .and_then(|v| v.number_value(scope))
-                        .filter(|n| n.is_finite() && *n >= fetch_start)
-                        .map(|n| n.min(end_t))
+                        .filter(|n| n.is_finite() && *n > 0.0)
+                        .map(|n| n.clamp(fetch_start, end_t))
                 })
-                .unwrap_or(fetch_start);
-            let rsp_v = v8::Number::new(scope, resp_start);
-            set_prop(scope, o, "responseStart", rsp_v.into());
-            set_prop(scope, o, "finalResponseHeadersStart", rsp_v.into());
-            let interim = parsed
-                .and_then(|p| get_prop(scope, p, "firstInterimResponseStart"))
+                .unwrap_or(0.0);
+            let final_hdr_floor = if first_interim > 0.0 {
+                first_interim
+            } else {
+                fetch_start
+            };
+            let final_hdr = parsed
+                .and_then(|p| get_prop(scope, p, "finalResponseHeadersStartMs"))
                 .and_then(|v| v.number_value(scope))
                 .filter(|n| n.is_finite() && *n >= 0.0)
-                .unwrap_or(0.0);
-            set_prop_f64(scope, o, "firstInterimResponseStart", interim);
+                .map(|off| (t0 + off).clamp(final_hdr_floor, end_t))
+                .or_else(|| {
+                    parsed
+                        .and_then(|p| get_prop(scope, p, "responseStartMs"))
+                        .and_then(|v| v.number_value(scope))
+                        .filter(|n| n.is_finite() && *n > 0.0)
+                        .map(|off| (t0 + off).clamp(final_hdr_floor, end_t))
+                })
+                .or_else(|| {
+                    parsed
+                        .and_then(|p| get_prop(scope, p, "responseStart"))
+                        .and_then(|v| v.number_value(scope))
+                        .filter(|n| n.is_finite() && *n >= final_hdr_floor)
+                        .map(|n| n.min(end_t))
+                })
+                .unwrap_or(final_hdr_floor);
+            let resp_start = if first_interim > 0.0 {
+                first_interim
+            } else {
+                final_hdr
+            };
+            set_prop_f64(scope, o, "responseStart", resp_start);
+            set_prop_f64(scope, o, "finalResponseHeadersStart", final_hdr);
+            set_prop_f64(scope, o, "firstInterimResponseStart", first_interim);
 
             let xfer = compute_transfer_size(
                 true,

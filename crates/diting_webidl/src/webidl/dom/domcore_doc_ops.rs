@@ -4,8 +4,8 @@
 //! `createAttribute`/`createAttributeNS`.
 
 use crate::webidl::core::v8_util::{
-    as_arr, as_obj, priv_call, prop_bool, prop_f64, prop_fn, prop_i32, prop_obj, set_prop_str,
-    webidl_cb,
+    as_arr, as_obj, priv_call, prop_bool, prop_f64, prop_fn, prop_i32, prop_obj, prop_str,
+    set_prop_str, webidl_cb,
 };
 use v8::{FunctionCallbackArguments, Local, Name};
 
@@ -196,6 +196,13 @@ webidl_cb!(fn cb_doc_write(scope, global, args) -> Option<()> {
                 );
                 let sv = v8_str(scope, stxt);
                 let _ = node_o.set_private(scope, pk, sv.into());
+            }
+        } else if flags == 0 {
+            if let Some(tag) = prop_str(scope, node_o, "tagName") {
+                if tag.eq_ignore_ascii_case("LINK") || tag.eq_ignore_ascii_case("STYLE") {
+                    let t_v = v8::Boolean::new(scope, true);
+                    def_own_hidden(scope, node_o, "_ditingParserInserted", t_v.into());
+                }
             }
         }
         if p_nid != 0 {

@@ -118,7 +118,27 @@ pub(super) fn extract_head_inner(html: &str) -> Option<String> {
             || next.map(|c| c.is_ascii_whitespace()).unwrap_or(false)
         {
             let gt = html[after..].find('>')? + after;
-            let close = find_tag_ci(html, "</head>", gt + 1)?;
+            let close = if let Some(c) = find_tag_ci(html, "</head>", gt + 1) {
+                c
+            } else {
+                // HTML5 §13.1.2.4: `</head>` end tag may be omitted when
+                // followed by `<body>` or `<frameset>` (e.g. `<head><script ...><body>`).
+                let find_opt_open = |tag: &str| {
+                    let mut p = gt + 1;
+                    while let Some(idx) = find_tag_ci(html, tag, p) {
+                        if is_tag_delim(html.as_bytes().get(idx + tag.len()).copied(), true) {
+                            return Some(idx);
+                        }
+                        p = idx + tag.len();
+                    }
+                    None
+                };
+                match (find_opt_open("<body"), find_opt_open("<frameset")) {
+                    (Some(a), Some(b)) => a.min(b),
+                    (Some(a), None) | (None, Some(a)) => a,
+                    (None, None) => return None,
+                }
+            };
             let inner = &html[gt + 1..close];
             if !inner.trim().is_empty() {
                 return Some(inner.to_string());

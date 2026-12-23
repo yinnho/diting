@@ -631,7 +631,7 @@ pub(super) async fn fetch_module_sources_wave(
             if !settled[k] && !out.contains_key(&url) && started[k].load(Ordering::Relaxed) {
                 inflight_handoff.insert(
                     url.clone(),
-                    handle.into_module_preload_handle(url, doc_url.clone()),
+                    handle.into_module_preload_handle(url, doc_url.clone(), None),
                 );
             }
         }

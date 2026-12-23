@@ -266,6 +266,7 @@ pub struct DomFontCssRule {
     pub base_url: String,
     pub sources: Vec<(String, String)>,
     pub descriptors: Vec<(&'static str, String)>,
+    pub origin_clean: bool,
 }
 
 /// Typed result of `DOMParser` / `Document.parseHTML*` detached HTML parsing.
@@ -406,6 +407,14 @@ pub trait LayoutStyleHost {
     fn font_validate(&self, id: u64, payload: &str) -> bool;
     fn font_sync(&self, doc_nid: u32, faces: Vec<DomSyncedFontFace>);
     fn font_css_rules(&self, doc_nid: u32) -> Vec<DomFontCssRule>;
+    fn font_used_families(&self, _doc_nid: u32) -> Vec<String> {
+        Vec::new()
+    }
+    /// Collect matched CSS image / external SVG resource URLs from sheets in `doc_nid`:
+    /// returns `(resolved_url_no_frag, is_cors_svg, origin_clean)`.
+    fn css_demand_resources(&self, _doc_nid: u32) -> Vec<(String, bool, bool)> {
+        Vec::new()
+    }
 }
 
 /// Shared trait-object handle stored on each realm's `RealmSlots` and mirrored

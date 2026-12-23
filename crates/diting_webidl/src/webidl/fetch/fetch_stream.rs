@@ -78,7 +78,14 @@ fn fs_record_rt_once(
         let t0 = get_prop(tc, rt_meta, "t0").unwrap_or(undef);
         let url = get_prop(tc, rt_meta, "url").unwrap_or(undef);
         let init = get_prop(tc, rt_meta, "init").unwrap_or(undef);
-        let _ = rec_fn.call(tc, global.into(), &[t0, url, init, p_val]);
+        if let Some(iw) = prop_obj(tc, rt_meta, "incWin") {
+            let opts = v8::Object::new(tc);
+            let (tp, po, ph) = crate::webidl::perf::perf_rt::owner_rt_context(tc, global, iw);
+            crate::webidl::perf::perf_rt::apply_owner_rt_opts(tc, opts, tp, &po, &ph);
+            let _ = rec_fn.call(tc, global.into(), &[t0, url, init, p_val, opts.into()]);
+        } else {
+            let _ = rec_fn.call(tc, global.into(), &[t0, url, init, p_val]);
+        }
     }
     if tc.has_caught() {
         tc.reset();
@@ -381,6 +388,33 @@ webidl_cb!(fn cb_fs_pull(scope, global, args, mut rv) -> Option<()> {
     rv.set(prom);
 });
 
+webidl_cb!(fn cb_fs_wait_done_ok(scope, global, args) -> Option<()> {
+    let st = as_arr(args.data())?;
+    if idx_bool(scope, st, FS_RT_RECORDED) {
+        return None;
+    }
+    let msg = crate::webidl::core::v8_util::as_obj_or_parse_json(scope, args.get(0))?;
+    if prop_bool(scope, msg, "aborted") {
+        return None;
+    }
+    if prop_bool(scope, msg, "done") {
+        if let Some(tot) = get_prop(scope, msg, "totalBytes")
+            .and_then(|v| v.number_value(scope))
+            .filter(|n| n.is_finite() && *n >= 0.0)
+        {
+            let prev = st
+                .get_index(scope, FS_TOTAL_BYTES)
+                .and_then(|v| v.number_value(scope))
+                .unwrap_or(0.0);
+            if tot > prev {
+                let nv = v8::Number::new(scope, tot);
+                let _ = st.set_index(scope, FS_TOTAL_BYTES, nv.into());
+            }
+        }
+        fs_record_rt_once(scope, global, st);
+    }
+});
+
 webidl_cb!(fn cb_fs_cancel(scope, global, args) {
     if let Some(st) = as_arr(args.data()) {
         fs_remove_abort_listener(scope, st);
@@ -444,6 +478,37 @@ pub(crate) fn make_streaming_fetch_body<'s>(
             b"diting#fetchStreamSt",
             st.into(),
         );
+        // W3C Resource Timing §4.5 / Fetch §4.6: record the resource entry once
+        // the underlying wire response completes even if JS never reads `response.body`.
+        if idx_obj(scope, st, FS_RT_META).is_some() {
+            if let Some(ops) = idx_obj(scope, st, FS_OPS) {
+                if let Some(fetch_op) = prop_fn(scope, ops, "op_fetch_url") {
+                    v8::tc_scope!(let tc, scope);
+                    let m = v8_str(tc, "__DITING_STREAM_WAIT_DONE");
+                    let h = v8_str(tc, "{}");
+                    let e = v8_str(tc, "");
+                    let call_args: [Local<v8::Value>; 8] = [
+                        sid_v,
+                        m.into(),
+                        h.into(),
+                        e.into(),
+                        e.into(),
+                        e.into(),
+                        e.into(),
+                        e.into(),
+                    ];
+                    if let Some(po) = fetch_op.call(tc, ops.into(), &call_args).and_then(as_obj) {
+                        let on_ok = mk_fn(tc, cb_fs_wait_done_ok, "", 1, st.into());
+                        let undef: Local<v8::Value> = v8::undefined(tc).into();
+                        let noop = mk_fn(tc, cb_fs_noop, "", 0, undef);
+                        let _ = call_method(tc, po, "then", &[on_ok.into(), noop.into()]);
+                    }
+                    if tc.has_caught() {
+                        tc.reset();
+                    }
+                }
+            }
+        }
         return stream_obj.into();
     }
     null_v
@@ -634,6 +699,7 @@ pub(crate) fn build_validated_fetch_req<'s>(
             crate::webidl::core::v8_util::PRIV_FETCH_DESTINATION,
             crate::webidl::core::v8_util::PRIV_FETCH_WORKER_WID,
             crate::webidl::core::v8_util::PRIV_SW_REDIR_COUNT,
+            "diting:sw_origin",
         ] {
             if let Some(v) = crate::webidl::core::v8_util::get_priv_val(scope, io, sym) {
                 crate::webidl::core::v8_util::set_priv_val(scope, meta, sym, v);
@@ -643,10 +709,14 @@ pub(crate) fn build_validated_fetch_req<'s>(
             crate::webidl::core::v8_util::PRIV_FETCH_SKIP_DOC_CSP,
             crate::webidl::core::v8_util::PRIV_FETCH_WORKER_OPAQUE,
             crate::webidl::core::v8_util::PRIV_FETCH_FORCE_PREFLIGHT,
+            "diting:skip_rt",
         ] {
             if crate::webidl::core::v8_util::get_priv_bool(scope, io, sym) {
                 crate::webidl::core::v8_util::set_priv_bool(scope, meta, sym, true);
             }
+        }
+        if prop_bool(scope, io, "__diting_sw_only") {
+            set_prop_bool(scope, meta, "__diting_sw_only", true);
         }
     }
     Ok((validated, meta))

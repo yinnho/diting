@@ -531,21 +531,35 @@ webidl_cb!(fn cb_sw_fetch_ok(scope, global, args, mut rv) {
             fctx.get_index(scope, 1),
             fctx.get_index(scope, 2),
         ) {
-            let st_o = v8::Object::new(scope);
-            let status = get_prop(scope, ro, "status")
-                .unwrap_or_else(|| v8::Integer::new(scope, 200).into());
-            set_prop(scope, st_o, "status", status);
-            let sz_o = v8::Object::new(scope);
-            let z = v8::Integer::new(scope, 0);
-            set_prop(scope, sz_o, "encodedBodySize", z.into());
-            set_prop(scope, sz_o, "decodedBodySize", z.into());
-            set_prop(scope, sz_o, "transferSize", z.into());
-            let _ = call_global(
-                scope,
-                global,
-                "__recordFetchTiming",
-                &[t0, uv, iv, st_o.into(), sz_o.into()],
-            );
+            if iv.to_rust_string_lossy(scope) != "__skip__" {
+                let st_o = v8::Object::new(scope);
+                let status = get_prop(scope, ro, "status")
+                    .unwrap_or_else(|| v8::Integer::new(scope, 200).into());
+                set_prop(scope, st_o, "status", status);
+                set_prop(scope, st_o, "workerStart", t0);
+                let hdr_out = v8::Object::new(scope);
+                if let Some(hdrs) = prop_obj(scope, ro, "headers") {
+                    if let Some(wire_pairs) =
+                        crate::webidl::fetch::headers_api::headers_wire_entries(scope, global, hdrs)
+                    {
+                        for (k, v) in wire_pairs {
+                            set_prop_str(scope, hdr_out, &k.to_ascii_lowercase(), &v);
+                        }
+                    }
+                }
+                set_prop(scope, st_o, "headers", hdr_out.into());
+                let sz_o = v8::Object::new(scope);
+                let z = v8::Integer::new(scope, 0);
+                set_prop(scope, sz_o, "encodedBodySize", z.into());
+                set_prop(scope, sz_o, "decodedBodySize", z.into());
+                set_prop(scope, sz_o, "transferSize", z.into());
+                let _ = call_global(
+                    scope,
+                    global,
+                    "__recordFetchTiming",
+                    &[t0, uv, iv, st_o.into(), sz_o.into()],
+                );
+            }
         }
     }
     rv.set(val);
@@ -613,16 +627,28 @@ webidl_cb!(fn cb_sw_resp_bytes_to_op(scope, _global, args, mut rv) -> Option<()>
 });
 
 webidl_cb!(fn cb_sw_resp_to_op(scope, global, args, mut rv) -> Option<()> {
-    let fallback_url = if args.data().is_string() {
-        args.data().to_rust_string_lossy(scope)
+    let (fallback_url, ws_t0) = if let Some(pair) = as_arr(args.data()) {
+        (
+            idx_str_lossy(scope, pair, 0).unwrap_or_default(),
+            pair.get_index(scope, 1)
+                .and_then(|v| v.number_value(scope))
+                .filter(|n| n.is_finite() && *n > 0.0)
+                .unwrap_or(0.0),
+        )
+    } else if args.data().is_string() {
+        (args.data().to_rust_string_lossy(scope), 0.0)
     } else {
-        String::new()
+        (String::new(), 0.0)
     };
     let ro = as_obj(args.get(0))?;
     let out = v8::Object::new(scope);
     let status = prop_i32(scope, ro, "status").unwrap_or(200);
     let st_v = v8::Integer::new(scope, status);
     set_prop(scope, out, "status", st_v.into());
+    if ws_t0 > 0.0 {
+        let wsv = v8::Number::new(scope, ws_t0);
+        set_prop(scope, out, "workerStart", wsv.into());
+    }
     if let Some(st_txt) = get_prop(scope, ro, "statusText").filter(|v| v.is_string()) {
         set_prop(scope, out, "status_text", st_txt);
     }
@@ -676,6 +702,11 @@ pub(crate) fn try_dispatch_sw_for_op_fetch<'s>(
     if mode != "navigate" && !mode.is_empty() {
         set_prop_str(scope, init, "mode", mode);
     }
+    let ws_t0 = prop_obj(scope, global, "performance")
+        .and_then(|p| call_method(scope, p, "now", &[]))
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .unwrap_or(0.001);
     let uv = v8_str(scope, url);
     let sw_p = try_dispatch_sw_fetch_ex(
         scope,
@@ -686,8 +717,8 @@ pub(crate) fn try_dispatch_sw_for_op_fetch<'s>(
         url,
         method,
         None,
-        0.0,
-        destination,
+        ws_t0,
+        "__skip__",
         Some(sw_entry),
         destination,
         (mode == "navigate").then_some("navigate"),
@@ -696,7 +727,10 @@ pub(crate) fn try_dispatch_sw_for_op_fetch<'s>(
         Some(client_id),
     )?;
     let sw_po = as_obj(sw_p)?;
-    let cb = make_native_fn(scope, cb_sw_resp_to_op, "", 1, Some(uv.into()))?;
+    let meta = v8::Array::new(scope, 2);
+    meta.set_index(scope, 0, uv.into());
+    meta.set_index(scope, 1, v8::Number::new(scope, ws_t0).into());
+    let cb = make_native_fn(scope, cb_sw_resp_to_op, "", 1, Some(meta.into()))?;
     call_method(scope, sw_po, "then", &[cb.into()])
 }
 

@@ -95,6 +95,7 @@ pub use referrer::{fetch_referer, last_valid_referrer_token, resolve_referrer_po
 mod fetch_client;
 pub(crate) use fetch_client::select_vetted_fallback_client;
 pub use fetch_client::{cached_request_client, cached_request_client_with_private};
+pub(crate) use fetch_ops::fetch_ops_preload::tao_header_allows;
 mod cssom_used;
 mod cssom_value;
 mod image_info;
@@ -169,6 +170,7 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         nav::op_sw_list_regs(),
         nav::op_sw_store_reg(),
         nav::op_sw_remove_reg(),
+        nav::op_sw_lookup_for_url(),
         op_subtle_digest(),
         op_subtle_hmac(),
         op_subtle_aes_gcm(),

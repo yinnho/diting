@@ -534,7 +534,10 @@ pub(crate) fn op_fetch_url_body(
 ) -> std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<FetchOpPayload, deno_error::JsErrorBox>> + 'static>,
 > {
-    if method == "__DITING_STREAM_READ" || method == "__DITING_STREAM_ABORT" {
+    if method == "__DITING_STREAM_READ"
+        || method == "__DITING_STREAM_ABORT"
+        || method == "__DITING_STREAM_WAIT_DONE"
+    {
         return Box::pin(async move {
             super::fetch_stream::handle_stream_op(&state, &url, &method)
                 .await

@@ -18,8 +18,10 @@ pub use super::domhit::install_domhit;
 use super::domhit::{cb_hit_candidates, cb_hit_target, cb_point_args};
 pub(crate) use super::domhit_subres::maybe_hide_inserted_nonce;
 use super::domhit_subres::{
-    cb_style_import_settled, cb_subres_rt_settled, fetch_style_css_urls,
-    maybe_prepare_object_or_embed, start_dynamic_style_imports,
+    boot_doc_css_resources_for_link, cb_css_res_settled, cb_iframe_pending_link_tick,
+    cb_iframe_sheet_settled, cb_link_css_res_done, cb_style_import_settled, cb_subres_rt_settled,
+    fetch_style_css_urls, maybe_prepare_object_or_embed, start_dynamic_link_imports,
+    start_dynamic_style_imports,
 };
 use crate::webidl::cssom::geometry_utils::cb_doc_or_sr_from_point;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
@@ -32,7 +34,8 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_prepare_inserted_stylesheet_link, cb_prepare_initial_stylesheets,
     cb_fire_parser_script_event, cb_style_load_timer, cb_fire_link_event_timer,
     cb_sheet_fetch_settled, cb_sheet_fetch_rejected, cb_doc_or_sr_from_point,
-    cb_subres_rt_settled, cb_style_import_settled,
+    cb_subres_rt_settled, cb_style_import_settled, cb_iframe_sheet_settled,
+    cb_iframe_pending_link_tick, cb_css_res_settled, cb_link_css_res_done,
 );
 
 fn flush_csp_violations(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
@@ -122,6 +125,13 @@ webidl_cb!(fn cb_style_load_timer(scope, global, args) -> Option<()> {
                 return None;
             }
             fetch_style_css_urls(scope, global, el);
+            if let Some(owner_doc) = prop_obj(scope, el, "ownerDocument")
+                .or_else(|| prop_obj(scope, global, "document"))
+            {
+                crate::webidl::cssom::fontfaceset_api::trigger_demand_font_loads_for_doc(
+                    scope, global, owner_doc,
+                );
+            }
         }
         fire_link_event(scope, global, el, if allowed { "load" } else { "error" });
     }
@@ -314,7 +324,7 @@ webidl_cb!(fn cb_sheet_fetch_settled(scope, global, args) -> Option<()> {
     let t0 = ctx
         .get_index(scope, 2)
         .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
-    let is_sheet = idx_bool(scope, ctx, 3);
+    let _is_sheet = idx_bool(scope, ctx, 3);
     let cache_as_sheet = idx_bool(scope, ctx, 4);
     let integrity = idx_str_lossy(scope, ctx, 5).unwrap_or_default();
     let has_co = idx_bool(scope, ctx, 6);
@@ -336,28 +346,47 @@ webidl_cb!(fn cb_sheet_fetch_settled(scope, global, args) -> Option<()> {
         .get_index(scope, 9)
         .filter(|v| v.is_int32())
         .and_then(|v| v.int32_value(scope));
-    if is_stale_link_load(scope, link, expected_gen) {
-        return None;
-    }
+    let is_reused_sheet = idx_bool(scope, ctx, 12);
+    let stale = is_stale_link_load(scope, link, expected_gen);
 
     let Some(parsed) = crate::webidl::core::v8_util::as_obj_or_parse_json(scope, args.get(0)) else {
         evict_script_preload(scope, global, &preload_key);
-        report_sheet_error(scope, global, link, &abs, "Invalid JSON response");
+        if !stale {
+            report_sheet_error(scope, global, link, &abs, "Invalid JSON response");
+        }
         return None;
     };
 
     let abs_v = v8_str(scope, &abs);
-    let init_v = v8_str(scope, "link");
-    let opts = v8::Object::new(scope);
-    set_prop_bool(scope, opts, "renderBlocking", is_sheet || is_rb);
-    {
-        v8::tc_scope!(let tc, scope);
-        let _ = call_global(
-            tc,
-            global,
-            "__recordFetchTiming",
-            &[t0, abs_v.into(), init_v.into(), parsed.into(), opts.into()],
-        );
+    let (tp, po, ph) = crate::webidl::perf::perf_rt::owner_rt_context(scope, global, link);
+    if !is_reused_sheet {
+        let is_mp = idx_bool(scope, ctx, 11);
+        let init_v = v8_str(scope, if is_mp { "other" } else { "link" });
+        let opts = v8::Object::new(scope);
+        set_prop_bool(scope, opts, "renderBlocking", is_rb);
+        crate::webidl::perf::perf_rt::apply_owner_rt_opts(scope, opts, tp, &po, &ph);
+        {
+            v8::tc_scope!(let tc, scope);
+            let _ = call_global(
+                tc,
+                global,
+                "__recordFetchTiming",
+                &[t0, abs_v.into(), init_v.into(), parsed.into(), opts.into()],
+            );
+        }
+    }
+    if stale {
+        let st_ok = (200.0..=299.0).contains(&prop_f64(scope, parsed, "status").unwrap_or(0.0));
+        if cache_as_sheet && st_ok {
+            if let Some(body) = get_prop(scope, parsed, "body").filter(|v| !v.is_null_or_undefined()) {
+                let body_s = body.to_rust_string_lossy(scope);
+                crate::document::ext_sheet_put(scope, &abs, &body_s);
+                if let Some(map) = prop_obj(scope, global, "_extSheetsMap") {
+                    map.set(scope, abs_v.into(), body);
+                }
+            }
+        }
+        return None;
     }
 
     let status = prop_f64(scope, parsed, "status").unwrap_or(0.0);
@@ -385,6 +414,7 @@ webidl_cb!(fn cb_sheet_fetch_settled(scope, global, args) -> Option<()> {
         return None;
     }
 
+    let mut sheet_origin_clean = true;
     if cache_as_sheet {
         if let Some(hdrs) = prop_obj(scope, parsed, "headers") {
             let ct_raw = get_prop(scope, hdrs, "content-type")
@@ -420,22 +450,25 @@ webidl_cb!(fn cb_sheet_fetch_settled(scope, global, args) -> Option<()> {
                 false
             } else {
                 let final_u = prop_str(scope, parsed, "final_url").unwrap_or_else(|| abs.clone());
-                let loc_u = prop_obj(scope, global, "location")
-                    .and_then(|l| get_prop(scope, l, "href"))
-                    .filter(|v| v.is_string())
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
-                match (
-                    url::Url::parse(&abs),
-                    url::Url::parse(&final_u),
-                    url::Url::parse(&loc_u),
-                ) {
-                    (Ok(req), Ok(fin), Ok(doc)) => {
-                        req.origin() == doc.origin() && fin.origin() == doc.origin()
+                let doc_orig = if !po.is_empty() {
+                    po.clone()
+                } else {
+                    prop_obj(scope, global, "location")
+                        .and_then(|l| get_prop(scope, l, "origin"))
+                        .filter(|v| v.is_string())
+                        .map(|v| v.to_rust_string_lossy(scope))
+                        .unwrap_or_default()
+                };
+                match (url::Url::parse(&abs), url::Url::parse(&final_u)) {
+                    (Ok(req), Ok(fin)) => {
+                        !doc_orig.is_empty()
+                            && req.origin().ascii_serialization() == doc_orig
+                            && fin.origin().ascii_serialization() == doc_orig
                     }
                     _ => false,
                 }
             };
+            sheet_origin_clean = same_origin || has_co;
             let mime_ok = if nosniff {
                 essence == "text/css"
             } else if essence.is_empty()
@@ -458,7 +491,7 @@ webidl_cb!(fn cb_sheet_fetch_settled(scope, global, args) -> Option<()> {
                 );
                 return None;
             }
-            if !same_origin && !has_co {
+            if !sheet_origin_clean {
                 let dk = format!("\u{0}dirty_sheet:{abs}");
                 crate::document::ext_sheet_put(scope, &dk, "1");
                 if let Some(map) = prop_obj(scope, global, "_extSheetsMap") {
@@ -521,6 +554,27 @@ webidl_cb!(fn cb_sheet_fetch_settled(scope, global, args) -> Option<()> {
             crate::document::ext_sheet_put(scope, &abs, &body_s);
             if let Some(map) = prop_obj(scope, global, "_extSheetsMap") {
                 map.set(scope, abs_v.into(), body);
+            }
+            if body_s.as_bytes().windows(10).any(|w| w.eq_ignore_ascii_case(b"@font-face")) {
+                if let Some(owner_doc) = prop_obj(scope, link, "ownerDocument")
+                    .or_else(|| prop_obj(scope, global, "document"))
+                {
+                    crate::webidl::cssom::fontfaceset_api::trigger_demand_font_loads_for_doc(
+                        scope, global, owner_doc,
+                    );
+                }
+            }
+            if start_dynamic_link_imports(
+                scope,
+                global,
+                link,
+                &abs,
+                &body_s,
+                sheet_origin_clean,
+                is_rb,
+            ) || boot_doc_css_resources_for_link(scope, global, link)
+            {
+                return None;
             }
         }
     }
@@ -668,6 +722,7 @@ fn prepare_stylesheet_link(
         return;
     };
     let load_gen = bump_link_load_gen(scope, link);
+    set_prop_bool(scope, link, "_ditingIframeSheetBooted", true);
 
     if let Some(bodies) = call_global(scope, global, "_extSheetBodies", &[]).and_then(as_obj) {
         let ak = v8_str(scope, &abs);
@@ -778,7 +833,9 @@ fn prepare_stylesheet_link(
             .unwrap_or_default()
     };
 
-    let t0 = prop_obj(scope, global, "performance")
+    let (owner_perf, _, _) = crate::webidl::perf::perf_rt::owner_rt_context(scope, global, link);
+    let t0 = owner_perf
+        .or_else(|| prop_obj(scope, global, "performance"))
         .and_then(|p| call_method(scope, p, "now", &[]))
         .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
 
@@ -807,6 +864,8 @@ fn prepare_stylesheet_link(
 
     let preload_key = if cache_as_script {
         format!("{abs}\0{mode_str}\0{cred_str}")
+    } else if cache_as_sheet {
+        format!("sheet:{abs}\0{mode_str}\0{cred_str}")
     } else {
         String::new()
     };
@@ -815,7 +874,11 @@ fn prepare_stylesheet_link(
     // speculative `modulepreload` / font / image preload hints must not delay settle
     // or the `load` event (HTML §4.6.6.11 / W3C Preload §3.1).
     let track_settle = is_sheet || cache_as_sheet || cache_as_script;
-    let is_rb = crate::webidl::perf::perf_api::elem_is_blocking_render(scope, link);
+    let is_rb = crate::webidl::perf::perf_api::elem_is_blocking_render(scope, link)
+        || (cache_as_script
+            && crate::webidl::perf::perf_api::script_preload_has_blocking_consumer(
+                scope, global, &abs,
+            ));
     if track_settle {
         let _ = call_method(scope, ops, "op_dyn_script_fetch_begin", &[]);
     }
@@ -827,13 +890,14 @@ fn prepare_stylesheet_link(
     // W3C Preload §3: if an identical `<link rel="preload" as="script">` fetch
     // is already cached/in-flight for this document, attach to its Promise
     // instead of issuing a duplicate network request.
-    let reused_prom = if cache_as_script {
+    let reused_prom = if cache_as_script || cache_as_sheet {
         let map = ensure_script_preload_map(scope, global);
         let kv = v8_str(scope, &preload_key);
         map.get(scope, kv.into()).filter(|v| v.is_object())
     } else {
         None
     };
+    let is_reused_sheet = cache_as_sheet && reused_prom.is_some();
 
     let link_dest: &str = if is_sheet {
         "style"
@@ -937,14 +1001,15 @@ fn prepare_stylesheet_link(
                     .and_then(as_obj)
             };
             if let Some(po) = prom_obj {
-                if cache_as_script && reused_prom.is_none() {
+                if (cache_as_script || cache_as_sheet) && reused_prom.is_none() {
                     let map = ensure_script_preload_map(scope, global);
                     if map.size() < 128 {
                         let kv = v8_str(scope, &preload_key);
                         let _ = map.set(scope, kv.into(), po.into());
                     }
                 }
-                let ctx = v8::Array::new(scope, 11);
+                set_prop_bool(scope, link, "_ditingLinkPending", true);
+                let ctx = v8::Array::new(scope, 13);
                 ctx.set_index(scope, 0, link.into());
                 ctx.set_index(scope, 1, abs_v.into());
                 ctx.set_index(scope, 2, t0);
@@ -964,6 +1029,10 @@ fn prepare_stylesheet_link(
                 ctx.set_index(scope, 9, lgv.into());
                 let rbv = v8::Boolean::new(scope, is_rb);
                 ctx.set_index(scope, 10, rbv.into());
+                let mpv = v8::Boolean::new(scope, is_modulepreload);
+                ctx.set_index(scope, 11, mpv.into());
+                let rsv = v8::Boolean::new(scope, is_reused_sheet);
+                ctx.set_index(scope, 12, rsv.into());
                 let on_ok = mk_fn(scope, cb_sheet_fetch_settled, "", 1, ctx.into());
                 let on_err = mk_fn(scope, cb_sheet_fetch_rejected, "", 1, ctx.into());
                 let _ = call_method(scope, po, "then", &[on_ok.into(), on_err.into()]);

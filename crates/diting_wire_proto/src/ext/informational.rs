@@ -3,6 +3,11 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub(crate) struct OnInformational(Arc<dyn OnInformationalCallback + Send + Sync>);
 
+/// Timestamp captured when the first byte of the final HTTP/1.x response
+/// status line was read from the wire (RFC 9112 / Resource Timing `responseStart`).
+#[derive(Clone, Copy, Debug)]
+pub struct ResponseFirstByte(pub std::time::Instant);
+
 /// Add a callback for 1xx informational responses.
 ///
 /// # Example

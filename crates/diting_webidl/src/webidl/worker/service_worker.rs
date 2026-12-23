@@ -42,7 +42,7 @@ pub(crate) const RE_REG_OBJ: u32 = 3;
 pub(crate) const RE_SW_OBJ: u32 = 4;
 pub(crate) const RE_WSELF: u32 = 5;
 const RE_SKIP_WAITING: u32 = 6;
-const RE_CLAIMED: u32 = 7;
+pub(crate) const RE_CLAIMED: u32 = 7;
 pub(crate) const RE_UNREGISTERED: u32 = 8;
 
 fn sw_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
@@ -867,13 +867,26 @@ webidl_cb!(fn cb_sw_wself_fn(scope, global, args, mut rv) -> Option<()> {
                         }
                     }
                     // ServiceWorker global `fetch()` runs under the SW's own policy,
-                    // not the host document's CSP / window mixed-content gate.
+                    // not the host document's CSP / window mixed-content gate or host RT buffer.
                     crate::webidl::core::v8_util::set_priv_bool(
                         tc,
                         init_obj,
                         crate::webidl::core::v8_util::PRIV_FETCH_SKIP_DOC_CSP,
                         true,
                     );
+                    crate::webidl::core::v8_util::set_priv_bool(tc, init_obj, "diting:skip_rt", true);
+                    if let Ok(su) = url::Url::parse(&sw_url) {
+                        let so = su.origin().ascii_serialization();
+                        if !so.is_empty() && so != "null" {
+                            let sov = v8_str(tc, &so);
+                            crate::webidl::core::v8_util::set_priv_val(
+                                tc,
+                                init_obj,
+                                "diting:sw_origin",
+                                sov.into(),
+                            );
+                        }
+                    }
                     if !has_ref && !is_req_input && !sw_url.is_empty() {
                         set_prop_str(tc, init_obj, "referrer", &sw_url);
                     }

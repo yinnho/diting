@@ -1273,3 +1273,55 @@ fn phase3_cors_preflight_cache_and_safelist_rules() {
         vec!["accept-language".to_string()]
     );
 }
+
+#[test]
+fn track_a3_tao_hop_opaque_origin_and_tainted_redirect() {
+    use super::fetch_ops::fetch_ops_preload::tao_hop_allows_ex;
+    use std::collections::HashMap;
+
+    let mut hdr_null = HashMap::new();
+    hdr_null.insert("timing-allow-origin".to_string(), "null".to_string());
+    let mut hdr_cap_null = HashMap::new();
+    hdr_cap_null.insert("timing-allow-origin".to_string(), "Null".to_string());
+    let mut hdr_origin = HashMap::new();
+    hdr_origin.insert(
+        "timing-allow-origin".to_string(),
+        "https://a.test".to_string(),
+    );
+    let mut hdr_star = HashMap::new();
+    hdr_star.insert("timing-allow-origin".to_string(), "*".to_string());
+
+    // Opaque origin ("null") matches exact case-sensitive "null" or "*", never "Null".
+    assert!(tao_hop_allows_ex(
+        "https://a.test/r",
+        &hdr_null,
+        "null",
+        false
+    ));
+    assert!(!tao_hop_allows_ex(
+        "https://a.test/r",
+        &hdr_cap_null,
+        "null",
+        false
+    ));
+    assert!(tao_hop_allows_ex(
+        "https://a.test/r",
+        &hdr_star,
+        "null",
+        false
+    ));
+
+    // Tainted cross-origin redirect chain (A -> B -> A) allows ONLY "*", not exact origin.
+    assert!(!tao_hop_allows_ex(
+        "https://a.test/r",
+        &hdr_origin,
+        "https://a.test",
+        true
+    ));
+    assert!(tao_hop_allows_ex(
+        "https://a.test/r",
+        &hdr_star,
+        "https://a.test",
+        true
+    ));
+}

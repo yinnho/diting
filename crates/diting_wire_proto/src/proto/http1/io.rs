@@ -34,6 +34,7 @@ pub(crate) struct Buffered<T, B> {
     flush_pipeline: bool,
     io: T,
     partial_len: Option<usize>,
+    first_head_byte_at: Option<std::time::Instant>,
     read_blocked: bool,
     read_buf: BytesMut,
     read_buf_strategy: ReadStrategy,
@@ -67,11 +68,17 @@ where
             flush_pipeline: false,
             io,
             partial_len: None,
+            first_head_byte_at: None,
             read_blocked: false,
             read_buf: BytesMut::new(),
             read_buf_strategy: ReadStrategy::default(),
             write_buf: WriteBuf::new(strategy),
         }
+    }
+
+    #[inline]
+    pub(crate) fn clear_first_head_byte_at(&mut self) {
+        self.first_head_byte_at = None;
     }
 
     #[inline]
@@ -168,7 +175,11 @@ where
     where
         S: Http1Transaction,
     {
+        let is_client = parse_ctx.req_method.is_some();
         loop {
+            if is_client && !self.read_buf.is_empty() && self.first_head_byte_at.is_none() {
+                self.first_head_byte_at = Some(std::time::Instant::now());
+            }
             match super::role::parse_headers::<S>(
                 &mut self.read_buf,
                 self.partial_len,
@@ -181,9 +192,14 @@ where
                     on_informational: parse_ctx.on_informational,
                 },
             )? {
-                Some(msg) => {
+                Some(mut msg) => {
                     debug!("parsed {} headers", msg.head.headers.len());
                     self.partial_len = None;
+                    if is_client {
+                        if let Some(ts) = self.first_head_byte_at.take() {
+                            msg.head.extensions.insert(crate::ext::ResponseFirstByte(ts));
+                        }
+                    }
                     return Poll::Ready(Ok(msg));
                 }
                 None => {
@@ -199,10 +215,12 @@ where
                     } else {
                         // 1xx gobled some bytes
                         self.partial_len = None;
+                        self.first_head_byte_at = None;
                     }
                 }
             }
-            if ready!(self.poll_read_from_io(cx)).map_err(Error::new_io)? == 0 {
+            let n = ready!(self.poll_read_from_io(cx)).map_err(Error::new_io)?;
+            if n == 0 {
                 if parse_ctx.req_method.is_some() && self.read_buf.ends_with(b"\n") {
                     self.read_buf.extend_from_slice(b"\r\n");
                     if let Ok(Some(mut msg)) =
@@ -210,11 +228,17 @@ where
                     {
                         msg.keep_alive = false;
                         self.partial_len = None;
+                        if let Some(ts) = self.first_head_byte_at.take() {
+                            msg.head.extensions.insert(crate::ext::ResponseFirstByte(ts));
+                        }
                         return Poll::Ready(Ok(msg));
                     }
                 }
                 trace!("parse eof");
+                self.first_head_byte_at = None;
                 return Poll::Ready(Err(Error::new_incomplete()));
+            } else if is_client && self.first_head_byte_at.is_none() {
+                self.first_head_byte_at = Some(std::time::Instant::now());
             }
         }
     }

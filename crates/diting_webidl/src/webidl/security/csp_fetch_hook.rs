@@ -529,7 +529,10 @@ webidl_cb!(fn cb_op_fetch_url_wrap(scope, global, args, mut rv) {
 
     if method_arg.is_string() {
         let ms = method_arg.to_rust_string_lossy(scope);
-        if ms == "__DITING_STREAM_READ" || ms == "__DITING_STREAM_ABORT" {
+        if ms == "__DITING_STREAM_READ"
+            || ms == "__DITING_STREAM_ABORT"
+            || ms == "__DITING_STREAM_WAIT_DONE"
+        {
             rv_opt(&mut rv, orig_fetch.call(
                 scope,
                 ops.into(),

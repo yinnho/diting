@@ -12,8 +12,8 @@ use super::cors::{cors_response_allows, request_origin};
 use super::fetch_intercept::apply_sw_initial_hop;
 use super::fetch_ops::fetch_ops_preload::{
     build_stream_walk_resp, build_terminal_walk_resp, decode_and_encode_walk_body,
-    decode_buffered_wire_body, has_non_identity_encoding, read_live_response_body, tao_hop_allows,
-    FetchNetworkEvent, FetchWalkOutcome,
+    decode_buffered_wire_body, has_non_identity_encoding, read_live_response_body,
+    tao_hop_allows_ex, FetchNetworkEvent, FetchWalkOutcome,
 };
 use super::fetch_types::{FetchOpResponse, FetchWalkDeps};
 use super::fetch_walk::OpFetchOutcome;
@@ -44,6 +44,7 @@ pub(super) struct TerminalWalkState {
     pub(super) redirect_start_ms: f64,
     pub(super) redirect_end_ms: f64,
     pub(super) walk_start: std::time::Instant,
+    pub(super) live_first_interim_at: Option<std::time::Instant>,
     pub(super) initial_post_data: Option<String>,
     pub(super) callbacks: Option<Arc<diting_net::CallbackRegistry>>,
 }
@@ -76,6 +77,7 @@ pub(super) async fn finalize_fetch_walk_response(
         redirect_start_ms,
         redirect_end_ms,
         walk_start,
+        live_first_interim_at,
         initial_post_data,
         callbacks,
     } = st;
@@ -94,7 +96,8 @@ pub(super) async fn finalize_fetch_walk_response(
     ) = match &response {
         OpFetchOutcome::Live(r) => {
             let status = r.status().as_u16();
-            let meta = diting_net::extract_wire_response_meta(r);
+            let mut meta = diting_net::extract_wire_response_meta(r);
+            meta.first_interim_response_at = live_first_interim_at;
             let headers = diting_net::collect_response_headers(r.headers());
             (status, headers, meta, None, false, false)
         }
@@ -117,6 +120,8 @@ pub(super) async fn finalize_fetch_walk_response(
                 next_hop_protocol: e.next_hop_protocol.clone(),
                 content_encoding: e.content_encoding.clone(),
                 encoded_body_size: Some(e.encoded_body_size),
+                first_interim_response_at: None,
+                final_response_headers_at: None,
             };
             if !e.tao_passed {
                 tao_passed = false;
@@ -257,12 +262,7 @@ pub(super) async fn finalize_fetch_walk_response(
         }
     }
 
-    let final_tao_origin = if tainted_origin {
-        "null"
-    } else {
-        page_origin.as_str()
-    };
-    if tao_passed && !tao_hop_allows(&current_url, &resp_headers, final_tao_origin) {
+    if tao_passed && !tao_hop_allows_ex(&current_url, &resp_headers, &page_origin, tainted_origin) {
         tao_passed = false;
     }
     let content_encoding = if !wire_meta.content_encoding.is_empty() {
@@ -276,10 +276,29 @@ pub(super) async fn finalize_fetch_walk_response(
     let is_compressed = !already_decompressed && has_non_identity_encoding(&content_encoding);
     let is_opaque_no_cors = mode == "no-cors" && response_is_cors_tainted;
     let cors_exposed = !response_is_cors_tainted || mode == "cors";
+    let first_interim_response_start_ms = if from_cache {
+        None
+    } else {
+        wire_meta
+            .first_interim_response_at
+            .map(|t| t.saturating_duration_since(walk_start).as_secs_f64() * 1000.0)
+    };
+    let final_response_headers_start_ms = if from_cache {
+        None
+    } else {
+        Some(
+            wire_meta
+                .final_response_headers_at
+                .map(|t| t.saturating_duration_since(walk_start).as_secs_f64() * 1000.0)
+                .unwrap_or(raw_response_start_ms),
+        )
+    };
     let response_start_ms = if from_cache {
         0.0
     } else {
-        raw_response_start_ms
+        first_interim_response_start_ms
+            .or(final_response_headers_start_ms)
+            .unwrap_or(raw_response_start_ms)
     };
     let server_timing = resp_headers
         .get("server-timing")
@@ -367,6 +386,8 @@ pub(super) async fn finalize_fetch_walk_response(
                     redirect_start_ms,
                     redirect_end_ms,
                     response_start_ms,
+                    first_interim_response_start_ms,
+                    final_response_headers_start_ms,
                     tao_passed,
                     is_opaque_no_cors,
                     &server_timing,
@@ -549,6 +570,8 @@ pub(super) async fn finalize_fetch_walk_response(
         redirect_start_ms,
         redirect_end_ms,
         response_start_ms,
+        first_interim_response_start_ms,
+        final_response_headers_start_ms,
         tao_passed,
         is_opaque_no_cors,
         &server_timing,

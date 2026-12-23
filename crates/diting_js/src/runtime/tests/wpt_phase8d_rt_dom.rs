@@ -708,3 +708,91 @@ fn wpt_phase8d_forms_non_draft_and_regression2() {
         ])
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn track_a3_interim_times_worker_start_and_embed_object_reflection() {
+    let mut rt = setup_runtime(
+        "<!DOCTYPE html><html><head></head><body>\
+         <embed id=\"em\" type=\"text/html\">\
+         <object id=\"ob\" type=\"text/html\"></object>\
+         </body></html>",
+    );
+    rt.set_url("https://example.test/page.html");
+
+    let res = eval_json(
+        &mut rt,
+        r##"
+        performance.clearResourceTimings();
+
+        // 1. Interim 100/103 response times (TAO pass vs TAO fail).
+        __recordFetchTiming(10, "https://example.test/interim-ok", "fetch", {
+            status: 200,
+            body: "ok",
+            firstInterimResponseStartMs: 2.5,
+            finalResponseHeadersStartMs: 8.0,
+            headers: { "Content-Type": "text/plain" },
+        });
+        __recordFetchTiming(20, "https://cross.test/interim-no-tao", "fetch", {
+            status: 200,
+            body: "ok",
+            firstInterimResponseStartMs: 2.0,
+            finalResponseHeadersStartMs: 6.0,
+            headers: { "Content-Type": "text/plain" },
+        });
+        // 2. workerStart TAO gating (pass vs fail).
+        __recordFetchTiming(30, "https://cross.test/sw-tao", "iframe", {
+            status: 200,
+            body: "ok",
+            workerStart: 30.5,
+            headers: { "Timing-Allow-Origin": "*", "Content-Type": "text/html" },
+        });
+        __recordFetchTiming(40, "https://cross.test/sw-no-tao", "iframe", {
+            status: 200,
+            body: "ok",
+            workerStart: 40.5,
+            headers: { "Content-Type": "text/html" },
+        });
+
+        const eOk = performance.getEntriesByName("https://example.test/interim-ok")[0];
+        const eNoTao = performance.getEntriesByName("https://cross.test/interim-no-tao")[0];
+        const eSwOk = performance.getEntriesByName("https://cross.test/sw-tao")[0];
+        const eSwFail = performance.getEntriesByName("https://cross.test/sw-no-tao")[0];
+        out.interimOk = [
+            eOk.firstInterimResponseStart > 0,
+            eOk.responseStart === eOk.firstInterimResponseStart,
+            eOk.finalResponseHeadersStart >= eOk.firstInterimResponseStart,
+        ];
+        out.interimFail = [
+            eNoTao.firstInterimResponseStart,
+            eNoTao.finalResponseHeadersStart,
+            eNoTao.responseStart,
+        ];
+        out.swTao = [eSwOk.workerStart > 0, eSwFail.workerStart];
+
+        // 3. HTMLEmbedElement.src & HTMLObjectElement.data + contentDocument/contentWindow.
+        const em = document.getElementById("em");
+        const ob = document.getElementById("ob");
+        em.setAttribute("src", "/sub/a.html");
+        ob.setAttribute("data", "/sub/b.html");
+        out.embedObj = [
+            em.src,
+            ob.data,
+            ob.contentDocument === null || typeof ob.contentDocument === "object",
+            ob.contentWindow === null || typeof ob.contentWindow === "object",
+        ];
+        "##,
+    );
+
+    assert_eq!(res["interimOk"], serde_json::json!([true, true, true]));
+    assert_eq!(res["interimFail"], serde_json::json!([0, 0, 0]));
+    assert_eq!(res["swTao"], serde_json::json!([true, 0]));
+    assert_eq!(
+        res["embedObj"],
+        serde_json::json!([
+            "https://example.test/sub/a.html",
+            "https://example.test/sub/b.html",
+            true,
+            true
+        ])
+    );
+}

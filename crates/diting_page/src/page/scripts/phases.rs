@@ -405,13 +405,31 @@ impl Page {
                 }
             }
             let mut combined_inflight = wave_inflight_handoff;
+            let async_rt_sink = js.pending_async_rt_handle();
             for (url, preloaded) in unconsumed_module_preloads {
-                if module_sources.contains_key(&url) || self.url_blocked(&url) {
+                if module_sources.contains_key(&url)
+                    || async_ext_urls.contains(&url)
+                    || self.url_blocked(&url)
+                {
                     continue;
                 }
                 let ready_outcome = preloaded.watch_rx().borrow().clone();
                 match ready_outcome {
-                    Some(diting_js::ops::DocumentPreloadOutcome::Ok(resp_arc, _)) => {
+                    Some(diting_js::ops::DocumentPreloadOutcome::Ok(resp_arc, dur_ms)) => {
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs_f64() * 1000.0)
+                            .unwrap_or(0.0);
+                        js.push_async_rt(super::super::load::build_rt_record(
+                            &url,
+                            "other",
+                            &resp_arc,
+                            (now_ms - dur_ms).max(0.0),
+                            dur_ms,
+                            false,
+                            self.url.as_ref(),
+                            true,
+                        ));
                         let content_type = resp_arc.content_type().unwrap_or("").to_string();
                         if (200..=299).contains(&resp_arc.status)
                             && super::super::scripts_security::subresource_passes_corp_and_sri(
@@ -437,16 +455,23 @@ impl Page {
                         | diting_js::ops::DocumentPreloadOutcome::Aborted,
                     ) => {}
                     None => {
-                        let handle =
-                            preloaded.into_module_preload_handle(url.clone(), self.url.clone());
+                        let handle = preloaded.into_module_preload_handle(
+                            url.clone(),
+                            self.url.clone(),
+                            Some(std::sync::Arc::clone(&async_rt_sink)),
+                        );
                         combined_inflight.entry(url).or_insert(handle);
                     }
                 }
             }
             if let Some(graph) = self.preloaded_module_graph.take() {
-                let (completed, inflight) = graph.into_handoff();
+                let (completed, inflight) =
+                    graph.into_handoff_with_rt(Some(std::sync::Arc::clone(&async_rt_sink)));
                 for (url, entry) in completed {
-                    if !module_sources.contains_key(&url) {
+                    if !module_sources.contains_key(&url) && !async_ext_urls.contains(&url) {
+                        if let Some(rt_rec) = entry.rt_record {
+                            js.push_async_rt(rt_rec);
+                        }
                         js.seed_module_cache_entry(
                             url,
                             entry.final_url,

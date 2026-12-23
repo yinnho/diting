@@ -585,6 +585,11 @@ webidl_cb!(fn cb_sp_async_step(scope, args) -> Option<()> {
                 if let Some(st) = sp_state(scope, global, slot) {
                     let ops = idx_obj(scope, st, 1);
                     if let Some(imp) = idx_fn(scope, st, 2) {
+                        if crate::webidl::perf::perf_api::elem_is_blocking_render(scope, script) {
+                            crate::document::mark_script_render_blocking(scope, &full_url);
+                            set_prop_bool(scope, script, "_ditingScriptRB", true);
+                            crate::webidl::perf::perf_api::bump_render_blockers(scope, global, 1);
+                        }
                         if let Some(ops_o) = ops {
                             push_script_ctx(scope, ops_o, &full_url, &nonce_s, Some(&full_url));
                         }
@@ -941,6 +946,7 @@ webidl_cb!(fn cb_sp_async_step(scope, args) -> Option<()> {
             if let Some(fctx) = idx_arr(scope, ctx, 1) {
                 let inorder = idx_bool(scope, fctx, 4);
                 if let Some(script) = idx_obj(scope, fctx, 1) {
+                    release_script_rb(scope, global, script);
                     if inorder {
                         let slot = idx_i32(scope, fctx, 0).unwrap_or(-1);
                         if let Some(map) = sp_state(scope, global, slot)
@@ -971,6 +977,7 @@ webidl_cb!(fn cb_sp_async_step(scope, args) -> Option<()> {
                 else {
                     return None;
                 };
+                release_script_rb(scope, global, script);
                 let full_url = url_v.to_rust_string_lossy(scope);
                 let inorder = idx_bool(scope, fctx, 4);
                 let err = args.get(0);

@@ -30,6 +30,7 @@ use crate::webidl::worker::worker_core::call_method;
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_js_nav_microtask, cb_loc_nav_js_wrap, cb_click_js_wrap, cb_open_js_wrap,
     cb_iframe_js_wrap, cb_record_timing_fa_wrap, cb_media_src_csp_microtask,
+    cb_anchor_ping_settled, cb_fire_anchor_ping_js,
 );
 
 pub(crate) const TARGET_SELF: i32 = 0;
@@ -648,10 +649,161 @@ webidl_cb!(fn cb_click_js_wrap(scope, global, args, mut rv) -> Option<()> {
                 queue_js_nav(scope, global, &href, tkind, tobj, Some(anchor));
                 return None;
             }
+            fire_anchor_ping(scope, global, anchor);
         }
     }
     let fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
     rv_opt(&mut rv, orig.call(scope, args.this().into(), &fwd));
+});
+
+// ctx = [0: t0, 1: abs_url, 2: anchor]
+webidl_cb!(fn cb_anchor_ping_settled(scope, global, args) -> Option<()> {
+    let ctx = as_arr(args.data())?;
+    let t0 = ctx
+        .get_index(scope, 0)
+        .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
+    let abs = idx_str_lossy(scope, ctx, 1).unwrap_or_default();
+    let anchor = idx_obj(scope, ctx, 2);
+    let parsed_opt = crate::webidl::core::v8_util::as_obj_or_parse_json(scope, args.get(0));
+    let opts = v8::Object::new(scope);
+    if let Some(el) = anchor {
+        let (tp, po, ph) = crate::webidl::perf::perf_rt::owner_rt_context(scope, global, el);
+        crate::webidl::perf::perf_rt::apply_owner_rt_opts(scope, opts, tp, &po, &ph);
+    }
+    let uv = v8_str(scope, &abs);
+    let iv = v8_str(scope, "ping");
+    let pv: Local<v8::Value> = parsed_opt
+        .map(Into::into)
+        .unwrap_or_else(|| v8::null(scope).into());
+    v8::tc_scope!(let tc, scope);
+    let _ = call_global(
+        tc,
+        global,
+        "__recordFetchTiming",
+        &[t0, uv.into(), iv.into(), pv, opts.into()],
+    );
+    if tc.has_caught() {
+        tc.reset();
+    }
+});
+
+/// HTML §4.6.4 hyperlink auditing (`<a ping="...">` / `<area ping="...">`):
+/// sends `POST` `Content-Type: text/ping` (`PING`) and records `initiatorType: "ping"`.
+fn fire_anchor_ping(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    anchor: Local<'_, v8::Object>,
+) {
+    let pk = v8_str(scope, "ping");
+    let raw_ping = call_method(scope, anchor, "getAttribute", &[pk.into()])
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    if raw_ping.trim().is_empty() {
+        return;
+    }
+    let Some(ops) = ops_obj(scope, global) else {
+        return;
+    };
+    let (owner_perf, page_origin, page_href) =
+        crate::webidl::perf::perf_rt::owner_rt_context(scope, global, anchor);
+    let base_href = get_prop(scope, anchor, "baseURI")
+        .filter(|v| v.is_string() && v.boolean_value(scope))
+        .map(|v| v.to_rust_string_lossy(scope))
+        .filter(|s| s.contains("://"))
+        .unwrap_or_else(|| page_href.clone());
+    let Ok(base_url) = url::Url::parse(&base_href) else {
+        return;
+    };
+    let hk = v8_str(scope, "href");
+    let raw_href = call_method(scope, anchor, "getAttribute", &[hk.into()])
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let ping_to = base_url
+        .join(raw_href.trim())
+        .map(|u| u.to_string())
+        .unwrap_or(raw_href);
+    let rk = v8_str(scope, "rel");
+    let has_noreferrer = call_method(scope, anchor, "getAttribute", &[rk.into()])
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .is_some_and(|r| {
+            r.split_ascii_whitespace()
+                .any(|t| t.eq_ignore_ascii_case("noreferrer"))
+        });
+    let t0 = owner_perf
+        .or_else(|| prop_obj(scope, global, "performance"))
+        .and_then(|p| call_method(scope, p, "now", &[]))
+        .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
+    for tok in raw_ping.split_ascii_whitespace().take(16) {
+        let Ok(target) = base_url.join(tok) else {
+            continue;
+        };
+        if !matches!(target.scheme(), "http" | "https") {
+            continue;
+        }
+        let same_orig =
+            !page_origin.is_empty() && target.origin().ascii_serialization() == page_origin;
+        let hdrs_o = v8::Object::new(scope);
+        crate::webidl::core::v8_util::set_prop_str(scope, hdrs_o, "Content-Type", "text/ping");
+        crate::webidl::core::v8_util::set_prop_str(scope, hdrs_o, "Ping-To", &ping_to);
+        let downgrade = base_url.scheme() == "https" && target.scheme() == "http";
+        if !has_noreferrer && !downgrade && same_orig && !page_href.is_empty() {
+            crate::webidl::core::v8_util::set_prop_str(scope, hdrs_o, "Ping-From", &page_href);
+        }
+        let hdr_v =
+            v8::json::stringify(scope, hdrs_o.into()).unwrap_or_else(|| v8_str(scope, "{}"));
+        let abs_s = target.to_string();
+        let abs_v = v8_str(scope, &abs_s);
+        let post_v = v8_str(scope, "POST");
+        let body_v = v8_str(scope, "PING");
+        let po_v = v8_str(scope, &page_origin);
+        let mode_v = v8_str(scope, "no-cors");
+        let cred_v = v8_str(scope, if same_orig { "same-origin" } else { "omit" });
+        let ref_v = v8_str(
+            scope,
+            if has_noreferrer {
+                "\0no-referrer"
+            } else {
+                "\0about:client"
+            },
+        );
+        v8::tc_scope!(let tc, scope);
+        if let Some(prom) = call_method(
+            tc,
+            ops,
+            "op_fetch_url",
+            &[
+                abs_v.into(),
+                post_v.into(),
+                hdr_v.into(),
+                body_v.into(),
+                po_v.into(),
+                mode_v.into(),
+                cred_v.into(),
+                ref_v.into(),
+            ],
+        )
+        .and_then(as_obj)
+        {
+            let ctx = v8::Array::new(tc, 3);
+            ctx.set_index(tc, 0, t0);
+            ctx.set_index(tc, 1, abs_v.into());
+            ctx.set_index(tc, 2, anchor.into());
+            if let Some(cb) = make_native_fn(tc, cb_anchor_ping_settled, "", 1, Some(ctx.into())) {
+                let _ = call_method(tc, prom, "then", &[cb.into(), cb.into()]);
+            }
+        }
+        if tc.has_caught() {
+            tc.reset();
+        }
+    }
+}
+
+webidl_cb!(fn cb_fire_anchor_ping_js(scope, global, args) -> Option<()> {
+    let el = as_obj(args.get(0))?;
+    fire_anchor_ping(scope, global, el);
 });
 
 webidl_cb!(fn cb_open_js_wrap(scope, global, args, mut rv) -> Option<()> {
@@ -1011,4 +1163,8 @@ pub(crate) fn install_js_nav(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
         5,
         true,
     );
+    if let Some(f) = make_native_fn(scope, cb_fire_anchor_ping_js, "__ditingFirePing", 1, None) {
+        let k = v8_str(scope, "__ditingFirePing");
+        let _ = global.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
+    }
 }

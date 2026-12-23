@@ -145,7 +145,7 @@ fn refresh_css_faces(
         let _ = owners.add(scope, ffs_st.into());
 
         let fst = v8::Object::new(scope);
-        let pairs: [(&str, Local<v8::Value>); 11] = [
+        let pairs: [(&str, Local<v8::Value>); 12] = [
             ("id", v8::Number::new(scope, face_id as f64).into()),
             (
                 "family",
@@ -160,6 +160,10 @@ fn refresh_css_faces(
             ("baseUrl", base_v),
             ("cssKey", key_v),
             ("owners", owners.into()),
+            (
+                "originClean",
+                v8::Boolean::new(scope, rule.origin_clean).into(),
+            ),
         ];
         for (k, v) in pairs {
             let ks = v8::String::new(scope, k).unwrap();
@@ -279,11 +283,192 @@ fn matching_faces<'s>(
 // FontFaceSet callbacks
 // ---------------------------------------------------------------------------
 
+webidl_cb!(pub(crate) fn cb_ffs_noop(_scope, _args) {});
+
+fn ffs_has_any_loading(scope: &mut v8::PinScope<'_, '_>, ffs_st: Local<'_, v8::Object>) -> bool {
+    let sk = istr(scope, b"status");
+    let check_arr = |scope: &mut v8::PinScope<'_, '_>, arr: Local<'_, v8::Array>| -> bool {
+        for i in 0..arr.length() {
+            if let Some(f) = arr.get_index(scope, i) {
+                if let Some(fst) = priv_get_val_obj(scope, f, PRIV_FF_ST) {
+                    if fst
+                        .get(scope, sk.into())
+                        .is_some_and(|v| v.to_rust_string_lossy(scope) == "loading")
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    };
+    let clk = istr(scope, b"cssList");
+    if let Some(ca) = ffs_st.get(scope, clk.into()).and_then(as_arr) {
+        if check_arr(scope, ca) {
+            return true;
+        }
+    }
+    if let Some(faces) = ffs_faces_set(scope, ffs_st) {
+        if check_arr(scope, faces.as_array(scope)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// CSS Font Loading §4.2: transition `FontFaceSet.ready` between pending and
+/// fulfilled whenever any member `FontFace` enters or leaves `"loading"`.
+pub(crate) fn sync_ffs_ready_state(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    ffs_st: Local<'_, v8::Object>,
+) {
+    let any_loading = ffs_has_any_loading(scope, ffs_st);
+    let pk = istr(scope, b"readyPending");
+    let is_pending = ffs_st
+        .get(scope, pk.into())
+        .is_some_and(|v| v.boolean_value(scope));
+    if any_loading {
+        if !is_pending {
+            if let Some((ready_p, res_fn, _rej_fn)) = create_promise_resolvers(scope, global) {
+                set_istr(scope, ffs_st, b"ready", ready_p);
+                set_istr(scope, ffs_st, b"readyResolve", res_fn);
+                let tv = v8::Boolean::new(scope, true);
+                set_istr(scope, ffs_st, b"readyPending", tv.into());
+            }
+        }
+    } else if is_pending {
+        let fv = v8::Boolean::new(scope, false);
+        set_istr(scope, ffs_st, b"readyPending", fv.into());
+        let rrk = istr(scope, b"readyResolve");
+        let fk = istr(scope, b"ffs");
+        let ffs_v = ffs_st
+            .get(scope, fk.into())
+            .unwrap_or_else(|| v8::undefined(scope).into());
+        if let Some(res_fn) = ffs_st.get(scope, rrk.into()).and_then(as_fn) {
+            let undef: Local<v8::Value> = v8::undefined(scope).into();
+            set_istr(scope, ffs_st, b"readyResolve", undef);
+            v8::tc_scope!(let tc, scope);
+            let _ = res_fn.call(tc, undef, &[ffs_v]);
+            if tc.has_caught() {
+                tc.reset();
+            }
+        }
+    }
+}
+
+pub(crate) fn sync_owners_ready_state(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    ff_st: Local<'_, v8::Object>,
+) {
+    let ok = istr(scope, b"owners");
+    if let Some(owners) = ff_st.get(scope, ok.into()).and_then(as_set) {
+        let arr = owners.as_array(scope);
+        for i in 0..arr.length() {
+            if let Some(ffs_st) = idx_obj(scope, arr, i) {
+                sync_ffs_ready_state(scope, global, ffs_st);
+            }
+        }
+    }
+}
+
+/// Demand-load any unloaded CSS-connected `@font-face` rules whose family is
+/// used by connected text-bearing elements in this `FontFaceSet`'s document.
+pub(crate) fn demand_load_used_css_fonts(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    ffs_st: Local<'_, v8::Object>,
+) {
+    refresh_css_faces(scope, global, ffs_st);
+    let clk = istr(scope, b"cssList");
+    let Some(css_arr) = ffs_st.get(scope, clk.into()).and_then(as_arr) else {
+        sync_ffs_ready_state(scope, global, ffs_st);
+        return;
+    };
+    if css_arr.length() == 0 {
+        sync_ffs_ready_state(scope, global, ffs_st);
+        return;
+    }
+    let doc_nid = doc_nid_of_ffs(scope, ffs_st);
+    let used = crate::layout_host::with_layout_host_ref(scope, |h| h.font_used_families(doc_nid))
+        .unwrap_or_default();
+    if !used.is_empty() {
+        let used_set: std::collections::HashSet<String> = used.into_iter().collect();
+        let sk = istr(scope, b"status");
+        let fk = istr(scope, b"family");
+        let noop_opt = make_native_fn(scope, cb_ffs_noop, "", 0, None);
+        for i in 0..css_arr.length() {
+            let Some(face_v) = css_arr.get_index(scope, i) else {
+                continue;
+            };
+            let Some(face_obj) = as_obj(face_v) else {
+                continue;
+            };
+            let Some(fst) = priv_get_val_obj(scope, face_v, PRIV_FF_ST) else {
+                continue;
+            };
+            let status = fst
+                .get(scope, sk.into())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            if status != "unloaded" {
+                continue;
+            }
+            let fam = fst
+                .get(scope, fk.into())
+                .map(|v| strip_outer_quotes(&v.to_rust_string_lossy(scope)).to_ascii_lowercase())
+                .unwrap_or_default();
+            if !used_set.contains(&fam) {
+                continue;
+            }
+            v8::tc_scope!(let tc, scope);
+            if let Some(p_v) = call_method(tc, face_obj, "load", &[]) {
+                if let (Ok(pr), Some(noop)) = (Local::<v8::Promise>::try_from(p_v), noop_opt) {
+                    let _ = pr.then2(tc, noop, noop);
+                }
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+        }
+    }
+    sync_ffs_ready_state(scope, global, ffs_st);
+}
+
+/// Ensure a document's `FontFaceSet` exists and trigger CSS `@font-face`
+/// demand-loading for any used font families (e.g. after `<style>` or
+/// `<link rel="stylesheet">` connects).
+pub(crate) fn trigger_demand_font_loads_for_doc(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+) {
+    let ffs_v = priv_get(scope, doc, PRIV_DOC_FFS).or_else(|| {
+        let fk = istr(scope, b"fonts");
+        v8::tc_scope!(let tc, scope);
+        let v = doc.get(tc, fk.into());
+        if tc.has_caught() {
+            tc.reset();
+            None
+        } else {
+            v
+        }
+    });
+    if let Some(ffs_obj) = ffs_v.and_then(as_obj) {
+        if let Some(st) = ffs_state(scope, ffs_obj) {
+            demand_load_used_css_fonts(scope, global, st);
+        }
+    }
+}
+
 webidl_cb!(pub(crate) fn cb_ffs_ready_get(scope, args, mut rv) {
     let Some(st) = ffs_state(scope, args.this()) else {
         rv_opt(&mut rv, rejected_illegal(scope));
         return;
     };
+    let global = scope.get_current_context().global(scope);
+    demand_load_used_css_fonts(scope, global, st);
     let rk = istr(scope, b"ready");
     rv_opt(&mut rv, st.get(scope, rk.into()));
 });
@@ -294,22 +479,12 @@ webidl_cb!(pub(crate) fn cb_ffs_status_get(scope, args, mut rv) {
         return;
     };
     let global = scope.get_current_context().global(scope);
-    let arr = all_faces_array(scope, global, st);
-    let sk = istr(scope, b"status");
-    for i in 0..arr.length() {
-        if let Some(f) = arr.get_index(scope, i) {
-            if let Some(fst) = priv_get_val_obj(scope, f, PRIV_FF_ST) {
-                if fst
-                    .get(scope, sk.into())
-                    .is_some_and(|v| v.to_rust_string_lossy(scope) == "loading")
-                {
-                    rv.set(istr(scope, b"loading").into());
-                    return;
-                }
-            }
-        }
+    demand_load_used_css_fonts(scope, global, st);
+    if ffs_has_any_loading(scope, st) {
+        rv.set(istr(scope, b"loading").into());
+    } else {
+        rv.set(istr(scope, b"loaded").into());
     }
-    rv.set(istr(scope, b"loaded").into());
 });
 
 webidl_cb!(pub(crate) fn cb_ffs_size_get(scope, args, mut rv) {
@@ -736,13 +911,16 @@ webidl_cb!(pub(crate) fn cb_doc_fonts_get(scope, args, mut rv) -> Option<()> {
         handlers.set_index(scope, i, v8::null(scope).into());
     }
     let st = v8::Object::new(scope);
-    let pairs: [(&str, Local<v8::Value>); 6] = [
+    let pairs: [(&str, Local<v8::Value>); 9] = [
         ("doc", this.into()),
+        ("ffs", o.into()),
         ("cssMap", v8::Map::new(scope).into()),
         ("cssList", v8::Array::new(scope, 0).into()),
         ("faces", v8::Set::new(scope).into()),
         ("h", handlers.into()),
         ("ready", ready_p.into()),
+        ("readyPending", v8::Boolean::new(scope, false).into()),
+        ("readyResolve", v8::undefined(scope).into()),
     ];
     for (k, v) in pairs {
         let ks = v8::String::new(scope, k).unwrap();

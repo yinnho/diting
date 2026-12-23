@@ -16,6 +16,7 @@ pub(crate) mod html_table;
 pub(crate) mod htmlelem_core;
 pub(crate) mod htmlelem_form_iframe;
 pub(crate) mod htmlelem_iframe;
+pub(crate) mod htmlelem_img_srcset;
 pub(crate) mod htmlelem_img_win;
 pub(crate) mod htmlelem_media_img;
 pub(crate) mod htmlelem_sub;

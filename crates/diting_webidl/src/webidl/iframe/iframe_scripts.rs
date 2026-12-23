@@ -514,7 +514,11 @@ pub(crate) fn prepare_iframe_dynamic_script(
         dispatch_script_event(scope, global, script, "error");
         return;
     };
-    let ok_ctx = v8::Array::new(scope, 8);
+    let rt_t0 = prop_obj(scope, win, "performance")
+        .or_else(|| prop_obj(scope, global, "performance"))
+        .and_then(|p| call_method(scope, p, "now", &[]))
+        .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
+    let ok_ctx = v8::Array::new(scope, 9);
     let k10 = v8::Integer::new(scope, 10);
     let mv = v8::Boolean::new(scope, is_mod);
     ok_ctx.set_index(scope, 0, k10.into());
@@ -525,6 +529,7 @@ pub(crate) fn prepare_iframe_dynamic_script(
     ok_ctx.set_index(scope, 5, script.into());
     ok_ctx.set_index(scope, 6, mv.into());
     ok_ctx.set_index(scope, 7, av.into());
+    ok_ctx.set_index(scope, 8, rt_t0);
     let on_ok = mk_fn(scope, cb_run_srcdoc_cb, "", 1, ok_ctx.into());
 
     let err_ctx = v8::Array::new(scope, 4);
@@ -578,26 +583,44 @@ pub(crate) fn handle_dyn_iframe_script_fetch(
     }
     let is_mod = idx_bool(scope, ctx, 6);
     let abs_url = idx_str(scope, ctx, 7).unwrap_or_default();
-    let fetched = {
+    let rt_t0 = ctx
+        .get_index(scope, 8)
+        .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
+    let parsed_opt = crate::webidl::core::v8_util::as_obj_or_parse_json(scope, arg0);
+    if !abs_url.is_empty() && !abs_url.starts_with("data:") {
+        let (tp, po, ph) = crate::webidl::perf::perf_rt::owner_rt_context(scope, global, win);
+        let opts = v8::Object::new(scope);
+        crate::webidl::perf::perf_rt::apply_owner_rt_opts(scope, opts, tp, &po, &ph);
+        let uv = v8_str(scope, &abs_url);
+        let iv = v8_str(scope, "script");
+        let pv: Local<v8::Value> = parsed_opt
+            .map(|p| p.into())
+            .unwrap_or_else(|| v8::null(scope).into());
         v8::tc_scope!(let tc, scope);
-        crate::webidl::core::v8_util::as_obj_or_parse_json(tc, arg0).and_then(|p| {
-            let st = prop_i32(tc, p, "status").unwrap_or(0);
-            if (200..=299).contains(&st) {
-                let body = prop_str(tc, p, "body")?;
-                let final_u = prop_str(tc, p, "url")
-                    .filter(|u| !u.is_empty())
-                    .unwrap_or_else(|| abs_url.clone());
-                let ct = super::iframe_module::extract_response_content_type(tc, p);
-                if is_mod && !super::iframe_module::is_iframe_js_mime(&ct) {
-                    None
-                } else {
-                    Some((body, final_u))
-                }
-            } else {
+        let _ = call_global(
+            tc,
+            global,
+            "__recordFetchTiming",
+            &[rt_t0, uv.into(), iv.into(), pv, opts.into()],
+        );
+    }
+    let fetched = parsed_opt.and_then(|p| {
+        let st = prop_i32(scope, p, "status").unwrap_or(0);
+        if (200..=299).contains(&st) {
+            let body = prop_str(scope, p, "body")?;
+            let final_u = prop_str(scope, p, "url")
+                .filter(|u| !u.is_empty())
+                .unwrap_or_else(|| abs_url.clone());
+            let ct = super::iframe_module::extract_response_content_type(scope, p);
+            if is_mod && !super::iframe_module::is_iframe_js_mime(&ct) {
                 None
+            } else {
+                Some((body, final_u))
             }
-        })
-    };
+        } else {
+            None
+        }
+    });
     if let Some((body, final_u)) = fetched {
         if is_mod {
             let co_k = v8_str(scope, "crossorigin");

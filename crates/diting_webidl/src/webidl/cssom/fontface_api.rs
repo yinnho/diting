@@ -5,8 +5,8 @@ pub(crate) mod match_css;
 
 use super::fontfaceset_api::{
     cb_doc_fonts_get, cb_ffs_add, cb_ffs_check, cb_ffs_clear, cb_ffs_delete, cb_ffs_entries,
-    cb_ffs_foreach, cb_ffs_has, cb_ffs_keys, cb_ffs_load, cb_ffs_load_return_hit, cb_ffs_ready_get,
-    cb_ffs_size_get, cb_ffs_status_get, cb_ffs_values, install_fontfaceset,
+    cb_ffs_foreach, cb_ffs_has, cb_ffs_keys, cb_ffs_load, cb_ffs_load_return_hit, cb_ffs_noop,
+    cb_ffs_ready_get, cb_ffs_size_get, cb_ffs_status_get, cb_ffs_values, install_fontfaceset,
 };
 use crate::webidl::core::convert::{
     dom_string, fail, illegal_invocation, new_dom_exception, throw_dom_exception,
@@ -32,7 +32,7 @@ crate::webidl::core::v8_util::ext_refs!(=>
 );
 
 crate::webidl::core::v8_util::ext_refs!(pub(crate) EXTRA_REFS =>
-    cb_ffs_has, cb_ffs_keys, cb_ffs_values, cb_doc_fonts_get,
+    cb_ffs_has, cb_ffs_keys, cb_ffs_values, cb_doc_fonts_get, cb_ffs_noop,
 );
 
 // ---------------------------------------------------------------------------
@@ -488,6 +488,7 @@ webidl_cb!(fn cb_ff_load(scope, args, mut rv) {
                         }
                     } else {
                         let _ = st.set(scope, sk.into(), istr(scope, b"loading").into());
+                        super::fontfaceset_api::sync_owners_ready_state(scope, global, st);
                         super::fontface_load::start_async_font_load(
                             scope, global, this, st, srcs, i,
                         );

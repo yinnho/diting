@@ -282,78 +282,12 @@ fn resolve_subres_url(raw: &str, base: Option<&url::Url>) -> Option<String> {
     Some(u.into())
 }
 
-fn first_srcset_url(srcset: &str) -> Option<&str> {
-    for part in srcset.split(',') {
-        let tok = part.split_whitespace().next().unwrap_or("");
-        if !tok.is_empty() {
-            return Some(tok);
-        }
-    }
-    None
-}
-
 fn pick_img_url(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     img: Local<'_, v8::Object>,
 ) -> Option<String> {
-    if let Some(parent) = get_obj(scope, img, "parentNode") {
-        let ptag = get_str_opt(scope, parent, "tagName")
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if ptag == "picture" {
-            if let Some(ch) = get_obj(scope, parent, "children") {
-                let len = get_prop(scope, ch, "length")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
-                let match_media = get_fn(scope, global, "matchMedia");
-                for i in 0..len {
-                    let Some(c) = ch
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    else {
-                        continue;
-                    };
-                    if c.same_value(img.into()) {
-                        break;
-                    }
-                    let ctag = get_str_opt(scope, c, "tagName")
-                        .unwrap_or_default()
-                        .to_ascii_lowercase();
-                    if ctag != "source" {
-                        continue;
-                    }
-                    if let Some(m) = el_get_attr(scope, c, "media").filter(|s| !s.trim().is_empty())
-                    {
-                        if let Some(mm) = match_media {
-                            v8::tc_scope!(let tc, scope);
-                            let mv = s_val(tc, &m);
-                            let matched = mm
-                                .call(tc, global.into(), &[mv.into()])
-                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                                .map(|o| get_bool(tc, o, "matches"));
-                            if tc.has_caught() {
-                                tc.reset();
-                            } else if matched == Some(false) {
-                                continue;
-                            }
-                        }
-                    }
-                    if let Some(ss) = el_get_attr(scope, c, "srcset") {
-                        if let Some(u) = first_srcset_url(&ss) {
-                            return Some(u.to_string());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if let Some(ss) = el_get_attr(scope, img, "srcset") {
-        if let Some(u) = first_srcset_url(&ss) {
-            return Some(u.to_string());
-        }
-    }
-    el_get_attr(scope, img, "src")
+    diting_webidl::pick_img_source_url(scope, global, img)
 }
 
 struct SubresItem<'s> {
@@ -532,6 +466,9 @@ fn cb_subres_done_inner(
         }
     }
     if is_img {
+        if ok {
+            diting_webidl::set_img_current_src(scope, global, el, &url);
+        }
         if let Some(img_map) = diting_webidl::global_priv_get(scope, global, b"diting#g:imgState")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
@@ -541,6 +478,7 @@ fn cb_subres_done_inner(
                 let ok_v = v8::Boolean::new(scope, ok);
                 set_prop(scope, st, "complete", ok_v.into());
                 if ok {
+                    let mut img_dims: Option<(f64, f64)> = None;
                     if let Some(b64_v) = parsed_opt
                         .and_then(|p| get_prop(scope, p, "bodyBase64"))
                         .filter(|v| v.is_string() && v.boolean_value(scope))
@@ -561,12 +499,43 @@ fn cb_subres_done_inner(
                                     let hv = v8::Number::new(tc, h);
                                     set_prop(tc, st, "naturalWidth", wv.into());
                                     set_prop(tc, st, "naturalHeight", hv.into());
+                                    img_dims = Some((w, h));
                                 }
                             }
                             if tc.has_caught() {
                                 tc.reset();
                             }
                         }
+                    }
+                    let has_no_store = parsed_opt
+                        .and_then(|p| get_obj(scope, p, "headers"))
+                        .is_some_and(|hdrs| {
+                            hdrs.get_own_property_names(scope, Default::default())
+                                .is_some_and(|names| {
+                                    (0..names.length()).any(|i| {
+                                        names.get_index(scope, i).is_some_and(|k| {
+                                            k.to_rust_string_lossy(scope)
+                                                .eq_ignore_ascii_case("cache-control")
+                                                && hdrs.get(scope, k).is_some_and(|v| {
+                                                    v.to_rust_string_lossy(scope)
+                                                        .to_ascii_lowercase()
+                                                        .contains("no-store")
+                                                })
+                                        })
+                                    })
+                                })
+                        });
+                    if !has_no_store {
+                        let cors_key = match el_get_attr(scope, el, "crossorigin").as_deref() {
+                            Some(v) if v.trim().eq_ignore_ascii_case("use-credentials") => {
+                                "use-credentials"
+                            }
+                            Some(_) => "anonymous",
+                            None => "no-cors",
+                        };
+                        diting_webidl::record_main_doc_avail_image(
+                            scope, global, &url, cors_key, img_dims,
+                        );
                     }
                 }
             }
@@ -647,7 +616,7 @@ impl JsRuntime {
             let selector = if has_shadow {
                 "*"
             } else {
-                r#"img,input[type="image"],audio,video,track,embed,object,image"#
+                r#"img,input[type="image"],audio,video,track,embed,object,image,use,body[background],link[rel][href]"#
             };
             let sel_v = s_val(tc, selector);
 
@@ -863,34 +832,70 @@ impl JsRuntime {
                         }
                     } else if tag == "embed" {
                         if let Some(raw) = el_get_attr(tc, el, "src") {
-                            if let Some(u) = resolve_subres_url(&raw, base_parsed.as_ref()) {
-                                items.push(SubresItem {
-                                    el,
-                                    err_target: el,
-                                    url: u,
-                                    init: "embed",
-                                    csp: "object",
-                                    rt: "Other",
-                                    dest: "embed",
-                                    flags: 0,
-                                    csp_only: false,
-                                });
+                            if resolve_subres_url(&raw, base_parsed.as_ref()).is_some() {
+                                let ty = el_get_attr(tc, el, "type")
+                                    .unwrap_or_default()
+                                    .trim()
+                                    .to_ascii_lowercase();
+                                let is_media_type = ty.starts_with("image/")
+                                    || ty.starts_with("audio/")
+                                    || ty.starts_with("video/")
+                                    || ty.starts_with("font/");
+                                if !is_media_type {
+                                    diting_webidl::maybe_prepare_object_or_embed(
+                                        tc,
+                                        global,
+                                        el.into(),
+                                    );
+                                } else if let Some(u) =
+                                    resolve_subres_url(&raw, base_parsed.as_ref())
+                                {
+                                    items.push(SubresItem {
+                                        el,
+                                        err_target: el,
+                                        url: u,
+                                        init: "embed",
+                                        csp: "object",
+                                        rt: "Other",
+                                        dest: "embed",
+                                        flags: 0,
+                                        csp_only: false,
+                                    });
+                                }
                             }
                         }
                     } else if tag == "object" {
                         if let Some(raw) = el_get_attr(tc, el, "data") {
-                            if let Some(u) = resolve_subres_url(&raw, base_parsed.as_ref()) {
-                                items.push(SubresItem {
-                                    el,
-                                    err_target: el,
-                                    url: u,
-                                    init: "object",
-                                    csp: "object",
-                                    rt: "Other",
-                                    dest: "object",
-                                    flags: 0,
-                                    csp_only: false,
-                                });
+                            if resolve_subres_url(&raw, base_parsed.as_ref()).is_some() {
+                                let ty = el_get_attr(tc, el, "type")
+                                    .unwrap_or_default()
+                                    .trim()
+                                    .to_ascii_lowercase();
+                                let is_media_type = ty.starts_with("image/")
+                                    || ty.starts_with("audio/")
+                                    || ty.starts_with("video/")
+                                    || ty.starts_with("font/");
+                                if !is_media_type {
+                                    diting_webidl::maybe_prepare_object_or_embed(
+                                        tc,
+                                        global,
+                                        el.into(),
+                                    );
+                                } else if let Some(u) =
+                                    resolve_subres_url(&raw, base_parsed.as_ref())
+                                {
+                                    items.push(SubresItem {
+                                        el,
+                                        err_target: el,
+                                        url: u,
+                                        init: "object",
+                                        csp: "object",
+                                        rt: "Other",
+                                        dest: "object",
+                                        flags: 0,
+                                        csp_only: false,
+                                    });
+                                }
                             }
                         }
                     } else if tag == "image" && ns == "http://www.w3.org/2000/svg" {
@@ -910,6 +915,70 @@ impl JsRuntime {
                                     flags: 0,
                                     csp_only: false,
                                 });
+                            }
+                        }
+                    } else if tag == "use" && ns == "http://www.w3.org/2000/svg" {
+                        let raw = el_get_attr(tc, el, "href")
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| el_get_attr(tc, el, "xlink:href"));
+                        if let Some(raw) = raw.filter(|s| !s.trim().starts_with('#')) {
+                            if let Some(u) = resolve_subres_url(&raw, base_parsed.as_ref()) {
+                                let clean_u = url::Url::parse(&u)
+                                    .map(|mut parsed| {
+                                        parsed.set_fragment(None);
+                                        parsed.to_string()
+                                    })
+                                    .unwrap_or(u);
+                                items.push(SubresItem {
+                                    el,
+                                    err_target: el,
+                                    url: clean_u,
+                                    init: "other",
+                                    csp: "default",
+                                    rt: "Other",
+                                    dest: "",
+                                    flags: 0,
+                                    csp_only: false,
+                                });
+                            }
+                        }
+                    } else if tag == "body" {
+                        if let Some(raw) = el_get_attr(tc, el, "background") {
+                            if let Some(u) = resolve_subres_url(&raw, base_parsed.as_ref()) {
+                                items.push(SubresItem {
+                                    el,
+                                    err_target: el,
+                                    url: u,
+                                    init: "body",
+                                    csp: "img",
+                                    rt: "Image",
+                                    dest: "image",
+                                    flags: 0,
+                                    csp_only: false,
+                                });
+                            }
+                        }
+                    } else if tag == "link" {
+                        let rel = el_get_attr(tc, el, "rel")
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                        let is_prefetch = rel.split_ascii_whitespace().any(|t| t == "prefetch");
+                        let is_manifest = rel.split_ascii_whitespace().any(|t| t == "manifest");
+                        if is_prefetch || is_manifest {
+                            if let Some(raw) = el_get_attr(tc, el, "href") {
+                                if let Some(u) = resolve_subres_url(&raw, base_parsed.as_ref()) {
+                                    items.push(SubresItem {
+                                        el,
+                                        err_target: el,
+                                        url: u,
+                                        init: "link",
+                                        csp: if is_manifest { "manifest" } else { "default" },
+                                        rt: "Other",
+                                        dest: if is_manifest { "manifest" } else { "" },
+                                        flags: 0,
+                                        csp_only: false,
+                                    });
+                                }
                             }
                         }
                     }
@@ -1029,6 +1098,15 @@ impl JsRuntime {
                     }
                 }
             }
+            // CSS Fonts 4 §4.4 & CSS Images / SVG2: trigger demand-loading for
+            // parser-loaded `@font-face` rules and matched CSS image/SVG URLs.
+            if let Some(fonts_obj) = get_obj(tc, doc, "fonts") {
+                let _ = get_prop(tc, fonts_obj, "status");
+                if tc.has_caught() {
+                    tc.reset();
+                }
+            }
+            diting_webidl::boot_doc_css_resources(tc, global, doc);
             if tc.has_caught() {
                 tc.reset();
             }

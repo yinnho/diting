@@ -276,6 +276,7 @@ if (typeof window.addEventListener === 'function') {
           }
           if (!hasNamedFrame) {
             ev.preventDefault();
+            if (typeof globalThis.__ditingFirePing === 'function') globalThis.__ditingFirePing(el);
             var rel = String((el.getAttribute && el.getAttribute('rel')) || '').toLowerCase().split(/\s+/);
             var implicitNoopener = tgt.toLowerCase() === '_blank' && rel.indexOf('opener') === -1;
             var explicitNoopener = rel.indexOf('noopener') !== -1 || rel.indexOf('noreferrer') !== -1;

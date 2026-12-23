@@ -7,7 +7,7 @@
 
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, idx_obj, priv_get_map, priv_set, prop_arr, prop_bool, prop_f64, prop_fn,
-    prop_obj, prop_str, prop_u32, set_prop_bool, webidl_cb,
+    prop_obj, prop_str, prop_u32, set_prop_bool, set_prop_str, webidl_cb,
 };
 use std::sync::atomic::Ordering;
 use v8::Local;
@@ -507,8 +507,60 @@ webidl_cb!(fn cb_deliver_threaded_worker_event(scope, args) -> Option<()> {
         WorkerOutboundEvent::BootstrapError => {
             fire_worker_bootstrap_error(scope, global, worker);
         }
+        WorkerOutboundEvent::TopScriptTiming(t) => {
+            record_worker_top_script_timing(scope, global, &t);
+        }
     }
 });
+
+fn record_worker_top_script_timing(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    t: &crate::worker_bridge::WorkerTopScriptTiming,
+) {
+    let time_origin = prop_obj(scope, global, "performance")
+        .and_then(|p| get_prop(scope, p, "timeOrigin"))
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .unwrap_or(0.0);
+    let t0 = if time_origin > 0.0 && t.start_epoch_ms > 0.0 {
+        (t.start_epoch_ms - time_origin).max(0.0)
+    } else {
+        0.0
+    };
+    let parsed = v8::Object::new(scope);
+    let st_v = v8::Integer::new(scope, i32::from(t.status));
+    set_prop(scope, parsed, "status", st_v.into());
+    set_prop_str(scope, parsed, "url", &t.final_url);
+    set_prop_str(scope, parsed, "final_url", &t.final_url);
+    set_prop_str(scope, parsed, "contentType", &t.content_type);
+    set_prop_str(scope, parsed, "contentEncoding", &t.content_encoding);
+    set_prop_str(scope, parsed, "nextHopProtocol", &t.next_hop_protocol);
+    set_prop_bool(scope, parsed, "fromCache", t.from_cache);
+    let enc_v = v8::Number::new(scope, t.encoded_body_size as f64);
+    let dec_v = v8::Number::new(scope, t.decoded_body_size as f64);
+    set_prop(scope, parsed, "encodedBodySize", enc_v.into());
+    set_prop(scope, parsed, "decodedBodySize", dec_v.into());
+    let hdrs = v8::Object::new(scope);
+    for (k, v) in &t.headers {
+        set_prop_str(scope, hdrs, k, v);
+    }
+    set_prop(scope, parsed, "headers", hdrs.into());
+    let init_s = if t.is_module { "script" } else { "other" };
+    let t0v = v8::Number::new(scope, t0);
+    let uv = v8_str(scope, &t.req_url);
+    let iv = v8_str(scope, init_s);
+    v8::tc_scope!(let tc, scope);
+    let _ = call_global(
+        tc,
+        global,
+        "__recordFetchTiming",
+        &[t0v.into(), uv.into(), iv.into(), parsed.into()],
+    );
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
 
 /// Drain queued CSP violations for the current worker realm (`_OPS.op_csp_take_violations`).
 pub fn flush_worker_csp_violations(scope: &mut v8::PinScope<'_, '_>) {

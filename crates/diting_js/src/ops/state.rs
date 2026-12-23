@@ -152,6 +152,7 @@ pub(crate) struct StreamChannelState {
 pub(crate) struct LiveFetchStream {
     pub(crate) channel: tokio::sync::Mutex<Option<StreamChannelState>>,
     pub(crate) aborted: tokio::sync::watch::Sender<bool>,
+    pub(crate) net_done: tokio::sync::watch::Sender<Option<usize>>,
     pub(crate) recorded: std::sync::atomic::AtomicBool,
     pub(crate) bytes: tokio::sync::Mutex<Vec<u8>>,
     pub(crate) received_bytes: std::sync::atomic::AtomicUsize,
@@ -434,6 +435,7 @@ pub struct JsState {
     /// navigation pipeline (stylesheet + script fetches); the JS fetch/XHR
     /// shims add their own entries locally in the resource clock.
     pub(crate) resource_timings: Rc<std::cell::RefCell<Vec<ResourceTimingRecord>>>,
+    pub(crate) pending_async_rt: std::sync::Arc<std::sync::Mutex<Vec<ResourceTimingRecord>>>,
     pub(crate) codecs: std::cell::RefCell<super::compression::CodecRegistry>,
     pub(crate) text_decoders:
         std::cell::RefCell<std::collections::HashMap<u32, diting_net::StreamTextDecoder>>,
@@ -915,6 +917,7 @@ impl JsState {
             document: Rc::clone(&self.document),
             current_script: Rc::clone(&self.current_script),
             resource_timings: Rc::clone(&self.resource_timings),
+            pending_async_rt: std::sync::Arc::clone(&self.pending_async_rt),
             script_ctx: Rc::clone(&self.script_ctx),
             has_css_transitions: Rc::clone(&self.has_css_transitions),
         }
@@ -1051,6 +1054,7 @@ impl JsState {
             #[cfg(feature = "screenshot")]
             shadow_sheet_parse_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
             resource_timings: Rc::new(std::cell::RefCell::new(Vec::new())),
+            pending_async_rt: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             codecs: std::cell::RefCell::new(super::compression::CodecRegistry::default()),
             text_decoders: std::cell::RefCell::new(std::collections::HashMap::new()),
             preflight_cache: std::sync::Arc::new(std::sync::Mutex::new(

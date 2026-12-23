@@ -969,6 +969,23 @@ impl WorkerInboundCmd {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct WorkerTopScriptTiming {
+    pub req_url: String,
+    pub final_url: String,
+    pub is_module: bool,
+    pub status: u16,
+    pub start_epoch_ms: f64,
+    pub duration_ms: f64,
+    pub encoded_body_size: usize,
+    pub decoded_body_size: usize,
+    pub content_type: String,
+    pub content_encoding: String,
+    pub next_hop_protocol: String,
+    pub from_cache: bool,
+    pub headers: Vec<(String, String)>,
+}
+
 pub enum WorkerOutboundEvent {
     Message(WirePayload),
     RuntimeError {
@@ -978,6 +995,7 @@ pub enum WorkerOutboundEvent {
         colno: i32,
     },
     BootstrapError,
+    TopScriptTiming(Box<WorkerTopScriptTiming>),
 }
 
 impl WorkerOutboundEvent {
@@ -988,6 +1006,9 @@ impl WorkerOutboundEvent {
                 message, filename, ..
             } => message.len().saturating_add(filename.len()).max(64),
             WorkerOutboundEvent::BootstrapError => 64,
+            WorkerOutboundEvent::TopScriptTiming(t) => {
+                t.req_url.len().saturating_add(t.final_url.len()).max(128)
+            }
         }
     }
 }

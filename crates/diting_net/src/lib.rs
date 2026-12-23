@@ -120,6 +120,10 @@ pub struct WireResponseMeta {
     pub content_encoding: String,
     /// Raw wire byte length before decompression, when known.
     pub encoded_body_size: Option<usize>,
+    /// Monotonic timestamp when the first HTTP 1xx interim response arrived.
+    pub first_interim_response_at: Option<std::time::Instant>,
+    /// Monotonic timestamp when the first byte of final response headers arrived.
+    pub final_response_headers_at: Option<std::time::Instant>,
 }
 
 /// Map an HTTP `Version` to Resource Timing `nextHopProtocol`.
@@ -164,11 +168,18 @@ pub fn extract_wire_response_meta(resp: &diting_wire::Response) -> WireResponseM
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(", ");
+    let final_hdr_at = resp
+        .extensions()
+        .get::<diting_wire::ResponseFirstByte>()
+        .map(|fb| fb.0)
+        .unwrap_or_else(std::time::Instant::now);
     WireResponseMeta {
         status_text: Some(extract_response_status_text(resp)),
         next_hop_protocol: extract_next_hop_protocol(resp.version()).to_string(),
         content_encoding,
         encoded_body_size: None,
+        first_interim_response_at: None,
+        final_response_headers_at: Some(final_hdr_at),
     }
 }
 

@@ -57,22 +57,30 @@ pub(crate) fn tao_header_allows(tao_val: Option<&str>, page_origin: &str) -> boo
         if t == "*" {
             return true;
         }
-        if !page_origin.is_empty() && page_origin != "null" && t == page_origin {
+        if !page_origin.is_empty() && t == page_origin {
             return true;
         }
     }
     false
 }
 
-/// Per-hop TAO check: same-origin hops always pass; cross-origin hops must
-/// explicitly allow `*` or exact `page_origin` in `Timing-Allow-Origin`.
-pub(crate) fn tao_hop_allows(
+/// Per-hop TAO check per Fetch §4.9.1:
+/// - When `tainted_origin` is set (cross-origin redirect chain), ONLY `*` matches.
+/// - Otherwise, untainted non-opaque same-origin hops always pass, and cross-origin
+///   or opaque-origin (`"null"`) hops must explicitly allow `*` or exact `page_origin`.
+pub(crate) fn tao_hop_allows_ex(
     hop_url: &str,
     hop_headers: &HashMap<String, String>,
     page_origin: &str,
+    tainted_origin: bool,
 ) -> bool {
     if page_origin.is_empty() {
         return true;
+    }
+    if tainted_origin {
+        return hop_headers
+            .get("timing-allow-origin")
+            .is_some_and(|raw| raw.split(',').any(|tok| tok.trim() == "*"));
     }
     if page_origin != "null" && request_origin(hop_url).as_deref() == Some(page_origin) {
         return true;
@@ -81,6 +89,14 @@ pub(crate) fn tao_hop_allows(
         hop_headers.get("timing-allow-origin").map(String::as_str),
         page_origin,
     )
+}
+
+pub(crate) fn tao_hop_allows(
+    hop_url: &str,
+    hop_headers: &HashMap<String, String>,
+    page_origin: &str,
+) -> bool {
+    tao_hop_allows_ex(hop_url, hop_headers, page_origin, false)
 }
 
 /// True when a `Content-Encoding` header contains at least one non-identity
@@ -298,6 +314,8 @@ pub(crate) struct FetchWalkJsonInput<'a> {
     pub(crate) redirect_start_ms: f64,
     pub(crate) redirect_end_ms: f64,
     pub(crate) response_start_ms: f64,
+    pub(crate) first_interim_response_start_ms: Option<f64>,
+    pub(crate) final_response_headers_start_ms: Option<f64>,
     pub(crate) tao_passed: bool,
     pub(crate) is_opaque_no_cors: bool,
     pub(crate) server_timing: &'a str,
@@ -326,6 +344,8 @@ pub(crate) fn build_fetch_walk_resp(i: &FetchWalkJsonInput<'_>) -> FetchOpRespon
         redirect_start_ms: Some(i.redirect_start_ms),
         redirect_end_ms: Some(i.redirect_end_ms),
         response_start_ms: Some(i.response_start_ms),
+        first_interim_response_start_ms: i.first_interim_response_start_ms,
+        final_response_headers_start_ms: i.final_response_headers_start_ms,
         tao_passed: Some(i.tao_passed),
         is_opaque_no_cors: Some(i.is_opaque_no_cors),
         server_timing: Some(i.server_timing.to_string()),
@@ -519,6 +539,8 @@ pub(super) async fn serve_document_script_preload(
         redirect_start_ms: 0.0,
         redirect_end_ms: 0.0,
         response_start_ms: 0.0,
+        first_interim_response_start_ms: None,
+        final_response_headers_start_ms: None,
         tao_passed,
         is_opaque_no_cors: mode == "no-cors" && is_cross_origin,
         server_timing: &server_timing,
@@ -817,6 +839,8 @@ pub(crate) fn build_stream_walk_resp(
     redirect_start_ms: f64,
     redirect_end_ms: f64,
     response_start_ms: f64,
+    first_interim_response_start_ms: Option<f64>,
+    final_response_headers_start_ms: Option<f64>,
     tao_passed: bool,
     is_opaque_no_cors: bool,
     server_timing: &str,
@@ -845,6 +869,8 @@ pub(crate) fn build_stream_walk_resp(
         redirect_start_ms,
         redirect_end_ms,
         response_start_ms,
+        first_interim_response_start_ms,
+        final_response_headers_start_ms,
         tao_passed,
         is_opaque_no_cors,
         server_timing,
@@ -878,6 +904,8 @@ pub(crate) fn build_terminal_walk_resp(
     redirect_start_ms: f64,
     redirect_end_ms: f64,
     response_start_ms: f64,
+    first_interim_response_start_ms: Option<f64>,
+    final_response_headers_start_ms: Option<f64>,
     tao_passed: bool,
     is_opaque_no_cors: bool,
     server_timing: &str,
@@ -928,6 +956,8 @@ pub(crate) fn build_terminal_walk_resp(
         redirect_start_ms,
         redirect_end_ms,
         response_start_ms,
+        first_interim_response_start_ms,
+        final_response_headers_start_ms,
         tao_passed,
         is_opaque_no_cors,
         server_timing,

@@ -504,6 +504,7 @@ impl JsRuntime {
         ));
         module_loader.set_csp_ref(state.borrow().csp.clone());
         module_loader.set_script_ctx_ref(state.borrow().script_ctx.clone());
+        module_loader.set_pending_async_rt(state.borrow().pending_async_rt.clone());
 
         let _tokio_context = enter_tokio_context();
 
@@ -769,7 +770,9 @@ impl JsRuntime {
             }
             let poll_t0 = std::time::Instant::now();
             let _ = self.runtime.with_scope(|scope| {
-                diting_webidl::webidl::worker_runtime::poll_realm_worker_bridges(scope)
+                let b = diting_webidl::webidl::worker_runtime::poll_realm_worker_bridges(scope);
+                let rt = diting_webidl::flush_pending_async_rt(scope);
+                b + rt
             });
             let worker_csp_vs = self.worker_supervisor.drain_creator_csp_violations();
             if !worker_csp_vs.is_empty() {
@@ -841,7 +844,12 @@ impl JsRuntime {
                             self.flush_csp_violations(None, 0, 0);
                         }
                         let late_bridged = self.runtime.with_scope(|scope| {
-                            diting_webidl::webidl::worker_runtime::poll_realm_worker_bridges(scope)
+                            let b =
+                                diting_webidl::webidl::worker_runtime::poll_realm_worker_bridges(
+                                    scope,
+                                );
+                            let rt = diting_webidl::flush_pending_async_rt(scope);
+                            b + rt
                         });
                         if late_bridged > 0 || late_csp_count > 0 {
                             cx.waker().wake_by_ref();

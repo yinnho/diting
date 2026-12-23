@@ -1402,6 +1402,7 @@ webidl_cb!(pub(crate) fn cb_el_scroll_into_view(scope, args, mut rv) {
         }
     }
 
+    crate::webidl::html::htmlelem_img_srcset::trigger_lazy_imgs_in_view(scope, global, this);
     if smooth_count == 0 {
         promises::resolve_scroll_fn(scope, outer_res_fn, false);
     } else {

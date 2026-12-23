@@ -613,6 +613,20 @@ impl RequestBuilder {
         self
     }
 
+    /// Register a callback invoked on each HTTP 1xx informational response
+    /// (both HTTP/1.1 and HTTP/2).
+    pub fn on_informational<F>(mut self, callback: F) -> RequestBuilder
+    where
+        F: Fn(u16) + Send + Sync + 'static,
+    {
+        if let Ok(ref mut req) = self.request {
+            diting_wire_proto::ext::on_informational(&mut req.0, move |res| {
+                callback(res.status().as_u16());
+            });
+        }
+        self
+    }
+
     /// Build a `Request`, which can be inspected, modified and executed with
     /// [`Client::execute()`].
     #[inline]

@@ -6,7 +6,7 @@ mod preserve_header;
 
 pub use self::{
     h1_reason_phrase::ReasonPhrase,
-    informational::on_informational,
+    informational::{on_informational, ResponseFirstByte},
     preserve_header::{on_preserve_header, OnPreserveHeaderCallback},
 };
 pub(crate) use self::{informational::OnInformational, preserve_header::OnPreserveHeader};

@@ -178,8 +178,50 @@ pub(crate) fn find_active_sw_entry_for_url<'s>(
         let g = scope.get_current_context().global(scope);
         sync_sw_from_host(scope, g);
     }
-    let st = peek_sw_state(scope, global)?;
-    let entry = find_matching_reg_entry(scope, global, st, url)?;
+    if let Some(st) = peek_sw_state(scope, global) {
+        if let Some(entry) = find_matching_reg_entry(scope, global, st, url) {
+            if is_sw_entry_active(scope, entry) {
+                return Some(entry);
+            }
+        }
+    }
+    // Cross-origin navigable lookup against the shared storage-partition SW
+    // store (e.g. a cross-origin iframe controlled by an active SW registered
+    // in another window of the same BrowserContext).
+    let ops = ops_obj(scope, global)?;
+    let uv = v8_str(scope, url);
+    let raw = call_method(scope, ops, "op_sw_lookup_for_url", &[uv.into()])?;
+    let arr = as_arr(raw)?;
+    if arr.length() == 0 {
+        return None;
+    }
+    let tup = idx_arr(scope, arr, 0)?;
+    let sc = idx_str_lossy(scope, tup, 0).unwrap_or_default();
+    let su = idx_str_lossy(scope, tup, 1).unwrap_or_default();
+    let cd = idx_str_lossy(scope, tup, 2).unwrap_or_default();
+    if sc.is_empty() {
+        return None;
+    }
+    let cache = crate::webidl::core::v8_util::priv_get_map(scope, global, b"diting#g:swXoRegs")
+        .unwrap_or_else(|| {
+            let m = v8::Map::new(scope);
+            crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:swXoRegs", m.into());
+            m
+        });
+    let key_s = format!("{sc}\0{su}\0{}", cd.len());
+    let kv = v8_str(scope, &key_s);
+    if let Some(existing) = cache.get(scope, kv.into()).and_then(as_arr) {
+        if is_sw_entry_active(scope, existing) {
+            return Some(existing);
+        }
+    }
+    let g = scope.get_current_context().global(scope);
+    let entry =
+        super::service_worker::create_reg_and_sw_objects(scope, g, &sc, &su, &cd, true, None, None)
+            .ok()?;
+    let tv = v8::Boolean::new(scope, true);
+    entry.set_index(scope, super::service_worker::RE_CLAIMED, tv.into());
+    let _ = cache.set(scope, kv.into(), entry.into());
     is_sw_entry_active(scope, entry).then_some(entry)
 }
 

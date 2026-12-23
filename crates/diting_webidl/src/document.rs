@@ -187,6 +187,7 @@ pub struct ScriptCtxRegistry {
     stack: Vec<ActiveScriptMeta>,
     by_referrer: HashMap<String, ActiveScriptMeta>,
     doc_base_override: Option<String>,
+    render_blocking_urls: std::collections::HashSet<String>,
 }
 
 impl ScriptCtxRegistry {
@@ -272,6 +273,16 @@ impl ScriptCtxRegistry {
                 });
         }
     }
+
+    pub fn mark_render_blocking_url(&mut self, url: &str) {
+        if !url.is_empty() && self.render_blocking_urls.len() < 4096 {
+            self.render_blocking_urls.insert(url.to_string());
+        }
+    }
+
+    pub fn take_render_blocking_url(&mut self, url: &str) -> bool {
+        self.render_blocking_urls.remove(url)
+    }
 }
 
 /// Shared non-layout realm handles attached once per browsing-context `Vm`.
@@ -280,6 +291,7 @@ pub struct RealmSharedHandles {
     pub document: Rc<Document>,
     pub current_script: Rc<RefCell<u32>>,
     pub resource_timings: Rc<RefCell<Vec<ResourceTimingRecord>>>,
+    pub pending_async_rt: std::sync::Arc<std::sync::Mutex<Vec<ResourceTimingRecord>>>,
     pub script_ctx: Rc<RefCell<ScriptCtxRegistry>>,
     pub has_css_transitions: Rc<Cell<bool>>,
 }
@@ -290,6 +302,7 @@ impl Default for RealmSharedHandles {
             document: Document::new(),
             current_script: Rc::new(RefCell::new(0)),
             resource_timings: Rc::new(RefCell::new(Vec::new())),
+            pending_async_rt: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             script_ctx: Rc::new(RefCell::new(ScriptCtxRegistry::default())),
             has_css_transitions: Rc::new(Cell::new(false)),
         }
@@ -464,6 +477,17 @@ pub(crate) fn clear_resource_timings(scope: &v8::PinScope<'_, '_>) {
     });
 }
 
+pub(crate) fn take_pending_async_rt(scope: &v8::PinScope<'_, '_>) -> Vec<ResourceTimingRecord> {
+    with_realm(scope, |st| {
+        st.pending_async_rt
+            .borrow()
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default()
+    })
+    .unwrap_or_default()
+}
+
 pub(crate) fn push_script_ctx(scope: &v8::PinScope<'_, '_>, base_url: &str, nonce: &str) {
     let _ = with_realm(scope, |st| {
         st.script_ctx.borrow().borrow_mut().push(base_url, nonce)
@@ -491,5 +515,14 @@ pub(crate) fn register_script_ctx(
 pub(crate) fn sync_script_doc_base(scope: &v8::PinScope<'_, '_>, base_url: &str) {
     let _ = with_realm(scope, |st| {
         st.script_ctx.borrow().borrow_mut().set_doc_base(base_url)
+    });
+}
+
+pub(crate) fn mark_script_render_blocking(scope: &v8::PinScope<'_, '_>, url: &str) {
+    let _ = with_realm(scope, |st| {
+        st.script_ctx
+            .borrow()
+            .borrow_mut()
+            .mark_render_blocking_url(url)
     });
 }

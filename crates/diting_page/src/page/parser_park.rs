@@ -392,6 +392,8 @@ impl Page {
                     || tag.eq_ignore_ascii_case("embed")
                     || tag.eq_ignore_ascii_case("object")
                     || tag.eq_ignore_ascii_case("image")
+                    || tag.eq_ignore_ascii_case("style")
+                    || tag.eq_ignore_ascii_case("link")
                     || (tag.eq_ignore_ascii_case("input")
                         && node
                             .get_attribute("type")

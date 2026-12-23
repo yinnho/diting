@@ -769,6 +769,8 @@ impl HttpClient {
                                 .trim()
                                 .to_ascii_lowercase(),
                             encoded_body_size: Some(cached.body.len()),
+                            first_interim_response_at: None,
+                            final_response_headers_at: None,
                         };
                         return Ok((cached, meta, true));
                     }
@@ -895,6 +897,16 @@ impl HttpClient {
             if let Some(b) = send_body {
                 req_builder = req_builder.body(b.to_vec());
             }
+            let first_interim_slot: Arc<std::sync::Mutex<Option<std::time::Instant>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            {
+                let slot_cl = Arc::clone(&first_interim_slot);
+                req_builder = req_builder.on_informational(move |_status| {
+                    if let Ok(mut g) = slot_cl.lock() {
+                        g.get_or_insert_with(std::time::Instant::now);
+                    }
+                });
+            }
 
             self.in_flight.fetch_add(1, Ordering::Relaxed);
             let _in_flight = InFlightDecrement(Some(self.in_flight.clone()));
@@ -970,6 +982,7 @@ impl HttpClient {
 
             let mut status = resp.status();
             let mut wire_meta = crate::extract_wire_response_meta(&resp);
+            wire_meta.first_interim_response_at = first_interim_slot.lock().ok().and_then(|g| *g);
             crate::pipeline::absorb_set_cookies(
                 &self.cookie_jar,
                 resp.headers(),

@@ -164,23 +164,105 @@ pub(crate) fn sync_owners_native(scope: &mut v8::PinScope<'_, '_>, st: Local<'_,
     }
 }
 
+fn owner_doc_rt_context<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    st: Local<'_, v8::Object>,
+) -> (Option<Local<'s, v8::Object>>, String, String) {
+    let win = get_prop(scope, st, "owners")
+        .and_then(as_set)
+        .and_then(|set| {
+            let arr = set.as_array(scope);
+            (arr.length() > 0).then(|| idx_obj(scope, arr, 0)).flatten()
+        })
+        .and_then(|ffs_st| prop_obj(scope, ffs_st, "doc"))
+        .and_then(|doc| prop_obj(scope, doc, "defaultView"))
+        .unwrap_or_else(|| Local::new(scope, global));
+    let target_perf = prop_obj(scope, win, "performance");
+    let loc = prop_obj(scope, win, "location");
+    let page_href = loc
+        .and_then(|l| get_prop(scope, l, "href"))
+        .filter(|v| v.boolean_value(scope))
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let page_origin = loc
+        .and_then(|l| get_prop(scope, l, "origin"))
+        .filter(|v| v.boolean_value(scope))
+        .map(|v| v.to_rust_string_lossy(scope))
+        .filter(|s| !s.is_empty() && s != "undefined")
+        .unwrap_or_default();
+    (target_perf, page_origin, page_href)
+}
+
+fn record_font_rt(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    ast: Local<'_, v8::Array>,
+    st: Local<'_, v8::Object>,
+    resolved: &str,
+    parsed_val: Local<'_, v8::Value>,
+) {
+    if resolved.is_empty() || resolved.starts_with("data:") {
+        return;
+    }
+    if get_prop(scope, st, "originClean").is_some_and(|v| v.is_boolean() && !v.boolean_value(scope))
+    {
+        return;
+    }
+    let t0 = ast
+        .get_index(scope, AST_T0)
+        .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
+    let rv_u = v8_str(scope, resolved);
+    let init_v = v8_str(scope, "css");
+    let (target_perf, page_origin, page_href) = owner_doc_rt_context(scope, global, st);
+    let opts = v8::Object::new(scope);
+    if let Some(tp) = target_perf {
+        set_prop(scope, opts, "targetPerf", tp.into());
+    }
+    if !page_origin.is_empty() {
+        let po = v8_str(scope, &page_origin);
+        set_prop(scope, opts, "pageOrigin", po.into());
+    }
+    if !page_href.is_empty() {
+        let ph = v8_str(scope, &page_href);
+        set_prop(scope, opts, "pageHref", ph.into());
+    }
+    v8::tc_scope!(let tc, scope);
+    let _ = crate::webidl::fetch::blob_form::call_global(
+        tc,
+        global,
+        "__recordFetchTiming",
+        &[t0, rv_u.into(), init_v.into(), parsed_val, opts.into()],
+    );
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
+
 fn finish_loaded(
     scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
     face: Local<'_, v8::Object>,
     st: Local<'_, v8::Object>,
 ) {
     let lv = istr(scope, b"loaded");
     set_prop(scope, st, "status", lv.into());
     sync_owners_native(scope, st);
+    super::fontfaceset_api::sync_owners_ready_state(scope, global, st);
     if let Some(res_fn) = prop_fn(scope, st, "resolve") {
         let undef: Local<v8::Value> = v8::undefined(scope).into();
         let _ = res_fn.call(scope, undef, &[face.into()]);
     }
 }
 
-fn finish_error(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Object>) {
+fn finish_error(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    st: Local<'_, v8::Object>,
+) {
     let ev = istr(scope, b"error");
     set_prop(scope, st, "status", ev.into());
+    super::fontfaceset_api::sync_owners_ready_state(scope, global, st);
     let err = new_dom_exception(scope, "A network error occurred.", "NetworkError");
     if let Some(rej_fn) = prop_fn(scope, st, "reject") {
         let undef: Local<v8::Value> = v8::undefined(scope).into();
@@ -270,12 +352,16 @@ fn start_fallback_fetch(
         .and_then(|o| prop_fn(scope, o, "op_fetch_url"))
         .is_some();
     if has_ops {
-        let origin = prop_obj(scope, global, "location")
-            .and_then(|l| get_prop(scope, l, "origin"))
-            .filter(|v| v.boolean_value(scope))
-            .map(|v| v.to_rust_string_lossy(scope))
-            .filter(|s| s != "null")
-            .unwrap_or_default();
+        let origin = idx_obj(scope, ast, AST_ST)
+            .map(|st| owner_doc_rt_context(scope, global, st).1)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                prop_obj(scope, global, "location")
+                    .and_then(|l| get_prop(scope, l, "origin"))
+                    .filter(|v| v.boolean_value(scope))
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default()
+            });
         if let (Some(pr), Some(ok_cb), Some(err_cb)) = (
             call_op_fetch_font(
                 scope,
@@ -287,7 +373,7 @@ fn start_fallback_fetch(
                 &origin,
             ),
             mk_step_cb(scope, ast, 4),
-            mk_step_cb(scope, ast, 7),
+            mk_step_cb(scope, ast, 8),
         ) {
             let _ = pr.then2(scope, ok_cb, err_cb);
             return;
@@ -333,7 +419,7 @@ fn advance_source_loop(
         if kind == "local" {
             let payload = format!("local:{raw}");
             if call_font_validate(scope, global, face_id, &payload) {
-                finish_loaded(scope, face, st);
+                finish_loaded(scope, global, face, st);
                 return;
             }
             continue;
@@ -343,7 +429,7 @@ fn advance_source_loop(
         }
         if raw.starts_with("data:") {
             if call_font_validate(scope, global, face_id, &raw) {
-                finish_loaded(scope, face, st);
+                finish_loaded(scope, global, face, st);
                 return;
             }
             continue;
@@ -394,7 +480,9 @@ fn advance_source_loop(
         let undef: Local<v8::Value> = v8::undefined(scope).into();
         ast.set_index(scope, AST_SW_RESP, undef);
         ast.set_index(scope, AST_SW_B64, undef);
-        let t0 = prop_obj(scope, global, "performance")
+        let (owner_perf, _, _) = owner_doc_rt_context(scope, global, st);
+        let t0 = owner_perf
+            .or_else(|| prop_obj(scope, global, "performance"))
             .and_then(|p| call_method(scope, p, "now", &[]))
             .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
         ast.set_index(scope, AST_T0, t0);
@@ -430,7 +518,7 @@ fn advance_source_loop(
         start_fallback_fetch(scope, global, ast, &resolved);
         return;
     }
-    finish_error(scope, st);
+    finish_error(scope, global, st);
 }
 
 pub(crate) fn start_async_font_load(
@@ -563,7 +651,7 @@ webidl_cb!(fn cb_ff_async_step(scope, global, args) -> Option<()> {
                 if (200.0..300.0).contains(&status)
                     && call_font_validate(scope, global, face_id, &sw_b64)
                 {
-                    finish_loaded(scope, face, st);
+                    finish_loaded(scope, global, face, st);
                     return None;
                 }
                 advance_source_loop(scope, global, ast, cur_idx + 1);
@@ -594,7 +682,7 @@ webidl_cb!(fn cb_ff_async_step(scope, global, args) -> Option<()> {
             if (200.0..300.0).contains(&status) {
                 if let Some(b64) = idx_str_lossy(scope, ast, AST_SW_B64) {
                     if call_font_validate(scope, global, face_id, &b64) {
-                        finish_loaded(scope, face, st);
+                        finish_loaded(scope, global, face, st);
                         return None;
                     }
                 }
@@ -616,32 +704,24 @@ webidl_cb!(fn cb_ff_async_step(scope, global, args) -> Option<()> {
                 as_obj(raw_res)
             };
             if let Some(parsed) = parsed_opt {
-                if !resolved.is_empty() && !resolved.starts_with("data:") {
-                    let t0 = ast
-                        .get_index(scope, AST_T0)
-                        .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
-                    let rv_u = v8_str(scope, &resolved);
-                    let init_v = v8_str(scope, "css");
-                    v8::tc_scope!(let tc, scope);
-                    let _ = crate::webidl::fetch::blob_form::call_global(
-                        tc,
-                        global,
-                        "__recordFetchTiming",
-                        &[t0, rv_u.into(), init_v.into(), parsed.into()],
-                    );
-                }
+                record_font_rt(scope, global, ast, st, &resolved, parsed.into());
                 let status = prop_f64(scope, parsed, "status").unwrap_or(0.0);
                 if (200.0..300.0).contains(&status) {
                     if let Some(b64_v) = get_prop(scope, parsed, "bodyBase64") {
                         if b64_v.is_string() {
                             let b64 = b64_v.to_rust_string_lossy(scope);
                             if call_font_validate(scope, global, face_id, &b64) {
-                                finish_loaded(scope, face, st);
+                                finish_loaded(scope, global, face, st);
                                 return None;
                             }
                         }
                     }
                 }
+            } else {
+                let fail_o = v8::Object::new(scope);
+                let zv = v8::Integer::new(scope, 0);
+                set_prop(scope, fail_o, "status", zv.into());
+                record_font_rt(scope, global, ast, st, &resolved, fail_o.into());
             }
             advance_source_loop(scope, global, ast, cur_idx + 1);
         }
@@ -675,9 +755,16 @@ webidl_cb!(fn cb_ff_async_step(scope, global, args) -> Option<()> {
         6 => {
             let b64 = array_buffer_to_base64(args.get(0));
             if call_font_validate(scope, global, face_id, &b64) {
-                finish_loaded(scope, face, st);
+                finish_loaded(scope, global, face, st);
                 return None;
             }
+            advance_source_loop(scope, global, ast, cur_idx + 1);
+        }
+        8 => {
+            let fail_o = v8::Object::new(scope);
+            let zv = v8::Integer::new(scope, 0);
+            set_prop(scope, fail_o, "status", zv.into());
+            record_font_rt(scope, global, ast, st, &resolved, fail_o.into());
             advance_source_loop(scope, global, ast, cur_idx + 1);
         }
         _ => {

@@ -99,23 +99,347 @@ fn dispatch_frame_event(
     }
 }
 
+pub(crate) enum IframeFetchDisposition {
+    CommitDoc,
+    NonDocSubres,
+    Download,
+}
+
+pub(crate) fn navigable_initiator_of_el(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> &'static str {
+    get_prop(scope, el, "tagName")
+        .and_then(|v| v.to_string(scope))
+        .map(|s| {
+            let t = s.to_rust_string_lossy(scope);
+            if t.eq_ignore_ascii_case("frame") {
+                "frame"
+            } else if t.eq_ignore_ascii_case("object") {
+                "object"
+            } else if t.eq_ignore_ascii_case("embed") {
+                "embed"
+            } else {
+                "iframe"
+            }
+        })
+        .unwrap_or("iframe")
+}
+
+pub(crate) fn extract_iframe_resp_headers(
+    scope: &mut v8::PinScope<'_, '_>,
+    parsed: Option<Local<'_, v8::Object>>,
+) -> (String, String, String, String) {
+    let mut ct = String::new();
+    let mut cd = String::new();
+    let mut csp = String::new();
+    let mut xfo = String::new();
+    if let Some(hdrs) = parsed
+        .and_then(|p| get_prop(scope, p, "headers"))
+        .and_then(as_obj)
+    {
+        if let Some(names) = hdrs.get_own_property_names(scope, Default::default()) {
+            for i in 0..names.length() {
+                if let Some(k) = names.get_index(scope, i) {
+                    let ks = k.to_rust_string_lossy(scope);
+                    if ks.eq_ignore_ascii_case("content-type") {
+                        ct = hdrs
+                            .get(scope, k)
+                            .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
+                            .unwrap_or_default();
+                    } else if ks.eq_ignore_ascii_case("content-disposition") {
+                        cd = hdrs
+                            .get(scope, k)
+                            .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
+                            .unwrap_or_default();
+                    } else if ks.eq_ignore_ascii_case("content-security-policy") {
+                        csp = hdrs
+                            .get(scope, k)
+                            .map(|v| v.to_rust_string_lossy(scope))
+                            .unwrap_or_default();
+                    } else if ks.eq_ignore_ascii_case("x-frame-options") {
+                        xfo = hdrs
+                            .get(scope, k)
+                            .map(|v| v.to_rust_string_lossy(scope))
+                            .unwrap_or_default();
+                    }
+                }
+            }
+        }
+    }
+    (ct, cd, csp, xfo)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_iframe_fetch_rt_and_disposition(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    full_url: &str,
+    page_orig_fallback: &str,
+    t0: f64,
+    report_rt: bool,
+    status: i32,
+    parsed: Option<Local<'_, v8::Object>>,
+    ct: &str,
+    cd_hdr: &str,
+) -> IframeFetchDisposition {
+    let ct_essence = ct.split(';').next().unwrap_or("").trim();
+    let is_attachment = cd_hdr
+        .split(';')
+        .next()
+        .is_some_and(|tok| tok.trim().eq_ignore_ascii_case("attachment"));
+    let is_download = (200..=399).contains(&status)
+        && (is_attachment
+            || ct.contains("pdf")
+            || ct.contains("wordprocessingml")
+            || ct_essence == "application/octet-stream");
+    if is_download {
+        return IframeFetchDisposition::Download;
+    }
+
+    let initiator = navigable_initiator_of_el(scope, el);
+    let is_obj_or_embed = initiator == "object" || initiator == "embed";
+    let is_non_doc_subres = is_obj_or_embed
+        && (200..=399).contains(&status)
+        && !ct_essence.is_empty()
+        && !matches!(
+            ct_essence,
+            "text/html" | "application/xhtml+xml" | "text/plain" | "application/xml" | "text/xml"
+        );
+
+    if report_rt && !full_url.is_empty() && !full_url.starts_with("about:") {
+        let (tp, po_owner, ph_owner) =
+            crate::webidl::perf::perf_rt::owner_rt_context(scope, global, el);
+        let eff_page_orig = if !po_owner.is_empty() {
+            po_owner.as_str()
+        } else {
+            page_orig_fallback
+        };
+        let is_cross = url::Url::parse(full_url)
+            .ok()
+            .map(|u| u.origin().ascii_serialization())
+            .is_some_and(|o| !o.is_empty() && o != eff_page_orig);
+        let tao_passed = if !is_cross {
+            true
+        } else if let Some(p) = parsed {
+            let explicit = get_prop(scope, p, "taoPassed")
+                .filter(|v| v.is_boolean())
+                .map(|v| v.boolean_value(scope));
+            explicit.unwrap_or_else(|| {
+                get_prop(scope, p, "headers")
+                    .and_then(as_obj)
+                    .and_then(|h| {
+                        let names = h.get_own_property_names(scope, Default::default())?;
+                        for i in 0..names.length() {
+                            if let Some(k) = names.get_index(scope, i) {
+                                if k.to_rust_string_lossy(scope)
+                                    .eq_ignore_ascii_case("timing-allow-origin")
+                                {
+                                    return h.get(scope, k).map(|v| v.to_rust_string_lossy(scope));
+                                }
+                            }
+                        }
+                        None
+                    })
+                    .is_some_and(|v| {
+                        crate::webidl::perf::perf_rt::tao_header_allows(&v, eff_page_orig)
+                    })
+            })
+        } else {
+            false
+        };
+        let opts = v8::Object::new(scope);
+        if is_cross {
+            set_prop_bool(scope, opts, "isOpaqueNoCors", true);
+        }
+        crate::webidl::perf::perf_rt::apply_owner_rt_opts(
+            scope,
+            opts,
+            tp,
+            eff_page_orig,
+            &ph_owner,
+        );
+        let t0v: Local<v8::Value> = v8::Number::new(scope, t0).into();
+        let uv: Local<v8::Value> = v8_str(scope, full_url).into();
+        let iv: Local<v8::Value> = v8_str(scope, initiator).into();
+        let pv: Local<v8::Value> = parsed
+            .map(|p| p.into())
+            .unwrap_or_else(|| v8::null(scope).into());
+        // Resource Timing §4.5: cross-origin TAO-fail navigable responses report
+        // fallback timing anchored to the container's load event.
+        if !is_non_doc_subres && (200..=399).contains(&status) && is_cross && !tao_passed {
+            let deferred = v8::Array::new(scope, 5);
+            deferred.set_index(scope, 0, t0v);
+            deferred.set_index(scope, 1, uv);
+            deferred.set_index(scope, 2, iv);
+            deferred.set_index(scope, 3, pv);
+            deferred.set_index(scope, 4, opts.into());
+            set_prop(scope, el, "_ditingDeferredFallbackRt", deferred.into());
+        } else {
+            let undef: Local<v8::Value> = v8::undefined(scope).into();
+            set_prop(scope, el, "_ditingDeferredFallbackRt", undef);
+            v8::tc_scope!(let tc, scope);
+            let _ = call_global(
+                tc,
+                global,
+                "__recordFetchTiming",
+                &[t0v, uv, iv, pv, opts.into()],
+            );
+        }
+    }
+
+    if is_non_doc_subres {
+        IframeFetchDisposition::NonDocSubres
+    } else {
+        IframeFetchDisposition::CommitDoc
+    }
+}
+
+/// HTML §4.2.5.3 declarative `<meta http-equiv="refresh">` content parser.
+/// Returns `(delay_ms, target_url_opt)`.
+pub(crate) fn parse_meta_refresh_content(content: &str) -> Option<(u64, Option<String>)> {
+    let s = content.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut secs: f64 = 0.0;
+    let mut saw_digit = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        saw_digit = true;
+        secs = secs * 10.0 + f64::from(bytes[i] - b'0');
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        let mut frac = 0.1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            saw_digit = true;
+            secs += f64::from(bytes[i] - b'0') * frac;
+            frac *= 0.1;
+            i += 1;
+        }
+    }
+    if !saw_digit {
+        return None;
+    }
+    let delay_ms = (secs.clamp(0.0, 60.0) * 1000.0).round() as u64;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return Some((delay_ms, None));
+    }
+    if matches!(bytes[i], b';' | b',') {
+        i += 1;
+    }
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return Some((delay_ms, None));
+    }
+    let mut rest = &s[i..];
+    if rest.len() >= 3 && rest.as_bytes()[..3].eq_ignore_ascii_case(b"url") {
+        let after_url = rest[3..].trim_start();
+        if let Some(after_eq) = after_url.strip_prefix('=') {
+            rest = after_eq.trim_start();
+        }
+    }
+    let target = if let Some(stripped) = rest.strip_prefix('"') {
+        stripped.split('"').next().unwrap_or("").trim()
+    } else if let Some(stripped) = rest.strip_prefix('\'') {
+        stripped.split('\'').next().unwrap_or("").trim()
+    } else {
+        rest.trim()
+    };
+    if target.is_empty() {
+        Some((delay_ms, None))
+    } else {
+        Some((delay_ms, Some(target.to_string())))
+    }
+}
+
+fn schedule_iframe_meta_refresh(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+    seq: Local<'_, v8::Value>,
+) {
+    let Some(root) = prop_obj(scope, doc, "_root") else {
+        return;
+    };
+    let sel = v8_str(scope, "meta[http-equiv]");
+    let Some(list) = call_method(scope, root, "querySelectorAll", &[sel.into()]).and_then(as_obj)
+    else {
+        return;
+    };
+    let len = prop_u32(scope, list, "length").unwrap_or(0);
+    let he_k = v8_str(scope, "http-equiv");
+    let ct_k = v8_str(scope, "content");
+    for i in 0..len {
+        let Some(meta) = idx_obj(scope, list, i) else {
+            continue;
+        };
+        let he = call_method(scope, meta, "getAttribute", &[he_k.into()])
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        if !he.trim().eq_ignore_ascii_case("refresh") {
+            continue;
+        }
+        let content = call_method(scope, meta, "getAttribute", &[ct_k.into()])
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        let Some((delay_ms, target_opt)) = parse_meta_refresh_content(&content) else {
+            continue;
+        };
+        let target = target_opt.unwrap_or_else(|| prop_str(scope, win, "_url").unwrap_or_default());
+        if target.is_empty() {
+            continue;
+        }
+        if let Some(st_fn) = prop_fn(scope, global, "setTimeout") {
+            let mctx = v8::Array::new(scope, 5);
+            mctx.set_index(scope, 0, v8::Integer::new(scope, 13).into());
+            mctx.set_index(scope, 1, el.into());
+            mctx.set_index(scope, 2, win.into());
+            mctx.set_index(scope, 3, seq);
+            let tv = v8_str(scope, &target);
+            mctx.set_index(scope, 4, tv.into());
+            let cb = mk_fn(scope, cb_run_srcdoc_cb, "", 0, mctx.into());
+            let dv = v8::Number::new(scope, delay_ms as f64);
+            let _ = st_fn.call(scope, global.into(), &[cb.into(), dv.into()]);
+        }
+        break;
+    }
+}
+
 /// Single-stack parser `<img>` loader for elements parsed inside an iframe or
 /// auxiliary popup (`srcdoc`, `blob:`, `data:`, `document.write`, `innerHTML`).
-pub(crate) fn boot_iframe_parser_images_in(
+/// Returns the number of eager images booted.
+pub(crate) fn boot_iframe_parser_images_in_with_barrier(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     root: Local<'_, v8::Object>,
-) {
+    barrier_cb: Option<Local<'_, v8::Function>>,
+) -> i32 {
     v8::tc_scope!(let tc, scope);
-    let sel = v8_str(tc, "img[src]");
+    let sel = v8_str(tc, "img");
     let Some(list) = call_method(tc, root, "querySelectorAll", &[sel.into()]).and_then(as_obj)
     else {
         if tc.has_caught() {
             tc.reset();
         }
-        return;
+        return 0;
     };
+    let lk = v8_str(tc, "loading");
     let len = prop_u32(tc, list, "length").unwrap_or(0);
+    let mut booted = 0i32;
     for i in 0..len {
         let Some(img) = idx_obj(tc, list, i) else {
             continue;
@@ -123,12 +447,35 @@ pub(crate) fn boot_iframe_parser_images_in(
         if prop_bool(tc, img, "_ditingIframeImgBooted") || prop_bool(tc, img, "_ditingRtBooted") {
             continue;
         }
+        let is_lazy = call_method(tc, img, "getAttribute", &[lk.into()])
+            .filter(|v| v.is_string())
+            .is_some_and(|v| {
+                v.to_rust_string_lossy(tc)
+                    .trim()
+                    .eq_ignore_ascii_case("lazy")
+            });
+        if is_lazy {
+            continue;
+        }
         set_prop_bool(tc, img, "_ditingIframeImgBooted", true);
+        if let Some(cb) = barrier_cb {
+            crate::webidl::html::htmlelem_img_win::set_img_barrier_cb(tc, img, cb);
+            booted += 1;
+        }
         crate::webidl::html::htmlelem_img_win::trigger_img_load(tc, global, img);
     }
     if tc.has_caught() {
         tc.reset();
     }
+    booted
+}
+
+pub(crate) fn boot_iframe_parser_images_in(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    root: Local<'_, v8::Object>,
+) {
+    let _ = boot_iframe_parser_images_in_with_barrier(scope, global, root, None);
 }
 
 pub(crate) fn boot_iframe_parser_images(
@@ -141,12 +488,14 @@ pub(crate) fn boot_iframe_parser_images(
     }
 }
 
-fn finish_srcdoc(
+fn finish_srcdoc_load(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
     seq: Local<'_, v8::Value>,
+    guard: Option<Local<'_, v8::Array>>,
 ) {
+    end_srcdoc_inflight(scope, global, guard);
     if !is_seq_live(scope, el, seq) {
         return;
     }
@@ -155,13 +504,13 @@ fn finish_srcdoc(
     let win = prop_obj(scope, el, "_iframeWin");
     if let (Some(doc), Some(win), Some(ev_ctor)) = (doc, win, ev_ctor) {
         let saved_inc = super::iframe_nav::swap_incumbent_window(scope, global, win.into());
-        set_prop_str(scope, doc, "_readyState", "interactive");
-        dispatch_frame_event(scope, ev_ctor, doc, "readystatechange", false);
-        if is_seq_live(scope, el, seq) {
-            dispatch_frame_event(scope, ev_ctor, doc, "DOMContentLoaded", true);
-        }
         if is_seq_live(scope, el, seq) {
             set_prop_str(scope, doc, "_readyState", "complete");
+            if let Some(wperf) = prop_obj(scope, win, "performance") {
+                crate::webidl::perf::perf_api::stamp_perf_lifecycle_timing(
+                    scope, global, wperf, "complete",
+                );
+            }
             dispatch_frame_event(scope, ev_ctor, doc, "readystatechange", false);
             if get_prop(scope, win, "onload").is_none_or(|v| v.is_null_or_undefined())
                 && !super::iframe_nav::is_sandboxed_no_scripts(scope, el)
@@ -189,6 +538,11 @@ fn finish_srcdoc(
             if is_seq_live(scope, el, seq) {
                 let win_et = super::iframe_proxy::event_target_for_iframe_win(scope, global, win);
                 dispatch_frame_event(scope, ev_ctor, win_et, "load", false);
+                if let Some(wperf) = prop_obj(scope, win, "performance") {
+                    crate::webidl::perf::perf_api::stamp_perf_lifecycle_timing(
+                        scope, global, wperf, "load-end",
+                    );
+                }
                 if is_seq_live(scope, el, seq)
                     && !super::iframe_nav::is_sandboxed_no_scripts(scope, el)
                 {
@@ -240,9 +594,28 @@ fn finish_srcdoc(
             }
         }
         super::iframe_nav::restore_incumbent_window(scope, global, saved_inc);
+        if is_seq_live(scope, el, seq) {
+            schedule_iframe_meta_refresh(scope, global, el, doc, win, seq);
+        }
     }
     if !is_seq_live(scope, el, seq) {
         return;
+    }
+    // Emit any deferred cross-origin TAO-fail fallback RT entry right before
+    // container `load` so its `duration` / `responseEnd` reflects child load.
+    if let Some(def_arr) = get_prop(scope, el, "_ditingDeferredFallbackRt").and_then(as_arr) {
+        let undef: Local<v8::Value> = v8::undefined(scope).into();
+        set_prop(scope, el, "_ditingDeferredFallbackRt", undef);
+        if let (Some(a0), Some(a1), Some(a2), Some(a3), Some(a4)) = (
+            def_arr.get_index(scope, 0),
+            def_arr.get_index(scope, 1),
+            def_arr.get_index(scope, 2),
+            def_arr.get_index(scope, 3),
+            def_arr.get_index(scope, 4),
+        ) {
+            v8::tc_scope!(let tc, scope);
+            let _ = call_global(tc, global, "__recordFetchTiming", &[a0, a1, a2, a3, a4]);
+        }
     }
     if priv_get(scope, global, b"diting#g:frameEvent").is_some_and(|v| v.is_function()) {
         let nk = v8_str(scope, "navigated");
@@ -252,6 +625,96 @@ fn finish_srcdoc(
     if let Some(ev_ctor) = ev_ctor {
         dispatch_frame_event(scope, ev_ctor, el, "load", false);
     }
+}
+
+fn finish_srcdoc_dcl(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    seq: Local<'_, v8::Value>,
+    guard: Option<Local<'_, v8::Array>>,
+) {
+    if !is_seq_live(scope, el, seq) {
+        end_srcdoc_inflight(scope, global, guard);
+        return;
+    }
+    let ev_ctor = prop_fn(scope, global, "Event");
+    let doc = prop_obj(scope, el, "_iframeDoc");
+    let win = prop_obj(scope, el, "_iframeWin");
+    if let (Some(doc), Some(win), Some(ev_ctor)) = (doc, win, ev_ctor) {
+        let saved_inc = super::iframe_nav::swap_incumbent_window(scope, global, win.into());
+        set_prop_str(scope, doc, "_readyState", "interactive");
+        if let Some(wperf) = prop_obj(scope, win, "performance") {
+            crate::webidl::perf::perf_api::stamp_perf_lifecycle_timing(
+                scope,
+                global,
+                wperf,
+                "interactive",
+            );
+        }
+        dispatch_frame_event(scope, ev_ctor, doc, "readystatechange", false);
+        if is_seq_live(scope, el, seq) {
+            dispatch_frame_event(scope, ev_ctor, doc, "DOMContentLoaded", true);
+            if let Some(wperf) = prop_obj(scope, win, "performance") {
+                crate::webidl::perf::perf_api::stamp_perf_lifecycle_timing(
+                    scope, global, wperf, "dcl-end",
+                );
+            }
+        }
+        super::iframe_nav::restore_incumbent_window(scope, global, saved_inc);
+        if !is_seq_live(scope, el, seq) {
+            end_srcdoc_inflight(scope, global, guard);
+            return;
+        }
+        // Barrier state: [0: kind=12, 1: remaining_i32, 2: done_bool, 3: el, 4: seq, 5: guard]
+        let bctx = v8::Array::new(scope, 6);
+        bctx.set_index(scope, 0, v8::Integer::new(scope, 12).into());
+        bctx.set_index(scope, 1, v8::Integer::new(scope, 0).into());
+        bctx.set_index(scope, 2, v8::Boolean::new(scope, false).into());
+        bctx.set_index(scope, 3, el.into());
+        bctx.set_index(scope, 4, seq);
+        if let Some(g) = guard {
+            bctx.set_index(scope, 5, g.into());
+        } else {
+            bctx.set_index(scope, 5, v8::undefined(scope).into());
+        }
+        let tick_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 0, bctx.into());
+        let mut pending = 0i32;
+        if let Some(root) = prop_obj(scope, doc, "_root") {
+            pending +=
+                boot_iframe_parser_images_in_with_barrier(scope, global, root, Some(tick_fn));
+        }
+        if crate::webidl::html::htmlelem_img_win::wait_doc_inflight_imgs(scope, doc, tick_fn) {
+            pending += 1;
+        }
+        if crate::webidl::dom::domhit_subres::boot_iframe_stylesheets(
+            scope, global, doc, win, tick_fn,
+        ) {
+            pending += 1;
+        }
+        if crate::webidl::dom::domhit_subres::boot_doc_css_resources(
+            scope,
+            global,
+            doc,
+            Some(tick_fn),
+        ) {
+            pending += 1;
+        }
+        if pending > 0 {
+            bctx.set_index(scope, 1, v8::Integer::new(scope, pending).into());
+            // Safety cap so unreachable subresources never stall iframe load indefinitely.
+            if let Some(st_fn) = prop_fn(scope, global, "setTimeout") {
+                let to_ctx = v8::Array::new(scope, 2);
+                to_ctx.set_index(scope, 0, v8::Integer::new(scope, 14).into());
+                to_ctx.set_index(scope, 1, bctx.into());
+                let to_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 0, to_ctx.into());
+                let ms = v8::Integer::new(scope, 5000);
+                let _ = st_fn.call(scope, global.into(), &[to_fn.into(), ms.into()]);
+            }
+            return;
+        }
+    }
+    finish_srcdoc_load(scope, global, el, seq, guard);
 }
 
 pub(crate) fn resolve_iframe_module_url(spec: &str, base_url: &str) -> String {
@@ -369,8 +832,7 @@ fn run_srcdoc_step(
         return;
     }
     if super::iframe_nav::is_sandboxed_no_scripts(scope, el) {
-        finish_srcdoc(scope, global, el, seq);
-        end_srcdoc_inflight(scope, global, guard);
+        finish_srcdoc_dcl(scope, global, el, seq, guard);
         return;
     }
     let slot = idx_i32(scope, rctx, 1).unwrap_or(-1);
@@ -499,7 +961,11 @@ fn run_srcdoc_step(
                 fctx.set_index(scope, 5, cred_v.into());
                 let fetch_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 0, fctx.into());
 
-                let ectx = v8::Array::new(scope, 5);
+                let rt_t0 = prop_obj(scope, win, "performance")
+                    .or_else(|| prop_obj(scope, global, "performance"))
+                    .and_then(|p| call_method(scope, p, "now", &[]))
+                    .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
+                let ectx = v8::Array::new(scope, 6);
                 let k3 = v8::Integer::new(scope, 3);
                 let mv = v8::Boolean::new(scope, is_mod);
                 ectx.set_index(scope, 0, k3.into());
@@ -507,6 +973,7 @@ fn run_srcdoc_step(
                 ectx.set_index(scope, 2, s.into());
                 ectx.set_index(scope, 3, mv.into());
                 ectx.set_index(scope, 4, av.into());
+                ectx.set_index(scope, 5, rt_t0);
                 let eval_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 1, ectx.into());
 
                 let nctx = v8::Array::new(scope, 3);
@@ -536,7 +1003,6 @@ fn run_srcdoc_step(
         }
         return;
     }
-    boot_iframe_parser_images(scope, global, doc);
     let mut deferred = false;
     if let Some(st_fn) = prop_fn(scope, global, "setTimeout") {
         let fctx = v8::Array::new(scope, 4);
@@ -556,8 +1022,7 @@ fn run_srcdoc_step(
             .is_some();
     }
     if !deferred {
-        end_srcdoc_inflight(scope, global, guard);
-        finish_srcdoc(scope, global, el, seq);
+        finish_srcdoc_dcl(scope, global, el, seq, guard);
     }
 }
 
@@ -701,9 +1166,10 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
         // 0: finish()
         0 => {
             let guard = idx_arr(scope, ctx, 3);
-            end_srcdoc_inflight(scope, global, guard);
             if let (Some(el), Some(seq)) = (idx_obj(scope, ctx, 1), ctx.get_index(scope, 2)) {
-                finish_srcdoc(scope, global, el, seq);
+                finish_srcdoc_dcl(scope, global, el, seq, guard);
+            } else {
+                end_srcdoc_inflight(scope, global, guard);
             }
         }
         // 1: step()
@@ -791,28 +1257,46 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
                 return None;
             }
             let abs_url = idx_str(scope, ctx, 4).unwrap_or_default();
+            let rt_t0 = ctx
+                .get_index(scope, 5)
+                .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
             let slot = idx_i32(scope, rctx, 1).unwrap_or(-1);
-            let fetched_pair = {
+            let parsed_opt = crate::webidl::core::v8_util::as_obj_or_parse_json(scope, args.get(0));
+            if !abs_url.is_empty() && !abs_url.starts_with("data:") {
+                let (tp, po, ph) =
+                    crate::webidl::perf::perf_rt::owner_rt_context(scope, global, win);
+                let opts = v8::Object::new(scope);
+                crate::webidl::perf::perf_rt::apply_owner_rt_opts(scope, opts, tp, &po, &ph);
+                let uv = v8_str(scope, &abs_url);
+                let iv = v8_str(scope, "script");
+                let pv: Local<v8::Value> = parsed_opt
+                    .map(|p| p.into())
+                    .unwrap_or_else(|| v8::null(scope).into());
                 v8::tc_scope!(let tc, scope);
-                crate::webidl::core::v8_util::as_obj_or_parse_json(tc, args.get(0))
-                    .and_then(|p| {
-                        let st = prop_i32(tc, p, "status").unwrap_or(0);
-                        if (200..=299).contains(&st) {
-                            let body = prop_str(tc, p, "body")?;
-                            let final_u = prop_str(tc, p, "url")
-                                .filter(|u| !u.is_empty())
-                                .unwrap_or_else(|| abs_url.clone());
-                            let ct = super::iframe_module::extract_response_content_type(tc, p);
-                            if is_mod && !super::iframe_module::is_iframe_js_mime(&ct) {
-                                None
-                            } else {
-                                Some((body, final_u))
-                            }
-                        } else {
-                            None
-                        }
-                    })
-            };
+                let _ = call_global(
+                    tc,
+                    global,
+                    "__recordFetchTiming",
+                    &[rt_t0, uv.into(), iv.into(), pv, opts.into()],
+                );
+            }
+            let fetched_pair = parsed_opt.and_then(|p| {
+                let st = prop_i32(scope, p, "status").unwrap_or(0);
+                if (200..=299).contains(&st) {
+                    let body = prop_str(scope, p, "body")?;
+                    let final_u = prop_str(scope, p, "url")
+                        .filter(|u| !u.is_empty())
+                        .unwrap_or_else(|| abs_url.clone());
+                    let ct = super::iframe_module::extract_response_content_type(scope, p);
+                    if is_mod && !super::iframe_module::is_iframe_js_mime(&ct) {
+                        None
+                    } else {
+                        Some((body, final_u))
+                    }
+                } else {
+                    None
+                }
+            });
             if let Some((body, final_u)) = fetched_pair {
                 if is_mod {
                     let mod_url = if final_u.is_empty() {
@@ -922,6 +1406,60 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
                 args.get(0),
                 kind == 11,
             );
+        }
+        // 12: iframe subresource load barrier tick
+        12 => {
+            if idx_bool(scope, ctx, 2) {
+                return None;
+            }
+            let rem = idx_i32(scope, ctx, 1).unwrap_or(1) - 1;
+            ctx.set_index(scope, 1, v8::Integer::new(scope, rem).into());
+            if rem <= 0 {
+                ctx.set_index(scope, 2, v8::Boolean::new(scope, true).into());
+                let guard = idx_arr(scope, ctx, 5);
+                if let (Some(el), Some(seq)) = (idx_obj(scope, ctx, 3), ctx.get_index(scope, 4)) {
+                    finish_srcdoc_load(scope, global, el, seq, guard);
+                } else {
+                    end_srcdoc_inflight(scope, global, guard);
+                }
+            }
+        }
+        // 13: `<meta http-equiv="refresh">` scheduled navigation
+        13 => {
+            if let (Some(el), Some(win), Some(seq)) = (
+                idx_obj(scope, ctx, 1),
+                idx_obj(scope, ctx, 2),
+                ctx.get_index(scope, 3),
+            ) {
+                if is_seq_live(scope, el, seq) {
+                    let target = idx_str_lossy(scope, ctx, 4).unwrap_or_default();
+                    if !target.is_empty() {
+                        super::iframe_nav::frame_loc_navigate(
+                            scope,
+                            global,
+                            win,
+                            Some(el),
+                            &target,
+                        );
+                    }
+                }
+            }
+        }
+        // 14: iframe subresource load barrier safety timeout
+        14 => {
+            if let Some(bctx) = idx_arr(scope, ctx, 1) {
+                if !idx_bool(scope, bctx, 2) {
+                    bctx.set_index(scope, 2, v8::Boolean::new(scope, true).into());
+                    let guard = idx_arr(scope, bctx, 5);
+                    if let (Some(el), Some(seq)) =
+                        (idx_obj(scope, bctx, 3), bctx.get_index(scope, 4))
+                    {
+                        finish_srcdoc_load(scope, global, el, seq, guard);
+                    } else {
+                        end_srcdoc_inflight(scope, global, guard);
+                    }
+                }
+            }
         }
         _ => {}
     }

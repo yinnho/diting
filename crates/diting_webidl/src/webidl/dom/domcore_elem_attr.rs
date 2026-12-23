@@ -302,7 +302,9 @@ pub(crate) fn finish_class_name_write(
 fn is_special_set_attr(n_str: &str) -> bool {
     match n_str.as_bytes().first().copied() {
         Some(b'c') => n_str == "class",
-        Some(b'd' | b'D') => n_str.eq_ignore_ascii_case("disabled"),
+        Some(b'd' | b'D') => {
+            n_str.eq_ignore_ascii_case("disabled") || n_str.eq_ignore_ascii_case("data")
+        }
         Some(b'f' | b'F') => n_str.eq_ignore_ascii_case("form"),
         Some(b'h') => n_str == "href",
         Some(b'i' | b'I') => n_str.eq_ignore_ascii_case("id"),
@@ -641,9 +643,24 @@ fn set_element_attr_impl(
                             Some(val_s.into()),
                         );
                     }
+                } else if tag.eq_ignore_ascii_case("EMBED")
+                    && (get_prop(scope, this, "isConnected")
+                        .is_some_and(|v| v.boolean_value(scope))
+                        || super::domcore_scan::in_iframe_doc_root(scope, this.into()))
+                {
+                    super::domhit_subres::maybe_prepare_object_or_embed(scope, global, this.into());
                 }
             }
         }
+    }
+    if n_s == "data"
+        && (get_prop(scope, this, "isConnected").is_some_and(|v| v.boolean_value(scope))
+            || super::domcore_scan::in_iframe_doc_root(scope, this.into()))
+        && get_prop(scope, this, "tagName")
+            .and_then(|v| v.to_string(scope))
+            .is_some_and(|s| s.to_rust_string_lossy(scope).eq_ignore_ascii_case("OBJECT"))
+    {
+        super::domhit_subres::maybe_prepare_object_or_embed(scope, global, this.into());
     }
     if n_s == "href" || n_s == "xlink:href" {
         let is_svg_script = get_prop(scope, this, "localName")

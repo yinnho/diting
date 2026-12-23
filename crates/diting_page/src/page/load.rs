@@ -189,6 +189,9 @@ pub(super) struct CssImportContext {
     pub(super) blocked_urls: Arc<[String]>,
     pub(super) doc_csp: Option<Arc<diting_js::security::CspPolicyList>>,
     pub(super) imported_log: Option<ImportedCssLog>,
+    pub(super) media_vp: (f32, f32),
+    pub(super) media_type: diting_js::CssMediaType,
+    pub(super) media_overrides: diting_js::MediaOverrides,
     pub(super) import_count: Arc<AtomicUsize>,
     pub(super) expanded_bytes: Arc<AtomicUsize>,
     pub(super) sem: Arc<tokio::sync::Semaphore>,
@@ -212,10 +215,25 @@ impl CssImportContext {
             blocked_urls,
             doc_csp,
             imported_log,
+            media_vp: (1280.0, 800.0),
+            media_type: diting_js::CssMediaType::Screen,
+            media_overrides: diting_js::MediaOverrides::default(),
             import_count: Arc::new(AtomicUsize::new(0)),
             expanded_bytes: Arc::new(AtomicUsize::new(0)),
             sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CSS_IMPORTS)),
         }
+    }
+
+    pub(super) fn with_media_env(
+        mut self,
+        media_vp: (f32, f32),
+        media_type: diting_js::CssMediaType,
+        media_overrides: diting_js::MediaOverrides,
+    ) -> Self {
+        self.media_vp = media_vp;
+        self.media_type = media_type;
+        self.media_overrides = media_overrides;
+        self
     }
 }
 
@@ -400,12 +418,43 @@ fn wrap_imported_css(body: &str, modifiers: &str) -> String {
     format!("@media {m} {{\n{body}\n}}")
 }
 
+fn import_media_query(modifiers: &str) -> &str {
+    let m = modifiers.trim();
+    if m.is_empty() {
+        return "";
+    }
+    let lower = m.to_ascii_lowercase();
+    if lower == "layer" {
+        return "";
+    }
+    if let Some(after_kw) = lower.strip_prefix("layer") {
+        let orig_after = &m[5..];
+        if after_kw.starts_with(char::is_whitespace) {
+            return orig_after.trim();
+        }
+        if orig_after.starts_with('(') {
+            if let Some(close) = orig_after.find(')') {
+                return orig_after[close + 1..].trim();
+            }
+        }
+    }
+    m
+}
+
+pub(super) struct ImportedCssEntry {
+    pub(super) url: String,
+    pub(super) response: Response,
+    pub(super) start_ms: f64,
+    pub(super) dur_ms: f64,
+    pub(super) render_blocking: bool,
+    pub(super) parent_origin_clean: bool,
+}
+
 /// Resolve and inline leading CSS `@import` rules (up to depth 3) per CSS
 /// Cascade L4 §6.2, honoring `@charset` / parent encoding fallback, media
 /// query wrappers, cycle detection, and the WHATWG stylesheet MIME/status gate.
 /// Sibling `@import` fetches run concurrently while splicing back in exact
-pub(super) type ImportedCssLog =
-    std::sync::Arc<std::sync::Mutex<Vec<(String, Response, f64, f64)>>>;
+pub(super) type ImportedCssLog = std::sync::Arc<std::sync::Mutex<Vec<ImportedCssEntry>>>;
 
 fn tao_allows_origin(tao: &str, origin: &str) -> bool {
     let valid_origin = !origin.is_empty() && origin != "null";
@@ -538,6 +587,7 @@ pub(super) fn build_rt_record(
 
 /// Expand `@import` rules recursively while preserving CSS
 /// cascade source order.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn expand_css_imports<'a>(
     css: &'a str,
     base_url: &'a Url,
@@ -545,6 +595,8 @@ pub(super) fn expand_css_imports<'a>(
     ctx: &'a CssImportContext,
     depth: usize,
     visited: &'a HashSet<String>,
+    parent_render_blocking: bool,
+    parent_origin_clean: bool,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'a>> {
     Box::pin(async move {
         if depth >= MAX_CSS_IMPORT_DEPTH
@@ -678,7 +730,17 @@ pub(super) fn expand_css_imports<'a>(
             if ctx.expanded_bytes.load(Ordering::Relaxed) >= MAX_EXPANDED_CSS_BYTES {
                 return None;
             }
-            let fetched_sheet: Option<(String, &'static str, Url)> = if resolved.scheme() == "data"
+            let mq = import_media_query(modifiers);
+            let child_rb = parent_render_blocking
+                && (mq.is_empty()
+                    || diting_js::media_query_applies_with(
+                        mq,
+                        ctx.media_vp,
+                        ctx.media_type,
+                        &ctx.media_overrides,
+                    ));
+            let fetched_sheet: Option<(String, &'static str, Url, bool)> = if resolved.scheme()
+                == "data"
             {
                 decode_data_uri(resolved_str).map(|bytes| {
                     let ct = resolved_str
@@ -686,7 +748,7 @@ pub(super) fn expand_css_imports<'a>(
                         .and_then(|s| s.split(',').next());
                     let (decoded, enc) =
                         diting_net::decode_css_stylesheet(&bytes, ct, Some(parent_encoding));
-                    (decoded, enc, base_url.clone())
+                    (decoded, enc, base_url.clone(), parent_origin_clean)
                 })
             } else {
                 let _permit = ctx.sem.acquire().await.ok()?;
@@ -708,14 +770,18 @@ pub(super) fn expand_css_imports<'a>(
                 match fetched {
                     Ok(Ok(resp)) => {
                         let imp_dur_ms = imp_t0.elapsed().as_secs_f64() * 1000.0;
+                        let child_origin_clean = parent_origin_clean
+                            && response_is_same_origin_chain(&resp, Some(resolved), &ctx.doc_url);
                         if let Some(log) = ctx.imported_log.as_ref() {
                             if let Ok(mut guard) = log.lock() {
-                                guard.push((
-                                    resolved_str.clone(),
-                                    resp.clone(),
-                                    imp_start_ms,
-                                    imp_dur_ms,
-                                ));
+                                guard.push(ImportedCssEntry {
+                                    url: resolved_str.clone(),
+                                    response: resp.clone(),
+                                    start_ms: imp_start_ms,
+                                    dur_ms: imp_dur_ms,
+                                    render_blocking: child_rb,
+                                    parent_origin_clean,
+                                });
                             }
                         }
                         if super::scripts_security::subresource_passes_corp_and_sri(
@@ -732,7 +798,7 @@ pub(super) fn expand_css_imports<'a>(
                                 resp.content_type(),
                                 Some(parent_encoding),
                             );
-                            Some((decoded, enc, resp.url))
+                            Some((decoded, enc, resp.url, child_origin_clean))
                         } else {
                             None
                         }
@@ -740,7 +806,7 @@ pub(super) fn expand_css_imports<'a>(
                     _ => None,
                 }
             };
-            let (child_css, child_enc, child_base) = fetched_sheet?;
+            let (child_css, child_enc, child_base, child_origin_clean) = fetched_sheet?;
             if ctx
                 .expanded_bytes
                 .fetch_add(child_css.len(), Ordering::Relaxed)
@@ -758,6 +824,8 @@ pub(super) fn expand_css_imports<'a>(
                 ctx,
                 depth + 1,
                 &child_visited,
+                child_rb,
+                child_origin_clean,
             )
             .await;
             Some(wrap_imported_css(&expanded, modifiers))
@@ -949,7 +1017,8 @@ body { margin: 0; }"#;
             None,
             None,
         );
-        let expanded = expand_css_imports(css, &doc_url, "utf-8", &ctx, 0, &visited).await;
+        let expanded =
+            expand_css_imports(css, &doc_url, "utf-8", &ctx, 0, &visited, true, true).await;
         let first_idx = expanded.find(".first{color:red}").expect("first import");
         let second_idx = expanded
             .find("@media screen {\n.second{color:blue}\n}")
@@ -982,7 +1051,8 @@ body { color: green; }"#;
             Some(Arc::new(csp)),
             None,
         );
-        let expanded = expand_css_imports(css, &doc_url, "utf-8", &ctx, 0, &visited).await;
+        let expanded =
+            expand_css_imports(css, &doc_url, "utf-8", &ctx, 0, &visited, true, true).await;
         assert!(
             !expanded.contains(".blocked"),
             "CSP style-src 'self' must block data: @import: {expanded}"

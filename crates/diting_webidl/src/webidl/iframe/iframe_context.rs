@@ -603,6 +603,13 @@ pub(crate) fn ensure_child_context_for_win<'s>(
                 is_sb_opaque,
             );
         }
+        // Install child-realm `PerformanceObserver` so `supportedEntryTypes`
+        // returns a frozen Array from this iframe's realm.
+        crate::webidl::perf::perf_observer::install_child_perf_observer(
+            cscope,
+            top_global,
+            child_proxy,
+        );
         // Snapshot pristine event constructors + `dispatchEvent` + value setters
         // for the child iframe realm so native keyboard/mouse/input synthesis
         // constructs events in the iframe's own realm and ignores author poisoning.

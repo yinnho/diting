@@ -178,6 +178,8 @@ pub(crate) struct FetchOpResponse {
     pub redirect_start_ms: Option<f64>,
     pub redirect_end_ms: Option<f64>,
     pub response_start_ms: Option<f64>,
+    pub first_interim_response_start_ms: Option<f64>,
+    pub final_response_headers_start_ms: Option<f64>,
     pub tao_passed: Option<bool>,
     pub is_opaque_no_cors: Option<bool>,
     pub server_timing: Option<String>,
@@ -352,6 +354,12 @@ impl FetchOpResponse {
         if let Some(n) = self.response_start_ms {
             v8_set_f64(scope, obj, "responseStartMs", n);
         }
+        if let Some(n) = self.first_interim_response_start_ms {
+            v8_set_f64(scope, obj, "firstInterimResponseStartMs", n);
+        }
+        if let Some(n) = self.final_response_headers_start_ms {
+            v8_set_f64(scope, obj, "finalResponseHeadersStartMs", n);
+        }
         if let Some(b) = self.tao_passed {
             v8_set_bool(scope, obj, "taoPassed", b);
         }
@@ -401,7 +409,8 @@ impl ToV8Object for FetchOpResponse {
     }
 }
 
-/// Chunk / control reply for `__DITING_STREAM_READ` and `__DITING_STREAM_ABORT`.
+/// Chunk / control reply for `__DITING_STREAM_READ`, `__DITING_STREAM_ABORT`,
+/// and `__DITING_STREAM_WAIT_DONE`.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FetchStreamReply {
     pub done: Option<bool>,
@@ -409,6 +418,8 @@ pub(crate) struct FetchStreamReply {
     pub error: Option<String>,
     /// Raw chunk bytes materialized directly as a zero-copy `v8::Uint8Array`.
     pub chunk: Option<Vec<u8>>,
+    /// Total decoded body bytes observed over the wire when stream finishes.
+    pub total_bytes: Option<usize>,
 }
 
 impl FetchStreamReply {
@@ -433,6 +444,9 @@ impl FetchStreamReply {
             if let Some(u8a) = v8::Uint8Array::new(scope, ab, 0, len) {
                 v8_set_val(scope, obj, "chunk", u8a.into());
             }
+        }
+        if let Some(total) = self.total_bytes {
+            v8_set_f64(scope, obj, "totalBytes", total as f64);
         }
         obj.into()
     }

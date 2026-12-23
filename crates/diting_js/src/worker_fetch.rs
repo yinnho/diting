@@ -31,7 +31,7 @@ impl Drop for SyncImportThreadGuard {
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use diting_net::ResourceType;
 use diting_webidl::webidl::worker_runtime::SyncImportFetcher;
-use diting_webidl::worker_bridge::WorkerSpawnSpec;
+use diting_webidl::worker_bridge::{WorkerSpawnSpec, WorkerTopScriptTiming};
 
 use crate::module_loader::is_javascript_mime_essence;
 use crate::ops::{
@@ -48,6 +48,7 @@ pub(crate) struct ResolvedTopScript {
     pub resp_reporting_endpoints: Option<String>,
     pub resp_report_to: Option<String>,
     pub resp_referrer_policy: Option<String>,
+    pub timing: Option<WorkerTopScriptTiming>,
 }
 
 fn preserve_redirect_fragment(requested_url: &str, final_url: &str) -> String {
@@ -203,6 +204,7 @@ pub(crate) async fn fetch_worker_http_script(
     corp_initiator: Option<&str>,
     worker_seq_base: u64,
     seq_counter: &AtomicU64,
+    out_timing: Option<&mut Option<WorkerTopScriptTiming>>,
 ) -> Result<ResolvedTopScript, String> {
     let parsed = url::Url::parse(req_url).map_err(|e| format!("Invalid worker URL: {e}"))?;
     validate_fetch_url(&parsed)?;
@@ -316,6 +318,7 @@ pub(crate) async fn fetch_worker_http_script(
                                 ),
                                 resp_report_to: header_ci(&hdr_map, "report-to"),
                                 resp_referrer_policy: header_ci(&hdr_map, "referrer-policy"),
+                                timing: None,
                             });
                         }
                         InterceptResolution::Continue { url, .. } => {
@@ -341,8 +344,13 @@ pub(crate) async fn fetch_worker_http_script(
     }
     let limit = fetch_body_byte_limit();
 
+    let start_epoch_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0);
+    let started_mono = std::time::Instant::now();
     let send_cookies = credentials != "omit";
-    let (status, raw_final_url, hdr_map, body_bytes) = if let Some(hc) =
+    let (status, raw_final_url, hdr_map, body_bytes, from_cache, next_hop_proto) = if let Some(hc) =
         env.http_client.as_ref().filter(|_| send_cookies)
     {
         let fresh_client = hc.clone_fresh_pool();
@@ -401,7 +409,14 @@ pub(crate) async fn fetch_worker_http_script(
                 })
                 .or_insert_with(|| v.clone());
         }
-        (resp.status, resp.url.to_string(), hmap, resp.body.to_vec())
+        (
+            resp.status,
+            resp.url.to_string(),
+            hmap,
+            resp.body.to_vec(),
+            resp.from_cache,
+            "http/1.1".to_string(),
+        )
     } else {
         let mut cur_url = target_url;
         let mut hop_idx = 0usize;
@@ -509,7 +524,7 @@ pub(crate) async fn fetch_worker_http_script(
                     return Err("Worker script exceeded fetch body limit".to_string());
                 }
             }
-            break (status, final_u, hmap, bytes);
+            break (status, final_u, hmap, bytes, false, "http/1.1".to_string());
         }
     };
 
@@ -530,6 +545,41 @@ pub(crate) async fn fetch_worker_http_script(
         None,
     );
 
+    let ct = header_ci(&hdr_map, "content-type").unwrap_or_default();
+    let ce = header_ci(&hdr_map, "content-encoding").unwrap_or_default();
+    let encoded_sz = if !ce.is_empty() {
+        header_ci(&hdr_map, "content-length")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(body_bytes.len())
+    } else {
+        body_bytes.len()
+    };
+    let timing = WorkerTopScriptTiming {
+        req_url: req_url.to_string(),
+        final_url: effective_url.clone(),
+        is_module: require_js_mime_strict,
+        status,
+        start_epoch_ms,
+        duration_ms: started_mono.elapsed().as_secs_f64() * 1000.0,
+        encoded_body_size: encoded_sz,
+        decoded_body_size: body_bytes.len(),
+        content_type: ct.clone(),
+        content_encoding: ce,
+        next_hop_protocol: if next_hop_proto.is_empty() {
+            "http/1.1".to_string()
+        } else {
+            next_hop_proto
+        },
+        from_cache,
+        headers: hdr_map
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    };
+    if let Some(slot) = out_timing {
+        *slot = Some(timing.clone());
+    }
+
     if !(200..300).contains(&status) {
         return Err(format!("Worker script HTTP {status}"));
     }
@@ -538,7 +588,6 @@ pub(crate) async fn fetch_worker_http_script(
             crate::security::check_corp_headers(&hdr_map, init_orig, &fu)?;
         }
     }
-    let ct = header_ci(&hdr_map, "content-type").unwrap_or_default();
     let nosniff = has_nosniff(&hdr_map);
     if require_js_mime_strict {
         if !is_javascript_mime_essence(&ct) {
@@ -549,7 +598,6 @@ pub(crate) async fn fetch_worker_http_script(
     {
         return Err(format!("Refused classic worker MIME: {ct}"));
     }
-
     let code = decode_worker_script_utf8(&body_bytes);
     Ok(ResolvedTopScript {
         code,
@@ -559,15 +607,55 @@ pub(crate) async fn fetch_worker_http_script(
         resp_reporting_endpoints: header_ci(&hdr_map, "reporting-endpoints"),
         resp_report_to: header_ci(&hdr_map, "report-to"),
         resp_referrer_policy: header_ci(&hdr_map, "referrer-policy"),
+        timing: Some(timing),
     })
 }
 
+pub(crate) fn send_worker_top_script_timing(
+    ctrl: &diting_webidl::worker_bridge::ThreadedWorkerControl,
+    evt_tx: &std::sync::mpsc::SyncSender<diting_webidl::worker_bridge::WorkerOutboundEvent>,
+    sup: &JsWorkerSupervisor,
+    parent_waker: Option<&diting_webidl::worker_bridge::RealmWaker>,
+    timing: WorkerTopScriptTiming,
+) {
+    let ev = diting_webidl::worker_bridge::WorkerOutboundEvent::TopScriptTiming(Box::new(timing));
+    let ev_bytes = ev.approx_bytes();
+    if diting_webidl::worker_bridge::try_reserve_bytes(
+        &ctrl.outbound_bytes,
+        ev_bytes,
+        diting_webidl::worker_bridge::MAX_CHANNEL_BYTES,
+    ) {
+        ctrl.pending_out_events.fetch_add(1, Ordering::SeqCst);
+        if evt_tx.try_send(ev).is_ok() {
+            sup.parent_notify.notify_one();
+            if let Some(w) = parent_waker {
+                w();
+            }
+        } else {
+            ctrl.dec_pending_out_event();
+            diting_webidl::worker_bridge::release_bytes(&ctrl.outbound_bytes, ev_bytes);
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) async fn resolve_top_level_worker_script(
     sup: &JsWorkerSupervisor,
     env: &ParentEnvSnapshot,
     spec: &WorkerSpawnSpec,
     worker_seq_base: u64,
     seq_counter: &AtomicU64,
+) -> Result<ResolvedTopScript, String> {
+    resolve_top_level_worker_script_ex(sup, env, spec, worker_seq_base, seq_counter, None).await
+}
+
+pub(crate) async fn resolve_top_level_worker_script_ex(
+    sup: &JsWorkerSupervisor,
+    env: &ParentEnvSnapshot,
+    spec: &WorkerSpawnSpec,
+    worker_seq_base: u64,
+    seq_counter: &AtomicU64,
+    out_timing: Option<&mut Option<WorkerTopScriptTiming>>,
 ) -> Result<ResolvedTopScript, String> {
     let lower = spec.script_url.to_ascii_lowercase();
     if lower.starts_with("blob:") || lower.starts_with("filesystem:") {
@@ -594,6 +682,7 @@ pub(crate) async fn resolve_top_level_worker_script(
             resp_reporting_endpoints: None,
             resp_report_to: None,
             resp_referrer_policy: None,
+            timing: None,
         });
     }
     if lower.starts_with("data:") {
@@ -628,6 +717,7 @@ pub(crate) async fn resolve_top_level_worker_script(
             resp_reporting_endpoints: None,
             resp_report_to: None,
             resp_referrer_policy: None,
+            timing: None,
         });
     }
     if lower.starts_with("http:") || lower.starts_with("https:") {
@@ -648,6 +738,7 @@ pub(crate) async fn resolve_top_level_worker_script(
             Some(spec.caller_origin.as_str()),
             worker_seq_base,
             seq_counter,
+            out_timing,
         )
         .await?;
         return Ok(resolved);
@@ -705,6 +796,7 @@ pub(crate) fn build_sync_import_fetcher(
                                     (!origin_owned.is_empty()).then_some(origin_owned.as_str()),
                                     worker_seq_base,
                                     &seq_cl,
+                                    None,
                                 ) => r.map(|r| (r.code, r.effective_url)),
                                 _ = cancel_rx => Err("importScripts cancelled".to_string()),
                             }

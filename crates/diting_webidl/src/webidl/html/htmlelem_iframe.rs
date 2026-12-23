@@ -770,13 +770,19 @@ pub(crate) fn load_iframe_request_impl(
         String::new()
     };
 
+    let suppress_rt = prop_bool(scope, el, "_ditingSuppressNextRt");
+    if suppress_rt {
+        let fl = v8::Boolean::new(scope, false);
+        def_own_hidden(scope, el, "_ditingSuppressNextRt", fl.into());
+    }
     let is_reload = prop_bool(scope, el, "_ditingNavIsReload");
     if is_reload {
         let fl = v8::Boolean::new(scope, false);
         def_own_hidden(scope, el, "_ditingNavIsReload", fl.into());
     }
     let is_history = prop_bool(scope, el, "_ditingHistTraversing");
-    let nav_flags = (is_reload as i32) | ((is_history as i32) << 1);
+    let report_rt = !suppress_rt && !is_reload && !is_history;
+    let nav_flags = (is_reload as i32) | ((is_history as i32) << 1) | ((report_rt as i32) << 2);
 
     let ctx = v8::Array::new(scope, 11);
     ctx.set_index(scope, 0, el.into());
@@ -841,7 +847,9 @@ webidl_cb!(pub(crate) fn cb_iframe_fetch_start(scope, args, mut rv) -> Option<()
     let full_url = ctx.get_index(scope, 2)?;
     let page_origin = ctx.get_index(scope, 3)?;
     let global = scope.get_current_context().global(scope);
-    let t0 = prop_obj(scope, global, "performance")
+    let (owner_perf, _, _) = crate::webidl::perf::perf_rt::owner_rt_context(scope, global, el);
+    let t0 = owner_perf
+        .or_else(|| prop_obj(scope, global, "performance"))
         .and_then(|p| call_method(scope, p, "now", &[]))
         .and_then(|v| v.number_value(scope))
         .filter(|n| n.is_finite())
@@ -858,15 +866,7 @@ webidl_cb!(pub(crate) fn cb_iframe_fetch_start(scope, args, mut rv) -> Option<()
         .unwrap_or(0);
     let is_reload = (nav_flags & 1) != 0;
     let is_history = (nav_flags & 2) != 0;
-    let dest = get_prop(scope, el, "tagName")
-        .map(|v| {
-            if v.to_rust_string_lossy(scope).eq_ignore_ascii_case("frame") {
-                "frame"
-            } else {
-                "iframe"
-            }
-        })
-        .unwrap_or("iframe");
+    let dest = crate::webidl::iframe::iframe_runner::navigable_initiator_of_el(scope, el);
     if let Some(sw_entry) = crate::webidl::worker::service_worker_fetch::find_active_sw_entry_for_url(
         scope,
         global,
@@ -959,52 +959,13 @@ webidl_cb!(pub(crate) fn cb_iframe_fetch_ok(scope, global, args) -> Option<()> {
     let t0 = idx_f64(scope, ctx, 7)
         .filter(|n| n.is_finite())
         .unwrap_or(0.0);
-    let initiator = get_prop(scope, el, "tagName")
-        .and_then(|v| v.to_string(scope))
-        .map(|s| {
-            if s.to_rust_string_lossy(scope).eq_ignore_ascii_case("frame") {
-                "frame"
-            } else {
-                "iframe"
-            }
-        })
-        .unwrap_or("iframe");
-
+    let nav_flags = ctx
+        .get_index(scope, 10)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(4);
+    let report_rt = (nav_flags & 4) != 0;
+    let page_orig = idx_str_lossy(scope, ctx, 3).unwrap_or_default();
     let parsed = crate::webidl::core::v8_util::as_obj_or_parse_json(scope, args.get(0));
-
-    // Record Resource Timing for the iframe/frame fetch BEFORE firing load.
-    if !full_url.is_empty() && !full_url.starts_with("about:") {
-        let opts = v8::Object::new(scope);
-        let page_orig = idx_str_lossy(scope, ctx, 3).unwrap_or_default();
-        let is_cross = {
-            v8::tc_scope!(let tc, scope);
-            prop_fn(tc, global, "URL")
-                .and_then(|uc| {
-                    let uv = v8_str(tc, &full_url);
-                    uc.new_instance(tc, &[uv.into()])
-                })
-                .and_then(|uo| get_prop(tc, uo, "origin"))
-                .map(|v| v.to_rust_string_lossy(tc))
-                .is_some_and(|o| !o.is_empty() && o != page_orig)
-        };
-        if is_cross {
-            set_prop_bool(scope, opts, "isOpaqueNoCors", true);
-        }
-        let t0v = v8::Number::new(scope, t0);
-        let uv = v8_str(scope, &full_url);
-        let iv = v8_str(scope, initiator);
-        let pv: Local<v8::Value> = parsed
-            .map(|p| p.into())
-            .unwrap_or_else(|| v8::null(scope).into());
-        v8::tc_scope!(let tc, scope);
-        let _ = call_global(
-            tc,
-            global,
-            "__recordFetchTiming",
-            &[t0v.into(), uv.into(), iv.into(), pv, opts.into()],
-        );
-    }
-
     let status = parsed
         .and_then(|p| get_prop(scope, p, "status"))
         .and_then(|v| v.int32_value(scope))
@@ -1017,46 +978,30 @@ webidl_cb!(pub(crate) fn cb_iframe_fetch_ok(scope, global, args) -> Option<()> {
         })
         .and_then(|v| v.to_string(scope))
         .map(|s| s.to_rust_string_lossy(scope))
-        .unwrap_or(full_url);
-
-    if (200..=399).contains(&status) {
-        let mut ct = String::new();
-        let mut csp_hdr = String::new();
-        let mut xfo_hdr = String::new();
-        if let Some(hdrs) = parsed
-            .and_then(|p| get_prop(scope, p, "headers"))
-            .and_then(as_obj)
-        {
-            if let Some(names) = hdrs.get_own_property_names(scope, Default::default()) {
-                for i in 0..names.length() {
-                    if let Some(k) = names.get_index(scope, i) {
-                        let ks = k
-                            .to_string(scope)
-                            .map(|s| s.to_rust_string_lossy(scope))
-                            .unwrap_or_default();
-                        if ks.eq_ignore_ascii_case("content-type") {
-                            ct = hdrs
-                                .get(scope, k)
-                                .and_then(|v| v.to_string(scope))
-                                .map(|s| s.to_rust_string_lossy(scope).to_ascii_lowercase())
-                                .unwrap_or_default();
-                        } else if ks.eq_ignore_ascii_case("content-security-policy") {
-                            csp_hdr = hdrs
-                                .get(scope, k)
-                                .and_then(|v| v.to_string(scope))
-                                .map(|s| s.to_rust_string_lossy(scope))
-                                .unwrap_or_default();
-                        } else if ks.eq_ignore_ascii_case("x-frame-options") {
-                            xfo_hdr = hdrs
-                                .get(scope, k)
-                                .and_then(|v| v.to_string(scope))
-                                .map(|s| s.to_rust_string_lossy(scope))
-                                .unwrap_or_default();
-                        }
-                    }
+        .unwrap_or_else(|| full_url.clone());
+    let (ct, cd_hdr, csp_hdr, xfo_hdr) =
+        crate::webidl::iframe::iframe_runner::extract_iframe_resp_headers(scope, parsed);
+    match crate::webidl::iframe::iframe_runner::handle_iframe_fetch_rt_and_disposition(
+        scope, global, el, &full_url, &page_orig, t0, report_rt, status, parsed, &ct, &cd_hdr,
+    ) {
+        crate::webidl::iframe::iframe_runner::IframeFetchDisposition::Download => {
+            finish_empty_iframe_load(scope, global, el, &fin_url);
+            return None;
+        }
+        crate::webidl::iframe::iframe_runner::IframeFetchDisposition::NonDocSubres => {
+            if let Some(ev_ctor) = prop_fn(scope, global, "Event") {
+                let ty = v8_str(scope, "load");
+                v8::tc_scope!(let tc, scope);
+                if let Some(ev) = ev_ctor.new_instance(tc, &[ty.into()]) {
+                    let _ = call_method(tc, el, "dispatchEvent", &[ev.into()]);
                 }
             }
+            return None;
         }
+        crate::webidl::iframe::iframe_runner::IframeFetchDisposition::CommitDoc => {}
+    }
+
+    if (200..=399).contains(&status) {
         if !csp_hdr.is_empty() || !xfo_hdr.is_empty() {
             let anc_arr = iframe_ancestor_origins(scope, global, el);
             let allowed = prop_obj(scope, global, "_OPS")
@@ -1081,11 +1026,6 @@ webidl_cb!(pub(crate) fn cb_iframe_fetch_ok(scope, global, args) -> Option<()> {
                 def_own_hidden(scope, el, "_iframeBlocked", tr_blk.into());
                 return None;
             }
-        }
-        if ct.contains("pdf") || ct.contains("wordprocessingml") || ct == "application/octet-stream"
-        {
-            finish_empty_iframe_load(scope, global, el, &fin_url);
-            return None;
         }
         let parent_enc = prop_obj(scope, el, "_parentWin")
             .and_then(|pw| get_prop(scope, pw, "document"))
@@ -1184,8 +1124,28 @@ webidl_cb!(pub(crate) fn cb_iframe_fetch_ok(scope, global, args) -> Option<()> {
         );
         return None;
     }
-    finish_empty_iframe_load(scope, global, el, &fin_url);
+    finish_non_ok_navigable_load(scope, global, el, &fin_url);
 });
+
+fn finish_non_ok_navigable_load(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    url: &str,
+) {
+    let init = crate::webidl::iframe::iframe_runner::navigable_initiator_of_el(scope, el);
+    if init == "object" || init == "embed" {
+        if let Some(ev_ctor) = prop_fn(scope, global, "Event") {
+            let ty = v8_str(scope, "error");
+            v8::tc_scope!(let tc, scope);
+            if let Some(ev) = ev_ctor.new_instance(tc, &[ty.into()]) {
+                let _ = call_method(tc, el, "dispatchEvent", &[ev.into()]);
+            }
+        }
+        return;
+    }
+    finish_empty_iframe_load(scope, global, el, url);
+}
 
 webidl_cb!(pub(crate) fn cb_iframe_fetch_err(scope, global, args) -> Option<()> {
     let inflight = priv_get(scope, global, b"diting#g:inflightIframes")
@@ -1206,20 +1166,19 @@ webidl_cb!(pub(crate) fn cb_iframe_fetch_err(scope, global, args) -> Option<()> 
         .and_then(|v| v.to_string(scope))
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    if !full_url.is_empty() && !full_url.starts_with("about:") {
+    let nav_flags = ctx
+        .get_index(scope, 10)
+        .and_then(|v| v.int32_value(scope))
+        .unwrap_or(4);
+    let report_rt = (nav_flags & 4) != 0;
+    if report_rt && !full_url.is_empty() && !full_url.starts_with("about:") {
         let t0 = idx_f64(scope, ctx, 7)
             .filter(|n| n.is_finite())
             .unwrap_or(0.0);
-        let initiator = get_prop(scope, el, "tagName")
-            .and_then(|v| v.to_string(scope))
-            .map(|s| {
-                if s.to_rust_string_lossy(scope).eq_ignore_ascii_case("frame") {
-                    "frame"
-                } else {
-                    "iframe"
-                }
-            })
-            .unwrap_or("iframe");
+        let initiator = crate::webidl::iframe::iframe_runner::navigable_initiator_of_el(scope, el);
+        let opts = v8::Object::new(scope);
+        let (tp, po, ph) = crate::webidl::perf::perf_rt::owner_rt_context(scope, global, el);
+        crate::webidl::perf::perf_rt::apply_owner_rt_opts(scope, opts, tp, &po, &ph);
         let t0v = v8::Number::new(scope, t0);
         let uv = v8_str(scope, &full_url);
         let iv = v8_str(scope, initiator);
@@ -1229,10 +1188,10 @@ webidl_cb!(pub(crate) fn cb_iframe_fetch_err(scope, global, args) -> Option<()> 
             tc,
             global,
             "__recordFetchTiming",
-            &[t0v.into(), uv.into(), iv.into(), nv.into()],
+            &[t0v.into(), uv.into(), iv.into(), nv.into(), opts.into()],
         );
     }
-    finish_empty_iframe_load(scope, global, el, &full_url);
+    finish_non_ok_navigable_load(scope, global, el, &full_url);
 });
 
 webidl_cb!(pub(crate) fn cb_load_iframe_src_fn(scope, args) -> Option<()> {

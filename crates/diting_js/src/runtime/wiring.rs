@@ -375,6 +375,20 @@ impl JsRuntime {
         }
     }
 
+    pub fn pending_async_rt_handle(
+        &self,
+    ) -> std::sync::Arc<std::sync::Mutex<Vec<crate::ops::ResourceTimingRecord>>> {
+        std::sync::Arc::clone(&self.state.borrow().pending_async_rt)
+    }
+
+    pub fn push_async_rt(&self, rec: crate::ops::ResourceTimingRecord) {
+        if let Ok(mut q) = self.state.borrow().pending_async_rt.lock() {
+            if q.len() < 2048 {
+                q.push(rec);
+            }
+        }
+    }
+
     pub fn take_pending_navigation(&self) -> Option<(String, String, String)> {
         self.state.borrow_mut().pending_navigation.take()
     }

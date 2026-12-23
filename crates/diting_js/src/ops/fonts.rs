@@ -344,7 +344,7 @@ fn collect_doc_sheets<'a>(
     dom: &DomTree,
     doc_nid: u32,
     ext: &'a HashMap<String, String>,
-) -> Vec<(String, String, Cow<'a, str>)> {
+) -> Vec<(String, String, Cow<'a, str>, bool)> {
     let mut out = Vec::new();
     let doc_url = gs.document.url();
     if doc_nid == 0 {
@@ -375,9 +375,12 @@ fn collect_doc_sheets<'a>(
                         .and_then(|v| v.strip_prefix('\u{2}'));
                     let body = match edited {
                         Some(ed) => Cow::Borrowed(ed),
-                        None => Cow::Owned(dom.text_content(el)),
+                        None => match ext.get(&format!("\u{0}style_imp:{}", el.raw())) {
+                            Some(exp) => Cow::Borrowed(exp.as_str()),
+                            None => Cow::Owned(dom.text_content(el)),
+                        },
                     };
-                    out.push((format!("style:{}", el.raw()), base_str.clone(), body));
+                    out.push((format!("style:{}", el.raw()), base_str.clone(), body, true));
                 }
                 "link" => {
                     let is_sheet = rel.as_deref().is_some_and(|r| {
@@ -399,12 +402,16 @@ fn collect_doc_sheets<'a>(
                     let edited = ext
                         .get(&format!("\u{0}link:{}", el.raw()))
                         .and_then(|v| v.strip_prefix('\u{2}'));
-                    let body = edited.or_else(|| ext.get(&abs).map(String::as_str));
+                    let body = edited
+                        .or_else(|| ext.get(&format!("\u{0}expanded:{abs}")).map(String::as_str))
+                        .or_else(|| ext.get(&abs).map(String::as_str));
+                    let origin_clean = !ext.contains_key(&format!("\u{0}dirty_sheet:{abs}"));
                     if let Some(body) = body {
                         out.push((
                             format!("link:{}:{}", el.raw(), abs),
                             abs,
                             Cow::Borrowed(body),
+                            origin_clean,
                         ));
                     }
                 }
@@ -417,31 +424,74 @@ fn collect_doc_sheets<'a>(
                     "adopted".to_string(),
                     base_str,
                     Cow::Borrowed(adopted.as_str()),
+                    true,
                 ));
             }
         }
     } else {
         // Pre-order walk of iframe subtree preserving document order.
+        let base_parsed = Url::parse(&doc_url).ok();
         let root = NodeId(doc_nid);
         let mut stack: Vec<NodeId> = dom.children(root).into_iter().rev().collect();
         while let Some(cur) = stack.pop() {
             let mut kids = dom.children(cur);
             kids.reverse();
             stack.extend(kids);
-            let is_style = dom
-                .with_node(cur, |n| {
-                    n.as_element()
-                        .map(|e| *e.local.to_ascii_lowercase() == *"style")
-                })
-                .flatten()
-                .unwrap_or(false);
-            if is_style {
+            let meta = dom.with_node(cur, |n| {
+                let tag = n.as_element()?.local.to_ascii_lowercase();
+                if &*tag == "style" {
+                    return Some((tag, None, None));
+                }
+                if &*tag == "link" && n.get_attribute("disabled").is_none() {
+                    return Some((
+                        tag,
+                        n.get_attribute("rel").map(|v| v.to_ascii_lowercase()),
+                        n.get_attribute("href").map(|v| v.to_string()),
+                    ));
+                }
+                None
+            });
+            let Some((tag, rel, href)) = meta.flatten() else {
+                continue;
+            };
+            if &*tag == "style" {
                 let body = dom.text_content(cur);
                 out.push((
                     format!("style:{}", cur.raw()),
                     doc_url.clone(),
                     Cow::Owned(body),
+                    true,
                 ));
+            } else if &*tag == "link" {
+                let is_sheet = rel.as_deref().is_some_and(|r| {
+                    let has_sheet = r.split_ascii_whitespace().any(|t| t == "stylesheet");
+                    let is_alt = r.split_ascii_whitespace().any(|t| t == "alternate");
+                    has_sheet && !is_alt
+                });
+                if !is_sheet {
+                    continue;
+                }
+                let Some(href) = href.filter(|h| !h.is_empty()) else {
+                    continue;
+                };
+                let abs = base_parsed
+                    .as_ref()
+                    .and_then(|b| b.join(&href).ok())
+                    .map(|u| u.to_string())
+                    .unwrap_or(href);
+                let body = ext
+                    .get(&format!("\u{0}expanded:{abs}"))
+                    .or_else(|| ext.get(&abs))
+                    .map(String::as_str);
+                let origin_clean = !ext.contains_key(&format!("\u{0}dirty_sheet:{abs}"));
+                if let Some(body) = body {
+                    out.push((
+                        format!("link:{}:{}", cur.raw(), abs),
+                        abs,
+                        Cow::Borrowed(body),
+                        origin_clean,
+                    ));
+                }
             }
         }
     }
@@ -496,7 +546,7 @@ pub(crate) fn collect_css_font_face_rules_typed(
     let sheets = collect_doc_sheets(gs, dom, doc_nid, &ext);
     let mut reg = gs.web_fonts.borrow_mut();
     let mut out = Vec::new();
-    for (sheet_id, base_url, css_text) in sheets {
+    for (sheet_id, base_url, css_text, origin_clean) in sheets {
         let css_hash = hash_str(&css_text);
         let base_hash = hash_str(&base_url);
         let parsed = reg.parse_sheet_cached(&css_text, css_hash, &base_url, base_hash);
@@ -532,6 +582,7 @@ pub(crate) fn collect_css_font_face_rules_typed(
                 base_url: base_url.clone(),
                 sources,
                 descriptors,
+                origin_clean,
             });
         }
     }
@@ -544,6 +595,432 @@ pub(crate) fn collect_css_font_face_rules_typed(
     _dom: &DomTree,
     _doc_nid: u32,
 ) -> Vec<diting_webidl::layout_host::DomFontCssRule> {
+    Vec::new()
+}
+
+#[cfg(feature = "screenshot")]
+fn subtree_has_non_empty_text(dom: &DomTree, root: NodeId) -> bool {
+    let mut stack = vec![root];
+    let mut visited = 0usize;
+    while let Some(nid) = stack.pop() {
+        visited += 1;
+        if visited > 4096 {
+            return true;
+        }
+        let found = dom
+            .with_node(nid, |n| {
+                if let Some(txt) = n.text_content_of_text_node() {
+                    return Some(!txt.is_empty());
+                }
+                if let Some(el) = n.as_element() {
+                    let tag = el.local.as_str();
+                    if tag.eq_ignore_ascii_case("style")
+                        || tag.eq_ignore_ascii_case("script")
+                        || tag.eq_ignore_ascii_case("head")
+                        || tag.eq_ignore_ascii_case("template")
+                        || tag.eq_ignore_ascii_case("noscript")
+                    {
+                        return Some(false);
+                    }
+                }
+                None
+            })
+            .flatten();
+        match found {
+            Some(true) => return true,
+            Some(false) => continue,
+            None => {
+                for ch in dom.children(nid) {
+                    stack.push(ch);
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(feature = "screenshot")]
+fn match_declared_families_in_value(
+    val: &str,
+    declared: &std::collections::HashSet<String>,
+    out: &mut std::collections::HashSet<String>,
+) {
+    let clean = val.split('!').next().unwrap_or(val);
+    for part in clean.split(',') {
+        let fam = norm_family(part);
+        if declared.contains(&fam) {
+            out.insert(fam);
+        }
+    }
+}
+
+#[cfg(feature = "screenshot")]
+fn scan_decl_block_for_families(
+    decls: &str,
+    declared: &std::collections::HashSet<String>,
+    out: &mut std::collections::HashSet<String>,
+) {
+    for decl in decls.split(';') {
+        let Some((raw_prop, raw_val)) = decl.split_once(':') else {
+            continue;
+        };
+        let prop = raw_prop.trim();
+        if prop.eq_ignore_ascii_case("font-family") {
+            match_declared_families_in_value(raw_val, declared, out);
+        } else if prop.eq_ignore_ascii_case("font") {
+            // `font` shorthand ends with `<size>[/<line-height>] <family-list>`.
+            let mut seen_size = false;
+            let mut rest = raw_val.trim();
+            while let Some((tok, tail)) = rest.split_once(|c: char| c.is_ascii_whitespace()) {
+                let t = tok.trim();
+                if t.bytes().any(|b| b.is_ascii_digit())
+                    || matches!(
+                        t.to_ascii_lowercase().as_str(),
+                        "xx-small"
+                            | "x-small"
+                            | "small"
+                            | "medium"
+                            | "large"
+                            | "x-large"
+                            | "xx-large"
+                            | "larger"
+                            | "smaller"
+                    )
+                {
+                    seen_size = true;
+                    match_declared_families_in_value(tail, declared, out);
+                    break;
+                }
+                rest = tail.trim_start();
+            }
+            if !seen_size {
+                match_declared_families_in_value(raw_val, declared, out);
+            }
+        }
+    }
+}
+
+/// Strip `@font-face { ... }` blocks from CSS text so style-rule scanning
+/// inspects only element-targeting rules (not `@font-face` declarations).
+#[cfg(feature = "screenshot")]
+fn strip_font_face_blocks(css: &str) -> String {
+    let bytes = css.as_bytes();
+    let mut out = String::with_capacity(css.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'@'
+            && bytes
+                .get(i..i + 10)
+                .is_some_and(|w| w.eq_ignore_ascii_case(b"@font-face"))
+        {
+            let mut j = i + 10;
+            while j < bytes.len() && bytes[j] != b'{' {
+                j += 1;
+            }
+            if j < bytes.len() {
+                let mut depth = 0usize;
+                while j < bytes.len() {
+                    if bytes[j] == b'{' {
+                        depth += 1;
+                    } else if bytes[j] == b'}' {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            j += 1;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+            }
+            i = j;
+            continue;
+        }
+        let ch = css[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Return lowercased `@font-face` family names that are actually referenced by
+/// connected text-bearing elements in `doc_nid` (CSS Fonts 4 §4.4 demand-loading).
+#[cfg(feature = "screenshot")]
+pub(crate) fn collect_used_font_families(gs: &JsState, dom: &DomTree, doc_nid: u32) -> Vec<String> {
+    let rules = collect_css_font_face_rules_typed(gs, dom, doc_nid);
+    if rules.is_empty() {
+        return Vec::new();
+    }
+    let declared: std::collections::HashSet<String> =
+        rules.iter().map(|r| norm_family(&r.family)).collect();
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    let root = if doc_nid == 0 {
+        dom.document()
+    } else {
+        NodeId(doc_nid)
+    };
+
+    // 1. Inline `style="..."` declarations on connected elements with text.
+    let mut stack: Vec<NodeId> = dom.children(root).into_iter().rev().collect();
+    let mut visited = 0usize;
+    while let Some(nid) = stack.pop() {
+        visited += 1;
+        if visited > 8192 {
+            break;
+        }
+        let info = dom.with_node(nid, |n| {
+            let el = n.as_element()?;
+            let tag = el.local.as_str();
+            if tag.eq_ignore_ascii_case("head")
+                || tag.eq_ignore_ascii_case("style")
+                || tag.eq_ignore_ascii_case("script")
+                || tag.eq_ignore_ascii_case("template")
+                || tag.eq_ignore_ascii_case("noscript")
+            {
+                return Some((true, None));
+            }
+            Some((false, n.get_attribute("style").map(str::to_string)))
+        });
+        let Some(Some((skip, style_attr))) = info else {
+            continue;
+        };
+        if skip {
+            continue;
+        }
+        if let Some(style_s) = style_attr {
+            let mut local_hits = std::collections::HashSet::new();
+            scan_decl_block_for_families(&style_s, &declared, &mut local_hits);
+            if !local_hits.is_empty() && subtree_has_non_empty_text(dom, nid) {
+                used.extend(local_hits);
+            }
+        }
+        let mut kids = dom.children(nid);
+        kids.reverse();
+        stack.extend(kids);
+    }
+
+    // 2. Stylesheet rules referencing declared `@font-face` families whose
+    //    selector matches at least one connected text-bearing element.
+    if used.len() < declared.len() {
+        let ext = gs.ext_sheets.borrow();
+        let sheets = collect_doc_sheets(gs, dom, doc_nid, &ext);
+        for (_, _, css_text, _) in sheets {
+            let stripped = strip_font_face_blocks(&css_text);
+            let mut rest = stripped.as_str();
+            while let Some((head, after_open)) = rest.split_once('{') {
+                let Some((body, tail)) = after_open.split_once('}') else {
+                    break;
+                };
+                rest = tail;
+                let mut rule_hits = std::collections::HashSet::new();
+                scan_decl_block_for_families(body, &declared, &mut rule_hits);
+                if rule_hits.is_empty() {
+                    continue;
+                }
+                let sel = head.rsplit(';').next().unwrap_or(head).trim();
+                if sel.is_empty() || sel.starts_with('@') {
+                    continue;
+                }
+                let matched = if doc_nid == 0 {
+                    dom.query_selector_all(sel).unwrap_or_default()
+                } else {
+                    dom.query_selector_all_from(root, sel).unwrap_or_default()
+                };
+                if matched
+                    .into_iter()
+                    .any(|nid| subtree_has_non_empty_text(dom, nid))
+                {
+                    used.extend(rule_hits);
+                    if used.len() >= declared.len() {
+                        break;
+                    }
+                }
+            }
+            if used.len() >= declared.len() {
+                break;
+            }
+        }
+    }
+
+    used.into_iter().collect()
+}
+
+#[cfg(not(feature = "screenshot"))]
+pub(crate) fn collect_used_font_families(
+    _gs: &JsState,
+    _dom: &DomTree,
+    _doc_nid: u32,
+) -> Vec<String> {
+    Vec::new()
+}
+
+#[cfg(feature = "screenshot")]
+fn extract_decl_urls(val: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = val.as_bytes();
+    let mut i = 0usize;
+    while i + 4 < bytes.len() && out.len() < 8 {
+        if bytes[i..i + 4].eq_ignore_ascii_case(b"url(")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            i += 4;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let q = if matches!(bytes[i], b'"' | b'\'') {
+                let c = bytes[i];
+                i += 1;
+                Some(c)
+            } else {
+                None
+            };
+            let start = i;
+            while i < bytes.len() {
+                if let Some(qc) = q {
+                    if bytes[i] == qc {
+                        break;
+                    }
+                } else if bytes[i] == b')' || bytes[i].is_ascii_whitespace() {
+                    break;
+                }
+                i += 1;
+            }
+            let raw = val[start..i].trim();
+            if !raw.is_empty()
+                && !raw.starts_with('#')
+                && !raw
+                    .get(..5)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+                && !raw
+                    .get(..5)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("blob:"))
+            {
+                out.push(raw.to_string());
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+#[cfg(feature = "screenshot")]
+fn strip_css_comments(css: &str) -> String {
+    if !css.contains("/*") {
+        return css.to_string();
+    }
+    let mut out = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some((before, after)) = rest.split_once("/*") {
+        out.push_str(before);
+        match after.split_once("*/") {
+            Some((_, tail)) => rest = tail,
+            None => return out,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Collect matched CSS image (`list-style-image`, `background-image`) and
+/// external SVG (`clip-path`, `filter`, `backdrop-filter`, `fill`, `stroke`,
+/// `marker-*`) resource URLs for `doc_nid`, carrying each declaring stylesheet's
+/// `origin_clean` flag (CSSOM §6.4.1 / RT2 §4.3).
+#[cfg(feature = "screenshot")]
+pub(crate) fn collect_css_demand_resources(
+    gs: &JsState,
+    dom: &DomTree,
+    doc_nid: u32,
+) -> Vec<(String, bool, bool)> {
+    let root = if doc_nid == 0 {
+        dom.document()
+    } else {
+        NodeId(doc_nid)
+    };
+    let ext = gs.ext_sheets.borrow();
+    let sheets = collect_doc_sheets(gs, dom, doc_nid, &ext);
+    let mut out: Vec<(String, bool, bool)> = Vec::new();
+    let mut seen: HashMap<(String, bool), usize> = HashMap::new();
+    for (_, base_url, css_text, origin_clean) in sheets {
+        if !css_text.contains("url(") && !css_text.contains("URL(") {
+            continue;
+        }
+        let base_parsed = Url::parse(&base_url).ok();
+        let cleaned = strip_css_comments(&strip_font_face_blocks(&css_text));
+        let mut rest = cleaned.as_str();
+        while let Some((head, after_open)) = rest.split_once('{') {
+            let Some((body, tail)) = after_open.split_once('}') else {
+                break;
+            };
+            rest = tail;
+            if !body.contains("url(") && !body.contains("URL(") {
+                continue;
+            }
+            let mut rule_urls: Vec<(String, bool)> = Vec::new();
+            for decl in body.split(';') {
+                let Some((prop, val)) = decl.split_once(':') else {
+                    continue;
+                };
+                if !val.contains("url(") && !val.contains("URL(") {
+                    continue;
+                }
+                let p = prop.trim().to_ascii_lowercase();
+                let is_cors = match p.as_str() {
+                    "list-style-image" | "list-style" | "background-image" | "background" => false,
+                    "clip-path" | "filter" | "backdrop-filter" | "fill" | "stroke"
+                    | "marker-start" | "marker-mid" | "marker-end" | "marker" => true,
+                    _ => continue,
+                };
+                for raw in extract_decl_urls(val) {
+                    let resolved = Url::parse(&raw)
+                        .ok()
+                        .or_else(|| base_parsed.as_ref().and_then(|b| b.join(&raw).ok()));
+                    let Some(mut u) = resolved else {
+                        continue;
+                    };
+                    if !matches!(u.scheme(), "http" | "https") {
+                        continue;
+                    }
+                    u.set_fragment(None);
+                    rule_urls.push((u.to_string(), is_cors));
+                }
+            }
+            if rule_urls.is_empty() {
+                continue;
+            }
+            let sel = head.rsplit(';').next().unwrap_or(head).trim();
+            if sel.is_empty() || sel.starts_with('@') {
+                continue;
+            }
+            let matched = if doc_nid == 0 {
+                dom.query_selector_all(sel).unwrap_or_default()
+            } else {
+                dom.query_selector_all_from(root, sel).unwrap_or_default()
+            };
+            if matched.is_empty() {
+                continue;
+            }
+            for (u, is_cors) in rule_urls {
+                if let Some(&idx) = seen.get(&(u.clone(), is_cors)) {
+                    out[idx].2 |= origin_clean;
+                } else if out.len() < 64 {
+                    seen.insert((u.clone(), is_cors), out.len());
+                    out.push((u, is_cors, origin_clean));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(feature = "screenshot"))]
+pub(crate) fn collect_css_demand_resources(
+    _gs: &JsState,
+    _dom: &DomTree,
+    _doc_nid: u32,
+) -> Vec<(String, bool, bool)> {
     Vec::new()
 }
 
@@ -647,7 +1124,7 @@ pub(crate) fn active_faces_for_layout_keyed(
 
     let mut sheet_hashes: Vec<(u64, u64)> = Vec::with_capacity(sheets.len());
     let mut doc_hasher = std::collections::hash_map::DefaultHasher::new();
-    for (sheet_id, base_url, css_text) in &sheets {
+    for (sheet_id, base_url, css_text, _) in &sheets {
         let css_hash = hash_str(css_text);
         let base_hash = hash_str(base_url);
         sheet_id.hash(&mut doc_hasher);
@@ -680,7 +1157,7 @@ pub(crate) fn active_faces_for_layout_keyed(
     let mut active = Vec::new();
     let mut order_counter = 0u64;
 
-    for ((sheet_id, base_url, css_text), (css_hash, base_hash)) in
+    for ((sheet_id, base_url, css_text, _), (css_hash, base_hash)) in
         sheets.into_iter().zip(sheet_hashes)
     {
         let parsed = reg.parse_sheet_cached(&css_text, css_hash, &base_url, base_hash);
